@@ -1,0 +1,346 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Sema;
+using Zan.Compiler.Mir;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Partial MirCodegen covering: C ABI lowering of struct values for native calls
+// (NativeMemory.Invoke / InvokeWithCC) and for [UnmanagedCallersOnly] callbacks taken with
+// NativeMemory.FunctionPointer, on SysV x86-64 (macOS/Linux x64) and AAPCS64 (arm64).
+//
+// Zan maps a struct to a packed LLVM aggregate and passes it by value. LLVM does not apply the C
+// ABI to first-class aggregates:
+//   SysV x86-64: > 16 bytes is returned through a hidden sret pointer and passed byval in memory;
+//     <= 16 bytes travels as one or two eightbytes (INTEGER -> GPR, all-float -> SSE). Without this
+//     an NSRect returned by objc_msgSend arrives as garbage and an NSRect-returning IMP corrupts
+//     self/_cmd.
+//   AAPCS64: an HFA (1-4 members of one float type, e.g. NSRect/CGPoint) already matches the
+//     by-value lowering and is left unchanged; any other struct > 16 bytes is passed as a pointer
+//     to a caller copy and returned via sret (x8); <= 16 bytes travels in one or two X registers.
+// Windows x64 and wasm32 keep the plain by-value lowering.
+public partial class MirCodegen {
+    // -1 unresolved, 0 none, 1 SysV x86-64, 2 AAPCS64.
+    private int cAbiMode = -1;
+    private Dictionary<int, nint> cAbiThunks;
+
+    private int CAbiMode() {
+        if (this.cAbiMode >= 0) { return this.cAbiMode; }
+        bool x64 = false;
+        bool arm64 = false;
+        bool windows = false;
+        if (this.mir != null && this.mir.Target != null) {
+            x64 = this.mir.Target.Arch == TargetArch.X64;
+            arm64 = this.mir.Target.Arch == TargetArch.Arm64;
+            windows = this.mir.Target.Os == TargetOs.Windows;
+        }
+        string triple = this.ResolveTargetTriple().ToLower();
+        if (triple.Length > 0) {
+            x64 = triple.Contains("x86_64") || triple.Contains("amd64");
+            arm64 = triple.Contains("aarch64") || triple.Contains("arm64");
+            windows = triple.Contains("windows") || triple.Contains("mingw") || triple.Contains("msvc") || triple.Contains("cygwin");
+        }
+        this.cAbiMode = (x64 && !windows) ? 1 : (arm64 ? 2 : 0);
+        return this.cAbiMode;
+    }
+
+    private bool CAbiSysVActive() { return this.CAbiMode() == 1; }
+
+    // 0 = plain (not a struct, or no lowering needed), 1 = MEMORY (sret; byval on SysV, pointer to a
+    // copy on AAPCS64), 2 = coerced register view.
+    private int CAbiClass(int tid) {
+        int mode = this.CAbiMode();
+        if (mode == 0 || tid <= 0 || !this.mapper.IsStructValueType(tid)) { return 0; }
+        int size = this.mapper.GetTypeSizeBytes(tid);
+        if (size <= 0) { return 0; }
+        if (mode == 2 && this.CAbiIsHfa(tid, size)) { return 0; }
+        return size > 16 ? 1 : 2;
+    }
+
+    // AAPCS64 homogeneous floating-point aggregate: 1-4 members of one float type, densely packed.
+    private bool CAbiIsHfa(int tid, int size) {
+        List<int> offs = new List<int>();
+        List<int> sizes = new List<int>();
+        List<bool> floats = new List<bool>();
+        if (!this.CAbiLeaves(tid, 0, offs, sizes, floats, 0)) { return false; }
+        int n = offs.Count;
+        if (n < 1 || n > 4) { return false; }
+        int es = sizes[0];
+        if (es != 4 && es != 8) { return false; }
+        for (int i = 0; i < n; i = i + 1) {
+            if (!floats[i] || sizes[i] != es || offs[i] != i * es) { return false; }
+        }
+        return size == n * es;
+    }
+
+    private bool CAbiSignatureNeedsLowering(int retTid, List<int> paramTids) {
+        if (this.CAbiMode() == 0) { return false; }
+        if (this.CAbiClass(retTid) != 0) { return true; }
+        for (int i = 0; i < paramTids.Count; i = i + 1) {
+            if (this.CAbiClass(paramTids[i]) != 0) { return true; }
+        }
+        return false;
+    }
+
+    // Flattens a struct into scalar leaves (byte offset, size, float?). Returns false when the
+    // layout cannot be resolved; the caller then classifies every eightbyte as INTEGER.
+    private bool CAbiLeaves(int tid, int baseOff, List<int> offs, List<int> sizes, List<bool> floats, int depth) {
+        if (depth > 8) { return false; }
+        SemaType ti = this.mir.Types.GetType(tid);
+        if (ti.Kind == TypeKind.Struct && ti.SymId > 0 && this.mir.Symbols != null) {
+            int cur = 0;
+            int mCount = this.mir.Symbols.GetMemberCount(ti.SymId);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mir.Symbols.GetMember(ti.SymId, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Field || ms.IsStatic()) { continue; }
+                int off = ms.SlotIndex >= 0 ? ms.SlotIndex : cur;
+                if (!this.CAbiLeaf(ms.TypeId, baseOff + off, offs, sizes, floats, depth)) { return false; }
+                int fs = this.mapper.GetTypeSizeBytes(ms.TypeId);
+                cur = off + (fs > 0 ? fs : 1);
+            }
+            return true;
+        }
+        if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec spec = this.mir.FindGenericSpec(tid);
+            if (spec == null || !spec.IsStruct) { return false; }
+            int cur = 0;
+            for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                int fid = spec.FieldOrder[i];
+                int off = cur;
+                if (!spec.FieldOffsets.TryGetValue(fid, out off)) { off = cur; }
+                int ftid = 0;
+                spec.FieldTypes.TryGetValue(fid, out ftid);
+                if (!this.CAbiLeaf(ftid, baseOff + off, offs, sizes, floats, depth)) { return false; }
+                int fs = this.mapper.GetTypeSizeBytes(ftid);
+                cur = off + (fs > 0 ? fs : 1);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private bool CAbiLeaf(int tid, int off, List<int> offs, List<int> sizes, List<bool> floats, int depth) {
+        if (tid <= 0) { return false; }
+        if (this.mapper.IsStructValueType(tid)) {
+            return this.CAbiLeaves(tid, off, offs, sizes, floats, depth + 1);
+        }
+        int sz = this.mapper.GetTypeSizeBytes(tid);
+        offs.Add(off);
+        sizes.Add(sz > 0 ? sz : 1);
+        floats.Add(this.mapper.IsFloatType(tid));
+        return true;
+    }
+
+    // The register-sized view of a <=16-byte struct: one or two eightbytes, each i<N> (INTEGER),
+    // double, float or <2 x float> (SSE), wrapped in a literal struct when there are two.
+    private nint CAbiCoercedType(int tid) {
+        int size = this.mapper.GetTypeSizeBytes(tid);
+        if (this.CAbiMode() == 2) {
+            // AAPCS64 non-HFA composite <= 16 bytes: one or two X registers.
+            if (size <= 8) { return this.ctx.Int64Type(); }
+            return this.ctx.ArrayType(this.ctx.Int64Type(), 2UL);
+        }
+        List<int> offs = new List<int>();
+        List<int> sizes = new List<int>();
+        List<bool> floats = new List<bool>();
+        bool known = this.CAbiLeaves(tid, 0, offs, sizes, floats, 0);
+        int words = (size + 7) / 8;
+        nint[] parts = new nint[words];
+        for (int w = 0; w < words; w = w + 1) {
+            int lo = w * 8;
+            int hi = lo + 8;
+            int bytes = size - lo < 8 ? size - lo : 8;
+            bool allFloat = known;
+            bool any = false;
+            int floatEnd = lo;
+            int floatCount = 0;
+            int floatSize = 0;
+            for (int i = 0; known && i < offs.Count; i = i + 1) {
+                int a = offs[i];
+                int b = offs[i] + sizes[i];
+                if (b <= lo || a >= hi) { continue; }
+                any = true;
+                if (!floats[i]) { allFloat = false; continue; }
+                floatCount = floatCount + 1;
+                floatSize = sizes[i];
+                if (b > floatEnd) { floatEnd = b; }
+            }
+            if (allFloat && any) {
+                if (floatCount == 1 && floatSize == 8) {
+                    parts[w] = this.ctx.DoubleType();
+                } else if (floatEnd - lo <= 4) {
+                    parts[w] = this.ctx.FloatType();
+                } else {
+                    parts[w] = this.ctx.VectorType(this.ctx.FloatType(), 2U);
+                }
+            } else {
+                parts[w] = this.ctx.IntType((uint)(bytes * 8));
+            }
+        }
+        if (words == 1) { return parts[0]; }
+        return this.ctx.StructType(parts, false);
+    }
+
+    private nint CAbiScratch(string name) {
+        nint slot = this.builder.BuildEntryAlloca(this.ctx.ArrayType(this.ctx.Int8Type(), 16UL), name);
+        this.builder.SetAlignment(slot, 8U);
+        return slot;
+    }
+
+    private nint CAbiMemSlot(nint ty, string name) {
+        nint slot = this.builder.BuildEntryAlloca(ty, name);
+        this.builder.SetAlignment(slot, 8U);
+        return slot;
+    }
+
+    // Native call with SysV aggregate lowering. argTids/argVals are the Zan-level arguments
+    // (struct values by value); paramTys holds the fixed-parameter LLVM types.
+    private nint EmitCAbiNativeCall(nint fnPtr, int retTid, bool retVoid, List<int> argTids, nint[] argVals,
+                                    int fixedCount, bool isVariadic, string name) {
+        nint retLl = retVoid ? this.ctx.VoidType() : this.mapper.MapType(retTid);
+        int retClass = retVoid ? 0 : this.CAbiClass(retTid);
+        List<nint> pt = new List<nint>();
+        List<nint> av = new List<nint>();
+        List<int> byvalIdx = new List<int>();
+        List<nint> byvalTy = new List<nint>();
+        nint retSlot = 0;
+        int fixedLowered = 0;
+        if (retClass == 1) {
+            retSlot = this.CAbiMemSlot(retLl, "cabi.sret");
+            pt.Add(this.ctx.PtrType());
+            av.Add(retSlot);
+            fixedLowered = 1;
+        }
+        for (int i = 0; i < argVals.Length; i = i + 1) {
+            int tid = argTids[i];
+            nint val = argVals[i];
+            int cls = this.CAbiClass(tid);
+            nint ty;
+            if (cls == 1) {
+                nint st = this.mapper.MapType(tid);
+                nint slot = this.CAbiMemSlot(st, "cabi.byval");
+                this.builder.BuildStore(val, slot);
+                ty = this.ctx.PtrType();
+                byvalIdx.Add(av.Count + 1);
+                byvalTy.Add(st);
+                val = slot;
+            } else if (cls == 2) {
+                nint scratch = this.CAbiScratch("cabi.arg");
+                this.builder.BuildStore(val, scratch);
+                ty = this.CAbiCoercedType(tid);
+                val = this.builder.BuildLoad2(ty, scratch, "cabi.argv");
+            } else {
+                ty = i < fixedCount ? this.mapper.MapType(tid) : 0;
+            }
+            if (i < fixedCount) {
+                pt.Add(ty);
+                fixedLowered = fixedLowered + 1;
+            }
+            av.Add(val);
+        }
+        nint callRet = retClass == 1 ? this.ctx.VoidType() : (retClass == 2 ? this.CAbiCoercedType(retTid) : retLl);
+        nint[] ptArr = new nint[fixedLowered];
+        for (int i = 0; i < fixedLowered; i = i + 1) { ptArr[i] = pt[i]; }
+        nint[] avArr = new nint[av.Count];
+        for (int i = 0; i < av.Count; i = i + 1) { avArr[i] = av[i]; }
+        nint fnTy = this.ctx.FunctionType(callRet, ptArr, isVariadic);
+        bool callVoid = callRet == this.ctx.VoidType();
+        nint call = this.builder.BuildCall2(fnTy, fnPtr, avArr, callVoid ? "" : name);
+        if (retClass == 1) {
+            this.mod.AddTypeAttr(call, 1U, "sret", retLl, true);
+            this.mod.AddValueAttr(call, 1U, "align", 8UL, true);
+        }
+        // SysV passes the memory copy byval (on the stack); AAPCS64 passes a plain pointer to it.
+        for (int i = 0; this.CAbiSysVActive() && i < byvalIdx.Count; i = i + 1) {
+            this.mod.AddTypeAttr(call, (uint)byvalIdx[i], "byval", byvalTy[i], true);
+            this.mod.AddValueAttr(call, (uint)byvalIdx[i], "align", 8UL, true);
+        }
+        if (retVoid) { return 0; }
+        if (retClass == 1) {
+            return this.builder.BuildLoad2(retLl, retSlot, name + ".v");
+        }
+        if (retClass == 2) {
+            nint scratch = this.CAbiScratch("cabi.ret");
+            this.builder.BuildStore(call, scratch);
+            return this.builder.BuildLoad2(retLl, scratch, name + ".v");
+        }
+        return call;
+    }
+
+    // Function pointer handed to native code for a [UnmanagedCallersOnly] method: the method itself
+    // when its signature is ABI-neutral, otherwise an internal thunk with the SysV C signature.
+    private nint CAbiCallbackPointer(FuncDeclInfo d) {
+        if (d == null || d.FnVal == 0 || d.SymId <= 0 || this.mir.Symbols == null) { return d != null ? d.FnVal : 0; }
+        if ((this.mir.Symbols.GetSymbol(d.SymId).ExtraFlags & SymExtraFlags.UnmanagedCallersOnly()) == 0) { return d.FnVal; }
+        if (!this.CAbiSignatureNeedsLowering(d.RetTypeId, d.ParamTypeIds)) { return d.FnVal; }
+        if (this.cAbiThunks == null) { this.cAbiThunks = new Dictionary<int, nint>(); }
+        nint cached = 0;
+        if (this.cAbiThunks.TryGetValue(d.FuncId, out cached)) { return cached; }
+
+        bool retVoid = d.RetTypeId <= 0 || d.RetTypeId == this.mir.Types.TypeVoid;
+        nint retLl = retVoid ? this.ctx.VoidType() : this.mapper.MapType(d.RetTypeId);
+        int retClass = retVoid ? 0 : this.CAbiClass(d.RetTypeId);
+        int lead = retClass == 1 ? 1 : 0;
+        int n = d.ParamTypeIds.Count;
+        nint[] pt = new nint[n + lead];
+        if (lead == 1) { pt[0] = this.ctx.PtrType(); }
+        for (int i = 0; i < n; i = i + 1) {
+            int tid = d.ParamTypeIds[i];
+            int cls = this.CAbiClass(tid);
+            pt[i + lead] = cls == 1 ? this.ctx.PtrType() : (cls == 2 ? this.CAbiCoercedType(tid) : this.mapper.MapType(tid));
+        }
+        nint callRet = retClass == 1 ? this.ctx.VoidType() : (retClass == 2 ? this.CAbiCoercedType(d.RetTypeId) : retLl);
+        nint thunkTy = this.ctx.FunctionType(callRet, pt, false);
+        string thunkName = "zan.cabi." + (d.MangledName != null && d.MangledName.Length > 0 ? d.MangledName : Convert.ToString(d.FuncId));
+        nint thunk = this.mod.AddFunction(thunkName, thunkTy);
+        this.mod.SetLinkage(thunk, LlvmLinkage.Internal);
+        if (lead == 1) {
+            this.mod.AddTypeAttr(thunk, 1U, "sret", retLl, false);
+            this.mod.AddValueAttr(thunk, 1U, "align", 8UL, false);
+        }
+        for (int i = 0; this.CAbiSysVActive() && i < n; i = i + 1) {
+            if (this.CAbiClass(d.ParamTypeIds[i]) == 1) {
+                this.mod.AddTypeAttr(thunk, (uint)(i + lead + 1), "byval", this.mapper.MapType(d.ParamTypeIds[i]), false);
+                this.mod.AddValueAttr(thunk, (uint)(i + lead + 1), "align", 8UL, false);
+            }
+        }
+        this.cAbiThunks[d.FuncId] = thunk;
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint entry = this.mod.AppendBasicBlock(thunk, "entry");
+        this.builder.PositionAtEnd(entry);
+        nint[] args = new nint[n];
+        for (int i = 0; i < n; i = i + 1) {
+            int tid = d.ParamTypeIds[i];
+            int cls = this.CAbiClass(tid);
+            nint p = this.mod.GetParam(thunk, (uint)(i + lead));
+            if (cls == 1) {
+                args[i] = this.builder.BuildLoad2(this.mapper.MapType(tid), p, "cabi.p");
+            } else if (cls == 2) {
+                nint scratch = this.CAbiScratch("cabi.p.slot");
+                this.builder.BuildStore(p, scratch);
+                args[i] = this.builder.BuildLoad2(this.mapper.MapType(tid), scratch, "cabi.p");
+            } else {
+                args[i] = p;
+            }
+        }
+        nint res = this.builder.BuildCall2(d.FnTy, d.FnVal, args, retVoid ? "" : "cabi.r");
+        if (retVoid) {
+            this.builder.BuildRetVoid();
+        } else if (retClass == 1) {
+            this.builder.BuildStore(res, this.mod.GetParam(thunk, 0U));
+            this.builder.BuildRetVoid();
+        } else if (retClass == 2) {
+            nint scratch = this.CAbiScratch("cabi.r.slot");
+            this.builder.BuildStore(res, scratch);
+            this.builder.BuildRet(this.builder.BuildLoad2(callRet, scratch, "cabi.rv"));
+        } else {
+            this.builder.BuildRet(res);
+        }
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return thunk;
+    }
+}

@@ -1,0 +1,78 @@
+using System;
+using System.Runtime.InteropServices;
+
+// C ABI 结构传递回归（x86_64 SysV 与 arm64 AAPCS64 双跑；macOS 上 x86_64 版本经 Rosetta 执行）。
+//   arm64：48 字节非 HFA 参数须以副本指针传递（曾按值拆进寄存器，CGPointApplyAffineTransform 得垃圾值）。
+//   InvokeWithCC：>16 字节结构返回（sret）与按值参数（byval）——CGRectIntegral / CGRectUnion；
+//                 48 字节参数 + 16 字节全浮点返回（SSE 双八字节）——CGPointApplyAffineTransform。
+//   [UnmanagedCallersOnly]：返回 NSRect 的 IMP 由苹果 objc_msgSend(_stret) 以真 C ABI 回调（x86_64 走 sret 隐藏指针，
+//                 self/_cmd 不得错位），参数里再带一个按值 NSRect。
+struct Rect { public double X; public double Y; public double W; public double H; }
+struct Point { public double X; public double Y; }
+struct Range16 { public long Loc; public long Len; }
+struct Affine { public double A; public double B; public double C; public double D; public double Tx; public double Ty; }
+
+class AbiStructSysV {
+    static nint objc;
+    static nint msg;
+    static nint msgStret;
+    static nint Sel(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "sel_registerName"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static Rect R(double x, double y, double w, double h) {
+        Rect r;
+        r.X = x; r.Y = y; r.W = w; r.H = h;
+        return r;
+    }
+    static string S(Rect r) { return r.X + "," + r.Y + "," + r.W + "," + r.H; }
+    static nint expectSelf;
+    static nint expectCmd;
+
+    [UnmanagedCallersOnly]
+    static Rect Grow(nint self, nint cmd, Rect r, long by) {
+        Rect o;
+        bool ok = self == expectSelf && cmd == expectCmd;
+        o.X = r.X - (double)by; o.Y = r.Y - (double)by; o.W = r.W + 2.0 * (double)by; o.H = ok ? r.H + 2.0 * (double)by : -1.0;
+        return o;
+    }
+
+    static void Main() {
+        nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        Rect a = NativeMemory.InvokeWithCC<Rect>("c", Interop.Symbol(cg, "CGRectIntegral"), R(1.25, 2.5, 3.5, 4.25));
+        Console.WriteLine("CGRectIntegral " + S(a));
+        Rect u = NativeMemory.InvokeWithCC<Rect>("c", Interop.Symbol(cg, "CGRectUnion"), R(0.0, 0.0, 10.0, 10.0), R(5.0, 20.0, 10.0, 5.0));
+        Console.WriteLine("CGRectUnion " + S(u));
+        Point p;
+        p.X = 3.0; p.Y = 4.0;
+        Affine t;
+        t.A = 2.0; t.B = 0.0; t.C = 0.0; t.D = 3.0; t.Tx = 10.0; t.Ty = 20.0;
+        Point q = NativeMemory.InvokeWithCC<Point>("c", Interop.Symbol(cg, "CGPointApplyAffineTransform"), p, t);
+        Console.WriteLine("CGPointApplyAffineTransform " + q.X + "," + q.Y);
+
+        objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        msg = Interop.Symbol(objc, "objc_msgSend");
+        msgStret = Interop.Symbol(objc, "objc_msgSend_stret");
+        if (msgStret == (nint)0) { msgStret = msg; }
+        nint nsObject = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), Marshal.StringToHGlobalUtf8("NSObject"));
+        nint cls = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_allocateClassPair"), nsObject, Marshal.StringToHGlobalUtf8("ZanAbiProbe"), 0L);
+        nint sel = Sel("growRect:by:");
+        nint types = Marshal.StringToHGlobalUtf8("{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}q");
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "class_addMethod"), cls, sel, NativeMemory.FunctionPointer(AbiStructSysV.Grow), types);
+        NativeMemory.InvokeWithCC<int>("c", Interop.Symbol(objc, "objc_registerClassPair"), cls);
+        nint obj = NativeMemory.InvokeWithCC<nint>("c", msg, NativeMemory.InvokeWithCC<nint>("c", msg, cls, Sel("alloc")), Sel("init"));
+        expectSelf = obj;
+        expectCmd = sel;
+        Rect g = NativeMemory.InvokeWithCC<Rect>("c", msgStret, obj, sel, R(10.0, 20.0, 30.0, 40.0), 5L);
+        Console.WriteLine("UCO rect " + S(g));
+        // 16 字节全整数结构返回（x86_64 两个 INTEGER 八字节 / arm64 两个 X 寄存器）。
+        nint strCls = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), Marshal.StringToHGlobalUtf8("NSString"));
+        nint hello = NativeMemory.InvokeWithCC<nint>("c", msg, strCls, Sel("stringWithUTF8String:"), Marshal.StringToHGlobalUtf8("hello world"));
+        nint wor = NativeMemory.InvokeWithCC<nint>("c", msg, strCls, Sel("stringWithUTF8String:"), Marshal.StringToHGlobalUtf8("wor"));
+        Range16 rg = NativeMemory.InvokeWithCC<Range16>("c", msg, hello, Sel("rangeOfString:"), wor);
+        Console.WriteLine("NSRange " + rg.Loc + "," + rg.Len);
+        Console.WriteLine("done");
+    }
+}
