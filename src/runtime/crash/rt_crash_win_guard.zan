@@ -8,6 +8,11 @@ using System.Threading;
 namespace ZanCrashRuntime {
 #if WINDOWS
     static partial class CrashRt {
+        const uint GCC_THROW = 0x20474343U;
+        const uint GCC_FORCED_UNWIND = 0x22474343U;
+        const uint EXCEPTION_NONCONTINUABLE = 1U;
+        static nint s_previousUnhandledFilter = (nint)0;
+
         // ---- Per-thread 64-slot table ----
 
         static nint SlotAddr(int idx) {
@@ -311,14 +316,24 @@ namespace ZanCrashRuntime {
         static int UnhandledFilter(nint ep) {
             if (ep == (nint)0) return EXCEPTION_EXECUTE_HANDLER;
             nint er = NativeMemory.AsRef<nint>(ep);
-            nint ctx = NativeMemory.AsRef<nint>((nint)((ulong)ep + 8UL));
             if (er == (nint)0) return EXCEPTION_EXECUTE_HANDLER;
+            uint code = NativeMemory.AsRef<uint>(er);
+            uint flags = NativeMemory.AsRef<uint>((nint)((ulong)er + 4UL));
+            // MinGW's CRT resumes continuable GCC throws and forced unwinds
+            // so libgcc can return to the C++ termination path.
+            if ((code == GCC_THROW || code == GCC_FORCED_UNWIND) && (flags & EXCEPTION_NONCONTINUABLE) == 0U) {
+                nint previous = Atomic.Load(ref s_previousUnhandledFilter, MemoryOrder.Acquire);
+                if (previous != (nint)0) {
+                    return NativeMemory.Invoke<int>(previous, ep);
+                }
+            }
+            nint ctx = NativeMemory.AsRef<nint>((nint)((ulong)ep + 8UL));
             nint slot = FindOrAllocSlot(false);
             if (CrashBusyGet(slot) != 0) return EXCEPTION_EXECUTE_HANDLER;
             CrashBusySet(slot, 1);
             WriteCrashRecord(er, ctx, (nint)("unhandled"), (nint)0, 0);
             CrashBusySet(slot, 0);
-            if (NativeMemory.AsRef<uint>(er) == 0xE0A2C010U) {
+            if (code == 0xE0A2C010U) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             return EXCEPTION_EXECUTE_HANDLER;
@@ -393,6 +408,17 @@ namespace ZanCrashRuntime {
             return img;
         }
 
+        static void InstallUnhandledFilter() {
+            nint filter = NativeMemory.FunctionPointer(UnhandledFilter);
+            nint previous = WinSetUnhandledFilter(filter);
+            // crt2 links the CRT filter into the executable. Keep the first
+            // such callback across reinstallation, with a process lifetime.
+            if (previous != filter && IsInMainModule(previous, (ulong)WinGetModuleHandleA((nint)0))) {
+                Atomic.CompareExchangeBool(ref s_previousUnhandledFilter, (nint)0, previous,
+                                           MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            }
+        }
+
         static void LogDeferredRecovery(nint slot, ref GuardFrame g) {
             if (g.Have == 0) return;
             g.Have = 0;
@@ -424,7 +450,7 @@ namespace ZanCrashRuntime {
                 return;
             }
             ResolvePaths();
-            WinSetUnhandledFilter(NativeMemory.FunctionPointer(UnhandledFilter));
+            InstallUnhandledFilter();
             WinAddVeh(1U, NativeMemory.FunctionPointer(VehHandler));
             WriteCrashNote((nint)("run"), (nint)(""));
             if (img == WinGetModuleHandleA((nint)0)) {
@@ -444,7 +470,7 @@ namespace ZanCrashRuntime {
             if (s.Ready == 0) {
                 s.Ready = 1;
                 if (PinCallbackImage() != (nint)0) {
-                    WinSetUnhandledFilter(NativeMemory.FunctionPointer(UnhandledFilter));
+                    InstallUnhandledFilter();
                 }
                 Install();
                 uint guarantee = 65536U;
