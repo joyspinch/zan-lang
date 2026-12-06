@@ -187,8 +187,11 @@ def read_sources(list_path: str, root: str):
 
 
 def build(compiler: str, srcs, runtime_obj: str, out: str):
-    stdlib = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib")
-    cmd = [compiler] + srcs + ["--auto-stdlib", "--stdlib-path", stdlib, "--runtime-obj", runtime_obj, "-O2", "-o", out]
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmd = [compiler] + srcs + ["--auto-stdlib", "--stdlib-path", os.path.join(root, "stdlib"),
+                              "--runtime-obj", runtime_obj, "-O2", "-o", out]
+    if os.name == "nt":
+        cmd.extend(["--icon", os.path.join(root, "assets", "zan.ico")])
     r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
         print("build failed: %s" % out, file=sys.stderr)

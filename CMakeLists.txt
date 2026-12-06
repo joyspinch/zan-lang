@@ -9916,12 +9916,16 @@ add_custom_command(OUTPUT "${_zanc2_rt_core_obj}"
   COMMENT "Building pure-Zan Core micro-runtime (zanc2_zanrt_core) via zanc2"
   VERBATIM)
 
+if(WIN32)
+  set(_selfhost_icon "${CMAKE_SOURCE_DIR}/assets/zan.ico")
+  set(_selfhost_icon_args --icon "${_selfhost_icon}")
+endif()
 add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   COMMAND "${_zanc2_exe}"
           ${_zanc2_srcs}
-          ${_zanc2_stdlib} --runtime-obj "${_zanc2_rt_core_obj}"
+          ${_zanc2_stdlib} --runtime-obj "${_zanc2_rt_core_obj}" ${_selfhost_icon_args}
           -O2 -o "${_zanc2_stage2_exe}"
-  DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs} ${_stdlib_srcs}
+  DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs} ${_stdlib_srcs} ${_selfhost_icon}
   COMMENT "Self-hosting zanc2 -> zanc2_stage2"
   VERBATIM)
 
