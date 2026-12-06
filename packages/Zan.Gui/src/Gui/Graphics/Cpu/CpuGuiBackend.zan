@@ -26,6 +26,15 @@ internal class GuiBlurCacheSlot {
     }
 }
 
+internal class GuiRoundShadowTile {
+    public int Width;
+    public int Height;
+    public int Radius;
+    public int Blur;
+    public uint Color;
+    public uint[] Pixels;
+}
+
 public class CpuGuiBackend : IGuiBackend {
     private const double Pi = 3.14159265358979323846;
     private const int MaxBlurRadius = 64;
@@ -803,6 +812,9 @@ public class CpuGuiBackend : IGuiBackend {
     private double[] shadowPrevW = new double[8];
     private double[] shadowPrevC = new double[8];
     private uint[] shadowRow;
+    private const int MaxRoundShadowTilePixels = 4096;
+    private const int RoundShadowTileSlots = 8;
+    private GuiRoundShadowTile[] roundShadowTiles;
 
     private uint[] EnsureShadowRow(int n) {
         if (this.shadowRow == null || this.shadowRow.Length < n) { this.shadowRow = new uint[n + 64]; }
@@ -814,17 +826,68 @@ public class CpuGuiBackend : IGuiBackend {
         if (blur <= 0) { this.FillRound(surface, x, y, w, h, radius, GuiColorOps.CornersAll, color); return; }
         uint sa = (color >> 24) & 255U;
         if (sa == 0U) { return; }
-        uint rgb = color & 0x00FFFFFFU;
         int r = GuiColorOps.ClampInt(radius, 0, (w < h ? w : h) / 2);
         int reach = CpuGuiBackend.ShadowReachPx(blur);
-
-        int x0 = GuiColorOps.ClampInt(x - reach, surface.ClipX0, surface.ClipX1);
-        int y0 = GuiColorOps.ClampInt(y - reach, surface.ClipY0, surface.ClipY1);
+        int left = x - reach;
+        int top = y - reach;
+        int x0 = GuiColorOps.ClampInt(left, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(top, surface.ClipY0, surface.ClipY1);
         int x1 = GuiColorOps.ClampInt(x + w + reach, surface.ClipX0, surface.ClipX1);
         int y1 = GuiColorOps.ClampInt(y + h + reach, surface.ClipY0, surface.ClipY1);
         if (x0 >= x1 || y0 >= y1) { return; }
         surface.MarkDirty(x0, y0, x1, y1);
 
+        long tw = (long)w + 2L * reach;
+        long th = (long)h + 2L * reach;
+        // Keep the original clipped path when integer center rounding can differ
+        // from a tile translated to a positive origin.
+        if (reach > 0 && tw <= MaxRoundShadowTilePixels && th <= MaxRoundShadowTilePixels
+            && tw * th <= MaxRoundShadowTilePixels && 2L * x + w > 0 && 2L * y + h > 0) {
+            uint[] src = this.RoundShadowTile(w, h, r, blur, color, reach, (int)tw, (int)th);
+            uint[] dst = surface.Pixels;
+            int count = x1 - x0;
+            int srcX = x0 - left;
+            for (int py = y0; py < y1; py = py + 1) {
+                int srcAt = (py - top) * (int)tw + srcX;
+                int dstAt = py * surface.Stride + x0;
+                for (int i = 0; i < count; i = i + 1) {
+                    uint pixel = src[srcAt + i];
+                    if (pixel != 0U) { dst[dstAt + i] = GuiColorOps.BlendOver(dst[dstAt + i], pixel); }
+                }
+            }
+            return;
+        }
+        this.RasterRoundShadow(surface, x, y, w, h, r, blur, color, x0, y0, x1, y1);
+    }
+
+    private uint[] RoundShadowTile(int w, int h, int r, int blur, uint color, int reach, int tw, int th) {
+        if (this.roundShadowTiles == null) { this.roundShadowTiles = new GuiRoundShadowTile[RoundShadowTileSlots]; }
+        uint key = (uint)w * 31U + (uint)h * 73U + (uint)r * 127U + (uint)blur * 151U + color;
+        int index = (int)(key % (uint)RoundShadowTileSlots);
+        GuiRoundShadowTile item = this.roundShadowTiles[index];
+        if (item != null && item.Width == w && item.Height == h && item.Radius == r
+            && item.Blur == blur && item.Color == color) { return item.Pixels; }
+        if (item == null) {
+            item = new GuiRoundShadowTile();
+            this.roundShadowTiles[index] = item;
+        }
+        GuiSurface tile = new GuiSurface(0, tw, th, 0U);
+        // Render straight-alpha source pixels once. The destination and its clip
+        // are applied on each draw so overlapping shadows keep their paint order.
+        this.RasterRoundShadow(tile, reach, reach, w, h, r, blur, color, 0, 0, tw, th);
+        item.Width = w;
+        item.Height = h;
+        item.Radius = r;
+        item.Blur = blur;
+        item.Color = color;
+        item.Pixels = tile.Pixels;
+        return item.Pixels;
+    }
+
+    private void RasterRoundShadow(GuiSurface surface, int x, int y, int w, int h, int r, int blur, uint color,
+                                   int x0, int y0, int x1, int y1) {
+        uint sa = (color >> 24) & 255U;
+        uint rgb = color & 0x00FFFFFFU;
         double sigma = (double)blur * 0.5;
         double kk = 0.7071067811865476 / sigma;
         double hx = (double)w * 0.5;
