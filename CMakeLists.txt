@@ -3936,6 +3936,19 @@ add_test(NAME case_runtime_from_source
 set_tests_properties(case_runtime_from_source PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# The Windows CRT can initialize allocator wrappers before the Zan entry point.
+if(WIN32)
+  add_test(NAME case_runtime_from_source_fast_alloc
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${_zanc2_stage2_exe}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/runtime_from_source.zan
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/runtime_from_source.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_from_source_fast_alloc${_exe_ext}
+      "-DEXTRA_FLAGS=--publish;--fast-alloc"
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+  set_tests_properties(case_runtime_from_source_fast_alloc PROPERTIES TIMEOUT 600 LABELS stage2)
+endif()
+
 # `(Interface)null` casts in argument / ctor-initializer / return / lambda positions. The
 # frozen Stage0 parser rejects the argument form (E0032), so this is a zanc2-only case.
 add_test(NAME case_zanc2_cast_null_interface
