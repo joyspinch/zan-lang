@@ -104,37 +104,37 @@ public class BranchTag { public static int Value() { return 22; } }
 
 file(WRITE "${WORK}/zan.proj" "name=CondUsingRegression\n")
 
-# Program uses host-branch SafeImpl on host, and never pulls LinuxImpl on Windows
-# (or WinImpl on Linux/Mac). Also exercises #define, #undef, #if 0 with unclosed
-# braces/fake using inside the inactive branch, and -D ENABLE_EXTRA.
+set(_fixture_src "${WORK}/packages/Fixture.CondUsing/src")
+foreach(platform IN ITEMS Win Linux Mac)
+  file(MAKE_DIRECTORY "${_fixture_src}/CondUsing/${platform}/Child")
+  # A type with the same name would satisfy the pull-in filter if `using`
+  # were to include descendants of the requested namespace.
+  file(WRITE "${_fixture_src}/CondUsing/${platform}/Child/ChildImpl.zan"
+    "namespace CondUsing.${platform}.Child;\npublic class PlatformTag {}\n")
+endforeach()
+
 if(CMAKE_HOST_WIN32)
-  set(_host_os_tag "win")
-  set(_host_ns_code "100")
+  set(_host_deps CondUsing/Win/WinImpl.zan CondUsing/NsWin/NsWin.zan)
   set(_cross_target "linux-x64")
-  set(_cross_file "LinuxImpl.zan")
-  set(_host_file "WinImpl.zan")
-elseif(CMAKE_HOST_APPLE)
-  set(_host_os_tag "mac")
-  set(_host_ns_code "200")
-  set(_cross_target "win-x64")
-  set(_cross_file "WinImpl.zan")
-  set(_host_file "MacImpl.zan")
+  set(_cross_deps CondUsing/Linux/LinuxImpl.zan CondUsing/NsOther/NsOther.zan)
 else()
-  set(_host_os_tag "linux")
-  set(_host_ns_code "200")
+  if(CMAKE_HOST_APPLE)
+    set(_host_deps CondUsing/Mac/MacImpl.zan CondUsing/NsOther/NsOther.zan)
+  else()
+    set(_host_deps CondUsing/Linux/LinuxImpl.zan CondUsing/NsOther/NsOther.zan)
+  endif()
   set(_cross_target "win-x64")
-  set(_cross_file "WinImpl.zan")
-  set(_host_file "LinuxImpl.zan")
+  set(_cross_deps CondUsing/Win/WinImpl.zan CondUsing/NsWin/NsWin.zan)
 endif()
 
-# Host-safe version (without unguarded DllImport on the host branch) for executable run
-if(CMAKE_HOST_WIN32)
-  set(_host_prog [=[
+# Exercise #define, #undef, #if 0 and -D ENABLE_EXTRA. Refer to both platform
+# types so the loader pulls in their files for any target.
+file(WRITE "${WORK}/app/Program.zan" [=[
 #define LOCAL_ON
 #define TEMP_DROP
 #undef TEMP_DROP
 #if 0
-using CondUsing.Linux;
+using CondUsing.Win.Child;
 namespace CondUsing.Bogus;
 class InactiveBroken { void f() { string s = "{"; } }
 #else
@@ -157,55 +157,40 @@ class Program {
     static int Main() {
         string n = PlatformTag.Name();
         int c = NsTag.Code();
-#ifdef ENABLE_EXTRA
-        c = c + ExtraTag.Val();
-#endif
-        if (n == "win" && c == 107) { return 0; }
-        if (n == "win" && c == 100) { return 2; }
-        return 1;
-    }
-}
-]=])
-else()
-  set(_host_prog [=[
-#define LOCAL_ON
-#define TEMP_DROP
-#undef TEMP_DROP
-#if 0
-using CondUsing.Win;
-namespace CondUsing.Bogus;
-class InactiveBroken { void f() { string s = "{"; } }
-#else
-#if WINDOWS && !defined(TEMP_DROP) && defined(LOCAL_ON)
-using CondUsing.Win;
-using CondUsing.NsWin;
+#if WINDOWS
+        if (n != "win" || c != 100) { return 1; }
 #elif LINUX
-using CondUsing.Linux;
-using CondUsing.NsOther;
+        if (n != "linux" || c != 200) { return 1; }
 #elif MACOS
-using CondUsing.Mac;
-using CondUsing.NsOther;
-#endif
+        if (n != "mac" || c != 200) { return 1; }
 #endif
 #ifdef ENABLE_EXTRA
-using CondUsing.Extra;
+        return ExtraTag.Val() == 7 ? 0 : 1;
+#else
+        return 2;
 #endif
-
-class Program {
-    static int Main() {
-        int c = NsTag.Code();
-#ifdef ENABLE_EXTRA
-        c = c + ExtraTag.Val();
-#endif
-        if (c == 207) { return 0; }
-        if (c == 200) { return 2; }
-        return 1;
     }
 }
 ]=])
-endif()
 
-file(WRITE "${WORK}/app/Program.zan" "${_host_prog}")
+function(assert_fixture_dependencies deps_path context)
+  file(STRINGS "${deps_path}" deps)
+  set(actual)
+  string(LENGTH "${_fixture_src}/" prefix_length)
+  foreach(dep IN LISTS deps)
+    string(FIND "${dep}" "${_fixture_src}/" prefix_index)
+    if(prefix_index EQUAL 0)
+      string(SUBSTRING "${dep}" ${prefix_length} -1 relative)
+      list(APPEND actual "${relative}")
+    endif()
+  endforeach()
+  set(expected ${ARGN})
+  list(SORT actual)
+  list(SORT expected)
+  if(NOT "${actual}" STREQUAL "${expected}")
+    message(FATAL_ERROR "${context} fixture dependencies:\n  expected: ${expected}\n  actual: ${actual}\nFull list: ${deps_path}")
+  endif()
+endfunction()
 
 # On non-Windows hosts, keep LinuxImpl/MacImpl free of nonexistent DllImport when host is tested,
 # and test cross-target pruning against WinImpl (which has nonexistent DllImport when !WINDOWS).
@@ -277,12 +262,14 @@ endif()
 if(DEFINED ZANC2 AND EXISTS "${ZANC2}" AND DEFINED ZANC2_RT AND EXISTS "${ZANC2_RT}")
   set(_z2_base "${WORK}/z2_base${EXE_EXT}")
   execute_process(COMMAND "${ZANC2}" "${WORK}/app/Program.zan"
-    --pkg-dir "${WORK}/packages" --runtime-obj "${ZANC2_RT}" -o "${_z2_base}"
+    --pkg-dir "${WORK}/packages" --runtime-obj "${ZANC2_RT}"
+    --emit-deps "${_z2_base}.deps" -o "${_z2_base}"
     WORKING_DIRECTORY "${WORK}"
     RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
   if(NOT "${rc}" STREQUAL "0" OR NOT EXISTS "${_z2_base}")
     message(FATAL_ERROR "zanc2 host base compile failed (${rc}):\n${out}${err}")
   endif()
+  assert_fixture_dependencies("${_z2_base}.deps" "zanc2 host base" ${_host_deps})
   execute_process(COMMAND "${_z2_base}" RESULT_VARIABLE run_rc TIMEOUT 15)
   if(NOT "${run_rc}" STREQUAL "2")
     message(FATAL_ERROR "zanc2 host base exited ${run_rc}, expected 2")
@@ -290,30 +277,30 @@ if(DEFINED ZANC2 AND EXISTS "${ZANC2}" AND DEFINED ZANC2_RT AND EXISTS "${ZANC2_
 
   set(_z2_extra "${WORK}/z2_extra${EXE_EXT}")
   execute_process(COMMAND "${ZANC2}" "${WORK}/app/Program.zan"
-    --pkg-dir "${WORK}/packages" --runtime-obj "${ZANC2_RT}" --define ENABLE_EXTRA -o "${_z2_extra}"
+    --pkg-dir "${WORK}/packages" --runtime-obj "${ZANC2_RT}" --define ENABLE_EXTRA
+    --emit-deps "${_z2_extra}.deps" -o "${_z2_extra}"
     WORKING_DIRECTORY "${WORK}"
     RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
   if(NOT "${rc}" STREQUAL "0" OR NOT EXISTS "${_z2_extra}")
     message(FATAL_ERROR "zanc2 host -D ENABLE_EXTRA compile failed (${rc}):\n${out}${err}")
   endif()
+  assert_fixture_dependencies("${_z2_extra}.deps" "zanc2 host -D ENABLE_EXTRA"
+    ${_host_deps} CondUsing/Extra/ExtraImpl.zan)
   execute_process(COMMAND "${_z2_extra}" RESULT_VARIABLE run_rc TIMEOUT 15)
   if(NOT "${run_rc}" STREQUAL "0")
     message(FATAL_ERROR "zanc2 host -D ENABLE_EXTRA exited ${run_rc}, expected 0")
   endif()
 
+  set(_z2_cross_deps "${WORK}/z2_cross.deps")
   execute_process(COMMAND "${ZANC2}" "${WORK}/app/Program.zan"
     --pkg-dir "${WORK}/packages" --runtime-obj "${ZANC2_RT}"
-    --target "${_cross_target}" --check-only --verbose
+    --target "${_cross_target}" --check-only --emit-deps "${_z2_cross_deps}"
     WORKING_DIRECTORY "${WORK}"
     RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
   if(NOT "${rc}" STREQUAL "0")
     message(FATAL_ERROR "zanc2 cross --target ${_cross_target} --check-only failed (${rc}):\n${out}${err}")
   endif()
-  string(FIND "${out}" "${_cross_file}" found_cross)
-  string(FIND "${out}" "${_host_file}" found_host)
-  if(found_cross EQUAL -1 OR NOT found_host EQUAL -1)
-    message(FATAL_ERROR "zanc2 cross --target ${_cross_target} module load mismatch (expected ${_cross_file}, not ${_host_file}):\n${out}")
-  endif()
+  assert_fixture_dependencies("${_z2_cross_deps}" "zanc2 cross --target ${_cross_target}" ${_cross_deps})
 
   # Also test conditional `namespace` declaration inside a single file across targets on zanc2.
   file(WRITE "${WORK}/app/NsSwitchProg.zan" [=[
