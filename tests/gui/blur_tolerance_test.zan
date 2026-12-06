@@ -1,0 +1,119 @@
+using System;
+using Gui;
+
+// CPU 模糊的视觉等价容差：与“整分辨率三遍盒式（边缘夹取）”参考实现逐像素对比。
+// - 半径 < 12 走整分辨率（含多核行带/列带并行），必须与参考逐位一致；
+// - 半径 ≥ 12 走降采样（1/2、1/4、1/8）+ 双线性放大，容差：
+//   通道均差 ≤ 2.0 级、偏差 > 4 级的通道样本 ≤ 3%、单点最大偏差 ≤ 40 级
+//   （最大偏差集中在区域边缘 ~r 宽的带里：小图夹取把边缘等效外移半个块）。
+// 区域 400×300 = 120000 像素，超过并行阈值，覆盖并行路径。
+class BlurToleranceTest {
+    const int RX = 100;
+    const int RY = 80;
+    const int RW = 400;
+    const int RH = 300;
+
+    static void Paint(App app) {
+        app.canvas.Clear((int)0xff101820);
+        uint s = 2024U;
+        for (int i = 0; i < 160; i = i + 1) {
+            s = s * 1103515245U + 12345U; int x = (int)((s >> 8) % 600U);
+            s = s * 1103515245U + 12345U; int y = (int)((s >> 8) % 440U);
+            s = s * 1103515245U + 12345U; int w = 3 + (int)((s >> 8) % 90U);
+            s = s * 1103515245U + 12345U; int h = 3 + (int)((s >> 8) % 70U);
+            s = s * 1103515245U + 12345U; int col = (int)(s | 0xff000000U);
+            app.canvas.FillRect(x, y, w, h, col);
+        }
+        for (int t = 0; t < 8; t = t + 1) {
+            app.canvas.DrawText(110, 90 + t * 36, "Glass 毛玻璃 0123456789", (int)0xffffffff, 22);
+        }
+    }
+
+    static int[] Read(App app) {
+        int[] px = new int[RW * RH];
+        for (int j = 0; j < RH; j = j + 1) {
+            for (int i = 0; i < RW; i = i + 1) { px[j * RW + i] = app.canvas.GetPixel(RX + i, RY + j); }
+        }
+        return px;
+    }
+
+    static int Clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+    // 参考：每通道三遍（横 → 竖）滑窗盒式，窗口 2r+1，越界夹取到区域边缘，(sum + r) / win 取整。
+    static int[] Reference(int[] src, int r) {
+        int n = RW * RH;
+        int[] a = new int[n];
+        for (int q = 0; q < n; q = q + 1) { a[q] = src[q]; }
+        int[] b = new int[n];
+        int win = 2 * r + 1;
+        for (int pass = 0; pass < 3; pass = pass + 1) {
+            for (int j = 0; j < RH; j = j + 1) {
+                for (int i = 0; i < RW; i = i + 1) {
+                    b[j * RW + i] = BlurAt(a, j * RW, 1, i, RW, r, win);
+                }
+            }
+            for (int i = 0; i < RW; i = i + 1) {
+                for (int j = 0; j < RH; j = j + 1) {
+                    a[j * RW + i] = BlurAt(b, i, RW, j, RH, r, win);
+                }
+            }
+        }
+        return a;
+    }
+
+    static int BlurAt(int[] p, int origin, int step, int pos, int len, int r, int win) {
+        int sa = 0; int sr = 0; int sg = 0; int sb = 0;
+        for (int k = pos - r; k <= pos + r; k = k + 1) {
+            int v = p[origin + Clamp(k, 0, len - 1) * step];
+            sa = sa + ((v >> 24) & 255); sr = sr + ((v >> 16) & 255);
+            sg = sg + ((v >> 8) & 255); sb = sb + (v & 255);
+        }
+        int half = win >> 1;
+        return (((sa + half) / win) << 24) | (((sr + half) / win) << 16)
+            | (((sg + half) / win) << 8) | ((sb + half) / win);
+    }
+
+    static void Check(int radius) {
+        App app = App.CreateOffscreen("blur-tol", 640, 480);
+        int sid = app.canvas.SurfaceId();
+        app.BeginOffscreenFrame();
+        Paint(app);
+        int[] before = Read(app);
+        GuiRuntime.BlurRect(sid, RX, RY, RW, RH, radius);
+        int[] got = Read(app);
+        app.EndOffscreenFrame();
+        int[] want = Reference(before, radius);
+        int maxd = 0; long sum = 0; long over4 = 0; long samples = 0;
+        for (int q = 0; q < RW * RH; q = q + 1) {
+            for (int sh = 0; sh < 24; sh = sh + 8) {
+                int d = ((got[q] >> sh) & 255) - ((want[q] >> sh) & 255);
+                if (d < 0) { d = -d; }
+                if (d > maxd) { maxd = d; }
+                sum = sum + d;
+                if (d > 4) { over4 = over4 + 1; }
+                samples = samples + 1;
+            }
+        }
+        long meanX1000 = sum * 1000 / samples;
+        long over4Permille = over4 * 1000 / samples;
+        if (radius < 12) {
+            Console.WriteLine($"blur r{radius} full-res bit-exact {maxd == 0}");
+            if (maxd != 0) { Console.WriteLine($"  max {maxd} mean_x1000 {meanX1000}"); }
+            return;
+        }
+        bool ok = meanX1000 <= 2000 && over4Permille <= 30 && maxd <= 40;
+        Console.WriteLine($"blur r{radius} downsampled within tolerance {ok}");
+        if (!ok) { Console.WriteLine($"  max {maxd} mean_x1000 {meanX1000} over4_permille {over4Permille}"); }
+    }
+
+    static void Main() {
+        Check(3);
+        Check(8);
+        Check(12);
+        Check(16);
+        Check(24);
+        Check(36);
+        Check(64);
+        Check(72);
+    }
+}

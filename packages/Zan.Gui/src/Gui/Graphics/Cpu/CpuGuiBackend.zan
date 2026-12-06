@@ -1460,11 +1460,26 @@ public class CpuGuiBackend : IGuiBackend {
         return (a << 24) | (rr << 16) | (g << 8) | b;
     }
 
+    // 模糊各遍按行带 / 列带拆给 Parallel.ForRange：每个输出像素只读源缓冲、只写自己那格，
+    // 带与带之间无共享可写状态（竖向列累加器按列下标切片），结果与串行逐位一致。
+    // 小区域（< BlurParallelMinPx）串行，免线程派发开销。
+    private const int BlurParallelMinPx = 65536;
+
     private static void BoxBlurHorizontal(uint[] src, uint[] dst, int rw, int rh, int r) {
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && rh > 1) {
+            Parallel.ForRange(0, rh, (int j0, int j1) => {
+                CpuGuiBackend.BoxBlurHorizontalRows(src, dst, rw, r, j0, j1);
+            });
+        } else {
+            CpuGuiBackend.BoxBlurHorizontalRows(src, dst, rw, r, 0, rh);
+        }
+    }
+
+    private static void BoxBlurHorizontalRows(uint[] src, uint[] dst, int rw, int r, int jStart, int jEnd) {
         int win = 2 * r + 1;
         int halfWin = win >> 1;
         long m = CpuGuiBackend.BlurReciprocal(win);
-        for (int j = 0; j < rh; j = j + 1) {
+        for (int j = jStart; j < jEnd; j = j + 1) {
             int rowOff = j * rw;
             int sa = 0; int sr = 0; int sg = 0; int sb = 0;
             for (int k = -r; k <= r; k = k + 1) {
@@ -1488,18 +1503,38 @@ public class CpuGuiBackend : IGuiBackend {
     private static void BoxBlurVertical(
         uint[] src, uint[] dst, int rw, int rh, int r, int[] colA, int[] colR, int[] colG, int[] colB
     ) {
+        // 列带边界上取整到 64 列（256 字节，整 cache line）：ForRange 给的相邻块仍首尾相接、
+        // 取整后依旧是 [0, rw) 的划分（块可能变空），带间不共享累加器/输出的 cache line，免伪共享。
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && rw > 64) {
+            Parallel.ForRange(0, rw, (int c0, int c1) => {
+                int i0 = (c0 + 63) & ~63;
+                int i1 = c1 >= rw ? rw : ((c1 + 63) & ~63);
+                if (i1 > rw) { i1 = rw; }
+                if (i1 > i0) {
+                    CpuGuiBackend.BoxBlurVerticalCols(src, dst, rw, rh, r, colA, colR, colG, colB, i0, i1);
+                }
+            });
+        } else {
+            CpuGuiBackend.BoxBlurVerticalCols(src, dst, rw, rh, r, colA, colR, colG, colB, 0, rw);
+        }
+    }
+
+    private static void BoxBlurVerticalCols(
+        uint[] src, uint[] dst, int rw, int rh, int r, int[] colA, int[] colR, int[] colG, int[] colB,
+        int iStart, int iEnd
+    ) {
         int win = 2 * r + 1;
         int halfWin = win >> 1;
         long m = CpuGuiBackend.BlurReciprocal(win);
         int mult0 = r + 1;
-        for (int i = 0; i < rw; i = i + 1) {
+        for (int i = iStart; i < iEnd; i = i + 1) {
             uint px = src[i];
             colA[i] = (int)((px >> 24) & 255U) * mult0; colR[i] = (int)((px >> 16) & 255U) * mult0;
             colG[i] = (int)((px >> 8) & 255U) * mult0;  colB[i] = (int)(px & 255U) * mult0;
         }
         for (int k = 1; k <= r; k = k + 1) {
             int rowOff = (k < rh ? k : rh - 1) * rw;
-            for (int i = 0; i < rw; i = i + 1) {
+            for (int i = iStart; i < iEnd; i = i + 1) {
                 uint px = src[rowOff + i];
                 colA[i] = colA[i] + (int)((px >> 24) & 255U); colR[i] = colR[i] + (int)((px >> 16) & 255U);
                 colG[i] = colG[i] + (int)((px >> 8) & 255U);  colB[i] = colB[i] + (int)(px & 255U);
@@ -1509,7 +1544,7 @@ public class CpuGuiBackend : IGuiBackend {
             int dstOff = j * rw;
             int addOff = (j + r + 1 < rh ? j + r + 1 : rh - 1) * rw;
             int subOff = (j - r > 0 ? j - r : 0) * rw;
-            for (int i = 0; i < rw; i = i + 1) {
+            for (int i = iStart; i < iEnd; i = i + 1) {
                 int ca = colA[i]; int cr = colR[i]; int cg = colG[i]; int cb = colB[i];
                 dst[dstOff + i] = CpuGuiBackend.BlurPack(ca, cr, cg, cb, halfWin, m);
                 uint pa = src[addOff + i]; uint ps = src[subOff + i];
@@ -1527,8 +1562,18 @@ public class CpuGuiBackend : IGuiBackend {
         int cj0 = GuiColorOps.ClampInt(s.ClipY0 - y0, 0, rh);
         int cj1 = GuiColorOps.ClampInt(s.ClipY1 - y0, 0, rh);
         int effCr = (cornerMask & 15) == 0 ? 0 : GuiColorOps.ClampInt(cornerRadius, 0, (rw < rh ? rw : rh) / 2);
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && cj1 - cj0 > 1) {
+            Parallel.ForRange(cj0, cj1, (int ja, int jb) => {
+                CpuGuiBackend.WriteBlurredRows(s, blurred, x0, y0, rw, rh, ci0, ci1, effCr, cornerMask, ja, jb);
+            });
+        } else {
+            CpuGuiBackend.WriteBlurredRows(s, blurred, x0, y0, rw, rh, ci0, ci1, effCr, cornerMask, cj0, cj1);
+        }
+    }
 
-        for (int j = cj0; j < cj1; j = j + 1) {
+    private static void WriteBlurredRows(GuiSurface s, uint[] blurred, int x0, int y0, int rw, int rh,
+                                         int ci0, int ci1, int effCr, int cornerMask, int jStart, int jEnd) {
+        for (int j = jStart; j < jEnd; j = j + 1) {
             int srcOff = j * rw;
             int dstOff = (y0 + j) * s.Stride + x0;
             bool cornerRow = effCr > 0 && (j < effCr || j >= rh - effCr);
@@ -1550,7 +1595,15 @@ public class CpuGuiBackend : IGuiBackend {
     }
 
     public static int BlurPartialMisses;
-    private const int DownsampleBlurRadius = 48;
+    // 降采样倍率：让小图上的盒半径 rs = r/f 不低于 6（三遍盒式 ≈ 高斯 σ≈rs，rs ≥ 6 时
+    // 降采样+双线性放大与整分辨率结果的差异在视觉阈下，见 conformance_gui_blur_tolerance）。
+    // r < 12 走整分辨率，结果逐位不变。
+    internal static int BlurFactor(int radius) {
+        if (radius >= 96) { return 8; }
+        if (radius >= 24) { return 4; }
+        if (radius >= 12) { return 2; }
+        return 1;
+    }
     private uint[] blurSmallA = new uint[0];
     private uint[] blurSmallB = new uint[0];
     private int[] blurUpI0 = new int[0];
@@ -1558,19 +1611,12 @@ public class CpuGuiBackend : IGuiBackend {
     private int[] blurUpFx = new int[0];
     private uint[] blurUpRow = new uint[0];
 
-    // buf（rw×rh）原地替换为模糊结果：f×f 块平均缩小 → 小图上三遍盒式模糊（半径 rs）→ 双线性放大。
-    private void BlurDownsampled(uint[] buf, int rw, int rh, int rs, int f) {
-        int sw = (rw + f - 1) / f;
-        int sh = (rh + f - 1) / f;
-        int n = sw * sh;
-        if (this.blurSmallA.Length < n) { this.blurSmallA = new uint[n]; this.blurSmallB = new uint[n]; }
-        uint[] sa = this.blurSmallA;
-        uint[] sb = this.blurSmallB;
-        // 缩小：两通道一字打包求和（AG、RB 各占 16 位车道，f² ≤ 64 时 255·64 不溢出）。
+    private static void DownsampleRows(uint[] buf, int srcOff, int srcStride, int rw, int rh, uint[] sa, int sw, int f,
+                                       int jStart, int jEnd) {
         int shift = f == 8 ? 6 : (f == 4 ? 4 : 2);
         uint fullCnt = (uint)(f * f);
         uint roundFull = (fullCnt >> 1) * 0x00010001U;
-        for (int j = 0; j < sh; j = j + 1) {
+        for (int j = jStart; j < jEnd; j = j + 1) {
             int yy0 = j * f;
             int yy1 = yy0 + f < rh ? yy0 + f : rh;
             for (int i = 0; i < sw; i = i + 1) {
@@ -1578,7 +1624,7 @@ public class CpuGuiBackend : IGuiBackend {
                 int xx1 = xx0 + f < rw ? xx0 + f : rw;
                 uint sumAg = 0U; uint sumRb = 0U;
                 for (int yy = yy0; yy < yy1; yy = yy + 1) {
-                    int row = yy * rw;
+                    int row = srcOff + yy * srcStride;
                     for (int xx = xx0; xx < xx1; xx = xx + 1) {
                         uint px = buf[row + xx];
                         sumAg = sumAg + ((px >> 8) & 0x00FF00FFU);
@@ -1596,36 +1642,13 @@ public class CpuGuiBackend : IGuiBackend {
                 }
             }
         }
-        if (this.blurColAScratch.Length < sw) {
-            this.blurColAScratch = new int[sw]; this.blurColRScratch = new int[sw];
-            this.blurColGScratch = new int[sw]; this.blurColBScratch = new int[sw];
-        }
-        for (int pass = 0; pass < 3; pass = pass + 1) {
-            CpuGuiBackend.BoxBlurHorizontal(sa, sb, sw, sh, rs);
-            CpuGuiBackend.BoxBlurVertical(sb, sa, sw, sh, rs, this.blurColAScratch, this.blurColRScratch,
-                                          this.blurColGScratch, this.blurColBScratch);
-        }
-        // 放大（可分离双线性，打包车道）：小图像素 i 的中心在原图 (i + 0.5)·f − 0.5，8 位权重。
-        // 每个输出行先在小图分辨率上竖直插值成一行（同一 (j0, fy) 复用），再逐像素两点水平插值。
-        if (this.blurUpI0.Length < rw) {
-            this.blurUpI0 = new int[rw]; this.blurUpI1 = new int[rw]; this.blurUpFx = new int[rw];
-        }
-        if (this.blurUpRow.Length < sw) { this.blurUpRow = new uint[sw]; }
+    }
+
+    private static void UpsampleRows(uint[] sa, int sw, int sh, uint[] buf, int rw, int f,
+                                     int[] ui0, int[] ui1, int[] ufx, uint[] vrow, int yStart, int yEnd) {
         int twoF = 2 * f;
-        for (int x = 0; x < rw; x = x + 1) {
-            int pxq = ((2 * x + 1 - f) * 256) / twoF;
-            if (pxq < 0) { pxq = 0; }
-            int i0 = pxq >> 8;
-            int fx = pxq & 255;
-            if (i0 >= sw - 1) { i0 = sw - 1; fx = 0; }
-            this.blurUpI0[x] = i0;
-            this.blurUpI1[x] = i0 + 1 < sw ? i0 + 1 : i0;
-            this.blurUpFx[x] = fx;
-        }
-        int[] ui0 = this.blurUpI0; int[] ui1 = this.blurUpI1; int[] ufx = this.blurUpFx;
-        uint[] vrow = this.blurUpRow;
         int lastKey = -1;
-        for (int y = 0; y < rh; y = y + 1) {
+        for (int y = yStart; y < yEnd; y = y + 1) {
             int pyq = ((2 * y + 1 - f) * 256) / twoF;
             if (pyq < 0) { pyq = 0; }
             int j0 = pyq >> 8;
@@ -1658,6 +1681,59 @@ public class CpuGuiBackend : IGuiBackend {
         }
     }
 
+    // 源（src 起点 srcOff、行距 srcStride 的 rw×rh 区域，直接读表面像素，免整块拷入）
+    // f×f 块平均缩小 → 小图上三遍盒式模糊（半径 rs）→ 双线性放大写进 buf（rw×rh）。
+    private void BlurDownsampled(uint[] src, int srcOff, int srcStride, uint[] buf, int rw, int rh, int rs, int f) {
+        int sw = (rw + f - 1) / f;
+        int sh = (rh + f - 1) / f;
+        int n = sw * sh;
+        if (this.blurSmallA.Length < n) { this.blurSmallA = new uint[n]; this.blurSmallB = new uint[n]; }
+        uint[] sa = this.blurSmallA;
+        uint[] sb = this.blurSmallB;
+        // 缩小：两通道一字打包求和（AG、RB 各占 16 位车道，f² ≤ 64 时 255·64 不溢出）。
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx) {
+            Parallel.ForRange(0, sh, (int j0, int j1) => {
+                CpuGuiBackend.DownsampleRows(src, srcOff, srcStride, rw, rh, sa, sw, f, j0, j1);
+            });
+        } else {
+            CpuGuiBackend.DownsampleRows(src, srcOff, srcStride, rw, rh, sa, sw, f, 0, sh);
+        }
+        if (this.blurColAScratch.Length < sw) {
+            this.blurColAScratch = new int[sw]; this.blurColRScratch = new int[sw];
+            this.blurColGScratch = new int[sw]; this.blurColBScratch = new int[sw];
+        }
+        for (int pass = 0; pass < 3; pass = pass + 1) {
+            CpuGuiBackend.BoxBlurHorizontal(sa, sb, sw, sh, rs);
+            CpuGuiBackend.BoxBlurVertical(sb, sa, sw, sh, rs, this.blurColAScratch, this.blurColRScratch,
+                                          this.blurColGScratch, this.blurColBScratch);
+        }
+        // 放大（可分离双线性，打包车道）：小图像素 i 的中心在原图 (i + 0.5)·f − 0.5，8 位权重。
+        // 每个输出行先在小图分辨率上竖直插值成一行（同一 (j0, fy) 复用），再逐像素两点水平插值。
+        if (this.blurUpI0.Length < rw) {
+            this.blurUpI0 = new int[rw]; this.blurUpI1 = new int[rw]; this.blurUpFx = new int[rw];
+        }
+        if (this.blurUpRow.Length < sw) { this.blurUpRow = new uint[sw]; }
+        int twoF = 2 * f;
+        for (int x = 0; x < rw; x = x + 1) {
+            int pxq = ((2 * x + 1 - f) * 256) / twoF;
+            if (pxq < 0) { pxq = 0; }
+            int i0 = pxq >> 8;
+            int fx = pxq & 255;
+            if (i0 >= sw - 1) { i0 = sw - 1; fx = 0; }
+            this.blurUpI0[x] = i0;
+            this.blurUpI1[x] = i0 + 1 < sw ? i0 + 1 : i0;
+            this.blurUpFx[x] = fx;
+        }
+        int[] ui0 = this.blurUpI0; int[] ui1 = this.blurUpI1; int[] ufx = this.blurUpFx;
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx) {
+            Parallel.ForRange(0, rh, (int y0, int y1) => {
+                CpuGuiBackend.UpsampleRows(sa, sw, sh, buf, rw, f, ui0, ui1, ufx, new uint[sw], y0, y1);
+            });
+        } else {
+            CpuGuiBackend.UpsampleRows(sa, sw, sh, buf, rw, f, ui0, ui1, ufx, this.blurUpRow, 0, rh);
+        }
+    }
+
     public void Blur(
         GuiSurface surface, int x, int y, int w, int h, int radius, int slot, int dirty, int cornerRadius, int cornerMask
     ) {
@@ -1671,7 +1747,7 @@ public class CpuGuiBackend : IGuiBackend {
         // 大半径（高 DPI 下的背景/毛玻璃，半径随缩放翻倍）按 1/f 分辨率模糊再双线性放大：
         // 工作量降到 1/f²，且不再被 MaxBlurRadius 截断（2× 下的 72px 毛玻璃原先被截成 64）。
         // 1× 常用半径（< 48）走原整分辨率路径，结果逐位不变。
-        int factor = radius >= 160 ? 8 : (radius >= CpuGuiBackend.DownsampleBlurRadius ? 4 : 1);
+        int factor = CpuGuiBackend.BlurFactor(radius);
         int r = factor > 1 ? (radius + factor / 2) / factor : radius;
         if (r > CpuGuiBackend.MaxBlurRadius) { r = CpuGuiBackend.MaxBlurRadius; }
         surface.MarkDirty(x0, y0, x1, y1);
@@ -1714,11 +1790,20 @@ public class CpuGuiBackend : IGuiBackend {
             bufA = this.blurBufAScratch;
         }
         uint[] bufB = this.blurBufBScratch;
-        CpuGuiBackend.CopyRows(surface.Pixels, y0 * surface.Stride + x0, surface.Stride, bufA, 0, rw, rw, rh);
-
         if (factor > 1) {
-            this.BlurDownsampled(bufA, rw, rh, r, factor);
+            this.BlurDownsampled(surface.Pixels, y0 * surface.Stride + x0, surface.Stride, bufA, rw, rh, r, factor);
+        } else if (neededPx >= CpuGuiBackend.BlurParallelMinPx) {
+            uint[] srcPx = surface.Pixels;
+            int stride = surface.Stride;
+            uint[] dstA = bufA;
+            Parallel.ForRange(0, rh, (int ja, int jb) => {
+                CpuGuiBackend.CopyRows(srcPx, (y0 + ja) * stride + x0, stride, dstA, ja * rw, rw, rw, jb - ja);
+            });
         } else {
+            CpuGuiBackend.CopyRows(surface.Pixels, y0 * surface.Stride + x0, surface.Stride, bufA, 0, rw, rw, rh);
+        }
+
+        if (factor == 1) {
             int[] colA = this.blurColAScratch; int[] colR = this.blurColRScratch;
             int[] colG = this.blurColGScratch; int[] colB = this.blurColBScratch;
             for (int pass = 0; pass < 3; pass = pass + 1) {
