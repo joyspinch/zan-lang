@@ -1,8 +1,10 @@
-// 纯滚动/悬停输入的布局复用与滚动容器绘制裁剪：
-// - 离屏连续会话（Form.KeepOffscreenHost）里滚轮/无按键指针移动沿用上一帧布局（ReusedHostLayouts 递增），
-//   逐步整幅像素与每次整树重排的对照表单逐位一致；
+// 已提交布局的跨帧沿用与滚动容器绘制裁剪：
+// - 离屏连续会话（Form.KeepOffscreenHost）里稳定帧、滚轮/无按键指针移动沿用上一次提交的布局
+//   （ReusedHostLayouts 递增），逐步整幅像素与每次整树重排的对照表单逐位一致；
 // - 滚动容器只画视口内的行（一帧文本绘制数与可见行同量级）；
-// - 绑定了用户事件处理器或请求重绘之后不再沿用（改动立即可见）。
+// - 经公开接口的混合改动（改文本、增删行、内联样式/可见性、程序滚动、视口缩放）不需 RequestRedraw
+//   当帧可见，改完稳定下来又恢复沿用；绑定了用户事件处理器、请求重绘之后不沿用；
+// - 排版读过实时 Binding 的布局永不沿用（模型改了不发通知也当帧可见）。
 // golden: tests/conformance/gui_scroll_layout_reuse.out
 using System;
 using System.Text;
@@ -16,13 +18,18 @@ class WheelProbe {
     public int wheels;
 }
 
+// 实时绑定的模型：Label.Text = model.Name 生成实时 Binding（读字段当前值）
+class LiveModel {
+    public string Name;
+}
+
 class ScrollLayoutReuseTest {
     static void Check(bool ok, string message) {
         if (!ok) { Console.WriteLine("FAIL " + message); }
     }
     static string ListHtml(int n) {
         StringBuilder sb = new StringBuilder();
-        sb.Append("<div style=\"display:flex;flex-direction:column;height:100%\"><div id=\"list\" style=\"overflow:auto;flex-grow:1;padding:8px\">");
+        sb.Append("<div style=\"display:flex;flex-direction:column;height:100%\"><div id=\"head\" style=\"display:flex;flex-direction:row;gap:6px;padding:4px\"><span>Header</span></div><div id=\"list\" style=\"overflow:auto;flex-grow:1;padding:8px\">");
         for (int i = 0; i < n; i = i + 1) {
             sb.Append("<div class=\"row\" style=\"display:flex;flex-direction:row;gap:8px;padding:4px;border-bottom:1px solid #ddd\">");
             sb.Append("<span id=\"t" + i + "\">#" + i + "</span><span style=\"flex-grow:1\">Item " + i + " lorem ipsum</span>");
@@ -30,6 +37,21 @@ class ScrollLayoutReuseTest {
         }
         sb.Append("</div></div>");
         return sb.ToString();
+    }
+    static string RowHtml(int i) {
+        return "<div class=\"row\" style=\"display:flex;flex-direction:row;gap:8px;padding:4px;border-bottom:1px solid #ddd\">"
+            + "<span>#" + i + "</span><span style=\"flex-grow:1\">Added " + i + " lorem ipsum dolor</span><button>Go</button></div>";
+    }
+    // 改动后再出两帧：对照一致，且第三帧起快表单恢复沿用（连续两次排版到不动点才提交）
+    static void Settle(Form fast, Form slow, string label) {
+        App fa = fast.GetApp();
+        fast.CaptureSnapshot();
+        slow.CaptureSnapshot();
+        int before = fa.ReusedHostLayouts();
+        long hf = Hash(fast.CaptureSnapshot());
+        long hs = Hash(slow.CaptureSnapshot());
+        Check(hf == hs, label + ": settled pixels match");
+        Check(fa.ReusedHostLayouts() > before, label + ": reuse resumes after settling");
     }
     static long Hash(Canvas c) {
         long h = 17L;
@@ -104,6 +126,55 @@ class ScrollLayoutReuseTest {
         slow.ProcessOffscreenInput(13, 200, 150, 0, -120, 0, 0);
         Check(probe.wheels == 1, "user wheel handler ran");
         Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "user handler disables reuse");
+        Settle(fast, slow, "after handler");
+
+        // 混合改动：都不请求重绘，改动当帧可见；稳定后恢复沿用
+        Control lf = fast.Find("list");
+        Control ls = slow.Find("list");
+        fast.Find("t5")?.SetProp("text", "a considerably longer replacement text for row five");
+        slow.Find("t5")?.SetProp("text", "a considerably longer replacement text for row five");
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "text change visible");
+        Settle(fast, slow, "text change");
+        lf.Add(Html.Load(fast.GetApp(), RowHtml(900), null, ""));
+        ls.Add(Html.Load(slow.GetApp(), RowHtml(900), null, ""));
+        lf.InsertAt(0, Html.Load(fast.GetApp(), RowHtml(901), null, ""));
+        ls.InsertAt(0, Html.Load(slow.GetApp(), RowHtml(901), null, ""));
+        lf.Remove(lf.ChildAt(4));
+        ls.Remove(ls.ChildAt(4));
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "add/remove rows visible");
+        Settle(fast, slow, "add/remove rows");
+        lf.ChildAt(2).InlineCss = "display:flex;flex-direction:row;padding:18px;background:#ffe0e0";
+        ls.ChildAt(2).InlineCss = "display:flex;flex-direction:row;padding:18px;background:#ffe0e0";
+        lf.ChildAt(3).Visible = false;
+        ls.ChildAt(3).Visible = false;
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "style/visibility toggle visible");
+        Settle(fast, slow, "style toggle");
+        lf.SetScrollTop(37);
+        ls.SetScrollTop(37);
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "programmatic scroll visible");
+        Settle(fast, slow, "programmatic scroll");
+        fast.GetApp().SetOffscreenViewport(400, 360, 100);
+        slow.GetApp().SetOffscreenViewport(400, 360, 100);
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "resize visible");
+        Settle(fast, slow, "resize");
+
+        // 实时绑定：模型改了不发通知，排版读过实时值的布局不沿用
+        LiveModel model = new LiveModel();
+        model.Name = "live";
+        Label lbf = new Label();
+        lbf.Text = model.Name;
+        Label lbs = new Label();
+        lbs.Text = model.Name;
+        fast.Find("head")?.Add(lbf);
+        slow.Find("head")?.Add(lbs);
+        fast.CaptureSnapshot();
+        slow.CaptureSnapshot();
+        fast.CaptureSnapshot();
+        int liveBefore = fa.ReusedHostLayouts();
+        model.Name = "a much longer live binding value that changes the header layout";
+        Check(Hash(fast.CaptureSnapshot()) == Hash(slow.CaptureSnapshot()), "live binding change visible");
+        Check(fa.ReusedHostLayouts() == liveBefore, "layout reading live bindings is never reused");
+
         fast.KeepOffscreenHost(false);
         fast.CaptureSnapshot();
         Console.WriteLine("GUI_SCROLL_LAYOUT_REUSE_OK");
