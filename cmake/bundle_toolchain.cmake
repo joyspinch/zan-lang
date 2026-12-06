@@ -87,13 +87,24 @@ if(NOT EXISTS "${MINGW_ROOT}/bin/ld.exe")
     return()
 endif()
 
+# MSYS2 installs its CRT and Windows import libraries directly under lib.
+set(_zan_crt_dir "${MINGW_ROOT}/x86_64-w64-mingw32/lib")
+if(NOT EXISTS "${_zan_crt_dir}/crt2.o")
+    set(_zan_crt_dir "${MINGW_ROOT}/lib")
+endif()
+if(NOT EXISTS "${_zan_crt_dir}/crt2.o")
+    message(FATAL_ERROR "MinGW-w64 CRT startup object crt2.o not found under ${MINGW_ROOT}")
+endif()
+file(GLOB SYSLIB LIST_DIRECTORIES FALSE "${_zan_crt_dir}/*.a" "${_zan_crt_dir}/*.o")
+# The flat MSYS2 directory also holds the compiler's development archives.
+list(FILTER SYSLIB EXCLUDE REGEX "/lib(LLVM|clang|lld)[^/]*\\.a$")
+
 file(MAKE_DIRECTORY "${LIBDST}")
 
 # 1) The linker (GNU ld from binutils, ~1.7 MB, freely redistributable).
 file(COPY "${MINGW_ROOT}/bin/ld.exe" DESTINATION "${DEST}")
 
 # 2) The MinGW-w64 runtime: CRT startup objects + import/static libs.
-file(GLOB SYSLIB "${MINGW_ROOT}/x86_64-w64-mingw32/lib/*")
 file(COPY ${SYSLIB} DESTINATION "${LIBDST}")
 
 # 3) libgcc + the CRT objects + the archives the pure-Zan links ask for.
