@@ -45,10 +45,10 @@ import shutil
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 
-def _implementation_sources(directory):
-    """Textually included implementations and headers, including nested splits."""
+def _implementation_sources(directory, suffixes=("c", "h")):
+    """Implementation sources and headers, including nested splits."""
     return sorted(p.replace("\\", "/")
-                  for suffix in ("c", "h")
+                  for suffix in suffixes
                   for p in glob.glob(f"{directory}/**/*.{suffix}", recursive=True))
 
 
@@ -185,19 +185,17 @@ ARTIFACTS = [
     ("toolchain/ios/arm64/zan_embed_api.o", EMBED, "manual"),
     ("toolchain/ios/arm64/zan_inflate.o", INFLATE, "manual"),
     ("toolchain/ios/libSystem.tbd", ZIG_BUNDLED, "manual"),
-    # wasm32 console bundle: the wasm32-objects job (toolchain.yml) owns
-    # these since 2026-10-26 -- scripts/build_wasm_rt.sh (bash port of the
-    # .cmd's wasm32 block) rebuilds them on one Linux runner. zanrt_ehtag.o
-    # stays "manual": it needs mozbuild clang's wasm EH backend.
+    # scripts/build_wasm_rt.sh uses Zig for the standalone WASI objects and
+    # Stage2 for the production runtime sources.
     ("toolchain/wasm32/zanrt_wasm.o", RT_WASM, "runtime"),
-    ("toolchain/wasm32/zanrt_file.o", RT_FILE, "runtime"),
+    ("toolchain/wasm32/zanrt_file.o", _implementation_sources("src/runtime/file", ("zan",)), "runtime"),
     ("toolchain/wasm32/zanrt_decimal.o", RT_DECIMAL, "runtime"),
-    ("toolchain/wasm32/zanrt_timer.o", RT_TIMER, "runtime"),
-    ("toolchain/wasm32/zanrt_crash.o", RT_CRASH, "runtime"),
-    ("toolchain/wasm32/libzancrypto.a", RT_CRYPTO, "runtime"),
-    ("toolchain/wasm32/zan_embed_api.o", EMBED, "runtime"),
-    ("toolchain/wasm32/zan_inflate.o", INFLATE, "runtime"),
-    ("toolchain/wasm32/zanrt_syncw.o", ["src/runtime_c/rt_sync_wasm.c"], "runtime"),
+    ("toolchain/wasm32/zanrt_timer.o", _implementation_sources("src/runtime/timer", ("zan",)), "runtime"),
+    ("toolchain/wasm32/zanrt_crash.o", _implementation_sources("src/runtime/crash", ("zan",)), "runtime"),
+    ("toolchain/wasm32/libzancrypto.a", RT_CRYPTO + ["src/runtime/rt_hw_asym.zan"], "runtime"),
+    ("toolchain/wasm32/zan_embed_api.o", ["src/runtime/zan_embed_api.zan"], "runtime"),
+    ("toolchain/wasm32/zan_inflate.o", ["src/runtime/zan_inflate.zan"], "runtime"),
+    ("toolchain/wasm32/zanrt_syncw.o", ["src/runtime/sync/rt_sync_wasm.zan"], "runtime"),
     # Built with mozbuild clang -fexceptions -mllvm -wasm-enable-eh (zig's
     # clang cannot emit the tag); source lives beside the object. The commit
     # below it keeps the artifact fresh by hand -- see build_cross_rt.cmd.
@@ -454,33 +452,12 @@ def rebuild_cmd(artifact, zig, ndk):
     src = name.replace("zanrt_", "rt_").replace(".o", ".c")
     c11 = ["-std=c11"]
     if d == "wasm32":
-        # wasi objects are built WITHOUT -fPIC (build_cross_rt.cmd's wasm
-        # block; a PIC rebuild differs byte-wise even when semantically same).
-        # zanrt_ehtag.o needs mozbuild clang's wasm EH backend -- no builder.
-        if not zig or name == "zanrt_ehtag.o":
+        # The CI-owned bundle is rebuilt together by build_wasm_rt.sh.
+        if not zig or name not in ("zanrt_wasm.o", "zanrt_decimal.o"):
             return None
-        if name == "zan_embed_api.o":
-            return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=c11",
-                    "-O2", "-ffunction-sections", "-fdata-sections",
-                    "-I", rt, "-I", embed, "-I", "src/common_c",
-                    "-c", f"{embed}/zan_embed_api.c"]
-        if name == "zan_inflate.o":
-            return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=c11",
-                    "-O2", "-ffunction-sections", "-fdata-sections",
-                    "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS",
-                    "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME",
-                    "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common_c",
-                    "-c", f"{embed}/zan_inflate.c"]
-        if name == "zanrt_syncw.o":
-            return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=gnu11",
-                    "-I", rt, "-O2", "-ffunction-sections", "-fdata-sections",
-                    "-c", f"{rt}/rt_sync_wasm.c"]
-        # c11, not `std` (only bound in the linux/macos branches below --
-        # NameError'd the moment a wasm object went date-stale): the .cmd's
-        # wasm block builds file/timer/wasm with -std=c11.
-        return ([zig, "cc", "-target", "wasm32-wasi", "-g0"] + c11
-                + ["-I", rt, "-O2", "-ffunction-sections", "-fdata-sections",
-                   "-c", f"{rt}/{src}"])
+        return [zig, "cc", "-target", "wasm32-wasi", "-g0", "-std=c11",
+                "-I", rt, "-O2", "-ffunction-sections", "-fdata-sections",
+                "-c", f"{rt}/{src}"]
     elif d.startswith("linux-"):
         arch = {"linux-musl": "x86_64", "linux-arm64": "aarch64",
                 "linux-riscv64": "riscv64"}[d]
@@ -705,14 +682,11 @@ def do_rebuild():
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-I", rt, "-I", embed, "-O2", "-c", f"{embed}/zan_embed_api.c", "-o", f"{outdir}/zan_embed_api.o"], check=True)
             subprocess.run([zig, "cc", "-target", f"{arch}-macos.11.0", "-g0", "-std=c11", "-fPIC", "-O2", "-DMINIZ_NO_ARCHIVE_APIS", "-DMINIZ_NO_ZIP_APIS", "-DMINIZ_NO_STDIO", "-DMINIZ_NO_TIME", "-DMINIZ_NO_ARCHIVE_WRITERS", "-I", "src/common_c", "-c", f"{embed}/zan_inflate.c", "-o", f"{outdir}/zan_inflate.o"], check=True)
 
-        outdir = "toolchain/wasm32"
-        os.makedirs(outdir, exist_ok=True)
-        print("Building wasm32...")
-        for name in ("zanrt_wasm.o", "zanrt_file.o", "zanrt_timer.o",
-                     "zan_inflate.o", "zanrt_syncw.o"):
-            artifact = f"{outdir}/{name}"
-            cmd = rebuild_cmd(artifact, zig, ndk)
-            subprocess.run(cmd + ["-o", artifact], check=True)
+        print("Building wasm32 (via scripts/build_wasm_rt.sh)...")
+        suffix = ".exe" if sys.platform.startswith("win") else ""
+        stage2 = os.environ.get("ZAN_STAGE2", f"./build/zanc2_stage2{suffix}")
+        subprocess.run(["bash", "scripts/build_wasm_rt.sh", zig.replace("\\", "/"),
+                        stage2.replace("\\", "/")], check=True)
 
         # ohos: delegate to the proven NDK-free recipe rather than duplicating
         # its flag table here (same call shape as build_cross_rt.cmd's fallback).

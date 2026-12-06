@@ -4,7 +4,8 @@ rem committed cross-target runtime objects with zig cc. Those .sh scripts need a
 rem POSIX shell, and the WSL bash on a Windows box cannot drive the Windows
 rem zig.exe (it hands it /mnt/... paths), so keep this in step with them.
 rem
-rem   scripts\build_cross_rt.cmd [path-to-zig.exe]
+rem   scripts\build_cross_rt.cmd [path-to-zig.exe] [path-to-zanc2_stage2.exe]
+rem The WASI step uses Stage2 (default build\zanc2_stage2.exe) and Git Bash.
 rem
 rem Run it after touching src\runtime_c\rt_{io,sync,file,timer}.c -- a stale object
 rem fails the cross link with an undefined runtime symbol (a program compiled
@@ -13,6 +14,17 @@ rem Verify with: python scripts\check_toolchain_stale.py
 setlocal
 set ZIG=%~1
 if "%ZIG%"=="" set ZIG=zig
+set "ZANC=%~2"
+if "%ZANC%"=="" set "ZANC=build/zanc2_stage2.exe"
+if not exist "%ZANC%" (
+  echo Build zanc2_stage2 first, or pass its path as the second argument.
+  exit /b 1
+)
+for /f "delims=" %%B in ('git --exec-path') do set "WASM_BASH=%%B/../../../bin/bash.exe"
+if not exist "%WASM_BASH%" (
+  echo Git Bash is required to build the WASI runtime.
+  exit /b 1
+)
 set RT=src\runtime_c
 set ACCEL=src\accel_c
 set EMBED=src\embed_c
@@ -111,41 +123,12 @@ rem same pair the linux/macos/android blocks above build.
 "%ZIG%" cc -target aarch64-ios.14.0 -I "%IOSHDR%" -g0 -std=c11 -fPIC -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common_c -c %EMBED%\zan_inflate.c -o toolchain\ios\arm64\zan_inflate.o || exit /b 1
 echo built toolchain\ios\arm64
 
-rem wasm32 (WASI): single-threaded, so no rt_io / rt_sync -- the wasm link
-rem rejects those programs before the object would be needed (see the
-rem wasm_obj_refs_any gates). The wasm, file and timer runtime objects are
-rem linked into every program.
-rem zanrt_ehtag.o is NOT built here: it needs mozbuild clang's wasm EH backend
-rem (zig's clang fails the same compile). Recipe:
+rem Build the WASI bundle with the same Stage2 recipe as CI. Its exception tag
+rem stays manual and needs mozbuild clang's wasm EH backend:
 rem   <mozbuild>\clang\bin\clang.exe --target=wasm32-unknown-wasi ^
 rem     -fexceptions -mllvm -wasm-enable-eh -O2 -c ^
 rem     toolchain\wasm32\zanrt_ehtag.c -o toolchain\wasm32\zanrt_ehtag.o
-rem It defines the __cpp_exception tag and __cxa_throw for try/catch programs
-rem (main.c links it only when wasm_eh_used).
-if not exist toolchain\wasm32 mkdir toolchain\wasm32
-"%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -I %RT% -O2 -ffunction-sections -fdata-sections -c %RT%\rt_wasm.c  -o toolchain\wasm32\zanrt_wasm.o  || exit /b 1
-"%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -I %RT% -O2 -ffunction-sections -fdata-sections -c %RT%\rt_file.c  -o toolchain\wasm32\zanrt_file.o  || exit /b 1
-rem 128-bit Decimal runtime: programs that reach System.Numerics reference
-rem __zan_decimal_*, and the wasm link injects this object for them.
-"%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -I %RT% -O2 -ffunction-sections -fdata-sections -c %RT%\rt_decimal.c -o toolchain\wasm32\zanrt_decimal.o || exit /b 1
-"%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -I %RT% -O2 -ffunction-sections -fdata-sections -c %RT%\rt_timer.c -o toolchain\wasm32\zanrt_timer.o || exit /b 1
-"%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -I %RT% -O2 -ffunction-sections -fdata-sections -c %RT%\rt_crash.c -o toolchain\wasm32\zanrt_crash.o || exit /b 1
-rem One archive member per feature, matching the host and POSIX recipes.
-if exist toolchain\wasm32\libzancrypto.a del /q toolchain\wasm32\libzancrypto.a
-for %%C in ("%ACCEL%\hw\rt_hw_*.c") do (
-  "%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -I %RT% -I %ACCEL% -O2 -ffunction-sections -fdata-sections -c "%%~fC" -o toolchain\wasm32\zan_crypto_%%~nC.o || exit /b 1
-  "%ZIG%" ar rcs toolchain\wasm32\libzancrypto.a toolchain\wasm32\zan_crypto_%%~nC.o || exit /b 1
-  del /q toolchain\wasm32\zan_crypto_%%~nC.o
-)
-rem Compressed embedded icons/skins need the same decoder as native targets.
-"%ZIG%" cc -target wasm32-wasi -g0 -std=c11 -O2 -ffunction-sections -fdata-sections -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZIP_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_WRITERS -I src\common_c -c %EMBED%\zan_inflate.c -o toolchain\wasm32\zan_inflate.o || exit /b 1
-rem Single-threaded sync equivalents for wasm32 (rt_sync_wasm.c): threads run
-rem their body synchronously, atomics are plain cells, the shared table
-rem degrades to "unavailable", clocks are real. Programs that pull in
-rem zan_thread_/zan_atomic_int_/zan_monotonic_/zan_shared_table_ (DataTable
-rem export, HttpClient timeout plumbing) link this instead of rt_sync.o.
-"%ZIG%" cc -target wasm32-wasi -g0 -std=gnu11 -I %RT% -O2 -ffunction-sections -fdata-sections -c %RT%\rt_sync_wasm.c -o toolchain\wasm32\zanrt_syncw.o || exit /b 1
-echo built toolchain\wasm32
+"%WASM_BASH%" scripts/build_wasm_rt.sh "%ZIG:\=/%" "%ZANC:\=/%" || exit /b 1
 
 rem Android (bionic): zig cc has no bionic target, so this block needs the
 rem Android NDK (set ANDROID_NDK to its root, e.g.

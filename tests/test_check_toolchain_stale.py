@@ -109,6 +109,24 @@ class RuntimeFreshnessTests(unittest.TestCase):
                 self.assertNotIn("drivers_c", text)
                 self.assertNotRegex(text, r"zanrt_(gui|image|audio|video|game)\.o")
 
+    def test_wasi_bundle_is_built_with_stage2(self):
+        artifact = "toolchain/wasm32/zanrt_crash.o"
+        sources, kind = next((sources, kind) for path, sources, kind in CHECK["ARTIFACTS"]
+                             if path == artifact)
+        self.assertEqual(kind, "runtime")
+        self.assertIn("src/runtime/crash/rt_crash_posix.zan", sources)
+        self.assertIsNone(CHECK["rebuild_cmd"](artifact, "zig", None))
+        recipe = (ROOT / "scripts/build_wasm_rt.sh").read_text(encoding="utf-8")
+        self.assertIn('build_pure_zan_rt.sh" wasm32 "$STAGE" "$ZANC"', recipe)
+        self.assertNotIn("rt_crash.c", recipe)
+        self.assertIn('-c "$RT/rt_decimal.c" -o "$STAGE/zanrt_decimal.o"', recipe)
+        workflow = (ROOT / ".github/workflows/toolchain.yml").read_text(encoding="utf-8")
+        self.assertIn("build_wasm_rt.sh zig ./build/zanc2_stage2", workflow)
+        self.assertRegex(workflow, r"(?m)^    needs: \[[^\n]*\bwasm32-objects\b")
+        leg = {"triggers": [CHECK["_pattern_to_regex"](pattern)
+                            for pattern in CHECK["_extract_trigger_paths"](workflow)]}
+        self.assertTrue(all(CHECK["_leg_covers"](leg, source) for source in sources))
+
     def test_workflow_covers_dependencies_and_future_nested_splits(self):
         text = (ROOT / ".github" / "workflows" / "toolchain.yml").read_text(encoding="utf-8")
         leg = {"triggers": [CHECK["_pattern_to_regex"](pattern)

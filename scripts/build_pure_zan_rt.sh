@@ -1,20 +1,18 @@
 #!/usr/bin/env bash
 # Unified pure-Zan cross-target runtime builder.
-# Compiles the 100% pure-Zan runtime modules (src/runtime/) using zanc
-# for any of the 13 supported `zanc --list-targets` targets, with zero inline
-# assembly and zero [ThreadStatic] / _tls_index.
+# Compiles the pure-Zan runtime modules (src/runtime/) using Stage2.
 #
 # Usage:
-#   scripts/build_pure_zan_rt.sh <target|all> [out-dir] [zanc-bin]
+#   scripts/build_pure_zan_rt.sh <target|all> [out-dir] [stage2-bin]
 #
 # Examples:
-#   scripts/build_pure_zan_rt.sh wasm32 /tmp/rt_wasm ./build/zanc.exe
+#   scripts/build_pure_zan_rt.sh wasm32 /tmp/rt_wasm ./build/zanc2_stage2.exe
 #   scripts/build_pure_zan_rt.sh linux-x64 /tmp/rt_linux
 #   scripts/build_pure_zan_rt.sh all /tmp/rt_all
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-    echo "usage: $0 <target|all> [out-dir] [zanc-bin]" >&2
+    echo "usage: $0 <target|all> [out-dir] [stage2-bin]" >&2
     exit 2
 fi
 
@@ -24,15 +22,16 @@ OUT_BASE="${2:-$ROOT/build/pure-zan-rt}"
 
 if [ $# -ge 3 ] && [ -n "$3" ]; then
     ZANC="$3"
-elif [ -x "$ROOT/build/zanc.exe" ]; then
-    ZANC="$ROOT/build/zanc.exe"
-elif [ -x "$ROOT/build/zanc" ]; then
-    ZANC="$ROOT/build/zanc"
+elif [ -x "$ROOT/build/zanc2_stage2.exe" ]; then
+    ZANC="$ROOT/build/zanc2_stage2.exe"
+elif [ -x "$ROOT/build/zanc2_stage2" ]; then
+    ZANC="$ROOT/build/zanc2_stage2"
 else
-    ZANC="zanc"
+    echo "Build zanc2_stage2 first, or pass its path as the third argument." >&2
+    exit 2
 fi
 
-RT="$ROOT/src/runtime_c/zan"
+RT="$ROOT/src/runtime"
 
 IO_SRCS=(
     "$RT/io/rt_io_plat.zan"
@@ -46,6 +45,7 @@ IO_SRCS=(
 )
 
 TIMER_SRCS=(
+    "$RT/timer/rt_timer_abi.zan"
     "$RT/timer/rt_timer_plat.zan"
     "$RT/timer/rt_timer_defer.zan"
     "$RT/timer/rt_timer_diag.zan"
@@ -102,7 +102,7 @@ compile_obj() {
     local out="$3"
     shift 3
     echo "  [$tgt] $(basename "$out")"
-    "$ZANC" -c "$opt" --no-runtime-checks --target "$tgt" "$@" -o "$out" >/dev/null
+    "$ZANC" -c "$opt" --no-stdlib --no-runtime-checks --target "$tgt" "$@" -o "$out" >/dev/null
 }
 
 build_target() {
@@ -111,7 +111,7 @@ build_target() {
     mkdir -p "$outdir"
     echo "== Building pure-Zan runtime for $tgt -> $outdir =="
 
-    # Common modules across all 13 targets
+    # Common modules across all targets.
     compile_obj "$tgt" -O2 "$outdir/zanrt_decimal.o" "$RT/rt_decimal.zan"
     compile_obj "$tgt" -O2 "$outdir/zan_embed_api.o" "$RT/zan_embed_api.zan"
     compile_obj "$tgt" -O2 "$outdir/zan_inflate.o"   "$RT/zan_inflate.zan"
