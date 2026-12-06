@@ -55,6 +55,16 @@ public partial class MirCodegen {
     private List<FuncDeclInfo> funcDecls;
     private Dictionary<int, nint> staticGlobals;
     private Dictionary<string, nint> genericStaticGlobals;
+    // Generic static slots in creation order, for the exit-time static cleanup.
+    private List<nint> genericStaticOrder;
+    private Dictionary<string, nint> asyncResultReleaseFns;
+    // Generic ADT instantiations with ARC payloads: type -> generic site index (0 = none).
+    private Dictionary<int, int> adtGenSiteByType;
+    private List<int> adtGenSiteTypes;
+    private List<int> adtGenSiteEnums;
+    private int adtGenSiteNext;
+    private List<int> genericStaticOrderField;
+    private List<int> genericStaticOrderType;
     private Dictionary<string, nint> profileStrs;
 
     // Active function lowering state.
@@ -85,6 +95,9 @@ public partial class MirCodegen {
         this.funcDecls = new List<FuncDeclInfo>();
         this.staticGlobals = new Dictionary<int, nint>();
         this.genericStaticGlobals = new Dictionary<string, nint>();
+        this.genericStaticOrder = new List<nint>();
+        this.genericStaticOrderField = new List<int>();
+        this.genericStaticOrderType = new List<int>();
         this.structArrRelFns = new Dictionary<int, nint>();
         this.nestedArrRelFns = new Dictionary<int, nint>();
         this.dtorTableGlobal = 0;
@@ -108,6 +121,9 @@ public partial class MirCodegen {
         this.diag = diag;
         this.funcDecls.Clear();
         this.staticGlobals.Clear();
+        this.adtGenSiteByType = null;
+        this.adtGenSiteTypes = null;
+        this.adtGenSiteEnums = null;
         this.ResetEmuTls();
         this.structArrRelFns.Clear();
         this.nestedArrRelFns.Clear();
@@ -416,6 +432,9 @@ public partial class MirCodegen {
             }
         }
         this.genericStaticGlobals[key] = glob;
+        this.genericStaticOrder.Add(glob);
+        this.genericStaticOrderField.Add(fieldSymId);
+        this.genericStaticOrderType.Add(typeId);
         return glob;
     }
 
@@ -3090,12 +3109,14 @@ public partial class MirCodegen {
         if (isVoid) {
             this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, "");
             this.eh.EmitCheckPendingAndPanic(this.builder, mainFn);
+            this.EmitStaticCleanup();
             this.EmitReportLeaks();
             this.builder.BuildRet(this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false));
         } else {
             nint rc = this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, "main.rc");
             this.eh.EmitCheckPendingAndPanic(this.builder, mainFn);
             nint rc32 = this.CoerceValue(rc, entry.RetTypeId, this.mir.Types.TypeI32);
+            this.EmitStaticCleanup();
             this.EmitReportLeaks();
             this.builder.BuildRet(rc32);
         }
@@ -3160,6 +3181,53 @@ public partial class MirCodegen {
         nint[] callArgs = new nint[1];
         callArgs[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false);
         this.builder.BuildCall2(fnTy, fnVal, callArgs, "");
+    }
+
+    // Main's normal exit releases the program's static fields (declaration order, each slot
+    // nulled after its release), like Stage0's `__zan_static_cleanup`: objects reachable only
+    // from statics run their destructors and are not reported by --check-leaks. Runtime
+    // sources compiled into the module, [ThreadStatic] and [Weak] statics are left alone.
+    private void EmitStaticCleanup() {
+        if (this.mir.Symbols == null) { return; }
+        for (int i = 0; i < this.mir.GlobalFields.Count; i = i + 1) {
+            int fid = this.mir.GlobalFields[i];
+            nint glob = 0;
+            if (fid <= 0 || !this.staticGlobals.TryGetValue(fid, out glob) || glob == 0) { continue; }
+            Symbol fs = this.mir.Symbols.GetSymbol(fid);
+            if (!fs.IsValid()) { continue; }
+            this.EmitStaticSlotRelease(glob, fid, fs.TypeId);
+        }
+        for (int i = 0; i < this.genericStaticOrder.Count; i = i + 1) {
+            this.EmitStaticSlotRelease(this.genericStaticOrder[i], this.genericStaticOrderField[i], this.genericStaticOrderType[i]);
+        }
+    }
+
+    private void EmitStaticSlotRelease(nint glob, int fieldSymId, int typeId) {
+        if (glob == 0 || typeId <= 0) { return; }
+        Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
+        if (!fs.IsValid()) { return; }
+        if ((fs.ExtraFlags & SymExtraFlags.ThreadStatic()) != 0) { return; }
+        if ((fs.Flags & (AstFlags.Weak() | AstFlags.Const())) != 0) { return; }
+        if (this.mir.RuntimeSourceFlagsOfSym(fieldSymId) != 0) { return; }
+        nint llTy = this.mapper.MapType(typeId);
+        if (this.StructHasRefFields(typeId, 0)) {
+            this.EmitStructPtrRelease(glob, typeId, 0);
+            this.builder.BuildStore(this.ctx.ConstNull(llTy), glob);
+            return;
+        }
+        if (!this.mapper.IsPointerLikeType(typeId)) { return; }
+        nint val = this.builder.BuildLoad2(llTy, glob, "sf.rel");
+        this.builder.BuildStore(this.ctx.ConstNull(llTy), glob);
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.String) {
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetStrRelease(out fnTy);
+            nint[] args = new nint[1];
+            args[0] = val;
+            this.builder.BuildCall2(fnTy, fnVal, args, "");
+            return;
+        }
+        this.EmitReleaseValueByType(val, typeId);
     }
 
     private void EmitReportLeaks() {

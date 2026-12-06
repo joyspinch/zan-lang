@@ -688,6 +688,14 @@ public partial class MirCodegen {
                     dtorBySite[sid] = dtorFn;
                     if (sid > maxSiteId) { maxSiteId = sid; }
                 }
+            } else if (s.Kind == SymbolKind.Enum) {
+                if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
+                if (!MirLowerHelper.IsAdtEnumSym(this.mir.Symbols, sid) || !this.AdtNeedsDestructor(s.TypeId, sid)) { continue; }
+                nint dtorFn = this.EmitAdtDestructorFunc(s.TypeId, sid, "s" + Convert.ToString(sid));
+                if (dtorFn != 0) {
+                    dtorBySite[sid] = dtorFn;
+                    if (sid > maxSiteId) { maxSiteId = sid; }
+                }
             } else if (s.Kind == SymbolKind.Struct) {
                 if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
                 if (!this.StructHasRefFields(s.TypeId, 0)) { continue; }
@@ -718,10 +726,20 @@ public partial class MirCodegen {
         }
 
         // Generic instantiation destructors (siteId in [0x00100001 .. 0x001FFFFF]).
-        if (this.mir.GenericSpecs != null && this.mir.GenericSpecs.Count > 0) {
+        bool hasAdtGen = this.adtGenSiteTypes != null && this.adtGenSiteTypes.Count > 0;
+        if ((this.mir.GenericSpecs != null && this.mir.GenericSpecs.Count > 0) || hasAdtGen) {
             Dictionary<int, nint> genDtorByIdx = new Dictionary<int, nint>();
             int maxGenIdx = 0;
-            for (int gi = 0; gi < this.mir.GenericSpecs.Count; gi = gi + 1) {
+            for (int ai = 0; hasAdtGen && ai < this.adtGenSiteTypes.Count; ai = ai + 1) {
+                int aTid = this.adtGenSiteTypes[ai];
+                int aIdx = this.adtGenSiteByType[aTid];
+                nint aFn = this.EmitAdtDestructorFunc(aTid, this.adtGenSiteEnums[ai], "g" + Convert.ToString(aIdx));
+                if (aFn != 0) {
+                    genDtorByIdx[aIdx] = aFn;
+                    if (aIdx > maxGenIdx) { maxGenIdx = aIdx; }
+                }
+            }
+            for (int gi = 0; this.mir.GenericSpecs != null && gi < this.mir.GenericSpecs.Count; gi = gi + 1) {
                 MirGenericSpec spec = this.mir.GenericSpecs[gi];
                 if (spec == null || spec.SiteId <= MirGenericBuilder.GenericSiteIdBase) { continue; }
                 if (this.mir.HasReachabilityInfo && !this.mir.IsGenericSpecReachable(spec.SpecId)) { continue; }
@@ -2485,5 +2503,148 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(doneBb);
         return satRes;
+    }
+
+    // ---- ADT (tagged enum) destructors ----
+    // An ADT object is [i64 tag][variant payload…] (MirLowerer.ComputeAdtPayloadLayout); the
+    // construction retains every ARC payload, so the destructor switches on the tag and
+    // releases that variant's ARC payloads. Non-generic ADTs keep the enum symbol as their
+    // site; each generic instantiation that needs a destructor gets its own generic site.
+
+    private void AdtVariantLayout(int adtTypeId, int variantSymId, List<int> fieldTypes, List<int> fieldOffsets) {
+        int ptrSize = this.mir.Types.PointerSize;
+        int curOff = 8;
+        Symbol vs = this.mir.Symbols.GetSymbol(variantSymId);
+        int enumSymId = vs.ParentSymId;
+        List<int> tpSyms = null;
+        List<int> tpArgs = null;
+        int unwrapped = this.mir.Types.UnwrapRef(adtTypeId);
+        if (unwrapped > 0 && this.mir.Types.GetType(unwrapped).Kind == TypeKind.GenericInst && enumSymId > 0) {
+            tpSyms = this.mir.Symbols.GetTypeParamList(enumSymId);
+            tpArgs = this.mir.Types.GetTypeArgs(unwrapped);
+        }
+        int pCount = this.mir.Symbols.GetParamCount(variantSymId);
+        for (int i = 0; i < pCount; i = i + 1) {
+            Symbol ps = this.mir.Symbols.GetSymbol(this.mir.Symbols.GetParam(variantSymId, i));
+            int pType = ps.TypeId;
+            if (tpSyms != null && tpArgs != null) {
+                pType = this.mir.Types.SubstituteType(pType, tpSyms, tpArgs);
+            }
+            int fSize = MirGenericBuilder.ComputeTypeSize(this.mir, pType, ptrSize);
+            int fAlign = fSize >= 8 ? 8 : (fSize >= 4 ? 4 : (fSize >= 2 ? 2 : 1));
+            if (fAlign > 1) {
+                int rem = curOff % fAlign;
+                if (rem != 0) { curOff = curOff + (fAlign - rem); }
+            }
+            fieldTypes.Add(pType);
+            fieldOffsets.Add(curOff);
+            curOff = curOff + (fSize > 0 ? fSize : 1);
+        }
+    }
+
+    private bool AdtNeedsDestructor(int adtTypeId, int enumSymId) {
+        int mCount = this.mir.Symbols.GetMemberCount(enumSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int vid = this.mir.Symbols.GetMember(enumSymId, i);
+            if (this.mir.Symbols.GetSymbol(vid).Kind != SymbolKind.EnumMember) { continue; }
+            List<int> fTypes = new List<int>();
+            List<int> fOffs = new List<int>();
+            this.AdtVariantLayout(adtTypeId, vid, fTypes, fOffs);
+            for (int k = 0; k < fTypes.Count; k = k + 1) {
+                if (this.FieldTypeNeedsArcOrDtor(fTypes[k], 0)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    // Site id for `new_obj` of an ADT: generic instantiations with ARC payloads get a
+    // dedicated generic site (destructor emitted with the table); otherwise the enum symbol.
+    private uint AdtSiteIdFor(int adtTypeId, int enumSymId) {
+        int unwrapped = this.mir.Types.UnwrapRef(adtTypeId);
+        if (unwrapped <= 0 || this.mir.Types.GetType(unwrapped).Kind != TypeKind.GenericInst) {
+            return (uint)(enumSymId & 0x00FFFFFF);
+        }
+        if (this.adtGenSiteByType == null) {
+            this.adtGenSiteByType = new Dictionary<int, int>();
+            this.adtGenSiteTypes = new List<int>();
+            this.adtGenSiteEnums = new List<int>();
+            int maxIdx = 0;
+            if (this.mir.GenericSpecs != null) {
+                for (int gi = 0; gi < this.mir.GenericSpecs.Count; gi = gi + 1) {
+                    MirGenericSpec spec = this.mir.GenericSpecs[gi];
+                    if (spec == null) { continue; }
+                    int idx = spec.SiteId - MirGenericBuilder.GenericSiteIdBase;
+                    if (idx > maxIdx) { maxIdx = idx; }
+                }
+            }
+            this.adtGenSiteNext = maxIdx + 1;
+        }
+        int known = 0;
+        if (this.adtGenSiteByType.TryGetValue(unwrapped, out known)) {
+            return known > 0 ? (uint)(MirGenericBuilder.GenericSiteIdBase + known) : (uint)(enumSymId & 0x00FFFFFF);
+        }
+        if (!this.AdtNeedsDestructor(unwrapped, enumSymId)) {
+            this.adtGenSiteByType[unwrapped] = 0;
+            return (uint)(enumSymId & 0x00FFFFFF);
+        }
+        int newIdx = this.adtGenSiteNext;
+        this.adtGenSiteNext = newIdx + 1;
+        this.adtGenSiteByType[unwrapped] = newIdx;
+        this.adtGenSiteTypes.Add(unwrapped);
+        this.adtGenSiteEnums.Add(enumSymId);
+        return (uint)(MirGenericBuilder.GenericSiteIdBase + newIdx);
+    }
+
+    private nint EmitAdtDestructorFunc(int adtTypeId, int enumSymId, string nameSuffix) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint i8Ty = this.ctx.Int8Type();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+        nint fnVal = this.mod.AddFunction("zan_dtor_adt_" + nameSuffix, fnTy);
+        this.mod.SetLinkage(fnVal, LlvmLinkage.Internal);
+        nint savedFn = this.curLlvmFn;
+        this.curLlvmFn = fnVal;
+
+        nint entryBb = this.mod.AppendBasicBlock(fnVal, "entry");
+        nint retBb = this.mod.AppendBasicBlock(fnVal, "ret");
+        this.builder.PositionAtEnd(entryBb);
+        nint objParam = this.mod.GetParam(fnVal, 0U);
+        nint tag = this.builder.BuildLoad2(i64Ty, objParam, "adt.tag");
+
+        int mCount = this.mir.Symbols.GetMemberCount(enumSymId);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int vid = this.mir.Symbols.GetMember(enumSymId, i);
+            Symbol vs = this.mir.Symbols.GetSymbol(vid);
+            if (vs.Kind != SymbolKind.EnumMember) { continue; }
+            List<int> fTypes = new List<int>();
+            List<int> fOffs = new List<int>();
+            this.AdtVariantLayout(adtTypeId, vid, fTypes, fOffs);
+            bool any = false;
+            for (int k = 0; k < fTypes.Count; k = k + 1) {
+                if (this.FieldTypeNeedsArcOrDtor(fTypes[k], 0)) { any = true; }
+            }
+            if (!any) { continue; }
+            nint hitBb = this.mod.AppendBasicBlock(fnVal, "adt.v");
+            nint nextBb = this.mod.AppendBasicBlock(fnVal, "adt.next");
+            nint isV = this.builder.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i64Ty, (ulong)vs.ConstValue, false), "adt.is");
+            this.builder.BuildCondBr(isV, hitBb, nextBb);
+            this.builder.PositionAtEnd(hitBb);
+            for (int k = 0; k < fTypes.Count; k = k + 1) {
+                if (!this.FieldTypeNeedsArcOrDtor(fTypes[k], 0)) { continue; }
+                nint[] idx = new nint[1];
+                idx[0] = this.ctx.ConstInt(i64Ty, (ulong)fOffs[k], false);
+                nint fPtr = this.builder.BuildInBoundsGep2(i8Ty, objParam, idx, "adt.f");
+                this.EmitFieldSlotRelease(fPtr, fTypes[k], false, 0);
+            }
+            this.builder.BuildBr(retBb);
+            this.builder.PositionAtEnd(nextBb);
+        }
+        this.builder.BuildBr(retBb);
+        this.builder.PositionAtEnd(retBb);
+        this.builder.BuildRetVoid();
+        this.curLlvmFn = savedFn;
+        return fnVal;
     }
 }

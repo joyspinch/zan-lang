@@ -490,6 +490,39 @@ public partial class MirCodegen {
         return false;
     }
 
+    // `void(ptr frame)`: releases the ARC fields of the struct result stored at frame+resOff
+    // and zeroes it. Invoked once by CoreArc.ArcFinalize through the frame's OffCleanup slot.
+    private nint GetOrCreateAsyncResultReleaseFn(int typeId, int resOff) {
+        if (this.asyncResultReleaseFns == null) { this.asyncResultReleaseFns = new Dictionary<string, nint>(); }
+        string key = Convert.ToString(typeId) + "_" + Convert.ToString(resOff);
+        nint cached = 0;
+        if (this.asyncResultReleaseFns.TryGetValue(key, out cached)) { return cached; }
+        nint ptrTy = this.ctx.PtrType();
+        nint[] pTys = new nint[1];
+        pTys[0] = ptrTy;
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), pTys, false);
+        nint fnVal = this.mod.AddFunction("zan_async_resrel_" + key, fnTy);
+        this.mod.SetLinkage(fnVal, LlvmLinkage.Internal);
+        this.asyncResultReleaseFns[key] = fnVal;
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint savedFn = this.curLlvmFn;
+        this.curLlvmFn = fnVal;
+        this.debugInfo.ClearLocation(this.builder);
+        nint entryBb = this.mod.AppendBasicBlock(fnVal, "entry");
+        this.builder.PositionAtEnd(entryBb);
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)resOff, false);
+        nint resPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), this.mod.GetParam(fnVal, 0U), idx, "res.p");
+        this.EmitStructPtrRelease(resPtr, typeId, 0);
+        nint llTy = this.mapper.MapType(typeId);
+        this.builder.BuildStore(this.ctx.ConstNull(llTy), resPtr);
+        this.builder.BuildRetVoid();
+        this.curLlvmFn = savedFn;
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fnVal;
+    }
+
     private bool IsTaskArcResultType(int tid) {
         if (tid <= 0 || this.mir == null || this.mir.Types == null || this.mapper == null) { return false; }
         int unref = this.mir.Types.UnwrapRef(tid);
@@ -587,6 +620,18 @@ public partial class MirCodegen {
                     idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)resOff, false);
                     nint resPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), frame, idx, "async.res.p");
                     this.builder.BuildStore(resVal, resPtr);
+                    // A struct result with ARC fields is owned by the frame (readers retain
+                    // their copy): the runtime's frame finalizer calls this release thunk.
+                    if (this.StructHasRefFields(inst.TypeId, 0)) {
+                        nint relFn = this.GetOrCreateAsyncResultReleaseFn(inst.TypeId, resOff);
+                        this.debugInfo.SetLocation(inst.Span, this.builder);
+                        if (relFn != 0) {
+                            nint[] clIdx = new nint[1];
+                            clIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffCleanup, false);
+                            nint clPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), frame, clIdx, "async.rescl.p");
+                            this.builder.BuildStore(relFn, clPtr);
+                        }
+                    }
                     if (this.IsTaskArcResultType(inst.TypeId)) {
                         nint[] roIdx = new nint[1];
                         roIdx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)AsyncLowerPass.OffHCount, false);
@@ -743,10 +788,12 @@ public partial class MirCodegen {
         nint[] rArgs = new nint[1];
         rArgs[0] = taskPtr;
         this.builder.BuildCall2(relTy, relFn, rArgs, "");
+        this.EmitStaticCleanup();
         this.EmitReportLeaks();
         this.builder.BuildRet(rc32);
 
         this.builder.PositionAtEnd(retZeroBb);
+        this.EmitStaticCleanup();
         this.EmitReportLeaks();
         this.builder.BuildRet(this.ctx.ConstInt(i32Ty, 0UL, false));
     }

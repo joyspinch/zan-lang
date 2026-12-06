@@ -1066,3 +1066,12 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **“活跃”≠“拥有”**：任何按活跃集合发 release 的地方都要先问这个集合是否被保守放大过。
 - **扫描口径**：带 `--check-leaks` 跑 thread/async/task/channel 一类 conformance 时，zanc2 有 44 个用例报既有泄漏（新旧取消降级逐一对比输出相同；常见“6 objects 216 bytes”一类线程/调度器形状），与本轮无关，另立题。
 - `case_selfhost_parity_r13`（`-O1 --check-leaks --arc-guard`：try/finally 内、锁区之后、循环内、经子边传播的取消，以及正常唤醒）守住以上各条。
+
+## 第 16 轮：--check-leaks 口径对齐——静态字段退出释放、async 结构体结果、ADT 载荷析构（2026-12-05）
+
+- **静态字段退出释放**：Stage0 在 Main 正常返回后调 `__zan_static_cleanup` 释放全部静态字段（声明序、释放后置空）再报泄漏；zanc2 原先不做，`static AtomicInt counter` 这类最常见写法在 `--check-leaks` 下必报“2 objects 72 bytes”，静态对象的析构也从不运行。`MirCodegen.EmitStaticCleanup` 在同步入口两条返回路径和 `EmitAsyncEntryFinish` 两条路径上、`EmitReportLeaks` 之前遍历 `mir.GlobalFields` 与泛型静态（创建序列表），跳过 `[ThreadStatic]`、`[Weak]`、const 和编进模块的运行时源字段；含引用字段的结构体走 `EmitStructPtrRelease`，指针类按类型释放。泄漏扫描里 31/45 个失败用例由此转绿。
+- **async 结构体结果归帧所有**：>8B 结果存在帧体 `MinFrameSize` 处，读取方（await 恢复、快路径）对字段 retain，帧自己那份从没人放——await 和 `Task.Spawn` 孤儿两种用法都漏。完成时若结果类型 `StructHasRefFields`，codegen 把内部 thunk `zan_async_resrel_<tid>_<off>`（按偏移释放结构体字段并清零）写进帧头 `OffCleanup`（48，此前空闲），`CoreArc.ArcFinalize` 释放 ZCOF 帧时先取出并调用它。Stage0 程序不链纯 Zan CoreArc，不受影响。
+- **ADT 载荷从不释放**：`enum Shape { Circle(string name) }`、`Result<int, string>.Err(s)` 构造时 retain 载荷，但对象析构表里根本没有 ADT 条目，载荷全部泄漏（连最简单的 `var r = Result<int,string>.Err(Mk())` 都漏一个串）。现在按 tag 分支释放该变体的 ARC 载荷（`EmitAdtDestructorFunc`，布局复刻 `ComputeAdtPayloadLayout`）。非泛型 ADT 沿用枚举符号作 site、进 `zan_dtor_table`；泛型实例布局随类型实参而变，一个枚举符号 site 装不下，于是需要析构的实例在 `EmitNewAdtObj` 时惰性分配泛型段 site（接在最大 spec 下标之后，按类型去重，降低顺序确定，分片编译各单元一致），析构进 `zan_gen_dtor_table`。
+- **看到泄漏数下降别只看总数**：本轮各项只加释放，不会制造新泄漏；判断回归看 arc-guard 的重复释放报告。负载高时 `async_nested_yield`、`mysql_async_nonblocking` 会按时序抖动，重跑判定。
+- **剩余已知**（与本轮无关，另立题）：`async_aggregate_frame`(5)、`async_structured_concurrency`(3)、`atomics_volatile_fence`(1 array)、`selfhost_lifted_switch_lock_ownership`(3)、`selfhost_lambda_fieldinit_pattern_ownership`(2) 仍报泄漏；`atomicint_arc_cell` bounded=false；`task_tree_structured_cancel` retire_finished=2（期望 0）；ADT 装箱成 `object` 后 `is` 不区分类型实参且退出时重复释放（Stage0 直接拒绝该写法）。
+- `case_selfhost_parity_r14`（`-O1 --check-leaks --arc-guard`）守住以上各条。
