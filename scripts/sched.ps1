@@ -61,8 +61,9 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
 # ---- 状态目录与仓库标识 ---------------------------------------------------
+$tempRoot = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
 $stateRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Zan\sched' }
-             else { Join-Path $env:TEMP 'zan-sched' }
+             else { Join-Path $tempRoot 'zan-sched' }
 $lockDir = Join-Path $stateRoot 'locks'
 $taskDir = Join-Path $stateRoot 'tasks'
 foreach ($d in @($stateRoot, $lockDir, $taskDir)) {
@@ -200,12 +201,18 @@ function Remove-RegisteredPath([string]$path, [switch]$Dry) {
 
     $allowed = @(
         [System.IO.Path]::GetFullPath((Join-Path $root '_scratch')),
-        [System.IO.Path]::GetFullPath($env:TEMP),
+        [System.IO.Path]::GetFullPath($tempRoot),
         [System.IO.Path]::GetFullPath($stateRoot)
     )
+    $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $separator = [System.IO.Path]::DirectorySeparatorChar
     $ok = $false
     foreach ($a in $allowed) {
-        if ($full.StartsWith($a, [StringComparison]::OrdinalIgnoreCase)) { $ok = $true; break }
+        $prefix = $a.TrimEnd($separator) + $separator
+        if ($full.Length -gt $prefix.Length -and $full.StartsWith($prefix, $pathComparison)) {
+            $ok = $true
+            break
+        }
     }
     if (-not $ok) { return "跳过（不在允许的根下，要人工确认）：$full" }
     if ($Dry) { return "将删除：$full" }

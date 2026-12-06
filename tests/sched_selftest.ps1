@@ -139,7 +139,10 @@ New-Item -ItemType Directory -Force -Path $stale | Out-Null
 $r = Invoke-Sched @{ Command = 'register'; Title = 'selftest-stale'; SessionId = 'sess-e'; Scratch = $stale }
 $staleLease = ''
 if ($r.out -match 'lease=([0-9a-f]+)') { $staleLease = $Matches[1] }
-$stalePath = Join-Path $env:LOCALAPPDATA "Zan\sched\tasks\$staleLease.json"
+$tempRoot = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+$stateRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Zan\sched' }
+             else { Join-Path $tempRoot 'zan-sched' }
+$stalePath = Join-Path $stateRoot "tasks/$staleLease.json"
 if ($staleLease -and (Test-Path $stalePath)) {
     # 把心跳改成很久以前，模拟"会话崩了没 finish"。
     # 用 epoch 秒，不用 ISO 字符串：字符串往返会被时区偏移（东八区差 8 小时，
@@ -154,15 +157,21 @@ if ($staleLease -and (Test-Path $stalePath)) {
     Check '过期租约被回收' $false "找不到租约文件 $stalePath"
 }
 
-# 仓库外 worktree 副本（zan-head 那类）：干净 + HEAD 已在 main 上 → 自动移除
+# 从 main 建副本，确保副本的内容可被证明已合并。CI 的浅拉取可能没有 main。
 $wtPath = Join-Path $scratch 'wt-copy'
-$mk = & git -C $root worktree add --detach $wtPath HEAD 2>&1
+$mainCommit = & git -C $root rev-parse --verify --quiet refs/heads/main
+$wtRef = if ($mainCommit) { $mainCommit } else { 'HEAD' }
+$mk = & git -C $root worktree add --detach $wtPath $wtRef 2>&1
 if ($LASTEXITCODE -eq 0) {
     $r = Invoke-Sched @{ Command = 'reap'; Apply = $true }
-    Check '仓库外 worktree 副本被自动回收' (-not (Test-Path $wtPath)) "reap 输出：$($r.out)"
-    & git -C $root worktree prune 2>&1 | Out-Null
+    if ($mainCommit) {
+        Check '仓库外 worktree 副本被自动回收' (-not (Test-Path $wtPath)) "reap 输出：$($r.out)"
+    } else {
+        Check '没有 main 引用时保留副本' (Test-Path $wtPath) "reap 输出：$($r.out)"
+    }
+    if (Test-Path $wtPath) { & git -C $root worktree remove $wtPath 2>&1 | Out-Null }
 } else {
-    Check '仓库外 worktree 副本被自动回收' $false "worktree add 失败：$mk"
+    Check '能创建用于回收测试的 worktree 副本' $false "worktree add 失败：$mk"
 }
 
 # 收尾：把还活着的辅助进程收掉，别给测试环境留垃圾
