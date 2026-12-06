@@ -1539,4 +1539,82 @@ public partial class TypeChecker {
         this.Diag.Error("S0116", "operator '?' requires Result<T, E> or Option<T> operand", span);
         return this.Types.TypeError;
     }
+
+    // Stage0 parity (checker_expr_core.c, E2040): System.Atomic / System.Volatile
+    // intrinsics only operate on integer scalars (Volatile also bool/char/float/double).
+    // ARC-managed targets would be stored without retain/release, so reject them here.
+    private int CheckAtomicTargetType(int callNodeId, List<int> explicitTypeArgs, int retType) {
+        int symId = this.NodeSymbols[callNodeId];
+        IntrinsicKind kind = IntrinsicCatalog.ResolveSymbol(this.Symbols, this.Interner, symId);
+        bool isVolatile = IntrinsicCatalog.IsVolatile(kind);
+        if (!isVolatile && !IntrinsicCatalog.IsAtomic(kind)) { return retType; }
+        if (kind == IntrinsicKind.AtomicFence || kind == IntrinsicKind.AtomicCompilerFence ||
+            kind == IntrinsicKind.AtomicPause || kind == IntrinsicKind.AtomicCas128At) {
+            return retType;
+        }
+        AstNode call = this.Arena.GetNode(callNodeId);
+        if (call.ListLen < 1) { return retType; }
+        string mn = this.Interner.Get(this.Symbols.GetSymbol(symId).NameId);
+        string qn = (isVolatile ? "Volatile." : "Atomic.") + mn;
+        int a0 = this.Arena.GetChild(callNodeId, 0);
+        AstNode a0n = this.Arena.GetNode(a0);
+        int lt = this.Types.TypeError;
+        if (mn.EndsWith("At")) {
+            if (explicitTypeArgs == null || explicitTypeArgs.Count != 1) {
+                this.Diag.Error(DiagCodes.E2033, qn + " requires 1 type argument <T>", call.Span);
+                this.RecordType(callNodeId, this.Types.TypeError);
+                return this.Types.TypeError;
+            }
+            lt = explicitTypeArgs[0];
+            int addrT = this.Types.UnwrapRef(this.NodeTypes[a0]);
+            TypeKind ak = this.Types.GetType(addrT).Kind;
+            if (ak != TypeKind.Error && ak != TypeKind.NInt && ak != TypeKind.I64 && ak != TypeKind.U64) {
+                this.Diag.Error(DiagCodes.E2040,
+                    qn + " address must be 'nint'/'long', got '" + this.Types.FormatType(addrT, this.Symbols, this.Interner) + "'",
+                    a0n.Span);
+            }
+            qn = qn.Substring(0, qn.Length - 2);
+        } else {
+            bool isOut = a0n.Op == TokenKind.KwOut || (a0n.Flags & AstFlags.Out()) != 0;
+            if (a0n.Kind != AstKind.RefExpr || isOut || a0n.A < 0) {
+                this.Diag.Error(DiagCodes.E2040, qn + " first argument must be passed with 'ref'", a0n.Span);
+                this.RecordType(callNodeId, this.Types.TypeError);
+                return this.Types.TypeError;
+            }
+            lt = this.Types.UnwrapRef(this.NodeTypes[a0n.A]);
+        }
+        TypeKind lk = this.Types.GetType(lt).Kind;
+        if (lk == TypeKind.Error) { return retType; }
+        bool ok = false;
+        switch (lk) {
+            case TypeKind.I8:
+            case TypeKind.U8:
+            case TypeKind.I16:
+            case TypeKind.U16:
+            case TypeKind.I32:
+            case TypeKind.U32:
+            case TypeKind.I64:
+            case TypeKind.U64:
+            case TypeKind.NInt:
+            case TypeKind.NUInt:
+                ok = true;
+                break;
+            case TypeKind.Bool:
+            case TypeKind.Char:
+            case TypeKind.F32:
+            case TypeKind.F64:
+                ok = isVolatile;
+                break;
+            default:
+                break;
+        }
+        if (!ok) {
+            this.Diag.Error(DiagCodes.E2040,
+                qn + " does not support target type '" + this.Types.FormatType(lt, this.Symbols, this.Interner) + "'",
+                a0n.Span);
+            this.RecordType(callNodeId, this.Types.TypeError);
+            return this.Types.TypeError;
+        }
+        return retType;
+    }
 }

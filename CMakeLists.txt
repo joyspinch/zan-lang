@@ -3450,6 +3450,26 @@ add_test(NAME diag_zanc2_unassigned_out_param
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_zanc2_unassigned_out_param PROPERTIES TIMEOUT 60)
 
+# Atomic/Volatile intrinsics only take integer (Volatile: also bool/char/float/
+# double) targets; a class-typed target would be stored without a retain.
+foreach(_zc zanc zanc2)
+  if(_zc STREQUAL "zanc")
+    set(_atomic_diag_compiler $<TARGET_FILE:zanc>)
+    set(_atomic_diag_name diag_atomic_arc_target)
+  else()
+    set(_atomic_diag_compiler ${CMAKE_BINARY_DIR}/zanc2${_exe_ext})
+    set(_atomic_diag_name diag_zanc2_atomic_arc_target)
+  endif()
+  add_test(NAME ${_atomic_diag_name}
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${_atomic_diag_compiler}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/atomic_arc_target.zan
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_atomic_diag_name}${_exe_ext}
+      "-DEXPECT_REGEX=E2040.*Atomic.Exchange does not support target type .(Diag.)?Node."
+      -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+  set_tests_properties(${_atomic_diag_name} PROPERTIES TIMEOUT 60)
+endforeach()
+
 # Capturing a ref/out parameter is illegal in C#: the closure cannot extend a
 # caller-owned alias whose lifetime ends when the call returns.
 foreach(_mode ref out)
