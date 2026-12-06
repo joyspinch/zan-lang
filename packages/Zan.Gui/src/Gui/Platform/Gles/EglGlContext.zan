@@ -1,4 +1,4 @@
-#if ANDROID || OHOS
+#if ANDROID || OHOS || LINUX
 using System;
 using System.Collections.Generic;
 using Gui.Platform.Abstractions;
@@ -15,6 +15,9 @@ internal class EglPresentSlot {
 
 // Android / OpenHarmony 原生 EGL + OpenGL ES 3.0/2.0 上下文与窗口直显实现。
 internal class EglGlContext : IGlContextPlatform {
+    // 非 0 = 桌面 Linux 的 Wayland 后端：EGL 显示取自这个 wl_display（窗口句柄是 wl_egl_window*），
+    // 交换间隔 0——节拍由 wl_surface.frame 帧回调驱动，eglSwapBuffers 不再阻塞等合成器。
+    internal static nint NativeDisplay;
     private const int EglTrue = 1;
     private const int EglDraw = 0x3059;
     private const int EglRead = 0x305A;
@@ -118,7 +121,18 @@ internal class EglGlContext : IGlContextPlatform {
         }
 
         // 2. 独立初始化 EGL 离屏上下文（兼容窗口直显）。
-        this.display = NativeMemory.Invoke<nint>(this.fnEglGetDisplay, (nint)0);
+        if (EglGlContext.NativeDisplay != (nint)0) {
+            nint getPlatformDisplay = Interop.Symbol(this.eglLib, "eglGetPlatformDisplay");
+            if (getPlatformDisplay != (nint)0) {
+                this.display = NativeMemory.Invoke<nint>(getPlatformDisplay, 0x31D8 /* EGL_PLATFORM_WAYLAND_KHR */,
+                    EglGlContext.NativeDisplay, (nint)0);
+            }
+            if (this.display == (nint)0) {
+                this.display = NativeMemory.Invoke<nint>(this.fnEglGetDisplay, EglGlContext.NativeDisplay);
+            }
+        } else {
+            this.display = NativeMemory.Invoke<nint>(this.fnEglGetDisplay, (nint)0);
+        }
         if (this.display == (nint)0 ||
             NativeMemory.Invoke<int>(this.fnEglInitialize, this.display, (nint)0, (nint)0) == 0) {
             this.DestroyContext();
@@ -140,7 +154,18 @@ internal class EglGlContext : IGlContextPlatform {
                 EglRedSize, 8, EglGreenSize, 8, EglBlueSize, 8, EglAlphaSize, 8,
                 EglNone
             };
-            bool chosen = this.TryChooseConfig(cfgEs3Win, cfgBox, out numCfg);
+            bool chosen = false;
+            if (EglGlContext.NativeDisplay != (nint)0) {
+                // Wayland：只要窗口配置（Mesa 的 Wayland 平台不一定给 pbuffer），离屏时用无表面上下文。
+                int[] cfgEs3WinOnly = new int[] {
+                    EglSurfaceType, EglWindowBit,
+                    EglRenderableType, EglOpenglEs3BitKhr,
+                    EglRedSize, 8, EglGreenSize, 8, EglBlueSize, 8, EglAlphaSize, 8,
+                    EglNone
+                };
+                chosen = this.TryChooseConfig(cfgEs3WinOnly, cfgBox, out numCfg);
+            }
+            if (!chosen) { chosen = this.TryChooseConfig(cfgEs3Win, cfgBox, out numCfg); }
             if (!chosen) {
                 int[] cfgEs2Win = new int[] {
                     EglSurfaceType, EglPbufferBit | EglWindowBit,
@@ -172,7 +197,7 @@ internal class EglGlContext : IGlContextPlatform {
         this.pbufferSurface = NativeMemory.Invoke<nint>(
             this.fnEglCreatePbufferSurface, this.display, this.config, (nint)pbufAttrs
         );
-        if (this.pbufferSurface == (nint)0) {
+        if (this.pbufferSurface == (nint)0 && EglGlContext.NativeDisplay == (nint)0) {
             this.DestroyContext();
             error = "eglCreatePbufferSurface failed.";
             return false;
@@ -217,7 +242,11 @@ internal class EglGlContext : IGlContextPlatform {
             return false;
         }
         nint target = this.currentSurface != (nint)0 ? this.currentSurface : this.pbufferSurface;
-        if (target == (nint)0) { return false; }
+        if (target == (nint)0) {
+            // Wayland 无 pbuffer：EGL_KHR_surfaceless_context（Mesa 恒有）。
+            return EglGlContext.NativeDisplay != (nint)0
+                && NativeMemory.Invoke<int>(this.fnEglMakeCurrent, this.display, (nint)0, (nint)0, this.context) == EglTrue;
+        }
 
         if (this.fnEglGetCurrentContext != (nint)0 && this.fnEglGetCurrentSurface != (nint)0) {
             nint curCtx = NativeMemory.Invoke<nint>(this.fnEglGetCurrentContext);
@@ -322,7 +351,7 @@ internal class EglGlContext : IGlContextPlatform {
             // 帧由 vsync 节拍驱动（Android AChoreographer / OHOS OH_NativeVSync）：交换间隔 1，
             // 不撕裂也不空转（90/120 Hz 跟随面板）；OHOS 不再依赖驱动默认值。
             if (this.fnEglSwapInterval != (nint)0) {
-                NativeMemory.Invoke<int>(this.fnEglSwapInterval, this.display, 1);
+                NativeMemory.Invoke<int>(this.fnEglSwapInterval, this.display, EglGlContext.NativeDisplay != (nint)0 ? 0 : 1);
             }
         }
         return true;
