@@ -1121,3 +1121,13 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **修法**：插值洞与拼接链一致，`partVal >= 0` 时取 `curFunc.Locals[partVal].TypeId`。顺带 `{buf.At(1):D4}` 这类 `ref int` 带格式的洞也走数值格式化分支。
 - **教训**：降低后再定型时以降出的局部类型为准，不要用 AST 节点类型——`ref T` 返回、ref 局部的节点类型带 `ref`，值已经解引用；“兜底 cast + 记为自有临时”遇到借用值就是多一次 release。
 - `case_interp_ref_return_hole`（`-O1 --check-leaks --arc-guard`，`EXPECT_RC=0` 让 stderr 参与比对）守住。
+
+## 第 22 轮：List 读循环追平 Stage0——不检查的取元素、索引器可内联、新对象可解引用（2026-12-05）
+
+- **剖面**：读阶段 100ms（Stage0 9ms，已向量化）。每次 `l[i]` 都要读 count、读 items、读数组头长度、比两次、读待决异常；LLVM 不能把这些读外提，因为每次检查都有条件出口，且对象指针没有可解引用信息。
+- **`ZanCoreRt.ArrAt<T>(T[], int)`**（`IntrinsicKind.CoreRtArrAt`）：不带空/越界检查的取元素，只给前奏用，前提是调用方自身不变量已保证下标合法——List 的 `count <= items.Length` 且 items 非空（所有写 items/count 的路径都核过）。返回值同任何调用结果一样是 +1，ARC 元素由 codegen `EmitArcRetain`。getter 改成 `if ((uint)i >= (uint)count) throw ...; return ArrAt(items, i)`，只剩一次与循环条件相同的比较，LLVM 折掉后循环向量化。setter 仍走带检查的写（要放旧值）。
+- **内建调用的实参也会 retain/release**：`ArrAt(this.items, i)` 的数组实参每次被 retain/release 一对（原子），读循环退到 750ms。`ArcNeutralCallPass.CallIsReleaseFree` 把 `CoreRtArrAt` 认作不会释放；注意前奏调用走 `DirectFuncId`，要经 `mod.Funcs[fid].SymId` 解析内建种类，只看 `inst.SymId` 会漏。
+- **getter 不被内联**：list 作参数时 getter 没被内联（160ms）——内联开销算的是整个抛出块（构造异常、字段赋值、字符串 retain/release）。把异常**构造**挪进 `[NoInline] static IndexOutOfRangeException IndexError()`，`throw` 留在 getter：getter 变小可内联，抛出点的 PendingExc 写仍可见。反例：把整个 `throw` 挪进 NoInline 帮手函数——调用方看不到帮手一定会抛，抛出边又汇回循环（本地 list 从 9ms 退到 90ms）；试过在调用后加 `llvm.assume(pending != null)`，但 InstCombine 在被调方内联前就把它化成 load 的 `!nonnull` 并删掉，调用方拿不到，已撤回。
+- **`zan_arc_alloc` 调用点标 `nonnull dereferenceable(payload)`**（`AddValueAttr(call, 0, ..., onCall: true)`）：运行时 OOM 时 panic 不返回空、交回 payload 字节，新对象的字段读可越过条件出口外提。`zan_eh_tls_get` 的返回属性改用同一个 `AddValueAttr`（删掉上一轮重复的 `AddReturnAttrValue`）。
+- **效果**：读阶段 本地 100→10ms、参数 163→9ms、字段 162→28ms（Stage0 9/10/70ms）；list 基准 0.178→0.097s（C++ 0.076s）。剩余是 Add 阶段（约 40ms 对 27ms）。其余基准无回退。
+- `case_list_growth_parity` 增补：string 列表经参数/字段读、越界经工厂函数抛出可捕获。

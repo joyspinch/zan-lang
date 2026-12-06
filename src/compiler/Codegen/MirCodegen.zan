@@ -2093,6 +2093,10 @@ public partial class MirCodegen {
         args[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)siteId, false);
         args[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
         nint ptr = this.builder.BuildCall2(fnTy, fnVal, args, "newobj");
+        // zan_arc_alloc panics instead of returning null and hands back payloadSize zeroed bytes;
+        // telling LLVM lets it hoist this object's field reads out of loops with early exits.
+        this.mod.AddValueAttr(ptr, 0U, "nonnull", 0UL, true);
+        if (payloadSize > 0) { this.mod.AddValueAttr(ptr, 0U, "dereferenceable", (ulong)payloadSize, true); }
         if (vtableGlob != 0) {
             this.builder.BuildStore(vtableGlob, ptr);
         }
@@ -2607,6 +2611,28 @@ public partial class MirCodegen {
             }
             if (dstLocal >= 0) {
                 this.StoreLocalRaw(dstLocal, h64, this.mir.Types.TypeU64);
+            }
+            return;
+        }
+
+        if (kind == IntrinsicKind.CoreRtArrAt && argLen >= 2) {
+            // ArrAt<T>(T[] a, int i): element read with no null/bounds check, for prelude code
+            // whose own invariants already guarantee 0 <= i < a.Length (List<T>: count <= items.Length).
+            // Like any call result the value is owned, so ARC elements are retained.
+            int arrLocal = this.curFunc.ArgPool[argStart];
+            int idxLocal = this.curFunc.ArgPool[argStart + 1];
+            SemaType arrTi = this.mir.Types.GetType(this.curFunc.Locals[arrLocal].TypeId);
+            if (arrTi.Kind == TypeKind.Array && arrTi.ElemTypeId > 0 && dstLocal >= 0) {
+                int elemTid = arrTi.ElemTypeId;
+                nint elemTy = this.mapper.MapType(elemTid);
+                nint[] idxs = new nint[1];
+                idxs[0] = this.CoerceValue(this.LoadLocal(idxLocal), this.curFunc.Locals[idxLocal].TypeId, this.mir.Types.TypeI64);
+                nint ePtr = this.builder.BuildInBoundsGep2(elemTy, this.LoadLocal(arrLocal), idxs, "arr.at.p");
+                nint val = this.builder.BuildLoad2(elemTy, ePtr, "arr.at");
+                if (this.tbaa != null) { this.tbaa.Attach(this.builder, val, elemTid); }
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                this.StoreLocalRaw(dstLocal, this.CoerceValue(val, elemTid, dstTid), dstTid);
+                this.EmitArcRetain(dstLocal);
             }
             return;
         }
