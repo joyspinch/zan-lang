@@ -1396,6 +1396,18 @@ set(_zanc2_rt_dir "${CMAKE_BINARY_DIR}/zanc2_rt")
 
 set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
 
+set(ZAN_BOOTSTRAP_SEED "" CACHE FILEPATH "Host pure-Zan compiler from a previous SDK, used to build zanc2")
+option(ZAN_CTEST_STAGE2_CONFORMANCE "Compile positive CTest conformance cases with Stage2" OFF)
+set(_conformance_compiler $<TARGET_FILE:zanc>)
+set(_conformance_suffix "")
+set(_stage2_conformance OFF)
+if(ZAN_BOOTSTRAP_SEED OR ZAN_CTEST_STAGE2_CONFORMANCE)
+  set(_stage2_conformance ON)
+  set(_conformance_compiler "${_zanc2_stage2_exe}")
+  # Keep cached executables and determinism results specific to the compiler.
+  set(_conformance_suffix "_stage2")
+endif()
+
 add_custom_target(runtime_test_bins)
 function(zan_add_runtime_test name target)
     add_test(NAME ${name} COMMAND ${target} ${ARGN})
@@ -4765,11 +4777,12 @@ set(_gui_driver_tail "")
 # 下整片空白。文字后再做一次 GPU 绘制并回读，CPU/GPU 两种后端都要见字。
 add_test(NAME conformance_gui_text_gpu_backend
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_conformance_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/text_gpu_backend_test.zan
     "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_text_gpu_backend.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_text_gpu_backend${_exe_ext}
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_text_gpu_backend${_conformance_suffix}${_exe_ext}
+    -DSTDLIB_STAMP=${_stdlib_stamp}
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_text_gpu_backend PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
@@ -4853,11 +4866,12 @@ set_tests_properties(conformance_gui_render_perf_caches PROPERTIES
 # 四角圆角/路径裁剪/九宫格 + GPOS 字距 + 真粗体；GPU 后端整幅与 CPU 逐像素一致。
 add_test(NAME conformance_gui_vector_draw
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_conformance_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/vector_draw_test.zan
     "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_vector_draw.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_vector_draw${_exe_ext}
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_vector_draw${_conformance_suffix}${_exe_ext}
+    -DSTDLIB_STAMP=${_stdlib_stamp}
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_vector_draw PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
@@ -5158,18 +5172,11 @@ if(TARGET zanrt_timer)
   set_tests_properties(case_arc_deferred_stack PROPERTIES TIMEOUT 90 LABELS "standard;arc")
 endif()
 
-set(ZAN_BOOTSTRAP_SEED "" CACHE FILEPATH "Host pure-Zan compiler from a previous SDK, used to build zanc2")
-option(ZAN_CTEST_STAGE2_CONFORMANCE "Compile positive CTest conformance cases with Stage2" OFF)
-set(_conformance_compiler $<TARGET_FILE:zanc>)
-set(_conformance_suffix "")
-set(_stage2_conformance OFF)
-if(ZAN_BOOTSTRAP_SEED OR ZAN_CTEST_STAGE2_CONFORMANCE)
-  set(_stage2_conformance ON)
-  set(_conformance_compiler "${_zanc2_stage2_exe}")
-  # Keep cached executables and determinism results specific to the compiler.
-  set(_conformance_suffix "_stage2")
-endif()
 set(_stage2_smoke_cases case_async_cancel case_generic_constraints)
+# These GUI cases also use the conformance compiler selection above.
+list(APPEND _stage2_conformance_tests
+  conformance_gui_vector_draw conformance_gui_text_gpu_backend
+  conformance_gui_chart_calendar conformance_gui_strongfor)
 foreach(_src ${_conf_srcs})
   get_filename_component(_name ${_src} NAME_WE)
   # arc_net_publish has a hand-written harness (run_arcnet.cmake: --publish
@@ -6721,11 +6728,12 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # 故 WORKDIR 给源树根、argv[0] 给 options 目录（用例内支持两种调用）。
   add_test(NAME conformance_gui_chart_calendar
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_conformance_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/chart_calendar_test.zan
       "-DZANC_ARGS=--auto-stdlib;-g;--strict-runtime;--check-leaks;--arc-guard${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_chart_calendar.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_chart_calendar${_exe_ext}
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_chart_calendar${_conformance_suffix}${_exe_ext}
+      -DSTDLIB_STAMP=${_stdlib_stamp}
       -DRUN_ARGS=${CMAKE_SOURCE_DIR}/examples/gui_charts/options
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
@@ -7198,11 +7206,11 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
 
   add_test(NAME conformance_gui_strongfor
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_conformance_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/strongfor_test.zan
       "-DZANC_ARGS=--embed;tests/gui/strongfor_test.html;--auto-stdlib${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_strongfor.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_strongfor${_exe_ext}
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_strongfor${_conformance_suffix}${_exe_ext}
       -DSTDLIB_STAMP=${_stdlib_stamp}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
