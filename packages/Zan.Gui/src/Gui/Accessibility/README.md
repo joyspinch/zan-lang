@@ -2,17 +2,30 @@
 
 App 控件树 → 平台无关的无障碍树（`AccessibilityTree`），再由各平台桥（`IPlatformAccessibility`）暴露给系统辅助技术。
 
+**默认开启、按需激活**：不用写任何代码。macOS 上 `App.Show()` 把窗口登记给平台桥（只装内容视图的查询入口），
+辅助技术（VoiceOver、辅助功能检查器、System Events）第一次查询这个窗口时才建树；从不被查询的进程没有树、不开销。
+
 ```zan
-using Gui.Accessibility;
-Accessibility ax = Accessibility.Attach(app, "设置");   // 显式开启；离屏 App 只有树，没有平台桥
-button.a11yLabel = "保存";                              // 覆盖默认名称
-decor.a11yRole = "none";                                // 连同子树隐藏
+app.AccessibilityEnabled = false;   // 整个 App 不暴露（Show 之前设置）
+decor.a11yRole = "none";            // 连同子树隐藏
+button.a11yLabel = "保存";           // 覆盖默认名称
+Accessibility.Attach(app, "设置");    // 显式建树（测试/自动化；离屏 App 只有树没有平台桥）
 ```
+
+### 分层（为什么这样接）
+
+- 平台层 `Gui.Platform.Abstractions`：`IAccessibilitySource`（数据源）、`IPlatformAccessibility`（桥：`AxAttach` / `AxOffer`）、
+  `IAccessibilityActivator`（首次查询时取数据源）。平台层不认识 App 与控件。
+- 核心 `App` 实现 `IAccessibilityActivator`：`Show` 时 `PlatformAccessibility.Offer(window, this)`；被激活时沿控件树问
+  `Control.AccessibilitySourceHint(app)`，第一个非空者胜出。核心不 `using Gui.Accessibility`（规则 18、分层棘轮）。
+- 标准控件（Widgets：Button、Label、InteractiveControl、TextInputBase、Tabs、RowListBase）覆写这个提名，返回
+  `AccessibilityTree.Activate(app)`——用到标准控件的程序自然带上无障碍树；完全自定义控件的程序不链接它。
+  与键位表的 `Control.KeyRouterHint` 同一模式。
 
 ## 模型
 
 - **拉模型**：平台桥只持有整数节点 id，属性一律经 `IAccessibilitySource`（`AxRole/AxName/AxValue/AxStates/AxBounds/AxPerform/AxSetValue/AxFocus/AxHitTest`）现查；树是有效期 100 ms 的快照，动作执行后标脏。
-- **角色**：window、group、button、text、textfield、textarea、checkbox、list、listitem、tabgroup、tab（字符串，见 `AccessibilityRole`）；状态是位集（focusable/focused/disabled/checked/mixed/selected/checkable/readonly/protected/…）；动作：press、focus、select。
+- **角色**：window、group、button、text、textfield、textarea、checkbox、switch、radiogroup、radio、slider、combobox、list、listitem、tabgroup、tab（字符串，见 `AccessibilityRole`）；状态是位集（focusable/focused/disabled/checked/mixed/selected/checkable/readonly/protected/…）；动作：press、focus、select、increment、decrement。输入类控件没有自身名称时取表单里紧挨在前的标签（等价 `<label for>`）。
 - **id 稳定性**：控件节点用 `Control.AccessibilityId()`（惰性分配、终身不变）；页签与列表行用 (宿主, 序号) 虚拟 id——页签头随 `Select` 重建、行控件会被虚拟化回收，id 不能跟控件走。
 - **变更通知**：`Accessibility` 是 App 循环参与者，仅在 `AxClientActive()`（有辅助技术在查询）时比对焦点 / 焦点值 / 结构签名，经 `AxNotify(kind, id)` 推送（1 焦点、2 值、3 结构、4 选中、5 名称）。
 - 列表只暴露可见行（滚动后随快照刷新）。

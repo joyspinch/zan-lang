@@ -5923,6 +5923,19 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DWORKDIR=${CMAKE_SOURCE_DIR}
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(case_gui_mac_accessibility PROPERTIES TIMEOUT 120)
+    # 默认开启的无障碍从进程外核对：子进程 osascript 经 System Events 列出标准控件表单的角色/名称/值并执行动作
+    # （需要运行 ctest 的终端有“辅助功能”与“自动化 → System Events”权限）。
+    add_test(NAME case_gui_mac_accessibility_external
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_accessibility_external_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_accessibility_external_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_accessibility_external${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_accessibility_external PROPERTIES TIMEOUT 180)
     # macOS 默认字体缺中日韩字形时经 TrueType 回退链补齐。
     add_test(NAME case_gui_mac_cjk_fallback
       COMMAND ${CMAKE_COMMAND}
