@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using Gui;
 using Gui.Backend;
+using Gui.Keymap;
+using Gui.Core.Input;
 namespace Gui.Widget;
 
 // Input / TextArea 共享文本编辑基类：统一文本缓冲、绑定同步、选区/光标、
@@ -219,6 +221,12 @@ public class TextInputBase : Control {
     protected virtual void AfterRoutedKey(App app) { }
 
     protected bool HandleKeyEvent(App app, int kind, int code, int mods) {
+        return this.HandleKeyEvent(app, kind, code, mods, null);
+    }
+
+    // action 非空：键位表已把这次按键解析为编辑动作（经 OnKeyAction 进来）；
+    // 为空的 KeyDown：没经过 App 键盘路由器的（合成/直接投递）按键位表就地解析单键，经过了的只剩控件专有按键。
+    protected bool HandleKeyEvent(App app, int kind, int code, int mods, string action) {
         int intercepted = this.InterceptKeyEvent(app, kind, code, mods);
         if (intercepted != 0) { return intercepted > 0; }
         this.PushBuf();
@@ -246,13 +254,15 @@ public class TextInputBase : Control {
                 return true;
             }
         } else if (kind == 4) {
-            bool changed = false;
-            if (editBuf.HandleCommonKeyDown(code, mods, this.IsEditReadOnly(), this.IsSingleLineInput(),
-                    MaxLen, CountGraphemes, this.WrapFilter(), out changed)) {
-                this.PullBuf();
-                if (changed) { this.Edited(); }
-                app.RequestRedraw();
-                return true;
+            string act = action;
+            if (act == null && !app.KeymapConsultedKey(code)) {
+                IKeyRouter router = app.KeyRouter();
+                act = TextActions.Resolve(router is KeyDispatcher ? ((KeyDispatcher)router).Keymap : null,
+                    code, mods, this, app.KeyboardInputRoot());
+            }
+            if (act != null) {
+                if (this.ExecuteEditAction(app, act)) { return true; }
+                if (action != null) { return false; }
             }
             return this.HandleSpecialKeyDown(app, code, mods);
         }
@@ -269,6 +279,47 @@ public class TextInputBase : Control {
         if (!this.BeforeRoutedKey(app)) { return; }
         this.SyncBinding();
         if (this.HandleKeyEvent(app, kind, e.keyCode, e.modifiers)) { e.Handle(); }
+        this.AfterRoutedKey(app);
+    }
+
+    // 执行编辑动作。多行控件的行首/行尾交给 HandleSpecialKeyDown（按显示行），全文首尾直接定位。
+    protected bool ExecuteEditAction(App app, string act) {
+        if (!this.IsSingleLineInput()) {
+            bool sel = act == "text.SelectToLineStart" || act == "text.SelectToLineEnd";
+            if (sel || act == "text.MoveLineStart" || act == "text.MoveLineEnd") {
+                bool start = act == "text.MoveLineStart" || act == "text.SelectToLineStart";
+                return this.HandleSpecialKeyDown(app, start ? 36 : 35, sel ? 2 : 0);
+            }
+        }
+        bool changed = false;
+        if (!editBuf.ExecuteAction(act, this.IsEditReadOnly(), MaxLen, CountGraphemes, this.WrapFilter(), out changed)) {
+            return false;
+        }
+        this.PullBuf();
+        if (changed) { this.Edited(); }
+        app.RequestRedraw();
+        return true;
+    }
+
+    // 键上下文：用户设置的上下文 + "TextInput"（多行 "multiline"、只读 "readonly"）。
+    public override string EffectiveKeyContext() {
+        string own = this.KeyContext;
+        string ctx = own != null && own.Length > 0 ? own + " TextInput" : "TextInput";
+        if (!this.IsSingleLineInput()) { ctx = ctx + " multiline"; }
+        if (this.IsEditReadOnly()) { ctx = ctx + " readonly"; }
+        return ctx;
+    }
+    public override IKeyRouter KeyRouterHint(App app) { return KeyDispatcher.For(app); }
+    // 键位表分发来的 text.* 动作：走与原始按键相同的门（禁用/阻塞/焦点/拦截/前后钩子）。
+    public override void OnKeyAction(KeyActionArgs e) {
+        if (e.Handled || !e.Name.StartsWith("text.") || this.IsDisabled() || this.IsKeyInputBlocked()) { return; }
+        App app = e.App != null ? e.App : this.FindApp();
+        if (app == null || !this.IsFocused(app)) { return; }
+        if (liveApp != app) { lastKeyNamedSeq = 0; }
+        liveApp = app;
+        if (!this.BeforeRoutedKey(app)) { e.Handle(); return; }
+        this.SyncBinding();
+        if (this.HandleKeyEvent(app, 4, e.KeyCode, e.Modifiers, e.Name)) { e.Handle(); }
         this.AfterRoutedKey(app);
     }
 

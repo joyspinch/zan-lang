@@ -1,0 +1,219 @@
+using System;
+using System.Collections.Generic;
+using Gui;
+using Gui.Backend;
+using Gui.Core.Input;
+namespace Gui.Keymap;
+
+// 键盘路由器：键位表匹配（含多键和弦与超时）+ 沿焦点链分发动作（先捕获后冒泡，最后是全局处理者）。
+// 用法：KeyDispatcher kd = KeyDispatcher.For(app); kd.Keymap.Add("mod-s", "app.Save", "");
+//       kd.OnGlobalAction("app.Save", Save); 或 control.OnAction("app.Save", handler)。
+// 文本控件获得焦点即自动为所在 App 装上带默认文本键位的分发器。
+public class KeyDispatcher : IKeyRouter, AppLoopParticipant, AppLoopOwner {
+    public Keymap Keymap;
+    // 和弦等待后续按键的时限（毫秒），超时后若前缀本身也有完整键位则按它执行。
+    public int ChordTimeoutMs;
+    List<KeyStroke> pending;
+    int pendingDeadline;
+    KeyBinding pendingFallback;
+    List<string> globalNames;
+    List<KeyActionHandler> globalHandlers;
+    weak App host;
+    weak AppLoopRegistration loopTicket; // 登记反向强持本对象，这里必须弱引用
+    public int DispatchCount;
+    public string LastAction;
+
+    public KeyDispatcher(Keymap keymap) {
+        this.Keymap = keymap != null ? keymap : new Keymap();
+        this.ChordTimeoutMs = 1000;
+        this.pending = new List<KeyStroke>();
+        this.pendingDeadline = 0 - 1;
+        this.pendingFallback = null;
+        this.globalNames = new List<string>();
+        this.globalHandlers = new List<KeyActionHandler>();
+        this.DispatchCount = 0;
+        this.LastAction = "";
+    }
+    // App 的分发器（没有就装一个带默认文本键位的）。
+    public static KeyDispatcher For(App app) {
+        if (app == null) { return null; }
+        IKeyRouter r = app.KeyRouter();
+        if (r != null && r is KeyDispatcher) { return (KeyDispatcher)r; }
+        Keymap km = new Keymap();
+        TextActions.AddDefaults(km);
+        KeyDispatcher d = new KeyDispatcher(km);
+        d.Install(app);
+        return d;
+    }
+    public void Install(App app) {
+        this.host = app;
+        app.UseKeyRouter(this);
+    }
+    public void OnGlobalAction(string action, KeyActionHandler handler) {
+        if (action == null || handler == null) { return; }
+        this.globalNames.Add(action);
+        this.globalHandlers.Add(handler);
+    }
+    public void OnGlobalAction(KeyActionDef action, KeyActionHandler handler) {
+        if (action != null) { this.OnGlobalAction(action.Name, handler); }
+    }
+    public bool HasPending() { return this.pending.Count > 0; }
+    public string PendingKeystrokes() {
+        string s = "";
+        for (int i = 0; i < this.pending.Count; i = i + 1) {
+            if (i > 0) { s = s + " "; }
+            s = s + this.pending[i].Format();
+        }
+        return s;
+    }
+    public void ClearPending() {
+        this.pending.Clear();
+        this.pendingDeadline = 0 - 1;
+        this.pendingFallback = null;
+    }
+
+    // 焦点链（根 → 焦点）；无焦点时只有输入根。
+    public static List<Control> FocusPath(Control focused, Control inputRoot) {
+        List<Control> up = new List<Control>();
+        Control c = focused != null ? focused : inputRoot;
+        while (c != null) {
+            up.Add(c);
+            if (c == inputRoot) { break; }
+            c = c.Parent();
+        }
+        List<Control> path = new List<Control>();
+        for (int i = up.Count - 1; i >= 0; i = i - 1) { path.Add(up[i]); }
+        return path;
+    }
+    public static List<KeyContext> ContextStack(List<Control> path) {
+        List<KeyContext> stack = new List<KeyContext>();
+        for (int i = 0; i < path.Count; i = i + 1) {
+            string text = path[i].EffectiveKeyContext();
+            if (text == null || text.Length == 0) { continue; }
+            KeyContext ctx = KeyContext.Parse(text);
+            if (!ctx.IsEmpty()) { stack.Add(ctx); }
+        }
+        return stack;
+    }
+
+    public bool RouteKeyDown(App app, Control focused, Control inputRoot, int keyCode, int mods) {
+        if (KeyStroke.IsModifierKey(keyCode) || keyCode <= 0) { return false; }
+        this.EnsureLoop(app);
+        int now = Window.GetTickMs();
+        List<Control> path = KeyDispatcher.FocusPath(focused, inputRoot);
+        List<KeyContext> stack = KeyDispatcher.ContextStack(path);
+        KeyStroke ks = KeyStroke.FromEvent(keyCode, mods, this.Keymap.Apple);
+        if (this.pending.Count > 0 && this.pendingDeadline >= 0 && now >= this.pendingDeadline) {
+            this.FlushPending(app, path);
+        }
+        if (this.pending.Count > 0) {
+            List<KeyStroke> chord = new List<KeyStroke>();
+            chord.AddRange(this.pending);
+            chord.Add(ks);
+            KeyMatchResult cr = KeyMatcher.Match(this.Keymap, chord, stack);
+            if (cr.Pending) {
+                this.pending.Add(ks);
+                this.pendingFallback = cr.Complete != null && !cr.Complete.IsUnbind() ? cr.Complete : null;
+                this.pendingDeadline = now + this.ChordTimeoutMs;
+                this.RescheduleLoop();
+                return true;
+            }
+            if (cr.Complete != null) {
+                this.ClearPending();
+                if (cr.Complete.IsUnbind()) { return true; }
+                this.Dispatch(app, path, cr.Complete, keyCode, mods);
+                return true;
+            }
+            // 和弦断了：前缀若本身有完整键位先执行它，再把这一键当作新输入。
+            KeyBinding fb = this.pendingFallback;
+            this.ClearPending();
+            if (fb != null) { this.Dispatch(app, path, fb, 0, 0); }
+        }
+        List<KeyStroke> single = new List<KeyStroke>();
+        single.Add(ks);
+        KeyMatchResult r = KeyMatcher.Match(this.Keymap, single, stack);
+        if (r.Pending) {
+            this.pending.Add(ks);
+            this.pendingFallback = r.Complete != null && !r.Complete.IsUnbind() ? r.Complete : null;
+            this.pendingDeadline = now + this.ChordTimeoutMs;
+            this.RescheduleLoop();
+            return true;
+        }
+        if (r.Complete == null || r.Complete.IsUnbind()) { return false; }
+        return this.Dispatch(app, path, r.Complete, keyCode, mods);
+    }
+
+    bool Dispatch(App app, List<Control> path, KeyBinding b, int keyCode, int mods) {
+        KeyActionArgs e = new KeyActionArgs(b.Action, b.ArgsJson);
+        e.KeyCode = keyCode;
+        e.Modifiers = mods;
+        return this.DispatchAlong(app, path, e);
+    }
+    // 程序化分发（菜单、命令面板）：沿当前焦点链执行动作，返回是否有处理者接住。
+    public bool DispatchAction(App app, string action, string argsJson) {
+        if (app == null) { app = this.host; }
+        if (app == null) { return false; }
+        List<Control> path = KeyDispatcher.FocusPath(app.FocusedControl(), app.KeyboardInputRoot());
+        return this.DispatchAlong(app, path, new KeyActionArgs(action, argsJson));
+    }
+    bool DispatchAlong(App app, List<Control> path, KeyActionArgs e) {
+        e.App = app;
+        e.Target = path.Count > 0 ? path[path.Count - 1] : null;
+        this.DispatchCount = this.DispatchCount + 1;
+        this.LastAction = e.Name;
+        for (int i = 0; i < path.Count; i = i + 1) {
+            path[i].InvokeKeyAction(e, true);
+            if (e.Handled) { return true; }
+        }
+        for (int i = path.Count - 1; i >= 0; i = i - 1) {
+            path[i].InvokeKeyAction(e, false);
+            if (e.Handled) { return true; }
+        }
+        for (int i = 0; i < this.globalNames.Count; i = i + 1) {
+            if (this.globalNames[i] != e.Name) { continue; }
+            e.Current = null;
+            e.CapturePhase = false;
+            e.Handled = true;
+            this.globalHandlers[i](null, e);
+            if (e.Handled) { return true; }
+        }
+        return false;
+    }
+    void FlushPending(App app, List<Control> path) {
+        KeyBinding fb = this.pendingFallback;
+        this.ClearPending();
+        if (fb != null && app != null) {
+            this.Dispatch(app, path, fb, 0, 0);
+            app.RequestRedraw();
+        }
+    }
+
+    // 菜单显示：动作在当前焦点上下文下的快捷键文本（平台写法），无则 ""。
+    public string ShortcutFor(string action) {
+        App app = this.host;
+        List<KeyContext> stack = null;
+        if (app != null) {
+            stack = KeyDispatcher.ContextStack(KeyDispatcher.FocusPath(app.FocusedControl(), app.KeyboardInputRoot()));
+        }
+        KeyBinding b = this.Keymap.BindingFor(action, stack);
+        return b != null ? b.Display(this.Keymap.Apple) : "";
+    }
+
+    void EnsureLoop(App app) {
+        if (app == null) { return; }
+        if (this.host == null) { this.host = app; }
+        if (this.loopTicket != null && this.loopTicket.active) { return; }
+        try { this.loopTicket = app.RegisterLoopParticipant(this, this); }
+        catch (Exception) { this.loopTicket = null; }
+    }
+    void RescheduleLoop() {
+        if (this.loopTicket != null) { this.loopTicket.Reschedule(); }
+    }
+    public void Tick(App app, int now) {
+        if (this.pending.Count == 0 || this.pendingDeadline < 0 || now < this.pendingDeadline) { return; }
+        App a = app != null ? app : this.host;
+        if (a == null) { this.ClearPending(); return; }
+        this.FlushPending(a, KeyDispatcher.FocusPath(a.FocusedControl(), a.KeyboardInputRoot()));
+    }
+    public int NextDeadline() { return this.pending.Count > 0 ? this.pendingDeadline : 0 - 1; }
+}

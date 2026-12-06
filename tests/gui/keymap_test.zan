@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Generic;
+using Gui;
+using Gui.Widget;
+using Gui.Keymap;
+using Gui.Core.Input;
+
+// 键位表与动作分发（Gui.Keymap）：按键解析与平台主修饰键、上下文谓词、优先级（深度/后加者胜/解绑）、
+// 多键和弦与超时回落、沿焦点链先捕获后冒泡的动作分发与全局处理者、文本控件的标准编辑快捷键经键位表执行、
+// 用户键位覆盖/解绑默认文本键位、JSON 键位文件加载与错误报告。离屏 App，确定性。
+class KeymapTest {
+    static int fails;
+    static List<string> log;
+    static App app;
+    static Column root;
+    static Input input;
+
+    static void Check(string what, bool ok) {
+        if (ok) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what);
+    }
+    static void Eq(string what, string got, string want) {
+        if (got == want) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what + ": got '" + got + "' want '" + want + "'");
+    }
+    static string Fmt(string text, bool apple) {
+        KeyStroke k = KeyStroke.Parse(text, apple);
+        return k != null ? k.Format() : "<null>";
+    }
+    static List<KeyContext> Stack(string a, string b, string c) {
+        List<KeyContext> s = new List<KeyContext>();
+        if (a != "") { s.Add(KeyContext.Parse(a)); }
+        if (b != "") { s.Add(KeyContext.Parse(b)); }
+        if (c != "") { s.Add(KeyContext.Parse(c)); }
+        return s;
+    }
+    static bool Pred(string p, List<KeyContext> s) {
+        KeyContextPredicate k = KeyContextPredicate.Parse(p);
+        if (k == null) { return false; }
+        return k.Eval(s, s.Count - 1);
+    }
+    static List<KeyStroke> Seq(string text, bool apple) { return Keymap.ParseSequence(text, apple); }
+    static string MatchName(Keymap km, string keys, List<KeyContext> s) {
+        KeyMatchResult r = KeyMatcher.Match(km, Seq(keys, km.Apple), s);
+        string name = r.Complete == null ? "-" : (r.Complete.IsUnbind() ? "<unbind>" : r.Complete.Action);
+        return name + (r.Pending ? "+pending" : "");
+    }
+
+    static void Parsing() {
+        Eq("parse cmd-shift-p", Fmt("cmd-shift-p", true), "shift-cmd-p");
+        Eq("parse plus separator", Fmt("Ctrl+Alt+Delete", false), "ctrl-alt-delete");
+        Eq("mod is cmd on apple", Fmt("mod-a", true), "cmd-a");
+        Eq("mod is ctrl elsewhere", Fmt("mod-a", false), "ctrl-a");
+        Eq("secondary alias", Fmt("secondary-shift-z", false), "ctrl-shift-z");
+        Eq("minus key", Fmt("ctrl--", false), "ctrl--");
+        Eq("plus key", Fmt("ctrl-+", false), "ctrl-=");
+        Eq("function key", Fmt("shift-f12", false), "shift-f12");
+        Eq("punctuation", Fmt("cmd-[", true), "cmd-[");
+        Eq("unknown modifier", Fmt("hyper-a", false), "<null>");
+        Eq("unknown key", Fmt("ctrl-nosuchkey", false), "<null>");
+        KeyStroke p = KeyStroke.Parse("cmd-shift-p", true);
+        Eq("display apple", p.Display(true), "⇧⌘P");
+        KeyStroke csl = KeyStroke.Parse("ctrl-shift-left", false);
+        Eq("display other", csl != null ? csl.Display(false) : "<null>", "Ctrl+Shift+Left");
+        Check("sequence parses chord", Seq("ctrl-k ctrl-c", false).Count == 2);
+        Check("bad sequence is null", Seq("ctrl-k bogus-x", false) == null);
+        // 宿主修饰位：Apple 上 Command 报 1|8、物理 Control 报 1|16，只有 bit0 的注入事件按 Command。
+        Check("apple command", KeyStroke.CanonicalMods(1 | 8, true) == KeyStroke.Meta);
+        Check("apple control", KeyStroke.CanonicalMods(1 | 16, true) == KeyStroke.Ctrl);
+        Check("apple both", KeyStroke.CanonicalMods(1 | 8 | 16 | 2, true) == (KeyStroke.Meta | KeyStroke.Ctrl | KeyStroke.Shift));
+        Check("apple legacy bit0", KeyStroke.CanonicalMods(1, true) == KeyStroke.Meta);
+        Check("other ctrl", KeyStroke.CanonicalMods(1 | 4, false) == (KeyStroke.Ctrl | KeyStroke.Alt));
+        Check("modifier keys ignored", KeyStroke.IsModifierKey(16) && KeyStroke.IsModifierKey(91) && !KeyStroke.IsModifierKey(65));
+    }
+
+    static void Predicates() {
+        List<KeyContext> s = Stack("Workspace", "Pane", "Editor mode=vim");
+        Check("ident", Pred("Editor", s));
+        Check("ident miss", !Pred("Terminal", s));
+        Check("and not", Pred("Editor && !readonly", s));
+        Check("eq", Pred("mode == vim", s));
+        Check("neq", !Pred("Editor && mode != vim", s));
+        Check("key presence", Pred("mode", s));
+        Check("or parens", Pred("Terminal || (Editor && !(mode == insert))", s));
+        Check("child immediate", Pred("Pane > Editor", s));
+        Check("child not grandparent", !Pred("Workspace > Editor", s));
+        Check("child chain", Pred("Workspace > Pane > Editor", s));
+        Check("bad predicate", KeyContextPredicate.Parse("Editor &&") == null);
+        Check("bad char", KeyContextPredicate.Parse("Editor & x") == null);
+        Check("unbalanced", KeyContextPredicate.Parse("(Editor") == null);
+    }
+
+    static void Precedence() {
+        Keymap km = new Keymap(false);
+        km.Add("ctrl-s", "app.Save", "");
+        km.Add("ctrl-s", "editor.Save", "Editor");
+        km.Add("ctrl-s", "ws.Save", "Workspace");
+        km.Add("ctrl-b", "ws.Toggle", "Workspace");
+        km.Add("ctrl-b", "ws.Toggle2", "Workspace");
+        km.Add("ctrl-k ctrl-c", "editor.Comment", "Editor");
+        km.Add("ctrl-k", "ws.K", "Workspace");
+        km.Add("ctrl-q", "app.Quit", "");
+        km.Unbind("ctrl-q", "Editor");
+        List<KeyContext> s = Stack("Workspace", "Editor", "");
+        Eq("deepest context wins", MatchName(km, "ctrl-s", s), "editor.Save");
+        Eq("no context matches at root", MatchName(km, "ctrl-s", Stack("", "", "")), "app.Save");
+        Eq("later wins at same depth", MatchName(km, "ctrl-b", s), "ws.Toggle2");
+        Eq("chord prefix pends over shallower single", MatchName(km, "ctrl-k", s), "ws.K+pending");
+        Eq("chord completes", MatchName(km, "ctrl-k ctrl-c", s), "editor.Comment");
+        Eq("chord prefix outside context", MatchName(km, "ctrl-k", Stack("Workspace", "", "")), "ws.K");
+        Eq("unbind shadows", MatchName(km, "ctrl-q", s), "<unbind>");
+        Eq("unbind only in its context", MatchName(km, "ctrl-q", Stack("Workspace", "", "")), "app.Quit");
+        Eq("unmatched", MatchName(km, "ctrl-j", s), "-");
+        Check("binding lookup for menus", km.BindingFor("app.Save", Stack("", "", "")) != null
+            && km.BindingFor("app.Save", s) == null);
+        KeyBinding cb = km.BindingFor("editor.Comment", s);
+        Eq("menu text", cb != null ? cb.Display(false) : "<null>", "Ctrl+K Ctrl+C");
+    }
+
+    static void JsonLoading() {
+        Keymap km = new Keymap(true);
+        string json = "[{\"context\": \"Editor\", \"bindings\": {\"mod-d\": \"editor.Dup\", \"cmd-k cmd-u\": [\"editor.Case\", {\"upper\": true}], \"cmd-x\": null}},"
+            + " {\"platform\": \"other\", \"bindings\": {\"ctrl-w\": \"app.Close\"}},"
+            + " {\"bindings\": {\"bogus-key\": \"x.Y\", \"cmd-e\": 5}},"
+            + " {\"context\": \"Editor &&\", \"bindings\": {\"cmd-r\": \"x.R\"}}]";
+        int added = km.AddJson(json);
+        Check("json added", added == 3);
+        Check("json errors reported", km.Errors.Count == 3);
+        Check("unknown actions warned", km.Warnings.Count == 0);
+        KeyActionDef.Define("editor.Dup", "Duplicate line");
+        Keymap km2 = new Keymap(true);
+        km2.AddJson("[{\"bindings\": {\"cmd-d\": \"editor.Dup\", \"cmd-g\": \"editor.Nope\"}}]");
+        Check("unknown action warning", km2.Warnings.Count == 1 && km2.Errors.Count == 0);
+        List<KeyContext> s = Stack("Editor", "", "");
+        Eq("json simple", MatchName(km, "cmd-d", s), "editor.Dup");
+        KeyMatchResult r = KeyMatcher.Match(km, Seq("cmd-k cmd-u", true), s);
+        Check("json args", r.Complete != null && r.Complete.ArgsJson.Contains("upper"));
+        Eq("json null unbinds", MatchName(km, "cmd-x", s), "<unbind>");
+        Eq("json platform filter", MatchName(km, "ctrl-w", s), "-");
+        Keymap bad = new Keymap(false);
+        bad.AddJson("{not json");
+        Check("json syntax error", bad.Errors.Count == 1);
+    }
+
+    // ---- App 级分发 ------------------------------------------------------
+    static void Paint() {
+        app.BeginOffscreenFrame();
+        root.RenderInside(app, new Rect(0, 0, 320, 120));
+        app.EndOffscreenFrame();
+    }
+    static void Key(int code, int mods) {
+        app.ProcessOffscreenInput(4, 0, 0, 0, code, mods, 0);
+        app.ProcessOffscreenInput(5, 0, 0, 0, code, mods, 0);
+        Paint();
+    }
+    static void Type(string s) {
+        for (int i = 0; i < s.Length; i = i + 1) {
+            app.ProcessOffscreenInput(6, 0, 0, 0, (int)s[i], 0, 0);
+        }
+        Paint();
+    }
+    static void OnWsUpper(Control sender, KeyActionArgs e) { log.Add("ws.Upper@" + sender.KeyContext); }
+    static void OnWsK(Control sender, KeyActionArgs e) { log.Add("ws.K"); }
+    static void OnCapture(Control sender, KeyActionArgs e) {
+        log.Add("capture:" + e.Name);
+        e.Propagate();
+    }
+    static void OnSave(Control sender, KeyActionArgs e) { log.Add("save:" + (sender == null ? "global" : "control")); }
+    static void OnBlockCopy(Control sender, KeyActionArgs e) { log.Add("blocked:" + e.Name); }
+    static string Log() {
+        string s = "";
+        for (int i = 0; i < log.Count; i = i + 1) { s = s + (i > 0 ? "," : "") + log[i]; }
+        log.Clear();
+        return s;
+    }
+
+    static void Dispatch() {
+        bool apple = KeyStroke.HostIsApple();
+        int mod = 1; // 主修饰键（Apple 上按 Command 理解）
+        int word = apple ? 4 : 1; // 按词移动：Option / Ctrl
+        app = App.CreateOffscreen("Keymap", 320, 120);
+        input = new Input();
+        root = new Column();
+        root.KeyContext = "Workspace";
+        root.Add(input);
+        app.SetRootControl(root);
+        Paint();
+        app.ProcessOffscreenInput(2, 100, 14, 0, 0, 0, 0);
+        Paint();
+        app.ProcessOffscreenInput(3, 100, 14, 0, 0, 0, 0);
+        Paint();
+        Check("input focused", input.IsFocused(app));
+        Check("no router before typing", app.KeyRouter() == null);
+        Type("hello world");
+        Eq("typed", input.GetText(), "hello world");
+        Key(word == 1 ? 37 : 37, word);
+        Check("text control installed the dispatcher", app.KeyRouter() != null);
+        KeyDispatcher kd = KeyDispatcher.For(app);
+        Check("same dispatcher", app.KeyRouter() == kd);
+        Eq("word-left went through keymap", kd.LastAction, "text.MoveWordLeft");
+        Type("X");
+        Eq("caret at word start", input.GetText(), "hello Xworld");
+        Key(65, mod);
+        Eq("select all via keymap", kd.LastAction, "text.SelectAll");
+        Type("Z");
+        Eq("typing replaces selection", input.GetText(), "Z");
+        Key(36, 0);
+        Type("<");
+        Key(35, 0);
+        Type(">");
+        Eq("home/end", input.GetText(), "<Z>");
+        Key(37, 2);
+        Key(37, 2);
+        Type("_");
+        Eq("shift-left selection replaced", input.GetText(), "<_");
+        Key(90, mod);
+        Eq("undo through keymap", kd.LastAction, "text.Undo");
+
+        // 用户键位：上下文链 Workspace > TextInput；和弦、捕获、全局处理者。
+        kd.Keymap.Add("mod-k mod-u", "ws.Upper", "Workspace");
+        kd.Keymap.Add("mod-k", "ws.K", "Workspace");
+        kd.Keymap.Add("mod-s", "app.Save", "");
+        root.OnAction("ws.Upper", KeymapTest.OnWsUpper);
+        root.OnAction("ws.K", KeymapTest.OnWsK);
+        root.OnCaptureAction("ws.Upper", KeymapTest.OnCapture);
+        kd.OnGlobalAction("app.Save", KeymapTest.OnSave);
+        Key(75, mod);
+        Check("chord prefix pending", kd.HasPending() && Log() == "");
+        Key(85, mod);
+        Eq("chord dispatched capture then bubble", Log(), "capture:ws.Upper,ws.Upper@Workspace");
+        Check("chord cleared", !kd.HasPending());
+        Key(75, mod);
+        Check("pending again", kd.HasPending() && kd.NextDeadline() >= 0);
+        kd.Tick(app, kd.NextDeadline());
+        Eq("timeout runs the prefix binding", Log(), "ws.K");
+        Check("timeout cleared", !kd.HasPending());
+        Key(75, mod);
+        Type("q");
+        Key(83, mod);
+        Eq("broken chord runs prefix then new key", Log(), "ws.K,save:global");
+        Key(83, mod);
+        Eq("global handler", Log(), "save:global");
+        Check("menu shortcut text", kd.ShortcutFor("app.Save") == (apple ? "⌘S" : "Ctrl+S"));
+
+        // 用户覆盖默认文本键位：捕获阶段在 Workspace 拦下 text.Paste；解绑 mod-a 后不再全选。
+        root.OnCaptureAction("text.Paste", KeymapTest.OnBlockCopy);
+        Key(86, mod);
+        Eq("capture blocks paste", Log(), "blocked:text.Paste");
+        string before = input.GetText();
+        kd.Keymap.Unbind("mod-a", "TextInput");
+        kd.LastAction = "";
+        Key(65, mod);
+        Type("Y");
+        Check("unbound select-all", kd.LastAction == "" && input.GetText().Length == before.Length + 1);
+        // 程序化分发（菜单/命令面板）。
+        Check("programmatic dispatch", kd.DispatchAction(app, "text.SelectAll", ""));
+        Type("W");
+        Eq("programmatic select all", input.GetText(), "W");
+        Check("unhandled action", !kd.DispatchAction(app, "nobody.Handles", ""));
+
+        app.SetRootControl(null);
+        app.canvas.Destroy();
+    }
+
+    static void Main() {
+        fails = 0;
+        log = new List<string>();
+        Parsing();
+        Predicates();
+        Precedence();
+        JsonLoading();
+        Dispatch();
+        if (fails == 0) { Console.WriteLine("KEYMAP_TEST_OK"); }
+        else { Console.WriteLine("KEYMAP_TEST_FAILED " + Convert.ToString(fails)); }
+    }
+}

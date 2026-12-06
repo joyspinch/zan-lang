@@ -1,0 +1,162 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Widget;
+using Gui.Accessibility;
+
+struct AxTestRect { public double X; public double Y; public double W; public double H; }
+
+// macOS NSAccessibility 桥：经 NSAccessibility 协议（AX 服务端跨进程查询走的同一组方法）读取内容视图与
+// ZanAXElement：角色/标签/值/占位/帧（屏幕坐标、在窗口内）/父子；动作：按下、聚焦、设值、勾选、页签、列表选中；
+// 命中测试与焦点元素；元素身份跨查询稳定。
+class MacAccessibilityTest {
+    static App app;
+    static Column root;
+    static int clicks;
+    static nint objc;
+    static nint msg;
+    static nint stret;
+    static List<string> got;
+    static void OnSave() { clicks = clicks + 1; }
+    static string Cell(string s) { return s; }
+    static void Body() { root.RenderInside(app, new Rect(0, 0, 400, 500)); }
+    static void Frame() { app.FrameGuarded(MacAccessibilityTest.Body); }
+    static void Pump() {
+        app.window.InjectEvent(1, 1, 1, 0, 0, 0);
+        app.PumpGuarded();
+        MacAccessibilityTest.Frame();
+    }
+    static nint Sel(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s);
+        return NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "sel_registerName"), p);
+    }
+    static nint Send(nint o, string s) { return NativeMemory.InvokeWithCC<nint>("c", msg, o, Sel(s)); }
+    static nint Send1(nint o, string s, nint a) { return NativeMemory.InvokeWithCC<nint>("c", msg, o, Sel(s), a); }
+    static bool SendBool(nint o, string s) { return (NativeMemory.InvokeWithCC<int>("c", msg, o, Sel(s)) & 255) != 0; }
+    static string Str(nint ns) {
+        if (ns == (nint)0) { return "nil"; }
+        nint c = Send(ns, "UTF8String");
+        return c == (nint)0 ? "nil" : Marshal.PtrToStringUtf8(c);
+    }
+    static nint NsStr(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s);
+        nint cls = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), Marshal.StringToHGlobalUtf8("NSString"));
+        return NativeMemory.InvokeWithCC<nint>("c", msg, cls, Sel("stringWithUTF8String:"), p);
+    }
+    static long Count(nint arr) { return arr == (nint)0 ? 0 : NativeMemory.InvokeWithCC<long>("c", msg, arr, Sel("count")); }
+    static nint At(nint arr, long i) { return NativeMemory.InvokeWithCC<nint>("c", msg, arr, Sel("objectAtIndex:"), i); }
+    static string Value(nint el) {
+        nint v = Send(el, "accessibilityValue");
+        return v == (nint)0 ? "nil" : Str(Send(v, "description"));
+    }
+    static AxTestRect Frame(nint el) { return NativeMemory.InvokeWithCC<AxTestRect>("c", stret, el, Sel("accessibilityFrame")); }
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("mac accessibility: " + label); }
+        got.Add(label);
+    }
+    static nint Child(nint parent, string role, string label) {
+        nint kids = Send(parent, "accessibilityChildren");
+        for (long i = 0; i < Count(kids); i = i + 1) {
+            nint el = At(kids, i);
+            if (Str(Send(el, "accessibilityRole")) != role) { continue; }
+            if (label != null && Str(Send(el, "accessibilityLabel")) != label) { continue; }
+            return el;
+        }
+        return (nint)0;
+    }
+
+    static void Main() {
+        got = new List<string>();
+        objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        msg = Interop.Symbol(objc, "objc_msgSend");
+        stret = Interop.Symbol(objc, "objc_msgSend_stret");
+        if (stret == (nint)0) { stret = msg; }
+        app = new App("mac a11y", 400, 500);
+        app.Show();
+        root = new Column();
+        root.Add(new Label("Name"));
+        Input name = new Input();
+        name.hint = "Your name";
+        root.Add(name);
+        Button save = new Button("Save");
+        save.OnClick(MacAccessibilityTest.OnSave);
+        root.Add(save);
+        Checkbox remember = new Checkbox("Remember me");
+        root.Add(remember);
+        List<string> data = new List<string>();
+        data.Add("alpha"); data.Add("beta"); data.Add("gamma");
+        ListView<string> list = new ListView<string>();
+        list.Column("Item", MacAccessibilityTest.Cell);
+        list.ItemsSource = data;
+        list.Height(100);
+        root.Add(list);
+        Tabs tabs = new Tabs();
+        tabs.Add("General");
+        tabs.Add("Advanced");
+        root.Add(tabs);
+        app.SetRootControl(root);
+        for (int i = 0; i < 3; i = i + 1) { MacAccessibilityTest.Frame(); }
+        Accessibility ax = Accessibility.Attach(app, "mac a11y");
+        Check("platform bridge attached", ax.HasPlatformBridge());
+
+        nint win = app.window.GetHandle();
+        nint view = Send(win, "contentView");
+        Check("content view is a group element", Str(Send(view, "accessibilityRole")) == "AXGroup" && SendBool(view, "isAccessibilityElement"));
+        nint kids = Send(view, "accessibilityChildren");
+        string roles = "";
+        for (long i = 0; i < Count(kids); i = i + 1) { roles = roles + (i > 0 ? "," : "") + Str(Send(At(kids, i), "accessibilityRole")); }
+        got.Add("children " + roles);
+        nint label = Child(view, "AXStaticText", "Name");
+        Check("static text value", label != (nint)0 && Value(label) == "Name");
+        nint field = Child(view, "AXTextField", null);
+        Check("text field placeholder", field != (nint)0 && Str(Send(field, "accessibilityPlaceholderValue")) == "Your name");
+        nint button = Child(view, "AXButton", "Save");
+        Check("button title and description", button != (nint)0 && Str(Send(button, "accessibilityTitle")) == "Save"
+            && Str(Send(button, "accessibilityRoleDescription")) == "button");
+        Check("parent is content view", Send(button, "accessibilityParent") == view);
+        Check("element window", Send(button, "accessibilityWindow") == win);
+        Check("element identity stable", Child(view, "AXButton", "Save") == button);
+        AxTestRect wf = NativeMemory.InvokeWithCC<AxTestRect>("c", stret, win, Sel("frame"));
+        AxTestRect bf = Frame(button);
+        Check("button frame inside window", bf.W > 10.0 && bf.H > 5.0 && bf.X >= wf.X && bf.Y >= wf.Y
+            && bf.X + bf.W <= wf.X + wf.W + 0.5 && bf.Y + bf.H <= wf.Y + wf.H + 0.5);
+        AxTestRect lf = Frame(label);
+        Check("label above button (AppKit y grows upward)", lf.Y > bf.Y);
+
+        Check("press", SendBool(button, "accessibilityPerformPress"));
+        MacAccessibilityTest.Pump();
+        Check("click handler ran", clicks == 1);
+        nint check = Child(view, "AXCheckBox", "Remember me");
+        Check("checkbox unchecked", check != (nint)0 && Value(check) == "0");
+        Check("checkbox press", SendBool(check, "accessibilityPerformPress"));
+        Check("checkbox checked", remember.IsChecked() && Value(check) == "1");
+
+        NativeMemory.InvokeWithCC<int>("c", msg, field, Sel("setAccessibilityFocused:"), 1);
+        Check("focus via AX", name.IsFocused(app) && SendBool(field, "isAccessibilityFocused"));
+        Check("focused element", Send(view, "accessibilityFocusedUIElement") == field);
+        Send1(field, "setAccessibilityValue:", NsStr("Ada"));
+        Check("set value via AX", name.GetText() == "Ada" && Value(field) == "Ada");
+
+        nint tabGroup = Child(view, "AXTabGroup", null);
+        nint advanced = Child(tabGroup, "AXRadioButton", "Advanced");
+        Check("tab subrole", advanced != (nint)0 && Str(Send(advanced, "accessibilitySubrole")) == "AXTabButton" && Value(advanced) == "0");
+        Check("tab press", SendBool(advanced, "accessibilityPerformPress") && tabs.Active() == 1 && Value(advanced) == "1");
+        nint listEl = Child(view, "AXList", null);
+        nint beta = Child(listEl, "AXGroup", "beta");
+        Check("list row", beta != (nint)0 && Count(Send(listEl, "accessibilityChildren")) == 3);
+        NativeMemory.InvokeWithCC<int>("c", msg, beta, Sel("setAccessibilitySelected:"), 1);
+        Check("row select via AX", list.sel == 1 && SendBool(beta, "isAccessibilitySelected"));
+
+        AxTestRect cf = Frame(button);
+        nint hit = NativeMemory.InvokeWithCC<nint>("c", msg, view, Sel("accessibilityHitTest:"), cf.X + cf.W / 2.0, cf.Y + cf.H / 2.0);
+        Check("hit test finds button", hit == button);
+        for (int i = 0; i < 3; i = i + 1) { MacAccessibilityTest.Pump(); }
+        Check("change notifications posted", ax.NotifyCount > 0);
+        ax.Detach();
+        Check("detached", Send(view, "accessibilityChildren") == (nint)0);
+        for (int i = 0; i < got.Count; i = i + 1) { Console.WriteLine(got[i]); }
+        app.window.Destroy();
+        Console.WriteLine("done");
+    }
+}

@@ -4727,6 +4727,29 @@ add_test(NAME conformance_gui_scroll_layout_reuse
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_scroll_layout_reuse PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# Gui.Keymap：按键串解析、上下文谓词、优先级（深度/后加/解绑）、Zed 格式 JSON、焦点链捕获/冒泡、和弦超时、
+# 文本控件标准编辑快捷键经键位表派发（离屏 App）。
+add_test(NAME conformance_gui_keymap
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/keymap_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_keymap.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_keymap${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_keymap PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# Gui.Accessibility：控件树 → 无障碍树（角色/名称/值/状态/边界/动作），动作回写控件（离屏 App）。
+add_test(NAME conformance_gui_accessibility_tree
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=$<TARGET_FILE:zanc>
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/accessibility_tree_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_accessibility_tree.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_accessibility_tree${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_accessibility_tree PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # 标记 p/h1–h6（Typography）正文在 items：须经 AddDocumentText 接上，
 # 否则标题/段落整段空白；label/button 正文不得重复。
@@ -5875,6 +5898,18 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DWORKDIR=${CMAKE_SOURCE_DIR}
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(case_gui_mac_event_abi PROPERTIES TIMEOUT 120)
+    # 纯 Zan macOS 无障碍桥：真实窗口经 NSAccessibility 协议读角色/标签/值/帧/父子，按下/聚焦/设值/页签/行选中/命中测试。
+    add_test(NAME case_gui_mac_accessibility
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_accessibility_test.zan
+        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_accessibility_test.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_accessibility${_exe_ext}
+        -DSTDLIB_STAMP=${_stdlib_stamp}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+    set_tests_properties(case_gui_mac_accessibility PROPERTIES TIMEOUT 120)
     # macOS 默认字体缺中日韩字形时经 TrueType 回退链补齐。
     add_test(NAME case_gui_mac_cjk_fallback
       COMMAND ${CMAKE_COMMAND}
