@@ -192,6 +192,7 @@ public partial class MirCodegen {
             this.rt.EhTlsBytes = this.mir.RuntimeSourceFiles.Count == 0 ? (ulong)(3 * ptrSize) : 0UL;
             this.isWindowsTarget = this.IsWindowsTriple(triple);
             this.eh = new EhCodegen(this.ctx, this.mod, this.rt, this.isWindowsTarget, ptrSize);
+            this.eh.TlsCache = this.EhTlsCacheTarget(triple);
             this.asyncCg = new AsyncCodegen(this.ctx, this.mod, this.rt, this.isWindowsTarget);
             this.tbaa = new TbaaBuilder(this.ctx, this.mir.Types);
             // Codegen owns every access to CoreEhTls in this module unless the runtime itself is
@@ -361,6 +362,21 @@ public partial class MirCodegen {
             feat = feat.Length > 0 ? feat + ",+cx16" : "+cx16";
         }
         return feat;
+    }
+
+    private nint EhTlsGetFnVal() {
+        nint ty = 0;
+        return this.rt.GetEhTlsGet(out ty);
+    }
+
+    // Native thread_local EH block cache (EhCodegen.TlsCache): Darwin and non-Android Linux only;
+    // the runtime parks exited threads' blocks on exactly these targets (CoreEh.EhTlsExit).
+    private bool EhTlsCacheTarget(string triple) {
+        if (triple == null || triple.Length == 0 || this.IsWindowsTriple(triple)) { return false; }
+        string low = triple.ToLower();
+        if (low.Contains("android") || low.Contains("ohos") || low.Contains("wasm")) { return false; }
+        if (this.tm != null && this.tm.UsesEmulatedTls()) { return false; }
+        return low.Contains("apple") || low.Contains("darwin") || low.Contains("linux");
     }
 
     private bool IsWindowsTriple(string triple) {
@@ -2181,11 +2197,7 @@ public partial class MirCodegen {
             return;
         }
 
-        nint rTy = 0;
-        nint rFn = this.rt.GetArcRetain(out rTy);
-        nint[] rArgs = new nint[1];
-        rArgs[0] = ptr;
-        this.builder.BuildCall2(rTy, rFn, rArgs, "");
+        this.EmitArcRetainFast(ptr);
     }
 
     private void EmitArcRelease(int localId) {
@@ -2242,11 +2254,7 @@ public partial class MirCodegen {
             return;
         }
 
-        nint rTy = 0;
-        nint rFn = this.rt.GetArcRelease(out rTy);
-        nint[] rArgs = new nint[1];
-        rArgs[0] = ptr;
-        this.builder.BuildCall2(rTy, rFn, rArgs, "");
+        this.EmitArcReleaseFast(ptr);
     }
 
     // ---- Calls & Built-in Console Bridge ----
@@ -2276,6 +2284,15 @@ public partial class MirCodegen {
         }
         FuncDeclInfo decl = this.funcDecls[fid];
         if (decl.FnVal == 0) {
+            return;
+        }
+        // Runtime compiled in: its own zan_eh_tls_get calls (CoreArc's deep-release guard) take
+        // the same thread_local cache as generated code.
+        if (this.eh.TlsCache && argLen == 0 && dstLocal >= 0 && decl.FnVal == this.EhTlsGetFnVal()) {
+            nint tlsP = this.eh.EmitGetTlsPtr(this.builder);
+            int tlsTid = this.curFunc.Locals[dstLocal].TypeId;
+            nint tlsV = this.builder.BuildPtrToInt(tlsP, this.ctx.Int64Type(), "eh.tlsi");
+            this.StoreLocalRaw(dstLocal, this.CoerceValue(tlsV, decl.RetTypeId, tlsTid), tlsTid);
             return;
         }
 

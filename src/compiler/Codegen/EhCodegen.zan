@@ -47,8 +47,62 @@ public class EhCodegen {
     public nint EmitGetTlsPtr(LlvmBuilder builder) {
         nint fnTy = 0;
         nint fnVal = this.rt.GetEhTlsGet(out fnTy);
+        if (this.TlsCache) {
+            fnVal = this.GetTlsCachedFn(builder, fnTy, fnVal);
+            fnTy = this.tlsCachedTy;
+        }
         nint[] args = new nint[0];
-        return builder.BuildCall2(fnTy, fnVal, args, "eh.tls");
+        nint call = builder.BuildCall2(fnTy, fnVal, args, "eh.tls");
+        // Same contract as the zan_eh_tls_get declaration (RuntimeDeclTable): one pointer per
+        // thread, so the call may be CSE'd and hoisted (also when the runtime's own definition
+        // is in the module, or the callee is the cache helper whose store is invisible here).
+        this.mod.AddValueAttr(call, 0xFFFFFFFFU, "nounwind", 0UL, true);
+        this.mod.AddValueAttr(call, 0xFFFFFFFFU, "willreturn", 0UL, true);
+        this.mod.AddValueAttr(call, 0xFFFFFFFFU, "memory", 0UL, true);
+        return call;
+    }
+
+    /// Darwin/Linux (not Android/OHOS emutls, not Windows FLS, not wasm32): the block address is
+    /// cached in a native thread_local, so the per-call lookup is a TLS load and a null test
+    /// instead of zan_eh_tls_get -> pthread_getspecific. CoreEh.EhTlsExit parks exited threads'
+    /// blocks instead of freeing them on these targets, so a cached address never dangles.
+    public bool TlsCache;
+    private nint tlsCachedFn;
+    private nint tlsCachedTy;
+
+    private nint GetTlsCachedFn(LlvmBuilder builder, nint slowTy, nint slowFn) {
+        if (this.tlsCachedFn != 0) { return this.tlsCachedFn; }
+        nint ptrTy = this.ctx.PtrType();
+        nint cache = this.mod.AddGlobal(ptrTy, "zan_eh_tls_cache");
+        this.mod.SetInitializer(cache, this.ctx.ConstPointerNull(ptrTy));
+        this.mod.SetLinkage(cache, LlvmLinkage.Internal);
+        this.mod.SetAlignment(cache, 8U);
+        this.mod.SetThreadLocal(cache, true);
+
+        this.tlsCachedTy = this.ctx.FunctionType(ptrTy, new nint[0], false);
+        nint fn = this.mod.AddFunction("zan_eh_tls_cached", this.tlsCachedTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        // Stays a call (memory(none) at the call site) through the main pipeline so GVN/LICM merge
+        // and hoist it like the plain runtime call; ClosureInliner inlines it afterwards.
+        this.mod.AddFunctionAttr(fn, "noinline");
+        nint savedBb = builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+        nint hitBb = this.mod.AppendBasicBlock(fn, "hit");
+        builder.PositionAtEnd(entryBb);
+        nint cur = builder.BuildLoad2(ptrTy, cache, "c");
+        nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, cur, this.ctx.ConstPointerNull(ptrTy), "miss");
+        builder.BuildCondBr(isNull, slowBb, hitBb);
+        builder.PositionAtEnd(hitBb);
+        builder.BuildRet(cur);
+        builder.PositionAtEnd(slowBb);
+        nint got = builder.BuildCall2(slowTy, slowFn, new nint[0], "p");
+        builder.BuildStore(got, cache);
+        builder.BuildRet(got);
+        if (savedBb != 0) { builder.PositionAtEnd(savedBb); }
+        this.tlsCachedFn = fn;
+        return fn;
     }
 
     // Adjusts tls->TryDepth at [+2*ptr] by delta (+1 on TryEnter, -1 on EhPop/LandingPad), clamped >= 0.

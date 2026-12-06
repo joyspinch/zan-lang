@@ -1152,3 +1152,16 @@ Thread.Sleep）冻住整个程序"正是旧网络挂死簇的根因。
 - **解析**：`Int64.TryParseStatus` 每位一次 64 位除法 `(limit - d) / 10` 判溢出，改为预算 cutoff/cutlim；运行时 `BufAppendU64` 改为倒写进暂存区后一次拷贝。numfmt 仍 2.2×，`int.Parse` 单测 3.5×，下一轮。
 - **结果**：sbuild 0.176→0.055、strops 0.251→0.181、lambda 0.152→0.017、generic 0.128→0.055、nbody 0.747→0.406（第 23 轮）。全 26 个输出对拍一致。
 - `case_common_paths_parity`（`-O1 --check-leaks --arc-guard`）守住：链式 Append 各整数类型与边界值、短/长串与多字节字符；Split/IndexOf/StartsWith/EndsWith/LastIndexOf/Replace；long/int 解析边界与溢出/格式异常；闭包按引用捕获、委托换绑；接口/虚调用在叶类与有派生类时、空接收者异常；字符串下标正常与越界（含负下标）。
+
+## 第 25 轮：共享开销——EH 块线程本地缓存、retain/release 内联快路、小块清零（2026-12-06）
+
+- **参照物改为 C/Rust/Go**：Stage0 只是自举宿主，不是性能目标。基准每题配 C/C++、Rust（`rustc -C opt-level=3`，仅 std、无 unsafe）、Go 三份同算法同输出的实现，主指标是 zanc2/最快原生。注意几题会被优化器折叠（Rust/C 的 asyncchain、threads，Zan 的 lambda/exc/dict），比较前先核对是否真的在跑负载。
+- **EH TLS（trees −10%）**：每个可能抛出的函数入口调用 `zan_eh_tls_get` → `EhTlsGet`（栈帧 + 原子读状态）→ dyld 桩 → `pthread_getspecific`，trees 约 16% 采样。`EhCodegen.TlsCache`（Darwin、非 Android/OHOS 的 Linux；Windows 是 FLS/纤程、Android 是 emutls、wasm32 本就是全局变量）：模块内 `internal thread_local @zan_eh_tls_cache` + `noinline` 的 `zan_eh_tls_cached`（读缓存，空则调运行时并写回），调用点照旧标 `memory(none) nounwind willreturn` 供 CSE/外提，主流水线后由 ClosureInliner 晚内联。运行时编进模块时，CoreArc 深释放守卫的 `ArcReleaseTls` 改走导出 `EhTlsGetPtr()`，`EmitDirectCall` 把对 `zan_eh_tls_get` 的直接调用换成同一缓存读。
+- **缓存不能悬空**：线程退出时 `EhTlsExit` 原本 free 块，而后续 pthread key 析构里的 Zan 代码仍可能经缓存写 PendingExc/TryDepth；Darwin 上 TLV 存储与各 key 的析构顺序也不受控，不能指望在 EhTlsExit 里清缓存。改为上述目标上把块挂到永不释放的 `s_ehRetired` 链（链接借用 [+0] CurrentExc，codegen 从不碰它）：每个退出线程 32 字节，换来零悬空。
+- **属性只加在自己的声明上**：`GetEhTlsGet` 原对已存在的定义（运行时编进模块，返回 nint）也加 `memory(none)`/`nonnull`——后者让 zanrt_core 校验失败，前者对函数体是假话。现在只在本模块新建声明时加函数属性，契约统一放在每个调用点。
+- **retain/release 快路（trees −18%）**：zanc2 从不置 ObjTwNonAtomic，所有对象都走原子 RC，且每次都是出行调用 + 魔数头逐项判断。`MirCodegen.ArcFast`：`zan_arc_retain_fast/zan_arc_release_fast`（内部函数、主流水线不内联、之后晚内联）= 判空 + relaxed 读 8 字节头 + `(hdr & (Stack|NonAtomic|Immortal|Freed)<<32) == 0` 且 rc 落在 [1,饱和)（release 要求 [2,饱和)）+ 一次 `atomicrmw add monotonic` / `sub release`。字符串、字面量、数组、盒子经 object/接口局部变量也会走到这里：它们头字的高字节 0x5A（"ZANS"/"ZANARRAY"）恰好带 Freed 与 NonAtomic 位、字面量带 Stack 位，于是自动落到运行时；rc ≤ 1 的最终释放一律走运行时，泄漏跟踪、`--arc-guard`、深释放守卫都看得到。快路递减与别的线程竞争到 0 时交给新导出 `zan_arc_release_last`（acquire 栅栏 + `ArcReleaseGuarded`）。
+- **小块清零**：calloc 的 libc `memset` 调用（含桩）约 9%。`ZeroSmall`：≤64 字节用条件链式 8 字节写（尺寸类按 8 对齐，整字不越块）；写成计数循环会被 LoopIdiomRecognize 变回 memset 调用。
+- **巨型函数不晚内联辅助**：chart_audit_regression 编译 147s——一个函数里几千份内联快路共享同一批常量与 TLS 地址，MachineCSE 每次合并都对这些 vreg 的全部使用清 kill 标志，平方级。ClosureInliner 对单函数超过 400 个辅助调用点的保持调用（闭包体照旧内联），降到 56s。
+- **结果**（trees 1.63→1.12s，同机 Rust 1.07、C 0.92、Go 0.78）：对最快原生 dict 0.68、sbuild 0.50、spectral 0.99、strs 1.03、hello 1.04、foreach 1.11、sdict 1.13、fib 1.16、mandel 1.23、vcall 1.32、fannkuch 1.34、trees 1.43、nbody 1.81、structs 1.87、generic 1.92、fileio 2.08、numfmt 2.14、sort 2.23、list 2.55、json 2.83、strops 3.52、threads 7.8（Rust/C 的 asyncchain、exc、lambda 被折叠，不计）。
+- **踩坑**：`this.builder.BuildCall2(this.arcFastTy, this.GetArcFastFn(...), ...)`——实参从左到右求值，`arcFastTy` 在首次调用时还是 0，LLVM 段错误；先取函数再读类型。新增源文件要重跑 `cmake -B build`，否则 zanc2 的源文件清单不含它。
+- `case_arc_eh_fast_paths`（`-O1 --check-leaks --arc-guard`）守住：object 数组里字面量/堆串/数组/盒子/类对象/List 反复拷贝；4 线程共享对象 retain/release 竞争、最后引用在任意线程释放，析构计数归零；300 个短命线程抛出并捕获后主线程照常抛/捕；30 万节点链表释放走深释放守卫。

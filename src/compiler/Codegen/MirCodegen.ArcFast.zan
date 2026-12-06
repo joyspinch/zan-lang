@@ -1,0 +1,122 @@
+using System;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Inline retain/release fast path for class-object references (CoreArc header at [obj-8]:
+// low 32 bits RC, high 32 bits type word = flags | site id).
+//
+// The common case -- a plain shared heap object (no Stack/NonAtomic/Immortal/Freed flag) whose
+// RC stays inside [1, RcSaturateThreshold) -- is one relaxed header load, a flag/range test and
+// one atomic RMW. Everything else goes to the runtime unchanged: strings, string literals and
+// arrays reach this path through Object/interface-typed locals, and their header words all carry
+// one of the tested bits ("ZANS"/"ZANARRAY" top byte 0x5A has Freed and NonAtomic set; literals
+// have Stack), as do stack-promoted, immortal and freed objects. Releases that may drop the last
+// reference (RC <= 1) take the runtime path too, so leak tracking, --arc-guard and the deep-release
+// guard see every final release; a fast-path decrement that loses a race to 0 hands the object
+// to zan_arc_release_last.
+//
+// zan_arc_retain_fast / zan_arc_release_fast stay calls through the main pipeline (the ARC calls
+// they replace were opaque there too) and ClosureInliner inlines them afterwards.
+public partial class MirCodegen {
+    private const ulong ArcFastBadFlags = 0x96000000UL; // Stack | NonAtomic | Immortal | Freed
+    private const ulong ArcRcSaturate = 0xFFFF0000UL;
+
+    private nint arcRetainFastFn;
+    private nint arcReleaseFastFn;
+    private nint arcFastTy;
+
+    private void EmitArcRetainFast(nint ptr) {
+        nint[] args = new nint[1];
+        args[0] = ptr;
+        nint fn = this.GetArcFastFn(true); // sets arcFastTy on first use
+        this.builder.BuildCall2(this.arcFastTy, fn, args, "");
+    }
+
+    private void EmitArcReleaseFast(nint ptr) {
+        nint[] args = new nint[1];
+        args[0] = ptr;
+        nint fn = this.GetArcFastFn(false); // sets arcFastTy on first use
+        this.builder.BuildCall2(this.arcFastTy, fn, args, "");
+    }
+
+    private nint GetArcFastFn(bool retain) {
+        nint have = retain ? this.arcRetainFastFn : this.arcReleaseFastFn;
+        if (have != 0) { return have; }
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint slowTy = 0;
+        nint slowFn = retain ? this.rt.GetArcRetain(out slowTy) : this.rt.GetArcRelease(out slowTy);
+
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        this.arcFastTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+        nint fn = this.mod.AddFunction(retain ? "zan_arc_retain_fast" : "zan_arc_release_fast", this.arcFastTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        this.mod.AddFunctionAttr(fn, "noinline");
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint chkBb = this.mod.AppendBasicBlock(fn, "chk");
+        nint fastBb = this.mod.AppendBasicBlock(fn, "fast");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "done");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint p = this.mod.GetParam(fn, 0U);
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, p, this.ctx.ConstPointerNull(ptrTy), "nn");
+        this.builder.BuildCondBr(nn, chkBb, doneBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint[] hIdx = new nint[1];
+        hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+        nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, hIdx, "hdrp");
+        nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
+        this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        this.builder.SetAlignment(hdr, 8U);
+        nint bad = this.builder.BuildAnd(hdr, this.ctx.ConstInt(i64Ty, ArcFastBadFlags << 32, false), "bad");
+        nint flagsOk = this.builder.BuildICmp(LlvmIntPredicate.Eq, bad, this.ctx.ConstInt(i64Ty, 0UL, false), "flagsok");
+        nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
+        // retain: rc in [1, sat); release: rc in [2, sat) -- one unsigned compare of rc - lo.
+        ulong lo = retain ? 1UL : 2UL;
+        nint rcOff = this.builder.BuildSub(rc, this.ctx.ConstInt(i32Ty, lo, false), "rcoff");
+        nint rcOk = this.builder.BuildICmp(LlvmIntPredicate.Ult, rcOff, this.ctx.ConstInt(i32Ty, ArcRcSaturate - lo, false), "rcok");
+        nint ok = this.builder.BuildAnd(flagsOk, rcOk, "ok");
+        this.builder.BuildCondBr(ok, fastBb, slowBb);
+
+        this.builder.PositionAtEnd(fastBb);
+        nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
+        if (retain) {
+            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
+            this.builder.BuildBr(doneBb);
+        } else {
+            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
+            nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
+            nint lastBb = this.mod.AppendBasicBlock(fn, "last");
+            this.builder.BuildCondBr(last, lastBb, doneBb);
+            this.builder.PositionAtEnd(lastBb);
+            nint lastTy = 0;
+            nint lastFn = this.rt.GetArcReleaseLast(out lastTy);
+            nint[] la = new nint[1];
+            la[0] = p;
+            this.builder.BuildCall2(lastTy, lastFn, la, "");
+            this.builder.BuildBr(doneBb);
+        }
+
+        this.builder.PositionAtEnd(slowBb);
+        nint[] sa = new nint[1];
+        sa[0] = p;
+        this.builder.BuildCall2(slowTy, slowFn, sa, "");
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        this.builder.BuildRetVoid();
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+
+        if (retain) { this.arcRetainFastFn = fn; } else { this.arcReleaseFastFn = fn; }
+        return fn;
+    }
+}
