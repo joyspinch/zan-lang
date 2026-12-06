@@ -1,21 +1,30 @@
-# Prepare SDK tools, inventory the payload, or stage it after the release gate.
+# Prepare, plan or stage a release SDK. StageCandidate is for local acceptance.
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Prepare', 'Plan', 'Stage')][string]$Action,
+    [ValidateSet('Prepare', 'Plan', 'Stage', 'StageCandidate')][string]$Action,
     [string]$Build,
-    [string]$OutDir
+    [string]$OutDir,
+    [string]$SelfhostBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'sdk_stage.ps1')
 if (-not $Build) { $Build = Join-Path $root 'build' }
+$scratch = Join-Path $root '_scratch'
+$candidate = $Action -eq 'StageCandidate'
+if ($SelfhostBuild -and -not $candidate) { throw 'SelfhostBuild requires StageCandidate' }
+if ($candidate -and (-not $OutDir -or -not $SelfhostBuild)) {
+    throw 'StageCandidate requires SelfhostBuild and a new OutDir under _scratch'
+}
 if (-not $OutDir) { $OutDir = Join-Path $root 'dist/win-x64' }
-$dist = Assert-SdkStagePath $OutDir $root @((Join-Path $root 'dist'), (Join-Path $root '_scratch'))
+$allowedOutputs = if ($candidate) { @($scratch) } else { @((Join-Path $root 'dist'), $scratch) }
+$dist = Assert-SdkStagePath $OutDir $root $allowedOutputs
 $buildDir = (Resolve-Path -LiteralPath $Build).Path
 if ($buildDir -eq $dist -or $buildDir.StartsWith($dist + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'SDK output must not contain the build directory'
 }
+if ($candidate -and (Test-Path -LiteralPath $dist)) { throw 'StageCandidate OutDir must be new' }
 
 $work = Join-Path $buildDir 'test-out'
 $knowledge = Join-Path $buildDir 'knowledge'
@@ -54,10 +63,11 @@ $manifest = Join-Path $PSScriptRoot 'sdk_stage_manifest.py'
 $toolchain = Join-Path $dist 'toolchain'
 $plan = Join-Path $work 'sdk-stage-plan.json'
 $stageToolchain = Join-Path $PSScriptRoot 'stage_dev_toolchain.ps1'
-if ($Action -eq 'Plan') {
-    $toolInputs = Join-Path $work 'sdk-toolchain-inputs.json'
-    & $stageToolchain -Build $buildDir -Dest $toolchain -IncludeDebugger -IncludeSelfhost `
-        -PreflightOnly -InputList $toolInputs
+$toolchainArgs = @{ Build = $buildDir; Dest = $toolchain; IncludeDebugger = $true; IncludeSelfhost = $true }
+if ($SelfhostBuild) { $toolchainArgs.SelfhostBuild = $SelfhostBuild }
+
+function New-SdkPlan([string]$PlanPath, [string]$ToolInputs) {
+    & $stageToolchain @toolchainArgs -PreflightOnly -InputList $ToolInputs
     $copies = [Collections.Generic.List[object]]::new()
     function Add-SdkCopy([string]$Source, [string]$Destination, [switch]$Tree, [switch]$SourceOnly) {
         $kind = if ($Tree) { 'Container' } else { 'Leaf' }
@@ -75,6 +85,8 @@ if ($Action -eq 'Plan') {
             Add-SdkCopy (Join-Path $root "src/$entry.zan") "bootstrap/$entry.zan"
         }
     }
+    $core = Join-Path $root 'src/runtime/Core'
+    Add-SdkCopy $core 'bootstrap/runtime/Core' -Tree -SourceOnly
     Add-SdkCopy $mcp 'tools/zan-mcp.exe'
     foreach ($name in $knowledgeFiles) { Add-SdkCopy (Join-Path $knowledge $name) "knowledge/$name" }
     Add-SdkCopy (Join-Path $root 'tools/mcp_server/gallery.json') 'knowledge/gallery.seed.json'
@@ -90,19 +102,36 @@ if ($Action -eq 'Plan') {
     }
     $toolPlan = @(Get-Content -LiteralPath $toolInputs -Raw | ConvertFrom-Json)
     ConvertTo-Json -InputObject @{ repo = $root; toolchain = $toolPlan; copies = $copies.ToArray() } -Depth 8 |
-        Set-Content -LiteralPath $plan -Encoding UTF8
-    & python -I -B $manifest gallery-plan --plan $plan
+        Set-Content -LiteralPath $PlanPath -Encoding UTF8
+    & python -I -B $manifest gallery-plan --plan $PlanPath
     if ($LASTEXITCODE -ne 0) { throw 'SDK gallery payload validation failed' }
+}
+
+if ($Action -eq 'Plan') {
+    New-SdkPlan $plan (Join-Path $work 'sdk-toolchain-inputs.json')
     return
 }
 
-$identityArgs = @('--repo', $root, '--build', $buildDir, '--plan', $plan, '--ticket', (Join-Path $work 'sdk-stage-preflight.json'))
-& python -I -B $manifest preflight @identityArgs
-if ($LASTEXITCODE -ne 0) { throw 'SDK preflight failed' }
-if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
-& python -I -B $manifest copy-sources --plan $plan --sdk $dist
-if ($LASTEXITCODE -ne 0) { throw 'SDK source copy failed' }
-& $stageToolchain -Build $buildDir -Dest $toolchain -IncludeDebugger -IncludeSelfhost
+$candidateWork = $null
+try {
+    if ($candidate) {
+        $candidateWork = Join-Path $scratch ('sdk-candidate-plan-' + [Guid]::NewGuid().ToString('N'))
+        $plan = Join-Path $candidateWork 'plan.json'
+        New-SdkPlan $plan (Join-Path $candidateWork 'toolchain.json')
+    } else {
+        $identityArgs = @('--repo', $root, '--build', $buildDir, '--plan', $plan, '--ticket', (Join-Path $work 'sdk-stage-preflight.json'))
+        & python -I -B $manifest preflight @identityArgs
+        if ($LASTEXITCODE -ne 0) { throw 'SDK preflight failed' }
+        if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+    }
+    & python -I -B $manifest copy-sources --plan $plan --sdk $dist
+    if ($LASTEXITCODE -ne 0) { throw 'SDK source copy failed' }
+} finally {
+    if ($candidateWork -and (Test-Path -LiteralPath $candidateWork)) {
+        Remove-Item -LiteralPath $candidateWork -Recurse -Force
+    }
+}
+& $stageToolchain @toolchainArgs
 
 @'
 Zan SDK for Windows x64
@@ -122,6 +151,11 @@ Set up MCP in a project with tools\zan-mcp.exe --init-agent <project-path>.
 '@ | Set-Content -LiteralPath (Join-Path $dist 'README.txt') -Encoding UTF8
 & (Join-Path $PSScriptRoot 'gen_ai_index.ps1') -Dist $dist
 Assert-SdkFile (Join-Path $dist 'llms.txt')
+if ($candidate) {
+    & python -I -B (Join-Path $PSScriptRoot 'sdk_windows_archive.py') inventory-candidate --sdk $dist
+    if ($LASTEXITCODE -ne 0) { throw 'SDK candidate inventory failed' }
+    return
+}
 & python -I -B $manifest seal @identityArgs --sdk $dist
 if ($LASTEXITCODE -ne 0) { throw 'SDK manifest seal failed' }
 & python -I -B $manifest verify --sdk $dist

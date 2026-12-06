@@ -7,7 +7,8 @@ param(
     [switch]$PreflightOnly,
     [string]$InputList = '',
     [switch]$IncludeSelfhost,
-    [switch]$SelfhostDefault
+    [switch]$SelfhostDefault,
+    [string]$SelfhostBuild
 )
 $ErrorActionPreference = 'Stop'
 # pwsh -> Python -> Windows PowerShell can inherit pwsh's incompatible Utility
@@ -37,15 +38,23 @@ function Add-StageInput([string]$Source, [string]$Name, [switch]$Directory, [swi
     $actions.Add([pscustomobject]@{ source = $full; name = $Name; directory = [bool]$Directory })
 }
 if ($SelfhostDefault -and -not $IncludeSelfhost) { throw 'STAGE_FAILED: SelfhostDefault requires IncludeSelfhost' }
-# The staged "selfhost" compiler is the pure-Zan chain (build/zanc2.exe): the old
-# src/selfhost compiler was retired, so zanc-selfhost.exe no longer exists. The
-# staged file names stay as they are -- they are the SDK layout contract.
+# A separately seeded build supplies both the compiler and its matching runtime.
+# The other tools and Stage0 still come from the host build.
+$selfhostCompiler = 'zanc2.exe'
+$seededBuild = [bool]$SelfhostBuild
+if ($seededBuild) {
+    if (-not $IncludeSelfhost) { throw 'STAGE_FAILED: SelfhostBuild requires IncludeSelfhost' }
+    $SelfhostBuild = (Resolve-Path -LiteralPath $SelfhostBuild).Path
+    $selfhostCompiler = 'zanc2_stage2.exe'
+} else {
+    $SelfhostBuild = $Build
+}
 if ($SelfhostDefault) {
-    Add-StageInput (Join-Path $Build 'zanc2.exe') 'zanc.exe' -Required
+    Add-StageInput (Join-Path $SelfhostBuild $selfhostCompiler) 'zanc.exe' -Required
     Add-StageInput (Join-Path $Build 'zanc.exe') 'zanc-seed.exe' -Required
 } else {
     Add-StageInput (Join-Path $Build 'zanc.exe') 'zanc.exe' -Required
-    if ($IncludeSelfhost) { Add-StageInput (Join-Path $Build 'zanc2.exe') 'zanc-selfhost.exe' -Required }
+    if ($IncludeSelfhost) { Add-StageInput (Join-Path $SelfhostBuild $selfhostCompiler) 'zanc-selfhost.exe' -Required }
 }
 foreach ($exe in @('zan-mvc.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.exe', 'ld.lld.exe')) {
     Add-StageInput (Join-Path $Build $exe) $exe -Required
@@ -54,14 +63,23 @@ if ($IncludeSelfhost) {
     foreach ($exe in @('llvm-nm.exe', 'opt.exe', 'llc.exe')) {
         Add-StageInput (Join-Path $Build $exe) $exe -Required
     }
+    $llvmDll = Join-Path $SelfhostBuild 'LLVM-C.dll'
+    $cache = Join-Path $SelfhostBuild 'CMakeCache.txt'
+    if (Test-Path -LiteralPath $cache -PathType Leaf) {
+        $llc = Select-String -LiteralPath $cache -Pattern '^ZAN_LLVM_LLC_EXECUTABLE:[^=]+=(.+)$' | Select-Object -First 1
+        if ($llc) { $llvmDll = Join-Path (Split-Path -Parent $llc.Matches[0].Groups[1].Value) 'LLVM-C.dll' }
+    }
+    Add-StageInput $llvmDll 'LLVM-C.dll' -Required
     Assert-SdkFile (Join-Path $Build 'zanrt_crash.obj')
-    # Keep the self-host runtime separate from the seed compiler's runtime.
+    # Keep the self-host runtime separate from the Stage0 runtime.
     foreach ($name in @('zanc2_zanrt_core.obj', 'libzantimer.a', 'libzancrash.a',
                         'zanrt_io.obj', 'zanrt_io_mt.obj', 'zanrt_mem.obj', 'zanrt_sync.obj',
                         'zanrt_file.obj', 'zanrt_decimal.obj', 'zan_embed_api.obj', 'zan_inflate.obj', 'zanrt_co.obj')) {
         $runtime = Join-Path 'zanc2_rt' $name
-        Add-StageInput (Join-Path $Build $runtime) $runtime -Required
+        Add-StageInput (Join-Path $SelfhostBuild $runtime) $runtime -Required
     }
+    $crypto = Join-Path 'zanc2_rt' 'libzancrypto.a'
+    Add-StageInput (Join-Path $SelfhostBuild $crypto) $crypto -Required:$seededBuild
 }
 Add-StageInput (Join-Path $Build 'mingw') 'mingw' -Directory -Required
 Add-StageInput (Find-HostLlvmAr $Build) 'llvm-ar.exe' -Required

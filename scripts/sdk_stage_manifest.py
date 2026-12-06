@@ -341,6 +341,13 @@ def run_sdk_probe_step(command, work, env, log, timeout):
     return process.stdout
 
 
+def windows_bootstrap_command(compiler, sources, args):
+    command = [str(compiler), *sources, *args]
+    if len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 >= 32767:
+        raise ValueError("SDK bootstrap command exceeds the Windows command line limit")
+    return command
+
+
 def _version_identity(version_text):
     """Version string without the generation suffix.
 
@@ -355,12 +362,28 @@ def _version_identity(version_text):
     return text
 
 
+def run_windows_bootstrap_probe(compiler, work, env, stdlib_args):
+    source = work / "probe.zan"
+    source.write_text("using System;\nclass Program {\n"
+                      "    static void Main(string[] args) { Console.WriteLine(args[0]); }\n}\n",
+                      encoding="utf-8")
+    artifact = work / "probe.exe"
+    compile_log, runtime_log = work / "compile-probe.json", work / "run-probe.json"
+    run_sdk_probe_step([str(compiler), str(source), *stdlib_args, "-o", str(artifact)], work, env, compile_log, 120)
+    executable = identity.required_identity(artifact)
+    if not executable["size"]:
+        raise ValueError("Staged self-hosted compiler produced an empty executable")
+    token = "sdk-selfhost-consumption-probe"
+    stdout = run_sdk_probe_step([str(artifact), token], work, env, runtime_log, 30)
+    if stdout.strip() != token:
+        raise ValueError(f"Staged self-hosted compiler probe produced unexpected output; see {runtime_log}")
+    return {"artifact": executable, "compile_log": identity.required_identity(compile_log),
+            "runtime_log": identity.required_identity(runtime_log)}
+
+
 def consume_selfhost(sdk, output):
     work = output / "selfhost"
     work.mkdir()
-    source = sdk / "templates" / CONSOLE_TEMPLATE / "src/main.zan"
-    artifact = work / "probe.exe"
-    token = "sdk-selfhost-consumption-probe"
     stdlib_args = ["--stdlib-path", str(sdk / "stdlib")]
 
     system = Path(os.environ["SystemRoot"])
@@ -390,8 +413,7 @@ def consume_selfhost(sdk, output):
     if any(path.exists() for path in [disabled_seed, *generations]):
         raise ValueError("SDK contains reserved bootstrap output names")
 
-    response = work / "bootstrap sources.rsp"
-    response.write_text("".join(f'"{source.as_posix()}"\n' for source in sources), encoding="utf-8")
+    source_args = [source.relative_to(bootstrap).as_posix() for source in sources]
     evidence = []
     # The generation identity is whatever the seed compiler reports -- the pure-Zan
     # chain (zanc2) and the C host (zanc) print different version strings, and the
@@ -403,8 +425,8 @@ def consume_selfhost(sdk, output):
                                            work / "seed-version.json", 30).strip()
         for number, binary in enumerate(generations, 2):
             log = work / f"gen{number}-compile.json"
-            command = [str(compiler), "@" + str(response), *stdlib_args, "-o", str(binary)]
-            run_sdk_probe_step(command, work, env, log, 600)
+            command = windows_bootstrap_command(compiler, source_args, [*stdlib_args, "--no-icon", "-O2", "-o", str(binary)])
+            run_sdk_probe_step(command, bootstrap, env, log, 600)
             version_log = work / f"gen{number}-version.json"
             reported_version = run_sdk_probe_step([str(binary), "--version"], work, env, version_log, 30)
             if _version_identity(reported_version) != _version_identity(seed_version):
@@ -413,23 +435,12 @@ def consume_selfhost(sdk, output):
                              "compile_log": identity.required_identity(log),
                              "version_log": identity.required_identity(version_log)})
             compiler = binary
-        compile_log = work / "compile.json"
-        command = [str(compiler), str(source), *stdlib_args, "-o", str(artifact)]
-        run_sdk_probe_step(command, work, env, compile_log, 120)
-        executable = identity.required_identity(artifact)
-        if not executable["size"]:
-            raise ValueError("Staged self-hosted compiler produced an empty executable")
-        runtime_log = work / "runtime.json"
-        stdout = run_sdk_probe_step([str(artifact), token], work, env, runtime_log, 30)
-        if not any(line.rstrip().endswith("[0] = " + token) for line in stdout.splitlines()):
-            raise ValueError(f"Staged self-hosted compiler probe produced unexpected output; see {runtime_log}")
+        probe = run_windows_bootstrap_probe(compiler, work, env, stdlib_args)
     finally:
         disabled_seed.rename(seed)
         for binary in generations:
             binary.unlink(missing_ok=True)
-    return {"compiler": compiler_identity, "artifact": executable,
-            "compile_log": identity.required_identity(compile_log),
-            "runtime_log": identity.required_identity(runtime_log), "bootstrap": evidence}
+    return {"compiler": compiler_identity, **probe, "bootstrap": evidence}
 
 
 def consume_templates(sdk, output, compiler, selection, env=None, cmake=None):
@@ -451,11 +462,13 @@ def consume_templates(sdk, output, compiler, selection, env=None, cmake=None):
         if row["template"] != CONSOLE_TEMPLATE:
             continue
         artifact = Path(row["result"]["artifact"])
-        token = "sdk-stage-consumption-probe"
+        sample = output / "console args sample.txt"
+        sample.write_text("zan zan\n", encoding="utf-8")
         log = output / "console-args-runtime.json"
-        stdout = run_sdk_probe_step([str(artifact), token], artifact.parent, env, log, 30)
-        if token not in stdout:
-            raise ValueError("SDK console-args runtime did not preserve the supplied argument; see " + str(log))
+        stdout = run_sdk_probe_step([str(artifact), "--json", str(sample)], artifact.parent, env, log, 30)
+        files = json.loads(stdout).get("files", [])
+        if len(files) != 1 or files[0].get("name") != str(sample) or files[0].get("words") != 2:
+            raise ValueError("SDK console-args runtime returned unexpected file statistics; see " + str(log))
         runs.append({"template": row["template"], "artifact": identity.required_identity(artifact),
                      "log": identity.required_identity(log)})
     return command, results["selected"], runs
