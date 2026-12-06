@@ -15,6 +15,18 @@ import { ZanAudioOutput } from './zan-audio-page.js'; // zan-audio
 
 const HEADER = 32;
 const RING_DATA = 64;
+// One record must fit the program's single read buffer (WasmPlatform.Host.zan ReadBufBytes);
+// a larger record could never be consumed and would stall the record stream.
+export const MAX_RECORD_BYTES = 65536;
+
+// Trim a UTF-8 payload so HEADER + padded payload <= MAX_RECORD_BYTES, cutting on a code-point boundary.
+export function capRecordPayload(payload) {
+  const limit = MAX_RECORD_BYTES - HEADER;
+  if (!payload || payload.length <= limit) return payload;
+  let cut = limit;
+  while (cut > 0 && (payload[cut] & 0xC0) === 0x80) cut--;
+  return payload.subarray(0, cut);
+}
 const REC = { FRAME: 1001, DPI: 1002, FOCUS: 1003, VISIBILITY: 1004, CLIPBOARD: 1005, COMPOSITION: 1006,
   MOUSE_DELTA: 1007, POINTER_LOCK: 1008, SAFE_AREA: 1009, THEME: 1010, TEXT: 1011 };
 const EV = { MOVE: 1, DOWN: 2, UP: 3, KEY_DOWN: 4, KEY_UP: 5, CHAR: 6, RESIZE: 7, CLOSE: 8, BLUR: 9, WHEEL: 13, LAYOUT: 14 };
@@ -70,7 +82,7 @@ export class ZanGuiHost {
   // ---- records into the program ----
 
   push(kind, x = 0, y = 0, button = 0, code = 0, mods = 0, flag = 0, text = '') {
-    const payload = text ? this.encoder.encode(text) : null;
+    const payload = text ? capRecordPayload(this.encoder.encode(text)) : null;
     const plen = payload ? payload.length : 0;
     const rec = new Uint8Array(HEADER + ((plen + 3) & ~3));
     const dv = new DataView(rec.buffer);
@@ -251,7 +263,11 @@ export class ZanGuiHost {
     ime.addEventListener('keydown', (e) => this.onKeyDown(e));
     ime.addEventListener('keyup', (e) => {
       if (e.isComposing) return;
-      this.push(EV.KEY_UP, 0, 0, 0, keyToVk(e.code, e.keyCode), this.mods(e));
+      const vk = keyToVk(e.code, e.keyCode);
+      // A held Ctrl+V keydown has not been sent yet: queue its keyup behind it so the program
+      // never sees UP before DOWN (which would leave V stuck down).
+      if (this.heldPaste && this.heldPaste.vk === vk) { this.heldPaste.upMods = this.mods(e); return; }
+      this.push(EV.KEY_UP, 0, 0, 0, vk, this.mods(e));
     });
     ime.addEventListener('compositionupdate', (e) => this.push(REC.COMPOSITION, 0, 0, 0, 0, 0, 0, e.data || ''));
     ime.addEventListener('compositionend', (e) => {
@@ -333,6 +349,7 @@ export class ZanGuiHost {
     if (!h) return;
     this.heldPaste = null;
     this.sendKey(h.vk, h.m);
+    if (h.upMods !== undefined) this.push(EV.KEY_UP, 0, 0, 0, h.vk, h.upMods);
   }
 
   syncClipboard() {

@@ -15,6 +15,7 @@ public static class X11Selection {
     public const int ReplyLatin1 = 3;   // STRING：ISO-8859-1 字节
     public const long AtomXaString = 31L; // 预定义 XA_STRING
     public const long AtomXaAtom = 4L;    // 预定义 XA_ATOM
+    public const long AtomPrimary = 1L;   // 预定义 XA_PRIMARY
 
     // INCR 单块上限：XChangeProperty 一次请求必须小于服务器最大请求长度。
     public const int MinChunkBytes = 1024;
@@ -118,6 +119,46 @@ public static class X11Selection {
         return left < chunkBytes ? left : chunkBytes;
     }
 
+    // XGetWindowProperty（delete=True）读回结果的判定，INCR 接收的状态机靠它区分“陈旧通知”与真失败：
+    // property 已不存在（type == None）是排队里残留的旧 PropertyNotify，应继续等而不是放弃。
+    public const int TakeAbsent = -2;
+    public const int TakeFailed = -1;
+    public const int TakeIncrHeader = 0;
+    public const int TakeData = 1;
+
+    public static int TakeVerdict(int rc, long type, long bytesAfter, long incrAtom) {
+        if (rc != 0) { return X11Selection.TakeFailed; }
+        if (type == 0L) { return X11Selection.TakeAbsent; }
+        if (bytesAfter != 0L) { return X11Selection.TakeFailed; }
+        if (incrAtom != 0L && type == incrAtom) { return X11Selection.TakeIncrHeader; }
+        return X11Selection.TakeData;
+    }
+
+    // SelectionNotify 是否回答的是本次请求：选区与目标都要对上，超时后迟到的旧回复不能冒充下一次读取。
+    public static bool NotifyMatches(long evSelection, long evTarget, long selection, long target) {
+        return evSelection == selection && evTarget == target;
+    }
+
+    // 选区持有者只应答自己仍持有的选区（CLIPBOARD 被别人接管后仍可能持有 PRIMARY）。
+    public static bool ServesSelection(long selection, long clipboardAtom, bool ownClipboard, bool ownPrimary) {
+        if (selection == X11Selection.AtomPrimary) { return ownPrimary; }
+        return clipboardAtom != 0L && selection == clipboardAtom && ownClipboard;
+    }
+
+    // 后台泵退出条件：两个选区都已失去且没有 INCR 传输在途。
+    public static bool PumpShouldExit(bool ownClipboard, bool ownPrimary, int activeTransfers) {
+        return !ownClipboard && !ownPrimary && activeTransfers <= 0;
+    }
+
+    // 同一请求方窗口上还有别的 INCR 传输在途时，不能撤掉它的 PropertyChangeMask。
+    public static bool HasTransferTo(List<X11IncrTransfer> transfers, long requestor) {
+        if (transfers == null) { return false; }
+        for (int i = 0; i < transfers.Count; i = i + 1) {
+            if (transfers[i].Requestor == requestor) { return true; }
+        }
+        return false;
+    }
+
     // INCR 全程 PropertyNotify(Deleted) 轮数：数据块数 + 最后的零长度块。
     public static int IncrRounds(int totalBytes, int chunkBytes) {
         if (chunkBytes <= 0) { return 0; }
@@ -135,7 +176,7 @@ public class X11IncrTransfer {
     public int Offset;
     public int Chunk;
     public bool Done;
-    public long StartedMs;
+    public long StartedMs;   // 最近一次活动（开始或续写一块）的时刻；陈旧判定从这里算
 
     public X11IncrTransfer(long requestor, long property, long type, byte[] data, int chunk, long startedMs) {
         this.Requestor = requestor;
@@ -147,6 +188,11 @@ public class X11IncrTransfer {
         this.Done = false;
         this.StartedMs = startedMs;
     }
+
+    // 续写一块即刷新活动时刻：大数据慢速接收方不会因“从开始算”的超时被中途丢弃。
+    public void Touch(long nowMs) { this.StartedMs = nowMs; }
+
+    public bool IsStale(long nowMs, long staleMs) { return nowMs - this.StartedMs > staleMs; }
 
     // 取下一块的起点与长度并推进；长度 0 即结束块，之后 Done = true。
     public int TakeNext(out int start) {

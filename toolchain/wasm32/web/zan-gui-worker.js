@@ -78,6 +78,21 @@ class MemFs {
 
 // ---- WASI + GUI device -----------------------------------------------------------------
 
+// Seed records (no SharedArrayBuffer) arrive concatenated; deviceRead hands out whole records,
+// so split them up front instead of treating the whole seed as one record.
+export function splitRecords(buf) {
+  const out = [];
+  let at = 0;
+  while (at + HEADER <= buf.length) {
+    const payloadLen = new DataView(buf.buffer, buf.byteOffset + at, HEADER).getInt32(28, true);
+    const size = HEADER + ((Math.max(0, payloadLen) + 3) & ~3);
+    if (at + size > buf.length) break;
+    out.push(buf.subarray(at, at + size));
+    at += size;
+  }
+  return out;
+}
+
 export class ZanGuiWorkerRuntime {
   constructor(opts) {
     this.post = opts.post;                 // (msg, transfer?) => void
@@ -86,7 +101,7 @@ export class ZanGuiWorkerRuntime {
     this.fs = new MemFs(opts.files);
     this.ring = opts.ring ? new Int32Array(opts.ring) : null;
     this.ringBytes = opts.ring ? new Uint8Array(opts.ring) : null;
-    this.seedQueue = opts.seed ? [new Uint8Array(opts.seed)] : []; // fallback when no SharedArrayBuffer
+    this.seedQueue = opts.seed ? splitRecords(new Uint8Array(opts.seed)) : []; // fallback when no SharedArrayBuffer
     this.sleepCell = typeof SharedArrayBuffer !== 'undefined' ? new Int32Array(new SharedArrayBuffer(4)) : null;
     this.memory = null;
     this.fds = new Map();
@@ -473,6 +488,7 @@ export class ZanGuiWorkerRuntime {
     if (!this.ring) {
       while (this.seedQueue.length) {
         const rec = this.seedQueue[0];
+        if (rec.length > dst.length) { this.seedQueue.shift(); continue; } // can never fit: drop, don't stall
         if (used + rec.length > dst.length) break;
         dst.set(rec, used);
         used += rec.length;
@@ -488,6 +504,7 @@ export class ZanGuiWorkerRuntime {
       this.ringRead(head, HEADER, hdr, 0);
       const payloadLen = new DataView(hdr.buffer).getInt32(28, true);
       const size = HEADER + ((payloadLen + 3) & ~3);
+      if (size > dst.length) { head = (head + size) % cap; continue; } // can never fit: skip, don't spin
       if (used + size > dst.length) break;
       this.ringRead(head, size, dst, used);
       used += size;

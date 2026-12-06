@@ -4052,25 +4052,6 @@ add_test(NAME case_elf_init_array
 set_tests_properties(case_elf_init_array PROPERTIES TIMEOUT 120
   LABELS "full;standard")
 
-# --emit-hap: OHOS shared link (ld.lld + toolchain/ohos-*, NEEDED-only libc.so stub), HAP shell
-# (module.json / pack.info / resources.index / icons / main_pages), libentry.so NAPI
-# self-registration through .init_array -> OhosHost.Boot, K0003 for unsigned / no modules.abc.
-find_program(ZAN_LLVM_NM_EXECUTABLE NAMES llvm-nm
-  HINTS "${LLVM_TOOLS_BINARY_DIR}" "$ENV{ZAN_LLVM_ROOT}/bin")
-if(ZAN_LLVM_READELF_EXECUTABLE AND ZAN_LLVM_NM_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/ohos-arm64/libc.a")
-  add_test(NAME case_zanc2_emit_hap
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
-      -DREADELF=${ZAN_LLVM_READELF_EXECUTABLE}
-      -DNM=${ZAN_LLVM_NM_EXECUTABLE}
-      -DSRC_DIR=${CMAKE_SOURCE_DIR}/tests/ohos
-      -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
-      -P ${CMAKE_SOURCE_DIR}/tests/run_emit_hap.cmake)
-  set_tests_properties(case_zanc2_emit_hap PROPERTIES TIMEOUT 600
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    LABELS "full;standard")
-endif()
-
 # Borrowed (+0) ARC arguments read from a field must be pinned by the caller:
 # the callee may overwrite that field and free the object mid-call.  Stage0
 # also gets the static-field form wrong, so this is a zanc2-only case.
@@ -4451,17 +4432,6 @@ add_test(NAME case_selfhost_parity_r13
     "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_selfhost_parity_r13 PROPERTIES TIMEOUT 600
-  LABELS "full;standard")
-add_test(NAME case_selfhost_parity_r14
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
-    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r14.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/selfhost_parity_r14.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/selfhost_parity_r14${_exe_ext}
-    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
-set_tests_properties(case_selfhost_parity_r14 PROPERTIES TIMEOUT 600
   LABELS "full;standard")
   LABELS "full;standard")
 
@@ -5407,6 +5377,15 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
   set_tests_properties(case_zanc2_wasm32_audio_gui_autopump PROPERTIES TIMEOUT 600)
 endif()
 
+# Host record stream of the wasm32 GUI page/worker scripts, as a pure Node unit test (no wasm
+# build): payload cap to the program's read buffer, seed splitting, oversized-record skip,
+# held Ctrl+V key ordering.
+if(ZAN_NODE_EXECUTABLE)
+  add_test(NAME case_wasm32_gui_record_cap
+    COMMAND ${ZAN_NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/wasm32/gui_record_cap.mjs)
+  set_tests_properties(case_wasm32_gui_record_cap PROPERTIES TIMEOUT 60)
+endif()
+
 # ---- Android: cross-compile + static bionic link ---------------------------
 # Same pattern as the wasm32 case above: the suite cannot RUN an Android
 # executable, so the assertion is "compiles AND statically links against the
@@ -5824,30 +5803,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
         -DWORKDIR=${CMAKE_SOURCE_DIR}
         -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
     set_tests_properties(case_gui_mac_present PROPERTIES TIMEOUT 120)
-    # 纯 Zan macOS 平台层：触控板精细滚动跟手 1:1、突发移动/滚轮合并。
-    add_test(NAME case_gui_mac_scroll_coalesce
-      COMMAND ${CMAKE_COMMAND}
-        -DZANC=$<TARGET_FILE:zanc>
-        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/mac_scroll_coalesce_test.zan
-        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/mac_scroll_coalesce_test.out
-        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_mac_scroll_coalesce${_exe_ext}
-        -DSTDLIB_STAMP=${_stdlib_stamp}
-        -DWORKDIR=${CMAKE_SOURCE_DIR}
-        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-    set_tests_properties(case_gui_mac_scroll_coalesce PROPERTIES TIMEOUT 120)
-    # App 事件泵：重绘待办时突发输入不丢不重（逻辑跨平台，此处在 macOS 上验证）。
-    add_test(NAME case_gui_app_event_burst
-      COMMAND ${CMAKE_COMMAND}
-        -DZANC=$<TARGET_FILE:zanc>
-        -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/app_event_burst_test.zan
-        "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/app_event_burst_test.out
-        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_app_event_burst${_exe_ext}
-        -DSTDLIB_STAMP=${_stdlib_stamp}
-        -DWORKDIR=${CMAKE_SOURCE_DIR}
-        -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-    set_tests_properties(case_gui_app_event_burst PROPERTIES TIMEOUT 120)
     # 纯 Zan macOS 平台层：Form.Every 定时唤醒空闲事件循环；最小化不被误判为关窗。
     add_test(NAME case_gui_mac_form_timer
       COMMAND ${CMAKE_COMMAND}

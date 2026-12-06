@@ -223,10 +223,13 @@ public partial class LinuxPlatform {
             if (t.Requestor != win || t.Property != atom) { continue; }
             int start = 0;
             int n = t.TakeNext(out start);
+            t.Touch(LinuxPlatform.NowMs());
             LinuxPlatform.WriteBytesProperty((nint)win, atom, t.Type, t.Data, start, n);
             if (t.Done) {
                 LinuxPlatform.clipTransfers.RemoveAt(i);
-                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSelectInput, LinuxPlatform.dpy, (nint)win, 0L);
+                if (!X11Selection.HasTransferTo(LinuxPlatform.clipTransfers, win)) {
+                    NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSelectInput, LinuxPlatform.dpy, (nint)win, 0L);
+                }
             }
             LinuxPlatform.Flush();
             return;
@@ -238,7 +241,7 @@ public partial class LinuxPlatform {
         if (LinuxPlatform.clipTransfers == null) { return; }
         long now = LinuxPlatform.NowMs();
         for (int i = LinuxPlatform.clipTransfers.Count - 1; i >= 0; i = i - 1) {
-            if (now - LinuxPlatform.clipTransfers[i].StartedMs > (long)LinuxPlatform.ClipIncrStaleMs) {
+            if (LinuxPlatform.clipTransfers[i].IsStale(now, (long)LinuxPlatform.ClipIncrStaleMs)) {
                 LinuxPlatform.clipTransfers.RemoveAt(i);
             }
         }
@@ -271,7 +274,16 @@ public partial class LinuxPlatform {
         NativeMemory.Free(pfd);
     }
 
-    // 读 clipWin 上的 property（读后删除）。返回 -1 = 失败；否则写入 outType 与字节。
+    // 丢掉 clipWin 上已排队的 PropertyNotify：上一次读取的删除/写入、以及对方写 INCR 头时产生的
+    // NewValue 都排在 SelectionNotify 之前；不清掉，INCR 接收会把它们当成第一块，读到空 property 而失败。
+    private static void DrainClipPropertyEvents() {
+        nint ev = LinuxPlatform.clipEvBuf;
+        if (ev == (nint)0 || LinuxPlatform.fnXCheckTypedWindowEvent == (nint)0) { return; }
+        while (NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXCheckTypedWindowEvent, LinuxPlatform.dpy, LinuxPlatform.clipWin, 28, ev) != 0) { }
+    }
+
+    // 读 clipWin 上的 property（读后删除）。返回 -1 = 失败，-2 = property 不存在（陈旧通知）；
+    // 否则写入 outType 与字节。
     private static int TakeClipProperty(List<byte[]> chunks, out long outType) {
         outType = 0L;
         nint outs = NativeMemory.Alloc(48);
@@ -286,10 +298,11 @@ public partial class LinuxPlatform {
             long count = Marshal.ReadInt64(outs, 16);
             long after = Marshal.ReadInt64(outs, 24);
             nint data = Marshal.ReadIntPtr(outs, 32);
-            int result = -1;
-            if (rc == 0 && type != 0L && after == 0L) {
+            int verdict = X11Selection.TakeVerdict(rc, type, after, LinuxPlatform.atomIncr);
+            int result = verdict == X11Selection.TakeAbsent ? X11Selection.TakeAbsent : -1;
+            if (verdict == X11Selection.TakeIncrHeader || verdict == X11Selection.TakeData) {
                 outType = type;
-                if (type == LinuxPlatform.atomIncr) {
+                if (verdict == X11Selection.TakeIncrHeader) {
                     result = 0;
                 } else if (format == 8) {
                     int n = (int)count;
@@ -323,13 +336,14 @@ public partial class LinuxPlatform {
         while (!notified) {
             LinuxPlatform.ServeWhileWaiting();
             if (NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXCheckTypedWindowEvent, LinuxPlatform.dpy, LinuxPlatform.clipWin, 31, ev) != 0) {
-                if (Marshal.ReadInt64(ev, 40) == selection) { notified = true; }
+                if (X11Selection.NotifyMatches(Marshal.ReadInt64(ev, 40), Marshal.ReadInt64(ev, 48), selection, target)) { notified = true; }
                 continue;
             }
             if (LinuxPlatform.NowMs() >= deadline) { return false; }
             LinuxPlatform.WaitX11(deadline);
         }
         if (Marshal.ReadInt64(ev, 56) == 0L) { return false; } // 对方拒绝该目标
+        LinuxPlatform.DrainClipPropertyEvents();
         List<byte[]> chunks = new List<byte[]>();
         long type = 0L;
         int first = LinuxPlatform.TakeClipProperty(chunks, out type);
@@ -350,6 +364,7 @@ public partial class LinuxPlatform {
                 if (Marshal.ReadInt64(ev, 40) != LinuxPlatform.atomClipProperty || Marshal.ReadInt32(ev, 56) != 0) { continue; }
                 long chunkType = 0L;
                 int n = LinuxPlatform.TakeClipProperty(chunks, out chunkType);
+                if (n == X11Selection.TakeAbsent) { continue; }
                 if (n < 0) { return false; }
                 if (n == 0) { return true; }
                 type = chunkType;

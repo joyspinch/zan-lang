@@ -27,7 +27,8 @@ public static class X11ClipboardSession {
     private static nint evBuf = (nint)0;
     private static int chunk = 0;
     private static bool pumping = false;
-    private static bool owning = false;
+    private static bool owning = false;         // 持有 CLIPBOARD
+    private static bool owningPrimary = false;  // 持有 PRIMARY（只随文本发布）
     private static List<long> offeredAtoms = null;
     private static List<long> offeredTypes = null;
     private static List<byte[]> offeredData = null;
@@ -213,12 +214,17 @@ public static class X11ClipboardSession {
             NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXSetSelectionOwner, X11ClipboardSession.dpy,
                 X11ClipboardSession.atomClipboard, X11ClipboardSession.win, 0L);
             if (text != null) {
-                NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXSetSelectionOwner, X11ClipboardSession.dpy, 1L /* PRIMARY */,
+                NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXSetSelectionOwner, X11ClipboardSession.dpy, X11Selection.AtomPrimary,
                     X11ClipboardSession.win, 0L);
+            } else if (X11ClipboardSession.Owner(X11Selection.AtomPrimary) == X11ClipboardSession.win) {
+                // 非文本发布：交还之前文本发布留下的 PRIMARY，免得中键粘贴拿到非文本数据。
+                NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXSetSelectionOwner, X11ClipboardSession.dpy, X11Selection.AtomPrimary,
+                    (nint)0, 0L);
             }
             X11ClipboardSession.Flush();
             X11ClipboardSession.owning = X11ClipboardSession.Owner(X11ClipboardSession.atomClipboard) == X11ClipboardSession.win;
-            if (X11ClipboardSession.owning && !X11ClipboardSession.pumping) {
+            X11ClipboardSession.owningPrimary = text != null && X11ClipboardSession.Owner(X11Selection.AtomPrimary) == X11ClipboardSession.win;
+            if ((X11ClipboardSession.owning || X11ClipboardSession.owningPrimary) && !X11ClipboardSession.pumping) {
                 X11ClipboardSession.pumping = Thread.Start(X11ClipboardSession.PumpEntry);
             }
             return X11ClipboardSession.owning;
@@ -240,6 +246,7 @@ public static class X11ClipboardSession {
                 NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXSetSelectionOwner, X11ClipboardSession.dpy, 1L, (nint)0, 0L);
             }
             X11ClipboardSession.owning = false;
+            X11ClipboardSession.owningPrimary = false;
             X11ClipboardSession.Flush();
             return true;
         }
@@ -264,7 +271,7 @@ public static class X11ClipboardSession {
                 lock (X11ClipboardSession.sessionLock) {
                     X11ClipboardSession.DrainEvents();
                     X11ClipboardSession.DropStaleIncr();
-                    if (!X11ClipboardSession.owning && X11ClipboardSession.transfers.Count == 0) {
+                    if (X11Selection.PumpShouldExit(X11ClipboardSession.owning, X11ClipboardSession.owningPrimary, X11ClipboardSession.transfers.Count)) {
                         X11ClipboardSession.pumping = false;
                         return;
                     }
@@ -297,7 +304,9 @@ public static class X11ClipboardSession {
         if (type == 30) {
             X11ClipboardSession.Serve(ev);
         } else if (type == 29) {
-            if (Marshal.ReadInt64(ev, 40) == X11ClipboardSession.atomClipboard) { X11ClipboardSession.owning = false; }
+            long lost = Marshal.ReadInt64(ev, 40);
+            if (lost == X11ClipboardSession.atomClipboard) { X11ClipboardSession.owning = false; }
+            if (lost == X11Selection.AtomPrimary) { X11ClipboardSession.owningPrimary = false; }
         } else if (type == 28) {
             X11ClipboardSession.AdvanceIncr(ev);
         }
@@ -317,7 +326,10 @@ public static class X11ClipboardSession {
         long property = X11Selection.ReplyProperty(Marshal.ReadInt64(req, 64), target);
         long time = Marshal.ReadInt64(req, 72);
         bool ok = false;
-        if (requestor != (nint)0 && target == X11ClipboardSession.atomTargets) {
+        // 已失去所请求的选区（如 CLIPBOARD 被接管但仍持有 PRIMARY）：两支都不进，回 property=None。
+        bool serves = requestor != (nint)0 &&
+            X11Selection.ServesSelection(selection, X11ClipboardSession.atomClipboard, X11ClipboardSession.owning, X11ClipboardSession.owningPrimary);
+        if (serves && target == X11ClipboardSession.atomTargets) {
             int n = X11ClipboardSession.offeredAtoms.Count + 1;
             long[] list = new long[n];
             list[0] = X11ClipboardSession.atomTargets;
@@ -330,7 +342,7 @@ public static class X11ClipboardSession {
                 NativeMemory.Free(buf);
                 ok = true;
             }
-        } else if (requestor != (nint)0) {
+        } else if (serves) {
             int idx = X11ClipboardSession.FindOffer(target);
             if (idx >= 0) {
                 byte[] data = X11ClipboardSession.offeredData[idx];
@@ -403,10 +415,13 @@ public static class X11ClipboardSession {
             if (t.Requestor != w || t.Property != atom) { continue; }
             int start = 0;
             int n = t.TakeNext(out start);
+            t.Touch(X11ClipboardSession.NowMs());
             X11ClipboardSession.WriteBytes((nint)w, atom, t.Type, t.Data, start, n);
             if (t.Done) {
                 X11ClipboardSession.transfers.RemoveAt(i);
-                NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXSelectInput, X11ClipboardSession.dpy, (nint)w, 0L);
+                if (!X11Selection.HasTransferTo(X11ClipboardSession.transfers, w)) {
+                    NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXSelectInput, X11ClipboardSession.dpy, (nint)w, 0L);
+                }
             }
             X11ClipboardSession.Flush();
             return;
@@ -416,7 +431,7 @@ public static class X11ClipboardSession {
     private static void DropStaleIncr() {
         long now = X11ClipboardSession.NowMs();
         for (int i = X11ClipboardSession.transfers.Count - 1; i >= 0; i = i - 1) {
-            if (now - X11ClipboardSession.transfers[i].StartedMs > (long)X11ClipboardSession.IncrStaleMs) {
+            if (X11ClipboardSession.transfers[i].IsStale(now, (long)X11ClipboardSession.IncrStaleMs)) {
                 X11ClipboardSession.transfers.RemoveAt(i);
             }
         }
@@ -473,6 +488,7 @@ public static class X11ClipboardSession {
         nint owner = X11ClipboardSession.Owner(X11ClipboardSession.atomClipboard);
         if (owner == (nint)0) { return null; }
         if (owner == X11ClipboardSession.win) { return X11ClipboardSession.LocalTarget(target, out type); }
+        X11ClipboardSession.DrainOwnPropertyEvents();
         if (X11ClipboardSession.fnXDeleteProperty != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXDeleteProperty, X11ClipboardSession.dpy, X11ClipboardSession.win, X11ClipboardSession.atomProperty);
         }
@@ -484,13 +500,16 @@ public static class X11ClipboardSession {
         while (true) {
             X11ClipboardSession.ServeWhileWaiting();
             if (NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXCheckTypedWindowEvent, X11ClipboardSession.dpy, X11ClipboardSession.win, 31, ev) != 0) {
-                if (Marshal.ReadInt64(ev, 40) == X11ClipboardSession.atomClipboard) { break; }
+                if (X11Selection.NotifyMatches(Marshal.ReadInt64(ev, 40), Marshal.ReadInt64(ev, 48), X11ClipboardSession.atomClipboard, target)) { break; }
                 continue;
             }
             if (X11ClipboardSession.NowMs() >= deadline) { return null; }
             X11ClipboardSession.WaitFd(deadline);
         }
         if (Marshal.ReadInt64(ev, 56) == 0L) { return null; }
+        // 对方写 INCR 头 / 上次读取留下的 PropertyNotify 都排在 SelectionNotify 之前：清掉再读，
+        // 否则 INCR 接收把陈旧通知当第一块。
+        X11ClipboardSession.DrainOwnPropertyEvents();
         List<byte[]> chunks = new List<byte[]>();
         int fmt = 0;
         int first = X11ClipboardSession.TakeProperty(chunks, out type, out fmt);
@@ -517,6 +536,11 @@ public static class X11ClipboardSession {
         return X11ClipboardSession.offeredData[idx];
     }
 
+    private static void DrainOwnPropertyEvents() {
+        nint ev = X11ClipboardSession.evBuf;
+        while (NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXCheckTypedWindowEvent, X11ClipboardSession.dpy, X11ClipboardSession.win, 28, ev) != 0) { }
+    }
+
     private static void ServeWhileWaiting() {
         nint ev = X11ClipboardSession.evBuf;
         while (NativeMemory.InvokeWithCC<int>("c", X11ClipboardSession.fnXCheckTypedEvent, X11ClipboardSession.dpy, 30, ev) != 0) {
@@ -537,7 +561,7 @@ public static class X11ClipboardSession {
         NativeMemory.Free(pfd);
     }
 
-    // 读本窗口上的 property（读后删除）：返回字节数（INCR 头为 0），-1 失败。32 位格式（ATOM 列表）按 long 展开存放。
+    // 读本窗口上的 property（读后删除）：返回字节数（INCR 头为 0），-1 失败，-2 property 不存在（陈旧通知）。32 位格式（ATOM 列表）按 long 展开存放。
     private static int TakeProperty(List<byte[]> chunks, out long type, out int format) {
         type = 0L;
         format = 0;
@@ -553,11 +577,12 @@ public static class X11ClipboardSession {
             long count = Marshal.ReadInt64(outs, 16);
             long after = Marshal.ReadInt64(outs, 24);
             nint data = Marshal.ReadIntPtr(outs, 32);
-            int result = -1;
-            if (rc == 0 && t != 0L && after == 0L) {
+            int verdict = X11Selection.TakeVerdict(rc, t, after, X11ClipboardSession.atomIncr);
+            int result = verdict == X11Selection.TakeAbsent ? X11Selection.TakeAbsent : -1;
+            if (verdict == X11Selection.TakeIncrHeader || verdict == X11Selection.TakeData) {
                 type = t;
                 format = f;
-                if (t == X11ClipboardSession.atomIncr) {
+                if (verdict == X11Selection.TakeIncrHeader) {
                     result = 0;
                 } else {
                     // Xlib 把 32 位格式的条目存成 long（LP64 上 8 字节）。
@@ -589,6 +614,7 @@ public static class X11ClipboardSession {
                 long chunkType = 0L;
                 int fmt = 0;
                 int n = X11ClipboardSession.TakeProperty(chunks, out chunkType, out fmt);
+                if (n == X11Selection.TakeAbsent) { continue; }
                 if (n < 0) { return false; }
                 if (n == 0) { return true; }
                 type = chunkType;

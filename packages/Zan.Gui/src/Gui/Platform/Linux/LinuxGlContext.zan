@@ -51,6 +51,8 @@ internal class LinuxGlContext : IGlContextPlatform {
     private bool canPresent;
     private nint glxArgbFbConfig;
     private bool argbProbed;
+    private nint glxOpaqueFbConfig;
+    private int opaqueProbedDepth;
     private int presentScreen;
 
     private nint fnGlxChooseFbConfig;
@@ -145,6 +147,8 @@ internal class LinuxGlContext : IGlContextPlatform {
         this.presentScreen = screen;
         this.argbProbed = false;
         this.glxArgbFbConfig = (nint)0;
+        this.glxOpaqueFbConfig = (nint)0;
+        this.opaqueProbedDepth = 0;
         // glXGetProcAddress 对未实现的 GLX 扩展也会返回桩函数；以扩展串为准，避免调用不支持的入口触发 X 错误。
         this.hasSwapControlExt = false;
         this.hasSwapControlMesa = false;
@@ -262,6 +266,8 @@ internal class LinuxGlContext : IGlContextPlatform {
         this.glxFbConfig = (nint)0;
         this.glxArgbFbConfig = (nint)0;
         this.argbProbed = false;
+        this.glxOpaqueFbConfig = (nint)0;
+        this.opaqueProbedDepth = 0;
         this.platformRc = (nint)0;
         this.platformCurDc = (nint)0;
         this.canPresent = false;
@@ -288,11 +294,27 @@ internal class LinuxGlContext : IGlContextPlatform {
         return value;
     }
 
-    // 32 位 visual 的窗口 FBConfig；深度/模板缓冲与上下文主配置一致，保证 GLX 意义上的兼容
-    // （同一上下文可绑定到它的 drawable）。挑不到返回 0，宿主退回默认配置（不透明呈现）。
-    private nint ArgbFbConfig() {
-        if (this.argbProbed) { return this.glxArgbFbConfig; }
-        this.argbProbed = true;
+    // 与宿主窗口同深度 visual 的窗口 FBConfig（32 = ARGB 透明宿主，24 = 普通不透明宿主）；
+    // 深度/模板缓冲与上下文主配置一致，保证 GLX 意义上的兼容（同一上下文可绑定到它的 drawable）。
+    // 挑不到返回 0，调用方退回上下文主配置。按深度各缓存一份。
+    private nint FbConfigForDepth(int hostDepth) {
+        if (hostDepth <= 0) { return (nint)0; }
+        bool argb = hostDepth == X11Visual.ArgbDepth;
+        if (argb && this.argbProbed) { return this.glxArgbFbConfig; }
+        if (!argb && this.opaqueProbedDepth == hostDepth) { return this.glxOpaqueFbConfig; }
+        nint picked = this.ProbeFbConfigForDepth(hostDepth);
+        if (argb) {
+            this.argbProbed = true;
+            this.glxArgbFbConfig = picked;
+        } else {
+            this.opaqueProbedDepth = hostDepth;
+            this.glxOpaqueFbConfig = picked;
+        }
+        return picked;
+    }
+
+    private nint ProbeFbConfigForDepth(int hostDepth) {
+        nint chosen = (nint)0;
         int[] attribs = new int[] {
             GlxRenderType, GlxRgbaBit,
             GlxDrawableType, GlxWindowBit,
@@ -316,10 +338,10 @@ internal class LinuxGlContext : IGlContextPlatform {
             depths[i] = Marshal.ReadInt32(vi, ptrSz == 8 ? 20 : 12);
             if (this.fnXFree != (nint)0) { NativeMemory.Invoke<int>(this.fnXFree, vi); }
         }
-        int pick = X11Visual.PickArgbConfig(depths, count);
-        if (pick >= 0) { this.glxArgbFbConfig = Marshal.ReadIntPtr(cfgs, pick * ptrSz); }
+        int pick = X11Visual.PickConfigForDepth(depths, count, hostDepth);
+        if (pick >= 0) { chosen = Marshal.ReadIntPtr(cfgs, pick * ptrSz); }
         if (this.fnXFree != (nint)0) { NativeMemory.Invoke<int>(this.fnXFree, cfgs); }
-        return this.glxArgbFbConfig;
+        return chosen;
     }
 
     private LinuxGlPresentSlot FindPresentSlot(nint hostWindow) {
@@ -339,13 +361,12 @@ internal class LinuxGlContext : IGlContextPlatform {
         LinuxGlPresentSlot slot = this.FindPresentSlot(hostWindow);
         if (slot == null) {
             // 宿主句柄可能已被 ARGB 重建（LinuxPlatform.Alpha）：子窗口挂到当前 X 窗口下，
-            // 32 位宿主配 32 位 visual 的 FBConfig，透明像素才能穿过子窗口交给合成器。
+            // 子窗口 visual 深度跟宿主一致——32 位宿主配 32 位 visual，透明像素才能穿过子窗口交给合成器；
+            // 24 位不透明宿主也不能随手用主配置（可能是 32 位 visual），否则合成器按像素 alpha 透出背景。
             nint hostX = LinuxPlatform.XWindowOf(hostWindow);
             nint fbConfig = this.glxFbConfig;
-            if (this.HostDepth(hostX) == X11Visual.ArgbDepth) {
-                nint argbCfg = this.ArgbFbConfig();
-                if (argbCfg != (nint)0) { fbConfig = argbCfg; }
-            }
+            nint depthCfg = this.FbConfigForDepth(this.HostDepth(hostX));
+            if (depthCfg != (nint)0) { fbConfig = depthCfg; }
             nint vi = NativeMemory.Invoke<nint>(
                 this.fnGlxGetVisualFromFbConfig, this.x11Display, fbConfig
             );
