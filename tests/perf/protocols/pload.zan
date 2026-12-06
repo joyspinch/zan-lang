@@ -30,6 +30,7 @@ class WorkerResult {
 class H2Link {
     public Http2ClientConnection conn;
     public int generation;
+    public bool closed;
 }
 
 class Program {
@@ -63,16 +64,17 @@ class Program {
         long _d = Program.done.Add(1);
     }
 
-    /* h2：连接重建在 link 锁内做，generation 防止多个流重复重连。 */
+    /* h2：在 link 锁内发布重连结果，generation 防止多个流覆盖同一条连接。 */
     static async Http2ClientConnection H2Get(H2Link link, WorkerResult r, int seen) {
         Http2ClientConnection c = null;
         lock (link) {
+            if (link.closed) { return null; }
             if (link.conn != null && link.conn.IsConnected()) { return link.conn; }
             if (link.generation != seen) { return link.conn; }
         }
         c = await Http2ClientConnection.ConnectTlsAsync(Program.host, Program.port, false);
         lock (link) {
-            if (link.generation != seen) {
+            if (link.closed || link.generation != seen) {
                 if (c != null) { c.Dispose(); }
                 return link.conn;
             }
@@ -184,12 +186,14 @@ class Program {
         int workers = conns * streams;
         Program.results = new WorkerResult[workers];
         Program.done = new AtomicInt(0);
+        List<H2Link> h2Links = new List<H2Link>();
         long start = Stopwatch.GetMicroseconds();
         Program.measureFromUs = start + (long)warmup * 1000000;
         Program.endUs = Program.measureFromUs + (long)seconds * 1000000;
         for (int i = 0; i < conns; i = i + 1) {
             if (Program.proto == "h2") {
                 H2Link link = new H2Link();
+                h2Links.Add(link);
                 for (int s = 0; s < streams; s = s + 1) {
                     Task.Spawn(Program.H2Stream(link, i * streams + s));
                 }
@@ -204,6 +208,16 @@ class Program {
             await Task.Delay(50);
         }
         Program.stuck = workers - (int)Program.done.Load();
+        // Wake each frame reader so the async entry point can finish draining the scheduler.
+        foreach (H2Link link in h2Links) {
+            Http2ClientConnection c = null;
+            lock (link) {
+                link.closed = true;
+                c = link.conn;
+                link.conn = null;
+            }
+            if (c != null) { c.Dispose(); }
+        }
 
         List<int> samples = new List<int>();
         int connectFail = 0;
