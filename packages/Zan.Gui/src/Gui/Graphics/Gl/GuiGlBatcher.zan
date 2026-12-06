@@ -4,6 +4,7 @@
 
 using System;
 using Gui.Engine.Core;
+using Gui.Graphics.Gpu;
 
 namespace Gui.Graphics.Gl;
 
@@ -92,34 +93,6 @@ public class GuiGlBatcher : IDisposable {
     private int snapW;
     private int snapH;
 
-    // GL shape program & uniform locations
-    private uint progShape;
-    private int uViewportShape;
-    private int uCoverage;
-    private int uDestination;
-    private int uAtlas2;
-    private int uAtlas1;
-    private int uAtlas4;
-    private int uStraightOver;
-
-    // 4-slot ring VAO / VBO
-    private uint[] vao;
-    private uint[] vbo;
-    private int[] vboCapQuads;
-    private int ringIdx;
-
-    // Lightweight GL state cache
-    private uint stFbo;
-    private uint stProg;
-    private uint stVao;
-    private int stVpW;
-    private int stVpH;
-    private int stShapeVpW;
-    private int stShapeVpH;
-    private int stBlend; // 0=unknown, 1=off, 2=unified_blend, 4=union_max
-    private bool stAtlasesBound;
-    private int stStraightOver;
-
     // Observability / verification counters
     private long flushCount;
     private long totalQuadsFlushed;
@@ -140,16 +113,6 @@ public class GuiGlBatcher : IDisposable {
         this.floatCount = 0;
         this.mode = ModeNone;
         this.boundTexture = 0U;
-        this.vao = new uint[RingSlots];
-        this.vbo = new uint[RingSlots];
-        this.vboCapQuads = new int[RingSlots];
-        this.uViewportShape = -1;
-        this.uCoverage = -1;
-        this.uDestination = -1;
-        this.uAtlas2 = -1;
-        this.uAtlas1 = -1;
-        this.uAtlas4 = -1;
-        this.uStraightOver = -1;
     }
 
     public bool IsGlReady {
@@ -223,64 +186,14 @@ public class GuiGlBatcher : IDisposable {
         if (!glContext.MakeCurrent()) {
             return false;
         }
-
-        string vsSrc = GuiGlShaders.GetShapeVertexSource(glContext.IsGles);
-        string fsSrc = GuiGlShaders.GetShapeFragmentSource(glContext.IsGles);
-        this.progShape = GuiGlShaders.GetOrCompileProgram(vsSrc, fsSrc);
-        if (this.progShape == 0U) {
-            return false;
-        }
-
-        for (int i = 0; i < RingSlots; i = i + 1) {
-            this.vao[i] = GuiGlBindings.GenVertexArray();
-            this.vbo[i] = GuiGlBindings.GenBuffer();
-            this.vboCapQuads[i] = this.maxQuadsPerBatch;
-            GuiGlBindings.BindVertexArray(this.vao[i]);
-            GuiGlBindings.BindBuffer(GuiGlBindings.GlArrayBuffer, this.vbo[i]);
-            GuiGlBindings.BufferData(
-                GuiGlBindings.GlArrayBuffer,
-                (nint)(this.vboCapQuads[i] * BytesPerQuad),
-                (nint)0,
-                GuiGlBindings.GlStreamDraw
-            );
-            GuiGlShaders.BindShapeInstancedAttributes(this.progShape, FloatsPerQuad);
-        }
-        GuiGlBindings.BindVertexArray(this.vao[0]);
-        this.ringIdx = 0;
-
-        this.uViewportShape = GuiGlBindings.GetUniformLocation(this.progShape, "uViewport");
-        this.uCoverage = GuiGlBindings.GetUniformLocation(this.progShape, "uCoverage");
-        this.uDestination = GuiGlBindings.GetUniformLocation(this.progShape, "uDestination");
-        this.uAtlas2 = GuiGlBindings.GetUniformLocation(this.progShape, "uAtlas2");
-        this.uAtlas1 = GuiGlBindings.GetUniformLocation(this.progShape, "uAtlas1");
-        this.uAtlas4 = GuiGlBindings.GetUniformLocation(this.progShape, "uAtlas4");
-        this.uStraightOver = GuiGlBindings.GetUniformLocation(this.progShape, "uStraightOver");
-
-        GuiGlBindings.UseProgram(this.progShape);
-        GuiGlBindings.Uniform1i(this.uCoverage, 0);
-        GuiGlBindings.Uniform1i(this.uDestination, 1);
-        GuiGlBindings.Uniform1i(this.uAtlas2, 2);
-        GuiGlBindings.Uniform1i(this.uAtlas1, 3);
-        GuiGlBindings.Uniform1i(this.uAtlas4, 4);
-        GuiGlBindings.Uniform1i(this.uStraightOver, 0);
-        this.stStraightOver = 0;
-
         InvalidateState();
         this.glReady = true;
         return true;
     }
 
+    // 批次侧的目标缓存作废（设备自己的绑定/混合缓存由 IGpuDevice.InvalidateState 管）。
     public void InvalidateState() {
         this.boundTarget = null;
-        this.stFbo = 0U;
-        this.stProg = 0U;
-        this.stVao = 0U;
-        this.stVpW = 0;
-        this.stVpH = 0;
-        this.stShapeVpW = 0;
-        this.stShapeVpH = 0;
-        this.stBlend = 0;
-        this.stAtlasesBound = false;
     }
 
     public void SetClip(int x0, int y0, int x1, int y1) {
@@ -1098,95 +1011,34 @@ public class GuiGlBatcher : IDisposable {
             return;
         }
 
+        IGpuDevice dev = this.context.Device;
         uint wantFbo = this.mode == ModeUnion ? t.CovFbo : t.Fbo;
-        if (this.stFbo != wantFbo) {
-            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, wantFbo);
-            this.stFbo = wantFbo;
-        }
-        if (this.stVpW != t.Width || this.stVpH != t.Height) {
-            GuiGlBindings.Viewport(0, 0, t.Width, t.Height);
-            this.stVpW = t.Width;
-            this.stVpH = t.Height;
-        }
-
-        // Upload quad instances to next ring VBO slot
-        int slot = this.ringIdx;
-        this.ringIdx = (slot + 1) & (RingSlots - 1);
-        uint curVao = this.vao[slot];
-        uint curVbo = this.vbo[slot];
-        if (this.stVao != curVao) {
-            GuiGlBindings.BindVertexArray(curVao);
-            this.stVao = curVao;
-        }
-        GuiGlBindings.BindBuffer(GuiGlBindings.GlArrayBuffer, curVbo);
-        int byteCount = quadCount * BytesPerQuad;
-        if (GuiGlBindings.HasBufferSubData) {
-            if (quadCount > this.vboCapQuads[slot]) {
-                int newCap = this.vboCapQuads[slot] > 0 ? this.vboCapQuads[slot] : DefaultMaxQuads;
-                while (newCap < quadCount) { newCap = newCap * 2; }
-                GuiGlBindings.BufferData(
-                    GuiGlBindings.GlArrayBuffer, (nint)(newCap * BytesPerQuad), (nint)0, GuiGlBindings.GlStreamDraw
-                );
-                this.vboCapQuads[slot] = newCap;
-            }
-            GuiGlBindings.BufferSubData(GuiGlBindings.GlArrayBuffer, (nint)0, (nint)byteCount, (nint)this.verts);
-        } else {
-            GuiGlBindings.BufferData(
-                GuiGlBindings.GlArrayBuffer, (nint)byteCount, (nint)this.verts, GuiGlBindings.GlStreamDraw
-            );
-        }
-
-        if (this.stProg != this.progShape) {
-            GuiGlBindings.UseProgram(this.progShape);
-            this.stProg = this.progShape;
-        }
-        if (this.stShapeVpW != t.Width || this.stShapeVpH != t.Height) {
-            GuiGlBindings.Uniform2f(this.uViewportShape, (float)t.Width, (float)t.Height);
-            this.stShapeVpW = t.Width;
-            this.stShapeVpH = t.Height;
-        }
-        if (!this.stAtlasesBound) {
-            GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture3);
-            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.context.Atlas1Texture);
-            GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture4);
-            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.context.Atlas4Texture);
-            this.stAtlasesBound = true;
-        }
 
         if (this.TileAtlas != null && this.boundTexture != 0U && this.boundTexture == this.TileAtlas.Texture) {
-            this.TileAtlas.UploadDirty();
+            this.TileAtlas.UploadDirty(dev);
         }
 
         // Bind coverage / destination / bitmap texture units
-        int wantStraightOver = 0;
+        bool straightOver = false;
         if (this.mode == ModeUnion) {
-            GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
-            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, 0U);
+            dev.BindTexture(0, 0U);
         } else {
             if (t.CovTex != 0U) {
-                GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
-                GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, t.CovTex);
+                dev.BindTexture(0, t.CovTex);
             }
             if (this.hasShaderOver && EnsureDestinationSnapshot(t)) {
-                wantStraightOver = 1;
-                GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture1);
-                GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.snapTex);
-                GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, wantFbo);
-                this.stFbo = wantFbo;
+                straightOver = true;
+                dev.BindTexture(1, this.snapTex);
             }
             if (this.boundTexture != 0U) {
-                GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture2);
-                GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.boundTexture);
+                dev.BindTexture(2, this.boundTexture);
             }
         }
-        if (this.stStraightOver != wantStraightOver) {
-            GuiGlBindings.Uniform1i(this.uStraightOver, wantStraightOver);
-            this.stStraightOver = wantStraightOver;
-        }
-
-        ApplyBlendState(wantStraightOver != 0);
-        GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
-        GuiGlBindings.DrawArraysInstanced(GuiGlBindings.GlTriangleStrip, 0, 4, quadCount);
+        dev.BindTexture(3, this.context.Atlas1Texture);
+        dev.BindTexture(4, this.context.Atlas4Texture);
+        dev.BindTarget(wantFbo, 0, 0, t.Width, t.Height);
+        ApplyBlendState(dev, straightOver);
+        dev.DrawShapes((nint)this.verts, quadCount, (float)t.Width, (float)t.Height, straightOver);
 
         if (this.mode != ModeUnion) {
             if (this.pendAny) {
@@ -1202,66 +1054,29 @@ public class GuiGlBatcher : IDisposable {
         this.pendAny = false;
     }
 
-    private void ApplyBlendState(bool straightOver) {
+    private void ApplyBlendState(IGpuDevice dev, bool straightOver) {
         if (this.mode == ModeReplace || straightOver) {
-            if (this.stBlend != 1) {
-                GuiGlBindings.Disable(GuiGlBindings.GlBlend);
-                this.stBlend = 1;
-            }
+            dev.SetBlend(GpuBlend.Off);
         } else if (this.mode == ModeUnion) {
-            if (this.stBlend != 4) {
-                GuiGlBindings.Enable(GuiGlBindings.GlBlend);
-                GuiGlBindings.BlendEquation(GuiGlBindings.GlMax);
-                GuiGlBindings.BlendFunc(GuiGlBindings.GlOne, GuiGlBindings.GlOne);
-                this.stBlend = 4;
-            }
+            dev.SetBlend(GpuBlend.Max);
         } else {
-            if (this.stBlend != 2) {
-                GuiGlBindings.Enable(GuiGlBindings.GlBlend);
-                GuiGlBindings.BlendEquation(GuiGlBindings.GlFuncAdd);
-                if (!this.context.IsGles) {
-                    GuiGlBindings.BlendFuncSeparate(
-                        GuiGlBindings.GlSrc1Color, GuiGlBindings.GlOneMinusSrc1Color,
-                        GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrc1Alpha
-                    );
-                } else {
-                    GuiGlBindings.BlendFuncSeparate(
-                        GuiGlBindings.GlSrcAlpha, GuiGlBindings.GlOneMinusSrcAlpha,
-                        GuiGlBindings.GlOne, GuiGlBindings.GlOneMinusSrcAlpha
-                    );
-                }
-                this.stBlend = 2;
-            }
+            dev.SetBlend(GpuBlend.Premul);
         }
     }
 
     private bool EnsureDestinationSnapshot(GuiGlSurfaceTarget t) {
+        IGpuDevice dev = this.context.Device;
         if (this.snapW != t.Width || this.snapH != t.Height) {
-            if (this.snapFbo != 0U) { GuiGlBindings.DeleteFramebuffer(this.snapFbo); this.snapFbo = 0U; }
-            if (this.snapTex != 0U) { GuiGlBindings.DeleteTexture(this.snapTex); this.snapTex = 0U; }
+            dev.DestroyTarget(this.snapFbo);
+            dev.DestroyTexture(this.snapTex);
+            this.snapFbo = 0U;
+            this.snapTex = 0U;
             this.snapW = 0;
             this.snapH = 0;
-
-            uint tex = GuiGlBindings.GenTexture();
-            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlNearest);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
-            uint colorFmt = this.context.IsGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
-            GuiGlBindings.TexImage2D(
-                GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRgba8,
-                t.Width, t.Height, 0, colorFmt, GuiGlBindings.GlUnsignedByte, (nint)0
-            );
-            uint fbo = GuiGlBindings.GenFramebuffer();
-            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, fbo);
-            GuiGlBindings.FramebufferTexture2D(
-                GuiGlBindings.GlFramebuffer, GuiGlBindings.GlColorAttachment0,
-                GuiGlBindings.GlTexture2D, tex, 0
-            );
-            if (GuiGlBindings.CheckFramebufferStatus(GuiGlBindings.GlFramebuffer) != GuiGlBindings.GlFramebufferComplete) {
-                GuiGlBindings.DeleteFramebuffer(fbo);
-                GuiGlBindings.DeleteTexture(tex);
+            uint tex = dev.CreateTexture(t.Width, t.Height, GpuFormat.Target, GpuFilter.Nearest, GpuFilter.Nearest);
+            uint fbo = tex != 0U ? dev.CreateTarget(tex) : 0U;
+            if (fbo == 0U) {
+                dev.DestroyTexture(tex);
                 return false;
             }
             this.snapTex = tex;
@@ -1280,32 +1095,22 @@ public class GuiGlBatcher : IDisposable {
         if (by1 > t.Height) { by1 = t.Height; }
         if (bx1 > bx0 && by1 > by0) {
             int gy0 = t.Height - by1;
-            int gy1 = t.Height - by0;
-            GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
-            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, t.Fbo);
-            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, this.snapFbo);
-            GuiGlBindings.BlitFramebuffer(
-                bx0, gy0, bx1, gy1, bx0, gy0, bx1, gy1,
-                GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest
-            );
+            dev.Blit(t.Fbo, bx0, gy0, this.snapFbo, bx0, gy0, bx1 - bx0, by1 - by0);
         }
         return this.snapTex != 0U;
     }
 
     private void ReleaseGlResources() {
         if (this.glReady && this.context != null && this.context.IsReady) {
-            for (int i = 0; i < RingSlots; i = i + 1) {
-                if (this.vao[i] != 0U) { GuiGlBindings.DeleteVertexArray(this.vao[i]); this.vao[i] = 0U; }
-                if (this.vbo[i] != 0U) { GuiGlBindings.DeleteBuffer(this.vbo[i]); this.vbo[i] = 0U; }
-                this.vboCapQuads[i] = 0;
-            }
-            if (this.snapFbo != 0U) { GuiGlBindings.DeleteFramebuffer(this.snapFbo); this.snapFbo = 0U; }
-            if (this.snapTex != 0U) { GuiGlBindings.DeleteTexture(this.snapTex); this.snapTex = 0U; }
+            IGpuDevice dev = this.context.Device;
+            dev.DestroyTarget(this.snapFbo);
+            dev.DestroyTexture(this.snapTex);
+            this.snapFbo = 0U;
+            this.snapTex = 0U;
             this.snapW = 0;
             this.snapH = 0;
         }
         this.glReady = false;
-        this.progShape = 0U;
         InvalidateState();
     }
 

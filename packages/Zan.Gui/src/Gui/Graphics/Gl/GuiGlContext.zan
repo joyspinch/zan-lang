@@ -1,6 +1,5 @@
-// GuiGlContext.zan: Cross-platform OpenGL 3.3 / ES 3.0 context lifecycle manager
-// (WGL on Windows, GLX on Linux, CGL on macOS), per-GuiSurface FBO/depth-stencil/coverage
-// management, LRU bitmap texture cache keyed by GuiBitmap.Serial, shelf-packed glyph atlases,
+// GuiGlContext.zan: GPU resource manager on top of IGpuDevice (OpenGL or Metal): per-GuiSurface
+// color/coverage targets, LRU bitmap texture cache keyed by GuiBitmap.Serial, shelf-packed glyph atlases,
 // GPU snapshot slots, and CPU<->GPU pixel synchronization.
 
 using System;
@@ -8,6 +7,7 @@ using System.Collections.Generic;
 using Gui.Engine.Core;
 using Gui.Platform.Common;
 using Gui.Platform.Abstractions;
+using Gui.Graphics.Gpu;
 
 namespace Gui.Graphics.Gl;
 
@@ -17,7 +17,6 @@ internal class GuiGlSurfaceTarget {
     public uint Fbo;
     public uint CovTex;
     public uint CovFbo;
-    public uint DepthStencilRbo;
     public int Width;
     public int Height;
     // GPU 侧自上次回读以来写过的包围盒：回读只取这块（旧实现每次 glReadPixels 整帧 +
@@ -246,7 +245,7 @@ public class GuiGlContext : IDisposable {
     private bool isGles;
     private ulong epoch;
     private string lastError;
-    private IGlContextPlatform platform;
+    private IGpuDevice device;
 
     // Per-surface targets, snapshots, bitmap LRU cache, glyph atlases
     private Dictionary<int, GuiGlSurfaceTarget> targets;
@@ -262,10 +261,13 @@ public class GuiGlContext : IDisposable {
     private uint[] readbackScratch;
     private uint[] uploadTileScratch;
 
-    public GuiGlContext() {
+    public GuiGlContext() : this(new GlGpuDevice()) {
+    }
+
+    public GuiGlContext(IGpuDevice device) {
         this.epoch = 1UL;
         this.lastError = "";
-        this.platform = EnginePal.CreateGlContext();
+        this.device = device;
         this.targets = new Dictionary<int, GuiGlSurfaceTarget>();
         this.snapshots = new Dictionary<int, GuiGlSnapshotSlot>();
         this.bitmapCache = new Dictionary<ulong, GuiGlBitmapCacheEntry>();
@@ -286,6 +288,10 @@ public class GuiGlContext : IDisposable {
 
     public bool IsGles {
         get { return this.isGles; }
+    }
+
+    public IGpuDevice Device {
+        get { return this.device; }
     }
 
     public ulong Epoch {
@@ -343,29 +349,11 @@ public class GuiGlContext : IDisposable {
         if (this.initialized) {
             return true;
         }
-        if (!CreatePlatformContext()) {
-            DestroyPlatformContext();
+        if (!this.device.Initialize()) {
+            this.lastError = this.device.LastError();
             return false;
         }
-        if (!MakeCurrent()) {
-            this.lastError = "Failed to make OpenGL context current.";
-            DestroyPlatformContext();
-            return false;
-        }
-        if (!GuiGlBindings.LoadCoreFunctions()) {
-            this.lastError = "Failed to load required OpenGL 3.3 / ES 3.0 entry points.";
-            DestroyPlatformContext();
-            return false;
-        }
-        if (!GuiGlBindings.HasInstancing) {
-            this.lastError = "OpenGL instanced rendering (glDrawArraysInstanced / glVertexAttribDivisor) unavailable.";
-            DestroyPlatformContext();
-            return false;
-        }
-        this.isGles = GuiGlBindings.IsGles;
-        GuiGlColorUpload.Detect(this.isGles);
-        GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackAlignment, 1);
-        GuiGlBindings.PixelStorei(GuiGlBindings.GlPackAlignment, 1);
+        this.isGles = this.device.IsGles();
         InitAtlases();
         this.initialized = true;
         this.epoch = this.epoch + 1UL;
@@ -374,63 +362,20 @@ public class GuiGlContext : IDisposable {
     }
 
     private void InitAtlases() {
-        this.atlas1.TextureId = CreateAtlasTexture(GuiGlBindings.GlR8, GuiGlBindings.GlRed, this.atlas1.Size);
+        this.atlas1.TextureId = this.device.CreateTexture(this.atlas1.Size, this.atlas1.Size, GpuFormat.R8,
+                                                          GpuFilter.Nearest, GpuFilter.Nearest);
         this.atlas1.ResetPacking();
-        this.atlas4.TextureId = CreateAtlasTexture(GuiGlColorUpload.InternalFormat, GuiGlColorUpload.Format, this.atlas4.Size);
-        if (this.atlas4.TextureId != 0U) {
-            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, this.atlas4.TextureId);
-            GuiGlColorUpload.ApplySwizzle();
-        }
+        this.atlas4.TextureId = this.device.CreateTexture(this.atlas4.Size, this.atlas4.Size, GpuFormat.Color,
+                                                          GpuFilter.Nearest, GpuFilter.Nearest);
         this.atlas4.ResetPacking();
     }
 
-    private int maxTextureSize;
-
     private int MaxTextureSize() {
-        if (this.maxTextureSize == 0) {
-            int v = GuiGlBindings.GetInteger(GuiGlBindings.GlMaxTextureSize);
-            this.maxTextureSize = v > 0 ? v : 2048;
-        }
-        return this.maxTextureSize;
-    }
-
-    private static uint CreateAtlasTexture(int internalFormat, uint format, int dim) {
-        uint tex = GuiGlBindings.GenTexture();
-        if (tex == 0U) { return 0U; }
-        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlNearest);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
-        GuiGlBindings.TexImage2D(
-            GuiGlBindings.GlTexture2D, 0, internalFormat, dim, dim, 0,
-            format, GuiGlBindings.GlUnsignedByte, (nint)0
-        );
-        return tex;
-    }
-
-    // ---- Platform-specific GL context creation & activation ----
-
-    private bool CreatePlatformContext() {
-        if (this.platform == null) {
-            this.platform = EnginePal.CreateGlContext();
-        }
-        string err = "";
-        bool ok = this.platform.CreateContext(out err);
-        if (!ok && err != null && err.Length > 0) {
-            this.lastError = err;
-        }
-        return ok;
+        return this.device.MaxTextureSize();
     }
 
     public bool MakeCurrent() {
-        return this.platform != null && this.platform.MakeCurrent();
-    }
-
-    private void DestroyPlatformContext() {
-        if (this.platform != null) {
-            this.platform.DestroyContext();
-        }
+        return this.device != null && this.device.MakeCurrent();
     }
 
     // ---- Per-GuiSurface FBO / color-attachment / coverage / depth-stencil management ----
@@ -458,27 +403,11 @@ public class GuiGlContext : IDisposable {
     }
 
     private bool AllocateTargetGlResources(GuiGlSurfaceTarget t, GuiSurface surface) {
-        uint tex = GuiGlBindings.GenTexture();
+        uint tex = this.device.CreateTexture(surface.Width, surface.Height, GpuFormat.Target, GpuFilter.Nearest, GpuFilter.Nearest);
         if (tex == 0U) { return false; }
-        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlNearest);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
-        uint colorFmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
-        GuiGlBindings.TexImage2D(
-            GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRgba8,
-            surface.Width, surface.Height, 0, colorFmt, GuiGlBindings.GlUnsignedByte, (nint)0
-        );
-        uint fbo = GuiGlBindings.GenFramebuffer();
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, fbo);
-        GuiGlBindings.FramebufferTexture2D(
-            GuiGlBindings.GlFramebuffer, GuiGlBindings.GlColorAttachment0,
-            GuiGlBindings.GlTexture2D, tex, 0
-        );
-        if (GuiGlBindings.CheckFramebufferStatus(GuiGlBindings.GlFramebuffer) != GuiGlBindings.GlFramebufferComplete) {
-            GuiGlBindings.DeleteFramebuffer(fbo);
-            GuiGlBindings.DeleteTexture(tex);
+        uint fbo = this.device.CreateTarget(tex);
+        if (fbo == 0U) {
+            this.device.DestroyTexture(tex);
             return false;
         }
         t.ColorTex = tex;
@@ -495,9 +424,7 @@ public class GuiGlContext : IDisposable {
         if (surface.Painted) {
             t.CpuAhead = true;
         } else {
-            GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
-            GuiGlBindings.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-            GuiGlBindings.Clear(GuiGlBindings.GlColorBufferBit);
+            this.device.Clear(fbo, false, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f);
             t.CpuAhead = false;
         }
         return true;
@@ -508,29 +435,10 @@ public class GuiGlContext : IDisposable {
             return false;
         }
         if (t.CovFbo != 0U) { return true; }
-        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
-        uint covTex = GuiGlBindings.GenTexture();
-        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, covTex);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlNearest);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
-        GuiGlBindings.TexImage2D(
-            GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlR8,
-            t.Width, t.Height, 0, GuiGlBindings.GlRed, GuiGlBindings.GlUnsignedByte, (nint)0
-        );
-        uint covFbo = GuiGlBindings.GenFramebuffer();
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, covFbo);
-        GuiGlBindings.FramebufferTexture2D(
-            GuiGlBindings.GlFramebuffer, GuiGlBindings.GlColorAttachment0,
-            GuiGlBindings.GlTexture2D, covTex, 0
-        );
-        bool ok = covTex != 0U && covFbo != 0U &&
-                  GuiGlBindings.CheckFramebufferStatus(GuiGlBindings.GlFramebuffer) == GuiGlBindings.GlFramebufferComplete;
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
-        if (!ok) {
-            GuiGlBindings.DeleteFramebuffer(covFbo);
-            GuiGlBindings.DeleteTexture(covTex);
+        uint covTex = this.device.CreateTexture(t.Width, t.Height, GpuFormat.R8, GpuFilter.Nearest, GpuFilter.Nearest);
+        uint covFbo = covTex != 0U ? this.device.CreateTarget(covTex) : 0U;
+        if (covFbo == 0U) {
+            this.device.DestroyTexture(covTex);
             return false;
         }
         t.CovTex = covTex;
@@ -538,43 +446,19 @@ public class GuiGlContext : IDisposable {
         return true;
     }
 
-    internal bool EnsureDepthStencil(GuiGlSurfaceTarget t) {
-        if (!this.IsReady || t == null || t.Fbo == 0U) { return false; }
-        if (t.DepthStencilRbo != 0U) { return true; }
-        uint rbo = GuiGlBindings.GenRenderbuffer();
-        if (rbo == 0U) { return false; }
-        GuiGlBindings.BindRenderbuffer(GuiGlBindings.GlRenderbuffer, rbo);
-        GuiGlBindings.RenderbufferStorage(
-            GuiGlBindings.GlRenderbuffer, GuiGlBindings.GlDepth24Stencil8, t.Width, t.Height
-        );
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
-        GuiGlBindings.FramebufferRenderbuffer(
-            GuiGlBindings.GlFramebuffer, GuiGlBindings.GlDepthStencilAttachment,
-            GuiGlBindings.GlRenderbuffer, rbo
-        );
-        if (GuiGlBindings.CheckFramebufferStatus(GuiGlBindings.GlFramebuffer) != GuiGlBindings.GlFramebufferComplete) {
-            GuiGlBindings.DeleteRenderbuffer(rbo);
-            return false;
-        }
-        t.DepthStencilRbo = rbo;
-        return true;
-    }
-
     private void DestroyTargetGlResources(GuiGlSurfaceTarget t) {
         if (t == null) { return; }
         DropSurfaceSnapshots(t.SurfaceId);
         if (this.IsReady) {
-            if (t.Fbo != 0U) { GuiGlBindings.DeleteFramebuffer(t.Fbo); }
-            if (t.ColorTex != 0U) { GuiGlBindings.DeleteTexture(t.ColorTex); }
-            if (t.CovFbo != 0U) { GuiGlBindings.DeleteFramebuffer(t.CovFbo); }
-            if (t.CovTex != 0U) { GuiGlBindings.DeleteTexture(t.CovTex); }
-            if (t.DepthStencilRbo != 0U) { GuiGlBindings.DeleteRenderbuffer(t.DepthStencilRbo); }
+            this.device.DestroyTarget(t.Fbo);
+            this.device.DestroyTexture(t.ColorTex);
+            this.device.DestroyTarget(t.CovFbo);
+            this.device.DestroyTexture(t.CovTex);
         }
         t.Fbo = 0U;
         t.ColorTex = 0U;
         t.CovFbo = 0U;
         t.CovTex = 0U;
-        t.DepthStencilRbo = 0U;
         t.Width = 0;
         t.Height = 0;
         t.ShadowPixels = null;
@@ -633,38 +517,28 @@ public class GuiGlContext : IDisposable {
         }
 
         if (!MakeCurrent()) { return 0U; }
-        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
         bool reuseTransient = serial == 0UL && this.transientBitmapTex != 0U;
-        uint tex = reuseTransient ? this.transientBitmapTex : GuiGlBindings.GenTexture();
-        if (tex == 0U) { return 0U; }
-        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlLinear);
-        // 放大取最近邻（与 CPU BlitPixels 契约一致）：线性放大会在裁源矩形边上混进矩形外的纹素。
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
-        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
-        GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, stridePixels);
-        GuiGlColorUpload.ApplySwizzle();
-        GuiGlBindings.TexImage2D(
-            GuiGlBindings.GlTexture2D, 0, GuiGlColorUpload.InternalFormat,
-            width, height, 0,
-            GuiGlColorUpload.Format, GuiGlBindings.GlUnsignedByte, pixelsPtr
-        );
-        GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, 0);
-        // 常驻图片（有序号的缓存纹理）建 mipmap：缩略图/图标缩小绘制时不再出现双线性的锯齿与闪烁。
-        if (serial != 0UL && GuiGlBindings.HasGenerateMipmap && (width > 1 || height > 1)) {
-            GuiGlBindings.GenerateMipmap(GuiGlBindings.GlTexture2D);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlLinearMipmapLinear);
+        uint tex = 0U;
+        if (reuseTransient) {
+            tex = this.transientBitmapTex;
+            this.device.ResizeTexture(tex, width, height);
+        } else {
+            // 放大取最近邻（与 CPU BlitPixels 契约一致）：线性放大会在裁源矩形边上混进矩形外的纹素。
+            tex = this.device.CreateTexture(width, height, GpuFormat.Color, GpuFilter.Linear, GpuFilter.Nearest);
         }
-        if (GuiGlBindings.GetError() != GuiGlBindings.GlNoError) {
+        if (tex == 0U) { return 0U; }
+        this.device.UploadTexture(tex, 0, 0, width, height, pixelsPtr, stridePixels);
+        // 常驻图片（有序号的缓存纹理）建 mipmap：缩略图/图标缩小绘制时不再出现双线性的锯齿与闪烁。
+        bool mipped = serial != 0UL && (width > 1 || height > 1) && this.device.GenerateMipmaps(tex);
+        if (this.device.TakeError()) {
             if (!reuseTransient) {
-                GuiGlBindings.DeleteTexture(tex);
+                this.device.DestroyTexture(tex);
             }
             return 0U;
         }
 
         if (serial != 0UL) {
-            if (GuiGlBindings.HasGenerateMipmap) { bytes = bytes + bytes / 3L; }
+            if (mipped) { bytes = bytes + bytes / 3L; }
             this.bitmapTick = this.bitmapTick + 1UL;
             GuiGlBitmapCacheEntry entry = new GuiGlBitmapCacheEntry();
             entry.Serial = serial;
@@ -704,7 +578,7 @@ public class GuiGlContext : IDisposable {
         if (!this.bitmapCache.ContainsKey(serial)) { return; }
         GuiGlBitmapCacheEntry e = this.bitmapCache[serial];
         if (e.TextureId != 0U && this.IsReady) {
-            GuiGlBindings.DeleteTexture(e.TextureId);
+            this.device.DestroyTexture(e.TextureId);
         }
         this.bitmapCacheBytes = this.bitmapCacheBytes - e.Bytes;
         if (this.bitmapCacheBytes < 0L) { this.bitmapCacheBytes = 0L; }
@@ -716,11 +590,11 @@ public class GuiGlContext : IDisposable {
             foreach (ulong key in this.bitmapCache.Keys) {
                 GuiGlBitmapCacheEntry entry = this.bitmapCache[key];
                 if (entry.TextureId != 0U) {
-                    GuiGlBindings.DeleteTexture(entry.TextureId);
+                    this.device.DestroyTexture(entry.TextureId);
                 }
             }
             if (this.transientBitmapTex != 0U) {
-                GuiGlBindings.DeleteTexture(this.transientBitmapTex);
+                this.device.DestroyTexture(this.transientBitmapTex);
             }
         }
         this.transientBitmapTex = 0U;
@@ -801,11 +675,7 @@ public class GuiGlContext : IDisposable {
             }
             if (atlas.PenY + tile.Height + 1 > atlas.Size) {
                 if (!atlas.IsRgba && atlas.Size < GuiGlGlyphAtlas.GrownDim && this.MaxTextureSize() >= GuiGlGlyphAtlas.GrownDim) {
-                    GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture3);
-                    GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, atlas.TextureId);
-                    GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlR8,
-                                             GuiGlGlyphAtlas.GrownDim, GuiGlGlyphAtlas.GrownDim, 0,
-                                             GuiGlBindings.GlRed, GuiGlBindings.GlUnsignedByte, (nint)0);
+                    this.device.ResizeTexture(atlas.TextureId, GuiGlGlyphAtlas.GrownDim, GuiGlGlyphAtlas.GrownDim);
                     atlas.Size = GuiGlGlyphAtlas.GrownDim;
                 }
                 atlas.ResetPacking();
@@ -821,20 +691,8 @@ public class GuiGlContext : IDisposable {
             atlas.PenX = atlas.PenX + tile.Width + 1;
             if (tile.Height > atlas.RowHeight) { atlas.RowHeight = tile.Height; }
 
-            GuiGlBindings.ActiveTexture(useRgbaAtlas ? GuiGlBindings.GlTexture4 : GuiGlBindings.GlTexture3);
-            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, atlas.TextureId);
-            GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, 0);
-            if (!useRgbaAtlas) {
-                GuiGlBindings.TexSubImage2D(
-                    GuiGlBindings.GlTexture2D, 0, slot.X, slot.Y, slot.Width, slot.Height,
-                    GuiGlBindings.GlRed, GuiGlBindings.GlUnsignedByte, (nint)tile.Coverage
-                );
-            } else {
-                GuiGlBindings.TexSubImage2D(
-                    GuiGlBindings.GlTexture2D, 0, slot.X, slot.Y, slot.Width, slot.Height,
-                    GuiGlColorUpload.Format, GuiGlBindings.GlUnsignedByte, (nint)tile.Coverage
-                );
-            }
+            this.device.UploadTexture(atlas.TextureId, slot.X, slot.Y, slot.Width, slot.Height,
+                                      (nint)tile.Coverage, slot.Width);
             if (tile.Id != 0U) {
                 atlas.Slots[key] = slot;
             }
@@ -899,9 +757,7 @@ public class GuiGlContext : IDisposable {
             rx0 = (rx0 / SyncTileSize) * SyncTileSize;
             ry0 = (ry0 / SyncTileSize) * SyncTileSize;
         }
-        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, t.ColorTex);
-        GuiGlBindings.PixelStorei(GuiGlBindings.GlUnpackRowLength, 0);
-        uint colorFmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
+        bool swapRb = this.device.SwapsRedBlue(GpuFormat.Target);
         uint[] src = surface.Pixels;
         int stride = surface.Stride;
         // 目标原本整幅不透明时，只要本次上传的瓦片也全不透明就保持 OpaqueDst：未上传的瓦片
@@ -925,7 +781,7 @@ public class GuiGlContext : IDisposable {
                         for (int col = 0; col < tw; col = col + 1) { andA = andA & src[srcOff + col]; }
                         if (andA != 0xFF000000U) { keepOpaque = false; }
                     }
-                    if (this.isGles) {
+                    if (swapRb) {
                         for (int col = 0; col < tw; col = col + 1) {
                             up[dstOff + col] = SwizzleRb(src[srcOff + col]);
                         }
@@ -933,11 +789,8 @@ public class GuiGlContext : IDisposable {
                         GuiColorOps.CopyPx(src, srcOff, up, dstOff, tw);
                     }
                 }
-                GuiGlBindings.TexSubImage2D(
-                    GuiGlBindings.GlTexture2D, 0,
-                    x, surface.Height - y - th, tw, th,
-                    colorFmt, GuiGlBindings.GlUnsignedByte, (nint)this.uploadTileScratch
-                );
+                this.device.UploadTexture(t.ColorTex, x, surface.Height - y - th, tw, th,
+                                          (nint)this.uploadTileScratch, tw);
                 CopyShadowRegion(surface, t, x, y, tw, th);
             }
         }
@@ -995,13 +848,8 @@ public class GuiGlContext : IDisposable {
         if (this.readbackScratch.Length < total) {
             this.readbackScratch = new uint[total];
         }
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
-        GuiGlBindings.PixelStorei(GuiGlBindings.GlPackAlignment, 4);
-        uint colorFmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
-        GuiGlBindings.ReadPixels(
-            rx0, surface.Height - ry1, rw, rh,
-            colorFmt, GuiGlBindings.GlUnsignedByte, (nint)this.readbackScratch
-        );
+        this.device.ReadPixels(t.Fbo, rx0, surface.Height - ry1, rw, rh, (nint)this.readbackScratch);
+        bool swapRb = this.device.SwapsRedBlue(GpuFormat.Target);
         this.ReadbackPixels = this.ReadbackPixels + (long)total;
         uint[] dst = surface.Pixels;
         uint[] rb = this.readbackScratch;
@@ -1009,7 +857,7 @@ public class GuiGlContext : IDisposable {
         for (int r = 0; r < rh; r = r + 1) {
             int srcOff = (rh - 1 - r) * rw;
             int dstOff = (ry0 + r) * surface.Stride + rx0;
-            if (this.isGles) {
+            if (swapRb) {
                 for (int x = 0; x < rw; x = x + 1) {
                     dst[dstOff + x] = SwizzleRb(rb[srcOff + x]);
                 }
@@ -1065,27 +913,10 @@ public class GuiGlContext : IDisposable {
         }
         if (c.Fbo == 0U || c.Width != rw || c.Height != rh) {
             DropSnapshotSlot(c);
-            uint tex = GuiGlBindings.GenTexture();
-            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlNearest);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
-            GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
-            uint colorFmt = this.isGles ? GuiGlBindings.GlRgba : GuiGlBindings.GlBgra;
-            GuiGlBindings.TexImage2D(
-                GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRgba8,
-                rw, rh, 0, colorFmt, GuiGlBindings.GlUnsignedByte, (nint)0
-            );
-            uint fbo = GuiGlBindings.GenFramebuffer();
-            GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, fbo);
-            GuiGlBindings.FramebufferTexture2D(
-                GuiGlBindings.GlFramebuffer, GuiGlBindings.GlColorAttachment0,
-                GuiGlBindings.GlTexture2D, tex, 0
-            );
-            if (GuiGlBindings.CheckFramebufferStatus(GuiGlBindings.GlFramebuffer) != GuiGlBindings.GlFramebufferComplete) {
-                GuiGlBindings.DeleteFramebuffer(fbo);
-                GuiGlBindings.DeleteTexture(tex);
-                GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
+            uint tex = this.device.CreateTexture(rw, rh, GpuFormat.Target, GpuFilter.Nearest, GpuFilter.Nearest);
+            uint fbo = tex != 0U ? this.device.CreateTarget(tex) : 0U;
+            if (fbo == 0U) {
+                this.device.DestroyTexture(tex);
                 return;
             }
             c.Tex = tex;
@@ -1100,15 +931,7 @@ public class GuiGlContext : IDisposable {
         c.Opaque = t.OpaqueDst;
         c.Gen = this.snapshotGen;
 
-        GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, t.Fbo);
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, c.Fbo);
-        GuiGlBindings.BlitFramebuffer(
-            x0, t.Height - y1, x1, t.Height - y0,
-            0, 0, rw, rh,
-            GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest
-        );
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
+        this.device.Blit(t.Fbo, x0, t.Height - y1, c.Fbo, 0, 0, rw, rh);
     }
 
     internal void PatchSnapshot(GuiSurface surface, int x, int y, int w, int h, int slot) {
@@ -1130,15 +953,7 @@ public class GuiGlContext : IDisposable {
         this.snapshotGen = this.snapshotGen + 1UL;
         c.Gen = this.snapshotGen;
 
-        GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, t.Fbo);
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, c.Fbo);
-        GuiGlBindings.BlitFramebuffer(
-            x0, t.Height - y1, x1, t.Height - y0,
-            x0 - c.X, c.Y + c.Height - y1, x1 - c.X, c.Y + c.Height - y0,
-            GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest
-        );
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
+        this.device.Blit(t.Fbo, x0, t.Height - y1, c.Fbo, x0 - c.X, c.Y + c.Height - y1, x1 - x0, y1 - y0);
     }
 
     internal bool RestoreSnapshot(GuiSurface surface, int x, int y, int w, int h, int slot, bool subRect) {
@@ -1179,15 +994,7 @@ public class GuiGlContext : IDisposable {
         y1 = ClampInt(y1 < surface.ClipY1 ? y1 : surface.ClipY1, 0, surface.Height);
         if (x1 <= x0 || y1 <= y0) { return true; }
 
-        GuiGlBindings.Disable(GuiGlBindings.GlScissorTest);
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlReadFramebuffer, c.Fbo);
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlDrawFramebuffer, t.Fbo);
-        GuiGlBindings.BlitFramebuffer(
-            x0 - c.X, c.Y + c.Height - y1, x1 - c.X, c.Y + c.Height - y0,
-            x0, t.Height - y1, x1, t.Height - y0,
-            GuiGlBindings.GlColorBufferBit, (uint)GuiGlBindings.GlNearest
-        );
-        GuiGlBindings.BindFramebuffer(GuiGlBindings.GlFramebuffer, t.Fbo);
+        this.device.Blit(c.Fbo, x0 - c.X, c.Y + c.Height - y1, t.Fbo, x0, t.Height - y1, x1 - x0, y1 - y0);
         if (!c.Opaque) {
             t.OpaqueDst = false;
         } else if (x0 <= 0 && y0 <= 0 && x1 >= t.Width && y1 >= t.Height) {
@@ -1203,8 +1010,8 @@ public class GuiGlContext : IDisposable {
     private void DropSnapshotSlot(GuiGlSnapshotSlot c) {
         if (c == null) { return; }
         if (this.IsReady) {
-            if (c.Fbo != 0U) { GuiGlBindings.DeleteFramebuffer(c.Fbo); }
-            if (c.Tex != 0U) { GuiGlBindings.DeleteTexture(c.Tex); }
+            this.device.DestroyTarget(c.Fbo);
+            this.device.DestroyTexture(c.Tex);
         }
         c.Fbo = 0U;
         c.Tex = 0U;
@@ -1229,28 +1036,15 @@ public class GuiGlContext : IDisposable {
 
     // ---- Native window presentation ----
 
-    public bool PresentBegin(nint hostWindow, int width, int height) {
-        if (!this.IsReady || hostWindow == (nint)0 || width <= 0 || height <= 0 || this.platform == null) {
-            return false;
-        }
-        return this.platform.PresentBegin(hostWindow, width, height);
-    }
-
-    // PresentBegin 之后应 blit 进的绘制帧缓冲：默认 0（窗口默认帧缓冲），平台可经 IGlPresentTarget 改为离屏上屏目标。
-    public uint PresentFramebuffer(nint hostWindow) {
-        IGlPresentTarget target = this.platform as IGlPresentTarget;
-        return target != null ? target.PresentFramebuffer(hostWindow) : 0U;
-    }
-
-    public void PresentEnd(nint hostWindow) {
-        if (this.platform != null) {
-            this.platform.PresentEnd(hostWindow);
-        }
+    // 把目标整幅送到原生窗口（GL：平台上屏槽/默认帧缓冲；Metal：IOSurface 纹理）。
+    public bool Present(uint target, nint hostWindow, int width, int height) {
+        if (!this.IsReady || hostWindow == (nint)0 || width <= 0 || height <= 0) { return false; }
+        return this.device.Present(target, hostWindow, width, height);
     }
 
     public void DropWindow(nint hostWindow) {
-        if (this.platform != null) {
-            this.platform.DropWindow(hostWindow);
+        if (this.device != null) {
+            this.device.DropWindow(hostWindow);
         }
     }
 
@@ -1273,15 +1067,15 @@ public class GuiGlContext : IDisposable {
             }
             this.snapshots.Clear();
             if (this.atlas1.TextureId != 0U) {
-                GuiGlBindings.DeleteTexture(this.atlas1.TextureId);
+                this.device.DestroyTexture(this.atlas1.TextureId);
                 this.atlas1.TextureId = 0U;
             }
             if (this.atlas4.TextureId != 0U) {
-                GuiGlBindings.DeleteTexture(this.atlas4.TextureId);
+                this.device.DestroyTexture(this.atlas4.TextureId);
                 this.atlas4.TextureId = 0U;
             }
-            GuiGlShaders.ClearCache(true);
-            DestroyPlatformContext();
+            if (this.device is GlGpuDevice) { GuiGlShaders.ClearCache(true); }
+            this.device.Dispose();
             this.initialized = false;
         }
         this.disposed = true;
