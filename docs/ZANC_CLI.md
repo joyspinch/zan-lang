@@ -781,7 +781,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--link-obj <path>`, `--link-input <path>` | 可重复 | 额外链接原生目标文件或归档（`.obj`/`.o`/`.a`/`.lib`） |
 | `-l <lib>`, `--link-lib <lib>` | 可重复 | 链接系统库或原生库 |
 | `--runtime-obj <path>` | 自动探测 | 覆盖自动探测的核心微运行时目标文件（默认自动定位 `zanc2_zanrt_core.obj` 及按需伴随运行库） |
-| `--fast-alloc` / `--no-fast-alloc` | 关 | 可选启用纯 Zan slab 分配器（`zanrt_mem`，通过 `--wrap=malloc/free/calloc/realloc` 覆写标准分配器，非 Apple 目标可用） |
+| `--fast-alloc` / `--no-fast-alloc` | 支持的目标默认开，`-Os` 或 `--publish` 默认配置下关 | 启用纯 Zan slab 分配器或使用系统分配器。单用 `--release` 或显式选择 `-O0` 至 `-O3` 时默认开。`--publish -g` 未指定 `-O*` 时仍默认关。显式分配器开关优先，两者同现时后写的生效。支持 Linux、macOS 可执行文件和 Windows 本机目标。 |
 | `--runtime-from-source` / `--no-runtime-from-source` | 发布可执行文件按下述规则启用 | 分别请求将纯 Zan 运行时编入程序、使用预编译运行时。同现时后写的生效 |
 | `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
 | `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
