@@ -13,6 +13,8 @@ on:
     inputs:
       tier:
         description: 'ctest tier label (smoke | standard | full)'
+        type: choice
+        options: [smoke, standard, full]
         default: 'full'
 
 env:
@@ -43,18 +45,7 @@ jobs:
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-    - name: Install LLVM (Linux)
-      if: runner.os == 'Linux'
-      uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2
-      with:
-        version: "17.0"
-        cached: true
-
-    - name: Set LLVM_DIR (Linux)
-      if: runner.os == 'Linux'
-      run: echo "LLVM_DIR=$LLVM_PATH/lib/cmake/llvm" >> "$GITHUB_ENV"
-
-    - name: Install native libraries (Linux)
+    - name: Install LLVM and native libraries (Linux)
       if: runner.os == 'Linux'
       run: |
         # Drop flaky third-party repos (packages.microsoft.com periodically
@@ -64,21 +55,38 @@ jobs:
                    /etc/apt/sources.list.d/azure-cli.list \
                    /etc/apt/sources.list.d/azure-cli.sources
         sudo apt-get update
-        sudo apt-get install -y libx11-dev libfreetype6-dev libfontconfig1-dev \
-          unixodbc-dev libsqlite3-dev xvfb xauth
+        sudo apt-get install -y llvm-20-dev clang-20 lld-20 gdb ninja-build libx11-dev \
+          libfreetype6-dev libfontconfig1-dev unixodbc-dev libsqlite3-dev xvfb xauth
+        echo "$(llvm-config-20 --bindir)" >> "$GITHUB_PATH"
+        echo "LLVM_DIR=$(llvm-config-20 --cmakedir)" >> "$GITHUB_ENV"
+        echo "ZAN_LLVM_LIB=$(llvm-config-20 --libdir)/libLLVM.so" >> "$GITHUB_ENV"
+        echo "ZAN_CLANG=$(command -v clang-20)" >> "$GITHUB_ENV"
 
     - name: Install LLVM (macOS)
       if: runner.os == 'macOS'
       run: |
-        brew install llvm@17 unixodbc
-        echo "LLVM_DIR=$(brew --prefix llvm@17)/lib/cmake/llvm" >> "$GITHUB_ENV"
+        brew install llvm@20 unixodbc
+        llvm_prefix=$(brew --prefix llvm@20)
+        echo "LLVM_DIR=$llvm_prefix/lib/cmake/llvm" >> "$GITHUB_ENV"
+        echo "ZAN_LLVM_LIB=$llvm_prefix/lib/libLLVM.dylib" >> "$GITHUB_ENV"
+        echo "ZAN_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
         echo "LIBRARY_PATH=$(brew --prefix unixodbc)/lib" >> "$GITHUB_ENV"
 
     - name: Configure
-      run: cmake -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DLLVM_DIR="$LLVM_DIR"
+      run: |
+        test -f "$ZAN_LLVM_LIB"
+        cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+          -DLLVM_DIR="$LLVM_DIR" -DZAN_CTEST_STAGE2_RUNTIME=ON
 
     - name: Build
-      run: cmake --build build --config ${{ matrix.build_type }} -j
+      run: cmake --build build --parallel "$(getconf _NPROCESSORS_ONLN)"
+
+    - name: Verify native compiler bootstrap
+      if: matrix.build_type == 'Release' && env.ZAN_CI_TIER != 'full'
+      run: |
+        for gate in selfhost_fixed_point selfhost_diff_gate; do
+          ctest --test-dir build -C Release --no-tests=error --output-on-failure -R "^${gate}$"
+        done
 
     - name: Test
       # dap_integration FAILS by default when gdb is missing. Linux images ship
@@ -87,17 +95,13 @@ jobs:
       env:
         ZAN_ALLOW_SKIP_DAP: ${{ runner.os == 'macOS' && '1' || '0' }}
       # 按核数并行；档位见顶部 ZAN_CI_TIER（推送 smoke，夜间 full）。
-      run: ctest --test-dir build --build-config ${{ matrix.build_type }} --output-on-failure -j "$(getconf _NPROCESSORS_ONLN)" -L "^${ZAN_CI_TIER}$"
-
-    - name: Verify native compiler bootstrap
-      if: matrix.build_type == 'Release'
-      run: ctest --test-dir build -C Release --no-tests=error --output-on-failure -R '^selfhost_(fixed_point|diff_gate)$'
+      run: ctest --test-dir build -C ${{ matrix.build_type }} --no-tests=error --output-on-failure -j "$(getconf _NPROCESSORS_ONLN)" -L "^${ZAN_CI_TIER}$"
 
     - name: Cross-platform consistency matrix (S33)
       if: matrix.build_type == 'Release'
       run: |
         python3 -I -B scripts/run_cross_platform_matrix.py --run \
-          --zanc ./build/zanc \
+          --zanc ./build/zanc2_stage2 \
           --out "xplat-manifest-${{ matrix.os }}.json" \
           --jobs "$(getconf _NPROCESSORS_ONLN)"
 
@@ -107,6 +111,7 @@ jobs:
       with:
         name: xplat-manifest-${{ matrix.os }}
         path: xplat-manifest-${{ matrix.os }}.json
+        if-no-files-found: error
         retention-days: 7
 
   # Windows uses MSYS2/MinGW, which ships a prebuilt LLVM (with CMake config),
@@ -131,45 +136,61 @@ jobs:
         update: true
         install: >-
           mingw-w64-x86_64-gcc
-          mingw-w64-x86_64-llvm
-          mingw-w64-x86_64-clang
-          mingw-w64-x86_64-lld
+          mingw-w64-x86_64-gdb
           mingw-w64-x86_64-cmake
           mingw-w64-x86_64-ninja
           mingw-w64-x86_64-python
 
-    - name: Configure
-      run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DLLVM_DIR="/mingw64/lib/cmake/llvm" -DZAN_BUILD_GUI_TESTS=OFF
-
-    # Only the compiler is built under MinGW, plus the pure-C unit test
-    # executables its test roster runs (json/rpc common-code tests): the
-    # LSP/DAP tools depend on MSVC/Win32-specific headers. ctest
-    # exercises the compiler end to end (compile + link + run real .zan
-    # programs), which is the cross-platform guarantee that matters here.
-    - name: Build
-      run: cmake --build build --target zanc zanc2_stage2 zanc2_runtime zan_json_oom_test zan_json_trailing_test zan_rpc_framing_test zan_json_nul_test zan_ast_visitor_test zan_diag_dedup_test zan_package_lock_test zan_package_namespace_test zan_package_diamond_solver_test -j
-
-    # dap_integration is skipped here because this job builds only the
-    # `zanc` target (above): it drives the zan-dap adapter + its test
-    # harness, which are not built under MinGW (see the build note above).
-    # It runs on Linux/macOS, where the full tree builds.
-    - name: Test
-      # zanc 找 MinGW 系统库默认看 <zanc 目录>\mingw\lib（发布包自带）；CI 用
-      # MSYS2 的 MinGW，经 ZAN_LIB_PATH（; 分隔、Windows 路径）指过去。
+    - name: Install LLVM 20 (MSYS2)
       run: |
-        export ZAN_LIB_PATH="$(cygpath -m /mingw64/lib);$(cygpath -m /mingw64/x86_64-w64-mingw32/lib);$(cygpath -m "$(dirname "$(gcc -print-libgcc-file-name)")")"
-        echo "ZAN_LIB_PATH=$ZAN_LIB_PATH"
-        ctest --test-dir build --output-on-failure -E "dap_integration" -j "$(nproc)" -L "^${ZAN_CI_TIER}$"
-        if [[ '${{ matrix.build_type }}' == 'Release' ]]; then
-          ctest --test-dir build -C Release --no-tests=error --output-on-failure -R '^selfhost_(fixed_point|diff_gate)$'
-        fi
+        set -euo pipefail
+        base=https://repo.msys2.org/mingw/mingw64
+        version=20.1.8-2
+        packages=()
+        for component in llvm llvm-libs llvm-tools clang clang-libs lld; do
+          packages+=("$base/mingw-w64-x86_64-$component-$version-any.pkg.tar.zst")
+        done
+        pacman --noconfirm -U "${packages[@]}"
+        test "$(llvm-config --version)" = 20.1.8
+
+    - name: Set native toolchain paths
+      run: |
+        set -euo pipefail
+        for llvm_lib in /mingw64/bin/{LLVM-C,libLLVM,libLLVM-*}.dll; do
+          if [[ -f "$llvm_lib" ]]; then break; fi
+        done
+        test -f "$llvm_lib"
+        echo "ZAN_LLVM_LIB=$(cygpath -m "$llvm_lib")" >> "$GITHUB_ENV"
+        echo "ZAN_CLANG=$(cygpath -m /mingw64/bin/clang.exe)" >> "$GITHUB_ENV"
+        echo "ZAN_GDB=$(cygpath -m /mingw64/bin/gdb.exe)" >> "$GITHUB_ENV"
+        echo "ZAN_LIB_PATH=$(cygpath -m /mingw64/lib);$(cygpath -m /mingw64/x86_64-w64-mingw32/lib);$(cygpath -m "$(dirname "$(gcc -print-libgcc-file-name)")")" >> "$GITHUB_ENV"
+
+    - name: Configure
+      run: |
+        cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+          -DLLVM_DIR="/mingw64/lib/cmake/llvm" -DZAN_BUILD_GUI_TESTS=OFF \
+          -DZAN_CTEST_STAGE2_RUNTIME=ON
+
+    - name: Build
+      run: cmake --build build --parallel "$(nproc)"
+
+    - name: Verify native compiler bootstrap
+      if: matrix.build_type == 'Release' && env.ZAN_CI_TIER != 'full'
+      run: |
+        set -e
+        for gate in selfhost_fixed_point selfhost_diff_gate; do
+          ctest --test-dir build -C Release --no-tests=error --output-on-failure -R "^${gate}$"
+        done
+
+    - name: Test
+      run: ctest --test-dir build --no-tests=error --output-on-failure -j "$(nproc)" -L "^${ZAN_CI_TIER}$"
 
     - name: Cross-platform consistency matrix (S33)
       if: matrix.build_type == 'Release'
       run: |
-        export ZAN_LIB_PATH="$(cygpath -m /mingw64/lib);$(cygpath -m /mingw64/x86_64-w64-mingw32/lib);$(cygpath -m "$(dirname "$(gcc -print-libgcc-file-name)")")"
         python3 -I -B scripts/run_cross_platform_matrix.py --run \
-          --zanc ./build/zanc.exe \
+          --zanc ./build/zanc2_stage2.exe \
           --out xplat-manifest-windows-latest.json \
           --jobs "$(nproc)"
 
@@ -179,6 +200,7 @@ jobs:
       with:
         name: xplat-manifest-windows-latest
         path: xplat-manifest-windows-latest.json
+        if-no-files-found: error
         retention-days: 7
 
   # S33 (docs/ZAN_STANDARD.md §7): verify Windows / Linux / macOS Release runners
@@ -231,12 +253,8 @@ jobs:
           *) echo "$OUT"; echo "::error::changed lines need clang-format"; exit 1 ;;
         esac
 
-  # Fuzz the whole front-end with libFuzzer under ASan + UBSan: lexer, parser,
-  # the post-parse resolve steps, the binder and the type checker. Runs a short
-  # bounded budget on every push so malformed-input crashes / OOB reads / UB
-  # regress loudly. Everything linked here is LLVM-free, which is what keeps the
-  # job seconds rather than minutes; fuzzing irgen needs LLVM and a target
-  # machine, so that would be a separate harness.
+  # Keep the instrumented Stage0 front-end harness while it supplies the
+  # bootstrap compiler used by the native jobs.
   fuzz:
     name: fuzz (front-end)
     runs-on: ubuntu-latest
@@ -244,16 +262,15 @@ jobs:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
     - name: Build & run libFuzzer
       run: |
+        mkdir -p build/fuzz/corpus
         clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
-          -Isrc/compiler \
-          src/compiler/arena.c src/compiler/diag.c src/compiler/lexer.c \
-          src/compiler/parser.c src/compiler/ast.c src/compiler/nsresolve.c \
-          src/compiler/binder.c src/compiler/checker.c src/compiler/definite.c \
-          src/compiler/builtin_api.c \
-          tests/fuzz/fuzz_frontend.c -o fuzz_frontend
-        mkdir -p corpus
-        # tests/fuzz/corpus holds inputs that once crashed the front-end, so a
-        # regression is caught on the first execution rather than by luck.
-        cp tests/fuzz/corpus/*.zan tests/golden/cases/*.zan tests/diag/*.zan \
-           examples/*.zan corpus/ 2>/dev/null || true
-        ASAN_OPTIONS=detect_leaks=0 ./fuzz_frontend -max_total_time=45 -print_final_stats=1 corpus
+          -Isrc/compiler_c \
+          src/compiler_c/arena.c src/compiler_c/diag.c src/compiler_c/lexer.c \
+          src/compiler_c/parser.c src/compiler_c/ast.c src/compiler_c/nsresolve.c \
+          src/compiler_c/binder.c src/compiler_c/checker.c src/compiler_c/definite.c \
+          src/compiler_c/builtin_api.c \
+          tests/fuzz/fuzz_frontend.c -o build/fuzz/fuzz_frontend
+        # Replay checked-in regression inputs on the first execution.
+        find tests/fuzz/corpus tests/golden/cases tests/diag examples \
+          -maxdepth 1 -name '*.zan' -exec cp -t build/fuzz/corpus -- {} +
+        ASAN_OPTIONS=detect_leaks=0 ./build/fuzz/fuzz_frontend -max_total_time=45 -print_final_stats=1 build/fuzz/corpus

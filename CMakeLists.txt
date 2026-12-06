@@ -636,26 +636,21 @@ set(ZAN_RT_CRYPTO_SOURCES
     ${ZAN_RT_CRYPTO_HEADERS} ${ZAN_RT_CRYPTO_TUS})
 
 # Bundled runtime archives use the same member boundaries with their own compiler/ABI.
-function(zan_add_crypto_archive archive compiler)
+function(zan_add_crypto_archive archive compiler object_prefix pure_asym)
     set(_crypto_extra_flags ${ARGN})
-    get_filename_component(_crypto_archive_stem "${archive}" NAME_WE)
-    set(_crypto_pure_asym FALSE)
-    if(_crypto_archive_stem STREQUAL "libzancrypto" AND
-       ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
-        set(_crypto_pure_asym TRUE)
-    endif()
+    get_filename_component(_crypto_archive_dir "${archive}" DIRECTORY)
     set(_crypto_objects)
     foreach(_crypto_src IN LISTS ZAN_RT_CRYPTO_TUS)
         get_filename_component(_crypto_stem "${_crypto_src}" NAME_WE)
-        set(_crypto_obj "${CMAKE_BINARY_DIR}/${_crypto_archive_stem}_${_crypto_stem}${CMAKE_C_OUTPUT_EXTENSION}")
-        if(_crypto_pure_asym AND _crypto_stem STREQUAL "rt_hw_asym")
+        set(_crypto_obj "${CMAKE_BINARY_DIR}/${object_prefix}_${_crypto_stem}${CMAKE_C_OUTPUT_EXTENSION}")
+        if(pure_asym AND _crypto_stem STREQUAL "rt_hw_asym")
             add_custom_command(
                 OUTPUT ${_crypto_obj}
                 COMMAND $<TARGET_FILE:zanc> -c -O2 --no-runtime-checks
                         ${CMAKE_SOURCE_DIR}/src/runtime/rt_hw_asym.zan
                         -o ${_crypto_obj}
                 DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/runtime/rt_hw_asym.zan
-                COMMENT "Building ${_crypto_stem} in pure Zan for ${_crypto_archive_stem}"
+                COMMENT "Building ${_crypto_stem} in pure Zan for ${object_prefix}"
                 VERBATIM)
         else()
             add_custom_command(
@@ -666,12 +661,12 @@ function(zan_add_crypto_archive archive compiler)
                         -MMD -MF "${_crypto_obj}.d" -MT "${_crypto_obj}" -o ${_crypto_obj}
                 DEPENDS ${_crypto_src} ${ZAN_RT_CRYPTO_HEADERS}
                 DEPFILE "${_crypto_obj}.d"
-                COMMENT "Building ${_crypto_stem} for ${_crypto_archive_stem}"
+                COMMENT "Building ${_crypto_stem} for ${object_prefix}"
                 VERBATIM)
         endif()
         list(APPEND _crypto_objects ${_crypto_obj})
     endforeach()
-    if(_crypto_pure_asym)
+    if(pure_asym)
         add_custom_command(
             OUTPUT ${archive}
             COMMAND ${CMAKE_COMMAND} -E rm -f ${archive}
@@ -681,26 +676,32 @@ function(zan_add_crypto_archive archive compiler)
                     ${archive}
                     $<TARGET_FILE_DIR:zanc>/libzancrypto${CMAKE_C_STATIC_LIBRARY_SUFFIX}
             DEPENDS ${_crypto_objects}
-            COMMENT "Archiving hardware/SIMD + pure-Zan asym members (${_crypto_archive_stem})"
+            COMMENT "Archiving hardware/SIMD + pure-Zan asym members (${object_prefix})"
             VERBATIM)
     else()
         add_custom_command(
             OUTPUT ${archive}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${_crypto_archive_dir}
             COMMAND ${CMAKE_COMMAND} -E rm -f ${archive}
             COMMAND ${CMAKE_AR} rc ${archive} ${_crypto_objects}
             COMMAND ${CMAKE_RANLIB} ${archive}
             DEPENDS ${_crypto_objects}
-            COMMENT "Archiving hardware/SIMD feature members (${_crypto_archive_stem})"
+            COMMENT "Archiving hardware/SIMD feature members (${object_prefix})"
             VERBATIM)
     endif()
 endfunction()
 
 set(ZAN_RT_CRYPTO_ARCHIVE "${CMAKE_BINARY_DIR}/libzancrypto.a")
+set(_host_crypto_pure_asym FALSE)
+if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING)
+    set(_host_crypto_pure_asym TRUE)
+endif()
 zan_add_crypto_archive("${ZAN_RT_CRYPTO_ARCHIVE}" "${ZAN_RT_OBJ_CC}"
+    libzancrypto ${_host_crypto_pure_asym}
     ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS})
 add_custom_target(zanrt_crypto ALL DEPENDS ${ZAN_RT_CRYPTO_ARCHIVE})
 target_compile_definitions(zanc PRIVATE ZAN_RT_CRYPTO_ARCHIVE="${ZAN_RT_CRYPTO_ARCHIVE}")
-if(NOT (ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING))
+if(NOT _host_crypto_pure_asym)
     add_dependencies(zanc zanrt_crypto)
     add_custom_command(TARGET zanc POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -1387,10 +1388,43 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND
     set(ZAN_PURE_ZAN_CTEST_LINK TRUE)
 endif()
 
+option(ZAN_CTEST_STAGE2_RUNTIME "Link runtime CTest harnesses to Stage2 runtime artifacts" OFF)
+if(ZAN_CTEST_STAGE2_RUNTIME AND NOT ZAN_PURE_ZAN_CTEST_LINK)
+    message(FATAL_ERROR "Stage2 runtime tests require a native pure-Zan runtime build and Clang on Windows")
+endif()
+set(_zanc2_rt_dir "${CMAKE_BINARY_DIR}/zanc2_rt")
+
+set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
+
+add_custom_target(runtime_test_bins)
+function(zan_add_runtime_test name target)
+    add_test(NAME ${name} COMMAND ${target} ${ARGN})
+    add_dependencies(runtime_test_bins ${target})
+endfunction()
+
 function(zan_attach_pure_zan_rt target)
     cmake_parse_arguments(ARG "" "" "TARGETS;OBJS;WIN_LIBS" ${ARGN})
-    add_dependencies(${target} ${ARG_TARGETS})
-    target_link_libraries(${target} PRIVATE ${ARG_OBJS})
+    if(ZAN_CTEST_STAGE2_RUNTIME)
+        set(_objects)
+        set(_archives)
+        foreach(_obj IN LISTS ARG_OBJS)
+            if(_obj STREQUAL ZAN_RT_TIMER_OBJ)
+                list(APPEND _archives "${_zanc2_rt_dir}/libzantimer.a")
+            else()
+                get_filename_component(_name "${_obj}" NAME)
+                list(APPEND _objects "${_zanc2_rt_dir}/${_name}")
+            endif()
+        endforeach()
+        if(_archives)
+            # Stage2 runtime modules with EH use the Core TLS state.
+            list(APPEND _objects "${_zanc2_rt_dir}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}")
+        endif()
+        add_dependencies(${target} zanc2_runtime)
+        target_link_libraries(${target} PRIVATE ${_objects} ${_archives})
+    else()
+        add_dependencies(${target} ${ARG_TARGETS})
+        target_link_libraries(${target} PRIVATE ${ARG_OBJS})
+    endif()
     if(WIN32)
         if(_zanc_triple MATCHES "msvc")
             target_link_options(${target} PRIVATE -fuse-ld=lld-link)
@@ -1438,7 +1472,7 @@ else()
         target_link_libraries(zanrt_sync_test PRIVATE rt)
     endif()
 endif()
-add_test(NAME runtime_sync COMMAND zanrt_sync_test)
+zan_add_runtime_test(runtime_sync zanrt_sync_test)
 
 # Crash-log size cap: zan_crash.log grows a line per process start/exit, so a
 # full gate run writes megabytes into it and buries the real crash record.
@@ -1458,7 +1492,7 @@ if(MSVC)
 else()
     target_compile_options(zanrt_crash_log_test PRIVATE -Wno-unused-function)
 endif()
-add_test(NAME runtime_crash_log_rotation COMMAND zanrt_crash_log_test)
+zan_add_runtime_test(runtime_crash_log_rotation zanrt_crash_log_test)
 set_tests_properties(runtime_crash_log_rotation PROPERTIES TIMEOUT 60)
 add_dependencies(zanc zanrt_crash_log_test)
 
@@ -1498,7 +1532,7 @@ else()
         target_link_libraries(zanrt_io_addr_test PRIVATE rt)
     endif()
 endif()
-add_test(NAME runtime_io_addr COMMAND zanrt_io_addr_test)
+zan_add_runtime_test(runtime_io_addr zanrt_io_addr_test)
 set_tests_properties(runtime_io_addr PROPERTIES TIMEOUT 30)
 
 # A hung-up peer (a closed SSE tab) must not kill the process with SIGPIPE.
@@ -1530,7 +1564,7 @@ if(NOT WIN32)
     target_compile_definitions(zanrt_sigpipe_test PRIVATE _GNU_SOURCE)
     find_package(Threads REQUIRED)
     target_link_libraries(zanrt_sigpipe_test PRIVATE Threads::Threads)
-    add_test(NAME runtime_sigpipe COMMAND zanrt_sigpipe_test)
+    zan_add_runtime_test(runtime_sigpipe zanrt_sigpipe_test)
     set_tests_properties(runtime_sigpipe PROPERTIES TIMEOUT 30)
 endif()
 
@@ -1568,7 +1602,7 @@ if(NOT WIN32)
     if(NOT APPLE)
         target_link_libraries(zanrt_fg_pool_test PRIVATE rt)
     endif()
-    add_test(NAME runtime_fg_pool COMMAND zanrt_fg_pool_test)
+    zan_add_runtime_test(runtime_fg_pool zanrt_fg_pool_test)
     set_tests_properties(runtime_fg_pool PROPERTIES TIMEOUT 60)
 endif()
 
@@ -1596,7 +1630,7 @@ else()
     target_link_libraries(zanrt_worker_eh_test PRIVATE rt)
   endif()
 endif()
-add_test(NAME runtime_worker_eh COMMAND zanrt_worker_eh_test)
+zan_add_runtime_test(runtime_worker_eh zanrt_worker_eh_test)
 set_tests_properties(runtime_worker_eh PROPERTIES TIMEOUT 60)
 
 if(ZAN_PURE_ZAN_CTEST_LINK)
@@ -1612,7 +1646,7 @@ endif()
 set_target_properties(zan_embed_string_abi_test PROPERTIES
   C_STANDARD 11 C_STANDARD_REQUIRED YES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/cases")
-add_test(NAME runtime_embed_string_abi COMMAND zan_embed_string_abi_test)
+zan_add_runtime_test(runtime_embed_string_abi zan_embed_string_abi_test)
 set_tests_properties(runtime_embed_string_abi PROPERTIES TIMEOUT 30)
 
 add_executable(zanrt_task_handle_registry_test tests/runtime/task_handle_registry.c)
@@ -1623,7 +1657,7 @@ if(NOT WIN32)
   find_package(Threads REQUIRED)
   target_link_libraries(zanrt_task_handle_registry_test PRIVATE Threads::Threads)
 endif()
-add_test(NAME runtime_task_handle_registry COMMAND zanrt_task_handle_registry_test)
+zan_add_runtime_test(runtime_task_handle_registry zanrt_task_handle_registry_test)
 set_tests_properties(runtime_task_handle_registry PROPERTIES TIMEOUT 60)
 add_dependencies(zanc zanrt_task_handle_registry_test)
 
@@ -1655,7 +1689,7 @@ if(NOT WIN32)
     target_link_libraries(zanrt_monitor_lock_test PRIVATE rt)
   endif()
 endif()
-add_test(NAME runtime_monitor_lock COMMAND zanrt_monitor_lock_test)
+zan_add_runtime_test(runtime_monitor_lock zanrt_monitor_lock_test)
 set_tests_properties(runtime_monitor_lock PROPERTIES TIMEOUT 120)
 
 add_executable(zanrt_timer_delay_cancel_index_test tests/runtime/timer_delay_cancel_index.c)
@@ -1665,7 +1699,7 @@ set_target_properties(zanrt_timer_delay_cancel_index_test PROPERTIES
 if(NOT WIN32)
   target_link_libraries(zanrt_timer_delay_cancel_index_test PRIVATE Threads::Threads)
 endif()
-add_test(NAME runtime_timer_delay_cancel_index COMMAND zanrt_timer_delay_cancel_index_test)
+zan_add_runtime_test(runtime_timer_delay_cancel_index zanrt_timer_delay_cancel_index_test)
 set_tests_properties(runtime_timer_delay_cancel_index PROPERTIES TIMEOUT 60)
 add_dependencies(zanc zanrt_timer_delay_cancel_index_test)
 
@@ -1695,7 +1729,7 @@ else()
     target_link_libraries(zanrt_task_frame_allocator_test PRIVATE rt)
   endif()
 endif()
-add_test(NAME runtime_task_frame_allocator COMMAND zanrt_task_frame_allocator_test)
+zan_add_runtime_test(runtime_task_frame_allocator zanrt_task_frame_allocator_test)
 set_tests_properties(runtime_task_frame_allocator PROPERTIES TIMEOUT 60)
 
 # Source-include/stub scheduler makes timer-before-park races deterministic.
@@ -1707,7 +1741,7 @@ if(NOT WIN32)
   find_package(Threads REQUIRED)
   target_link_libraries(zanrt_gate_timeout_test PRIVATE Threads::Threads)
 endif()
-add_test(NAME runtime_gate_timeout COMMAND zanrt_gate_timeout_test)
+zan_add_runtime_test(runtime_gate_timeout zanrt_gate_timeout_test)
 set_tests_properties(runtime_gate_timeout PROPERTIES TIMEOUT 30)
 add_dependencies(zanc zanrt_gate_timeout_test)
 
@@ -1725,7 +1759,7 @@ if(WIN32)
 else()
   target_link_libraries(zanrt_blocking_dispatch_test PRIVATE Threads::Threads)
 endif()
-add_test(NAME runtime_blocking_dispatch COMMAND zanrt_blocking_dispatch_test)
+zan_add_runtime_test(runtime_blocking_dispatch zanrt_blocking_dispatch_test)
 set_tests_properties(runtime_blocking_dispatch PROPERTIES TIMEOUT 30)
 
 # Standalone POSIX fixture includes rt_sync_proc.c and supplies its clock stub.
@@ -1736,7 +1770,7 @@ if(NOT WIN32)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/cases")
   find_package(Threads REQUIRED)
   target_link_libraries(zanrt_proc_contract_test PRIVATE Threads::Threads)
-  add_test(NAME runtime_proc_contract COMMAND zanrt_proc_contract_test)
+  zan_add_runtime_test(runtime_proc_contract zanrt_proc_contract_test)
   set_tests_properties(runtime_proc_contract PROPERTIES TIMEOUT 30)
   add_dependencies(zanc zanrt_proc_contract_test)
 endif()
@@ -1754,10 +1788,10 @@ if(WIN32)
     add_dependencies(zanc zanrt_iocp_timeout_test)
   endif()
   target_link_libraries(zanrt_iocp_timeout_test PRIVATE ws2_32 mswsock)
-  add_test(NAME runtime_iocp_timeout COMMAND zanrt_iocp_timeout_test)
+  zan_add_runtime_test(runtime_iocp_timeout zanrt_iocp_timeout_test)
   set_tests_properties(runtime_iocp_timeout PROPERTIES TIMEOUT 60)
   add_executable(zanrt_mem_recommit_test tests/runtime/rt_mem_recommit_test.c)
-  add_test(NAME runtime_mem_recommit COMMAND zanrt_mem_recommit_test)
+  zan_add_runtime_test(runtime_mem_recommit zanrt_mem_recommit_test)
   set_tests_properties(runtime_mem_recommit PROPERTIES TIMEOUT 60)
   add_dependencies(zanc zanrt_mem_recommit_test)
 endif()
@@ -1771,7 +1805,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_target_properties(zanrt_hash_salt_test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES)
   target_link_libraries(zanrt_hash_salt_test PRIVATE Threads::Threads rt)
-  add_test(NAME runtime_hash_salt COMMAND zanrt_hash_salt_test)
+  zan_add_runtime_test(runtime_hash_salt zanrt_hash_salt_test)
   set_tests_properties(runtime_hash_salt PROPERTIES TIMEOUT 15)
 
   if(ZAN_PURE_ZAN_CTEST_LINK)
@@ -1786,7 +1820,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_definitions(zanrt_io_handoff_test PRIVATE _GNU_SOURCE)
   target_include_directories(zanrt_io_handoff_test PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime_c)
   target_link_libraries(zanrt_io_handoff_test PRIVATE Threads::Threads rt)
-  add_test(NAME runtime_io_handoff COMMAND zanrt_io_handoff_test)
+  zan_add_runtime_test(runtime_io_handoff zanrt_io_handoff_test)
   set_tests_properties(runtime_io_handoff PROPERTIES TIMEOUT 15)
 
   if(ZAN_PURE_ZAN_CTEST_LINK)
@@ -1806,7 +1840,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_target_properties(zanrt_multiworker_soak_test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES)
   target_link_libraries(zanrt_multiworker_soak_test PRIVATE Threads::Threads rt)
-  add_test(NAME runtime_multiworker_soak COMMAND zanrt_multiworker_soak_test)
+  zan_add_runtime_test(runtime_multiworker_soak zanrt_multiworker_soak_test)
   set_tests_properties(runtime_multiworker_soak PROPERTIES TIMEOUT 60
     ENVIRONMENT "ZAN_CO_WORKERS=4;ZAN_SOAK_ROUNDS=8;ZAN_SOAK_BURST=128;ZAN_SOAK_DEADLINE=45")
 endif()
@@ -3435,12 +3469,12 @@ add_test(NAME diag_unassigned_out_param
 set_tests_properties(diag_unassigned_out_param PROPERTIES TIMEOUT 60)
 add_test(NAME diag_zanc2_unassigned_out_param
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC=${_zanc2_stage2_exe}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unassigned_out_param.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_zanc2_unassigned_out_param${_exe_ext}
     "-DEXPECT_REGEX=out parameter .v. must be assigned before control leaves"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
-set_tests_properties(diag_zanc2_unassigned_out_param PROPERTIES TIMEOUT 60)
+set_tests_properties(diag_zanc2_unassigned_out_param PROPERTIES TIMEOUT 60 LABELS stage2)
 
 # Atomic/Volatile intrinsics only take integer (Volatile: also bool/char/float/
 # double) targets; a class-typed target would be stored without a retain.
@@ -3449,7 +3483,7 @@ foreach(_zc zanc zanc2)
     set(_atomic_diag_compiler $<TARGET_FILE:zanc>)
     set(_atomic_diag_name diag_atomic_arc_target)
   else()
-    set(_atomic_diag_compiler ${CMAKE_BINARY_DIR}/zanc2${_exe_ext})
+    set(_atomic_diag_compiler ${_zanc2_stage2_exe})
     set(_atomic_diag_name diag_zanc2_atomic_arc_target)
   endif()
   add_test(NAME ${_atomic_diag_name}
@@ -3461,6 +3495,7 @@ foreach(_zc zanc zanc2)
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(${_atomic_diag_name} PROPERTIES TIMEOUT 60)
 endforeach()
+set_property(TEST diag_zanc2_atomic_arc_target APPEND PROPERTY LABELS stage2)
 
 # Capturing a ref/out parameter is illegal in C#: the closure cannot extend a
 # caller-owned alias whose lifetime ends when the call returns.
@@ -3569,7 +3604,7 @@ if(NOT WIN32)
   find_package(Threads REQUIRED)
   target_link_libraries(zanrt_heap_diagnostics_test PRIVATE Threads::Threads)
 endif()
-add_test(NAME runtime_heap_diagnostics COMMAND zanrt_heap_diagnostics_test
+zan_add_runtime_test(runtime_heap_diagnostics zanrt_heap_diagnostics_test
   "${CMAKE_BINARY_DIR}/rt_heap_diagnostics_snapshot.txt")
 set_tests_properties(runtime_heap_diagnostics PROPERTIES TIMEOUT 30)
 
@@ -3603,7 +3638,7 @@ if(NOT WIN32 AND NOT APPLE)
   target_link_options(zan_rt_mem_dblfree_test PRIVATE
     -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc
   )
-  add_test(NAME runtime_mem_dblfree COMMAND zan_rt_mem_dblfree_test)
+  zan_add_runtime_test(runtime_mem_dblfree zan_rt_mem_dblfree_test)
   set_tests_properties(runtime_mem_dblfree PROPERTIES TIMEOUT 30)
 
   # Cross-thread frees: a block freed by a thread that did not allocate it must
@@ -3631,7 +3666,7 @@ if(NOT WIN32 AND NOT APPLE)
   target_link_options(zan_rt_mem_remote_test PRIVATE
     -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc
   )
-  add_test(NAME runtime_mem_remote COMMAND zan_rt_mem_remote_test)
+  zan_add_runtime_test(runtime_mem_remote zan_rt_mem_remote_test)
   set_tests_properties(runtime_mem_remote PROPERTIES TIMEOUT 60)
 
   if(ZAN_PURE_ZAN_CTEST_LINK)
@@ -3651,7 +3686,7 @@ if(NOT WIN32 AND NOT APPLE)
   target_link_options(zan_rt_mem_musl_calloc_test PRIVATE
     -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc
     -Wl,--wrap=__malloc_allzerop)
-  add_test(NAME runtime_mem_musl_calloc COMMAND zan_rt_mem_musl_calloc_test)
+  zan_add_runtime_test(runtime_mem_musl_calloc zan_rt_mem_musl_calloc_test)
   set_tests_properties(runtime_mem_musl_calloc PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
 endif()
 
@@ -3671,7 +3706,7 @@ if(APPLE)
   target_include_directories(zan_rt_mem_apple_zone_test PRIVATE ${CMAKE_SOURCE_DIR})
   set_target_properties(zan_rt_mem_apple_zone_test PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED YES)
-  add_test(NAME runtime_mem_apple_zone COMMAND zan_rt_mem_apple_zone_test)
+  zan_add_runtime_test(runtime_mem_apple_zone zan_rt_mem_apple_zone_test)
   set_tests_properties(runtime_mem_apple_zone PROPERTIES TIMEOUT 30)
 endif()
 
@@ -5060,7 +5095,9 @@ if(TARGET zanrt_timer)
 endif()
 
 set(ZAN_BOOTSTRAP_SEED "" CACHE FILEPATH "Host pure-Zan compiler from a previous SDK, used to build zanc2")
-set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
+# The seed build runs globbed positive conformance with Stage2. Existing
+# Stage0 diagnostic goldens keep their own compiler, and the stage2 label
+# identifies the diagnostic contracts independently exercised by Stage2.
 set(_conformance_compiler $<TARGET_FILE:zanc>)
 if(ZAN_BOOTSTRAP_SEED)
   set(_conformance_compiler "${_zanc2_stage2_exe}")
@@ -5321,6 +5358,7 @@ foreach(_src ${_conf_srcs})
   elseif(_name MATCHES "^web_(api_docs|app_dispatch_identity|config_extensibility|controller_origin|list_protocol|menu_attrs|mvc_base_routes|typed_binding)$")
     set(_mvc_args -DMVC_TOOL=${_mvc_tool} -DMVC_MODE=app)
   endif()
+  list(APPEND _stage2_conformance_tests case_${_name})
   add_test(NAME case_${_name}
     COMMAND ${CMAKE_COMMAND}
       -DZANC=${_conformance_compiler}
@@ -5383,6 +5421,7 @@ foreach(_src ${_conf_srcs})
   # memoised in a small stamp, so an unchanged (source, compiler, stdlib,
   # args) tuple is verified once and never again. It stays in the full tier
   # because verifying it costs two compiles.
+  list(APPEND _stage2_conformance_tests case_det_${_name})
   add_test(NAME case_det_${_name}
     COMMAND ${CMAKE_COMMAND}
       -DZANC=${_conformance_compiler}
@@ -5404,7 +5443,7 @@ endforeach()
 # 标量恒定时间路径，与 case_crypto_sm4_kat（硬件路径）必须逐字节同输出。
 add_test(NAME case_crypto_sm4_scalar_kat
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_conformance_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/crypto_sm4_kat.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/crypto_sm4_kat.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/crypto_sm4_scalar_kat${_exe_ext}
@@ -8770,12 +8809,15 @@ endforeach()
 # while the same name read in a value position was already an error.
 add_test(NAME diag_undeclared_member_target
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_conformance_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/undeclared_member_target.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_undeclared_member_target${_exe_ext}
     "-DEXPECT_REGEX=undeclared identifier"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_undeclared_member_target PROPERTIES TIMEOUT 60)
+if(ZAN_BOOTSTRAP_SEED)
+  set_property(TEST diag_undeclared_member_target APPEND PROPERTY LABELS stage2)
+endif()
 
 # An unresolved static factory at the head of a method chain must be a compile
 # error: the unclaimed outer call never emitted its receiver, so the missing
@@ -9732,6 +9774,9 @@ foreach(_t ${_all_tests})
   elseif(_t MATCHES "^(conformance_|emit_lib_|dap_|case_)")
     list(APPEND _labels "standard")
   endif()
+  if(ZAN_BOOTSTRAP_SEED AND _t IN_LIST _stage2_conformance_tests)
+    list(APPEND _labels stage2)
+  endif()
   set_property(TEST ${_t} APPEND PROPERTY LABELS ${_labels})
   # A Gui conformance case opens a real window, and on a contended desktop a
   # pump can stop returning (observed: two 14-minute stalls on
@@ -9831,49 +9876,62 @@ add_custom_command(OUTPUT "${_zanc2_rt_core_obj}"
           ${_zanc2_rt_core_srcs}
           -c -O2 -o "${_zanc2_rt_core_obj}"
   DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" ${_zanc2_rt_core_srcs}
-  COMMENT "Building pure-Zan Core micro-runtime (zanc2_zanrt_core) via zanc2")
+  COMMENT "Building pure-Zan Core micro-runtime (zanc2_zanrt_core) via zanc2"
+  VERBATIM)
 
 add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   COMMAND "${_zanc2_exe}"
           ${_zanc2_srcs}
           ${_zanc2_stdlib} --runtime-obj "${_zanc2_rt_core_obj}"
           -O2 -o "${_zanc2_stage2_exe}"
-  COMMAND "${_zanc2_stage2_exe}"
-          --check-only ${_zanc2_stdlib}
-          ${_zanc2_srcs}
   DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs} ${_stdlib_srcs}
-  COMMENT "Self-hosting zanc2 -> zanc2_stage2 and running Stage-2 --check-only gate")
-add_custom_target(${_zanc2_s2_tgt} ALL DEPENDS "${_zanc2_stage2_exe}")
+  COMMENT "Self-hosting zanc2 -> zanc2_stage2"
+  VERBATIM)
+
+set(_zanc2_stage2_check "${CMAKE_BINARY_DIR}/zanc2_stage2.checked")
+add_custom_command(OUTPUT "${_zanc2_stage2_check}"
+  COMMAND "${_zanc2_stage2_exe}" --check-only ${_zanc2_stdlib} ${_zanc2_srcs}
+  COMMAND ${CMAKE_COMMAND} -E touch "${_zanc2_stage2_check}"
+  DEPENDS "${_zanc2_stage2_exe}" ${_zanc2_srcs} ${_stdlib_srcs}
+  COMMENT "Checking the compiler sources with Stage2"
+  VERBATIM)
+add_custom_target(${_zanc2_s2_tgt} ALL DEPENDS "${_zanc2_stage2_check}")
 
 # ---- Self-host gates: stdout differential + byte-level fixed point ----
-# Both gates are opt-in ctest tiers (WC §8: the whole ctest tier is opt-in),
-# but the artifacts they need (zanc2 / zanc2_stage2 / the one runtime object)
-# are now part of the default build, so a targeted run costs one compile.
+# The full tier includes both gates. Release CI also runs them explicitly
+# on other tiers. The fixed point uses one identical runtime input throughout.
+if(ZAN_CTEST_STAGE2_RUNTIME AND NOT ZAN_PYTHON_EXE)
+  message(FATAL_ERROR "Python is required for the Stage2 verification gates")
+endif()
+set(_zanc2_diff_core "${_zanc2_rt_core_obj}")
+if(ZAN_CTEST_STAGE2_RUNTIME)
+  set(_zanc2_diff_core "${_zanc2_rt_dir}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}")
+endif()
 if(ZAN_PYTHON_EXE)
   # NOTE: zanc2 / zanc2_stage2 are custom targets, not executable targets,
   # so $<TARGET_FILE:...> does not apply to them (CMake rejects it with
   # "Target ... is not an executable or library"). Use the explicit output
   # paths that the custom commands write to.
   add_test(NAME selfhost_diff_gate
-    COMMAND ${ZAN_PYTHON_EXE} ${CMAKE_SOURCE_DIR}/scripts/zanc2_diff_gate.py
+    COMMAND ${ZAN_PYTHON_EXE} -I -B ${CMAKE_SOURCE_DIR}/scripts/zanc2_diff_gate.py
             --zanc $<TARGET_FILE:zanc>
             --zanc2 "${_zanc2_stage2_exe}"
-            --runtime-obj "${_zanc2_rt_core_obj}"
+            --runtime-obj "${_zanc2_diff_core}"
             --work-dir ${CMAKE_BINARY_DIR}/test-out/zanc2_diff_gate/work
             --report ${CMAKE_BINARY_DIR}/test-out/zanc2_diff_gate/report.txt)
-  set_tests_properties(selfhost_diff_gate PROPERTIES TIMEOUT 1800)
+  set_tests_properties(selfhost_diff_gate PROPERTIES TIMEOUT 1800 LABELS "full;stage2")
 
   # Byte-level fixed point: gen2 (zanc2_stage2) must reproduce itself
   # byte-for-byte once the build stamps (PE timestamp) are normalized away.
   add_test(NAME selfhost_fixed_point
-    COMMAND ${ZAN_PYTHON_EXE} ${CMAKE_SOURCE_DIR}/scripts/zanc2_fixedpoint.py
+    COMMAND ${ZAN_PYTHON_EXE} -I -B ${CMAKE_SOURCE_DIR}/scripts/zanc2_fixedpoint.py
             --gen2 "${_zanc2_stage2_exe}"
             --gen1 "${_zanc2_exe}"
             --runtime-obj "${_zanc2_rt_core_obj}"
             --sources ${CMAKE_SOURCE_DIR}/scripts/compiler_sources.txt
             --work ${CMAKE_BINARY_DIR}/test-out/zanc2_fixedpoint
             --json ${CMAKE_BINARY_DIR}/test-out/zanc2_fixedpoint/report.json)
-  set_tests_properties(selfhost_fixed_point PROPERTIES TIMEOUT 1800)
+  set_tests_properties(selfhost_fixed_point PROPERTIES TIMEOUT 1800 LABELS "full;stage2")
 endif()
 
 add_test(NAME case_accel_return_contract
@@ -9881,7 +9939,7 @@ add_test(NAME case_accel_return_contract
     "-DZANC2=${_zanc2_stage2_exe}"
     "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_accel_return_contract${CMAKE_EXECUTABLE_SUFFIX}"
     -P "${CMAKE_SOURCE_DIR}/tests/run_accel_return_contract.cmake")
-set_tests_properties(case_accel_return_contract PROPERTIES TIMEOUT 120)
+set_tests_properties(case_accel_return_contract PROPERTIES TIMEOUT 120 LABELS "smoke;standard;full;stage2")
 
 # ---- Pure-Zan Self-Hosted Runtime Bundle (built by zanc2_stage2 into build/zanc2_rt/) ----
 # Isolated from Stage-0 zanc's runtime objects so Stage-0 -> zanc2 -> zanc2_stage2 -> zanc2_runtime
@@ -9995,6 +10053,15 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
     DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan"
     COMMENT "Building Stage-2 pure-Zan stackless coroutine driver (zanc2_rt/zanrt_co)")
 
+  if(ZAN_BOOTSTRAP_SEED)
+    # Keep the native SIMD dispatch and the C asymmetric baseline. The host
+    # archive builds its asymmetric member with Stage0 and serves the legacy lane.
+    set(_zanc2_rt_crypto "${_zanc2_rt_dir}/libzancrypto.a")
+    zan_add_crypto_archive("${_zanc2_rt_crypto}" "${ZAN_RT_OBJ_CC}"
+      zanc2_crypto FALSE ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS})
+    add_custom_target(zanc2_crypto DEPENDS "${_zanc2_rt_crypto}")
+  endif()
+
   # ALL: the pure-Zan runtime bundle must be part of the DEFAULT build, otherwise
   # a clean build tree has no build/zanc2_rt/ and RuntimeLocator silently falls back
   # to the Stage-0 zanc runtime objects in build/ -- i.e. B-ID234(c) "摆脱对 Stage0
@@ -10012,5 +10079,8 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
     "${_zanc2_rt_embed}"
     "${_zanc2_rt_inflate}"
     "${_zanc2_rt_co}")
+  if(TARGET zanc2_crypto)
+    add_dependencies(zanc2_runtime zanc2_crypto)
+  endif()
 endif()
 

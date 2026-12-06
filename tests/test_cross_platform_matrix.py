@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -86,6 +87,24 @@ class CrossPlatformMatrixTests(unittest.TestCase):
                 [p1, p2], required_oses=["linux", "macos", "windows"]
             )
             self.assertTrue(any("macos" in f for f in findings), findings)
+
+    def test_link_probe_requires_the_missing_library_from_the_linker(self):
+        lib = "zan_nonexistent_platform_cap_s33"
+        diagnostics = (
+            (f"error[S0400]: invalid DllImport library '{lib}'", False),
+            ("ld.lld: error: unable to find library -lm", False),
+            (f"lld: error: unable to find library -l{lib}", True),
+            (f"ld.lld: error: unable to find library -l{lib}", True),
+            (f"ld: library '{lib}' not found", True),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for message, expected in diagnostics:
+                with self.subTest(message=message), patch.object(self.mod.subprocess, "run") as run:
+                    run.return_value.returncode = 1
+                    run.return_value.stdout = b""
+                    run.return_value.stderr = message.encode()
+                    ok, detail = self.mod.verify_missing_capability_fails_link("zanc", td, 5)
+                    self.assertEqual(ok, expected, detail)
 
     def test_compare_rejects_link_probe_failure(self):
         c = {"a": {"exit_code": 0, "bytes": 4, "stdout_sha256": "a" * 64}}

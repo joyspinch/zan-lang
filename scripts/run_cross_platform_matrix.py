@@ -198,26 +198,16 @@ def verify_missing_capability_fails_link(zanc, workdir, timeout_s):
             f"missing platform capability unexpectedly succeeded (rc={res.returncode}, "
             f"exe_exists={os.path.isfile(probe_exe)})"
         )
-    link_markers = (
-        "undefined symbol",
-        "unresolved external",
-        "cannot find",
-        "unable to find",
-        "library not found",
-        "linking failed",
-        "undefined reference",
-        "zan_nonexistent_platform_cap_s33",
-        "zan_s33_missing_platform_symbol",
-    )
-    matched_line = None
+    capability = "zan_nonexistent_platform_cap_s33"
+    link_markers = ("cannot find", "unable to find", "not found", "could not open")
     for line in diag.splitlines():
         low = line.lower()
-        if any(m in low for m in link_markers):
-            matched_line = line.strip()
-            break
-    if not matched_line:
-        return False, f"probe failed before link phase (unexpected diag): {diag[:240]}"
-    return True, matched_line
+        if capability in low and (
+            low.startswith(("ld:", "ld.lld:", "lld:", "lld-link:", "ld64.lld:"))
+            and any(marker in low for marker in link_markers)
+        ):
+            return True, line.strip()
+    return False, f"probe did not report the missing library at link time: {diag[:240]}"
 
 
 def run_matrix(root, matrix_path, zanc, out_path, jobs, timeout_s, skip_link_probe):
