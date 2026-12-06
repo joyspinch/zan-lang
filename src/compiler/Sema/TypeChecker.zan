@@ -303,9 +303,14 @@ public partial class TypeChecker {
 
         int prevType = this.curTypeSymId;
         this.curTypeSymId = typeSymId;
-        this.RecordNode(declNodeId, this.Symbols.GetSymbol(typeSymId).TypeId, typeSymId);
+        Symbol owner = this.Symbols.GetSymbol(typeSymId);
+        this.RecordNode(declNodeId, owner.TypeId, typeSymId);
 
         AstNode dn = this.Arena.GetNode(declNodeId);
+        if (owner.Kind == SymbolKind.Class && owner.BaseSymId > 0 &&
+            owner.AstNodeId == declNodeId && !this.HasAnyExplicitCtor(typeSymId)) {
+            this.CheckImplicitBaseCtorAccessibility(owner, dn.Span);
+        }
         for (int i = 0; i < dn.ListLen; i = i + 1) {
             int memNodeId = this.Arena.GetChild(declNodeId, i);
             this.CheckMemberDecl(memNodeId);
@@ -522,7 +527,16 @@ public partial class TypeChecker {
             this.Diag.Error("S0110", "'readonly' modifier is not valid on constructors", cn.Span);
         }
         if (cn.B < 0 && cn.A < 0) { return; }
+        if (!cs.IsStatic() && cn.A < 0) {
+            this.CheckImplicitBaseCtorAccessibility(this.Symbols.GetSymbol(cs.ParentSymId), cn.Span);
+        }
         this.CheckCallableBody(symId, cn.B, this.Types.TypeVoid, false, cs.IsStatic(), cn.A);
+    }
+
+    private void CheckImplicitBaseCtorAccessibility(Symbol owner, SourceSpan span) {
+        if (owner.BaseSymId <= 0) { return; }
+        int ctorSym = this.Symbols.ResolveCtorOverload(owner.BaseSymId, new List<int>(), this.Types);
+        this.CheckMemberAccessibility(ctorSym, span);
     }
 
     private void CheckDtorDecl(int dtorNodeId) {
@@ -1512,10 +1526,12 @@ public partial class TypeChecker {
                 break;
             case AstKind.Call:
                 result = this.CheckCall(nodeId);
+                this.CheckMemberAccessibility(this.NodeSymbols[nodeId], this.Arena.GetNode(n.A).Span);
                 this.CheckCallBorrows(nodeId);
                 break;
             case AstKind.IndexAccess:
                 result = this.CheckIndexAccess(nodeId);
+                this.CheckMemberAccessibility(this.NodeSymbols[nodeId], n.Span);
                 break;
             case AstKind.NewObj:
                 result = this.CheckNewObj(nodeId, expectedTypeId);
@@ -1686,6 +1702,44 @@ public partial class TypeChecker {
         return this.Types.TypeI32;
     }
 
+    // Access is checked on the selected symbol, after lookup and overload resolution.
+    private void CheckMemberAccessibility(int memberSymId, SourceSpan span) {
+        if (memberSymId <= 0) { return; }
+        Symbol member = this.Symbols.GetSymbol(memberSymId);
+        int restricted = AstFlags.Private() | AstFlags.Protected() | AstFlags.Internal();
+        if ((member.Flags & restricted) == 0 || member.IsTypeSymbol() || member.ParentSymId <= 0 ||
+            member.ParentSymId == this.curTypeSymId) { return; }
+        Symbol owner = this.Symbols.GetSymbol(member.ParentSymId);
+        if (!owner.IsTypeSymbol()) { return; }
+        string name = "'" + this.Interner.Get(owner.NameId) + "." + this.Interner.Get(member.NameId) + "'";
+        string context = this.curTypeSymId > 0
+            ? this.Interner.Get(this.Symbols.GetSymbol(this.curTypeSymId).NameId)
+            : "global scope";
+        if ((member.Flags & AstFlags.Private()) != 0) {
+            this.Diag.Error(DiagCodes.E2002, name + " is private and cannot be accessed from '" + context + "'", span);
+        } else if ((member.Flags & AstFlags.Protected()) != 0) {
+            if (!this.Symbols.IsSubclassOf(this.curTypeSymId, member.ParentSymId)) {
+                this.Diag.Error(DiagCodes.E2003, name + " is protected and cannot be accessed from '" + context + "'", span);
+            }
+        } else {
+            int ownerNsId = this.Binder.EnclosingNamespaceId(member.ParentSymId);
+            if (ownerNsId == this.curNamespaceId) { return; }
+            string ownerNs = ownerNsId > 0 ? this.Interner.Get(ownerNsId) : "";
+            string callerNs = this.curNamespaceId > 0 ? this.Interner.Get(this.curNamespaceId) : "";
+            if (this.AccessModule(ownerNs) != this.AccessModule(callerNs)) {
+                this.Diag.Error(DiagCodes.E2004, name + " is internal to '" + ownerNs +
+                    "' and cannot be accessed from '" + (callerNs.Length > 0 ? callerNs : context) + "'", span);
+            }
+        }
+    }
+
+    private string AccessModule(string ns) {
+        int first = ns.IndexOf('.');
+        if (first < 0) { return ns; }
+        int second = ns.IndexOf('.', first + 1);
+        return second < 0 ? ns : ns.Substring(0, second);
+    }
+
     private int CheckIdent(int nodeId, int expectedTypeId) {
         AstNode n = this.Arena.GetNode(nodeId);
 
@@ -1741,6 +1795,7 @@ public partial class TypeChecker {
                         }
                         this.Diag.Error("S0105", "cannot access instance member '" + this.Interner.Get(n.NameId) + "' from a static context", n.Span);
                     }
+                    this.CheckMemberAccessibility(memSymId, n.Span);
                     int identMemType = ms.TypeId;
                     List<int> curTpSyms = null;
                     List<int> curTpArgs = null;
@@ -1763,6 +1818,7 @@ public partial class TypeChecker {
                     int mSym = this.Symbols.LookupMember(stTypeSym, n.NameId);
                     if (mSym > 0) {
                         Symbol ms = this.Symbols.GetSymbol(mSym);
+                        this.CheckMemberAccessibility(mSym, n.Span);
                         this.RecordNode(nodeId, ms.TypeId, mSym);
                         return ms.TypeId;
                     }
@@ -1986,6 +2042,7 @@ public partial class TypeChecker {
         }
 
         Symbol ms = this.Symbols.GetSymbol(memSymId);
+        this.CheckMemberAccessibility(memSymId, TypoSuggester.TrailingIdentSpan(n.Span, this.Interner.Get(n.NameId)));
         int memType = ms.TypeId;
 
         // Substitute generic type arguments if target is GenericInst or inherits from a generic base.
@@ -2058,8 +2115,14 @@ public partial class TypeChecker {
         if (callee.Kind == AstKind.BaseExpr || callee.Kind == AstKind.ThisExpr) {
             int targetType = this.CheckExpr(n.A, this.Types.TypeError);
             int targetSym = this.NodeSymbols[n.A];
-            List<int> argTypes = this.CheckArgListSimple(nodeId);
-            int ctorSym = this.Symbols.ResolveCtorOverload(targetSym, argTypes, this.Types);
+            int ctorSym = 0;
+            if (!this.HasNamedArgs(nodeId) || !this.TryCheckNamedNewObj(nodeId, targetType, out ctorSym)) {
+                List<int> argTypes = this.CheckArgListSimple(nodeId);
+                List<int> tpSyms = null;
+                List<int> tpArgs = null;
+                this.CollectOwnerGenericBindings(targetType, targetSym, out tpSyms, out tpArgs);
+                ctorSym = this.Symbols.ResolveCtorOverloadSubst(targetSym, argTypes, tpSyms, tpArgs, this.Types);
+            }
             if (ctorSym > 0) {
                 this.RecordNode(nodeId, this.Types.TypeVoid, ctorSym);
             }
@@ -2810,7 +2873,11 @@ public partial class TypeChecker {
         if (n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.TupleExpr) {
             this.MarkTupleTargetsAssigned(n.A);
         }
-        int lhsType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+        // A plain index assignment may select op_index_set instead of the reader.
+        bool indexWrite = n.Op == TokenKind.Eq && n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.IndexAccess;
+        int lhsType = indexWrite ? this.CheckIndexAccess(n.A) : this.CheckExpr(n.A, this.Types.TypeError);
+        if (indexWrite) { this.RecordType(n.A, lhsType); }
+        lhsType = this.Types.UnwrapRef(lhsType);
         if (assignedTarget > 0) { this.MarkAssigned(assignedTarget, targetWasAssigned); }
         this.CheckWritablePlace(n.A, "assign to");
         this.CheckSpanIndexWriteGuard(n.A, n.Span);
@@ -2821,6 +2888,9 @@ public partial class TypeChecker {
             this.CheckValueMove(n.B);
             if (assignedTarget > 0) { this.MarkAssigned(assignedTarget, true); }
             bool isOpIndexSet = this.TryCheckOpIndexSet(nodeId, n.A, rhsType);
+            if (indexWrite && !isOpIndexSet) {
+                this.CheckMemberAccessibility(this.NodeSymbols[n.A], this.Arena.GetNode(n.A).Span);
+            }
             if (!isOpIndexSet && !this.IsAssignableExpr(lhsType, n.B, rhsType)) {
                 this.Diag.Error(
                     "S0110",
@@ -3014,6 +3084,7 @@ public partial class TypeChecker {
                 return objType;
             }
             if (usedNamedArgs) {
+                this.CheckMemberAccessibility(namedCtorSym, n.Span);
                 this.RecordNode(nodeId, objType, namedCtorSym);
                 return objType;
             }
@@ -3021,6 +3092,7 @@ public partial class TypeChecker {
             List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(objType) : null;
             int ctorSym = this.Symbols.ResolveCtorOverloadSubst(typeSym, argTypes, tpSyms, tpArgs, this.Types);
             if (ctorSym > 0) {
+                this.CheckMemberAccessibility(ctorSym, n.Span);
                 this.RecordNode(nodeId, objType, ctorSym);
             } else if (argTypes.Count > 0 || this.HasAnyExplicitCtor(typeSym)) {
                 // Structs and object-initializer expressions allow 0-arg default allocation.

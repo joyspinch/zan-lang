@@ -3268,6 +3268,29 @@ add_test(NAME diag_access_internal_module
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_access_internal_module PROPERTIES TIMEOUT 60)
 
+function(zan_add_stage2_access_diag _case _lines _message)
+  list(LENGTH _lines _error_count)
+  add_test(NAME diag_zanc2_access_${_case}
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${_zanc2_stage2_exe}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/access_${_case}.zan
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_zanc2_access_${_case}${_exe_ext}
+      "-DZANC_ARGS=--auto-stdlib;--check-only;${ARGN}"
+      "-DEXPECT_REGEX=error${_message}"
+      "-DEXPECT_ERROR_LINES=${_lines}"
+      "-DEXPECT_ERROR_COUNT=${_error_count}"
+      -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+  set_tests_properties(diag_zanc2_access_${_case} PROPERTIES TIMEOUT 60 LABELS stage2)
+endfunction()
+
+zan_add_stage2_access_diag(private_field 12 ".E2002.: 'Vault[.]secret' is private")
+zan_add_stage2_access_diag(protected_unrelated 12 ".E2003.: 'Base[.]shield' is protected")
+zan_add_stage2_access_diag(private_ctor 10 ".E2002.: 'Safe[.]Safe' is private")
+zan_add_stage2_access_diag(internal_module 7 ".E2004.: 'Core[.]Tag' is internal to 'Acc[.]Inner'"
+  ${CMAKE_SOURCE_DIR}/tests/diag/access_internal_module_helper.zan)
+zan_add_stage2_access_diag(selected_member "14;19;20;21;22;23;24;31" ".E2002.: '(Vault[.](Pick|Vault|hidden)|Table[.]op_index)' is private")
+zan_add_stage2_access_diag(extra_ctor "7;10" ".E2002.: 'Base[.]Base' is private")
+
 # goto into a try/catch/finally/lock region is illegal in C# and the lowering
 # cannot honor it either (the handler is not armed on the jump path).
 add_test(NAME diag_goto_into_try
