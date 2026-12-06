@@ -28,18 +28,9 @@ public partial class LinuxPlatform {
         if (LinuxPlatform.fnXSelectInput != (nint)0) {
             NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSelectInput, LinuxPlatform.dpy, xid, LinuxPlatform.X11EventMask);
         }
-        if (LinuxPlatform.atomWmDelete != 0L && LinuxPlatform.fnXSetWMProtocols != (nint)0) {
-            nint ab = NativeMemory.Alloc(8);
-            if (ab != (nint)0) {
-                try {
-                    Marshal.WriteInt64(ab, 0, LinuxPlatform.atomWmDelete);
-                    NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSetWMProtocols, LinuxPlatform.dpy, xid, ab, 1);
-                } finally {
-                    NativeMemory.Free(ab);
-                }
-            }
-        }
         LinuxWinRecord rec = new LinuxWinRecord(xid, gc, w, h);
+        // WM_PROTOCOLS（WM_DELETE_WINDOW + 可用时 _NET_WM_SYNC_REQUEST）与同步计数器；须在映射前设好。
+        LinuxPlatform.FrameSyncAttach(rec);
         rec.Depth = LinuxPlatform.fnXDefaultDepth != (nint)0
             ? NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXDefaultDepth, LinuxPlatform.dpy, LinuxPlatform.screen)
             : 24;
@@ -103,46 +94,6 @@ public partial class LinuxPlatform {
         this.SetPosition(hwnd, px, py);
     }
 
-    // XRandR 当前模式的刷新率（整数 Hz），1 秒缓存；拿不到退回 60。
-    private static bool xrrLoaded = false;
-    private static nint fnXrrGetScreenInfo = (nint)0;
-    private static nint fnXrrConfigCurrentRate = (nint)0;
-    private static nint fnXrrFreeScreenConfigInfo = (nint)0;
-    private static double cachedRefreshHz = 60.0;
-    private static long cachedRefreshUs = 0L;
-
-    public double RefreshRate(nint hwnd) {
-        long nowUs = Stopwatch.GetMicroseconds();
-        if (LinuxPlatform.cachedRefreshUs > 0L && nowUs - LinuxPlatform.cachedRefreshUs < 1000000L) {
-            return LinuxPlatform.cachedRefreshHz;
-        }
-        if (!LinuxPlatform.xrrLoaded) {
-            LinuxPlatform.xrrLoaded = true;
-            nint lib = Interop.Load("libXrandr.so.2");
-            if (lib == (nint)0) { lib = Interop.Load("libXrandr.so"); }
-            if (lib != (nint)0) {
-                LinuxPlatform.fnXrrGetScreenInfo = Interop.Symbol(lib, "XRRGetScreenInfo");
-                LinuxPlatform.fnXrrConfigCurrentRate = Interop.Symbol(lib, "XRRConfigCurrentRate");
-                LinuxPlatform.fnXrrFreeScreenConfigInfo = Interop.Symbol(lib, "XRRFreeScreenConfigInfo");
-            }
-        }
-        double hz = 60.0;
-        nint target = hwnd != (nint)0 ? hwnd : (LinuxPlatform.primaryWin != (nint)0 ? LinuxPlatform.primaryWin : LinuxPlatform.rootWin);
-        if (LinuxPlatform.dpy != (nint)0 && target != (nint)0 && LinuxPlatform.fnXrrGetScreenInfo != (nint)0 &&
-            LinuxPlatform.fnXrrConfigCurrentRate != (nint)0 && LinuxPlatform.fnXrrFreeScreenConfigInfo != (nint)0) {
-            nint cfg = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXrrGetScreenInfo, LinuxPlatform.dpy, target);
-            if (cfg != (nint)0) {
-                short rate = NativeMemory.InvokeWithCC<short>("c", LinuxPlatform.fnXrrConfigCurrentRate, cfg);
-                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXrrFreeScreenConfigInfo, cfg);
-                hz = X11Input.SanitizeRefreshRate((int)rate);
-            }
-        }
-        LinuxPlatform.cachedRefreshHz = hz;
-        LinuxPlatform.cachedRefreshUs = nowUs;
-        return hz;
-    }
-    public bool RequestDisplayFrame(nint hwnd) { return false; }
-    public bool TakeDisplayFrame(nint hwnd) { return false; }
 
     public int ClientWidth(nint hwnd) {
         LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
@@ -158,11 +109,20 @@ public partial class LinuxPlatform {
         if (hwnd == (nint)0) { return; }
         ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
         if (bridge == null) { return; }
+        LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
+        LinuxPlatform.FrameSyncBegin(rec);
+        try {
+            this.PresentCore(hwnd, surfaceId, bridge, rec);
+        } finally {
+            LinuxPlatform.FrameSyncEnd(rec);
+        }
+    }
+
+    private void PresentCore(nint hwnd, int surfaceId, ISurfaceHostBridge bridge, LinuxWinRecord rec) {
         if (bridge.TryPresentGpu(surfaceId, hwnd)) {
             LinuxPlatform.hasDirty = false;
             return;
         }
-        LinuxWinRecord rec = LinuxPlatform.FindWin(hwnd);
         if (rec == null || rec.Gc == (nint)0 || LinuxPlatform.dpy == (nint)0 || LinuxPlatform.fnXCreateImage == (nint)0 || LinuxPlatform.fnXPutImage == (nint)0) {
             return;
         }
@@ -274,6 +234,7 @@ public partial class LinuxPlatform {
                     }
                     LinuxPlatform.DndReset(rec);
                     LinuxPlatform.ImeDestroyIc(rec);
+                    LinuxPlatform.FrameSyncRelease(rec);
                     if (rec.Gc != (nint)0 && LinuxPlatform.fnXFreeGC != (nint)0) {
                         NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXFreeGC, LinuxPlatform.dpy, rec.Gc);
                     }

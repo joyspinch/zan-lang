@@ -1,0 +1,87 @@
+using System;
+using Gui.Platform.X11;
+
+// X11 帧时钟（纯逻辑，任意宿主可跑）：合成器 _NET_WM_FRAME_DRAWN 同步、预测 vblank、XRandR 分数刷新率与 CRTC 选择。
+class Program {
+    static int Main() {
+        // 1. 预测 vblank：锚点 + 周期，分数刷新率，不重复发放同一槽。
+        X11FrameClock c = new X11FrameClock();
+        c.SetRefreshHz(59.94);
+        Console.WriteLine("interval 59.94=" + c.IntervalUs);
+        c.SetRefreshHz(144.0);
+        c.NoteVblank(1000000L);
+        Console.WriteLine("next @1000000=" + c.NextVblank(1000000L) + " @1000001=" + c.NextVblank(1000001L)
+            + " @999000=" + c.NextVblank(999000L));
+        c.Arm(1000100L);
+        Console.WriteLine("arm deadline=" + c.DeadlineUs() + " take-early=" + c.Take(1006000L) + " take=" + c.Take(1006944L)
+            + " armed=" + c.Armed);
+        c.Arm(1006950L);
+        Console.WriteLine("rearm same-slot-skipped deadline=" + c.DeadlineUs());
+        c.Arm(1007000L);
+        Console.WriteLine("arm twice keeps=" + c.DeadlineUs() + " unarmed=" + new X11FrameClock().DeadlineUs());
+
+        // 2. 合成器同步：奇数开始、偶数结束；FRAME_DRAWN 匹配即放行。
+        X11FrameClock s = new X11FrameClock();
+        s.SetRefreshHz(60.0);
+        s.EnableSync(true);
+        Console.WriteLine("sync begin=" + s.FrameBegin() + " again=" + s.FrameBegin() + " end=" + s.FrameEnd(2000000L)
+            + " awaiting=" + s.AwaitingDrawn);
+        s.Arm(2001000L);
+        Console.WriteLine("sync armed-waiting deadline=" + s.DeadlineUs() + " take=" + s.Take(2010000L));
+        Console.WriteLine("sync stale-drawn=" + s.NoteFrameDrawn(0L, 2012000L) + " drawn=" + s.NoteFrameDrawn(2L, 2014000L)
+            + " deadline=" + s.DeadlineUs() + " take=" + s.Take(2014000L));
+        // 已画完、未武装：下次武装立即就绪。
+        s.FrameBegin();
+        s.FrameEnd(2020000L);
+        s.NoteFrameDrawn(4L, 2025000L);
+        s.Arm(2026000L);
+        Console.WriteLine("sync drawn-before-arm deadline=" + s.DeadlineUs() + " take=" + s.Take(2026000L));
+        // 合成器不回：3 个周期后退回预测。
+        s.FrameBegin();
+        s.FrameEnd(3000000L);
+        s.Arm(3000500L);
+        Console.WriteLine("sync no-reply deadline=" + s.DeadlineUs() + " take@giveup=" + s.Take(3050001L));
+        // 窗口管理器同步请求：扩展值更大则采用（取偶），基本计数器值帧后写入一次。
+        s.NoteSyncRequest(101L, true);
+        s.NoteSyncRequest(77L, false);
+        s.FrameBegin();
+        Console.WriteLine("syncreq end=" + s.FrameEnd(4000000L) + " basic=" + s.TakePendingBasic() + " again=" + s.TakePendingBasic());
+        // 只宣告不发送的窗口管理器：连续 3 帧超时后停用同步，回到预测节拍。
+        X11FrameClock m = new X11FrameClock();
+        m.SetRefreshHz(60.0);
+        m.EnableSync(true);
+        long t = 5000000L;
+        string trail = "";
+        for (int i = 0; i < 4; i = i + 1) {
+            m.FrameBegin();
+            m.FrameEnd(t);
+            m.Arm(t + 100L);
+            long dl = m.DeadlineUs();
+            trail = trail + (i > 0 ? "," : "") + (dl - t).ToString();
+            m.Take(dl);
+            t = dl + 1000L;
+        }
+        Console.WriteLine("misses gaps=" + trail + " sync=" + m.Sync + " begin=" + m.FrameBegin());
+        X11FrameClock off = new X11FrameClock();
+        Console.WriteLine("nosync begin=" + off.FrameBegin() + " end=" + off.FrameEnd(0L) + " drawn=" + off.NoteFrameDrawn(0L, 0L));
+
+        // 3. XRandR。
+        Console.WriteLine("rate 1080p60=" + X11Randr.ModeRateHz(148500000L, 2200, 1125, 0L).ToString("F3")
+            + " 59.94=" + X11Randr.ModeRateHz(148352000L, 2200, 1125, 0L).ToString("F3")
+            + " 144=" + X11Randr.ModeRateHz(325080000L, 2080, 1085, 0L).ToString("F2")
+            + " interlace=" + X11Randr.ModeRateHz(74250000L, 2200, 1125, X11Randr.ModeInterlace).ToString("F2")
+            + " dblscan=" + X11Randr.ModeRateHz(25175000L, 800, 525, X11Randr.ModeDoubleScan).ToString("F2")
+            + " bad=" + X11Randr.ModeRateHz(0L, 1, 1, 0L));
+        int[] crtcs = new int[] { 0, 0, 1920, 1080, 1920, 0, 2560, 1440, 0, 0, 0, 0 };
+        Console.WriteLine("crtc left=" + X11Randr.PickCrtc(crtcs, 3, 100, 100, 800, 600)
+            + " right=" + X11Randr.PickCrtc(crtcs, 3, 2500, 200, 800, 600)
+            + " straddle=" + X11Randr.PickCrtc(crtcs, 3, 1700, 100, 800, 600)
+            + " offscreen=" + X11Randr.PickCrtc(crtcs, 3, 5000, 100, 100, 100)
+            + " none=" + X11Randr.PickCrtc(new int[] { 0, 0, 0, 0 }, 1, 0, 0, 10, 10));
+        Console.WriteLine("pack 5=" + X11Randr.PackSyncValue(5L) + " hi=" + X11Randr.PackSyncValue(0x100000002L)
+            + " join=" + X11Randr.JoinLongs(2L, 1L) + " joinneg=" + X11Randr.JoinLongs(-1L, 0L));
+        Console.WriteLine("atoms has=" + X11Randr.AtomListHas(new long[] { 3L, 9L, 12L }, 3, 9L)
+            + " clamp=" + X11Randr.AtomListHas(new long[] { 3L, 9L }, 1, 9L) + " null=" + X11Randr.AtomListHas(null, 0, 1L));
+        return 0;
+    }
+}
