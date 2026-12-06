@@ -24,13 +24,44 @@ public partial class MacPlatform {
         return m;
     }
 
-    // 触控板精细增量按 12 倍、滚轮行增量按 120 倍折算为 WHEEL_DELTA 单位；慢速手势至少 ±3，避免取整为 0。
-    private static int ScrollDelta(double d, bool precise) {
+    // 滚轮行增量按 120 倍折算为 WHEEL_DELTA 单位，慢速至少 ±3。
+    // 触控板精细增量（点）跟手 1:1：App 以 120 单位 = 40dp 换算（ScrollState.WheelDelta），故每点 = 3 单位；
+    // 只发整点（3 的倍数，App 整数换算不丢步），不足一点的余量留到下一事件（反向时清零），慢速拖动不会被放大成整格。
+    private static bool ctrlClickDown = false;
+    private static double scrollRestX = 0.0;
+    private static double scrollRestY = 0.0;
+    private static int ScrollDelta(double d) {
         if (d == 0.0) { return 0; }
-        double scaled = precise ? d * 12.0 : d * 120.0;
+        double scaled = d * 120.0;
         int delta = (int)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
         if (delta == 0) { delta = d > 0.0 ? 3 : -3; }
         return delta;
+    }
+    private static int PreciseScrollDelta(double d, bool vertical) {
+        if (d == 0.0) { return 0; }
+        double rest = vertical ? MacPlatform.scrollRestY : MacPlatform.scrollRestX;
+        if ((rest > 0.0 && d < 0.0) || (rest < 0.0 && d > 0.0)) { rest = 0.0; }
+        double pts = d + rest;
+        int whole = (int)pts;
+        rest = pts - (double)whole;
+        if (vertical) { MacPlatform.scrollRestY = rest; } else { MacPlatform.scrollRestX = rest; }
+        return whole * 3;
+    }
+    // 与 Win32 Post 一致：队尾同窗同修饰的移动合并为最新位置、滚轮合并为增量和，
+    // 一次排空的突发输入只派发一次、只出一帧（拖动/滚动不累积延迟）。
+    private static void EnqueuePointer(MacEventEntry e) {
+        int n = MacPlatform.eventQueue.Count;
+        if (n > 0) {
+            MacEventEntry last = MacPlatform.eventQueue[n - 1];
+            if (last.Kind == e.Kind && last.Hwnd == e.Hwnd && last.Mods == e.Mods) {
+                last.X = e.X;
+                last.Y = e.Y;
+                if (e.Kind == 13) { last.KeyCode = last.KeyCode + e.KeyCode; }
+                MacPlatform.eventQueue[n - 1] = last;
+                return;
+            }
+        }
+        MacPlatform.eventQueue.Add(e);
     }
 
     // Ctrl/Cmd 组合键的控制码（Ctrl+A..Z => 1..26，Ctrl+/ => 31），与 Win32 WM_CHAR 一致。
@@ -188,6 +219,12 @@ public partial class MacPlatform {
 
             if (evType == 1L || evType == 3L || evType == 25L) {
                 int btn = evType == 1L ? 0 : (evType == 3L ? 1 : 2);
+                // macOS 约定：单按 Control（无 Command）的左键 = 右键（单键鼠标/触控板）；抬起也按右键报告。
+                if (evType == 1L && (rawMods & (1L << 18)) != 0L && (rawMods & (1L << 20)) == 0L) {
+                    btn = 1;
+                    mods = mods & ~1;
+                    MacPlatform.ctrlClickDown = true;
+                }
                 if (evType == 1L && rec != null && rec.ChromeHitTest != null) {
                     int hit = rec.ChromeHitTest(win, px, py);
                     if (hit == WindowHitRegion.Caption) {
@@ -199,6 +236,11 @@ public partial class MacPlatform {
                 MacPlatform.eventQueue.Add(new MacEventEntry(2, px, py, btn, 0, mods, 0, win));
             } else if (evType == 2L || evType == 4L || evType == 26L) {
                 int btn = evType == 2L ? 0 : (evType == 4L ? 1 : 2);
+                if (evType == 2L && MacPlatform.ctrlClickDown) {
+                    btn = 1;
+                    mods = mods & ~1;
+                    MacPlatform.ctrlClickDown = false;
+                }
                 MacPlatform.eventQueue.Add(new MacEventEntry(3, px, py, btn, 0, mods, 0, win));
             } else if (evType == 5L || evType == 6L || evType == 7L || evType == 27L) {
                 if (MacPlatform.pointerLockWin != (nint)0 && MacPlatform.fnCgGetLastMouseDelta != (nint)0 && MacPlatform.scratchRectBuf != (nint)0) {
@@ -206,25 +248,27 @@ public partial class MacPlatform {
                     MacPlatform.mouseDeltaX = MacPlatform.mouseDeltaX + (double)Marshal.ReadInt32(MacPlatform.scratchRectBuf, 0);
                     MacPlatform.mouseDeltaY = MacPlatform.mouseDeltaY + (double)Marshal.ReadInt32(MacPlatform.scratchRectBuf, 4);
                 }
-                MacPlatform.eventQueue.Add(new MacEventEntry(1, px, py, 0, 0, mods, 0, win));
+                MacPlatform.EnqueuePointer(new MacEventEntry(1, px, py, 0, 0, mods, 0, win));
             } else if (evType == 9L) {
                 // 鼠标离开内容区（跟踪区 mouseExited）：与 Win32 WM_MOUSELEAVE 一致，发移到 (-10000,-10000)；按住拖出时不发。
                 // 只认内容视图自己的跟踪区（标题栏按钮等系统跟踪区的离开不算离开窗口）。
                 long pressed = NativeMemory.InvokeWithCC<long>("c", MacPlatform.fnObjcMsgSend, MacPlatform.MacClass("NSEvent"), MacPlatform.MacSel("pressedMouseButtons"));
                 nint area = MacPlatform.ObjcSend(evObj, "trackingArea");
                 if (rec != null && pressed == 0L && area != (nint)0 && MacPlatform.ObjcSend(area, "owner") == rec.ContentView) {
-                    MacPlatform.eventQueue.Add(new MacEventEntry(1, -10000, -10000, 0, 0, mods, 0, win));
+                    MacPlatform.EnqueuePointer(new MacEventEntry(1, -10000, -10000, 0, 0, mods, 0, win));
                 }
             } else if (evType == 22L) {
                 // 共享 ABI：kind 13，增量放 keycode 字段；横向滚动带 Shift 位（与 Win32/X11 约定一致）。
                 bool precise = (NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnObjcMsgSend, evObj, selPrecise) & 255) != 0;
-                int dy = MacPlatform.ScrollDelta(NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnObjcMsgSend, evObj, selScrollDy), precise);
-                int dx = MacPlatform.ScrollDelta(NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnObjcMsgSend, evObj, selScrollDx), precise);
+                double rawDy = NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnObjcMsgSend, evObj, selScrollDy);
+                double rawDx = NativeMemory.InvokeWithCC<double>("c", MacPlatform.fnObjcMsgSend, evObj, selScrollDx);
+                int dy = precise ? MacPlatform.PreciseScrollDelta(rawDy, true) : MacPlatform.ScrollDelta(rawDy);
+                int dx = precise ? MacPlatform.PreciseScrollDelta(rawDx, false) : MacPlatform.ScrollDelta(rawDx);
                 if (dy != 0) {
-                    MacPlatform.eventQueue.Add(new MacEventEntry(13, px, py, 0, dy, mods, 0, win));
+                    MacPlatform.EnqueuePointer(new MacEventEntry(13, px, py, 0, dy, mods, 0, win));
                 }
                 if (dx != 0) {
-                    MacPlatform.eventQueue.Add(new MacEventEntry(13, px, py, 0, dx, mods | 2, 0, win));
+                    MacPlatform.EnqueuePointer(new MacEventEntry(13, px, py, 0, dx, mods | 2, 0, win));
                 }
             } else if (evType == 10L && MacPlatform.imeMarked.Length == 0) {
                 // 组字期间输入法独占键盘（编辑/提交组字串），控件不收原始按键。

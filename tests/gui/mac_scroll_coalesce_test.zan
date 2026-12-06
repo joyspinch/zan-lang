@@ -1,0 +1,114 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Gui;
+using Gui.Backend;
+using Gui.Backend.Platform.Abstractions;
+
+// macOS 输入整形回归：
+//   触控板精细滚动跟手 1:1（每点 = 3 个 WHEEL_DELTA 单位，App 换算后正好 1dp）；
+//   滚轮行增量仍按 120/行；Control+左键按右键报告；一次排空的突发移动合并为最新位置、同向滚轮合并为增量和（与 Win32 一致）。
+class MacScrollCoalesceTest {
+    static nint objc;
+    static nint msg;
+    static nint cgLib;
+    static nint Cls(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "objc_getClass"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static nint Sel(string n) {
+        nint p = Marshal.StringToHGlobalUtf8(n);
+        nint r = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(objc, "sel_registerName"), p);
+        Marshal.FreeHGlobal(p);
+        return r;
+    }
+    static void Check(string label, bool ok) {
+        if (!ok) { throw new Exception("mac scroll/coalesce: " + label); }
+        Console.WriteLine(label);
+    }
+    static void Post(nint ev) {
+        nint app = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSApplication"), Sel("sharedApplication"));
+        NativeMemory.InvokeWithCC<int>("c", msg, app, Sel("postEvent:atStart:"), ev, 0);
+    }
+    static void Move(long wn, double x, double y) {
+        nint ev = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"),
+            Sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            5L, x, y, 0L, 0.0, wn, (nint)0, 0L, 0L, 0.0f);
+        Post(ev);
+    }
+    static void Click(long type, long wn, long flags) {
+        nint ev = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"),
+            Sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            type, 50.0, 50.0, flags, 0.0, wn, (nint)0, 0L, 1L, 1.0f);
+        Post(ev);
+    }
+    // units 0 = 像素（连续/精细，触控板），1 = 行（滚轮）。CGEvent 造不出带小数的精细增量，余量累积不在此覆盖。
+    static void Scroll(int units, int dy) {
+        nint cge = NativeMemory.InvokeWithCC<nint>("c", Interop.Symbol(cgLib, "CGEventCreateScrollWheelEvent2"), (nint)0, units, 1, dy, 0, 0);
+        nint ev = NativeMemory.InvokeWithCC<nint>("c", msg, Cls("NSEvent"), Sel("eventWithCGEvent:"), cge);
+        NativeMemory.InvokeWithCC<nint>("c", msg, ev, Sel("retain"));
+        Post(ev);
+    }
+    // 排空队列，返回 (kind,x,y,keycode) 列表。
+    static List<int[]> Drain() {
+        IPlatformEventLoop loop = Platform.Loop();
+        List<int[]> evs = new List<int[]>();
+        for (int i = 0; i < 40; i = i + 1) {
+            if (loop.PollEvent() == 1) {
+                int k = loop.EventKind();
+                if (k == 1 || k == 13) { evs.Add(new int[] { k, loop.EventX(), loop.EventY(), loop.EventKeyCode() }); }
+            }
+        }
+        return evs;
+    }
+    static void Main() {
+        objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        msg = Interop.Symbol(objc, "objc_msgSend");
+        cgLib = Interop.Load("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices");
+        Window w = Window.CreatePhysical("scroll", 200, 200);
+        w.Show();
+        nint win = w.GetHandle();
+        long wn = NativeMemory.InvokeWithCC<long>("c", msg, win, Sel("windowNumber"));
+        int scale = w.GetDpiScale();
+        Drain();
+
+        // 突发移动：5 个移动只派发 1 个，位置为最后一个。
+        for (int i = 0; i < 5; i = i + 1) { Move(wn, 20.0 + 10.0 * (double)i, 100.0); }
+        List<int[]> evs = Drain();
+        int moves = 0;
+        int lastX = -1;
+        for (int i = 0; i < evs.Count; i = i + 1) { if (evs[i][0] == 1) { moves = moves + 1; lastX = evs[i][1]; } }
+        Check("burst moves coalesce to one", moves == 1);
+        Check("coalesced move keeps latest position", lastX == 60 * scale / 100);
+
+        // 滚轮行：3 行 = 360 单位；连续两次同向合并为一次 720。
+        Scroll(1, -3);
+        Scroll(1, -3);
+        evs = Drain();
+        Check("line wheel burst coalesces with summed delta", evs.Count == 1 && evs[0][0] == 13 && evs[0][3] == -720);
+
+        // 触控板整点：10 点 → 30 单位（App 换算 30*40dp/120 = 10dp，跟手）。
+        Scroll(0, 10);
+        evs = Drain();
+        Check("precise 10pt scroll is 1:1", evs.Count == 1 && evs[0][3] == 30);
+
+        // Control+左键 = 右键（按下与抬起都报右键、不带 Ctrl 位）；Command+左键仍是左键。
+        IPlatformEventLoop loop = Platform.Loop();
+        Click(1L, wn, 1L << 18);
+        Click(2L, wn, 0L);
+        Click(1L, wn, 1L << 20);
+        Click(2L, wn, 1L << 20);
+        List<string> btns = new List<string>();
+        for (int i = 0; i < 40; i = i + 1) {
+            if (loop.PollEvent() == 1 && (loop.EventKind() == 2 || loop.EventKind() == 3)) {
+                btns.Add(loop.EventKind() + ":" + loop.EventButton() + ":" + (loop.EventMods() & 1));
+            }
+        }
+        string seq = string.Join(",", btns);
+        Check("ctrl+click reports right button", seq == "2:1:0,3:1:0,2:0:1,3:0:1");
+        w.Destroy();
+        Console.WriteLine("done");
+    }
+}
