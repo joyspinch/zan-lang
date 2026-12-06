@@ -7436,6 +7436,32 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(case_gui_x11_selection PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+  # Windows DwmFlush vsync 健康状态机（故障退避重试，不再永久关 vsync）；纯逻辑，任意宿主可跑。
+  add_test(NAME case_gui_win32_vsync_health
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=$<TARGET_FILE:zanc>
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/win32_vsync_health_test.zan
+      -DSTDLIB_STAMP=${_stdlib_stamp}
+      "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console"
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/win32_vsync_health_test.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_win32_vsync_health${_exe_ext}
+      -DWORKDIR=${CMAKE_SOURCE_DIR}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+  set_tests_properties(case_gui_win32_vsync_health PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+  # iOS 后台 GPU 闸门状态机（失活/后台时宿主 GL 段与主线程握手）；纯逻辑，任意宿主可跑。
+  add_test(NAME case_gui_ios_gpu_gate
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=$<TARGET_FILE:zanc>
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/ios_gpu_gate_test.zan
+      -DSTDLIB_STAMP=${_stdlib_stamp}
+      "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console"
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/ios_gpu_gate_test.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_gui_ios_gpu_gate${_exe_ext}
+      -DWORKDIR=${CMAKE_SOURCE_DIR}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+  set_tests_properties(case_gui_ios_gpu_gate PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
 
   # macOS 原生剪贴板（NSPasteboard 经 ObjC 运行时）文本往返；会读写真实系统剪贴板（用例自行保存/恢复），仅 macOS 主机。
   if(APPLE)

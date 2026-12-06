@@ -1,0 +1,94 @@
+using System;
+
+namespace Gui.Platform.Windows;
+
+// Windows DwmFlush vsync 健康状态机的纯逻辑部分；不碰 Win32 符号，任意宿主可编译与单测
+// （tests/gui/win32_vsync_health_test.zan）。线程分工：Win32VsyncFastDetector 只在 vsync 工作线程上用，
+// Win32VsyncHealth 只在主线程（RequestDisplayFrame / WndProc）上用，二者经原子故障标志交接。
+//
+// 旧行为：一次 DwmFlush 失败或连续 8 次“秒回”（DWM 重启、RDP、锁屏、合成关闭）就把 vsync 永久关掉，
+// 整个进程余生都退回定时器节拍。现在故障只触发指数退避（250 ms 起翻倍，封顶 8 s），到期自动重试；
+// 合成变化 / 显示变化 / 应用重新激活 / 系统唤醒时立即复位。秒回的 DwmFlush 每轮最多放过
+// FastStreakLimit 帧再退避，不会空转。
+public class Win32VsyncHealth {
+    public const int BaseBackoffMs = 250;
+    public const int MaxBackoffMs = 8000;
+    // 连续这么多次正常 vsync 后忘掉历史故障，下次故障重新从 BaseBackoffMs 退避。
+    public const int GoodToForgive = 120;
+
+    int failures;
+    int retryAtMs;
+    bool blocked;
+    int goodRun;
+
+    public int Failures { get { return failures; } }
+    public bool Blocked { get { return blocked; } }
+
+    // 主线程：现在能否走 DwmFlush vsync。退避到期即解除阻塞（时间差比较，int 毫秒回绕安全）。
+    public bool Allowed(int nowMs) {
+        if (!blocked) { return true; }
+        if (nowMs - retryAtMs >= 0) {
+            blocked = false;
+            return true;
+        }
+        return false;
+    }
+
+    public int BackoffMs() {
+        if (failures <= 0) { return 0; }
+        int ms = BaseBackoffMs;
+        for (int i = 1; i < failures && ms < MaxBackoffMs; i = i + 1) { ms = ms * 2; }
+        return ms > MaxBackoffMs ? MaxBackoffMs : ms;
+    }
+
+    public void NoteFault(int nowMs) {
+        if (failures < 16) { failures = failures + 1; }
+        goodRun = 0;
+        blocked = true;
+        retryAtMs = nowMs + this.BackoffMs();
+    }
+
+    public void NoteGood() {
+        if (failures == 0) { return; }
+        goodRun = goodRun + 1;
+        if (goodRun >= GoodToForgive) {
+            failures = 0;
+            goodRun = 0;
+        }
+    }
+
+    // 环境变化（WM_DWMCOMPOSITIONCHANGED / WM_DISPLAYCHANGE / WM_ACTIVATEAPP / 系统唤醒）：立即重试。
+    public void Reset() {
+        failures = 0;
+        goodRun = 0;
+        blocked = false;
+    }
+}
+
+// vsync 工作线程：DwmFlush 结果分类。
+public class Win32VsyncFastDetector {
+    public const int FastUs = 300;
+    public const int FastStreakLimit = 8;
+    public const int VerdictGood = 0;
+    public const int VerdictFast = 1;     // 秒回，但还没到退避阈值：照常放行这一帧
+    public const int VerdictFault = 2;    // 失败或秒回连击达到阈值：上报故障，不放行
+
+    int streak;
+
+    public int Note(int hr, int dtUs) {
+        if (hr != 0) {
+            streak = 0;
+            return VerdictFault;
+        }
+        if (dtUs >= 0 && dtUs < FastUs) {
+            streak = streak + 1;
+            if (streak >= FastStreakLimit) {
+                streak = 0;
+                return VerdictFault;
+            }
+            return VerdictFast;
+        }
+        streak = 0;
+        return VerdictGood;
+    }
+}

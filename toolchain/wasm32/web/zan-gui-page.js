@@ -39,6 +39,55 @@ const CODE_VK = { Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, ShiftLeft: 1
   Delete: 46, MetaLeft: 91, MetaRight: 92, ContextMenu: 93, Semicolon: 186, Equal: 187, Comma: 188, Minus: 189,
   Period: 190, Slash: 191, Backquote: 192, BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222 };
 
+// Display refresh rate (hundredths of Hz) from a median of rAF intervals. 0 = not enough samples.
+export function medianRateCenti(deltas) {
+  if (deltas.length < 5) return 0;
+  const sorted = [...deltas].sort((a, b) => a - b);
+  return Math.round(100000 / sorted[sorted.length >> 1]);
+}
+
+// Measures the display's refresh rate with its own free-running rAF chain, independent of the
+// frames the program asks for. Sampling the program's own requestFrame callbacks measured the
+// program's pace instead (10 ms frames on a 144 Hz panel read as 72 Hz, and App.Render's
+// stale-vsync check then locked it there). Runs for a short window at startup and again on
+// resize / DPR change / becoming visible (the window may have moved to another monitor); the
+// last good rate is kept while a new window is sampling.
+export class RefreshSampler {
+  constructor(raf, frames = 24) {
+    this.raf = raf;
+    this.frames = frames;
+    this.rateCenti = 0;
+    this.gen = 0;
+    this.running = false;
+  }
+
+  start() {
+    const gen = ++this.gen;
+    const deltas = [];
+    const maxTicks = this.frames * 4; // background/throttled tabs: give up instead of spinning forever
+    let ticks = 0;
+    let last = 0;
+    this.running = true;
+    const tick = (ts) => {
+      if (gen !== this.gen) return; // superseded by a newer start()
+      ticks++;
+      if (last > 0) {
+        const d = ts - last;
+        if (d > 2 && d < 50) deltas.push(d);
+      }
+      last = ts;
+      if (deltas.length >= this.frames || ticks >= maxTicks) {
+        const rate = medianRateCenti(deltas);
+        if (rate > 0) this.rateCenti = rate;
+        this.running = false;
+        return;
+      }
+      this.raf(tick);
+    };
+    this.raf(tick);
+  }
+}
+
 export function keyToVk(code, keyCode) {
   if (code && CODE_VK[code] !== undefined) return CODE_VK[code];
   if (code && /^Key[A-Z]$/.test(code)) return code.charCodeAt(3);
@@ -70,8 +119,7 @@ export class ZanGuiHost {
     }
     this.encoder = new TextEncoder();
     this.frameWanted = false;
-    this.lastFrameTs = 0;
-    this.frameDeltas = [];
+    this.refresh = new RefreshSampler(this.raf);
     this.heldPaste = null;
     this.clipboard = '';
     this.exited = false;
@@ -111,11 +159,15 @@ export class ZanGuiHost {
   setDeviceSize(w, h, dpr) {
     w = Math.max(1, Math.round(w));
     h = Math.max(1, Math.round(h));
-    if (dpr && Math.abs(dpr - this.dpr) > 1e-3) { this.dpr = dpr; this.push(REC.DPI, 0, 0, 0, Math.round(dpr * 100)); }
-    if (w === this.deviceW && h === this.deviceH) return;
-    this.deviceW = w;
-    this.deviceH = h;
-    this.push(EV.RESIZE, w, h);
+    let changed = false;
+    if (dpr && Math.abs(dpr - this.dpr) > 1e-3) { this.dpr = dpr; this.push(REC.DPI, 0, 0, 0, Math.round(dpr * 100)); changed = true; }
+    if (w !== this.deviceW || h !== this.deviceH) {
+      this.deviceW = w;
+      this.deviceH = h;
+      this.push(EV.RESIZE, w, h);
+      changed = true;
+    }
+    if (changed && this.refresh) this.refresh.start(); // may now be on a different monitor
   }
 
   measureCanvas() {
@@ -131,19 +183,12 @@ export class ZanGuiHost {
     this.frameWanted = true;
     this.raf((ts) => {
       this.frameWanted = false;
-      if (this.lastFrameTs > 0) {
-        const d = ts - this.lastFrameTs;
-        if (d > 2 && d < 50) { this.frameDeltas.push(d); if (this.frameDeltas.length > 30) this.frameDeltas.shift(); }
-      }
-      this.lastFrameTs = ts;
       this.push(REC.FRAME, Math.floor(ts) | 0, 0, 0, this.refreshRateCenti());
     });
   }
 
   refreshRateCenti() {
-    if (this.frameDeltas.length < 5) return 0;
-    const sorted = [...this.frameDeltas].sort((a, b) => a - b);
-    return Math.round(100000 / sorted[sorted.length >> 1]);
+    return this.refresh.rateCenti;
   }
 
   // ---- zan-audio: WebAudio output (zan-audio-page.js owns the AudioContext/worklet) ----
@@ -289,7 +334,10 @@ export class ZanGuiHost {
     });
     window.addEventListener('focus', () => { this.push(REC.FOCUS, 0, 0, 0, 1); this.syncClipboard(); });
     window.addEventListener('blur', () => this.push(REC.FOCUS, 0, 0, 0, 0));
-    document.addEventListener('visibilitychange', () => this.push(REC.VISIBILITY, 0, 0, 0, document.hidden ? 0 : 1));
+    document.addEventListener('visibilitychange', () => {
+      this.push(REC.VISIBILITY, 0, 0, 0, document.hidden ? 0 : 1);
+      if (!document.hidden) this.refresh.start();
+    });
     document.addEventListener('pointerlockchange', () => this.push(REC.POINTER_LOCK, 0, 0, 0, document.pointerLockElement === c ? 1 : 0));
     const dark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
     if (dark) {
@@ -371,6 +419,7 @@ export class ZanGuiHost {
     if (opts.width && opts.height) this.setDeviceSize(opts.width, opts.height);
     else this.measureCanvas();
     this.push(EV.LAYOUT);
+    this.refresh.start(); // startup sampling window (no-op restart if the size seed already began one)
     const msg = { t: 'start', args: opts.args || ['app.wasm'], env: opts.env || {}, files: opts.files || {}, fonts: (opts.fonts || []).map((u) => String(new URL(u, typeof location !== 'undefined' ? location.href : undefined))) };
     if (wasm instanceof WebAssembly.Module) msg.module = wasm; else msg.wasm = wasm;
     if (this.shared) msg.ring = this.ringBuf;

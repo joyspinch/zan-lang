@@ -1,6 +1,7 @@
 #if IOS
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Runtime.InteropServices;
 using Gui;
 using Gui.Backend;
@@ -41,6 +42,73 @@ public partial class IosPlatform {
     private static bool frameReady = false;
     private static int idleTicks = 0;
 
+    // 后台 GPU 闸门（见 IosGpuGate）：主线程生命周期回调与宿主线程 GL 段之间的握手，全部在 gpuGateLock 下。
+    private static string gpuGateLock = "Gui.Platform.Ios.gpugate";
+    private static IosGpuGate gpuGate = new IosGpuGate();
+    internal static nint glFinishFn = (nint)0;
+    // 主线程等宿主到达安全点的上限：系统给 didEnterBackground 约 5 s，这里远低于它。
+    private const int GpuSuspendWaitMs = 500;
+
+    internal static bool GpuSuspended() { return IosPlatform.gpuGate.Suspended; }
+
+    // 宿主线程：每次 MakeCurrent 前。false = 挂起中，不得发 GL（主线程在等时先 glFinish 交完已排队命令再放行）。
+    internal static bool GpuEnter() {
+        // 快路径（帧内每个 GL 操作都会 MakeCurrent）：已在 GL 段且未挂起时免锁。之后即便主线程恰好挂起，
+        // 它看到 HostInGl 会等本线程到帧尾安全点 glFinish，仍然安全。
+        IosGpuGate g = IosPlatform.gpuGate;
+        if (g.HostInGl && !g.Suspended) { return true; }
+        lock (IosPlatform.gpuGateLock) {
+            int v = IosPlatform.gpuGate.HostEnter();
+            if (v == IosGpuGate.Finish) {
+                if (IosPlatform.glFinishFn != (nint)0) { NativeMemory.InvokeWithCC<int>("c", IosPlatform.glFinishFn); }
+                IosPlatform.gpuGate.HostFinished();
+            }
+            return v == IosGpuGate.Proceed;
+        }
+    }
+
+    // 宿主线程：帧尾（GL glFlush 之后、任何 OnMain 之前——主线程可能正阻塞等本握手）。false = 挂起中。
+    internal static bool GpuFrameEnd() {
+        lock (IosPlatform.gpuGateLock) {
+            int v = IosPlatform.gpuGate.HostFrameEnd();
+            if (v == IosGpuGate.Finish) {
+                if (IosPlatform.glFinishFn != (nint)0) { NativeMemory.InvokeWithCC<int>("c", IosPlatform.glFinishFn); }
+                IosPlatform.gpuGate.HostFinished();
+            }
+            return v == IosGpuGate.Proceed;
+        }
+    }
+
+    // 主线程（applicationWillResignActive: / applicationDidEnterBackground:）：停 GPU，宿主正在 GL 段则
+    // 等它到安全点 glFinish（带超时，超时后宿主只拒绝不再提交）。
+    internal static void SuspendGpu() {
+        bool ready;
+        lock (IosPlatform.gpuGateLock) { ready = IosPlatform.gpuGate.Suspend(); }
+        if (IosPlatform.shared != null) { IosPlatform.shared.Wake(); }
+        int waited = 0;
+        while (!ready && waited < IosPlatform.GpuSuspendWaitMs) {
+            Thread.Sleep(1);
+            waited = waited + 1;
+            lock (IosPlatform.gpuGateLock) { ready = IosPlatform.gpuGate.MainMayReturn(); }
+        }
+        if (!ready) {
+            lock (IosPlatform.gpuGateLock) { IosPlatform.gpuGate.MainGiveUp(); }
+        }
+    }
+
+    // 主线程（applicationDidBecomeActive:）：放行 GPU；挂起期间被拒的半帧由整帧重画覆盖。
+    internal static void ResumeGpu() {
+        bool full;
+        lock (IosPlatform.gpuGateLock) {
+            IosPlatform.gpuGate.Resume();
+            full = IosPlatform.gpuGate.TakeNeedFull();
+        }
+        if (full) {
+            IosPlatform.cpuFullFrames = 2;
+            IosPlatform.dirtyFull = true;
+        }
+    }
+
     internal static bool UseIoSurfacePresent() {
         if (IosPlatform.presentMode < 0) {
             string env = Environment.GetEnvironmentVariable("ZAN_IOS_PRESENT");
@@ -53,7 +121,8 @@ public partial class IosPlatform {
     // GPU 直接上屏的前提：窗口已建、在前台、未强制 CGImage 回退。
     internal static bool CanPresentGpu(nint hwnd) {
         IosPlatform p = IosPlatform.shared;
-        return IosPlatform.attached && p != null && p.visible && IosPlatform.UseIoSurfacePresent();
+        return IosPlatform.attached && p != null && p.visible && !IosPlatform.gpuGate.Suspended
+            && IosPlatform.UseIoSurfacePresent();
     }
 
     // 主线程：在 ZanView 图层里挂一个专用呈现子图层（便于 GPU 帧竖直翻转而不动视图本身）。
@@ -112,11 +181,17 @@ public partial class IosPlatform {
         IosPlatform.dirtyFull = false;
     }
 
+    // 帧尾无论走哪条路都要过一次 GpuFrameEnd：本帧的 GL 段在这里结束（挂起中则完成握手）。
     public override void Present(nint hwnd, int surfaceId) {
+        this.PresentCore(hwnd, surfaceId);
+        IosPlatform.GpuFrameEnd();
+    }
+
+    private void PresentCore(nint hwnd, int surfaceId) {
         if (surfaceId <= 0) { return; }
         ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
         if (bridge == null) { return; }
-        if (!IosPlatform.attached || !this.visible) { return; }
+        if (!IosPlatform.attached || !this.visible || IosPlatform.gpuGate.Suspended) { return; }
         if (bridge.TryPresentGpu(surfaceId, hwnd)) { return; }
         nint pixels = bridge.GetSurfacePixelsPtr(surfaceId);
         int sw = bridge.SurfaceWidth(surfaceId);
@@ -226,7 +301,8 @@ public partial class IosPlatform {
 
     // ---- vsync ----
     public override bool RequestDisplayFrame(nint hwnd) {
-        if (!IosPlatform.attached || IosPlatform.linkTarget == (nint)0 || !this.visible) { return false; }
+        if (!IosPlatform.attached || IosPlatform.linkTarget == (nint)0 || !this.visible
+            || IosPlatform.gpuGate.Suspended) { return false; }
         bool resume = false;
         lock (IosPlatform.linkLock) {
             IosPlatform.frameArmed = true;
