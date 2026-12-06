@@ -7,6 +7,7 @@
 #
 #   -DZANC2=<zanc2>  -DSRC=<case.zan>  -DEXPECTED=<case.out>  -DOUT_EXE=<exe>
 #   [-DZANC2_RT=<zanc2_zanrt_core object>]  [-DEXTRA_FLAGS=<;-list of extra zanc2 flags>]
+#   [-DEXPECT_INTERNAL_IR_SYMBOL=<function defined with internal linkage in the executable IR>]
 if(NOT DEFINED ZANC2 OR NOT DEFINED SRC OR NOT DEFINED EXPECTED OR NOT DEFINED OUT_EXE)
   message(FATAL_ERROR "ZANC2, SRC, EXPECTED and OUT_EXE are required")
 endif()
@@ -21,11 +22,24 @@ endif()
 if(DEFINED EXTRA_FLAGS)
   list(APPEND _cmd ${EXTRA_FLAGS})
 endif()
+if(DEFINED EXPECT_INTERNAL_IR_SYMBOL)
+  set(_ir "${OUT_EXE}.ll")
+  file(REMOVE "${_ir}")
+  list(APPEND _cmd --emit-ir "${_ir}")
+endif()
 execute_process(COMMAND ${_cmd}
   WORKING_DIRECTORY "${_out_dir}"
   RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "zanc2 failed to compile ${SRC} (rc=${rc}):\n${outp}\n${errp}")
+endif()
+if(DEFINED EXPECT_INTERNAL_IR_SYMBOL)
+  file(STRINGS "${_ir}" _definitions REGEX "^define internal .*@${EXPECT_INTERNAL_IR_SYMBOL}\\("
+    LIMIT_COUNT 1)
+  if(NOT _definitions)
+    message(FATAL_ERROR "${_ir} has no internal definition of ${EXPECT_INTERNAL_IR_SYMBOL}:\n${outp}\n${errp}")
+  endif()
+  file(REMOVE "${_ir}")
 endif()
 
 execute_process(COMMAND "${OUT_EXE}"
