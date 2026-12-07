@@ -20,8 +20,13 @@ else()
   message(FATAL_ERROR "run_golden: unknown MODE '${MODE}'")
 endif()
 
+set(_extra_flags)
+if(MODE STREQUAL "ir" AND SRC MATCHES "async_socket\\.zan$")
+  set(_extra_flags --auto-stdlib --package-project "${CMAKE_CURRENT_LIST_DIR}/../..")
+endif()
+
 execute_process(
-  COMMAND "${ZANC}" "${SRC}" ${_flag}
+  COMMAND "${ZANC}" "${SRC}" ${_extra_flags} ${_flag}
   OUTPUT_VARIABLE _actual
   ERROR_VARIABLE _err
   RESULT_VARIABLE _rc

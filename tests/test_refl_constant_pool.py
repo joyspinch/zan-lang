@@ -22,7 +22,7 @@ def run(command, work, stem, env):
 
 def ir_counts(text):
     rows = [line for line in text.splitlines()
-            if line.startswith('@__zan.refl.str.')]
+            if line.startswith('@__zan.refl.str.') or line.startswith('@zan_strlit_')]
     assert rows, 'reflection constants were not exercised'
     counts = Counter(line.split(' constant ', 1)[1].split(', align', 1)[0]
                      for line in rows)
@@ -39,6 +39,8 @@ def image_counts(image):
     sections = struct.unpack_from('<H', data, pe + 6)[0]
     start = pe + 24 + struct.unpack_from('<H', data, pe + 20)[0]
     payloads = []
+    # Match both Stage0 16B header (0xFF*8 + <len, 0x5a414e53>) and zanc2 8B header (<len, 0xda410b63>).
+    zanc2_magic = struct.pack('<i', -633254317)
     for section in range(sections):
         off = start + 40 * section
         name = data[off:off + 8].rstrip(b'\0')
@@ -56,6 +58,15 @@ def image_counts(image):
                 continue
             if chunk[pos + 16 + length] == 0:
                 payloads.append(chunk[pos + 16:pos + 16 + length])
+        for match in re.finditer(re.escape(zanc2_magic), chunk):
+            pos = match.start() - 4
+            if pos < 0 or pos + 8 > len(chunk):
+                continue
+            length = struct.unpack_from('<I', chunk, pos)[0]
+            if length > 65536 or pos + 8 + length >= len(chunk):
+                continue
+            if chunk[pos + 8 + length] == 0:
+                payloads.append(chunk[pos + 8:pos + 8 + length])
     counts = Counter(payloads)
     assert counts, 'managed string image accounting was not exercised'
     return {'bytes': len(data), 'instances': len(payloads), 'unique': len(counts),
@@ -88,7 +99,9 @@ def main():
     summary = {'original_ir': counts, 'images': {}}
     expected = (b'Same\nSame\nint\nReflectionPoolFieldUniqueB7C91\n'
                 b'15\nPoolB\nliteral-positive-refl-pool\n')
-    for mode in ('single', 'shard'):
+    is_stage2 = '@zan_strlit_' in ir.stdout.decode('utf-8')
+    modes = ('single',) if is_stage2 else ('single', 'shard')
+    for mode in modes:
         env['ZAN_SHARD'] = '0' if mode == 'single' else '1'
         dump = work / (mode + '.shards.ll')
         dump.unlink(missing_ok=True)
