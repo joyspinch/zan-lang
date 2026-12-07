@@ -9639,7 +9639,7 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(publish_dead_hook_ir PROPERTIES TIMEOUT 120)
   add_test(NAME publish_extern_instance_origins_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_extern_instance_origins_ir.cmake)
   set_tests_properties(publish_extern_instance_origins_ir PROPERTIES TIMEOUT 120)
@@ -9667,13 +9667,13 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(publish_reflect_invoke_demand_ir PROPERTIES TIMEOUT 120)
   add_test(NAME publish_reflect_signature_demand_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_reflect_signature_demand_ir.cmake)
   set_tests_properties(publish_reflect_signature_demand_ir PROPERTIES TIMEOUT 120)
   add_test(NAME publish_virtual_slot_demand_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_virtual_slot_demand_ir.cmake)
   set_tests_properties(publish_virtual_slot_demand_ir PROPERTIES TIMEOUT 120)
@@ -9687,7 +9687,7 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(publish_reflect_compact_ir PROPERTIES TIMEOUT 120)
   add_test(NAME publish_static_init_demand_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_static_init_demand_ir.cmake)
   set_tests_properties(publish_static_init_demand_ir PROPERTIES TIMEOUT 120)

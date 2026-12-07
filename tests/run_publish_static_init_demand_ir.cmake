@@ -84,12 +84,23 @@ foreach(_mode publish ordinary)
     # into main and deleted. Assert their actual writes, rather than names of
     # temporary coordinator/cctor functions or mere zero-initialized globals.
     foreach(_field IN LISTS _required_stores)
-      if(NOT _ir MATCHES "store [^\n]*, ptr @${_field}(,|[ \t\n])")
+      string(REGEX REPLACE "^__zan_sf_" "" _field_tail "${_field}")
+      set(_matched FALSE)
+      if(_ir MATCHES "store [^\n]*, ptr @(${_field}|zan_static_[0-9]+_${_field_tail})(,|[ \t\n])")
+        set(_matched TRUE)
+      elseif(_field STREQUAL "__zan_sf_StaticDemandLeaf_Value" AND
+             _ir MATCHES "store i32 42, ptr @zan_static_[0-9]+_StaticDemandRoot_Value(,|[ \t\n])")
+        # LLVM globalopt folds StaticDemandLeaf.Value (20 + 1 = 21) * 2 = 42 directly into
+        # StaticDemandRoot.Value when the internal static global has no external address.
+        set(_matched TRUE)
+      endif()
+      if(NOT _matched)
         message(FATAL_ERROR "${_case} (${_mode}): missing live static initialization store ${_field}")
       endif()
     endforeach()
     foreach(_field IN LISTS _forbidden_stores)
-      if(_ir MATCHES "store [^\n]*, ptr @${_field}(,|[ \t\n])")
+      string(REGEX REPLACE "^__zan_sf_" "" _field_tail "${_field}")
+      if(_ir MATCHES "store [^\n]*, ptr @(${_field}|zan_static_[0-9]+_${_field_tail})(,|[ \t\n])")
         message(FATAL_ERROR "${_case} (${_mode}): unreachable static initialization store retained ${_field}")
       endif()
     endforeach()

@@ -25,6 +25,12 @@ public class MirPrunePass {
     private HashSet<int> propSetActivatedSpecs;
     private HashSet<int> sfieldActivatedTypes;
     private HashSet<int> sfieldActivatedSpecs;
+    private bool demandVSlots;
+    private HashSet<int> calledVirtualSlots;
+    private HashSet<int> calledVirtualPropNames;
+    private HashSet<int> calledIfaceMethods;
+    private HashSet<int> externOriginIfaces;
+    private bool staticInitPhase;
     private bool usesDecimal;
     private bool keptInvalidCastException;
     private bool usesReflectCreateInstance;
@@ -53,6 +59,13 @@ public class MirPrunePass {
         this.propSetActivatedSpecs = new HashSet<int>();
         this.sfieldActivatedTypes = new HashSet<int>();
         this.sfieldActivatedSpecs = new HashSet<int>();
+        string noVslotEnv = Environment.GetEnvironmentVariable("ZAN_NO_PUBLISH_VSLOT_DEMAND");
+        this.demandVSlots = !mod.KeepUserDeclarations && (noVslotEnv == null || noVslotEnv != "1");
+        this.calledVirtualSlots = new HashSet<int>();
+        this.calledVirtualPropNames = new HashSet<int>();
+        this.calledIfaceMethods = new HashSet<int>();
+        this.externOriginIfaces = new HashSet<int>();
+        this.staticInitPhase = true;
         this.usesDecimal = false;
         this.usesReflectCreateInstance = false;
         this.usesReflectFieldGet = false;
@@ -78,9 +91,11 @@ public class MirPrunePass {
 
     private void Execute() {
         this.mod.ReachableTypes.Clear();
+        this.mod.InstantiatedTypes.Clear();
         this.mod.ReachableGenericSpecs.Clear();
         this.mod.ReachableStaticGlobals.Clear();
 
+        this.staticInitPhase = true;
         this.SeedRoots();
         this.DrainWorklist();
         this.KeepRuntimeExceptionsIfTryPresent();
@@ -88,8 +103,19 @@ public class MirPrunePass {
         this.PropagateReflectionDemand();
         this.mod.UsesReflectCreateInstance = this.usesReflectCreateInstance;
         this.RebuildStaticInitFunc();
+        if (this.mod.KeepUserDeclarations) {
+            // Diagnostic/IR-only user declarations stay emitted, but must not pull dead
+            // classes into executable startup static initialization.
+            this.staticInitPhase = false;
+            this.SeedUserDeclarations();
+            this.DrainWorklist();
+        }
         this.KeepDecimalMarkerIfUsed();
         this.ApplyPrunedFlags();
+        List<int> instFinal = this.instantiatedTypes.ToList();
+        for (int i = 0; i < instFinal.Count; i = i + 1) {
+            this.mod.InstantiatedTypes.Add(instFinal[i]);
+        }
         this.mod.HasReachabilityInfo = true;
     }
 
@@ -111,16 +137,27 @@ public class MirPrunePass {
                 this.MarkFuncReachable(f);
                 continue;
             }
-            if (this.mod.KeepUserDeclarations && this.mod.RuntimeSourceFlagsOf(fn) == 0 && !this.IsStdlibSymbol(fn.SymId)) {
-                this.MarkFuncReachable(f);
-                continue;
-            }
             if (!hasEntry && !fn.IsExtern && !fn.IsClosure && !this.IsStdlibSymbol(fn.SymId)) {
                 if (fn.SymId > 0 && this.mod.Symbols != null) {
                     Symbol fs = this.mod.Symbols.GetSymbol(fn.SymId);
                     if ((fs.Flags & AstFlags.Public()) != 0) {
                         this.MarkFuncReachable(f);
                     }
+                }
+            }
+        }
+    }
+
+    private void SeedUserDeclarations() {
+        int nFuncs = this.mod.Funcs.Count;
+        for (int f = 0; f < nFuncs; f = f + 1) {
+            MirFunc fn = this.mod.Funcs[f];
+            if (fn == null || fn.IsStaticInit) { continue; }
+            if (this.mod.RuntimeSourceFlagsOf(fn) == 0 && !this.IsStdlibSymbol(fn.SymId)) {
+                bool isStaticCtor = fn.IsStatic && fn.SymId > 0 && this.mod.Symbols != null &&
+                    this.mod.Symbols.GetSymbol(fn.SymId).Kind == SymbolKind.Ctor;
+                if (!isStaticCtor) {
+                    this.MarkFuncReachable(f);
                 }
             }
         }
@@ -180,9 +217,11 @@ public class MirPrunePass {
     private void MarkTypeReferenced(int typeSymId) {
         if (typeSymId <= 0 || this.mod.Symbols == null) { return; }
         if (this.mod.ReachableTypes.Add(typeSymId)) {
-            int cctorFid = this.mod.GetTypeStaticInitFunc(typeSymId);
-            if (cctorFid >= 0) {
-                this.MarkFuncReachable(cctorFid);
+            if (this.staticInitPhase) {
+                int cctorFid = this.mod.GetTypeStaticInitFunc(typeSymId);
+                if (cctorFid >= 0) {
+                    this.MarkFuncReachable(cctorFid);
+                }
             }
             // A `~Copyable` struct's destructor runs implicitly wherever a value is dropped.
             int structDtor = MirLowerHelper.FindStructDtor(this.mod.Symbols, typeSymId);
@@ -223,7 +262,9 @@ public class MirPrunePass {
 
         bool implementsIface = this.TypeImplementsAnyInterface(typeSymId);
         int symToString = this.mod.Interner != null ? this.mod.Interner.Intern("ToString") : -1;
-        // Keep destructor and all virtual/override/interface implementation/ToString methods of instantiated types.
+        int symEquals = this.mod.Interner != null ? this.mod.Interner.Intern("Equals") : -1;
+        int symGetHashCode = this.mod.Interner != null ? this.mod.Interner.Intern("GetHashCode") : -1;
+        // Keep destructor, Object virtuals, and demanded virtual/interface methods of instantiated types.
         int mCount = this.mod.Symbols.GetMemberCount(typeSymId);
         for (int i = 0; i < mCount; i = i + 1) {
             int mid = this.mod.Symbols.GetMember(typeSymId, i);
@@ -234,23 +275,272 @@ public class MirPrunePass {
                 if (dfid >= 0) { this.MarkFuncReachable(dfid); }
             } else if (ms.Kind == SymbolKind.Method && !ms.IsStatic()) {
                 bool isVirtual = (ms.Flags & (AstFlags.Virtual() | AstFlags.Override())) != 0;
-                bool isToString = symToString > 0 && ms.NameId == symToString &&
-                                  this.mod.Symbols.GetParamCount(mid) == 0 &&
-                                  this.mod.Symbols.GetTypeParamCount(mid) == 0;
-                if (isVirtual || implementsIface || ts.Kind == SymbolKind.Interface || isToString) {
+                int pCnt = this.mod.Symbols.GetParamCount(mid);
+                int tpCnt = this.mod.Symbols.GetTypeParamCount(mid);
+                bool isObjHook = tpCnt == 0 && (
+                    (symToString > 0 && ms.NameId == symToString && pCnt == 0) ||
+                    (symEquals > 0 && ms.NameId == symEquals && pCnt == 1) ||
+                    (symGetHashCode > 0 && ms.NameId == symGetHashCode && pCnt == 0));
+                bool keepMethod = false;
+                if (!this.demandVSlots) {
+                    keepMethod = isVirtual || implementsIface || ts.Kind == SymbolKind.Interface || isObjHook;
+                } else {
+                    if (isObjHook) {
+                        keepMethod = true;
+                    } else if (isVirtual && ms.SlotIndex >= 0 && this.calledVirtualSlots.Contains(ms.SlotIndex)) {
+                        keepMethod = true;
+                    } else if (implementsIface && this.ClassMethodMatchesCalledIface(typeSymId, ms)) {
+                        keepMethod = true;
+                    }
+                }
+                if (keepMethod) {
                     int mfid = this.mod.LookupFuncBySym(mid);
                     if (mfid >= 0) { this.MarkFuncReachable(mfid); }
                 }
             } else if (ms.Kind == SymbolKind.Property && !ms.IsStatic()) {
                 bool isVirtual = (ms.Flags & (AstFlags.Virtual() | AstFlags.Override())) != 0;
-                if (isVirtual || implementsIface) {
+                bool keepProp = false;
+                if (!this.demandVSlots) {
+                    keepProp = isVirtual || implementsIface;
+                } else if ((isVirtual || implementsIface) && ms.NameId > 0 && this.calledVirtualPropNames.Contains(ms.NameId)) {
+                    keepProp = true;
+                }
+                if (keepProp) {
                     int gfid = this.mod.FindPropSlotFunc(mid, 1);
                     if (gfid >= 0) { this.MarkFuncReachable(gfid); }
                     int sfid = this.mod.FindPropSlotFunc(mid, 2);
                     if (sfid >= 0) { this.MarkFuncReachable(sfid); }
                 }
             } else if (ms.Kind == SymbolKind.Field && !ms.IsStatic()) {
-                this.ScanTypeId(ms.TypeId, true);
+                bool isValStruct = ms.TypeId > 0 && this.mod.Types != null &&
+                    this.mod.Types.GetType(ms.TypeId).Kind == TypeKind.Struct;
+                this.ScanTypeId(ms.TypeId, isValStruct);
+            }
+        }
+    }
+
+    private bool TypeImplementsInterface(int typeSymId, int targetIfaceSymId) {
+        if (typeSymId <= 0 || targetIfaceSymId <= 0 || this.mod.Symbols == null) { return false; }
+        int cur = typeSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            if (cur == targetIfaceSymId) { return true; }
+            int iCount = this.mod.Symbols.GetInterfaceCount(cur);
+            for (int ii = 0; ii < iCount; ii = ii + 1) {
+                int iTid = this.mod.Symbols.GetInterface(cur, ii);
+                int iSym = iTid > 0 ? this.mod.Types.GetType(iTid).SymId : 0;
+                if (iSym == targetIfaceSymId) { return true; }
+                if (iSym > 0 && iSym != cur && this.TypeImplementsInterface(iSym, targetIfaceSymId)) { return true; }
+            }
+            cur = this.mod.Symbols.GetSymbol(cur).BaseSymId;
+        }
+        return false;
+    }
+
+    private bool ClassMethodMatchesCalledIface(int classSymId, Symbol ms) {
+        if (this.calledIfaceMethods.IsEmpty() || this.mod.Symbols == null || ms.NameId <= 0) { return false; }
+        int pCnt = this.mod.Symbols.GetParamCount(ms.Id);
+        List<int> ifMids = this.calledIfaceMethods.ToList();
+        for (int i = 0; i < ifMids.Count; i = i + 1) {
+            int ifMid = ifMids[i];
+            Symbol ims = this.mod.Symbols.GetSymbol(ifMid);
+            if (!ims.IsValid() || ims.NameId != ms.NameId) { continue; }
+            if (this.mod.Symbols.GetParamCount(ifMid) != pCnt) { continue; }
+            if (ims.ParentSymId > 0 && this.TypeImplementsInterface(classSymId, ims.ParentSymId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void MarkVirtualSlotCalled(int slot) {
+        if (slot < 0 || !this.calledVirtualSlots.Add(slot) || this.mod.Symbols == null) { return; }
+        List<int> instSnap = this.instantiatedTypes.ToList();
+        for (int ti = 0; ti < instSnap.Count; ti = ti + 1) {
+            int tSym = instSnap[ti];
+            int mCount = this.mod.Symbols.GetMemberCount(tSym);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mod.Symbols.GetMember(tSym, i);
+                Symbol ms = this.mod.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
+                if ((ms.Flags & (AstFlags.Virtual() | AstFlags.Override())) == 0) { continue; }
+                if (ms.SlotIndex == slot) {
+                    int fid = this.mod.LookupFuncBySym(mid);
+                    if (fid >= 0) { this.MarkFuncReachable(fid); }
+                }
+            }
+        }
+        List<int> specSnap = this.instantiatedSpecs.ToList();
+        for (int si = 0; si < specSnap.Count; si = si + 1) {
+            MirGenericSpec sp = this.mod.GetGenericSpecById(specSnap[si]);
+            if (sp == null || sp.VirtualMethodFuncs == null) { continue; }
+            List<int> vmKeys = sp.VirtualMethodFuncs.Keys;
+            for (int i = 0; i < vmKeys.Count; i = i + 1) {
+                int mSym = vmKeys[i];
+                Symbol ms = this.mod.Symbols.GetSymbol(mSym);
+                if (ms.IsValid() && ms.SlotIndex == slot) {
+                    int fid = -1;
+                    if (sp.VirtualMethodFuncs.TryGetValue(mSym, out fid) && fid >= 0) {
+                        this.MarkFuncReachable(fid);
+                    }
+                }
+            }
+        }
+    }
+
+    private void MarkVirtualPropCalled(int nameId) {
+        if (nameId <= 0 || !this.calledVirtualPropNames.Add(nameId) || this.mod.Symbols == null) { return; }
+        List<int> instSnap = this.instantiatedTypes.ToList();
+        for (int ti = 0; ti < instSnap.Count; ti = ti + 1) {
+            int tSym = instSnap[ti];
+            int mCount = this.mod.Symbols.GetMemberCount(tSym);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.mod.Symbols.GetMember(tSym, i);
+                Symbol ms = this.mod.Symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Property || ms.IsStatic() || ms.NameId != nameId) { continue; }
+                int gfid = this.mod.FindPropSlotFunc(mid, 1);
+                if (gfid >= 0) { this.MarkFuncReachable(gfid); }
+                int sfid = this.mod.FindPropSlotFunc(mid, 2);
+                if (sfid >= 0) { this.MarkFuncReachable(sfid); }
+            }
+        }
+        List<int> specSnap = this.instantiatedSpecs.ToList();
+        for (int si = 0; si < specSnap.Count; si = si + 1) {
+            MirGenericSpec sp = this.mod.GetGenericSpecById(specSnap[si]);
+            if (sp == null) { continue; }
+            if (sp.PropGetterFuncs != null) {
+                List<int> gk = sp.PropGetterFuncs.Keys;
+                for (int i = 0; i < gk.Count; i = i + 1) {
+                    Symbol ps = this.mod.Symbols.GetSymbol(gk[i]);
+                    if (ps.IsValid() && ps.NameId == nameId) {
+                        int gfid = -1;
+                        if (sp.PropGetterFuncs.TryGetValue(gk[i], out gfid) && gfid >= 0) { this.MarkFuncReachable(gfid); }
+                    }
+                }
+            }
+            if (sp.PropSetterFuncs != null) {
+                List<int> sk = sp.PropSetterFuncs.Keys;
+                for (int i = 0; i < sk.Count; i = i + 1) {
+                    Symbol ps = this.mod.Symbols.GetSymbol(sk[i]);
+                    if (ps.IsValid() && ps.NameId == nameId) {
+                        int sfid = -1;
+                        if (sp.PropSetterFuncs.TryGetValue(sk[i], out sfid) && sfid >= 0) { this.MarkFuncReachable(sfid); }
+                    }
+                }
+            }
+        }
+    }
+
+    private void MarkIfaceMethodCalled(int ifaceMid) {
+        if (ifaceMid <= 0 || !this.calledIfaceMethods.Add(ifaceMid) || this.mod.Symbols == null) { return; }
+        Symbol ims = this.mod.Symbols.GetSymbol(ifaceMid);
+        if (!ims.IsValid() || ims.ParentSymId <= 0) { return; }
+        int pCnt = this.mod.Symbols.GetParamCount(ifaceMid);
+        List<int> instSnap = this.instantiatedTypes.ToList();
+        for (int ti = 0; ti < instSnap.Count; ti = ti + 1) {
+            int tSym = instSnap[ti];
+            if (!this.TypeImplementsInterface(tSym, ims.ParentSymId)) { continue; }
+            int cur = tSym;
+            int guard = 0;
+            while (cur > 0 && guard < 32) {
+                guard = guard + 1;
+                int mCount = this.mod.Symbols.GetMemberCount(cur);
+                for (int i = 0; i < mCount; i = i + 1) {
+                    int mid = this.mod.Symbols.GetMember(cur, i);
+                    Symbol ms = this.mod.Symbols.GetSymbol(mid);
+                    if (ms.Kind == SymbolKind.Method && !ms.IsStatic() && ms.NameId == ims.NameId &&
+                        this.mod.Symbols.GetParamCount(mid) == pCnt) {
+                        int fid = this.mod.LookupFuncBySym(mid);
+                        if (fid >= 0) { this.MarkFuncReachable(fid); }
+                    }
+                }
+                cur = this.mod.Symbols.GetSymbol(cur).BaseSymId;
+            }
+        }
+        List<int> specSnap = this.instantiatedSpecs.ToList();
+        for (int si = 0; si < specSnap.Count; si = si + 1) {
+            MirGenericSpec sp = this.mod.GetGenericSpecById(specSnap[si]);
+            if (sp == null || sp.InterfaceMethodFuncs == null) { continue; }
+            int fid = -1;
+            if (sp.InterfaceMethodFuncs.TryGetValue(ifaceMid, out fid) && fid >= 0) {
+                this.MarkFuncReachable(fid);
+            }
+            // Also check template methods implementing this interface method by name+arity.
+            if (sp.TemplateSymId > 0 && this.TypeImplementsInterface(sp.TemplateSymId, ims.ParentSymId)) {
+                List<int> mk = sp.MethodFuncs != null ? sp.MethodFuncs.Keys : null;
+                for (int i = 0; mk != null && i < mk.Count; i = i + 1) {
+                    Symbol ms = this.mod.Symbols.GetSymbol(mk[i]);
+                    if (ms.IsValid() && ms.NameId == ims.NameId && this.mod.Symbols.GetParamCount(mk[i]) == pCnt) {
+                        int mfid = -1;
+                        if (sp.MethodFuncs.TryGetValue(mk[i], out mfid) && mfid >= 0) { this.MarkFuncReachable(mfid); }
+                    }
+                }
+            }
+        }
+    }
+
+    private void ScanExternOriginType(int typeId, HashSet<int> visited) {
+        if (typeId <= 0 || this.mod.Types == null || !visited.Add(typeId)) { return; }
+        SemaType ti = this.mod.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Array || ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.Ref || ti.Kind == TypeKind.Ptr) {
+            this.ScanExternOriginType(ti.ElemTypeId, visited);
+            return;
+        }
+        if (ti.Kind == TypeKind.Func || ti.Kind == TypeKind.Delegate) {
+            // Native-returned delegate/func can produce instances via its return type.
+            if (ti.ElemTypeId > 0) { this.ScanExternOriginType(ti.ElemTypeId, visited); }
+            return;
+        }
+        if (ti.Kind == TypeKind.Class && ti.SymId > 0) {
+            this.MarkTypeInstantiated(ti.SymId);
+            return;
+        }
+        if (ti.Kind == TypeKind.Interface && ti.SymId > 0) {
+            this.MarkExternOriginInterface(ti.SymId);
+            return;
+        }
+        if (ti.Kind == TypeKind.Struct && ti.SymId > 0 && this.mod.Symbols != null) {
+            this.MarkTypeInstantiated(ti.SymId);
+            int mCount = this.mod.Symbols.GetMemberCount(ti.SymId);
+            for (int i = 0; i < mCount; i = i + 1) {
+                Symbol ms = this.mod.Symbols.GetSymbol(this.mod.Symbols.GetMember(ti.SymId, i));
+                if (ms.Kind == SymbolKind.Field && !ms.IsStatic()) {
+                    this.ScanExternOriginType(ms.TypeId, visited);
+                }
+            }
+            return;
+        }
+        if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec spec = this.mod.FindGenericSpec(typeId);
+            if (spec != null) {
+                this.MarkGenericSpecReachable(spec.SpecId);
+                for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                    int fTid = spec.GetFieldType(spec.FieldOrder[i]);
+                    this.ScanExternOriginType(fTid, visited);
+                }
+            }
+        }
+    }
+
+    private void MarkExternOriginInterface(int ifaceSymId) {
+        if (ifaceSymId <= 0 || !this.externOriginIfaces.Add(ifaceSymId) || this.mod.Symbols == null) { return; }
+        int symCount = this.mod.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.mod.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || (s.Kind != SymbolKind.Class && s.Kind != SymbolKind.Struct)) { continue; }
+            if ((s.Flags & (AstFlags.Static() | AstFlags.Abstract())) != 0) { continue; }
+            if (this.mod.Symbols.GetTypeParamCount(sid) > 0) { continue; }
+            if (this.TypeImplementsInterface(sid, ifaceSymId)) {
+                this.MarkTypeInstantiated(sid);
+            }
+        }
+        if (this.mod.GenericSpecs != null) {
+            for (int gi = 0; gi < this.mod.GenericSpecs.Count; gi = gi + 1) {
+                MirGenericSpec sp = this.mod.GenericSpecs[gi];
+                if (sp != null && sp.TemplateSymId > 0 && this.TypeImplementsInterface(sp.TemplateSymId, ifaceSymId)) {
+                    this.MarkGenericSpecReachable(sp.SpecId);
+                }
             }
         }
     }
@@ -658,21 +948,50 @@ public class MirPrunePass {
         }
         for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
             int fType = spec.GetFieldType(spec.FieldOrder[i]);
-            this.ScanTypeId(fType, true);
+            bool isValStruct = fType > 0 && this.mod.Types != null &&
+                this.mod.Types.GetType(fType).Kind == TypeKind.Struct;
+            this.ScanTypeId(fType, isValStruct);
         }
         if (spec.InterfaceMethodFuncs != null) {
-            List<int> imVals = spec.InterfaceMethodFuncs.Values;
-            for (int i = 0; i < imVals.Count; i = i + 1) {
-                if (imVals[i] >= 0) {
-                    this.MarkFuncReachable(imVals[i]);
+            if (!this.demandVSlots) {
+                List<int> imVals = spec.InterfaceMethodFuncs.Values;
+                for (int i = 0; i < imVals.Count; i = i + 1) {
+                    if (imVals[i] >= 0) {
+                        this.MarkFuncReachable(imVals[i]);
+                    }
+                }
+            } else {
+                List<int> imKeys = spec.InterfaceMethodFuncs.Keys;
+                for (int i = 0; i < imKeys.Count; i = i + 1) {
+                    if (this.calledIfaceMethods.Contains(imKeys[i])) {
+                        int fid = -1;
+                        if (spec.InterfaceMethodFuncs.TryGetValue(imKeys[i], out fid) && fid >= 0) {
+                            this.MarkFuncReachable(fid);
+                        }
+                    }
                 }
             }
         }
         if (spec.VirtualMethodFuncs != null) {
-            List<int> vmVals = spec.VirtualMethodFuncs.Values;
-            for (int i = 0; i < vmVals.Count; i = i + 1) {
-                if (vmVals[i] >= 0) {
-                    this.MarkFuncReachable(vmVals[i]);
+            if (!this.demandVSlots) {
+                List<int> vmVals = spec.VirtualMethodFuncs.Values;
+                for (int i = 0; i < vmVals.Count; i = i + 1) {
+                    if (vmVals[i] >= 0) {
+                        this.MarkFuncReachable(vmVals[i]);
+                    }
+                }
+            } else {
+                if (this.mod.Symbols != null) {
+                    List<int> vmKeys = spec.VirtualMethodFuncs.Keys;
+                    for (int i = 0; i < vmKeys.Count; i = i + 1) {
+                        Symbol ms = this.mod.Symbols.GetSymbol(vmKeys[i]);
+                        if (ms.IsValid() && ms.SlotIndex >= 0 && this.calledVirtualSlots.Contains(ms.SlotIndex)) {
+                            int fid = -1;
+                            if (spec.VirtualMethodFuncs.TryGetValue(vmKeys[i], out fid) && fid >= 0) {
+                                this.MarkFuncReachable(fid);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -703,7 +1022,7 @@ public class MirPrunePass {
             this.ScanTypeId(ti.ElemTypeId, instantiateNominal);
             return;
         }
-        if (ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct) {
+        if (ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.Enum) {
             if (ti.SymId > 0) {
                 if (instantiateNominal) {
                     this.MarkTypeInstantiated(ti.SymId);
@@ -746,7 +1065,28 @@ public class MirPrunePass {
             this.ScanTypeId(ltid, isValStruct);
         }
 
-        if (fn.IsExtern || fn.Blocks.Count == 0) { return; }
+        if (fn.IsExtern) {
+            // Extern functions can return or write (`out`/`ref`) class/interface instances, or
+            // invoke Zan callbacks with native-supplied interface instances.
+            HashSet<int> extVisited = new HashSet<int>();
+            this.ScanExternOriginType(fn.ReturnTypeId, extVisited);
+            for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+                if (!fn.Locals[l].IsParam) { continue; }
+                int ptid = fn.Locals[l].TypeId;
+                if (ptid <= 0 || this.mod.Types == null) { continue; }
+                SemaType pti = this.mod.Types.GetType(ptid);
+                if (pti.Kind == TypeKind.Ref || pti.Kind == TypeKind.Ptr) {
+                    this.ScanExternOriginType(pti.ElemTypeId, extVisited);
+                } else if (pti.Kind == TypeKind.Func || pti.Kind == TypeKind.Delegate) {
+                    List<int> cbArgs = this.mod.Types.GetTypeArgs(ptid);
+                    for (int ci = 0; cbArgs != null && ci < cbArgs.Count; ci = ci + 1) {
+                        this.ScanExternOriginType(cbArgs[ci], extVisited);
+                    }
+                }
+            }
+            return;
+        }
+        if (fn.Blocks.Count == 0) { return; }
 
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
@@ -892,7 +1232,25 @@ public class MirPrunePass {
                 break;
 
             case MirOp.CallVirtual:
-                this.ScanCallTarget(inst.SymId, false);
+                if (this.demandVSlots && inst.SymId > 0 && this.mod.Symbols != null) {
+                    Symbol vs = this.mod.Symbols.GetSymbol(inst.SymId);
+                    if (vs.IsValid()) {
+                        if (vs.ParentSymId > 0) { this.MarkTypeReferenced(vs.ParentSymId); }
+                        bool isIfaceTarget = (inst.Flags & MirInstFlags.InterfaceCall()) != 0 ||
+                            (vs.ParentSymId > 0 && this.mod.Symbols.GetSymbol(vs.ParentSymId).Kind == SymbolKind.Interface);
+                        if (vs.Kind == SymbolKind.Property) {
+                            this.MarkVirtualPropCalled(vs.NameId);
+                        } else if (isIfaceTarget) {
+                            this.MarkIfaceMethodCalled(inst.SymId);
+                        } else if (vs.SlotIndex >= 0) {
+                            this.MarkVirtualSlotCalled(vs.SlotIndex);
+                        } else {
+                            this.ScanCallTarget(inst.SymId, false);
+                        }
+                    }
+                } else {
+                    this.ScanCallTarget(inst.SymId, false);
+                }
                 if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0 && inst.FieldIdx >= 0) {
                     this.MarkFuncReachable(inst.FieldIdx);
                 }

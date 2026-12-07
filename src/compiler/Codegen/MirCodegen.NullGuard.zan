@@ -44,6 +44,8 @@ public partial class MirCodegen {
     private bool curNullGuardOff;
     private nint fnNullRecvSoft;
     private nint fnNullRecvSoftTy;
+    private nint fnNullFieldSoft;
+    private nint fnNullFieldSoftTy;
     private nint softScratchGlobal;
     private nint fnIndexAddrSoft;
     private nint fnIndexAddrSoftTy;
@@ -320,6 +322,8 @@ public partial class MirCodegen {
         this.fnNullRecvSoftTy = this.ctx.FunctionType(ptrTy, parms, false);
         nint fn = this.mod.AddFunction("zan_rt_null_recv_soft", this.fnNullRecvSoftTy);
         this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddFunctionAttr(fn, "cold");
         this.fnNullRecvSoft = fn;
 
         nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
@@ -367,6 +371,34 @@ public partial class MirCodegen {
         return fn;
     }
 
+    /// 1-arg cold wrapper for field/untyped null guards (clsSym == 0): avoids loading
+    /// two constant zero args (`hdr = 0, vt = null`) at tens of thousands of guard sites.
+    private nint GetOrCreateNullFieldSoftFn() {
+        if (this.fnNullFieldSoft != 0) { return this.fnNullFieldSoft; }
+        nint fullFn = this.GetOrCreateNullRecvSoftFn();
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        this.fnNullFieldSoftTy = this.ctx.FunctionType(ptrTy, parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_null_field_soft", this.fnNullFieldSoftTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddFunctionAttr(fn, "cold");
+        this.fnNullFieldSoft = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        this.builder.PositionAtEnd(entryBb);
+        nint[] args = new nint[3];
+        args[0] = this.mod.GetParam(fn, 0U);
+        args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false);
+        args[2] = this.ctx.ConstPointerNull(ptrTy);
+        nint res = this.builder.BuildCall2(this.fnNullRecvSoftTy, fullFn, args, "fsoft");
+        this.builder.BuildRet(res);
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
     /// Emits the null test and its cold side, a single zan_rt_null_recv_soft
     /// call (inside a try it then branches to the active unwind target). Leaves
     /// the builder at the end of the cold side (not terminated); `okBb` is the
@@ -383,15 +415,23 @@ public partial class MirCodegen {
         string nreMsg = rName.Length > 0
             ? "null reference: receiver '" + rName + "' is null"
             : "Object reference not set to an instance of an object.";
-        nint vt = 0;
-        if (clsSym > 0 && this.vtables.HasVptrAtZero(clsSym)) { vt = this.vtables.GetClassVTableGlobal(clsSym); }
-        nint fn = this.GetOrCreateNullRecvSoftFn();
-        nint[] args = new nint[3];
-        args[0] = this.mapper.EmitStringLiteralPtr(this.builder, nreMsg);
-        int softSite = clsSym > 0 && this.vtables != null ? this.vtables.GetCompactSiteId(clsSym) : 0;
-        args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), softSite > 0 ? MirCodegen.SoftScratchHeader(softSite) : 0UL, false);
-        args[2] = vt != 0 ? vt : this.ctx.ConstPointerNull(ptrTy);
-        stand = this.builder.BuildCall2(this.fnNullRecvSoftTy, fn, args, "recv.stand");
+        nint msgPtr = this.mapper.EmitStringLiteralPtr(this.builder, nreMsg);
+        if (clsSym <= 0) {
+            nint fFn = this.GetOrCreateNullFieldSoftFn();
+            nint[] fArgs = new nint[1];
+            fArgs[0] = msgPtr;
+            stand = this.builder.BuildCall2(this.fnNullFieldSoftTy, fFn, fArgs, "recv.stand");
+        } else {
+            nint vt = 0;
+            if (this.vtables.HasVptrAtZero(clsSym)) { vt = this.vtables.GetClassVTableGlobal(clsSym); }
+            nint fn = this.GetOrCreateNullRecvSoftFn();
+            nint[] args = new nint[3];
+            args[0] = msgPtr;
+            int softSite = this.vtables != null ? this.vtables.GetCompactSiteId(clsSym) : 0;
+            args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), softSite > 0 ? MirCodegen.SoftScratchHeader(softSite) : 0UL, false);
+            args[2] = vt != 0 ? vt : this.ctx.ConstPointerNull(ptrTy);
+            stand = this.builder.BuildCall2(this.fnNullRecvSoftTy, fn, args, "recv.stand");
+        }
         nint thrown = this.builder.BuildICmp(LlvmIntPredicate.Eq, stand, this.ctx.ConstPointerNull(ptrTy), "recv.thrown");
         nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.soft");
         this.builder.BuildCondBr(thrown, this.GetCallUnwindLlvmBb(), softBb);
@@ -458,7 +498,8 @@ public partial class MirCodegen {
         int off = this.mapper.GetFieldByteOffset(inst.SymId, inst.FieldIdx);
         int size = fieldTid > 0 ? this.mapper.GetTypeSizeBytes(fieldTid) : 8;
         if (off >= 0 && off + (size > 0 ? size : 8) <= 65536) {
-            nint v = this.EmitNullGuardRecv(inst.SrcA, this.NullGuardStandInClass(inst.SrcA));
+            // Field reads/writes only access stand + off and never dispatch on stand's RTTI/vptr.
+            nint v = this.EmitNullGuardRecv(inst.SrcA, 0);
             if (v != 0) {
                 this.curRecvOverrideLocal = inst.SrcA;
                 this.curRecvOverrideVal = v;
@@ -532,6 +573,34 @@ public partial class MirCodegen {
         this.builder.PositionAtEnd(softBb);
         this.builder.BuildRet(this.GetSoftScratchPayload());
 
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        return fn;
+    }
+
+    /// 1-arg cold wrapper for field/untyped null guards (clsSym == 0): avoids loading
+    /// two constant zero args (`hdr = 0, vt = null`) at tens of thousands of guard sites.
+    private nint GetOrCreateNullFieldSoftFn() {
+        if (this.fnNullFieldSoft != 0) { return this.fnNullFieldSoft; }
+        nint fullFn = this.GetOrCreateNullRecvSoftFn();
+        nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        this.fnNullFieldSoftTy = this.ctx.FunctionType(ptrTy, parms, false);
+        nint fn = this.mod.AddFunction("zan_rt_null_field_soft", this.fnNullFieldSoftTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddFunctionAttr(fn, "cold");
+        this.fnNullFieldSoft = fn;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        this.builder.PositionAtEnd(entryBb);
+        nint[] args = new nint[3];
+        args[0] = this.mod.GetParam(fn, 0U);
+        args[1] = this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false);
+        args[2] = this.ctx.ConstPointerNull(ptrTy);
+        nint res = this.builder.BuildCall2(this.fnNullRecvSoftTy, fullFn, args, "fsoft");
+        this.builder.BuildRet(res);
         if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
         return fn;
     }

@@ -25,7 +25,7 @@ function(_require_worker_body _ir _case)
     message(FATAL_ERROR "${_case}: publish IR lacks the Worker_Run body marker")
   endif()
   set(_marker_symbol "${CMAKE_MATCH_2}")
-  string(REGEX MATCHALL "call[^\n]*@(zan_rt_println|printf|puts)\\([^\n]*"
+  string(REGEX MATCHALL "call[^\n]*@(zan_rt_println|zan_io_println_str|printf|puts)\\([^\n]*"
     _calls "${_ir}")
   set(_has_body_call FALSE)
   foreach(_call IN LISTS _calls)
@@ -67,7 +67,7 @@ foreach(_case IN ITEMS struct_return array_return struct_out delegate_return cal
 
   # Prevent empty or unrelated IR from satisfying the negative assertions.
   string(FIND "${_ir}" "EXTERN_INSTANCE_MAIN" _main_marker)
-  string(REGEX MATCH "call[^\n]*@(zan_rt_println|printf|puts)\\("
+  string(REGEX MATCH "call[^\n]*@(zan_rt_println|zan_io_println_str|printf|puts)\\("
     _live_call "${_ir}")
   if(_main_marker EQUAL -1 OR _live_call STREQUAL "")
     message(FATAL_ERROR
