@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using Zan.Compiler.Base;
 using Zan.Compiler.Llvm;
+using Zan.Compiler.Packaging;
 
 namespace Zan.Compiler.Codegen;
 
@@ -10,10 +11,14 @@ namespace Zan.Compiler.Codegen;
 internal class EmbedAsset {
     public string Name;
     public byte[] Data;
+    public ulong Hash;
+    public int OwnerIdx;
 
     public EmbedAsset(string name, byte[] data) {
         this.Name = name != null ? name : "";
         this.Data = data != null ? data : new byte[0];
+        this.Hash = 0UL;
+        this.OwnerIdx = -1;
     }
 }
 
@@ -24,6 +29,11 @@ internal class EmbedAsset {
 /// </summary>
 public class EmbedPacker {
     private const ulong StrLitTag = 0xDA414E53UL;
+    private const int CompressMinBytes = 512;
+    private const ulong FlagCompressed = 0x8000000000000000UL;
+    private const ulong FlagDecodeInflate = 0x4000000000000000UL;
+    private const ulong FlagEncrypted = 0x2000000000000000UL;
+    private const ulong StoredLenMask = 0x1FFFFFFFFFFFFFFFUL;
 
     private LlvmContext ctx;
     private LlvmModule mod;
@@ -45,13 +55,19 @@ public class EmbedPacker {
     /// Emits embedded resources and runtime lookup functions when --embed specs were provided
     /// or any zan_embed_* runtime symbol is already referenced in the module.
     /// </summary>
-    public bool Emit(List<string> specs) { return this.Emit(specs, null); }
+    public bool Emit(List<string> specs) { return this.Emit(specs, null, false); }
 
     /// <summary>
     /// As Emit(specs); <paramref name="filters"/>[i] (when non-empty) limits directory
     /// spec i to its top-level files plus the listed top-level subdirectories.
     /// </summary>
-    public bool Emit(List<string> specs, List<string> filters) {
+    public bool Emit(List<string> specs, List<string> filters) { return this.Emit(specs, filters, false); }
+
+    /// <summary>
+    /// In publish mode, unique payloads are raw-DEFLATE compressed (>= 512 B) and XOR encrypted
+    /// with lazy in-memory decode + ZANS-tagged text cache on first read.
+    /// </summary>
+    public bool Emit(List<string> specs, List<string> filters, bool publishMode) {
         bool hasSpecs = specs != null && specs.Count > 0;
         bool refsApi = this.ModuleReferencesEmbedApi();
         if (!hasSpecs && !refsApi) {
@@ -73,32 +89,59 @@ public class EmbedPacker {
         nint i64Ty = this.ctx.Int64Type();
         nint ptrTy = this.ctx.PtrType();
 
-        // Entry layout: { ptr nameRawGlob, ptr dataRawGlob, i64 dataLen, i64 nameLen }.
-        // Each raw global begins with the 8-byte Zan static string header, so byte +8 is
-        // simultaneously the NUL-terminated UTF-8 payload and a valid zero-copy Zan string.
-        nint[] entryFields = new nint[4];
+        // Entry layout: { ptr nameRawGlob, ptr dataPtr, i64 dataLenWithFlags, i64 nameLen, i64 ownerIdx }.
+        nint[] entryFields = new nint[5];
         entryFields[0] = ptrTy;
         entryFields[1] = ptrTy;
         entryFields[2] = i64Ty;
         entryFields[3] = i64Ty;
+        entryFields[4] = i64Ty;
         nint entryTy = this.ctx.StructType(entryFields, false);
 
         nint emptyStrGlob = this.EmitTaggedBytesGlobal("zan_embed_empty_str", new byte[0]);
         nint tableGlob = 0;
         int count = assets.Count;
+        ulong seed = 0UL;
+        bool useLazyPublish = publishMode && count > 0;
         if (count > 0) {
+            EmbedPacker.AssignPayloadOwners(assets);
+            if (useLazyPublish) {
+                seed = EmbedPacker.ComputeSeed(assets);
+            }
+            nint[] dataGlobs = new nint[count];
+            ulong[] lenWithFlags = new ulong[count];
+            for (int i = 0; i < count; i = i + 1) {
+                EmbedAsset a = assets[i];
+                if (a.OwnerIdx != i) {
+                    dataGlobs[i] = dataGlobs[a.OwnerIdx];
+                    lenWithFlags[i] = lenWithFlags[a.OwnerIdx];
+                    continue;
+                }
+                if (useLazyPublish) {
+                    bool compressed = false;
+                    byte[] payload = EmbedPacker.PreparePublishPayload(a.Name, a.Data, seed, out compressed);
+                    dataGlobs[i] = this.EmitRawBytesGlobal("zan_embed_data_" + Convert.ToString(i), payload);
+                    ulong flags = FlagEncrypted;
+                    if (compressed) { flags = flags | FlagCompressed; }
+                    lenWithFlags[i] = (ulong)payload.Length | flags;
+                } else {
+                    dataGlobs[i] = this.EmitTaggedBytesGlobal("zan_embed_data_" + Convert.ToString(i), a.Data);
+                    lenWithFlags[i] = (ulong)a.Data.Length;
+                }
+            }
+
             nint[] rows = new nint[count];
             for (int i = 0; i < count; i = i + 1) {
                 EmbedAsset a = assets[i];
                 byte[] nameBytes = a.Name.ToBytes();
                 nint nameGlob = this.EmitTaggedBytesGlobal("zan_embed_name_" + Convert.ToString(i), nameBytes);
-                nint dataGlob = this.EmitTaggedBytesGlobal("zan_embed_data_" + Convert.ToString(i), a.Data);
 
-                nint[] rowVals = new nint[4];
+                nint[] rowVals = new nint[5];
                 rowVals[0] = nameGlob;
-                rowVals[1] = dataGlob;
-                rowVals[2] = this.ctx.ConstInt(i64Ty, (ulong)a.Data.Length, false);
+                rowVals[1] = dataGlobs[i];
+                rowVals[2] = this.ctx.ConstInt(i64Ty, lenWithFlags[i], false);
                 rowVals[3] = this.ctx.ConstInt(i64Ty, (ulong)nameBytes.Length, false);
+                rowVals[4] = this.ctx.ConstInt(i64Ty, (ulong)a.OwnerIdx, false);
                 rows[i] = this.ctx.ConstStruct(rowVals, false);
             }
 
@@ -106,17 +149,25 @@ public class EmbedPacker {
             nint tableTy = this.ctx.ArrayType(entryTy, (ulong)count);
             tableGlob = this.mod.AddGlobal(tableTy, "zan_embed_table");
             this.mod.SetInitializer(tableGlob, tableVal);
-            this.mod.SetGlobalConstant(tableGlob, true);
+            this.mod.SetGlobalConstant(tableGlob, !useLazyPublish);
             this.mod.SetLinkage(tableGlob, LlvmLinkage.Private);
             this.mod.SetAlignment(tableGlob, 8U);
         }
 
         nint findTy = 0;
         nint findFn = this.EmitFindHelper(entryTy, tableGlob, count, out findTy);
+        nint unzipTy = 0;
+        nint unzipFn = 0;
+        nint textTy = 0;
+        nint textFn = 0;
+        if (useLazyPublish) {
+            unzipFn = this.EmitUnzipFn(entryTy, seed, out unzipTy);
+            textFn = this.EmitTextViewFn(emptyStrGlob, out textTy);
+        }
         this.EmitCountFn(count);
         this.EmitHasFn(findFn, findTy);
-        this.EmitReadFn(entryTy, findFn, findTy, emptyStrGlob);
-        this.EmitBytesFn(entryTy, findFn, findTy);
+        this.EmitReadFn(entryTy, findFn, findTy, emptyStrGlob, unzipFn, unzipTy, textFn, textTy);
+        this.EmitBytesFn(entryTy, findFn, findTy, unzipFn, unzipTy);
         this.EmitListAllocFn(entryTy, tableGlob, count);
 
         return true;
@@ -242,6 +293,17 @@ public class EmbedPacker {
         return glob;
     }
 
+    private nint EmitRawBytesGlobal(string globalName, byte[] data) {
+        nint cBytes = this.ctx.ConstBytes(data, false);
+        nint arrTy = this.ctx.TypeOf(cBytes);
+        nint glob = this.mod.AddGlobal(arrTy, globalName);
+        this.mod.SetInitializer(glob, cBytes);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Private);
+        this.mod.SetAlignment(glob, 1U);
+        return glob;
+    }
+
     private nint PayloadPtrFromTagged(nint taggedPtr, string name) {
         nint[] idx = new nint[1];
         idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), 16UL, false);
@@ -336,7 +398,12 @@ public class EmbedPacker {
         this.builder.BuildCondBr(isEq, hitBb, stepBb);
 
         this.builder.PositionAtEnd(hitBb);
-        this.builder.BuildRet(entPtr);
+        nint ownerFp = this.builder.BuildStructGep2(entryTy, entPtr, 4U, "ofp");
+        nint ownerIdx = this.builder.BuildLoad2(i64Ty, ownerFp, "oidx");
+        nint[] ownerGep = new nint[1];
+        ownerGep[0] = ownerIdx;
+        nint ownerEnt = this.builder.BuildInBoundsGep2(entryTy, tableGlob, ownerGep, "oent");
+        this.builder.BuildRet(ownerEnt);
 
         this.builder.PositionAtEnd(stepBb);
         nint isLt = this.builder.BuildICmp(LlvmIntPredicate.Slt, cmp, this.ctx.ConstInt(i32Ty, 0UL, true), "lt");
@@ -381,8 +448,321 @@ public class EmbedPacker {
         this.builder.BuildRet(this.builder.BuildZExt(hit, i32Ty, "hit32"));
     }
 
-    private void EmitReadFn(nint entryTy, nint findFn, nint findTy, nint emptyStrGlob) {
+    private nint EmitUnzipFn(nint entryTy, ulong seed, out nint fnTy) {
         nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] argsT = new nint[1];
+        argsT[0] = ptrTy;
+        fnTy = this.ctx.FunctionType(ptrTy, argsT, false);
+        nint fn = this.GetOrDeclareFunction("zan.embed.unzip", fnTy, LlvmLinkage.Internal);
+
+        nint gate = this.mod.AddGlobal(i32Ty, "zan.embed.decode.gate");
+        this.mod.SetInitializer(gate, this.ctx.ConstInt(i32Ty, 0UL, false));
+        this.mod.SetLinkage(gate, LlvmLinkage.Internal);
+
+        nint[] decP = new nint[2];
+        decP[0] = ptrTy;
+        decP[1] = i64Ty;
+        nint decTy = 0;
+        nint decFn = this.DeclareCrtFunc("zan_embed_decode", ptrTy, decP, out decTy);
+        nint rawLenTy = 0;
+        nint rawLenFn = this.DeclareCrtFunc("zan_embed_rawlen", i32Ty, decP, out rawLenTy);
+
+        nint[] uncP = new nint[4];
+        uncP[0] = ptrTy;
+        uncP[1] = ptrTy;
+        uncP[2] = i64Ty;
+        uncP[3] = i64Ty;
+        nint uncTy = 0;
+        nint uncFn = this.DeclareCrtFunc("zan_embed_uncrypt", ptrTy, uncP, out uncTy);
+
+        nint[] freeP = new nint[1];
+        freeP[0] = ptrTy;
+        nint freeTy = 0;
+        nint freeFn = this.DeclareCrtFunc("free", this.ctx.VoidType(), freeP, out freeTy);
+
+        nint seedK = this.ctx.ConstInt(i64Ty, seed, false);
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint lockBb = this.mod.AppendBasicBlock(fn, "lock");
+        nint lockedBb = this.mod.AppendBasicBlock(fn, "locked");
+        nint rawBb = this.mod.AppendBasicBlock(fn, "raw");
+        nint rawEncBb = this.mod.AppendBasicBlock(fn, "rawenc");
+        nint rawDecBb = this.mod.AppendBasicBlock(fn, "rawdec");
+        nint retRawBb = this.mod.AppendBasicBlock(fn, "retraw");
+        nint compBb = this.mod.AppendBasicBlock(fn, "comp");
+        nint compEncBb = this.mod.AppendBasicBlock(fn, "compenc");
+        nint compDec2Bb = this.mod.AppendBasicBlock(fn, "compdec2");
+        nint compDecBb = this.mod.AppendBasicBlock(fn, "compdec");
+        nint cleanupBb = this.mod.AppendBasicBlock(fn, "cleanup");
+        nint decodedBb = this.mod.AppendBasicBlock(fn, "decoded");
+        nint okBb = this.mod.AppendBasicBlock(fn, "ok");
+        nint badBb = this.mod.AppendBasicBlock(fn, "bad");
+
+        this.builder.PositionAtEnd(entryBb);
+        this.builder.BuildBr(lockBb);
+
+        this.builder.PositionAtEnd(lockBb);
+        nint prior = this.builder.BuildAtomicRmw(
+            LlvmAtomicRmwBinOp.Xchg,
+            gate,
+            this.ctx.ConstInt(i32Ty, 1UL, false),
+            LlvmAtomicOrdering.Acquire,
+            false);
+        nint acq = this.builder.BuildICmp(LlvmIntPredicate.Eq, prior, this.ctx.ConstInt(i32Ty, 0UL, false), "acq");
+        this.builder.BuildCondBr(acq, lockedBb, lockBb);
+
+        this.builder.PositionAtEnd(lockedBb);
+        nint e = this.mod.GetParam(fn, 0U);
+        nint lp = this.builder.BuildStructGep2(entryTy, e, 2U, "lp");
+        nint len = this.builder.BuildLoad2(i64Ty, lp, "l");
+        nint dv = this.builder.BuildAlloca(ptrTy, "dv");
+        nint isComp = this.builder.BuildICmp(LlvmIntPredicate.Slt, len, this.ctx.ConstInt(i64Ty, 0UL, true), "iscomp");
+        this.builder.BuildCondBr(isComp, compBb, rawBb);
+
+        this.builder.PositionAtEnd(rawBb);
+        nint dp0 = this.builder.BuildStructGep2(entryTy, e, 1U, "dp0");
+        nint d0 = this.builder.BuildLoad2(ptrTy, dp0, "d0");
+        this.builder.BuildStore(d0, dv);
+        nint encBit0 = this.builder.BuildAnd(len, this.ctx.ConstInt(i64Ty, FlagEncrypted, false), "e0");
+        nint isEnc0 = this.builder.BuildICmp(LlvmIntPredicate.Ne, encBit0, this.ctx.ConstInt(i64Ty, 0UL, false), "isenc0");
+        this.builder.BuildCondBr(isEnc0, rawEncBb, retRawBb);
+
+        this.builder.PositionAtEnd(rawEncBb);
+        nint d1 = this.builder.BuildLoad2(ptrTy, dv, "d1");
+        nint slen0 = this.builder.BuildAnd(len, this.ctx.ConstInt(i64Ty, StoredLenMask, false), "slen0");
+        nint nmRaw0 = this.builder.BuildLoad2(ptrTy, this.builder.BuildStructGep2(entryTy, e, 0U, "nmp0"), "nmr0");
+        nint nm0 = this.PayloadPtrFromTagged(nmRaw0, "nm0");
+        nint[] uArgs0 = new nint[4];
+        uArgs0[0] = nm0; uArgs0[1] = d1; uArgs0[2] = slen0; uArgs0[3] = seedK;
+        nint d2 = this.builder.BuildCall2(uncTy, uncFn, uArgs0, "d2");
+        nint fail0 = this.builder.BuildICmp(LlvmIntPredicate.Eq, d2, this.ctx.ConstPointerNull(ptrTy), "fail0");
+        this.builder.BuildCondBr(fail0, badBb, rawDecBb);
+
+        this.builder.PositionAtEnd(rawDecBb);
+        this.builder.BuildStore(d2, dp0);
+        this.builder.BuildStore(slen0, lp);
+        this.builder.BuildStore(d2, dv);
+        this.builder.BuildBr(retRawBb);
+
+        this.builder.PositionAtEnd(retRawBb);
+        nint rawOut = this.builder.BuildLoad2(ptrTy, dv, "out0");
+        nint unlockRaw = this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0UL, false), gate);
+        this.builder.SetOrdering(unlockRaw, LlvmAtomicOrdering.Release);
+        this.builder.BuildRet(rawOut);
+
+        this.builder.PositionAtEnd(compBb);
+        nint dp = this.builder.BuildStructGep2(entryTy, e, 1U, "dp");
+        nint d = this.builder.BuildLoad2(ptrTy, dp, "d");
+        this.builder.BuildStore(d, dv);
+        nint encBit = this.builder.BuildAnd(len, this.ctx.ConstInt(i64Ty, FlagEncrypted, false), "e1");
+        nint isEnc = this.builder.BuildICmp(LlvmIntPredicate.Ne, encBit, this.ctx.ConstInt(i64Ty, 0UL, false), "isenc");
+        this.builder.BuildCondBr(isEnc, compEncBb, compDecBb);
+
+        this.builder.PositionAtEnd(compEncBb);
+        nint d3 = this.builder.BuildLoad2(ptrTy, dv, "d3");
+        nint slen = this.builder.BuildAnd(len, this.ctx.ConstInt(i64Ty, StoredLenMask, false), "slen");
+        nint nmRaw = this.builder.BuildLoad2(ptrTy, this.builder.BuildStructGep2(entryTy, e, 0U, "nmp"), "nmr");
+        nint nm = this.PayloadPtrFromTagged(nmRaw, "nm");
+        nint[] uArgs1 = new nint[4];
+        uArgs1[0] = nm; uArgs1[1] = d3; uArgs1[2] = slen; uArgs1[3] = seedK;
+        nint d4 = this.builder.BuildCall2(uncTy, uncFn, uArgs1, "d4");
+        nint fail = this.builder.BuildICmp(LlvmIntPredicate.Eq, d4, this.ctx.ConstPointerNull(ptrTy), "fail");
+        this.builder.BuildCondBr(fail, badBb, compDec2Bb);
+
+        this.builder.PositionAtEnd(compDec2Bb);
+        this.builder.BuildStore(d4, dv);
+        this.builder.BuildBr(compDecBb);
+
+        this.builder.PositionAtEnd(compDecBb);
+        nint d5 = this.builder.BuildLoad2(ptrTy, dv, "d5");
+        nint maskedLen = this.builder.BuildAnd(len, this.ctx.ConstInt(i64Ty, StoredLenMask, false), "pl0");
+        nint decFlags = this.builder.BuildOr(maskedLen, this.ctx.ConstInt(i64Ty, FlagDecodeInflate, false), "plain");
+        nint[] cArgs = new nint[2];
+        cArgs[0] = d5; cArgs[1] = decFlags;
+        nint outPtr = this.builder.BuildCall2(decTy, decFn, cArgs, "out");
+        nint rl32 = this.builder.BuildCall2(rawLenTy, rawLenFn, cArgs, "rawlen");
+        nint rl64 = this.builder.BuildZExt(rl32, i64Ty, "raw64");
+        this.builder.BuildCondBr(isEnc, cleanupBb, decodedBb);
+
+        this.builder.PositionAtEnd(cleanupBb);
+        nint[] freeArgs = new nint[1];
+        freeArgs[0] = d5;
+        this.builder.BuildCall2(freeTy, freeFn, freeArgs, "");
+        this.builder.BuildBr(decodedBb);
+
+        this.builder.PositionAtEnd(decodedBb);
+        nint fail2 = this.builder.BuildICmp(LlvmIntPredicate.Eq, outPtr, this.ctx.ConstPointerNull(ptrTy), "fail2");
+        this.builder.BuildCondBr(fail2, badBb, okBb);
+
+        this.builder.PositionAtEnd(okBb);
+        this.builder.BuildStore(outPtr, dp);
+        this.builder.BuildStore(rl64, lp);
+        nint unlockOk = this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0UL, false), gate);
+        this.builder.SetOrdering(unlockOk, LlvmAtomicOrdering.Release);
+        this.builder.BuildRet(outPtr);
+
+        this.builder.PositionAtEnd(badBb);
+        nint unlockBad = this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0UL, false), gate);
+        this.builder.SetOrdering(unlockBad, LlvmAtomicOrdering.Release);
+        this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
+
+        return fn;
+    }
+
+    private nint EmitTextViewFn(nint emptyStrGlob, out nint fnTy) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] argsT = new nint[2];
+        argsT[0] = ptrTy;
+        argsT[1] = i64Ty;
+        fnTy = this.ctx.FunctionType(ptrTy, argsT, false);
+        nint fn = this.GetOrDeclareFunction("zan.embed.text", fnTy, LlvmLinkage.Internal);
+
+        nint cache = this.mod.AddGlobal(ptrTy, "zan.embed.texts");
+        this.mod.SetInitializer(cache, this.ctx.ConstPointerNull(ptrTy));
+        this.mod.SetLinkage(cache, LlvmLinkage.Internal);
+        nint gate = this.mod.AddGlobal(i32Ty, "zan.embed.text.gate");
+        this.mod.SetInitializer(gate, this.ctx.ConstInt(i32Ty, 0UL, false));
+        this.mod.SetLinkage(gate, LlvmLinkage.Internal);
+
+        nint[] malP = new nint[1]; malP[0] = i64Ty;
+        nint mallocTy = 0; nint mallocFn = this.DeclareCrtFunc("malloc", ptrTy, malP, out mallocTy);
+        nint[] mcP = new nint[3]; mcP[0] = ptrTy; mcP[1] = i32Ty; mcP[2] = i64Ty;
+        nint memchrTy = 0; nint memchrFn = this.DeclareCrtFunc("memchr", ptrTy, mcP, out memchrTy);
+        nint[] cpP = new nint[3]; cpP[0] = ptrTy; cpP[1] = ptrTy; cpP[2] = i64Ty;
+        nint memcpyTy = 0; nint memcpyFn = this.DeclareCrtFunc("memcpy", ptrTy, cpP, out memcpyTy);
+
+        // Node layout: { i64 len, ptr source, ptr next, i32 pad, i32 cLen, i32 rc(-1), i32 magic('ZANS') }
+        // Keep i64 first so offset of trailing 16B string header is exact: 40B on 64-bit, 32B on 32-bit.
+        nint[] nf = new nint[7];
+        nf[0] = i64Ty; nf[1] = ptrTy; nf[2] = ptrTy;
+        nf[3] = i32Ty; nf[4] = i32Ty; nf[5] = i32Ty; nf[6] = i32Ty;
+        nint nodeTy = this.ctx.StructType(nf, false);
+        ulong skipBytes = (this.intPtrTy == this.ctx.Int64Type()) ? 40UL : 32UL;
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint lockBb = this.mod.AppendBasicBlock(fn, "lock");
+        nint lockedBb = this.mod.AppendBasicBlock(fn, "locked");
+        nint headBb = this.mod.AppendBasicBlock(fn, "head");
+        nint bodyBb = this.mod.AppendBasicBlock(fn, "body");
+        nint hitBb = this.mod.AppendBasicBlock(fn, "hit");
+        nint nextBb = this.mod.AppendBasicBlock(fn, "next");
+        nint allocBb = this.mod.AppendBasicBlock(fn, "alloc");
+        nint initBb = this.mod.AppendBasicBlock(fn, "init");
+        nint emptyBb = this.mod.AppendBasicBlock(fn, "empty");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint source = this.mod.GetParam(fn, 0U);
+        nint len = this.mod.GetParam(fn, 1U);
+        nint nullSrc = this.builder.BuildICmp(LlvmIntPredicate.Eq, source, this.ctx.ConstPointerNull(ptrTy), "nullsrc");
+        nint hugeLen = this.builder.BuildICmp(LlvmIntPredicate.Ugt, len, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFUL, false), "huge");
+        nint invalid = this.builder.BuildOr(nullSrc, hugeLen, "invalid");
+        nint cursor = this.builder.BuildAlloca(ptrTy, "cursor");
+        this.builder.BuildBr(lockBb);
+
+        this.builder.PositionAtEnd(lockBb);
+        nint prior = this.builder.BuildAtomicRmw(
+            LlvmAtomicRmwBinOp.Xchg,
+            gate,
+            this.ctx.ConstInt(i32Ty, 1UL, false),
+            LlvmAtomicOrdering.Acquire,
+            false);
+        nint acq = this.builder.BuildICmp(LlvmIntPredicate.Eq, prior, this.ctx.ConstInt(i32Ty, 0UL, false), "acq");
+        this.builder.BuildCondBr(acq, lockedBb, lockBb);
+
+        this.builder.PositionAtEnd(lockedBb);
+        nint first = this.builder.BuildLoad2(ptrTy, cache, "first");
+        this.builder.BuildStore(first, cursor);
+        this.builder.BuildCondBr(invalid, emptyBb, headBb);
+
+        this.builder.PositionAtEnd(headBb);
+        nint p = this.builder.BuildLoad2(ptrTy, cursor, "p");
+        nint endList = this.builder.BuildICmp(LlvmIntPredicate.Eq, p, this.ctx.ConstPointerNull(ptrTy), "end");
+        this.builder.BuildCondBr(endList, allocBb, bodyBb);
+
+        this.builder.PositionAtEnd(bodyBb);
+        nint lp = this.builder.BuildStructGep2(nodeTy, p, 0U, "lenp");
+        nint sp = this.builder.BuildStructGep2(nodeTy, p, 1U, "srcp");
+        nint sameLen = this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildLoad2(i64Ty, lp, "nl"), len, "samelen");
+        nint sameSrc = this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildLoad2(ptrTy, sp, "ns"), source, "samesrc");
+        nint same = this.builder.BuildAnd(sameLen, sameSrc, "same");
+        this.builder.BuildCondBr(same, hitBb, nextBb);
+
+        this.builder.PositionAtEnd(hitBb);
+        nint unlockHit = this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0UL, false), gate);
+        this.builder.SetOrdering(unlockHit, LlvmAtomicOrdering.Release);
+        nint[] skipIdx = new nint[1];
+        skipIdx[0] = this.ctx.ConstInt(i64Ty, skipBytes, false);
+        this.builder.BuildRet(this.builder.BuildInBoundsGep2(i8Ty, p, skipIdx, "text"));
+
+        this.builder.PositionAtEnd(nextBb);
+        nint np = this.builder.BuildStructGep2(nodeTy, p, 2U, "nextp");
+        this.builder.BuildStore(this.builder.BuildLoad2(ptrTy, np, "nxt"), cursor);
+        this.builder.BuildBr(headBb);
+
+        this.builder.PositionAtEnd(allocBb);
+        nint allocSize = this.builder.BuildAdd(len, this.ctx.ConstInt(i64Ty, skipBytes + 1UL, false), "asize");
+        nint[] malArgs = new nint[1]; malArgs[0] = allocSize;
+        nint raw = this.builder.BuildCall2(mallocTy, mallocFn, malArgs, "raw");
+        nint oom = this.builder.BuildICmp(LlvmIntPredicate.Eq, raw, this.ctx.ConstPointerNull(ptrTy), "oom");
+        this.builder.BuildCondBr(oom, emptyBb, initBb);
+
+        this.builder.PositionAtEnd(initBb);
+        this.builder.BuildStore(len, this.builder.BuildStructGep2(nodeTy, raw, 0U, "ilp"));
+        this.builder.BuildStore(source, this.builder.BuildStructGep2(nodeTy, raw, 1U, "isp"));
+        this.builder.BuildStore(first, this.builder.BuildStructGep2(nodeTy, raw, 2U, "inp"));
+        nint[] mcArgs = new nint[3];
+        mcArgs[0] = source; mcArgs[1] = this.ctx.ConstInt(i32Ty, 0UL, false); mcArgs[2] = len;
+        nint nul = this.builder.BuildCall2(memchrTy, memchrFn, mcArgs, "nul");
+        nint noNul = this.builder.BuildICmp(LlvmIntPredicate.Eq, nul, this.ctx.ConstPointerNull(ptrTy), "nonul");
+        nint nulI = this.builder.BuildPtrToInt(nul, i64Ty, "nuli");
+        nint srcI = this.builder.BuildPtrToInt(source, i64Ty, "srci");
+        nint prefixLen = this.builder.BuildSub(nulI, srcI, "pref");
+        nint textLen64 = this.builder.BuildSelect(noNul, len, prefixLen, "tlen64");
+        nint textLen32 = this.builder.BuildTrunc(textLen64, i32Ty, "tlen32");
+        this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0UL, false), this.builder.BuildStructGep2(nodeTy, raw, 3U, "ipad"));
+        this.builder.BuildStore(textLen32, this.builder.BuildStructGep2(nodeTy, raw, 4U, "iclen"));
+        this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), this.builder.BuildStructGep2(nodeTy, raw, 5U, "irc"));
+        this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0x5A414E53UL, false), this.builder.BuildStructGep2(nodeTy, raw, 6U, "imagic"));
+        nint[] skipIdx2 = new nint[1];
+        skipIdx2[0] = this.ctx.ConstInt(i64Ty, skipBytes, false);
+        nint textOut = this.builder.BuildInBoundsGep2(i8Ty, raw, skipIdx2, "textout");
+        nint[] cpArgs = new nint[3];
+        cpArgs[0] = textOut; cpArgs[1] = source; cpArgs[2] = len;
+        this.builder.BuildCall2(memcpyTy, memcpyFn, cpArgs, "");
+        nint[] nulOutIdx = new nint[1];
+        nulOutIdx[0] = len;
+        nint nulOutPtr = this.builder.BuildInBoundsGep2(i8Ty, textOut, nulOutIdx, "nuloutp");
+        this.builder.BuildStore(this.ctx.ConstInt(i8Ty, 0UL, false), nulOutPtr);
+        this.builder.BuildStore(raw, cache);
+        nint unlockNew = this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0UL, false), gate);
+        this.builder.SetOrdering(unlockNew, LlvmAtomicOrdering.Release);
+        this.builder.BuildRet(textOut);
+
+        this.builder.PositionAtEnd(emptyBb);
+        nint unlockEmpty = this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0UL, false), gate);
+        this.builder.SetOrdering(unlockEmpty, LlvmAtomicOrdering.Release);
+        this.builder.BuildRet(this.PayloadPtrFromTagged(emptyStrGlob, "emptyret"));
+
+        return fn;
+    }
+
+    private void EmitReadFn(
+        nint entryTy,
+        nint findFn,
+        nint findTy,
+        nint emptyStrGlob,
+        nint unzipFn,
+        nint unzipTy,
+        nint textFn,
+        nint textTy
+    ) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
         nint[] parms = new nint[1];
         parms[0] = ptrTy;
         nint fnTy = this.ctx.FunctionType(ptrTy, parms, false);
@@ -400,15 +780,29 @@ public class EmbedPacker {
         this.builder.BuildCondBr(isNull, missBb, hitBb);
 
         this.builder.PositionAtEnd(hitBb);
-        nint dataFp = this.builder.BuildStructGep2(entryTy, ent, 1U, "dfp");
-        nint dataRaw = this.builder.BuildLoad2(ptrTy, dataFp, "draw");
-        this.builder.BuildRet(this.PayloadPtrFromTagged(dataRaw, "str"));
+        if (unzipFn != 0 && textFn != 0) {
+            nint[] uArgs = new nint[1]; uArgs[0] = ent;
+            nint decoded = this.builder.BuildCall2(unzipTy, unzipFn, uArgs, "dec");
+            nint decNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, decoded, this.ctx.ConstPointerNull(ptrTy), "decnull");
+            nint decOkBb = this.mod.AppendBasicBlock(fn, "decok");
+            this.builder.BuildCondBr(decNull, missBb, decOkBb);
+
+            this.builder.PositionAtEnd(decOkBb);
+            nint rLen = this.builder.BuildLoad2(i64Ty, this.builder.BuildStructGep2(entryTy, ent, 2U, "rlp"), "rlen");
+            nint[] tArgs = new nint[2];
+            tArgs[0] = decoded; tArgs[1] = rLen;
+            this.builder.BuildRet(this.builder.BuildCall2(textTy, textFn, tArgs, "str"));
+        } else {
+            nint dataFp = this.builder.BuildStructGep2(entryTy, ent, 1U, "dfp");
+            nint dataRaw = this.builder.BuildLoad2(ptrTy, dataFp, "draw");
+            this.builder.BuildRet(this.PayloadPtrFromTagged(dataRaw, "str"));
+        }
 
         this.builder.PositionAtEnd(missBb);
         this.builder.BuildRet(this.PayloadPtrFromTagged(emptyStrGlob, "empty"));
     }
 
-    private void EmitBytesFn(nint entryTy, nint findFn, nint findTy) {
+    private void EmitBytesFn(nint entryTy, nint findFn, nint findTy, nint unzipFn, nint unzipTy) {
         nint ptrTy = this.ctx.PtrType();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
@@ -420,6 +814,7 @@ public class EmbedPacker {
 
         nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
         nint hitBb = this.mod.AppendBasicBlock(fn, "hit");
+        nint readyBb = this.mod.AppendBasicBlock(fn, "ready");
         nint storeHitBb = this.mod.AppendBasicBlock(fn, "sthit");
         nint retHitBb = this.mod.AppendBasicBlock(fn, "rethit");
         nint missBb = this.mod.AppendBasicBlock(fn, "miss");
@@ -436,6 +831,16 @@ public class EmbedPacker {
         this.builder.BuildCondBr(isNull, missBb, hitBb);
 
         this.builder.PositionAtEnd(hitBb);
+        if (unzipFn != 0) {
+            nint[] uArgs = new nint[1]; uArgs[0] = ent;
+            nint decoded = this.builder.BuildCall2(unzipTy, unzipFn, uArgs, "dec");
+            nint decNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, decoded, this.ctx.ConstPointerNull(ptrTy), "decnull");
+            this.builder.BuildCondBr(decNull, missBb, readyBb);
+        } else {
+            this.builder.BuildBr(readyBb);
+        }
+
+        this.builder.PositionAtEnd(readyBb);
         nint noOut1 = this.builder.BuildICmp(LlvmIntPredicate.Eq, outLenArg, this.ctx.ConstPointerNull(ptrTy), "noout");
         this.builder.BuildCondBr(noOut1, retHitBb, storeHitBb);
 
@@ -449,7 +854,7 @@ public class EmbedPacker {
         this.builder.PositionAtEnd(retHitBb);
         nint dataFp = this.builder.BuildStructGep2(entryTy, ent, 1U, "dfp");
         nint dataRaw = this.builder.BuildLoad2(ptrTy, dataFp, "draw");
-        nint payload = this.PayloadPtrFromTagged(dataRaw, "bytes");
+        nint payload = unzipFn != 0 ? dataRaw : this.PayloadPtrFromTagged(dataRaw, "bytes");
         this.builder.BuildRet(this.builder.BuildPtrToInt(payload, this.intPtrTy, "bptr"));
 
         this.builder.PositionAtEnd(missBb);
@@ -712,5 +1117,124 @@ public class EmbedPacker {
             }
             assets[j + 1] = key;
         }
+    }
+
+    private static ulong Mix64(ulong x) {
+        x = x ^ (x >> 30);
+        x = x * 0xBF58476D1CE4E5B9UL;
+        x = x ^ (x >> 27);
+        x = x * 0x94D049BB133111EBUL;
+        x = x ^ (x >> 31);
+        return x;
+    }
+
+    private static ulong HashPayload(byte[] data) {
+        ulong h = 1469598103934665603UL;
+        if (data != null) {
+            for (int i = 0; i < data.Length; i = i + 1) {
+                h = h ^ (ulong)data[i];
+                h = h * 1099511628211UL;
+            }
+        }
+        return h;
+    }
+
+    private static bool BytesEqual(byte[] a, byte[] b) {
+        int la = a != null ? a.Length : 0;
+        int lb = b != null ? b.Length : 0;
+        if (la != lb) { return false; }
+        for (int i = 0; i < la; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static void AssignPayloadOwners(List<EmbedAsset> assets) {
+        for (int i = 0; i < assets.Count; i = i + 1) {
+            assets[i].Hash = EmbedPacker.HashPayload(assets[i].Data);
+            assets[i].OwnerIdx = i;
+            for (int j = 0; j < i; j = j + 1) {
+                if (assets[j].OwnerIdx == j &&
+                    assets[j].Hash == assets[i].Hash &&
+                    EmbedPacker.BytesEqual(assets[j].Data, assets[i].Data)) {
+                    assets[i].OwnerIdx = j;
+                    break;
+                }
+            }
+        }
+    }
+
+    private static ulong ComputeSeed(List<EmbedAsset> assets) {
+        ulong seed = 1469598103934665603UL;
+        for (int i = 0; i < assets.Count; i = i + 1) {
+            byte[] nb = assets[i].Name.ToBytes();
+            for (int j = 0; j < nb.Length; j = j + 1) {
+                seed = seed ^ (ulong)nb[j];
+                seed = seed * 1099511628211UL;
+            }
+            seed = seed ^ 255UL;
+            seed = seed * 1099511628211UL;
+            byte[] db = assets[i].Data;
+            for (int j = 0; j < db.Length; j = j + 1) {
+                seed = seed ^ (ulong)db[j];
+                seed = seed * 1099511628211UL;
+            }
+        }
+        return EmbedPacker.Mix64(seed ^ 0x5A4E454D42524453UL);
+    }
+
+    private static void Crypt(string name, byte[] buf, ulong seed) {
+        if (buf == null || buf.Length == 0) { return; }
+        ulong h = 1469598103934665603UL;
+        byte[] nb = (name != null ? name : "").ToBytes();
+        for (int p = 0; p < nb.Length; p = p + 1) {
+            h = h ^ (ulong)nb[p];
+            h = h * 1099511628211UL;
+        }
+        ulong st = seed ^ (h * 0x9E3779B97F4A7C15UL);
+        int i = 0;
+        while (i < buf.Length) {
+            int rem = buf.Length - i;
+            int n = rem < 8 ? rem : 8;
+            st = st + 0x9E3779B97F4A7C15UL;
+            ulong z = EmbedPacker.Mix64(st);
+            for (int k = 0; k < n; k = k + 1) {
+                buf[i + k] = (byte)(buf[i + k] ^ (byte)(z >> (8 * k)));
+            }
+            i = i + n;
+        }
+    }
+
+    private static byte[] PreparePublishPayload(string name, byte[] raw, ulong seed, out bool compressed) {
+        compressed = false;
+        int rawLen = raw != null ? raw.Length : 0;
+        byte[] src = raw;
+        if (rawLen >= CompressMinBytes) {
+            byte[] comp = DeflateEncoder.Compress(raw, rawLen, 48);
+            if (comp != null && comp.Length + 8 < rawLen) {
+                int compLen = comp.Length;
+                byte[] packed = new byte[8 + compLen];
+                packed[0] = (byte)(rawLen & 255);
+                packed[1] = (byte)((rawLen >> 8) & 255);
+                packed[2] = (byte)((rawLen >> 16) & 255);
+                packed[3] = (byte)((rawLen >> 24) & 255);
+                packed[4] = (byte)(compLen & 255);
+                packed[5] = (byte)((compLen >> 8) & 255);
+                packed[6] = (byte)((compLen >> 16) & 255);
+                packed[7] = (byte)((compLen >> 24) & 255);
+                for (int i = 0; i < compLen; i = i + 1) {
+                    packed[8 + i] = comp[i];
+                }
+                src = packed;
+                compressed = true;
+            }
+        }
+        int outLen = src != null ? src.Length : 0;
+        byte[] copy = new byte[outLen];
+        for (int i = 0; i < outLen; i = i + 1) {
+            copy[i] = src[i];
+        }
+        EmbedPacker.Crypt(name, copy, seed);
+        return copy;
     }
 }

@@ -9424,7 +9424,7 @@ set_tests_properties(conformance_shard_struct_field PROPERTIES TIMEOUT 180)
 # in the image, and runs the program from a directory without the assets so
 # the reads exercise the embedded copies, not the disk fallback.
 add_test(NAME conformance_embed_compress COMMAND ${CMAKE_COMMAND}
-  -DZANC=$<TARGET_FILE:zanc>
+  -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/embed_compress.zan
   -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/embed_compress.out
   -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_embed_compress${_exe_ext}
@@ -9448,7 +9448,7 @@ set_tests_properties(conformance_embed_first_read_concurrent PROPERTIES TIMEOUT 
 # src/ so the read exercises the embedded copy. An html under the skipped
 # src/docs subtree must stay out (EmbeddedNames count).
 add_test(NAME conformance_publish_design_embed COMMAND ${CMAKE_COMMAND}
-  -DZANC=$<TARGET_FILE:zanc>
+  -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/publish_design_embed.zan
   -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/publish_design_embed.out
   -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_publish_design_embed${_exe_ext}
@@ -9542,29 +9542,30 @@ endif()
 # The debug target is compiled with `zanc -g` at build time (same custom
 # command pattern as zanfmt) so the harness runs directly as the ctest
 # command and can propagate its skip code.
-# The debug target stays on Stage0 `zanc -g` until DebugInfoBuilder emits DWARF + locals on Windows (B-ID238).
 set(_dap_dbg ${CMAKE_BINARY_DIR}/dbgtarget${_exe_ext})
 add_custom_command(OUTPUT ${_dap_dbg}
-    COMMAND $<TARGET_FILE:zanc> ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget.zan
-            -g --auto-stdlib -o ${_dap_dbg}
-    DEPENDS zanc ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget.zan)
+    COMMAND "${_zanc2_tool_compiler}" ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget.zan
+            -g --auto-stdlib ${_zanc2_tool_rt_flags} -o ${_dap_dbg}
+    DEPENDS ${_zanc2_tool_rt_deps} ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget.zan)
 # The target cannot be called `dbgtarget`: on platforms with no executable
 # suffix that collides with the custom command's output file (see the zanfmt
 # comment above).
 add_custom_target(dap_debug_target ALL DEPENDS ${_dap_dbg})
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(dap_debug_target zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(dap_debug_target ${_zanc2_tool_target_deps})
+endif()
 # Second target for the pause / hit-count / logpoint scenarios: one function
 # burns CPU for a few seconds so `pause` has a real window, and a loop with a
 # known crossing count anchors the hit-count assertion.
 set(_dap_burn ${CMAKE_BINARY_DIR}/dbgtarget_burn${_exe_ext})
 add_custom_command(OUTPUT ${_dap_burn}
-    COMMAND $<TARGET_FILE:zanc> ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget_burn.zan
-            -g --auto-stdlib -o ${_dap_burn}
-    DEPENDS zanc ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget_burn.zan)
+    COMMAND "${_zanc2_tool_compiler}" ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget_burn.zan
+            -g --auto-stdlib ${_zanc2_tool_rt_flags} -o ${_dap_burn}
+    DEPENDS ${_zanc2_tool_rt_deps} ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget_burn.zan)
 add_custom_target(dap_debug_burn_target ALL DEPENDS ${_dap_burn})
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(dap_debug_burn_target zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(dap_debug_burn_target ${_zanc2_tool_target_deps})
+endif()
 # The harness FAILS unless a real gdb debug session happens; environments
 # without gdb must opt out via ZAN_ALLOW_SKIP_DAP=1, which exits 77. CTest
 # then reports the run as "skipped" (not "passed") via SKIP_RETURN_CODE.
@@ -10267,6 +10268,7 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
     add_dependencies(zanc2_runtime zanc2_crypto)
   endif()
   foreach(_tool_tgt IN ITEMS zan_lsp_tool zan_dap_tool zan_pm_tool zan_mvc_tool
+                              dap_debug_target dap_debug_burn_target
                               zanfmt_tool zandoc_tool zancheck_tool)
     if(TARGET ${_tool_tgt})
       add_dependencies(${_tool_tgt} ${_zanc2_s2_tgt} zanc2_runtime)

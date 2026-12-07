@@ -34,6 +34,7 @@ public class DebugInfoBuilder {
 
     private nint cuMd;
     private nint primaryFileMd;
+    private nint emptyExprMd;
     private Dictionary<int, nint> fileCache;
 
     private nint diBool;
@@ -72,6 +73,7 @@ public class DebugInfoBuilder {
         this.isOptimized = isOptimized;
         this.cuMd = 0;
         this.primaryFileMd = 0;
+        this.emptyExprMd = 0;
         this.fileCache = new Dictionary<int, nint>();
 
         this.diBool = 0;
@@ -108,13 +110,9 @@ public class DebugInfoBuilder {
         nint verMd = this.ctx.ValueAsMetadata(this.ctx.ConstInt(i32Ty, 3UL, false));
         this.mod.AddModuleFlag(FlagBehaviorWarning, "Debug Info Version", verMd);
 
-        if (DebugInfoBuilder.IsMsvcTriple(targetTriple)) {
-            nint cvMd = this.ctx.ValueAsMetadata(this.ctx.ConstInt(i32Ty, 1UL, false));
-            this.mod.AddModuleFlag(FlagBehaviorWarning, "CodeView", cvMd);
-        } else {
-            nint dwMd = this.ctx.ValueAsMetadata(this.ctx.ConstInt(i32Ty, 4UL, false));
-            this.mod.AddModuleFlag(FlagBehaviorWarning, "Dwarf Version", dwMd);
-        }
+        // Emit DWARF on every host/cross target (including Windows MinGW COFF) so gdb/zan-dap works cleanly.
+        nint dwMd = this.ctx.ValueAsMetadata(this.ctx.ConstInt(i32Ty, 4UL, false));
+        this.mod.AddModuleFlag(FlagBehaviorWarning, "Dwarf Version", dwMd);
 
         this.dib = LlvmDiBuilder.Create(this.ctx, this.mod);
         if (this.dib == null) {
@@ -152,6 +150,7 @@ public class DebugInfoBuilder {
 
         ulong ptrBits = (this.mir != null && this.mir.Target != null) ? ((ulong)this.mir.Target.PointerSize() * 8UL) : 64UL;
         this.diPtr = this.dib.CreatePointerType(this.diU8, ptrBits, (uint)ptrBits, "ptr");
+        this.emptyExprMd = this.dib.CreateExpression();
 
         this.enabled = true;
     }
@@ -330,6 +329,53 @@ public class DebugInfoBuilder {
         this.SetLineCol(line, col, builder);
     }
 
+    public void DeclareLocal(MirLocal loc, int argNo, nint storage, LlvmBuilder builder) {
+        if (!this.enabled || this.dib == null || this.curSubprogram == 0 || storage == 0 || builder == null) {
+            return;
+        }
+        if (loc.IsTemp || loc.NameId <= 0 || this.mir == null || this.mir.Interner == null) {
+            return;
+        }
+        string name = this.mir.Interner.Get(loc.NameId);
+        if (name == null || name.Length == 0 || name.StartsWith("$") || name.StartsWith("__")) {
+            return;
+        }
+        nint curBb = builder.GetInsertBlock();
+        if (curBb == 0 || this.emptyExprMd == 0) {
+            return;
+        }
+        nint diTy = this.MapDiType(loc.TypeId);
+        if (diTy == 0) {
+            diTy = this.diPtr;
+        }
+        if (diTy == 0) {
+            return;
+        }
+        nint fileMd = this.primaryFileMd;
+        uint lineNo = this.curLine > 0U ? this.curLine : 1U;
+        if (loc.Span.IsValid() && this.sourceMap != null) {
+            fileMd = this.GetOrCreateFile(loc.Span.FileId);
+            SourceLineCol lc = this.sourceMap.ResolveSpan(loc.Span);
+            if (lc.Line > 0) { lineNo = (uint)lc.Line; }
+        }
+        nint varMd = 0;
+        if (loc.IsParam && argNo > 0) {
+            varMd = this.dib.CreateParameterVariable(this.curSubprogram, name, (uint)argNo, fileMd, lineNo, diTy, true, 0U);
+        } else {
+            varMd = this.dib.CreateAutoVariable(this.curSubprogram, name, fileMd, lineNo, diTy, true, 0U, 0U);
+        }
+        if (varMd == 0) {
+            return;
+        }
+        nint dl = this.dib.CreateDebugLocation(lineNo, 0U, this.curSubprogram);
+        if (dl == 0) {
+            dl = this.curLocMd;
+        }
+        if (dl != 0) {
+            this.dib.InsertDeclareAtEnd(storage, varMd, this.emptyExprMd, dl, curBb);
+        }
+    }
+
     public void EndFunction(LlvmBuilder builder) {
         this.curSubprogram = 0;
         this.curLine = 0U;
@@ -343,6 +389,12 @@ public class DebugInfoBuilder {
     public void ClearLocation(LlvmBuilder builder) {
         if (builder != null) {
             builder.SetCurrentDebugLocation(0);
+        }
+    }
+
+    public void RestoreLocation(LlvmBuilder builder) {
+        if (this.enabled && this.curLocMd != 0 && builder != null) {
+            builder.SetCurrentDebugLocation(this.curLocMd);
         }
     }
 
@@ -392,16 +444,5 @@ public class DebugInfoBuilder {
             }
         }
         return SourceSpan.Invalid();
-    }
-
-    private static bool IsMsvcTriple(string triple) {
-        if (triple == null || triple.Length == 0) {
-            return false;
-        }
-        string low = triple.ToLower();
-        if (low.Contains("msvc")) {
-            return true;
-        }
-        return low.Contains("windows") && !low.Contains("mingw") && !low.Contains("gnu");
     }
 }
