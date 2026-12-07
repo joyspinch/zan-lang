@@ -66,7 +66,7 @@ if(_pos EQUAL -1)
   message(FATAL_ERROR
     "run_publish_dead_hook_ir: publish IR lacks the live marker")
 endif()
-string(REGEX MATCH "call[^\n]*@(zan_rt_println|printf|puts)\\(" _live_call "${_ir}")
+string(REGEX MATCH "call[^\n]*@(zan_rt_println|zan_io_println_str|printf|puts)\\(" _live_call "${_ir}")
 if(_live_call STREQUAL "")
   message(FATAL_ERROR
     "run_publish_dead_hook_ir: publish IR lacks the live Console call")

@@ -5581,7 +5581,7 @@ foreach(_oom_case monitor_fatal timer_delay co_queue_grow)
   endif()
   add_test(NAME case_oom_${_oom_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/oom_${_oom_case}.zan
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/oom_${_oom_case}.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/oom_${_oom_case}${_exe_ext}
@@ -9632,7 +9632,7 @@ if(Python3_Interpreter_FOUND)
   endif()
   add_test(NAME publish_dead_hook_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/publish_dead_hook.zan
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_dead_hook_ir.cmake)
@@ -9646,7 +9646,7 @@ if(Python3_Interpreter_FOUND)
   foreach(_hook_case publish_reflect_metadata_hook publish_interface_candidates)
     add_test(NAME ${_hook_case}_ir
       COMMAND ${CMAKE_COMMAND}
-        -DZANC=$<TARGET_FILE:zanc>
+        -DZANC=${_zanc2_tool_compiler}
         -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/${_hook_case}.zan
         -DWORKDIR=${CMAKE_SOURCE_DIR}
         -P ${CMAKE_SOURCE_DIR}/tests/run_publish_dead_hook_ir.cmake)
@@ -9654,14 +9654,14 @@ if(Python3_Interpreter_FOUND)
   endforeach()
   add_test(NAME publish_reflect_ctor_demand_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/publish_reflect_ctor_demand_metadata.zan
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_reflect_ctor_demand_ir.cmake)
   set_tests_properties(publish_reflect_ctor_demand_ir PROPERTIES TIMEOUT 120)
   add_test(NAME publish_reflect_invoke_demand_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_reflect_invoke_demand_ir.cmake)
   set_tests_properties(publish_reflect_invoke_demand_ir PROPERTIES TIMEOUT 120)
@@ -9680,7 +9680,7 @@ if(Python3_Interpreter_FOUND)
   # Physical compact reflection ABI is a zanc2 contract (ReflectCodegen.Compact.zan).
   add_test(NAME publish_reflect_compact_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DZANC=${_zanc2_tool_compiler}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_reflect_compact_ir.cmake)
@@ -9726,7 +9726,7 @@ if(Python3_Interpreter_FOUND)
   # '=' → '=='（E2073）的 fix-it 应用回源码后必须能编译；同样近的两个候选不给补丁。
   add_test(NAME diag_fixits_apply
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_diag_fixits.py
-      --zanc $<TARGET_FILE:zanc> --root ${CMAKE_SOURCE_DIR}
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/diag-fixits)
   set_tests_properties(diag_fixits_apply PROPERTIES TIMEOUT 600)
   # S20（docs/ZAN_STANDARD.md §5）：窗体同名 .html 里写错的处理器名/绑定路径/挂载字段
@@ -9758,7 +9758,7 @@ if(Python3_Interpreter_FOUND)
   # ZAN_UI_DUMP=<文件> 下首帧后导出语义树（角色/名字/文本/值/勾选/enabled/区间）并退出。
   add_test(NAME gui_ui_dump_semantic_tree
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_ui_dump.py
-      --zanc $<TARGET_FILE:zanc> --root ${CMAKE_SOURCE_DIR} --drivers ${CMAKE_BINARY_DIR}
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR} --drivers ${CMAKE_BINARY_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/ui-dump)
   set_tests_properties(gui_ui_dump_semantic_tree PROPERTIES TIMEOUT 600)
   add_test(NAME embed_resource_owner
@@ -9894,7 +9894,7 @@ endif()
 if(Python3_Interpreter_FOUND)
   add_test(NAME tool_mcp_process_governance
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/mcp_process_governance.py
-      --zanc $<TARGET_FILE:zanc>
+      --zanc ${_zanc2_tool_compiler}
       --exe ${CMAKE_BINARY_DIR}/cases/tool_mcp_process_governance${_exe_ext}
       --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out)

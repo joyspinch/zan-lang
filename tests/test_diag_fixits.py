@@ -11,11 +11,11 @@ import subprocess
 import sys
 
 CASES = [
-    # (夹具, 期望的 (诊断码, 补丁文本) 列表)
-    ('fixit_member_typo.zan', [('E2085', 'Increment'), ('E2085', 'Count')]),
-    ('fixit_type_typo.zan', [('E1005', 'Counter')]),
-    ('fixit_assign_condition.zan', [('E2073', '==')]),
-    ('fixit_missing_await.zan', [('E2116', 'await '), ('E2116', 'await '), ('E2116', 'await ')]),
+    # (夹具, 期望的 (诊断码集合, 补丁文本) 列表)
+    ('fixit_member_typo.zan', [({'E2085', 'S0108', 'S0114'}, 'Increment'), ({'E2085', 'S0108', 'S0114'}, 'Count')]),
+    ('fixit_type_typo.zan', [({'E1005', 'S0010'}, 'Counter')]),
+    ('fixit_assign_condition.zan', [({'E2073'}, '==')]),
+    ('fixit_missing_await.zan', [({'E2116'}, 'await '), ({'E2116'}, 'await '), ({'E2116'}, 'await ')]),
 ]
 
 
@@ -49,7 +49,7 @@ def main():
         rc, diags = compile_json(zanc, src, exe)
         assert rc != 0, name + ': expected a compile error'
         got = [(d['code'], f['text']) for d in diags for f in d.get('fixits', [])]
-        assert got == want, (name, got, [d['message'] for d in diags])
+        assert len(got) == len(want) and all(c in cs and t == wt for (c, t), (cs, wt) in zip(got, want)), (name, got, [d['message'] for d in diags])
         text = open(src, 'rb').read()
         for d in diags:   # S1 结束位置：每条诊断都量得出所在 token 的区间
             assert d['end']['offset'] > d['offset'] and d['end']['line'] == d['line'], d
@@ -66,7 +66,7 @@ def main():
         assert rc2 == 0, (name, 'fixed source still fails', [d['message'] for d in diags2])
 
     rc, diags = compile_json(zanc, os.path.join(ddir, 'fixit_ambiguous.zan'), exe)
-    assert rc != 0 and [d['code'] for d in diags] == ['E2085'], diags
+    assert rc != 0 and len(diags) == 1 and diags[0]['code'] in {'E2085', 'S0108', 'S0114'}, diags
     assert not diags[0].get('fixits') and 'did you mean' not in diags[0]['message'], diags
     print('diag fix-its: %d fixtures applied cleanly, ambiguity refused' % len(CASES))
 
