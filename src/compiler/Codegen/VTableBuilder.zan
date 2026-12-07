@@ -75,6 +75,8 @@ public class VTableBuilder {
     private Dictionary<int, nint> classVTableTypes;
     private Dictionary<int, int> classSlotCounts;
     private Dictionary<int, bool> classHasVptrAtZero;
+    private Dictionary<int, int> symToCompactSite;
+    private int nextCompactSite;
     private Dictionary<int, nint> specVTables;
     private Dictionary<int, nint> specVTableTypes;
     private Dictionary<int, int> specSlotCounts;
@@ -129,6 +131,8 @@ public class VTableBuilder {
         this.classVTableTypes = new Dictionary<int, nint>();
         this.classSlotCounts = new Dictionary<int, int>();
         this.classHasVptrAtZero = new Dictionary<int, bool>();
+        this.symToCompactSite = new Dictionary<int, int>();
+        this.nextCompactSite = 1;
         this.specVTables = new Dictionary<int, nint>();
         this.specVTableTypes = new Dictionary<int, nint>();
         this.specSlotCounts = new Dictionary<int, int>();
@@ -167,29 +171,62 @@ public class VTableBuilder {
         this.symToString = -1;
     }
 
+    public int GetCompactSiteId(int symId) {
+        if (symId <= 0 || this.symToCompactSite == null) { return 0; }
+        int cid = 0;
+        if (this.symToCompactSite.TryGetValue(symId, out cid)) { return cid; }
+        return 0;
+    }
+
+    public int CompactSiteCount() {
+        return this.nextCompactSite;
+    }
+
+    private int RegisterCompactSite(int symId) {
+        if (symId <= 0) { return 0; }
+        int existing = 0;
+        if (this.symToCompactSite.TryGetValue(symId, out existing)) { return existing; }
+        int cid = this.nextCompactSite;
+        this.nextCompactSite = this.nextCompactSite + 1;
+        this.symToCompactSite[symId] = cid;
+        return cid;
+    }
+
     public void BuildAll(LlvmBuilder builder, RuntimeDeclTable rt) {
         if (this.mir == null || this.mir.Symbols == null) {
             return;
         }
+        int symSystemException = 0;
         if (this.mir.Interner != null) {
             this.symSystemObject = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Object"));
+            symSystemException = this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Exception"));
             this.symToString = this.mir.Interner.Intern("ToString");
             this.symEquals = this.mir.Interner.Intern("Equals");
             this.symGetHashCode = this.mir.Interner.Intern("GetHashCode");
         }
 
-        // Phase 1: Declare all class, struct (for boxing RTTI/interfaces), & generic-spec VTable globals.
+        // Phase 1: Assign dense 1-based compact siteIds (1..N) for reachable non-static concrete
+        // classes, structs, and ADT enums, and declare VTable globals for classes/structs.
+        // Using dense siteIds keeps zan_rtti_direct, zan_dtor_table, zan_typeinfo_table, and
+        // zan_fg_table proportional to reachable concrete types (~300) instead of max symId (~20,000+).
         int symCount = this.mir.Symbols.SymbolCount();
         for (int sid = 1; sid < symCount; sid = sid + 1) {
             Symbol sym = this.mir.Symbols.GetSymbol(sid);
-            if (sym.Kind != SymbolKind.Class && sym.Kind != SymbolKind.Struct) { continue; }
+            bool isClass = sym.Kind == SymbolKind.Class;
+            bool isStruct = sym.Kind == SymbolKind.Struct;
+            bool isAdtEnum = sym.Kind == SymbolKind.Enum && MirLowerHelper.IsAdtEnumSym(this.mir.Symbols, sid);
+            if (!isClass && !isStruct && !isAdtEnum) { continue; }
+            if (isClass && (sym.Flags & AstFlags.Static()) != 0) { continue; }
             if (MirGenericBuilder.IsGenericTemplate(this.mir.Symbols, sid, 0)) { continue; }
-            if (this.mir.HasReachabilityInfo && !this.mir.IsTypeReachable(sid)) { continue; }
+            bool alwaysKeep = sid == this.symSystemObject || sid == symSystemException;
+            if (!alwaysKeep && this.mir.HasReachabilityInfo && !this.mir.IsTypeReachable(sid)) { continue; }
             // Runtime types compiled into the program are never heap-allocated or boxed (the
             // runtime only uses static classes and value structs), so they need no RTTI.
             if (this.mir.RuntimeSourceFlagsOfSym(sid) != 0) { continue; }
 
-            bool isStruct = sym.Kind == SymbolKind.Struct;
+            this.RegisterCompactSite(sid);
+            if (isAdtEnum) { continue; }
+
             int slots = isStruct ? 0 : this.ComputeTotalVirtualSlots(sid);
             this.classSlotCounts[sid] = slots;
             this.classHasVptrAtZero[sid] = isStruct ? false : this.ComputeHasVptrAtZero(sid);
@@ -1217,21 +1254,26 @@ public class VTableBuilder {
 
     private void EmitRttiTables(int symCount) {
         nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
-        // Indexed by class symbol id up to the last class that has a vtable: ids past the end
-        // already resolve to null in zan_rt_get_vtable, so unreachable trailing classes (e.g. a
-        // runtime compiled into the program) cost no table slots.
-        int maxVtSym = 0;
+        // Indexed by dense compact siteId (1..nextCompactSite-1), keeping zan_rtti_direct tiny.
+        int maxCompact = 0;
         for (int i = 0; i < symCount; i = i + 1) {
-            if (this.classVTables.ContainsKey(i)) { maxVtSym = i; }
+            if (this.classVTables.ContainsKey(i)) {
+                int cid = this.GetCompactSiteId(i);
+                if (cid > maxCompact) { maxCompact = cid; }
+            }
         }
-        this.directTableLen = maxVtSym + 1;
+        this.directTableLen = maxCompact + 1;
         nint[] directEntries = new nint[this.directTableLen];
         for (int i = 0; i < this.directTableLen; i = i + 1) {
+            directEntries[i] = nullPtr;
+        }
+        for (int i = 0; i < symCount; i = i + 1) {
             nint vt = 0;
             if (this.classVTables.TryGetValue(i, out vt)) {
-                directEntries[i] = vt;
-            } else {
-                directEntries[i] = nullPtr;
+                int cid = this.GetCompactSiteId(i);
+                if (cid > 0 && cid < this.directTableLen) {
+                    directEntries[cid] = vt;
+                }
             }
         }
 

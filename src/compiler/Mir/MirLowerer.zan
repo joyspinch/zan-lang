@@ -2911,6 +2911,13 @@ public partial class MirLowerer {
             this.Emit(MirInst.MakeConstInt(dst, exprType, s.ConstValue, n.Span));
             return dst;
         }
+        if (s.Kind == SymbolKind.Field && (s.ExtraFlags & SymExtraFlags.HasConstString()) != 0 && s.ConstValue > 0L) {
+            int strId = (int)s.ConstValue;
+            this.module.RegisterString(strId);
+            int dst = this.AllocTemp(exprType, n.Span);
+            this.Emit(MirInst.MakeConstString(dst, exprType, strId, n.Span));
+            return dst;
+        }
 
         if (s.Kind == SymbolKind.Method) {
             int recv = s.IsStatic() ? -1 : this.GetCurrentThisLocal(this.Sema.Types.TypeObject, n.Span);
@@ -3095,9 +3102,31 @@ public partial class MirLowerer {
         return this.Sema.GetNodeType(nodeId) == this.Sema.Types.TypeString;
     }
 
+    private bool TryGetConstStringLeaf(int nodeId, out string val) {
+        val = "";
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitString && n.NameId > 0) {
+            val = this.Interner.Get(n.NameId);
+            return true;
+        }
+        if (n.Kind == AstKind.Ident || n.Kind == AstKind.MemberAccess) {
+            int sid = this.Sema.GetNodeSymbol(nodeId);
+            if (sid > 0) {
+                Symbol s = this.Sema.Symbols.GetSymbol(sid);
+                if (s.Kind == SymbolKind.Field && (s.ExtraFlags & SymExtraFlags.HasConstString()) != 0 && s.ConstValue > 0L) {
+                    val = this.Interner.Get((int)s.ConstValue);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // `a + b + c + …` lowers its operands left to right (the order the nested form evaluates
     // them in) and joins them three at a time, so `a + "x" + b` allocates one string instead of
-    // an intermediate per `+` (Stage0 emit_str_concat_n).
+    // an intermediate per `+` (Stage0 emit_str_concat_n). Adjacent constant string operands are
+    // folded at compile time into a single literal.
     private int LowerStringConcatChain(int nodeId) {
         List<int> leaves = new List<int>();
         int cur = nodeId;
@@ -3109,11 +3138,36 @@ public partial class MirLowerer {
         leaves.Add(cur);
         SourceSpan span = this.Arena.GetNode(nodeId).Span;
         List<int> parts = new List<int>();
+        StringBuilder constRun = null;
         for (int i = leaves.Count - 1; i >= 0; i = i - 1) {
             int leaf = leaves[i];
+            string cv = "";
+            if (this.TryGetConstStringLeaf(leaf, out cv)) {
+                if (constRun == null) { constRun = new StringBuilder(); }
+                constRun.Append(cv);
+                continue;
+            }
+            if (constRun != null) {
+                int foldedId = this.Interner.Intern(constRun.ToString());
+                this.module.RegisterString(foldedId);
+                int cDst = this.AllocTemp(this.Sema.Types.TypeString, span);
+                this.Emit(MirInst.MakeConstString(cDst, this.Sema.Types.TypeString, foldedId, span));
+                parts.Add(cDst);
+                constRun = null;
+            }
             int v = this.LowerExpr(leaf);
             int t = v >= 0 ? this.curFunc.Locals[v].TypeId : this.GetNodeTypeSubst(leaf);
             parts.Add(this.EnsureStringLocal(v, t, span));
+        }
+        if (constRun != null) {
+            int foldedId = this.Interner.Intern(constRun.ToString());
+            this.module.RegisterString(foldedId);
+            int cDst = this.AllocTemp(this.Sema.Types.TypeString, span);
+            this.Emit(MirInst.MakeConstString(cDst, this.Sema.Types.TypeString, foldedId, span));
+            parts.Add(cDst);
+        }
+        if (parts.Count == 1) {
+            return parts[0];
         }
         return this.EmitStringConcatParts(parts, span);
     }
@@ -3150,8 +3204,19 @@ public partial class MirLowerer {
             return this.LowerNullCoalesce(nodeId, exprType);
         }
 
-        if (this.IsStringConcatNode(nodeId) && this.IsStringConcatNode(n.A)) {
-            return this.LowerStringConcatChain(nodeId);
+        if (this.IsStringConcatNode(nodeId)) {
+            if (this.IsStringConcatNode(n.A)) {
+                return this.LowerStringConcatChain(nodeId);
+            }
+            string cL = "";
+            string cR = "";
+            if (this.TryGetConstStringLeaf(n.A, out cL) && this.TryGetConstStringLeaf(n.B, out cR)) {
+                int foldedId = this.Interner.Intern(cL + cR);
+                this.module.RegisterString(foldedId);
+                int cDst = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
+                this.Emit(MirInst.MakeConstString(cDst, this.Sema.Types.TypeString, foldedId, n.Span));
+                return cDst;
+            }
         }
 
         int userBinary = this.TryLowerUserBinaryOp(nodeId, exprType);
@@ -4380,6 +4445,13 @@ public partial class MirLowerer {
             if (ms.Kind == SymbolKind.Field && (ms.ExtraFlags & SymExtraFlags.HasConstValue()) != 0) {
                 int cDst = this.AllocTemp(exprType, n.Span);
                 this.Emit(MirInst.MakeConstInt(cDst, exprType, ms.ConstValue, n.Span));
+                return cDst;
+            }
+            if (ms.Kind == SymbolKind.Field && (ms.ExtraFlags & SymExtraFlags.HasConstString()) != 0 && ms.ConstValue > 0L) {
+                int strId = (int)ms.ConstValue;
+                this.module.RegisterString(strId);
+                int cDst = this.AllocTemp(exprType, n.Span);
+                this.Emit(MirInst.MakeConstString(cDst, exprType, strId, n.Span));
                 return cDst;
             }
             if (ms.Kind == SymbolKind.Method) {

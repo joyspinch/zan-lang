@@ -19,6 +19,7 @@ public partial class MirCodegen {
     private Dictionary<int, nint> nestedArrRelFns;
     private Dictionary<int, nint> mdArrRelFns;
     private Dictionary<int, nint> structDropFns;
+    private Dictionary<string, nint> dtorByShape;
     private nint dtorTableGlobal;
     private int dtorTableCount;
     private nint genDtorTableGlobal;
@@ -669,10 +670,13 @@ public partial class MirCodegen {
 
         int symCount = this.mir.Symbols.SymbolCount();
         Dictionary<int, nint> dtorBySite = new Dictionary<int, nint>();
+        this.dtorByShape = new Dictionary<string, nint>();
         int maxSiteId = 0;
 
         for (int sid = 1; sid < symCount; sid = sid + 1) {
             if (this.mir.HasReachabilityInfo && !this.mir.IsTypeReachable(sid)) { continue; }
+            int cid = this.vtables != null ? this.vtables.GetCompactSiteId(sid) : 0;
+            if (cid <= 0) { continue; }
             Symbol s = this.mir.Symbols.GetSymbol(sid);
             if (!s.IsValid()) { continue; }
             if (s.Kind == SymbolKind.Class) {
@@ -680,24 +684,24 @@ public partial class MirCodegen {
                 if (!this.ClassNeedsDestructor(sid)) { continue; }
                 nint dtorFn = this.EmitClassDestructorFunc(sid);
                 if (dtorFn != 0) {
-                    dtorBySite[sid] = dtorFn;
-                    if (sid > maxSiteId) { maxSiteId = sid; }
+                    dtorBySite[cid] = dtorFn;
+                    if (cid > maxSiteId) { maxSiteId = cid; }
                 }
             } else if (s.Kind == SymbolKind.Enum) {
                 if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
                 if (!MirLowerHelper.IsAdtEnumSym(this.mir.Symbols, sid) || !this.AdtNeedsDestructor(s.TypeId, sid)) { continue; }
                 nint dtorFn = this.EmitAdtDestructorFunc(s.TypeId, sid, "s" + Convert.ToString(sid));
                 if (dtorFn != 0) {
-                    dtorBySite[sid] = dtorFn;
-                    if (sid > maxSiteId) { maxSiteId = sid; }
+                    dtorBySite[cid] = dtorFn;
+                    if (cid > maxSiteId) { maxSiteId = cid; }
                 }
             } else if (s.Kind == SymbolKind.Struct) {
                 if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
                 if (!this.StructHasRefFields(s.TypeId, 0)) { continue; }
                 nint dtorFn = this.EmitStructBoxDestructorFunc(sid, s.TypeId);
                 if (dtorFn != 0) {
-                    dtorBySite[sid] = dtorFn;
-                    if (sid > maxSiteId) { maxSiteId = sid; }
+                    dtorBySite[cid] = dtorFn;
+                    if (cid > maxSiteId) { maxSiteId = cid; }
                 }
             }
         }
@@ -979,6 +983,8 @@ public partial class MirCodegen {
 
         for (int sid = 1; sid < symCount; sid = sid + 1) {
             if (this.mir.HasReachabilityInfo && !this.mir.IsTypeReachable(sid)) { continue; }
+            int cid = this.vtables != null ? this.vtables.GetCompactSiteId(sid) : 0;
+            if (cid <= 0) { continue; }
             Symbol s = this.mir.Symbols.GetSymbol(sid);
             if (!s.IsValid() || s.Kind != SymbolKind.Class) { continue; }
             if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
@@ -1012,7 +1018,7 @@ public partial class MirCodegen {
                 pairs[k * 2 + 1] = 1U;
             }
             uint fgKind = offs.Count > 0 ? 0U : 3U;
-            fgBySite[sid] = this.EmitFieldGraphGlobal(
+            fgBySite[cid] = this.EmitFieldGraphGlobal(
                 "zan_fg_c" + Convert.ToString(sid),
                 fgKind,
                 (uint)offs.Count,
@@ -1020,13 +1026,13 @@ public partial class MirCodegen {
                 pairs
             );
             if (fnames.Count > 0) {
-                fnamesBySite[sid] = this.EmitFieldNamesEntry("zan_fgfn_c" + Convert.ToString(sid), fnames);
+                fnamesBySite[cid] = this.EmitFieldNamesEntry("zan_fgfn_c" + Convert.ToString(sid), fnames);
             }
             string cname = this.mir.Interner.Get(s.NameId);
             if (cname != null && cname.Length > 0) {
-                nameBySite[sid] = this.EmitSiteTynameEntry("zan_fgn_c" + Convert.ToString(sid), cname);
+                nameBySite[cid] = this.EmitSiteTynameEntry("zan_fgn_c" + Convert.ToString(sid), cname);
             }
-            if (sid > maxSiteId) { maxSiteId = sid; }
+            if (cid > maxSiteId) { maxSiteId = cid; }
         }
 
         if (maxSiteId > 0) {
@@ -1257,7 +1263,58 @@ public partial class MirCodegen {
         return false;
     }
 
+    // Canonical release-slot descriptor for deduplicating structurally identical synthesized dtors
+    // (e.g. List<int>, List<long>, List<AstNode> all share a single "0:A0;" destructor).
+    private string FieldReleaseKindKey(int fieldTypeId, bool isWeak) {
+        if (isWeak) { return "W"; }
+        SemaType fti = this.mir.Types.GetType(fieldTypeId);
+        if (fti.Kind == TypeKind.Array) {
+            int elemTid = fti.ElemTypeId;
+            if (elemTid > 0 && this.StructHasRefFields(elemTid, 0)) { return "AS" + Convert.ToString(elemTid); }
+            if (fti.Rank > 1) {
+                return (elemTid > 0 && (this.IsDelegateType(elemTid) || this.IsRefArcFieldType(elemTid) || this.mir.Types.GetType(elemTid).Kind == TypeKind.Array))
+                    ? ("AM" + Convert.ToString(fieldTypeId)) : "A0";
+            }
+            if (elemTid > 0 && this.IsDelegateType(elemTid)) { return "AD"; }
+            if (elemTid > 0 && this.IsRefArcFieldType(elemTid)) {
+                return this.mir.Types.GetType(elemTid).Kind == TypeKind.String ? "As" : "Ar";
+            }
+            if (elemTid > 0 && this.mir.Types.GetType(elemTid).Kind == TypeKind.Array) {
+                return "AA" + Convert.ToString(elemTid);
+            }
+            return "A0";
+        }
+        if (this.IsDelegateType(fieldTypeId)) { return "D"; }
+        if (this.IsRefArcFieldType(fieldTypeId)) {
+            return fti.Kind == TypeKind.String ? "S" : "R";
+        }
+        return "T" + Convert.ToString(fieldTypeId);
+    }
+
     private nint EmitGenericClassDestructorFunc(int specIdx, MirGenericSpec spec) {
+        StringBuilder shapeSb = new StringBuilder();
+        for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+            int fSid = spec.FieldOrder[i];
+            Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+            if (ms.IsStatic() || this.IsBindingTargetField(ms)) { continue; }
+            bool isWeak = (ms.Flags & AstFlags.Weak()) != 0;
+            int fTid = spec.GetFieldType(fSid);
+            if (fTid <= 0) { fTid = ms.TypeId; }
+            if (!isWeak && !this.FieldTypeNeedsArcOrDtor(fTid, 0)) { continue; }
+            int off = spec.GetFieldOffset(fSid);
+            if (off < 0) { off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex); }
+            shapeSb.Append(Convert.ToString(off));
+            shapeSb.Append(":");
+            shapeSb.Append(this.FieldReleaseKindKey(fTid, isWeak));
+            shapeSb.Append(";");
+        }
+        string shapeKey = shapeSb.ToString();
+        if (shapeKey.Length == 0) { return 0; }
+        nint cachedDtor = 0;
+        if (this.dtorByShape != null && this.dtorByShape.TryGetValue(shapeKey, out cachedDtor)) {
+            return cachedDtor;
+        }
+
         nint ptrTy = this.ctx.PtrType();
         nint[] pTys = new nint[1];
         pTys[0] = ptrTy;
@@ -1294,6 +1351,7 @@ public partial class MirCodegen {
         this.builder.BuildBr(retBb);
         this.builder.PositionAtEnd(retBb);
         this.builder.BuildRetVoid();
+        if (this.dtorByShape != null) { this.dtorByShape[shapeKey] = fnVal; }
         return fnVal;
     }
 
@@ -1333,6 +1391,28 @@ public partial class MirCodegen {
     }
 
     private nint EmitClosureDestructorFunc(int closureIdx, MirClosureInfo ci) {
+        int capCount = ci.CaptureOffsets.Count < ci.CaptureTypes.Count ? ci.CaptureOffsets.Count : ci.CaptureTypes.Count;
+        StringBuilder shapeSb = new StringBuilder();
+        for (int i = 0; i < capCount; i = i + 1) {
+            int capTid = ci.CaptureTypes[i];
+            if (i == ci.WeakCaptureIndex) {
+                shapeSb.Append(Convert.ToString(ci.CaptureOffsets[i]));
+                shapeSb.Append(":W;");
+                continue;
+            }
+            if (!this.FieldTypeNeedsArcOrDtor(capTid, 0)) { continue; }
+            shapeSb.Append(Convert.ToString(ci.CaptureOffsets[i]));
+            shapeSb.Append(":");
+            shapeSb.Append(this.FieldReleaseKindKey(capTid, false));
+            shapeSb.Append(";");
+        }
+        string shapeKey = shapeSb.ToString();
+        if (shapeKey.Length == 0) { return 0; }
+        nint cachedDtor = 0;
+        if (this.dtorByShape != null && this.dtorByShape.TryGetValue(shapeKey, out cachedDtor)) {
+            return cachedDtor;
+        }
+
         nint ptrTy = this.ctx.PtrType();
         nint[] pTys = new nint[1];
         pTys[0] = ptrTy;
@@ -1351,7 +1431,6 @@ public partial class MirCodegen {
         this.builder.BuildCondBr(isNull, retBb, bodyBb);
 
         this.builder.PositionAtEnd(bodyBb);
-        int capCount = ci.CaptureOffsets.Count < ci.CaptureTypes.Count ? ci.CaptureOffsets.Count : ci.CaptureTypes.Count;
         for (int i = 0; i < capCount; i = i + 1) {
             int capTid = ci.CaptureTypes[i];
             if (i == ci.WeakCaptureIndex) {
@@ -1373,6 +1452,7 @@ public partial class MirCodegen {
         this.builder.BuildBr(retBb);
         this.builder.PositionAtEnd(retBb);
         this.builder.BuildRetVoid();
+        if (this.dtorByShape != null) { this.dtorByShape[shapeKey] = fnVal; }
         return fnVal;
     }
 
@@ -1418,6 +1498,74 @@ public partial class MirCodegen {
     }
 
     private nint EmitClassDestructorFunc(int classSymId) {
+        // Check if any class in the hierarchy has a user-declared destructor (~ClassName).
+        bool hasUserDtor = false;
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32 && !hasUserDtor) {
+            guard = guard + 1;
+            int len = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < len; i = i + 1) {
+                int mSid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mSid);
+                if (ms.Kind == SymbolKind.Dtor && this.mir.LookupFuncBySym(mSid) >= 0) {
+                    hasUserDtor = true;
+                    break;
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+        }
+
+        Symbol clsSym = this.mir.Symbols.GetSymbol(classSymId);
+        MirGenericSpec spec = clsSym.TypeId > 0 ? this.mir.FindGenericSpec(clsSym.TypeId) : null;
+        string shapeKey = "";
+        if (!hasUserDtor && this.dtorByShape != null) {
+            StringBuilder shapeSb = new StringBuilder();
+            if (spec != null && !spec.IsStruct) {
+                for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                    int fSid = spec.FieldOrder[i];
+                    Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                    if (ms.IsStatic() || this.IsBindingTargetField(ms)) { continue; }
+                    bool isWeak = (ms.Flags & AstFlags.Weak()) != 0;
+                    int fTid = spec.GetFieldType(fSid);
+                    if (fTid <= 0) { fTid = ms.TypeId; }
+                    if (!isWeak && !this.FieldTypeNeedsArcOrDtor(fTid, 0)) { continue; }
+                    int off = spec.GetFieldOffset(fSid);
+                    if (off < 0) { off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex); }
+                    shapeSb.Append(Convert.ToString(off));
+                    shapeSb.Append(":");
+                    shapeSb.Append(this.FieldReleaseKindKey(fTid, isWeak));
+                    shapeSb.Append(";");
+                }
+            } else {
+                cur = classSymId;
+                guard = 0;
+                while (cur > 0 && guard < 32) {
+                    guard = guard + 1;
+                    int len = this.mir.Symbols.GetMemberCount(cur);
+                    for (int i = 0; i < len; i = i + 1) {
+                        int fSid = this.mir.Symbols.GetMember(cur, i);
+                        Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                        if (!this.IsClassInstanceStorage(ms) || this.IsBindingTargetField(ms)) { continue; }
+                        bool isWeak = (ms.Flags & AstFlags.Weak()) != 0;
+                        if (!isWeak && !this.FieldTypeNeedsArcOrDtor(ms.TypeId, 0)) { continue; }
+                        int off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex);
+                        shapeSb.Append(Convert.ToString(off));
+                        shapeSb.Append(":");
+                        shapeSb.Append(this.FieldReleaseKindKey(ms.TypeId, isWeak));
+                        shapeSb.Append(";");
+                    }
+                    cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+                }
+            }
+            shapeKey = shapeSb.ToString();
+            if (shapeKey.Length == 0) { return 0; }
+            nint cachedDtor = 0;
+            if (this.dtorByShape.TryGetValue(shapeKey, out cachedDtor)) {
+                return cachedDtor;
+            }
+        }
+
         nint ptrTy = this.ctx.PtrType();
         nint[] pTys = new nint[1];
         pTys[0] = ptrTy;
@@ -1438,31 +1586,31 @@ public partial class MirCodegen {
         this.builder.PositionAtEnd(bodyBb);
 
         // 1. Invoke user-declared destructors (~ClassName) from derived to base.
-        int cur = classSymId;
-        int guard = 0;
-        while (cur > 0 && guard < 32) {
-            guard = guard + 1;
-            int len = this.mir.Symbols.GetMemberCount(cur);
-            for (int i = 0; i < len; i = i + 1) {
-                int mSid = this.mir.Symbols.GetMember(cur, i);
-                Symbol ms = this.mir.Symbols.GetSymbol(mSid);
-                if (ms.Kind != SymbolKind.Dtor) { continue; }
-                int fid = this.mir.LookupFuncBySym(mSid);
-                if (fid >= 0 && fid < this.funcDecls.Count) {
-                    FuncDeclInfo decl = this.funcDecls[fid];
-                    if (decl.FnVal != 0 && decl.ParamTypeIds.Count == 1) {
-                        nint[] dArgs = new nint[1];
-                        dArgs[0] = objParam;
-                        this.builder.BuildCall2(decl.FnTy, decl.FnVal, dArgs, "");
+        if (hasUserDtor) {
+            cur = classSymId;
+            guard = 0;
+            while (cur > 0 && guard < 32) {
+                guard = guard + 1;
+                int len = this.mir.Symbols.GetMemberCount(cur);
+                for (int i = 0; i < len; i = i + 1) {
+                    int mSid = this.mir.Symbols.GetMember(cur, i);
+                    Symbol ms = this.mir.Symbols.GetSymbol(mSid);
+                    if (ms.Kind != SymbolKind.Dtor) { continue; }
+                    int fid = this.mir.LookupFuncBySym(mSid);
+                    if (fid >= 0 && fid < this.funcDecls.Count) {
+                        FuncDeclInfo decl = this.funcDecls[fid];
+                        if (decl.FnVal != 0 && decl.ParamTypeIds.Count == 1) {
+                            nint[] dArgs = new nint[1];
+                            dArgs[0] = objParam;
+                            this.builder.BuildCall2(decl.FnTy, decl.FnVal, dArgs, "");
+                        }
                     }
                 }
+                cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
             }
-            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
         }
 
         // 2. Release all owned strong, weak, array, and ref-struct instance fields.
-        Symbol clsSym = this.mir.Symbols.GetSymbol(classSymId);
-        MirGenericSpec spec = clsSym.TypeId > 0 ? this.mir.FindGenericSpec(clsSym.TypeId) : null;
         if (spec != null && !spec.IsStruct) {
             for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
                 int fSid = spec.FieldOrder[i];
@@ -1502,6 +1650,9 @@ public partial class MirCodegen {
         this.builder.BuildBr(retBb);
         this.builder.PositionAtEnd(retBb);
         this.builder.BuildRetVoid();
+        if (shapeKey.Length > 0 && this.dtorByShape != null) {
+            this.dtorByShape[shapeKey] = fnVal;
+        }
         return fnVal;
     }
 
@@ -1637,7 +1788,7 @@ public partial class MirCodegen {
         }
         SemaType ti = this.mir.Types.GetType(valueTypeId);
         if (ti.Kind == TypeKind.Struct && ti.SymId > 0) {
-            uint sid = (uint)(ti.SymId & 0x00FFFFFF);
+            uint sid = this.vtables != null ? (uint)this.vtables.GetCompactSiteId(ti.SymId) : 0U;
             return sid == 0U ? (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther) : sid;
         }
         if (ti.Kind == TypeKind.GenericInst) {
@@ -2824,8 +2975,9 @@ public partial class MirCodegen {
     // dedicated generic site (destructor emitted with the table); otherwise the enum symbol.
     private uint AdtSiteIdFor(int adtTypeId, int enumSymId) {
         int unwrapped = this.mir.Types.UnwrapRef(adtTypeId);
+        uint fallbackEnumSite = this.vtables != null ? (uint)this.vtables.GetCompactSiteId(enumSymId) : 0U;
         if (unwrapped <= 0 || this.mir.Types.GetType(unwrapped).Kind != TypeKind.GenericInst) {
-            return (uint)(enumSymId & 0x00FFFFFF);
+            return fallbackEnumSite;
         }
         if (this.adtGenSiteByType == null) {
             this.adtGenSiteByType = new Dictionary<int, int>();
@@ -2844,11 +2996,11 @@ public partial class MirCodegen {
         }
         int known = 0;
         if (this.adtGenSiteByType.TryGetValue(unwrapped, out known)) {
-            return known > 0 ? (uint)(MirGenericBuilder.GenericSiteIdBase + known) : (uint)(enumSymId & 0x00FFFFFF);
+            return known > 0 ? (uint)(MirGenericBuilder.GenericSiteIdBase + known) : fallbackEnumSite;
         }
         if (!this.AdtNeedsDestructor(unwrapped, enumSymId)) {
             this.adtGenSiteByType[unwrapped] = 0;
-            return (uint)(enumSymId & 0x00FFFFFF);
+            return fallbackEnumSite;
         }
         int newIdx = this.adtGenSiteNext;
         this.adtGenSiteNext = newIdx + 1;

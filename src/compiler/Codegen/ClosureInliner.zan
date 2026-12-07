@@ -19,12 +19,18 @@ namespace Zan.Compiler.Codegen;
 // without it the inlined code is left as the inliner produced it).
 public static class ClosureInliner {
     private const int MaxWrapperInsts = 48;
-    private const int MaxHelperSitesPerFunction = 400;
+    private const int MaxProbeSitesPerFunction = 64;
+    private const int MaxArcInlineCallerInsts = 220;
+    private const int MaxArcInlineSitesPerFunction = 16;
     private const uint FunctionIndex = 0xFFFFFFFFU;
     private const string CallerCleanup =
         "function(sroa,early-cse<memssa>,gvn,instcombine<no-verify-fixpoint>,simplifycfg,loop-mssa(licm),indvars,simple-loop-unswitch,loop-vectorize,instcombine<no-verify-fixpoint>,simplifycfg)";
 
     public static int Run(LlvmModule mod, LlvmTargetMachine tm) {
+        return ClosureInliner.Run(mod, tm, false);
+    }
+
+    public static int Run(LlvmModule mod, LlvmTargetMachine tm, bool optSize) {
         if (mod == null || mod.Handle == 0 || tm == null || LlvmLib.FnIsACallInst == 0 ||
             LlvmLib.FnGetFirstFunction == 0 || LlvmLib.FnGetFirstBasicBlock == 0 ||
             LlvmLib.FnGetFirstInstruction == 0 || LlvmLib.FnGetNumOperands == 0 || LlvmLib.FnGetOperand == 0 ||
@@ -38,7 +44,7 @@ public static class ClosureInliner {
         while (f != 0) {
             if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 &&
                 ClosureInliner.ValueName(f).StartsWith("zan_closure_") &&
-                ClosureInliner.CountInsts(f) <= MaxWrapperInsts) {
+                ClosureInliner.CountInsts(f, MaxWrapperInsts) <= MaxWrapperInsts) {
                 small.Add((long)f);
                 smallCount = smallCount + 1;
             }
@@ -47,12 +53,12 @@ public static class ClosureInliner {
         nint lenProbe = ClosureInliner.FindFunction(m, "zan_str_len_fast");
         nint idxProbe = ClosureInliner.FindFunction(m, "zan_str_idx_limit");
         nint ehTls = ClosureInliner.FindFunction(m, "zan_eh_tls_cached");
-        nint arcRet = ClosureInliner.FindFunction(m, "zan_arc_retain_fast");
-        nint arcRel = ClosureInliner.FindFunction(m, "zan_arc_release_fast");
-        nint strRet = ClosureInliner.FindFunction(m, "zan_str_retain_fast");
-        nint strRel = ClosureInliner.FindFunction(m, "zan_str_release_fast");
-        nint arrRet = ClosureInliner.FindFunction(m, "zan_arr_retain_fast");
-        nint arrRel = ClosureInliner.FindFunction(m, "zan_arr_release_fast");
+        nint arcRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arc_retain_fast");
+        nint arcRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arc_release_fast");
+        nint strRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_str_retain_fast");
+        nint strRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_str_release_fast");
+        nint arrRet = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arr_retain_fast");
+        nint arrRel = optSize ? 0 : ClosureInliner.FindFunction(m, "zan_arr_release_fast");
         if (smallCount == 0 && lenProbe == 0 && idxProbe == 0 && ehTls == 0 && arcRet == 0 && arcRel == 0 &&
             strRet == 0 && strRel == 0 && arrRet == 0 && arrRel == 0) { return 0; }
 
@@ -62,11 +68,18 @@ public static class ClosureInliner {
         while (f != 0) {
             bool hit = false;
             if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 && !small.Contains((long)f)) {
-                List<nint> helperSites = new List<nint>();
+                string fnName = ClosureInliner.ValueName(f);
+                bool coldSynthetic = fnName.StartsWith("zan_dtor_") || fnName.StartsWith("zan_sdrop_") ||
+                    fnName.StartsWith("zan_arr_rel") || fnName.StartsWith("zan_refl_") ||
+                    fnName.IndexOf("_zan_type_cctor_") >= 0;
+                List<nint> probeSites = new List<nint>();
+                List<nint> arcSites = new List<nint>();
+                int fnInsts = 0;
                 nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, f);
                 while (bb != 0) {
                     nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
                     while (ins != 0) {
+                        fnInsts = fnInsts + 1;
                         if (NativeMemory.Invoke<nint>(LlvmLib.FnIsACallInst, ins) != 0) {
                             int n = NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, ins);
                             nint callee = n > 0 ? NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, ins, (uint)(n - 1)) : 0;
@@ -74,23 +87,37 @@ public static class ClosureInliner {
                                 mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
                                 sites = sites + 1;
                                 hit = true;
-                            } else if (callee != 0 && (callee == lenProbe || callee == idxProbe || callee == ehTls ||
-                                 callee == arcRet || callee == arcRel || callee == strRet || callee == strRel ||
-                                 callee == arrRet || callee == arrRel)) {
-                                helperSites.Add(ins);
+                            } else if (callee != 0 && (callee == lenProbe || callee == idxProbe || callee == ehTls)) {
+                                probeSites.Add(ins);
+                            } else if (!coldSynthetic && callee != 0 && (callee == arcRet || callee == arcRel ||
+                                 callee == strRet || callee == strRel || callee == arrRet || callee == arrRel)) {
+                                arcSites.Add(ins);
                             }
                         }
                         ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
                     }
                     bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
                 }
-                // Huge straight-line functions (generated initializers, test mains) keep the helpers
-                // as calls: thousands of inlined copies share the same constants and TLS address,
-                // and MachineCSE's kill-flag clearing on those vregs goes quadratic (minutes).
-                if (helperSites.Count <= MaxHelperSitesPerFunction) {
-                    for (int h = 0; h < helperSites.Count; h = h + 1) {
-                        if (mod.AddValueAttr(helperSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
+                // Tiny probes (4-6 insns) stay cheap up to MaxProbeSitesPerFunction; under -Os only
+                // inline them in compact functions.
+                int probeCap = optSize ? 8 : MaxProbeSitesPerFunction;
+                if (!coldSynthetic && probeSites.Count > 0 && probeSites.Count <= probeCap) {
+                    for (int h = 0; h < probeSites.Count; h = h + 1) {
+                        if (mod.AddValueAttr(probeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
                             sites = sites + 1;
+                        }
+                    }
+                }
+                // Inline ARC/string/array fast paths only into compact hot functions under -O2/-O3.
+                // Large functions, cold synthetics, and -Os/--publish call the module-local fast helper
+                // directly (5-byte call, ~720B total hot in L1i) instead of duplicating tens of thousands
+                // of 120-byte atomic blocks across .text.
+                if (!optSize && !coldSynthetic && arcSites.Count > 0 &&
+                    arcSites.Count <= MaxArcInlineSitesPerFunction && fnInsts <= MaxArcInlineCallerInsts) {
+                    for (int h = 0; h < arcSites.Count; h = h + 1) {
+                        if (mod.AddValueAttr(arcSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
+                            sites = sites + 1;
+                            hit = true;
                         }
                     }
                 }
@@ -116,14 +143,14 @@ public static class ClosureInliner {
         return f;
     }
 
-    private static int CountInsts(nint fn) {
+    private static int CountInsts(nint fn, int limit) {
         int n = 0;
         nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, fn);
         while (bb != 0) {
             nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
             while (ins != 0) {
                 n = n + 1;
-                if (n > MaxWrapperInsts) { return n; }
+                if (n > limit) { return n; }
                 ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
             }
             bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
