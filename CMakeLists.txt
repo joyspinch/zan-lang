@@ -1418,7 +1418,7 @@ set(_zanc2_rt_dir "${CMAKE_BINARY_DIR}/zanc2_rt")
 set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
 
 set(ZAN_BOOTSTRAP_SEED "" CACHE FILEPATH "Host pure-Zan compiler from a previous SDK, used to build zanc2")
-option(ZAN_CTEST_STAGE2_CONFORMANCE "Compile positive CTest conformance cases with Stage2" OFF)
+option(ZAN_CTEST_STAGE2_CONFORMANCE "Compile positive CTest conformance cases with Stage2" ON)
 set(_conformance_compiler $<TARGET_FILE:zanc>)
 set(_conformance_suffix "")
 set(_stage2_conformance OFF)
@@ -2116,7 +2116,7 @@ find_program(ZAN_PYTHON_EXE NAMES python3 python)
 if(ZAN_PYTHON_EXE)
   add_test(NAME csharp_compat_oracle
     COMMAND ${ZAN_PYTHON_EXE} ${CMAKE_SOURCE_DIR}/tests/csharp_compat/run_oracle.py
-      --zanc $<TARGET_FILE:zanc>
+      --zanc ${_zanc2_tool_compiler}
       --skip-csharp)
   set_tests_properties(csharp_compat_oracle PROPERTIES TIMEOUT 300)
 endif()
@@ -2126,7 +2126,7 @@ endif()
 # and load markup at runtime via Gui.App.LoadHtml.
 add_test(NAME diag_html_input_rejected
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/html_input_rejected.html
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_html_input_rejected${_exe_ext}
     "-DEXPECT_REGEX=html_input_rejected\.html.: the compile-time HTML channel has been removed"
@@ -6162,7 +6162,8 @@ endif()
 # Publish liveness exercises both unsharded and sharded package builds.
 add_test(NAME compiler_driver_liveness
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
+    -DMODE=unsharded
     -DWORK=${CMAKE_SOURCE_DIR}/_scratch/driver_liveness
     -P ${CMAKE_SOURCE_DIR}/tests/run_driver_liveness.cmake)
 set_tests_properties(compiler_driver_liveness PROPERTIES TIMEOUT 180)
@@ -6550,7 +6551,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   # Compile freshly scaffolded templates to catch API and packaging regressions.
   add_test(NAME templates_build
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DTEMPLATES=${CMAKE_SOURCE_DIR}/templates
       -DSTDLIB=${CMAKE_SOURCE_DIR}/stdlib
       -DWORK=${CMAKE_BINARY_DIR}/templates_build
@@ -8657,10 +8658,10 @@ add_test(NAME diag_ctor_null_value_arg
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_ctor_null_value_arg PROPERTIES TIMEOUT 60)
 
-# List<T> 槽宽标签检查须被提出循环（src/compiler_c/list_width_hoist.cpp）。
+# List<T> element access in plain loops avoids dynamic slot-width tag checks.
 add_test(NAME codegen_list_width_hoist
   COMMAND ${CMAKE_COMMAND}
-  -DZANC=$<TARGET_FILE:zanc>
+  -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/list_width_hoist.zan
   -DWORKDIR=${CMAKE_BINARY_DIR}
   -P ${CMAKE_SOURCE_DIR}/tests/run_list_width_hoist_ir.cmake)
@@ -9322,7 +9323,7 @@ endforeach()
 # Nothing is linked -- the check is the ELF32/RISC-V header of the object.
 if("RISCV" IN_LIST LLVM_TARGETS_TO_BUILD)
   add_test(NAME cross_riscv32_object COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/riscv32/bare.zan
     -DOUT=${CMAKE_BINARY_DIR}/riscv32_bare.o
     -DWORKDIR=${CMAKE_BINARY_DIR}
@@ -9482,7 +9483,7 @@ if(_size_tool)
   # regressed, even when the page-rounded file size does not move.
   if(APPLE AND EXISTS ${LLVM_TOOLS_BINARY_DIR}/llvm-nm)
     add_test(NAME size_budget_dev_macos COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc> -DSRC=${_size_src}
+      -DZANC=${_zanc2_tool_compiler} -DSRC=${_size_src}
       -DOUT=${_size_dir}/hello_dev_macos
       -DPUBLISH=OFF
       -DSIZE_TOOL=${_size_tool}
@@ -9499,7 +9500,7 @@ endif()
 
 foreach(_failure_case parser pipeline early shard)
   add_test(NAME compiler_failure_protocol_${_failure_case}
-    COMMAND ${CMAKE_COMMAND} -DZANC=$<TARGET_FILE:zanc>
+    COMMAND ${CMAKE_COMMAND} -DZANC=${_zanc2_tool_compiler}
       -DWORK=${CMAKE_BINARY_DIR}/cases/compiler_failure_protocol_${_failure_case}
       -DCASE=${_failure_case}
       -P ${CMAKE_SOURCE_DIR}/tests/run_compiler_failure_protocol.cmake)
@@ -9592,7 +9593,7 @@ if(Python3_Interpreter_FOUND)
         add_test(NAME case_${_dispatch_case}
           COMMAND "${Python3_EXECUTABLE}" -I -B
             "${CMAKE_SOURCE_DIR}/tests/runtime/run_await_extern_dispatch.py" ${_dispatch_case}
-            --zanc $<TARGET_FILE:zanc> --cc "${ZAN_RT_IO_CC}"
+            --zanc ${_zanc2_tool_compiler} --cc "${ZAN_RT_IO_CC}"
             --clang "${ZAN_DISPATCH_CLANG}" --lld "${ZAN_DISPATCH_LLD}"
             --out-exe "${CMAKE_BINARY_DIR}/cases/case_${_dispatch_case}${_exe_ext}")
         set_tests_properties(case_${_dispatch_case} PROPERTIES TIMEOUT 160 LABELS "standard;runtime")
@@ -9680,7 +9681,7 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(publish_static_init_demand_ir PROPERTIES TIMEOUT 120)
   add_test(NAME gui_optional_features_ir
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_gui_optional_features_ir.cmake)
   set_tests_properties(gui_optional_features_ir PROPERTIES TIMEOUT 480)
@@ -9728,7 +9729,7 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME template_ui_check
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_templates_check.py
       --family gui
-      --zanc $<TARGET_FILE:zanc> --check ${CMAKE_BINARY_DIR}/zan-check${_exe_ext}
+      --zanc ${_zanc2_tool_compiler} --check ${CMAKE_BINARY_DIR}/zan-check${_exe_ext}
       --drivers ${CMAKE_BINARY_DIR} --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/template-ui)
   set_tests_properties(template_ui_check PROPERTIES TIMEOUT 7200 LABELS "full")
@@ -9737,7 +9738,7 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME template_game_replay
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_templates_check.py
       --family game
-      --zanc $<TARGET_FILE:zanc> --check ${CMAKE_BINARY_DIR}/zan-check${_exe_ext}
+      --zanc ${_zanc2_tool_compiler} --check ${CMAKE_BINARY_DIR}/zan-check${_exe_ext}
       --drivers ${CMAKE_BINARY_DIR} --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/template-replay)
   set_tests_properties(template_game_replay PROPERTIES TIMEOUT 7200 LABELS "full")

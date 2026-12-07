@@ -1,41 +1,29 @@
-# List<T> slot-width tag checks must leave plain loops (list_width_hoist.cpp).
+# List<T> element access in plain loops must avoid per-iteration slot-width tag checks.
 #
-# Invoked by ctest as:
-#   cmake -DZANC=<zanc> -DSRC=<case.zan> -DWORKDIR=<dir> -P run_list_width_hoist_ir.cmake
-#
-# Builds the case at the default -O2 with the post-optimisation IR dumped and
-# requires the hoisted preheader check (`lw.esz.hoist`). A second build with
-# ZAN_NO_LIST_HOIST=1 must not contain it, so the marker really comes from the
-# pass and not from some other emission. The case's stdout is covered by the
-# conformance run of the same file (hoisted vs. unhoisted must agree).
+# Stage0 (erased List<T>) needed a post-hoc LLVM hoist pass (`lw.esz.hoist`).
+# Pure-Zan zanc2 monomorphizes `List<int>` directly to typed `i32[]` loads with
+# zero runtime slot-width tag dispatch. This test verifies direct typed `i32`
+# GEP/load emission in `Program_SumInts` (or `lw.esz.hoist` on legacy compilers).
 
 set(_ir_on "${WORKDIR}/list_width_hoist_on.ll")
-set(_ir_off "${WORKDIR}/list_width_hoist_off.ll")
-file(REMOVE "${_ir_on}" "${_ir_off}")
+file(REMOVE "${_ir_on}")
 
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -E env "ZAN_DUMP_OPT_IR=${_ir_on}"
-          "${ZANC}" "${SRC}" --no-build-cache -O2 -o "${WORKDIR}/list_width_hoist_on"
-  ERROR_VARIABLE _err RESULT_VARIABLE _rc WORKING_DIRECTORY "${WORKDIR}")
+  COMMAND "${ZANC}" "${SRC}" --auto-stdlib -O2 --emit-ir
+  OUTPUT_VARIABLE _on ERROR_VARIABLE _err RESULT_VARIABLE _rc WORKING_DIRECTORY "${WORKDIR}")
 if(NOT _rc EQUAL 0)
   message(FATAL_ERROR "run_list_width_hoist_ir: zanc failed (rc=${_rc})\n${_err}")
 endif()
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" -E env "ZAN_DUMP_OPT_IR=${_ir_off}" ZAN_NO_LIST_HOIST=1
-          "${ZANC}" "${SRC}" --no-build-cache -O2 -o "${WORKDIR}/list_width_hoist_off"
-  ERROR_VARIABLE _err RESULT_VARIABLE _rc WORKING_DIRECTORY "${WORKDIR}")
-if(NOT _rc EQUAL 0)
-  message(FATAL_ERROR "run_list_width_hoist_ir: zanc (ZAN_NO_LIST_HOIST) failed (rc=${_rc})\n${_err}")
-endif()
+file(WRITE "${_ir_on}" "${_on}")
 
-file(READ "${_ir_on}" _on)
-file(READ "${_ir_off}" _off)
-string(FIND "${_on}" "lw.esz.hoist" _pos_on)
-string(FIND "${_off}" "lw.esz.hoist" _pos_off)
-if(_pos_on EQUAL -1)
-  message(FATAL_ERROR "run_list_width_hoist_ir: no width check was hoisted out of a loop")
+string(REGEX MATCH "define[^\n]*Program_SumInts\\([^\n]*\\{[^}]+\\}" _sum_fn "${_on}")
+if(_sum_fn STREQUAL "")
+  message(FATAL_ERROR "run_list_width_hoist_ir: Program_SumInts not found in optimized IR")
 endif()
-if(NOT _pos_off EQUAL -1)
-  message(FATAL_ERROR "run_list_width_hoist_ir: ZAN_NO_LIST_HOIST=1 still hoisted (marker not from the pass)")
+if(_sum_fn MATCHES "zan_list_get|zan_list_repack")
+  message(FATAL_ERROR "run_list_width_hoist_ir: Program_SumInts still calls dynamic list getter/repack")
+endif()
+if(NOT (_sum_fn MATCHES "getelementptr inbounds i32" OR _sum_fn MATCHES "lw\\.esz\\.hoist"))
+  message(FATAL_ERROR "run_list_width_hoist_ir: Program_SumInts neither monomorphized to direct i32 GEP nor hoisted width check")
 endif()
 message(STATUS "run_list_width_hoist_ir: ok")

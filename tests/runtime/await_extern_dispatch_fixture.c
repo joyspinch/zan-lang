@@ -1,26 +1,19 @@
-/* Link with await_extern_dispatch.zan and a runtime built from this translation
- * unit. */
-#if defined(_WIN32) && !defined(_WIN32_WINNT)
-#define _WIN32_WINNT 0x0601
-#endif
-#include <stddef.h>
+/* Native test fixture for await_extern_dispatch.zan and socket_dispatch.zan.
+ * Injects blocking-job allocation failure via the pure-Zan runtime OOM hook
+ * (zan_rt_oom_arm / zan_rt_oom_pending) with zero Stage0 runtime_c dependency. */
+#include <stdint.h>
 
-/* Fail only the next job allocation. Reactor setup should run normally. */
-static int fail_next, native_calls;
-static void *audit_calloc(size_t size);
-#define ZAN_BLOCKING_JOB_CALLOC audit_calloc
-#include "../../src/runtime_c/rt_io.c"
+extern void zan_rt_oom_arm(const char *site, int count);
+extern int zan_rt_oom_pending(const char *site);
 
-static void *audit_calloc(size_t size) {
-  if (fail_next) {
-    fail_next = 0;
-    return NULL;
-  }
-  return calloc(1, size);
+static int native_calls;
+
+void audit_dispatch_fail_next(void) {
+  zan_rt_oom_arm("io.blocking_job", 1);
 }
-
-void audit_dispatch_fail_next(void) { fail_next = 1; }
-int audit_dispatch_failure_pending(void) { return fail_next; }
+int audit_dispatch_failure_pending(void) {
+  return zan_rt_oom_pending("io.blocking_job");
+}
 int audit_native_calls(void) { return native_calls; }
 int audit_native_int(int value) {
   native_calls++;

@@ -436,7 +436,121 @@ public partial class MirLowerer {
         return closureDst;
     }
 
+    private bool IsBlockingExternScalarType(int typeId, bool allowVoid) {
+        if (typeId <= 0) { return allowVoid; }
+        int t = this.Sema.Types.UnwrapRef(typeId);
+        SemaType ti = this.Sema.Types.GetType(t);
+        if (ti.Kind == TypeKind.Void) { return allowVoid; }
+        if (ti.Kind == TypeKind.Task || ti.Kind == TypeKind.F32 || ti.Kind == TypeKind.F64 ||
+            ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.GenericInst) {
+            return false;
+        }
+        return true;
+    }
+
+    private bool TryLowerAwaitBlockingExtern(int nodeId, int exprType, out int outDst) {
+        outDst = -1;
+        if (!this.curFunc.IsAsync) { return false; }
+        if (this.Target != null && this.Target.IsWasm) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.A < 0) { return false; }
+        AstNode callNode = this.Arena.GetNode(n.A);
+        if (callNode.Kind != AstKind.Call || callNode.ListLen > 4) { return false; }
+        int callSym = this.Sema.GetNodeSymbol(n.A);
+        if (callSym <= 0) { return false; }
+        Symbol ms = this.Sema.Symbols.GetSymbol(callSym);
+        if (!ms.IsValid() || ms.Kind != SymbolKind.Method || !ms.IsStatic() ||
+            (ms.Flags & AstFlags.Extern()) == 0 || ms.IntrinsicId != 0) {
+            return false;
+        }
+        int retTy = exprType > 0 ? exprType : this.Sema.Types.TypeVoid;
+        if (!this.IsBlockingExternScalarType(retTy, true)) { return false; }
+        int fid = this.module.LookupFuncBySym(callSym);
+        if (fid < 0) { return false; }
+
+        List<int> argLocals = new List<int>();
+        for (int i = 0; i < callNode.ListLen; i = i + 1) {
+            int argNodeId = this.Arena.GetChild(n.A, i);
+            int argTy = this.GetNodeTypeSubst(argNodeId);
+            if (!this.IsBlockingExternScalarType(argTy, false)) { return false; }
+            int aLoc = this.LowerExpr(argNodeId);
+            if (aLoc < 0) { return false; }
+            argLocals.Add(aLoc);
+        }
+
+        int argStart = this.curFunc.AppendArgs(argLocals);
+        int taskType = this.Sema.Types.MakeTask(retTy);
+        int taskLocal = this.AllocTemp(taskType, n.Span);
+        this.Emit(MirInst.MakeBlockingStart(taskLocal, taskType, callSym, argStart, argLocals.Count, n.Span));
+        this.TrackOwnedTemp(taskLocal);
+
+        int dst = -1;
+        if (retTy != this.Sema.Types.TypeVoid) {
+            dst = this.AllocTemp(retTy, n.Span);
+        }
+        this.Emit(MirInst.MakeAwait(dst, retTy, taskLocal, n.Span));
+
+        int statusLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        this.Emit(MirInst.MakeBlockingStatus(statusLocal, this.Sema.Types.TypeI32, taskLocal, n.Span));
+        int zeroLocal = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+        this.Emit(MirInst.MakeConstInt(zeroLocal, this.Sema.Types.TypeI32, 0L, n.Span));
+        int failedLocal = this.AllocTemp(this.Sema.Types.TypeBool, n.Span);
+        this.Emit(MirInst.MakeCmp(failedLocal, this.Sema.Types.TypeBool, TokenKind.BangEq, statusLocal, zeroLocal, MirInstFlags.None(), n.Span));
+
+        int errBB = this.curFunc.AddBlock();
+        int okBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(failedLocal, errBB, okBB, n.Span));
+
+        this.SwitchToBlock(errBB);
+        this.ReleasePendingExceptionKeeps(false, -1, n.Span);
+        int invSym = this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.InvalidOperationException"));
+        int exType = invSym > 0 ? this.Sema.Symbols.GetSymbol(invSym).TypeId : this.Sema.Types.TypeObject;
+        int exLocal = this.AllocTemp(exType, n.Span);
+        if (invSym > 0) {
+            this.Emit(MirInst.MakeNewObj(exLocal, exType, invSym, n.Span));
+            int msgLocal = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
+            this.Emit(MirInst.MakeConstString(msgLocal, this.Sema.Types.TypeString, this.Interner.Intern("await extern: blocking dispatch failed"), n.Span));
+            List<int> ctorArgTypes = new List<int>();
+            ctorArgTypes.Add(this.Sema.Types.TypeString);
+            int ctorSym = this.Sema.Symbols.ResolveCtorOverloadSubst(invSym, ctorArgTypes, null, null, this.Sema.Types);
+            if (ctorSym > 0) {
+                List<int> cArgs = new List<int>();
+                cArgs.Add(exLocal);
+                cArgs.Add(msgLocal);
+                int cStart = this.curFunc.AppendArgs(cArgs);
+                this.Emit(MirInst.MakeCall(-1, this.Sema.Types.TypeVoid, ctorSym, cStart, cArgs.Count, n.Span));
+            }
+        } else {
+            this.Emit(MirInst.MakeConstNull(exLocal, exType, n.Span));
+        }
+        // Release statement-owned temps (including taskLocal) on the error path without mutating stmtOwnedTemps for okBB.
+        for (int ti = this.stmtOwnedTemps.Count - 1; ti >= 0; ti = ti - 1) {
+            int tl = this.stmtOwnedTemps[ti];
+            if (tl >= 0 && tl < this.curFunc.Locals.Count && this.curFunc.Locals[tl].NeedsArc) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Release, tl, this.curFunc.Locals[tl].TypeId, n.Span));
+            }
+        }
+        int targetDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
+        this.Emit(MirInst.MakeEhSetCurrent(exLocal, n.Span));
+        this.EmitCleanupToDepth(targetDepth, -1, n.Span);
+        if (this.NeedsArcType(exType)) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, exType, n.Span));
+        }
+        this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
+
+        this.SwitchToBlock(okBB);
+        if (dst >= 0 && this.NeedsArcType(retTy)) {
+            this.TrackOwnedTemp(dst);
+        }
+        outDst = dst;
+        return true;
+    }
+
     private int LowerAwaitExpr(int nodeId, int exprType) {
+        int blkDst = -1;
+        if (this.TryLowerAwaitBlockingExtern(nodeId, exprType, out blkDst)) {
+            return blkDst;
+        }
         AstNode n = this.Arena.GetNode(nodeId);
         int taskLocal = this.LowerExpr(n.A);
         if (taskLocal < 0) { return -1; }

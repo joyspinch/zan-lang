@@ -70,8 +70,8 @@ elseif(CASE STREQUAL "pipeline" OR CASE STREQUAL "early")
   else()
     set(ENV{ZAN_EARLY_PASSES} "zan-invalid-pass")
   endif()
-  expect_failure(ir "error: LLVM pass pipeline.*zan-invalid-pass" -O1 --emit-ir)
-  expect_failure(object "error: LLVM pass pipeline.*zan-invalid-pass" -O1 -o "${output}")
+  expect_failure(ir "error: (\\[[A-Z0-9]+\\] )?LLVM pass pipeline.*zan-invalid-pass" -O1 --emit-ir)
+  expect_failure(object "error: (\\[[A-Z0-9]+\\] )?LLVM pass pipeline.*zan-invalid-pass" -O1 -o "${output}")
 elseif(CASE STREQUAL "shard")
   set(ENV{ZAN_SHARD} 1)
   set(ENV{ZAN_SHARD_MAX_FN} 1)
@@ -80,7 +80,7 @@ elseif(CASE STREQUAL "shard")
   set(ENV{ZAN_OPT_PIPELINE} "zan-invalid-pass")
   # O0 skips the coordinator's optimizer: failure must originate in a shard,
   # and must not fall back to successfully emitting the intact coordinator.
-  expect_failure(shard "error: shard: shard [0-9]+: LLVM optimization failed"
+  expect_failure(shard "error: (\\[[A-Z0-9]+\\] )?shard: shard [0-9]+: LLVM optimization failed"
     -O0 -o "${output}")
 else()
   message(FATAL_ERROR "unknown CASE '${CASE}'")

@@ -40,37 +40,16 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix=f"{out_exe.stem}-", dir=out_exe.parent) as temp:
         work = Path(temp)
-        ir = work / "case.ll"
-        program = work / "case.obj"
         fixture = work / "fixture.obj"
         run([
-            args.cc, "-std=c11", "-O2", "-ffunction-sections",
-            "-DZAN_IO_STACKLESS_ONLY", "-DZAN_CO_DRIVER", "-c",
+            args.cc, "-std=c11", "-O2", "-ffunction-sections", "-c",
             tests / "await_extern_dispatch_fixture.c", "-o", fixture,
         ])
-        # Link the generated program with one I/O object, the fault-injecting fixture.
-        with ir.open("wb") as output:
-            run([
-                args.zanc, tests / f"{args.case}.zan", "--auto-stdlib",
-                "--stdlib-path", root / "stdlib", *package_args,
-                "--no-fast-alloc", "--no-icon", "--arc-guard", "--check-leaks",
-                "-O2", "--quiet", "--emit-ir",
-            ], stdout=output)
-        run([args.clang, "--target=x86_64-w64-windows-gnu", "-c", ir, "-o", program])
-        objects = (
-            "zanrt_sync", "zanrt_file", "zanrt_decimal", "zanrt_timer",
-            "zanrt_crash", "zan_embed_api", "zan_inflate",
-        )
-        libraries = (
-            "mingw32", "moldname", "mingwex", "msvcrt", "kernel32", "advapi32",
-            "shell32", "user32", "ws2_32", "mswsock", "bcrypt", "gcc", "gcc_eh",
-            "supc++", ":libwinpthread.a",
-        )
         run([
-            args.lld, "-m", "i386pep", "--gc-sections", "-o", out_exe,
-            mingw / "crt2.o", mingw / "crtbegin.o", program, fixture,
-            *(runtime / f"{name}.obj" for name in objects),
-            f"-L{mingw}", "--start-group", *(f"-l{name}" for name in libraries), "--end-group",
+            args.zanc, tests / f"{args.case}.zan", "--auto-stdlib",
+            "--stdlib-path", root / "stdlib", *package_args,
+            "--no-fast-alloc", "--no-icon", "--arc-guard", "--check-leaks",
+            "-O2", "--quiet", "--link-input", fixture, "-o", out_exe,
         ])
 
     result = run([out_exe])

@@ -165,10 +165,10 @@ foreach(_mode IN LISTS _modes)
   # Other hosts prove the same property by linking the missing-dead-library
   # program and running its live imported call, plus the bundle assertions.
   if(CMAKE_HOST_WIN32)
-    if("${_out}${_err}" MATCHES "-lzan_test_dead([ \r\n\"]|$)")
+    if("${_out}${_err}" MATCHES "(-lzan_test_dead|zan_test_dead\\.(dll|lib))([ \r\n\"]|$)")
       message(FATAL_ERROR "run_driver_liveness: ${_mode} linked the dead extern library")
     endif()
-    if(NOT "${_out}${_err}" MATCHES "-lzan_test_live([ \r\n\"]|$)")
+    if(NOT "${_out}${_err}" MATCHES "(-lzan_test_live|zan_test_live\\.(dll|lib))([ \r\n\"]|$)")
       message(FATAL_ERROR "run_driver_liveness: ${_mode} lost the live extern library")
     endif()
   endif()
