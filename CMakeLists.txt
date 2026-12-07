@@ -9127,7 +9127,7 @@ foreach(_case ${_new_diag_cases})
   set_tests_properties(diag_${_case} PROPERTIES TIMEOUT 60)
 endforeach()
 
-set(_stage2_runtime_error_cases cast_invalid_downcast)
+set(_stage2_runtime_error_cases cast_invalid_downcast checked_overflow div_zero)
 foreach(_runtime_case IN ITEMS
     array_oob
     checked_overflow
@@ -9196,15 +9196,25 @@ endforeach()
 # it), while the plain runtime_div_zero case above keeps pinning the env-var
 # contract on the default (soft) build.
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/runtime/strict_div_zero.zan")
+  set(_strict_div_zero_args
+    "-DSRC=${CMAKE_SOURCE_DIR}/tests/runtime/strict_div_zero.zan"
+    "-DEXPECT_REGEX=division by zero"
+    -DSTRICT=1
+    -P "${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake")
   add_test(NAME runtime_strict_div_zero
     COMMAND ${CMAKE_COMMAND}
       -DZANC=$<TARGET_FILE:zanc>
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/runtime/strict_div_zero.zan
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_strict_div_zero${_exe_ext}
-      "-DEXPECT_REGEX=division by zero"
-      -DSTRICT=1
-      -P ${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake)
+      "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_strict_div_zero${_exe_ext}"
+      ${_strict_div_zero_args})
   set_tests_properties(runtime_strict_div_zero PROPERTIES TIMEOUT 60)
+  if(_stage2_conformance)
+    add_test(NAME runtime_strict_div_zero_stage2
+      COMMAND ${CMAKE_COMMAND}
+        "-DZANC=${_zanc2_stage2_exe}"
+        "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_strict_div_zero_stage2${_exe_ext}"
+        ${_strict_div_zero_args})
+    set_tests_properties(runtime_strict_div_zero_stage2 PROPERTIES TIMEOUT 60 LABELS stage2)
+  endif()
 endif()
 
 # ---- Golden compiler regression tests ----

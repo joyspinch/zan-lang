@@ -27,6 +27,10 @@ public partial class MirCodegen {
     private nint fnOobCheckThrowTy;
     private nint fnDivZeroCheckThrow;
     private nint fnDivZeroCheckThrowTy;
+    private nint fnRemZeroCheckThrow;
+    private nint fnRemZeroCheckThrowTy;
+    private nint fnIntOverflowCheckThrow;
+    private nint fnIntOverflowCheckThrowTy;
     private nint fnFp2IntOvfCheckThrow;
     private nint fnFp2IntOvfCheckThrowTy;
     private nint mainArgcGlobal;
@@ -55,6 +59,10 @@ public partial class MirCodegen {
         this.fnOobCheckThrowTy = 0;
         this.fnDivZeroCheckThrow = 0;
         this.fnDivZeroCheckThrowTy = 0;
+        this.fnRemZeroCheckThrow = 0;
+        this.fnRemZeroCheckThrowTy = 0;
+        this.fnIntOverflowCheckThrow = 0;
+        this.fnIntOverflowCheckThrowTy = 0;
         this.fnFp2IntOvfCheckThrow = 0;
         this.fnFp2IntOvfCheckThrowTy = 0;
         this.fnNullRecvSoft = 0;
@@ -664,13 +672,26 @@ public partial class MirCodegen {
         this.builder.BuildRetVoid();
     }
 
-    private nint GetOrCreateZeroArgGuardThrowFn(string fnName, string excFullName, string excMsg, ref nint cachedFn, ref nint cachedTy) {
+    private void EmitCoreGuardReport(string message) {
+        nint ipTy = this.mapper.IntPtrType();
+        nint fnTy = 0;
+        nint fn = this.rt.GetCoreGuardReport(ipTy, out fnTy);
+        nint[] args = new nint[1];
+        nint msg = this.builder.BuildGlobalStringPtr(message, "guard.msg");
+        args[0] = this.builder.BuildPtrToInt(msg, ipTy, "guard.msg.addr");
+        this.builder.BuildCall2(fnTy, fn, args, "");
+    }
+
+    private nint GetOrCreateZeroArgGuardThrowFn(string fnName, string excFullName, string excMsg,
+                                               ref nint cachedFn, ref nint cachedTy, string guardMsg = "") {
         if (cachedFn != 0) { return cachedFn; }
         nint savedBb = this.builder.GetInsertBlock();
         nint[] parms = new nint[0];
         cachedTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
         nint fn = this.mod.AddFunction(fnName, cachedTy);
         this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "cold");
+        this.mod.AddFunctionAttr(fn, "noinline");
         cachedFn = fn;
 
         nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
@@ -685,22 +706,44 @@ public partial class MirCodegen {
         this.EmitThrowNamedBuiltinException(excFullName, excMsg);
 
         this.builder.PositionAtEnd(retBb);
+        if (guardMsg.Length > 0) {
+            this.EmitCoreGuardReport(guardMsg);
+        }
         this.builder.BuildRetVoid();
 
         if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
         return fn;
     }
 
-    private void CallDivZeroCheckThrow() {
-        nint fn = this.GetOrCreateZeroArgGuardThrowFn(
-            "zan_rt_div_zero_check_throw",
-            "System.DivideByZeroException",
-            "division by zero",
-            ref this.fnDivZeroCheckThrow,
-            ref this.fnDivZeroCheckThrowTy
-        );
-        nint[] args = new nint[0];
-        this.builder.BuildCall2(this.fnDivZeroCheckThrowTy, fn, args, "");
+    private void CallDivZeroCheckThrow(bool isRemainder) {
+        string message = isRemainder ? "division by zero (modulo)" : "division by zero";
+        if (this.curEhTlsPtr == 0) {
+            this.EmitCoreGuardReport(message);
+            return;
+        }
+        string exceptionType = "System.DivideByZeroException";
+        if (isRemainder) {
+            nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_rem_zero_check_throw", exceptionType, message,
+                ref this.fnRemZeroCheckThrow, ref this.fnRemZeroCheckThrowTy, message);
+            this.builder.BuildCall2(this.fnRemZeroCheckThrowTy, fn, new nint[0], "");
+        } else {
+            nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_div_zero_check_throw", exceptionType, message,
+                ref this.fnDivZeroCheckThrow, ref this.fnDivZeroCheckThrowTy, message);
+            this.builder.BuildCall2(this.fnDivZeroCheckThrowTy, fn, new nint[0], "");
+        }
+        this.EmitPostCallEhCheck();
+    }
+
+    private void CallIntOverflowCheckThrow() {
+        string message = "integer overflow in checked operation";
+        if (this.curEhTlsPtr == 0) {
+            this.EmitCoreGuardReport(message);
+            return;
+        }
+        nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_int_overflow_check_throw",
+            "System.OverflowException", message,
+            ref this.fnIntOverflowCheckThrow, ref this.fnIntOverflowCheckThrowTy, message);
+        this.builder.BuildCall2(this.fnIntOverflowCheckThrowTy, fn, new nint[0], "");
         this.EmitPostCallEhCheck();
     }
 
@@ -2070,13 +2113,17 @@ public partial class MirCodegen {
             }
         }
         bool isUnsigned = (flags & MirInstFlags.UnsignedOp()) != 0 || !this.mapper.IsSignedIntType(elemTid);
+        if ((flags & MirInstFlags.Checked()) != 0 &&
+            (op == TokenKind.Plus || op == TokenKind.Minus || op == TokenKind.Star)) {
+            return this.EmitCheckedIntBinary(op, isUnsigned, lhs, rhs, elemTid);
+        }
         switch (op) {
             case TokenKind.Plus: return this.builder.BuildAdd(lhs, rhs, "nl.add");
             case TokenKind.Minus: return this.builder.BuildSub(lhs, rhs, "nl.sub");
             case TokenKind.Star: return this.builder.BuildMul(lhs, rhs, "nl.mul");
             case TokenKind.Slash:
             case TokenKind.Percent:
-                return this.EmitSafeIntDivRem(op, isUnsigned, lhs, rhs, elemTid);
+                return this.EmitSafeIntDivRemChecked(op, isUnsigned, flags, lhs, rhs, elemTid);
             case TokenKind.Amp: return this.builder.BuildAnd(lhs, rhs, "nl.and");
             case TokenKind.Pipe: return this.builder.BuildOr(lhs, rhs, "nl.or");
             case TokenKind.Caret: return this.builder.BuildXor(lhs, rhs, "nl.xor");
@@ -2115,6 +2162,9 @@ public partial class MirCodegen {
                 res = this.EmitDecimalNeg(c);
             } else if (this.mapper.IsFloatType(opElemTid)) {
                 res = this.builder.BuildFNeg(c, "nlu.fneg");
+            } else if ((inst.Flags & MirInstFlags.Checked()) != 0 && this.mapper.IsSignedIntType(opElemTid)) {
+                nint zero = this.ctx.ConstInt(this.mapper.MapType(opElemTid), 0UL, true);
+                res = this.EmitCheckedIntBinary(TokenKind.Minus, false, zero, c, opElemTid);
             } else {
                 res = this.builder.BuildNeg(c, "nlu.neg");
             }

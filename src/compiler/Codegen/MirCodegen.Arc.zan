@@ -2006,11 +2006,7 @@ public partial class MirCodegen {
 
     // ---- Safe Integer Division / Remainder (Zero & Signed MIN/-1 Guard) ----
 
-    private nint EmitSafeIntDivRem(TokenKind op, bool isUnsigned, nint lhs, nint rhs, int typeId) {
-        return this.EmitSafeIntDivRemChecked(op, isUnsigned, false, lhs, rhs, typeId);
-    }
-
-    private nint EmitSafeIntDivRemChecked(TokenKind op, bool isUnsigned, bool isChecked, nint lhs, nint rhs, int typeId) {
+    private nint EmitSafeIntDivRemChecked(TokenKind op, bool isUnsigned, int flags, nint lhs, nint rhs, int typeId) {
         nint ty = this.mapper.MapType(typeId);
         if (this.curLlvmFn == 0) {
             if (op == TokenKind.Slash) {
@@ -2027,10 +2023,10 @@ public partial class MirCodegen {
         nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "div.done");
         this.builder.BuildCondBr(isZero, zeroBb, nonZeroBb);
 
-        // Zero divisor path: inside `try`, throw DivideByZeroException via outline helper; outside `try`, soft-return 0.
+        // Keep LLVM division on the valid edge, even when runtime checks are disabled.
         this.builder.PositionAtEnd(zeroBb);
-        if (this.curEhTlsPtr != 0) {
-            this.CallDivZeroCheckThrow();
+        if ((flags & MirInstFlags.NoArithmeticGuard()) == 0) {
+            this.CallDivZeroCheckThrow(op == TokenKind.Percent);
         }
         nint zeroSoftBb = this.builder.GetInsertBlock();
         this.builder.BuildBr(doneBb);
@@ -2039,7 +2035,6 @@ public partial class MirCodegen {
         this.builder.PositionAtEnd(nonZeroBb);
         nint okBb = nonZeroBb;
         nint ovfBb = 0;
-        bool ovfFlowsToDone = false;
         if (!isUnsigned) {
             int bits = this.mapper.GetIntBitWidth(typeId);
             ulong minBits = bits >= 64 ? 0x8000000000000000UL : (1UL << (bits - 1));
@@ -2053,19 +2048,11 @@ public partial class MirCodegen {
             this.builder.BuildCondBr(isOvf, ovfBb, okBb);
 
             this.builder.PositionAtEnd(ovfBb);
-            if (isChecked && op == TokenKind.Slash) {
-                if (this.opts != null && this.opts.StrictRuntime) {
-                    this.EmitThrowOverflow();
-                } else {
-                    this.CallFp2IntOvfCheckThrow();
-                    ovfBb = this.builder.GetInsertBlock();
-                    this.builder.BuildBr(doneBb);
-                    ovfFlowsToDone = true;
-                }
-            } else {
-                this.builder.BuildBr(doneBb);
-                ovfFlowsToDone = true;
+            if ((flags & MirInstFlags.Checked()) != 0 && op == TokenKind.Slash) {
+                this.CallIntOverflowCheckThrow();
+                ovfBb = this.builder.GetInsertBlock();
             }
+            this.builder.BuildBr(doneBb);
 
             this.builder.PositionAtEnd(okBb);
         }
@@ -2080,7 +2067,7 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(doneBb);
         nint phi = this.builder.BuildPhi(ty, "div.res");
-        if (ovfFlowsToDone) {
+        if (!isUnsigned) {
             nint[] vals = new nint[3];
             nint[] bbs = new nint[3];
             vals[0] = zero; bbs[0] = zeroSoftBb;
@@ -2098,14 +2085,6 @@ public partial class MirCodegen {
     }
 
     // ---- Checked Integer Arithmetic, Narrowing Casts & Static Field Alignment ----
-
-    private void EmitThrowOverflow() {
-        nint excPtr = this.AllocNamedBuiltinException(
-            "System.OverflowException",
-            "Arithmetic operation resulted in an overflow."
-        );
-        this.EmitThrowOwnedToActive(excPtr);
-    }
 
     private nint EmitCheckedIntBinary(TokenKind op, bool isUnsigned, nint lhs, nint rhs, int typeId) {
         if (this.curLlvmFn == 0 || !this.mapper.IsIntLikeType(typeId)) {
@@ -2144,12 +2123,8 @@ public partial class MirCodegen {
         this.builder.BuildCondBr(ovf, ovfBb, okBb);
 
         this.builder.PositionAtEnd(ovfBb);
-        if (this.opts != null && this.opts.StrictRuntime) {
-            this.EmitThrowOverflow();
-        } else {
-            this.CallFp2IntOvfCheckThrow();
-            this.builder.BuildBr(okBb);
-        }
+        this.CallIntOverflowCheckThrow();
+        this.builder.BuildBr(okBb);
 
         this.builder.PositionAtEnd(okBb);
         return val;
@@ -2199,12 +2174,8 @@ public partial class MirCodegen {
                 this.builder.BuildCondBr(ovf, ovfBb, okBb);
 
                 this.builder.PositionAtEnd(ovfBb);
-                if (this.opts != null && this.opts.StrictRuntime) {
-                    this.EmitThrowOverflow();
-                } else {
-                    this.CallFp2IntOvfCheckThrow();
-                    this.builder.BuildBr(okBb);
-                }
+                this.CallIntOverflowCheckThrow();
+                this.builder.BuildBr(okBb);
 
                 this.builder.PositionAtEnd(okBb);
             }
