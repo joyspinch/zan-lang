@@ -1,0 +1,350 @@
+using System;
+using System.Json;
+using System.Xml;
+using System.Net.Sockets;
+using System.Net.Http;
+using System.Net.External;
+using System.Security.Cryptography;
+using Sdk.Hikvision;
+using Sdk.Hikvision.Isapi;
+using Sdk.Hikvision.Artemis;
+using Sdk.Hikvision.HCNet;
+using Sdk.Hikvision.Mvs;
+
+class Program {
+    static int PORT = 9588;
+    static string ISAPI_USER = "admin";
+    static string ISAPI_PASS = "hik12345";
+    static string ISAPI_REALM = "hik-device";
+    static string ISAPI_NONCE = "nonce9588abc";
+    static string ARTEMIS_KEY = "20481024";
+    static string ARTEMIS_SECRET = "hik-artemis-secret-key";
+
+    static int digestChallenges = 0;
+
+    static string ExtractQuoted(string header, string key) {
+        string needle = key + "=\"";
+        int p = header.IndexOf(needle);
+        if (p < 0) { return ""; }
+        int start = p + needle.Length;
+        int end = header.IndexOf("\"", start);
+        if (end < 0) { return ""; }
+        return header.Substring(start, end - start);
+    }
+
+    static string ExtractToken(string header, string key) {
+        string needle = key + "=";
+        int p = header.IndexOf(needle);
+        if (p < 0) { return ""; }
+        int start = p + needle.Length;
+        int end = start;
+        while (end < header.Length && (header[end] & 255) != 44 && (header[end] & 255) != 32) {
+            end = end + 1;
+        }
+        return header.Substring(start, end - start);
+    }
+
+    static bool VerifyDigestHeader(string method, string uri, string authHeader) {
+        if (authHeader == null || !authHeader.StartsWith("Digest ")) { return false; }
+        string user = ExtractQuoted(authHeader, "username");
+        string realm = ExtractQuoted(authHeader, "realm");
+        string nonce = ExtractQuoted(authHeader, "nonce");
+        string cnonce = ExtractQuoted(authHeader, "cnonce");
+        string respGot = ExtractQuoted(authHeader, "response");
+        string nc = ExtractToken(authHeader, "nc");
+        string qop = ExtractToken(authHeader, "qop");
+        if (user != ISAPI_USER || realm != ISAPI_REALM || nonce != ISAPI_NONCE) { return false; }
+
+        string ha1In = ISAPI_USER + ":" + ISAPI_REALM + ":" + ISAPI_PASS;
+        string ha1 = Hex.Encode(Md5.Hash(ha1In, ha1In.Length));
+        string ha2In = method.ToUpper() + ":" + uri;
+        string ha2 = Hex.Encode(Md5.Hash(ha2In, ha2In.Length));
+        string full = ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":" + qop + ":" + ha2;
+        string expected = Hex.Encode(Md5.Hash(full, full.Length));
+        return respGot == expected;
+    }
+
+    static bool VerifyArtemisSignature(HttpRequest req) {
+        string key = req.GetHeader("X-Ca-Key");
+        string nonce = req.GetHeader("X-Ca-Nonce");
+        string ts = req.GetHeader("X-Ca-Timestamp");
+        string sig = req.GetHeader("X-Ca-Signature");
+        string accept = req.GetHeader("Accept");
+        string ct = req.GetHeader("Content-Type");
+        string md5 = req.GetHeader("Content-MD5");
+        if (key != ARTEMIS_KEY || nonce.Length == 0 || ts.Length == 0 || sig.Length == 0) {
+            return false;
+        }
+        string fullPath = req.path;
+        if (req.queryString != null && req.queryString.Length > 0) {
+            fullPath = fullPath + "?" + req.queryString;
+        }
+        string toSign = ArtemisSigner.BuildStringToSign(req.method, accept, md5, ct, "", key, nonce, ts, fullPath);
+        string expected = ArtemisSigner.Sign(ARTEMIS_SECRET, toSign);
+        return sig == expected;
+    }
+
+    static async HttpResponse Handle(HttpRequest req) {
+        string fullUri = req.path;
+        if (req.queryString != null && req.queryString.Length > 0) {
+            fullUri = fullUri + "?" + req.queryString;
+        }
+
+        // ---- ISAPI Mock Endpoints (强制 Digest 认证) ----
+        if (req.path.StartsWith("/ISAPI/")) {
+            string auth = req.GetHeader("Authorization");
+            if (!VerifyDigestHeader(req.method, fullUri, auth)) {
+                digestChallenges = digestChallenges + 1;
+                HttpResponse r401 = HttpResponse.WithStatus(401, "Unauthorized", "<ResponseStatus><statusCode>4</statusCode></ResponseStatus>");
+                r401.SetHeader("WWW-Authenticate", "Digest realm=\"" + ISAPI_REALM + "\", qop=\"auth\", nonce=\"" + ISAPI_NONCE + "\", opaque=\"op9588\", algorithm=MD5");
+                return r401;
+            }
+            if (req.path == "/ISAPI/System/deviceInfo") {
+                return HttpResponse.Ok("<DeviceInfo><deviceName>GateCam01</deviceName><deviceID>dev-001</deviceID><model>DS-2CD3T46WD</model><serialNumber>SN20261207001</serialNumber><macAddress>aa:bb:cc:dd:ee:ff</macAddress><firmwareVersion>V5.7.12</firmwareVersion></DeviceInfo>");
+            }
+            if (req.path == "/ISAPI/System/Video/inputs/channels") {
+                return HttpResponse.Ok("<VideoInputChannelList><VideoInputChannel><id>1</id><name>FrontDoor</name><videoFormat>PAL</videoFormat><enabled>true</enabled></VideoInputChannel></VideoInputChannelList>");
+            }
+            if (req.path == "/ISAPI/Streaming/channels/101/picture") {
+                byte[] jpeg = new byte[] { 255, 216, 255, 224, 0, 16, 74, 70, 73, 70 };
+                return HttpResponse.Bytes(jpeg, jpeg.Length, "image/jpeg");
+            }
+            if (req.path == "/ISAPI/PTZCtrl/channels/1/continuous" || req.path == "/ISAPI/PTZCtrl/channels/1/presets/2/goto") {
+                return HttpResponse.Ok("<ResponseStatus><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>");
+            }
+            if (req.path == "/ISAPI/ContentMgmt/search") {
+                return HttpResponse.Ok("<CMSearchResult><matchList><searchMatchItem><trackID>101</trackID><timeSpan><startTime>2026-12-07T08:00:00Z</startTime><endTime>2026-12-07T08:15:00Z</endTime></timeSpan><mediaSegmentDescriptor><contentType>video</contentType><playbackURI>rtsp://127.0.0.1/Streaming/tracks/101?name=ch01_0001</playbackURI></mediaSegmentDescriptor></searchMatchItem></matchList></CMSearchResult>");
+            }
+            if (req.path == "/ISAPI/AccessControl/RemoteControl/door/1") {
+                return HttpResponse.Ok("<ResponseStatus><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>");
+            }
+            if (req.path == "/ISAPI/AccessControl/UserInfo/Record") {
+                return HttpResponse.Json("{\"statusCode\":1,\"statusString\":\"OK\",\"subStatusCode\":\"ok\"}");
+            }
+            if (req.path == "/ISAPI/AccessControl/AcsEvent") {
+                return HttpResponse.Json("{\"AcsEvent\":{\"InfoList\":[{\"major\":5,\"minor\":75,\"time\":\"2026-12-07T09:00:00+08:00\",\"cardNo\":\"C10086\",\"employeeNoString\":\"E001\",\"name\":\"ZhangSan\",\"doorNo\":1,\"serialNo\":88,\"currentVerifyMode\":\"face\"}]}}");
+            }
+            if (req.path == "/ISAPI/System/badAction") {
+                return HttpResponse.Ok("<ResponseStatus><statusCode>6</statusCode><statusString>Invalid XML Content</statusString><subStatusCode>badXmlContent</subStatusCode></ResponseStatus>");
+            }
+            return HttpResponse.WithStatus(404, "Not Found", "");
+        }
+
+        // ---- Artemis OpenAPI Mock Endpoints (强制 HMAC-SHA256 验签) ----
+        if (req.path.StartsWith("/artemis/api/")) {
+            if (!VerifyArtemisSignature(req)) {
+                return HttpResponse.WithStatus(403, "Forbidden", "{\"code\":\"403\",\"msg\":\"invalid signature\"}");
+            }
+            if (req.path == "/artemis/api/resource/v1/cameras") {
+                return HttpResponse.Json("{\"code\":\"0\",\"msg\":\"success\",\"data\":{\"total\":1,\"list\":[{\"cameraIndexCode\":\"cam-idx-01\",\"cameraName\":\"NorthGate\"}]}}");
+            }
+            if (req.path == "/artemis/api/video/v2/cameras/previewURLs") {
+                return HttpResponse.Json("{\"code\":\"0\",\"msg\":\"success\",\"data\":{\"url\":\"rtsp://10.0.0.10:554/openUrl/preview01\"}}");
+            }
+            if (req.path == "/artemis/api/video/v1/manualCapture") {
+                return HttpResponse.Json("{\"code\":\"0\",\"msg\":\"success\",\"data\":{\"picUrl\":\"https://10.0.0.10/pic/001.jpg\"}}");
+            }
+            if (req.path == "/artemis/api/video/v1/ptzs/controlling") {
+                return HttpResponse.Json("{\"code\":\"0\",\"msg\":\"success\",\"data\":null}");
+            }
+            if (req.path == "/artemis/api/video/v2/cameras/playbackURLs") {
+                return HttpResponse.Json("{\"code\":\"0\",\"msg\":\"success\",\"data\":{\"url\":\"rtsp://10.0.0.10:554/openUrl/playback01\",\"list\":[{\"beginTime\":\"2026-12-07T08:00:00.000+08:00\"}]}}");
+            }
+            if (req.path == "/artemis/api/eventService/v1/eventSubscriptionByEventTypes") {
+                return HttpResponse.Json("{\"code\":\"0\",\"msg\":\"success\",\"data\":null}");
+            }
+            if (req.path == "/artemis/api/acs/v2/door/doControl") {
+                return HttpResponse.Json("{\"code\":\"0\",\"msg\":\"success\",\"data\":[{\"doorIndexCode\":\"door-01\",\"controlResultCode\":0}]}");
+            }
+            if (req.path == "/artemis/api/error/test") {
+                return HttpResponse.Json("{\"code\":\"0x02401001\",\"msg\":\"camera not found\",\"data\":null}");
+            }
+            return HttpResponse.WithStatus(404, "Not Found", "{}");
+        }
+
+        return HttpResponse.WithStatus(404, "Not Found", "");
+    }
+
+    static void TestCoreUtilities() {
+        string live = HikvisionRtsp.BuildLiveUrl("192.168.1.64", 554, "admin", "a@b", 1, HikvisionRtsp.SubStream);
+        string pb = HikvisionRtsp.BuildPlaybackUrl("192.168.1.64", 554, "admin", "123", 2,
+            HikvisionUtil.FormatRtspTime(2026, 12, 7, 8, 0, 0),
+            HikvisionUtil.FormatRtspTime(2026, 12, 7, 9, 0, 0));
+        Console.WriteLine("rtspLive=" + live);
+        Console.WriteLine("rtspPb=" + pb);
+        Console.WriteLine("ptzMap=" + HikvisionPtzCommand.ToArtemisCommand(HikvisionPtzCommand.ZoomIn)
+            + "/" + HikvisionPtzCommand.ToArtemisCommand(HikvisionPtzCommand.TiltUp));
+        Console.WriteLine("canonUrl=" + ArtemisSigner.CanonicalizeUrl("/artemis/api/x?b=2&a=1"));
+    }
+
+    static void TestNativeStructAndFallback() {
+        // 1. HCNetSDK 结构体编解码与安全降级加载验证
+        nint tBuf = NativeMemory.Alloc(HCNetTime.StructSize);
+        try {
+            Span<byte> tsp = new Span<byte>(tBuf, HCNetTime.StructSize);
+            HCNetTime tIn = new HCNetTime(2026, 12, 7, 18, 30, 45);
+            tIn.WriteTo(tsp, 0);
+            HCNetTime tOut = HCNetTime.ReadFrom(tsp, 0);
+            Console.WriteLine("hcTime=" + tOut.ToIsoString());
+        } finally {
+            NativeMemory.Free(tBuf);
+        }
+
+        nint dBuf = NativeMemory.Alloc(HCNetDeviceInfo.BufferSize);
+        try {
+            NativeMemory.Fill(dBuf, 0, HCNetDeviceInfo.BufferSize);
+            Span<byte> dsp = new Span<byte>(dBuf, HCNetDeviceInfo.BufferSize);
+            HikvisionUtil.WriteFixedCString(dsp, 0, 48, "DS-TEST-SN99");
+            dsp[52] = 4;
+            dsp[55] = 8;
+            dsp[68] = 33;
+            HCNetDeviceInfo dInfo = HCNetDeviceInfo.ReadFromNative(7, dBuf);
+            Console.WriteLine("hcDev=" + Convert.ToString(dInfo.UserId) + "/" + dInfo.SerialNumber
+                + "/" + Convert.ToString(dInfo.ChanNum) + "/" + Convert.ToString(dInfo.IpChanNum));
+        } finally {
+            NativeMemory.Free(dBuf);
+        }
+
+        using (HCNetClient hc = new HCNetClient()) {
+            bool ok = hc.Initialize("nonexistent_hcnetsdk_9588.dll");
+            Console.WriteLine("hcMissing=" + Convert.ToString(ok) + "/" + Convert.ToString(hc.LastError.Length > 0));
+            try {
+                HCNetDeviceInfo _d = hc.LoginV40("127.0.0.1", 8000, "admin", "123");
+                Console.WriteLine("hcNotInit=NOT_THROWN");
+            } catch (HikvisionException e) {
+                Console.WriteLine("hcNotInit=" + e.Code);
+            }
+        }
+
+        // 2. MVS 工业相机结构体编解码与安全降级加载验证
+        nint mDevBuf = NativeMemory.Alloc(MvsDeviceInfo.RawStructSize);
+        try {
+            NativeMemory.Fill(mDevBuf, 0, MvsDeviceInfo.RawStructSize);
+            Span<byte> msp = new Span<byte>(mDevBuf, MvsDeviceInfo.RawStructSize);
+            HikvisionUtil.WriteInt32LE(msp, 12, MvsDeviceInfo.TLayerGige);
+            HikvisionUtil.WriteInt32LE(msp, 40, (192 << 24) | (168 << 16) | (1 << 8) | 50);
+            HikvisionUtil.WriteFixedCString(msp, 52, 32, "Hikrobot");
+            HikvisionUtil.WriteFixedCString(msp, 84, 32, "MV-CA050-10GM");
+            HikvisionUtil.WriteFixedCString(msp, 196, 16, "00E12345678");
+            MvsDeviceInfo mInfo = MvsDeviceInfo.ReadFromNative(0, mDevBuf);
+            Console.WriteLine("mvsDev=" + mInfo.ManufacturerName + "/" + mInfo.ModelName
+                + "/" + mInfo.CurrentIp + "/" + Convert.ToString(mInfo.IsGigE));
+        } finally {
+            NativeMemory.Free(mDevBuf);
+        }
+
+        nint fBuf = NativeMemory.Alloc(MvsFrameInfo.StructSize);
+        try {
+            NativeMemory.Fill(fBuf, 0, MvsFrameInfo.StructSize);
+            Span<byte> fsp = new Span<byte>(fBuf, MvsFrameInfo.StructSize);
+            HikvisionUtil.WriteUInt16LE(fsp, 0, 2448);
+            HikvisionUtil.WriteUInt16LE(fsp, 2, 2048);
+            HikvisionUtil.WriteInt32LE(fsp, 8, 42);
+            HikvisionUtil.WriteInt32LE(fsp, 32, 5013504);
+            HikvisionUtil.WriteInt32LE(fsp, 52, NativeMemory.AsI32(10000.0f));
+            MvsFrameInfo fi = MvsFrameInfo.ReadHeaderFromNative(fBuf);
+            Console.WriteLine("mvsFrame=" + Convert.ToString(fi.Width) + "x" + Convert.ToString(fi.Height)
+                + "/n" + Convert.ToString(fi.FrameNum) + "/len" + Convert.ToString(fi.FrameLen));
+        } finally {
+            NativeMemory.Free(fBuf);
+        }
+
+        using (MvsClient mvs = new MvsClient()) {
+            bool ok = mvs.Initialize("nonexistent_mvs_9588.dll");
+            Console.WriteLine("mvsMissing=" + Convert.ToString(ok) + "/" + Convert.ToString(mvs.LastStatusCode == MvsError.LoadLibrary));
+        }
+    }
+
+    static async int Run() {
+        TestCoreUtilities();
+        TestNativeStructAndFallback();
+
+        Socket.Initialize();
+        HttpServer server = new HttpServer("127.0.0.1", PORT);
+        server.OnRequest(Handle);
+        Task.Spawn(server.Start());
+        await Task.Delay(50);
+
+        try {
+            // ---- ISAPI 端到端测试（自动 Digest 401 握手 + 7 大能力） ----
+            IsapiClient isapi = new IsapiClient("127.0.0.1", PORT, ISAPI_USER, ISAPI_PASS)
+                .UseTls(false)
+                .WithCallPolicy(ExternalCallPolicy.Default().AllowLocalHttp())
+                .Timeout(5000);
+
+            IsapiDeviceInfo dev = await isapi.GetDeviceInfoAsync();
+            Console.WriteLine("isapiDev=" + dev.Model + "/" + dev.SerialNumber + "/challenges=" + Convert.ToString(digestChallenges));
+
+            List<IsapiChannelInfo> chs = await isapi.GetVideoChannelsAsync();
+            Console.WriteLine("isapiCh=" + Convert.ToString(chs.Count) + "/" + chs[0].Name);
+
+            byte[] snap = await isapi.CaptureSnapshotBytesAsync(101);
+            Console.WriteLine("isapiSnap=" + Convert.ToString(snap.Length) + "/" + Convert.ToString(snap[0] & 255) + "," + Convert.ToString(snap[1] & 255));
+
+            IsapiResponse ptz1 = await isapi.PtzContinuousAsync(1, 30, 0, 0);
+            IsapiResponse ptz2 = await isapi.PtzGotoPresetAsync(1, 2);
+            Console.WriteLine("isapiPtz=" + Convert.ToString(ptz1.IsSuccess) + "/" + Convert.ToString(ptz2.IsSuccess));
+
+            List<IsapiRecordItem> recs = await isapi.SearchRecordsAsync(101, "2026-12-07T08:00:00Z", "2026-12-07T09:00:00Z", 10, 0);
+            Console.WriteLine("isapiRec=" + Convert.ToString(recs.Count) + "/" + recs[0].TrackId + "/" + recs[0].MediaType);
+
+            IsapiResponse doorOk = await isapi.OpenDoorAsync(1);
+            IsapiResponse userOk = await isapi.AddUserInfoAsync("E001", "ZhangSan", "normal", "", "", "1");
+            List<IsapiAccessEvent> acs = await isapi.SearchAccessEventsAsync(5, 75, "", "", 0, 10);
+            Console.WriteLine("isapiAcs=" + Convert.ToString(doorOk.IsSuccess) + "/" + Convert.ToString(userOk.IsSuccess)
+                + "/" + acs[0].EmployeeNo + "/" + acs[0].CurrentVerifyMode);
+
+            try {
+                IsapiResponse bad = await isapi.RequestXmlAsync("GET", "/ISAPI/System/badAction", "");
+                bad.EnsureStatusOk();
+                Console.WriteLine("isapiErr=NOT_THROWN");
+            } catch (HikvisionException e) {
+                Console.WriteLine("isapiErr=" + e.Code);
+            }
+
+            // ---- Artemis OpenAPI 端到端测试（AK/SK HMAC-SHA256 双向验签） ----
+            ArtemisClient artemis = new ArtemisClient("127.0.0.1", PORT, ARTEMIS_KEY, ARTEMIS_SECRET)
+                .PlainHttpMode()
+                .WithContentMd5(true)
+                .WithCallPolicy(ExternalCallPolicy.Default().AllowLocalHttp())
+                .Timeout(5000);
+
+            ArtemisResponse cams = await artemis.GetCamerasAsync(1, 20);
+            JsonValue camList = cams.ListItems();
+            string camName = (camList != null && camList.Count() > 0) ? camList.At(0).PathStr("cameraName", "") : "";
+            Console.WriteLine("artCams=" + Convert.ToString(cams.Int("total", 0)) + "/" + camName);
+
+            string previewUrl = await artemis.GetPreviewUrlAsync("cam-idx-01", 0, "rtsp", 1);
+            string picUrl = await artemis.ManualCaptureAsync("cam-idx-01");
+            Console.WriteLine("artVideo=" + previewUrl + "|" + picUrl);
+
+            ArtemisResponse artPtz = await artemis.PtzControlAsync("cam-idx-01", 0, "UP", 50, 0);
+            ArtemisResponse artPb = await artemis.GetPlaybackUrlAsync("cam-idx-01", 0, "rtsp",
+                HikvisionUtil.FormatArtemisTime(2026, 12, 7, 8, 0, 0, "+08:00"),
+                HikvisionUtil.FormatArtemisTime(2026, 12, 7, 9, 0, 0, "+08:00"));
+            Console.WriteLine("artPtzPb=" + artPtz.Code + "/" + artPb.Str("url", ""));
+
+            List<int> evTypes = new List<int>();
+            evTypes.Add(196893);
+            ArtemisResponse subResp = await artemis.SubscribeEventsAsync(evTypes, "http://10.0.0.5:8080/hook", 1);
+            List<string> doors = new List<string>();
+            doors.Add("door-01");
+            ArtemisResponse acsResp = await artemis.ControlDoorAsync(doors, 2);
+            Console.WriteLine("artEvtDoor=" + subResp.Code + "/" + acsResp.Code);
+
+            try {
+                ArtemisResponse _err = await artemis.PostJsonAsync("/api/error/test", JsonValue.NewObject());
+                Console.WriteLine("artErr=NOT_THROWN");
+            } catch (HikvisionException e) {
+                Console.WriteLine("artErr=" + e.Code);
+            }
+        } finally {
+            server.Stop();
+        }
+        return 0;
+    }
+
+    static async void Main() {
+        int _rc = await Run();
+    }
+}

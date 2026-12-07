@@ -1,0 +1,659 @@
+using System;
+using System.Json;
+using System.Xml;
+using System.Text;
+using System.Net.Http;
+using System.Net.Http.Client;
+using System.Net.External;
+using Sdk.Hikvision;
+
+namespace Sdk.Hikvision.Isapi;
+
+// 海康设备原生 ISAPI 协议客户端（HTTP/HTTPS + 自动 Digest 认证，零原生库依赖）。
+// 覆盖：设备管理与通道、抓图与码流、PTZ 云台/预置点/巡航、录像检索与下载、
+// 报警触发与告警流、门禁/考勤/人员/卡片/人脸/远程开门、通用 XML/JSON 透传。
+public class IsapiClient {
+    string host;
+    int port;
+    string username;
+    string password;
+    bool useTls;
+    bool basicAuthMode;
+    int timeoutMs;
+    ExternalCallPolicy callPolicy;
+    IsapiDigestAuth digest;
+
+    public IsapiClient(string host, int port, string username, string password) {
+        if (host == null || host.Length == 0 || !HikvisionUtil.IsSafeToken(host)) {
+            throw new HikvisionException("client.paramError", "ISAPI 设备 host 无效", "");
+        }
+        if (port < 1 || port > 65535) {
+            throw new HikvisionException("client.paramError", "ISAPI 设备 port 必须在 1..65535 之间", "");
+        }
+        this.host = host;
+        this.port = port;
+        this.username = username != null ? username : "";
+        this.password = password != null ? password : "";
+        this.useTls = port == 443;
+        this.basicAuthMode = false;
+        this.timeoutMs = 15000;
+        this.callPolicy = null;
+        this.digest = null;
+    }
+
+    public IsapiClient UseTls(bool enable) {
+        this.useTls = enable;
+        return this;
+    }
+
+    // 开启 Basic 认证模式（兼容部分老旧固件或反向代理场景；默认使用安全 Digest 认证）。
+    public IsapiClient UseBasicAuth(bool enable) {
+        this.basicAuthMode = enable;
+        return this;
+    }
+
+    public IsapiClient Timeout(int ms) {
+        if (ms <= 0) {
+            throw new HikvisionException("client.paramError", "timeoutMs 必须 > 0", "");
+        }
+        this.timeoutMs = ms;
+        return this;
+    }
+
+    public IsapiClient WithCallPolicy(ExternalCallPolicy policy) {
+        this.callPolicy = policy;
+        return this;
+    }
+
+    // ---- 1. 基础连接与设备管理 -------------------------------------------------
+
+    // 查询设备基本信息（/ISAPI/System/deviceInfo）。
+    public async IsapiDeviceInfo GetDeviceInfoAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/System/deviceInfo", "", "");
+        resp.EnsureStatusOk();
+        return IsapiDeviceInfo.FromXml(resp.AsXml());
+    }
+
+    // 查询设备能力集（/ISAPI/System/capabilities）。
+    public async XmlDocument GetCapabilitiesAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/System/capabilities", "", "");
+        resp.EnsureStatusOk();
+        return resp.AsXml();
+    }
+
+    // 查询设备实时运行状态（CPU/内存/在线时长等，/ISAPI/System/status）。
+    public async XmlDocument GetDeviceStatusAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/System/status", "", "");
+        resp.EnsureStatusOk();
+        return resp.AsXml();
+    }
+
+    // 获取设备系统时间配置（/ISAPI/System/time）。
+    public async XmlDocument GetSystemTimeAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/System/time", "", "");
+        resp.EnsureStatusOk();
+        return resp.AsXml();
+    }
+
+    // 手动校时（/ISAPI/System/time，localTime 形如 2026-12-07T18:30:00，timeZone 形如 CST-8:00:00）。
+    public async IsapiResponse SetSystemTimeAsync(string localTime, string timeZone) {
+        string tz = (timeZone != null && timeZone.Length > 0) ? timeZone : "CST-8:00:00";
+        string xml = "<Time version=\"2.0\" xmlns=\"http://www.hikvision.com/ver20/XMLSchema\">"
+            + "<timeMode>manual</timeMode>"
+            + "<localTime>" + HikvisionUtil.EscapeXml(localTime) + "</localTime>"
+            + "<timeZone>" + HikvisionUtil.EscapeXml(tz) + "</timeZone>"
+            + "</Time>";
+        IsapiResponse resp = await this.RequestTextAsync("PUT", "/ISAPI/System/time", xml, "application/xml");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 远程重启设备（/ISAPI/System/reboot）。
+    public async IsapiResponse RebootAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("PUT", "/ISAPI/System/reboot", "", "");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 查询本地视频输入通道列表（/ISAPI/System/Video/inputs/channels）。
+    public async List<IsapiChannelInfo> GetVideoChannelsAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/System/Video/inputs/channels", "", "");
+        resp.EnsureStatusOk();
+        XmlDocument doc = resp.AsXml();
+        List<IsapiChannelInfo> result = new List<IsapiChannelInfo>();
+        XmlNode root = doc.RootElement();
+        if (root == null) { return result; }
+        List<XmlNode> nodes = root.Elements("VideoInputChannel");
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            XmlNode n = nodes[i];
+            IsapiChannelInfo ch = new IsapiChannelInfo();
+            ch.Id = IsapiClient.ChildInt(n, "id", 0);
+            ch.Name = IsapiClient.ChildText(n, "name");
+            ch.VideoFormat = IsapiClient.ChildText(n, "videoFormat");
+            string enabledText = IsapiClient.ChildText(n, "enabled");
+            ch.Enabled = enabledText != "false";
+            result.Add(ch);
+        }
+        return result;
+    }
+
+    // 查询 NVR 数字代理通道列表（/ISAPI/ContentMgmt/InputProxy/channels）。
+    public async List<IsapiChannelInfo> GetProxyChannelsAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/ContentMgmt/InputProxy/channels", "", "");
+        resp.EnsureStatusOk();
+        XmlDocument doc = resp.AsXml();
+        List<IsapiChannelInfo> result = new List<IsapiChannelInfo>();
+        XmlNode root = doc.RootElement();
+        if (root == null) { return result; }
+        List<XmlNode> nodes = root.Elements("InputProxyChannel");
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            XmlNode n = nodes[i];
+            IsapiChannelInfo ch = new IsapiChannelInfo();
+            ch.Id = IsapiClient.ChildInt(n, "id", 0);
+            ch.Name = IsapiClient.ChildText(n, "name");
+            XmlNode desc = n.Element("sourceInputPortDescriptor");
+            if (desc != null) {
+                ch.IpAddress = IsapiClient.ChildText(desc, "ipAddress");
+                ch.ManagePort = IsapiClient.ChildInt(desc, "managePortNo", 8000);
+            }
+            result.Add(ch);
+        }
+        return result;
+    }
+
+    // ---- 2. 视频与码流 --------------------------------------------------------
+
+    // 抓取指定通道 JPEG 静态图片（返回原始二进制字节数组，/ISAPI/Streaming/channels/{streamId}/picture）。
+    // streamId 惯例：通道 1 主码流=101，子码流=102；或直接传 channel * 100 + 1。
+    public async byte[] CaptureSnapshotBytesAsync(int streamId) {
+        int sid = streamId > 0 ? streamId : 101;
+        string path = "/ISAPI/Streaming/channels/" + Convert.ToString(sid) + "/picture";
+        IsapiResponse resp = await this.RequestBytesAsync("GET", path, "", "");
+        if (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+            throw new HikvisionException("http." + Convert.ToString(resp.StatusCode),
+                "ISAPI 抓图失败，HTTP " + Convert.ToString(resp.StatusCode), resp.Body, resp.StatusCode, 0);
+        }
+        if (resp.BodyBytes != null && resp.BodyBytesLen > 0) {
+            if (resp.BodyBytes.Length == resp.BodyBytesLen) { return resp.BodyBytes; }
+            byte[] exact = new byte[resp.BodyBytesLen];
+            NativeMemory.Copy((nint)exact, (nint)resp.BodyBytes, resp.BodyBytesLen);
+            return exact;
+        }
+        if (resp.Body != null && resp.Body.Length > 0) {
+            byte[] raw = new byte[resp.Body.Length];
+            NativeMemory.Copy((nint)raw, (nint)resp.Body, resp.Body.Length);
+            return raw;
+        }
+        return new byte[0];
+    }
+
+    // 查询码流通道编码参数列表（/ISAPI/Streaming/channels）。
+    public async XmlDocument GetStreamingChannelsAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/Streaming/channels", "", "");
+        resp.EnsureStatusOk();
+        return resp.AsXml();
+    }
+
+    // 基于当前客户端凭据与设备地址构造 RTSP 实时取流 URL。
+    public string BuildRtspUrl(int channel, int streamType, int rtspPort) {
+        return HikvisionRtsp.BuildLiveUrl(this.host, rtspPort, this.username, this.password, channel, streamType);
+    }
+
+    // ---- 3. 云台控制 (PTZ) ----------------------------------------------------
+
+    // 持续云台运动控制（pan/tilt/zoom 范围 -100..100，0 表示该轴停止）。
+    public async IsapiResponse PtzContinuousAsync(int channelId, int pan, int tilt, int zoom) {
+        int ch = channelId > 0 ? channelId : 1;
+        string xml = "<PTZData version=\"2.0\" xmlns=\"http://www.hikvision.com/ver20/XMLSchema\">"
+            + "<pan>" + Convert.ToString(pan) + "</pan>"
+            + "<tilt>" + Convert.ToString(tilt) + "</tilt>"
+            + "<zoom>" + Convert.ToString(zoom) + "</zoom>"
+            + "</PTZData>";
+        string path = "/ISAPI/PTZCtrl/channels/" + Convert.ToString(ch) + "/continuous";
+        IsapiResponse resp = await this.RequestTextAsync("PUT", path, xml, "application/xml");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 停止指定通道云台持续运动。
+    public async IsapiResponse PtzStopAsync(int channelId) {
+        return await this.PtzContinuousAsync(channelId, 0, 0, 0);
+    }
+
+    // 设置预置点（/ISAPI/PTZCtrl/channels/{ch}/presets/{presetId}）。
+    public async IsapiResponse PtzSetPresetAsync(int channelId, int presetId, string presetName) {
+        int ch = channelId > 0 ? channelId : 1;
+        string name = (presetName != null && presetName.Length > 0) ? presetName : ("Preset" + Convert.ToString(presetId));
+        string xml = "<PTZPreset version=\"2.0\" xmlns=\"http://www.hikvision.com/ver20/XMLSchema\">"
+            + "<id>" + Convert.ToString(presetId) + "</id>"
+            + "<presetName>" + HikvisionUtil.EscapeXml(name) + "</presetName>"
+            + "</PTZPreset>";
+        string path = "/ISAPI/PTZCtrl/channels/" + Convert.ToString(ch) + "/presets/" + Convert.ToString(presetId);
+        IsapiResponse resp = await this.RequestTextAsync("PUT", path, xml, "application/xml");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 调用预置点（/ISAPI/PTZCtrl/channels/{ch}/presets/{presetId}/goto）。
+    public async IsapiResponse PtzGotoPresetAsync(int channelId, int presetId) {
+        int ch = channelId > 0 ? channelId : 1;
+        string path = "/ISAPI/PTZCtrl/channels/" + Convert.ToString(ch)
+            + "/presets/" + Convert.ToString(presetId) + "/goto";
+        IsapiResponse resp = await this.RequestTextAsync("PUT", path, "", "");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 删除预置点。
+    public async IsapiResponse PtzDeletePresetAsync(int channelId, int presetId) {
+        int ch = channelId > 0 ? channelId : 1;
+        string path = "/ISAPI/PTZCtrl/channels/" + Convert.ToString(ch)
+            + "/presets/" + Convert.ToString(presetId);
+        IsapiResponse resp = await this.RequestTextAsync("DELETE", path, "", "");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 启动巡航路径（/ISAPI/PTZCtrl/channels/{ch}/patrols/{patrolId}/start）。
+    public async IsapiResponse PtzStartPatrolAsync(int channelId, int patrolId) {
+        int ch = channelId > 0 ? channelId : 1;
+        string path = "/ISAPI/PTZCtrl/channels/" + Convert.ToString(ch)
+            + "/patrols/" + Convert.ToString(patrolId) + "/start";
+        IsapiResponse resp = await this.RequestTextAsync("PUT", path, "", "");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 停止巡航路径。
+    public async IsapiResponse PtzStopPatrolAsync(int channelId, int patrolId) {
+        int ch = channelId > 0 ? channelId : 1;
+        string path = "/ISAPI/PTZCtrl/channels/" + Convert.ToString(ch)
+            + "/patrols/" + Convert.ToString(patrolId) + "/stop";
+        IsapiResponse resp = await this.RequestTextAsync("PUT", path, "", "");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // ---- 4. 录像查询与下载 ----------------------------------------------------
+
+    // 按时间段检索录像片段（/ISAPI/ContentMgmt/search）。
+    // trackId 通常为 channel * 100 + 1（如 101）；startIso/endIso 为 ISO-8601 UTC 字符串。
+    public async List<IsapiRecordItem> SearchRecordsAsync(int trackId, string startIso, string endIso, int maxResults, int startPosition) {
+        int tid = trackId > 0 ? trackId : 101;
+        int limit = maxResults > 0 ? maxResults : 50;
+        int pos = startPosition >= 0 ? startPosition : 0;
+        string searchId = HikvisionUtil.NewUuid();
+        string xml = "<CMSearchDescription version=\"2.0\" xmlns=\"http://www.hikvision.com/ver20/XMLSchema\">"
+            + "<searchID>" + HikvisionUtil.EscapeXml(searchId) + "</searchID>"
+            + "<trackIDList><trackID>" + Convert.ToString(tid) + "</trackID></trackIDList>"
+            + "<timeSpanList><timeSpan>"
+            + "<startTime>" + HikvisionUtil.EscapeXml(startIso) + "</startTime>"
+            + "<endTime>" + HikvisionUtil.EscapeXml(endIso) + "</endTime>"
+            + "</timeSpan></timeSpanList>"
+            + "<maxResults>" + Convert.ToString(limit) + "</maxResults>"
+            + "<searchResultPostion>" + Convert.ToString(pos) + "</searchResultPostion>"
+            + "<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor></metadataList>"
+            + "</CMSearchDescription>";
+        IsapiResponse resp = await this.RequestTextAsync("POST", "/ISAPI/ContentMgmt/search", xml, "application/xml");
+        resp.EnsureStatusOk();
+        XmlDocument doc = resp.AsXml();
+        List<IsapiRecordItem> items = new List<IsapiRecordItem>();
+        XmlNode root = doc.RootElement();
+        if (root == null) { return items; }
+        XmlNode matchList = root.Element("matchList");
+        if (matchList == null) { return items; }
+        List<XmlNode> matches = matchList.Elements("searchMatchItem");
+        for (int i = 0; i < matches.Count; i = i + 1) {
+            XmlNode m = matches[i];
+            IsapiRecordItem rec = new IsapiRecordItem();
+            rec.TrackId = IsapiClient.ChildText(m, "trackID");
+            XmlNode span = m.Element("timeSpan");
+            if (span != null) {
+                rec.StartTime = IsapiClient.ChildText(span, "startTime");
+                rec.EndTime = IsapiClient.ChildText(span, "endTime");
+            }
+            XmlNode seg = m.Element("mediaSegmentDescriptor");
+            if (seg != null) {
+                rec.MediaType = IsapiClient.ChildText(seg, "contentType");
+                rec.PlaybackUri = IsapiClient.ChildText(seg, "playbackURI");
+            }
+            items.Add(rec);
+        }
+        return items;
+    }
+
+    // 通过 playbackURI 下载录像二进制片段（/ISAPI/ContentMgmt/download）。
+    public async byte[] DownloadRecordBytesAsync(string playbackUri) {
+        if (playbackUri == null || playbackUri.Length == 0) {
+            throw new HikvisionException("client.paramError", "playbackUri 不能为空", "");
+        }
+        string xml = "<downloadRequest version=\"1.0\" xmlns=\"http://www.hikvision.com/ver20/XMLSchema\">"
+            + "<playbackURI>" + HikvisionUtil.EscapeXml(playbackUri) + "</playbackURI>"
+            + "</downloadRequest>";
+        IsapiResponse resp = await this.RequestBytesAsync("POST", "/ISAPI/ContentMgmt/download", xml, "application/xml");
+        if (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+            throw new HikvisionException("http." + Convert.ToString(resp.StatusCode),
+                "ISAPI 下载录像失败，HTTP " + Convert.ToString(resp.StatusCode), resp.Body, resp.StatusCode, 0);
+        }
+        if (resp.BodyBytes != null && resp.BodyBytesLen > 0) {
+            if (resp.BodyBytes.Length == resp.BodyBytesLen) { return resp.BodyBytes; }
+            byte[] exact = new byte[resp.BodyBytesLen];
+            NativeMemory.Copy((nint)exact, (nint)resp.BodyBytes, resp.BodyBytesLen);
+            return exact;
+        }
+        return new byte[0];
+    }
+
+    // ---- 5. 报警与事件 --------------------------------------------------------
+
+    // 查询设备事件触发配置列表（/ISAPI/Event/triggers）。
+    public async XmlDocument GetEventTriggersAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/Event/triggers", "", "");
+        resp.EnsureStatusOk();
+        return resp.AsXml();
+    }
+
+    // 配置设备 HTTP 告警主动推送目标主机（/ISAPI/Event/notification/httpHosts/{id}）。
+    public async IsapiResponse SetHttpHostNotificationAsync(int hostId, string targetIp, int targetPort, string urlPath, string protocol) {
+        int id = hostId > 0 ? hostId : 1;
+        string proto = (protocol != null && protocol.Length > 0) ? protocol : "HTTP";
+        string xml = "<HttpHostNotification version=\"2.0\" xmlns=\"http://www.hikvision.com/ver20/XMLSchema\">"
+            + "<id>" + Convert.ToString(id) + "</id>"
+            + "<url>" + HikvisionUtil.EscapeXml(urlPath != null ? urlPath : "/hik/event") + "</url>"
+            + "<protocolType>" + HikvisionUtil.EscapeXml(proto) + "</protocolType>"
+            + "<parameterFormatType>XML</parameterFormatType>"
+            + "<addressingFormatType>ipaddress</addressingFormatType>"
+            + "<ipAddress>" + HikvisionUtil.EscapeXml(targetIp) + "</ipAddress>"
+            + "<portNo>" + Convert.ToString(targetPort) + "</portNo>"
+            + "<httpAuthenticationMethod>none</httpAuthenticationMethod>"
+            + "</HttpHostNotification>";
+        string path = "/ISAPI/Event/notification/httpHosts/" + Convert.ToString(id);
+        IsapiResponse resp = await this.RequestTextAsync("PUT", path, xml, "application/xml");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 读取单次告警通知报文（/ISAPI/Event/notification/alertStream，适合短连接/模拟测试或心跳拉取）。
+    public async IsapiResponse GetAlertStreamAsync() {
+        IsapiResponse resp = await this.RequestTextAsync("GET", "/ISAPI/Event/notification/alertStream", "", "");
+        if (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+            throw new HikvisionException("http." + Convert.ToString(resp.StatusCode),
+                "ISAPI 告警流请求失败，HTTP " + Convert.ToString(resp.StatusCode), resp.Body, resp.StatusCode, 0);
+        }
+        return resp;
+    }
+
+    // ---- 6. 门禁 / 考勤 / 人员 / 卡片 / 人脸 -----------------------------------
+
+    // 远程控门（cmd: open / close / alwaysOpen / alwaysClose / resume）。
+    public async IsapiResponse ControlDoorAsync(int doorId, string cmd) {
+        int d = doorId > 0 ? doorId : 1;
+        string action = (cmd != null && cmd.Length > 0) ? cmd : "open";
+        string xml = "<RemoteControlDoor version=\"2.0\" xmlns=\"http://www.hikvision.com/ver20/XMLSchema\">"
+            + "<cmd>" + HikvisionUtil.EscapeXml(action) + "</cmd>"
+            + "</RemoteControlDoor>";
+        string path = "/ISAPI/AccessControl/RemoteControl/door/" + Convert.ToString(d);
+        IsapiResponse resp = await this.RequestTextAsync("PUT", path, xml, "application/xml");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 快捷远程开门。
+    public async IsapiResponse OpenDoorAsync(int doorId) {
+        return await this.ControlDoorAsync(doorId, "open");
+    }
+
+    // 下发门禁人员信息（/ISAPI/AccessControl/UserInfo/Record?format=json）。
+    public async IsapiResponse AddUserInfoAsync(string employeeNo, string name, string userType,
+            string beginTime, string endTime, string doorRight) {
+        if (employeeNo == null || employeeNo.Length == 0) {
+            throw new HikvisionException("client.paramError", "employeeNo 不能为空", "");
+        }
+        JsonValue valid = JsonValue.NewObject();
+        valid.Set("enable", JsonValue.NewBool(true));
+        valid.Set("beginTime", JsonValue.NewStr(beginTime != null ? beginTime : "2020-01-01T00:00:00"));
+        valid.Set("endTime", JsonValue.NewStr(endTime != null ? endTime : "2035-12-31T23:59:59"));
+
+        JsonValue ui = JsonValue.NewObject();
+        ui.Set("employeeNo", JsonValue.NewStr(employeeNo));
+        ui.Set("name", JsonValue.NewStr(name != null ? name : employeeNo));
+        ui.Set("userType", JsonValue.NewStr((userType != null && userType.Length > 0) ? userType : "normal"));
+        ui.Set("Valid", valid);
+        ui.Set("doorRight", JsonValue.NewStr((doorRight != null && doorRight.Length > 0) ? doorRight : "1"));
+
+        JsonValue root = JsonValue.NewObject();
+        root.Set("UserInfo", ui);
+        IsapiResponse resp = await this.RequestTextAsync("POST",
+            "/ISAPI/AccessControl/UserInfo/Record?format=json", root.ToJson(), "application/json");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 查询门禁人员信息（/ISAPI/AccessControl/UserInfo/Search?format=json）。
+    public async JsonValue SearchUserInfoAsync(int startPosition, int maxResults) {
+        JsonValue cond = JsonValue.NewObject();
+        cond.Set("searchID", JsonValue.NewStr(HikvisionUtil.NewUuid()));
+        cond.Set("searchResultPosition", JsonValue.NewInt(startPosition >= 0 ? startPosition : 0));
+        cond.Set("maxResults", JsonValue.NewInt(maxResults > 0 ? maxResults : 30));
+        JsonValue root = JsonValue.NewObject();
+        root.Set("UserInfoSearchCond", cond);
+        IsapiResponse resp = await this.RequestTextAsync("POST",
+            "/ISAPI/AccessControl/UserInfo/Search?format=json", root.ToJson(), "application/json");
+        resp.EnsureStatusOk();
+        return resp.AsJson();
+    }
+
+    // 按工号删除门禁人员（/ISAPI/AccessControl/UserInfo/Delete?format=json）。
+    public async IsapiResponse DeleteUserInfoAsync(string employeeNo) {
+        if (employeeNo == null || employeeNo.Length == 0) {
+            throw new HikvisionException("client.paramError", "employeeNo 不能为空", "");
+        }
+        JsonValue item = JsonValue.NewObject();
+        item.Set("employeeNo", JsonValue.NewStr(employeeNo));
+        JsonValue arr = JsonValue.NewArray();
+        arr.Append(item);
+        JsonValue cond = JsonValue.NewObject();
+        cond.Set("EmployeeNoList", arr);
+        JsonValue root = JsonValue.NewObject();
+        root.Set("UserInfoDelCond", cond);
+        IsapiResponse resp = await this.RequestTextAsync("PUT",
+            "/ISAPI/AccessControl/UserInfo/Delete?format=json", root.ToJson(), "application/json");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 下发门禁卡号（/ISAPI/AccessControl/CardInfo/Record?format=json）。
+    public async IsapiResponse AddCardInfoAsync(string employeeNo, string cardNo, string cardType) {
+        if (employeeNo == null || employeeNo.Length == 0 || cardNo == null || cardNo.Length == 0) {
+            throw new HikvisionException("client.paramError", "employeeNo 与 cardNo 不能为空", "");
+        }
+        JsonValue ci = JsonValue.NewObject();
+        ci.Set("employeeNo", JsonValue.NewStr(employeeNo));
+        ci.Set("cardNo", JsonValue.NewStr(cardNo));
+        ci.Set("cardType", JsonValue.NewStr((cardType != null && cardType.Length > 0) ? cardType : "normalCard"));
+        JsonValue root = JsonValue.NewObject();
+        root.Set("CardInfo", ci);
+        IsapiResponse resp = await this.RequestTextAsync("POST",
+            "/ISAPI/AccessControl/CardInfo/Record?format=json", root.ToJson(), "application/json");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 通过 URL 下发人员人脸数据（/ISAPI/Intelligent/FDLib/FaceDataRecord?format=json）。
+    public async IsapiResponse AddFaceByUrlAsync(string employeeNo, string faceUrl, string fdid) {
+        if (employeeNo == null || employeeNo.Length == 0 || faceUrl == null || faceUrl.Length == 0) {
+            throw new HikvisionException("client.paramError", "employeeNo 与 faceUrl 不能为空", "");
+        }
+        JsonValue body = JsonValue.NewObject();
+        body.Set("faceLibType", JsonValue.NewStr("blackFD"));
+        body.Set("FDID", JsonValue.NewStr((fdid != null && fdid.Length > 0) ? fdid : "1"));
+        body.Set("FPID", JsonValue.NewStr(employeeNo));
+        body.Set("faceURL", JsonValue.NewStr(faceUrl));
+        IsapiResponse resp = await this.RequestTextAsync("POST",
+            "/ISAPI/Intelligent/FDLib/FaceDataRecord?format=json", body.ToJson(), "application/json");
+        resp.EnsureStatusOk();
+        return resp;
+    }
+
+    // 查询门禁/考勤通行事件（/ISAPI/AccessControl/AcsEvent?format=json）。
+    public async List<IsapiAccessEvent> SearchAccessEventsAsync(int major, int minor,
+            string startTime, string endTime, int startPosition, int maxResults) {
+        JsonValue cond = JsonValue.NewObject();
+        cond.Set("searchID", JsonValue.NewStr(HikvisionUtil.NewUuid()));
+        cond.Set("searchResultPosition", JsonValue.NewInt(startPosition >= 0 ? startPosition : 0));
+        cond.Set("maxResults", JsonValue.NewInt(maxResults > 0 ? maxResults : 50));
+        cond.Set("major", JsonValue.NewInt(major));
+        cond.Set("minor", JsonValue.NewInt(minor));
+        if (startTime != null && startTime.Length > 0) {
+            cond.Set("startTime", JsonValue.NewStr(startTime));
+        }
+        if (endTime != null && endTime.Length > 0) {
+            cond.Set("endTime", JsonValue.NewStr(endTime));
+        }
+        JsonValue root = JsonValue.NewObject();
+        root.Set("AcsEventCond", cond);
+
+        IsapiResponse resp = await this.RequestTextAsync("POST",
+            "/ISAPI/AccessControl/AcsEvent?format=json", root.ToJson(), "application/json");
+        resp.EnsureStatusOk();
+        JsonValue j = resp.AsJson();
+        List<IsapiAccessEvent> list = new List<IsapiAccessEvent>();
+        JsonValue infoList = j.PathGet("AcsEvent.InfoList");
+        if (infoList == null || !infoList.IsArray()) { return list; }
+        for (int i = 0; i < infoList.Count(); i = i + 1) {
+            JsonValue item = infoList.At(i);
+            if (item == null || !item.IsObject()) { continue; }
+            IsapiAccessEvent ev = new IsapiAccessEvent();
+            ev.Major = item.PathInt("major", 0);
+            ev.Minor = item.PathInt("minor", 0);
+            ev.Time = item.PathStr("time", "");
+            ev.CardNo = item.PathStr("cardNo", "");
+            ev.EmployeeNo = item.PathStr("employeeNoString", "");
+            ev.Name = item.PathStr("name", "");
+            ev.DoorNo = item.PathInt("doorNo", 0);
+            ev.SerialNo = item.PathInt("serialNo", 0);
+            ev.CurrentVerifyMode = item.PathStr("currentVerifyMode", "");
+            list.Add(ev);
+        }
+        return list;
+    }
+
+    // ---- 7. 通用 ISAPI 透传（XML / JSON / 二进制） -----------------------------
+
+    public async IsapiResponse RequestXmlAsync(string method, string path, string xmlBody) {
+        return await this.RequestTextAsync(method, path, xmlBody, "application/xml");
+    }
+
+    public async IsapiResponse RequestJsonAsync(string method, string path, string jsonBody) {
+        return await this.RequestTextAsync(method, path, jsonBody, "application/json");
+    }
+
+    // 文本模式请求（带自动 Digest 401 质询重试）。
+    public async IsapiResponse RequestTextAsync(string method, string path, string body, string contentType) {
+        return await this.SendWithAuthAsync(method, path, body, contentType, false);
+    }
+
+    // 二进制模式请求（保留原始响应字节，适用于抓图、录像下载）。
+    public async IsapiResponse RequestBytesAsync(string method, string path, string body, string contentType) {
+        return await this.SendWithAuthAsync(method, path, body, contentType, true);
+    }
+
+    private async IsapiResponse SendWithAuthAsync(string method, string path, string body, string contentType, bool binaryMode) {
+        if (method == null || method.Length == 0 || path == null || !path.StartsWith("/")) {
+            throw new HikvisionException("client.paramError", "ISAPI method 或 path 无效", "");
+        }
+        string reqMethod = method.ToUpper();
+        string reqBody = body != null ? body : "";
+
+        // 第一轮：若已有 Digest 缓存或开启 Basic，直接附带授权头；否则先探测触发 401 质询。
+        string authHeader = this.BuildInitialAuthHeader(reqMethod, path);
+        IsapiResponse first = await this.SendOnceAsync(reqMethod, path, reqBody, contentType, authHeader, binaryMode);
+        if (first.StatusCode != 401 || this.basicAuthMode) {
+            return first;
+        }
+        if (this.digest == null || !this.digest.IsReady) {
+            return first;
+        }
+        // 第二轮：使用服务器下发的 Digest nonce 重试请求。
+        string retryAuth = this.digest.BuildAuthorization(this.username, this.password, reqMethod, path);
+        return await this.SendOnceAsync(reqMethod, path, reqBody, contentType, retryAuth, binaryMode);
+    }
+
+    private string BuildInitialAuthHeader(string method, string path) {
+        if (this.basicAuthMode) {
+            return IsapiDigestAuth.BuildBasicAuthorization(this.username, this.password);
+        }
+        if (this.digest != null && this.digest.IsReady) {
+            return this.digest.BuildAuthorization(this.username, this.password, method, path);
+        }
+        return "";
+    }
+
+    private async IsapiResponse SendOnceAsync(string method, string path, string body,
+            string contentType, string authHeader, bool binaryMode) {
+        try {
+            using (HttpClient http = this.NewHttp()) {
+                if (contentType != null && contentType.Length > 0) {
+                    http.SetHeader("Content-Type", contentType);
+                }
+                if (authHeader != null && authHeader.Length > 0) {
+                    http.SetHeader("Authorization", authHeader);
+                }
+                using (HttpResponse resp = binaryMode
+                    ? await http.SendBytesAsync(method, path, body)
+                    : await http.SendAsync(method, path, body)) {
+                    if (resp.statusCode == 401) {
+                        string wwwAuth = resp.GetHeader("WWW-Authenticate");
+                        IsapiDigestAuth parsed = IsapiDigestAuth.ParseChallenge(wwwAuth);
+                        if (parsed != null) {
+                            this.digest = parsed;
+                        }
+                    }
+                    byte[] rawBytes = null;
+                    int rawLen = 0;
+                    if (binaryMode && resp.bodyBytes != null && resp.bodyBytesLen > 0) {
+                        rawLen = resp.bodyBytesLen;
+                        rawBytes = new byte[rawLen];
+                        NativeMemory.Copy((nint)rawBytes, (nint)resp.bodyBytes, rawLen);
+                    }
+                    return new IsapiResponse(resp.statusCode, resp.contentType, resp.body, rawBytes, rawLen);
+                }
+            }
+        } catch (HikvisionException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new HikvisionException("client.networkError",
+                e != null && e.Message != null ? e.Message : "ISAPI network error", "");
+        }
+    }
+
+    private HttpClient NewHttp() {
+        HttpClient http = new HttpClient(this.host, this.port);
+        if (this.useTls) { http.UseTls(); }
+        http.SetTimeout(this.timeoutMs);
+        ExternalCallPolicy policy = this.callPolicy;
+        if (policy == null) {
+            policy = ExternalCallPolicy.Default().TotalTimeout(this.timeoutMs);
+            if (!this.useTls) {
+                policy.AllowLocalHttp().AllowPrivate();
+            } else {
+                policy.AllowLoopback().AllowPrivate();
+            }
+        }
+        http.SetCallPolicy(policy);
+        return http;
+    }
+
+    private static string ChildText(XmlNode parent, string tag) {
+        if (parent == null) { return ""; }
+        XmlNode n = parent.Element(tag);
+        return n != null ? n.InnerText().Trim() : "";
+    }
+
+    private static int ChildInt(XmlNode parent, string tag, int dflt) {
+        string t = IsapiClient.ChildText(parent, tag);
+        int v = dflt;
+        if (t.Length > 0 && int.TryParse(t, out v)) { return v; }
+        return dflt;
+    }
+}

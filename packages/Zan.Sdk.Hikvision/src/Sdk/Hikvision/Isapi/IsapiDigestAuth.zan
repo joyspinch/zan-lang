@@ -1,0 +1,200 @@
+using System;
+using System.Text;
+using System.Security.Cryptography;
+using Sdk.Hikvision;
+
+namespace Sdk.Hikvision.Isapi;
+
+// RFC 2617 / RFC 7616 HTTP Digest 认证解析与授权头构造（适配海康设备 ISAPI 默认 Digest 鉴权）。
+// 支持 MD5 与 SHA-256 算法、qop=auth、opaque 与 nc 自动递增。
+public class IsapiDigestAuth {
+    public string Realm;
+    public string Nonce;
+    public string Qop;
+    public string Opaque;
+    public string Algorithm;
+    public int NonceCount;
+
+    public IsapiDigestAuth() {
+        this.Realm = "";
+        this.Nonce = "";
+        this.Qop = "";
+        this.Opaque = "";
+        this.Algorithm = "MD5";
+        this.NonceCount = 0;
+    }
+
+    public bool IsReady {
+        get { return this.Nonce != null && this.Nonce.Length > 0; }
+    }
+
+    // 解析 HTTP 401 响应的 WWW-Authenticate: Digest ... 质询头；非 Digest 返回 null。
+    public static IsapiDigestAuth ParseChallenge(string headerValue) {
+        if (headerValue == null || headerValue.Length == 0) { return null; }
+        int idx = IsapiDigestAuth.FindDigestPrefix(headerValue);
+        if (idx < 0) { return null; }
+
+        IsapiDigestAuth auth = new IsapiDigestAuth();
+        int i = idx;
+        int n = headerValue.Length;
+        while (i < n) {
+            while (i < n && ((headerValue[i] & 255) <= 32 || (headerValue[i] & 255) == 44)) {
+                i = i + 1;
+            }
+            if (i >= n) { break; }
+            int keyStart = i;
+            while (i < n && (headerValue[i] & 255) != 61 && (headerValue[i] & 255) != 44) {
+                i = i + 1;
+            }
+            string key = headerValue.Substring(keyStart, i - keyStart).Trim().ToLower();
+            if (i >= n || (headerValue[i] & 255) != 61) {
+                continue;
+            }
+            i = i + 1; // 跳过 '='
+            while (i < n && (headerValue[i] & 255) <= 32) { i = i + 1; }
+            string val = "";
+            if (i < n && (headerValue[i] & 255) == 34) { // '"'
+                i = i + 1;
+                StringBuilder sb = new StringBuilder();
+                while (i < n && (headerValue[i] & 255) != 34) {
+                    if ((headerValue[i] & 255) == 92 && i + 1 < n) { // '\'
+                        i = i + 1;
+                    }
+                    sb.Append(headerValue.Substring(i, 1));
+                    i = i + 1;
+                }
+                if (i < n && (headerValue[i] & 255) == 34) { i = i + 1; }
+                val = sb.ToString();
+            } else {
+                int valStart = i;
+                while (i < n && (headerValue[i] & 255) != 44) {
+                    i = i + 1;
+                }
+                val = headerValue.Substring(valStart, i - valStart).Trim();
+            }
+
+            if (key == "realm") { auth.Realm = val; }
+            else if (key == "nonce") { auth.Nonce = val; }
+            else if (key == "qop") { auth.Qop = IsapiDigestAuth.SelectQop(val); }
+            else if (key == "opaque") { auth.Opaque = val; }
+            else if (key == "algorithm") { auth.Algorithm = val.ToUpper(); }
+        }
+        if (auth.Nonce.Length == 0) { return null; }
+        return auth;
+    }
+
+    // 构造本次请求的 Authorization: Digest ... 头部值（自动递增 nc）。
+    public string BuildAuthorization(string username, string password, string method, string uri) {
+        string cnonce = HikvisionUtil.NewRandomHex(8);
+        return this.BuildAuthorizationWithCnonce(username, password, method, uri, cnonce);
+    }
+
+    // 指定 cnonce 构造 Authorization 头（便于确定性签名验证与单元测试）。
+    public string BuildAuthorizationWithCnonce(string username, string password, string method, string uri, string cnonce) {
+        string u = username != null ? username : "";
+        string p = password != null ? password : "";
+        string m = method != null ? method.ToUpper() : "GET";
+        string path = (uri != null && uri.Length > 0) ? uri : "/";
+        string cn = (cnonce != null && cnonce.Length > 0) ? cnonce : "0a4f113b";
+
+        this.NonceCount = this.NonceCount + 1;
+        string ncHex = IsapiDigestAuth.FormatNcHex(this.NonceCount);
+
+        string ha1Input = u + ":" + this.Realm + ":" + p;
+        string ha1 = this.DigestHex(ha1Input);
+        if (this.Algorithm == "MD5-SESS" || this.Algorithm == "SHA-256-SESS") {
+            ha1 = this.DigestHex(ha1 + ":" + this.Nonce + ":" + cn);
+        }
+        string ha2 = this.DigestHex(m + ":" + path);
+
+        string response = "";
+        if (this.Qop != null && this.Qop.Length > 0) {
+            response = this.DigestHex(ha1 + ":" + this.Nonce + ":" + ncHex + ":" + cn + ":" + this.Qop + ":" + ha2);
+        } else {
+            response = this.DigestHex(ha1 + ":" + this.Nonce + ":" + ha2);
+        }
+
+        StringBuilder sb = new StringBuilder(256);
+        sb.Append("Digest username=\"");
+        sb.Append(IsapiDigestAuth.EscapeQuoted(u));
+        sb.Append("\", realm=\"");
+        sb.Append(IsapiDigestAuth.EscapeQuoted(this.Realm));
+        sb.Append("\", nonce=\"");
+        sb.Append(IsapiDigestAuth.EscapeQuoted(this.Nonce));
+        sb.Append("\", uri=\"");
+        sb.Append(IsapiDigestAuth.EscapeQuoted(path));
+        sb.Append("\", response=\"");
+        sb.Append(response);
+        sb.Append("\"");
+
+        if (this.Algorithm != null && this.Algorithm.Length > 0) {
+            sb.Append(", algorithm=");
+            sb.Append(this.Algorithm);
+        }
+        if (this.Opaque != null && this.Opaque.Length > 0) {
+            sb.Append(", opaque=\"");
+            sb.Append(IsapiDigestAuth.EscapeQuoted(this.Opaque));
+            sb.Append("\"");
+        }
+        if (this.Qop != null && this.Qop.Length > 0) {
+            sb.Append(", qop=");
+            sb.Append(this.Qop);
+            sb.Append(", nc=");
+            sb.Append(ncHex);
+            sb.Append(", cnonce=\"");
+            sb.Append(IsapiDigestAuth.EscapeQuoted(cn));
+            sb.Append("\"");
+        }
+        return sb.ToString();
+    }
+
+    // 构造 HTTP Basic 授权头（用于旧设备或显式配置 Basic 鉴权场景）。
+    public static string BuildBasicAuthorization(string username, string password) {
+        string raw = (username != null ? username : "") + ":" + (password != null ? password : "");
+        return "Basic " + Base64.Encode(raw, raw.Length);
+    }
+
+    private string DigestHex(string input) {
+        string alg = this.Algorithm != null ? this.Algorithm.ToUpper() : "MD5";
+        if (alg == "SHA-256" || alg == "SHA-256-SESS" || alg == "SHA256") {
+            byte[] h256 = Sha256.Hash(input, input.Length);
+            return Hex.Encode(h256, h256.Length);
+        }
+        byte[] hmd5 = Md5.Hash(input, input.Length);
+        return Hex.Encode(hmd5, hmd5.Length);
+    }
+
+    private static int FindDigestPrefix(string s) {
+        string low = s.ToLower();
+        int pos = low.IndexOf("digest ");
+        if (pos < 0) { return -1; }
+        return pos + 7;
+    }
+
+    private static string SelectQop(string raw) {
+        if (raw == null || raw.Length == 0) { return ""; }
+        string low = raw.ToLower();
+        if (low.IndexOf("auth") >= 0) { return "auth"; }
+        return "";
+    }
+
+    private static string FormatNcHex(int count) {
+        byte[] b = new byte[4];
+        b[0] = (byte)((count >> 24) & 255);
+        b[1] = (byte)((count >> 16) & 255);
+        b[2] = (byte)((count >> 8) & 255);
+        b[3] = (byte)(count & 255);
+        return Hex.Encode(b, 4);
+    }
+
+    private static string EscapeQuoted(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        StringBuilder sb = new StringBuilder(s.Length);
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 34 || c == 92) { sb.Append("\\"); }
+            sb.Append(s.Substring(i, 1));
+        }
+        return sb.ToString();
+    }
+}
