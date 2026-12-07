@@ -37,6 +37,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 # PE header fields that legitimately change between two builds of the same
 # content: TimeDateStamp (COFF header offset 4) and CheckSum (optional
@@ -188,15 +189,22 @@ def read_sources(list_path: str, root: str):
 
 def build(compiler: str, srcs, runtime_obj: str, out: str):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cmd = [compiler] + srcs + ["--auto-stdlib", "--stdlib-path", os.path.join(root, "stdlib"),
-                              "--runtime-obj", runtime_obj, "-O2", "-o", out]
-    if os.name == "nt":
-        cmd.extend(["--icon", os.path.join(root, "assets", "zan.ico")])
-    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    if r.returncode != 0:
-        print("build failed: %s" % out, file=sys.stderr)
-        print(((r.stderr or "") + (r.stdout or ""))[-3000:], file=sys.stderr)
-        return False
+    # A successful compiler exit must produce this generation, even on a rerun.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(out))) as work:
+        fresh = os.path.join(work, os.path.basename(out))
+        cmd = [compiler] + srcs + ["--auto-stdlib", "--stdlib-path", os.path.join(root, "stdlib"),
+                                  "--runtime-obj", runtime_obj, "-O2", "-o", fresh]
+        if os.name == "nt":
+            cmd.extend(["--icon", os.path.join(root, "assets", "zan.ico")])
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        if r.returncode != 0:
+            print("build failed: %s" % out, file=sys.stderr)
+            print(((r.stderr or "") + (r.stdout or ""))[-3000:], file=sys.stderr)
+            return False
+        if not os.path.isfile(fresh) or os.path.getsize(fresh) == 0:
+            print("compiler produced no executable: %s" % fresh, file=sys.stderr)
+            return False
+        os.replace(fresh, out)
     return True
 
 
@@ -226,6 +234,8 @@ def main() -> int:
             print("  differing offsets: %s (count %s)" % (
                 r["differing_offsets"][:16], r.get("differing_offset_count")))
     elif args.gen2:
+        if args.depth < 1:
+            ap.error("chain mode needs --depth of at least 1")
         if not (args.runtime_obj and args.sources and args.work):
             print("chain mode needs --runtime-obj, --sources and --work",
                   file=sys.stderr)
