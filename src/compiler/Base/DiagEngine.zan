@@ -12,12 +12,28 @@ public class DiagEngine {
     private int errorCount;
     private int warningCount;
     private int maxErrors;
+    private bool lastDropped;
+    private string warnLevel;
+    private HashSet<string> suppressCodes;
+    private SourceMap sourceMap;
+    private List<int> pragmaFileIds;
+    private List<int> pragmaFromLines;
+    private List<int> pragmaToLines;
+    private List<string> pragmaCodes;
 
     public DiagEngine() {
         this.items = new List<Diagnostic>();
         this.errorCount = 0;
         this.warningCount = 0;
         this.maxErrors = 200;
+        this.lastDropped = false;
+        this.warnLevel = "default";
+        this.suppressCodes = new HashSet<string>();
+        this.sourceMap = null;
+        this.pragmaFileIds = new List<int>();
+        this.pragmaFromLines = new List<int>();
+        this.pragmaToLines = new List<int>();
+        this.pragmaCodes = new List<string>();
     }
 
     public DiagEngine(int maxErrors) {
@@ -25,6 +41,110 @@ public class DiagEngine {
         this.errorCount = 0;
         this.warningCount = 0;
         this.maxErrors = maxErrors > 0 ? maxErrors : 200;
+        this.lastDropped = false;
+        this.warnLevel = "default";
+        this.suppressCodes = new HashSet<string>();
+        this.sourceMap = null;
+        this.pragmaFileIds = new List<int>();
+        this.pragmaFromLines = new List<int>();
+        this.pragmaToLines = new List<int>();
+        this.pragmaCodes = new List<string>();
+    }
+
+    public void SetSourceMap(SourceMap map) {
+        this.sourceMap = map;
+    }
+
+    public void SetMaxErrors(int limit) {
+        if (limit == 0) {
+            this.maxErrors = 2147483647;
+        } else if (limit > 0) {
+            this.maxErrors = limit;
+        }
+    }
+
+    public void SetWarnLevel(string level) {
+        if (level == "none" || level == "default" || level == "error") {
+            this.warnLevel = level;
+        }
+    }
+
+    public void SuppressCode(string rawCode) {
+        if (rawCode == null) { return; }
+        string norm = rawCode.Trim().ToUpper();
+        if (norm.Length > 0) {
+            this.suppressCodes.Add(norm);
+        }
+    }
+
+    public void AddPragmaWarning(int fileId, int line, bool isDisable, List<string> codes) {
+        if (isDisable) {
+            int n = (codes != null && codes.Count > 0) ? codes.Count : 1;
+            for (int k = 0; k < n; k = k + 1) {
+                string c = (codes != null && codes.Count > 0) ? codes[k].Trim().ToUpper() : "";
+                this.pragmaFileIds.Add(fileId);
+                this.pragmaFromLines.Add(line);
+                this.pragmaToLines.Add(2147483647);
+                this.pragmaCodes.Add(c);
+            }
+            return;
+        }
+        for (int i = 0; i < this.pragmaFileIds.Count; i = i + 1) {
+            if (this.pragmaToLines[i] != 2147483647 || this.pragmaFileIds[i] != fileId) { continue; }
+            string rc = this.pragmaCodes[i];
+            if (codes != null && codes.Count > 0 && rc.Length > 0) {
+                bool hit = false;
+                for (int k = 0; k < codes.Count; k = k + 1) {
+                    if (DiagEngine.CodeMatchesFilter(rc, codes[k].Trim().ToUpper())) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) { continue; }
+            }
+            this.pragmaToLines[i] = line;
+        }
+    }
+
+    private static bool CodeMatchesFilter(string diagCodeUpper, string filterUpper) {
+        if (filterUpper.Length == 0) { return true; }
+        if (diagCodeUpper == filterUpper) { return true; }
+        // Numeric shorthand (e.g. W0017 vs L0017 or 17 vs L0017): match numeric tail when unambiguous.
+        if (diagCodeUpper.Length == 5 && filterUpper.Length == 5 &&
+            (filterUpper[0] == 'W' || filterUpper[0] == 'E') &&
+            diagCodeUpper.Substring(1, 4) == filterUpper.Substring(1, 4)) {
+            return true;
+        }
+        return false;
+    }
+
+    private bool IsWarningSuppressed(string code, SourceSpan loc) {
+        if (this.warnLevel == "none") { return true; }
+        string cu = code != null ? code.Trim().ToUpper() : "";
+        if (cu.Length > 0 && !this.suppressCodes.IsEmpty()) {
+            if (this.suppressCodes.Contains(cu)) { return true; }
+            if (cu.Length == 5) {
+                string altW = "W" + cu.Substring(1, 4);
+                string altL = "L" + cu.Substring(1, 4);
+                if (this.suppressCodes.Contains(altW) || this.suppressCodes.Contains(altL)) { return true; }
+            }
+        }
+        if (this.pragmaFileIds.Count > 0 && loc.IsValid() && this.sourceMap != null) {
+            SourceFile sf = this.sourceMap.GetFile(loc.FileId);
+            if (sf != null) {
+                int line = sf.ResolveLineCol(loc.Start).Line;
+                for (int i = 0; i < this.pragmaFileIds.Count; i = i + 1) {
+                    if (this.pragmaFileIds[i] != loc.FileId) { continue; }
+                    if (line < this.pragmaFromLines[i] || line >= this.pragmaToLines[i]) { continue; }
+                    if (DiagEngine.CodeMatchesFilter(cu, this.pragmaCodes[i])) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    public int SuppressedErrorCount() {
+        return this.errorCount > this.maxErrors ? (this.errorCount - this.maxErrors) : 0;
     }
 
     public void Report(DiagSeverity severity, string code, string message, SourceSpan loc) {
@@ -45,21 +165,32 @@ public class DiagEngine {
         List<DiagFixit> fixits,
         List<DiagRelatedSpan> relatedSpans
     ) {
+        if (severity == DiagSeverity.Warning) {
+            if (this.IsWarningSuppressed(code, loc)) {
+                this.lastDropped = true;
+                return;
+            }
+            if (this.warnLevel == "error") {
+                severity = DiagSeverity.Error;
+            }
+        }
         if (severity == DiagSeverity.Error) {
             this.errorCount = this.errorCount + 1;
             if (this.errorCount > this.maxErrors) {
+                this.lastDropped = true;
                 return;
             }
         } else if (severity == DiagSeverity.Warning) {
             this.warningCount = this.warningCount + 1;
         }
+        this.lastDropped = false;
         Diagnostic d = new Diagnostic(severity, code, category, message, loc, fixHint, fixits, relatedSpans);
         this.items.Add(d);
     }
 
     /// <summary>Attaches a machine-applicable fixit to the most recently emitted diagnostic.</summary>
     public void AddFixitToLast(DiagFixit fixit) {
-        if (this.items.Count == 0) { return; }
+        if (this.lastDropped || this.items.Count == 0) { return; }
         int idx = this.items.Count - 1;
         Diagnostic d = this.items[idx];
         if (d.Fixits == null) {
@@ -71,7 +202,7 @@ public class DiagEngine {
 
     /// <summary>Attaches a related source span to the most recently emitted diagnostic.</summary>
     public void AddRelatedToLast(DiagRelatedSpan related) {
-        if (this.items.Count == 0) { return; }
+        if (this.lastDropped || this.items.Count == 0) { return; }
         int idx = this.items.Count - 1;
         Diagnostic d = this.items[idx];
         if (d.RelatedSpans == null) {

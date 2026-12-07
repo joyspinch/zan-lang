@@ -9365,7 +9365,7 @@ endforeach()
 
 if(WIN32)
   add_test(NAME conformance_publish_main_args COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/main_args.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/main_args.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_publish_main_args${_exe_ext}
@@ -9866,7 +9866,7 @@ endif()
 # trimmed, committed `--gen-meta` document.
 add_test(NAME tool_genindex
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/index/genindex_case.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/index/genindex.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/tool_genindex${_exe_ext}
@@ -9907,7 +9907,7 @@ if(Python3_Interpreter_FOUND)
 
   add_test(NAME tool_zanc_semantic_refs
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/run_zanc_semantic_refs.py
-      --zanc $<TARGET_FILE:zanc>)
+      --zanc ${_zanc2_tool_compiler})
   set_tests_properties(tool_zanc_semantic_refs PROPERTIES TIMEOUT 120)
 endif()
 
