@@ -1919,7 +1919,7 @@ set_tests_properties(native_cpu_feature_gates PROPERTIES TIMEOUT 30)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x64)$")
   add_test(NAME compiler_cpu_profile
-    COMMAND ${CMAKE_COMMAND} -DZANC=$<TARGET_FILE:zanc>
+    COMMAND ${CMAKE_COMMAND} -DZANC=${_zanc2_tool_compiler}
       -DROOT=${CMAKE_SOURCE_DIR}
       -DWORK=${CMAKE_BINARY_DIR}/cases/compiler_cpu_profile
       -P ${CMAKE_SOURCE_DIR}/tests/run_cpu_profile.cmake)
@@ -3931,7 +3931,7 @@ set_tests_properties(server_mvc_ai_stream_parse PROPERTIES TIMEOUT 180
 
 add_test(NAME compiler_missing_namespace
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSTDLIB=${CMAKE_SOURCE_DIR}/stdlib
     -DWORK=${CMAKE_BINARY_DIR}/cases/compiler_missing_namespace
     -P ${CMAKE_SOURCE_DIR}/tests/run_missing_namespace.cmake)
@@ -3940,7 +3940,7 @@ set_tests_properties(compiler_missing_namespace PROPERTIES TIMEOUT 150
 
 add_test(NAME compiler_exact_namespace_import
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSTDLIB=${CMAKE_SOURCE_DIR}/stdlib
     -DWORK=${CMAKE_BINARY_DIR}/cases/compiler_exact_namespace_import
     -P ${CMAKE_SOURCE_DIR}/tests/run_exact_namespace_import.cmake)
@@ -3949,7 +3949,7 @@ set_tests_properties(compiler_exact_namespace_import PROPERTIES TIMEOUT 150
 
 add_test(NAME compiler_conditional_using_prune
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
     -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
     -DEXE_EXT=${_exe_ext}
@@ -4741,7 +4741,7 @@ set_tests_properties(case_str_value_eq_null PROPERTIES TIMEOUT 600
 
 add_test(NAME package_install_mvc
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/packages/Zan.Mvc
     -DWORK=${CMAKE_BINARY_DIR}/package_install_mvc
     -P ${CMAKE_SOURCE_DIR}/tests/run_package_install_mvc.cmake)
@@ -4750,7 +4750,7 @@ set_tests_properties(package_install_mvc PROPERTIES TIMEOUT 360
 
 add_test(NAME policy_external_target
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/external_policy.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/external_policy.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_external_target${_exe_ext}
@@ -4760,7 +4760,7 @@ set_tests_properties(policy_external_target PROPERTIES TIMEOUT 120)
 
 add_test(NAME policy_http_client
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/http_client_policy.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/http_client_policy.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_http_client${_exe_ext}
@@ -4770,7 +4770,7 @@ set_tests_properties(policy_http_client PROPERTIES TIMEOUT 120)
 
 add_test(NAME policy_sse_sink
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/sse_sink_policy.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/sse_sink_policy.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_sse_sink${_exe_ext}
@@ -4780,7 +4780,7 @@ set_tests_properties(policy_sse_sink PROPERTIES TIMEOUT 120)
 
 add_test(NAME policy_http_media
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/http_media_policy.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/http_media_policy.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_http_media${_exe_ext}
@@ -4793,7 +4793,7 @@ set_tests_properties(policy_http_media PROPERTIES TIMEOUT 120)
 # API network calls.
 add_test(NAME policy_sdk_wechat
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/sdk/wechat_policy.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/sdk/wechat_policy.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_sdk_wechat${_exe_ext}
@@ -5164,7 +5164,7 @@ set_tests_properties(case_generic_base_storage_arc PROPERTIES TIMEOUT 180 LABELS
 
 add_test(NAME case_process_capture_timeout
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DBUILD_DIR=${CMAKE_BINARY_DIR}
     -DSTDLIB_STAMP=${_stdlib_stamp}
     -P ${CMAKE_SOURCE_DIR}/tests/run_process_capture_timeout.cmake)
@@ -5199,7 +5199,7 @@ if(TARGET zanrt_timer)
     set(_arc_fixture_cc "${ZAN_RT_IO_CC}")
   endif()
   add_test(NAME case_arc_deferred_stack COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DCC=${_arc_fixture_cc}
     -DROOT=${CMAKE_SOURCE_DIR}
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_arc_deferred_stack${CMAKE_EXECUTABLE_SUFFIX}
@@ -5596,7 +5596,7 @@ endforeach()
 # B-ID113：重定向 stdout 二进制模式字节钉（详见 tests/run_stdout_binary.cmake 头注）
 add_test(NAME case_stdio_binary_mode
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/stdio_binary_mode.zan
     -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/stdio_binary_mode
     -P ${CMAKE_SOURCE_DIR}/tests/run_stdout_binary.cmake)
@@ -5605,14 +5605,14 @@ add_test(NAME case_stdio_binary_mode
 # 默认面环绕（glob 跳过此处补注册），flag 面溢出抛 OverflowException。
 add_test(NAME case_checked_arith_default
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/checked_arith_global.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/checked_arith_global.out
     -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/checked_arith_default${_exe_ext}
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 add_test(NAME case_checked_arith_flag
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/checked_arith_global.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/checked_arith_flag.out
     -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/checked_arith_flag${_exe_ext}
@@ -5623,7 +5623,7 @@ add_test(NAME case_checked_arith_flag
 # rounded results must match the default build.
 add_test(NAME case_fp_contract_flag
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/fp_contract.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/fp_contract.out
     -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/fp_contract_flag${_exe_ext}
@@ -5871,7 +5871,7 @@ if(ZAN_LLVM_OBJDUMP)
   endif()
   add_test(NAME codegen_android_x64_baseline
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/android_x64_baseline.zan
       -DOUT=${CMAKE_BINARY_DIR}/android_x64_baseline.a
       -DOBJDUMP=${ZAN_LLVM_OBJDUMP}
@@ -5891,7 +5891,7 @@ if(WIN32 AND EXISTS "${CMAKE_BINARY_DIR}/linux-musl/zanrt_timer.o")
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/cases/linux_link_capture")
   add_test(NAME compiler_linux_link_inputs
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DCAPTURE=$<TARGET_FILE:compiler_linux_link_capture>
       -DWORK=${CMAKE_BINARY_DIR}/test-out/linux_link_inputs
       -P ${CMAKE_SOURCE_DIR}/tests/run_linux_link_inputs.cmake)
@@ -5907,7 +5907,7 @@ endif()
 # deleted C unit tests did, from outside the compiler process.
 add_test(NAME compiler_dead_method_pre_ir
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/dead_method_pre_ir.zan
     -DWORKDIR=${CMAKE_SOURCE_DIR}
     -P ${CMAKE_SOURCE_DIR}/tests/run_dead_method_pre_ir.cmake)
@@ -9214,7 +9214,7 @@ foreach(_runtime_case IN ITEMS
     -P "${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake")
   add_test(NAME runtime_${_runtime_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_${_runtime_case}${_exe_ext}
       ${_runtime_error_args})
   set_tests_properties(runtime_${_runtime_case} PROPERTIES TIMEOUT 60)
@@ -9241,7 +9241,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/runtime/strict_div_zero.zan")
     -P "${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake")
   add_test(NAME runtime_strict_div_zero
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_strict_div_zero${_exe_ext}"
       ${_strict_div_zero_args})
   set_tests_properties(runtime_strict_div_zero PROPERTIES TIMEOUT 60)

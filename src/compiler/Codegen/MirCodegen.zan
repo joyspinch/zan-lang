@@ -254,6 +254,9 @@ public partial class MirCodegen {
             if (!this.BuildModuleBodies()) {
                 return false;
             }
+            if (!this.ApplyAndValidateCpuProfile(cpu, features)) {
+                return false;
+            }
             if (passPipeline.Length > 0) {
                 string passErr = "";
                 if (!this.tm.RunPasses(this.mod, passPipeline, out passErr)) {
@@ -264,7 +267,16 @@ public partial class MirCodegen {
             }
 
             if (hasIr) {
-                string irDump = this.mod.PrintToString();
+                string irHeader = "";
+                if (cpu != null && cpu.Length > 0) {
+                    string featLabel = (features != null && features.Length > 0) ? features : "(default)";
+                    string mattrLabel = (features != null && features.Length > 0) ? features : "+sse2";
+                    irHeader =
+                        "; zanc-target-cpu: " + cpu + "\n" +
+                        "; zanc-target-features: " + featLabel + "\n" +
+                        "; zanc: llc -mcpu=" + cpu + " -mattr=" + mattrLabel + " -filetype=obj out.ll\n";
+                }
+                string irDump = irHeader + this.mod.PrintToString();
                 if (this.opts.EmitIrPath != null && this.opts.EmitIrPath.Length > 0) {
                     File.WriteAllText(this.opts.EmitIrPath, irDump);
                 }
@@ -361,15 +373,108 @@ public partial class MirCodegen {
         } else if (this.mir.Target != null && this.mir.Target.Features != null && this.mir.Target.Features.Length > 0) {
             feat = this.mir.Target.Features;
         }
-        bool isX64 = (this.mir != null && this.mir.Target != null && this.mir.Target.Arch == TargetArch.X64);
-        if (!isX64) {
-            string triple = this.ResolveTargetTriple().ToLower();
-            isX64 = triple.Contains("x86_64") || triple.Contains("amd64");
-        }
-        if (isX64 && !feat.Contains("cx16")) {
-            feat = feat.Length > 0 ? feat + ",+cx16" : "+cx16";
+        string triple = this.ResolveTargetTriple().ToLower();
+        bool isX64 = (this.mir != null && this.mir.Target != null && this.mir.Target.Arch == TargetArch.X64) ||
+            triple.Contains("x86_64") || triple.Contains("amd64");
+        if (isX64) {
+            string prof = this.opts.CpuProfile != null ? this.opts.CpuProfile : "";
+            if (prof == "baseline") {
+                return "+sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-crc32,-aes,-avx,-avx2,-fma,-bmi,-bmi2,-popcnt";
+            }
+            if (prof == "avx2") {
+                return "+sse3,+ssse3,+sse4.1,+sse4.2,+crc32,+aes,+avx,+avx2,+fma,+bmi,+cx16";
+            }
+            if (feat.Length == 0) {
+                if (triple.Contains("android")) {
+                    return "+sse4.2,+crc32,+popcnt,+cx16";
+                }
+                return "+sse3,+ssse3,+sse4.1,+sse4.2,+crc32,+aes,+avx,+avx2,+fma,+bmi,+cx16";
+            }
+            if (!feat.Contains("cx16")) {
+                feat = feat + ",+cx16";
+            }
         }
         return feat;
+    }
+
+    private bool ApplyAndValidateCpuProfile(string cpu, string features) {
+        string prof = this.opts.CpuProfile != null ? this.opts.CpuProfile : "";
+        if (prof.Length == 0) {
+            return true;
+        }
+        if (LlvmLib.FnGetFirstFunction == 0 || LlvmLib.FnGetNextFunction == 0 || LlvmLib.FnIsDeclaration == 0) {
+            return true;
+        }
+        nint m = this.mod.Handle;
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0) {
+                if (LlvmLib.FnCreateStringAttribute != 0 && LlvmLib.FnAddAttributeAtIndex != 0) {
+                    this.AddFnStringAttr(f, "target-cpu", cpu);
+                    this.AddFnStringAttr(f, "target-features", features);
+                }
+                if (prof == "baseline" && LlvmLib.FnGetFirstBasicBlock != 0 && LlvmLib.FnGetNextBasicBlock != 0 &&
+                    LlvmLib.FnGetFirstInstruction != 0 && LlvmLib.FnGetNextInstruction != 0 &&
+                    LlvmLib.FnGetCalledValue != 0 && LlvmLib.FnGetValueName2 != 0) {
+                    nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, f);
+                    while (bb != 0) {
+                        nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
+                        while (ins != 0) {
+                            bool isCall = (LlvmLib.FnIsACallInst != 0 && NativeMemory.Invoke<nint>(LlvmLib.FnIsACallInst, ins) != 0) ||
+                                (LlvmLib.FnIsAInvokeInst != 0 && NativeMemory.Invoke<nint>(LlvmLib.FnIsAInvokeInst, ins) != 0);
+                            if (isCall) {
+                                nint callee = NativeMemory.Invoke<nint>(LlvmLib.FnGetCalledValue, ins);
+                                if (callee != 0) {
+                                    string cname = this.GetLlvmValueName(callee);
+                                    if (cname.StartsWith("llvm.x86.") &&
+                                        !cname.StartsWith("llvm.x86.sse.") &&
+                                        !cname.StartsWith("llvm.x86.sse2.")) {
+                                        string fnName = this.GetLlvmValueName(f);
+                                        this.ReportError("C0012",
+                                            "--cpu-profile baseline does not support hardware intrinsic '" +
+                                            cname + "' used by '" + fnName + "'; use --cpu-profile avx2");
+                                        return false;
+                                    }
+                                }
+                            }
+                            ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
+                        }
+                        bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, bb);
+                    }
+                }
+            }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
+        return true;
+    }
+
+    private void AddFnStringAttr(nint fn, string key, string val) {
+        if (key == null || val == null) { return; }
+        nint kp = LlvmLib.AllocCString(key);
+        nint vp = LlvmLib.AllocCString(val);
+        try {
+            nint attr = NativeMemory.Invoke<nint>(
+                LlvmLib.FnCreateStringAttribute,
+                this.ctx.Handle,
+                kp,
+                (uint)key.Length,
+                vp,
+                (uint)val.Length
+            );
+            if (attr != 0) {
+                NativeMemory.InvokeVoid(LlvmLib.FnAddAttributeAtIndex, fn, 4294967295U, attr);
+            }
+        } finally {
+            LlvmLib.FreeCString(kp);
+            LlvmLib.FreeCString(vp);
+        }
+    }
+
+    private string GetLlvmValueName(nint v) {
+        ulong len = 0UL;
+        nint p = NativeMemory.Invoke<nint>(LlvmLib.FnGetValueName2, v, ref len);
+        if (p == 0 || len == 0UL) { return ""; }
+        return LlvmLib.ReadCString(p);
     }
 
     private nint EhTlsGetFnVal() {
@@ -799,6 +904,22 @@ public partial class MirCodegen {
 
     private int DefinitionLinkage(MirFunc fn, bool isStubbedExtern, int rtFlags, string nativeName) {
         if (this.IsLibExport(fn)) { return LlvmLinkage.External; }
+        if (this.mir != null && this.mir.KeepUserDeclarations && !this.opts.Publish && !isStubbedExtern && rtFlags == 0 && !fn.IsExtern && fn.Blocks.Count > 0) {
+            bool isUserSrc = true;
+            if (fn.SymId > 0 && this.mir.Symbols != null && this.mir.Arena != null && this.opts.SourceMap != null) {
+                int aid = this.mir.Symbols.GetSymbol(fn.SymId).AstNodeId;
+                if (aid >= 0 && aid < this.mir.Arena.NodeCount()) {
+                    SourceSpan sp = this.mir.Arena.GetNode(aid).Span;
+                    if (sp.IsValid()) {
+                        SourceFile sf = this.opts.SourceMap.GetFile(sp.FileId);
+                        if (sf != null && sf.Path != null && (sf.Path.StartsWith("<builtin") || sf.Path.Contains("/stdlib/"))) {
+                            isUserSrc = false;
+                        }
+                    }
+                }
+            }
+            if (isUserSrc) { return LlvmLinkage.External; }
+        }
         bool isExportAttr = false;
         bool isWeakExport = false;
         if (fn.SymId > 0 && this.mir.Symbols != null) {
@@ -1780,6 +1901,11 @@ public partial class MirCodegen {
                 case TokenKind.Slash: res = this.builder.BuildFDiv(lhs, rhs, "fdiv"); break;
                 case TokenKind.Percent: res = this.builder.BuildFRem(lhs, rhs, "frem"); break;
                 default: res = lhs; break;
+            }
+            if (this.opts.FpContract && res != 0 && LlvmLib.FnSetFastMathFlags != 0 &&
+                (inst.TokenOp == TokenKind.Plus || inst.TokenOp == TokenKind.Minus || inst.TokenOp == TokenKind.Star)) {
+                // LLVMFastMathAllowContract = (1 << 5) = 32
+                NativeMemory.InvokeVoid(LlvmLib.FnSetFastMathFlags, res, 32U);
             }
         } else {
             bool isUnsigned = (inst.Flags & MirInstFlags.UnsignedOp()) != 0 || !this.mapper.IsSignedIntType(inst.TypeId);
@@ -3228,6 +3354,16 @@ public partial class MirCodegen {
         nint entryBb = this.mod.AppendBasicBlock(mainFn, "entry");
         this.builder.PositionAtEnd(entryBb);
         this.EmitSaveMainArgs(mainFn, needsMainArgs);
+        if (this.isWindowsTarget) {
+            nint smI32 = this.ctx.Int32Type();
+            nint[] smParms = new nint[] { smI32, smI32 };
+            nint smTy = this.ctx.FunctionType(smI32, smParms, false);
+            nint smFn = this.mod.GetNamedFunction("_setmode");
+            if (smFn == 0) { smFn = this.mod.AddFunction("_setmode", smTy); }
+            nint oBinary = this.ctx.ConstInt(smI32, 32768UL, false);
+            this.builder.BuildCall2(smTy, smFn, new nint[] { this.ctx.ConstInt(smI32, 1UL, false), oBinary }, "");
+            this.builder.BuildCall2(smTy, smFn, new nint[] { this.ctx.ConstInt(smI32, 2UL, false), oBinary }, "");
+        }
         // A runtime compiled into the module (--runtime-from-source) initializes its statics
         // before the registrations below write into them.
         int rtInitFid = this.mir.RuntimeStaticInitFuncId;

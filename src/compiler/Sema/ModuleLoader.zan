@@ -13,6 +13,7 @@ public class ModuleLoader {
     private TargetSpec target;
     private List<string> activeDefinesList;
     private Dictionary<string, bool> baseDefines;
+    public List<string> MissingNamespaces;
 
     public ModuleLoader() {
         this.InitTargetDefines(TargetSpec.Host(), null);
@@ -26,6 +27,7 @@ public class ModuleLoader {
         this.target = target != null ? target : TargetSpec.Host();
         this.activeDefinesList = new List<string>();
         this.baseDefines = new Dictionary<string, bool>();
+        this.MissingNamespaces = new List<string>();
 
         List<string> defs = this.target.DefaultDefines();
         for (int i = 0; i < defs.Count; i = i + 1) {
@@ -142,6 +144,17 @@ public class ModuleLoader {
             string root = validRoots[r];
             string rootKey = validRootKeys[r];
             string directDir = root + "/" + nsRel;
+            if (allowParentFallback) {
+                string parentDir = root + "/" + parentRel;
+                if (Directory.Exists(parentDir)) {
+                    string scanKey = "R:" + rootKey + "/" + parentRel.ToLower();
+                    if (scannedDirs.Add(scanKey)) {
+                        this.IndexDirectoryFilesWithKey(index, rootKey, parentDir, true, seenFiles);
+                        scannedAny = true;
+                    }
+                    continue;
+                }
+            }
             if (Directory.Exists(directDir)) {
                 if (ns == "System") {
                     // Only recurse into stdlib/System (not packages/*/src/System/{Net,Data,IO,...}).
@@ -155,15 +168,6 @@ public class ModuleLoader {
                     string scanKey = "R:" + rootKey + "/" + nsRel.ToLower();
                     if (scannedDirs.Add(scanKey)) {
                         this.IndexDirectoryFilesWithKey(index, rootKey, directDir, true, seenFiles);
-                        scannedAny = true;
-                    }
-                }
-            } else if (allowParentFallback) {
-                string parentDir = root + "/" + parentRel;
-                if (Directory.Exists(parentDir)) {
-                    string scanKey = "R:" + rootKey + "/" + parentRel.ToLower();
-                    if (scannedDirs.Add(scanKey)) {
-                        this.IndexDirectoryFilesWithKey(index, rootKey, parentDir, true, seenFiles);
                         scannedAny = true;
                     }
                 }
@@ -320,6 +324,48 @@ public class ModuleLoader {
                 }
                 if (newlyIndexed) {
                     this.FlushNewlyIndexedNamespaces(index, usePullInFilter, alwaysLoadNamespaces, activeNsList, registeredNsCount, neededIdents, pendingByType, visitedFiles, worklist, result);
+                }
+            }
+        }
+
+        this.MissingNamespaces.Clear();
+        HashSet<string> declaredNs = new HashSet<string>();
+        for (int i = 0; i < result.Count; i = i + 1) {
+            FileHeaderInfo fi = null;
+            if (index.FileHeaders.TryGetValue(result[i], out fi) && fi != null) {
+                for (int d = 0; d < fi.DeclaredNamespaces.Count; d = d + 1) {
+                    declaredNs.Add(fi.DeclaredNamespaces[d]);
+                }
+            }
+        }
+        HashSet<string> seenMissing = new HashSet<string>();
+        for (int i = 0; i < result.Count; i = i + 1) {
+            FileHeaderInfo fi = null;
+            if (!index.FileHeaders.TryGetValue(result[i], out fi) || fi == null) { continue; }
+            for (int u = 0; u < fi.Usings.Count; u = u + 1) {
+                string ns = fi.Usings[u];
+                if (ns == null || ns.Length == 0) { continue; }
+                if (declaredNs.Contains(ns) || index.NamespaceToFiles.ContainsKey(ns)) { continue; }
+                if (ns == "System" ||
+                    ns == "System.IO" ||
+                    ns == "System.Text" ||
+                    ns == "System.Diagnostics" ||
+                    ns == "System.Collections.Generic" ||
+                    ns == "System.Threading.Tasks" ||
+                    ns == "System.Runtime.InteropServices" ||
+                    ns == "System.Runtime.CompilerServices") {
+                    continue;
+                }
+                string nsRel = ns.Replace(".", "/");
+                bool dirExists = false;
+                for (int r = 0; r < validRoots.Count; r = r + 1) {
+                    if (Directory.Exists(validRoots[r] + "/" + nsRel)) {
+                        dirExists = true;
+                        break;
+                    }
+                }
+                if (!dirExists && seenMissing.Add(ns)) {
+                    this.MissingNamespaces.Add(ns);
                 }
             }
         }
@@ -942,8 +988,17 @@ internal class HeaderPreprocessor {
                     continue;
                 }
                 if (word == "this" && prevPunct == 40) {
-                    // Extension method parameter `(this T x...)` — always include when its namespace is active.
-                    info.AlwaysInclude = true;
+                    // Extension method parameter `(this T x...)` — next token after `this` must be a type name
+                    // (avoid false positives on `lock (this.sync)`, `Foo(this)`, `if (this == null)`, `if (this is X)`).
+                    int savedAfterThis = this.pos;
+                    this.SkipSpacesAndComments();
+                    if (this.pos < this.len && ModuleLoader.IsIdentStart(this.src[this.pos] & 255)) {
+                        string nextW = this.ReadIdent();
+                        if (nextW != "is" && nextW != "as") {
+                            info.AlwaysInclude = true;
+                        }
+                    }
+                    this.pos = savedAfterThis;
                     continue;
                 }
                 continue;
@@ -1049,12 +1104,62 @@ internal class HeaderPreprocessor {
             }
             if (ModuleLoader.IsIdentStart(ch)) {
                 string id = this.ReadIdent();
+                if (id == "namespace") {
+                    this.SkipQualifiedNameTokens();
+                    continue;
+                }
+                if (id == "using") {
+                    int saved = this.pos;
+                    this.SkipSpacesAndComments();
+                    if (this.pos < this.len && ModuleLoader.IsIdentStart(this.src[this.pos] & 255)) {
+                        string first = this.ReadIdent();
+                        if (first != "static" && first != "var") {
+                            this.SkipSpacesAndComments();
+                            if (this.pos < this.len && ((this.src[this.pos] & 255) == 46 || (this.src[this.pos] & 255) == 59)) {
+                                // Plain `using A.B.C;` directive — do not treat namespace segments as type refs.
+                                while (this.pos < this.len && (this.src[this.pos] & 255) == 46) {
+                                    this.pos = this.pos + 1;
+                                    this.SkipSpacesAndComments();
+                                    if (this.pos < this.len && ModuleLoader.IsIdentStart(this.src[this.pos] & 255)) {
+                                        this.ReadIdent();
+                                    }
+                                    this.SkipSpacesAndComments();
+                                }
+                                if (this.pos < this.len && (this.src[this.pos] & 255) == 59) {
+                                    this.pos = this.pos + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    this.pos = saved;
+                    continue;
+                }
                 if (id.Length > 0 && neededIdents.Add(id)) {
                     newIdents.Add(id);
                 }
                 continue;
             }
             this.pos = this.pos + 1;
+        }
+    }
+
+    private void SkipQualifiedNameTokens() {
+        this.SkipSpacesAndComments();
+        if (this.pos < this.len && ModuleLoader.IsIdentStart(this.src[this.pos] & 255)) {
+            this.ReadIdent();
+            while (this.pos < this.len) {
+                this.SkipSpacesAndComments();
+                if (this.pos < this.len && (this.src[this.pos] & 255) == 46) {
+                    this.pos = this.pos + 1;
+                    this.SkipSpacesAndComments();
+                    if (this.pos < this.len && ModuleLoader.IsIdentStart(this.src[this.pos] & 255)) {
+                        this.ReadIdent();
+                    }
+                } else {
+                    break;
+                }
+            }
         }
     }
 

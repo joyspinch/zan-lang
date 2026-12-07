@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using Zan.Compiler.Codegen;
 
 namespace Zan.Compiler.Driver;
@@ -10,6 +12,9 @@ public class CompileOptions {
     public List<string> SearchRoots;
     public List<string> PkgDirs;
     public string PackageProject;
+    public string PackageInstallDir;
+    public string PackageName;
+    public string PackageScope;
     public List<string> DriverDirs;
     public List<string> Defines;
     public List<string> LinkObjects;
@@ -35,6 +40,9 @@ public class CompileOptions {
     public bool ArcGuard;
     public bool ArcGuardSet;
     public bool StrictRuntime;
+    public bool CheckedArith;
+    public bool FpContract;
+    public string CpuProfile;
     public bool AutoStdlib;
     public bool NoStdlib;
     public bool NoPackages;
@@ -115,6 +123,9 @@ public class CompileOptions {
         this.SearchRoots = new List<string>();
         this.PkgDirs = new List<string>();
         this.PackageProject = "";
+        this.PackageInstallDir = "";
+        this.PackageName = "";
+        this.PackageScope = "";
         this.DriverDirs = new List<string>();
         this.Defines = new List<string>();
         this.LinkObjects = new List<string>();
@@ -140,6 +151,9 @@ public class CompileOptions {
         this.ArcGuard = false;
         this.ArcGuardSet = false;
         this.StrictRuntime = false;
+        this.CheckedArith = false;
+        this.FpContract = false;
+        this.CpuProfile = "";
         this.AutoStdlib = false;
         this.NoStdlib = false;
         this.NoPackages = false;
@@ -209,8 +223,100 @@ public class CompileOptions {
         return this.DiagFormat == "json" || this.DiagFormat == "jsonl" || this.DiagFormat == "diag-jsonl" || this.DiagFormat == "sarif";
     }
 
-    public static CompileOptions Parse(string[] args, out string error) {
+    private static bool ExpandArgFiles(string[] rawArgs, out string[] expanded, out string error) {
+        expanded = rawArgs;
         error = "";
+        if (rawArgs == null) { return true; }
+        bool any = false;
+        for (int i = 0; i < rawArgs.Length; i = i + 1) {
+            string a = rawArgs[i];
+            if (a != null && a.Length > 1 && a.StartsWith("@")) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) { return true; }
+        List<string> outList = new List<string>();
+        for (int i = 0; i < rawArgs.Length; i = i + 1) {
+            string a = rawArgs[i];
+            if (a != null && a.Length > 1 && a.StartsWith("@")) {
+                if (!CompileOptions.ExpandOneArgFile(a.Substring(1, a.Length - 1), outList, 1, out error)) {
+                    return false;
+                }
+            } else {
+                outList.Add(a);
+            }
+        }
+        expanded = new string[outList.Count];
+        for (int i = 0; i < outList.Count; i = i + 1) {
+            expanded[i] = outList[i];
+        }
+        return true;
+    }
+
+    private static bool ExpandOneArgFile(string path, List<string> outList, int depth, out string error) {
+        error = "";
+        if (depth > 8) {
+            error = "argument file '" + path + "' nested too deeply";
+            return false;
+        }
+        if (!File.Exists(path)) {
+            error = "cannot open argument file '" + path + "'";
+            return false;
+        }
+        string text = "";
+        try {
+            text = File.ReadAllText(path);
+        } catch (Exception) {
+            error = "cannot open argument file '" + path + "'";
+            return false;
+        }
+        if (text == null) { return true; }
+        int len = text.Length;
+        int i = 0;
+        if (len >= 3 && (text[0] & 255) == 0xEF && (text[1] & 255) == 0xBB && (text[2] & 255) == 0xBF) {
+            i = 3;
+        }
+        while (i < len) {
+            while (i < len && (text[i] & 255) <= 32) { i = i + 1; }
+            if (i >= len) { break; }
+            if ((text[i] & 255) == 35) { // '#'
+                while (i < len && (text[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            StringBuilder tok = new StringBuilder();
+            bool quoted = false;
+            while (i < len) {
+                int c = text[i] & 255;
+                if (c == 34) { // '"'
+                    quoted = !quoted;
+                    i = i + 1;
+                    continue;
+                }
+                if (!quoted && c <= 32) { break; }
+                tok.Append(text.Substring(i, 1));
+                i = i + 1;
+            }
+            string t = tok.ToString();
+            if (t.Length > 0) {
+                if (t.Length > 1 && t.StartsWith("@")) {
+                    if (!CompileOptions.ExpandOneArgFile(t.Substring(1, t.Length - 1), outList, depth + 1, out error)) {
+                        return false;
+                    }
+                } else {
+                    outList.Add(t);
+                }
+            }
+        }
+        return true;
+    }
+
+    public static CompileOptions Parse(string[] rawArgs, out string error) {
+        error = "";
+        string[] args = null;
+        if (!CompileOptions.ExpandArgFiles(rawArgs, out args, out error)) {
+            return null;
+        }
         CompileOptions opts = new CompileOptions();
         if (args == null) {
             return opts;
@@ -315,7 +421,7 @@ public class CompileOptions {
             return null;
         }
 
-        if (opts.InputFiles.Count == 0 && !opts.ShowHelp && !opts.ShowHelpInternal && !opts.ShowVersion && !opts.ListTargets) {
+        if (opts.InputFiles.Count == 0 && !opts.ShowHelp && !opts.ShowHelpInternal && !opts.ShowVersion && !opts.ListTargets && opts.PackageInstallDir.Length == 0) {
             error = "no input .zan files specified";
             return null;
         }
@@ -357,6 +463,8 @@ public class CompileOptions {
         if (arg == "--no-arc-guard") { opts.ArcGuard = false; opts.ArcGuardSet = true; return true; }
         if (arg == "--strict-runtime") { opts.StrictRuntime = true; return true; }
         if (arg == "--no-strict-runtime") { opts.StrictRuntime = false; return true; }
+        if (arg == "--checked") { opts.CheckedArith = true; return true; }
+        if (arg == "--fp-contract") { opts.FpContract = true; return true; }
         if (arg == "--runtime-checks") { opts.NoRuntimeChecks = false; return true; }
         if (arg == "--no-runtime-checks" || arg == "--unsafe-no-bounds-check") { opts.NoRuntimeChecks = true; return true; }
         if (arg == "--runtime-from-source" || arg == "--no-runtime-from-source") {
@@ -461,6 +569,27 @@ public class CompileOptions {
                 return false;
             }
             opts.PackageProject = dir;
+            matched = true;
+            return true;
+        }
+        if (arg == "--package-install" || arg.StartsWith("--package-install=")) {
+            string dir = "";
+            if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--package-install", out dir, out error)) { return false; }
+            opts.PackageInstallDir = dir;
+            matched = true;
+            return true;
+        }
+        if (arg == "--package-name" || arg.StartsWith("--package-name=")) {
+            string nm = "";
+            if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--package-name", out nm, out error)) { return false; }
+            opts.PackageName = nm;
+            matched = true;
+            return true;
+        }
+        if (arg == "--package-scope" || arg.StartsWith("--package-scope=")) {
+            string sc = "";
+            if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--package-scope", out sc, out error)) { return false; }
+            opts.PackageScope = sc;
             matched = true;
             return true;
         }
@@ -636,6 +765,17 @@ public class CompileOptions {
             string cpu = "";
             if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--cpu", out cpu, out error)) { return false; }
             opts.TargetCpu = cpu;
+            matched = true;
+            return true;
+        }
+        if (arg == "--cpu-profile" || arg.StartsWith("--cpu-profile=")) {
+            string prof = "";
+            if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--cpu-profile", out prof, out error)) { return false; }
+            if (prof != "baseline" && prof != "avx2") {
+                error = "invalid --cpu-profile value '" + prof + "' (expected baseline or avx2)";
+                return false;
+            }
+            opts.CpuProfile = prof;
             matched = true;
             return true;
         }

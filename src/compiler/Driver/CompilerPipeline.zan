@@ -49,6 +49,13 @@ public class CompilerPipeline {
         if (opts.TargetCpu != null && opts.TargetCpu.Length > 0) {
             target = target.WithCpu(opts.TargetCpu);
         }
+        if (opts.CpuProfile != null && opts.CpuProfile.Length > 0 && target.Arch != TargetArch.X64) {
+            DiagEngine profDiag = new DiagEngine();
+            profDiag.Error("D0006", "--cpu-profile is only supported on x86-64 targets (got '" + target.Alias + "')", SourceSpan.Invalid());
+            metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+            DiagnosticRenderer.Render(profDiag, null, opts.DiagFormat, false, target, metrics);
+            return CompileResult.Fail(1, 1, 0, metrics);
+        }
         bool mobilePackage = MobilePostLink.Wanted(opts);
         if (mobilePackage) {
             string mobileErr = "";
@@ -94,6 +101,7 @@ public class CompilerPipeline {
         }
 
         bool loadedStdlibFiles = false;
+        bool missingNamespacesFound = false;
         List<string> searchRoots = null;
         List<string> sourceFiles = CompilerPipeline.ResolveSourceFiles(
             entryFiles,
@@ -103,14 +111,15 @@ public class CompilerPipeline {
             metrics,
             logVerbose,
             out loadedStdlibFiles,
-            out searchRoots
+            out searchRoots,
+            out missingNamespacesFound
         );
         metrics.LoadedFileCount = sourceFiles.Count;
         metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
         if (diag.HasErrors()) {
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
             DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
-            return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
+            return CompileResult.Fail(missingNamespacesFound ? 3 : 1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
         // 1a. --runtime-from-source: the pure-Zan runtime joins the program as one closed world.
@@ -363,9 +372,9 @@ public class CompilerPipeline {
             Console.WriteLine("[mir] lowering and verifying");
         }
         phaseStart = Stopwatch.GetTimestamp();
-        MirModule mir = MirLowerer.Lower(arena, sema, interner, target, !opts.NoRuntimeChecks, noCheckFileIds);
-        mir.KeepUserDeclarations = opts.OptLevel == 0 &&
-            (opts.EmitKind == "ll" || opts.EmitIrStdout || (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0));
+        MirModule mir = MirLowerer.Lower(arena, sema, interner, target, !opts.NoRuntimeChecks, noCheckFileIds, opts.CheckedArith);
+        mir.KeepUserDeclarations =
+            opts.EmitKind == "ll" || opts.EmitIrStdout || (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0);
         if (opts.RuntimeFromSourceActive) {
             mir.RuntimeSourceFiles = rtFileFlags;
             // Weak fallbacks lose to strong definitions inside the one module, and to the
@@ -505,6 +514,8 @@ public class CompilerPipeline {
             cgOpts.TargetTriple = target.Triple;
             cgOpts.TargetCpu = target.Cpu;
             cgOpts.TargetFeatures = target.Features;
+            cgOpts.CpuProfile = opts.CpuProfile;
+            cgOpts.FpContract = opts.FpContract;
             cgOpts.RelocPic = emitKind == "dll" || (!target.IsWindows && !target.IsWasm);
             cgOpts.EmbedSpecs = embedSpecs;
             cgOpts.EmbedFilters = embedFilters;
@@ -602,7 +613,7 @@ public class CompilerPipeline {
 
         if (!linkOk) {
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
-            diag.Error("K0001", linkErr, SourceSpan.Invalid());
+            diag.Error("K0001", "linking failed: " + linkErr, SourceSpan.Invalid());
             DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
@@ -854,10 +865,12 @@ public class CompilerPipeline {
         PipelineMetrics metrics,
         bool logVerbose,
         out bool loadedStdlibFiles,
-        out List<string> discoveredSearchRoots
+        out List<string> discoveredSearchRoots,
+        out bool missingNamespacesFound
     ) {
         loadedStdlibFiles = false;
         discoveredSearchRoots = new List<string>();
+        missingNamespacesFound = false;
         for (int i = 0; i < opts.SearchRoots.Count; i = i + 1) {
             string rawRoot = opts.SearchRoots[i];
             if (rawRoot != null && rawRoot.Length > 0 && !Directory.Exists(rawRoot)) {
@@ -897,6 +910,18 @@ public class CompilerPipeline {
         NamespaceIndex index = new NamespaceIndex();
         List<string> reachable = loader.CollectExactReachableFiles(entryFiles, searchRoots, index);
         metrics.IndexedFileCount = index.FileHeaders.Count;
+
+        string projRoot = (opts != null && opts.PackageProject != null && opts.PackageProject.Length > 0)
+            ? opts.PackageProject
+            : (entryFiles.Count > 0 ? PackageDiscovery.FindProjectRootForPath(entryFiles[0]) : "");
+        if (projRoot.Length > 0 && loader.MissingNamespaces.Count > 0) {
+            for (int m = 0; m < loader.MissingNamespaces.Count; m = m + 1) {
+                string mns = loader.MissingNamespaces[m];
+                Console.ErrorWriteLine("ZANPKG_MISSING namespace=" + mns.Replace(".", "/"));
+            }
+            missingNamespacesFound = true;
+            diag.Error("D0007", "unresolved imported namespace(s); see ZANPKG_MISSING diagnostics above", SourceSpan.Invalid());
+        }
         List<string> deduped = new List<string>();
         HashSet<string> seenFiles = new HashSet<string>();
 

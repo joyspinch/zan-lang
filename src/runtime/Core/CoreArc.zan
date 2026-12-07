@@ -743,6 +743,91 @@ public static class CoreArc {
     // the outermost release drains the queue iteratively, including work its destructors add.
     const int ArcDeferDepthLimit = 100;
 
+    [Export("zan_rt_release_dyn")]
+    [NoAlloc]
+    public static void RtReleaseDyn(nint obj) {
+        if (obj == (nint)0) return;
+        ulong hdr = Atomic.LoadAt<ulong>(obj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        uint tw = (uint)(hdr >> 32);
+        // Raw Stage0-style descriptor-pointer object (no ObjTwMark, not ArrayMagic, not string tag):
+        // bit 63 = ZAN_OBJ_STACK_FLAG; low 63 bits = pointer to void (*dtor)(void*).
+        if (hdr != CoreAbi.ArrayMagic && tw != CoreAbi.StrLitTagU32 &&
+            !CoreAbi.IsHeapStrTag(tw) && (tw & CoreAbi.ObjTwMark) == 0U) {
+            bool isStack = (long)hdr < 0L;
+            nint descPtr = (nint)(hdr & 0x7FFFFFFFFFFFFFFFUL);
+            if (descPtr == (nint)0) return;
+            nint dtorFn = NativeMemory.Read<nint>(descPtr);
+            if (dtorFn == (nint)0) return;
+            if (isStack) {
+                nint tlsp = CoreEh.ArcReleaseTls();
+                if (tlsp != (nint)0) {
+                    ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(tlsp);
+                    tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
+                    NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+                    if (tls.ArcReleaseDepth == 1) {
+                        DrainDeferred(ref tls);
+                    }
+                    tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
+                } else {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+                }
+                return;
+            }
+            ArcReleaseDynGuarded(obj, dtorFn);
+            return;
+        }
+        ArcRelease(obj);
+    }
+
+    [NoAlloc]
+    static void ArcReleaseDynGuarded(nint obj, nint dtorFn) {
+        nint tlsp = CoreEh.ArcReleaseTls();
+        if (tlsp == (nint)0) {
+            NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+            return;
+        }
+        ref CoreEhTls tls = ref NativeMemory.AsRef<CoreEhTls>(tlsp);
+        if (tls.ArcReleaseDepth >= ArcDeferDepthLimit) {
+            nint node = CoreMem.AllocRaw(16UL);
+            if (node != (nint)0) {
+                NativeMemory.Write<nint>(node, tls.ArcDeferHead);
+                // Bit 0 marks a raw descriptor-pointer object (finalize via descPtr without FreeRaw).
+                NativeMemory.Write<nint>(node + (nint)8, (nint)((ulong)obj | 1UL));
+                tls.ArcDeferHead = node;
+                return;
+            }
+        }
+        tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
+        NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+        if (tls.ArcReleaseDepth == 1) {
+            DrainDeferred(ref tls);
+        }
+        tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
+    }
+
+    [NoAlloc]
+    static void DrainDeferred(ref CoreEhTls tls) {
+        while (tls.ArcDeferHead != (nint)0) {
+            nint n = tls.ArcDeferHead;
+            tls.ArcDeferHead = NativeMemory.Read<nint>(n);
+            nint tagged = NativeMemory.Read<nint>(n + (nint)8);
+            CoreMem.FreeRaw(n);
+            if (((ulong)tagged & 1UL) != 0UL) {
+                nint rawObj = (nint)((ulong)tagged & ~1UL);
+                ulong h = Atomic.LoadAt<ulong>(rawObj + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+                nint dp = (nint)(h & 0x7FFFFFFFFFFFFFFFUL);
+                if (dp != (nint)0) {
+                    nint dfn = NativeMemory.Read<nint>(dp);
+                    if (dfn != (nint)0) {
+                        NativeMemory.InvokeVoidWithCC<nint>("c", dfn, rawObj);
+                    }
+                }
+            } else {
+                ArcFinalize(tagged);
+            }
+        }
+    }
+
     [NoAlloc]
     static void ArcReleaseGuarded(nint obj) {
         nint tlsp = CoreEh.ArcReleaseTls();
@@ -763,13 +848,7 @@ public static class CoreArc {
         tls.ArcReleaseDepth = tls.ArcReleaseDepth + 1;
         ArcFinalize(obj);
         if (tls.ArcReleaseDepth == 1) {
-            while (tls.ArcDeferHead != (nint)0) {
-                nint n = tls.ArcDeferHead;
-                tls.ArcDeferHead = NativeMemory.Read<nint>(n);
-                nint deferred = NativeMemory.Read<nint>(n + (nint)8);
-                CoreMem.FreeRaw(n);
-                ArcFinalize(deferred);
-            }
+            DrainDeferred(ref tls);
         }
         tls.ArcReleaseDepth = tls.ArcReleaseDepth - 1;
     }
