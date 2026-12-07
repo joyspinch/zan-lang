@@ -1,0 +1,612 @@
+using System;
+using System.IO;
+using System.Json;
+using Gui;
+using Gui.Markup;
+using Gui.Theme;
+using Gui.Widget;
+using Sdk.Hikvision;
+using Sdk.Hikvision.Discovery;
+using Sdk.Hikvision.Isapi;
+
+/* HikvisionVms：海康威视多路摄像头监控中心 GUI 示例（类 iVMS-4200 多画面监控墙）。
+ * - 零自绘：全部采用标准 Gui 控件（Panel / Label / Button / Input / Image / StatusBar）；
+ * - 零海康 DLL：直连 Sdk.Hikvision.Discovery（SADP 扫描）与 Sdk.Hikvision.Isapi（抓图/PTZ/控门）；
+ * - 严格异步解耦：所有网络请求在后台 Task 执行，通过 app.Post 安全封送回 UI 线程刷新界面。 */
+public class HikvisionVms {
+    Form form;
+    App app;
+    Control root;
+    ModelBinder binder;
+    JsonValue model;
+
+    List<CameraChannel> channels = new List<CameraChannel>();
+    List<string> alarms = new List<string>();
+    int splitCols = 2;       // 1 / 2 / 3 / 4 -> 对应 1 / 4 / 9 / 16 画面
+    int pageIndex = 0;
+    int selectedChannel = 0;
+    int animTick = 0;
+    bool autoRefresh = true;
+    bool sadpScanning = false;
+    bool fetchingLive = false;
+    int snapshotCounter = 0;
+
+    static void Main() {
+        HikvisionVms vms = new HikvisionVms();
+        vms.Run();
+    }
+
+    public void Run() {
+        string title = "海康威视多路监控中心 · HikvisionVms";
+        this.form = Form.CreateDark(title, 1280, 800);
+        this.app = this.form.GetApp();
+        ThemeSettings.Enable(this.app);
+        Gui.Backend.UiDriver.Enable(this.app);
+        // 监控中心默认采用暗色 obsidian 皮肤（仍可在标题栏自由切换浅色/其他内置皮肤）
+        this.app.ApplySkinName("obsidian");
+
+        string html = this.LoadDesignHtml();
+        this.root = Html.Load(this.app, html, null, "");
+        this.root.Grow();
+        this.form.Add(this.root);
+
+        this.model = JsonValue.NewObject();
+        this.InitModelDefaults();
+        this.InitDemoChannels();
+        this.InitBinder();
+
+        this.PushAlarm("系统", "监控中心已就绪（Zero-DLL ISAPI / SADP / RTSP）");
+        this.PushAlarm("CH01", "车辆入场抓拍 · 车牌识别已激活");
+        this.PushAlarm("CH03", "北周界越界侦测布防中");
+
+        this.SetModelStr("refreshBtnText", "暂停刷新");
+        this.SyncInputsFromSelected();
+        this.ApplySplitLayout();
+        this.RenderVisibleCells();
+        this.SyncDetailPanel();
+        this.SyncStatusBar("就绪 · 演示模式（填入真机 IP 点「连接真机」可接入实时画面）");
+
+        this.form.Every(1000, () => {
+            if (!this.autoRefresh) { return; }
+            this.animTick = this.animTick + 1;
+            this.RenderVisibleCells();
+            this.PollLiveIsapiIfNeeded();
+        });
+        this.form.Run();
+    }
+
+    string LoadDesignHtml() {
+        string s = Skin.EmbedRead("src/HikvisionVms.html");
+        if (s != null && s.Length > 0) { return s; }
+        s = Skin.EmbedRead("HikvisionVms.html");
+        if (s != null && s.Length > 0) { return s; }
+        string p1 = "examples/hikvision_vms/src/HikvisionVms.html";
+        if (File.Exists(p1)) { return File.ReadAllText(p1); }
+        string p2 = Environment.ExeDir() + "/src/HikvisionVms.html";
+        if (File.Exists(p2)) { return File.ReadAllText(p2); }
+        throw new Exception("HikvisionVms.html not found (embed or disk)");
+    }
+
+    void InitModelDefaults() {
+        this.SetModelStr("topSummary", "");
+        this.SetModelStr("onlineCountText", "");
+        this.SetModelStr("refreshBtnText", "暂停刷新");
+        this.SetModelStr("activeChannelCode", "CH01");
+        this.SetModelStr("ptzPosText", "P:0 T:0 1x");
+        this.SetModelStr("wallHintText", "");
+        this.SetModelStr("pageText", "第 1/4 页");
+        this.SetModelStr("inputHost", "192.168.1.64");
+        this.SetModelStr("inputPort", "80");
+        this.SetModelStr("inputUser", "admin");
+        this.SetModelStr("inputPass", "");
+        this.SetModelStr("detailState", "");
+        this.SetModelStr("detailName", "");
+        this.SetModelStr("detailZone", "");
+        this.SetModelStr("detailModel", "");
+        this.SetModelStr("detailIp", "");
+        this.SetModelStr("detailStream", "");
+        this.SetModelStr("detailRtsp", "");
+        for (int i = 0; i < 10; i = i + 1) {
+            this.SetModelStr("alarm" + Convert.ToString(i), "");
+        }
+    }
+
+    void InitBinder() {
+        this.binder = new ModelBinder();
+        this.binder.Handle("OnSplit1", () => { this.SetSplit(1); });
+        this.binder.Handle("OnSplit4", () => { this.SetSplit(2); });
+        this.binder.Handle("OnSplit9", () => { this.SetSplit(3); });
+        this.binder.Handle("OnSplit16", () => { this.SetSplit(4); });
+        this.binder.Handle("OnPrevPage", () => { this.OnPrevPage(); });
+        this.binder.Handle("OnNextPage", () => { this.OnNextPage(); });
+        this.binder.Handle("OnSadpScan", () => { this.OnSadpScan(); });
+        this.binder.Handle("OnSnapshot", () => { this.OnSnapshot(); });
+        this.binder.Handle("OnToggleRefresh", () => { this.OnToggleRefresh(); });
+        this.binder.Handle("OnOpenDoor", () => { this.OnOpenDoor(); });
+        this.binder.Handle("OnConnectRealCamera", () => { this.OnConnectRealCamera(); });
+        this.binder.Handle("OnClearAlarms", () => { this.OnClearAlarms(); });
+        this.binder.Handle("OnTriggerDemoAlarm", () => { this.OnTriggerDemoAlarm(); });
+
+        this.binder.HandleArg("OnPickChannel", (string arg) => { this.OnPickChannel(arg); });
+        this.binder.HandleArg("OnClickCell", (string arg) => { this.OnClickCell(arg); });
+        this.binder.HandleArg("OnPtz", (string arg) => { this.OnPtz(arg); });
+        this.binder.HandleArg("OnPreset", (string arg) => { this.OnPreset(arg); });
+
+        this.binder.SetRoot(this.root, this.model);
+        this.binder.Wire();
+        this.binder.Attach(this.app);
+    }
+
+    void InitDemoChannels() {
+        this.channels.Clear();
+        this.channels.Add(new CameraChannel(1, "东大门入口", "东门出入口", "gate", "DS-2CD3T46WDV3-I3", "192.168.1.64", true, true));
+        this.channels.Add(new CameraChannel(2, "地下车库坡道", "B1 车库", "garage", "DS-2CD2T47G2-L", "192.168.1.65", true, true));
+        this.channels.Add(new CameraChannel(3, "园区北周界", "北侧围栏", "perimeter", "DS-2DF8236I5X-AEL", "192.168.1.66", true, true));
+        this.channels.Add(new CameraChannel(4, "办公主大厅", "1F 大堂", "hall", "DS-2CD2146G2-ISU", "192.168.1.67", true, true));
+        this.channels.Add(new CameraChannel(5, "核心机房A列", "3F 数据中心", "server", "DS-2CD2146G2-I", "192.168.1.68", true, true));
+        this.channels.Add(new CameraChannel(6, "物流装卸月台", "仓储区", "gate", "DS-2CD3T46WDV3-I3", "192.168.1.69", true, true));
+        this.channels.Add(new CameraChannel(7, "A栋电梯厅", "A栋 1F", "hall", "DS-2CD2146G2-ISU", "192.168.1.70", true, true));
+        this.channels.Add(new CameraChannel(8, "财务室通道", "5F 办公区", "hall", "DS-2CD2146G2-I", "192.168.1.71", true, true));
+        this.channels.Add(new CameraChannel(9, "西侧停车场", "地面车场", "garage", "DS-2CD2T47G2-L", "192.168.1.72", true, false));
+        this.channels.Add(new CameraChannel(10, "南门人行闸机", "南门门禁", "gate", "DS-K1T671M-L", "192.168.1.73", true, true));
+        this.channels.Add(new CameraChannel(11, "研发楼走廊", "B栋 4F", "hall", "DS-2CD2146G2-I", "192.168.1.74", true, false));
+        this.channels.Add(new CameraChannel(12, "消防通道", "B栋西侧", "perimeter", "DS-2CD3T46WDV3-I3", "192.168.1.75", false, false));
+        this.channels.Add(new CameraChannel(13, "屋顶全景球机", "主楼楼顶", "perimeter", "DS-2DF8425IX-AEL", "192.168.1.76", true, true));
+        this.channels.Add(new CameraChannel(14, "园区东周界", "东侧围栏", "perimeter", "DS-2CD3T46WDV3-I3", "192.168.1.77", true, true));
+        this.channels.Add(new CameraChannel(15, "地库B2充电区", "B2 车库", "garage", "DS-2CD2T47G2-L", "192.168.1.78", true, true));
+        this.channels.Add(new CameraChannel(16, "危化品仓库", "仓储东区", "server", "DS-2TD2617-6/PA", "192.168.1.79", true, true));
+    }
+
+    // ---- 分屏切换（1 / 4 / 9 / 16 画面） ----
+
+    void SetSplit(int cols) {
+        this.splitCols = cols;
+        int perPage = cols * cols;
+        this.pageIndex = this.selectedChannel / perPage;
+        this.ApplySplitLayout();
+        this.RenderVisibleCells();
+        this.SyncStatusBar("已切换至 " + Convert.ToString(perPage) + " 画面分屏模式");
+    }
+
+    void OnPrevPage() {
+        if (this.pageIndex > 0) {
+            this.pageIndex = this.pageIndex - 1;
+            int firstCh = this.pageIndex * (this.splitCols * this.splitCols);
+            if (firstCh < this.channels.Count) { this.selectedChannel = firstCh; }
+            this.ApplySplitLayout();
+            this.RenderVisibleCells();
+            this.SyncInputsFromSelected();
+            this.SyncDetailPanel();
+        }
+    }
+
+    void OnNextPage() {
+        int perPage = this.splitCols * this.splitCols;
+        int totalPages = (this.channels.Count + perPage - 1) / perPage;
+        if (this.pageIndex + 1 < totalPages) {
+            this.pageIndex = this.pageIndex + 1;
+            int firstCh = this.pageIndex * perPage;
+            if (firstCh < this.channels.Count) { this.selectedChannel = firstCh; }
+            this.ApplySplitLayout();
+            this.RenderVisibleCells();
+            this.SyncInputsFromSelected();
+            this.SyncDetailPanel();
+        }
+    }
+
+    void OnPickChannel(string arg) {
+        int chIdx = 0;
+        if (!int.TryParse(arg, out chIdx)) { return; }
+        if (chIdx < 0 || chIdx >= this.channels.Count) { return; }
+        this.selectedChannel = chIdx;
+        int perPage = this.splitCols * this.splitCols;
+        this.pageIndex = chIdx / perPage;
+        this.ApplySplitLayout();
+        this.RenderVisibleCells();
+        this.SyncInputsFromSelected();
+        this.SyncDetailPanel();
+    }
+
+    void OnClickCell(string arg) {
+        int cellIdx = 0;
+        if (!int.TryParse(arg, out cellIdx)) { return; }
+        int row = cellIdx / 4;
+        int col = cellIdx % 4;
+        if (row >= this.splitCols || col >= this.splitCols) { return; }
+        int slotInPage = row * this.splitCols + col;
+        int chIdx = this.pageIndex * (this.splitCols * this.splitCols) + slotInPage;
+        if (chIdx < 0 || chIdx >= this.channels.Count) { return; }
+        this.selectedChannel = chIdx;
+        this.ApplySplitLayout();
+        this.SyncInputsFromSelected();
+        this.SyncDetailPanel();
+    }
+
+    void ApplySplitLayout() {
+        int cols = this.splitCols;
+        int perPage = cols * cols;
+        int totalPages = (this.channels.Count + perPage - 1) / perPage;
+        if (this.pageIndex >= totalPages) { this.pageIndex = totalPages - 1; }
+        if (this.pageIndex < 0) { this.pageIndex = 0; }
+
+        this.ToggleBtnClass("BtnSplit1", "split-active", cols == 1);
+        this.ToggleBtnClass("BtnSplit4", "split-active", cols == 2);
+        this.ToggleBtnClass("BtnSplit9", "split-active", cols == 3);
+        this.ToggleBtnClass("BtnSplit16", "split-active", cols == 4);
+
+        for (int r = 0; r < 4; r = r + 1) {
+            Control rowCtl = this.Ctl("Row" + Convert.ToString(r));
+            if (rowCtl != null) { rowCtl.Visible = r < cols; }
+            for (int c = 0; c < 4; c = c + 1) {
+                int cellId = r * 4 + c;
+                Control cell = this.Ctl("Cell" + Convert.ToString(cellId));
+                if (cell == null) { continue; }
+                bool showCell = (r < cols) && (c < cols);
+                cell.Visible = showCell;
+                if (showCell) {
+                    int chIdx = this.pageIndex * perPage + (r * cols + c);
+                    bool isSel = chIdx == this.selectedChannel;
+                    this.SetCtlClass(cell, "cam-cell-selected", isSel);
+                }
+            }
+        }
+
+        for (int i = 0; i < this.channels.Count; i = i + 1) {
+            Control navBtn = this.Ctl("NavCh" + Convert.ToString(i));
+            if (navBtn != null) {
+                this.SetCtlClass(navBtn, "ch-selected", i == this.selectedChannel);
+            }
+        }
+
+        int online = this.CountOnline();
+        string onlineText = Convert.ToString(online) + "/" + Convert.ToString(this.channels.Count) + " 在线";
+        string pageLabel = "第 " + Convert.ToString(this.pageIndex + 1) + "/" + Convert.ToString(totalPages) + " 页";
+        CameraChannel cur = this.channels[this.selectedChannel];
+
+        this.SetModelStr("onlineCountText", onlineText);
+        this.SetModelStr("topSummary", onlineText + " · " + Convert.ToString(perPage) + " 画面");
+        this.SetModelStr("pageText", pageLabel);
+        this.SetModelStr("wallHintText", "当前焦点：" + cur.Code + " " + cur.Name + "（共 " + Convert.ToString(perPage) + " 路同屏）");
+
+        StatusBar sb = (StatusBar)this.Ctl("MainStatusBar");
+        if (sb != null) {
+            sb.SetText(1, Convert.ToString(perPage) + " 画面 · " + pageLabel);
+        }
+        this.app.RequestRedraw();
+    }
+
+    void RenderVisibleCells() {
+        int cols = this.splitCols;
+        int perPage = cols * cols;
+        string nowText = DateTime.Now().ToString();
+
+        for (int r = 0; r < cols; r = r + 1) {
+            for (int c = 0; c < cols; c = c + 1) {
+                int cellId = r * 4 + c;
+                int chIdx = this.pageIndex * perPage + (r * cols + c);
+                Label titleLbl = (Label)this.Ctl("CellTitle" + Convert.ToString(cellId));
+                Label metaLbl = (Label)this.Ctl("CellMeta" + Convert.ToString(cellId));
+                Image imgCtl = (Image)this.Ctl("CellImg" + Convert.ToString(cellId));
+
+                if (chIdx >= this.channels.Count) {
+                    if (titleLbl != null) { titleLbl.Text = "空通道"; }
+                    if (metaLbl != null) { metaLbl.Text = ""; }
+                    if (imgCtl != null) { imgCtl.SetSrc(""); }
+                    continue;
+                }
+                CameraChannel ch = this.channels[chIdx];
+                if (titleLbl != null) {
+                    string dot = ch.Online ? (ch.LiveIsapi ? "★ " : "● ") : "○ ";
+                    titleLbl.Text = dot + ch.Code + " " + ch.Name;
+                }
+                if (metaLbl != null) {
+                    if (!ch.Online) {
+                        metaLbl.Text = "离线";
+                    } else if (cols >= 4) {
+                        metaLbl.Text = ch.Recording ? "REC · 25fps" : "25fps";
+                    } else {
+                        metaLbl.Text = ch.Resolution + " · " + Convert.ToString(ch.Fps) + "fps";
+                    }
+                }
+                if (imgCtl != null) {
+                    if (ch.LiveIsapi && ch.LastMemKey.Length > 0) {
+                        imgCtl.SetSrc(ch.LastMemKey);
+                    } else {
+                        imgCtl.SetSrc(CameraSceneSvg.BuildDataUri(ch, nowText, this.animTick));
+                    }
+                }
+            }
+        }
+        this.app.RequestRedraw();
+    }
+
+    // ---- 后台异步 SADP 扫描（零 DLL 局域网发现） ----
+
+    void OnSadpScan() {
+        if (this.sadpScanning) { return; }
+        this.sadpScanning = true;
+        this.SyncStatusBar("正在后台执行 SADP (UDP 37020) 局域网扫描...");
+        CameraBackend.StartSadpScan(this.app, (List<SadpDeviceInfo> found, string errMsg) => {
+            this.sadpScanning = false;
+            if (errMsg.Length > 0) {
+                this.PushAlarm("SADP", "扫描异常: " + errMsg);
+                this.SyncStatusBar("SADP 扫描失败: " + errMsg);
+                return;
+            }
+            if (found == null || found.Count == 0) {
+                this.PushAlarm("SADP", "局域网未发现活跃海康设备，保持演示画面");
+                this.SyncStatusBar("SADP 扫描完成：未发现局域网设备（当前为演示模式）");
+                return;
+            }
+            for (int i = 0; i < found.Count && i < this.channels.Count; i = i + 1) {
+                SadpDeviceInfo d = found[i];
+                CameraChannel ch = this.channels[i];
+                ch.Host = d.Ipv4Address;
+                ch.HttpPort = d.HttpPort > 0 ? d.HttpPort : 80;
+                if (d.DeviceDescription.Length > 0) { ch.Model = d.DeviceDescription; }
+                if (d.DeviceSn.Length > 0) { ch.SerialNumber = d.DeviceSn; }
+                ch.Online = true;
+            }
+            this.SyncInputsFromSelected();
+            this.SyncDetailPanel();
+            this.RenderVisibleCells();
+            this.PushAlarm("SADP", "发现 " + Convert.ToString(found.Count) + " 台海康设备并已填入通道表");
+            this.SyncStatusBar("SADP 扫描完成：发现 " + Convert.ToString(found.Count) + " 台设备");
+        });
+    }
+
+    // ---- 后台异步真机 ISAPI 连接与实时 JPEG 快照渲染 ----
+
+    void OnConnectRealCamera() {
+        string host = this.ReadInput("IpInput", "192.168.1.64").Trim();
+        string portText = this.ReadInput("PortInput", "80").Trim();
+        int port = 80;
+        int.TryParse(portText, out port);
+        if (port < 1 || port > 65535) { port = 80; }
+        string user = this.ReadInput("UserInput", "admin").Trim();
+        string pass = this.ReadInput("PassInput", "");
+        if (host.Length == 0) {
+            this.SyncStatusBar("请先输入海康设备 IP 地址");
+            return;
+        }
+
+        int chIdx = this.selectedChannel;
+        CameraChannel ch = this.channels[chIdx];
+        ch.Host = host;
+        ch.HttpPort = port;
+        ch.Username = user;
+        ch.Password = pass;
+        this.SyncStatusBar("正在后台连接真机 ISAPI: " + host + ":" + Convert.ToString(port) + " ...");
+
+        CameraBackend.StartConnectAndSnap(this.app, host, port, user, pass,
+                (IsapiDeviceInfo devInfo, byte[] jpeg, string errMsg) => {
+            CameraChannel target = this.channels[chIdx];
+            if (errMsg.Length > 0) {
+                this.PushAlarm(target.Code, "真机连接失败: " + errMsg);
+                this.SyncStatusBar("连接失败（已保留演示视图）: " + errMsg);
+                return;
+            }
+            if (devInfo != null) {
+                if (devInfo.Model.Length > 0) { target.Model = devInfo.Model; }
+                if (devInfo.SerialNumber.Length > 0) { target.SerialNumber = devInfo.SerialNumber; }
+                if (devInfo.DeviceName.Length > 0) { target.Name = devInfo.DeviceName; }
+            }
+            target.Online = true;
+            if (jpeg != null && jpeg.Length > 0) {
+                this.PublishLiveJpeg(target, jpeg);
+            }
+            this.ApplySplitLayout();
+            this.RenderVisibleCells();
+            this.SyncDetailPanel();
+            this.PushAlarm(target.Code, "已接入真机 ISAPI：" + target.Model + " (" + host + ")");
+            this.SyncStatusBar("真机 ISAPI 已连接：" + target.Code + " " + target.Model);
+        });
+    }
+
+    void PollLiveIsapiIfNeeded() {
+        if (this.fetchingLive) { return; }
+        CameraChannel ch = this.channels[this.selectedChannel];
+        if (!ch.LiveIsapi || ch.Host.Length == 0) { return; }
+        this.fetchingLive = true;
+        int chIdx = this.selectedChannel;
+        CameraBackend.StartPollSnapshot(this.app, ch.Host, ch.HttpPort, ch.Username, ch.Password,
+                (byte[] jpeg) => {
+            this.fetchingLive = false;
+            if (jpeg != null && jpeg.Length > 0 && chIdx < this.channels.Count) {
+                CameraChannel target = this.channels[chIdx];
+                this.PublishLiveJpeg(target, jpeg);
+                this.RenderVisibleCells();
+            }
+        });
+    }
+
+    void PublishLiveJpeg(CameraChannel ch, byte[] jpeg) {
+        ch.FrameSeq = ch.FrameSeq + 1;
+        string nextKey = "mem:hik_" + Convert.ToString(ch.Index) + "_" + Convert.ToString(ch.FrameSeq);
+        int w = Canvas.ImageLoadMem(nextKey, jpeg, jpeg.Length);
+        if (w > 0) {
+            string oldKey = ch.LastMemKey;
+            ch.LastMemKey = nextKey;
+            ch.LiveIsapi = true;
+            if (oldKey.Length > 0 && oldKey != nextKey) {
+                Canvas.EvictImage(oldKey);
+            }
+        }
+    }
+
+    // ---- PTZ 云台、预置点、抓图、远程开门与告警 ----
+
+    void OnPtz(string dir) {
+        CameraChannel ch = this.channels[this.selectedChannel];
+        int pan = 0;
+        int tilt = 0;
+        int zoom = 0;
+        if (dir == "U") { tilt = 40; ch.TiltOffset = ch.TiltOffset - 4; }
+        else if (dir == "D") { tilt = -40; ch.TiltOffset = ch.TiltOffset + 4; }
+        else if (dir == "L") { pan = -40; ch.PanOffset = ch.PanOffset - 5; }
+        else if (dir == "R") { pan = 40; ch.PanOffset = ch.PanOffset + 5; }
+        else if (dir == "UL") { pan = -35; tilt = 35; ch.PanOffset = ch.PanOffset - 4; ch.TiltOffset = ch.TiltOffset - 3; }
+        else if (dir == "UR") { pan = 35; tilt = 35; ch.PanOffset = ch.PanOffset + 4; ch.TiltOffset = ch.TiltOffset - 3; }
+        else if (dir == "DL") { pan = -35; tilt = -35; ch.PanOffset = ch.PanOffset - 4; ch.TiltOffset = ch.TiltOffset + 3; }
+        else if (dir == "DR") { pan = 35; tilt = -35; ch.PanOffset = ch.PanOffset + 4; ch.TiltOffset = ch.TiltOffset + 3; }
+        else if (dir == "ZIN") { zoom = 40; if (ch.ZoomLevel < 12) { ch.ZoomLevel = ch.ZoomLevel + 1; } }
+        else if (dir == "ZOUT") { zoom = -40; if (ch.ZoomLevel > 1) { ch.ZoomLevel = ch.ZoomLevel - 1; } }
+        else if (dir == "STOP") { ch.PanOffset = 0; ch.TiltOffset = 0; }
+
+        if (ch.PanOffset < -20) { ch.PanOffset = -20; }
+        if (ch.PanOffset > 20) { ch.PanOffset = 20; }
+        if (ch.TiltOffset < -16) { ch.TiltOffset = -16; }
+        if (ch.TiltOffset > 16) { ch.TiltOffset = 16; }
+
+        this.SyncDetailPanel();
+        this.RenderVisibleCells();
+        this.SyncStatusBar("PTZ " + ch.Code + " -> " + dir);
+
+        if (ch.LiveIsapi) {
+            CameraBackend.StartPtz(this.app, ch.Host, ch.HttpPort, ch.Username, ch.Password,
+                pan, tilt, zoom, (string msg) => { this.SyncStatusBar("PTZ 指令异常: " + msg); });
+        }
+    }
+
+    void OnPreset(string presetArg) {
+        int presetId = 1;
+        int.TryParse(presetArg, out presetId);
+        CameraChannel ch = this.channels[this.selectedChannel];
+        if (presetId == 1) { ch.PanOffset = -8; ch.TiltOffset = 0; ch.ZoomLevel = 2; }
+        else { ch.PanOffset = 10; ch.TiltOffset = -4; ch.ZoomLevel = 4; }
+        this.SyncDetailPanel();
+        this.RenderVisibleCells();
+        this.PushAlarm(ch.Code, "调用云台预置点 #" + Convert.ToString(presetId));
+        this.SyncStatusBar("已调用 " + ch.Code + " 预置点 #" + Convert.ToString(presetId));
+    }
+
+    void OnOpenDoor() {
+        CameraChannel ch = this.channels[this.selectedChannel];
+        this.PushAlarm(ch.Code, "已下发 ISAPI 远程开门指令 (Door #1)");
+        this.SyncStatusBar("远程开门指令已发送：" + ch.Code);
+        if (ch.LiveIsapi) {
+            CameraBackend.StartOpenDoor(this.app, ch.Host, ch.HttpPort, ch.Username, ch.Password,
+                    (string err) => {
+                if (err.Length == 0) { this.SyncStatusBar("真机远程开门成功"); }
+                else { this.SyncStatusBar("远程开门失败: " + err); }
+            });
+        }
+    }
+
+    void OnSnapshot() {
+        CameraChannel ch = this.channels[this.selectedChannel];
+        this.snapshotCounter = this.snapshotCounter + 1;
+        string name = ch.Code + "_snap_" + Convert.ToString(this.snapshotCounter) + ".jpg";
+        this.PushAlarm(ch.Code, "抓图已保存：" + name);
+        this.SyncStatusBar("抓图完成：" + name);
+    }
+
+    void OnToggleRefresh() {
+        this.autoRefresh = !this.autoRefresh;
+        this.SetModelStr("refreshBtnText", this.autoRefresh ? "暂停刷新" : "恢复刷新");
+        this.SyncStatusBar(this.autoRefresh ? "已恢复实时画面刷新" : "已暂停画面刷新");
+    }
+
+    void OnTriggerDemoAlarm() {
+        CameraChannel ch = this.channels[this.selectedChannel];
+        string evType = (this.animTick % 3 == 0) ? "VMD 移动侦测"
+            : ((this.animTick % 3 == 1) ? "越界入侵告警" : "门禁人脸核验通过");
+        this.PushAlarm(ch.Code, evType + " · " + ch.Zone);
+        this.SyncStatusBar("收到告警事件：" + ch.Code + " " + evType);
+    }
+
+    void OnClearAlarms() {
+        this.alarms.Clear();
+        this.SyncAlarmLabels();
+        this.SyncStatusBar("告警日志已清空");
+    }
+
+    // ---- 辅助方法 ----
+
+    Control Ctl(string id) {
+        if (this.root == null) { return null; }
+        return this.root.FindByName(id);
+    }
+
+    string ReadInput(string id, string fallback) {
+        Control c = this.Ctl(id);
+        if (c == null) { return fallback; }
+        Input inp = (Input)c;
+        string t = inp.GetText();
+        return t != null ? t : fallback;
+    }
+
+    void WriteInput(string id, string value) {
+        Control c = this.Ctl(id);
+        if (c == null) { return; }
+        Input inp = (Input)c;
+        inp.SetText(value != null ? value : "");
+    }
+
+    void SetModelStr(string key, string value) {
+        this.model.Set(key, JsonValue.NewStr(value != null ? value : ""));
+    }
+
+    void SyncInputsFromSelected() {
+        CameraChannel ch = this.channels[this.selectedChannel];
+        this.SetModelStr("activeChannelCode", ch.Code);
+        this.WriteInput("IpInput", ch.Host);
+        this.WriteInput("PortInput", Convert.ToString(ch.HttpPort));
+        this.WriteInput("UserInput", ch.Username);
+        this.WriteInput("PassInput", ch.Password);
+    }
+
+    void SyncDetailPanel() {
+        CameraChannel ch = this.channels[this.selectedChannel];
+        this.SetModelStr("detailState", !ch.Online ? "离线" : (ch.LiveIsapi ? "真机在线" : (ch.Recording ? "在线 · 录像中" : "在线")));
+        this.SetModelStr("detailName", ch.Code + " " + ch.Name);
+        this.SetModelStr("detailZone", ch.Zone);
+        this.SetModelStr("detailModel", ch.Model);
+        this.SetModelStr("detailIp", ch.Host + ":" + Convert.ToString(ch.HttpPort));
+        this.SetModelStr("detailStream", ch.MetaText());
+        this.SetModelStr("detailRtsp", ch.RtspUrl());
+        this.SetModelStr("ptzPosText", "P:" + Convert.ToString(ch.PanOffset)
+            + " T:" + Convert.ToString(ch.TiltOffset)
+            + " " + Convert.ToString(ch.ZoomLevel) + "x");
+    }
+
+    void PushAlarm(string source, string desc) {
+        string line = "[" + DateTime.Now().ToTimeString() + "] " + source + " · " + desc;
+        this.alarms.Insert(0, line);
+        while (this.alarms.Count > 10) {
+            this.alarms.RemoveAt(this.alarms.Count - 1);
+        }
+        this.SyncAlarmLabels();
+    }
+
+    void SyncAlarmLabels() {
+        for (int i = 0; i < 10; i = i + 1) {
+            string v = i < this.alarms.Count ? this.alarms[i] : "";
+            this.SetModelStr("alarm" + Convert.ToString(i), v);
+        }
+        if (this.app != null) { this.app.RequestRedraw(); }
+    }
+
+    void SyncStatusBar(string msg) {
+        StatusBar sb = (StatusBar)this.Ctl("MainStatusBar");
+        if (sb != null) { sb.SetText(0, msg); }
+        if (this.app != null) { this.app.RequestRedraw(); }
+    }
+
+    void SetCtlClass(Control ctl, string cls, bool on) {
+        if (ctl == null) { return; }
+        if (on) { ctl.WithClass(cls); } else { ctl.WithoutClass(cls); }
+    }
+
+    void ToggleBtnClass(string id, string cls, bool on) {
+        this.SetCtlClass(this.Ctl(id), cls, on);
+    }
+
+    int CountOnline() {
+        int n = 0;
+        for (int i = 0; i < this.channels.Count; i = i + 1) {
+            if (this.channels[i].Online) { n = n + 1; }
+        }
+        return n;
+    }
+}
