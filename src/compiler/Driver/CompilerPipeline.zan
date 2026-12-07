@@ -83,7 +83,8 @@ public class CompilerPipeline {
 
         // 1. Expand inputs & run exact-namespace Rule 18 ModuleLoader pruning.
         long phaseStart = Stopwatch.GetTimestamp();
-        List<string> entryFiles = CompilerPipeline.ExpandInputFiles(opts, diag);
+        Dictionary<string, string> displayPaths = new Dictionary<string, string>();
+        List<string> entryFiles = CompilerPipeline.ExpandInputFiles(opts, diag, displayPaths);
         metrics.InputFileCount = entryFiles.Count;
         if (diag.HasErrors()) {
             metrics.ModuleLoadMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
@@ -140,8 +141,13 @@ public class CompilerPipeline {
                 diag.Error("D0001", "input file not found: " + path, SourceSpan.Invalid());
                 continue;
             }
-            string text = File.ReadAllText(path);
-            int fileId = sourceMap.AddFile(path, text);
+            string text = CompilerPipeline.SanitizeUtf8(File.ReadAllText(path));
+            string dispPath = path;
+            string rawDisp = "";
+            if (displayPaths.TryGetValue(CompilerPipeline.CanonicalPathKey(path), out rawDisp) && rawDisp.Length > 0) {
+                dispPath = rawDisp;
+            }
+            int fileId = sourceMap.AddFile(path, dispPath, text);
             Lexer lexer = new Lexer(fileId, text, interner, diag, target);
             if (opts.Defines != null) {
                 for (int d = 0; d < opts.Defines.Count; d = d + 1) {
@@ -606,7 +612,11 @@ public class CompilerPipeline {
             target.Os != TargetOs.IOS && RuntimeLocator.FindRuntimeObjOverride("").Length == 0;
     }
 
-    private static List<string> ExpandInputFiles(CompileOptions opts, DiagEngine diag) {
+    private static List<string> ExpandInputFiles(
+        CompileOptions opts,
+        DiagEngine diag,
+        Dictionary<string, string> displayPaths
+    ) {
         List<string> result = new List<string>();
         HashSet<string> seen = new HashSet<string>();
         if (opts == null) { return result; }
@@ -616,8 +626,10 @@ public class CompilerPipeline {
                 diag.Error("D0001", "entry file not found: " + opts.EntryFile, SourceSpan.Invalid());
             } else {
                 string canonEntry = CompilerPipeline.NormalizeCanonicalPath(opts.EntryFile);
-                if (seen.Add(CompilerPipeline.CanonicalPathKey(canonEntry))) {
+                string entryKey = CompilerPipeline.CanonicalPathKey(canonEntry);
+                if (seen.Add(entryKey)) {
                     result.Add(canonEntry);
+                    displayPaths[entryKey] = opts.EntryFile;
                 }
             }
         }
@@ -628,6 +640,7 @@ public class CompilerPipeline {
         for (int i = 0; i < rawInputs.Count; i = i + 1) {
             string raw = rawInputs[i];
             if (raw == null || raw.Length == 0) { continue; }
+            if (raw.EndsWith(".zcomp")) { continue; }
 
             if (Directory.Exists(raw)) {
                 string cleanDir = CompilerPipeline.TrimTrailingSlash(CompilerPipeline.NormalizeCanonicalPath(raw));
@@ -691,12 +704,73 @@ public class CompilerPipeline {
             }
 
             string canonFile = CompilerPipeline.NormalizeCanonicalPath(raw);
-            if (seen.Add(CompilerPipeline.CanonicalPathKey(canonFile))) {
+            string fileKey = CompilerPipeline.CanonicalPathKey(canonFile);
+            if (seen.Add(fileKey)) {
                 result.Add(canonFile);
+                displayPaths[fileKey] = raw;
             }
         }
 
         return result;
+    }
+
+    private static string SanitizeUtf8(string raw) {
+        if (raw == null || raw.Length == 0) { return ""; }
+        int n = raw.Length;
+        bool clean = true;
+        int i = 0;
+        while (i < n) {
+            int b0 = raw[i] & 255;
+            if (b0 < 128) {
+                i = i + 1;
+            } else if (b0 >= 194 && b0 <= 223) {
+                if (i + 1 < n && ((raw[i + 1] & 192) == 128)) { i = i + 2; } else { clean = false; break; }
+            } else if (b0 >= 224 && b0 <= 239) {
+                if (i + 2 < n && ((raw[i + 1] & 192) == 128) && ((raw[i + 2] & 192) == 128)) {
+                    int b1 = raw[i + 1] & 255;
+                    if ((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160)) { clean = false; break; }
+                    i = i + 3;
+                } else { clean = false; break; }
+            } else if (b0 >= 240 && b0 <= 244) {
+                if (i + 3 < n && ((raw[i + 1] & 192) == 128) && ((raw[i + 2] & 192) == 128) && ((raw[i + 3] & 192) == 128)) {
+                    int b1 = raw[i + 1] & 255;
+                    if ((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144)) { clean = false; break; }
+                    i = i + 4;
+                } else { clean = false; break; }
+            } else {
+                clean = false;
+                break;
+            }
+        }
+        if (clean) { return raw; }
+        StringBuilder sb = new StringBuilder();
+        int runStart = 0;
+        i = 0;
+        while (i < n) {
+            int b0 = raw[i] & 255;
+            int step = 0;
+            if (b0 < 128) {
+                step = 1;
+            } else if (b0 >= 194 && b0 <= 223 && i + 1 < n && ((raw[i + 1] & 192) == 128)) {
+                step = 2;
+            } else if (b0 >= 224 && b0 <= 239 && i + 2 < n && ((raw[i + 1] & 192) == 128) && ((raw[i + 2] & 192) == 128)) {
+                int b1 = raw[i + 1] & 255;
+                if (!((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160))) { step = 3; }
+            } else if (b0 >= 240 && b0 <= 244 && i + 3 < n && ((raw[i + 1] & 192) == 128) && ((raw[i + 2] & 192) == 128) && ((raw[i + 3] & 192) == 128)) {
+                int b1 = raw[i + 1] & 255;
+                if (!((b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144))) { step = 4; }
+            }
+            if (step > 0) {
+                i = i + step;
+            } else {
+                if (i > runStart) { sb.Append(raw.Substring(runStart, i - runStart)); }
+                sb.Append("\uFFFD");
+                i = i + 1;
+                runStart = i;
+            }
+        }
+        if (runStart < n) { sb.Append(raw.Substring(runStart, n - runStart)); }
+        return sb.ToString();
     }
 
     private static void CollectProjectZanFiles(string dir, List<string> outFiles) {

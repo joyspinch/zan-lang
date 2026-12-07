@@ -9902,7 +9902,7 @@ if(Python3_Interpreter_FOUND)
 
   add_test(NAME tool_zanc_diagnostics_jsonl
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/run_zanc_diagnostics.py
-      $<TARGET_FILE:zanc>)
+      ${_zanc2_tool_compiler})
   set_tests_properties(tool_zanc_diagnostics_jsonl PROPERTIES TIMEOUT 120)
 
   add_test(NAME tool_zanc_semantic_refs
