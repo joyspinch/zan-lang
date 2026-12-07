@@ -2319,7 +2319,7 @@ set_tests_properties(diag_json_class_cycle PROPERTIES TIMEOUT 180)
 # 文档取注释块第一句、属性访问器不重复、方法类型参数与基类型保留。
 add_test(NAME summary_surface
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/summary/summary_surface.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/summary/summary_surface.out
     -P ${CMAKE_SOURCE_DIR}/tests/run_summary.cmake)
@@ -9714,7 +9714,7 @@ if(Python3_Interpreter_FOUND)
   # S2（docs/ZAN_STANDARD.md §1）：zanc --query——分配、捕获、可能抛出、能力、调用者。
   add_test(NAME query_symbol_facts
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_query.py
-      --zanc $<TARGET_FILE:zanc> --root ${CMAKE_SOURCE_DIR})
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR})
   set_tests_properties(query_symbol_facts PROPERTIES TIMEOUT 300)
   # docs/BUILD_CACHE.md 阶段 1：LLVM 后端记忆化——重复构建两表命中且产物逐字节相同，
   # 关闭开关/改源码/改 -O/坏条目/切分代码生成都不返回陈旧目标码。
@@ -9733,7 +9733,7 @@ if(Python3_Interpreter_FOUND)
   # 编译期报在属性值上（E2112/E2113/E2114）并给补丁；应用后通过，--embed 的标记同样配对。
   add_test(NAME markup_check_compile
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_markup_check.py
-      --zanc $<TARGET_FILE:zanc> --root ${CMAKE_SOURCE_DIR}
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/markup-check)
   set_tests_properties(markup_check_compile PROPERTIES TIMEOUT 600)
   # P2 验收（ZAN_STANDARD §8）：从 GUI 模板生成工程后通过 zan-check

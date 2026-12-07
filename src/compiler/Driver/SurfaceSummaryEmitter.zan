@@ -1,0 +1,1245 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// S4 (--summary) and S2 (--query &lt;symbol&gt;) analyzer and emitters:
+/// computes program-wide call graph (with interface/override dispatch),
+/// catch-aware escaping exceptions, capabilities, allocations, and lambda captures.
+/// </summary>
+public class SurfaceSummaryEmitter {
+    private AstArena arena;
+    private StringInterner interner;
+    private SemaResult sema;
+    private SourceMap sourceMap;
+    private int explicitFileCount;
+
+    // Indexed method table across the whole loaded program.
+    private List<int> mSymIds;
+    private List<int> mDeclIds;
+    private List<int> mOwnerSymIds;
+    private List<int> mOwnerDeclIds;
+    private List<string> mLabels;
+    private List<string> mOwnerNames;
+    private List<string> mMethodNames;
+    private List<string> mOwnerNs;
+    private List<bool> mIsStdlib;
+    private List<int> mCapKind; // -1 none, 0..5 Net/File/Process/Registry/Clipboard/Native
+    private Dictionary<int, int> symToMethodIdx;
+    private Dictionary<int, int> declToMethodIdx;
+
+    // Direct calls & method-group value refs per method index.
+    private List<List<int>> mCalls;
+    private List<List<int>> mCallLines;
+    private List<List<int>> mValRefs;
+    // Direct throws per method index (uncaught at method body level).
+    private List<List<string>> mDirectThrowNames;
+    private List<List<int>> mDirectThrowLines;
+    private List<List<bool>> mDirectThrowCaught;
+    // Try-catch guarded call edges: for each call edge, list of caught base type names ("" = catch-all).
+    private List<List<List<string>>> mCallCaughtTypes;
+    private List<bool> mRethrowsInCatch;
+    private List<List<string>> mInCatchThrowNames;
+
+    // Converged escaping exceptions per method: exType -> via chain.
+    private List<Dictionary<string, string>> mEscapes;
+    private List<List<string>> mEscapeKeys;
+    // Converged capabilities per method: capIdx -> via chain.
+    private List<Dictionary<int, string>> mCaps;
+    private List<List<int>> mCapKeys;
+
+    public SurfaceSummaryEmitter(
+        AstArena arena,
+        StringInterner interner,
+        SemaResult sema,
+        SourceMap sourceMap,
+        int explicitFileCount
+    ) {
+        this.arena = arena;
+        this.interner = interner;
+        this.sema = sema;
+        this.sourceMap = sourceMap;
+        this.explicitFileCount = explicitFileCount;
+        this.mSymIds = new List<int>();
+        this.mDeclIds = new List<int>();
+        this.mOwnerSymIds = new List<int>();
+        this.mOwnerDeclIds = new List<int>();
+        this.mLabels = new List<string>();
+        this.mOwnerNames = new List<string>();
+        this.mMethodNames = new List<string>();
+        this.mOwnerNs = new List<string>();
+        this.mIsStdlib = new List<bool>();
+        this.mCapKind = new List<int>();
+        this.symToMethodIdx = new Dictionary<int, int>();
+        this.declToMethodIdx = new Dictionary<int, int>();
+        this.mCalls = new List<List<int>>();
+        this.mCallLines = new List<List<int>>();
+        this.mValRefs = new List<List<int>>();
+        this.mDirectThrowNames = new List<List<string>>();
+        this.mDirectThrowLines = new List<List<int>>();
+        this.mDirectThrowCaught = new List<List<bool>>();
+        this.mCallCaughtTypes = new List<List<List<string>>>();
+        this.mRethrowsInCatch = new List<bool>();
+        this.mInCatchThrowNames = new List<List<string>>();
+        this.mEscapes = new List<Dictionary<string, string>>();
+        this.mEscapeKeys = new List<List<string>>();
+        this.mCaps = new List<Dictionary<int, string>>();
+        this.mCapKeys = new List<List<int>>();
+    }
+
+    public static void EmitSummary(
+        AstArena arena,
+        StringInterner interner,
+        SemaResult sema,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        int explicitFileCount
+    ) {
+        SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
+        em.AnalyzeProgram(unitRoots);
+        em.PrintSummary(unitRoots);
+    }
+
+    public static bool RunQuery(
+        AstArena arena,
+        StringInterner interner,
+        SemaResult sema,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        int explicitFileCount,
+        string queryName
+    ) {
+        SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
+        em.AnalyzeProgram(unitRoots);
+        return em.PrintQuery(queryName);
+    }
+
+    private static string CapName(int cap) {
+        switch (cap) {
+            case 0: return "Net";
+            case 1: return "File";
+            case 2: return "Process";
+            case 3: return "Registry";
+            case 4: return "Clipboard";
+            case 5: return "Native";
+            default: return "";
+        }
+    }
+
+    private void AnalyzeProgram(List<int> unitRoots) {
+        if (this.sema == null || this.sema.Symbols == null) { return; }
+        int symCount = this.sema.Symbols.SymbolCount();
+
+        // 1. Collect every method & constructor across all loaded types.
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid()) { continue; }
+            if (s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor) { continue; }
+            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+            if (s.ParentSymId <= 0) { continue; }
+            Symbol owner = this.sema.Symbols.GetSymbol(s.ParentSymId);
+            if (!owner.IsValid()) { continue; }
+            if (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct && owner.Kind != SymbolKind.Interface) { continue; }
+
+            int idx = this.mSymIds.Count;
+            string oName = owner.NameId > 0 ? this.interner.Get(owner.NameId) : "?";
+            string mName = s.Kind == SymbolKind.Ctor ? oName : (s.NameId > 0 ? this.interner.Get(s.NameId) : "?");
+            string oNs = this.GetOwnerNamespace(s.ParentSymId);
+            SourceSpan ownerSpan = (owner.AstNodeId >= 0 && owner.AstNodeId < this.arena.NodeCount())
+                ? this.arena.GetNode(owner.AstNodeId).Span
+                : SourceSpan.Invalid();
+            bool isStd = this.IsStdlibSpan(ownerSpan);
+            string label = this.FormatMethodLabel(oName, mName, s.AstNodeId);
+
+            this.mSymIds.Add(sid);
+            this.mDeclIds.Add(s.AstNodeId);
+            this.mOwnerSymIds.Add(s.ParentSymId);
+            this.mOwnerDeclIds.Add(owner.AstNodeId);
+            this.mLabels.Add(label);
+            this.mOwnerNames.Add(oName);
+            this.mMethodNames.Add(mName);
+            this.mOwnerNs.Add(oNs);
+            this.mIsStdlib.Add(isStd);
+            this.mCapKind.Add(this.DetectCapability(s.AstNodeId, oName, oNs, isStd));
+            this.symToMethodIdx[sid] = idx;
+            this.declToMethodIdx[s.AstNodeId] = idx;
+
+            this.mCalls.Add(new List<int>());
+            this.mCallLines.Add(new List<int>());
+            this.mValRefs.Add(new List<int>());
+            this.mDirectThrowNames.Add(new List<string>());
+            this.mDirectThrowLines.Add(new List<int>());
+            this.mDirectThrowCaught.Add(new List<bool>());
+            this.mCallCaughtTypes.Add(new List<List<string>>());
+            this.mRethrowsInCatch.Add(false);
+            this.mInCatchThrowNames.Add(new List<string>());
+            this.mEscapes.Add(new Dictionary<string, string>());
+            this.mEscapeKeys.Add(new List<string>());
+            this.mCaps.Add(new Dictionary<int, string>());
+            this.mCapKeys.Add(new List<int>());
+        }
+
+        // Build virtual/interface dispatch map: baseMethodIdx -> list of implementing/overriding methodIdx.
+        Dictionary<int, List<int>> virtTargets = new Dictionary<int, List<int>>();
+        for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
+            int oSym = this.mOwnerSymIds[i];
+            Symbol owner = this.sema.Symbols.GetSymbol(oSym);
+            if (!owner.IsValid() || (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct)) { continue; }
+            string mName = this.mMethodNames[i];
+            AstNode mNode = this.arena.GetNode(this.mDeclIds[i]);
+            int pCount = mNode.ListLen;
+
+            // Walk base classes.
+            int bSym = owner.BaseSymId;
+            int guard = 0;
+            while (bSym > 0 && guard < 32) {
+                guard = guard + 1;
+                this.LinkDispatchTargets(virtTargets, bSym, mName, pCount, i);
+                bSym = this.sema.Symbols.GetSymbol(bSym).BaseSymId;
+            }
+            // Walk implemented interfaces (including those on base classes).
+            int walkSym = oSym;
+            int wGuard = 0;
+            while (walkSym > 0 && wGuard < 32) {
+                wGuard = wGuard + 1;
+                int ifaceCount = this.sema.Symbols.GetInterfaceCount(walkSym);
+                for (int k = 0; k < ifaceCount; k = k + 1) {
+                    int iTypeId = this.sema.Symbols.GetInterface(walkSym, k);
+                    if (iTypeId > 0 && this.sema.Types != null) {
+                        int iSym = this.sema.Types.GetType(iTypeId).SymId;
+                        if (iSym > 0) {
+                            this.LinkDispatchTargets(virtTargets, iSym, mName, pCount, i);
+                        }
+                    }
+                }
+                walkSym = this.sema.Symbols.GetSymbol(walkSym).BaseSymId;
+            }
+        }
+
+        // 2. Scan each method body for calls, throws, catch guards, and method-group refs.
+        // Skip compiler-synthesized <builtin:*> prelude bodies (range-check stubs like
+        // String.Substring -> ZanCoreRt.ReportRangeFailure) so synthetic runtime checks
+        // do not pollute domain exception propagation.
+        for (int i = 0; i < this.mDeclIds.Count; i = i + 1) {
+            AstNode md = this.arena.GetNode(this.mDeclIds[i]);
+            if (md.B >= 0 && !this.IsBuiltinPreludeSpan(md.Span)) {
+                List<string> caughtStack = new List<string>();
+                this.ScanBody(i, md.B, caughtStack, false, virtTargets);
+            }
+        }
+
+        // 3. Seed direct escaping exceptions and direct capabilities.
+        for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
+            List<string> dt = this.mDirectThrowNames[i];
+            List<bool> dc = this.mDirectThrowCaught[i];
+            for (int k = 0; k < dt.Count; k = k + 1) {
+                string ex = dt[k];
+                if (!dc[k] && ex != "(rethrow)" && ex != "(rethrown value)") {
+                    if (!this.mEscapes[i].ContainsKey(ex)) {
+                        this.mEscapes[i][ex] = this.mLabels[i];
+                        this.mEscapeKeys[i].Add(ex);
+                    }
+                }
+            }
+            int cap = this.mCapKind[i];
+            if (cap >= 0 && !this.mCaps[i].ContainsKey(cap)) {
+                this.mCaps[i][cap] = this.mLabels[i];
+                this.mCapKeys[i].Add(cap);
+            }
+        }
+
+        // 4. Fixed-point propagation of exceptions and capabilities across call graph.
+        bool changed = true;
+        int iter = 0;
+        while (changed && iter < 64) {
+            changed = false;
+            iter = iter + 1;
+            for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
+                List<int> calls = this.mCalls[i];
+                List<List<string>> guards = this.mCallCaughtTypes[i];
+                for (int c = 0; c < calls.Count; c = c + 1) {
+                    int callee = calls[c];
+                    List<string> caughtHere = guards[c];
+                    // Propagate exceptions unless caught by enclosing try-catch without rethrow.
+                    List<string> keys = this.mEscapeKeys[callee];
+                    if (keys.Count > 0) {
+                        Dictionary<string, string> cEsc = this.mEscapes[callee];
+                        for (int k = 0; k < keys.Count; k = k + 1) {
+                            string ex = keys[k];
+                            if (this.IsExceptionCaught(ex, caughtHere)) { continue; }
+                            if (!this.mEscapes[i].ContainsKey(ex)) {
+                                this.mEscapes[i][ex] = this.mLabels[i] + " -> " + cEsc[ex];
+                                this.mEscapeKeys[i].Add(ex);
+                                changed = true;
+                            }
+                        }
+                    }
+                    // Capabilities propagate regardless of catch.
+                    List<int> cKeys = this.mCapKeys[callee];
+                    if (cKeys.Count > 0) {
+                        Dictionary<int, string> cCap = this.mCaps[callee];
+                        for (int k = 0; k < cKeys.Count; k = k + 1) {
+                            int cap = cKeys[k];
+                            if (!this.mCaps[i].ContainsKey(cap)) {
+                                this.mCaps[i][cap] = this.mLabels[i] + " -> " + cCap[cap];
+                                this.mCapKeys[i].Add(cap);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                // Method-group value references propagate capabilities only (not throws).
+                List<int> vrefs = this.mValRefs[i];
+                for (int r = 0; r < vrefs.Count; r = r + 1) {
+                    int target = vrefs[r];
+                    List<int> rKeys = this.mCapKeys[target];
+                    if (rKeys.Count > 0) {
+                        Dictionary<int, string> rCap = this.mCaps[target];
+                        for (int k = 0; k < rKeys.Count; k = k + 1) {
+                            int cap = rKeys[k];
+                            if (!this.mCaps[i].ContainsKey(cap)) {
+                                this.mCaps[i][cap] = this.mLabels[i] + " -> " + rCap[cap];
+                                this.mCapKeys[i].Add(cap);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void LinkDispatchTargets(
+        Dictionary<int, List<int>> virtTargets,
+        int baseTypeSymId,
+        string methodName,
+        int paramCount,
+        int implIdx
+    ) {
+        int mc = this.sema.Symbols.GetMemberCount(baseTypeSymId);
+        for (int i = 0; i < mc; i = i + 1) {
+            int mSid = this.sema.Symbols.GetMember(baseTypeSymId, i);
+            int baseIdx = -1;
+            if (!this.symToMethodIdx.TryGetValue(mSid, out baseIdx)) { continue; }
+            if (baseIdx == implIdx) { continue; }
+            if (this.mMethodNames[baseIdx] != methodName) { continue; }
+            if (this.arena.GetNode(this.mDeclIds[baseIdx]).ListLen != paramCount) { continue; }
+            List<int> list = null;
+            if (!virtTargets.TryGetValue(baseIdx, out list)) {
+                list = new List<int>();
+                virtTargets[baseIdx] = list;
+            }
+            bool dup = false;
+            for (int j = 0; j < list.Count; j = j + 1) {
+                if (list[j] == implIdx) { dup = true; break; }
+            }
+            if (!dup) { list.Add(implIdx); }
+        }
+    }
+
+    private void AddCallEdge(int fromIdx, int toIdx, int line, List<string> caughtStack, Dictionary<int, List<int>> virtTargets) {
+        if (toIdx < 0) { return; }
+        this.mCalls[fromIdx].Add(toIdx);
+        this.mCallLines[fromIdx].Add(line);
+        List<string> snap = new List<string>();
+        for (int i = 0; i < caughtStack.Count; i = i + 1) { snap.Add(caughtStack[i]); }
+        this.mCallCaughtTypes[fromIdx].Add(snap);
+
+        List<int> impls = null;
+        if (virtTargets.TryGetValue(toIdx, out impls)) {
+            for (int k = 0; k < impls.Count; k = k + 1) {
+                int impl = impls[k];
+                this.mCalls[fromIdx].Add(impl);
+                this.mCallLines[fromIdx].Add(line);
+                List<string> snap2 = new List<string>();
+                for (int i = 0; i < caughtStack.Count; i = i + 1) { snap2.Add(caughtStack[i]); }
+                this.mCallCaughtTypes[fromIdx].Add(snap2);
+            }
+        }
+    }
+
+    private void ScanBody(
+        int methodIdx,
+        int nodeId,
+        List<string> caughtStack,
+        bool insideLambda,
+        Dictionary<int, List<int>> virtTargets
+    ) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+
+        if (n.Kind == AstKind.LambdaExpr) {
+            // Lambda body throws do NOT escape the enclosing method; capabilities still count.
+            if (n.A >= 0) {
+                this.ScanBody(methodIdx, n.A, caughtStack, true, virtTargets);
+            }
+            return;
+        }
+
+        if (n.Kind == AstKind.TryStmt) {
+            // Collect catch types (excluding catches that directly rethrow!).
+            int savedLen = caughtStack.Count;
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int ccId = this.arena.GetChild(nodeId, i);
+                if (ccId < 0 || ccId >= this.arena.NodeCount()) { continue; }
+                AstNode cc = this.arena.GetNode(ccId);
+                if (cc.Kind != AstKind.CatchClause) { continue; }
+                if (this.BlockDirectlyRethrows(cc.C)) { continue; }
+                if (cc.A < 0) {
+                    caughtStack.Add("*");
+                } else {
+                    caughtStack.Add(this.FormatAstType(cc.A));
+                }
+            }
+            if (n.A >= 0) {
+                this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets);
+            }
+            while (caughtStack.Count > savedLen) {
+                caughtStack.RemoveAt(caughtStack.Count - 1);
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int ccId = this.arena.GetChild(nodeId, i);
+                if (ccId >= 0 && ccId < this.arena.NodeCount()) {
+                    AstNode cc = this.arena.GetNode(ccId);
+                    if (cc.C >= 0) {
+                        this.ScanBody(methodIdx, cc.C, caughtStack, insideLambda, virtTargets);
+                    }
+                }
+            }
+            if (n.B >= 0) {
+                this.ScanBody(methodIdx, n.B, caughtStack, insideLambda, virtTargets);
+            }
+            return;
+        }
+
+        if (n.Kind == AstKind.ThrowStmt && !insideLambda) {
+            string exName = "(rethrow)";
+            if (n.A >= 0 && n.A < this.arena.NodeCount()) {
+                AstNode val = this.arena.GetNode(n.A);
+                if (val.Kind == AstKind.NewObj && val.A >= 0) {
+                    exName = this.FormatAstType(val.A);
+                } else {
+                    exName = "(rethrown value)";
+                }
+            }
+            int line = this.GetLine(n.Span);
+            this.mDirectThrowNames[methodIdx].Add(exName);
+            this.mDirectThrowLines[methodIdx].Add(line);
+            this.mDirectThrowCaught[methodIdx].Add(this.IsExceptionCaught(exName, caughtStack));
+            if (n.A >= 0) {
+                this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets);
+            }
+            return;
+        }
+
+        if (n.Kind == AstKind.Call) {
+            int calleeSym = this.sema.GetNodeSymbol(nodeId);
+            if (calleeSym <= 0 && n.A >= 0) { calleeSym = this.sema.GetNodeSymbol(n.A); }
+            int calleeIdx = -1;
+            if (calleeSym > 0 && this.symToMethodIdx.TryGetValue(calleeSym, out calleeIdx)) {
+                int line = this.GetLine(n.Span);
+                if (insideLambda) {
+                    this.mValRefs[methodIdx].Add(calleeIdx);
+                } else {
+                    this.AddCallEdge(methodIdx, calleeIdx, line, caughtStack, virtTargets);
+                }
+            }
+            // Scan receiver (not callee method itself as value ref) and arguments.
+            if (n.A >= 0 && n.A < this.arena.NodeCount()) {
+                AstNode cal = this.arena.GetNode(n.A);
+                if (cal.Kind == AstKind.MemberAccess && cal.A >= 0) {
+                    this.ScanBody(methodIdx, cal.A, caughtStack, insideLambda, virtTargets);
+                } else if (cal.Kind != AstKind.Ident) {
+                    this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets);
+                }
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                this.ScanBody(methodIdx, this.arena.GetChild(nodeId, i), caughtStack, insideLambda, virtTargets);
+            }
+            return;
+        }
+
+        if (n.Kind == AstKind.MemberAccess || n.Kind == AstKind.Ident) {
+            int symId = this.sema.GetNodeSymbol(nodeId);
+            int targetIdx = -1;
+            if (symId > 0 && this.symToMethodIdx.TryGetValue(symId, out targetIdx)) {
+                this.mValRefs[methodIdx].Add(targetIdx);
+            }
+        }
+
+        if (n.A >= 0) { this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets); }
+        if (n.B >= 0) { this.ScanBody(methodIdx, n.B, caughtStack, insideLambda, virtTargets); }
+        if (n.C >= 0) { this.ScanBody(methodIdx, n.C, caughtStack, insideLambda, virtTargets); }
+        if (n.D >= 0) { this.ScanBody(methodIdx, n.D, caughtStack, insideLambda, virtTargets); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.ScanBody(methodIdx, this.arena.GetChild(nodeId, i), caughtStack, insideLambda, virtTargets);
+        }
+    }
+
+    private bool BlockDirectlyRethrows(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr) { return false; }
+        if (n.Kind == AstKind.ThrowStmt && n.A < 0) { return true; }
+        if (n.A >= 0 && this.BlockDirectlyRethrows(n.A)) { return true; }
+        if (n.B >= 0 && this.BlockDirectlyRethrows(n.B)) { return true; }
+        if (n.C >= 0 && this.BlockDirectlyRethrows(n.C)) { return true; }
+        if (n.D >= 0 && this.BlockDirectlyRethrows(n.D)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.BlockDirectlyRethrows(this.arena.GetChild(nodeId, i))) { return true; }
+        }
+        return false;
+    }
+
+    private bool IsExceptionCaught(string exName, List<string> caughtTypes) {
+        if (caughtTypes == null || caughtTypes.Count == 0) { return false; }
+        for (int i = 0; i < caughtTypes.Count; i = i + 1) {
+            string ct = caughtTypes[i];
+            if (ct == "*" || ct == "Exception" || ct == "System.Exception" || ct == exName) {
+                return true;
+            }
+            if (this.IsExceptionSubtype(exName, ct)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsExceptionSubtype(string subName, string baseName) {
+        if (subName == baseName) { return true; }
+        int subSym = this.FindTypeByShortName(subName);
+        int baseSym = this.FindTypeByShortName(baseName);
+        if (subSym <= 0 || baseSym <= 0) { return false; }
+        int cur = subSym;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            if (cur == baseSym) { return true; }
+            cur = this.sema.Symbols.GetSymbol(cur).BaseSymId;
+        }
+        return false;
+    }
+
+    private int FindTypeByShortName(string name) {
+        int count = this.sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (s.IsValid() && s.Kind == SymbolKind.Class && s.NameId > 0 && this.interner.Get(s.NameId) == name) {
+                return sid;
+            }
+        }
+        return 0;
+    }
+
+    private int DetectCapability(int declNodeId, string ownerName, string ownerNs, bool isStdlib) {
+        AstNode md = this.arena.GetNode(declNodeId);
+        if (md.Kind == AstKind.MethodDecl && md.B < 0 && !isStdlib && ((md.Flags & AstFlags.Extern()) != 0)) {
+            return 5; // Native
+        }
+        if (ownerNs.StartsWith("System.Net")) { return 0; }
+        if (ownerName == "File" || ownerName == "Directory" || ownerName == "FileStream" ||
+            ownerName == "FileInfo" || ownerName == "DirectoryInfo" || ownerName == "FileSystemWatcher") {
+            return 1;
+        }
+        if (ownerName == "Process") { return 2; }
+        if (ownerName == "Registry" || ownerName == "RegistryKey") { return 3; }
+        if (ownerName == "Clipboard") { return 4; }
+        return -1;
+    }
+
+    private bool IsBuiltinPreludeSpan(SourceSpan sp) {
+        if (!sp.IsValid() || this.sourceMap == null) { return false; }
+        SourceFile sf = this.sourceMap.GetFile(sp.FileId);
+        if (sf == null || sf.Path == null) { return false; }
+        return sf.Path.StartsWith("<builtin");
+    }
+
+    private bool IsStdlibSpan(SourceSpan sp) {
+        if (!sp.IsValid() || this.sourceMap == null) { return false; }
+        if (sp.FileId < this.explicitFileCount) { return false; }
+        SourceFile sf = this.sourceMap.GetFile(sp.FileId);
+        if (sf == null || sf.Path == null) { return false; }
+        return sf.Path.Contains("/stdlib/") || sf.Path.StartsWith("<builtin");
+    }
+
+    private string GetOwnerNamespace(int typeSymId) {
+        List<string> parts = new List<string>();
+        int cur = this.sema.Symbols.GetSymbol(typeSymId).ParentSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 16) {
+            guard = guard + 1;
+            Symbol s = this.sema.Symbols.GetSymbol(cur);
+            if (!s.IsValid()) { break; }
+            if (s.Kind == SymbolKind.Namespace && s.NameId > 0) {
+                string nm = this.interner.Get(s.NameId);
+                if (nm.Length > 0 && nm != "<global>") { parts.Add(nm); }
+            }
+            cur = s.ParentSymId;
+        }
+        if (parts.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = parts.Count - 1; i >= 0; i = i - 1) {
+            if (sb.Length > 0) { sb.Append("."); }
+            sb.Append(parts[i]);
+        }
+        return sb.ToString();
+    }
+
+    private int GetLine(SourceSpan sp) {
+        if (!sp.IsValid() || this.sourceMap == null) { return 0; }
+        SourceFile sf = this.sourceMap.GetFile(sp.FileId);
+        return sf != null ? sf.ResolveLineCol(sp.Start).Line : 0;
+    }
+
+    private string FormatAstType(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return "?"; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.TypeNamed) {
+            if (n.NameId > 0) { return this.interner.Get(n.NameId); }
+            if (n.Op != TokenKind.Invalid) { return TokenTable.KindName(n.Op); }
+            return "?";
+        }
+        if (n.Kind == AstKind.TypeGeneric) {
+            StringBuilder sb = new StringBuilder();
+            sb.Append(n.NameId > 0 ? this.interner.Get(n.NameId) : this.FormatAstType(n.A));
+            sb.Append("<");
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(this.FormatAstType(this.arena.GetChild(nodeId, i)));
+            }
+            sb.Append(">");
+            return sb.ToString();
+        }
+        if (n.Kind == AstKind.TypeArray) {
+            return this.FormatAstType(n.A) + "[]";
+        }
+        if (n.Kind == AstKind.TypeNullable) {
+            return this.FormatAstType(n.A) + "?";
+        }
+        if (n.Kind == AstKind.TypeRef) {
+            return "ref " + this.FormatAstType(n.A);
+        }
+        if (n.Kind == AstKind.TypePtr) {
+            return this.FormatAstType(n.A) + "*";
+        }
+        if (n.NameId > 0) { return this.interner.Get(n.NameId); }
+        return "?";
+    }
+
+    private string FormatParamList(int declNodeId) {
+        AstNode md = this.arena.GetNode(declNodeId);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("(");
+        for (int i = 0; i < md.ListLen; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            int pId = this.arena.GetChild(declNodeId, i);
+            AstNode p = this.arena.GetNode(pId);
+            if ((p.Flags & AstFlags.Ref()) != 0) { sb.Append("ref "); }
+            else if ((p.Flags & AstFlags.Out()) != 0) { sb.Append("out "); }
+            else if ((p.Flags & AstFlags.Params()) != 0) { sb.Append("params "); }
+            sb.Append(this.FormatAstType(p.A));
+            if (p.NameId > 0) {
+                sb.Append(" ");
+                sb.Append(this.interner.Get(p.NameId));
+            }
+        }
+        sb.Append(")");
+        return sb.ToString();
+    }
+
+    private string FormatMethodLabel(string ownerName, string methodName, int declNodeId) {
+        return ownerName + "." + methodName + this.FormatParamList(declNodeId);
+    }
+
+    // ---- S4: --summary emitter ----
+
+    private void PrintSummary(List<int> unitRoots) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("// zan-summary 1: public surface of ");
+        sb.Append(Convert.ToString(this.explicitFileCount));
+        sb.Append(" source file(s)\n");
+
+        int typesCount = 0;
+        int membersCount = 0;
+        int limit = this.explicitFileCount < unitRoots.Count ? this.explicitFileCount : unitRoots.Count;
+        for (int i = 0; i < limit; i = i + 1) {
+            this.EmitSummaryWalk(sb, unitRoots[i], "", ref typesCount, ref membersCount);
+        }
+
+        sb.Append("\n// ");
+        sb.Append(Convert.ToString(typesCount));
+        sb.Append(" type(s), ");
+        sb.Append(Convert.ToString(membersCount));
+        sb.Append(" member(s)\n");
+        Console.Write(sb.ToString());
+    }
+
+    private void EmitSummaryWalk(StringBuilder sb, int nodeId, string curNs, ref int typesCount, ref int membersCount) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Unit) {
+            string unitNs = curNs;
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = this.arena.GetChild(nodeId, i);
+                if (cid < 0 || cid >= this.arena.NodeCount()) { continue; }
+                AstNode cn = this.arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && (cn.Flags & AstFlags.FileScoped()) != 0) {
+                    if (cn.NameId > 0) { unitNs = this.interner.Get(cn.NameId); }
+                    continue;
+                }
+                this.EmitSummaryWalk(sb, cid, unitNs, ref typesCount, ref membersCount);
+            }
+            return;
+        }
+        if (n.Kind == AstKind.Namespace) {
+            string nextNs = n.NameId > 0 ? this.interner.Get(n.NameId) : curNs;
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                this.EmitSummaryWalk(sb, this.arena.GetChild(nodeId, i), nextNs, ref typesCount, ref membersCount);
+            }
+            return;
+        }
+        if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl ||
+            n.Kind == AstKind.InterfaceDecl || n.Kind == AstKind.EnumDecl) {
+            this.EmitSummaryType(sb, nodeId, curNs, ref typesCount, ref membersCount);
+        }
+    }
+
+    private void EmitSummaryType(StringBuilder sb, int nodeId, string nsName, ref int typesCount, ref int membersCount) {
+        AstNode d = this.arena.GetNode(nodeId);
+        if (!d.Span.IsValid() || d.Span.FileId < 0 || d.Span.FileId >= this.explicitFileCount) { return; }
+        if ((d.Flags & (AstFlags.Private() | AstFlags.Internal())) != 0) { return; }
+
+        string kindName = "class";
+        if (d.Kind == AstKind.StructDecl) { kindName = "struct"; }
+        else if (d.Kind == AstKind.InterfaceDecl) { kindName = "interface"; }
+        else if (d.Kind == AstKind.EnumDecl) { kindName = "enum"; }
+
+        string tName = d.NameId > 0 ? this.interner.Get(d.NameId) : "?";
+        StringBuilder head = new StringBuilder();
+        if ((d.Flags & AstFlags.Public()) != 0) { head.Append("public "); }
+        head.Append(SurfaceSummaryEmitter.FormatModifiers(d.Flags & ~AstFlags.Public()));
+        head.Append(kindName);
+        head.Append(" ");
+        head.Append(tName);
+        if (d.Kind != AstKind.EnumDecl && d.A >= 0) {
+            head.Append(this.FormatTypeParamList(d.A));
+        }
+        if (d.Kind != AstKind.EnumDecl && d.B >= 0) {
+            AstNode bl = this.arena.GetNode(d.B);
+            for (int i = 0; i < bl.ListLen; i = i + 1) {
+                head.Append(i == 0 ? " : " : ", ");
+                head.Append(this.FormatAstType(this.arena.GetChild(d.B, i)));
+            }
+        }
+
+        sb.Append("\n");
+        this.EmitSummaryLine(sb, "", head.ToString(), d.Span, -1);
+        if (nsName != null && nsName.Length > 0) {
+            sb.Append("  // namespace ");
+            sb.Append(nsName);
+            sb.Append("\n");
+        }
+        typesCount = typesCount + 1;
+
+        HashSet<string> propNames = new HashSet<string>();
+        for (int i = 0; i < d.ListLen; i = i + 1) {
+            int mid = this.arena.GetChild(nodeId, i);
+            AstNode m = this.arena.GetNode(mid);
+            if (m.Kind == AstKind.PropertyDecl && m.NameId > 0) {
+                propNames.Add(this.interner.Get(m.NameId));
+            }
+        }
+
+        bool allVisible = d.Kind == AstKind.InterfaceDecl || d.Kind == AstKind.EnumDecl;
+        for (int i = 0; i < d.ListLen; i = i + 1) {
+            int mid = this.arena.GetChild(nodeId, i);
+            if (mid < 0 || mid >= this.arena.NodeCount()) { continue; }
+            AstNode m = this.arena.GetNode(mid);
+            if (m.Kind == AstKind.MethodDecl) {
+                if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
+                string mn = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
+                if ((mn.StartsWith("get_") || mn.StartsWith("set_")) && mn.Length > 4 && propNames.Contains(mn.Substring(4, mn.Length - 4))) {
+                    continue;
+                }
+                string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) +
+                    this.FormatAstType(m.A) + " " + mn +
+                    (m.C >= 0 ? this.FormatTypeParamList(m.C) : "") +
+                    this.FormatParamList(mid);
+                this.EmitSummaryLine(sb, "  ", sig, m.Span, mid);
+                membersCount = membersCount + 1;
+            } else if (m.Kind == AstKind.CtorDecl) {
+                if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
+                string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) + tName + this.FormatParamList(mid);
+                this.EmitSummaryLine(sb, "  ", sig, m.Span, mid);
+                membersCount = membersCount + 1;
+            } else if (m.Kind == AstKind.PropertyDecl) {
+                if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
+                string pn = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
+                string acc = "";
+                if (m.B >= 0) { acc = acc + "get; "; }
+                if (m.C >= 0) {
+                    AstNode sNode = this.arena.GetNode(m.C);
+                    string sName = sNode.NameId > 0 ? this.interner.Get(sNode.NameId) : "set";
+                    acc = acc + (sName == "init" ? "init; " : "set; ");
+                }
+                string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) + this.FormatAstType(m.A) + " " + pn + " { " + acc + "}";
+                this.EmitSummaryLine(sb, "  ", sig, m.Span, -1);
+                membersCount = membersCount + 1;
+            } else if (m.Kind == AstKind.FieldDecl) {
+                if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
+                string fn = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
+                string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) + this.FormatAstType(m.A) + " " + fn;
+                this.EmitSummaryLine(sb, "  ", sig, m.Span, -1);
+                membersCount = membersCount + 1;
+            } else if (m.Kind == AstKind.EnumMember) {
+                string en = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
+                this.EmitSummaryLine(sb, "  ", en, m.Span, -1);
+                membersCount = membersCount + 1;
+            }
+        }
+    }
+
+    private void EmitSummaryLine(StringBuilder sb, string indent, string sig, SourceSpan sp, int methodDeclNodeId) {
+        sb.Append(indent);
+        sb.Append(sig);
+        if (methodDeclNodeId >= 0) {
+            string fx = this.FormatEffectsTag(methodDeclNodeId);
+            if (fx.Length > 0) {
+                sb.Append("  [");
+                sb.Append(fx);
+                sb.Append("]");
+            }
+        }
+        string doc = this.ExtractLeadingDocSentence(sp);
+        if (doc.Length > 0) {
+            sb.Append("  // ");
+            sb.Append(doc);
+        }
+        sb.Append("\n");
+    }
+
+    private string FormatEffectsTag(int methodDeclNodeId) {
+        int idx = -1;
+        if (!this.declToMethodIdx.TryGetValue(methodDeclNodeId, out idx)) { return ""; }
+        List<string> throwsList = new List<string>();
+        for (int i = 0; i < this.mEscapeKeys[idx].Count; i = i + 1) { throwsList.Add(this.mEscapeKeys[idx][i]); }
+        SurfaceSummaryEmitter.SortStrings(throwsList);
+        List<int> capIds = new List<int>();
+        for (int i = 0; i < this.mCapKeys[idx].Count; i = i + 1) { capIds.Add(this.mCapKeys[idx][i]); }
+        SurfaceSummaryEmitter.SortInts(capIds);
+        if (throwsList.Count == 0 && capIds.Count == 0) { return ""; }
+
+        StringBuilder sb = new StringBuilder();
+        if (throwsList.Count > 0) {
+            sb.Append("throws ");
+            for (int i = 0; i < throwsList.Count; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(throwsList[i]);
+            }
+        }
+        if (capIds.Count > 0) {
+            if (sb.Length > 0) { sb.Append("; "); }
+            sb.Append("uses ");
+            for (int i = 0; i < capIds.Count; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(SurfaceSummaryEmitter.CapName(capIds[i]));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private string ExtractLeadingDocSentence(SourceSpan sp) {
+        if (!sp.IsValid() || this.sourceMap == null) { return ""; }
+        SourceFile sf = this.sourceMap.GetFile(sp.FileId);
+        if (sf == null) { return ""; }
+        int line = sf.ResolveLineCol(sp.Start).Line;
+        int cur = line - 1;
+        // Skip attributes [Foo] immediately above the declaration.
+        while (cur >= 1) {
+            string t = sf.GetLineText(cur).Trim();
+            if (t.StartsWith("[") && t.EndsWith("]")) { cur = cur - 1; } else { break; }
+        }
+        if (cur < 1) { return ""; }
+        List<string> commentLines = new List<string>();
+        while (cur >= 1) {
+            string t = sf.GetLineText(cur).Trim();
+            if (t.StartsWith("//")) {
+                commentLines.Add(t);
+                cur = cur - 1;
+            } else {
+                break;
+            }
+        }
+        if (commentLines.Count == 0) { return ""; }
+        string first = commentLines[commentLines.Count - 1];
+        if (first.StartsWith("///")) { first = first.Substring(3, first.Length - 3).Trim(); }
+        else if (first.StartsWith("//")) { first = first.Substring(2, first.Length - 2).Trim(); }
+        // Strip XML doc tags like <summary>...</summary>.
+        StringBuilder clean = new StringBuilder();
+        bool inTag = false;
+        for (int i = 0; i < first.Length; i = i + 1) {
+            int c = first[i] & 255;
+            if (c == 60) { inTag = true; continue; }
+            if (inTag) { if (c == 62) { inTag = false; } continue; }
+            clean.Append(first.Substring(i, 1));
+        }
+        string s = clean.ToString().Trim();
+        int zhDot = s.IndexOf("。");
+        if (zhDot >= 0) {
+            return s.Substring(0, zhDot + 3);
+        }
+        int enDot = s.IndexOf(". ");
+        if (enDot >= 0) {
+            return s.Substring(0, enDot + 1);
+        }
+        return s;
+    }
+
+    private string FormatTypeParamList(int listNodeId) {
+        if (listNodeId < 0 || listNodeId >= this.arena.NodeCount()) { return ""; }
+        AstNode l = this.arena.GetNode(listNodeId);
+        if (l.ListLen == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("<");
+        for (int i = 0; i < l.ListLen; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            AstNode tp = this.arena.GetNode(this.arena.GetChild(listNodeId, i));
+            sb.Append(tp.NameId > 0 ? this.interner.Get(tp.NameId) : "?");
+        }
+        sb.Append(">");
+        return sb.ToString();
+    }
+
+    private static string FormatModifiers(int flags) {
+        StringBuilder sb = new StringBuilder();
+        if ((flags & AstFlags.Public()) != 0) { sb.Append("public "); }
+        else if ((flags & AstFlags.Protected()) != 0) { sb.Append("protected "); }
+        if ((flags & AstFlags.Static()) != 0) { sb.Append("static "); }
+        if ((flags & AstFlags.Abstract()) != 0) { sb.Append("abstract "); }
+        if ((flags & AstFlags.Virtual()) != 0) { sb.Append("virtual "); }
+        if ((flags & AstFlags.Override()) != 0) { sb.Append("override "); }
+        if ((flags & AstFlags.Async()) != 0) { sb.Append("async "); }
+        if ((flags & AstFlags.Event()) != 0) { sb.Append("event "); }
+        if ((flags & AstFlags.Weak()) != 0) { sb.Append("weak "); }
+        return sb.ToString();
+    }
+
+    // ---- S2: --query <symbol> emitter ----
+
+    private bool PrintQuery(string queryName) {
+        if (queryName == null) { queryName = ""; }
+        List<int> hits = new List<int>();
+        int dot = queryName.IndexOf(".");
+        if (dot >= 0) {
+            string wantOwner = queryName.Substring(0, dot);
+            string wantMethod = queryName.Substring(dot + 1, queryName.Length - dot - 1);
+            for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
+                if (this.mOwnerNames[i] == wantOwner && this.mMethodNames[i] == wantMethod) {
+                    hits.Add(i);
+                }
+            }
+        } else {
+            // Single name prefers matching a type name first (e.g. Store -> Store's methods).
+            for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
+                if (this.mOwnerNames[i] == queryName) {
+                    hits.Add(i);
+                }
+            }
+            if (hits.Count == 0) {
+                for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
+                    if (this.mMethodNames[i] == queryName) {
+                        hits.Add(i);
+                    }
+                }
+            }
+        }
+
+        for (int h = 0; h < hits.Count; h = h + 1) {
+            this.PrintSingleQueryRecord(hits[h]);
+        }
+        Console.WriteLine("{\"kind\":\"summary\",\"matches\":" + Convert.ToString(hits.Count) + "}");
+        return hits.Count > 0;
+    }
+
+    private void PrintSingleQueryRecord(int idx) {
+        AstNode md = this.arena.GetNode(this.mDeclIds[idx]);
+        SourceFile sf = (this.sourceMap != null && md.Span.IsValid()) ? this.sourceMap.GetFile(md.Span.FileId) : null;
+        string filePath = sf != null ? sf.DisplayPath : "";
+        int line = this.GetLine(md.Span);
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"kind\":\"query\",\"symbol\":");
+        DiagnosticRenderer.AppendJsonStr(sb, this.mLabels[idx]);
+        sb.Append(",\"file\":");
+        DiagnosticRenderer.AppendJsonStr(sb, filePath);
+        sb.Append(",\"line\":");
+        sb.Append(Convert.ToString(line));
+
+        // allocates
+        sb.Append(",\"allocates\":[");
+        int allocCount = 0;
+        if (md.B >= 0) {
+            this.EmitAllocates(sb, md.B, ref allocCount);
+        }
+        sb.Append("]");
+
+        // captures
+        sb.Append(",\"captures\":[");
+        int capCount = 0;
+        if (md.B >= 0) {
+            HashSet<int> outerLocals = new HashSet<int>();
+            this.CollectMethodParamAndLocalSyms(this.mDeclIds[idx], outerLocals);
+            this.EmitCaptures(sb, md.B, outerLocals, ref capCount);
+        }
+        sb.Append("]");
+
+        // throws
+        sb.Append(",\"throws\":{\"direct\":[");
+        List<string> dt = this.mDirectThrowNames[idx];
+        List<int> dl = this.mDirectThrowLines[idx];
+        for (int i = 0; i < dt.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append("{\"type\":");
+            DiagnosticRenderer.AppendJsonStr(sb, dt[i]);
+            sb.Append(",\"line\":");
+            sb.Append(Convert.ToString(dl[i]));
+            sb.Append("}");
+        }
+        sb.Append("],\"escapes\":[");
+        List<string> escKeys = new List<string>();
+        for (int i = 0; i < this.mEscapeKeys[idx].Count; i = i + 1) { escKeys.Add(this.mEscapeKeys[idx][i]); }
+        SurfaceSummaryEmitter.SortStrings(escKeys);
+        for (int i = 0; i < escKeys.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append("{\"type\":");
+            DiagnosticRenderer.AppendJsonStr(sb, escKeys[i]);
+            sb.Append(",\"via\":");
+            DiagnosticRenderer.AppendJsonStr(sb, this.mEscapes[idx][escKeys[i]]);
+            sb.Append("}");
+        }
+        sb.Append("],\"escapes_truncated\":false}");
+
+        // capabilities
+        sb.Append(",\"capabilities\":[");
+        List<int> capKeys = new List<int>();
+        for (int i = 0; i < this.mCapKeys[idx].Count; i = i + 1) { capKeys.Add(this.mCapKeys[idx][i]); }
+        SurfaceSummaryEmitter.SortInts(capKeys);
+        for (int i = 0; i < capKeys.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append("{\"capability\":");
+            DiagnosticRenderer.AppendJsonStr(sb, SurfaceSummaryEmitter.CapName(capKeys[i]));
+            sb.Append(",\"via\":");
+            DiagnosticRenderer.AppendJsonStr(sb, this.mCaps[idx][capKeys[i]]);
+            sb.Append("}");
+        }
+        sb.Append("]");
+
+        // calls (deduped, includes direct calls and method-group refs)
+        sb.Append(",\"calls\":[");
+        HashSet<string> seenCalls = new HashSet<string>();
+        int emittedCalls = 0;
+        List<int> calls = this.mCalls[idx];
+        for (int i = 0; i < calls.Count; i = i + 1) {
+            string lab = this.mLabels[calls[i]];
+            if (seenCalls.Add(lab)) {
+                if (emittedCalls > 0) { sb.Append(","); }
+                DiagnosticRenderer.AppendJsonStr(sb, lab);
+                emittedCalls = emittedCalls + 1;
+            }
+        }
+        List<int> vrefs = this.mValRefs[idx];
+        for (int i = 0; i < vrefs.Count; i = i + 1) {
+            string lab = this.mLabels[vrefs[i]];
+            if (seenCalls.Add(lab)) {
+                if (emittedCalls > 0) { sb.Append(","); }
+                DiagnosticRenderer.AppendJsonStr(sb, lab);
+                emittedCalls = emittedCalls + 1;
+            }
+        }
+        sb.Append("]");
+
+        // callers
+        sb.Append(",\"callers\":[");
+        int emittedCallers = 0;
+        for (int other = 0; other < this.mSymIds.Count; other = other + 1) {
+            List<int> oc = this.mCalls[other];
+            List<int> ol = this.mCallLines[other];
+            for (int c = 0; c < oc.Count; c = c + 1) {
+                if (oc[c] == idx) {
+                    if (emittedCallers > 0) { sb.Append(","); }
+                    sb.Append("{\"caller\":");
+                    DiagnosticRenderer.AppendJsonStr(sb, this.mLabels[other]);
+                    sb.Append(",\"line\":");
+                    sb.Append(Convert.ToString(ol[c]));
+                    sb.Append("}");
+                    emittedCallers = emittedCallers + 1;
+                }
+            }
+        }
+        sb.Append("],\"callers_truncated\":false}");
+        Console.WriteLine(sb.ToString());
+    }
+
+    private void EmitAllocates(StringBuilder sb, int nodeId, ref int count) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount() || count >= 64) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.NewObj) {
+            string what = this.FormatAstType(n.A);
+            if (count > 0) { sb.Append(","); }
+            sb.Append("{\"what\":");
+            DiagnosticRenderer.AppendJsonStr(sb, what);
+            sb.Append(",\"line\":");
+            sb.Append(Convert.ToString(this.GetLine(n.Span)));
+            sb.Append("}");
+            count = count + 1;
+        } else if (n.Kind == AstKind.NewArray) {
+            string what = this.FormatAstType(n.A) + "[]";
+            if (count > 0) { sb.Append(","); }
+            sb.Append("{\"what\":");
+            DiagnosticRenderer.AppendJsonStr(sb, what);
+            sb.Append(",\"line\":");
+            sb.Append(Convert.ToString(this.GetLine(n.Span)));
+            sb.Append("}");
+            count = count + 1;
+        } else if (n.Kind == AstKind.LambdaExpr) {
+            if (count > 0) { sb.Append(","); }
+            sb.Append("{\"what\":\"closure\",\"line\":");
+            sb.Append(Convert.ToString(this.GetLine(n.Span)));
+            sb.Append("}");
+            count = count + 1;
+        }
+        if (n.A >= 0) { this.EmitAllocates(sb, n.A, ref count); }
+        if (n.B >= 0) { this.EmitAllocates(sb, n.B, ref count); }
+        if (n.C >= 0) { this.EmitAllocates(sb, n.C, ref count); }
+        if (n.D >= 0) { this.EmitAllocates(sb, n.D, ref count); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.EmitAllocates(sb, this.arena.GetChild(nodeId, i), ref count);
+        }
+    }
+
+    private void CollectMethodParamAndLocalSyms(int declNodeId, HashSet<int> outerSyms) {
+        AstNode md = this.arena.GetNode(declNodeId);
+        for (int i = 0; i < md.ListLen; i = i + 1) {
+            int pId = this.arena.GetChild(declNodeId, i);
+            int pSym = this.sema.GetNodeSymbol(pId);
+            if (pSym > 0) { outerSyms.Add(pSym); }
+        }
+        if (md.B >= 0) {
+            this.CollectVarDeclSyms(md.B, outerSyms);
+        }
+    }
+
+    private void CollectVarDeclSyms(int nodeId, HashSet<int> syms) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr) { return; }
+        if (n.Kind == AstKind.VarDecl) {
+            int sid = this.sema.GetNodeSymbol(nodeId);
+            if (sid > 0) { syms.Add(sid); }
+        }
+        if (n.A >= 0) { this.CollectVarDeclSyms(n.A, syms); }
+        if (n.B >= 0) { this.CollectVarDeclSyms(n.B, syms); }
+        if (n.C >= 0) { this.CollectVarDeclSyms(n.C, syms); }
+        if (n.D >= 0) { this.CollectVarDeclSyms(n.D, syms); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectVarDeclSyms(this.arena.GetChild(nodeId, i), syms);
+        }
+    }
+
+    private void EmitCaptures(StringBuilder sb, int nodeId, HashSet<int> outerLocals, ref int count) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr) {
+            bool capThis = false;
+            List<string> capLocals = new List<string>();
+            HashSet<string> seenLocals = new HashSet<string>();
+            if (n.A >= 0) {
+                this.ScanLambdaCaptures(n.A, outerLocals, ref capThis, capLocals, seenLocals);
+            }
+            if (capThis || capLocals.Count > 0) {
+                if (count > 0) { sb.Append(","); }
+                sb.Append("{\"line\":");
+                sb.Append(Convert.ToString(this.GetLine(n.Span)));
+                sb.Append(",\"this\":");
+                sb.Append(capThis ? "true" : "false");
+                sb.Append(",\"locals\":[");
+                for (int i = 0; i < capLocals.Count; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    DiagnosticRenderer.AppendJsonStr(sb, capLocals[i]);
+                }
+                sb.Append("]}");
+                count = count + 1;
+            }
+            return;
+        }
+        if (n.A >= 0) { this.EmitCaptures(sb, n.A, outerLocals, ref count); }
+        if (n.B >= 0) { this.EmitCaptures(sb, n.B, outerLocals, ref count); }
+        if (n.C >= 0) { this.EmitCaptures(sb, n.C, outerLocals, ref count); }
+        if (n.D >= 0) { this.EmitCaptures(sb, n.D, outerLocals, ref count); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.EmitCaptures(sb, this.arena.GetChild(nodeId, i), outerLocals, ref count);
+        }
+    }
+
+    private void ScanLambdaCaptures(
+        int nodeId,
+        HashSet<int> outerLocals,
+        ref bool capThis,
+        List<string> capLocals,
+        HashSet<string> seenLocals
+    ) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+            capThis = true;
+        } else if (n.Kind == AstKind.Ident) {
+            int sid = this.sema.GetNodeSymbol(nodeId);
+            if (sid > 0) {
+                Symbol s = this.sema.Symbols.GetSymbol(sid);
+                if (s.IsValid()) {
+                    if (outerLocals.Contains(sid)) {
+                        string nm = s.NameId > 0 ? this.interner.Get(s.NameId) : "";
+                        if (nm.Length > 0 && seenLocals.Add(nm)) { capLocals.Add(nm); }
+                    } else if ((s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property || s.Kind == SymbolKind.Method) && !s.IsStatic()) {
+                        capThis = true;
+                    }
+                }
+            }
+        }
+        if (n.A >= 0) { this.ScanLambdaCaptures(n.A, outerLocals, ref capThis, capLocals, seenLocals); }
+        if (n.B >= 0) { this.ScanLambdaCaptures(n.B, outerLocals, ref capThis, capLocals, seenLocals); }
+        if (n.C >= 0) { this.ScanLambdaCaptures(n.C, outerLocals, ref capThis, capLocals, seenLocals); }
+        if (n.D >= 0) { this.ScanLambdaCaptures(n.D, outerLocals, ref capThis, capLocals, seenLocals); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.ScanLambdaCaptures(this.arena.GetChild(nodeId, i), outerLocals, ref capThis, capLocals, seenLocals);
+        }
+    }
+
+    private static void SortStrings(List<string> items) {
+        for (int i = 1; i < items.Count; i = i + 1) {
+            string key = items[i];
+            int j = i - 1;
+            while (j >= 0 && String.CompareOrdinal(items[j], key) > 0) {
+                items[j + 1] = items[j];
+                j = j - 1;
+            }
+            items[j + 1] = key;
+        }
+    }
+
+    private static void SortInts(List<int> items) {
+        for (int i = 1; i < items.Count; i = i + 1) {
+            int key = items[i];
+            int j = i - 1;
+            while (j >= 0 && items[j] > key) {
+                items[j + 1] = items[j];
+                j = j - 1;
+            }
+            items[j + 1] = key;
+        }
+    }
+}
