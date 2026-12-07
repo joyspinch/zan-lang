@@ -1268,6 +1268,37 @@ endif()
 # layout + manifests are tracked.
 
 
+# ---- Pure-Zan companion tool compiler selection ----
+# Native host builds compile companion Zan CLIs with zanc2_stage2 against the
+# pure-Zan zanc2_rt/ bundle; cross-compiles or non-pure-Zan builds keep zanc.
+set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
+set(_zanc2_rt_dir "${CMAKE_BINARY_DIR}/zanc2_rt")
+if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
+  set(_zanc2_tool_compiler "${_zanc2_stage2_exe}")
+  set(_zanc2_tool_rt_core "${_zanc2_rt_dir}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}")
+  set(_zanc2_tool_rt_flags --runtime-obj "${_zanc2_tool_rt_core}")
+  set(_zanc2_tool_rt_deps
+    "${_zanc2_stage2_exe}"
+    "${_zanc2_tool_rt_core}"
+    "${_zanc2_rt_dir}/zanrt_io${CMAKE_C_OUTPUT_EXTENSION}"
+    "${_zanc2_rt_dir}/zanrt_io_mt${CMAKE_C_OUTPUT_EXTENSION}"
+    "${_zanc2_rt_dir}/libzantimer.a"
+    "${_zanc2_rt_dir}/libzancrash.a"
+    "${_zanc2_rt_dir}/zanrt_mem${CMAKE_C_OUTPUT_EXTENSION}"
+    "${_zanc2_rt_dir}/zanrt_sync${CMAKE_C_OUTPUT_EXTENSION}"
+    "${_zanc2_rt_dir}/zanrt_file${CMAKE_C_OUTPUT_EXTENSION}"
+    "${_zanc2_rt_dir}/zanrt_decimal${CMAKE_C_OUTPUT_EXTENSION}"
+    "${_zanc2_rt_dir}/zan_embed_api${CMAKE_C_OUTPUT_EXTENSION}"
+    "${_zanc2_rt_dir}/zan_inflate${CMAKE_C_OUTPUT_EXTENSION}"
+    "${_zanc2_rt_dir}/zanrt_co${CMAKE_C_OUTPUT_EXTENSION}")
+  set(_zanc2_tool_target_deps)
+else()
+  set(_zanc2_tool_compiler $<TARGET_FILE:zanc>)
+  set(_zanc2_tool_rt_flags)
+  set(_zanc2_tool_rt_deps zanc)
+  set(_zanc2_tool_target_deps zan_runtime_objs)
+endif()
+
 # ---- Language Server (pure-Zan zan-lsp) ----
 # Pure-Zan LSP server reusing src/compiler/{Base,Frontend,Sema} + src/common.
 file(GLOB _zan_lsp_srcs CONFIGURE_DEPENDS
@@ -1280,14 +1311,15 @@ file(GLOB _zan_lsp_srcs CONFIGURE_DEPENDS
 list(SORT _zan_lsp_srcs)
 set(_zan_lsp_exe "${CMAKE_BINARY_DIR}/zan-lsp${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_lsp_exe}"
-    COMMAND $<TARGET_FILE:zanc>
+    COMMAND "${_zanc2_tool_compiler}"
             ${_zan_lsp_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" -O2 -o "${_zan_lsp_exe}"
-    DEPENDS zanc ${_zan_lsp_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_lsp_exe}"
+    DEPENDS ${_zanc2_tool_rt_deps} ${_zan_lsp_srcs}
     COMMENT "Building pure-Zan zan-lsp")
 add_custom_target(zan_lsp_tool ALL DEPENDS "${_zan_lsp_exe}")
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(zan_lsp_tool zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(zan_lsp_tool ${_zanc2_tool_target_deps})
+endif()
 
 # ---- Debug Adapter (pure-Zan zan-dap) ----
 # Pure-Zan DAP server exposing GDB/MI debugging over stdio and TCP (--port).
@@ -1298,14 +1330,15 @@ file(GLOB _zan_dap_srcs CONFIGURE_DEPENDS
 list(SORT _zan_dap_srcs)
 set(_zan_dap_exe "${CMAKE_BINARY_DIR}/zan-dap${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_dap_exe}"
-    COMMAND $<TARGET_FILE:zanc>
+    COMMAND "${_zanc2_tool_compiler}"
             ${_zan_dap_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" -O2 -o "${_zan_dap_exe}"
-    DEPENDS zanc ${_zan_dap_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_dap_exe}"
+    DEPENDS ${_zanc2_tool_rt_deps} ${_zan_dap_srcs}
     COMMENT "Building pure-Zan zan-dap")
 add_custom_target(zan_dap_tool ALL DEPENDS "${_zan_dap_exe}")
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(zan_dap_tool zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(zan_dap_tool ${_zanc2_tool_target_deps})
+endif()
 
 # ---- Package Manager (pure-Zan zan-pm) ----
 # Standalone pure-Zan CLI package manager for the Zan language ecosystem.
@@ -1316,14 +1349,15 @@ file(GLOB _zan_pm_srcs CONFIGURE_DEPENDS
 list(SORT _zan_pm_srcs)
 set(_zan_pm_exe "${CMAKE_BINARY_DIR}/zan-pm${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_pm_exe}"
-    COMMAND $<TARGET_FILE:zanc>
+    COMMAND "${_zanc2_tool_compiler}"
             ${_zan_pm_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" -O2 -o "${_zan_pm_exe}"
-    DEPENDS zanc ${_zan_pm_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_pm_exe}"
+    DEPENDS ${_zanc2_tool_rt_deps} ${_zan_pm_srcs}
     COMMENT "Building pure-Zan zan-pm")
 add_custom_target(zan_pm_tool ALL DEPENDS "${_zan_pm_exe}")
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(zan_pm_tool zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(zan_pm_tool ${_zanc2_tool_target_deps})
+endif()
 
 
 # ---- GUI / image / audio / video / game drivers ----
@@ -3787,20 +3821,21 @@ add_custom_target(stdlib_stamp ALL DEPENDS ${_stdlib_stamp})
 set(_mvc_tool ${CMAKE_BINARY_DIR}/zan-mvc${_exe_ext})
 file(GLOB _mvc_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/tools/*.zan)
 add_custom_command(OUTPUT ${_mvc_tool}
-  COMMAND $<TARGET_FILE:zanc> ${_mvc_tools} --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib"
-    --no-pkg-gen --codegen-level 0 -o ${_mvc_tool}
-  DEPENDS zanc ${_mvc_tools} ${_stdlib_stamp}
+  COMMAND "${_zanc2_tool_compiler}" ${_mvc_tools} --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib"
+    ${_zanc2_tool_rt_flags} --no-pkg-gen -O0 -o ${_mvc_tool}
+  DEPENDS ${_zanc2_tool_rt_deps} ${_mvc_tools} ${_stdlib_stamp}
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
   VERBATIM)
 add_custom_target(zan_mvc_tool ALL DEPENDS ${_mvc_tool})
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(zan_mvc_tool zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(zan_mvc_tool ${_zanc2_tool_target_deps})
+endif()
 
 # AI outbound targets are an exact allowlist, not an arbitrary URL setting.
 # Keep this policy test independent of GUI availability and real providers.
 add_test(NAME policy_server_mvc_ai_endpoint
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_endpoint_allowlist.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_endpoint_allowlist.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_server_mvc_ai_endpoint${_exe_ext}
@@ -3815,7 +3850,7 @@ file(GLOB_RECURSE _mvc_readonly_sources
   ${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/*.zan)
 add_test(NAME server_mvc_readonly_action_lease
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/readonly_action_lease.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/readonly_action_lease.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_readonly_action_lease${_exe_ext}
@@ -3836,7 +3871,7 @@ foreach(_mvc_case security_bootstrap security_verify_code security_routes
   endif()
   add_test(NAME server_mvc_${_mvc_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/${_mvc_case}.zan
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/${_mvc_case}.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_${_mvc_case}${_exe_ext}
@@ -3855,7 +3890,7 @@ endforeach()
 
 add_test(NAME server_mvc_generator_sources
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/generator_sources.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/generator_sources.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_generator_sources${_exe_ext}
@@ -3868,7 +3903,7 @@ set_tests_properties(server_mvc_generator_sources PROPERTIES TIMEOUT 180
 
 add_test(NAME server_mvc_metrics_flush_retry
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/metrics_flush_retry.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/metrics_flush_retry.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_metrics_flush_retry${_exe_ext}
@@ -3884,7 +3919,7 @@ set_tests_properties(server_mvc_metrics_flush_retry PROPERTIES TIMEOUT 180
 # error), and the trailing half-line was dropped.
 add_test(NAME server_mvc_ai_stream_parse
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_stream_parse.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_stream_parse.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_ai_stream_parse${_exe_ext}
@@ -6053,7 +6088,7 @@ set(_emitlib_expected ${CMAKE_SOURCE_DIR}/tests/emit_lib/expected.out)
 
 add_test(NAME emit_lib_static
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${_emitlib_src}
     -DOUT=${CMAKE_BINARY_DIR}/emitlib_test.a
     -DMODE=static
@@ -6065,7 +6100,7 @@ set_tests_properties(emit_lib_static PROPERTIES TIMEOUT 120)
 if(WIN32)
   add_test(NAME emit_lib_windows_dll
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${_emitlib_src}
       -DOUT=${CMAKE_BINARY_DIR}/emitlib_test.dll
       -DMODE=dll
@@ -6077,7 +6112,7 @@ if(WIN32)
   set_tests_properties(emit_lib_windows_dll PROPERTIES TIMEOUT 120)
   add_test(NAME emit_lib_windows_reflect_compact
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/emit_lib/reflect_compact_lib.zan
       -DOUT=${CMAKE_BINARY_DIR}/cases/emitlib_reflect_compact.dll
       -DMODE=dll
@@ -6090,7 +6125,7 @@ endif()
 
 add_test(NAME emit_lib_linux_so
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${_emitlib_src}
     -DOUT=${CMAKE_BINARY_DIR}/emitlib_test.so
     -DMODE=so
@@ -6102,7 +6137,7 @@ set_tests_properties(emit_lib_linux_so PROPERTIES TIMEOUT 120)
 
 add_test(NAME emit_lib_macos_dylib
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${_emitlib_src}
     -DOUT=${CMAKE_BINARY_DIR}/emitlib_test.dylib
     -DMODE=dylib
@@ -9347,7 +9382,7 @@ endif()
 # exit 0, golden output intact, and no net report anywhere. Firing behavior
 # (report + continue) is pinned by the hand-run injection probe in TASKS.md.
 add_test(NAME conformance_arc_net_publish COMMAND ${CMAKE_COMMAND}
-  -DZANC=$<TARGET_FILE:zanc>
+  -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/arc_net_publish.zan
   -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/arc_net_publish.out
   -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_arc_net_publish${_exe_ext}
@@ -9362,7 +9397,7 @@ set_tests_properties(conformance_arc_net_publish PROPERTIES TIMEOUT 120)
 # @__zan.refl.str.N (LLVM parse reject). Requires --auto-stdlib: without it
 # the module stays below the shard threshold and the defect is not exercised.
 add_test(NAME conformance_shard_deep_refl COMMAND ${CMAKE_COMMAND}
-  -DZANC=$<TARGET_FILE:zanc>
+  -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/shard_deep_refl.zan
   -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/shard_deep_refl.out
   -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_shard_deep_refl${_exe_ext}
@@ -9398,7 +9433,7 @@ add_test(NAME conformance_embed_compress COMMAND ${CMAKE_COMMAND}
 set_tests_properties(conformance_embed_compress PROPERTIES TIMEOUT 180)
 
 add_test(NAME conformance_embed_first_read_concurrent COMMAND ${CMAKE_COMMAND}
-  -DZANC=$<TARGET_FILE:zanc>
+  -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/embed_first_read_concurrent/Program.zan
   -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_embed_first_read_concurrent${_exe_ext}
   -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
@@ -9436,7 +9471,7 @@ if(LLVM_TOOLS_BINARY_DIR AND EXISTS ${LLVM_TOOLS_BINARY_DIR}/llvm-size${CMAKE_EX
 endif()
 if(_size_tool)
   add_test(NAME size_budget_publish_host COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc> -DSRC=${_size_src}
+    -DZANC=${_zanc2_tool_compiler} -DSRC=${_size_src}
     -DOUT=${_size_dir}/hello_host
     -DSIZE_TOOL=${_size_tool}
     -DMAX_TEXT=300000 -DMAX_FILE=368000
@@ -9444,7 +9479,7 @@ if(_size_tool)
     -P ${CMAKE_SOURCE_DIR}/tests/run_size_budget.cmake)
   set_tests_properties(size_budget_publish_host PROPERTIES TIMEOUT 240 LABELS "full;standard;smoke")
   add_test(NAME size_budget_publish_linux_x64 COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc> -DSRC=${_size_src}
+    -DZANC=${_zanc2_tool_compiler} -DSRC=${_size_src}
     -DOUT=${_size_dir}/hello_linux_x64
     -DTARGET=linux-x64
     -DSIZE_TOOL=${_size_tool}
@@ -9507,6 +9542,7 @@ endif()
 # The debug target is compiled with `zanc -g` at build time (same custom
 # command pattern as zanfmt) so the harness runs directly as the ctest
 # command and can propagate its skip code.
+# The debug target stays on Stage0 `zanc -g` until DebugInfoBuilder emits DWARF + locals on Windows (B-ID238).
 set(_dap_dbg ${CMAKE_BINARY_DIR}/dbgtarget${_exe_ext})
 add_custom_command(OUTPUT ${_dap_dbg}
     COMMAND $<TARGET_FILE:zanc> ${CMAKE_SOURCE_DIR}/tests/dap/dbgtarget.zan
@@ -9664,7 +9700,7 @@ if(Python3_Interpreter_FOUND)
   # 据此把改动文件映射到用例（det 孪生跳过、原生源码只报不猜、超预算不给命令）。
   add_test(NAME affected_selection
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_affected.py
-      --zanc $<TARGET_FILE:zanc> --root ${CMAKE_SOURCE_DIR}
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/affected)
   set_tests_properties(affected_selection PROPERTIES TIMEOUT 300)
   # S5（docs/ZAN_STANDARD.md §1）：原生 zan-check（src/check/ZanCheck.zan）——编译
@@ -9726,7 +9762,7 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(gui_ui_dump_semantic_tree PROPERTIES TIMEOUT 600)
   add_test(NAME embed_resource_owner
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/test_embed_resource_owner.py
-      --zanc $<TARGET_FILE:zanc> --root ${CMAKE_SOURCE_DIR}
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
       --out ${CMAKE_BINARY_DIR}/cases/embed_resource_owner${_exe_ext}
       --work ${CMAKE_BINARY_DIR}/test-out/embed-resource-owner)
   set_tests_properties(embed_resource_owner PROPERTIES TIMEOUT 240)
@@ -9776,17 +9812,18 @@ endif()
 # ---- zanfmt (code formatter, written in Zan) ----
 set(_zanfmt_exe ${CMAKE_BINARY_DIR}/zanfmt${_exe_ext})
 add_custom_command(OUTPUT ${_zanfmt_exe}
-    COMMAND $<TARGET_FILE:zanc> ${CMAKE_SOURCE_DIR}/src/fmt/ZanFmt.zan
-            --auto-stdlib -o ${_zanfmt_exe}
-    DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/fmt/ZanFmt.zan
+    COMMAND "${_zanc2_tool_compiler}" ${CMAKE_SOURCE_DIR}/src/fmt/ZanFmt.zan
+            --auto-stdlib ${_zanc2_tool_rt_flags} -o ${_zanfmt_exe}
+    DEPENDS ${_zanc2_tool_rt_deps} ${CMAKE_SOURCE_DIR}/src/fmt/ZanFmt.zan
     COMMENT "Building zanfmt from Zan source")
 # The target cannot be called `zanfmt`: on platforms with no executable suffix
 # that is also the name of the file the custom command writes, and Ninja then
 # has two rules generating `zanfmt` ("multiple rules generate zanfmt", which
 # stops generation before any target builds).
 add_custom_target(zanfmt_tool ALL DEPENDS ${_zanfmt_exe})
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(zanfmt_tool zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(zanfmt_tool ${_zanc2_tool_target_deps})
+endif()
 
 add_test(NAME tool_zanfmt
   COMMAND ${CMAKE_COMMAND}
@@ -9799,26 +9836,28 @@ add_test(NAME tool_zanfmt
 # ---- zandoc (documentation generator, written in Zan) ----
 set(_zandoc_exe ${CMAKE_BINARY_DIR}/zandoc${_exe_ext})
 add_custom_command(OUTPUT ${_zandoc_exe}
-    COMMAND $<TARGET_FILE:zanc> ${CMAKE_SOURCE_DIR}/src/doc/ZanDoc.zan ${CMAKE_SOURCE_DIR}/src/doc/DocMember.zan
-            --auto-stdlib -o ${_zandoc_exe}
-    DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/doc/ZanDoc.zan ${CMAKE_SOURCE_DIR}/src/doc/DocMember.zan
+    COMMAND "${_zanc2_tool_compiler}" ${CMAKE_SOURCE_DIR}/src/doc/ZanDoc.zan ${CMAKE_SOURCE_DIR}/src/doc/DocMember.zan
+            --auto-stdlib ${_zanc2_tool_rt_flags} -o ${_zandoc_exe}
+    DEPENDS ${_zanc2_tool_rt_deps} ${CMAKE_SOURCE_DIR}/src/doc/ZanDoc.zan ${CMAKE_SOURCE_DIR}/src/doc/DocMember.zan
     COMMENT "Building zandoc from Zan source")
 add_custom_target(zandoc_tool ALL DEPENDS ${_zandoc_exe})
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(zandoc_tool zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(zandoc_tool ${_zanc2_tool_target_deps})
+endif()
 
 # ---- zan-check (S5 one-command check report, written in Zan) ----
 # 编译诊断（--diag=json）+ 运行期泄漏门禁合成单份 JSON 报告；随工具链发布，
 # 不依赖 Python。契约用例 zan_check_report（tests/test_zan_check.py）。
 set(_zancheck_exe ${CMAKE_BINARY_DIR}/zan-check${_exe_ext})
 add_custom_command(OUTPUT ${_zancheck_exe}
-    COMMAND $<TARGET_FILE:zanc> ${CMAKE_SOURCE_DIR}/src/check/ZanCheck.zan
-            --auto-stdlib --package-project ${CMAKE_SOURCE_DIR} -o ${_zancheck_exe}
-    DEPENDS zanc ${CMAKE_SOURCE_DIR}/src/check/ZanCheck.zan
+    COMMAND "${_zanc2_tool_compiler}" ${CMAKE_SOURCE_DIR}/src/check/ZanCheck.zan
+            --auto-stdlib --package-project ${CMAKE_SOURCE_DIR} ${_zanc2_tool_rt_flags} -o ${_zancheck_exe}
+    DEPENDS ${_zanc2_tool_rt_deps} ${CMAKE_SOURCE_DIR}/src/check/ZanCheck.zan
     COMMENT "Building zan-check from Zan source")
 add_custom_target(zancheck_tool ALL DEPENDS ${_zancheck_exe})
-# Link-time consumption of the runtime objects: see the zan_runtime_objs gate.
-add_dependencies(zancheck_tool zan_runtime_objs)
+if(_zanc2_tool_target_deps)
+  add_dependencies(zancheck_tool ${_zanc2_tool_target_deps})
+endif()
 
 # ---- GenIndex (project semantic index, written in Zan) ----
 # The .zanmap index is what AI clients query instead of reading source, so its
@@ -9875,7 +9914,7 @@ endif()
 # Exercises interactive pipes and exit status on Windows and POSIX.
 add_test(NAME unit_process_spawn
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/unit/process_spawn_case.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/unit/process_spawn.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/unit_process_spawn${_exe_ext}
@@ -10227,5 +10266,11 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
   if(TARGET zanc2_crypto)
     add_dependencies(zanc2_runtime zanc2_crypto)
   endif()
+  foreach(_tool_tgt IN ITEMS zan_lsp_tool zan_dap_tool zan_pm_tool zan_mvc_tool
+                              zanfmt_tool zandoc_tool zancheck_tool)
+    if(TARGET ${_tool_tgt})
+      add_dependencies(${_tool_tgt} ${_zanc2_s2_tgt} zanc2_runtime)
+    endif()
+  endforeach()
 endif()
 

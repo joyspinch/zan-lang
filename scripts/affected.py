@@ -133,6 +133,8 @@ def classify(rel):
 
 
 def main():
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
     ap = argparse.ArgumentParser(description='changed files -> affected ctest cases (S3)')
     ap.add_argument('paths', nargs='*')
     ap.add_argument('--git', action='store_true')

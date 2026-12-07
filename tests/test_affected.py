@@ -14,7 +14,7 @@ import sys
 def affected(root, build, *args):
     r = subprocess.run([sys.executable, '-I', '-B', os.path.join(root, 'scripts', 'affected.py'),
                         '--build-dir', build, '--json', *args],
-                       cwd=root, capture_output=True, text=True, timeout=60)
+                       cwd=root, capture_output=True, text=True, encoding='utf-8', timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
@@ -34,7 +34,7 @@ def main():
     r = subprocess.run([a.zanc, src, '--auto-stdlib', '-o', exe, '--emit-deps', exe + '.deps'],
                        cwd=root, capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stdout + r.stderr
-    deps = [l.strip() for l in open(exe + '.deps', encoding='utf-8') if l.strip()]
+    deps = [os.path.realpath(l.strip()) for l in open(exe + '.deps', encoding='utf-8') if l.strip()]
     enc = os.path.realpath(os.path.join(root, 'stdlib', 'System', 'Text', 'Encoding.zan'))
     assert os.path.realpath(src) in deps, deps
     assert enc in deps, 'Encoding.zan missing from --emit-deps output'
