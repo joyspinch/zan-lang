@@ -9305,7 +9305,7 @@ add_test(NAME abi_irgen_thunk COMMAND irgen_abi_test)
 # linked, so these run everywhere the compiler builds.
 foreach(_abi_target win-x64 linux-x64 linux-arm64 macos-arm64)
   add_test(NAME abi_signatures_${_abi_target} COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/abi/struct_abi.zan
     -DTARGET=${_abi_target}
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/abi/expected/${_abi_target}.decls
@@ -9319,7 +9319,7 @@ endforeach()
 # to the caller, so the shapes are pinned per target like the struct cases.
 foreach(_abi_target win-x64 linux-x64 linux-arm64 macos-arm64)
   add_test(NAME abi_int_ext_${_abi_target} COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/abi/int_ext.zan
     -DTARGET=${_abi_target}
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/abi/expected/int-ext.decls

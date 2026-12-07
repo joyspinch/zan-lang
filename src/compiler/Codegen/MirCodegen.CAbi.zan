@@ -21,6 +21,61 @@ namespace Zan.Compiler.Codegen;
 //     by-value lowering and is left unchanged; any other struct > 16 bytes is passed as a pointer
 //     to a caller copy and returned via sret (x8); <= 16 bytes travels in one or two X registers.
 // Windows x64 and wasm32 keep the plain by-value lowering.
+internal class CAbiSlot {
+    public int Kind;
+    public int TypeId;
+    public nint LlvmTy;
+    public nint Part0;
+    public nint Part1;
+    public int NumParts;
+    public nint WideStorage;
+    public bool ByVal;
+    public bool BoolToI1;
+    public uint StackAlign;
+    public uint Align;
+
+    public CAbiSlot(int tid, nint llvmTy) {
+        this.Kind = 0;
+        this.TypeId = tid;
+        this.LlvmTy = llvmTy;
+        this.Part0 = 0;
+        this.Part1 = 0;
+        this.NumParts = 0;
+        this.WideStorage = 0;
+        this.ByVal = false;
+        this.BoolToI1 = false;
+        this.StackAlign = 0U;
+        this.Align = 1U;
+    }
+}
+
+internal class CAbiExternSig {
+    public bool HasAggregates;
+    public bool HasIntExts;
+    public CAbiSlot RetSlot;
+    public List<CAbiSlot> ArgSlots;
+    public string RetIntExt;
+    public string[] ArgIntExts;
+    public nint CRetTy;
+    public nint[] CParamTys;
+    public nint CFnTy;
+
+    public CAbiExternSig(int paramCount) {
+        this.HasAggregates = false;
+        this.HasIntExts = false;
+        this.RetSlot = null;
+        this.ArgSlots = new List<CAbiSlot>();
+        this.RetIntExt = "";
+        this.ArgIntExts = new string[paramCount];
+        for (int i = 0; i < paramCount; i = i + 1) {
+            this.ArgIntExts[i] = "";
+        }
+        this.CRetTy = 0;
+        this.CParamTys = null;
+        this.CFnTy = 0;
+    }
+}
+
 public partial class MirCodegen {
     // -1 unresolved, 0 none, 1 SysV x86-64, 2 AAPCS64.
     private int cAbiMode = -1;
@@ -185,8 +240,13 @@ public partial class MirCodegen {
     }
 
     private nint CAbiScratch(string name) {
-        nint slot = this.builder.BuildEntryAlloca(this.ctx.ArrayType(this.ctx.Int8Type(), 16UL), name);
-        this.builder.SetAlignment(slot, 8U);
+        return this.CAbiScratchBytes(16, name);
+    }
+
+    private nint CAbiScratchBytes(int minBytes, string name) {
+        int n = minBytes > 16 ? minBytes : 16;
+        nint slot = this.builder.BuildEntryAlloca(this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)n), name);
+        this.builder.SetAlignment(slot, 16U);
         return slot;
     }
 
@@ -342,5 +402,463 @@ public partial class MirCodegen {
         }
         if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
         return thunk;
+    }
+
+    // ---- [DllImport] Extern C ABI Lowering (Win64 / SysV64 / AAPCS64) + Sub-int Extensions ----
+
+    private int CAbiExternTargetMode() {
+        bool x64 = false;
+        bool arm64 = false;
+        bool windows = false;
+        if (this.mir != null && this.mir.Target != null) {
+            x64 = this.mir.Target.Arch == TargetArch.X64;
+            arm64 = this.mir.Target.Arch == TargetArch.Arm64;
+            windows = this.mir.Target.Os == TargetOs.Windows;
+        }
+        string triple = this.ResolveTargetTriple().ToLower();
+        if (triple.Length > 0) {
+            x64 = triple.Contains("x86_64") || triple.Contains("amd64");
+            arm64 = triple.Contains("aarch64") || triple.Contains("arm64");
+            windows = triple.Contains("windows");
+        }
+        if (x64 && windows) { return 3; }
+        if (x64) { return 1; }
+        if (arm64) { return 2; }
+        return 0;
+    }
+
+    private bool CAbiTargetIsApple() {
+        if (this.mir != null && this.mir.Target != null &&
+            (this.mir.Target.Os == TargetOs.MacOS || this.mir.Target.Os == TargetOs.IOS)) {
+            return true;
+        }
+        string triple = this.ResolveTargetTriple().ToLower();
+        return triple.Contains("apple") || triple.Contains("darwin") || triple.Contains("ios");
+    }
+
+    private bool CAbiIsAggregateType(int tid) {
+        if (tid <= 0 || this.mapper == null || this.mir == null || this.mir.Types == null) { return false; }
+        if (this.mapper.IsStructValueType(tid)) { return true; }
+        SemaType ti = this.mir.Types.GetType(tid);
+        return ti.Kind == TypeKind.InlineArray || ti.Kind == TypeKind.Decimal;
+    }
+
+    private string CAbiIntExtAttr(int tid) {
+        if (tid <= 0 || this.mir == null || this.mir.Types == null) { return ""; }
+        SemaType ti = this.mir.Types.GetType(tid);
+        TypeKind k = ti.Kind;
+        if (k == TypeKind.Enum && !MirLowerHelper.IsAdtEnumSym(this.mir.Symbols, ti.SymId) && ti.ElemTypeId > 0) {
+            k = this.mir.Types.GetType(ti.ElemTypeId).Kind;
+        }
+        if (k == TypeKind.Bool || k == TypeKind.U8 || k == TypeKind.U16) { return "zeroext"; }
+        if (k == TypeKind.I8 || k == TypeKind.I16) { return "signext"; }
+        return "";
+    }
+
+    private bool CAbiIsZanRuntimeLib(MirFunc fn) {
+        if (fn == null || fn.ExternLibId <= 0 || this.mir == null || this.mir.Interner == null) {
+            return false;
+        }
+        string raw = this.mir.Interner.Get(fn.ExternLibId);
+        if (raw == null) { return false; }
+        string low = raw.Trim().ToLower();
+        return low == "zanrt" || low.StartsWith("zanrt_") || low == "zantimer" || low == "zancrash";
+    }
+
+    private CAbiSlot CAbiClassifyExternType(int mode, int tid, bool isReturn, bool cBoolAsI1) {
+        nint llvmTy = this.mapper.MapType(tid);
+        CAbiSlot slot = new CAbiSlot(tid, llvmTy);
+        if (tid <= 0 || llvmTy == this.ctx.VoidType()) {
+            return slot;
+        }
+        if (cBoolAsI1 && this.mir != null && this.mir.Types != null &&
+            this.mir.Types.GetType(tid).Kind == TypeKind.Bool) {
+            slot.LlvmTy = this.ctx.Int1Type();
+            slot.BoolToI1 = true;
+            return slot;
+        }
+        if (mode == 0 || !this.CAbiIsAggregateType(tid)) {
+            return slot;
+        }
+        int size = this.mapper.GetTypeSizeBytes(tid);
+        int rawAlign = this.mapper.GetTypeAlignBytes(tid);
+        uint align = rawAlign > 1 ? (uint)rawAlign : 1U;
+        slot.Align = align;
+
+        if (mode == 3) {
+            // Win64: 1, 2, 4, 8 byte aggregates coerce to an integer; everything else is indirect/sret.
+            if (size == 1 || size == 2 || size == 4 || size == 8) {
+                slot.Kind = 1;
+                slot.NumParts = 1;
+                slot.Part0 = this.ctx.IntType((uint)(size * 8));
+                return slot;
+            }
+            slot.Kind = isReturn ? 3 : 2;
+            slot.ByVal = false;
+            return slot;
+        }
+
+        if (mode == 1) {
+            // SysV x86-64: > 16B or 0B goes to memory (byval on params, sret on return).
+            if (size <= 0 || size > 16) {
+                slot.Kind = isReturn ? 3 : 2;
+                slot.ByVal = !isReturn;
+                return slot;
+            }
+            this.CAbiFillSysVParts(slot, tid, size);
+            return slot;
+        }
+
+        // AAPCS64: HFA uses direct struct return and [N x float/double] param (alignstack(8) on non-Apple).
+        int hfaCount = 0;
+        nint hfaBase = 0;
+        if (this.CAbiDetectHfa(tid, size, out hfaBase, out hfaCount)) {
+            if (isReturn) {
+                slot.Kind = 0;
+                return slot;
+            }
+            slot.Kind = 1;
+            slot.NumParts = 1;
+            slot.Part0 = this.ctx.ArrayType(hfaBase, (ulong)hfaCount);
+            if (!this.CAbiTargetIsApple()) { slot.StackAlign = 8U; }
+            return slot;
+        }
+        if (size > 16) {
+            slot.Kind = isReturn ? 3 : 2;
+            slot.ByVal = false;
+            return slot;
+        }
+        slot.Kind = 1;
+        slot.NumParts = 1;
+        if (size > 8) {
+            nint twoI64 = this.ctx.ArrayType(this.ctx.Int64Type(), 2UL);
+            slot.Part0 = twoI64;
+            slot.WideStorage = twoI64;
+        } else if (isReturn) {
+            slot.Part0 = this.ctx.IntType((uint)(size > 0 ? size * 8 : 8));
+            slot.WideStorage = this.ctx.Int64Type();
+        } else {
+            slot.Part0 = this.ctx.Int64Type();
+            slot.WideStorage = this.ctx.Int64Type();
+        }
+        return slot;
+    }
+
+    private bool CAbiDetectHfa(int tid, int size, out nint baseTy, out int count) {
+        baseTy = 0;
+        count = 0;
+        List<int> offs = new List<int>();
+        List<int> sizes = new List<int>();
+        List<bool> floats = new List<bool>();
+        if (!this.CAbiLeaves(tid, 0, offs, sizes, floats, 0)) { return false; }
+        int n = offs.Count;
+        if (n < 1 || n > 4) { return false; }
+        int es = sizes[0];
+        if (es != 4 && es != 8) { return false; }
+        for (int i = 0; i < n; i = i + 1) {
+            if (!floats[i] || sizes[i] != es || offs[i] != i * es) { return false; }
+        }
+        if (size != n * es) { return false; }
+        baseTy = es == 8 ? this.ctx.DoubleType() : this.ctx.FloatType();
+        count = n;
+        return true;
+    }
+
+    private void CAbiFillSysVParts(CAbiSlot slot, int tid, int size) {
+        List<int> offs = new List<int>();
+        List<int> sizes = new List<int>();
+        List<bool> floats = new List<bool>();
+        bool known = this.CAbiLeaves(tid, 0, offs, sizes, floats, 0);
+        int words = (size + 7) / 8;
+        if (words < 1) { words = 1; }
+        if (words > 2) { words = 2; }
+        slot.Kind = 1;
+        slot.NumParts = words;
+        for (int w = 0; w < words; w = w + 1) {
+            int lo = w * 8;
+            int hi = lo + 8;
+            int rest = size - lo;
+            int bytes = rest > 8 ? 8 : (rest > 0 ? rest : 1);
+            int maxUsed = 0;
+            bool any = false;
+            bool allFloat = true;
+            bool hasDouble = false;
+            for (int i = 0; known && i < offs.Count; i = i + 1) {
+                int a = offs[i];
+                int b = offs[i] + sizes[i];
+                if (b <= lo || a >= hi) { continue; }
+                any = true;
+                int localEnd = (b > hi ? hi : b) - lo;
+                if (localEnd > maxUsed) { maxUsed = localEnd; }
+                if (!floats[i]) {
+                    allFloat = false;
+                } else if (sizes[i] == 8) {
+                    hasDouble = true;
+                }
+            }
+            if (maxUsed > 0 && maxUsed < bytes) { bytes = maxUsed; }
+            nint pTy = 0;
+            if (!allFloat || !any) {
+                pTy = this.ctx.IntType((uint)(bytes * 8));
+            } else if (hasDouble) {
+                pTy = this.ctx.DoubleType();
+            } else if (bytes > 4) {
+                pTy = this.ctx.VectorType(this.ctx.FloatType(), 2U);
+            } else {
+                pTy = this.ctx.FloatType();
+            }
+            if (w == 0) { slot.Part0 = pTy; }
+            else { slot.Part1 = pTy; }
+        }
+    }
+
+    private void CAbiSysVAssignArgRegs(CAbiSlot slot, ref int freeInt, ref int freeSse) {
+        if (slot.Kind == 2 || slot.Kind == 3) { return; }
+        bool coerced = slot.Kind == 1;
+        int nparts = coerced ? slot.NumParts : 1;
+        int needInt = 0;
+        int needSse = 0;
+        for (int k = 0; k < nparts; k = k + 1) {
+            nint part = coerced ? (k == 0 ? slot.Part0 : slot.Part1) : slot.LlvmTy;
+            if (part == this.ctx.FloatType() || part == this.ctx.DoubleType() ||
+                part == this.ctx.VectorType(this.ctx.FloatType(), 2U)) {
+                needSse = needSse + 1;
+            } else {
+                needInt = needInt + 1;
+            }
+        }
+        if (needInt <= freeInt && needSse <= freeSse) {
+            freeInt = freeInt - needInt;
+            freeSse = freeSse - needSse;
+        } else if (coerced && (needInt != 1 || needSse != 0)) {
+            slot.Kind = 2;
+            slot.ByVal = true;
+            slot.NumParts = 0;
+            slot.Part0 = 0;
+            slot.Part1 = 0;
+        }
+    }
+
+    private CAbiExternSig CAbiTryBuildExternSig(MirFunc fn, int retTid, List<int> paramTids, bool isVariadic) {
+        if (fn == null || !fn.IsExtern || fn.SymId <= 0 || this.mir == null || this.mir.Symbols == null) {
+            return null;
+        }
+        Symbol cs = this.mir.Symbols.GetSymbol(fn.SymId);
+        if ((cs.ExtraFlags & SymExtraFlags.DllImport()) == 0) { return null; }
+        if (cs.ParentSymId > 0 &&
+            (this.mir.Symbols.GetSymbol(cs.ParentSymId).ExtraFlags & SymExtraFlags.IsIntrinsic()) != 0) {
+            return null;
+        }
+
+        bool cBoolAsI1 = !this.CAbiIsZanRuntimeLib(fn);
+        int pc = paramTids != null ? paramTids.Count : 0;
+        CAbiExternSig sig = new CAbiExternSig(pc);
+        bool anyAgg = this.CAbiIsAggregateType(retTid);
+        bool anyBool = cBoolAsI1 && retTid > 0 && this.mir.Types.GetType(retTid).Kind == TypeKind.Bool;
+        for (int i = 0; i < pc; i = i + 1) {
+            if (this.CAbiIsAggregateType(paramTids[i])) { anyAgg = true; }
+            if (cBoolAsI1 && paramTids[i] > 0 && this.mir.Types.GetType(paramTids[i]).Kind == TypeKind.Bool) {
+                anyBool = true;
+            }
+        }
+
+        sig.RetIntExt = this.CAbiIntExtAttr(retTid);
+        if (sig.RetIntExt.Length > 0) { sig.HasIntExts = true; }
+        for (int i = 0; i < pc; i = i + 1) {
+            sig.ArgIntExts[i] = this.CAbiIntExtAttr(paramTids[i]);
+            if (sig.ArgIntExts[i].Length > 0) { sig.HasIntExts = true; }
+        }
+
+        int mode = this.CAbiExternTargetMode();
+        if ((!anyAgg || mode == 0) && !anyBool) {
+            if (!sig.HasIntExts) { return null; }
+            return sig;
+        }
+
+        sig.HasAggregates = (anyAgg && mode != 0) || anyBool;
+        sig.RetSlot = this.CAbiClassifyExternType(mode, retTid, true, cBoolAsI1);
+        bool sret = sig.RetSlot.Kind == 3;
+        int freeInt = sret ? 5 : 6;
+        int freeSse = 8;
+
+        List<nint> cParams = new List<nint>();
+        if (sret) { cParams.Add(this.ctx.PtrType()); }
+        for (int i = 0; i < pc; i = i + 1) {
+            int ptid = paramTids[i];
+            CAbiSlot aSlot = this.CAbiClassifyExternType(mode, ptid, false, cBoolAsI1);
+            if (mode == 1) {
+                this.CAbiSysVAssignArgRegs(aSlot, ref freeInt, ref freeSse);
+            }
+            sig.ArgSlots.Add(aSlot);
+            if (aSlot.Kind == 1) {
+                cParams.Add(aSlot.Part0);
+                if (aSlot.NumParts > 1) { cParams.Add(aSlot.Part1); }
+            } else if (aSlot.Kind == 2) {
+                cParams.Add(this.ctx.PtrType());
+            } else {
+                cParams.Add(aSlot.LlvmTy);
+            }
+        }
+
+        if (sret) {
+            sig.CRetTy = this.ctx.VoidType();
+        } else if (sig.RetSlot.Kind == 1) {
+            if (sig.RetSlot.NumParts > 1) {
+                nint[] rParts = new nint[2];
+                rParts[0] = sig.RetSlot.Part0;
+                rParts[1] = sig.RetSlot.Part1;
+                sig.CRetTy = this.ctx.StructType(rParts, false);
+            } else {
+                sig.CRetTy = sig.RetSlot.Part0;
+            }
+        } else {
+            sig.CRetTy = sig.RetSlot.LlvmTy;
+        }
+
+        sig.CParamTys = new nint[cParams.Count];
+        for (int i = 0; i < cParams.Count; i = i + 1) { sig.CParamTys[i] = cParams[i]; }
+        sig.CFnTy = this.ctx.FunctionType(sig.CRetTy, sig.CParamTys, isVariadic);
+        return sig;
+    }
+
+    private void CAbiApplyDeclAttrs(nint target, CAbiExternSig sig, bool onCall) {
+        if (target == 0 || sig == null) { return; }
+        if (!sig.HasAggregates) {
+            if (sig.RetIntExt.Length > 0) {
+                this.mod.AddEnumAttr(target, 0U, sig.RetIntExt, onCall);
+            }
+            for (int i = 0; i < sig.ArgIntExts.Length; i = i + 1) {
+                if (sig.ArgIntExts[i].Length > 0) {
+                    this.mod.AddEnumAttr(target, (uint)(i + 1), sig.ArgIntExts[i], onCall);
+                }
+            }
+            return;
+        }
+
+        bool sret = sig.RetSlot != null && sig.RetSlot.Kind == 3;
+        if (sret) {
+            this.mod.AddTypeAttr(target, 1U, "sret", sig.RetSlot.LlvmTy, onCall);
+            this.mod.AddValueAttr(target, 1U, "align", (ulong)sig.RetSlot.Align, onCall);
+        } else if (sig.RetIntExt.Length > 0) {
+            this.mod.AddEnumAttr(target, 0U, sig.RetIntExt, onCall);
+        }
+
+        uint ai = sret ? 2U : 1U;
+        for (int i = 0; i < sig.ArgSlots.Count; i = i + 1) {
+            CAbiSlot s = sig.ArgSlots[i];
+            if (s.Kind == 1) {
+                if (s.StackAlign > 0U) {
+                    this.mod.AddValueAttr(target, ai, "alignstack", (ulong)s.StackAlign, onCall);
+                }
+                ai = ai + (uint)s.NumParts;
+                continue;
+            }
+            if (s.Kind == 2 && s.ByVal) {
+                uint byAlign = s.Align < 8U ? 8U : s.Align;
+                this.mod.AddTypeAttr(target, ai, "byval", s.LlvmTy, onCall);
+                this.mod.AddValueAttr(target, ai, "align", (ulong)byAlign, onCall);
+            }
+            if (s.StackAlign > 0U) {
+                this.mod.AddValueAttr(target, ai, "alignstack", (ulong)s.StackAlign, onCall);
+            }
+            if (s.Kind == 0 && i < sig.ArgIntExts.Length && sig.ArgIntExts[i].Length > 0) {
+                this.mod.AddEnumAttr(target, ai, sig.ArgIntExts[i], onCall);
+            }
+            ai = ai + 1U;
+        }
+    }
+
+    private void EmitCAbiExternCall(int fid, FuncDeclInfo decl, nint[] zanArgs, int dstLocal) {
+        CAbiExternSig sig = decl.CAbiSig;
+        CAbiSlot retSlot = sig.RetSlot;
+        bool sret = retSlot != null && retSlot.Kind == 3;
+        nint retTmp = 0;
+        List<nint> cArgs = new List<nint>();
+
+        if (sret) {
+            retTmp = this.builder.BuildEntryAlloca(retSlot.LlvmTy, "abi.sret");
+            this.builder.SetAlignment(retTmp, retSlot.Align > 8U ? retSlot.Align : 8U);
+            cArgs.Add(retTmp);
+        }
+
+        int fixedCount = sig.ArgSlots.Count;
+        for (int i = 0; i < fixedCount; i = i + 1) {
+            CAbiSlot s = sig.ArgSlots[i];
+            nint v = zanArgs[i];
+            if (s.Kind == 0) {
+                if (s.BoolToI1) {
+                    cArgs.Add(this.builder.BuildTrunc(v, this.ctx.Int1Type(), "abi.b2i1"));
+                } else {
+                    cArgs.Add(v);
+                }
+                continue;
+            }
+            int sz = this.mapper.GetTypeSizeBytes(s.TypeId);
+            nint storageTy = s.WideStorage != 0 ? s.WideStorage : s.LlvmTy;
+            nint tmp = this.CAbiScratchBytes(sz > 16 ? sz : 16, "abi.arg");
+            if (s.WideStorage != 0) {
+                this.builder.BuildStore(this.ctx.ConstNull(storageTy), tmp);
+            }
+            this.builder.BuildStore(v, tmp);
+            if (s.Kind == 2) {
+                cArgs.Add(tmp);
+                continue;
+            }
+            cArgs.Add(this.builder.BuildLoad2(s.Part0, tmp, "abi.p0"));
+            if (s.NumParts > 1) {
+                nint offPtr = this.CAbiByteOffsetPtr(tmp, 8);
+                cArgs.Add(this.builder.BuildLoad2(s.Part1, offPtr, "abi.p1"));
+            }
+        }
+        for (int i = fixedCount; i < zanArgs.Length; i = i + 1) {
+            cArgs.Add(zanArgs[i]);
+        }
+
+        nint[] cArr = new nint[cArgs.Count];
+        for (int i = 0; i < cArgs.Count; i = i + 1) { cArr[i] = cArgs[i]; }
+        bool cRetVoid = sig.CRetTy == this.ctx.VoidType();
+        nint callRes = this.NeedsNativeInvoke(fid)
+            ? this.EmitNativeInvoke(sig.CFnTy, decl.FnVal, cArr, cRetVoid)
+            : this.builder.BuildCall2(sig.CFnTy, decl.FnVal, cArr, cRetVoid ? "" : "abi.call");
+        this.CAbiApplyDeclAttrs(callRes, sig, true);
+        if (this.FuncMayThrow(fid)) {
+            this.EmitPostCallEhCheck();
+        }
+
+        bool zanVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
+        if (!zanVoid && dstLocal >= 0) {
+            nint zanRes = callRes;
+            if (sret) {
+                zanRes = this.builder.BuildLoad2(retSlot.LlvmTy, retTmp, "abi.ret");
+            } else if (retSlot.Kind == 1) {
+                int rsz = this.mapper.GetTypeSizeBytes(retSlot.TypeId);
+                nint rTmp = this.CAbiScratchBytes(rsz > 16 ? rsz : 16, "abi.rettmp");
+                if (retSlot.WideStorage != 0) {
+                    this.builder.BuildStore(this.ctx.ConstNull(retSlot.WideStorage), rTmp);
+                }
+                if (retSlot.NumParts == 1) {
+                    this.builder.BuildStore(callRes, rTmp);
+                } else {
+                    nint p0 = this.builder.BuildExtractValue(callRes, 0U, "abi.r0");
+                    this.builder.BuildStore(p0, rTmp);
+                    nint p1Ptr = this.CAbiByteOffsetPtr(rTmp, 8);
+                    nint p1 = this.builder.BuildExtractValue(callRes, 1U, "abi.r1");
+                    this.builder.BuildStore(p1, p1Ptr);
+                }
+                zanRes = this.builder.BuildLoad2(retSlot.LlvmTy, rTmp, "abi.ret");
+            } else if (retSlot != null && retSlot.BoolToI1) {
+                zanRes = this.builder.BuildZExt(callRes, this.ctx.Int8Type(), "abi.i12b");
+            }
+            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+            zanRes = this.CoerceValue(zanRes, decl.RetTypeId, dstTid);
+            this.StoreLocalRaw(dstLocal, zanRes, dstTid);
+        }
+    }
+
+    private nint CAbiByteOffsetPtr(nint basePtr, int byteOff) {
+        if (byteOff == 0) { return basePtr; }
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)byteOff, false);
+        return this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), basePtr, idx, "abi.off");
     }
 }

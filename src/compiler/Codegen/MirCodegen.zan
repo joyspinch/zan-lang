@@ -19,6 +19,7 @@ internal class FuncDeclInfo {
     public int RetTypeId;
     public List<int> ParamTypeIds;
     public bool IsExtern;
+    internal CAbiExternSig CAbiSig;
 
     public FuncDeclInfo(int funcId, int symId, string mangledName, nint fnVal, nint fnTy, int retTypeId, List<int> paramTypeIds, bool isExtern) {
         this.FuncId = funcId;
@@ -29,6 +30,7 @@ internal class FuncDeclInfo {
         this.RetTypeId = retTypeId;
         this.ParamTypeIds = paramTypeIds;
         this.IsExtern = isExtern;
+        this.CAbiSig = null;
     }
 }
 
@@ -141,7 +143,7 @@ public partial class MirCodegen {
             return false;
         }
         bool hasObj = this.opts.EmitObjPath != null && this.opts.EmitObjPath.Length > 0;
-        bool hasIr = this.opts.EmitIrPath != null && this.opts.EmitIrPath.Length > 0;
+        bool hasIr = (this.opts.EmitIrPath != null && this.opts.EmitIrPath.Length > 0) || this.opts.EmitIrStdout;
         bool hasBc = this.opts.EmitBcPath != null && this.opts.EmitBcPath.Length > 0;
         if (!hasObj && !hasIr && !hasBc) {
             this.ReportError("C0002", "no codegen output path specified");
@@ -262,7 +264,12 @@ public partial class MirCodegen {
 
             if (hasIr) {
                 string irDump = this.mod.PrintToString();
-                File.WriteAllText(this.opts.EmitIrPath, irDump);
+                if (this.opts.EmitIrPath != null && this.opts.EmitIrPath.Length > 0) {
+                    File.WriteAllText(this.opts.EmitIrPath, irDump);
+                }
+                if (this.opts.EmitIrStdout) {
+                    Console.Write(irDump);
+                }
             }
 
             if (hasBc) {
@@ -619,12 +626,23 @@ public partial class MirCodegen {
             nint fnTy = this.ctx.FunctionType(retTy, paramTys, isVariadic);
             string mangled = this.ComputeMangledName(fn);
 
-            // Built-in Console/intrinsic bridge externs and bodyless abstract/interface methods do not emit LLVM symbols.
             nint fnVal = 0;
+            nint declFnTy = fnTy;
+            CAbiExternSig abiSig = null;
+            bool isInternalDef = false;
             bool shouldDeclare = !this.IsBuiltinConsoleFunc(fn) && !this.IsBuiltinIntrinsicFunc(fn) && (fn.IsExtern || fn.Blocks.Count > 0);
             if (shouldDeclare) {
                 bool isStubbedExtern = this.IsStubbedExternFunc(fn);
-                if (fn.IsExtern && !isStubbedExtern) {
+                if (fn.IsExtern && !isStubbedExtern && !exportedDefsOnly) {
+                    nint prevVal = this.mod.GetNamedFunction(mangled);
+                    if (prevVal == 0 || this.mod.IsDeclaration(prevVal)) {
+                        abiSig = this.CAbiTryBuildExternSig(fn, fn.ReturnTypeId, paramTypeIds, isVariadic);
+                        if (abiSig != null && abiSig.HasAggregates) {
+                            declFnTy = abiSig.CFnTy;
+                        }
+                    }
+                }
+                if (fn.IsExtern && !isStubbedExtern && (abiSig == null || !abiSig.HasAggregates)) {
                     fnVal = this.rt.Libc.Resolve(mangled, retTy, paramTys, isVariadic);
                 }
                 if (fnVal == 0) {
@@ -635,11 +653,15 @@ public partial class MirCodegen {
                 if (fnVal != 0 && isDefinition && this.mod.IsDeclaration(fnVal)) {
                     // A runtime definition following an extern declaration of the same symbol
                     // (closed-world runtime): the definition decides the linkage.
-                    this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled));
+                    int defLinkage = this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled);
+                    isInternalDef = defLinkage == LlvmLinkage.Internal;
+                    this.mod.SetLinkage(fnVal, defLinkage);
                 }
                 if (fnVal == 0) {
-                    fnVal = this.mod.AddFunction(mangled, fnTy);
-                    this.mod.SetLinkage(fnVal, this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled));
+                    fnVal = this.mod.AddFunction(mangled, declFnTy);
+                    int defLinkage = this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled);
+                    isInternalDef = defLinkage == LlvmLinkage.Internal;
+                    this.mod.SetLinkage(fnVal, defLinkage);
                     if (this.isWindowsTarget && this.opts.EmitLib && this.IsLibExport(fn)) { this.mod.SetDllExport(fnVal); }
                     if (isStubbedExtern) {
                         nint stubBb = this.mod.AppendBasicBlock(fnVal, "stub.entry");
@@ -651,11 +673,20 @@ public partial class MirCodegen {
                         }
                     }
                 }
+                if (abiSig != null && fnVal != 0 && this.mod.IsDeclaration(fnVal)) {
+                    this.CAbiApplyDeclAttrs(fnVal, abiSig, false);
+                }
             }
 
             if (exportedDefsOnly) { continue; }
-            if (fnVal != 0 && !fn.IsExtern && fn.Blocks.Count > 0 && this.WantsOptSizeAttr(fn)) {
-                this.mod.AddFunctionAttr(fnVal, "optsize");
+            if (fnVal != 0 && !fn.IsExtern && fn.Blocks.Count > 0) {
+                this.mod.SetAlignment(fnVal, 2U);
+                if (this.WantsOptSizeAttr(fn)) {
+                    this.mod.AddFunctionAttr(fnVal, "optsize");
+                }
+                if (this.opts.OptimizeForSize && !fn.IsEntry && isInternalDef) {
+                    this.mod.SetUnnamedAddr(fnVal, LlvmUnnamedAddr.Global);
+                }
             }
             if (fnVal != 0 && !fn.IsExtern && fn.Blocks.Count > 0 && fn.SymId > 0 && this.mir.Symbols != null) {
                 int xf = this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags;
@@ -663,7 +694,9 @@ public partial class MirCodegen {
                 if ((xf & SymExtraFlags.Cold()) != 0) { this.mod.AddFunctionAttr(fnVal, "cold"); }
             }
 
-            this.funcDecls.Add(new FuncDeclInfo(f, fn.SymId, mangled, fnVal, fnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern));
+            FuncDeclInfo fdi = new FuncDeclInfo(f, fn.SymId, mangled, fnVal, declFnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern);
+            fdi.CAbiSig = abiSig;
+            this.funcDecls.Add(fdi);
         }
     }
 
@@ -2373,10 +2406,17 @@ public partial class MirCodegen {
             callArgs[i] = val;
         }
 
+        if (decl.CAbiSig != null && decl.CAbiSig.HasAggregates) {
+            this.EmitCAbiExternCall(fid, decl, callArgs, dstLocal);
+            return;
+        }
         bool isVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
         nint res = this.NeedsNativeInvoke(fid)
             ? this.EmitNativeInvoke(decl.FnTy, decl.FnVal, callArgs, isVoid)
             : this.builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, isVoid ? "" : "call");
+        if (decl.CAbiSig != null && decl.CAbiSig.HasIntExts) {
+            this.CAbiApplyDeclAttrs(res, decl.CAbiSig, true);
+        }
         if (this.FuncMayThrow(fid)) {
             this.EmitPostCallEhCheck();
         }
