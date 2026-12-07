@@ -1,0 +1,182 @@
+using System;
+using System.Text;
+using System.Net.Sockets;
+using Sdk.Hikvision;
+
+namespace Sdk.Hikvision.Isapi;
+
+// 纯 Zan ISAPI 实时告警长连接订阅器（直连 /ISAPI/Event/notification/alertStream）。
+// 自动完成 HTTP Digest 401 质询握手，随后在持久化 TCP 流中增量解析 multipart/mixed 告警事件，
+// 零原生 DLL 依赖即可替代 HCNetSDK 的 NET_DVR_SetupAlarmChan_V41 实时布防。
+public class IsapiAlertSubscriber {
+    public const string DefaultPath = "/ISAPI/Event/notification/alertStream";
+
+    string host;
+    int port;
+    string username;
+    string password;
+    string streamPath;
+    int connectTimeoutMs;
+    int readTimeoutMs;
+
+    public IsapiAlertSubscriber(string host, int port, string username, string password) {
+        if (host == null || host.Length == 0 || !HikvisionUtil.IsSafeToken(host)) {
+            throw new HikvisionException("client.paramError", "ISAPI AlertStream host 无效", "");
+        }
+        if (port < 1 || port > 65535) {
+            throw new HikvisionException("client.paramError", "ISAPI AlertStream port 无效", "");
+        }
+        this.host = host;
+        this.port = port;
+        this.username = username != null ? username : "";
+        this.password = password != null ? password : "";
+        this.streamPath = IsapiAlertSubscriber.DefaultPath;
+        this.connectTimeoutMs = 10000;
+        this.readTimeoutMs = 30000;
+    }
+
+    public IsapiAlertSubscriber Path(string path) {
+        if (path != null && path.StartsWith("/")) { this.streamPath = path; }
+        return this;
+    }
+
+    public IsapiAlertSubscriber Timeouts(int connectMs, int readMs) {
+        if (connectMs > 0) { this.connectTimeoutMs = connectMs; }
+        if (readMs > 0) { this.readTimeoutMs = readMs; }
+        return this;
+    }
+
+    // 启动实时告警监听循环；maxEvents > 0 时收到指定条数后返回，0 表示持续监听直至回调返回 false 或连接关闭。
+    // 返回实际接收并分发的事件总数。
+    public async int ListenAsync(IsapiAlertHandler onEvent, int maxEvents) {
+        if (onEvent == null) {
+            throw new HikvisionException("client.paramError", "onEvent 回调不能为空", "");
+        }
+        Socket.Initialize();
+        string authHeader = "";
+        int attempts = 0;
+
+        while (attempts < 2) {
+            attempts = attempts + 1;
+            using (TcpClient tcp = await TcpClient.ConnectAsync(this.host, this.port, this.connectTimeoutMs, true)) {
+                string req = this.BuildHttpGet(authHeader);
+                await tcp.SendAsync(req);
+
+                string acc = "";
+                byte[] buf = new byte[8192];
+                int headerEnd = -1;
+                while (headerEnd < 0) {
+                    int n = await tcp.RecvBytesAsync(buf, buf.Length, this.readTimeoutMs);
+                    if (n <= 0) {
+                        throw new HikvisionException("client.networkError", "AlertStream 握手时连接关闭", "");
+                    }
+                    acc = acc + buf.ToStr(0, n);
+                    headerEnd = acc.IndexOf("\r\n\r\n");
+                    if (acc.Length > 65536 && headerEnd < 0) {
+                        throw new HikvisionException("client.badResponse", "AlertStream 响应头过大", "");
+                    }
+                }
+
+                string headerBlock = acc.Substring(0, headerEnd);
+                int statusCode = IsapiAlertSubscriber.ParseStatusCode(headerBlock);
+                if (statusCode == 401 && attempts == 1) {
+                    string wwwAuth = IsapiAlertSubscriber.FindHeader(headerBlock, "www-authenticate");
+                    IsapiDigestAuth digest = IsapiDigestAuth.ParseChallenge(wwwAuth);
+                    if (digest == null) {
+                        throw new HikvisionException("http.401", "AlertStream 401 且无合法 Digest 质询", headerBlock, 401, 0);
+                    }
+                    authHeader = digest.BuildAuthorization(this.username, this.password, "GET", this.streamPath);
+                    continue;
+                }
+                if (statusCode < 200 || statusCode >= 300) {
+                    throw new HikvisionException("http." + Convert.ToString(statusCode),
+                        "AlertStream 返回 HTTP " + Convert.ToString(statusCode), headerBlock, statusCode, 0);
+                }
+
+                string pending = acc.Substring(headerEnd + 4);
+                int dispatched = 0;
+                bool keepRunning = true;
+
+                while (keepRunning) {
+                    List<IsapiAlertEvent> batch = new List<IsapiAlertEvent>();
+                    int consumed = IsapiAlertEvent.ExtractEventsFromBuffer(pending, batch);
+                    if (consumed > 0) {
+                        pending = consumed < pending.Length ? pending.Substring(consumed) : "";
+                    }
+                    for (int i = 0; i < batch.Count; i = i + 1) {
+                        dispatched = dispatched + 1;
+                        if (!onEvent(batch[i])) {
+                            keepRunning = false;
+                            break;
+                        }
+                        if (maxEvents > 0 && dispatched >= maxEvents) {
+                            keepRunning = false;
+                            break;
+                        }
+                    }
+                    if (!keepRunning) { break; }
+                    if (pending.Length > 524288) {
+                        // 防止极端畸形流导致缓冲无限增长，仅保留尾部未闭合片段。
+                        int lastOpen = pending.IndexOf("<EventNotificationAlert");
+                        pending = lastOpen >= 0 ? pending.Substring(lastOpen) : "";
+                    }
+                    int n = await tcp.RecvBytesAsync(buf, buf.Length, this.readTimeoutMs);
+                    if (n <= 0) { break; }
+                    pending = pending + buf.ToStr(0, n);
+                }
+                return dispatched;
+            }
+        }
+        return 0;
+    }
+
+    private string BuildHttpGet(string authHeader) {
+        StringBuilder sb = new StringBuilder(256);
+        sb.Append("GET ");
+        sb.Append(this.streamPath);
+        sb.Append(" HTTP/1.1\r\n");
+        sb.Append("Host: ");
+        sb.Append(this.host);
+        sb.Append(":");
+        sb.Append(Convert.ToString(this.port));
+        sb.Append("\r\n");
+        sb.Append("Accept: multipart/x-mixed-replace, application/xml, */*\r\n");
+        sb.Append("Connection: keep-alive\r\n");
+        if (authHeader != null && authHeader.Length > 0) {
+            sb.Append("Authorization: ");
+            sb.Append(authHeader);
+            sb.Append("\r\n");
+        }
+        sb.Append("\r\n");
+        return sb.ToString();
+    }
+
+    private static int ParseStatusCode(string headerBlock) {
+        int lineEnd = headerBlock.IndexOf("\r\n");
+        string firstLine = lineEnd >= 0 ? headerBlock.Substring(0, lineEnd) : headerBlock;
+        int sp1 = firstLine.IndexOf(" ");
+        if (sp1 < 0) { return 0; }
+        int sp2 = firstLine.IndexOf(" ", sp1 + 1);
+        string codeStr = sp2 > sp1 ? firstLine.Substring(sp1 + 1, sp2 - sp1 - 1) : firstLine.Substring(sp1 + 1);
+        int code = 0;
+        if (int.TryParse(codeStr.Trim(), out code)) { return code; }
+        return 0;
+    }
+
+    private static string FindHeader(string headerBlock, string lowerName) {
+        int pos = 0;
+        int n = headerBlock.Length;
+        while (pos < n) {
+            int eol = headerBlock.IndexOf("\r\n", pos);
+            string line = eol >= 0 ? headerBlock.Substring(pos, eol - pos) : headerBlock.Substring(pos);
+            pos = eol >= 0 ? (eol + 2) : n;
+            int colon = line.IndexOf(":");
+            if (colon <= 0) { continue; }
+            string key = line.Substring(0, colon).Trim().ToLower();
+            if (key == lowerName) {
+                return line.Substring(colon + 1).Trim();
+            }
+        }
+        return "";
+    }
+}

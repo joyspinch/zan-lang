@@ -1,0 +1,352 @@
+using System;
+using System.Net.Sockets;
+using Sdk.Hikvision;
+using Sdk.Hikvision.Discovery;
+using Sdk.Hikvision.Isapi;
+using Sdk.Hikvision.Rtsp;
+using Sdk.Hikvision.GigEVision;
+
+class Program {
+    static int SADP_PORT = 19581;
+    static int ALERT_PORT = 19582;
+    static int RTSP_PORT = 19583;
+    static int GVCP_PORT = 19584;
+    static int GVSP_PORT = 19585;
+
+    static int alertEventsSeen = 0;
+    static string alertSummary = "";
+
+    // ---- 1. Mock SADP UDP 设备 ----
+    static async int RunMockSadpServer() {
+        UdpClient sock = UdpClient.Bind("127.0.0.1", SADP_PORT);
+        if (sock == null) { return -1; }
+        try {
+            byte[] buf = new byte[2048];
+            long deadline = DateTime.GetCurrentUnixMilliseconds() + 3000L;
+            int n = 0;
+            while (n <= 0 && DateTime.GetCurrentUnixMilliseconds() < deadline) {
+                n = sock.RecvBytesFrom(buf, buf.Length);
+                if (n <= 0) { await Task.Delay(5); }
+            }
+            if (n > 0) {
+                string req = buf.ToStr(0, n);
+                string peerIp = UdpClient.PeerIp();
+                int peerPort = UdpClient.PeerPort();
+                if (req.IndexOf("<Types>inquiry</Types>") >= 0) {
+                    string reply = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<ProbeMatch>"
+                        + "<DeviceType>11805</DeviceType>"
+                        + "<DeviceDescription>DS-2CD3T46WDV3-I3</DeviceDescription>"
+                        + "<DeviceSN>DS-2CD3T46WD20261207CCWR0001</DeviceSN>"
+                        + "<CommandPort>8000</CommandPort>"
+                        + "<HttpPort>80</HttpPort>"
+                        + "<MAC>44-19-b6-11-22-33</MAC>"
+                        + "<IPv4Address>192.168.1.64</IPv4Address>"
+                        + "<IPv4SubnetMask>255.255.255.0</IPv4SubnetMask>"
+                        + "<IPv4Gateway>192.168.1.1</IPv4Gateway>"
+                        + "<DHCP>false</DHCP>"
+                        + "<Activated>true</Activated>"
+                        + "<SoftwareVersion>V5.7.15</SoftwareVersion>"
+                        + "<DigitalChannelNum>1</DigitalChannelNum>"
+                        + "</ProbeMatch>";
+                    await sock.SendToAsync(reply, peerIp, peerPort);
+                }
+            }
+        } finally {
+            sock.Close();
+        }
+        return 0;
+    }
+
+    // ---- 2. Mock ISAPI AlertStream TCP 推送服务（先 401 Digest，再推 2 条分片事件） ----
+    static async int RunMockAlertServer(TcpListener listener) {
+        // 第 1 次连接：返回 401 Digest 质询
+        using (TcpClient c1 = await listener.AcceptTcpClientAsync()) {
+            byte[] b1 = new byte[2048];
+            int _n1 = await c1.RecvBytesAsync(b1, b1.Length, 3000);
+            string r401 = "HTTP/1.1 401 Unauthorized\r\n"
+                + "WWW-Authenticate: Digest realm=\"hik-alert\", qop=\"auth\", nonce=\"alertnonce01\", algorithm=MD5\r\n"
+                + "Content-Length: 0\r\n\r\n";
+            await c1.SendAsync(r401);
+        }
+        // 第 2 次连接：校验携带 Authorization: Digest，随后连续推送 2 条 multipart 告警事件
+        using (TcpClient c2 = await listener.AcceptTcpClientAsync()) {
+            byte[] b2 = new byte[4096];
+            int n2 = await c2.RecvBytesAsync(b2, b2.Length, 3000);
+            string req2 = n2 > 0 ? b2.ToStr(0, n2) : "";
+            if (req2.IndexOf("Authorization: Digest ") < 0) {
+                await c2.SendAsync("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                return 0;
+            }
+            string hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary=boundary\r\n\r\n";
+            string ev1 = "--boundary\r\nContent-Type: application/xml\r\n\r\n"
+                + "<EventNotificationAlert version=\"2.0\"><ipAddress>192.168.1.64</ipAddress><portNo>80</portNo>"
+                + "<channelID>1</channelID><dateTime>2026-12-07T19:15:00+08:00</dateTime><activePostCount>1</activePostCount>"
+                + "<eventType>VMD</eventType><eventState>active</eventState><eventDescription>Motion detection</eventDescription>"
+                + "<deviceName>GateCam</deviceName></EventNotificationAlert>\r\n";
+            string ev2PartA = "--boundary\r\nContent-Type: application/xml\r\n\r\n"
+                + "<EventNotificationAlert version=\"2.0\"><ipAddress>192.168.1.64</ipAddress><portNo>80</portNo>"
+                + "<channelID>2</channelID><eventType>linedetection</eventType>";
+            string ev2PartB = "<eventState>active</eventState><eventDescription>Line crossing</eventDescription>"
+                + "</EventNotificationAlert>\r\n";
+            await c2.SendAsync(hdr + ev1 + ev2PartA);
+            await Task.Delay(20);
+            await c2.SendAsync(ev2PartB);
+            await Task.Delay(50);
+        }
+        return 0;
+    }
+
+    static bool OnAlertEvent(IsapiAlertEvent ev) {
+        alertEventsSeen = alertEventsSeen + 1;
+        if (alertSummary.Length > 0) { alertSummary = alertSummary + ","; }
+        alertSummary = alertSummary + ev.EventType + "@" + Convert.ToString(ev.ChannelId);
+        return alertEventsSeen < 2;
+    }
+
+    // ---- 3. Mock RTSP + RTP-over-TCP (H.264 Single SPS + FU-A IDR) 服务器 ----
+    static byte[] BuildRtpPacket(int seq, long ts, bool marker, byte[] payload) {
+        byte[] pkt = new byte[12 + payload.Length];
+        pkt[0] = 128; // V=2
+        pkt[1] = (byte)((marker ? 128 : 0) | 96);
+        pkt[2] = (byte)((seq >> 8) & 255);
+        pkt[3] = (byte)(seq & 255);
+        pkt[4] = (byte)((ts >> 24) & 255);
+        pkt[5] = (byte)((ts >> 16) & 255);
+        pkt[6] = (byte)((ts >> 8) & 255);
+        pkt[7] = (byte)(ts & 255);
+        pkt[8] = 1; pkt[9] = 2; pkt[10] = 3; pkt[11] = 4;
+        NativeMemory.Copy((nint)pkt + 12, (nint)payload, payload.Length);
+        return pkt;
+    }
+
+    static async int RunMockRtspServer(TcpListener listener) {
+        using (TcpClient c = await listener.AcceptTcpClientAsync()) {
+            byte[] buf = new byte[4096];
+            bool authed = false;
+            while (true) {
+                int n = await c.RecvBytesAsync(buf, buf.Length, 3000);
+                if (n <= 0) { break; }
+                string req = buf.ToStr(0, n);
+                string cseq = "1";
+                int csIdx = req.IndexOf("CSeq:");
+                if (csIdx >= 0) {
+                    int eol = req.IndexOf("\r\n", csIdx);
+                    if (eol > csIdx) { cseq = req.Substring(csIdx + 5, eol - csIdx - 5).Trim(); }
+                }
+                if (req.StartsWith("OPTIONS ")) {
+                    await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n");
+                } else if (req.StartsWith("DESCRIBE ")) {
+                    if (!authed && req.IndexOf("Authorization: Digest ") < 0) {
+                        await c.SendAsync("RTSP/1.0 401 Unauthorized\r\nCSeq: " + cseq
+                            + "\r\nWWW-Authenticate: Digest realm=\"hik-rtsp\", nonce=\"rtspnonce99\", qop=\"auth\"\r\n\r\n");
+                    } else {
+                        authed = true;
+                        string sdp = "v=0\r\n"
+                            + "m=video 0 RTP/AVP 96\r\n"
+                            + "a=rtpmap:96 H264/90000\r\n"
+                            + "a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z0IAKeKQFge2BqwYBBuHiRFQ,aM48gA==\r\n"
+                            + "a=control:trackID=1\r\n";
+                        await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq
+                            + "\r\nContent-Type: application/sdp\r\nContent-Length: " + Convert.ToString(sdp.Length)
+                            + "\r\n\r\n" + sdp);
+                    }
+                } else if (req.StartsWith("SETUP ")) {
+                    await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq
+                        + "\r\nSession: 88990011;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+                } else if (req.StartsWith("PLAY ")) {
+                    await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nSession: 88990011\r\n\r\n");
+                    // 发送 1 包 RTCP (ch=1，客户端应自动跳过) + 1 包 H.264 SPS (Single NALU type=7) + 2 包 FU-A (IDR type=5)
+                    byte[] rtcp = RtspRtpPacket.BuildInterleavedFrame(1, new byte[] { 128, 200, 0, 1, 0, 0, 0, 0 });
+                    byte[] spsNal = new byte[] { 103, 66, 0, 30 }; // 0x67 SPS
+                    byte[] rtp1 = RtspRtpPacket.BuildInterleavedFrame(0, BuildRtpPacket(10, 90000L, false, spsNal));
+                    // FU-A start: FU indicator 0x7C (124), FU header 0x85 (133 = S|type5)
+                    byte[] fu1 = new byte[] { 124, 133, 11, 22, 33 };
+                    // FU-A end: FU indicator 0x7C (124), FU header 0x45 (69 = E|type5)
+                    byte[] fu2 = new byte[] { 124, 69, 44, 55 };
+                    byte[] rtp2 = RtspRtpPacket.BuildInterleavedFrame(0, BuildRtpPacket(11, 93600L, false, fu1));
+                    byte[] rtp3 = RtspRtpPacket.BuildInterleavedFrame(0, BuildRtpPacket(12, 93600L, true, fu2));
+
+                    await c.SendBytesAsync(rtcp, rtcp.Length);
+                    await c.SendBytesAsync(rtp1, rtp1.Length);
+                    await c.SendBytesAsync(rtp2, rtp2.Length);
+                    await c.SendBytesAsync(rtp3, rtp3.Length);
+                } else if (req.StartsWith("TEARDOWN ")) {
+                    await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\n\r\n");
+                    break;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // ---- 4. Mock GigE Vision 工业相机（GVCP + GVSP） ----
+    static async int RunMockGigECamera() {
+        int ccpReg = 0;
+        int streamPort = 0;
+        UdpClient sock = UdpClient.Bind("127.0.0.1", GVCP_PORT);
+        if (sock == null) { return -1; }
+        try {
+            byte[] buf = new byte[1024];
+            long deadline = DateTime.GetCurrentUnixMilliseconds() + 4000L;
+            while (DateTime.GetCurrentUnixMilliseconds() < deadline) {
+                int n = sock.RecvBytesFrom(buf, buf.Length);
+                if (n < GvcpPacket.HeaderSize) {
+                    await Task.Delay(2);
+                    continue;
+                }
+                string peerIp = UdpClient.PeerIp();
+                int peerPort = UdpClient.PeerPort();
+                int cmd = GvcpPacket.ReadUInt16BE(buf, 2);
+                int reqId = GvcpPacket.ReadUInt16BE(buf, 6);
+
+                if (cmd == GvcpPacket.CmdDiscovery) {
+                    byte[] ack = new byte[GvcpPacket.HeaderSize + GigECameraInfo.DiscoveryPayloadSize];
+                    GvcpPacket.WriteUInt16BE(ack, 0, GvcpPacket.StatusSuccess);
+                    GvcpPacket.WriteUInt16BE(ack, 2, GvcpPacket.AckDiscovery);
+                    GvcpPacket.WriteUInt16BE(ack, 4, GigECameraInfo.DiscoveryPayloadSize);
+                    GvcpPacket.WriteUInt16BE(ack, 6, reqId);
+                    int p = 8;
+                    GvcpPacket.WriteUInt16BE(ack, p + 0, 2); // spec 2.0
+                    ack[p + 10] = 0; ack[p + 11] = 17; ack[p + 12] = 34; ack[p + 13] = 51; ack[p + 14] = 68; ack[p + 15] = 85;
+                    ack[p + 36] = 127; ack[p + 37] = 0; ack[p + 38] = 0; ack[p + 39] = 1;
+                    Span<byte> asp = new Span<byte>((nint)ack, ack.Length);
+                    HikvisionUtil.WriteFixedCString(asp, p + 72, 32, "Hikrobot");
+                    HikvisionUtil.WriteFixedCString(asp, p + 104, 32, "MV-CA050-10GM");
+                    HikvisionUtil.WriteFixedCString(asp, p + 216, 16, "00E99887766");
+                    await sock.SendBytesToAsync(ack, ack.Length, peerIp, peerPort);
+                } else if (cmd == GvcpPacket.CmdWriteReg) {
+                    int addr = GvcpPacket.ReadInt32BE(buf, 8);
+                    int val = GvcpPacket.ReadInt32BE(buf, 12);
+                    if (addr == GvcpPacket.RegCcp) { ccpReg = val; }
+                    if (addr == GvcpPacket.RegStreamChannelPort0) { streamPort = val; }
+                    byte[] ack = new byte[12];
+                    GvcpPacket.WriteUInt16BE(ack, 0, GvcpPacket.StatusSuccess);
+                    GvcpPacket.WriteUInt16BE(ack, 2, GvcpPacket.AckWriteReg);
+                    GvcpPacket.WriteUInt16BE(ack, 4, 4);
+                    GvcpPacket.WriteUInt16BE(ack, 6, reqId);
+                    GvcpPacket.WriteInt32BE(ack, 8, 1);
+                    await sock.SendBytesToAsync(ack, ack.Length, peerIp, peerPort);
+
+                    // 收到流通道端口配置后主动向目标端口发送 1 帧 4x2 Mono8 GVSP 图像
+                    if (addr == GvcpPacket.RegStreamChannelPort0 && streamPort > 0) {
+                        byte[] pixels = new byte[] { 10, 20, 30, 40, 50, 60, 70, 80 };
+                        byte[] leader = GvspAssembler.BuildLeaderPacket(7, GvspFrame.PixelMono8, 4, 2, 123456789L);
+                        byte[] pay1 = GvspAssembler.BuildPayloadPacket(7, 1, pixels, 0, 4);
+                        byte[] pay2 = GvspAssembler.BuildPayloadPacket(7, 2, pixels, 4, 4);
+                        byte[] trailer = GvspAssembler.BuildTrailerPacket(7, 3, 2);
+                        await sock.SendBytesToAsync(leader, leader.Length, "127.0.0.1", streamPort);
+                        await sock.SendBytesToAsync(pay1, pay1.Length, "127.0.0.1", streamPort);
+                        await sock.SendBytesToAsync(pay2, pay2.Length, "127.0.0.1", streamPort);
+                        await sock.SendBytesToAsync(trailer, trailer.Length, "127.0.0.1", streamPort);
+                    }
+                    if (addr == GvcpPacket.RegCcp && val == 0) { break; }
+                } else if (cmd == GvcpPacket.CmdReadReg) {
+                    int addr = GvcpPacket.ReadInt32BE(buf, 8);
+                    int val = addr == GvcpPacket.RegCcp ? ccpReg : 0;
+                    byte[] ack = new byte[12];
+                    GvcpPacket.WriteUInt16BE(ack, 0, GvcpPacket.StatusSuccess);
+                    GvcpPacket.WriteUInt16BE(ack, 2, GvcpPacket.AckReadReg);
+                    GvcpPacket.WriteUInt16BE(ack, 4, 4);
+                    GvcpPacket.WriteUInt16BE(ack, 6, reqId);
+                    GvcpPacket.WriteInt32BE(ack, 8, val);
+                    await sock.SendBytesToAsync(ack, ack.Length, peerIp, peerPort);
+                } else if (cmd == GvcpPacket.CmdReadMem) {
+                    int addr = GvcpPacket.ReadInt32BE(buf, 8);
+                    int len = GvcpPacket.ReadUInt16BE(buf, 14);
+                    byte[] ack = new byte[12 + len];
+                    GvcpPacket.WriteUInt16BE(ack, 0, GvcpPacket.StatusSuccess);
+                    GvcpPacket.WriteUInt16BE(ack, 2, GvcpPacket.AckReadMem);
+                    GvcpPacket.WriteUInt16BE(ack, 4, 4 + len);
+                    GvcpPacket.WriteUInt16BE(ack, 6, reqId);
+                    GvcpPacket.WriteInt32BE(ack, 8, addr);
+                    Span<byte> asp = new Span<byte>((nint)ack, ack.Length);
+                    HikvisionUtil.WriteFixedCString(asp, 12, len, "Local:MV_CA050_10GM.zip;c0000000;1a2b");
+                    await sock.SendBytesToAsync(ack, ack.Length, peerIp, peerPort);
+                }
+            }
+        } finally {
+            sock.Close();
+        }
+        return 0;
+    }
+
+    static async int Run() {
+        Socket.Initialize();
+
+        // 1. 纯 Zan SADP 局域网设备扫描验证
+        Task.Spawn(RunMockSadpServer());
+        await Task.Delay(30);
+        List<SadpDeviceInfo> sadpDevs = await SadpDiscovery.DiscoverToAsync("127.0.0.1", SADP_PORT, 400);
+        Console.WriteLine("sadp=" + Convert.ToString(sadpDevs.Count) + "/" + sadpDevs[0].DeviceDescription
+            + "/" + sadpDevs[0].Ipv4Address + "/" + sadpDevs[0].Mac);
+
+        // 2. 纯 Zan ISAPI AlertStream 长连接实时告警流验证
+        using (TcpListener alertSrv = TcpListener.CreateAndStart("127.0.0.1", ALERT_PORT, 8)) {
+            Task.Spawn(RunMockAlertServer(alertSrv));
+            IsapiAlertSubscriber sub = new IsapiAlertSubscriber("127.0.0.1", ALERT_PORT, "admin", "hik12345")
+                .Timeouts(3000, 3000);
+            int gotEvents = await sub.ListenAsync(OnAlertEvent, 2);
+            await Task.Delay(30);
+            Console.WriteLine("alertStream=" + Convert.ToString(gotEvents) + "/" + alertSummary);
+        }
+
+        // 3. 纯 Zan RTSP + RTP-over-TCP + RFC 6184 H.264 重组验证
+        using (TcpListener rtspSrv = TcpListener.CreateAndStart("127.0.0.1", RTSP_PORT, 8)) {
+            Task.Spawn(RunMockRtspServer(rtspSrv));
+            using (RtspClient rtsp = new RtspClient("127.0.0.1", RTSP_PORT, "/Streaming/Channels/101", "admin", "hik12345").Timeout(3000)) {
+                RtspSdpInfo sdp = await rtsp.OpenStreamAsync();
+                RtspH264Assembler h264 = new RtspH264Assembler();
+
+                RtspRtpPacket p1 = await rtsp.ReadNextRtpPacketAsync(0, 3000);
+                byte[] nal1 = h264.PushRtpPayload(p1.Payload);
+
+                RtspRtpPacket p2 = await rtsp.ReadNextRtpPacketAsync(0, 3000);
+                byte[] mid = h264.PushRtpPayload(p2.Payload);
+
+                RtspRtpPacket p3 = await rtsp.ReadNextRtpPacketAsync(0, 3000);
+                byte[] nal2 = h264.PushRtpPayload(p3.Payload);
+
+                await rtsp.TeardownAsync();
+                Console.WriteLine("rtsp=" + sdp.VideoCodec + "/" + sdp.VideoControl + "/" + rtsp.SessionId);
+                Console.WriteLine("h264=" + Convert.ToString(nal1.Length) + "/" + Convert.ToString(mid == null)
+                    + "/" + Convert.ToString(nal2.Length) + "/idr=" + Convert.ToString(RtspH264Assembler.IsIdrFrame(nal2)));
+            }
+            await Task.Delay(30);
+        }
+
+        // 4. 纯 Zan GigE Vision (GVCP + GVSP) 工业相机发现、寄存器与抓帧验证
+        Task.Spawn(RunMockGigECamera());
+        await Task.Delay(30);
+        List<GigECameraInfo> gigeCams = await GigEVisionClient.DiscoverToAsync("127.0.0.1", GVCP_PORT, 350);
+        Console.WriteLine("gigeDisc=" + Convert.ToString(gigeCams.Count) + "/" + gigeCams[0].ManufacturerName
+            + "/" + gigeCams[0].ModelName + "/" + gigeCams[0].MacAddress);
+
+        using (GigEVisionClient gige = new GigEVisionClient("127.0.0.1", GVCP_PORT).Timeout(3000)) {
+            await gige.AcquireControlAsync();
+            int ccp = await gige.ReadRegisterAsync(GvcpPacket.RegCcp);
+            string url = await gige.GetFirstGenICamUrlAsync();
+
+            UdpClient streamSock = UdpClient.Bind("127.0.0.1", GVSP_PORT);
+            if (streamSock != null) {
+                try {
+                    await gige.ConfigureStreamAsync("127.0.0.1", GVSP_PORT, 1500);
+                    GvspFrame frame = await GigEVisionClient.ReceiveFrameAsync(streamSock, 3000);
+                    Console.WriteLine("gigeCtrl=ccp" + Convert.ToString(ccp) + "/" + url);
+                    Console.WriteLine("gigeFrame=" + Convert.ToString(frame.Width) + "x" + Convert.ToString(frame.Height)
+                        + "/len" + Convert.ToString(frame.Data.Length) + "/b0=" + Convert.ToString(frame.Data[0] & 255)
+                        + "/b7=" + Convert.ToString(frame.Data[7] & 255));
+                } finally {
+                    streamSock.Close();
+                }
+            }
+            await gige.ReleaseControlAsync();
+        }
+        await Task.Delay(30);
+        return 0;
+    }
+
+    static async void Main() {
+        int _rc = await Run();
+    }
+}

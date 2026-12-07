@@ -1,0 +1,355 @@
+using System;
+using System.Text;
+using System.Net.Sockets;
+using Sdk.Hikvision;
+using Sdk.Hikvision.Isapi;
+
+namespace Sdk.Hikvision.Rtsp;
+
+// 纯 Zan RTSP / RTP-over-TCP 拉流客户端（RFC 2326 + RFC 3550，零原生 DLL 依赖）。
+// 支持 Digest / Basic 自动认证、OPTIONS/DESCRIBE/SETUP(TCP 交织)/PLAY/TEARDOWN 与二进制 RTP 帧解封装。
+public class RtspClient : IDisposable {
+    string host;
+    int port;
+    string path;
+    string baseUrl;
+    string username;
+    string password;
+    int timeoutMs;
+
+    TcpClient tcp;
+    int cseq;
+    string sessionId;
+    IsapiDigestAuth digest;
+    bool useBasicAuth;
+
+    byte[] rxBuf;
+    int rxStart;
+    int rxEnd;
+
+    public RtspClient(string host, int port, string path, string username, string password) {
+        if (host == null || host.Length == 0 || !HikvisionUtil.IsSafeToken(host)) {
+            throw new HikvisionException("client.paramError", "RTSP host 无效", "");
+        }
+        if (port < 1 || port > 65535) {
+            throw new HikvisionException("client.paramError", "RTSP port 无效", "");
+        }
+        string cleanPath = (path != null && path.StartsWith("/")) ? path : ("/" + (path != null ? path : ""));
+        this.host = host;
+        this.port = port;
+        this.path = cleanPath;
+        this.baseUrl = "rtsp://" + host + ":" + Convert.ToString(port) + cleanPath;
+        this.username = username != null ? username : "";
+        this.password = password != null ? password : "";
+        this.timeoutMs = 10000;
+        this.tcp = null;
+        this.cseq = 0;
+        this.sessionId = "";
+        this.digest = null;
+        this.useBasicAuth = false;
+        this.rxBuf = new byte[65536];
+        this.rxStart = 0;
+        this.rxEnd = 0;
+    }
+
+    public string SessionId { get { return this.sessionId; } }
+    public string BaseUrl { get { return this.baseUrl; } }
+
+    public RtspClient Timeout(int ms) {
+        if (ms > 0) { this.timeoutMs = ms; }
+        return this;
+    }
+
+    // 建立 TCP 连接。
+    public async void ConnectAsync() {
+        Socket.Initialize();
+        if (this.tcp != null) { this.Close(); }
+        this.tcp = await TcpClient.ConnectAsync(this.host, this.port, this.timeoutMs, true);
+        this.rxStart = 0;
+        this.rxEnd = 0;
+    }
+
+    // 发送 OPTIONS 查询服务端支持的方法。
+    public async string OptionsAsync() {
+        string raw = await this.SendRtspWithAuthAsync("OPTIONS", this.baseUrl, "", "");
+        return RtspClient.ExtractHeader(raw, "public");
+    }
+
+    // 发送 DESCRIBE 获取并解析 SDP 媒体描述。
+    public async RtspSdpInfo DescribeAsync() {
+        string raw = await this.SendRtspWithAuthAsync("DESCRIBE", this.baseUrl, "Accept: application/sdp\r\n", "");
+        int bodyIdx = raw.IndexOf("\r\n\r\n");
+        string sdp = bodyIdx >= 0 ? raw.Substring(bodyIdx + 4) : "";
+        return RtspSdpInfo.Parse(sdp);
+    }
+
+    // 发送 SETUP（RTP-over-TCP 交织通道 interleaved=0-1，避免 UDP 端口穿越问题）。
+    public async string SetupInterleavedAsync(string trackUrl, int rtpChannel, int rtcpChannel) {
+        string url = (trackUrl != null && trackUrl.Length > 0) ? trackUrl : this.baseUrl;
+        string transport = "Transport: RTP/AVP/TCP;unicast;interleaved="
+            + Convert.ToString(rtpChannel) + "-" + Convert.ToString(rtcpChannel) + "\r\n";
+        string raw = await this.SendRtspWithAuthAsync("SETUP", url, transport, "");
+        string sess = RtspClient.ExtractHeader(raw, "session");
+        int semi = sess.IndexOf(";");
+        if (semi >= 0) { sess = sess.Substring(0, semi).Trim(); }
+        this.sessionId = sess;
+        return this.sessionId;
+    }
+
+    // 发送 PLAY 开始推流。
+    public async void PlayAsync() {
+        string extra = "Range: npt=0.000-\r\n";
+        if (this.sessionId.Length > 0) {
+            extra = extra + "Session: " + this.sessionId + "\r\n";
+        }
+        string _raw = await this.SendRtspWithAuthAsync("PLAY", this.baseUrl, extra, "");
+    }
+
+    // 发送 TEARDOWN 结束会话。
+    public async void TeardownAsync() {
+        if (this.tcp == null) { return; }
+        string extra = this.sessionId.Length > 0 ? ("Session: " + this.sessionId + "\r\n") : "";
+        try {
+            string _raw = await this.SendRtspWithAuthAsync("TEARDOWN", this.baseUrl, extra, "");
+        } catch (Exception e) {
+            // 断开时忽略远端已关闭导致的异常。
+        }
+    }
+
+    // 一键完成 Connect -> OPTIONS -> DESCRIBE -> SETUP(TCP 0-1) -> PLAY，返回解析后的 SDP 信息。
+    public async RtspSdpInfo OpenStreamAsync() {
+        await this.ConnectAsync();
+        string _opts = await this.OptionsAsync();
+        RtspSdpInfo sdp = await this.DescribeAsync();
+        string trackUrl = sdp.ResolveTrackUrl(this.baseUrl);
+        string _sid = await this.SetupInterleavedAsync(trackUrl, 0, 1);
+        await this.PlayAsync();
+        return sdp;
+    }
+
+    // 从 RTP-over-TCP 交织流中读取下一个 RTP 数据包（自动跳过非目标通道 RTCP 与文本控制消息）。
+    public async RtspRtpPacket ReadNextRtpPacketAsync(int rtpChannel, int readTimeoutMs) {
+        if (this.tcp == null) { return null; }
+        int tmo = readTimeoutMs > 0 ? readTimeoutMs : this.timeoutMs;
+        while (true) {
+            if (!await this.EnsureBytesAsync(1, tmo)) { return null; }
+            int b0 = this.rxBuf[this.rxStart] & 255;
+            if (b0 == 36) { // '$' RFC 2326 interleaved binary frame
+                if (!await this.EnsureBytesAsync(4, tmo)) { return null; }
+                int ch = this.rxBuf[this.rxStart + 1] & 255;
+                int frameLen = ((this.rxBuf[this.rxStart + 2] & 255) << 8)
+                    | (this.rxBuf[this.rxStart + 3] & 255);
+                if (!await this.EnsureBytesAsync(4 + frameLen, tmo)) { return null; }
+                int payloadOffset = this.rxStart + 4;
+                RtspRtpPacket pkt = null;
+                if (ch == rtpChannel) {
+                    pkt = RtspRtpPacket.Parse(ch, this.rxBuf, payloadOffset, frameLen);
+                }
+                this.ConsumeBytes(4 + frameLen);
+                if (pkt != null) { return pkt; }
+            } else {
+                // 跳过流中可能穿插的异步 RTSP 文本消息。
+                string _ignored = await this.ReadRtspResponseAsync(tmo);
+            }
+        }
+    }
+
+    public void Close() {
+        if (this.tcp != null) {
+            this.tcp.Close();
+            this.tcp = null;
+        }
+        this.rxStart = 0;
+        this.rxEnd = 0;
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+
+    private async string SendRtspWithAuthAsync(string method, string url, string extraHeaders, string body) {
+        if (this.tcp == null) {
+            throw new HikvisionException("client.notLoaded", "RTSP 尚未连接", "");
+        }
+        string resp = await this.SendRtspOnceAsync(method, url, extraHeaders, body);
+        int status = RtspClient.ParseStatusCode(resp);
+        if (status == 401 && this.username.Length > 0) {
+            string wwwAuth = RtspClient.ExtractHeader(resp, "www-authenticate");
+            IsapiDigestAuth parsed = IsapiDigestAuth.ParseChallenge(wwwAuth);
+            if (parsed != null) {
+                this.digest = parsed;
+                this.useBasicAuth = false;
+            } else if (wwwAuth.ToLower().IndexOf("basic") >= 0) {
+                this.useBasicAuth = true;
+            } else {
+                throw new HikvisionException("http.401", "RTSP 401 鉴权失败", resp, 401, 0);
+            }
+            resp = await this.SendRtspOnceAsync(method, url, extraHeaders, body);
+            status = RtspClient.ParseStatusCode(resp);
+        }
+        if (status < 200 || status >= 300) {
+            throw new HikvisionException("rtsp." + Convert.ToString(status),
+                "RTSP " + method + " 返回 " + Convert.ToString(status), resp, status, 0);
+        }
+        return resp;
+    }
+
+    private async string SendRtspOnceAsync(string method, string url, string extraHeaders, string body) {
+        this.cseq = this.cseq + 1;
+        StringBuilder sb = new StringBuilder(256);
+        sb.Append(method);
+        sb.Append(" ");
+        sb.Append(url);
+        sb.Append(" RTSP/1.0\r\n");
+        sb.Append("CSeq: ");
+        sb.Append(Convert.ToString(this.cseq));
+        sb.Append("\r\n");
+        sb.Append("User-Agent: ZanHikvisionRtsp/1.0\r\n");
+        if (this.digest != null && this.digest.IsReady) {
+            sb.Append("Authorization: ");
+            sb.Append(this.digest.BuildAuthorization(this.username, this.password, method, url));
+            sb.Append("\r\n");
+        } else if (this.useBasicAuth) {
+            sb.Append("Authorization: ");
+            sb.Append(IsapiDigestAuth.BuildBasicAuthorization(this.username, this.password));
+            sb.Append("\r\n");
+        }
+        if (extraHeaders != null && extraHeaders.Length > 0) {
+            sb.Append(extraHeaders);
+        }
+        if (body != null && body.Length > 0) {
+            sb.Append("Content-Length: ");
+            sb.Append(Convert.ToString(body.Length));
+            sb.Append("\r\n\r\n");
+            sb.Append(body);
+        } else {
+            sb.Append("\r\n");
+        }
+        await this.tcp.SendAsync(sb.ToString());
+        return await this.ReadRtspResponseAsync(this.timeoutMs);
+    }
+
+    private async string ReadRtspResponseAsync(int tmo) {
+        while (true) {
+            int hdrEnd = this.FindCrlfCrlf();
+            if (hdrEnd >= 0) {
+                int headerTotal = (hdrEnd - this.rxStart) + 4;
+                string headerText = this.rxBuf.ToStr(this.rxStart, headerTotal);
+                int contentLen = 0;
+                string clStr = RtspClient.ExtractHeader(headerText, "content-length");
+                if (clStr.Length > 0) {
+                    int.TryParse(clStr, out contentLen);
+                }
+                if (contentLen < 0) { contentLen = 0; }
+                int totalNeed = headerTotal + contentLen;
+                if (!await this.EnsureBytesAsync(totalNeed, tmo)) {
+                    throw new HikvisionException("client.networkError", "RTSP 响应体不完整", headerText);
+                }
+                string full = this.rxBuf.ToStr(this.rxStart, totalNeed);
+                this.ConsumeBytes(totalNeed);
+                return full;
+            }
+            if (!await this.ReadMoreAsync(tmo)) {
+                throw new HikvisionException("client.networkError", "RTSP 连接在读取响应头时关闭", "");
+            }
+        }
+    }
+
+    private async bool EnsureBytesAsync(int needed, int tmo) {
+        while (this.rxEnd - this.rxStart < needed) {
+            if (!await this.ReadMoreAsync(tmo)) { return false; }
+        }
+        return true;
+    }
+
+    private async bool ReadMoreAsync(int tmo) {
+        this.CompactRxBuffer();
+        if (this.rxBuf.Length - this.rxEnd < 4096) {
+            byte[] grown = new byte[this.rxBuf.Length * 2];
+            int avail = this.rxEnd - this.rxStart;
+            if (avail > 0) {
+                NativeMemory.Copy((nint)grown, (nint)this.rxBuf + (nint)this.rxStart, avail);
+            }
+            this.rxBuf = grown;
+            this.rxStart = 0;
+            this.rxEnd = avail;
+        }
+        byte[] tmp = new byte[8192];
+        int n = await this.tcp.RecvBytesAsync(tmp, tmp.Length, tmo);
+        if (n <= 0) { return false; }
+        if (this.rxEnd + n > this.rxBuf.Length) {
+            int newCap = this.rxBuf.Length * 2;
+            while (newCap < this.rxEnd + n) { newCap = newCap * 2; }
+            byte[] grown = new byte[newCap];
+            int avail = this.rxEnd - this.rxStart;
+            if (avail > 0) {
+                NativeMemory.Copy((nint)grown, (nint)this.rxBuf + (nint)this.rxStart, avail);
+            }
+            this.rxBuf = grown;
+            this.rxStart = 0;
+            this.rxEnd = avail;
+        }
+        NativeMemory.Copy((nint)this.rxBuf + (nint)this.rxEnd, (nint)tmp, n);
+        this.rxEnd = this.rxEnd + n;
+        return true;
+    }
+
+    private void ConsumeBytes(int count) {
+        this.rxStart = this.rxStart + count;
+        if (this.rxStart >= this.rxEnd) {
+            this.rxStart = 0;
+            this.rxEnd = 0;
+        }
+    }
+
+    private void CompactRxBuffer() {
+        if (this.rxStart == 0) { return; }
+        int avail = this.rxEnd - this.rxStart;
+        if (avail > 0) {
+            NativeMemory.Copy((nint)this.rxBuf, (nint)this.rxBuf + (nint)this.rxStart, avail);
+        }
+        this.rxStart = 0;
+        this.rxEnd = avail;
+    }
+
+    private int FindCrlfCrlf() {
+        for (int i = this.rxStart; i + 3 < this.rxEnd; i = i + 1) {
+            if (this.rxBuf[i] == 13 && this.rxBuf[i + 1] == 10
+                && this.rxBuf[i + 2] == 13 && this.rxBuf[i + 3] == 10) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int ParseStatusCode(string resp) {
+        int eol = resp.IndexOf("\r\n");
+        string first = eol >= 0 ? resp.Substring(0, eol) : resp;
+        int sp1 = first.IndexOf(" ");
+        if (sp1 < 0) { return 0; }
+        int sp2 = first.IndexOf(" ", sp1 + 1);
+        string codeStr = sp2 > sp1 ? first.Substring(sp1 + 1, sp2 - sp1 - 1) : first.Substring(sp1 + 1);
+        int code = 0;
+        if (int.TryParse(codeStr.Trim(), out code)) { return code; }
+        return 0;
+    }
+
+    private static string ExtractHeader(string resp, string lowerName) {
+        int hdrEnd = resp.IndexOf("\r\n\r\n");
+        string hdr = hdrEnd >= 0 ? resp.Substring(0, hdrEnd) : resp;
+        int pos = 0;
+        int n = hdr.Length;
+        while (pos < n) {
+            int eol = hdr.IndexOf("\r\n", pos);
+            string line = eol >= 0 ? hdr.Substring(pos, eol - pos) : hdr.Substring(pos);
+            pos = eol >= 0 ? (eol + 2) : n;
+            int colon = line.IndexOf(":");
+            if (colon <= 0) { continue; }
+            string key = line.Substring(0, colon).Trim().ToLower();
+            if (key == lowerName) {
+                return line.Substring(colon + 1).Trim();
+            }
+        }
+        return "";
+    }
+}
