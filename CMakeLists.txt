@@ -1269,28 +1269,15 @@ endif()
 
 
 # ---- Pure-Zan companion tool compiler selection ----
-# Native host builds compile companion Zan CLIs with zanc2_stage2 against the
-# pure-Zan zanc2_rt/ bundle; cross-compiles or non-pure-Zan builds keep zanc.
+# Native host builds compile companion Zan CLIs with zanc2_stage2 directly against
+# pure-Zan kernel sources (--runtime-from-source, no prebuilt zanc2_runtime bundle).
 set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX}")
 set(_zanc2_rt_dir "${CMAKE_BINARY_DIR}/zanc2_rt")
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
   set(_zanc2_tool_compiler "${_zanc2_stage2_exe}")
-  set(_zanc2_tool_rt_core "${_zanc2_rt_dir}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}")
-  set(_zanc2_tool_rt_flags --runtime-obj "${_zanc2_tool_rt_core}")
-  set(_zanc2_tool_rt_deps
-    "${_zanc2_stage2_exe}"
-    "${_zanc2_tool_rt_core}"
-    "${_zanc2_rt_dir}/zanrt_io${CMAKE_C_OUTPUT_EXTENSION}"
-    "${_zanc2_rt_dir}/zanrt_io_mt${CMAKE_C_OUTPUT_EXTENSION}"
-    "${_zanc2_rt_dir}/libzantimer.a"
-    "${_zanc2_rt_dir}/libzancrash.a"
-    "${_zanc2_rt_dir}/zanrt_mem${CMAKE_C_OUTPUT_EXTENSION}"
-    "${_zanc2_rt_dir}/zanrt_sync${CMAKE_C_OUTPUT_EXTENSION}"
-    "${_zanc2_rt_dir}/zanrt_file${CMAKE_C_OUTPUT_EXTENSION}"
-    "${_zanc2_rt_dir}/zanrt_decimal${CMAKE_C_OUTPUT_EXTENSION}"
-    "${_zanc2_rt_dir}/zan_embed_api${CMAKE_C_OUTPUT_EXTENSION}"
-    "${_zanc2_rt_dir}/zan_inflate${CMAKE_C_OUTPUT_EXTENSION}"
-    "${_zanc2_rt_dir}/zanrt_co${CMAKE_C_OUTPUT_EXTENSION}")
+  set(_zanc2_tool_rt_flags --runtime-from-source)
+  file(GLOB_RECURSE _zanc2_tool_rt_srcs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/runtime/*.zan")
+  set(_zanc2_tool_rt_deps "${_zanc2_stage2_exe}" ${_zanc2_tool_rt_srcs})
   set(_zanc2_tool_target_deps)
 else()
   set(_zanc2_tool_compiler $<TARGET_FILE:zanc>)
@@ -10247,11 +10234,10 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
     add_custom_target(zanc2_crypto DEPENDS "${_zanc2_rt_crypto}")
   endif()
 
-  # ALL: the pure-Zan runtime bundle must be part of the DEFAULT build, otherwise
-  # a clean build tree has no build/zanc2_rt/ and RuntimeLocator silently falls back
-  # to the Stage-0 zanc runtime objects in build/ -- i.e. B-ID234(c) "摆脱对 Stage0
-  # zanc 的运行时编译依赖" would not hold on a clean tree.
-  add_custom_target(zanc2_runtime ALL DEPENDS
+  # Opt-in legacy target ONLY for C/C++ runtime unit harnesses (ZAN_CTEST_STAGE2_RUNTIME).
+  # Normal builds, --publish, and companion tools compile pure-Zan kernel sources directly
+  # (--runtime-from-source) or cache individual kernel units lazily via RuntimeBuilder.
+  add_custom_target(zanc2_runtime DEPENDS
     "${_zanc2_rt_s2_core}"
     "${_zanc2_rt_io}"
     "${_zanc2_rt_io_mt}"
@@ -10271,7 +10257,7 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
                               dap_debug_target dap_debug_burn_target
                               zanfmt_tool zandoc_tool zancheck_tool)
     if(TARGET ${_tool_tgt})
-      add_dependencies(${_tool_tgt} ${_zanc2_s2_tgt} zanc2_runtime)
+      add_dependencies(${_tool_tgt} ${_zanc2_s2_tgt})
     endif()
   endforeach()
 endif()
