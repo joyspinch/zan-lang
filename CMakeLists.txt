@@ -2330,7 +2330,7 @@ set_tests_properties(summary_surface PROPERTIES TIMEOUT 120)
 foreach(_leak_case leak_cycle_report leak_exit_roots)
   add_test(NAME ${_leak_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/leak/${_leak_case}.zan
       -DEXPECT=${CMAKE_SOURCE_DIR}/tests/leak/${_leak_case}.expect
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_leak_case}${_exe_ext}
@@ -9708,7 +9708,7 @@ if(Python3_Interpreter_FOUND)
   # 诊断 + 泄漏门禁（+ ui/replay 占位）合成单份 JSON 报告，含超时路径。
   add_test(NAME zan_check_report
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_zan_check.py
-      --zanc $<TARGET_FILE:zanc> --root ${CMAKE_SOURCE_DIR}
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
       --exe ${CMAKE_BINARY_DIR}/zan-check${_exe_ext} --drivers ${CMAKE_BINARY_DIR})
   set_tests_properties(zan_check_report PROPERTIES TIMEOUT 600)
   # S2（docs/ZAN_STANDARD.md §1）：zanc --query——分配、捕获、可能抛出、能力、调用者。

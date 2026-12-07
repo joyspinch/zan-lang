@@ -55,6 +55,10 @@ public static class CoreArc {
     static nint s_allocAddHook = (nint)0;
     static nint s_liveRegObjHook = (nint)0;
     static nint s_liveUnregHook = (nint)0;
+    static nint s_leakCyclesHook = (nint)0;
+    static int s_leakMainDone = 0;
+    static int s_leakReported = 0;
+    static int s_leakAtexitInstalled = 0;
 
     [Export("zan_core_set_alloc_hook")]
     [NoAlloc]
@@ -67,6 +71,12 @@ public static class CoreArc {
     public static void SetLiveHooks(nint regObjFn, nint unregFn) {
         Atomic.Store(ref s_liveRegObjHook, regObjFn, MemoryOrder.Release);
         Atomic.Store(ref s_liveUnregHook, unregFn, MemoryOrder.Release);
+    }
+
+    [Export("zan_core_set_leak_cycles_hook")]
+    [NoAlloc]
+    public static void SetLeakCyclesHook(nint fn) {
+        Atomic.Store(ref s_leakCyclesHook, fn, MemoryOrder.Release);
     }
 
     [NoAlloc]
@@ -103,6 +113,9 @@ public static class CoreArc {
     [NoAlloc]
     public static void EnableLeakCheck(int enabled) {
         Atomic.Store(ref s_checkLeaks, enabled != 0 ? 1 : 0, MemoryOrder.Release);
+        if (enabled != 0 && Atomic.Exchange(ref s_leakAtexitInstalled, 1, MemoryOrder.AcqRel) == 0) {
+            CoreCrt.CAtexit(NativeMemory.FunctionPointer(ReportLeaksOnExit));
+        }
     }
 
     [NoAlloc]
@@ -221,76 +234,128 @@ public static class CoreArc {
         }
     }
 
+    [NoAlloc]
+    static nint OpenLeakLogFile() {
+        nint logEnv = CoreCrt.CGetenv((nint)"ZAN_LEAK_LOG");
+        if (logEnv != (nint)0) {
+            if (NativeMemory.At<byte>(logEnv, 0L) != (byte)0) {
+                return CoreCrt.CFopen(logEnv, (nint)"a");
+            }
+            return (nint)0;
+        }
+        return CoreCrt.CFopen((nint)"zan_leaks.log", (nint)"a");
+    }
+
+    [UnmanagedCallersOnly]
+    [NoAlloc]
+    static void ReportLeaksOnExit() {
+        ReportLeaksInternal(false);
+    }
+
     [Export("zan_core_report_leaks")]
     [NoAlloc]
     public static void ReportLeaks() {
+        Atomic.Store(ref s_leakMainDone, 1, MemoryOrder.Release);
+        ReportLeaksInternal(true);
+    }
+
+    [NoAlloc]
+    static void ReportLeaksInternal(bool mainReturned) {
         if (!IsLeakCheckEnabled()) return;
+        if (Atomic.Exchange(ref s_leakReported, 1, MemoryOrder.AcqRel) != 0) return;
+
+        nint cycHook = Atomic.Load(ref s_leakCyclesHook, MemoryOrder.Acquire);
+        bool isStrict = mainReturned || Atomic.Load(ref s_leakMainDone, MemoryOrder.Acquire) != 0;
+
+        if (!isStrict) {
+            if (cycHook == (nint)0) return;
+            long orphans = NativeMemory.InvokeWithCC<nint, nint, long, nint, int, long>(
+                "c", cycHook, (nint)0, (nint)0, 0L, (nint)0, 0);
+            if (orphans <= 0L) return;
+            nint eLogFh = OpenLeakLogFile();
+            CoreBuf256 eBuf = new CoreBuf256();
+            nint eBp = NativeMemory.AddressOf(ref eBuf);
+            ulong ePos = CoreMem.BufAppendCStr(eBp, 256UL, 0UL, (nint)"zan: memory leak detected: ");
+            ePos = CoreMem.BufAppendU64(eBp, 256UL, ePos, (ulong)orphans);
+            ePos = CoreMem.BufAppendCStr(eBp, 256UL, ePos,
+                (nint)" object(s) in unreachable cycles at exit (process exited before Main returned; objects held by live frames or statics are not counted)\n");
+            EmitLeakBytes(eLogFh, eBp, ePos);
+            NativeMemory.InvokeWithCC<nint, nint, long, nint, int, long>(
+                "c", cycHook, (nint)0, (nint)0, 0L, eLogFh, 1);
+            CoreCrt.FlushStdout();
+            if (eLogFh != (nint)0) CoreCrt.CFclose(eLogFh);
+            return;
+        }
+
         CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_leakLock));
         ulong liveCount = s_leakCount;
-        ulong totalBytes = 0UL;
         ulong objCount = 0UL;
-        ulong arrCount = 0UL;
-        ulong strCount = 0UL;
-        // Snapshot static labels with the totals so reporting does not hold the tracking lock.
-        nint labels = (nint)0;
-        long labelCount = 0L;
+        nint siteLabels = (nint)0;
+        nint siteCounts = (nint)0;
+        long siteUnique = 0L;
         if (liveCount > 0UL && s_leakSlots != (nint)0 && s_leakCap > 0UL) {
             for (ulong i = 0UL; i < s_leakCap; i++) {
                 nint sp = s_leakSlots + (nint)(i * (ulong)sizeof(LeakSlot));
                 ref LeakSlot sl = ref NativeMemory.AsRef<LeakSlot>(sp);
                 if (sl.Ptr != (nint)0 && sl.Ptr != (nint)1) {
-                    totalBytes += sl.Size;
                     if (sl.Kind == 0U) objCount++;
-                    else if (sl.Kind == 1U) arrCount++;
-                    else strCount++;
-                    if (sl.SiteLabel != (nint)0) {
-                        if (labels == (nint)0) { labels = CoreMem.AllocZero(liveCount, (ulong)sizeof(nint)); }
-                        NativeMemory.At<nint>(labels, labelCount) = sl.SiteLabel;
-                        labelCount++;
+                    if (sl.SiteLabel != (nint)0 && (sl.Kind == 0U || cycHook == (nint)0)) {
+                        if (siteLabels == (nint)0) {
+                            siteLabels = CoreMem.AllocZero(liveCount, (ulong)sizeof(nint));
+                            siteCounts = CoreMem.AllocZero(liveCount, 8UL);
+                        }
+                        long found = -1L;
+                        for (long k = 0L; k < siteUnique; k++) {
+                            if (NativeMemory.At<nint>(siteLabels, k) == sl.SiteLabel) {
+                                found = k;
+                                break;
+                            }
+                        }
+                        if (found >= 0L) {
+                            NativeMemory.At<ulong>(siteCounts, found) = NativeMemory.At<ulong>(siteCounts, found) + 1UL;
+                        } else {
+                            NativeMemory.At<nint>(siteLabels, siteUnique) = sl.SiteLabel;
+                            NativeMemory.At<ulong>(siteCounts, siteUnique) = 1UL;
+                            siteUnique++;
+                        }
                     }
                 }
             }
         }
         CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
 
-        if (liveCount == 0UL) return;
-
-        nint logFh = (nint)0;
-        nint logEnv = CoreCrt.CGetenv((nint)"ZAN_LEAK_LOG");
-        if (logEnv != (nint)0) {
-            if (NativeMemory.At<byte>(logEnv, 0L) != (byte)0) {
-                logFh = CoreCrt.CFopen(logEnv, (nint)"a");
-            }
-        } else {
-            logFh = CoreCrt.CFopen((nint)"zan_leaks.log", (nint)"a");
+        ulong reportedCount = (cycHook != (nint)0 && objCount > 0UL) ? objCount : liveCount;
+        if (reportedCount == 0UL) {
+            CoreMem.FreeRaw(siteLabels);
+            CoreMem.FreeRaw(siteCounts);
+            return;
         }
 
+        nint logFh = OpenLeakLogFile();
         CoreBuf256 buf = new CoreBuf256();
         nint bp = NativeMemory.AddressOf(ref buf);
         ulong pos = CoreMem.BufAppendCStr(bp, 256UL, 0UL, (nint)"zan: memory leak detected: ");
-        pos = CoreMem.BufAppendU64(bp, 256UL, pos, liveCount);
-        pos = CoreMem.BufAppendCStr(bp, 256UL, pos, (nint)" object(s), ");
-        pos = CoreMem.BufAppendU64(bp, 256UL, pos, totalBytes);
-        pos = CoreMem.BufAppendCStr(bp, 256UL, pos, (nint)" bytes");
-        if (objCount > 0UL || arrCount > 0UL || strCount > 0UL) {
-            pos = CoreMem.BufAppendCStr(bp, 256UL, pos, (nint)" (objects=");
-            pos = CoreMem.BufAppendU64(bp, 256UL, pos, objCount);
-            pos = CoreMem.BufAppendCStr(bp, 256UL, pos, (nint)", arrays=");
-            pos = CoreMem.BufAppendU64(bp, 256UL, pos, arrCount);
-            pos = CoreMem.BufAppendCStr(bp, 256UL, pos, (nint)", strings=");
-            pos = CoreMem.BufAppendU64(bp, 256UL, pos, strCount);
-            pos = CoreMem.BufAppendChar(bp, 256UL, pos, (byte)41);
-        }
-        pos = CoreMem.BufAppendChar(bp, 256UL, pos, (byte)10);
+        pos = CoreMem.BufAppendU64(bp, 256UL, pos, reportedCount);
+        pos = CoreMem.BufAppendCStr(bp, 256UL, pos, (nint)" object(s) still reachable at exit\n");
         EmitLeakBytes(logFh, bp, pos);
-        for (long i = 0L; i < labelCount; i++) {
-            nint label = NativeMemory.At<nint>(labels, i);
-            nint prefix = (nint)"  allocated at ";
-            EmitLeakBytes(logFh, prefix, CoreCrt.CStrlen(prefix));
+
+        for (long i = 0L; i < siteUnique; i++) {
+            nint label = NativeMemory.At<nint>(siteLabels, i);
+            ulong cnt = NativeMemory.At<ulong>(siteCounts, i);
+            ulong sp2 = CoreMem.BufAppendCStr(bp, 256UL, 0UL, (nint)"  ");
+            sp2 = CoreMem.BufAppendU64(bp, 256UL, sp2, cnt);
+            sp2 = CoreMem.BufAppendCStr(bp, 256UL, sp2, (nint)" object(s) leaked, allocated at ");
+            EmitLeakBytes(logFh, bp, sp2);
             EmitLeakBytes(logFh, label, CoreCrt.CStrlen(label));
             EmitLeakBytes(logFh, (nint)"\n", 1UL);
         }
-        CoreMem.FreeRaw(labels);
+        CoreMem.FreeRaw(siteLabels);
+        CoreMem.FreeRaw(siteCounts);
+
+        if (cycHook != (nint)0) {
+            NativeMemory.InvokeWithCC<nint, nint, long, nint, int, long>(
+                "c", cycHook, (nint)0, (nint)0, 0L, logFh, 1);
+        }
         CoreCrt.FlushStdout();
         if (logFh != (nint)0) {
             CoreCrt.CFclose(logFh);

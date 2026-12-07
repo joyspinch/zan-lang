@@ -33,10 +33,14 @@ public partial class MirCodegen {
     private nint fgTableGlobal;
     private int fgTableCount;
     private nint fgNamesGlobal;
+    private nint fgFieldNamesGlobal;
     private nint genFgTableGlobal;
     private int genFgTableCount;
+    private nint genFgNamesGlobal;
+    private nint genFgFieldNamesGlobal;
     private nint clsFgTableGlobal;
     private int clsFgTableCount;
+    private nint clsFgFieldNamesGlobal;
 
     // ---- Capability 4: Inline Unsigned Array Bounds Check Lowering ----
 
@@ -653,10 +657,14 @@ public partial class MirCodegen {
         this.fgTableGlobal = 0;
         this.fgTableCount = 0;
         this.fgNamesGlobal = 0;
+        this.fgFieldNamesGlobal = 0;
         this.genFgTableGlobal = 0;
         this.genFgTableCount = 0;
+        this.genFgNamesGlobal = 0;
+        this.genFgFieldNamesGlobal = 0;
         this.clsFgTableGlobal = 0;
         this.clsFgTableCount = 0;
+        this.clsFgFieldNamesGlobal = 0;
         if (this.mir.Symbols == null) { return; }
 
         int symCount = this.mir.Symbols.SymbolCount();
@@ -808,7 +816,7 @@ public partial class MirCodegen {
     private void ScanGcTelemetryNeeds() {
         this.needsAllocMetrics = false;
         this.needsRequestProfile = false;
-        this.needsHeapDiag = false;
+        this.needsHeapDiag = this.opts != null && this.opts.CheckLeaks;
         if (this.mir == null || this.mir.Funcs == null || this.mir.Interner == null) { return; }
         for (int i = 0; i < this.mir.Funcs.Count; i = i + 1) {
             MirFunc fn = this.mir.Funcs[i];
@@ -833,6 +841,7 @@ public partial class MirCodegen {
         SemaType ti = this.mir.Types.GetType(typeId);
         if (ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Interface ||
             ti.Kind == TypeKind.Object || ti.Kind == TypeKind.Delegate ||
+            ti.Kind == TypeKind.Func || ti.Kind == TypeKind.Task ||
             ti.Kind == TypeKind.String || ti.Kind == TypeKind.Array) {
             return true;
         }
@@ -876,12 +885,96 @@ public partial class MirCodegen {
         return glob;
     }
 
+    private nint EmitFieldNamesEntry(string gName, List<string> names) {
+        if (names == null || names.Count == 0) { return 0; }
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint[] elems = new nint[names.Count];
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string nm = names[i];
+            elems[i] = (nm != null && nm.Length > 0) ? this.mapper.ConstStringLiteralPtr(nm) : nullPtr;
+        }
+        nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)names.Count);
+        nint glob = this.mod.AddGlobal(arrTy, gName);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(ptrTy, elems));
+        return glob;
+    }
+
+    private string FormatShortTypeNameForLeak(int typeId) {
+        if (typeId <= 0 || this.mir.Types == null) { return "object"; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.String) { return "string"; }
+        if (ti.Kind == TypeKind.Object) { return "object"; }
+        if (ti.Kind == TypeKind.Bool) { return "bool"; }
+        if (ti.Kind == TypeKind.I32) { return "int"; }
+        if (ti.Kind == TypeKind.I64) { return "long"; }
+        if (ti.Kind == TypeKind.U8) { return "byte"; }
+        if (ti.Kind == TypeKind.F32) { return "float"; }
+        if (ti.Kind == TypeKind.F64) { return "double"; }
+        if (ti.Kind == TypeKind.Array) { return this.FormatShortTypeNameForLeak(ti.ElemTypeId) + "[]"; }
+        if (ti.Kind == TypeKind.Func) {
+            bool isAction = ti.ElemTypeId <= 0 || ti.ElemTypeId == this.mir.Types.TypeVoid;
+            int pc = ti.ArgLen;
+            if (isAction && pc == 0) { return "Action"; }
+            StringBuilder fsb = new StringBuilder();
+            fsb.Append(isAction ? "Action<" : "Func<");
+            for (int pi = 0; pi < pc; pi = pi + 1) {
+                if (pi > 0) { fsb.Append(", "); }
+                fsb.Append(this.FormatShortTypeNameForLeak(this.mir.Types.GetTypeArg(typeId, pi)));
+            }
+            if (!isAction) {
+                if (pc > 0) { fsb.Append(", "); }
+                fsb.Append(this.FormatShortTypeNameForLeak(ti.ElemTypeId));
+            }
+            fsb.Append(">");
+            return fsb.ToString();
+        }
+        if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec sp = this.mir.FindGenericSpec(typeId);
+            if (sp != null) {
+                return this.FormatGenericSpecShortName(sp);
+            }
+        }
+        if (ti.SymId > 0 && this.mir.Symbols != null) {
+            Symbol s = this.mir.Symbols.GetSymbol(ti.SymId);
+            if (s.IsValid() && s.NameId > 0) {
+                string nm = this.mir.Interner.Get(s.NameId);
+                if (nm != null && nm.Length > 0) { return nm; }
+            }
+        }
+        return "object";
+    }
+
+    private string FormatGenericSpecShortName(MirGenericSpec spec) {
+        string tmpl = "Generic";
+        if (spec != null && spec.TemplateSymId > 0 && this.mir.Symbols != null) {
+            Symbol ts = this.mir.Symbols.GetSymbol(spec.TemplateSymId);
+            if (ts.IsValid() && ts.NameId > 0) {
+                string tn = this.mir.Interner.Get(ts.NameId);
+                if (tn != null && tn.Length > 0) { tmpl = tn; }
+            }
+        }
+        if (spec == null || spec.TypeArgIds == null || spec.TypeArgIds.Count == 0) { return tmpl; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append(tmpl);
+        sb.Append("<");
+        for (int i = 0; i < spec.TypeArgIds.Count; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            sb.Append(this.FormatShortTypeNameForLeak(spec.TypeArgIds[i]));
+        }
+        sb.Append(">");
+        return sb.ToString();
+    }
+
     private void BuildFieldGraphTables() {
         nint ptrTy = this.ctx.PtrType();
         nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
         int symCount = this.mir.Symbols.SymbolCount();
         Dictionary<int, nint> fgBySite = new Dictionary<int, nint>();
         Dictionary<int, nint> nameBySite = new Dictionary<int, nint>();
+        Dictionary<int, nint> fnamesBySite = new Dictionary<int, nint>();
         int maxSiteId = 0;
 
         for (int sid = 1; sid < symCount; sid = sid + 1) {
@@ -891,6 +984,7 @@ public partial class MirCodegen {
             if (this.mir.Symbols.GetTypeParamCount(sid) > 0) { continue; }
 
             List<uint> offs = new List<uint>();
+            List<string> fnames = new List<string>();
             int cur = sid;
             int guard = 0;
             while (cur > 0 && guard < 32) {
@@ -904,7 +998,10 @@ public partial class MirCodegen {
                     if ((ms.Flags & AstFlags.Weak()) != 0) { continue; }
                     if (!this.IsStrongRefFieldForGc(ms.TypeId)) { continue; }
                     int off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex);
-                    if (off >= 0) { offs.Add((uint)off); }
+                    if (off >= 0) {
+                        offs.Add((uint)off);
+                        fnames.Add(ms.NameId > 0 ? this.mir.Interner.Get(ms.NameId) : "");
+                    }
                 }
                 cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
             }
@@ -922,6 +1019,9 @@ public partial class MirCodegen {
                 (uint)(payloadBytes > 0 ? payloadBytes : 0),
                 pairs
             );
+            if (fnames.Count > 0) {
+                fnamesBySite[sid] = this.EmitFieldNamesEntry("zan_fgfn_c" + Convert.ToString(sid), fnames);
+            }
             string cname = this.mir.Interner.Get(s.NameId);
             if (cname != null && cname.Length > 0) {
                 nameBySite[sid] = this.EmitSiteTynameEntry("zan_fgn_c" + Convert.ToString(sid), cname);
@@ -933,11 +1033,14 @@ public partial class MirCodegen {
             int tableLen = maxSiteId + 1;
             nint[] fgEntries = new nint[tableLen];
             nint[] nameEntries = new nint[tableLen];
+            nint[] fnameEntries = new nint[tableLen];
             for (int i = 0; i < tableLen; i = i + 1) {
                 nint g = 0;
                 fgEntries[i] = fgBySite.TryGetValue(i, out g) ? g : nullPtr;
                 nint nm = 0;
                 nameEntries[i] = nameBySite.TryGetValue(i, out nm) ? nm : nullPtr;
+                nint fnm = 0;
+                fnameEntries[i] = fnamesBySite.TryGetValue(i, out fnm) ? fnm : nullPtr;
             }
             nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)tableLen);
             nint fgGlob = this.mod.AddGlobal(arrTy, "zan_fg_table");
@@ -952,17 +1055,26 @@ public partial class MirCodegen {
             this.mod.SetGlobalConstant(nmGlob, true);
             this.mod.SetInitializer(nmGlob, this.ctx.ConstArray(ptrTy, nameEntries));
             this.fgNamesGlobal = nmGlob;
+
+            nint fnmGlob = this.mod.AddGlobal(arrTy, "zan_fgfn_table");
+            this.mod.SetLinkage(fnmGlob, LlvmLinkage.Internal);
+            this.mod.SetGlobalConstant(fnmGlob, true);
+            this.mod.SetInitializer(fnmGlob, this.ctx.ConstArray(ptrTy, fnameEntries));
+            this.fgFieldNamesGlobal = fnmGlob;
         }
 
         // Generic instantiations (siteId in [0x00100001 .. 0x001FFFFF]).
         if (this.mir.GenericSpecs != null && this.mir.GenericSpecs.Count > 0) {
             Dictionary<int, nint> genFgByIdx = new Dictionary<int, nint>();
+            Dictionary<int, nint> genNameByIdx = new Dictionary<int, nint>();
+            Dictionary<int, nint> genFnamesByIdx = new Dictionary<int, nint>();
             int maxGenIdx = 0;
             for (int gi = 0; gi < this.mir.GenericSpecs.Count; gi = gi + 1) {
                 MirGenericSpec spec = this.mir.GenericSpecs[gi];
                 if (spec == null || spec.IsStruct || spec.SiteId <= MirGenericBuilder.GenericSiteIdBase) { continue; }
                 if (this.mir.HasReachabilityInfo && !this.mir.IsGenericSpecReachable(spec.SpecId)) { continue; }
                 int idx = spec.SiteId - MirGenericBuilder.GenericSiteIdBase;
+                genNameByIdx[idx] = this.mapper.ConstStringLiteralPtr(this.FormatGenericSpecShortName(spec));
 
                 bool emittedListFg = false;
                 string tmplName = "";
@@ -1000,6 +1112,7 @@ public partial class MirCodegen {
 
                 if (!emittedListFg) {
                     List<uint> offs = new List<uint>();
+                    List<string> fnames = new List<string>();
                     for (int fi = 0; fi < spec.FieldOrder.Count; fi = fi + 1) {
                         int fSid = spec.FieldOrder[fi];
                         Symbol ms = this.mir.Symbols.GetSymbol(fSid);
@@ -1010,7 +1123,10 @@ public partial class MirCodegen {
                         if (!this.IsStrongRefFieldForGc(fTid)) { continue; }
                         int off = spec.GetFieldOffset(fSid);
                         if (off < 0) { off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex); }
-                        if (off >= 0) { offs.Add((uint)off); }
+                        if (off >= 0) {
+                            offs.Add((uint)off);
+                            fnames.Add(ms.NameId > 0 ? this.mir.Interner.Get(ms.NameId) : "");
+                        }
                     }
                     uint[] pairs = new uint[offs.Count * 2];
                     for (int k = 0; k < offs.Count; k = k + 1) {
@@ -1024,15 +1140,24 @@ public partial class MirCodegen {
                         (uint)(spec.PayloadSize > 0 ? spec.PayloadSize : 0),
                         pairs
                     );
+                    if (fnames.Count > 0) {
+                        genFnamesByIdx[idx] = this.EmitFieldNamesEntry("zan_fgfn_g" + Convert.ToString(gi), fnames);
+                    }
                 }
                 if (idx > maxGenIdx) { maxGenIdx = idx; }
             }
             if (maxGenIdx > 0) {
                 int gLen = maxGenIdx + 1;
                 nint[] gEntries = new nint[gLen];
+                nint[] gnEntries = new nint[gLen];
+                nint[] gfnEntries = new nint[gLen];
                 for (int i = 0; i < gLen; i = i + 1) {
                     nint g = 0;
                     gEntries[i] = genFgByIdx.TryGetValue(i, out g) ? g : nullPtr;
+                    nint gn = 0;
+                    gnEntries[i] = genNameByIdx.TryGetValue(i, out gn) ? gn : nullPtr;
+                    nint gfn = 0;
+                    gfnEntries[i] = genFnamesByIdx.TryGetValue(i, out gfn) ? gfn : nullPtr;
                 }
                 nint gArrTy = this.ctx.ArrayType(ptrTy, (ulong)gLen);
                 nint gGlob = this.mod.AddGlobal(gArrTy, "zan_gen_fg_table");
@@ -1041,21 +1166,37 @@ public partial class MirCodegen {
                 this.mod.SetInitializer(gGlob, this.ctx.ConstArray(ptrTy, gEntries));
                 this.genFgTableGlobal = gGlob;
                 this.genFgTableCount = gLen;
+
+                nint gnGlob = this.mod.AddGlobal(gArrTy, "zan_gen_fgn_table");
+                this.mod.SetLinkage(gnGlob, LlvmLinkage.Internal);
+                this.mod.SetGlobalConstant(gnGlob, true);
+                this.mod.SetInitializer(gnGlob, this.ctx.ConstArray(ptrTy, gnEntries));
+                this.genFgNamesGlobal = gnGlob;
+
+                nint gfnGlob = this.mod.AddGlobal(gArrTy, "zan_gen_fgfn_table");
+                this.mod.SetLinkage(gfnGlob, LlvmLinkage.Internal);
+                this.mod.SetGlobalConstant(gfnGlob, true);
+                this.mod.SetInitializer(gfnGlob, this.ctx.ConstArray(ptrTy, gfnEntries));
+                this.genFgFieldNamesGlobal = gfnGlob;
             }
         }
 
         // Heap closures (siteId in [0x00200001 .. 0x002FFFFF]).
         if (this.mir.Closures != null && this.mir.Closures.Count > 0) {
             Dictionary<int, nint> clsFgByIdx = new Dictionary<int, nint>();
+            Dictionary<int, nint> clsFnamesByIdx = new Dictionary<int, nint>();
             int maxClsIdx = 0;
             for (int ciIdx = 0; ciIdx < this.mir.Closures.Count; ciIdx = ciIdx + 1) {
                 MirClosureInfo ci = this.mir.Closures[ciIdx];
                 if (ci == null || ci.DirectFuncId >= 0 || ci.SiteId <= 0x00200000) { continue; }
                 List<uint> offs = new List<uint>();
+                List<string> fnames = new List<string>();
                 int capCount = ci.CaptureOffsets.Count < ci.CaptureTypes.Count ? ci.CaptureOffsets.Count : ci.CaptureTypes.Count;
                 for (int k = 0; k < capCount; k = k + 1) {
                     if (k != ci.WeakCaptureIndex && this.IsStrongRefFieldForGc(ci.CaptureTypes[k])) {
                         offs.Add((uint)ci.CaptureOffsets[k]);
+                        string cnm = (ci.CaptureNames != null && k < ci.CaptureNames.Count) ? ci.CaptureNames[k] : "";
+                        fnames.Add(cnm);
                     }
                 }
                 uint[] pairs = new uint[offs.Count * 2];
@@ -1071,14 +1212,20 @@ public partial class MirCodegen {
                     (uint)(ci.EnvPayloadSize > 0 ? ci.EnvPayloadSize : 24),
                     pairs
                 );
+                if (fnames.Count > 0) {
+                    clsFnamesByIdx[idx] = this.EmitFieldNamesEntry("zan_fgfn_cls" + Convert.ToString(ciIdx), fnames);
+                }
                 if (idx > maxClsIdx) { maxClsIdx = idx; }
             }
             if (maxClsIdx > 0) {
                 int cLen = maxClsIdx + 1;
                 nint[] cEntries = new nint[cLen];
+                nint[] cfnEntries = new nint[cLen];
                 for (int i = 0; i < cLen; i = i + 1) {
                     nint g = 0;
                     cEntries[i] = clsFgByIdx.TryGetValue(i, out g) ? g : nullPtr;
+                    nint cfn = 0;
+                    cfnEntries[i] = clsFnamesByIdx.TryGetValue(i, out cfn) ? cfn : nullPtr;
                 }
                 nint cArrTy = this.ctx.ArrayType(ptrTy, (ulong)cLen);
                 nint cGlob = this.mod.AddGlobal(cArrTy, "zan_cls_fg_table");
@@ -1087,6 +1234,12 @@ public partial class MirCodegen {
                 this.mod.SetInitializer(cGlob, this.ctx.ConstArray(ptrTy, cEntries));
                 this.clsFgTableGlobal = cGlob;
                 this.clsFgTableCount = cLen;
+
+                nint cfnGlob = this.mod.AddGlobal(cArrTy, "zan_cls_fgfn_table");
+                this.mod.SetLinkage(cfnGlob, LlvmLinkage.Internal);
+                this.mod.SetGlobalConstant(cfnGlob, true);
+                this.mod.SetInitializer(cfnGlob, this.ctx.ConstArray(ptrTy, cfnEntries));
+                this.clsFgFieldNamesGlobal = cfnGlob;
             }
         }
     }
@@ -1445,6 +1598,34 @@ public partial class MirCodegen {
             fxArgs[3] = this.ctx.ConstInt(i64Ty, (ulong)this.clsFgTableCount, false);
             fxArgs[4] = arcRelFn;
             this.builder.BuildCall2(regFgExTy, regFgExFn, fxArgs, "");
+
+            nint regLmTy = 0;
+            nint regLmFn = this.rt.GetRtRegisterLeakMeta(out regLmTy);
+            nint[] lmArgs = new nint[7];
+            lmArgs[0] = this.fgFieldNamesGlobal != 0 ? this.fgFieldNamesGlobal : this.ctx.ConstPointerNull(ptrTy);
+            lmArgs[1] = this.ctx.ConstInt(i64Ty, (ulong)this.fgTableCount, false);
+            lmArgs[2] = this.genFgNamesGlobal != 0 ? this.genFgNamesGlobal : this.ctx.ConstPointerNull(ptrTy);
+            lmArgs[3] = this.genFgFieldNamesGlobal != 0 ? this.genFgFieldNamesGlobal : this.ctx.ConstPointerNull(ptrTy);
+            lmArgs[4] = this.ctx.ConstInt(i64Ty, (ulong)this.genFgTableCount, false);
+            lmArgs[5] = this.clsFgFieldNamesGlobal != 0 ? this.clsFgFieldNamesGlobal : this.ctx.ConstPointerNull(ptrTy);
+            lmArgs[6] = this.ctx.ConstInt(i64Ty, (ulong)this.clsFgTableCount, false);
+            this.builder.BuildCall2(regLmTy, regLmFn, lmArgs, "");
+
+            if (this.opts != null && this.opts.CheckLeaks) {
+                nint enLiveTy = 0;
+                nint enLiveFn = this.rt.GetRtLiveEnable(out enLiveTy);
+                nint[] enArgs = new nint[1];
+                enArgs[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false);
+                this.builder.BuildCall2(enLiveTy, enLiveFn, enArgs, "");
+
+                nint setCycTy = 0;
+                nint setCycFn = this.rt.GetCoreSetLeakCyclesHook(out setCycTy);
+                nint cycTy = 0;
+                nint cycFn = this.rt.GetRtLeakCycles(out cycTy);
+                nint[] cycArgs = new nint[1];
+                cycArgs[0] = cycFn;
+                this.builder.BuildCall2(setCycTy, setCycFn, cycArgs, "");
+            }
         }
     }
 
