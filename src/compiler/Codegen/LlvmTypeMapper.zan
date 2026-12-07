@@ -26,6 +26,10 @@ public class LlvmTypeMapper {
     private Dictionary<string, nint> strStructTyCache;
     private int nextStrId;
     private nint decimalStructTy;
+    public bool ObfuscateStrings;
+    public List<nint> ObfStringPtrs;
+    public List<int> ObfStringLens;
+    private int[] obfKey;
 
     public LlvmTypeMapper(
         LlvmContext ctx,
@@ -47,6 +51,19 @@ public class LlvmTypeMapper {
         this.strStructTyCache = new Dictionary<string, nint>();
         this.nextStrId = 0;
         this.decimalStructTy = 0;
+        this.ObfuscateStrings = false;
+        this.ObfStringPtrs = new List<nint>();
+        this.ObfStringLens = new List<int>();
+        this.obfKey = new int[16];
+        int seed = 0x5A414E32;
+        for (int ki = 0; ki < 16; ki = ki + 1) {
+            seed = seed * 1103515245 + 12345;
+            this.obfKey[ki] = ((seed >> 16) & 255) | 1;
+        }
+    }
+
+    public int GetObfKeyByte(int idx) {
+        return this.obfKey[idx & 15];
     }
 
     public void SetMirModule(MirModule mirMod) {
@@ -525,6 +542,64 @@ public class LlvmTypeMapper {
         return this.types.GetType(typeId).Kind == TypeKind.Ref;
     }
 
+    private nint GetOrCreateStringGlobal(string value, out nint structTy) {
+        nint glob = 0;
+        if (this.strGlobalCache.TryGetValue(value, out glob)) {
+            structTy = this.strStructTyCache[value];
+            return glob;
+        }
+        int byteLen = value.Length;
+        nint cLen = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)byteLen, false);
+        nint cTag = this.ctx.ConstInt(this.ctx.Int32Type(), StrLitTag, false);
+        bool obf = this.ObfuscateStrings && byteLen > 0;
+        nint cBytes = 0;
+        if (obf) {
+            nint i8Ty = this.ctx.Int8Type();
+            nint[] arr = new nint[byteLen + 1];
+            for (int j = 0; j < byteLen; j = j + 1) {
+                int b = value[j] & 255;
+                int ks = (this.obfKey[j & 15] ^ ((byteLen * 31 + j * 89) & 255)) & 255;
+                arr[j] = this.ctx.ConstInt(i8Ty, (ulong)(b ^ ks), false);
+            }
+            arr[byteLen] = this.ctx.ConstInt(i8Ty, 0UL, false);
+            cBytes = this.ctx.ConstArray(i8Ty, arr);
+        } else {
+            cBytes = this.ctx.ConstString(value, false); // NUL-terminated [byteLen + 1 x i8]
+        }
+
+        nint[] fields = new nint[3];
+        fields[0] = cLen;
+        fields[1] = cTag;
+        fields[2] = cBytes;
+        nint initConst = this.ctx.ConstStruct(fields, true);
+        structTy = this.ctx.TypeOf(initConst);
+
+        string gName = "zan_strlit_" + Convert.ToString(this.nextStrId);
+        this.nextStrId = this.nextStrId + 1;
+
+        glob = this.mod.AddGlobal(structTy, gName);
+        this.mod.SetInitializer(glob, initConst);
+        this.mod.SetGlobalConstant(glob, !obf);
+        this.mod.SetLinkage(glob, LlvmLinkage.Private);
+        if (!obf) {
+            this.mod.SetUnnamedAddr(glob, LlvmUnnamedAddr.Global);
+        }
+        this.mod.SetAlignment(glob, 8U);
+
+        this.strGlobalCache[value] = glob;
+        this.strStructTyCache[value] = structTy;
+
+        if (obf) {
+            nint[] oIdx = new nint[3];
+            oIdx[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+            oIdx[1] = this.ctx.ConstInt(this.ctx.Int32Type(), 2UL, false);
+            oIdx[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
+            this.ObfStringPtrs.Add(this.ctx.ConstInBoundsGep2(structTy, glob, oIdx));
+            this.ObfStringLens.Add(byteLen);
+        }
+        return glob;
+    }
+
     // Emits a deduplicated compact 8-byte header static string constant matching CoreAbi.zan:
     //   [-8..-5] u32 len   (UTF-8 byte length)
     //   [-4..-1] u32 tag   (0xDA414E53 STRLIT_TAG; bit 63=1 -> single-branch zero-cost RC skip)
@@ -532,36 +607,8 @@ public class LlvmTypeMapper {
     // Returns an LLVM pointer pointing directly to [+0] (first UTF-8 byte).
     public nint EmitStringLiteralPtr(LlvmBuilder builder, string text) {
         string value = text != null ? text : "";
-        nint glob = 0;
         nint structTy = 0;
-        if (!this.strGlobalCache.TryGetValue(value, out glob)) {
-            int byteLen = value.Length;
-            nint cLen = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)byteLen, false);
-            nint cTag = this.ctx.ConstInt(this.ctx.Int32Type(), StrLitTag, false);
-            nint cBytes = this.ctx.ConstString(value, false); // NUL-terminated [byteLen + 1 x i8]
-
-            nint[] fields = new nint[3];
-            fields[0] = cLen;
-            fields[1] = cTag;
-            fields[2] = cBytes;
-            nint initConst = this.ctx.ConstStruct(fields, true);
-            structTy = this.ctx.TypeOf(initConst);
-
-            string gName = "zan_strlit_" + Convert.ToString(this.nextStrId);
-            this.nextStrId = this.nextStrId + 1;
-
-            glob = this.mod.AddGlobal(structTy, gName);
-            this.mod.SetInitializer(glob, initConst);
-            this.mod.SetGlobalConstant(glob, true);
-            this.mod.SetLinkage(glob, LlvmLinkage.Private);
-            this.mod.SetUnnamedAddr(glob, LlvmUnnamedAddr.Global);
-            this.mod.SetAlignment(glob, 8U);
-
-            this.strGlobalCache[value] = glob;
-            this.strStructTyCache[value] = structTy;
-        } else {
-            structTy = this.strStructTyCache[value];
-        }
+        nint glob = this.GetOrCreateStringGlobal(value, out structTy);
 
         // GEP past the 8-byte header to byte 0 of the UTF-8 payload: field 2, index 0.
         nint[] idx = new nint[3];
@@ -574,36 +621,8 @@ public class LlvmTypeMapper {
     // Returns a constant LLVM pointer to the UTF-8 payload of a deduplicated compact static string.
     public nint ConstStringLiteralPtr(string text) {
         string value = text != null ? text : "";
-        nint glob = 0;
         nint structTy = 0;
-        if (!this.strGlobalCache.TryGetValue(value, out glob)) {
-            int byteLen = value.Length;
-            nint cLen = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)byteLen, false);
-            nint cTag = this.ctx.ConstInt(this.ctx.Int32Type(), StrLitTag, false);
-            nint cBytes = this.ctx.ConstString(value, false);
-
-            nint[] fields = new nint[3];
-            fields[0] = cLen;
-            fields[1] = cTag;
-            fields[2] = cBytes;
-            nint initConst = this.ctx.ConstStruct(fields, true);
-            structTy = this.ctx.TypeOf(initConst);
-
-            string gName = "zan_strlit_" + Convert.ToString(this.nextStrId);
-            this.nextStrId = this.nextStrId + 1;
-
-            glob = this.mod.AddGlobal(structTy, gName);
-            this.mod.SetInitializer(glob, initConst);
-            this.mod.SetGlobalConstant(glob, true);
-            this.mod.SetLinkage(glob, LlvmLinkage.Private);
-            this.mod.SetUnnamedAddr(glob, LlvmUnnamedAddr.Global);
-            this.mod.SetAlignment(glob, 8U);
-
-            this.strGlobalCache[value] = glob;
-            this.strStructTyCache[value] = structTy;
-        } else {
-            structTy = this.strStructTyCache[value];
-        }
+        nint glob = this.GetOrCreateStringGlobal(value, out structTy);
 
         nint[] idx = new nint[3];
         idx[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);

@@ -9266,7 +9266,7 @@ file(GLOB _golden_cases RELATIVE ${_golden_dir}/cases ${_golden_dir}/cases/*.zan
 foreach(_case ${_golden_cases})
   string(REGEX REPLACE "\\.zan$" "" _gname ${_case})
   add_test(NAME golden_${_gname}_tokens COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc> -DMODE=tokens
+    -DZANC=${_zanc2_tool_compiler} -DMODE=tokens
     -DSRC=${_golden_dir}/cases/${_case}
     -DEXPECTED=${_golden_dir}/expected/${_gname}.tokens
     -DWORKDIR=${CMAKE_BINARY_DIR}
@@ -9354,7 +9354,7 @@ foreach(_obf_case linux-x64:init_array linux-arm64:init_array
   list(GET _obf_parts 0 _obf_target)
   list(GET _obf_parts 1 _obf_kind)
   add_test(NAME publish_obf_ctor_${_obf_target} COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/publish/obf_ctor.zan
     -DTARGET=${_obf_target}
     -DKIND=${_obf_kind}

@@ -2492,11 +2492,16 @@ public partial class MirCodegen {
                 initPrios.Add(65535);
                 initFns.Add(regFn);
             } else {
-                this.EmitGlobalCtorOrDtorArray("llvm.global_dtors", finiPrios, finiFns);
+                this.EmitGlobalCtorOrDtorArray("llvm.global_dtors", finiPrios, finiFns, 0);
             }
         }
+        nint deobfFn = this.EmitStringDeobf();
+        if (deobfFn != 0) {
+            initPrios.Add(65535);
+            initFns.Add(deobfFn);
+        }
         if (initFns.Count > 0) {
-            this.EmitGlobalCtorOrDtorArray("llvm.global_ctors", initPrios, initFns);
+            this.EmitGlobalCtorOrDtorArray("llvm.global_ctors", initPrios, initFns, deobfFn);
         }
 
         if (LlvmLib.FnAddAlias2 != 0 && LlvmLib.FnSetValueName2 != 0 && LlvmLib.FnReplaceAllUsesWith != 0 && LlvmLib.FnDeleteFunction != 0) {
@@ -2517,8 +2522,125 @@ public partial class MirCodegen {
         }
     }
 
-    private void EmitGlobalCtorOrDtorArray(string globalName, List<int> prios, List<nint> fns) {
-        if (this.EmitElfInitArraySections(globalName == "llvm.global_ctors", prios, fns)) { return; }
+    private nint EmitStringDeobf() {
+        if (this.opts == null || !this.opts.ObfuscateStrings) { return 0; }
+        int n = this.mapper.ObfStringPtrs.Count;
+        if (n <= 0) { return 0; }
+        nint i8Ty = this.ctx.Int8Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint ptrTy = this.ctx.PtrType();
+
+        nint[] keyBytes = new nint[16];
+        for (int ki = 0; ki < 16; ki = ki + 1) {
+            keyBytes[ki] = this.ctx.ConstInt(i8Ty, (ulong)this.mapper.GetObfKeyByte(ki), false);
+        }
+        nint keyTy = this.ctx.ArrayType(i8Ty, 16UL);
+        nint keyGlob = this.mod.AddGlobal(keyTy, "__zan.obf.key");
+        this.mod.SetLinkage(keyGlob, LlvmLinkage.Private);
+        this.mod.SetGlobalConstant(keyGlob, true);
+        this.mod.SetUnnamedAddr(keyGlob, LlvmUnnamedAddr.Global);
+        this.mod.SetInitializer(keyGlob, this.ctx.ConstArray(i8Ty, keyBytes));
+
+        nint[] pInit = new nint[n];
+        nint[] lInit = new nint[n];
+        for (int i = 0; i < n; i = i + 1) {
+            pInit[i] = this.mapper.ObfStringPtrs[i];
+            lInit[i] = this.ctx.ConstInt(i64Ty, (ulong)this.mapper.ObfStringLens[i], false);
+        }
+        nint pTabTy = this.ctx.ArrayType(ptrTy, (ulong)n);
+        nint lTabTy = this.ctx.ArrayType(i64Ty, (ulong)n);
+        nint pTab = this.mod.AddGlobal(pTabTy, "__zan.obf.ptrs");
+        nint lTab = this.mod.AddGlobal(lTabTy, "__zan.obf.lens");
+        this.mod.SetLinkage(pTab, LlvmLinkage.Private);
+        this.mod.SetGlobalConstant(pTab, true);
+        this.mod.SetLinkage(lTab, LlvmLinkage.Private);
+        this.mod.SetGlobalConstant(lTab, true);
+        this.mod.SetInitializer(pTab, this.ctx.ConstArray(ptrTy, pInit));
+        this.mod.SetInitializer(lTab, this.ctx.ConstArray(i64Ty, lInit));
+
+        nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), new nint[0], false);
+        nint fn = this.mod.AddFunction("__zan.deobf", fnTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint ihBb = this.mod.AppendBasicBlock(fn, "ih");
+        nint ibBb = this.mod.AppendBasicBlock(fn, "ib");
+        nint jhBb = this.mod.AppendBasicBlock(fn, "jh");
+        nint jbBb = this.mod.AppendBasicBlock(fn, "jb");
+        nint inextBb = this.mod.AppendBasicBlock(fn, "inext");
+        nint doneBb = this.mod.AppendBasicBlock(fn, "done");
+
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+        nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
+        nint nConst = this.ctx.ConstInt(i64Ty, (ulong)n, false);
+
+        this.builder.PositionAtEnd(entryBb);
+        nint ia = this.builder.BuildAlloca(i64Ty, "i");
+        nint ja = this.builder.BuildAlloca(i64Ty, "j");
+        nint pa = this.builder.BuildAlloca(ptrTy, "p");
+        nint la = this.builder.BuildAlloca(i64Ty, "L");
+        this.builder.BuildStore(zero64, ia);
+        this.builder.BuildBr(ihBb);
+
+        this.builder.PositionAtEnd(ihBb);
+        nint iv = this.builder.BuildLoad2(i64Ty, ia, "iv");
+        nint icmp = this.builder.BuildICmp(LlvmIntPredicate.Slt, iv, nConst, "icmp");
+        this.builder.BuildCondBr(icmp, ibBb, doneBb);
+
+        this.builder.PositionAtEnd(ibBb);
+        nint iv2 = this.builder.BuildLoad2(i64Ty, ia, "iv2");
+        nint[] pidx = new nint[2];
+        pidx[0] = zero64;
+        pidx[1] = iv2;
+        nint pslot = this.builder.BuildInBoundsGep2(pTabTy, pTab, pidx, "pslot");
+        this.builder.BuildStore(this.builder.BuildLoad2(ptrTy, pslot, "pv"), pa);
+        nint lslot = this.builder.BuildInBoundsGep2(lTabTy, lTab, pidx, "lslot");
+        this.builder.BuildStore(this.builder.BuildLoad2(i64Ty, lslot, "lv"), la);
+        this.builder.BuildStore(zero64, ja);
+        this.builder.BuildBr(jhBb);
+
+        this.builder.PositionAtEnd(jhBb);
+        nint jv = this.builder.BuildLoad2(i64Ty, ja, "jv");
+        nint lv = this.builder.BuildLoad2(i64Ty, la, "Lv");
+        nint jcmp = this.builder.BuildICmp(LlvmIntPredicate.Slt, jv, lv, "jcmp");
+        this.builder.BuildCondBr(jcmp, jbBb, inextBb);
+
+        this.builder.PositionAtEnd(jbBb);
+        nint jv2 = this.builder.BuildLoad2(i64Ty, ja, "jv2");
+        nint lv2 = this.builder.BuildLoad2(i64Ty, la, "Lv2");
+        nint pcur = this.builder.BuildLoad2(ptrTy, pa, "pcur");
+        nint[] jIdx = new nint[1];
+        jIdx[0] = jv2;
+        nint bp = this.builder.BuildInBoundsGep2(i8Ty, pcur, jIdx, "bp");
+        nint cur = this.builder.BuildLoad2(i8Ty, bp, "cur");
+        nint ki = this.builder.BuildAnd(jv2, this.ctx.ConstInt(i64Ty, 15UL, false), "ki");
+        nint[] kidx = new nint[2];
+        kidx[0] = zero64;
+        kidx[1] = ki;
+        nint kslot = this.builder.BuildInBoundsGep2(keyTy, keyGlob, kidx, "kslot");
+        nint kb = this.builder.BuildLoad2(i8Ty, kslot, "kb");
+        nint m1 = this.builder.BuildMul(lv2, this.ctx.ConstInt(i64Ty, 31UL, false), "m1");
+        nint m2 = this.builder.BuildMul(jv2, this.ctx.ConstInt(i64Ty, 89UL, false), "m2");
+        nint ms = this.builder.BuildAdd(m1, m2, "ms");
+        nint mt = this.builder.BuildTrunc(ms, i8Ty, "mt");
+        nint ks = this.builder.BuildXor(kb, mt, "ks");
+        nint nb = this.builder.BuildXor(cur, ks, "nb");
+        this.builder.BuildStore(nb, bp);
+        this.builder.BuildStore(this.builder.BuildAdd(jv2, one64, "jn"), ja);
+        this.builder.BuildBr(jhBb);
+
+        this.builder.PositionAtEnd(inextBb);
+        nint iv3 = this.builder.BuildLoad2(i64Ty, ia, "iv3");
+        this.builder.BuildStore(this.builder.BuildAdd(iv3, one64, "in"), ia);
+        this.builder.BuildBr(ihBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        this.builder.BuildRetVoid();
+        return fn;
+    }
+
+    private void EmitGlobalCtorOrDtorArray(string globalName, List<int> prios, List<nint> fns, nint deobfFn) {
+        if (this.EmitElfInitArraySections(globalName == "llvm.global_ctors", prios, fns, deobfFn)) { return; }
         nint i32Ty = this.ctx.Int32Type();
         nint ptrTy = this.ctx.PtrType();
         nint[] entryFields = new nint[3];
@@ -2541,15 +2663,7 @@ public partial class MirCodegen {
         this.mod.SetInitializer(g, this.ctx.ConstArray(entryTy, records));
     }
 
-    // ELF targets: a TargetMachine created through LLVM-C keeps UseInitArray off, so
-    // llvm.global_ctors/dtors are lowered into .ctors/.dtors. lld does not fold those into
-    // .init_array/.fini_array, and our shared-library and cross links carry no crtbegin, while
-    // musl, bionic and the OHOS loader only run DT_INIT_ARRAY. [Init]/[Fini] therefore never ran
-    // in ELF outputs. Emit the function pointers straight into .init_array[.NNNNN] /
-    // .fini_array[.NNNNN] instead. lld sorts by the priority suffix and keeps these sections as
-    // GC roots. llvm.used (ctors) / llvm.compiler.used (dtors) keep the internal arrays alive
-    // through optimization; each is created once per module, one per call.
-    private bool EmitElfInitArraySections(bool isInit, List<int> prios, List<nint> fns) {
+    private bool EmitElfInitArraySections(bool isInit, List<int> prios, List<nint> fns, nint deobfFn) {
         TargetSpec t = this.mir.Target;
         if (t == null || t.IsApple || t.IsWindows || t.IsWasm || fns.Count == 0) { return false; }
         string usedName = isInit ? "llvm.used" : "llvm.compiler.used";
@@ -2563,7 +2677,10 @@ public partial class MirCodegen {
         for (int i = 0; i < fns.Count; i = i + 1) {
             nint[] one = new nint[1];
             one[0] = fns[i];
-            nint g = this.mod.AddGlobal(oneTy, (isInit ? "zan.init_array." : "zan.fini_array.") + i.ToString());
+            string entryName = (isInit && deobfFn != 0 && fns[i] == deobfFn)
+                ? "__zan.init_array.deobf"
+                : ((isInit ? "zan.init_array." : "zan.fini_array.") + i.ToString());
+            nint g = this.mod.AddGlobal(oneTy, entryName);
             this.mod.SetLinkage(g, LlvmLinkage.Internal);
             this.mod.SetInitializer(g, this.ctx.ConstArray(ptrTy, one));
             string section = baseSection;
