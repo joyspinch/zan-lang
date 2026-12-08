@@ -24,10 +24,12 @@ public class WindowsMfH264Decoder : IDisposable {
     private static nint sModMfPlat = (nint)0;
     private static nint sFnCoInitializeEx = (nint)0;
     private static nint sFnCoCreateInstance = (nint)0;
+    private static nint sFnCoTaskMemFree = (nint)0;
     private static nint sFnMfStartup = (nint)0;
     private static nint sFnMfCreateMediaType = (nint)0;
     private static nint sFnMfCreateSample = (nint)0;
     private static nint sFnMfCreateMemoryBuffer = (nint)0;
+    private static nint sFnMftEnumEx = (nint)0;
 
     private static nint sGuidTable = (nint)0;
     private const int GuidClsidH264Mft = 0;
@@ -44,7 +46,9 @@ public class WindowsMfH264Decoder : IDisposable {
     private const int GuidIid2DBuffer = 11;
     private const int GuidLowLatency = 12;
     private const int GuidMinAperture = 13;
-    private const int GuidCount = 14;
+    private const int GuidVideoHevc = 14;
+    private const int GuidCatVideoDecoder = 15;
+    private const int GuidCount = 16;
 
     private RtspH264StreamSource rtsp = null;
     private nint mft = (nint)0;
@@ -118,6 +122,8 @@ public class WindowsMfH264Decoder : IDisposable {
         WriteGuid(GuidIid2DBuffer, 0x7dc9d5f9U, 0x9ed9, 0x44ec, 0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb);
         WriteGuid(GuidLowLatency, 0x9c27891aU, 0xed7a, 0x40e1, 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee);
         WriteGuid(GuidMinAperture, 0xd7388766U, 0x18fe, 0x48c6, 0xa1, 0x77, 0xee, 0x89, 0x48, 0x67, 0xc8, 0xc4);
+        WriteGuid(GuidVideoHevc, 0x43564548U, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+        WriteGuid(GuidCatVideoDecoder, 0xd6c02d4bU, 0x6833, 0x45b4, 0x97, 0x1a, 0x05, 0xa4, 0xb0, 0x4b, 0xab, 0x91);
     }
 
     public static bool EnsureInitialized() {
@@ -130,10 +136,12 @@ public class WindowsMfH264Decoder : IDisposable {
             if (sModOle32 == (nint)0 || sModMfPlat == (nint)0) { return false; }
             sFnCoInitializeEx = Interop.Symbol(sModOle32, "CoInitializeEx");
             sFnCoCreateInstance = Interop.Symbol(sModOle32, "CoCreateInstance");
+            sFnCoTaskMemFree = Interop.Symbol(sModOle32, "CoTaskMemFree");
             sFnMfStartup = Interop.Symbol(sModMfPlat, "MFStartup");
             sFnMfCreateMediaType = Interop.Symbol(sModMfPlat, "MFCreateMediaType");
             sFnMfCreateSample = Interop.Symbol(sModMfPlat, "MFCreateSample");
             sFnMfCreateMemoryBuffer = Interop.Symbol(sModMfPlat, "MFCreateMemoryBuffer");
+            sFnMftEnumEx = Interop.Symbol(sModMfPlat, "MFTEnumEx");
             if (sFnCoCreateInstance == (nint)0 || sFnMfStartup == (nint)0
                 || sFnMfCreateMediaType == (nint)0 || sFnMfCreateSample == (nint)0
                 || sFnMfCreateMemoryBuffer == (nint)0) {
@@ -198,14 +206,66 @@ public class WindowsMfH264Decoder : IDisposable {
         return dec;
     }
 
+    private nint ActivateHevcMft() {
+        if (sFnMftEnumEx == (nint)0) { return (nint)0; }
+        nint inInfo = NativeMemory.Alloc(32);
+        nint outInfo = NativeMemory.Alloc(32);
+        if (inInfo == (nint)0 || outInfo == (nint)0) {
+            if (inInfo != (nint)0) { NativeMemory.Free(inInfo); }
+            if (outInfo != (nint)0) { NativeMemory.Free(outInfo); }
+            return (nint)0;
+        }
+        try {
+            NativeMemory.Copy(inInfo, GuidPtr(GuidMediaTypeVideo), 16);
+            NativeMemory.Copy(inInfo + (nint)16, GuidPtr(GuidVideoHevc), 16);
+            NativeMemory.Copy(outInfo, GuidPtr(GuidMediaTypeVideo), 16);
+            NativeMemory.Copy(outInfo + (nint)16, GuidPtr(GuidVideoNv12), 16);
+
+            // 优先同步 MFT（0x51 = SYNCMFT | LOCALMFT | SORTANDFILTER）
+            nint ppAct = (nint)0;
+            uint count = 0U;
+            int hr = NativeMemory.Invoke<int>(sFnMftEnumEx,
+                GuidPtr(GuidCatVideoDecoder), 0x51U, inInfo, outInfo, ref ppAct, ref count);
+            if (hr < 0 || count == 0U || ppAct == (nint)0) {
+                if (ppAct != (nint)0 && sFnCoTaskMemFree != (nint)0) {
+                    NativeMemory.InvokeVoid(sFnCoTaskMemFree, ppAct);
+                }
+                return (nint)0;
+            }
+            nint activated = (nint)0;
+            for (uint i = 0U; i < count; i = i + 1U) {
+                nint act = Marshal.ReadIntPtr(ppAct, (int)i * 8);
+                if (act != (nint)0 && activated == (nint)0) {
+                    nint inst = (nint)0;
+                    // IMFActivate::ActivateObject = slot 33
+                    if (NativeMemory.Invoke<int>(VtblFn(act, 33), act, GuidPtr(GuidIidTransform), ref inst) >= 0 && inst != (nint)0) {
+                        activated = inst;
+                    }
+                }
+                ComRelease(act);
+            }
+            if (sFnCoTaskMemFree != (nint)0) { NativeMemory.InvokeVoid(sFnCoTaskMemFree, ppAct); }
+            return activated;
+        } finally {
+            NativeMemory.Free(inInfo);
+            NativeMemory.Free(outInfo);
+        }
+    }
+
     private bool InitMft() {
         if (sFnCoInitializeEx != (nint)0) {
             NativeMemory.Invoke<int>(sFnCoInitializeEx, (nint)0, 0U);
         }
+        bool isHevc = this.rtsp != null && this.rtsp.IsHevc;
         nint inst = (nint)0;
-        int hr = NativeMemory.Invoke<int>(sFnCoCreateInstance,
-            GuidPtr(GuidClsidH264Mft), (nint)0, ClsCtxInprocServer, GuidPtr(GuidIidTransform), ref inst);
-        if (hr < 0 || inst == (nint)0) { return false; }
+        if (isHevc) {
+            inst = this.ActivateHevcMft();
+            if (inst == (nint)0) { return false; }
+        } else {
+            int hr = NativeMemory.Invoke<int>(sFnCoCreateInstance,
+                GuidPtr(GuidClsidH264Mft), (nint)0, ClsCtxInprocServer, GuidPtr(GuidIidTransform), ref inst);
+            if (hr < 0 || inst == (nint)0) { return false; }
+        }
         this.mft = inst;
 
         // 启用低延迟模式，消除实时监控多帧参考缓冲延迟
@@ -215,14 +275,14 @@ public class WindowsMfH264Decoder : IDisposable {
             ComRelease(attrs);
         }
 
-        // 设置输入类型：MFMediaType_Video / MFVideoFormat_H264
+        // 设置输入类型：MFMediaType_Video / MFVideoFormat_H264 或 MFVideoFormat_HEVC
         nint inMt = (nint)0;
         if (NativeMemory.Invoke<int>(sFnMfCreateMediaType, ref inMt) < 0 || inMt == (nint)0) {
             return false;
         }
         try {
             AttrSetGuid(inMt, GuidMajorType, GuidMediaTypeVideo);
-            AttrSetGuid(inMt, GuidSubtype, GuidVideoH264);
+            AttrSetGuid(inMt, GuidSubtype, isHevc ? GuidVideoHevc : GuidVideoH264);
             if (NativeMemory.Invoke<int>(VtblFn(this.mft, 15), this.mft, 0U, inMt, 0U) < 0) {
                 return false;
             }
@@ -330,7 +390,7 @@ public class WindowsMfH264Decoder : IDisposable {
     private bool ProbeFirstFrame() {
         this.metadata.HasVideo = true;
         this.metadata.HasAudio = false;
-        this.metadata.VideoCodec = "mf-rtsp-h264";
+        this.metadata.VideoCodec = (this.rtsp != null && this.rtsp.IsHevc) ? "mf-rtsp-hevc" : "mf-rtsp-h264";
         this.metadata.FpsNum = this.rtsp.SdpFps > 0 ? this.rtsp.SdpFps : 25;
         this.metadata.FpsDen = 1;
         for (int i = 0; i < 64; i = i + 1) {

@@ -29,12 +29,14 @@ public class RtspH264StreamSource : IDisposable {
     private string digestQop = "";
     private int digestNc = 0;
 
-    // RTP / H.264 状态
+    // RTP / H.264 & H.265(HEVC) 状态
     private int videoChannel = 0;
     private int h264PayloadType = -1;
+    private bool isHevc = false;
     private int sdpWidth = 0;
     private int sdpHeight = 0;
     private int sdpFps = 25;
+    private byte[] cachedVps = null;
     private byte[] cachedSps = null;
     private byte[] cachedPps = null;
     private bool sentParameterSets = false;
@@ -58,6 +60,8 @@ public class RtspH264StreamSource : IDisposable {
     public int SdpWidth { get { return this.sdpWidth; } }
     public int SdpHeight { get { return this.sdpHeight; } }
     public int SdpFps { get { return this.sdpFps; } }
+    public bool IsHevc { get { return this.isHevc; } }
+    public byte[] CachedVps { get { return this.cachedVps; } }
     public byte[] CachedSps { get { return this.cachedSps; } }
     public byte[] CachedPps { get { return this.cachedPps; } }
 
@@ -224,8 +228,19 @@ public class RtspH264StreamSource : IDisposable {
             if (!inVideo) { continue; }
             if (line.StartsWith("a=rtpmap:")) {
                 string low = line.ToLower();
-                if (low.IndexOf("h264") >= 0) {
+                if (low.IndexOf("h265") >= 0 || low.IndexOf("hevc") >= 0) {
                     foundH264 = true;
+                    this.isHevc = true;
+                    int sp = line.IndexOf(" ");
+                    if (sp > 9) {
+                        int pt = 0;
+                        if (int.TryParse(line.Substring(9, sp - 9), out pt)) {
+                            this.h264PayloadType = pt;
+                        }
+                    }
+                } else if (low.IndexOf("h264") >= 0) {
+                    foundH264 = true;
+                    this.isHevc = false;
                     int sp = line.IndexOf(" ");
                     if (sp > 9) {
                         int pt = 0;
@@ -257,6 +272,12 @@ public class RtspH264StreamSource : IDisposable {
                         this.cachedSps = DecodeBase64(rem.Trim());
                     }
                 }
+                string vpsB64 = ExtractSdpFmtpParam(line, "sprop-vps=");
+                if (vpsB64.Length > 0) { this.cachedVps = DecodeBase64(vpsB64); }
+                string spsB64 = ExtractSdpFmtpParam(line, "sprop-sps=");
+                if (spsB64.Length > 0) { this.cachedSps = DecodeBase64(spsB64); }
+                string ppsB64 = ExtractSdpFmtpParam(line, "sprop-pps=");
+                if (ppsB64.Length > 0) { this.cachedPps = DecodeBase64(ppsB64); }
             } else if (line.StartsWith("a=framerate:")) {
                 string fStr = line.Substring(12).Trim();
                 int dot = fStr.IndexOf(".");
@@ -366,7 +387,11 @@ public class RtspH264StreamSource : IDisposable {
                 this.auRtpTs = rtpTs;
             }
 
-            this.ProcessH264RtpPayload(pkt, payOff, payEnd - payOff);
+            if (this.isHevc) {
+                this.ProcessH265RtpPayload(pkt, payOff, payEnd - payOff);
+            } else {
+                this.ProcessH264RtpPayload(pkt, payOff, payEnd - payOff);
+            }
 
             if (emitPrev && prevOut != null) {
                 annexB = prevOut;
@@ -433,6 +458,99 @@ public class RtspH264StreamSource : IDisposable {
                 this.fuaLen = 0;
             }
         }
+    }
+
+    private static string ExtractSdpFmtpParam(string line, string key) {
+        string low = line.ToLower();
+        int idx = low.IndexOf(key);
+        if (idx < 0) { return ""; }
+        string rem = line.Substring(idx + key.Length);
+        int semi = rem.IndexOf(";");
+        if (semi >= 0) { rem = rem.Substring(0, semi); }
+        int sp = rem.IndexOf(" ");
+        if (sp >= 0) { rem = rem.Substring(0, sp); }
+        return rem.Trim();
+    }
+
+    // RFC 7798 H.265/HEVC RTP 解封装（Single NAL 0..47 / AP 48 / FU 49）
+    private void ProcessH265RtpPayload(byte[] pkt, int off, int len) {
+        if (len < 2) { return; }
+        int b0 = (int)pkt[off] & 255;
+        int b1 = (int)pkt[off + 1] & 255;
+        int nalType = (b0 >> 1) & 0x3F;
+        if (nalType <= 47) {
+            this.fuaActive = false;
+            this.AppendHevcNalToAu(pkt, off, len, nalType);
+        } else if (nalType == 48) {
+            // AP（Aggregation Packet）：跳过 2 字节 PayloadHdr，逐个拆长度前缀 NAL
+            this.fuaActive = false;
+            int p = off + 2;
+            int end = off + len;
+            while (p + 2 <= end) {
+                int nSz = (((int)pkt[p] & 255) << 8) | ((int)pkt[p + 1] & 255);
+                p = p + 2;
+                if (nSz <= 0 || p + nSz > end) { break; }
+                int t = (((int)pkt[p] & 255) >> 1) & 0x3F;
+                this.AppendHevcNalToAu(pkt, p, nSz, t);
+                p = p + nSz;
+            }
+        } else if (nalType == 49 && len >= 3) {
+            // FU（Fragmentation Unit）：2 字节 PayloadHdr + 1 字节 FU header [S|E|FuType(6)]
+            int fuHdr = (int)pkt[off + 2] & 255;
+            bool isStart = (fuHdr & 0x80) != 0;
+            bool isEnd = (fuHdr & 0x40) != 0;
+            int origType = fuHdr & 0x3F;
+            if (isStart) {
+                this.fuaActive = true;
+                this.fuaLen = 0;
+                this.EnsureFuaCap(len);
+                this.fuaBuf[0] = (byte)((b0 & 0x81) | (origType << 1));
+                this.fuaBuf[1] = (byte)b1;
+                this.fuaLen = 2;
+                if (len > 3) {
+                    NativeMemory.Copy((nint)this.fuaBuf + (nint)2, (nint)pkt + (nint)(off + 3), len - 3);
+                    this.fuaLen = 2 + (len - 3);
+                }
+            } else if (this.fuaActive) {
+                int fragLen = len - 3;
+                if (fragLen > 0) {
+                    this.EnsureFuaCap(this.fuaLen + fragLen);
+                    NativeMemory.Copy((nint)this.fuaBuf + (nint)this.fuaLen, (nint)pkt + (nint)(off + 3), fragLen);
+                    this.fuaLen = this.fuaLen + fragLen;
+                }
+            }
+            if (isEnd && this.fuaActive && this.fuaLen > 0) {
+                this.fuaActive = false;
+                this.AppendHevcNalToAu(this.fuaBuf, 0, this.fuaLen, origType);
+                this.fuaLen = 0;
+            }
+        }
+    }
+
+    private void AppendHevcNalToAu(byte[] data, int off, int len, int nalType) {
+        if (len <= 0) { return; }
+        if (nalType == 32) {
+            this.cachedVps = new byte[len];
+            NativeMemory.Copy((nint)this.cachedVps, (nint)data + (nint)off, len);
+        } else if (nalType == 33) {
+            this.cachedSps = new byte[len];
+            NativeMemory.Copy((nint)this.cachedSps, (nint)data + (nint)off, len);
+        } else if (nalType == 34) {
+            this.cachedPps = new byte[len];
+            NativeMemory.Copy((nint)this.cachedPps, (nint)data + (nint)off, len);
+        } else if (nalType >= 16 && nalType <= 21 && !this.sentParameterSets) {
+            if (this.cachedVps != null && this.cachedVps.Length > 0) {
+                this.WriteAnnexBBytes(this.cachedVps, 0, this.cachedVps.Length);
+            }
+            if (this.cachedSps != null && this.cachedSps.Length > 0) {
+                this.WriteAnnexBBytes(this.cachedSps, 0, this.cachedSps.Length);
+            }
+            if (this.cachedPps != null && this.cachedPps.Length > 0) {
+                this.WriteAnnexBBytes(this.cachedPps, 0, this.cachedPps.Length);
+            }
+            this.sentParameterSets = true;
+        }
+        this.WriteAnnexBBytes(data, off, len);
     }
 
     private void AppendNalToAu(byte[] data, int off, int len, int nalType) {
