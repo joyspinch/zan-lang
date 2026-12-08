@@ -56,7 +56,86 @@ public partial class MirLowerer {
         sorted.Add(owner);
     }
 
-    private bool IsZeroStaticInitLiteral(int exprId, int fieldTypeId) {
+    private bool TryEvalConstIntStaticInitExpr(int exprId, int ownerSymId, int depth, out long value) {
+        value = 0L;
+        if (exprId < 0 || depth > 16) { return false; }
+        AstNode n = this.Arena.GetNode(exprId);
+        if (n.Kind == AstKind.LitInt || n.Kind == AstKind.LitChar) {
+            value = n.IntVal;
+            return true;
+        }
+        if (n.Kind == AstKind.LitBool) {
+            value = n.IntVal != 0L ? 1L : 0L;
+            return true;
+        }
+        if (n.Kind == AstKind.Cast && n.B >= 0) {
+            return this.TryEvalConstIntStaticInitExpr(n.B, ownerSymId, depth + 1, out value);
+        }
+        if (n.Kind == AstKind.Ident || n.Kind == AstKind.MemberAccess) {
+            int sid = this.Sema != null ? this.Sema.GetNodeSymbol(exprId) : 0;
+            if (sid <= 0 && n.Kind == AstKind.Ident && ownerSymId > 0 && n.NameId > 0) {
+                sid = this.Sema.Symbols.LookupDirectMember(ownerSymId, n.NameId);
+            }
+            if (sid > 0) {
+                Symbol s = this.Sema.Symbols.GetSymbol(sid);
+                if ((s.ExtraFlags & SymExtraFlags.HasConstValue()) != 0) {
+                    value = s.ConstValue;
+                    return true;
+                }
+                if (s.Kind == SymbolKind.Field && (s.Flags & AstFlags.Const()) != 0 && s.AstNodeId >= 0) {
+                    AstNode dn = this.Arena.GetNode(s.AstNodeId);
+                    if (dn.Kind == AstKind.FieldDecl && dn.B >= 0) {
+                        return this.TryEvalConstIntStaticInitExpr(dn.B, s.ParentSymId, depth + 1, out value);
+                    }
+                }
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.Unary && n.A >= 0) {
+            long inner = 0L;
+            if (!this.TryEvalConstIntStaticInitExpr(n.A, ownerSymId, depth + 1, out inner)) { return false; }
+            if (n.Op == TokenKind.Minus) { value = -inner; return true; }
+            if (n.Op == TokenKind.Plus) { value = inner; return true; }
+            if (n.Op == TokenKind.Tilde) { value = ~inner; return true; }
+            if (n.Op == TokenKind.Bang) { value = inner == 0L ? 1L : 0L; return true; }
+            return false;
+        }
+        if (n.Kind == AstKind.Binary && n.A >= 0 && n.B >= 0) {
+            long l = 0L;
+            long r = 0L;
+            if (!this.TryEvalConstIntStaticInitExpr(n.A, ownerSymId, depth + 1, out l) ||
+                !this.TryEvalConstIntStaticInitExpr(n.B, ownerSymId, depth + 1, out r)) {
+                return false;
+            }
+            if (n.Op == TokenKind.Plus) { value = l + r; return true; }
+            if (n.Op == TokenKind.Minus) { value = l - r; return true; }
+            if (n.Op == TokenKind.Star) { value = l * r; return true; }
+            if (n.Op == TokenKind.Slash && r != 0L) { value = l / r; return true; }
+            if (n.Op == TokenKind.Percent && r != 0L) { value = l % r; return true; }
+            if (n.Op == TokenKind.LessLess) { value = l << (int)r; return true; }
+            if (n.Op == TokenKind.GreaterGreater) { value = l >> (int)r; return true; }
+            if (n.Op == TokenKind.Pipe) { value = l | r; return true; }
+            if (n.Op == TokenKind.Amp) { value = l & r; return true; }
+            if (n.Op == TokenKind.Caret) { value = l ^ r; return true; }
+        }
+        return false;
+    }
+
+    private bool TryEvalConstFloatStaticInitExpr(int exprId, int ownerSymId) {
+        if (exprId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(exprId);
+        if (n.Kind == AstKind.LitFloat) { return true; }
+        if (n.Kind == AstKind.Unary && n.A >= 0 && (n.Op == TokenKind.Minus || n.Op == TokenKind.Plus)) {
+            return this.TryEvalConstFloatStaticInitExpr(n.A, ownerSymId);
+        }
+        long iv = 0L;
+        return this.TryEvalConstIntStaticInitExpr(exprId, ownerSymId, 0, out iv);
+    }
+
+    // Skip runtime static store when MirCodegen.TryEvalStaticGlobalConstInit already
+    // emits the exact constant initializer in static data (important so main entry never
+    // clobbers pre-main CRT wrapper state such as ZanMemRuntime.s_fls).
+    private bool IsConstStaticInitInData(int exprId, int fieldTypeId, int ownerSymId) {
         if (exprId < 0 || this.Arena == null || this.Sema == null || this.Sema.Types == null) { return false; }
         AstNode en = this.Arena.GetNode(exprId);
         SemaType ft = this.Sema.Types.GetType(fieldTypeId);
@@ -65,24 +144,22 @@ public partial class MirLowerer {
                    ft.Kind == TypeKind.String || ft.Kind == TypeKind.Array || ft.Kind == TypeKind.Delegate ||
                    ft.Kind == TypeKind.Ptr || ft.Kind == TypeKind.GenericInst || ft.Kind == TypeKind.Task;
         }
-        if (en.Kind == AstKind.LitBool && en.IntVal == 0L) {
-            return ft.Kind == TypeKind.Bool;
+        if (ft.Kind == TypeKind.NInt || ft.Kind == TypeKind.NUInt) {
+            // MirCodegen omits non-zero pointer-like const initializers; only zero is safe in .bss.
+            if (en.Kind == AstKind.LitInt && en.IntVal == 0L) { return true; }
+            if (en.Kind == AstKind.Cast && this.Sema.GetNodeType(exprId) == fieldTypeId) {
+                AstNode operand = this.Arena.GetNode(en.B);
+                return operand.Kind == AstKind.LitInt && operand.IntVal == 0L;
+            }
+            return false;
         }
-        if (en.Kind == AstKind.LitChar && en.IntVal == 0L) {
-            return ft.Kind == TypeKind.Char || this.Sema.Types.IsInteger(fieldTypeId);
+        if (ft.Kind == TypeKind.F32 || ft.Kind == TypeKind.F64) {
+            return this.TryEvalConstFloatStaticInitExpr(exprId, ownerSymId);
         }
-        if (en.Kind == AstKind.LitInt && en.IntVal == 0L) {
-            return this.Sema.Types.IsInteger(fieldTypeId) || ft.Kind == TypeKind.Enum || ft.Kind == TypeKind.Char ||
-                   ft.Kind == TypeKind.F32 || ft.Kind == TypeKind.F64;
-        }
-        if (en.Kind == AstKind.LitFloat && en.FloatVal == 0.0) {
-            return ft.Kind == TypeKind.F32 || ft.Kind == TypeKind.F64;
-        }
-        if (en.Kind == AstKind.Cast && (ft.Kind == TypeKind.NInt || ft.Kind == TypeKind.NUInt) &&
-            this.Sema.GetNodeType(exprId) == fieldTypeId) {
-            // Windows CRT allocation wrappers can write these globals before main.
-            AstNode operand = this.Arena.GetNode(en.B);
-            return operand.Kind == AstKind.LitInt && operand.IntVal == 0L;
+        if (this.Sema.Types.IsInteger(fieldTypeId) || ft.Kind == TypeKind.Enum ||
+            ft.Kind == TypeKind.Char || ft.Kind == TypeKind.Bool) {
+            long cv = 0L;
+            return this.TryEvalConstIntStaticInitExpr(exprId, ownerSymId, 0, out cv);
         }
         return false;
     }
@@ -112,7 +189,7 @@ public partial class MirLowerer {
                 (s.ExtraFlags & SymExtraFlags.ThreadStatic()) == 0) {
                 if (s.AstNodeId >= 0) {
                     AstNode fn = this.Arena.GetNode(s.AstNodeId);
-                    if (fn.Kind == AstKind.FieldDecl && fn.B >= 0 && !this.IsZeroStaticInitLiteral(fn.B, s.TypeId)) {
+                    if (fn.Kind == AstKind.FieldDecl && fn.B >= 0 && !this.IsConstStaticInitInData(fn.B, s.TypeId, owner)) {
                         List<int> fl = null;
                         if (!fieldsByOwner.TryGetValue(owner, out fl)) {
                             fl = new List<int>();
