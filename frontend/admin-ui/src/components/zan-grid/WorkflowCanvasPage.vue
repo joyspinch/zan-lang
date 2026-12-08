@@ -1,0 +1,1523 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useEventListener } from '@vueuse/core';
+import {
+  NButton,
+  NButtonGroup,
+  NInput,
+  NInputNumber,
+  NSelect,
+  NSwitch,
+  NTag,
+  NTooltip
+} from 'naive-ui';
+import { request } from '@/service/request';
+import {
+  PORT_TYPE_META,
+  type WorkflowEdge,
+  type WorkflowNode,
+  type WorkflowNodeTemplate,
+  type WorkflowPageConf,
+  type WorkflowPort,
+  type ZanWorkflowGraph
+} from './workflow/workflow-types';
+import {
+  DEFAULT_NODE_WIDTH,
+  addEdgeSafe,
+  autoLayoutDag,
+  canConnectPortTypes,
+  cloneGraph,
+  computeCubicEdgePath,
+  computeFitViewport,
+  createDefaultNodeCatalog,
+  createScenarioPreset,
+  estimateNodeHeight,
+  findPort,
+  getPortAnchor,
+  instantiateNode,
+  normalizeWorkflowGraph,
+  portTypeColor,
+  screenToWorld,
+  snapCoord,
+  topologicalLayers,
+  zoomAtPoint
+} from './workflow/workflow-engine';
+
+defineOptions({ name: 'WorkflowCanvasPage' });
+
+interface Props {
+  apiObj?: string;
+  conf?: WorkflowPageConf;
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  apiObj: '',
+  conf: () => ({})
+});
+
+const stageRef = ref<HTMLElement | null>(null);
+const fileInputRef = ref<HTMLInputElement | null>(null);
+
+const catalog = computed<WorkflowNodeTemplate[]>(() =>
+  Array.isArray(props.conf?.catalog) && props.conf!.catalog!.length > 0
+    ? props.conf!.catalog!
+    : createDefaultNodeCatalog()
+);
+
+const readOnly = computed(() => Boolean(props.conf?.readOnly));
+const allowCycles = computed(() => Boolean(props.conf?.allowCycles));
+
+const graph = ref<ZanWorkflowGraph>(
+  props.conf?.graph
+    ? normalizeWorkflowGraph(props.conf.graph)
+    : createScenarioPreset(props.conf?.scenario || 'ai-video')
+);
+
+const activeScenario = ref(props.conf?.scenario || 'ai-video');
+const paletteSearch = ref('');
+const showPalette = ref(true);
+const showInspector = ref(true);
+const snapEnabled = ref(true);
+const running = ref(false);
+const saving = ref(false);
+
+// Selection state
+const selectedNodeIds = ref<Set<string>>(new Set());
+const selectedEdgeId = ref<string>('');
+
+// Undo / redo history stack
+const historyPast = ref<ZanWorkflowGraph[]>([]);
+const historyFuture = ref<ZanWorkflowGraph[]>([]);
+const MAX_HISTORY = 60;
+
+function pushHistory() {
+  historyPast.value.push(cloneGraph(graph.value));
+  if (historyPast.value.length > MAX_HISTORY) historyPast.value.shift();
+  historyFuture.value = [];
+}
+
+function undo() {
+  if (historyPast.value.length === 0) return;
+  historyFuture.value.push(cloneGraph(graph.value));
+  graph.value = historyPast.value.pop()!;
+  selectedNodeIds.value = new Set();
+  selectedEdgeId.value = '';
+}
+
+function redo() {
+  if (historyFuture.value.length === 0) return;
+  historyPast.value.push(cloneGraph(graph.value));
+  graph.value = historyFuture.value.pop()!;
+  selectedNodeIds.value = new Set();
+  selectedEdgeId.value = '';
+}
+
+// Interaction state
+const spaceHeld = ref(false);
+const panDrag = ref<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+const nodeDrag = ref<{
+  startWorldX: number;
+  startWorldY: number;
+  origins: Map<string, { x: number; y: number }>;
+  moved: boolean;
+} | null>(null);
+const marquee = ref<{ startX: number; startY: number; curX: number; curY: number } | null>(null);
+const wiring = ref<{
+  fromNode: string;
+  fromPort: string;
+  fromType: string;
+  startX: number;
+  startY: number;
+  curX: number;
+  curY: number;
+} | null>(null);
+
+const hoveredPort = ref<{ nodeId: string; portId: string; dir: 'in' | 'out' } | null>(null);
+
+// Grouped catalog for left sidebar
+const filteredCatalogGroups = computed(() => {
+  const kw = paletteSearch.value.trim().toLowerCase();
+  const map = new Map<string, { key: string; label: string; items: WorkflowNodeTemplate[] }>();
+  for (const item of catalog.value) {
+    if (kw && !item.title.toLowerCase().includes(kw) && !item.subtitle.toLowerCase().includes(kw) && !item.type.toLowerCase().includes(kw)) {
+      continue;
+    }
+    let grp = map.get(item.category);
+    if (!grp) {
+      grp = { key: item.category, label: item.categoryLabel || item.category, items: [] };
+      map.set(item.category, grp);
+    }
+    grp.items.push(item);
+  }
+  return Array.from(map.values());
+});
+
+const selectedNode = computed<WorkflowNode | null>(() => {
+  if (selectedNodeIds.value.size !== 1) return null;
+  const [id] = Array.from(selectedNodeIds.value);
+  return graph.value.nodes.find(n => n.id === id) || null;
+});
+
+const nodeById = computed(() => {
+  const m = new Map<string, WorkflowNode>();
+  for (const n of graph.value.nodes) m.set(n.id, n);
+  return m;
+});
+
+// Dot grid background synced with viewport pan/zoom
+const stageGridStyle = computed(() => {
+  const z = graph.value.viewport.zoom;
+  const step = Math.max(10, 20 * z);
+  const bx = ((graph.value.viewport.x % step) + step) % step;
+  const by = ((graph.value.viewport.y % step) + step) % step;
+  return {
+    backgroundSize: `${step.toFixed(2)}px ${step.toFixed(2)}px`,
+    backgroundPosition: `${bx.toFixed(2)}px ${by.toFixed(2)}px`
+  };
+});
+
+const worldTransformStyle = computed(() => {
+  const { x, y, zoom } = graph.value.viewport;
+  return {
+    transform: `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) scale(${zoom})`
+  };
+});
+
+const zoomPercent = computed(() => `${Math.round(graph.value.viewport.zoom * 100)}%`);
+
+// Rendered SVG edges
+const renderedEdges = computed(() => {
+  return graph.value.edges
+    .map(edge => {
+      const src = nodeById.value.get(edge.fromNode);
+      const dst = nodeById.value.get(edge.toNode);
+      if (!src || !dst) return null;
+      const p1 = getPortAnchor(src, 'out', edge.fromPort);
+      const p2 = getPortAnchor(dst, 'in', edge.toPort);
+      const { d, midX, midY } = computeCubicEdgePath(p1.x, p1.y, p2.x, p2.y);
+      const srcPort = findPort(src, 'out', edge.fromPort);
+      const stroke = portTypeColor(srcPort?.dataType);
+      return {
+        edge,
+        d,
+        midX,
+        midY,
+        stroke,
+        selected: selectedEdgeId.value === edge.id
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+});
+
+const draftWirePath = computed(() => {
+  if (!wiring.value) return '';
+  return computeCubicEdgePath(wiring.value.startX, wiring.value.startY, wiring.value.curX, wiring.value.curY).d;
+});
+
+const marqueeStyle = computed(() => {
+  if (!marquee.value) return {};
+  const x = Math.min(marquee.value.startX, marquee.value.curX);
+  const y = Math.min(marquee.value.startY, marquee.value.curY);
+  const w = Math.abs(marquee.value.curX - marquee.value.startX);
+  const h = Math.abs(marquee.value.curY - marquee.value.startY);
+  return { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` };
+});
+
+// Minimap projection
+const MINIMAP_W = 168;
+const MINIMAP_H = 104;
+
+const minimapData = computed(() => {
+  const nodes = graph.value.nodes;
+  let minX = 0;
+  let minY = 0;
+  let maxX = 1200;
+  let maxY = 720;
+  if (nodes.length > 0) {
+    minX = Math.min(...nodes.map(n => n.x)) - 120;
+    minY = Math.min(...nodes.map(n => n.y)) - 120;
+    maxX = Math.max(...nodes.map(n => n.x + (n.w || DEFAULT_NODE_WIDTH))) + 120;
+    maxY = Math.max(...nodes.map(n => n.y + estimateNodeHeight(n))) + 120;
+  }
+  const spanX = Math.max(400, maxX - minX);
+  const spanY = Math.max(260, maxY - minY);
+  const scale = Math.min(MINIMAP_W / spanX, MINIMAP_H / spanY);
+  const items = nodes.map(n => ({
+    id: n.id,
+    x: (n.x - minX) * scale,
+    y: (n.y - minY) * scale,
+    w: Math.max(6, (n.w || DEFAULT_NODE_WIDTH) * scale),
+    h: Math.max(4, estimateNodeHeight(n) * scale),
+    color: n.color || 'rgb(var(--primary-color))',
+    selected: selectedNodeIds.value.has(n.id)
+  }));
+  const stageW = stageRef.value?.clientWidth || 1000;
+  const stageH = stageRef.value?.clientHeight || 600;
+  const topLeft = screenToWorld(0, 0, graph.value.viewport);
+  const botRight = screenToWorld(stageW, stageH, graph.value.viewport);
+  const vpRect = {
+    x: (topLeft.x - minX) * scale,
+    y: (topLeft.y - minY) * scale,
+    w: Math.max(12, (botRight.x - topLeft.x) * scale),
+    h: Math.max(8, (botRight.y - topLeft.y) * scale)
+  };
+  return { minX, minY, scale, items, vpRect };
+});
+
+function getStageLocalPoint(ev: PointerEvent | WheelEvent | DragEvent): { x: number; y: number } {
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect) return { x: 0, y: 0 };
+  return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+}
+
+function fitToView() {
+  const el = stageRef.value;
+  if (!el) return;
+  graph.value.viewport = computeFitViewport(graph.value, el.clientWidth, el.clientHeight, 64);
+}
+
+function stepZoom(factor: number) {
+  const el = stageRef.value;
+  const cx = el ? el.clientWidth / 2 : 500;
+  const cy = el ? el.clientHeight / 2 : 300;
+  graph.value.viewport = zoomAtPoint(graph.value.viewport, graph.value.viewport.zoom * factor, cx, cy);
+}
+
+function resetZoom() {
+  const el = stageRef.value;
+  const cx = el ? el.clientWidth / 2 : 500;
+  const cy = el ? el.clientHeight / 2 : 300;
+  graph.value.viewport = zoomAtPoint(graph.value.viewport, 1, cx, cy);
+}
+
+function handleWheel(ev: WheelEvent) {
+  ev.preventDefault();
+  const pt = getStageLocalPoint(ev);
+  const factor = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
+  graph.value.viewport = zoomAtPoint(graph.value.viewport, graph.value.viewport.zoom * factor, pt.x, pt.y);
+}
+
+function handleStagePointerDown(ev: PointerEvent) {
+  const pt = getStageLocalPoint(ev);
+  selectedEdgeId.value = '';
+  if (ev.button === 1 || spaceHeld.value || (!ev.shiftKey && ev.button === 0)) {
+    if (!ev.shiftKey && ev.button === 0) {
+      selectedNodeIds.value = new Set();
+    }
+    panDrag.value = {
+      startX: ev.clientX,
+      startY: ev.clientY,
+      origX: graph.value.viewport.x,
+      origY: graph.value.viewport.y
+    };
+    return;
+  }
+  if (ev.shiftKey && ev.button === 0) {
+    marquee.value = { startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y };
+  }
+}
+
+function handleNodePointerDown(ev: PointerEvent, node: WorkflowNode) {
+  if (ev.button !== 0 || spaceHeld.value) return;
+  ev.stopPropagation();
+  selectedEdgeId.value = '';
+
+  const nextSel = new Set(selectedNodeIds.value);
+  if (ev.shiftKey || ev.ctrlKey || ev.metaKey) {
+    if (nextSel.has(node.id)) nextSel.delete(node.id);
+    else nextSel.add(node.id);
+    selectedNodeIds.value = nextSel;
+  } else if (!nextSel.has(node.id)) {
+    selectedNodeIds.value = new Set([node.id]);
+  }
+
+  if (readOnly.value) return;
+  const pt = getStageLocalPoint(ev);
+  const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
+  const origins = new Map<string, { x: number; y: number }>();
+  for (const id of selectedNodeIds.value) {
+    const target = nodeById.value.get(id);
+    if (target) origins.set(id, { x: target.x, y: target.y });
+  }
+  nodeDrag.value = { startWorldX: wpt.x, startWorldY: wpt.y, origins, moved: false };
+}
+
+function handleOutputPortPointerDown(ev: PointerEvent, node: WorkflowNode, port: WorkflowPort) {
+  if (readOnly.value || ev.button !== 0) return;
+  ev.stopPropagation();
+  const anchor = getPortAnchor(node, 'out', port.id);
+  wiring.value = {
+    fromNode: node.id,
+    fromPort: port.id,
+    fromType: port.dataType,
+    startX: anchor.x,
+    startY: anchor.y,
+    curX: anchor.x,
+    curY: anchor.y
+  };
+}
+
+function handleInputPortPointerUp(ev: PointerEvent, node: WorkflowNode, port: WorkflowPort) {
+  if (!wiring.value) return;
+  ev.stopPropagation();
+  const draft = wiring.value;
+  wiring.value = null;
+  const res = addEdgeSafe(
+    graph.value,
+    { fromNode: draft.fromNode, fromPort: draft.fromPort, toNode: node.id, toPort: port.id },
+    { allowCycles: allowCycles.value }
+  );
+  if (!res.ok) {
+    window.$message?.warning(res.reason || '无法建立连线');
+    return;
+  }
+  pushHistory();
+  graph.value.edges = res.edges;
+}
+
+function isPortCompatibleTarget(node: WorkflowNode, port: WorkflowPort): boolean {
+  if (!wiring.value) return false;
+  if (wiring.value.fromNode === node.id) return false;
+  return canConnectPortTypes(wiring.value.fromType, port.dataType);
+}
+
+useEventListener(window, 'pointermove', (ev: PointerEvent) => {
+  if (panDrag.value) {
+    graph.value.viewport.x = panDrag.value.origX + (ev.clientX - panDrag.value.startX);
+    graph.value.viewport.y = panDrag.value.origY + (ev.clientY - panDrag.value.startY);
+    return;
+  }
+  if (nodeDrag.value) {
+    const pt = getStageLocalPoint(ev);
+    const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
+    const dx = wpt.x - nodeDrag.value.startWorldX;
+    const dy = wpt.y - nodeDrag.value.startWorldY;
+    if (!nodeDrag.value.moved && (Math.abs(dx) > 2 || Math.abs(dy) > 2)) {
+      pushHistory();
+      nodeDrag.value.moved = true;
+    }
+    if (nodeDrag.value.moved) {
+      for (const [id, orig] of nodeDrag.value.origins.entries()) {
+        const target = nodeById.value.get(id);
+        if (target) {
+          target.x = snapCoord(orig.x + dx, snapEnabled.value);
+          target.y = snapCoord(orig.y + dy, snapEnabled.value);
+        }
+      }
+    }
+    return;
+  }
+  if (wiring.value) {
+    const pt = getStageLocalPoint(ev);
+    const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
+    wiring.value.curX = wpt.x;
+    wiring.value.curY = wpt.y;
+    return;
+  }
+  if (marquee.value) {
+    const pt = getStageLocalPoint(ev);
+    marquee.value.curX = pt.x;
+    marquee.value.curY = pt.y;
+  }
+});
+
+useEventListener(window, 'pointerup', () => {
+  if (marquee.value) {
+    const x1 = Math.min(marquee.value.startX, marquee.value.curX);
+    const y1 = Math.min(marquee.value.startY, marquee.value.curY);
+    const x2 = Math.max(marquee.value.startX, marquee.value.curX);
+    const y2 = Math.max(marquee.value.startY, marquee.value.curY);
+    const w1 = screenToWorld(x1, y1, graph.value.viewport);
+    const w2 = screenToWorld(x2, y2, graph.value.viewport);
+    const hit = new Set<string>();
+    for (const n of graph.value.nodes) {
+      const nw = n.w || DEFAULT_NODE_WIDTH;
+      const nh = estimateNodeHeight(n);
+      if (n.x + nw >= w1.x && n.x <= w2.x && n.y + nh >= w1.y && n.y <= w2.y) {
+        hit.add(n.id);
+      }
+    }
+    selectedNodeIds.value = hit;
+    marquee.value = null;
+  }
+  panDrag.value = null;
+  nodeDrag.value = null;
+  wiring.value = null;
+});
+
+function addNodeFromTemplate(tpl: WorkflowNodeTemplate, worldX?: number, worldY?: number) {
+  if (readOnly.value) return;
+  const el = stageRef.value;
+  let x = worldX;
+  let y = worldY;
+  if (x === undefined || y === undefined) {
+    const center = screenToWorld((el?.clientWidth || 900) / 2, (el?.clientHeight || 540) / 2, graph.value.viewport);
+    const jitter = (graph.value.nodes.length % 5) * 28;
+    x = center.x - DEFAULT_NODE_WIDTH / 2 + jitter;
+    y = center.y - 80 + jitter;
+  }
+  pushHistory();
+  const created = instantiateNode(tpl, x, y, graph.value.nodes.length + 1);
+  graph.value.nodes.push(created);
+  selectedNodeIds.value = new Set([created.id]);
+  selectedEdgeId.value = '';
+}
+
+function handlePaletteDragStart(ev: DragEvent, tpl: WorkflowNodeTemplate) {
+  ev.dataTransfer?.setData('application/zan-workflow-node', tpl.type);
+}
+
+function handleStageDrop(ev: DragEvent) {
+  const type = ev.dataTransfer?.getData('application/zan-workflow-node');
+  if (!type) return;
+  const tpl = catalog.value.find(c => c.type === type);
+  if (!tpl) return;
+  const pt = getStageLocalPoint(ev);
+  const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
+  addNodeFromTemplate(tpl, wpt.x - DEFAULT_NODE_WIDTH / 2, wpt.y - 24);
+}
+
+function deleteSelected() {
+  if (readOnly.value) return;
+  if (selectedEdgeId.value) {
+    pushHistory();
+    graph.value.edges = graph.value.edges.filter(e => e.id !== selectedEdgeId.value);
+    selectedEdgeId.value = '';
+    return;
+  }
+  if (selectedNodeIds.value.size === 0) return;
+  pushHistory();
+  const removed = selectedNodeIds.value;
+  graph.value.nodes = graph.value.nodes.filter(n => !removed.has(n.id));
+  graph.value.edges = graph.value.edges.filter(e => !removed.has(e.fromNode) && !removed.has(e.toNode));
+  selectedNodeIds.value = new Set();
+}
+
+function duplicateSelected() {
+  if (readOnly.value || selectedNodeIds.value.size === 0) return;
+  pushHistory();
+  const nextSel = new Set<string>();
+  const copies: WorkflowNode[] = [];
+  for (const id of selectedNodeIds.value) {
+    const src = nodeById.value.get(id);
+    if (!src) continue;
+    const copy = JSON.parse(JSON.stringify(src)) as WorkflowNode;
+    copy.id = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    copy.x = snapCoord(src.x + 40, snapEnabled.value);
+    copy.y = snapCoord(src.y + 40, snapEnabled.value);
+    copy.status = 'idle';
+    copy.progress = 0;
+    copies.push(copy);
+    nextSel.add(copy.id);
+  }
+  graph.value.nodes.push(...copies);
+  selectedNodeIds.value = nextSel;
+}
+
+function handleAutoLayout() {
+  if (readOnly.value) return;
+  pushHistory();
+  graph.value.nodes = autoLayoutDag(graph.value);
+  nextTick(() => fitToView());
+}
+
+function handleSwitchScenario(key: string) {
+  activeScenario.value = key;
+  pushHistory();
+  graph.value = createScenarioPreset(key);
+  selectedNodeIds.value = new Set();
+  selectedEdgeId.value = '';
+  nextTick(() => fitToView());
+}
+
+function handleMinimapClick(ev: MouseEvent) {
+  const el = ev.currentTarget as HTMLElement | null;
+  if (!el || !stageRef.value) return;
+  const rect = el.getBoundingClientRect();
+  const mx = ev.clientX - rect.left;
+  const my = ev.clientY - rect.top;
+  const worldX = mx / minimapData.value.scale + minimapData.value.minX;
+  const worldY = my / minimapData.value.scale + minimapData.value.minY;
+  const z = graph.value.viewport.zoom;
+  graph.value.viewport.x = Math.round(stageRef.value.clientWidth / 2 - worldX * z);
+  graph.value.viewport.y = Math.round(stageRef.value.clientHeight / 2 - worldY * z);
+}
+
+async function handleSave() {
+  saving.value = true;
+  try {
+    const payload = cloneGraph(graph.value);
+    if (props.conf?.saveUrl) {
+      const res = await request({ url: props.conf.saveUrl, method: 'post', data: payload });
+      if (res?.error) {
+        window.$message?.error((res.error as any)?.message || '保存工作流失败');
+        return;
+      }
+      window.$message?.success('工作流已保存到服务端');
+      return;
+    }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(payload.name || 'workflow').replace(/[\\/:*?"<>|]+/g, '_')}.zanflow.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    window.$message?.success('已导出 .zanflow.json（可与 Zan.Gui 桌面端互通）');
+  } finally {
+    saving.value = false;
+  }
+}
+
+function triggerImportFile() {
+  fileInputRef.value?.click();
+}
+
+async function handleImportFile(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    const raw = JSON.parse(await file.text());
+    pushHistory();
+    graph.value = normalizeWorkflowGraph(raw);
+    selectedNodeIds.value = new Set();
+    selectedEdgeId.value = '';
+    nextTick(() => fitToView());
+    window.$message?.success(`已导入工作流：${graph.value.name}`);
+  } catch {
+    window.$message?.error('无效的 .zanflow.json 文件');
+  } finally {
+    input.value = '';
+  }
+}
+
+let runCancelled = false;
+
+async function handleRun() {
+  if (running.value) {
+    runCancelled = true;
+    running.value = false;
+    return;
+  }
+  runCancelled = false;
+  running.value = true;
+
+  for (const n of graph.value.nodes) {
+    n.status = 'idle';
+    n.progress = 0;
+    n.durationMs = 0;
+  }
+  for (const e of graph.value.edges) e.animated = false;
+
+  if (props.conf?.runUrl) {
+    try {
+      const res = await request<Record<string, any>>({
+        url: props.conf.runUrl,
+        method: 'post',
+        data: cloneGraph(graph.value)
+      });
+      if (res?.error) {
+        window.$message?.error((res.error as any)?.message || '工作流运行失败');
+      } else {
+        window.$message?.success('服务端已受理并完成工作流执行');
+      }
+    } finally {
+      running.value = false;
+    }
+    return;
+  }
+
+  // 本地拓扑流式试跑演示
+  const layers = topologicalLayers(graph.value.nodes, graph.value.edges);
+  for (const layer of layers) {
+    if (runCancelled) break;
+    const layerSet = new Set(layer);
+    for (const id of layer) {
+      const node = nodeById.value.get(id);
+      if (node) {
+        node.status = 'running';
+        node.progress = 35;
+      }
+    }
+    for (const e of graph.value.edges) {
+      e.animated = layerSet.has(e.toNode);
+    }
+    await new Promise(resolve => setTimeout(resolve, 360));
+    if (runCancelled) break;
+    for (const id of layer) {
+      const node = nodeById.value.get(id);
+      if (node) {
+        node.status = 'done';
+        node.progress = 100;
+        node.durationMs = 120 + Math.floor(Math.random() * 240);
+        node.preview = { kind: 'text', value: `已完成（${node.durationMs}ms）` };
+      }
+    }
+  }
+  for (const e of graph.value.edges) e.animated = false;
+  running.value = false;
+  if (!runCancelled) {
+    window.$message?.success('工作流试跑完成');
+  }
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
+  if (ev.code === 'Space' && !isEditableTarget(ev.target)) {
+    spaceHeld.value = true;
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+    ev.preventDefault();
+    void handleSave();
+    return;
+  }
+  if (isEditableTarget(ev.target)) return;
+  if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') {
+    ev.preventDefault();
+    undo();
+  } else if ((ev.ctrlKey || ev.metaKey) && (ev.key.toLowerCase() === 'y' || (ev.shiftKey && ev.key.toLowerCase() === 'z'))) {
+    ev.preventDefault();
+    redo();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'd') {
+    ev.preventDefault();
+    duplicateSelected();
+  } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
+    ev.preventDefault();
+    deleteSelected();
+  } else if (ev.shiftKey && ev.key.toLowerCase() === 'a') {
+    ev.preventDefault();
+    showPalette.value = true;
+  }
+});
+
+useEventListener(window, 'keyup', (ev: KeyboardEvent) => {
+  if (ev.code === 'Space') spaceHeld.value = false;
+});
+
+watch(
+  () => props.conf?.graph,
+  next => {
+    if (next) {
+      graph.value = normalizeWorkflowGraph(next);
+      nextTick(() => fitToView());
+    }
+  }
+);
+
+onMounted(async () => {
+  if (props.conf?.dataUrl) {
+    try {
+      const res = await request<Partial<ZanWorkflowGraph>>({ url: props.conf.dataUrl, method: 'get' });
+      if (!res?.error && res?.data) {
+        graph.value = normalizeWorkflowGraph(res.data);
+      }
+    } catch {
+      // Fallback to initial preset
+    }
+  }
+  await nextTick();
+  fitToView();
+});
+
+onBeforeUnmount(() => {
+  runCancelled = true;
+});
+
+const scenarioOptions = [
+  { label: 'AI 视频剪辑管线', value: 'ai-video' },
+  { label: 'AI Agent / RAG 编排', value: 'ai-agent' },
+  { label: 'IoT 设备规则流转', value: 'iot-rule' }
+];
+</script>
+
+<template>
+  <div class="wf-shell">
+    <!-- 顶部工程工具栏 -->
+    <header class="wf-topbar">
+      <div class="flex min-w-0 items-center gap-10px">
+        <NButton size="small" quaternary @click="showPalette = !showPalette">
+          {{ showPalette ? '收起节点库' : '节点库' }}
+        </NButton>
+        <input
+          v-model="graph.name"
+          class="wf-title-input"
+          :readonly="readOnly"
+          aria-label="工作流名称"
+        />
+        <NSelect
+          v-if="!conf?.dataUrl"
+          :value="activeScenario"
+          :options="scenarioOptions"
+          size="small"
+          style="width: 176px"
+          @update:value="handleSwitchScenario"
+        />
+      </div>
+
+      <div class="flex items-center gap-6px">
+        <NTooltip trigger="hover">
+          <template #trigger>
+            <NButton size="small" quaternary :disabled="historyPast.length === 0" @click="undo">撤销</NButton>
+          </template>
+          Ctrl+Z
+        </NTooltip>
+        <NTooltip trigger="hover">
+          <template #trigger>
+            <NButton size="small" quaternary :disabled="historyFuture.length === 0" @click="redo">重做</NButton>
+          </template>
+          Ctrl+Y
+        </NTooltip>
+        <NButton size="small" quaternary :disabled="readOnly" @click="handleAutoLayout">自动整理</NButton>
+        <NButton size="small" :type="snapEnabled ? 'primary' : 'default'" quaternary @click="snapEnabled = !snapEnabled">
+          {{ snapEnabled ? '网格吸附: 开' : '网格吸附: 关' }}
+        </NButton>
+        <NButton size="small" quaternary @click="triggerImportFile">导入</NButton>
+        <input ref="fileInputRef" type="file" accept=".json,.zanflow.json" class="hidden" @change="handleImportFile" />
+        <NButton size="small" :loading="saving" @click="handleSave">保存 / 导出</NButton>
+        <NButton size="small" :type="running ? 'error' : 'primary'" @click="handleRun">
+          {{ running ? '停止' : '运行试跑' }}
+        </NButton>
+        <NButton size="small" quaternary @click="showInspector = !showInspector">
+          {{ showInspector ? '收起属性' : '属性' }}
+        </NButton>
+      </div>
+    </header>
+
+    <div class="wf-body">
+      <!-- 左侧节点目录 -->
+      <aside v-if="showPalette" class="wf-palette">
+        <div class="p-10px pb-6px">
+          <NInput v-model:value="paletteSearch" size="small" clearable placeholder="搜索节点类型..." />
+        </div>
+        <div class="wf-palette-scroll">
+          <div v-for="grp in filteredCatalogGroups" :key="grp.key" class="mb-12px">
+            <div class="mb-6px px-4px text-11px font-600 uppercase tracking-0.04em opacity-55">
+              {{ grp.label }}
+            </div>
+            <div class="flex flex-col gap-6px">
+              <button
+                v-for="tpl in grp.items"
+                :key="tpl.type"
+                type="button"
+                class="wf-palette-item"
+                draggable="true"
+                @dragstart="handlePaletteDragStart($event, tpl)"
+                @click="addNodeFromTemplate(tpl)"
+              >
+                <span class="wf-palette-dot" :style="{ backgroundColor: tpl.color || 'rgb(var(--primary-color))' }" />
+                <div class="min-w-0 flex-1 text-left">
+                  <div class="truncate text-12.5px font-600">{{ tpl.title }}</div>
+                  <div class="truncate text-11px opacity-60">{{ tpl.subtitle }}</div>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 中央无限画布 -->
+      <main
+        ref="stageRef"
+        class="wf-stage"
+        :class="{ 'is-panning': Boolean(panDrag) || spaceHeld }"
+        :style="stageGridStyle"
+        @wheel="handleWheel"
+        @pointerdown="handleStagePointerDown"
+        @dragover.prevent
+        @drop.prevent="handleStageDrop"
+      >
+        <div class="wf-world" :style="worldTransformStyle">
+          <!-- 分组框层 -->
+          <div
+            v-for="grp in graph.groups"
+            :key="grp.id"
+            class="wf-group"
+            :style="{
+              left: `${grp.x}px`,
+              top: `${grp.y}px`,
+              width: `${grp.w}px`,
+              height: `${grp.h}px`,
+              borderColor: grp.color || 'rgba(var(--primary-color), 0.32)'
+            }"
+          >
+            <div class="wf-group-title" :style="{ color: grp.color || 'rgb(var(--primary-color))' }">
+              {{ grp.title }}
+            </div>
+          </div>
+
+          <!-- SVG 贝塞尔连线层 -->
+          <svg class="wf-edges-svg" aria-hidden="true">
+            <g v-for="item in renderedEdges" :key="item.edge.id">
+              <!-- 宽透明命中区，便于点击选中连线 -->
+              <path
+                :d="item.d"
+                class="wf-edge-hit"
+                @pointerdown.stop="selectedEdgeId = item.edge.id; selectedNodeIds = new Set()"
+              />
+              <path
+                :d="item.d"
+                class="wf-edge-path"
+                :class="{ 'is-selected': item.selected, 'is-animated': item.edge.animated }"
+                :style="{ stroke: item.selected ? 'rgb(var(--primary-color))' : item.stroke }"
+              />
+              <g v-if="item.edge.label" :transform="`translate(${item.midX}, ${item.midY})`">
+                <rect x="-24" y="-10" width="48" height="20" rx="10" class="wf-edge-label-bg" />
+                <text text-anchor="middle" dominant-baseline="central" class="wf-edge-label-text">
+                  {{ item.edge.label }}
+                </text>
+              </g>
+            </g>
+
+            <!-- 拖拽中的临时连线 -->
+            <path
+              v-if="wiring && draftWirePath"
+              :d="draftWirePath"
+              class="wf-edge-draft"
+              :style="{ stroke: portTypeColor(wiring.fromType) }"
+            />
+          </svg>
+
+          <!-- HTML 节点卡片层 -->
+          <div
+            v-for="node in graph.nodes"
+            :key="node.id"
+            class="wf-node"
+            :class="{
+              'is-selected': selectedNodeIds.has(node.id),
+              'is-running': node.status === 'running',
+              'is-done': node.status === 'done',
+              'is-error': node.status === 'error'
+            }"
+            :style="{
+              left: `${node.x}px`,
+              top: `${node.y}px`,
+              width: `${node.w || DEFAULT_NODE_WIDTH}px`,
+              '--node-accent': node.color || 'rgb(var(--primary-color))'
+            }"
+            @pointerdown="handleNodePointerDown($event, node)"
+          >
+            <div class="wf-node-head" @dblclick.stop="node.collapsed = !node.collapsed">
+              <span class="wf-node-accent-bar" />
+              <div class="min-w-0 flex-1">
+                <div class="truncate text-13px font-600">{{ node.title }}</div>
+                <div v-if="node.subtitle" class="truncate text-11px opacity-60">{{ node.subtitle }}</div>
+              </div>
+              <NTag
+                v-if="node.status && node.status !== 'idle'"
+                size="tiny"
+                :bordered="false"
+                :type="node.status === 'done' ? 'success' : node.status === 'error' ? 'error' : 'info'"
+              >
+                {{ node.status === 'running' ? '运行中' : node.status === 'done' ? `${node.durationMs || 0}ms` : '错误' }}
+              </NTag>
+            </div>
+
+            <div v-if="!node.collapsed" class="wf-node-body">
+              <div class="wf-ports-grid">
+                <!-- 输入端口 -->
+                <div class="wf-ports-col">
+                  <div
+                    v-for="port in node.inputs"
+                    :key="port.id"
+                    class="wf-port-row is-in"
+                    :class="{
+                      'is-compatible': isPortCompatibleTarget(node, port),
+                      'is-dimmed': Boolean(wiring) && !isPortCompatibleTarget(node, port)
+                    }"
+                    @pointerenter="hoveredPort = { nodeId: node.id, portId: port.id, dir: 'in' }"
+                    @pointerleave="hoveredPort = null"
+                    @pointerup="handleInputPortPointerUp($event, node, port)"
+                  >
+                    <span
+                      class="wf-port-dot is-in"
+                      :style="{ borderColor: portTypeColor(port.dataType), backgroundColor: isPortCompatibleTarget(node, port) ? portTypeColor(port.dataType) : undefined }"
+                      :title="`${port.label} (${PORT_TYPE_META[port.dataType]?.label || port.dataType})`"
+                    />
+                    <span class="truncate text-11.5px opacity-82">{{ port.label }}</span>
+                  </div>
+                </div>
+
+                <!-- 输出端口 -->
+                <div class="wf-ports-col items-end">
+                  <div
+                    v-for="port in node.outputs"
+                    :key="port.id"
+                    class="wf-port-row is-out"
+                    @pointerdown="handleOutputPortPointerDown($event, node, port)"
+                  >
+                    <span class="truncate text-11.5px opacity-82">{{ port.label }}</span>
+                    <span
+                      class="wf-port-dot is-out"
+                      :style="{ borderColor: portTypeColor(port.dataType), backgroundColor: portTypeColor(port.dataType) }"
+                      :title="`${port.label} (${PORT_TYPE_META[port.dataType]?.label || port.dataType})`"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- 节点运行进度或输出预览 -->
+              <div v-if="node.status === 'running'" class="wf-node-progress">
+                <div class="wf-node-progress-bar" :style="{ width: `${node.progress || 40}%` }" />
+              </div>
+              <div v-else-if="node.preview && (node.preview.value || node.preview.imageUrl)" class="wf-node-preview">
+                <img v-if="node.preview.kind === 'image' && node.preview.imageUrl" :src="node.preview.imageUrl" class="max-h-76px w-full rounded-4px object-cover" />
+                <span v-else class="truncate text-11px tabular-nums opacity-75">{{ node.preview.value }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Shift 框选矩形 -->
+        <div v-if="marquee" class="wf-marquee" :style="marqueeStyle" />
+
+        <!-- 左下角视口缩放 HUD -->
+        <div class="wf-hud" @pointerdown.stop>
+          <NButtonGroup size="tiny">
+            <NButton @click="stepZoom(1 / 1.15)">−</NButton>
+            <NButton class="tabular-nums" @click="resetZoom">{{ zoomPercent }}</NButton>
+            <NButton @click="stepZoom(1.15)">+</NButton>
+            <NButton @click="fitToView">适应</NButton>
+          </NButtonGroup>
+          <span class="text-11px opacity-55 lt-md:hidden">滚轮缩放 · 拖空白平移 · Shift 框选</span>
+        </div>
+
+        <!-- 右下角交互式小地图 -->
+        <div class="wf-minimap" title="点击跳转视口" @pointerdown.stop @click="handleMinimapClick">
+          <svg :width="MINIMAP_W" :height="MINIMAP_H">
+            <rect
+              v-for="item in minimapData.items"
+              :key="item.id"
+              :x="item.x"
+              :y="item.y"
+              :width="item.w"
+              :height="item.h"
+              rx="2"
+              :fill="item.selected ? 'rgb(var(--primary-color))' : item.color"
+              :opacity="item.selected ? 0.95 : 0.45"
+            />
+            <rect
+              :x="minimapData.vpRect.x"
+              :y="minimapData.vpRect.y"
+              :width="minimapData.vpRect.w"
+              :height="minimapData.vpRect.h"
+              rx="2"
+              fill="rgba(var(--primary-color), 0.08)"
+              stroke="rgb(var(--primary-color))"
+              stroke-width="1"
+            />
+          </svg>
+        </div>
+      </main>
+
+      <!-- 右侧属性检查器 -->
+      <aside v-if="showInspector" class="wf-inspector">
+        <template v-if="selectedNode">
+          <div class="wf-inspector-head">
+            <span class="text-13px font-600">节点属性</span>
+            <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected">删除</NButton>
+          </div>
+          <div class="wf-inspector-body">
+            <label class="wf-field">
+              <span class="wf-field-label">节点名称</span>
+              <NInput v-model:value="selectedNode.title" size="small" :disabled="readOnly" />
+            </label>
+            <label class="wf-field">
+              <span class="wf-field-label">副标题说明</span>
+              <NInput v-model:value="selectedNode.subtitle" size="small" :disabled="readOnly" />
+            </label>
+
+            <div v-if="selectedNode.paramSchema && selectedNode.paramSchema.length > 0" class="mt-10px border-t border-black/8 pt-10px dark:border-white/10">
+              <div class="mb-8px text-11.5px font-600 opacity-65">节点参数</div>
+              <div v-for="field in selectedNode.paramSchema" :key="field.key" class="wf-field">
+                <span class="wf-field-label">{{ field.label }}</span>
+                <NSelect
+                  v-if="field.kind === 'select'"
+                  v-model:value="selectedNode.params[field.key]"
+                  size="small"
+                  :options="field.options || []"
+                  :disabled="readOnly"
+                />
+                <NInputNumber
+                  v-else-if="field.kind === 'number'"
+                  v-model:value="selectedNode.params[field.key]"
+                  size="small"
+                  :min="field.min"
+                  :max="field.max"
+                  :step="field.step || 1"
+                  :disabled="readOnly"
+                />
+                <NSwitch
+                  v-else-if="field.kind === 'boolean'"
+                  v-model:value="selectedNode.params[field.key]"
+                  size="small"
+                  :disabled="readOnly"
+                />
+                <NInput
+                  v-else-if="field.kind === 'textarea'"
+                  v-model:value="selectedNode.params[field.key]"
+                  type="textarea"
+                  :autosize="{ minRows: 2, maxRows: 5 }"
+                  size="small"
+                  :placeholder="field.placeholder"
+                  :disabled="readOnly"
+                />
+                <NInput
+                  v-else
+                  v-model:value="selectedNode.params[field.key]"
+                  size="small"
+                  :placeholder="field.placeholder"
+                  :disabled="readOnly"
+                />
+              </div>
+            </div>
+
+            <div class="mt-10px border-t border-black/8 pt-10px text-11.5px opacity-65 tabular-nums dark:border-white/10">
+              坐标：({{ Math.round(selectedNode.x) }}, {{ Math.round(selectedNode.y) }}) · 类型：{{ selectedNode.type }}
+            </div>
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="wf-inspector-head">
+            <span class="text-13px font-600">画布概览</span>
+          </div>
+          <div class="wf-inspector-body text-12.5px">
+            <div class="flex justify-between py-4px tabular-nums">
+              <span class="opacity-65">节点数量</span>
+              <span class="font-600">{{ graph.nodes.length }}</span>
+            </div>
+            <div class="flex justify-between py-4px tabular-nums">
+              <span class="opacity-65">连线数量</span>
+              <span class="font-600">{{ graph.edges.length }}</span>
+            </div>
+            <div class="flex justify-between py-4px tabular-nums">
+              <span class="opacity-65">当前缩放</span>
+              <span class="font-600">{{ zoomPercent }}</span>
+            </div>
+            <div class="mt-12px border-t border-black/8 pt-10px dark:border-white/10">
+              <div class="mb-6px text-11.5px font-600 opacity-65">端口数据类型色标</div>
+              <div class="flex flex-wrap gap-6px">
+                <span
+                  v-for="(meta, key) in PORT_TYPE_META"
+                  :key="key"
+                  class="inline-flex items-center gap-5px rounded-full border border-black/8 px-8px py-2px text-11px dark:border-white/12"
+                >
+                  <span class="h-7px w-7px rounded-full" :style="{ backgroundColor: meta.color }" />
+                  {{ meta.label }}
+                </span>
+              </div>
+            </div>
+            <p class="mt-14px text-11.5px leading-1.6 opacity-60">
+              点选节点编辑参数；从右侧实心输出口拖拽至左侧兼容输入口连线；支持 Ctrl+Z/Y 撤销重做、Ctrl+D 复制、Delete 删除与 .zanflow.json 跨端互通。
+            </p>
+          </div>
+        </template>
+      </aside>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.wf-shell {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 150px);
+  min-height: 540px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(var(--base-text-color), 0.1);
+  background: rgb(var(--container-bg-color));
+  color: rgb(var(--base-text-color));
+}
+
+.wf-topbar {
+  height: 46px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  border-bottom: 1px solid rgba(var(--base-text-color), 0.09);
+  background: rgb(var(--container-bg-color));
+}
+
+.wf-title-input {
+  width: 210px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  background: transparent;
+  color: rgb(var(--base-text-color));
+  outline: none;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.wf-title-input:hover,
+.wf-title-input:focus {
+  border-color: rgba(var(--base-text-color), 0.16);
+  background: rgba(var(--base-text-color), 0.03);
+}
+
+.wf-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.wf-palette {
+  width: 224px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid rgba(var(--base-text-color), 0.09);
+  background: rgb(var(--container-bg-color));
+}
+
+.wf-palette-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 10px 12px;
+}
+
+.wf-palette-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(var(--base-text-color), 0.09);
+  background: rgba(var(--base-text-color), 0.02);
+  color: rgb(var(--base-text-color));
+  cursor: grab;
+  transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.12s ease;
+}
+
+.wf-palette-item:hover {
+  border-color: rgba(var(--primary-color), 0.42);
+  background: rgba(var(--primary-color), 0.06);
+}
+
+.wf-palette-item:active {
+  transform: scale(0.985);
+}
+
+.wf-palette-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.wf-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  user-select: none;
+  cursor: grab;
+  background-color: rgb(var(--layout-bg-color));
+  background-image: radial-gradient(rgba(var(--base-text-color), 0.14) 1px, transparent 1px);
+}
+
+.wf-stage.is-panning {
+  cursor: grabbing;
+}
+
+.wf-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+
+.wf-group {
+  position: absolute;
+  border-radius: 12px;
+  border: 1px dashed;
+  background: rgba(var(--primary-color), 0.04);
+  pointer-events: none;
+}
+
+.wf-group-title {
+  padding: 6px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.wf-edges-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.wf-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14px;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.wf-edge-path {
+  fill: none;
+  stroke-width: 2px;
+  stroke-linecap: round;
+  transition: stroke-width 0.12s ease;
+}
+
+.wf-edge-path.is-selected {
+  stroke-width: 3px;
+}
+
+.wf-edge-path.is-animated {
+  stroke-dasharray: 6 4;
+  animation: wf-flow 0.6s linear infinite;
+}
+
+.wf-edge-draft {
+  fill: none;
+  stroke-width: 2px;
+  stroke-dasharray: 5 4;
+  pointer-events: none;
+}
+
+.wf-edge-label-bg {
+  fill: rgb(var(--container-bg-color));
+  stroke: rgba(var(--base-text-color), 0.14);
+  stroke-width: 1px;
+}
+
+.wf-edge-label-text {
+  font-size: 10.5px;
+  fill: rgb(var(--base-text-color));
+}
+
+@keyframes wf-flow {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.wf-node {
+  position: absolute;
+  border-radius: 10px;
+  border: 1px solid rgba(var(--base-text-color), 0.12);
+  background: rgb(var(--container-bg-color));
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  cursor: move;
+  transition: box-shadow 0.14s ease, border-color 0.14s ease;
+}
+
+:global(.dark) .wf-node {
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+}
+
+.wf-node.is-selected {
+  border-color: rgb(var(--primary-color));
+  box-shadow:
+    0 0 0 2px rgba(var(--primary-color), 0.24),
+    0 8px 24px rgba(15, 23, 42, 0.12);
+}
+
+.wf-node.is-running {
+  border-color: rgb(var(--primary-color));
+}
+
+.wf-node.is-done {
+  border-color: rgba(22, 163, 74, 0.5);
+}
+
+.wf-node-head {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px 0 12px;
+  border-bottom: 1px solid rgba(var(--base-text-color), 0.07);
+  position: relative;
+}
+
+.wf-node-accent-bar {
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--node-accent, rgb(var(--primary-color)));
+}
+
+.wf-node-body {
+  padding: 8px 0 10px;
+}
+
+.wf-ports-grid {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wf-ports-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.wf-port-row {
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+  padding: 0 10px;
+}
+
+.wf-port-row.is-out {
+  justify-content: flex-end;
+  cursor: crosshair;
+}
+
+.wf-port-row.is-dimmed {
+  opacity: 0.35;
+}
+
+.wf-port-dot {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  border: 2px solid;
+  background: rgb(var(--container-bg-color));
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.wf-port-dot.is-in {
+  left: -6px;
+}
+
+.wf-port-dot.is-out {
+  right: -6px;
+}
+
+.wf-port-row:hover .wf-port-dot,
+.wf-port-row.is-compatible .wf-port-dot {
+  transform: scale(1.28);
+  box-shadow: 0 0 0 3px rgba(var(--primary-color), 0.22);
+}
+
+.wf-node-progress {
+  margin: 6px 10px 0;
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(var(--base-text-color), 0.08);
+}
+
+.wf-node-progress-bar {
+  height: 100%;
+  background: rgb(var(--primary-color));
+  transition: width 0.2s ease;
+}
+
+.wf-node-preview {
+  margin: 6px 10px 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(var(--base-text-color), 0.04);
+  border: 1px solid rgba(var(--base-text-color), 0.07);
+}
+
+.wf-marquee {
+  position: absolute;
+  border: 1px solid rgb(var(--primary-color));
+  background: rgba(var(--primary-color), 0.1);
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+.wf-hud {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(var(--base-text-color), 0.1);
+  background: color-mix(in srgb, rgb(var(--container-bg-color)) 92%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+.wf-minimap {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(var(--base-text-color), 0.12);
+  background: color-mix(in srgb, rgb(var(--container-bg-color)) 90%, transparent);
+  backdrop-filter: blur(8px);
+  cursor: pointer;
+}
+
+.wf-inspector {
+  width: 268px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid rgba(var(--base-text-color), 0.09);
+  background: rgb(var(--container-bg-color));
+}
+
+.wf-inspector-head {
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid rgba(var(--base-text-color), 0.08);
+}
+
+.wf-inspector-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+.wf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.wf-field-label {
+  font-size: 11.5px;
+  opacity: 0.72;
+}
+</style>

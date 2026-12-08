@@ -13,6 +13,7 @@ const DynamicDashboardPage = defineAsyncComponent(() => import('@/components/zan
 const WikiSpacePage = defineAsyncComponent(() => import('@/components/zan-grid/WikiSpacePage.vue'));
 const CoderWorkbenchPage = defineAsyncComponent(() => import('@/components/zan-grid/CoderWorkbenchPage.vue'));
 const ApiDocsPage = defineAsyncComponent(() => import('@/components/zan-grid/ApiDocsPage.vue'));
+const WorkflowCanvasPage = defineAsyncComponent(() => import('@/components/zan-grid/WorkflowCanvasPage.vue'));
 
 const route = useRoute();
 const shellStore = useShellStore();
@@ -162,6 +163,11 @@ const handleDataReload = (_tableData: any[]) => {};
       />
       <ApiDocsPage
         v-else-if="pageType === 'apidocs'"
+        :api-obj="apiObj"
+        :conf="pageConf || {}"
+      />
+      <WorkflowCanvasPage
+        v-else-if="pageType === 'workflow' || pageType === 'canvas'"
         :api-obj="apiObj"
         :conf="pageConf || {}"
       />

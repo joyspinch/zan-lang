@@ -95,6 +95,7 @@ declare module 'vue' {
     ThemeSchemaSwitch: typeof import('./../components/common/theme-schema-switch.vue')['default']
     WikiRevisionDrawer: typeof import('./../components/zan-grid/wiki/WikiRevisionDrawer.vue')['default']
     WikiSpacePage: typeof import('./../components/zan-grid/WikiSpacePage.vue')['default']
+    WorkflowCanvasPage: typeof import('./../components/zan-grid/WorkflowCanvasPage.vue')['default']
     ZanSimpleGrid: typeof import('./../components/zan-grid/ZanSimpleGrid.vue')['default']
     ZanTable: typeof import('./../components/zan-grid/ZanTable.vue')['default']
   }
@@ -185,6 +186,7 @@ declare global {
   const ThemeSchemaSwitch: typeof import('./../components/common/theme-schema-switch.vue')['default']
   const WikiRevisionDrawer: typeof import('./../components/zan-grid/wiki/WikiRevisionDrawer.vue')['default']
   const WikiSpacePage: typeof import('./../components/zan-grid/WikiSpacePage.vue')['default']
+  const WorkflowCanvasPage: typeof import('./../components/zan-grid/WorkflowCanvasPage.vue')['default']
   const ZanSimpleGrid: typeof import('./../components/zan-grid/ZanSimpleGrid.vue')['default']
   const ZanTable: typeof import('./../components/zan-grid/ZanTable.vue')['default']
 }
