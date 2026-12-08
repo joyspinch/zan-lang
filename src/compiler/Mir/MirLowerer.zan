@@ -3846,6 +3846,41 @@ public partial class MirLowerer {
         }
     }
 
+    private bool IsCtorCleanZeroField(int baseLoc, int fieldSymId, int fieldIdx) {
+        if (this.curFunc == null || baseLoc < 0 || baseLoc != this.curThisLocal) { return false; }
+        if (this.curFunc.IsAsync || this.curBlockId != 0 || this.curFunc.Blocks.Count != 1) { return false; }
+        if (this.curFunc.SymId <= 0 || this.curFunc.OwnerTypeSymId <= 0) { return false; }
+        if (this.Sema.Symbols.GetSymbol(this.curFunc.SymId).Kind != SymbolKind.Ctor) { return false; }
+        Symbol ownerSym = this.Sema.Symbols.GetSymbol(this.curFunc.OwnerTypeSymId);
+        if (ownerSym.Kind != SymbolKind.Class || ownerSym.BaseSymId > 0) { return false; }
+
+        List<MirInst> insts = this.curFunc.Blocks[0].Insts;
+        for (int i = insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst mi = insts[i];
+            MirOp op = mi.Op;
+            if (op == MirOp.SetField) {
+                if (mi.SrcB == baseLoc) { return false; }
+                if (mi.SrcA == baseLoc && (mi.FieldIdx == fieldIdx || (fieldSymId > 0 && mi.SymId == fieldSymId))) {
+                    return false;
+                }
+                continue;
+            }
+            if (op == MirOp.FieldAddr || op == MirOp.AddrOfLocal || op == MirOp.Copy || op == MirOp.Move ||
+                op == MirOp.Cast || op == MirOp.AsInst) {
+                if (mi.SrcA == baseLoc) { return false; }
+            } else if (op == MirOp.Store) {
+                if (mi.SrcB == baseLoc) { return false; }
+            } else if (op == MirOp.SetElem) {
+                if (mi.SrcC == baseLoc) { return false; }
+            } else if (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect) {
+                for (int a = 0; a < mi.ArgLen; a = a + 1) {
+                    if (this.curFunc.ArgPool[mi.ArgStart + a] == baseLoc) { return false; }
+                }
+            }
+        }
+        return true;
+    }
+
     private void EmitArcFieldStore(int baseLoc, int valLocal, int valType, int fieldSymId, int fieldIdx, int flags, SourceSpan span) {
         if (this.IsWeakFieldSym(fieldSymId)) {
             this.EmitWeakFieldStore(baseLoc, valLocal, valType, fieldSymId, fieldIdx, flags, span);
@@ -3853,10 +3888,11 @@ public partial class MirLowerer {
         }
         // Binding<T>.target is a borrowed slot: neither acquire the new owner nor release the old.
         if (this.NeedsArcType(valType) && !this.IsBindingTargetFieldSym(fieldSymId)) {
-            // A constructor initializes its own `~Copyable` fields: the slot holds no value
-            // yet (zeroed), so there is nothing to drop.
-            bool initOnly = this.IsDropStructType(valType) && baseLoc >= 0 && baseLoc == this.curThisLocal &&
+            // In a constructor initializing a fresh `~Copyable` struct field or a class field on
+            // unescaped, zeroed `this` before any prior write, the slot is null: skip old-value Release.
+            bool dropInitOnly = this.IsDropStructType(valType) && baseLoc >= 0 && baseLoc == this.curThisLocal &&
                             this.curFunc.SymId > 0 && this.Sema.Symbols.GetSymbol(this.curFunc.SymId).Kind == SymbolKind.Ctor;
+            bool initOnly = dropInitOnly || this.IsCtorCleanZeroField(baseLoc, fieldSymId, fieldIdx);
             int oldVal = -1;
             if (!initOnly) {
                 oldVal = this.AllocTemp(valType, span);
