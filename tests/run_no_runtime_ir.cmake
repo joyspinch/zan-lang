@@ -26,25 +26,24 @@ endif()
 string(REPLACE "\r" "" _ir "${_ir}")
 
 function(body_of _fn _out)
-  string(REGEX MATCH "define[^\n]*@${_fn}\\(([^\n]*)\n(.*)" _m "${_ir}")
+  string(REGEX MATCH "define[^\n]*@(zan_fn_[0-9]+_)?${_fn}\\(([^\n]*)\n(.*)" _m "${_ir}")
   if(_m STREQUAL "")
     message(FATAL_ERROR "run_no_runtime_ir: no definition of @${_fn} in the IR")
   endif()
-  string(FIND "${CMAKE_MATCH_2}" "\n}" _end)
-  string(SUBSTRING "${CMAKE_MATCH_2}" 0 ${_end} _body)
+  string(FIND "${CMAKE_MATCH_3}" "\n}" _end)
+  string(SUBSTRING "${CMAKE_MATCH_3}" 0 ${_end} _body)
   set(${_out} "${_body}" PARENT_SCOPE)
 endfunction()
 
 body_of(Program_Managed _managed)
 body_of(Program_Bare _bare)
 
-string(FIND "${_managed}" "@zan_rt_str_retain" _pos)
-if(_pos EQUAL -1)
+if(NOT _managed MATCHES "@zan_(rt_)?str_retain")
   message(FATAL_ERROR
     "run_no_runtime_ir: the managed body has no ARC call, so this test proves nothing")
 endif()
 
-foreach(_arc zan_rt_str_retain zan_rt_str_release zan_rt_retain zan_rt_release)
+foreach(_arc zan_rt_str_retain zan_rt_str_release zan_rt_retain zan_rt_release zan_str_retain zan_str_release zan_arc_retain zan_arc_release)
   string(FIND "${_bare}" "@${_arc}" _pos)
   if(NOT _pos EQUAL -1)
     message(FATAL_ERROR

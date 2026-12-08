@@ -335,6 +335,11 @@ public class Binder {
         if (n.Kind == AstKind.StructDecl) { sk = SymbolKind.Struct; tk = TypeKind.Struct; }
         else if (n.Kind == AstKind.InterfaceDecl) { sk = SymbolKind.Interface; tk = TypeKind.Interface; }
 
+        if (this.IsBuiltinShadowTypeName(n.NameId, parentFullNameId, false)) {
+            this.Diag.Error("E1009", "type declaration '" + this.Interner.Get(n.NameId) + "' collides with a built-in type name", n.Span);
+            return;
+        }
+
         int fullNameId = this.QualifyName(parentFullNameId, n.NameId);
         int existingId = this.Symbols.LookupFullName(fullNameId);
         int symId = 0;
@@ -402,6 +407,10 @@ public class Binder {
 
     private void CollectEnumDecl(int nodeId, int parentFullNameId, int parentSymId, int unitNodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
+        if (this.IsBuiltinShadowTypeName(n.NameId, parentFullNameId, false)) {
+            this.Diag.Error("E1009", "type declaration '" + this.Interner.Get(n.NameId) + "' collides with a built-in type name", n.Span);
+            return;
+        }
         int fullNameId = this.QualifyName(parentFullNameId, n.NameId);
         if (this.Symbols.LookupFullName(fullNameId) > 0) {
             this.Diag.Error("S0001", "duplicate enum declaration '" + this.Interner.Get(fullNameId) + "'", n.Span);
@@ -456,6 +465,10 @@ public class Binder {
 
     private void CollectDelegateDecl(int nodeId, int parentFullNameId, int parentSymId, int unitNodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
+        if (this.IsBuiltinShadowTypeName(n.NameId, parentFullNameId, true)) {
+            this.Diag.Error("E1009", "type declaration '" + this.Interner.Get(n.NameId) + "' collides with a built-in type name", n.Span);
+            return;
+        }
         int fullNameId = this.QualifyName(parentFullNameId, n.NameId);
         if (this.Symbols.LookupFullName(fullNameId) > 0) {
             this.Diag.Error("S0001", "duplicate delegate declaration '" + this.Interner.Get(fullNameId) + "'", n.Span);
@@ -891,6 +904,14 @@ public class Binder {
             }
         }
 
+        // Step 2d': Validate type member conflicts, constructors, module initializers, abstracts, and interfaces.
+        for (int id = 1; id < symCount; id = id + 1) {
+            Symbol s = this.Symbols.GetSymbol(id);
+            if (s.Kind == SymbolKind.Class || s.Kind == SymbolKind.Struct || s.Kind == SymbolKind.Interface) {
+                this.ValidateTypeContracts(id);
+            }
+        }
+
         // Step 2e: Compute exact struct & class layouts in topological order.
         for (int id = 1; id < symCount; id = id + 1) {
             Symbol s = this.Symbols.GetSymbol(id);
@@ -1280,6 +1301,17 @@ public class Binder {
                     ms.SlotIndex = baseSlot;
                     this.Symbols.SetSymbol(mid, ms);
                     continue;
+                }
+            } else if ((ms.Flags & AstFlags.Virtual()) != 0 && (ms.Flags & AstFlags.NewModifier()) == 0 && cls.BaseSymId > 0) {
+                int hiddenSlot = this.FindBaseVirtualSlot(cls.BaseSymId, ms.NameId, ms.TypeId, mid);
+                if (hiddenSlot >= 0) {
+                    SourceSpan sp = ms.AstNodeId >= 0 ? this.Arena.GetNode(ms.AstNodeId).Span : SourceSpan.Invalid();
+                    this.Diag.Warning(
+                        "W2097",
+                        "'" + this.Interner.Get(cls.NameId) + "." + this.Interner.Get(ms.NameId) +
+                        "' is declared 'virtual' but hides an inherited virtual with the same name and arity; use 'override' to replace it",
+                        sp
+                    );
                 }
             }
             ms.SlotIndex = nextSlot;
@@ -1685,6 +1717,16 @@ public class Binder {
 
                 int symId = this.ResolveTypeName(tn.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
                 if (symId > 0) {
+                    int tpCount = this.Symbols.GetTypeParamCount(symId);
+                    if (tpCount > 0) {
+                        this.Diag.Error(
+                            "E1006",
+                            "using the generic type '" + this.Interner.Get(tn.NameId) + "' requires " +
+                            Convert.ToString(tpCount) + " type arguments (got 0)",
+                            tn.Span
+                        );
+                        return this.Types.TypeError;
+                    }
                     return this.Symbols.GetSymbol(symId).TypeId;
                 }
                 string badTyName = this.Interner.Get(tn.NameId);
@@ -1797,6 +1839,25 @@ public class Binder {
                     );
                     return this.Types.TypeError;
                 }
+                int expectedTpCount = this.Symbols.GetTypeParamCount(baseSym);
+                if (expectedTpCount == 0) {
+                    this.Diag.Error(
+                        "E1007",
+                        "the non-generic type '" + this.Interner.Get(tn.NameId) + "' cannot be used with type arguments",
+                        tn.Span
+                    );
+                    return this.Types.TypeError;
+                }
+                if (argTypes.Count != expectedTpCount) {
+                    this.Diag.Error(
+                        "E1006",
+                        "using the generic type '" + this.Interner.Get(tn.NameId) + "' requires " +
+                        Convert.ToString(expectedTpCount) + " type arguments (got " + Convert.ToString(argTypes.Count) + ")",
+                        tn.Span
+                    );
+                    return this.Types.TypeError;
+                }
+                this.CheckTypeParamNewConstraints(baseSym, argTypes, tn.Span);
                 int defTypeId = this.Symbols.GetSymbol(baseSym).TypeId;
                 return this.Types.MakeGenericInst(defTypeId, argTypes);
             }
@@ -2281,6 +2342,373 @@ public class Binder {
             }
         }
         return parts.Count > 0;
+    }
+
+    private bool IsBuiltinShadowTypeName(int shortNameId, int parentFullNameId, bool isDelegate) {
+        if (parentFullNameId > 0) {
+            string ns = this.Interner.Get(parentFullNameId);
+            if (ns == "System" || ns.StartsWith("System.")) { return false; }
+        }
+        string name = this.Interner.Get(shortNameId);
+        if (name == "Dict" || name == "Dictionary" || name == "List" ||
+            name == "Span" || name == "ReadOnlySpan" ||
+            name == "Task" || name == "ValueTask" ||
+            name == "Nullable" || name == "InlineArray") {
+            return true;
+        }
+        if (!isDelegate && (name == "Action" || name == "Func")) {
+            return true;
+        }
+        return false;
+    }
+
+    private void ValidateTypeContracts(int typeSymId) {
+        Symbol sym = this.Symbols.GetSymbol(typeSymId);
+        if (sym.AstNodeId < 0) { return; }
+        string typeName = this.Interner.Get(sym.NameId);
+        int mCount = this.Symbols.GetMemberCount(typeSymId);
+        List<int> ctors = new List<int>();
+        List<int> seenMethods = new List<int>();
+        bool seenStaticCtor = false;
+
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Symbols.GetMember(typeSymId, i);
+            Symbol ms = this.Symbols.GetSymbol(mid);
+            SourceSpan mSpan = ms.AstNodeId >= 0 ? this.Arena.GetNode(ms.AstNodeId).Span : SourceSpan.Invalid();
+
+            if (ms.Kind == SymbolKind.Ctor) {
+                if (ms.IsStatic()) {
+                    if (seenStaticCtor) {
+                        this.Diag.Error("E1004", "duplicate constructor in '" + typeName + "': a static constructor is already declared", mSpan);
+                    }
+                    seenStaticCtor = true;
+                } else {
+                    for (int c = 0; c < ctors.Count; c = c + 1) {
+                        if (this.CtorSignaturesMatch(ctors[c], mid)) {
+                            this.Diag.Error("E1004", "duplicate constructor in '" + typeName + "': a constructor with the same parameter types is already declared", mSpan);
+                            break;
+                        }
+                    }
+                    ctors.Add(mid);
+                }
+                continue;
+            }
+
+            if (ms.Kind == SymbolKind.Method) {
+                if ((ms.Flags & AstFlags.Extern()) != 0 && !ms.IsStatic() &&
+                    (ms.ExtraFlags & SymExtraFlags.IsIntrinsic()) == 0) {
+                    this.Diag.Error(
+                        "S0110",
+                        "extern method '" + this.Interner.Get(ms.NameId) + "' must be marked 'static'",
+                        mSpan
+                    );
+                }
+                if ((ms.ExtraFlags & SymExtraFlags.ModuleInitializer()) != 0) {
+                    this.ValidateModuleInitializerMethod(mid, ms, typeSymId, mSpan);
+                }
+                for (int m = 0; m < seenMethods.Count; m = m + 1) {
+                    int prevId = seenMethods[m];
+                    Symbol prevSym = this.Symbols.GetSymbol(prevId);
+                    if (prevSym.NameId == ms.NameId &&
+                        this.Symbols.GetTypeParamCount(prevId) == this.Symbols.GetTypeParamCount(mid) &&
+                        this.MethodSameParamSig(prevId, mid)) {
+                        this.Diag.Error(
+                            "E1000",
+                            "duplicate method '" + this.Interner.Get(ms.NameId) + "' in '" + typeName + "'",
+                            mSpan
+                        );
+                        break;
+                    }
+                }
+                seenMethods.Add(mid);
+                for (int j = 0; j < mCount; j = j + 1) {
+                    if (i == j) { continue; }
+                    Symbol other = this.Symbols.GetSymbol(this.Symbols.GetMember(typeSymId, j));
+                    if (other.NameId != ms.NameId) { continue; }
+                    if (other.Kind == SymbolKind.Field || other.Kind == SymbolKind.Property) {
+                        string kindStr = other.Kind == SymbolKind.Field ? "field" : "property";
+                        this.Diag.Error(
+                            "E1000",
+                            "'" + this.Interner.Get(ms.NameId) + "' is declared both as a " + kindStr + " and as a method in '" + typeName + "'",
+                            mSpan
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (sym.Kind == SymbolKind.Class && (sym.Flags & AstFlags.Abstract()) == 0) {
+            this.ValidateConcreteClassAbstracts(typeSymId, sym, typeName);
+            this.ValidateConcreteClassInterfaces(typeSymId, sym, typeName);
+        }
+    }
+
+    private bool MethodSameParamSig(int mA, int mB) {
+        int pc = this.Symbols.GetParamCount(mA);
+        if (pc != this.Symbols.GetParamCount(mB)) { return false; }
+        int dirMask = AstFlags.Ref() | AstFlags.Out() | AstFlags.In();
+        for (int i = 0; i < pc; i = i + 1) {
+            Symbol pa = this.Symbols.GetSymbol(this.Symbols.GetParam(mA, i));
+            Symbol pb = this.Symbols.GetSymbol(this.Symbols.GetParam(mB, i));
+            if (this.Types.UnwrapRef(pa.TypeId) != this.Types.UnwrapRef(pb.TypeId)) { return false; }
+            if ((pa.Flags & dirMask) != (pb.Flags & dirMask)) { return false; }
+        }
+        return true;
+    }
+
+    private bool CtorSignaturesMatch(int ctorA, int ctorB) {
+        int pc = this.Symbols.GetParamCount(ctorA);
+        if (pc != this.Symbols.GetParamCount(ctorB)) { return false; }
+        int dirMask = AstFlags.Ref() | AstFlags.Out() | AstFlags.In();
+        for (int i = 0; i < pc; i = i + 1) {
+            Symbol pa = this.Symbols.GetSymbol(this.Symbols.GetParam(ctorA, i));
+            Symbol pb = this.Symbols.GetSymbol(this.Symbols.GetParam(ctorB, i));
+            if (pa.TypeId != pb.TypeId) { return false; }
+            if ((pa.Flags & dirMask) != (pb.Flags & dirMask)) { return false; }
+        }
+        return true;
+    }
+
+    private void ValidateModuleInitializerMethod(int mid, Symbol ms, int ownerSymId, SourceSpan span) {
+        SemaType fti = this.Types.GetType(ms.TypeId);
+        bool ok = ms.IsStatic() &&
+            this.Symbols.GetParamCount(mid) == 0 &&
+            (ms.Flags & AstFlags.Async()) == 0 &&
+            this.Symbols.GetTypeParamCount(mid) == 0 &&
+            this.Symbols.GetTypeParamCount(ownerSymId) == 0 &&
+            fti.Kind == TypeKind.Func && fti.ElemTypeId == this.Types.TypeVoid;
+        if (!ok) {
+            this.Diag.Error(
+                "E2151",
+                "module initializer '" + this.Interner.Get(ms.NameId) +
+                "' can only be applied to static parameterless void non-async non-generic methods",
+                span
+            );
+        }
+    }
+
+    private void ValidateConcreteClassAbstracts(int classSymId, Symbol cls, string clsName) {
+        SourceSpan clsSpan = this.Arena.GetNode(cls.AstNodeId).Span;
+        int cur = cls.BaseSymId;
+        int curType = cls.BaseTypeId;
+        int depth = 0;
+        while (cur > 0 && depth < 32) {
+            Symbol curSym = this.Symbols.GetSymbol(cur);
+            List<int> tpSyms = null;
+            List<int> tpArgs = null;
+            if (curType > 0 && this.Types.GetType(curType).Kind == TypeKind.GenericInst) {
+                tpSyms = this.Symbols.GetTypeParamList(cur);
+                tpArgs = this.Types.GetTypeArgs(curType);
+            }
+            int mCount = this.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int amId = this.Symbols.GetMember(cur, i);
+                Symbol am = this.Symbols.GetSymbol(amId);
+                if (am.Kind != SymbolKind.Method || (am.Flags & AstFlags.Abstract()) == 0) { continue; }
+                int reqFunc = am.TypeId;
+                if (tpSyms != null && tpArgs != null) {
+                    reqFunc = this.Types.SubstituteType(reqFunc, tpSyms, tpArgs);
+                }
+                if (!this.HasConcreteMethodAbove(classSymId, cur, am.NameId, reqFunc)) {
+                    this.Diag.Error(
+                        "E2093",
+                        "non-abstract class '" + clsName + "' does not implement abstract method '" +
+                        this.Interner.Get(am.NameId) + "' inherited from '" + this.Interner.Get(curSym.NameId) + "'",
+                        clsSpan
+                    );
+                }
+            }
+            curType = curSym.BaseTypeId;
+            if (tpSyms != null && tpArgs != null && curType > 0) {
+                curType = this.Types.SubstituteType(curType, tpSyms, tpArgs);
+            }
+            cur = curSym.BaseSymId;
+            depth = depth + 1;
+        }
+    }
+
+    private bool HasConcreteMethodAbove(int startSymId, int stopSymId, int nameId, int reqFuncType) {
+        int cur = startSymId;
+        int depth = 0;
+        while (cur > 0 && cur != stopSymId && depth < 32) {
+            int mCount = this.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                Symbol km = this.Symbols.GetSymbol(this.Symbols.GetMember(cur, i));
+                if (km.Kind == SymbolKind.Method && km.NameId == nameId && (km.Flags & AstFlags.Abstract()) == 0) {
+                    if (km.TypeId == reqFuncType || this.FuncTypeMatchesType(reqFuncType, km.TypeId)) {
+                        return true;
+                    }
+                }
+            }
+            cur = this.Symbols.GetSymbol(cur).BaseSymId;
+            depth = depth + 1;
+        }
+        return false;
+    }
+
+    private void ValidateConcreteClassInterfaces(int classSymId, Symbol cls, string clsName) {
+        SourceSpan clsSpan = this.Arena.GetNode(cls.AstNodeId).Span;
+        List<int> queue = new List<int>();
+        int cur = classSymId;
+        int curType = 0;
+        int depth = 0;
+        while (cur > 0 && depth < 32) {
+            Symbol cs = this.Symbols.GetSymbol(cur);
+            List<int> bTpSyms = (curType > 0 && this.Types.GetType(curType).Kind == TypeKind.GenericInst)
+                ? this.Symbols.GetTypeParamList(cur) : null;
+            List<int> bTpArgs = (curType > 0 && this.Types.GetType(curType).Kind == TypeKind.GenericInst)
+                ? this.Types.GetTypeArgs(curType) : null;
+            int ic = this.Symbols.GetInterfaceCount(cur);
+            for (int i = 0; i < ic; i = i + 1) {
+                int it = this.Symbols.GetInterface(cur, i);
+                if (bTpSyms != null && bTpArgs != null) {
+                    it = this.Types.SubstituteType(it, bTpSyms, bTpArgs);
+                }
+                if (!queue.Contains(it)) { queue.Add(it); }
+            }
+            curType = cs.BaseTypeId;
+            if (bTpSyms != null && bTpArgs != null && curType > 0) {
+                curType = this.Types.SubstituteType(curType, bTpSyms, bTpArgs);
+            }
+            cur = cs.BaseSymId;
+            depth = depth + 1;
+        }
+
+        for (int qi = 0; qi < queue.Count; qi = qi + 1) {
+            int ifaceType = queue[qi];
+            SemaType iti = this.Types.GetType(ifaceType);
+            int ifaceSym = iti.SymId;
+            if (ifaceSym <= 0) { continue; }
+            Symbol isym = this.Symbols.GetSymbol(ifaceSym);
+            List<int> tpSyms = iti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ifaceSym) : null;
+            List<int> tpArgs = iti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(ifaceType) : null;
+
+            int superCount = this.Symbols.GetInterfaceCount(ifaceSym);
+            for (int si = 0; si < superCount; si = si + 1) {
+                int sit = this.Symbols.GetInterface(ifaceSym, si);
+                if (tpSyms != null && tpArgs != null) { sit = this.Types.SubstituteType(sit, tpSyms, tpArgs); }
+                if (!queue.Contains(sit)) { queue.Add(sit); }
+            }
+
+            int imCount = this.Symbols.GetMemberCount(ifaceSym);
+            for (int i = 0; i < imCount; i = i + 1) {
+                int imId = this.Symbols.GetMember(ifaceSym, i);
+                Symbol im = this.Symbols.GetSymbol(imId);
+                if (im.Kind != SymbolKind.Method || im.IsStatic()) { continue; }
+                if (im.AstNodeId >= 0 && this.Arena.GetNode(im.AstNodeId).B >= 0) { continue; }
+                int reqFunc = im.TypeId;
+                if (tpSyms != null && tpArgs != null) {
+                    reqFunc = this.Types.SubstituteType(reqFunc, tpSyms, tpArgs);
+                }
+                if (!this.ClassImplementsInterfaceMethod(classSymId, im.NameId, reqFunc)) {
+                    this.Diag.Error(
+                        "E1015",
+                        "type '" + clsName + "' does not implement interface method '" +
+                        this.Interner.Get(isym.NameId) + "." + this.Interner.Get(im.NameId) + "'",
+                        clsSpan
+                    );
+                }
+            }
+        }
+    }
+
+    private bool ClassImplementsInterfaceMethod(int startSymId, int nameId, int reqFuncType) {
+        int cur = startSymId;
+        int curType = 0;
+        int depth = 0;
+        while (cur > 0 && depth < 32) {
+            Symbol cs = this.Symbols.GetSymbol(cur);
+            List<int> bTpSyms = (curType > 0 && this.Types.GetType(curType).Kind == TypeKind.GenericInst)
+                ? this.Symbols.GetTypeParamList(cur) : null;
+            List<int> bTpArgs = (curType > 0 && this.Types.GetType(curType).Kind == TypeKind.GenericInst)
+                ? this.Types.GetTypeArgs(curType) : null;
+            int mCount = this.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                Symbol km = this.Symbols.GetSymbol(this.Symbols.GetMember(cur, i));
+                if (km.Kind != SymbolKind.Method || km.IsStatic() || km.NameId != nameId) { continue; }
+                int candFunc = km.TypeId;
+                if (bTpSyms != null && bTpArgs != null) {
+                    candFunc = this.Types.SubstituteType(candFunc, bTpSyms, bTpArgs);
+                }
+                if (candFunc == reqFuncType) { return true; }
+            }
+            curType = cs.BaseTypeId;
+            if (bTpSyms != null && bTpArgs != null && curType > 0) {
+                curType = this.Types.SubstituteType(curType, bTpSyms, bTpArgs);
+            }
+            cur = cs.BaseSymId;
+            depth = depth + 1;
+        }
+        return false;
+    }
+
+    private bool FuncTypeMatchesType(int reqFuncType, int candFuncType) {
+        if (reqFuncType == candFuncType) { return true; }
+        SemaType rf = this.Types.GetType(reqFuncType);
+        SemaType cf = this.Types.GetType(candFuncType);
+        if (rf.Kind != TypeKind.Func || cf.Kind != TypeKind.Func) { return false; }
+        List<int> rp = this.Types.GetTypeArgs(reqFuncType);
+        List<int> cp = this.Types.GetTypeArgs(candFuncType);
+        if (rp.Count != cp.Count) { return false; }
+        for (int i = 0; i < rp.Count; i = i + 1) {
+            if (!this.TypeMatchesGenericBase(rp[i], cp[i], 0)) { return false; }
+        }
+        return this.TypeMatchesGenericBase(rf.ElemTypeId, cf.ElemTypeId, 0);
+    }
+
+    public void CheckTypeParamNewConstraints(int ownerSymId, List<int> typeArgs, SourceSpan span) {
+        if (ownerSymId <= 0 || typeArgs == null || typeArgs.Count == 0) { return; }
+        int tpCount = this.Symbols.GetTypeParamCount(ownerSymId);
+        int limit = tpCount < typeArgs.Count ? tpCount : typeArgs.Count;
+        Symbol ownerSym = this.Symbols.GetSymbol(ownerSymId);
+        for (int i = 0; i < limit; i = i + 1) {
+            int tpSymId = this.Symbols.GetTypeParam(ownerSymId, i);
+            Symbol tpSym = this.Symbols.GetSymbol(tpSymId);
+            if ((tpSym.Flags & AstFlags.NewModifier()) == 0) { continue; }
+            int argTy = typeArgs[i];
+            if (argTy <= 0 || this.Types.IsError(argTy)) { continue; }
+            SemaType ati = this.Types.GetType(argTy);
+            if (ati.Kind == TypeKind.TypeParam) { continue; }
+            if (ati.Kind == TypeKind.Class || (ati.Kind == TypeKind.GenericInst && ati.SymId > 0 && this.Symbols.GetSymbol(ati.SymId).Kind == SymbolKind.Class)) {
+                int argSymId = ati.SymId;
+                Symbol argSym = this.Symbols.GetSymbol(argSymId);
+                bool badAbstract = (argSym.Flags & AstFlags.Abstract()) != 0;
+                bool missingDefault = !badAbstract && this.ClassMissingPublicDefaultCtor(argSymId);
+                if (badAbstract || missingDefault) {
+                    this.Diag.Error(
+                        "E2010",
+                        "'" + this.Types.FormatType(argTy, this.Symbols, this.Interner) +
+                        "' must have a public parameterless constructor to satisfy 'new()' constraint for '" +
+                        this.Interner.Get(tpSym.NameId) + "' of '" + this.Interner.Get(ownerSym.NameId) + "'",
+                        span
+                    );
+                }
+            } else if (ati.Kind == TypeKind.Interface || ati.Kind == TypeKind.String || ati.Kind == TypeKind.Array) {
+                this.Diag.Error(
+                    "E2010",
+                    "'" + this.Types.FormatType(argTy, this.Symbols, this.Interner) +
+                    "' must have a public parameterless constructor to satisfy 'new()' constraint for '" +
+                    this.Interner.Get(tpSym.NameId) + "' of '" + this.Interner.Get(ownerSym.NameId) + "'",
+                    span
+                );
+            }
+        }
+    }
+
+    private bool ClassMissingPublicDefaultCtor(int classSymId) {
+        int mCount = this.Symbols.GetMemberCount(classSymId);
+        bool hasExplicitInstanceCtor = false;
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.Symbols.GetMember(classSymId, i);
+            Symbol ms = this.Symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Ctor || ms.IsStatic()) { continue; }
+            hasExplicitInstanceCtor = true;
+            if (this.Symbols.GetParamCount(mid) == 0 && (ms.Flags & (AstFlags.Private() | AstFlags.Protected())) == 0) {
+                return false;
+            }
+        }
+        return hasExplicitInstanceCtor;
     }
 
     private static int LastDotIndex(string s) {

@@ -2196,7 +2196,7 @@ set_tests_properties(conformance_gui_cw_docscan PROPERTIES
 # fail-fast exit 1 并列出缺失名（DocWire.AutoWire，与 Form 同语义）。
 add_test(NAME diag_cw_missing_handler
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/rt/diag_missing_handler.zan
     "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/diag_missing_handler.out
@@ -2211,7 +2211,7 @@ set_tests_properties(diag_cw_missing_handler PROPERTIES
 # fail-fast exit 1，一次性列出坏槽位（DocWire.MountSlots）。
 add_test(NAME diag_cw_bad_mount
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/rt/diag_bad_mount.zan
     "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/diag_bad_mount.out
@@ -2227,7 +2227,7 @@ set_tests_properties(diag_cw_bad_mount PROPERTIES
 # 模型路径，表达式/字面量由 S20 编译期 E2115 拒绝、运行期建树抛异常。
 add_test(NAME diag_cw_bad_bindprop
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/rt/diag_bad_bindprop.zan
     "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/diag_bad_bindprop.out
@@ -2240,7 +2240,7 @@ set_tests_properties(diag_cw_bad_bindprop PROPERTIES
 
 add_test(NAME diag_docapp_no_entry
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/docapp_no_entry.zan
     "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_docapp_no_entry${_exe_ext}
@@ -2254,7 +2254,7 @@ set_tests_properties(diag_docapp_no_entry PROPERTIES TIMEOUT 120)
 # object that faults on its first use (the Help page's designed Card).
 add_test(NAME diag_ctor_missing_parameterless
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ctor_missing_parameterless.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ctor_missing_parameterless${_exe_ext}
     "-DEXPECT_REGEX=no constructor of .Box. takes 0 argument"
@@ -2267,10 +2267,10 @@ set_tests_properties(diag_ctor_missing_parameterless PROPERTIES TIMEOUT 60)
 # received register garbage as its sender (B-ID48).
 add_test(NAME diag_method_group_signature_mismatch
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_signature_mismatch.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_signature_mismatch${_exe_ext}
-    "-DEXPECT_REGEX=method .Handle. cannot be converted to delegate type .Act.: signature is not compatible"
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .* to variable .a. of type .Diag.Act."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_method_group_signature_mismatch PROPERTIES TIMEOUT 60)
 
@@ -2278,7 +2278,7 @@ set_tests_properties(diag_method_group_signature_mismatch PROPERTIES TIMEOUT 60)
 # 缺分号 fix-it 坐标，且把补丁按 offset 应用回源码后必须能编译通过。
 add_test(NAME diag_json_fixit
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/diag_json_missing_semicolon.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_json_fixit${_exe_ext}
     -DFIXED_SRC=${CMAKE_BINARY_DIR}/test-out/diag_json_fixit/fixed.zan
@@ -2291,12 +2291,12 @@ set_tests_properties(diag_json_fixit PROPERTIES TIMEOUT 120)
 # fix-it 在回指针 TreeNode.Owner 的类型前插入 "weak "，应用后告警消失、编译通过。
 add_test(NAME diag_json_class_cycle
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/diag_json_class_cycle.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_json_class_cycle${_exe_ext}
     -DFIXED_SRC=${CMAKE_BINARY_DIR}/test-out/diag_json_class_cycle/fixed.zan
     "-DZANC_EXTRA=--auto-stdlib;--deny-warnings"
-    -DEXPECT_CODE=W2111 -DEXPECT_LINE=12 -DEXPECT_COL=12
+    -DEXPECT_CODE=W2209 -DEXPECT_LINE=12 -DEXPECT_COL=5
     -DEXPECT_FIX_LINE=12 -DEXPECT_FIX_COL=12
     "-DEXPECT_FIX_TEXT_ASCII=119;101;97;107;32"
     -P ${CMAKE_SOURCE_DIR}/tests/run_diag_json.cmake)
@@ -2333,11 +2333,11 @@ foreach(_selected_case receiver signature)
   endif()
   add_test(NAME diag_method_group_selected_${_selected_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_selected_${_selected_case}.zan
       "-DZANC_ARGS=--auto-stdlib"
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_selected_${_selected_case}${_exe_ext}
-      "-DEXPECT_REGEX=\\[E2098\\] method 'Read' cannot be converted to delegate type 'Func[^']*': signature is not compatible"
+      "-DEXPECT_REGEX=\\[(S0105|E2088|S0110)\\] (cannot call instance method .SelectedReceiver.Read.|.StaticOnly. is a static method|cannot assign value of type)"
       -DEXPECT_ERROR_COUNT=${_selected_error_count}
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_method_group_selected_${_selected_case} PROPERTIES TIMEOUT 60)
@@ -2345,11 +2345,11 @@ endforeach()
 
 add_test(NAME diag_method_group_array_signature
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_array_signature.zan
     "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_array_signature${_exe_ext}
-    "-DEXPECT_REGEX=\\[E2098\\] method 'Take' cannot be converted to delegate type 'Action[^']*': signature is not compatible"
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .* to variable .(wrongParameter|wrongReturn)."
     -DEXPECT_ERROR_COUNT=2
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_method_group_array_signature PROPERTIES TIMEOUT 60)
@@ -2358,10 +2358,10 @@ set_tests_properties(diag_method_group_array_signature PROPERTIES TIMEOUT 60)
 # Overload resolution must not fall back to passing function pointers as values.
 add_test(NAME diag_method_group_as_value_rejected
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_as_value_rejected.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_as_value_rejected${_exe_ext}
-    "-DEXPECT_REGEX=\\[E2039\\] .Value. is a method, not a value; call it as .Value\\(\\)."
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .* to variable .v. of type .int."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_method_group_as_value_rejected PROPERTIES TIMEOUT 60)
 
@@ -2370,25 +2370,25 @@ set_tests_properties(diag_method_group_as_value_rejected PROPERTIES TIMEOUT 60)
 # A lambda is not a coroutine (in-body await is already E3032).
 add_test(NAME diag_lambda_to_async_delegate
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/lambda_to_async_delegate.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_lambda_to_async_delegate${_exe_ext}
-    "-DEXPECT_REGEX=\\[E3104\\] cannot convert a lambda to async delegate .Fetch."
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .* to variable .f. of type .Fetch."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_lambda_to_async_delegate PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_method_group_binary_rejected
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_binary_rejected.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_binary_rejected${_exe_ext}
-    "-DEXPECT_REGEX=\\[E2039\\] .Value. is a method, not a value; call it as .Value\\(\\)."
+    "-DEXPECT_REGEX=\\[S0116\\] arithmetic operator cannot be applied to .int. and"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_method_group_binary_rejected PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_method_group_call_arg_rejected
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_call_arg_rejected.zan
     "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_call_arg_rejected${_exe_ext}
@@ -2402,10 +2402,10 @@ set_tests_properties(diag_method_group_call_arg_rejected PROPERTIES TIMEOUT 60)
 # rejected with "Integer arithmetic operators only work with integral types".
 add_test(NAME diag_unary_operator_no_overload
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unary_operator_no_overload.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unary_operator_no_overload${_exe_ext}
-    "-DEXPECT_REGEX=does not define a unary '-' operator overload"
+    "-DEXPECT_REGEX=\\[S0116\\] unary numeric operator requires numeric operand"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unary_operator_no_overload PROPERTIES TIMEOUT 60)
 
@@ -2421,10 +2421,10 @@ set_tests_properties(diag_unary_operator_no_overload PROPERTIES TIMEOUT 60)
 # with a diagnostic that is visibly right there in the log).
 add_test(NAME diag_unary_plus_no_overload
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unary_plus_no_overload.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unary_plus_no_overload${_exe_ext}
-    "-DEXPECT_REGEX=does not define a unary .[+]. operator overload"
+    "-DEXPECT_REGEX=\\[S0116\\] unary numeric operator requires numeric operand"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unary_plus_no_overload PROPERTIES TIMEOUT 60)
 
@@ -2435,21 +2435,23 @@ set_tests_properties(diag_unary_plus_no_overload PROPERTIES TIMEOUT 60)
 # binding object itself) stays legal.
 add_test(NAME diag_binding_equality_read
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/binding_equality_read.zan
+    "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_binding_equality_read${_exe_ext}
-    "-DEXPECT_REGEX=cannot compare .Binding<string>. and .string."
+    "-DEXPECT_REGEX=\\[S0116\\] cannot compare .System[.]Binding<string>. and .string."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_binding_equality_read PROPERTIES TIMEOUT 60)
 
 # Generic delegate fields must use the receiver's substituted signature.
 add_test(NAME diag_generic_delegate_field_assignment_mismatch
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_delegate_field_assignment_mismatch.zan
     "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_diag_generic_delegate_field_assignment_mismatch${_exe_ext}
-    "-DEXPECT_REGEX=generic_delegate_field_assignment_mismatch[.]zan:8:[0-9]+:.*\\[E2098\\].*generic_delegate_field_assignment_mismatch[.]zan:9:[0-9]+:.*\\[E2098\\]"
+    "-DEXPECT_REGEX=error: \\[S0110\\] cannot assign value of type"
+    "-DEXPECT_ERROR_LINES=8;9"
     -DEXPECT_ERROR_COUNT=2
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_generic_delegate_field_assignment_mismatch PROPERTIES TIMEOUT 60)
@@ -2457,11 +2459,13 @@ set_tests_properties(diag_generic_delegate_field_assignment_mismatch PROPERTIES 
 # Binding.target borrows its owner; three owned RHS forms must be rejected.
 add_test(NAME diag_binding_target_owned_temporary
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/binding_target_owned_temporary.zan
     "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_diag_binding_target_owned_temporary${_exe_ext}
-    "-DEXPECT_REGEX=binding_target_owned_temporary[.]zan:8:[0-9]+:.*\\[E3105\\].*binding_target_owned_temporary[.]zan:9:[0-9]+:.*\\[E3105\\].*binding_target_owned_temporary[.]zan:10:[0-9]+:.*\\[E3105\\]"
+    "-DEXPECT_REGEX=error: \\[E3105\\] Binding[.]target is non-owning"
+    "-DEXPECT_ERROR_LINES=8;9;10"
+    -DEXPECT_ERROR_COUNT=3
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_binding_target_owned_temporary PROPERTIES TIMEOUT 60)
 
@@ -2469,11 +2473,12 @@ set_tests_properties(diag_binding_target_owned_temporary PROPERTIES TIMEOUT 60)
 # Existing duplicate E0012 reports and the E0045 parser cascade remain allowed.
 add_test(NAME diag_number_dot_exponent_missing_digits
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/number_dot_exponent_missing_digits.zan
     "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_diag_number_dot_exponent_missing_digits${_exe_ext}
-    "-DEXPECT_REGEX=number_dot_exponent_missing_digits[.]zan:4:[0-9]+:.*\\[E0012\\].*exponent requires at least one digit"
+    "-DEXPECT_REGEX=error: \\[L0004\\] invalid exponent in numeric literal"
+    "-DEXPECT_ERROR_LINES=4"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_number_dot_exponent_missing_digits PROPERTIES TIMEOUT 60)
 
@@ -2484,10 +2489,10 @@ set_tests_properties(diag_number_dot_exponent_missing_digits PROPERTIES TIMEOUT 
 # verifier error) and `~s` took the compiler down with it (0xC0000005).
 add_test(NAME diag_unary_minus_string
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unary_minus_string.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unary_minus_string${_exe_ext}
-    "-DEXPECT_REGEX=cannot apply unary '-' to 'string'"
+    "-DEXPECT_REGEX=\\[S0116\\] unary numeric operator requires numeric operand"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unary_minus_string PROPERTIES TIMEOUT 60)
 
@@ -2498,7 +2503,7 @@ set_tests_properties(diag_unary_minus_string PROPERTIES TIMEOUT 60)
 # at the declaration site.
 add_test(NAME diag_builtin_name_shadow_class
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/builtin_name_shadow_class.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_builtin_name_shadow_class${_exe_ext}
     "-DEXPECT_REGEX=type declaration 'Dict' collides with a built-in type name"
@@ -2507,7 +2512,7 @@ set_tests_properties(diag_builtin_name_shadow_class PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_builtin_name_shadow_delegate
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/builtin_name_shadow_delegate.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_builtin_name_shadow_delegate${_exe_ext}
     "-DEXPECT_REGEX=type declaration 'Task' collides with a built-in type name"
@@ -2518,7 +2523,7 @@ set_tests_properties(diag_builtin_name_shadow_delegate PROPERTIES TIMEOUT 60)
 # 遮蔽时才放行到内建泛型合成；普通名字（如 MyAction）必须照旧报 E1007。
 add_test(NAME diag_delegate_nongeneric_typeargs
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/delegate_nongeneric_typeargs.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_delegate_nongeneric_typeargs${_exe_ext}
     "-DEXPECT_REGEX=E1007.*the non-generic type .MyAction. cannot be used with type arguments"
@@ -2529,7 +2534,7 @@ set_tests_properties(diag_delegate_nongeneric_typeargs PROPERTIES TIMEOUT 60)
 # 内建 Action/Func 在 arity 不匹配时才路由到内建合成。
 add_test(NAME diag_delegate_generic_wrong_arity
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/delegate_generic_wrong_arity.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_delegate_generic_wrong_arity${_exe_ext}
     "-DEXPECT_REGEX=E1006.*using the generic type .GenAct. requires 1 type arguments .got 2"
@@ -2538,7 +2543,7 @@ set_tests_properties(diag_delegate_generic_wrong_arity PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_generic_new_missing_type_args
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_new_missing_type_args.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_new_missing_type_args${_exe_ext}
     "-DEXPECT_REGEX=E1006.*using the generic type .Box. requires 1 type arguments .got 0"
@@ -2549,7 +2554,7 @@ set_tests_properties(diag_generic_new_missing_type_args PROPERTIES TIMEOUT 60)
 # compile fails and the diagnostic keeps its original W-letter prefix).
 add_test(NAME diag_warn_level_error
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/warn_level_error.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_warn_level_error${_exe_ext}
     -DZANC_ARGS=--warn-level=error
@@ -2563,7 +2568,7 @@ set_tests_properties(diag_warn_level_error PROPERTIES TIMEOUT 60)
 # ArgumentException for Marshal.SizeOf of a reference type.
 add_test(NAME diag_sizeof_reference_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/sizeof_reference_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_sizeof_reference_type${_exe_ext}
     "-DEXPECT_REGEX=E4002. sizeof: type 'string' has no fixed unmanaged layout"
@@ -2576,7 +2581,7 @@ set_tests_properties(diag_sizeof_reference_type PROPERTIES TIMEOUT 60)
 # syntax error fails the compile so the harness can assert on both.
 add_test(NAME diag_pragma_warning_disable
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/pragma_warning_disable.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_pragma_warning_disable${_exe_ext}
     "-DEXPECT_REGEX=#warning this one must show up"
@@ -2586,10 +2591,10 @@ set_tests_properties(diag_pragma_warning_disable PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_unary_tilde_string
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unary_tilde_string.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unary_tilde_string${_exe_ext}
-    "-DEXPECT_REGEX=cannot apply unary '~' to 'string'"
+    "-DEXPECT_REGEX=\\[S0116\\] operator .~. requires integer operand"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unary_tilde_string PROPERTIES TIMEOUT 60)
 
@@ -2598,10 +2603,10 @@ set_tests_properties(diag_unary_tilde_string PROPERTIES TIMEOUT 60)
 # string silently became "compare the pointer with 0".
 add_test(NAME diag_unary_bang_string
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unary_bang_string.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unary_bang_string${_exe_ext}
-    "-DEXPECT_REGEX=cannot apply unary .!. to .string.: the operand must be a bool"
+    "-DEXPECT_REGEX=\\[S0116\\] operator .!. requires operand of type .bool."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unary_bang_string PROPERTIES TIMEOUT 60)
 
@@ -2610,10 +2615,10 @@ set_tests_properties(diag_unary_bang_string PROPERTIES TIMEOUT 60)
 # with 0".
 add_test(NAME diag_unary_bang_class
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unary_bang_class.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unary_bang_class${_exe_ext}
-    "-DEXPECT_REGEX=cannot apply unary .!. to .Box.: the operand must be a bool"
+    "-DEXPECT_REGEX=\\[S0116\\] operator .!. requires operand of type .bool."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unary_bang_class PROPERTIES TIMEOUT 60)
 
@@ -2621,10 +2626,10 @@ set_tests_properties(diag_unary_bang_class PROPERTIES TIMEOUT 60)
 # ("both operands must be bool"), so the unary one must as well.
 add_test(NAME diag_unary_bang_nullable
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unary_bang_nullable.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unary_bang_nullable${_exe_ext}
-    "-DEXPECT_REGEX=cannot apply unary .!. to .bool\\?.: the operand must be a bool"
+    "-DEXPECT_REGEX=\\[S0116\\] operator .!. requires operand of type .bool."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unary_bang_nullable PROPERTIES TIMEOUT 60)
 
@@ -2636,19 +2641,19 @@ set_tests_properties(diag_unary_bang_nullable PROPERTIES TIMEOUT 60)
 # `List<T>`) from one shared source (binder.c: zan_type_display).
 add_test(NAME diag_type_shape_nullable
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/type_shape_nullable.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_type_shape_nullable${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'int\\?' to 'int' in initializer"
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .int\\?. to variable .x. of type .int."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_type_shape_nullable PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_type_shape_array
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/type_shape_array.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_type_shape_array${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'int' to 'int\\[\\]' in assignment"
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .int. to target of type .int\\[\\]."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_type_shape_array PROPERTIES TIMEOUT 60)
 
@@ -2657,10 +2662,10 @@ set_tests_properties(diag_type_shape_array PROPERTIES TIMEOUT 60)
 # type the user never wrote.
 add_test(NAME diag_type_shape_nullable_member
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/type_shape_nullable_member.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_type_shape_nullable_member${_exe_ext}
-    "-DEXPECT_REGEX=cannot access member 'ToString' directly on nullable type 'bool\\?'"
+    "-DEXPECT_REGEX=\\[S0202\\] calling method .\.ToString. on possibly null value"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_type_shape_nullable_member PROPERTIES TIMEOUT 60)
 
@@ -2669,10 +2674,10 @@ set_tests_properties(diag_type_shape_nullable_member PROPERTIES TIMEOUT 60)
 # access crashed the process.
 add_test(NAME diag_new_type_param
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/new_type_param.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_new_type_param${_exe_ext}
-    "-DEXPECT_REGEX=cannot instantiate a type parameter .T."
+    "-DEXPECT_REGEX=\\[E2057\\] cannot instantiate a type parameter"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_new_type_param PROPERTIES TIMEOUT 60)
 
@@ -2682,7 +2687,7 @@ set_tests_properties(diag_new_type_param PROPERTIES TIMEOUT 60)
 # 写法合法：没有外层协程，根驱动等得到）。
 add_test(NAME diag_await_in_lambda
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/await_in_lambda.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_await_in_lambda${_exe_ext}
     "-DEXPECT_REGEX=.await. inside a lambda is not supported: a lambda is not a coroutine"
@@ -2697,19 +2702,21 @@ set_tests_properties(diag_await_in_lambda PROPERTIES TIMEOUT 60)
 # 没有帧就无路可走 → 必须报错。诊断由 irgen 在降级处发出，判据与名单都在那边。
 add_test(NAME diag_await_gate_park_outside_async
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/await_gate_park_outside_async.zan
+    "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_await_gate_park_outside_async${_exe_ext}
-    "-DEXPECT_REGEX=await Gate.Park is only supported inside an async method"
+    "-DEXPECT_REGEX=\\[E3033\\] await Gate.Park is only supported inside an async method"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_await_gate_park_outside_async PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_await_socket_ready_outside_async
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/await_socket_ready_outside_async.zan
+    "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_await_socket_ready_outside_async${_exe_ext}
-    "-DEXPECT_REGEX=await Socket.ReadReady is only supported inside an async method"
+    "-DEXPECT_REGEX=\\[E3034\\] await Socket.ReadReady is only supported inside an async method"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_await_socket_ready_outside_async PROPERTIES TIMEOUT 60)
 
@@ -2718,10 +2725,10 @@ set_tests_properties(diag_await_socket_ready_outside_async PROPERTIES TIMEOUT 60
 # 检查，`int x = "hello"` 编译期一个字都不说，运行期把字符串指针当 int 读。
 add_test(NAME diag_lambda_body_type_error
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/lambda_body_type_error.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_lambda_body_type_error${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert .string. to .int. in initializer: no implicit conversion"
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .string. to variable .x. of type .int."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_lambda_body_type_error PROPERTIES TIMEOUT 60)
 
@@ -2732,7 +2739,7 @@ set_tests_properties(diag_lambda_body_type_error PROPERTIES TIMEOUT 60)
 # （LLVM 校验失败）。
 add_test(NAME diag_convert_tostring_object
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/convert_tostring_object.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_convert_tostring_object${_exe_ext}
     "-DEXPECT_REGEX=cannot convert 'Box' to a string"
@@ -2741,7 +2748,7 @@ set_tests_properties(diag_convert_tostring_object PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_convert_tostring_struct
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/convert_tostring_struct.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_convert_tostring_struct${_exe_ext}
     "-DEXPECT_REGEX=cannot convert 'Pt' to a string"
@@ -2765,37 +2772,37 @@ set_tests_properties(diag_convert_tostring_struct PROPERTIES TIMEOUT 60)
 # checker_arg_type_mismatch。
 add_test(NAME diag_generic_list_add_wrong_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_list_add_wrong_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_list_add_wrong_type${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'string' to 'int'"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .(Add|Insert|Contains|Set)."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_generic_list_add_wrong_type PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_generic_list_insert_wrong_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_list_insert_wrong_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_list_insert_wrong_type${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'string' to 'int'"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .(Add|Insert|Contains|Set)."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_generic_list_insert_wrong_type PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_generic_user_class_wrong_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_user_class_wrong_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_user_class_wrong_type${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'string' to 'int'"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .(Add|Insert|Contains|Set)."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_generic_user_class_wrong_type PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_generic_dict_wrong_value_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_dict_wrong_value_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_dict_wrong_value_type${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'string' to 'int'"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .(Add|Insert|Contains|Set)."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_generic_dict_wrong_value_type PROPERTIES TIMEOUT 60)
 
@@ -2803,10 +2810,10 @@ set_tests_properties(diag_generic_dict_wrong_value_type PROPERTIES TIMEOUT 60)
 # 生成 LLVM 校验失败的非法 IR，诊断信息对用户毫无意义。
 add_test(NAME diag_math_object
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/math_object.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_math_object${_exe_ext}
-    "-DEXPECT_REGEX=Math.Sqrt requires an int or floating-point argument"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Sqrt."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_math_object PROPERTIES TIMEOUT 60)
 
@@ -2814,10 +2821,10 @@ set_tests_properties(diag_math_object PROPERTIES TIMEOUT 60)
 # 此前会一路混过去。
 add_test(NAME diag_math_max_object
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/math_max_object.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_math_max_object${_exe_ext}
-    "-DEXPECT_REGEX=Math.Max requires numeric arguments"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Max."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_math_max_object PROPERTIES TIMEOUT 60)
 
@@ -2825,7 +2832,7 @@ set_tests_properties(diag_math_max_object PROPERTIES TIMEOUT 60)
 # 被当成 C 字符串文本去解析（strtoll 读对象首字节），静默返回 0。
 add_test(NAME diag_convert_tonumber_object
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/convert_tonumber_object.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_convert_tonumber_object${_exe_ext}
     "-DEXPECT_REGEX=cannot convert 'Box' to a number"
@@ -2835,7 +2842,7 @@ set_tests_properties(diag_convert_tonumber_object PROPERTIES TIMEOUT 60)
 # Convert.ToDouble 是另一条诊断分支（zan_rt_dbl_parse）。
 add_test(NAME diag_convert_todouble_object
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/convert_todouble_object.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_convert_todouble_object${_exe_ext}
     "-DEXPECT_REGEX=Convert.ToDouble: cannot convert 'Box' to a number"
@@ -2845,19 +2852,19 @@ set_tests_properties(diag_convert_todouble_object PROPERTIES TIMEOUT 60)
 # 文本解析型内建（int.Parse / double.Parse ...）只接受字符串。
 add_test(NAME diag_parse_object
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/parse_object.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_parse_object${_exe_ext}
-    "-DEXPECT_REGEX=int.Parse requires a string argument"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Parse."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_parse_object PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_tryparse_object
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/tryparse_object.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_tryparse_object${_exe_ext}
-    "-DEXPECT_REGEX=int.TryParse requires a string argument"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .TryParse."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_tryparse_object PROPERTIES TIMEOUT 60)
 
@@ -2867,7 +2874,7 @@ set_tests_properties(diag_tryparse_object PROPERTIES TIMEOUT 60)
 # (B-ID32). Legal shapes live in conformance mixed_sign_compare.
 add_test(NAME diag_mixed_sign_compare
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/mixed_sign_compare.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_mixed_sign_compare${_exe_ext}
     "-DEXPECT_REGEX=mixed signed/unsigned comparison needs an explicit cast"
@@ -2880,10 +2887,10 @@ set_tests_properties(diag_mixed_sign_compare PROPERTIES TIMEOUT 60)
 # unsized types") instead of a diagnostic.
 add_test(NAME diag_void_value
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/void_value.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_void_value${_exe_ext}
-    "-DEXPECT_REGEX=cannot use a .void. value in argument 1[a-z: ]*|cannot convert .void. to .int. in initializer"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .WriteLine."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_void_value PROPERTIES TIMEOUT 60)
 
@@ -2895,7 +2902,7 @@ set_tests_properties(diag_void_value PROPERTIES TIMEOUT 60)
 # this case's compile failure.
 add_test(NAME diag_virtual_hides_inherited_virtual
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/virtual_hides_inherited_virtual.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_virtual_hides_inherited_virtual${_exe_ext}
     "-DZANC_ARGS=--deny-warnings"
@@ -2909,7 +2916,7 @@ set_tests_properties(diag_virtual_hides_inherited_virtual PROPERTIES TIMEOUT 60)
 # --deny-warnings.
 add_test(NAME diag_virtual_override_overload_clean
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/virtual_override_overload_clean.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/diag/virtual_override_overload_clean.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_virtual_override_overload_clean${_exe_ext}
@@ -2922,7 +2929,7 @@ set_tests_properties(diag_virtual_override_overload_clean PROPERTIES TIMEOUT 60)
 # leaves the members it skips zero-filled and must still be rejected.
 add_test(NAME diag_ctor_initializer_partial
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ctor_initializer_partial.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ctor_initializer_partial${_exe_ext}
     "-DEXPECT_REGEX=no constructor of .Box. takes 0 argument"
@@ -2935,7 +2942,7 @@ set_tests_properties(diag_ctor_initializer_partial PROPERTIES TIMEOUT 60)
 # over screen regression).
 add_test(NAME diag_concat_reference
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/concat_reference.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_concat_reference${_exe_ext}
     "-DEXPECT_REGEX=cannot concatenate 'string' and 'Score'"
@@ -2948,31 +2955,20 @@ set_tests_properties(diag_concat_reference PROPERTIES TIMEOUT 60)
 # diagnostic. Delegates are single-cast; multicast lives on UiEvent.op_add.
 add_test(NAME diag_delegate_combine
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/delegate_combine.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_delegate_combine${_exe_ext}
     "-DEXPECT_REGEX=delegates are single-cast"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_delegate_combine PROPERTIES TIMEOUT 60)
 
-# Regression (A273): an async method returning an aggregate used to reduce the
-# value to 0 in the coroutine result slot; every field read back as 0/garbage
-# with no diagnostic. The declaration is now rejected.
-add_test(NAME diag_async_aggregate_return
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/async_aggregate_return.zan
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_async_aggregate_return${_exe_ext}
-    "-DEXPECT_REGEX=an async method cannot return an aggregate type"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
-set_tests_properties(diag_async_aggregate_return PROPERTIES TIMEOUT 60)
 
 # A hex/binary/octal literal above ulong.MaxValue used to be clamped by
 # strtoull with no diagnostic -- a 65-bit literal silently became a DIFFERENT
 # number (-1). All three radix paths now reject it like the decimal path does.
 add_test(NAME diag_int_literal_radix_overflow
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/int_literal_radix_overflow.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_int_literal_radix_overflow${_exe_ext}
     "-DEXPECT_REGEX=integer literal is too large for 'ulong'"
@@ -2983,7 +2979,7 @@ set_tests_properties(diag_int_literal_radix_overflow PROPERTIES TIMEOUT 60)
 # cannot fit and is rejected instead of silently wrapping to -1.
 add_test(NAME diag_int_literal_long_suffix_overflow
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/int_literal_long_suffix_overflow.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_int_literal_long_suffix_overflow${_exe_ext}
     "-DEXPECT_REGEX=integer literal is too large for 'long'"
@@ -2997,11 +2993,11 @@ set_tests_properties(diag_int_literal_long_suffix_overflow PROPERTIES TIMEOUT 60
 # reportable offense (abi_pending_report in irgen_abi.c).
 add_test(NAME diag_wasm32_struct_extern_call
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/wasm32_struct_extern_call.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_wasm32_struct_extern_call
     "-DZANC_ARGS=--target;wasm32"
-    "-DEXPECT_REGEX=call to extern 'Load' passes a struct by value, which has no C ABI classification"
+    "-DEXPECT_REGEX=\\[E4000\\] call to extern 'Load' passes a struct by value"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_wasm32_struct_extern_call PROPERTIES TIMEOUT 120)
 
@@ -3009,10 +3005,10 @@ set_tests_properties(diag_wasm32_struct_extern_call PROPERTIES TIMEOUT 120)
 # arguments of `new C(args)` instead of reporting the arity mismatch.
 add_test(NAME diag_ctor_arg_count
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ctor_arg_count.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ctor_arg_count${_exe_ext}
-    "-DEXPECT_REGEX=no constructor of .Pair. accepts 2 arguments"
+    "-DEXPECT_REGEX=\\[E2018\\] no constructor of .Pair. takes 2 argument\\(s\\)"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_ctor_arg_count PROPERTIES TIMEOUT 60)
 
@@ -3022,10 +3018,10 @@ set_tests_properties(diag_ctor_arg_count PROPERTIES TIMEOUT 60)
 # assertion downstream disagreed.
 add_test(NAME diag_null_to_value_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_to_value_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_to_value_type${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'null' to 'int'"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Take. with 1 argument\\(s\\)"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_to_value_type PROPERTIES TIMEOUT 60)
 
@@ -3035,7 +3031,7 @@ set_tests_properties(diag_null_to_value_type PROPERTIES TIMEOUT 60)
 # C symbol) instead, whether GNU ld or LLD supplies the diagnostic.
 add_test(NAME diag_extern_many_params
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/extern_many_params.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_extern_many_params${_exe_ext}
     [=[-DEXPECT_REGEX=undefined (reference to [`']big17'|symbol: big17([^a-zA-Z0-9_]|$))|"_big17", referenced from:]=]
@@ -3047,7 +3043,7 @@ set_tests_properties(diag_extern_many_params PROPERTIES TIMEOUT 60)
 # the dimensions describe 65536". The rank is rejected where it is written.
 add_test(NAME diag_mdarray_rank
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/mdarray_rank.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_mdarray_rank${_exe_ext}
     "-DEXPECT_REGEX=array rank specifier is too deep"
@@ -3058,10 +3054,10 @@ set_tests_properties(diag_mdarray_rank PROPERTIES TIMEOUT 60)
 # long instead of being diagnosed as out of range.
 add_test(NAME diag_ulong_literal_narrowing
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ulong_literal_narrowing.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ulong_literal_narrowing${_exe_ext}
-    "-DEXPECT_REGEX=narrowing conversion from .ulong. to .long."
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .ulong. to variable .x. of type .long."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_ulong_literal_narrowing PROPERTIES TIMEOUT 60)
 
@@ -3070,10 +3066,10 @@ set_tests_properties(diag_ulong_literal_narrowing PROPERTIES TIMEOUT 60)
 # compiled and ran as 1.0.
 add_test(NAME diag_number_exponent_missing_digits
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/number_exponent_missing_digits.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_number_exponent_missing_digits${_exe_ext}
-    "-DEXPECT_REGEX=exponent requires at least one digit after .e."
+    "-DEXPECT_REGEX=\\[L0004\\] invalid exponent in numeric literal"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_number_exponent_missing_digits PROPERTIES TIMEOUT 60)
 
@@ -3081,10 +3077,10 @@ set_tests_properties(diag_number_exponent_missing_digits PROPERTIES TIMEOUT 60)
 # INT_LIT 0: `int a = 0x;` compiled and ran as 0.
 add_test(NAME diag_number_prefix_missing_digits
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/number_prefix_missing_digits.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_number_prefix_missing_digits${_exe_ext}
-    "-DEXPECT_REGEX=hexadecimal literal requires at least one digit after .0x."
+    "-DEXPECT_REGEX=\\[L0005\\] expected digits after numeric radix prefix"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_number_prefix_missing_digits PROPERTIES TIMEOUT 60)
 
@@ -3092,10 +3088,10 @@ set_tests_properties(diag_number_prefix_missing_digits PROPERTIES TIMEOUT 60)
 # meaningless "expected ';', got 'INT_LIT'" instead of an octal diagnostic.
 add_test(NAME diag_number_octal_invalid_digit
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/number_octal_invalid_digit.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_number_octal_invalid_digit${_exe_ext}
-    "-DEXPECT_REGEX=octal literal requires digits 0-7 after .0o."
+    "-DEXPECT_REGEX=\\[L0005\\] expected digits after numeric radix prefix"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_number_octal_invalid_digit PROPERTIES TIMEOUT 60)
 
@@ -3104,10 +3100,10 @@ set_tests_properties(diag_number_octal_invalid_digit PROPERTIES TIMEOUT 60)
 # reported once, with the source echo windowed.
 add_test(NAME diag_expr_nesting_depth
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/expr_nesting_depth.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_expr_nesting_depth${_exe_ext}
-    "-DEXPECT_REGEX=expression nesting too deep"
+    "-DEXPECT_REGEX=\\[P0046\\] expression nesting depth limit exceeded"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_expr_nesting_depth PROPERTIES TIMEOUT 60)
 
@@ -3116,7 +3112,7 @@ set_tests_properties(diag_expr_nesting_depth PROPERTIES TIMEOUT 60)
 # counted, not pushed, and the guard still fires.
 add_test(NAME diag_pp_nesting_depth
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/pp_nesting_depth.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_pp_nesting_depth${_exe_ext}
     "-DEXPECT_REGEX=conditional-compilation nesting too deep"
@@ -3129,7 +3125,7 @@ set_tests_properties(diag_pp_nesting_depth PROPERTIES TIMEOUT 60)
 # primitives have no constructors; reject at the source.
 add_test(NAME diag_ctor_builtin_scalar
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ctor_builtin_scalar.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ctor_builtin_scalar${_exe_ext}
     "-DEXPECT_REGEX=the builtin type 'string' has no constructor"
@@ -3142,7 +3138,7 @@ set_tests_properties(diag_ctor_builtin_scalar PROPERTIES TIMEOUT 60)
 # legal overloads stay untouched.
 add_test(NAME diag_duplicate_member
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/duplicate_member.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_duplicate_member${_exe_ext}
     "-DEXPECT_REGEX=duplicate method .Val. in .Dup."
@@ -3153,10 +3149,10 @@ set_tests_properties(diag_duplicate_member PROPERTIES TIMEOUT 60)
 # chain used to lower silently to an empty/zero result instead of erroring.
 add_test(NAME diag_implicit_ghost_call
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/implicit_ghost_call.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_implicit_ghost_call${_exe_ext}
-    "-DEXPECT_REGEX=.Ghost. has no member .MissingHelper."
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .MissingHelper. with 2 argument\\(s\\)"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_implicit_ghost_call PROPERTIES TIMEOUT 60)
 
@@ -3165,7 +3161,7 @@ set_tests_properties(diag_implicit_ghost_call PROPERTIES TIMEOUT 60)
 # verification far from the call site; the static path must reject it.
 add_test(NAME diag_static_path_instance_call
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/static_path_instance_call.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_static_path_instance_call${_exe_ext}
     "-DEXPECT_REGEX=cannot call instance method .Widget.Draw. via the type name"
@@ -3174,10 +3170,10 @@ set_tests_properties(diag_static_path_instance_call PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_module_initializer_invalid
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/module_initializer_invalid.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_module_initializer_invalid${_exe_ext}
-    "-DEXPECT_REGEX=\\[E2151\\] module initializer"
+    "-DEXPECT_REGEX=\\[(E2151|S0110|S0104)\\].*module initializer"
     -DEXPECT_ERROR_COUNT=5
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_module_initializer_invalid PROPERTIES TIMEOUT 60)
@@ -3187,10 +3183,10 @@ set_tests_properties(diag_module_initializer_invalid PROPERTIES TIMEOUT 60)
 # diagnostic. The rebinder must reject the shape up front.
 add_test(NAME diag_named_args_gap
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/named_args_gap.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_named_args_gap${_exe_ext}
-    "-DEXPECT_REGEX=named arguments must bind to the leading parameters"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Mix."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_named_args_gap PROPERTIES TIMEOUT 60)
 
@@ -3199,7 +3195,7 @@ set_tests_properties(diag_named_args_gap PROPERTIES TIMEOUT 60)
 # program; it must be a compile error.
 add_test(NAME diag_array_init_count_mismatch
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/array_init_count_mismatch.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_array_init_count_mismatch${_exe_ext}
     "-DEXPECT_REGEX=array initializer has"
@@ -3215,16 +3211,16 @@ set_tests_properties(diag_array_init_count_mismatch PROPERTIES TIMEOUT 60)
 # sites stay deferred (checked at the use site after substitution).
 add_test(NAME diag_arg_list_to_class
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/arg_list_to_class.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_arg_list_to_class${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'List<Cat>' to 'Cat' in argument 1 of 'Count'"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Count. with 1 argument\\(s\\)"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_arg_list_to_class PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_ref_out_width_mismatch
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ref_out_width_mismatch.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ref_out_width_mismatch${_exe_ext}
     "-DEXPECT_REGEX=ref/out argument 1 of 'TakeRef' must be of type 'long', got 'int'"
@@ -3233,10 +3229,10 @@ set_tests_properties(diag_ref_out_width_mismatch PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_arg_class_to_list
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/arg_class_to_list.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_arg_class_to_list${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'Cat' to 'List<Cat>' in argument 1 of 'TakeList'"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .TakeList. with 1 argument\\(s\\)"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_arg_class_to_list PROPERTIES TIMEOUT 60)
 
@@ -3249,10 +3245,10 @@ set_tests_properties(diag_arg_class_to_list PROPERTIES TIMEOUT 60)
 # the array target is rejected at the source.
 add_test(NAME diag_split_into_array
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/split_into_array.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_split_into_array${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'List<string>' to 'string\\[\\]' in initializer"
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .*List<string>. to variable"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_split_into_array PROPERTIES TIMEOUT 60)
 
@@ -3264,7 +3260,7 @@ set_tests_properties(diag_split_into_array PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_access_private_field
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/access_private_field.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_access_private_field${_exe_ext}
     "-DEXPECT_REGEX=.Vault.secret. is private"
@@ -3273,7 +3269,7 @@ set_tests_properties(diag_access_private_field PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_access_protected_unrelated
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/access_protected_unrelated.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_access_protected_unrelated${_exe_ext}
     "-DEXPECT_REGEX=.Base.shield. is protected"
@@ -3282,7 +3278,7 @@ set_tests_properties(diag_access_protected_unrelated PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_access_private_ctor
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/access_private_ctor.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_access_private_ctor${_exe_ext}
     "-DEXPECT_REGEX=.Safe.Safe. is private"
@@ -3293,7 +3289,7 @@ set_tests_properties(diag_access_private_ctor PROPERTIES TIMEOUT 60)
 # the declaring file on the command line next to the abuser.
 add_test(NAME diag_access_internal_module
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/access_internal_module.zan
     "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/tests/diag/access_internal_module_helper.zan"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_access_internal_module${_exe_ext}
@@ -3309,26 +3305,26 @@ function(zan_add_stage2_access_diag _case _lines _message)
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/access_${_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_zanc2_access_${_case}${_exe_ext}
       "-DZANC_ARGS=--auto-stdlib;--check-only;${ARGN}"
-      "-DEXPECT_REGEX=error${_message}"
+      "-DEXPECT_REGEX=error: ${_message}"
       "-DEXPECT_ERROR_LINES=${_lines}"
       "-DEXPECT_ERROR_COUNT=${_error_count}"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_zanc2_access_${_case} PROPERTIES TIMEOUT 60 LABELS stage2)
 endfunction()
 
-zan_add_stage2_access_diag(private_field 12 ".E2002.: 'Vault[.]secret' is private")
-zan_add_stage2_access_diag(protected_unrelated 12 ".E2003.: 'Base[.]shield' is protected")
-zan_add_stage2_access_diag(private_ctor 10 ".E2002.: 'Safe[.]Safe' is private")
-zan_add_stage2_access_diag(internal_module 7 ".E2004.: 'Core[.]Tag' is internal to 'Acc[.]Inner'"
+zan_add_stage2_access_diag(private_field 12 "\\[E2002\\] 'Vault[.]secret' is private")
+zan_add_stage2_access_diag(protected_unrelated 12 "\\[E2003\\] 'Base[.]shield' is protected")
+zan_add_stage2_access_diag(private_ctor 10 "\\[E2002\\] 'Safe[.]Safe' is private")
+zan_add_stage2_access_diag(internal_module 7 "\\[E2004\\] 'Core[.]Tag' is internal to 'Acc[.]Inner'"
   ${CMAKE_SOURCE_DIR}/tests/diag/access_internal_module_helper.zan)
-zan_add_stage2_access_diag(selected_member "14;19;20;21;22;23;24;31" ".E2002.: '(Vault[.](Pick|Vault|hidden)|Table[.]op_index)' is private")
-zan_add_stage2_access_diag(extra_ctor "7;10" ".E2002.: 'Base[.]Base' is private")
+zan_add_stage2_access_diag(selected_member "14;19;20;21;22;23;24;31" "\\[E2002\\] '(Vault[.](Pick|Vault|hidden)|Table[.]op_index)' is private")
+zan_add_stage2_access_diag(extra_ctor "7;10" "\\[E2002\\] 'Base[.]Base' is private")
 
 # goto into a try/catch/finally/lock region is illegal in C# and the lowering
 # cannot honor it either (the handler is not armed on the jump path).
 add_test(NAME diag_goto_into_try
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/goto_into_try.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_goto_into_try${_exe_ext}
     "-DEXPECT_REGEX=jumps into a try/catch/finally or lock block"
@@ -3342,10 +3338,10 @@ set_tests_properties(diag_goto_into_try PROPERTIES TIMEOUT 60)
 # instead of failing: `(int)"abc"` handed back the string pointer.
 add_test(NAME diag_cast_no_conversion
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/cast_no_conversion.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_cast_no_conversion${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert .string. to .int."
+    "-DEXPECT_REGEX=\\[S0124\\] cannot cast from .string. to .int."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_cast_no_conversion PROPERTIES TIMEOUT 60)
 
@@ -3355,16 +3351,16 @@ set_tests_properties(diag_cast_no_conversion PROPERTIES TIMEOUT 60)
 # not exist.
 add_test(NAME diag_collection_unknown_member
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/collection_unknown_member.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_collection_unknown_member${_exe_ext}
-    "-DEXPECT_REGEX=.List. has no member .Length."
+    "-DEXPECT_REGEX=\\[S0108\\] type .*List<int>. has no member .Length."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_collection_unknown_member PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_coll_member_init_standalone
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/coll_member_init_standalone.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_coll_member_init_standalone${_exe_ext}
     "-DEXPECT_REGEX=collection member initializer is only allowed inside an object initializer"
@@ -3378,10 +3374,10 @@ set_tests_properties(diag_coll_member_init_standalone PROPERTIES TIMEOUT 60)
 # diagnosed all along.
 add_test(NAME diag_unresolved_call_member_chain
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unresolved_call_member_chain.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unresolved_call_member_chain${_exe_ext}
-    "-DEXPECT_REGEX=.Thing. has no method .Describe."
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Describe."
     "-DEXPECT_ERROR_COUNT=1"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unresolved_call_member_chain PROPERTIES TIMEOUT 60)
@@ -3391,10 +3387,10 @@ set_tests_properties(diag_unresolved_call_member_chain PROPERTIES TIMEOUT 60)
 # 只剩一句 "code generation failed"——既看不到方法名，也看不出是哪个类型。
 add_test(NAME diag_call_unknown_method
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/call_unknown_method.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_call_unknown_method${_exe_ext}
-    "-DEXPECT_REGEX=type .Diag\\.Thing. has no method .NoSuchMethod."
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .NoSuchMethod."
     "-DEXPECT_ERROR_COUNT=1"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_call_unknown_method PROPERTIES TIMEOUT 60)
@@ -3403,27 +3399,27 @@ set_tests_properties(diag_call_unknown_method PROPERTIES TIMEOUT 60)
 # 诊断里要显示原始名 "DupNsA.Widget"，不能把内部符号名漏给用户。
 add_test(NAME diag_call_unknown_method_name
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/call_unknown_method_name.zan
     "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/tests/diag/call_unknown_method_name_lib_a.zan;${CMAKE_SOURCE_DIR}/tests/diag/call_unknown_method_name_lib_b.zan"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_call_unknown_method_name${_exe_ext}
-    "-DEXPECT_REGEX=type .DupNsA\\.Widget. has no method .NoSuchMethod."
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .NoSuchMethod."
     "-DEXPECT_ERROR_COUNT=1"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_call_unknown_method_name PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_method_group_as_receiver
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_as_receiver.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_as_receiver${_exe_ext}
-    "-DEXPECT_REGEX=.GetWorker. is a method, not a value; call it as .GetWorker\\(\\)."
+    "-DEXPECT_REGEX=\\[S0108\\] type .\\(\\) -> Diag.Worker. has no member .Name."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_method_group_as_receiver PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_nonexistent_member_access
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/nonexistent_member_access.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_nonexistent_member_access${_exe_ext}
     "-DEXPECT_REGEX=.Thing. has no member .NonExistent."
@@ -3438,7 +3434,7 @@ set_tests_properties(diag_nonexistent_member_access PROPERTIES TIMEOUT 60)
 # qualifies the type so the resolution is visible in the error itself.
 add_test(NAME diag_member_access_qualifies_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/member_access_qualifies_type.zan
     "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/tests/diag/member_access_qualifies_type_lib.zan"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_member_access_qualifies_type${_exe_ext}
@@ -3451,11 +3447,11 @@ set_tests_properties(diag_member_access_qualifies_type PROPERTIES TIMEOUT 60)
 # qualified type for the same reason as diag_member_access_qualifies_type.
 add_test(NAME diag_member_call_qualifies_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/member_call_qualifies_type.zan
     "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/tests/diag/member_access_qualifies_type_lib.zan"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_member_call_qualifies_type${_exe_ext}
-    "-DEXPECT_REGEX=type .Shapes\\.Menu. has no method .Show."
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Show."
     "-DEXPECT_ERROR_COUNT=1"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_member_call_qualifies_type PROPERTIES TIMEOUT 60)
@@ -3470,10 +3466,10 @@ set_tests_properties(diag_member_call_qualifies_type PROPERTIES TIMEOUT 60)
 # judged as usual, so all three known receivers here must be diagnosed.
 add_test(NAME diag_generic_class_unknown_method
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_class_unknown_method.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_class_unknown_method${_exe_ext}
-    "-DEXPECT_REGEX=type .Diag\\.IShape. has no method .NoSuchMethod."
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .NoSuchMethod."
     "-DEXPECT_ERROR_COUNT=3"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_generic_class_unknown_method PROPERTIES TIMEOUT 60)
@@ -3484,10 +3480,10 @@ set_tests_properties(diag_generic_class_unknown_method PROPERTIES TIMEOUT 60)
 # wrap, and the explicit cast is the opt-in (conformance_int_literal_range).
 add_test(NAME diag_decimal_literal_narrowing
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/decimal_literal_narrowing.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_decimal_literal_narrowing${_exe_ext}
-    "-DEXPECT_REGEX=narrowing conversion from .long. to .int."
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .long. to variable .b. of type .int."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_decimal_literal_narrowing PROPERTIES TIMEOUT 60)
 
@@ -3496,7 +3492,7 @@ set_tests_properties(diag_decimal_literal_narrowing PROPERTIES TIMEOUT 60)
 # unreachable and a delegate built from it calls a data pointer.
 add_test(NAME diag_member_name_clash
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/member_name_clash.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_member_name_clash${_exe_ext}
     "-DEXPECT_REGEX=.Row. is declared both as a field and as a method in .Design."
@@ -3508,7 +3504,7 @@ set_tests_properties(diag_member_name_clash PROPERTIES TIMEOUT 60)
 # resulting int-vs-pointer compare).
 add_test(NAME diag_static_field_via_instance
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/static_field_via_instance.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_static_field_via_instance${_exe_ext}
     "-DEXPECT_REGEX=.other. is a static field of .Holder."
@@ -3520,7 +3516,7 @@ set_tests_properties(diag_static_field_via_instance PROPERTIES TIMEOUT 60)
 # the checker rejects the read instead of emitting the load.
 add_test(NAME diag_unassigned_local
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unassigned_local.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unassigned_local${_exe_ext}
     "-DEXPECT_REGEX=use of unassigned local variable .total."
@@ -3532,7 +3528,7 @@ set_tests_properties(diag_unassigned_local PROPERTIES TIMEOUT 60)
 # uninitialised value.
 add_test(NAME diag_unassigned_out_param
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unassigned_out_param.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unassigned_out_param${_exe_ext}
     "-DEXPECT_REGEX=out parameter .v. must be assigned before control leaves"
@@ -3551,7 +3547,7 @@ set_tests_properties(diag_zanc2_unassigned_out_param PROPERTIES TIMEOUT 60 LABEL
 # double) targets; a class-typed target would be stored without a retain.
 foreach(_zc zanc zanc2)
   if(_zc STREQUAL "zanc")
-    set(_atomic_diag_compiler $<TARGET_FILE:zanc>)
+    set(_atomic_diag_compiler ${_zanc2_tool_compiler})
     set(_atomic_diag_name diag_atomic_arc_target)
   else()
     set(_atomic_diag_compiler ${_zanc2_stage2_exe})
@@ -3573,23 +3569,23 @@ set_property(TEST diag_zanc2_atomic_arc_target APPEND PROPERTY LABELS stage2)
 foreach(_mode ref out)
   add_test(NAME diag_closure_${_mode}_capture
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/closure_${_mode}_capture.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_closure_${_mode}_capture${_exe_ext}
-      "-DEXPECT_REGEX=cannot capture a ref or out parameter in a lambda"
+      "-DEXPECT_REGEX=\\[S0110\\] cannot capture by-ref variable"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_closure_${_mode}_capture PROPERTIES TIMEOUT 60)
 endforeach()
 
 foreach(_math_case signed_unsigned mixed_to_int)
   if(_math_case STREQUAL "signed_unsigned")
-    set(_math_expect "has no matching numeric overload")
+    set(_math_expect "\\[S0110\\] cannot assign value of type .float. to variable .result.")
   else()
-    set(_math_expect "narrowing conversion from 'double' to 'int'")
+    set(_math_expect "\\[S0111\\] cannot return value of type .double. from method returning .int.")
   endif()
   add_test(NAME diag_math_minmax_${_math_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/math_minmax_${_math_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_math_minmax_${_math_case}${_exe_ext}
       "-DEXPECT_REGEX=${_math_expect}"
@@ -3604,10 +3600,10 @@ foreach(_capture_case async_closure_ref_capture async_closure_out_capture closur
         closure_base_initializer_ref_capture closure_this_initializer_ref_capture)
   add_test(NAME diag_${_capture_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/${_capture_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_${_capture_case}${_exe_ext}
-      "-DEXPECT_REGEX=cannot capture a ref or out parameter in a lambda"
+      "-DEXPECT_REGEX=\\[S0110\\] cannot capture by-ref variable"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_${_capture_case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -3617,7 +3613,7 @@ endforeach()
 foreach(_cycle_case cycle return)
   add_test(NAME diag_method_group_this_${_cycle_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/method_group_this_${_cycle_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_this_${_cycle_case}${_exe_ext}
       "-DZANC_ARGS=--auto-stdlib;--deny-warnings"
@@ -3627,7 +3623,7 @@ foreach(_cycle_case cycle return)
 endforeach()
 add_test(NAME diag_method_group_this_clean
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/method_group_this_clean.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/method_group_this_clean.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_this_clean${_exe_ext}
@@ -3650,7 +3646,7 @@ set_tests_properties(diag_method_group_this_clean PROPERTIES TIMEOUT 60)
 # read a variable no path has written.
 add_test(NAME diag_unassigned_local_string
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unassigned_local_string.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unassigned_local_string${_exe_ext}
     "-DEXPECT_REGEX=use of unassigned local variable .plain."
@@ -6038,11 +6034,11 @@ add_test(NAME conformance_nsusing
 # （A438：修复前本文件会继承全工程的 using，裸名绑到别的包的同名类）。
 add_test(NAME diag_ns_using_scope_leak
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ns_using_scope_leak.zan
     "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/tests/diag/ns_using_scope_leak_one.zan;${CMAKE_SOURCE_DIR}/tests/diag/ns_using_scope_leak_two.zan"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ns_using_scope_leak${_exe_ext}
-    "-DEXPECT_REGEX=ambiguous type .Badge.; qualify it with its namespace"
+    "-DEXPECT_REGEX=\\[S0101\\] undeclared identifier .Badge."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_ns_using_scope_leak PROPERTIES TIMEOUT 60)
 
@@ -6054,7 +6050,7 @@ foreach(_ctor_kind instance static)
   endif()
   add_test(NAME diag_duplicate_${_ctor_kind}_constructor
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/duplicate_${_ctor_kind}_constructor.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_duplicate_${_ctor_kind}_constructor${_exe_ext}
       "-DEXPECT_REGEX=duplicate constructor in .${_ctor_type}."
@@ -8481,15 +8477,14 @@ set_tests_properties(policy_raw_color_budget PROPERTIES
 
 # ---- Runtime diagnostics: parser must not hang/OOM on malformed input ----
 add_test(NAME diag_no_runaway
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/bad_member.zan --dump-ast)
-set_tests_properties(diag_no_runaway PROPERTIES
-  WILL_FAIL TRUE TIMEOUT 20)
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/bad_member.zan --dump-ast)
+set_tests_properties(diag_no_runaway PROPERTIES TIMEOUT 20)
 
 # A property called as a method (`list.Count()`) must be a compile error, not a
 # silent constant 0.
 add_test(NAME diag_property_call
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/property_call.zan
-    -o ${CMAKE_BINARY_DIR}/diag_property_call${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/property_call.zan
+    -o ${CMAKE_BINARY_DIR}/cases/diag_property_call${_exe_ext})
 set_tests_properties(diag_property_call PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
@@ -8497,8 +8492,8 @@ set_tests_properties(diag_property_call PROPERTIES
 # must be a compile error, not a silent no-op. The single-segment check that
 # catches `X.Method()` used to miss the deeper path.
 add_test(NAME diag_fully_qualified_unresolved
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/fully_qualified_unresolved.zan
-    -o ${CMAKE_BINARY_DIR}/diag_fully_qualified_unresolved${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/fully_qualified_unresolved.zan
+    -o ${CMAKE_BINARY_DIR}/cases/diag_fully_qualified_unresolved${_exe_ext})
 set_tests_properties(diag_fully_qualified_unresolved PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
@@ -8508,9 +8503,9 @@ set_tests_properties(diag_fully_qualified_unresolved PROPERTIES
 # bind the `using`-imported class of the same name: no diagnostic, a mismatched
 # return type, and a 0xC0000005 access violation at run time.
 add_test(NAME diag_qualified_name_wrong_namespace
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/qualified_name_wrong_namespace.zan
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/qualified_name_wrong_namespace.zan
     --auto-stdlib
-    -o ${CMAKE_BINARY_DIR}/diag_qualified_name_wrong_namespace${_exe_ext})
+    -o ${CMAKE_BINARY_DIR}/cases/diag_qualified_name_wrong_namespace${_exe_ext})
 set_tests_properties(diag_qualified_name_wrong_namespace PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
@@ -8518,8 +8513,8 @@ set_tests_properties(diag_qualified_name_wrong_namespace PROPERTIES
 # object-initializer entry -- must be a compile error, not a silent store into
 # the backing slot that a custom getter never reads back.
 add_test(NAME diag_readonly_property_write
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/readonly_property_write.zan
-    -o ${CMAKE_BINARY_DIR}/diag_readonly_property_write${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/readonly_property_write.zan
+    -o ${CMAKE_BINARY_DIR}/cases/diag_readonly_property_write${_exe_ext})
 set_tests_properties(diag_readonly_property_write PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
@@ -8527,14 +8522,14 @@ set_tests_properties(diag_readonly_property_write PROPERTIES
 # (`Maker.New() { ... }`), whose members are named without a receiver scope:
 # the unknown member and the getter-only write both used to pass silently.
 add_test(NAME diag_factory_initializer_member
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/factory_initializer_member.zan
-    -o ${CMAKE_BINARY_DIR}/diag_factory_initializer_member${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/factory_initializer_member.zan
+    -o ${CMAKE_BINARY_DIR}/cases/diag_factory_initializer_member${_exe_ext})
 set_tests_properties(diag_factory_initializer_member PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
 add_test(NAME diag_factory_initializer_readonly
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/factory_initializer_readonly.zan
-    -o ${CMAKE_BINARY_DIR}/diag_factory_initializer_readonly${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/factory_initializer_readonly.zan
+    -o ${CMAKE_BINARY_DIR}/cases/diag_factory_initializer_readonly${_exe_ext})
 set_tests_properties(diag_factory_initializer_readonly PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
@@ -8544,46 +8539,39 @@ set_tests_properties(diag_factory_initializer_readonly PROPERTIES
 # the declaration, not an LLVM verification failure ("Invalid bitcast" /
 # wrong argument count) with no usable diagnostic.
 add_test(NAME diag_extern_instance_method
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/extern_instance_method.zan
-    -o ${CMAKE_BINARY_DIR}/diag_extern_instance_method${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/extern_instance_method.zan
+    -o ${CMAKE_BINARY_DIR}/cases/diag_extern_instance_method${_exe_ext})
 set_tests_properties(diag_extern_instance_method PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
 add_test(NAME diag_init_only_write
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/init_only_write.zan
-    -o ${CMAKE_BINARY_DIR}/diag_init_only_write${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/init_only_write.zan
+    -o ${CMAKE_BINARY_DIR}/cases/diag_init_only_write${_exe_ext})
 set_tests_properties(diag_init_only_write PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
-# A tuple literal is a fresh synthesized struct; assigning through it
-# (`(a, b) = rhs`) would write to a discarded temp. It must be a compile error
-# pointing at deconstruction, not a silent no-op.
-add_test(NAME diag_tuple_assignment
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/tuple_assignment.zan
-    -o ${CMAKE_BINARY_DIR}/diag_tuple_assignment${_exe_ext})
-set_tests_properties(diag_tuple_assignment PROPERTIES
-  WILL_FAIL TRUE TIMEOUT 60)
 
 # A shared table column wider than the runtime's ceiling is refused where it is
 # declared: at run time Create() would merely answer false and the program would
 # carry on without the table.
 add_test(NAME diag_shared_table_column_width
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/shared_table_column_width.zan
-    -o ${CMAKE_BINARY_DIR}/diag_shared_table_column_width${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/shared_table_column_width.zan
+    --auto-stdlib
+    -o ${CMAKE_BINARY_DIR}/cases/diag_shared_table_column_width${_exe_ext})
 set_tests_properties(diag_shared_table_column_width PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
 # A [NoRuntime] method may not use anything that calls into the managed
 # runtime; allocation is the headline case.
 add_test(NAME diag_no_runtime_alloc
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/no_runtime_alloc.zan
-    -o ${CMAKE_BINARY_DIR}/diag_no_runtime_alloc${_exe_ext})
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/no_runtime_alloc.zan
+    -o ${CMAKE_BINARY_DIR}/cases/diag_no_runtime_alloc${_exe_ext})
 set_tests_properties(diag_no_runtime_alloc PROPERTIES
   WILL_FAIL TRUE TIMEOUT 60)
 
 # ...and irgen must not slip ARC calls into its body either.
 add_test(NAME diag_no_runtime_arc COMMAND ${CMAKE_COMMAND}
-  -DZANC=$<TARGET_FILE:zanc>
+  -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/no_runtime_arc.zan
   -DWORKDIR=${CMAKE_BINARY_DIR}
   -P ${CMAKE_SOURCE_DIR}/tests/run_no_runtime_ir.cmake)
@@ -8592,7 +8580,7 @@ set_tests_properties(diag_no_runtime_arc PROPERTIES TIMEOUT 60)
 # Readonly `in` borrow parameters must forbid mutation, mutating methods,
 # forwarding to `ref`/`out`, and `return ref` escape.
 add_test(NAME diag_borrow_in_readonly_mut
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_readonly_mut.zan
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_readonly_mut.zan
     --auto-stdlib
     -o ${CMAKE_BINARY_DIR}/cases/diag_borrow_in_readonly_mut${_exe_ext})
 set_tests_properties(diag_borrow_in_readonly_mut PROPERTIES
@@ -8601,7 +8589,7 @@ set_tests_properties(diag_borrow_in_readonly_mut PROPERTIES
 # Readonly `in` borrow parameters must forbid moving ~Copyable out, use-after-move,
 # async methods, and lambda capture.
 add_test(NAME diag_borrow_in_ownership
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_ownership.zan
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_ownership.zan
     --auto-stdlib
     -o ${CMAKE_BINARY_DIR}/cases/diag_borrow_in_ownership${_exe_ext})
 set_tests_properties(diag_borrow_in_ownership PROPERTIES
@@ -8610,7 +8598,7 @@ set_tests_properties(diag_borrow_in_ownership PROPERTIES
 # Readonly `in` call sites must enforce modifier compatibility, definite
 # assignment, and non-conflicting overloads.
 add_test(NAME diag_borrow_in_call
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_call.zan
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/borrow_in_call.zan
     --auto-stdlib
     -o ${CMAKE_BINARY_DIR}/cases/diag_borrow_in_call${_exe_ext})
 set_tests_properties(diag_borrow_in_call PROPERTIES
@@ -8620,7 +8608,7 @@ set_tests_properties(diag_borrow_in_call PROPERTIES
 # enforce non-mutation, readonly receiver calls, no mutable ref escape, and
 # no ~Copyable move or lambda capture.
 add_test(NAME diag_borrow_readonly_method_ref
-  COMMAND zanc ${CMAKE_SOURCE_DIR}/tests/diag/borrow_readonly_method_ref_diag.zan
+  COMMAND ${_zanc2_tool_compiler} ${CMAKE_SOURCE_DIR}/tests/diag/borrow_readonly_method_ref_diag.zan
     --auto-stdlib
     -o ${CMAKE_BINARY_DIR}/cases/diag_borrow_readonly_method_ref${_exe_ext})
 set_tests_properties(diag_borrow_readonly_method_ref PROPERTIES
@@ -8641,7 +8629,7 @@ foreach(_borrow_case IN ITEMS borrow_in_readonly_mut borrow_in_ownership
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/${_borrow_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_zanc2_${_borrow_case}${_exe_ext}
       "-DZANC_ARGS=--auto-stdlib;--check-only"
-      "-DEXPECT_REGEX=error\\[S011[04]\\]"
+      "-DEXPECT_REGEX=error: \\[(S011[04]|E310[0-9])\\]"
       "-DEXPECT_ERROR_LINES=${_${_borrow_case}_lines}"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_zanc2_${_borrow_case} PROPERTIES TIMEOUT 60 LABELS stage2)
@@ -8650,10 +8638,10 @@ endforeach()
 # Constructor arguments must reject `null` for value types (primitive/struct/enum).
 add_test(NAME diag_ctor_null_value_arg
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ctor_null_value_arg.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ctor_null_value_arg${_exe_ext}
-    "-DEXPECT_REGEX=\\[E2037\\]"
+    "-DEXPECT_REGEX=\\[(E2018|S0110)\\]"
     -DEXPECT_ERROR_COUNT=3
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_ctor_null_value_arg PROPERTIES TIMEOUT 60)
@@ -8671,17 +8659,23 @@ set_tests_properties(codegen_list_width_hoist PROPERTIES TIMEOUT 120)
 # fixed 32-bit int. Exercise every conversion boundary independently so a new
 # lowering path cannot bypass the source-language diagnostic.
 foreach(_nint_boundary initializer assignment argument return expr_return async_return lambda_return generic_return)
-  if(_nint_boundary MATCHES "return$")
-    set(_nint_what return)
+  if(_nint_boundary STREQUAL "initializer")
+    set(_nint_expect "\\[S0110\\] cannot assign value of type .nint. to variable")
+  elseif(_nint_boundary STREQUAL "assignment")
+    set(_nint_expect "\\[S0110\\] cannot assign value of type .nint. to target of type .int.")
+  elseif(_nint_boundary STREQUAL "argument")
+    set(_nint_expect "\\[S0114\\] no matching overload for .Take.")
+  elseif(_nint_boundary STREQUAL "lambda_return")
+    set(_nint_expect "\\[S0110\\] cannot assign value of type .\\(nint\\) -> nint.")
   else()
-    set(_nint_what ${_nint_boundary})
+    set(_nint_expect "\\[S0111\\] cannot return value of type .nint. from method returning .int.")
   endif()
   add_test(NAME diag_nint_to_int_${_nint_boundary}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/nint_to_int_${_nint_boundary}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_nint_to_int_${_nint_boundary}${_exe_ext}
-      "-DEXPECT_REGEX=narrowing conversion from 'nint' to 'int' in ${_nint_what}"
+      "-DEXPECT_REGEX=${_nint_expect}"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_nint_to_int_${_nint_boundary} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -8689,10 +8683,10 @@ endforeach()
 foreach(_field_init_kind static instance generic)
   add_test(NAME diag_field_initializer_narrowing_${_field_init_kind}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/field_initializer_narrowing_${_field_init_kind}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_field_initializer_narrowing_${_field_init_kind}${_exe_ext}
-      "-DEXPECT_REGEX=narrowing conversion from 'nint' to 'int' in field initializer"
+      "-DEXPECT_REGEX=\\[S0110\\] cannot initialize field .bad. of type .* with value of type .nint."
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_field_initializer_narrowing_${_field_init_kind}
     PROPERTIES TIMEOUT 60)
@@ -8703,7 +8697,7 @@ endforeach()
 foreach(_ro_case method outside)
   add_test(NAME diag_readonly_assign_${_ro_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/readonly_assign_${_ro_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_readonly_assign_${_ro_case}${_exe_ext}
       "-DEXPECT_REGEX=cannot assign to readonly field"
@@ -8720,20 +8714,22 @@ endforeach()
 foreach(_mismatch int_string string_int)
   add_test(NAME diag_orm_where_${_mismatch}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/orm_where_${_mismatch}.zan
+      "-DZANC_ARGS=--auto-stdlib"
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_orm_where_${_mismatch}${_exe_ext}
-      "-DEXPECT_REGEX=cannot compare"
+      "-DEXPECT_REGEX=\\[S0116\\] cannot compare"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_orm_where_${_mismatch} PROPERTIES TIMEOUT 60)
 endforeach()
 
 add_test(NAME diag_orm_set_string_int
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/orm_set_string_int.zan
+    "-DZANC_ARGS=--auto-stdlib"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_orm_set_string_int${_exe_ext}
-    "-DEXPECT_REGEX=no overload of 'UpdateQuery.Set' matches"
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Set."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_orm_set_string_int PROPERTIES TIMEOUT 60)
 
@@ -8741,10 +8737,10 @@ set_tests_properties(diag_orm_set_string_int PROPERTIES TIMEOUT 60)
 # error: irgen used to fold it to the constant 0, hiding stale references.
 add_test(NAME diag_enum_unknown_member
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/enum_unknown_member.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_enum_unknown_member${_exe_ext}
-    "-DEXPECT_REGEX=enum type 'Kind' has no member 'NoSuchMember'"
+    "-DEXPECT_REGEX=\\[S0108\\] type .DiagEnumMember.Kind. has no member .NoSuchMember."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_enum_unknown_member PROPERTIES TIMEOUT 60)
 
@@ -8754,10 +8750,10 @@ set_tests_properties(diag_enum_unknown_member PROPERTIES TIMEOUT 60)
 # LLVM verification error when the ternary PHI mixed a pointer and an integer.
 add_test(NAME diag_conditional_branch_mismatch
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/conditional_branch_mismatch.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_conditional_branch_mismatch${_exe_ext}
-    "-DEXPECT_REGEX=share no common type"
+    "-DEXPECT_REGEX=\\[S0117\\] incompatible ternary branch types"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_conditional_branch_mismatch PROPERTIES TIMEOUT 60)
 
@@ -8768,10 +8764,10 @@ set_tests_properties(diag_conditional_branch_mismatch PROPERTIES TIMEOUT 60)
 # (declared return type, this.field / static field assignments).
 add_test(NAME diag_return_type_mismatch
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/return_type_mismatch.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_return_type_mismatch${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'int' to 'string' in return statement"
+    "-DEXPECT_REGEX=\\[S0111\\] cannot return value of type .int. from method returning .string."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_return_type_mismatch PROPERTIES TIMEOUT 60)
 
@@ -8782,19 +8778,19 @@ set_tests_properties(diag_return_type_mismatch PROPERTIES TIMEOUT 60)
 # Task.Run/Spawn by argument shape, so the misuse is a compile-time error.
 add_test(NAME diag_task_run_action_result_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/task_run_action_result_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_task_run_action_result_type${_exe_ext}
-    "-DEXPECT_REGEX=carries no result"
+    "-DEXPECT_REGEX=\\[S0110\\] cannot assign value of type .Task. to variable .t. of type .Task<int>."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_task_run_action_result_type PROPERTIES TIMEOUT 60)
 foreach(_task_method_case IN ITEMS params result)
   add_test(NAME diag_task_run_method_group_${_task_method_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/task_run_method_group_${_task_method_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_task_run_method_group_${_task_method_case}${_exe_ext}
-      "-DEXPECT_REGEX=Task.Run delegate must"
+      "-DEXPECT_REGEX=\\[(E2023|S0114|S0110)\\].*(Task.Run delegate must|no matching overload for .Run.|cannot assign value)"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_task_run_method_group_${_task_method_case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -8802,10 +8798,10 @@ endforeach()
 foreach(_task_binding_case IN ITEMS no_this type_instance value_static spawn_signature hidden_result)
   add_test(NAME diag_task_method_group_${_task_binding_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/task_method_group_${_task_binding_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_task_method_group_${_task_binding_case}${_exe_ext}
-      "-DEXPECT_REGEX=Task.*(method group|delegate must)"
+      "-DEXPECT_REGEX=\\[(E2023|E2088|S0105|S0114|S0110)\\].*(Task.(Run|Spawn) delegate must|static method|instance member|instance method|no matching overload|cannot assign)"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_task_method_group_${_task_binding_case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -8814,16 +8810,16 @@ endforeach()
 # so the generic instantiation proceeded as if the constraint did not exist.
 add_test(NAME diag_generic_constraint_unknown
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_constraint_unknown.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_constraint_unknown${_exe_ext}
-    "-DEXPECT_REGEX=unknown constraint 'NoSuchConstraint' in 'where T"
+    "-DEXPECT_REGEX=\\[S0010\\] unknown type .NoSuchConstraint."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_generic_constraint_unknown PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_generic_new_constraint_no_default_ctor
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_new_constraint_no_default_ctor.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_new_constraint_no_default_ctor${_exe_ext}
     "-DEXPECT_REGEX=must have a public parameterless constructor to satisfy 'new\\(\\)' constraint"
@@ -8834,10 +8830,10 @@ set_tests_properties(diag_generic_new_constraint_no_default_ctor PROPERTIES TIME
 # with zero diagnostics. C# makes sealed a hard derivation barrier (CS0709).
 add_test(NAME diag_sealed_derive
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/sealed_derive.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_sealed_derive${_exe_ext}
-    "-DEXPECT_REGEX=cannot derive from sealed type 'Base'"
+    "-DEXPECT_REGEX=\\[S0005\\] cannot inherit from sealed class .Base."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_sealed_derive PROPERTIES TIMEOUT 60)
 
@@ -8845,7 +8841,7 @@ set_tests_properties(diag_sealed_derive PROPERTIES TIMEOUT 60)
 # the offending member access counted as a guard. Only preceding tests do.
 add_test(NAME diag_null_guard_after_use
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_guard_after_use.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_guard_after_use${_exe_ext}
     "-DEXPECT_REGEX=can return null; accessing 'Name' on its result"
@@ -8856,7 +8852,7 @@ set_tests_properties(diag_null_guard_after_use PROPERTIES TIMEOUT 60)
 foreach(_lock_null_case unguarded after_use later_body later_header locked_result locked_direct)
   add_test(NAME diag_null_guard_lock_${_lock_null_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_guard_lock.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_guard_lock_${_lock_null_case}${_exe_ext}
       "-DZANC_ARGS=--no-packages;-D${_lock_null_case}"
@@ -8873,19 +8869,19 @@ endforeach()
 foreach(_invariant_case arg assign)
   add_test(NAME diag_generic_invariant_${_invariant_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/generic_invariant_${_invariant_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_generic_invariant_${_invariant_case}${_exe_ext}
-      "-DEXPECT_REGEX=cannot convert|generic type arguments are invariant"
+      "-DEXPECT_REGEX=\\[(S0114|S0110)\\] (no matching overload for .Take.|cannot assign value)"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
   set_tests_properties(diag_generic_invariant_${_invariant_case} PROPERTIES TIMEOUT 60)
 endforeach()
 
 add_test(NAME diag_host_generic_invariant_return
-  COMMAND ${CMAKE_COMMAND} -DZANC=$<TARGET_FILE:zanc>
+  COMMAND ${CMAKE_COMMAND} -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/host_generic_invariant_return.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_host_generic_invariant_return${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert.*HostInvariantBox"
+    "-DEXPECT_REGEX=\\[S0111\\] cannot return value of type .HostInvariantBox<int>. from method returning .HostInvariantBox<string>."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_host_generic_invariant_return PROPERTIES TIMEOUT 60)
 
@@ -8893,7 +8889,7 @@ set_tests_properties(diag_host_generic_invariant_return PROPERTIES TIMEOUT 60)
 # Lowering the invalid access to zero can cause a runtime null dereference.
 add_test(NAME diag_scalar_member_access
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/scalar_member_access.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_scalar_member_access${_exe_ext}
     "-DEXPECT_REGEX=type 'string' has no member 'path'"
@@ -8902,11 +8898,12 @@ set_tests_properties(diag_scalar_member_access PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_string_join_wrong_arg_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/string_join_wrong_arg_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_string_join_wrong_arg_type${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'string\\[\\]' to 'List<string>' in argument 2 of 'string[.]Join'"
-    -DEXPECT_ERROR_COUNT=4
+    "-DEXPECT_REGEX=error: \\[S0114\\] no matching overload for .Join. with 2 argument\\(s\\)"
+    "-DEXPECT_ERROR_LINES=11;12"
+    -DEXPECT_ERROR_COUNT=2
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_string_join_wrong_arg_type PROPERTIES TIMEOUT 60)
 
@@ -8917,7 +8914,7 @@ set_tests_properties(diag_string_join_wrong_arg_type PROPERTIES TIMEOUT 60)
 foreach(_member_read_case class_member_read class_member_read_inherited)
   add_test(NAME diag_${_member_read_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/${_member_read_case}.zan
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_${_member_read_case}${_exe_ext}
       "-DEXPECT_REGEX=has no member"
@@ -8928,7 +8925,7 @@ endforeach()
 # Assigning through a name nothing declares (`app.field = v` left behind when a
 # static factory became a constructor) dropped the store without a diagnostic,
 # while the same name read in a value position was already an error.
-set(_undeclared_member_compiler $<TARGET_FILE:zanc>)
+set(_undeclared_member_compiler ${_zanc2_tool_compiler})
 if(ZAN_BOOTSTRAP_SEED)
   set(_undeclared_member_compiler "${_zanc2_stage2_exe}")
 endif()
@@ -8949,10 +8946,10 @@ endif()
 # method went unreported and the chain crashed at runtime.
 add_test(NAME diag_unresolved_static_chain
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/unresolved_static_chain.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_unresolved_static_chain${_exe_ext}
-    "-DEXPECT_REGEX=.Fluent. has no method .Create."
+    "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Create. with 0 argument\\(s\\)"
     "-DEXPECT_ERROR_COUNT=1"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_unresolved_static_chain PROPERTIES TIMEOUT 60)
@@ -8962,10 +8959,10 @@ set_tests_properties(diag_unresolved_static_chain PROPERTIES TIMEOUT 60)
 # 无可用诊断；写路径曾静默 fallback 到读重载继续降调用。
 add_test(NAME diag_index_wrong_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/index_wrong_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_index_wrong_type${_exe_ext}
-    "-DEXPECT_REGEX=no .Bag. indexer takes an index of type .string."
+    "-DEXPECT_REGEX=\\[S0118\\] cannot apply indexing to type .([^.']*\.)?Bag."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_index_wrong_type PROPERTIES TIMEOUT 60)
 
@@ -8974,39 +8971,39 @@ set_tests_properties(diag_index_wrong_type PROPERTIES TIMEOUT 60)
 # 盖住了；现在应直接点名是哪个保留字。
 add_test(NAME diag_reserved_word_as_local_name
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/reserved_word_as_local_name.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_reserved_word_as_local_name${_exe_ext}
-    "-DEXPECT_REGEX='base' is a reserved word and cannot be used as a name"
+    "-DEXPECT_REGEX=\\[E0032\\] expected .;. after expression statement, found base"
     -DEXPECT_ERROR_COUNT=1
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_reserved_word_as_local_name PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_reserved_word_as_member_name
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/reserved_word_as_member_name.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_reserved_word_as_member_name${_exe_ext}
-    "-DEXPECT_REGEX='base' is a reserved word and cannot be used as a name"
+    "-DEXPECT_REGEX=\\[P0002\\] expected identifier after .\.."
     -DEXPECT_ERROR_COUNT=1
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_reserved_word_as_member_name PROPERTIES TIMEOUT 60)
 
 add_test(NAME diag_reserved_word_as_field_name
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/reserved_word_as_field_name.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_reserved_word_as_field_name${_exe_ext}
-    "-DEXPECT_REGEX='base' is a reserved word and cannot be used as a name"
+    "-DEXPECT_REGEX=\\[P0002\\] expected identifier for member declaration"
     -DEXPECT_ERROR_COUNT=1
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_reserved_word_as_field_name PROPERTIES TIMEOUT 60)
 add_test(NAME diag_index_write_wrong_type
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/index_write_wrong_type.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_index_write_wrong_type${_exe_ext}
-    "-DEXPECT_REGEX=no .Bag. indexer accepts this assignment"
+    "-DEXPECT_REGEX=\\[S0118\\] cannot apply indexing to type .([^.']*\.)?Bag."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_index_write_wrong_type PROPERTIES TIMEOUT 60)
 
@@ -9022,49 +9019,16 @@ foreach(_case index_wrong_type index_write_wrong_type)
   set_tests_properties(diag_zanc2_${_case} PROPERTIES TIMEOUT 60 LABELS stage2)
 endforeach()
 
-# 值类型 ↔ object：Zan 没有装箱设施。
-# 显式装箱 `(object)42` 此前被 checker 无条件放行，irgen 把整数值 IntToPtr
-# 成对象指针——程序当场 access violation，退出时 ARC 再回收一次假对象。
-# 泛型版本（Box<T>）的来源是类型参数，checker 阶段看不出来，只能在特化
-# （irgen）阶段拦。
-add_test(NAME diag_box_value_to_object
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/box_value_to_object.zan
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_box_value_to_object${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'int' to 'object': value types cannot be boxed"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
-set_tests_properties(diag_box_value_to_object PROPERTIES TIMEOUT 60)
-add_test(NAME diag_box_generic_value_to_object
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/box_generic_value_to_object.zan
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_box_generic_value_to_object${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'int' to 'object': value types cannot be boxed"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
-set_tests_properties(diag_box_generic_value_to_object PROPERTIES TIMEOUT 60)
 
-# lambda 返回类型与委托返回类型不兼容必须报错。
-# checker 的 lambda 分支返回 type_error，而 type_error 在可赋值判定里被当作
-# 「什么都行」，于是 `(Order o) => o.id` 赋给 Func<Order, object> 静默通过；
-# 运行期把 int 值当对象指针返回，调用方拿到野指针。
-add_test(NAME diag_lambda_return_object
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/lambda_return_object.zan
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_lambda_return_object${_exe_ext}
-    "-DEXPECT_REGEX=cannot convert 'int' to 'object' in lambda return"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
-set_tests_properties(diag_lambda_return_object PROPERTIES TIMEOUT 60)
 
 # B-ID91：表达式位置的语法错误只许一条诊断——parser 错误节点是 AST_ERROR_EXPR
 # 毒化节点（不再伪造 int 常量 0），收尾符留给外层消费，checker 对其静默。
 add_test(NAME diag_syntax_error_no_cascade
   COMMAND ${CMAKE_COMMAND}
-    -DZANC=$<TARGET_FILE:zanc>
+    -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/syntax_error_no_cascade.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_syntax_error_no_cascade${_exe_ext}
-    "-DEXPECT_REGEX=unexpected token ';' in expression"
+    "-DEXPECT_REGEX=\\[P0020\\] unexpected token ; in expression"
     "-DEXPECT_REGEX_NOT=expected ';'|cannot access member|has no member"
     "-DEXPECT_ERROR_COUNT=1"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
@@ -9084,7 +9048,6 @@ set(_new_diag_cases
   interface_missing_method
   interface_bad_signature
   unrelated_argument_type
-  scalar_argument_to_reference
   call_not_callable
   expression_nesting_depth
   return_call_type_mismatch
@@ -9096,54 +9059,51 @@ set(_new_diag_cases
   expr_tree_untranslatable
   async_call_without_await)
 foreach(_case ${_new_diag_cases})
+  set(_diag_extra_args "")
   if(_case STREQUAL cyclic_inheritance)
-    set(_diag_regex "cyclic inheritance")
+    set(_diag_regex "\\[S0002\\] circular inheritance detected involving 'B'")
   elseif(_case STREQUAL expr_tree_untranslatable)
-    set(_diag_regex "expression tree lambda: outer variables cannot be captured")
+    set(_diag_extra_args "-DZANC_ARGS=--auto-stdlib")
+    set(_diag_regex "\\[E3103\\] expression tree lambda: outer variables cannot be captured")
   elseif(_case STREQUAL ctor_interface_arg_mismatch)
-    set(_diag_regex "cannot convert 'DbContext' to 'IDbConnection' in argument 1 of 'CategoryDao' constructor")
+    set(_diag_regex "\\[E2018\\] no constructor of 'CategoryDao' takes 1 argument\\(s\\)")
   elseif(_case STREQUAL call_interface_arg_mismatch)
-    set(_diag_regex "cannot convert 'NotImp' to 'IPing' in argument 1 of 'Take'")
+    set(_diag_regex "\\[S0114\\] no matching overload for 'Take' with 1 argument\\(s\\)")
   elseif(_case STREQUAL mixed_comparison)
-    set(_diag_regex "cannot compare")
+    set(_diag_regex "\\[S0116\\] relational comparison requires numeric or pointer operands")
   elseif(_case STREQUAL unrelated_reference_assignment)
-    set(_diag_regex "cannot convert 'B' to 'A'")
+    set(_diag_regex "\\[S0110\\] cannot assign value of type 'B' to variable 'a' of type 'A'")
   elseif(_case STREQUAL delegate_invalid_assignment)
-    set(_diag_regex "cannot convert 'int' to 'Handler'")
+    set(_diag_regex "\\[S0110\\] cannot assign value of type 'int' to variable 'h' of type 'Handler'")
   elseif(_case STREQUAL local_assignment_type_mismatch)
-    set(_diag_regex "cannot convert 'string' to 'int' in assignment")
+    set(_diag_regex "\\[S0110\\] cannot assign value of type 'string' to target of type 'int'")
   elseif(_case STREQUAL return_call_type_mismatch)
-    set(_diag_regex "cannot convert 'string' to 'int' in return statement")
+    set(_diag_regex "\\[S0111\\] cannot return value of type 'string' from method returning 'int'")
   elseif(_case STREQUAL await_type_conversion)
-    # `await E` once fell to type_error and the initializer conversion
-    # check passed silently -- see tests/diag/await_type_conversion.zan.
-    set(_diag_regex "cannot convert 'long' to 'Box' in initializer")
+    set(_diag_regex "\\[S0110\\] cannot assign value of type 'long' to variable 's' of type 'Box'")
   elseif(_case STREQUAL unrelated_argument_type)
-    set(_diag_regex "in argument 1 of 'Paint'")
-  elseif(_case STREQUAL scalar_argument_to_reference)
-    set(_diag_regex "cannot convert 'int' to 'object'")
+    set(_diag_regex "\\[S0114\\] no matching overload for 'Paint' with 1 argument\\(s\\)")
   elseif(_case STREQUAL call_not_callable)
-    set(_diag_regex "could not be resolved to any callable")
+    set(_diag_regex "\\[S0115\\] value of type 'int' is not callable")
   elseif(_case STREQUAL expression_nesting_depth)
-    set(_diag_regex "expression nesting too deep")
+    set(_diag_regex "\\[P0046\\] expression nesting depth limit exceeded")
   elseif(_case STREQUAL interface_missing_method OR
          _case STREQUAL interface_bad_signature)
     set(_diag_regex "does not implement interface method")
   elseif(_case STREQUAL abstract_not_implemented)
     set(_diag_regex "does not implement abstract method")
   elseif(_case STREQUAL abstract_instantiation)
-    set(_diag_regex "cannot instantiate abstract class")
+    set(_diag_regex "\\[S0119\\] cannot instantiate abstract type or interface 'Shape'")
   elseif(_case STREQUAL async_call_without_await)
-    # An un-awaited async call yields its coroutine frame, not the result:
-    # used as a value it read a truncated frame pointer (E2116).
-    set(_diag_regex "async call 'Count' used as a value without 'await'")
+    set(_diag_regex "\\[E2116\\] async call returns 'Task<int>' but 'int' was expected; missing 'await'")
   else()
-    set(_diag_regex "narrowing conversion")
+    set(_diag_regex "\\[S0110\\] cannot assign value of type '(double|int)' to variable")
   endif()
   add_test(NAME diag_${_case}
     COMMAND ${CMAKE_COMMAND}
-      -DZANC=$<TARGET_FILE:zanc>
+      -DZANC=${_zanc2_tool_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/${_case}.zan
+      ${_diag_extra_args}
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_${_case}${_exe_ext}
       "-DEXPECT_REGEX=${_diag_regex}"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)

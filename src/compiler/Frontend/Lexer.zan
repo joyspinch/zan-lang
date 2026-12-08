@@ -277,6 +277,9 @@ public class Lexer {
         this.SkipPpSpaces();
 
         if (directive == "if") {
+            if (this.condStack.Count == 64) {
+                this.diag.Error("E0001", "conditional-compilation nesting too deep (max 64)", this.MakeSpan(start, this.pos));
+            }
             bool parentActive = this.IsPpActive();
             bool cond = parentActive && this.EvalPpOr();
             int frame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | (cond ? 4 : 0);
@@ -285,6 +288,9 @@ public class Lexer {
             return;
         }
         if (directive == "ifdef" || directive == "ifndef") {
+            if (this.condStack.Count == 64) {
+                this.diag.Error("E0001", "conditional-compilation nesting too deep (max 64)", this.MakeSpan(start, this.pos));
+            }
             bool parentActive = this.IsPpActive();
             string sym = this.ReadPpIdent();
             bool def = sym.Length > 0 && this.IsDefined(sym);
@@ -373,7 +379,8 @@ public class Lexer {
                 }
                 string msg = trimStart < lineEnd ? this.src.Substring(trimStart, lineEnd - trimStart) : "";
                 string fullMsg = msg.Length > 0 ? ("#" + directive + " " + msg) : ("#" + directive);
-                SourceSpan sp = this.MakeSpan(lineEnd, lineEnd);
+                int spanEnd = lineEnd > start && (this.src[lineEnd - 1] & 255) == 10 ? lineEnd - 1 : lineEnd;
+                SourceSpan sp = this.MakeSpan(start, spanEnd);
                 if (directive == "error") {
                     this.diag.Error("E0002", fullMsg, sp);
                 } else {
@@ -806,14 +813,23 @@ public class Lexer {
             return new Token(TokenKind.FloatLit, this.MakeSpan(start, this.pos), textId, 0L, fval, flags);
         }
 
-        long ival = this.ParseDecimalLong(text);
-        return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), textId, ival, 0.0, flags);
+        bool decOverflow = false;
+        ulong decUval = this.ParseDecimalUlong(text, out decOverflow);
+        if (decOverflow) {
+            this.diag.Error("E0005", "integer literal is too large for 'ulong'", this.MakeSpan(start, this.pos));
+        } else if ((flags & TokenFlags.Long()) != 0 && (flags & TokenFlags.Unsigned()) == 0 && decUval > 9223372036854775807UL) {
+            this.diag.Error("E0006", "integer literal is too large for 'long'", this.MakeSpan(start, this.pos));
+        }
+        return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), textId, (long)decUval, 0.0, flags);
     }
 
     private Token LexRadixInt(int start, int radix, int radixFlag) {
         this.AdvanceByte(); // '0'
         this.AdvanceByte(); // 'x'/'b'/'o'
-        long val = 0L;
+        ulong uval = 0UL;
+        ulong uradix = (ulong)radix;
+        ulong umax = 18446744073709551615UL;
+        bool overflow = false;
         int digits = 0;
         while (!this.AtEnd()) {
             int c = this.PeekByte(0);
@@ -823,7 +839,13 @@ public class Lexer {
             }
             int d = Lexer.HexVal(c);
             if (d >= 0 && d < radix) {
-                val = (val * (long)radix) + (long)d;
+                if (!overflow) {
+                    if (uval > (umax - (ulong)d) / uradix) {
+                        overflow = true;
+                    } else {
+                        uval = (uval * uradix) + (ulong)d;
+                    }
+                }
                 digits = digits + 1;
                 this.AdvanceByte();
             } else {
@@ -834,8 +856,13 @@ public class Lexer {
             this.diag.Error("L0005", "expected digits after numeric radix prefix", this.MakeSpan(start, this.pos));
         }
         int flags = radixFlag | this.LexIntSuffix();
+        if (overflow) {
+            this.diag.Error("E0005", "integer literal is too large for 'ulong'", this.MakeSpan(start, this.pos));
+        } else if ((flags & TokenFlags.Long()) != 0 && (flags & TokenFlags.Unsigned()) == 0 && uval > 9223372036854775807UL) {
+            this.diag.Error("E0006", "integer literal is too large for 'long'", this.MakeSpan(start, this.pos));
+        }
         int tid = this.interner.Intern(this.src.Substring(start, this.pos - start));
-        return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), tid, val, 0.0, flags);
+        return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), tid, (long)uval, 0.0, flags);
     }
 
     private int LexIntSuffix() {
@@ -860,12 +887,21 @@ public class Lexer {
         return flags;
     }
 
-    private long ParseDecimalLong(string text) {
-        long val = 0L;
+    private ulong ParseDecimalUlong(string text, out bool overflow) {
+        ulong val = 0UL;
+        ulong umax = 18446744073709551615UL;
+        overflow = false;
         for (int i = 0; i < text.Length; i = i + 1) {
             int c = text[i] & 255;
             if (c >= 48 && c <= 57) {
-                val = (val * 10L) + (long)(c - 48);
+                ulong d = (ulong)(c - 48);
+                if (!overflow) {
+                    if (val > (umax - d) / 10UL) {
+                        overflow = true;
+                    } else {
+                        val = (val * 10UL) + d;
+                    }
+                }
             }
         }
         return val;
