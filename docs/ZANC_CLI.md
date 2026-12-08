@@ -761,8 +761,8 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
 | `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` | `-O2` | 优化级别（`--publish` 下默认 `-Os`，`--release` 下默认 `-O2`）。`-O1`/`-O2`/`-O3`/`-Os` 在 LLVM 管线前置 `globaldce`（`globaldce,default<O*>`），在 CGSCC/SROA/InstCombine 之前先裁掉未被引用的内部标准库与源码运行时函数；zanc2 的 `-Os` 为 `globaldce,default<O2>` + 每个函数打 `optsize` 属性（冷路径/初始化/守卫等附加 `minsize`，LLVM 23 已不接受 `default<Os>`） |
-| `--publish` | 关 | 发布构建，默认 `-Os` + `--no-fast-alloc`，启用链接期死代码裁剪，并默认将纯 Zan 运行时编入符合下述条件的可执行文件 |
-| `--release` | 关 | 高性能发布构建，沿用同一闭世界发布裁剪与源码运行时链路，但默认 `-O2` 并保持开启 `--fast-alloc`（兼顾约 50–65 KB 体积与 slab 吞吐）。处理该旗标时关闭调试信息，后续的 `-g` 可重新开启 |
+| `--publish` | 关 | 发布构建，默认 `-Os` + `--fast-alloc`（平衡体积、堆性能与默认运行期守卫），启用链接期死代码裁剪，并默认将纯 Zan 运行时编入符合下述条件的可执行文件；需交还 CRT 分配器或压极限 15KB 时可用 `--no-fast-alloc` |
+| `--release` | 关 | 高性能发布构建，沿用同一闭世界发布裁剪与源码运行时链路，默认 `-O2` + `--fast-alloc`（追求吞吐）。处理该旗标时关闭调试信息，后续的 `-g` 可重新开启 |
 | `--strip`, `--strip-symbols` | 关 | 剥离链接产物调试符号 |
 | `-g`, `--debug` | 关 | 通过 LLVM DIBuilder 发射 DWARF / CodeView 调试信息。启用调试信息且未显式指定优化级别时使用 `-O0` |
 | `-D <SYM>`, `--define <SYM>` | 可重复 | 定义预处理器条件编译符号（支持 `-DFOO` / `-D FOO` / `--define FOO`） |
@@ -781,7 +781,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | `--link-obj <path>`, `--link-input <path>` | 可重复 | 额外链接原生目标文件或归档（`.obj`/`.o`/`.a`/`.lib`） |
 | `-l <lib>`, `--link-lib <lib>` | 可重复 | 链接系统库或原生库 |
 | `--runtime-obj <path>` | 自动探测 | 覆盖自动探测的核心微运行时目标文件（默认自动定位 `zanc2_zanrt_core.obj` 及按需伴随运行库） |
-| `--fast-alloc` / `--no-fast-alloc` | 支持的目标默认开，`-Os` 或 `--publish` 默认配置下关 | 启用纯 Zan slab 分配器或使用系统分配器。单用 `--release` 或显式选择 `-O0` 至 `-O3` 时默认开。`--publish -g` 未指定 `-O*` 时仍默认关。显式分配器开关优先，两者同现时后写的生效。支持 Linux、macOS 可执行文件和 Windows 本机目标。 |
+| `--fast-alloc` / `--no-fast-alloc` | 支持的目标默认开（含 `--publish` / `--release`） | 启用纯 Zan slab 分配器或回退使用系统分配器。显式分配器开关优先，两者同现时后写的生效。支持 Linux、macOS 可执行文件和 Windows 本机目标；需减小 ~16 KB 静态基线或把块交还 CRT 时可传 `--no-fast-alloc`。 |
 | `--runtime-from-source` / `--no-runtime-from-source` | 发布可执行文件按下述规则启用 | 分别请求将纯 Zan 运行时编入程序、使用预编译运行时。同现时后写的生效 |
 | `--clang <path>` | 自动探测 | 显式指定 clang / 链接器驱动路径 |
 | `--no-prelude` | 关 | 禁用自动注入最小内置 Core Prelude |
