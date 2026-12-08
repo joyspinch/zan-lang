@@ -1,0 +1,319 @@
+using System;
+using System.Collections.Generic;
+
+namespace Gui.Component.Workflow;
+
+// 工作流图模型与无依赖 DAG 引擎（与 AdminUI workflow-engine.ts 语义同源）。
+public partial class WorkflowGraph {
+    public int Version;
+    public string Name;
+    public string Description;
+    public WorkflowViewport Viewport;
+    public List<WorkflowNode> Nodes;
+    public List<WorkflowEdge> Edges;
+    public List<WorkflowGroup> Groups;
+    private int idSeq;
+
+    public WorkflowGraph() {
+        this.Version = 1;
+        this.Name = WorkflowLang.T("未命名工作流", "Untitled Workflow");
+        this.Description = "";
+        this.Viewport = new WorkflowViewport();
+        this.Nodes = new List<WorkflowNode>();
+        this.Edges = new List<WorkflowEdge>();
+        this.Groups = new List<WorkflowGroup>();
+        this.idSeq = 1;
+    }
+
+    public WorkflowGraph(string name) : this() {
+        if (name != null && name != "") { this.Name = name; }
+    }
+
+    public string NextId(string prefix) {
+        string p = (prefix != null && prefix != "") ? prefix : "item";
+        string cand = p + "_" + Convert.ToString(this.idSeq);
+        this.idSeq = this.idSeq + 1;
+        while (this.FindNode(cand) != null || this.FindEdge(cand) != null) {
+            cand = p + "_" + Convert.ToString(this.idSeq);
+            this.idSeq = this.idSeq + 1;
+        }
+        return cand;
+    }
+
+    public WorkflowNode FindNode(string id) {
+        if (id == null || id == "") { return null; }
+        for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+            if (this.Nodes[i].Id == id) { return this.Nodes[i]; }
+        }
+        return null;
+    }
+
+    public WorkflowEdge FindEdge(string id) {
+        if (id == null || id == "") { return null; }
+        for (int i = 0; i < this.Edges.Count; i = i + 1) {
+            if (this.Edges[i].Id == id) { return this.Edges[i]; }
+        }
+        return null;
+    }
+
+    public WorkflowNode AddNode(WorkflowNode node) {
+        if (node == null) { return null; }
+        if (node.Id == null || node.Id == "" || this.FindNode(node.Id) != null) {
+            node.Id = this.NextId("node");
+        }
+        this.Nodes.Add(node);
+        return node;
+    }
+
+    public bool RemoveNode(string nodeId) {
+        int idx = -1;
+        for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+            if (this.Nodes[i].Id == nodeId) { idx = i; break; }
+        }
+        if (idx < 0) { return false; }
+        this.Nodes.RemoveAt(idx);
+        for (int i = this.Edges.Count - 1; i >= 0; i = i - 1) {
+            WorkflowEdge e = this.Edges[i];
+            if (e.FromNode == nodeId || e.ToNode == nodeId) {
+                this.Edges.RemoveAt(i);
+            }
+        }
+        return true;
+    }
+
+    public bool RemoveEdge(string edgeId) {
+        for (int i = 0; i < this.Edges.Count; i = i + 1) {
+            if (this.Edges[i].Id == edgeId) {
+                this.Edges.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 检查增加 fromNode -> toNode 后是否会在 DAG 中形成环。
+    public bool WouldCreateCycle(string fromNode, string toNode) {
+        if (fromNode == null || toNode == null || fromNode == "" || toNode == "") { return false; }
+        if (fromNode == toNode) { return true; }
+        Dict<string, bool> visited = new Dict<string, bool>();
+        List<string> stack = new List<string>();
+        stack.Add(toNode);
+        while (stack.Count > 0) {
+            int last = stack.Count - 1;
+            string cur = stack[last];
+            stack.RemoveAt(last);
+            if (cur == fromNode) { return true; }
+            if (visited.ContainsKey(cur)) { continue; }
+            visited[cur] = true;
+            for (int i = 0; i < this.Edges.Count; i = i + 1) {
+                WorkflowEdge e = this.Edges[i];
+                if (e.FromNode == cur && !visited.ContainsKey(e.ToNode)) {
+                    stack.Add(e.ToNode);
+                }
+            }
+        }
+        return false;
+    }
+
+    // 带类型校验、防自环、防成环、单输入替换语义的安全连线接口。
+    public WorkflowEdge AddEdgeSafe(string fromNodeId, string fromPortId,
+                                    string toNodeId, string toPortId, out string error) {
+        error = "";
+        if (fromNodeId == toNodeId) {
+            error = WorkflowLang.T("不能将节点连接到自身", "Cannot connect a node to itself");
+            return null;
+        }
+        WorkflowNode src = this.FindNode(fromNodeId);
+        WorkflowNode dst = this.FindNode(toNodeId);
+        if (src == null || dst == null) {
+            error = WorkflowLang.T("源节点或目标节点不存在", "Source or target node does not exist");
+            return null;
+        }
+        WorkflowPort outPort = src.FindOutput(fromPortId);
+        WorkflowPort inPort = dst.FindInput(toPortId);
+        if (outPort == null || inPort == null) {
+            error = WorkflowLang.T("源端口或目标端口不存在", "Source or target port does not exist");
+            return null;
+        }
+        if (!WorkflowPort.CanConnect(outPort.DataType, inPort.DataType)) {
+            error = WorkflowLang.T(
+                "端口类型不兼容：" + WorkflowLang.PortTypeLabel(outPort.DataType)
+                + " -> " + WorkflowLang.PortTypeLabel(inPort.DataType),
+                "Incompatible port types: " + outPort.DataType + " -> " + inPort.DataType);
+            return null;
+        }
+        // 避免完全重复的连线。
+        for (int i = 0; i < this.Edges.Count; i = i + 1) {
+            WorkflowEdge ex = this.Edges[i];
+            if (ex.FromNode == fromNodeId && ex.FromPort == fromPortId
+                && ex.ToNode == toNodeId && ex.ToPort == toPortId) {
+                return ex;
+            }
+        }
+        if (this.WouldCreateCycle(fromNodeId, toNodeId)) {
+            error = WorkflowLang.T("该连线会形成闭环（工作流必须为有向无环图）",
+                "Connection would create a cycle in the workflow DAG");
+            return null;
+        }
+        // 非多输入端口：自动替换原有入边，符合直观连线习惯。
+        if (!inPort.Multiple) {
+            for (int i = this.Edges.Count - 1; i >= 0; i = i - 1) {
+                WorkflowEdge ex = this.Edges[i];
+                if (ex.ToNode == toNodeId && ex.ToPort == toPortId) {
+                    this.Edges.RemoveAt(i);
+                }
+            }
+        }
+        string edgeType = outPort.DataType != "any" ? outPort.DataType : inPort.DataType;
+        WorkflowEdge created = new WorkflowEdge(this.NextId("edge"),
+            fromNodeId, fromPortId, toNodeId, toPortId, edgeType);
+        this.Edges.Add(created);
+        return created;
+    }
+
+    // Kahn 拓扑分层：用于工作流执行调度与自动横向排版。
+    public List<List<string>> TopologicalLayers() {
+        List<List<string>> layers = new List<List<string>>();
+        if (this.Nodes.Count == 0) { return layers; }
+
+        Dict<string, int> indeg = new Dict<string, int>();
+        for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+            indeg[this.Nodes[i].Id] = 0;
+        }
+        for (int i = 0; i < this.Edges.Count; i = i + 1) {
+            WorkflowEdge e = this.Edges[i];
+            if (indeg.ContainsKey(e.FromNode) && indeg.ContainsKey(e.ToNode)) {
+                indeg[e.ToNode] = indeg[e.ToNode] + 1;
+            }
+        }
+
+        Dict<string, bool> placed = new Dict<string, bool>();
+        while (placed.Count < this.Nodes.Count) {
+            List<string> layer = new List<string>();
+            for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+                string nid = this.Nodes[i].Id;
+                if (!placed.ContainsKey(nid) && indeg[nid] == 0) {
+                    layer.Add(nid);
+                }
+            }
+            // 若外部导入的图存在环，兜底把剩余节点放入一层避免死循环。
+            if (layer.Count == 0) {
+                for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+                    string nid = this.Nodes[i].Id;
+                    if (!placed.ContainsKey(nid)) { layer.Add(nid); }
+                }
+            }
+            for (int i = 0; i < layer.Count; i = i + 1) {
+                string nid = layer[i];
+                placed[nid] = true;
+            }
+            for (int i = 0; i < layer.Count; i = i + 1) {
+                string nid = layer[i];
+                for (int j = 0; j < this.Edges.Count; j = j + 1) {
+                    WorkflowEdge e = this.Edges[j];
+                    if (e.FromNode == nid && indeg.ContainsKey(e.ToNode)) {
+                        int d = indeg[e.ToNode] - 1;
+                        indeg[e.ToNode] = d > 0 ? d : 0;
+                    }
+                }
+            }
+            layers.Add(layer);
+        }
+        return layers;
+    }
+
+    // 自动 DAG 横向分层排版（20px 网格对齐）。
+    public void AutoLayoutDag(double startX, double startY, double colGap, double rowGap) {
+        List<List<string>> layers = this.TopologicalLayers();
+        double x = startX;
+        for (int col = 0; col < layers.Count; col = col + 1) {
+            List<string> layer = layers[col];
+            double y = startY;
+            double maxW = WorkflowNode.DefaultWidth;
+            for (int r = 0; r < layer.Count; r = r + 1) {
+                WorkflowNode n = this.FindNode(layer[r]);
+                if (n == null) { continue; }
+                n.X = WorkflowViewport.Snap(x, 20);
+                n.Y = WorkflowViewport.Snap(y, 20);
+                double w = n.EffectiveWidth();
+                if (w > maxW) { maxW = w; }
+                y = y + n.EstimateHeight() + rowGap;
+            }
+            x = x + maxW + colGap;
+        }
+    }
+
+    // 计算把全部节点/分组居中纳入视口的目标 Viewport。
+    public WorkflowViewport ComputeFitViewport(double viewW, double viewH, double padding) {
+        if (viewW <= 0.0 || viewH <= 0.0 || (this.Nodes.Count == 0 && this.Groups.Count == 0)) {
+            return new WorkflowViewport(48.0, 48.0, 1.0);
+        }
+        bool hasAny = false;
+        double minX = 0.0;
+        double minY = 0.0;
+        double maxX = 0.0;
+        double maxY = 0.0;
+        for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+            WorkflowNode n = this.Nodes[i];
+            double x0 = n.X;
+            double y0 = n.Y;
+            double x1 = n.X + n.EffectiveWidth();
+            double y1 = n.Y + n.EstimateHeight();
+            if (!hasAny) { minX = x0; minY = y0; maxX = x1; maxY = y1; hasAny = true; }
+            else {
+                if (x0 < minX) { minX = x0; }
+                if (y0 < minY) { minY = y0; }
+                if (x1 > maxX) { maxX = x1; }
+                if (y1 > maxY) { maxY = y1; }
+            }
+        }
+        for (int i = 0; i < this.Groups.Count; i = i + 1) {
+            WorkflowGroup g = this.Groups[i];
+            double x0 = g.X;
+            double y0 = g.Y;
+            double x1 = g.X + g.Width;
+            double y1 = g.Y + g.Height;
+            if (!hasAny) { minX = x0; minY = y0; maxX = x1; maxY = y1; hasAny = true; }
+            else {
+                if (x0 < minX) { minX = x0; }
+                if (y0 < minY) { minY = y0; }
+                if (x1 > maxX) { maxX = x1; }
+                if (y1 > maxY) { maxY = y1; }
+            }
+        }
+        double contentW = maxX - minX;
+        double contentH = maxY - minY;
+        if (contentW < 1.0) { contentW = 1.0; }
+        if (contentH < 1.0) { contentH = 1.0; }
+        double availW = viewW - padding * 2.0;
+        double availH = viewH - padding * 2.0;
+        if (availW < 40.0) { availW = 40.0; }
+        if (availH < 40.0) { availH = 40.0; }
+        double zx = availW / contentW;
+        double zy = availH / contentH;
+        double z = zx < zy ? zx : zy;
+        if (z > 1.0) { z = 1.0; }
+        z = WorkflowViewport.ClampZoom(z);
+        double vx = (viewW - contentW * z) * 0.5 - minX * z;
+        double vy = (viewH - contentH * z) * 0.5 - minY * z;
+        return new WorkflowViewport(vx, vy, z);
+    }
+
+    public WorkflowGraph Clone() {
+        WorkflowGraph copy = new WorkflowGraph(this.Name);
+        copy.Version = this.Version;
+        copy.Description = this.Description;
+        copy.Viewport = this.Viewport != null ? this.Viewport.Clone() : new WorkflowViewport();
+        copy.idSeq = this.idSeq;
+        for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+            copy.Nodes.Add(this.Nodes[i].Clone());
+        }
+        for (int i = 0; i < this.Edges.Count; i = i + 1) {
+            copy.Edges.Add(this.Edges[i].Clone());
+        }
+        for (int i = 0; i < this.Groups.Count; i = i + 1) {
+            copy.Groups.Add(this.Groups[i].Clone());
+        }
+        return copy;
+    }
+}

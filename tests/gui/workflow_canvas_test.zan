@@ -1,0 +1,160 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using Gui;
+using Gui.Component.Workflow;
+
+// Zan.Gui.Workflow 桌面原生无限画布与 ZanWorkflowGraph v1 IR 无窗口回归测试：
+// 1. 端口类型兼容性（同型 & any 通配符、异型拒绝）；
+// 2. AddEdgeSafe：防自环、防 DAG 成环、单输入端自动替换旧入边；
+// 3. WorkflowViewport.ZoomAtPoint：指针锚点缩放保持指针下世界坐标不变；
+// 4. Kahn 拓扑分层 TopologicalLayers 与 AutoLayoutDag / ComputeFitViewport；
+// 5. ZanWorkflowGraph v1 JSON IR 往返编解码（含与 AdminUI 互通字段与悬空边清理）；
+// 6. WorkflowCanvas 撤销/重做、选择/删除/复制、默认中文与 Lang.Set("en") 切换；
+// 7. workflow / workflow::node / workflow::grid / workflow::minimap 皮肤令牌解析及无窗口绘制。
+class Program {
+    static int fails;
+
+    static void True(string what, bool ok) {
+        if (ok) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what);
+    }
+
+    static void EqInt(string what, int got, int want) {
+        if (got == want) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what + ": got " + Convert.ToString(got) + " want " + Convert.ToString(want));
+    }
+
+    static void Near(string what, double got, double want, double eps) {
+        double d = got - want;
+        if (d < 0.0) { d = 0.0 - d; }
+        if (d <= eps) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what + ": got " + Convert.ToString(got) + " want " + Convert.ToString(want));
+    }
+
+    static void Main() {
+        fails = 0;
+
+        // 1. 默认中文 + en 切换
+        Lang.Set("");
+        True("default zh port label", WorkflowLang.PortTypeLabel("video") == "视频");
+        Lang.Set("en");
+        True("en port label", WorkflowLang.PortTypeLabel("video") == "Video");
+        Lang.Set("");
+
+        // 2. 端口类型兼容矩阵
+        True("same type connects", WorkflowPort.CanConnect("video", "video"));
+        True("any output connects", WorkflowPort.CanConnect("any", "audio"));
+        True("any input connects", WorkflowPort.CanConnect("text", "any"));
+        True("mismatch rejected", !WorkflowPort.CanConnect("video", "text"));
+
+        // 3. AddEdgeSafe 防成环 & 单输入替换
+        WorkflowGraph g = new WorkflowGraph("Unit");
+        WorkflowNode nA = new WorkflowNode("a", "src", "trigger", "A", 0.0, 0.0)
+            .AddInput("in", "In", "text")
+            .AddOutput("out", "Out", "text");
+        WorkflowNode nB = new WorkflowNode("b", "mid", "ai", "B", 300.0, 0.0)
+            .AddInput("in", "In", "text")
+            .AddOutput("out", "Out", "text");
+        WorkflowNode nC = new WorkflowNode("c", "end", "action", "C", 600.0, 0.0)
+            .AddInput("in", "In", "text")
+            .AddOutput("out", "Out", "video");
+        g.AddNode(nA);
+        g.AddNode(nB);
+        g.AddNode(nC);
+
+        string err = "";
+        True("self loop rejected", g.AddEdgeSafe("a", "out", "a", "in", out err) == null);
+        True("a->b ok", g.AddEdgeSafe("a", "out", "b", "in", out err) != null);
+        True("b->c ok", g.AddEdgeSafe("b", "out", "c", "in", out err) != null);
+        True("type mismatch c.video -> a.text rejected", g.AddEdgeSafe("c", "out", "a", "in", out err) == null);
+        True("cycle b->a rejected", g.AddEdgeSafe("b", "out", "a", "in", out err) == null);
+
+        // 单输入端口替换：再加一个 D -> B.in，应替换原有 A -> B.in
+        WorkflowNode nD = new WorkflowNode("d", "src", "trigger", "D", 0.0, 200.0)
+            .AddOutput("out", "Out", "text");
+        g.AddNode(nD);
+        True("d->b replaces a->b", g.AddEdgeSafe("d", "out", "b", "in", out err) != null);
+        EqInt("edge count after single-input replace", g.Edges.Count, 2);
+
+        // 4. 指针锚点缩放世界坐标不变量
+        WorkflowViewport vp = new WorkflowViewport(120.0, 80.0, 1.0);
+        double wxBefore = vp.ScreenToWorldX(420.0);
+        double wyBefore = vp.ScreenToWorldY(260.0);
+        vp.ZoomAtPoint(420.0, 260.0, 1.65);
+        Near("zoom anchor world X invariant", vp.ScreenToWorldX(420.0), wxBefore, 1e-6);
+        Near("zoom anchor world Y invariant", vp.ScreenToWorldY(260.0), wyBefore, 1e-6);
+        Near("zoom clamped min", WorkflowViewport.ClampZoom(0.01), WorkflowViewport.MinZoom, 1e-9);
+        Near("zoom clamped max", WorkflowViewport.ClampZoom(99.0), WorkflowViewport.MaxZoom, 1e-9);
+
+        // 5. 预置场景 + 拓扑分层 + 自动排版 + JSON IR 往返
+        WorkflowGraph video = WorkflowPresets.CreateAiVideoPreset();
+        EqInt("ai-video preset nodes", video.Nodes.Count, 5);
+        EqInt("ai-video preset edges", video.Edges.Count, 5);
+        List<List<string>> layers = video.TopologicalLayers();
+        EqInt("ai-video topo layers", layers.Count, 4);
+        EqInt("ai-video layer 0 count", layers[0].Count, 1);
+        EqInt("ai-video layer 1 parallel count", layers[1].Count, 2);
+
+        video.AutoLayoutDag(40.0, 40.0, 96.0, 40.0);
+        string irJson = video.ToJson();
+        WorkflowGraph roundTrip = WorkflowGraph.FromJson(irJson);
+        EqInt("roundtrip version", roundTrip.Version, 1);
+        EqInt("roundtrip nodes", roundTrip.Nodes.Count, 5);
+        EqInt("roundtrip edges", roundTrip.Edges.Count, 5);
+        EqInt("roundtrip groups", roundTrip.Groups.Count, 1);
+        WorkflowNode mixNode = roundTrip.FindNode("n_mix");
+        True("roundtrip params preserved",
+            mixNode != null && mixNode.Params["ratio"] == "9:16");
+
+        // 悬空边自动清理
+        string danglingJson = "{\"version\":1,\"name\":\"Test\",\"nodes\":[{\"id\":\"n1\",\"kind\":\"k\",\"category\":\"ai\",\"title\":\"N1\",\"x\":0,\"y\":0,\"inputs\":[],\"outputs\":[]}],\"edges\":[{\"id\":\"e1\",\"fromNode\":\"n1\",\"fromPort\":\"o\",\"toNode\":\"missing\",\"toPort\":\"i\",\"dataType\":\"text\"}]}";
+        WorkflowGraph cleaned = WorkflowGraph.FromJson(danglingJson);
+        EqInt("dangling edge dropped", cleaned.Edges.Count, 0);
+
+        // 6. WorkflowCanvas 控制态：选择/复制/删除/撤销/重做 + 皮肤样式 & 无窗口渲染
+        App app = new App("workflow-canvas-regression", 960, 600);
+        app.BeginFrame();
+
+        WorkflowCanvas canvas = new WorkflowCanvas();
+        canvas.SetGraph(WorkflowPresets.CreateAiAgentPreset());
+        canvas.Arrange(0, 0, 960, 600);
+        canvas.FitToView();
+        EqInt("agent nodes initially", canvas.Graph().Nodes.Count, 4);
+
+        canvas.SelectNode("a_llm");
+        True("selected node id", canvas.SelectedNodeId() == "a_llm");
+        WorkflowNode dup = canvas.DuplicateSelected();
+        True("duplicate created", dup != null);
+        EqInt("nodes after duplicate", canvas.Graph().Nodes.Count, 5);
+        True("can undo after duplicate", canvas.CanUndo());
+        True("undo succeeds", canvas.Undo());
+        EqInt("nodes after undo", canvas.Graph().Nodes.Count, 4);
+        True("redo succeeds", canvas.Redo());
+        EqInt("nodes after redo", canvas.Graph().Nodes.Count, 5);
+        if (dup != null) {
+            canvas.SelectNode(dup.Id);
+            True("delete selection succeeds", canvas.DeleteSelection());
+        }
+        EqInt("nodes after delete", canvas.Graph().Nodes.Count, 4);
+
+        // 皮肤令牌解析 + 无窗口 OnPaint 不崩溃
+        int wfBg = Style.Full(app, "workflow", "", "", Style.SNormal()).BgOr(0);
+        int nodeBg = Style.Part(app, "workflow", "node", "", "", "", Style.SNormal()).BgOr(0);
+        int selBorder = Style.Part(app, "workflow", "node", "selected", "", "", Style.SNormal()).BorderOr(0);
+        True("workflow bg resolved from skin", wfBg != 0);
+        True("workflow::node bg resolved from skin", nodeBg != 0);
+        True("workflow::node.selected border resolved from skin", selBorder != 0);
+
+        canvas.OnPaint(app);
+
+        if (fails == 0) {
+            Console.WriteLine("PASS workflow_canvas_test");
+        } else {
+            Console.WriteLine("FAILS=" + Convert.ToString(fails));
+        }
+    }
+}
