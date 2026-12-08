@@ -22,6 +22,11 @@ public class Renderer3D {
     MeshBatch batch;
     Mat4 scratch;
     Mat4 frameVp;
+    Mat4 taaUnjitteredVp;
+    Mat4 taaInvCurrVp;
+    Mat4 taaPrevVp;
+    int taaFrameIndex;
+    bool taaHasPrevVp;
     Mat4 shadowView;
     Mat4 shadowProj;
     Mat4 shadowVp;
@@ -75,6 +80,15 @@ public class Renderer3D {
     public float CsmLambda;
     // 是否启用深度预通道（Z-Prepass，硬件 Early-Z 消除复杂 PBR/多光场景片元过绘）；缺省 false。
     public bool EnableDepthPrePass;
+    // 是否启用 TAA 时域抗锯齿（Halton(2,3) 亚像素抖动 + 深度膨胀重投影 + YCoCg 方差裁剪）；缺省 false。
+    public bool EnableTaa;
+    public float TaaBlendAlpha;
+    // 是否启用屏幕空间反射（SSR：IGN 抖动光线步进 + 5 次二分精化 + 菲涅尔衰减）；缺省 false。
+    public bool EnableSsr;
+    public float SsrStrength;
+    public float SsrMaxDistance;
+    public float SsrThickness;
+    public float SsrFresnelF0;
     // 静态阴影贴图缓存：开启后复用已生成的 ShadowMap 跳过每帧 Pass 1，光源或场景变动时调用 InvalidateShadowCache()。
     public bool CacheStaticShadows;
     // ShadowMap 分辨率（256..4096，默认 1024）。
@@ -133,6 +147,11 @@ public class Renderer3D {
         this.batch = MeshBatch.Create(capacity < MinBatchInstances ? MinBatchInstances : capacity);
         this.scratch = new Mat4();
         this.frameVp = new Mat4();
+        this.taaUnjitteredVp = new Mat4();
+        this.taaInvCurrVp = new Mat4();
+        this.taaPrevVp = new Mat4();
+        this.taaFrameIndex = 0;
+        this.taaHasPrevVp = false;
         this.shadowView = new Mat4();
         this.shadowProj = Mat4.Identity();
         this.shadowVp = new Mat4();
@@ -147,6 +166,13 @@ public class Renderer3D {
         this.CsmMaxDistance = 120.0f;
         this.CsmLambda = 0.65f;
         this.EnableDepthPrePass = false;
+        this.EnableTaa = false;
+        this.TaaBlendAlpha = 0.88f;
+        this.EnableSsr = false;
+        this.SsrStrength = 0.55f;
+        this.SsrMaxDistance = 24.0f;
+        this.SsrThickness = 0.6f;
+        this.SsrFresnelF0 = 0.12f;
         this.CacheStaticShadows = false;
         this.MaxDynamicLights = 512;
         this.lightAmbient = new float[3];
@@ -238,6 +264,12 @@ public class Renderer3D {
         this.shadowCacheValid = false;
         this.cachedShadowSize = 0;
         GameGpuRenderer.ShadowClear();
+    }
+
+    public void ResetTaaHistory() {
+        this.taaHasPrevVp = false;
+        this.taaFrameIndex = 0;
+        GameGpuTaa.ResetHistory();
     }
 
     // 异步提交 3D 帧到统一独立渲染线程（与 2D 共享同一 GL 上下文、零同步停顿）；未启用渲染线程时原地执行。
@@ -572,12 +604,20 @@ public class Renderer3D {
         }
 
         // O(1) 检查本帧是否需要高级多 Pass（Build 期间已汇总标志，免 2 万项全量扫描）。
-        bool needMultiPass = this.EnableShadows || this.EnableDepthPrePass || this.EnableFog || this.EnableHeightFog
+        bool needMultiPass = this.EnableShadows || this.EnableDepthPrePass || this.EnableTaa || this.EnableSsr
+            || this.EnableFog || this.EnableHeightFog
             || this.EnableHemisphereAmbient || this.EnableClipPlane
             || pointLightCount > 0 || spotLightCount > 0
             || plan.HasAnyMultiPassOrSpecial();
 
-        Mat4 vp = plan.Camera.ViewProjectionInto(this.frameVp);
+        Mat4 vp;
+        if (this.EnableTaa) {
+            plan.Camera.ViewProjectionInto(this.taaUnjitteredVp);
+            vp = plan.Camera.ViewProjectionJitteredInto(this.frameVp, this.taaFrameIndex, canvas.Width(), canvas.Height());
+            this.taaFrameIndex = this.taaFrameIndex + 1;
+        } else {
+            vp = plan.Camera.ViewProjectionInto(this.frameVp);
+        }
         if (!needMultiPass) {
             int cap = this.batch.Capacity();
             if (cap <= 0) { cap = 1; }
@@ -781,6 +821,19 @@ public class Renderer3D {
         canvas.SetHemisphereAmbient3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
         canvas.SetPointLights3D(null, null);
         canvas.SetSpotLights3D(null, null, null);
+        if (drawn > 0 && this.EnableSsr && this.SsrStrength > 0.001f) {
+            canvas.ScreenReflections3D(plan.Camera, this.SsrStrength, this.SsrMaxDistance, this.SsrThickness, this.SsrFresnelF0);
+        }
+        if (drawn > 0 && this.EnableTaa) {
+            if (!this.taaHasPrevVp) {
+                RenderTransform.Copy(this.taaPrevVp, this.taaUnjitteredVp);
+            }
+            if (Mat4.InvertInto(this.taaInvCurrVp, this.taaUnjitteredVp)) {
+                canvas.TaaResolve3D(this.taaInvCurrVp, this.taaPrevVp, this.TaaBlendAlpha, 1.0f);
+                RenderTransform.Copy(this.taaPrevVp, this.taaUnjitteredVp);
+                this.taaHasPrevVp = true;
+            }
+        }
         if (drawn > 0 && this.PostProcess != null && this.PostProcess.HasGpuPassEffect()) {
             canvas.PostProcess3D(this.PostProcess);
         }
