@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Net.Http;
 using System.Net.Http.Client;
@@ -6,20 +8,74 @@ using System.Net.Http.Client;
 namespace Cloud.Oss;
 
 /// <summary>对象存储客户端基类。统一 put / get / head / delete / 流式落盘 /
-/// 凭证体检；协议差异（主机、路径、签名与必需头）由子类覆写。
+/// 流式分块上传 / 凭证体检；协议差异（主机、路径、签名与必需头）由子类覆写。
 ///
-/// 用法：OssConfig → OssClient.Create(cfg) → Put/Get/Head/Delete/GetToFile。
-/// 每个操作自带鉴权，不依赖调用方拼 URL。</summary>
-public class OssClient {
+/// 用法：OssConfig → OssClient.Create(cfg) → Put/PutFromFile/Get/Head/Delete/GetToFile；
+/// 长寿命实例内置线程安全 HttpClient 空闲连接池复用 TLS 会话，收尾调 Dispose/Close 释放。</summary>
+public class OssClient : IDisposable {
     /// <summary>连接参数。</summary>
     public OssConfig config;
+    private object clientPoolLock;
+    private Queue<HttpClient> idleClients;
+    private bool disposed;
+    private const int MaxIdleClients = 4;
 
     public OssClient(OssConfig cfg) {
         this.config = cfg != null ? cfg : new OssConfig();
+        this.clientPoolLock = new object();
+        this.idleClients = new Queue<HttpClient>();
+        this.disposed = false;
         // 端点只在 config 上给了 URL 时才需要解析；自己解析一次，调用方
         // 不必记得调 Parse()。
         if (this.config.endpointHost == null || this.config.endpointHost.Length == 0) {
             this.config.Parse();
+        }
+    }
+
+    /// <summary>关闭并释放连接池内所有空闲 HTTP 客户端。</summary>
+    public void Close() {
+        List<HttpClient> toClose = new List<HttpClient>();
+        lock (this.clientPoolLock) {
+            this.disposed = true;
+            while (this.idleClients.Count() > 0) {
+                toClose.Add(this.idleClients.Dequeue());
+            }
+        }
+        for (int i = 0; i < toClose.Count; i = i + 1) {
+            toClose[i].Dispose();
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+
+    private HttpClient AcquireClient() {
+        lock (this.clientPoolLock) {
+            if (!this.disposed && this.idleClients.Count() > 0) {
+                return this.idleClients.Dequeue();
+            }
+        }
+        return this.NewClient();
+    }
+
+    private void ReleaseClient(HttpClient http) {
+        if (http == null) { return; }
+        http.RemoveHeader("Authorization");
+        http.RemoveHeader("Date");
+        http.RemoveHeader("Content-Type");
+        http.RemoveHeader("x-amz-date");
+        http.RemoveHeader("x-amz-content-sha256");
+        http.RemoveHeader("x-oss-security-token");
+        bool keep = false;
+        lock (this.clientPoolLock) {
+            if (!this.disposed && this.idleClients.Count() < MaxIdleClients) {
+                this.idleClients.Enqueue(http);
+                keep = true;
+            }
+        }
+        if (!keep) {
+            http.Dispose();
         }
     }
 
@@ -200,17 +256,80 @@ public class OssClient {
         if (key == null || key.Length == 0) { r.error = "对象键为空"; return r; }
         if (body == null) { body = new byte[0]; }
         string ct = contentType == null || contentType.Length == 0 ? "application/octet-stream" : contentType;
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { r.error = "端点配置无效"; return r; }
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
             this.SignRequest(http, "PUT", objKey, ct, body, now);
             http.SetHeader("Content-Type", ct);
             HttpResponse resp = await http.SendBytesAsync("PUT", this.RequestPath(objKey), body, body.Length);
+            healthy = resp != null;
             try { return OssResult.Of(resp); } finally { if (resp != null) { resp.Dispose(); } }
         } finally {
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
+        }
+    }
+
+    /// <summary>流式上传本地文件：&lt;=8 MiB 直传 Put，更大文件按 8 MiB 分块走 MultipartUpload，避免整文件常驻内存。</summary>
+    public async OssResult PutFromFile(string key, string localPath, string contentType) {
+        if (key == null || key.Length == 0) { return OssResult.Fail("对象键为空"); }
+        if (localPath == null || localPath.Length == 0 || !File.Exists(localPath)) {
+            return OssResult.Fail("本地文件不存在");
+        }
+        long fileLen = File.GetSize64(localPath);
+        if (fileLen < 0) { return OssResult.Fail("无法获取本地文件大小"); }
+        string ct = contentType == null || contentType.Length == 0 ? "application/octet-stream" : contentType;
+        int partBytes = 8 * 1024 * 1024;
+        if (fileLen <= (long)partBytes) {
+            byte[] data = fileLen == 0 ? new byte[0] : File.ReadAllBytes(localPath);
+            if (fileLen > 0 && (data == null || (long)data.Length != fileLen)) {
+                return OssResult.Fail("读取本地文件失败");
+            }
+            return await this.Put(key, data, ct);
+        }
+        OssMultipartResult init = await this.InitiateMultipartUpload(key, ct);
+        if (!init.ok || init.uploadId == null || init.uploadId.Length == 0) {
+            return OssResult.Fail(init.error != null && init.error.Length > 0 ? init.error : "初始化分块上传失败");
+        }
+        string uploadId = init.uploadId;
+        List<OssUploadPart> parts = new List<OssUploadPart>();
+        FileStream fs = null;
+        try {
+            fs = FileStream.OpenRead(localPath);
+            byte[] buf = new byte[partBytes];
+            long remaining = fileLen;
+            int partNum = 1;
+            while (remaining > 0) {
+                int want = remaining > (long)partBytes ? partBytes : (int)remaining;
+                int got = 0;
+                while (got < want) {
+                    int n = fs.ReadInto((nint)buf + (nint)got, want - got);
+                    if (n <= 0) { break; }
+                    got = got + n;
+                }
+                if (got <= 0) {
+                    await this.AbortMultipartUpload(key, uploadId);
+                    return OssResult.Fail("上传中途读取本地文件失败");
+                }
+                byte[] chunk = got == partBytes ? buf : new byte[got];
+                if (got != partBytes) { NativeMemory.Copy((nint)chunk, (nint)buf, got); }
+                OssResult pr = await this.UploadPart(key, uploadId, partNum, chunk);
+                if (!pr.ok) {
+                    await this.AbortMultipartUpload(key, uploadId);
+                    return pr;
+                }
+                parts.Add(new OssUploadPart(partNum, pr.etag));
+                remaining = remaining - (long)got;
+                partNum = partNum + 1;
+            }
+            return await this.CompleteMultipartUpload(key, uploadId, parts);
+        } catch (Exception ex) {
+            try { await this.AbortMultipartUpload(key, uploadId); } catch (Exception _ab) { }
+            return OssResult.Fail(ex.Message != null ? ex.Message : "流式上传失败");
+        } finally {
+            if (fs != null) { fs.Close(); }
         }
     }
 
@@ -218,16 +337,18 @@ public class OssClient {
     public async OssResult Get(string key) {
         OssResult r = new OssResult();
         if (key == null || key.Length == 0) { r.error = "对象键为空"; return r; }
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { r.error = "端点配置无效"; return r; }
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
             this.SignRequest(http, "GET", objKey, "", null, now);
             HttpResponse resp = await http.SendBytesAsync("GET", this.RequestPath(objKey), new byte[0], 0);
+            healthy = resp != null;
             try { return OssResult.Of(resp); } finally { if (resp != null) { resp.Dispose(); } }
         } finally {
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
         }
     }
 
@@ -235,16 +356,18 @@ public class OssClient {
     public async OssResult Head(string key) {
         OssResult r = new OssResult();
         if (key == null || key.Length == 0) { r.error = "对象键为空"; return r; }
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { r.error = "端点配置无效"; return r; }
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
             this.SignRequest(http, "HEAD", objKey, "", null, now);
             HttpResponse resp = await http.SendBytesAsync("HEAD", this.RequestPath(objKey), new byte[0], 0);
+            healthy = resp != null;
             try { return OssResult.Of(resp); } finally { if (resp != null) { resp.Dispose(); } }
         } finally {
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
         }
     }
 
@@ -252,20 +375,22 @@ public class OssClient {
     public async OssResult Delete(string key) {
         OssResult r = new OssResult();
         if (key == null || key.Length == 0) { r.error = "对象键为空"; return r; }
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { r.error = "端点配置无效"; return r; }
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
             this.SignRequest(http, "DELETE", objKey, "", null, now);
             HttpResponse resp = await http.SendBytesAsync("DELETE", this.RequestPath(objKey), new byte[0], 0);
+            healthy = resp != null;
             try { return OssResult.Of(resp); } finally { if (resp != null) { resp.Dispose(); } }
         } finally {
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
         }
     }
 
-    /// <summary>流式下载到本地文件。先 HEAD 校验状态——直接落盘会把 404 的
+    /// <summary>流式下载到本地文件（支持 0 字节对象与 &gt;2 GiB 大文件）。先 HEAD 校验状态——直接落盘会把 404 的
     /// 错误正文当素材存下来，事后只表现为"图片坏了"。</summary>
     public async OssResult GetToFile(string key, string localPath) {
         if (localPath == null || localPath.Length == 0) { return OssResult.Fail("本地路径为空"); }
@@ -273,21 +398,21 @@ public class OssClient {
         if (!head.ok) { return head; }
         HttpClient http = this.NewClient();
         if (http == null) { return OssResult.Fail("端点配置无效"); }
-        int got = 0;
+        long got = 0;
         string lastErr = "";
         string progress = localPath + ".progress";
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
             this.SignRequest(http, "GET", objKey, "", null, now);
-            got = await http.DownloadRangeToFileAsync(this.RequestPath(objKey), localPath, progress);
-            if (got <= 0) {
+            got = await http.DownloadBinaryToFileAsync(this.RequestPath(objKey), localPath, progress);
+            if (got < 0) {
                 lastErr = http.LastDownloadError();
             }
         } finally {
             http.Dispose();
         }
-        if (got <= 0) {
+        if (got < 0) {
             return OssResult.Fail((lastErr != null && lastErr.Length > 0) ? lastErr : "下载失败（未取得内容）");
         }
         try { File.Delete(progress); } catch (Exception) { }
@@ -315,10 +440,11 @@ public class OssClient {
         OssMultipartResult r = new OssMultipartResult();
         if (key == null || key.Length == 0) { r.error = "对象键为空"; return r; }
         string ct = contentType == null || contentType.Length == 0 ? "application/octet-stream" : contentType;
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { r.error = "端点配置无效"; return r; }
         HttpResponse resp = null;
         OssResult res = null;
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
@@ -327,10 +453,11 @@ public class OssClient {
             this.SignRequestWithQuery(http, "POST", objKey, q, ct, null, now);
             http.SetHeader("Content-Type", ct);
             resp = await http.SendBytesAsync("POST", this.RequestPath(objKey) + "?uploads", new byte[0], 0);
+            healthy = resp != null;
             res = OssResult.Of(resp);
         } finally {
             if (resp != null) { resp.Dispose(); }
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
         }
         r.ok = res.ok;
         r.statusCode = res.statusCode;
@@ -353,8 +480,9 @@ public class OssClient {
         if (key == null || key.Length == 0) { r.error = "对象键为空"; return r; }
         if (uploadId == null || uploadId.Length == 0) { r.error = "UploadId为空"; return r; }
         if (partBody == null) { partBody = new byte[0]; }
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { r.error = "端点配置无效"; return r; }
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
@@ -366,9 +494,10 @@ public class OssClient {
             http.SetHeader("Content-Type", ct);
             string url = this.RequestPath(objKey) + "?partNumber=" + Convert.ToString(partNumber) + "&uploadId=" + OssSigner.Rfc3986(uploadId);
             HttpResponse resp = await http.SendBytesAsync("PUT", url, partBody, partBody.Length);
+            healthy = resp != null;
             try { return OssResult.Of(resp); } finally { if (resp != null) { resp.Dispose(); } }
         } finally {
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
         }
     }
 
@@ -394,8 +523,9 @@ public class OssClient {
         string xml = sb.ToString();
         byte[] body = xml.ToBytes();
 
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { r.error = "端点配置无效"; return r; }
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
@@ -406,9 +536,10 @@ public class OssClient {
             http.SetHeader("Content-Type", ct);
             string url = this.RequestPath(objKey) + "?uploadId=" + OssSigner.Rfc3986(uploadId);
             HttpResponse resp = await http.SendBytesAsync("POST", url, body, body.Length);
+            healthy = resp != null;
             try { return OssResult.Of(resp); } finally { if (resp != null) { resp.Dispose(); } }
         } finally {
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
         }
     }
 
@@ -417,8 +548,9 @@ public class OssClient {
         OssResult r = new OssResult();
         if (key == null || key.Length == 0) { r.error = "对象键为空"; return r; }
         if (uploadId == null || uploadId.Length == 0) { r.error = "UploadId为空"; return r; }
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { r.error = "端点配置无效"; return r; }
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             string objKey = this.config.ObjectKey(key);
@@ -427,9 +559,10 @@ public class OssClient {
             this.SignRequestWithQuery(http, "DELETE", objKey, q, "", null, now);
             string url = this.RequestPath(objKey) + "?uploadId=" + OssSigner.Rfc3986(uploadId);
             HttpResponse resp = await http.SendBytesAsync("DELETE", url, new byte[0], 0);
+            healthy = resp != null;
             try { return OssResult.Of(resp); } finally { if (resp != null) { resp.Dispose(); } }
         } finally {
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
         }
     }
 
@@ -439,20 +572,22 @@ public class OssClient {
             || this.config.secretKey == null || this.config.secretKey.Length == 0) {
             return "访问凭证未配置";
         }
-        HttpClient http = this.NewClient();
+        HttpClient http = this.AcquireClient();
         if (http == null) { return "端点配置无效"; }
         HttpResponse resp = null;
         int statusCode = 0;
+        bool healthy = false;
         try {
             long now = DateTime.UtcNow().ToUnixSeconds();
             this.SignRequest(http, "GET", "", "", null, now);
             resp = await http.SendAsync("GET", this.BucketRequestPath(), "");
             if (resp != null) {
                 statusCode = resp.statusCode;
+                healthy = true;
             }
         } finally {
             if (resp != null) { resp.Dispose(); }
-            http.Dispose();
+            if (healthy) { this.ReleaseClient(http); } else { http.Dispose(); }
         }
         if (resp == null) {
             return "请求失败（无响应）";
