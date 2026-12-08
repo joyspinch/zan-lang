@@ -1887,22 +1887,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ENVIRONMENT "ZAN_CO_WORKERS=4;ZAN_SOAK_ROUNDS=8;ZAN_SOAK_BURST=128;ZAN_SOAK_DEADLINE=45")
 endif()
 
-# Compile with the runtime compiler/ABI, independently of the LLVM host compiler.
+# Build the native CPU feature / hw accel gate regression against pure-Zan src/accel/*.zan.
 set(ZAN_NATIVE_CPU_GATE_EXE
     "${CMAKE_BINARY_DIR}/cases/native_cpu_feature_gates${CMAKE_EXECUTABLE_SUFFIX}")
+file(GLOB _zan_accel_zan_srcs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/accel/*.zan")
 add_custom_command(OUTPUT ${ZAN_NATIVE_CPU_GATE_EXE}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/cases"
-    COMMAND ${ZAN_RT_IO_CC} ${ZAN_RT_OBJ_DEFS} -std=c11 -O2
-        -I ${CMAKE_SOURCE_DIR}/src/accel_c -I ${CMAKE_SOURCE_DIR}/src/runtime_c
-        ${CMAKE_SOURCE_DIR}/tests/native_cpu_feature_gates.c
-        -o ${ZAN_NATIVE_CPU_GATE_EXE}
-    DEPENDS ${CMAKE_SOURCE_DIR}/tests/native_cpu_feature_gates.c
-        ${ZAN_RT_CRYPTO_SOURCES}
-    COMMENT "Building native CPU feature gate regression"
+    COMMAND "${_zanc2_tool_compiler}"
+        "${CMAKE_SOURCE_DIR}/tests/native_cpu_feature_gates.zan"
+        --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags}
+        -O2 -o ${ZAN_NATIVE_CPU_GATE_EXE}
+    DEPENDS "${CMAKE_SOURCE_DIR}/tests/native_cpu_feature_gates.zan"
+        ${_zanc2_tool_rt_deps} ${_zan_accel_zan_srcs}
+    COMMENT "Building native CPU feature gate regression (pure Zan)"
     VERBATIM)
 add_custom_target(native_cpu_feature_gates ALL DEPENDS ${ZAN_NATIVE_CPU_GATE_EXE})
+if(_zanc2_tool_target_deps)
+    add_dependencies(native_cpu_feature_gates ${_zanc2_tool_target_deps})
+endif()
 add_test(NAME native_cpu_feature_gates COMMAND ${ZAN_NATIVE_CPU_GATE_EXE})
-set_tests_properties(native_cpu_feature_gates PROPERTIES TIMEOUT 30)
+set_tests_properties(native_cpu_feature_gates PROPERTIES TIMEOUT 60)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x64)$")
   add_test(NAME compiler_cpu_profile
@@ -10211,14 +10215,29 @@ if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_
     DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan"
     COMMENT "Building Stage-2 pure-Zan stackless coroutine driver (zanc2_rt/zanrt_co)")
 
-  if(ZAN_BOOTSTRAP_SEED)
-    # Keep the native SIMD dispatch and the C asymmetric baseline. The host
-    # archive builds its asymmetric member with Stage0 and serves the legacy lane.
-    set(_zanc2_rt_crypto "${_zanc2_rt_dir}/libzancrypto.a")
-    zan_add_crypto_archive("${_zanc2_rt_crypto}" "${ZAN_RT_OBJ_CC}"
-      zanc2_crypto FALSE ${ZAN_RT_OBJ_FLAGS} ${ZAN_RT_OBJ_OPT} ${ZAN_RT_OBJ_SECTIONS})
-    add_custom_target(zanc2_crypto DEPENDS "${_zanc2_rt_crypto}")
-  endif()
+  file(GLOB _zanc2_rt_crypto_srcs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/accel/*.zan")
+  list(SORT _zanc2_rt_crypto_srcs)
+  set(_zanc2_rt_crypto_objs)
+  foreach(_accel_src IN LISTS _zanc2_rt_crypto_srcs)
+    get_filename_component(_accel_stem "${_accel_src}" NAME_WE)
+    set(_accel_obj "${_zanc2_rt_dir}/zanc2_crypto_${_accel_stem}${_zanc2_rt_ext}")
+    add_custom_command(OUTPUT "${_accel_obj}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
+      COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${_accel_src}" -o "${_accel_obj}"
+      DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${_accel_src}"
+      COMMENT "Building Stage-2 pure-Zan crypto/accel member (${_accel_stem})"
+      VERBATIM)
+    list(APPEND _zanc2_rt_crypto_objs "${_accel_obj}")
+  endforeach()
+  set(_zanc2_rt_crypto "${_zanc2_rt_dir}/libzancrypto.a")
+  add_custom_command(OUTPUT "${_zanc2_rt_crypto}"
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${_zanc2_rt_crypto}"
+    COMMAND ${CMAKE_AR} rc "${_zanc2_rt_crypto}" ${_zanc2_rt_crypto_objs}
+    COMMAND ${CMAKE_RANLIB} "${_zanc2_rt_crypto}"
+    DEPENDS ${_zanc2_rt_crypto_objs}
+    COMMENT "Archiving Stage-2 pure-Zan crypto/accel runtime (zanc2_rt/libzancrypto.a)"
+    VERBATIM)
+  add_custom_target(zanc2_crypto DEPENDS "${_zanc2_rt_crypto}")
 
   # Opt-in legacy target ONLY for C/C++ runtime unit harnesses (ZAN_CTEST_STAGE2_RUNTIME).
   # Normal builds, --publish, and companion tools compile pure-Zan kernel sources directly

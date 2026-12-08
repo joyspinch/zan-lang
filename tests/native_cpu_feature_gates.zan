@@ -1,0 +1,145 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+
+class NativeCpuFeatureGates {
+    [DllImport("crt", EntryPoint = "zan_hw_cpu_features")]
+    static extern uint HwCpuFeatures();
+
+    [DllImport("crt", EntryPoint = "zan_cpu_feature")]
+    static extern int CpuFeature(int id);
+
+    [DllImport("crt", EntryPoint = "zan_hw_kat_state")]
+    static extern int HwKatState(int id);
+
+    [DllImport("crt", EntryPoint = "zan_hw_pixel_swap_rb")]
+    static extern void HwPixelSwapRb(nint dst, nint src, long count);
+
+    [DllImport("crt", EntryPoint = "zan_hw_ffi_crc32_update")]
+    static extern long HwFfiCrc32Update(long crc, nint p, long len);
+
+    [DllImport("crt", EntryPoint = "zan_hw_ffi_crc32c_update")]
+    static extern long HwFfiCrc32cUpdate(long crc, nint p, long len);
+
+    [DllImport("crt", EntryPoint = "zan_hw_ffi_crc32c")]
+    static extern long HwFfiCrc32c(nint p, long len);
+
+    static int TestFeaturePredicates() {
+        uint mask = HwCpuFeatures();
+        int i = 1;
+        while (i <= 17) {
+            int f = CpuFeature(i);
+            if (f != 0 && f != 1) { return 1; }
+            i = i + 1;
+        }
+        if (CpuFeature(0) != 0 || CpuFeature(99) != 0) { return 2; }
+        // Consistency check: zero mask implies all individual feature flags are 0.
+        if (mask == 0U) {
+            i = 1;
+            while (i <= 17) {
+                if (CpuFeature(i) != 0) { return 3; }
+                i = i + 1;
+            }
+        }
+        // Check KAT states stay in documented {-1, 0, 1} contract.
+        int[] katIds = new int[] { 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+        for (int k = 0; k < katIds.Length; k = k + 1) {
+            int st = HwKatState(katIds[k]);
+            if (st < -1 || st > 1) { return 4; }
+        }
+        if (HwKatState(99) != -1) { return 5; }
+        return 0;
+    }
+
+    static int TestPixelFallbackAndSwap() {
+        nint srcBuf = NativeMemory.Alloc(11L * 4L);
+        nint dstBuf = NativeMemory.Alloc(11L * 4L);
+        Span<uint> src = new Span<uint>(srcBuf, 11);
+        Span<uint> dst = new Span<uint>(dstBuf, 11);
+        for (int i = 0; i < 11; i = i + 1) {
+            uint v = 0x80402010U + (uint)i * 0x01020304U;
+            src[i] = v;
+            dst[i] = 0xDEADBEEFU;
+        }
+        HwPixelSwapRb(dstBuf, srcBuf, 11L);
+        for (int i = 0; i < 11; i = i + 1) {
+            uint v = src[i];
+            uint exp = (v & 0xFF00FF00U) | ((v & 0x00FF0000U) >> 16) | ((v & 0xFFU) << 16);
+            if (dst[i] != exp) {
+                NativeMemory.Free(srcBuf);
+                NativeMemory.Free(dstBuf);
+                return 6;
+            }
+        }
+        HwPixelSwapRb(srcBuf, srcBuf, 11L);
+        for (int i = 0; i < 11; i = i + 1) {
+            if (src[i] != dst[i]) {
+                NativeMemory.Free(srcBuf);
+                NativeMemory.Free(dstBuf);
+                return 7;
+            }
+        }
+        HwPixelSwapRb((nint)0, (nint)0, 0L);
+        NativeMemory.Free(srcBuf);
+        NativeMemory.Free(dstBuf);
+        return 0;
+    }
+
+    static int TestCrcIncrementalAndNull() {
+        nint buf = NativeMemory.Alloc(16L);
+        string vec = "123456789";
+        for (int i = 0; i < 9; i = i + 1) {
+            NativeMemory.Write<byte>(buf + (nint)i, vec[i]);
+        }
+        long full32 = HwFfiCrc32Update(0L, buf, 9L);
+        if (full32 != 3421780262L) { NativeMemory.Free(buf); return 8; }
+        long part32 = HwFfiCrc32Update(0L, buf, 4L);
+        if (HwFfiCrc32Update(part32, buf + (nint)4, 5L) != 3421780262L) {
+            NativeMemory.Free(buf);
+            return 9;
+        }
+
+        long full32c = HwFfiCrc32c(buf, 9L);
+        if (full32c != 3808858755L) { NativeMemory.Free(buf); return 10; }
+        long part32c = HwFfiCrc32cUpdate(4294967295L, buf, 4L);
+        long final32c = HwFfiCrc32cUpdate(part32c, buf + (nint)4, 5L) ^ 4294967295L;
+        if (final32c != 3808858755L) {
+            NativeMemory.Free(buf);
+            return 11;
+        }
+        if (HwFfiCrc32Update(0L, (nint)0, 0L) != -1L) { NativeMemory.Free(buf); return 12; }
+        if (HwFfiCrc32c((nint)0, 0L) != 0L) { NativeMemory.Free(buf); return 13; }
+        NativeMemory.Free(buf);
+        return 0;
+    }
+
+    static int TestCryptoSmoke() {
+        byte[] sha = Sha256.Hash("abc", 3);
+        if (Hex.Encode(sha, 32) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+            return 14;
+        }
+        List<int> outLen = new List<int>();
+        outLen.Add(0);
+        string key = "0123456789abcdef";
+        string iv = "1234567890abcdef";
+        string pt = "CPU gate pure Zan test vector";
+        byte[] ct = Aes.EncryptCbc(key, 16, iv, pt, pt.Length, outLen);
+        if (ct == null) { return 15; }
+        byte[] dec = Aes.DecryptCbc(key, 16, iv, ct.ToStr(0, outLen[0]), outLen[0], outLen);
+        if (dec == null || dec.ToStr(0, outLen[0]) != pt) { return 16; }
+        return 0;
+    }
+
+    static int Main() {
+        int rc = TestFeaturePredicates();
+        if (rc != 0) { Console.WriteLine("FAIL feature rc=" + rc); return rc; }
+        rc = TestPixelFallbackAndSwap();
+        if (rc != 0) { Console.WriteLine("FAIL pixel rc=" + rc); return rc; }
+        rc = TestCrcIncrementalAndNull();
+        if (rc != 0) { Console.WriteLine("FAIL crc rc=" + rc); return rc; }
+        rc = TestCryptoSmoke();
+        if (rc != 0) { Console.WriteLine("FAIL crypto rc=" + rc); return rc; }
+        Console.WriteLine("native_cpu_feature_gates ok");
+        return 0;
+    }
+}
