@@ -33,7 +33,7 @@
 | 文档 | `PdfDocument`：`AddPage` / `PageCount` / `Page` / `Build` / `Save` + 标题 / 作者 / 主题 / 关键词元数据 |
 | 页面 | `PdfPage`：`DrawLine` / `DrawRect` / `DrawRectOutline` / `DrawRectBoth` / `DrawText` / `DrawTextInBox` / `MeasureText` / `MeasureTextHeight` |
 | 页面尺寸 | `PdfPageSize`：`A4` / `Letter` / `Legal` / `Custom` |
-| 字体 | `PdfFont`：`Helvetica` / `HelveticaBold` / `Times` / `TimesBold` / `Courier` + `Measure` / `AscentAt` / `LineHeight` |
+| 字体 | `PdfFont`：`Helvetica` / `HelveticaBold` / `Times` / `TimesBold` / `Courier` / `CjkSong`（Type0 `STSong-Light` + `UniGB-UCS2-H` 中文宋体）+ `Measure` / `AscentAt` / `LineHeight` |
 | 颜色 | `PdfColor`：`Black` / `White` / `Gray` / `FromRgb` / `FromHex` / `Mix` |
 | 表格 | `PdfTable`：`AddColumn` / `AddRow` / `WithPadding` / `WithFontSize` / `WithFont` / `WithBorder` / `MeasureHeight` / `Draw` |
 | 对齐 | `PdfTextAlign`：`Left` / `Center` / `Right` |
@@ -85,8 +85,7 @@ double w = page.MeasureText("Hello", PdfFont.Helvetica(), 12);   // 27.336 点
 
 ## 已知边界
 
-- **没有中文 / CJK**：标准 14 字体没有 CJK 字形，编不出来的字符当场报错。
-  要中文得嵌 TrueType 子集 + 编码表（另一件事）。
+- **标准 14 字体不支持中文，但 `PdfFont.CjkSong()` 原生支持简体中文 / CJK**：西文字体遇到非 Latin-1 字符仍会严格抛 `UnencodableCharacter`；需要使用中文时直接选用 `PdfFont.CjkSong()`（自动输出 Type0 `STSong-Light` + `UniGB-UCS2-H` UTF-16BE 十六进制串，元数据含中文时自动使用 `<FEFF...>` UTF-16BE 编码）。自定义 TrueType 子集嵌入属后续扩展。
 - **不解析 PDF**：只生成，不读。
 - **没有图片**：不写 XObject 图像。
 - **没有压缩流**：内容流不压缩（用 `System.IO.Compression.Deflate` 压缩是
