@@ -1,0 +1,179 @@
+using System;
+using System.Drawing;
+
+namespace System.Media.Video;
+
+// 平面 YUV420P / NV12 原生视频帧缓冲（零 CPU 转色、仅占 ARGB32 内存的 37.5%）。
+// Format: 0=None, 1=YUV420P (Y + U + V), 2=NV12 (Y + interleaved UV)
+// ColorSpace: 0=BT.601 Limited, 1=BT.601 Full, 2=BT.709 Limited, 3=BT.709 Full
+public class YuvFrameBuffer : IDisposable {
+    public const int FormatNone = 0;
+    public const int FormatYuv420 = 1;
+    public const int FormatNv12 = 2;
+
+    public const int ColorSpaceBt601Limited = 0;
+    public const int ColorSpaceBt601Full = 1;
+    public const int ColorSpaceBt709Limited = 2;
+    public const int ColorSpaceBt709Full = 3;
+
+    private nint buffer = (nint)0;
+    private int bufferCap = 0;
+    private bool disposed = false;
+
+    public int Format = FormatNone;
+    public int ColorSpace = ColorSpaceBt601Limited;
+    public int Width = 0;
+    public int Height = 0;
+    public int YStride = 0;
+    public int UStride = 0;
+    public int VStride = 0;
+    public nint YPtr = (nint)0;
+    public nint UPtr = (nint)0;
+    public nint VPtr = (nint)0;
+
+    public bool IsEmpty {
+        get {
+            return this.disposed || this.Format == FormatNone || this.Width <= 0 || this.Height <= 0
+                || this.YPtr == (nint)0 || this.UPtr == (nint)0;
+        }
+    }
+
+    public bool EnsureAllocated(int format, int width, int height) {
+        if (this.disposed || (format != FormatYuv420 && format != FormatNv12) || width <= 0 || height <= 0) {
+            return false;
+        }
+        int cw = (width + 1) / 2;
+        int ch = (height + 1) / 2;
+        long yBytes = (long)width * (long)height;
+        long uvPlaneBytes = (long)cw * (long)ch;
+        long total = yBytes + uvPlaneBytes * 2L;
+        if (total <= 0L || total > 268435456L) {
+            return false;
+        }
+        int needed = (int)total;
+        if (this.buffer == (nint)0 || this.bufferCap < needed) {
+            if (this.buffer != (nint)0) {
+                NativeMemory.Free(this.buffer);
+                this.buffer = (nint)0;
+                this.bufferCap = 0;
+            }
+            nint p = NativeMemory.Alloc(needed);
+            if (p == (nint)0) {
+                return false;
+            }
+            this.buffer = p;
+            this.bufferCap = needed;
+        }
+
+        this.Format = format;
+        this.Width = width;
+        this.Height = height;
+        this.YStride = width;
+        this.YPtr = this.buffer;
+        if (format == FormatNv12) {
+            this.UStride = cw * 2;
+            this.VStride = 0;
+            this.UPtr = this.buffer + (nint)yBytes;
+            this.VPtr = (nint)0;
+        } else {
+            this.UStride = cw;
+            this.VStride = cw;
+            this.UPtr = this.buffer + (nint)yBytes;
+            this.VPtr = this.buffer + (nint)(yBytes + uvPlaneBytes);
+        }
+        return true;
+    }
+
+    // 仅在调用方显式请求 CPU ARGB 截帧或 mem: 图像键时按需转色。
+    public bool CopyToArgbBuffer(ImageBuffer dst) {
+        if (this.IsEmpty || dst == null || dst.IsEmpty || dst.Pixels == (nint)0) {
+            return false;
+        }
+        int srcW = this.Width;
+        int srcH = this.Height;
+        int dstW = dst.Width;
+        int dstH = dst.Height;
+        int dstStride = dst.Stride / 4;
+        if (dstStride < dstW) { dstStride = dstW; }
+        int cw = (srcW + 1) / 2;
+        int ch = (srcH + 1) / 2;
+        bool isNv12 = this.Format == FormatNv12;
+        int ys = this.YStride;
+        int us = this.UStride;
+        int vs = this.VStride;
+        int cs = this.ColorSpace;
+
+        Span<byte> ySpan = new Span<byte>(this.YPtr, (srcH - 1) * ys + srcW);
+        Span<byte> uSpan = new Span<byte>(this.UPtr, (ch - 1) * us + (isNv12 ? cw * 2 : cw));
+        Span<byte> vSpan = isNv12 ? uSpan : new Span<byte>(this.VPtr, (ch - 1) * vs + cw);
+        Span<uint> outSpan = new Span<uint>(dst.Pixels, dstStride * dstH);
+        bool sameSize = (dstW == srcW && dstH == srcH);
+
+        for (int dy = 0; dy < dstH; dy = dy + 1) {
+            int sy = sameSize ? dy : (int)(((long)dy * (long)srcH) / (long)dstH);
+            int yRow = sy * ys;
+            int cy = sy >> 1;
+            if (cy >= ch) { cy = ch - 1; }
+            int uRow = cy * us;
+            int vRow = cy * vs;
+            int dRow = dy * dstStride;
+            for (int dx = 0; dx < dstW; dx = dx + 1) {
+                int sx = sameSize ? dx : (int)(((long)dx * (long)srcW) / (long)dstW);
+                int yv = (int)ySpan[yRow + sx];
+                int cx = sx >> 1;
+                if (cx >= cw) { cx = cw - 1; }
+                int uv = isNv12 ? (int)uSpan[uRow + cx * 2] : (int)uSpan[uRow + cx];
+                int vv = isNv12 ? (int)uSpan[uRow + cx * 2 + 1] : (int)vSpan[vRow + cx];
+                outSpan[dRow + dx] = YuvFrameBuffer.YuvToArgb(yv, uv, vv, cs);
+            }
+        }
+        return true;
+    }
+
+    private static uint YuvToArgb(int y, int u, int v, int cs) {
+        int d = u - 128;
+        int e = v - 128;
+        int r;
+        int g;
+        int b;
+        if (cs == ColorSpaceBt601Full) {
+            r = y + ((359 * e + 128) >> 8);
+            g = y - ((88 * d + 183 * e + 128) >> 8);
+            b = y + ((454 * d + 128) >> 8);
+        } else if (cs == ColorSpaceBt709Limited) {
+            int c = y - 16;
+            r = (298 * c + 459 * e + 128) >> 8;
+            g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+            b = (298 * c + 541 * d + 128) >> 8;
+        } else if (cs == ColorSpaceBt709Full) {
+            r = y + ((403 * e + 128) >> 8);
+            g = y - ((48 * d + 120 * e + 128) >> 8);
+            b = y + ((475 * d + 128) >> 8);
+        } else {
+            int c = y - 16;
+            r = (298 * c + 409 * e + 128) >> 8;
+            g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            b = (298 * c + 516 * d + 128) >> 8;
+        }
+        if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
+        if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
+        if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
+        return 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+    }
+
+    public void Dispose() {
+        if (this.disposed) { return; }
+        this.disposed = true;
+        if (this.buffer != (nint)0) {
+            NativeMemory.Free(this.buffer);
+            this.buffer = (nint)0;
+        }
+        this.bufferCap = 0;
+        this.Format = FormatNone;
+        this.Width = 0;
+        this.Height = 0;
+        this.YPtr = (nint)0;
+        this.UPtr = (nint)0;
+        this.VPtr = (nint)0;
+    }
+}

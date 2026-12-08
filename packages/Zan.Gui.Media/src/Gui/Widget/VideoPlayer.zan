@@ -30,6 +30,7 @@ public class VideoPlayer : Control, IDisposable {
     private int keySlot = 0;
     private string currentKey = "";
     private string keyPrefix = "";
+    private ulong streamId = 0UL;
     private bool scrubbing = false;
     private bool disposed = false;
     private weak AppLoopRegistration loopRegistration = null;
@@ -42,6 +43,7 @@ public class VideoPlayer : Control, IDisposable {
         this.Src = src;
         int id = VideoPlayer.nextPlayerId;
         VideoPlayer.nextPlayerId = id + 1;
+        this.streamId = (ulong)id;
         this.keyPrefix = "mem:vp_" + Convert.ToString(id) + "_";
         this.session = new MediaPlaybackSession();
     }
@@ -158,6 +160,9 @@ public class VideoPlayer : Control, IDisposable {
         if (src == null) src = "";
         if (this.resolvedSrc != null && src == this.resolvedSrc) return;
         this.resolvedSrc = src;
+        int nextId = VideoPlayer.nextPlayerId;
+        VideoPlayer.nextPlayerId = nextId + 1;
+        this.streamId = (ulong)nextId;
         this.ReleaseTextures();
         if (this.session != null) {
             this.session.Close();
@@ -181,6 +186,8 @@ public class VideoPlayer : Control, IDisposable {
 
     private void SyncFrameToKey() {
         if (this.session == null) return;
+        // 平面 YUV420 / NV12 直通 GPU 着色器路径：零 CPU 转色、零 RGBA 拷贝，无需注册 mem: 键。
+        if (this.session.HasYuvFrame) return;
         long ver = this.session.FrameVersion;
         if (ver <= 0 || ver == this.publishedVersion) return;
         this.keySlot = 1 - this.keySlot;
@@ -259,8 +266,8 @@ public class VideoPlayer : Control, IDisposable {
         int vy = this.by;
         int vwOut = this.bw;
         int vhOut = this.bh;
-        if (this.currentKey != "" && this.session != null
-            && this.session.VideoWidth > 0 && this.session.VideoHeight > 0) {
+        if (this.session != null && this.session.VideoWidth > 0 && this.session.VideoHeight > 0
+            && (this.session.HasYuvFrame || this.currentKey != "")) {
             this.BlitVideo(c, this.session.VideoWidth, this.session.VideoHeight,
                            out vx, out vy, out vwOut, out vhOut);
         }
@@ -427,29 +434,57 @@ public class VideoPlayer : Control, IDisposable {
 
     private void BlitVideo(Canvas c, int vw, int vh, out int vx, out int vy, out int vwOut, out int vhOut) {
         c.PushClip(this.bx, this.by, this.bw, this.bh);
+        int dx = this.bx;
+        int dy = this.by;
+        int dw = this.bw;
+        int dh = this.bh;
         if (this.Fit == "fill") {
             vx = this.bx; vy = this.by; vwOut = this.bw; vhOut = this.bh;
-            c.BlitImage(this.currentKey, this.bx, this.by, this.bw, this.bh, 0, 0, 0, 0);
         } else {
             long lhs = (long)this.bw * (long)vh;
             long rhs = (long)this.bh * (long)vw;
-            int dw = this.bw;
-            int dh = this.bh;
             bool cover = this.Fit == "cover";
             if ((cover && lhs < rhs) || (!cover && lhs > rhs)) {
                 dw = (int)((long)this.bh * (long)vw / (long)vh);
             } else {
                 dh = (int)((long)this.bw * (long)vh / (long)vw);
             }
-            int dx = this.bx + (this.bw - dw) / 2;
-            int dy = this.by + (this.bh - dh) / 2;
-            c.BlitImage(this.currentKey, dx, dy, dw, dh, 0, 0, 0, 0);
+            dx = this.bx + (this.bw - dw) / 2;
+            dy = this.by + (this.bh - dh) / 2;
             vx = dx < this.bx ? this.bx : dx;
             vy = dy < this.by ? this.by : dy;
             int rx = (dx + dw) > (this.bx + this.bw) ? (this.bx + this.bw) : (dx + dw);
             int ry = (dy + dh) > (this.by + this.bh) ? (this.by + this.bh) : (dy + dh);
             vwOut = rx - vx;
             vhOut = ry - vy;
+        }
+
+        if (this.session != null && this.session.HasYuvFrame) {
+            long blittedVer = 0;
+            bool ok = this.session.WithFrontYuvFrame((YuvFrameBuffer yuv, long ver) => {
+                bool drew;
+                if (yuv.Format == YuvFrameBuffer.FormatNv12) {
+                    drew = c.BlitNv12(
+                        yuv.YPtr, yuv.YStride, yuv.UPtr, yuv.UStride,
+                        yuv.Width, yuv.Height, yuv.ColorSpace,
+                        this.streamId, (ulong)ver,
+                        dx, dy, dw, dh, 0, 0, 0, 0
+                    );
+                } else {
+                    drew = c.BlitYuv420(
+                        yuv.YPtr, yuv.YStride, yuv.UPtr, yuv.UStride, yuv.VPtr, yuv.VStride,
+                        yuv.Width, yuv.Height, yuv.ColorSpace,
+                        this.streamId, (ulong)ver,
+                        dx, dy, dw, dh, 0, 0, 0, 0
+                    );
+                }
+                if (drew) { blittedVer = ver; }
+            });
+            if (ok && blittedVer > 0) {
+                this.publishedVersion = blittedVer;
+            }
+        } else if (this.currentKey != "") {
+            c.BlitImage(this.currentKey, dx, dy, dw, dh, 0, 0, 0, 0);
         }
         c.PopClip();
     }

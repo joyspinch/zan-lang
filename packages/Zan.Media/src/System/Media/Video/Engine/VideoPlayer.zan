@@ -7,6 +7,9 @@ namespace System.Media.Video.Engine;
 // shared libraries, with a built-in zero-dependency YUV4MPEG2 (.y4m) decoder.
 public class VideoPlayer : IDisposable {
     private Y4mDecoder y4m;
+#if WINDOWS
+    private WindowsMfDecoder mf;
+#endif
     private VideoMetadata metadata;
 
     // FFmpeg native handles
@@ -52,6 +55,9 @@ public class VideoPlayer : IDisposable {
 
     private VideoPlayer() {
         this.y4m = null;
+#if WINDOWS
+        this.mf = null;
+#endif
         this.metadata = new VideoMetadata();
         this.fmtCtx = (nint)0;
         this.vStream = -1;
@@ -87,30 +93,83 @@ public class VideoPlayer : IDisposable {
     }
 
     public bool IsOpen {
-        get { return !this.closed && (this.y4m != null || this.fmtCtx != (nint)0); }
+        get {
+            if (this.closed) { return false; }
+            if (this.y4m != null) { return true; }
+#if WINDOWS
+            if (this.mf != null) { return true; }
+#endif
+            return this.fmtCtx != (nint)0;
+        }
+    }
+
+    public bool SupportsYuvOutput {
+        get {
+            if (this.closed) { return false; }
+            if (this.y4m != null) { return this.y4m.SupportsYuv420; }
+#if WINDOWS
+            if (this.mf != null) { return this.metadata.HasVideo; }
+#endif
+            return this.fmtCtx != (nint)0 && this.vCtx != (nint)0;
+        }
+    }
+
+    public int PreferredYuvFormat {
+        get {
+            if (this.closed) { return 0; }
+            if (this.y4m != null) { return this.y4m.SupportsYuv420 ? 1 : 0; }
+#if WINDOWS
+            if (this.mf != null) { return this.metadata.HasVideo ? 2 : 0; }
+#endif
+            if (this.hasVFrame && this.vFrame != (nint)0) {
+                int f = FfmpegLibrary.FrameFormat(this.vFrame);
+                if (f == 0 || f == 12) { return 1; }
+                if (f == 23) { return 2; }
+            }
+            return 1;
+        }
     }
 
     public long VideoPtsMs {
         get {
             if (this.closed) { return 0L; }
             if (this.y4m != null) { return this.y4m.VideoPtsMs; }
+#if WINDOWS
+            if (this.mf != null) { return this.mf.VideoPtsMs; }
+#endif
             return this.vPtsMs;
         }
     }
 
     public nint AudioPcmPtr {
         get {
-            if (this.closed || this.aPcmSamples <= 0) { return (nint)0; }
+            if (this.closed) { return (nint)0; }
+#if WINDOWS
+            if (this.mf != null) { return this.mf.AudioPcmPtr; }
+#endif
+            if (this.aPcmSamples <= 0) { return (nint)0; }
             return this.aPcmBuf;
         }
     }
 
     public int AudioSamples {
-        get { return this.closed ? 0 : this.aPcmSamples; }
+        get {
+            if (this.closed) { return 0; }
+#if WINDOWS
+            if (this.mf != null) { return this.mf.AudioSamples; }
+#endif
+            return this.aPcmSamples;
+        }
     }
 
     public long AudioPtsMs {
-        get { return this.closed ? 0L : this.aPtsMs; }
+        get {
+            if (this.closed) { return 0L; }
+#if WINDOWS
+            if (this.mf != null) { return this.mf.AudioPtsMs; }
+#endif
+            return this.aPtsMs;
+        }
     }
 
     internal nint VideoCodecCStrPtr() {
@@ -159,6 +218,21 @@ public class VideoPlayer : IDisposable {
                 return null;
             }
         }
+
+#if WINDOWS
+        // 零 FFmpeg 原生硬件解码：Windows 系统内置 Media Foundation（支持 MP4/MOV/WMV/HTTP 等，0 KB 增量）
+        if (WindowsMfDecoder.CanTryUrl(url)) {
+            WindowsMfDecoder mfDec = WindowsMfDecoder.Open(url);
+            if (mfDec != null) {
+                VideoPlayer mp = new VideoPlayer();
+                mp.mf = mfDec;
+                mp.metadata = mfDec.Metadata;
+                mp.RefreshCodecCStrs();
+                FfmpegLibrary.SetLastError("");
+                return mp;
+            }
+        }
+#endif
 
         if (!FfmpegLibrary.EnsureLoaded()) {
             return null;
@@ -399,6 +473,11 @@ public class VideoPlayer : IDisposable {
         if (this.y4m != null) {
             return this.y4m.Step();
         }
+#if WINDOWS
+        if (this.mf != null) {
+            return this.mf.Step();
+        }
+#endif
         if (this.fmtCtx == (nint)0) {
             return VideoStepResult.Error;
         }
@@ -475,6 +554,11 @@ public class VideoPlayer : IDisposable {
         if (this.y4m != null) {
             return this.y4m.CopyVideoArgb(dst, dstW, dstH, dstStride);
         }
+#if WINDOWS
+        if (this.mf != null) {
+            return this.mf.CopyVideoArgb(dst, dstW, dstH, dstStride);
+        }
+#endif
         if (!this.hasVFrame || this.vFrame == (nint)0 || this.swsScratchBuf == (nint)0) {
             return false;
         }
@@ -534,6 +618,73 @@ public class VideoPlayer : IDisposable {
         return this.CopyVideoArgb((nint)dst, dstW, dstH, dstStride);
     }
 
+    // 零 CPU 转色拷贝当前平面 YUV420P / NV12 帧（供 GPU YUV 着色器直接渲染）。
+    public bool CopyVideoYuv(
+        nint yDst, int yStride,
+        nint uDst, int uStride,
+        nint vDst, int vStride,
+        int dstW, int dstH,
+        out int format, out int colorSpace
+    ) {
+        format = 0;
+        colorSpace = 0;
+        if (this.closed || yDst == (nint)0 || uDst == (nint)0 || dstW <= 0 || dstH <= 0) {
+            return false;
+        }
+        if (this.y4m != null) {
+            return this.y4m.CopyVideoYuv(yDst, yStride, uDst, uStride, vDst, vStride, dstW, dstH, out format, out colorSpace);
+        }
+#if WINDOWS
+        if (this.mf != null) {
+            return this.mf.CopyVideoYuv(yDst, yStride, uDst, uStride, dstW, dstH, out format, out colorSpace);
+        }
+#endif
+        if (!this.hasVFrame || this.vFrame == (nint)0) {
+            return false;
+        }
+        int srcW = FfmpegLibrary.FrameWidth(this.vFrame);
+        int srcH = FfmpegLibrary.FrameHeight(this.vFrame);
+        int srcFmt = FfmpegLibrary.FrameFormat(this.vFrame);
+        if (srcW != dstW || srcH != dstH) {
+            return false;
+        }
+        // AV_PIX_FMT_YUV420P=0, AV_PIX_FMT_YUVJ420P=12, AV_PIX_FMT_NV12=23
+        if (srcFmt != 0 && srcFmt != 12 && srcFmt != 23) {
+            return false;
+        }
+        nint dataPtrs = FfmpegLibrary.FrameDataPtr(this.vFrame);
+        nint lineSizes = FfmpegLibrary.FrameLinesizePtr(this.vFrame);
+        nint pY = Marshal.ReadIntPtr(dataPtrs, 0);
+        nint pU = Marshal.ReadIntPtr(dataPtrs, 8);
+        int lsY = Marshal.ReadInt32(lineSizes, 0);
+        int lsU = Marshal.ReadInt32(lineSizes, 4);
+        if (pY == (nint)0 || pU == (nint)0 || lsY < srcW) {
+            return false;
+        }
+        int cw = (srcW + 1) / 2;
+        int ch = (srcH + 1) / 2;
+        if (srcFmt == 23) {
+            int uvRow = cw * 2;
+            if (lsU < uvRow || uStride < uvRow) { return false; }
+            NativeMemory.Copy2D(yDst, yStride >= srcW ? yStride : srcW, pY, lsY, srcW, srcH);
+            NativeMemory.Copy2D(uDst, uStride, pU, lsU, uvRow, ch);
+            format = 2;
+            colorSpace = srcH >= 720 ? 2 : 0;
+            return true;
+        }
+        nint pV = Marshal.ReadIntPtr(dataPtrs, 16);
+        int lsV = Marshal.ReadInt32(lineSizes, 8);
+        if (vDst == (nint)0 || pV == (nint)0 || lsU < cw || lsV < cw) {
+            return false;
+        }
+        NativeMemory.Copy2D(yDst, yStride >= srcW ? yStride : srcW, pY, lsY, srcW, srcH);
+        NativeMemory.Copy2D(uDst, uStride >= cw ? uStride : cw, pU, lsU, cw, ch);
+        NativeMemory.Copy2D(vDst, vStride >= cw ? vStride : cw, pV, lsV, cw, ch);
+        format = 1;
+        colorSpace = srcFmt == 12 ? 1 : (srcH >= 720 ? 2 : 0);
+        return true;
+    }
+
     // Seeks backward to the nearest keyframe at or before targetMs and flushes decoder queues.
     public bool SeekMs(long targetMs) {
         if (this.closed) {
@@ -542,6 +693,11 @@ public class VideoPlayer : IDisposable {
         if (this.y4m != null) {
             return this.y4m.SeekMs(targetMs);
         }
+#if WINDOWS
+        if (this.mf != null) {
+            return this.mf.SeekMs(targetMs);
+        }
+#endif
         if (this.fmtCtx == (nint)0) {
             return false;
         }
@@ -584,6 +740,12 @@ public class VideoPlayer : IDisposable {
             this.y4m.Close();
             this.y4m = null;
         }
+#if WINDOWS
+        if (this.mf != null) {
+            this.mf.Close();
+            this.mf = null;
+        }
+#endif
         if (this.swsCtx != (nint)0) {
             FfmpegLibrary.SwsFreeContext(ref this.swsCtx);
         }

@@ -1,0 +1,753 @@
+#if WINDOWS
+using System;
+using System.IO;
+using System.Threading;
+
+namespace System.Media.Video.Engine;
+
+// 零 FFmpeg、零额外 DLL（0 KB 发布增量）Windows 原生硬件视频解码器：
+// 基于系统内置 Media Foundation（mfplat.dll + mfreadwrite.dll + ole32.dll），
+// 启用 DXVA 硬件变换并直接输出 NV12 平面帧，直通 GPU NV12 着色器渲染管线。
+public class WindowsMfDecoder : IDisposable {
+    // MF_VERSION = (MF_SDK_VERSION=0x0002 << 16) | MF_API_VERSION=0x0070
+    private const uint MfVersion = 0x00020070U;
+    private const uint StreamAny = 0xFFFFFFFEU;
+    private const uint StreamAll = 0xFFFFFFFEU;
+    private const uint StreamFirstAudio = 0xFFFFFFFDU;
+    private const uint StreamFirstVideo = 0xFFFFFFFCU;
+    private const uint StreamMediaSource = 0xFFFFFFFFU;
+
+    private const uint ReaderFlagError = 0x1U;
+    private const uint ReaderFlagEof = 0x2U;
+    private const uint ReaderFlagTypeChanged = 0x20U;
+
+    // 静态延迟加载 Windows 系统 DLL 与常量 GUID 表
+    private static int sInitLock = 0;
+    private static bool sInitTried = false;
+    private static bool sAvailable = false;
+    private static nint sModMfPlat = (nint)0;
+    private static nint sModMfRw = (nint)0;
+    private static nint sModOle32 = (nint)0;
+    private static nint sFnMfStartup = (nint)0;
+    private static nint sFnMfCreateAttributes = (nint)0;
+    private static nint sFnMfCreateMediaType = (nint)0;
+    private static nint sFnMfCreateSourceReaderFromUrl = (nint)0;
+    private static nint sFnCoInitializeEx = (nint)0;
+
+    // 打包的 16 字节 GUID 表（启动一次分配，进程生命周期复用）
+    private static nint sGuidTable = (nint)0;
+    private const int GuidMajorType = 0;
+    private const int GuidSubtype = 1;
+    private const int GuidFrameSize = 2;
+    private const int GuidFrameRate = 3;
+    private const int GuidDefaultStride = 4;
+    private const int GuidYuvMatrix = 5;
+    private const int GuidNominalRange = 6;
+    private const int GuidAudioChannels = 7;
+    private const int GuidAudioSampleRate = 8;
+    private const int GuidAudioBitsPerSample = 9;
+    private const int GuidPdDuration = 10;
+    private const int GuidHwTransforms = 11;
+    private const int GuidVideoProcessing = 12;
+    private const int GuidMediaTypeVideo = 13;
+    private const int GuidMediaTypeAudio = 14;
+    private const int GuidVideoFormatNv12 = 15;
+    private const int GuidAudioFormatPcm = 16;
+    private const int GuidIid2DBuffer = 17;
+    private const int GuidNull = 18;
+    private const int GuidCount = 19;
+
+    // 实例状态
+    private nint reader = (nint)0;
+    private int videoStreamIdx = -1;
+    private int audioStreamIdx = -1;
+    private int width = 0;
+    private int height = 0;
+    private int defaultStride = 0;
+    private int colorSpace = 0; // 0=BT.601L, 1=BT.601F, 2=BT.709L, 3=BT.709F
+    private VideoMetadata metadata = new VideoMetadata();
+
+    // 当前解码 NV12 帧缓冲（紧凑打包：Y = w*h，UV = cw*2*ch）
+    private nint nv12Buf = (nint)0;
+    private int nv12Cap = 0;
+    private bool hasVideoFrame = false;
+    private long videoPtsMs = 0L;
+
+    // 当前解码立体声 s16 PCM 缓冲
+    private nint audioBuf = (nint)0;
+    private int audioCapBytes = 0;
+    private int audioSamples = 0;
+    private long audioPtsMs = 0L;
+
+    private bool closed = false;
+
+    public VideoMetadata Metadata { get { return this.metadata; } }
+    public long VideoPtsMs { get { return this.closed ? 0L : this.videoPtsMs; } }
+    public nint AudioPcmPtr { get { return (this.closed || this.audioSamples <= 0) ? (nint)0 : this.audioBuf; } }
+    public int AudioSamples { get { return this.closed ? 0 : this.audioSamples; } }
+    public long AudioPtsMs { get { return this.closed ? 0L : this.audioPtsMs; } }
+    public bool HasCurrentFrame { get { return !this.closed && this.hasVideoFrame && this.nv12Buf != (nint)0; } }
+
+    private static void AcquireInitLock() {
+        while (true) {
+            if (Atomic.Load(ref WindowsMfDecoder.sInitLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref WindowsMfDecoder.sInitLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    private static void ReleaseInitLock() {
+        Atomic.Store(ref WindowsMfDecoder.sInitLock, 0, MemoryOrder.Release);
+    }
+
+    private static nint GuidPtr(int idx) {
+        return sGuidTable + (nint)(idx * 16);
+    }
+
+    private static void WriteGuid(int idx, uint d1, ushort d2, ushort d3,
+        byte b0, byte b1, byte b2, byte b3, byte b4, byte b5, byte b6, byte b7) {
+        nint p = GuidPtr(idx);
+        Marshal.WriteInt32(p, 0, (int)d1);
+        Marshal.WriteInt16(p, 4, (short)d2);
+        Marshal.WriteInt16(p, 6, (short)d3);
+        Marshal.WriteByte(p, 8, b0);
+        Marshal.WriteByte(p, 9, b1);
+        Marshal.WriteByte(p, 10, b2);
+        Marshal.WriteByte(p, 11, b3);
+        Marshal.WriteByte(p, 12, b4);
+        Marshal.WriteByte(p, 13, b5);
+        Marshal.WriteByte(p, 14, b6);
+        Marshal.WriteByte(p, 15, b7);
+    }
+
+    private static void InitGuidTable() {
+        sGuidTable = NativeMemory.Alloc(GuidCount * 16);
+        if (sGuidTable == (nint)0) { return; }
+        NativeMemory.Fill(sGuidTable, 0, GuidCount * 16);
+        // 全部 GUID 字节逐位核对自 Windows SDK 10.0.26100.0 (mfapi.h / mfreadwrite.h / mfidl.h / mfobjects.h)
+        WriteGuid(GuidMajorType, 0x48eba18eU, 0xf8c9, 0x4687, 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f);
+        WriteGuid(GuidSubtype, 0xf7e34c9aU, 0x42e8, 0x4714, 0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5);
+        WriteGuid(GuidFrameSize, 0x1652c33dU, 0xd6b2, 0x4012, 0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d);
+        WriteGuid(GuidFrameRate, 0xc459a2e8U, 0x3d2c, 0x4e44, 0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0);
+        WriteGuid(GuidDefaultStride, 0x644b4e48U, 0x1e02, 0x4516, 0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6);
+        WriteGuid(GuidYuvMatrix, 0x3e23d450U, 0x2c75, 0x4d25, 0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27);
+        WriteGuid(GuidNominalRange, 0xc21b8ee5U, 0xb956, 0x4071, 0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11);
+        WriteGuid(GuidAudioChannels, 0x37e48bf5U, 0x645e, 0x4c5b, 0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a);
+        WriteGuid(GuidAudioSampleRate, 0x5faeeae7U, 0x0290, 0x4c31, 0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba);
+        WriteGuid(GuidAudioBitsPerSample, 0xf2deb57fU, 0x40fa, 0x4764, 0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69);
+        WriteGuid(GuidPdDuration, 0x6c990d33U, 0xbb8e, 0x477a, 0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a);
+        WriteGuid(GuidHwTransforms, 0xa634a91cU, 0x822b, 0x41b9, 0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0);
+        WriteGuid(GuidVideoProcessing, 0xfb394f3dU, 0xccf1, 0x42ee, 0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d);
+        WriteGuid(GuidMediaTypeVideo, 0x73646976U, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+        WriteGuid(GuidMediaTypeAudio, 0x73647561U, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+        WriteGuid(GuidVideoFormatNv12, 0x3231564eU, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+        WriteGuid(GuidAudioFormatPcm, 0x00000001U, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+        WriteGuid(GuidIid2DBuffer, 0x7dc9d5f9U, 0x9ed9, 0x44ec, 0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb);
+    }
+
+    public static bool EnsureInitialized() {
+        AcquireInitLock();
+        try {
+            if (sInitTried) { return sAvailable; }
+            sInitTried = true;
+            sModOle32 = Interop.Load("ole32.dll");
+            sModMfPlat = Interop.Load("mfplat.dll");
+            sModMfRw = Interop.Load("mfreadwrite.dll");
+            if (sModMfPlat == (nint)0 || sModMfRw == (nint)0) {
+                return false;
+            }
+            if (sModOle32 != (nint)0) {
+                sFnCoInitializeEx = Interop.Symbol(sModOle32, "CoInitializeEx");
+            }
+            sFnMfStartup = Interop.Symbol(sModMfPlat, "MFStartup");
+            sFnMfCreateAttributes = Interop.Symbol(sModMfPlat, "MFCreateAttributes");
+            sFnMfCreateMediaType = Interop.Symbol(sModMfPlat, "MFCreateMediaType");
+            sFnMfCreateSourceReaderFromUrl = Interop.Symbol(sModMfRw, "MFCreateSourceReaderFromURL");
+            if (sFnMfStartup == (nint)0 || sFnMfCreateAttributes == (nint)0
+                || sFnMfCreateMediaType == (nint)0 || sFnMfCreateSourceReaderFromUrl == (nint)0) {
+                return false;
+            }
+            if (sFnCoInitializeEx != (nint)0) {
+                NativeMemory.Invoke<int>(sFnCoInitializeEx, (nint)0, 0U);
+            }
+            int hr = NativeMemory.Invoke<int>(sFnMfStartup, MfVersion, 0U);
+            if (hr < 0) {
+                return false;
+            }
+            InitGuidTable();
+            sAvailable = sGuidTable != (nint)0;
+            return sAvailable;
+        } finally {
+            ReleaseInitLock();
+        }
+    }
+
+    // COM vtable 通用分派辅助
+    private static nint VtblFn(nint comObj, int slot) {
+        nint vtbl = Marshal.ReadIntPtr(comObj, 0);
+        return Marshal.ReadIntPtr(vtbl, slot * 8);
+    }
+
+    private static void ComRelease(nint comObj) {
+        if (comObj != (nint)0) {
+            NativeMemory.Invoke<uint>(VtblFn(comObj, 2), comObj);
+        }
+    }
+
+    private static int AttrSetUint32(nint attr, int guidIdx, uint value) {
+        return NativeMemory.Invoke<int>(VtblFn(attr, 21), attr, GuidPtr(guidIdx), value);
+    }
+
+    private static int AttrSetGuid(nint attr, int guidIdx, int valGuidIdx) {
+        return NativeMemory.Invoke<int>(VtblFn(attr, 24), attr, GuidPtr(guidIdx), GuidPtr(valGuidIdx));
+    }
+
+    private static int AttrGetUint32(nint attr, int guidIdx, out uint value) {
+        value = 0U;
+        return NativeMemory.Invoke<int>(VtblFn(attr, 7), attr, GuidPtr(guidIdx), ref value);
+    }
+
+    private static int AttrGetUint64(nint attr, int guidIdx, out ulong value) {
+        value = 0UL;
+        return NativeMemory.Invoke<int>(VtblFn(attr, 8), attr, GuidPtr(guidIdx), ref value);
+    }
+
+    public static bool CanTryUrl(string url) {
+        if (url == null || url.Length == 0) { return false; }
+        string lower = url.ToLower();
+        if (lower.EndsWith(".y4m")) { return false; }
+        if (lower.StartsWith("rtsp://") || lower.StartsWith("rtsps://") || lower.StartsWith("rtmp://")) {
+            return false;
+        }
+        return true;
+    }
+
+    public static WindowsMfDecoder Open(string url) {
+        if (!CanTryUrl(url) || !EnsureInitialized()) {
+            return null;
+        }
+        if (sFnCoInitializeEx != (nint)0) {
+            NativeMemory.Invoke<int>(sFnCoInitializeEx, (nint)0, 0U);
+        }
+
+        nint attrs = (nint)0;
+        nint rdr = (nint)0;
+        nint wUrl = Wide.Of(url);
+        if (wUrl == (nint)0) { return null; }
+        try {
+            if (NativeMemory.Invoke<int>(sFnMfCreateAttributes, ref attrs, 4U) >= 0 && attrs != (nint)0) {
+                AttrSetUint32(attrs, GuidHwTransforms, 1U);
+                AttrSetUint32(attrs, GuidVideoProcessing, 1U);
+            }
+            int hr = NativeMemory.Invoke<int>(sFnMfCreateSourceReaderFromUrl, wUrl, attrs, ref rdr);
+            if (hr < 0 || rdr == (nint)0) {
+                return null;
+            }
+        } finally {
+            Wide.Free(wUrl);
+            ComRelease(attrs);
+        }
+
+        WindowsMfDecoder dec = new WindowsMfDecoder();
+        dec.reader = rdr;
+        if (!dec.ConfigureStreams()) {
+            dec.Close();
+            return null;
+        }
+        return dec;
+    }
+
+    private bool ConfigureStreams() {
+        // 先禁用全部流，仅按需启用第一条视频流和第一条音频流
+        NativeMemory.Invoke<int>(VtblFn(this.reader, 4), this.reader, StreamAll, 0);
+
+        bool hasVideo = this.ConfigureVideoStream();
+        bool hasAudio = this.ConfigureAudioStream();
+        if (!hasVideo && !hasAudio) {
+            return false;
+        }
+
+        // 查询总时长（MF_PD_DURATION，100ns 单位）
+        nint pv = NativeMemory.Alloc(24);
+        if (pv != (nint)0) {
+            NativeMemory.Fill(pv, 0, 24);
+            int hr = NativeMemory.Invoke<int>(VtblFn(this.reader, 12), this.reader, StreamMediaSource, GuidPtr(GuidPdDuration), pv);
+            if (hr >= 0) {
+                short vt = Marshal.ReadInt16(pv, 0);
+                if (vt == 20 || vt == 21) { // VT_I8 / VT_UI8
+                    long dur100ns = Marshal.ReadInt64(pv, 8);
+                    if (dur100ns > 0L) {
+                        this.metadata.DurationMs = dur100ns / 10000L;
+                    }
+                }
+            }
+            NativeMemory.Free(pv);
+        }
+        return true;
+    }
+
+    private bool ConfigureVideoStream() {
+        nint mt = (nint)0;
+        if (NativeMemory.Invoke<int>(sFnMfCreateMediaType, ref mt) < 0 || mt == (nint)0) {
+            return false;
+        }
+        try {
+            AttrSetGuid(mt, GuidMajorType, GuidMediaTypeVideo);
+            AttrSetGuid(mt, GuidSubtype, GuidVideoFormatNv12);
+            int hr = NativeMemory.Invoke<int>(VtblFn(this.reader, 7), this.reader, StreamFirstVideo, (nint)0, mt);
+            if (hr < 0) { return false; }
+        } finally {
+            ComRelease(mt);
+        }
+
+        NativeMemory.Invoke<int>(VtblFn(this.reader, 4), this.reader, StreamFirstVideo, 1);
+        if (!this.RefreshVideoMediaType()) {
+            return false;
+        }
+        this.videoStreamIdx = 0;
+        // 通过查询流选择定位真实视频流索引
+        for (int i = 0; i < 8; i = i + 1) {
+            int sel = 0;
+            if (NativeMemory.Invoke<int>(VtblFn(this.reader, 3), this.reader, (uint)i, ref sel) >= 0 && sel != 0) {
+                this.videoStreamIdx = i;
+                break;
+            }
+        }
+        this.metadata.HasVideo = true;
+        this.metadata.VideoCodec = "mf-hw-nv12";
+        return true;
+    }
+
+    private bool ConfigureAudioStream() {
+        nint mt = (nint)0;
+        if (NativeMemory.Invoke<int>(sFnMfCreateMediaType, ref mt) < 0 || mt == (nint)0) {
+            return false;
+        }
+        try {
+            AttrSetGuid(mt, GuidMajorType, GuidMediaTypeAudio);
+            AttrSetGuid(mt, GuidSubtype, GuidAudioFormatPcm);
+            AttrSetUint32(mt, GuidAudioChannels, 2U);
+            AttrSetUint32(mt, GuidAudioBitsPerSample, 16U);
+            int hr = NativeMemory.Invoke<int>(VtblFn(this.reader, 7), this.reader, StreamFirstAudio, (nint)0, mt);
+            if (hr < 0) { return false; }
+        } finally {
+            ComRelease(mt);
+        }
+
+        NativeMemory.Invoke<int>(VtblFn(this.reader, 4), this.reader, StreamFirstAudio, 1);
+        nint curMt = (nint)0;
+        if (NativeMemory.Invoke<int>(VtblFn(this.reader, 6), this.reader, StreamFirstAudio, ref curMt) < 0 || curMt == (nint)0) {
+            return false;
+        }
+        uint sr = 0U;
+        uint ch = 0U;
+        AttrGetUint32(curMt, GuidAudioSampleRate, out sr);
+        AttrGetUint32(curMt, GuidAudioChannels, out ch);
+        ComRelease(curMt);
+        if (sr == 0U || ch != 2U) {
+            NativeMemory.Invoke<int>(VtblFn(this.reader, 4), this.reader, StreamFirstAudio, 0);
+            return false;
+        }
+        for (int i = 0; i < 8; i = i + 1) {
+            if (i == this.videoStreamIdx) { continue; }
+            int sel = 0;
+            if (NativeMemory.Invoke<int>(VtblFn(this.reader, 3), this.reader, (uint)i, ref sel) >= 0 && sel != 0) {
+                this.audioStreamIdx = i;
+                break;
+            }
+        }
+        this.metadata.HasAudio = true;
+        this.metadata.AudioSampleRate = (int)sr;
+        this.metadata.AudioChannels = 2;
+        this.metadata.AudioCodec = "mf-pcm";
+        return true;
+    }
+
+    private bool RefreshVideoMediaType() {
+        nint curMt = (nint)0;
+        if (NativeMemory.Invoke<int>(VtblFn(this.reader, 6), this.reader, StreamFirstVideo, ref curMt) < 0 || curMt == (nint)0) {
+            return false;
+        }
+        try {
+            ulong frameSize = 0UL;
+            if (AttrGetUint64(curMt, GuidFrameSize, out frameSize) < 0) {
+                return false;
+            }
+            int w = (int)(frameSize >> 32);
+            int h = (int)(frameSize & 0xFFFFFFFFUL);
+            if (w <= 0 || h <= 0) { return false; }
+            this.width = w;
+            this.height = h;
+            this.metadata.Width = w;
+            this.metadata.Height = h;
+
+            ulong fps = 0UL;
+            if (AttrGetUint64(curMt, GuidFrameRate, out fps) >= 0) {
+                int fn = (int)(fps >> 32);
+                int fd = (int)(fps & 0xFFFFFFFFUL);
+                if (fn > 0 && fd > 0) {
+                    this.metadata.FpsNum = fn;
+                    this.metadata.FpsDen = fd;
+                }
+            }
+            if (this.metadata.FpsNum <= 0) {
+                this.metadata.FpsNum = 30;
+                this.metadata.FpsDen = 1;
+            }
+
+            uint strideU = 0U;
+            if (AttrGetUint32(curMt, GuidDefaultStride, out strideU) >= 0) {
+                this.defaultStride = (int)strideU;
+            } else {
+                this.defaultStride = w;
+            }
+
+            uint yuvMatrix = 0U;
+            uint nomRange = 0U;
+            AttrGetUint32(curMt, GuidYuvMatrix, out yuvMatrix);
+            AttrGetUint32(curMt, GuidNominalRange, out nomRange);
+            bool bt709 = (yuvMatrix == 1U) || (yuvMatrix == 0U && h >= 720);
+            bool full = (nomRange == 1U);
+            if (bt709) {
+                this.colorSpace = full ? 3 : 2;
+            } else {
+                this.colorSpace = full ? 1 : 0;
+            }
+            return true;
+        } finally {
+            ComRelease(curMt);
+        }
+    }
+
+    public VideoStepResult Step() {
+        if (this.closed || this.reader == (nint)0) {
+            return VideoStepResult.Error;
+        }
+        for (int attempt = 0; attempt < 128; attempt = attempt + 1) {
+            uint actualIdx = 0U;
+            uint flags = 0U;
+            long ts100ns = 0L;
+            nint sample = (nint)0;
+            int hr = NativeMemory.Invoke<int>(
+                VtblFn(this.reader, 9),
+                this.reader,
+                StreamAny,
+                0U,
+                ref actualIdx,
+                ref flags,
+                ref ts100ns,
+                ref sample);
+            if (hr < 0 || (flags & ReaderFlagError) != 0U) {
+                ComRelease(sample);
+                return VideoStepResult.Error;
+            }
+            if ((flags & ReaderFlagEof) != 0U) {
+                ComRelease(sample);
+                return VideoStepResult.Eof;
+            }
+            if ((flags & ReaderFlagTypeChanged) != 0U && (int)actualIdx == this.videoStreamIdx) {
+                this.RefreshVideoMediaType();
+            }
+            if (sample == (nint)0) {
+                continue;
+            }
+            try {
+                if ((int)actualIdx == this.videoStreamIdx) {
+                    if (this.ExtractNv12Sample(sample)) {
+                        this.videoPtsMs = ts100ns > 0L ? (ts100ns / 10000L) : 0L;
+                        this.hasVideoFrame = true;
+                        return VideoStepResult.VideoFrame;
+                    }
+                } else if ((int)actualIdx == this.audioStreamIdx) {
+                    if (this.ExtractAudioSample(sample)) {
+                        this.audioPtsMs = ts100ns > 0L ? (ts100ns / 10000L) : 0L;
+                        return VideoStepResult.AudioFrame;
+                    }
+                }
+            } finally {
+                ComRelease(sample);
+            }
+        }
+        return VideoStepResult.Eof;
+    }
+
+    private bool EnsureNv12Buffer(int w, int h) {
+        int cw = (w + 1) / 2;
+        int ch = (h + 1) / 2;
+        int needed = w * h + cw * 2 * ch;
+        if (needed <= 0) { return false; }
+        if (this.nv12Buf == (nint)0 || this.nv12Cap < needed) {
+            if (this.nv12Buf != (nint)0) { NativeMemory.Free(this.nv12Buf); }
+            this.nv12Buf = NativeMemory.Alloc(needed);
+            if (this.nv12Buf == (nint)0) {
+                this.nv12Cap = 0;
+                return false;
+            }
+            this.nv12Cap = needed;
+        }
+        return true;
+    }
+
+    private bool ExtractNv12Sample(nint sample) {
+        int w = this.width;
+        int h = this.height;
+        if (w <= 0 || h <= 0 || !this.EnsureNv12Buffer(w, h)) {
+            return false;
+        }
+        nint buf = (nint)0;
+        // IMFSample::ConvertToContiguousBuffer = slot 41
+        if (NativeMemory.Invoke<int>(VtblFn(sample, 41), sample, ref buf) < 0 || buf == (nint)0) {
+            return false;
+        }
+        try {
+            int cw = (w + 1) / 2;
+            int ch = (h + 1) / 2;
+            int uvRowBytes = cw * 2;
+            nint dstY = this.nv12Buf;
+            nint dstUv = this.nv12Buf + (nint)(w * h);
+
+            // 优先走 IMF2DBuffer::ContiguousCopyTo（自动抹平 DXVA 16px 垂直对齐/负 pitch 差异），
+            // 再退回 IMF2DBuffer::Lock2D。
+            nint buf2d = (nint)0;
+            if (NativeMemory.Invoke<int>(VtblFn(buf, 0), buf, GuidPtr(GuidIid2DBuffer), ref buf2d) >= 0 && buf2d != (nint)0) {
+                try {
+                    uint contigLen = 0U;
+                    int neededBytes = w * h + uvRowBytes * ch;
+                    if (NativeMemory.Invoke<int>(VtblFn(buf2d, 7), buf2d, ref contigLen) >= 0
+                        && (int)contigLen == neededBytes
+                        && NativeMemory.Invoke<int>(VtblFn(buf2d, 8), buf2d, this.nv12Buf, (uint)neededBytes) >= 0) {
+                        return true;
+                    }
+                    nint scan0 = (nint)0;
+                    int pitch = 0;
+                    if (NativeMemory.Invoke<int>(VtblFn(buf2d, 3), buf2d, ref scan0, ref pitch) >= 0 && scan0 != (nint)0 && pitch != 0) {
+                        try {
+                            int absPitch = pitch > 0 ? pitch : -pitch;
+                            if (absPitch < w) { return false; }
+                            if (pitch > 0) {
+                                NativeMemory.Copy2D(dstY, w, scan0, pitch, w, h);
+                                nint srcUv = scan0 + (nint)((long)pitch * (long)h);
+                                NativeMemory.Copy2D(dstUv, uvRowBytes, srcUv, pitch, uvRowBytes, ch);
+                            } else {
+                                for (int r = 0; r < h; r = r + 1) {
+                                    NativeMemory.Copy(dstY + (nint)(r * w), scan0 + (nint)((long)r * (long)pitch), w);
+                                }
+                                nint srcUv = scan0 + (nint)((long)h * (long)pitch);
+                                for (int r = 0; r < ch; r = r + 1) {
+                                    NativeMemory.Copy(dstUv + (nint)(r * uvRowBytes), srcUv + (nint)((long)r * (long)pitch), uvRowBytes);
+                                }
+                            }
+                            return true;
+                        } finally {
+                            NativeMemory.Invoke<int>(VtblFn(buf2d, 4), buf2d);
+                        }
+                    }
+                } finally {
+                    ComRelease(buf2d);
+                }
+            }
+
+            // 回退到 IMFMediaBuffer::Lock（slot 3）
+            nint rawPtr = (nint)0;
+            uint maxLen = 0U;
+            uint curLen = 0U;
+            if (NativeMemory.Invoke<int>(VtblFn(buf, 3), buf, ref rawPtr, ref maxLen, ref curLen) < 0 || rawPtr == (nint)0) {
+                return false;
+            }
+            try {
+                int stride = this.defaultStride >= w ? this.defaultStride : w;
+                long minNeed = (long)stride * (long)(h + ch);
+                if ((long)curLen < minNeed) {
+                    stride = w;
+                    if ((long)curLen < (long)w * (long)h + (long)uvRowBytes * (long)ch) {
+                        return false;
+                    }
+                }
+                NativeMemory.Copy2D(dstY, w, rawPtr, stride, w, h);
+                nint srcUv = rawPtr + (nint)((long)stride * (long)h);
+                NativeMemory.Copy2D(dstUv, uvRowBytes, srcUv, stride, uvRowBytes, ch);
+                return true;
+            } finally {
+                NativeMemory.Invoke<int>(VtblFn(buf, 4), buf);
+            }
+        } finally {
+            ComRelease(buf);
+        }
+    }
+
+    private bool ExtractAudioSample(nint sample) {
+        nint buf = (nint)0;
+        if (NativeMemory.Invoke<int>(VtblFn(sample, 41), sample, ref buf) < 0 || buf == (nint)0) {
+            return false;
+        }
+        try {
+            nint rawPtr = (nint)0;
+            uint maxLen = 0U;
+            uint curLen = 0U;
+            if (NativeMemory.Invoke<int>(VtblFn(buf, 3), buf, ref rawPtr, ref maxLen, ref curLen) < 0 || rawPtr == (nint)0) {
+                return false;
+            }
+            try {
+                int bytes = (int)curLen;
+                if (bytes <= 0) { return false; }
+                if (this.audioBuf == (nint)0 || this.audioCapBytes < bytes) {
+                    if (this.audioBuf != (nint)0) { NativeMemory.Free(this.audioBuf); }
+                    this.audioBuf = NativeMemory.Alloc(bytes);
+                    if (this.audioBuf == (nint)0) {
+                        this.audioCapBytes = 0;
+                        return false;
+                    }
+                    this.audioCapBytes = bytes;
+                }
+                NativeMemory.Copy(this.audioBuf, rawPtr, bytes);
+                this.audioSamples = bytes / 4; // 2ch * s16
+                return this.audioSamples > 0;
+            } finally {
+                NativeMemory.Invoke<int>(VtblFn(buf, 4), buf);
+            }
+        } finally {
+            ComRelease(buf);
+        }
+    }
+
+    public bool CopyVideoYuv(
+        nint yDst, int yStride,
+        nint uDst, int uStride,
+        int dstW, int dstH,
+        out int format, out int colorSpaceOut
+    ) {
+        format = 0;
+        colorSpaceOut = this.colorSpace;
+        if (!this.HasCurrentFrame || yDst == (nint)0 || uDst == (nint)0 || dstW != this.width || dstH != this.height) {
+            return false;
+        }
+        int w = this.width;
+        int h = this.height;
+        int cw = (w + 1) / 2;
+        int ch = (h + 1) / 2;
+        int uvRowBytes = cw * 2;
+        int ys = yStride >= w ? yStride : w;
+        int us = uStride >= uvRowBytes ? uStride : uvRowBytes;
+        nint srcY = this.nv12Buf;
+        nint srcUv = this.nv12Buf + (nint)(w * h);
+        NativeMemory.Copy2D(yDst, ys, srcY, w, w, h);
+        NativeMemory.Copy2D(uDst, us, srcUv, uvRowBytes, uvRowBytes, ch);
+        format = 2; // NV12
+        colorSpaceOut = this.colorSpace;
+        return true;
+    }
+
+    public bool CopyVideoArgb(nint dst, int dstW, int dstH, int dstStride) {
+        if (!this.HasCurrentFrame || dst == (nint)0 || dstW <= 0 || dstH <= 0 || dstStride < dstW) {
+            return false;
+        }
+        int srcW = this.width;
+        int srcH = this.height;
+        int cw = (srcW + 1) / 2;
+        int ch = (srcH + 1) / 2;
+        int uvRowBytes = cw * 2;
+        Span<byte> ySpan = new Span<byte>(this.nv12Buf, srcW * srcH);
+        Span<byte> uvSpan = new Span<byte>(this.nv12Buf + (nint)(srcW * srcH), uvRowBytes * ch);
+        Span<uint> outSpan = new Span<uint>(dst, dstStride * dstH);
+        bool sameSize = (dstW == srcW && dstH == srcH);
+        int cs = this.colorSpace;
+
+        for (int dy = 0; dy < dstH; dy = dy + 1) {
+            int sy = sameSize ? dy : (int)(((long)dy * (long)srcH) / (long)dstH);
+            int yRow = sy * srcW;
+            int cy = sy >> 1;
+            if (cy >= ch) { cy = ch - 1; }
+            int uvRow = cy * uvRowBytes;
+            int dRow = dy * dstStride;
+            for (int dx = 0; dx < dstW; dx = dx + 1) {
+                int sx = sameSize ? dx : (int)(((long)dx * (long)srcW) / (long)dstW);
+                int yv = (int)ySpan[yRow + sx];
+                int cx = sx >> 1;
+                if (cx >= cw) { cx = cw - 1; }
+                int uv = (int)uvSpan[uvRow + cx * 2];
+                int vv = (int)uvSpan[uvRow + cx * 2 + 1];
+                outSpan[dRow + dx] = Nv12ToArgb(yv, uv, vv, cs);
+            }
+        }
+        return true;
+    }
+
+    private static uint Nv12ToArgb(int y, int u, int v, int cs) {
+        int d = u - 128;
+        int e = v - 128;
+        int r;
+        int g;
+        int b;
+        if (cs == 1) {
+            r = y + ((359 * e + 128) >> 8);
+            g = y - ((88 * d + 183 * e + 128) >> 8);
+            b = y + ((454 * d + 128) >> 8);
+        } else if (cs == 2) {
+            int c = y - 16;
+            r = (298 * c + 459 * e + 128) >> 8;
+            g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+            b = (298 * c + 541 * d + 128) >> 8;
+        } else if (cs == 3) {
+            r = y + ((403 * e + 128) >> 8);
+            g = y - ((48 * d + 120 * e + 128) >> 8);
+            b = y + ((475 * d + 128) >> 8);
+        } else {
+            int c = y - 16;
+            r = (298 * c + 409 * e + 128) >> 8;
+            g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            b = (298 * c + 516 * d + 128) >> 8;
+        }
+        if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
+        if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
+        if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
+        return 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+    }
+
+    public bool SeekMs(long targetMs) {
+        if (this.closed || this.reader == (nint)0) { return false; }
+        if (targetMs < 0L) { targetMs = 0L; }
+        nint pv = NativeMemory.Alloc(24);
+        if (pv == (nint)0) { return false; }
+        try {
+            NativeMemory.Fill(pv, 0, 24);
+            Marshal.WriteInt16(pv, 0, (short)20); // VT_I8
+            Marshal.WriteInt64(pv, 8, targetMs * 10000L);
+            int hr = NativeMemory.Invoke<int>(VtblFn(this.reader, 8), this.reader, GuidPtr(GuidNull), pv);
+            if (hr < 0) { return false; }
+            NativeMemory.Invoke<int>(VtblFn(this.reader, 10), this.reader, StreamAll);
+            this.hasVideoFrame = false;
+            this.audioSamples = 0;
+            return true;
+        } finally {
+            NativeMemory.Free(pv);
+        }
+    }
+
+    public void Close() {
+        if (this.closed) { return; }
+        this.closed = true;
+        if (this.reader != (nint)0) {
+            ComRelease(this.reader);
+            this.reader = (nint)0;
+        }
+        if (this.nv12Buf != (nint)0) {
+            NativeMemory.Free(this.nv12Buf);
+            this.nv12Buf = (nint)0;
+            this.nv12Cap = 0;
+        }
+        if (this.audioBuf != (nint)0) {
+            NativeMemory.Free(this.audioBuf);
+            this.audioBuf = (nint)0;
+            this.audioCapBytes = 0;
+        }
+        this.hasVideoFrame = false;
+        this.audioSamples = 0;
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}
+#endif

@@ -20,6 +20,9 @@ public class MediaPlaybackSession : IDisposable {
 
     private ImageBuffer frontFrame = null;
     private ImageBuffer backFrame = null;
+    private YuvFrameBuffer frontYuv = null;
+    private YuvFrameBuffer backYuv = null;
+    private bool useYuvPipeline = false;
     private Mutex frameLock = new Mutex();
     private object ctrlLock = new object();
     private bool disposed = false;
@@ -115,6 +118,12 @@ public class MediaPlaybackSession : IDisposable {
         get { return this.Info != null ? this.Info.Height : 0; }
     }
 
+    public bool HasYuvFrame {
+        get {
+            return !this.disposed && this.useYuvPipeline && this.frontYuv != null && !this.frontYuv.IsEmpty;
+        }
+    }
+
     public bool EnableAudioOutput {
         get { return this.enableAudioOutput; }
         set { this.enableAudioOutput = value; }
@@ -167,8 +176,15 @@ public class MediaPlaybackSession : IDisposable {
             if (dec.Info.HasVideo && dec.Info.Width > 0 && dec.Info.Height > 0) {
                 this.frameLock.WaitOne();
                 try {
-                    this.frontFrame = new ImageBuffer(dec.Info.Width, dec.Info.Height);
-                    this.backFrame = new ImageBuffer(dec.Info.Width, dec.Info.Height);
+                    if (dec.SupportsYuvOutput) {
+                        this.frontYuv = new YuvFrameBuffer();
+                        this.backYuv = new YuvFrameBuffer();
+                        this.useYuvPipeline = true;
+                    } else {
+                        this.frontFrame = new ImageBuffer(dec.Info.Width, dec.Info.Height);
+                        this.backFrame = new ImageBuffer(dec.Info.Width, dec.Info.Height);
+                        this.useYuvPipeline = false;
+                    }
                 } finally {
                     this.frameLock.ReleaseMutex();
                 }
@@ -191,13 +207,30 @@ public class MediaPlaybackSession : IDisposable {
             }
 
             // 预解码首帧，打开后即可显示封面画面
-            if (dec.Info.HasVideo && this.frontFrame != null) {
+            if (dec.Info.HasVideo && (this.frontYuv != null || this.frontFrame != null)) {
                 for (int i = 0; i < 64; i = i + 1) {
                     VideoStepKind k = dec.Step();
                     if (k == VideoStepKind.VideoFrame) {
                         this.frameLock.WaitOne();
                         try {
-                            if (dec.ReadVideoFrame(this.frontFrame)) {
+                            bool ok = false;
+                            if (this.useYuvPipeline && this.frontYuv != null) {
+                                ok = dec.ReadVideoYuvFrame(this.frontYuv);
+                                if (!ok) {
+                                    // 该流像素格式非 YUV420/NV12（如 RGB/YUV444），自动回退 ARGB32 管线
+                                    this.useYuvPipeline = false;
+                                    this.frontYuv.Dispose(); this.frontYuv = null;
+                                    if (this.backYuv != null) { this.backYuv.Dispose(); this.backYuv = null; }
+                                    if (dec.Info.Width > 0 && dec.Info.Height > 0) {
+                                        this.frontFrame = new ImageBuffer(dec.Info.Width, dec.Info.Height);
+                                        this.backFrame = new ImageBuffer(dec.Info.Width, dec.Info.Height);
+                                        ok = dec.ReadVideoFrame(this.frontFrame);
+                                    }
+                                }
+                            } else if (this.frontFrame != null) {
+                                ok = dec.ReadVideoFrame(this.frontFrame);
+                            }
+                            if (ok) {
                                 AtomicInt.NativeStore(this.positionMs, dec.VideoPtsMs);
                                 AtomicInt.NativeAdd(this.frameVersion, 1);
                             }
@@ -260,8 +293,38 @@ public class MediaPlaybackSession : IDisposable {
         else { this.Play(); }
     }
 
+    private bool ReadAndSwapCurrentVideoFrame() {
+        if (this.decoder == null || this.frameLock == null) { return false; }
+        if (this.useYuvPipeline && this.backYuv != null) {
+            if (this.decoder.ReadVideoYuvFrame(this.backYuv)) {
+                this.frameLock.WaitOne();
+                try {
+                    YuvFrameBuffer tmp = this.frontYuv;
+                    this.frontYuv = this.backYuv;
+                    this.backYuv = tmp;
+                } finally {
+                    this.frameLock.ReleaseMutex();
+                }
+                return true;
+            }
+            return false;
+        }
+        if (this.backFrame != null && this.decoder.ReadVideoFrame(this.backFrame)) {
+            this.frameLock.WaitOne();
+            try {
+                ImageBuffer tmp = this.frontFrame;
+                this.frontFrame = this.backFrame;
+                this.backFrame = tmp;
+            } finally {
+                this.frameLock.ReleaseMutex();
+            }
+            return true;
+        }
+        return false;
+    }
+
     private bool DecodeSingleVideoFrame(bool checkWorkerFlags) {
-        if (this.decoder == null || !this.Info.HasVideo || this.backFrame == null || this.frameLock == null) {
+        if (this.decoder == null || !this.Info.HasVideo || (this.backYuv == null && this.backFrame == null) || this.frameLock == null) {
             return false;
         }
         for (int i = 0; i < 64; i = i + 1) {
@@ -271,15 +334,7 @@ public class MediaPlaybackSession : IDisposable {
             }
             VideoStepKind k = this.decoder.Step();
             if (k == VideoStepKind.VideoFrame) {
-                if (this.decoder.ReadVideoFrame(this.backFrame)) {
-                    this.frameLock.WaitOne();
-                    try {
-                        ImageBuffer tmp = this.frontFrame;
-                        this.frontFrame = this.backFrame;
-                        this.backFrame = tmp;
-                    } finally {
-                        this.frameLock.ReleaseMutex();
-                    }
+                if (this.ReadAndSwapCurrentVideoFrame()) {
                     AtomicInt.NativeStore(this.positionMs, this.decoder.VideoPtsMs);
                     AtomicInt.NativeAdd(this.frameVersion, 1);
                     return true;
@@ -319,6 +374,23 @@ public class MediaPlaybackSession : IDisposable {
         }
     }
 
+    // 零拷贝访问当前平面 YUV420/NV12 前台帧（供 UI 线程 Canvas.BlitYuv420/BlitNv12 直传 GPU）。
+    public bool WithFrontYuvFrame(Action<YuvFrameBuffer, long> consumer) {
+        if (consumer == null) return false;
+        lock (this.ctrlLock) {
+            if (this.disposed || !this.useYuvPipeline || this.frameLock == null) return false;
+            this.frameLock.WaitOne();
+            try {
+                if (this.frontYuv == null || this.frontYuv.IsEmpty) return false;
+                long ver = this.frameVersion != 0 ? AtomicInt.NativeLoad(this.frameVersion) : 0L;
+                consumer(this.frontYuv, ver);
+                return true;
+            } finally {
+                this.frameLock.ReleaseMutex();
+            }
+        }
+    }
+
     // 将最新解码画面注册到 "mem:" 图像键（供 UI 线程 Canvas.BlitImage 渲染，耗时 < 1ms）。
     public bool PublishFrameToImageKey(string memKey) {
         if (memKey == null || !memKey.StartsWith("mem:")) return false;
@@ -326,6 +398,14 @@ public class MediaPlaybackSession : IDisposable {
             if (this.disposed || this.frameLock == null) return false;
             this.frameLock.WaitOne();
             try {
+                if (this.useYuvPipeline && this.frontYuv != null && !this.frontYuv.IsEmpty) {
+                    if (this.frontFrame == null || this.frontFrame.Width != this.frontYuv.Width
+                        || this.frontFrame.Height != this.frontYuv.Height) {
+                        if (this.frontFrame != null) { this.frontFrame.Dispose(); }
+                        this.frontFrame = new ImageBuffer(this.frontYuv.Width, this.frontYuv.Height);
+                    }
+                    if (!this.frontYuv.CopyToArgbBuffer(this.frontFrame)) { return false; }
+                }
                 if (this.frontFrame == null || this.frontFrame.IsEmpty) return false;
                 return this.frontFrame.RegisterAsImageKey(memKey);
             } finally {
@@ -341,6 +421,10 @@ public class MediaPlaybackSession : IDisposable {
             if (this.disposed || this.frameLock == null) return false;
             this.frameLock.WaitOne();
             try {
+                if (this.useYuvPipeline && this.frontYuv != null && !this.frontYuv.IsEmpty) {
+                    if (dst.Width != this.frontYuv.Width || dst.Height != this.frontYuv.Height) return false;
+                    return this.frontYuv.CopyToArgbBuffer(dst);
+                }
                 if (this.frontFrame == null || this.frontFrame.IsEmpty) return false;
                 if (dst.Width != this.frontFrame.Width || dst.Height != this.frontFrame.Height) return false;
                 NativeMemory.Copy2D(dst.Pixels, dst.Stride, this.frontFrame.Pixels,
@@ -465,15 +549,7 @@ public class MediaPlaybackSession : IDisposable {
                         }
                     }
 
-                    if (this.backFrame != null && this.frameLock != null && this.decoder.ReadVideoFrame(this.backFrame)) {
-                        this.frameLock.WaitOne();
-                        try {
-                            ImageBuffer tmp = this.frontFrame;
-                            this.frontFrame = this.backFrame;
-                            this.backFrame = tmp;
-                        } finally {
-                            this.frameLock.ReleaseMutex();
-                        }
+                    if (this.ReadAndSwapCurrentVideoFrame()) {
                         lastPtsUs = ptsUs;
                         AtomicInt.NativeStore(this.positionMs, pts);
                         AtomicInt.NativeAdd(this.frameVersion, 1);
@@ -562,12 +638,18 @@ public class MediaPlaybackSession : IDisposable {
             try {
                 if (this.frontFrame != null) { this.frontFrame.Dispose(); this.frontFrame = null; }
                 if (this.backFrame != null) { this.backFrame.Dispose(); this.backFrame = null; }
+                if (this.frontYuv != null) { this.frontYuv.Dispose(); this.frontYuv = null; }
+                if (this.backYuv != null) { this.backYuv.Dispose(); this.backYuv = null; }
+                this.useYuvPipeline = false;
             } finally {
                 this.frameLock.ReleaseMutex();
             }
         } else {
             if (this.frontFrame != null) { this.frontFrame.Dispose(); this.frontFrame = null; }
             if (this.backFrame != null) { this.backFrame.Dispose(); this.backFrame = null; }
+            if (this.frontYuv != null) { this.frontYuv.Dispose(); this.frontYuv = null; }
+            if (this.backYuv != null) { this.backYuv.Dispose(); this.backYuv = null; }
+            this.useYuvPipeline = false;
         }
         this.Info = new MediaInfo();
         this.sourceUrl = "";

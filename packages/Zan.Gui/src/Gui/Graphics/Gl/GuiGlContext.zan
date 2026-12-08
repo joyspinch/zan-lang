@@ -351,6 +351,16 @@ public class GuiGlContext : IDisposable {
     private int[] streamWidths;
     private int[] streamHeights;
     private int streamCursor;
+    private const int YuvPoolSize = 32;
+    private uint[] yuvTexY;
+    private uint[] yuvTexU;
+    private uint[] yuvTexV;
+    private ulong[] yuvStreamIds;
+    private ulong[] yuvSerials;
+    private int[] yuvWidths;
+    private int[] yuvHeights;
+    private int[] yuvFormats;
+    private int yuvCursor;
     private GuiGlGlyphAtlas atlas1;
     private GuiGlGlyphAtlas atlas4;
     private ulong snapshotGen;
@@ -392,6 +402,15 @@ public class GuiGlContext : IDisposable {
         this.streamWidths = new int[StreamPoolSize];
         this.streamHeights = new int[StreamPoolSize];
         this.streamCursor = 0;
+        this.yuvTexY = new uint[YuvPoolSize];
+        this.yuvTexU = new uint[YuvPoolSize];
+        this.yuvTexV = new uint[YuvPoolSize];
+        this.yuvStreamIds = new ulong[YuvPoolSize];
+        this.yuvSerials = new ulong[YuvPoolSize];
+        this.yuvWidths = new int[YuvPoolSize];
+        this.yuvHeights = new int[YuvPoolSize];
+        this.yuvFormats = new int[YuvPoolSize];
+        this.yuvCursor = 0;
         this.atlas1 = new GuiGlGlyphAtlas(false);
         this.atlas4 = new GuiGlGlyphAtlas(true);
         this.snapshotGen = 1UL;
@@ -764,6 +783,140 @@ public class GuiGlContext : IDisposable {
         return tex;
     }
 
+    // 32 槽复用 GPU 平面 YUV420 / NV12 纹理池：
+    // - format == 1: YUV420P (Y=R8 w×h, U=R8 cw×ch, V=R8 cw×ch)
+    // - format == 2: NV12    (Y=R8 w×h, UV=RG8 cw×ch, texV=0)
+    // - 按 streamId 原地复用同路显存槽位（16 路视频墙仅占 16 槽、零驱逐抖动）；
+    //   serial 未变时 0 字节上传直接命中缓存。
+    public bool GetOrUploadYuvTextures(
+        int format,
+        nint yPtr, int yStride,
+        nint uPtr, int uStride,
+        nint vPtr, int vStride,
+        int width, int height,
+        ulong streamId, ulong serial,
+        out uint texY, out uint texU, out uint texV
+    ) {
+        texY = 0U;
+        texU = 0U;
+        texV = 0U;
+        if (!this.IsReady || yPtr == (nint)0 || uPtr == (nint)0 || width <= 0 || height <= 0) {
+            return false;
+        }
+        if (format != 1 && format != 2) { return false; }
+        if (format == 1 && vPtr == (nint)0) { return false; }
+        int cw = (width + 1) / 2;
+        int ch = (height + 1) / 2;
+        if (cw <= 0 || ch <= 0) { return false; }
+        int yRow = yStride >= width ? yStride : width;
+        int uRow = format == 2
+            ? (uStride >= cw * 2 ? (uStride / 2) : cw)
+            : (uStride >= cw ? uStride : cw);
+        int vRow = format == 1 ? (vStride >= cw ? vStride : cw) : 0;
+
+        int slot = -1;
+        if (streamId != 0UL) {
+            for (int i = 0; i < YuvPoolSize; i = i + 1) {
+                if (this.yuvStreamIds[i] == streamId) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (streamId == 0UL && serial != 0UL) {
+            for (int i = 0; i < YuvPoolSize; i = i + 1) {
+                if (this.yuvStreamIds[i] == 0UL && this.yuvSerials[i] == serial && this.yuvTexY[i] != 0U
+                    && this.yuvFormats[i] == format
+                    && this.yuvWidths[i] == width && this.yuvHeights[i] == height) {
+                    texY = this.yuvTexY[i];
+                    texU = this.yuvTexU[i];
+                    texV = this.yuvTexV[i];
+                    return true;
+                }
+            }
+        }
+        if (slot >= 0 && serial != 0UL && this.yuvSerials[slot] == serial
+            && this.yuvTexY[slot] != 0U && this.yuvFormats[slot] == format
+            && this.yuvWidths[slot] == width && this.yuvHeights[slot] == height) {
+            texY = this.yuvTexY[slot];
+            texU = this.yuvTexU[slot];
+            texV = this.yuvTexV[slot];
+            return true;
+        }
+        if (!MakeCurrent()) { return false; }
+        if (slot < 0) {
+            slot = this.yuvCursor;
+            this.yuvCursor = (slot + 1) & (YuvPoolSize - 1);
+        }
+
+        uint ty = this.yuvTexY[slot];
+        uint tu = this.yuvTexU[slot];
+        uint tv = this.yuvTexV[slot];
+        int oldFmt = this.yuvFormats[slot];
+        int oldW = this.yuvWidths[slot];
+        int oldH = this.yuvHeights[slot];
+
+        // 格式改变时释放不匹配的色度纹理（R8 vs RG8 / 是否需要 V 平面）。
+        if (oldFmt != format) {
+            if (tu != 0U) { this.device.DestroyTexture(tu); tu = 0U; }
+            if (tv != 0U) { this.device.DestroyTexture(tv); tv = 0U; }
+        }
+        if (ty == 0U) {
+            ty = this.device.CreateTexture(width, height, GpuFormat.R8, GpuFilter.Linear, GpuFilter.Linear);
+        } else if (oldW != width || oldH != height) {
+            this.device.ResizeTexture(ty, width, height);
+        }
+        int uFmt = format == 2 ? GpuFormat.Rg8 : GpuFormat.R8;
+        if (tu == 0U) {
+            tu = this.device.CreateTexture(cw, ch, uFmt, GpuFilter.Linear, GpuFilter.Linear);
+        } else if (oldW != width || oldH != height) {
+            this.device.ResizeTexture(tu, cw, ch);
+        }
+        if (format == 1) {
+            if (tv == 0U) {
+                tv = this.device.CreateTexture(cw, ch, GpuFormat.R8, GpuFilter.Linear, GpuFilter.Linear);
+            } else if (oldW != width || oldH != height) {
+                this.device.ResizeTexture(tv, cw, ch);
+            }
+        }
+        if (ty == 0U || tu == 0U || (format == 1 && tv == 0U)) {
+            this.yuvTexY[slot] = ty;
+            this.yuvTexU[slot] = tu;
+            this.yuvTexV[slot] = tv;
+            this.yuvFormats[slot] = 0;
+            return false;
+        }
+
+        this.device.UploadTexture(ty, 0, 0, width, height, yPtr, yRow);
+        this.device.UploadTexture(tu, 0, 0, cw, ch, uPtr, uRow);
+        if (format == 1) {
+            this.device.UploadTexture(tv, 0, 0, cw, ch, vPtr, vRow);
+        }
+        if (this.device.TakeError()) {
+            this.yuvTexY[slot] = ty;
+            this.yuvTexU[slot] = tu;
+            this.yuvTexV[slot] = tv;
+            this.yuvFormats[slot] = format;
+            this.yuvWidths[slot] = width;
+            this.yuvHeights[slot] = height;
+            this.yuvSerials[slot] = 0UL;
+            return false;
+        }
+
+        this.yuvTexY[slot] = ty;
+        this.yuvTexU[slot] = tu;
+        this.yuvTexV[slot] = tv;
+        this.yuvStreamIds[slot] = streamId;
+        this.yuvSerials[slot] = serial;
+        this.yuvWidths[slot] = width;
+        this.yuvHeights[slot] = height;
+        this.yuvFormats[slot] = format;
+        texY = ty;
+        texU = tu;
+        texV = tv;
+        return true;
+    }
+
     private void EvictBitmapCacheToFit(long incomingBytes) {
         while (this.bitmapCache.Count >= MaxBitmapCacheEntries ||
                (this.bitmapCacheBytes > 0L && this.bitmapCacheBytes + incomingBytes > this.bitmapCacheBudget)) {
@@ -818,6 +971,18 @@ public class GuiGlContext : IDisposable {
                     this.streamSerials[i] = 0UL;
                     this.streamWidths[i] = 0;
                     this.streamHeights[i] = 0;
+                }
+            }
+            if (this.yuvTexY != null) {
+                for (int i = 0; i < YuvPoolSize; i = i + 1) {
+                    if (this.yuvTexY[i] != 0U) { this.device.DestroyTexture(this.yuvTexY[i]); this.yuvTexY[i] = 0U; }
+                    if (this.yuvTexU[i] != 0U) { this.device.DestroyTexture(this.yuvTexU[i]); this.yuvTexU[i] = 0U; }
+                    if (this.yuvTexV[i] != 0U) { this.device.DestroyTexture(this.yuvTexV[i]); this.yuvTexV[i] = 0U; }
+                    this.yuvStreamIds[i] = 0UL;
+                    this.yuvSerials[i] = 0UL;
+                    this.yuvWidths[i] = 0;
+                    this.yuvHeights[i] = 0;
+                    this.yuvFormats[i] = 0;
                 }
             }
         }
