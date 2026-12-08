@@ -6,6 +6,7 @@ from __future__ import annotations
 import collections
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -14,11 +15,13 @@ import urllib.parse
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 MAX_REL_PATH_LEN = 220
 
-CONTRACTS_ROOT = pathlib.Path(r"D:\project\saas\docs\oceanengine\contracts")
-API_DOCS_ROOT = pathlib.Path(r"D:\project\saas\docs\oceanengine\api")
-SDK_ROOT = pathlib.Path(
-    r"D:\project\zan-lang\packages\Zan.Sdk.OceanEngine\src\Sdk\OceanEngine"
+CONTRACTS_ROOT = pathlib.Path(
+    os.environ.get("OCEANENGINE_CONTRACTS_ROOT", str(REPO_ROOT.parent / "saas/docs/oceanengine/contracts"))
 )
+API_DOCS_ROOT = pathlib.Path(
+    os.environ.get("OCEANENGINE_API_DOCS_ROOT", str(REPO_ROOT.parent / "saas/docs/oceanengine/api"))
+)
+SDK_ROOT = REPO_ROOT / "packages/Zan.Sdk.OceanEngine/src/Sdk/OceanEngine"
 
 PLATFORM_MAP = {
     "巨量营销": "Marketing",

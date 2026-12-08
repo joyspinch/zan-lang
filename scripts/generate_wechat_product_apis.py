@@ -13,111 +13,42 @@ _scratch instead of being represented by a misleading wrapper.
 from pathlib import Path
 from urllib.parse import urlsplit
 import json
+import os
 import re
 
 from wechat_typed_codegen import (
-    ModelIndex, SharedModelRegistry, credential_enum, emit_typed_classes,
-    write_layered_contracts,
+    ModelIndex, SharedModelRegistry, credential_enum, domain_for_wechat_api,
+    emit_typed_classes, strip_comments, write_layered_contracts,
 )
 
 ROOT = Path.cwd()
 PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Sdk/Wechat'
+WECHAT_SRC = Path(os.environ.get('WECHAT_SDK_SRC', str(ROOT / 'stdlib/Sdk/WeiXinMPSDK-master')))
 MARKER = 'Generated from Senparc WeChat product APIs'
 
 PRODUCTS = {
     'Work': {
-        'source': ROOT / 'stdlib/Sdk/WeiXinMPSDK-master/src/Senparc.Weixin.Work/Senparc.Weixin.Work/AdvancedAPIs',
+        'source': WECHAT_SRC / 'src/Senparc.Weixin.Work/Senparc.Weixin.Work/AdvancedAPIs',
         'output': PKG_WECHAT / 'Work',
         'namespace': 'Sdk.Wechat.Work',
         'prefix': 'WechatWork',
         'client': 'WechatWorkClient',
     },
     'WxOpen': {
-        'source': ROOT / 'stdlib/Sdk/WeiXinMPSDK-master/src/Senparc.Weixin.WxOpen/src/Senparc.Weixin.WxOpen/Senparc.Weixin.WxOpen/AdvancedAPIs',
+        'source': WECHAT_SRC / 'src/Senparc.Weixin.WxOpen/src/Senparc.Weixin.WxOpen/Senparc.Weixin.WxOpen/AdvancedAPIs',
         'output': PKG_WECHAT / 'WxOpen',
         'namespace': 'Sdk.Wechat.WxOpen',
         'prefix': 'WechatWxOpen',
         'client': 'WechatWxOpenClient',
     },
     'Open': {
-        'source': ROOT / 'stdlib/Sdk/WeiXinMPSDK-master/src/Senparc.Weixin.Open/Senparc.Weixin.Open',
+        'source': WECHAT_SRC / 'src/Senparc.Weixin.Open/Senparc.Weixin.Open',
         'output': PKG_WECHAT / 'Open',
         'namespace': 'Sdk.Wechat.Open',
         'prefix': 'WechatOpen',
         'client': 'WechatOpenClient',
     },
 }
-
-
-def strip_comments(text):
-    out = []
-    i = 0
-    state = 'code'
-    escaped = False
-    while i < len(text):
-        c = text[i]
-        n = text[i + 1] if i + 1 < len(text) else ''
-        if state == 'line':
-            if c in '\r\n':
-                out.append(c)
-                state = 'code'
-            else:
-                out.append(' ')
-        elif state == 'block':
-            if c == '*' and n == '/':
-                out.extend([' ', ' '])
-                i += 1
-                state = 'code'
-            elif c in '\r\n':
-                out.append(c)
-            else:
-                out.append(' ')
-        elif state == 'string':
-            out.append(c)
-            if escaped:
-                escaped = False
-            elif c == '\\':
-                escaped = True
-            elif c == '"':
-                state = 'code'
-        elif state == 'verbatim':
-            out.append(c)
-            if c == '"' and n == '"':
-                out.append(n)
-                i += 1
-            elif c == '"':
-                state = 'code'
-        elif state == 'char':
-            out.append(c)
-            if escaped:
-                escaped = False
-            elif c == '\\':
-                escaped = True
-            elif c == "'":
-                state = 'code'
-        else:
-            if c == '/' and n == '/':
-                out.extend([' ', ' '])
-                i += 1
-                state = 'line'
-            elif c == '/' and n == '*':
-                out.extend([' ', ' '])
-                i += 1
-                state = 'block'
-            elif c == '@' and n == '"':
-                out.extend([c, n])
-                i += 1
-                state = 'verbatim'
-            elif c == '"':
-                out.append(c)
-                state = 'string'
-            elif c == "'":
-                out.append(c)
-                state = 'char'
-            else:
-                out.append(c)
-        i += 1
-    return ''.join(out)
 
 
 def parse_methods(text, source_name, id_start):
@@ -433,26 +364,30 @@ def generate_product(product, config):
             if resp_lines:
                 resp_blocks.append(resp_lines)
             typed_meta.append((entry, req, resp))
-        dom_stem = cls[len(config['prefix']):-len('Api')] or 'Common'
+        dom = domain_for_wechat_api(product, cls)
+        dom_dir = output / dom
+        dom_dir.mkdir(parents=True, exist_ok=True)
+        dom_ns = f'{config["namespace"]}.{dom}'
         if req_blocks:
             write_layered_contracts(
-                PKG_WECHAT / 'Models' / product, f'{dom_stem}Requests.zan',
-                f'Sdk.Wechat.Models.{product}', ['using Sdk.Wechat;'], MARKER,
+                dom_dir, f'{dom}Requests.zan',
+                dom_ns, ['using Sdk.Wechat;', f'using Sdk.Wechat.Models.{product};'], MARKER,
                 'scripts/generate_wechat_product_apis.py', req_blocks)
         if resp_blocks:
             write_layered_contracts(
-                PKG_WECHAT / 'Models' / product, f'{dom_stem}Responses.zan',
-                f'Sdk.Wechat.Models.{product}', ['using Sdk.Wechat;'], MARKER,
+                dom_dir, f'{dom}Responses.zan',
+                dom_ns, ['using Sdk.Wechat;', f'using Sdk.Wechat.Models.{product};'], MARKER,
                 'scripts/generate_wechat_product_apis.py', resp_blocks)
         lines = [
             'using System;',
             'using System.Json;',
             'using Sdk.Wechat;',
+            f'using {config["namespace"]};',
             f'using Sdk.Wechat.Models.{product};',
             '',
-            f'namespace {config["namespace"]};',
+            f'namespace {dom_ns};',
             '',
-            f'/// <summary>Strong-typed API facade; Request/Response/DTO contracts live in Models/{product}.</summary>',
+            f'/// <summary>Strong-typed API facade; domain-local contracts live in {dom_ns}.</summary>',
         ]
         lines += [
             '/// <summary>',
@@ -460,7 +395,7 @@ def generate_product(product, config):
             '/// 业务参数由请求对象自动序列化，凭证由客户端配置和缓存自动补充。',
             f'/// {MARKER}; regenerate with scripts/generate_wechat_product_apis.py.',
             '/// </summary>',
-            f'class {cls} {{',
+            f'public class {cls} {{',
             f'    {config["client"]} client;',
             '',
             f'    public {cls}({config["client"]} client) {{',
@@ -472,7 +407,7 @@ def generate_product(product, config):
             cred = credential_enum(entry['credential'], product)
             lines.append(f'    /// <summary>{entry["verb"]} {entry["path"]}</summary>')
             arg = f'{req} request' if req else ''
-            lines.append(f'    async {resp} {entry["name"]}({arg}) {{')
+            lines.append(f'    public async {resp} {entry["name"]}({arg}) {{')
             if req:
                 lines.append(f'        if (request == null) {{ request = new {req}(); }}')
                 query = 'request.QueryText()'
@@ -489,22 +424,22 @@ def generate_product(product, config):
             raw_name = re.sub(r'Async$', 'RawAsync', entry['name'])
             if entry['verb'] in ('GET', 'DELETE'):
                 lines += [
-                    f'    async WechatResponse {raw_name}(string query) {{',
+                    f'    public async WechatResponse {raw_name}(string query) {{',
                     f'        return await this.client.RequestAsync("{entry["verb"]}", "{entry["path"]}", query, "", {cred});',
                     '    }', '',
                 ]
             else:
                 lines += [
-                    f'    async WechatResponse {raw_name}(string query, string jsonBody) {{',
+                    f'    public async WechatResponse {raw_name}(string query, string jsonBody) {{',
                     f'        return await this.client.RequestAsync("{entry["verb"]}", "{entry["path"]}", query, jsonBody, {cred});',
                     '    }', '',
                 ]
         lines.append('}')
         filename = cls + '.zan'
-        (output / filename).write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
+        (dom_dir / filename).write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
         manifest.append({
             'source': rel_text,
-            'file': filename,
+            'file': f'{dom}/{filename}',
             'class': cls,
             'methods': [{k: v for k, v in entry.items() if k not in ('method', 'source_path')} for entry in emitted],
         })

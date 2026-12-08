@@ -33,6 +33,141 @@ TOKEN_BY_CREDENTIAL = {
 }
 
 
+def strip_comments(text):
+    """Strip C# line/block comments while preserving string/verbatim/char literals."""
+    out = []
+    i = 0
+    n = len(text)
+    state = 'code'
+    escaped = False
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ''
+        if state == 'line':
+            if c in '\r\n':
+                out.append(c)
+                state = 'code'
+            else:
+                out.append(' ')
+        elif state == 'block':
+            if c == '*' and nxt == '/':
+                out.extend([' ', ' '])
+                i += 1
+                state = 'code'
+            elif c in '\r\n':
+                out.append(c)
+            else:
+                out.append(' ')
+        elif state == 'string':
+            out.append(c)
+            if escaped:
+                escaped = False
+            elif c == '\\':
+                escaped = True
+            elif c == '"':
+                state = 'code'
+        elif state == 'verbatim':
+            out.append(c)
+            if c == '"' and nxt == '"':
+                out.append(nxt)
+                i += 1
+            elif c == '"':
+                state = 'code'
+        elif state == 'char':
+            out.append(c)
+            if escaped:
+                escaped = False
+            elif c == '\\':
+                escaped = True
+            elif c == "'":
+                state = 'code'
+        else:
+            if c == '/' and nxt == '/':
+                out.extend([' ', ' '])
+                i += 1
+                state = 'line'
+            elif c == '/' and nxt == '*':
+                out.extend([' ', ' '])
+                i += 1
+                state = 'block'
+            elif c == '@' and nxt == '"':
+                out.extend([c, nxt])
+                i += 1
+                state = 'verbatim'
+            elif c == '"':
+                out.append(c)
+                state = 'string'
+            elif c == "'":
+                out.append(c)
+                state = 'char'
+            else:
+                out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+TENPAY_DOMAIN_PREFIXES = (
+    'Apply4Sub', 'Apply4Subject', 'BankComponent', 'BasePay', 'BrandApplyment',
+    'BrandCard', 'BrandMemberCard', 'BrandStore', 'BusinessCircle',
+    'ChainBrandProfitsharing', 'Complaint', 'DeliveryPlan', 'Ecommerce',
+    'FaPiao', 'FundApp', 'Marketing', 'MedicalInsurance', 'MerchantGovernance',
+    'MerchantRisk', 'ParkingReminder', 'PayScore', 'ProductCoupon',
+    'Profitsharing', 'SmartGuide', 'Transfer', 'VehicleParking',
+)
+
+
+def domain_for_wechat_api(product, api_cls):
+    """Map a generated WeChat API class to its Rule 18 domain sub-namespace."""
+    if product == 'Mp':
+        s = api_cls.removeprefix('WechatMp').removesuffix('Api')
+        if s.endswith('Special'):
+            base = s[:-7]
+            if base == 'Cv':
+                return 'CV'
+            if base == 'NonTax':
+                return 'NonTaxPay'
+            return base
+        for pref in ('Card', 'CV', 'CustomService', 'Draft', 'Merchant', 'TemplateMessage', 'User'):
+            if s.startswith(pref):
+                return pref
+        return s or 'Common'
+    if product == 'Work':
+        s = api_cls.removeprefix('WechatWork').removesuffix('Api')
+        if s.endswith('Special'):
+            s = s[:-7]
+        for pref in ('MailList', 'Mass', 'Oa', 'MiniProgram'):
+            if s.startswith(pref):
+                return pref
+        return s or 'Common'
+    if product == 'WxOpen':
+        s = api_cls.removeprefix('WechatWxOpen').removesuffix('Api')
+        for pref in (
+            'B2B', 'CustomService', 'Delivery', 'ImmediateDelivery',
+            'LiveBroadcast', 'Message', 'MiniDrama', 'Novel', 'SecOrder',
+            'Tcb', 'WeixinExpress', 'WxApp', 'XPay',
+        ):
+            if s.startswith(pref):
+                return pref
+        return s or 'Common'
+    if product == 'Open':
+        s = api_cls.removeprefix('WechatOpen').removesuffix('Api')
+        if s.startswith('Domain') or s in ('ModifyDomain', 'SetWebViewDomain'):
+            return 'Domain'
+        for pref in ('Code', 'Component', 'Sec', 'WxOpen', 'Wxa'):
+            if s.startswith(pref):
+                return pref
+        return s or 'Common'
+    if product == 'TenPay':
+        if api_cls.startswith('WechatPayLegacy'):
+            return 'Legacy'
+        s = api_cls.removeprefix('WechatPayV3').removesuffix('Api')
+        for pref in TENPAY_DOMAIN_PREFIXES:
+            if s.startswith(pref):
+                return pref
+        return s or 'Common'
+    return 'Common'
+
+
 def safe(name):
     if not name: return 'value'
     name = re.sub(r'[^A-Za-z0-9_]', '_', name)
@@ -586,7 +721,7 @@ def emit_typed_classes(api_class, method, endpoint, verb, credential, index,
     req_lines=[]
     resp_lines=[]
     if fields:
-        req_lines += [f'class {req} {{','    WechatTypedRequest request;','',f'    public {req}() {{ this.request = new WechatTypedRequest(); }}','']
+        req_lines += [f'public class {req} {{','    WechatTypedRequest request;','',f'    public {req}() {{ this.request = new WechatTypedRequest(); }}','']
         seen=set()
         for f in fields:
             mname=pascal(f.name)
@@ -594,7 +729,7 @@ def emit_typed_classes(api_class, method, endpoint, verb, credential, index,
             seen.add(mname)
             zt=models.type(f.cs_type, f.source_path or source_path)
             place=placement.get(f.key,'body')
-            req_lines += [f'    {req} {mname}({zt} fieldValue) {{']
+            req_lines += [f'    public {req} {mname}({zt} fieldValue) {{']
             if zt.startswith('List<') and zt[5:-1] in ('string','int','long','double','bool'):
                 inner=zt[5:-1]
                 suffix={'string':'Strings','int':'Ints','long':'Longs','double':'Doubles','bool':'Bools'}[inner]
@@ -606,12 +741,12 @@ def emit_typed_classes(api_class, method, endpoint, verb, credential, index,
                 prefix='Query' if place=='query' else 'Body'
                 req_lines += [f'        this.request.{prefix}Json("{f.key}", Json.Serialize<{zt}>(fieldValue));']
             req_lines += ['        return this;','    }','']
-        req_lines += ['    string QueryText() { return this.request.QueryText(); }','    string JsonBody() { return this.request.JsonBody(); }','}','']
+        req_lines += ['    public string QueryText() { return this.request.QueryText(); }','    public string JsonBody() { return this.request.JsonBody(); }','}','']
     shared_base=models.model_type(response_cs, source_path)
     if shared_base:
-        resp_lines += [f'class {resp} : {shared_base} {{','    public string Raw;','}','']
+        resp_lines += [f'public class {resp} : {shared_base} {{','    public string Raw;','}','']
     else:
-        resp_lines += [f'class {resp} {{','    public string Raw;']
+        resp_lines += [f'public class {resp} {{','    public string Raw;']
         seen={'Raw'}
         for f in rfields:
             name=safe(f.key)

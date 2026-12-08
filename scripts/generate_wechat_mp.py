@@ -10,95 +10,25 @@ out of the ordinary JSON wrappers and implemented by WechatMpSpecialApi.
 """
 
 from pathlib import Path
-import re, json
+import os, re, json
 
 from wechat_typed_codegen import (
-    ModelIndex, SharedModelRegistry, emit_typed_classes,
-    parse_params, unwrap_task, write_layered_contracts,
+    ModelIndex, SharedModelRegistry, domain_for_wechat_api, emit_typed_classes,
+    parse_params, strip_comments, unwrap_task, write_layered_contracts,
 )
 
 ROOT = Path.cwd()
 PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Sdk/Wechat'
-src = (ROOT / 'stdlib/Sdk/WeiXinMPSDK-master/src/Senparc.Weixin.MP/Senparc.Weixin.MP/AdvancedAPIs').resolve()
+WECHAT_SRC = Path(os.environ.get('WECHAT_SDK_SRC', str(ROOT / 'stdlib/Sdk/WeiXinMPSDK-master')))
+src = (WECHAT_SRC / 'src/Senparc.Weixin.MP/Senparc.Weixin.MP/AdvancedAPIs').resolve()
 out = PKG_WECHAT / 'Mp'
 out.mkdir(parents=True, exist_ok=True)
 
 MARKER = 'Generated from Senparc.Weixin.MP.AdvancedAPIs'
-for p in out.glob('*.zan'):
+for p in out.rglob('*.zan'):
     text = p.read_text(encoding='utf-8', errors='ignore')
     if MARKER in text:
         p.unlink()
-
-
-def strip_comments(text):
-    out = []
-    i = 0
-    state = 'code'
-    escaped = False
-    while i < len(text):
-        c = text[i]
-        n = text[i + 1] if i + 1 < len(text) else ''
-        if state == 'line':
-            if c in '\r\n':
-                out.append(c)
-                state = 'code'
-            else:
-                out.append(' ')
-        elif state == 'block':
-            if c == '*' and n == '/':
-                out.extend([' ', ' '])
-                i += 1
-                state = 'code'
-            elif c in '\r\n':
-                out.append(c)
-            else:
-                out.append(' ')
-        elif state == 'string':
-            out.append(c)
-            if escaped:
-                escaped = False
-            elif c == '\\':
-                escaped = True
-            elif c == '"':
-                state = 'code'
-        elif state == 'verbatim':
-            out.append(c)
-            if c == '"' and n == '"':
-                out.append(n)
-                i += 1
-            elif c == '"':
-                state = 'code'
-        elif state == 'char':
-            out.append(c)
-            if escaped:
-                escaped = False
-            elif c == '\\':
-                escaped = True
-            elif c == "'":
-                state = 'code'
-        else:
-            if c == '/' and n == '/':
-                out.extend([' ', ' '])
-                i += 1
-                state = 'line'
-            elif c == '/' and n == '*':
-                out.extend([' ', ' '])
-                i += 1
-                state = 'block'
-            elif c == '@' and n == '"':
-                out.extend([c, n])
-                i += 1
-                state = 'verbatim'
-            elif c == '"':
-                out.append(c)
-                state = 'string'
-            elif c == "'":
-                out.append(c)
-                state = 'char'
-            else:
-                out.append(c)
-        i += 1
-    return ''.join(out)
 
 def parse_methods(text):
     pat = re.compile(
@@ -315,16 +245,19 @@ for p in files:
         if resp_lines:
             resp_blocks.append(resp_lines)
         meta.append((entry, req, resp))
-    dom_stem = cls[len('WechatMp'):-len('Api')] or 'Common'
+    dom = domain_for_wechat_api('Mp', cls)
+    dom_dir = out / dom
+    dom_dir.mkdir(parents=True, exist_ok=True)
+    dom_ns = f'Sdk.Wechat.Mp.{dom}'
     if req_blocks:
         write_layered_contracts(
-            PKG_WECHAT / 'Models/Mp', f'{dom_stem}Requests.zan',
-            'Sdk.Wechat.Models.Mp', ['using Sdk.Wechat;'], MARKER,
+            dom_dir, f'{dom}Requests.zan',
+            dom_ns, ['using Sdk.Wechat;', 'using Sdk.Wechat.Models.Mp;'], MARKER,
             'scripts/generate_wechat_mp.py', req_blocks)
     if resp_blocks:
         write_layered_contracts(
-            PKG_WECHAT / 'Models/Mp', f'{dom_stem}Responses.zan',
-            'Sdk.Wechat.Models.Mp', ['using Sdk.Wechat;'], MARKER,
+            dom_dir, f'{dom}Responses.zan',
+            dom_ns, ['using Sdk.Wechat;', 'using Sdk.Wechat.Models.Mp;'], MARKER,
             'scripts/generate_wechat_mp.py', resp_blocks)
     lines = [
         'using System;',
@@ -332,16 +265,16 @@ for p in files:
         'using Sdk.Wechat;',
         'using Sdk.Wechat.Models.Mp;',
         '',
-        'namespace Sdk.Wechat.Mp;',
+        f'namespace {dom_ns};',
         '',
-        '/// <summary>Strong-typed API facade; Request/Response/DTO contracts live in Models/Mp.</summary>',
+        f'/// <summary>Strong-typed API facade; domain-local contracts live in {dom_ns}.</summary>',
     ]
     lines += [
         '/// <summary>',
         f'/// {rel_text} 的 Zan 强类型 JSON 接口。',
         f'/// {MARKER}; do not hand-copy HTTP logic here.',
         '/// </summary>',
-        f'class {cls} {{',
+        f'public class {cls} {{',
         '    WechatClient client;',
         '',
         f'    public {cls}(WechatClient client) {{',
@@ -352,7 +285,7 @@ for p in files:
     for entry, req, resp in meta:
         lines.append(f'    /// <summary>{entry["verb"]} {entry["path"]}</summary>')
         arg = f'{req} request' if req else ''
-        lines.append(f'    async {resp} {entry["name"]}({arg}) {{')
+        lines.append(f'    public async {resp} {entry["name"]}({arg}) {{')
         if req:
             lines.append(f'        if (request == null) {{ request = new {req}(); }}')
             query = 'request.QueryText()'
@@ -367,19 +300,19 @@ for p in files:
                   '        result.Raw = raw.Raw;', '        return result;', '    }', '']
         raw_name = re.sub(r'Async$', 'RawAsync', entry['name'])
         if entry['verb'] == 'GET':
-            lines += [f'    async WechatResponse {raw_name}(string query) {{',
+            lines += [f'    public async WechatResponse {raw_name}(string query) {{',
                       f'        return await WechatMpRequest.GetAsync(this.client, "{entry["path"]}", query);',
                       '    }', '']
         else:
-            lines += [f'    async WechatResponse {raw_name}(string query, string jsonBody) {{',
+            lines += [f'    public async WechatResponse {raw_name}(string query, string jsonBody) {{',
                       f'        return await WechatMpRequest.PostAsync(this.client, "{entry["path"]}", query, jsonBody);',
                       '    }', '']
     lines.append('}')
     filename = cls + '.zan'
-    (out / filename).write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
+    (dom_dir / filename).write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
     manifest.append({
         'source': rel_text,
-        'file': 'Mp/' + filename,
+        'file': f'Mp/{dom}/{filename}',
         'class': cls,
         'methods': [{k:v for k,v in entry.items() if k != 'method'} for entry in emitted],
     })

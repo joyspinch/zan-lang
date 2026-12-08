@@ -25,8 +25,8 @@ from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
-SRC = os.path.join(ROOT, "stdlib", "Sdk", "jos-net-open-api-sdk-2.0")
-OUT = os.path.join(ROOT, "stdlib", "Sdk", "Jd")
+SRC = os.environ.get("JD_SDK_SRC", os.path.join(ROOT, "stdlib", "Sdk", "jos-net-open-api-sdk-2.0"))
+OUT = os.path.join(ROOT, "packages", "Zan.Sdk.Jd", "src", "Sdk", "Jd")
 
 # C# type -> Zan type. DateTime is not bindable by Json.Deserialize and the
 # gateway sends dates as strings anyway; Dictionary/object become JsonValue so
@@ -205,8 +205,8 @@ def main():
             domains.append((f, parsed[0], parsed[1]))
     known = set(d[1] for d in domains)
 
-    # ---- Domain ----------------------------------------------------------
-    dom_dir = os.path.join(OUT, "Domain")
+    # ---- Models ----------------------------------------------------------
+    dom_dir = os.path.join(OUT, "Models")
     os.makedirs(dom_dir, exist_ok=True)
     for origin, cls, fields in domains:
         body = emit_fields(fields, known)
@@ -214,11 +214,11 @@ def main():
             body = ["    // (no bindable fields in the source class)"]
         text = (doc_header("Domain/" + origin)
                 + "using System;\nusing System.Json;\n\n"
-                + "namespace Sdk.Jd.Domain;\n\n"
-                + "class %s {\n" % cls
+                + "namespace Sdk.Jd.Models;\n\n"
+                + "public class %s {\n" % cls
                 + "\n".join(body) + "\n}\n")
         with open(os.path.join(dom_dir, cls + ".zan"), "w",
-                  encoding="utf-8") as fh:
+                  encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     # ---- Requests + Responses, grouped by API module ---------------------
@@ -267,53 +267,64 @@ def main():
             if not rfields:
                 rfields = ["    // (gateway returns no typed fields)"]
 
-            lines = [doc_header("Request/" + origin),
-                     "using System;",
-                     "using System.Json;",
-                     "using Sdk.Jd;",
-                     "using Sdk.Jd.Domain;",
-                     "",
-                     "namespace Sdk.Jd.Api.%s;" % ns,
-                     "",
-                     "/// <summary>Response of <c>%s</c>.</summary>" % api,
-                     "class %s {" % resp_cls]
-            lines.extend(rfields)
-            lines.append("    /// <summary>Full JOS response envelope for diagnostics.</summary>")
-            lines.append("    public string Raw;")
-            lines.append("}")
-            lines.append("")
-            lines.append("/// <summary>Request for <c>%s</c>.</summary>" % api)
-            lines.append("class %s {" % cls)
-            lines.append("    JdRequest req;")
-            lines.append("")
-            lines.append("    public %s() {" % cls)
-            lines.append('        this.req = new JdRequest("%s");' % api)
-            lines.append("    }")
-            lines.append("")
+            resp_lines = [doc_header("Response/" + resp[0] if resp else "Request/" + origin),
+                          "using System;",
+                          "using System.Json;",
+                          "using Sdk.Jd;",
+                          "using Sdk.Jd.Models;",
+                          "",
+                          "namespace Sdk.Jd.Api.%s;" % ns,
+                          "",
+                          "/// <summary>Response of <c>%s</c>.</summary>" % api,
+                          "public class %s {" % resp_cls]
+            resp_lines.extend(rfields)
+            resp_lines.append("    /// <summary>Full JOS response envelope for diagnostics.</summary>")
+            resp_lines.append("    public string Raw;")
+            resp_lines.append("}")
+            with open(os.path.join(mdir, resp_cls + ".zan"), "w",
+                      encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(resp_lines) + "\n")
+
+            req_lines = [doc_header("Request/" + origin),
+                         "using System;",
+                         "using System.Json;",
+                         "using Sdk.Jd;",
+                         "using Sdk.Jd.Models;",
+                         "",
+                         "namespace Sdk.Jd.Api.%s;" % ns,
+                         "",
+                         "/// <summary>Request for <c>%s</c>.</summary>" % api,
+                         "public class %s {" % cls,
+                         "    JdRequest req;",
+                         "",
+                         "    public %s() {" % cls,
+                         '        this.req = new JdRequest("%s");' % api,
+                         "    }",
+                         ""]
             for key, cs_type, name in params:
                 zt = map_type(cs_type, known)
                 setter, conv = setter_for(zt)
                 arg = safe(name)
-                lines.append("    /// <summary>Sets the <c>%s</c> parameter.</summary>"
-                             % key)
-                lines.append("    %s %s(%s %s) {"
-                             % (cls, name[:1].upper() + name[1:], zt, arg))
+                req_lines.append("    /// <summary>Sets the <c>%s</c> parameter.</summary>"
+                                 % key)
+                req_lines.append("    public %s %s(%s %s) {"
+                                 % (cls, name[:1].upper() + name[1:], zt, arg))
                 if conv == "str":
-                    lines.append('        this.req.Set("%s", Convert.ToString(%s));'
-                                 % (key, arg))
+                    req_lines.append('        this.req.Set("%s", Convert.ToString(%s));'
+                                     % (key, arg))
                 else:
-                    lines.append('        this.req.%s("%s", %s);'
-                                 % (setter, key, arg))
-                lines.append("        return this;")
-                lines.append("    }")
-                lines.append("")
-            lines.append("    /// <summary>The underlying protocol request.</summary>")
-            lines.append("    JdRequest Raw() { return this.req; }")
-            lines.append("}")
+                    req_lines.append('        this.req.%s("%s", %s);'
+                                     % (setter, key, arg))
+                req_lines.append("        return this;")
+                req_lines.append("    }")
+                req_lines.append("")
+            req_lines.append("    /// <summary>The underlying protocol request.</summary>")
+            req_lines.append("    public JdRequest Raw() { return this.req; }")
+            req_lines.append("}")
 
             with open(os.path.join(mdir, cls + ".zan"), "w",
-                      encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
+                      encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(req_lines) + "\n")
             written += 1
 
         api_class = "Jd" + ns + "Api"
@@ -325,7 +336,7 @@ def main():
                      "namespace Sdk.Jd.Api.%s;" % ns,
                      "",
                      "/// <summary>Strongly typed client for jingdong.%s.*.</summary>" % mod,
-                     "class %s {" % api_class,
+                     "public class %s {" % api_class,
                      "    JdClient client;",
                      "",
                      "    public %s(JdClient client) { this.client = client; }" % api_class,
@@ -337,7 +348,7 @@ def main():
                 raise ValueError("duplicate generated method %s.%s" % (api_class, method))
             seen_methods.add(method)
             api_lines.append("    /// <summary>Executes <c>%s</c>.</summary>" % api)
-            api_lines.append("    async %s %s(%s request) {" % (resp_cls, method, cls))
+            api_lines.append("    public async %s %s(%s request) {" % (resp_cls, method, cls))
             api_lines.append("        JdResponse raw = await this.client.ExecuteAsync(request.Raw());")
             api_lines.append("        %s result = Json.Deserialize<%s>(raw.Data);" %
                              (resp_cls, resp_cls))
@@ -347,7 +358,7 @@ def main():
             api_lines.append("")
         api_lines.append("}")
         with open(os.path.join(mdir, api_class + ".zan"), "w",
-                  encoding="utf-8") as fh:
+                  encoding="utf-8", newline="\n") as fh:
             fh.write("\n".join(api_lines) + "\n")
 
     parsed_fields = sum(len(fields) for _, _, fields in domains)

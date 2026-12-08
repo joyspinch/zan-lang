@@ -7,20 +7,24 @@ resolved only by WechatPay*Client configuration and never appear in method param
 """
 from pathlib import Path
 import json
+import os
 import re
 
 from generate_wechat_product_apis import (
-    ROOT, strip_comments, parse_methods, expanded_body, endpoint_literals,
+    ROOT, parse_methods, expanded_body, endpoint_literals,
     endpoint_constants, base_path,
 )
 from wechat_typed_codegen import (
-    ModelIndex, Field, SharedModelRegistry, build_request_fields, response_fields, map_type,
-    setter_call, parse_params, filtered_params, safe, simple_type, write_layered_contracts,
+    ModelIndex, Field, SharedModelRegistry, build_request_fields,
+    domain_for_wechat_api, response_fields, map_type, setter_call,
+    parse_params, filtered_params, safe, simple_type, strip_comments,
+    write_layered_contracts,
 )
 
 ROOT = Path.cwd()
 PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Sdk/Wechat'
-VENDORED = ROOT / 'stdlib/Sdk/WeiXinMPSDK-master/src/Senparc.Weixin.TenPay'
+WECHAT_SRC = Path(os.environ.get('WECHAT_SDK_SRC', str(ROOT / 'stdlib/Sdk/WeiXinMPSDK-master')))
+VENDORED = WECHAT_SRC / 'src/Senparc.Weixin.TenPay'
 OUTPUT = PKG_WECHAT / 'TenPay'
 MARKER = 'Generated from Senparc WeChat Pay APIs'
 
@@ -344,12 +348,16 @@ def render_module(group, root, path, mode, index, models):
         })
     if not entries: return None
     cls = class_name(group, root, path)
+    dom = domain_for_wechat_api('TenPay', cls)
+    dom_dir = OUTPUT / dom
+    dom_dir.mkdir(parents=True, exist_ok=True)
+    dom_ns = f'Sdk.Wechat.TenPay.{dom}'
     rel = path.relative_to(root).as_posix()
     client = 'WechatPayV3Client' if mode == 'v3' else ('WechatPayLegacyMpClient' if mode == 'legacy_mp' else 'WechatPayV2Client')
     lines = [
         'using System;', 'using System.Json;', 'using System.Text;', 'using Sdk.Wechat;',
-        'using Sdk.Wechat.Models.TenPay;', '',
-        'namespace Sdk.Wechat.TenPay;', '',
+        'using Sdk.Wechat.TenPay;', 'using Sdk.Wechat.Models.TenPay;', '',
+        f'namespace {dom_ns};', '',
         '/// <summary>', f'/// {rel} 的 Zan 微信支付强类型接口。',
         '/// 商户号、私钥、证书和 API 密钥由产品客户端配置统一提供。',
         f'/// {MARKER}; regenerate with scripts/generate_wechat_tenpay_apis.py.',
@@ -365,44 +373,42 @@ def render_module(group, root, path, mode, index, models):
         if resp_lines:
             resp_blocks.append(resp_lines)
         typed.append((entry, req, resp, rfields))
-    dom_stem = re.sub(r'^(?:WechatPayV3|WechatPayLegacy)', '', cls)
-    dom_stem = re.sub(r'Api$', '', dom_stem) or 'TenPay'
     if req_blocks:
         write_layered_contracts(
-            PKG_WECHAT / 'Models/TenPay', f'{dom_stem}Requests.zan',
-            'Sdk.Wechat.Models.TenPay', ['using System.Text;', 'using Sdk.Wechat;', 'using Sdk.Wechat.TenPay;'],
+            dom_dir, f'{dom}Requests.zan',
+            dom_ns, ['using System.Text;', 'using Sdk.Wechat;', 'using Sdk.Wechat.TenPay;', 'using Sdk.Wechat.Models.TenPay;'],
             MARKER, 'scripts/generate_wechat_tenpay_apis.py', req_blocks)
     if resp_blocks:
         write_layered_contracts(
-            PKG_WECHAT / 'Models/TenPay', f'{dom_stem}Responses.zan',
-            'Sdk.Wechat.Models.TenPay', ['using Sdk.Wechat;', 'using Sdk.Wechat.TenPay;'],
+            dom_dir, f'{dom}Responses.zan',
+            dom_ns, ['using Sdk.Wechat;', 'using Sdk.Wechat.TenPay;', 'using Sdk.Wechat.Models.TenPay;'],
             MARKER, 'scripts/generate_wechat_tenpay_apis.py', resp_blocks)
-    lines += [f'class {cls} {{', f'    {client} client;', '', f'    public {cls}({client} client) {{ this.client = client; }}', '']
+    lines += [f'public class {cls} {{', f'    {client} client;', '', f'    public {cls}({client} client) {{ this.client = client; }}', '']
     for entry, req, resp, rfields in typed:
         shown_path = entry['path'] if entry['path'] else '(request.RequestPath 指定)'
         lines.append(f'    /// <summary>{entry["verb"]} {shown_path}; C# 参数：{entry["params"]}</summary>')
         if mode == 'v2':
             raw = 'WechatRawResponse raw = await this.client.RequestAsync(' + (f'"{base_path(entry["path"])}"' if entry['path'] else '""') + f', request.Inner(), {str(entry["certificate"]).lower()});'
-            lines += [f'    async {resp} {entry["name"]}({req} request) {{', f'        {raw}', f'        {resp} result = new {resp}();', '        result.Raw = raw.Body;', '        WechatPayV2Request xml = WechatPayV2Request.ParseXml(raw.Body);']
+            lines += [f'    public async {resp} {entry["name"]}({req} request) {{', f'        {raw}', f'        {resp} result = new {resp}();', '        result.Raw = raw.Body;', '        WechatPayV2Request xml = WechatPayV2Request.ParseXml(raw.Body);']
             for field in rfields:
                 name = safe(field.key)
                 ztype = map_type(field.cs_type, index.enums)
                 if ztype != 'JsonValue': lines.append(f'        result.{name} = xml.Get("{field.key}", "");')
             lines += ['        return result;', '    }', '']
         elif entry['kind'] == 'download':
-            lines += [f'    async WechatRawResponse {entry["name"]}({req} request) {{', '        return await this.client.DownloadAsync(request.Path());', '    }', '']
+            lines += [f'    public async WechatRawResponse {entry["name"]}({req} request) {{', '        return await this.client.DownloadAsync(request.Path());', '    }', '']
         elif entry['kind'] == 'multipart':
-            lines += [f'    async {resp} {entry["name"]}({req} request, WechatMultipart multipart) {{', f'        WechatRawResponse raw = await this.client.RequestMultipartAsync("{entry["verb"]}", request.Path(), request.QueryText(), multipart);', f'        {resp} result = Json.Deserialize<{resp}>(raw.Body);', '        result.Raw = raw.Body;', '        return result;', '    }', '']
+            lines += [f'    public async {resp} {entry["name"]}({req} request, WechatMultipart multipart) {{', f'        WechatRawResponse raw = await this.client.RequestMultipartAsync("{entry["verb"]}", request.Path(), request.QueryText(), multipart);', f'        {resp} result = Json.Deserialize<{resp}>(raw.Body);', '        result.Raw = raw.Body;', '        return result;', '    }', '']
         else:
             body = '""' if entry['verb'] in ('GET', 'DELETE') else 'request.JsonBody()'
-            lines += [f'    async {resp} {entry["name"]}({req} request) {{', f'        WechatRawResponse raw = await this.client.RequestJsonAsync("{entry["verb"]}", request.Path(), request.QueryText(), {body});', f'        {resp} result = Json.Deserialize<{resp}>(raw.Body);', '        result.Raw = raw.Body;', '        return result;', '    }', '']
+            lines += [f'    public async {resp} {entry["name"]}({req} request) {{', f'        WechatRawResponse raw = await this.client.RequestJsonAsync("{entry["verb"]}", request.Path(), request.QueryText(), {body});', f'        {resp} result = Json.Deserialize<{resp}>(raw.Body);', '        result.Raw = raw.Body;', '        return result;', '    }', '']
         lines += raw_method_lines(entry, mode)
     lines.append('}')
-    return cls, entries, '\n'.join(lines) + '\n'
+    return cls, dom, entries, '\n'.join(lines) + '\n'
 
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    for old in OUTPUT.glob('*.zan'):
+    for old in OUTPUT.rglob('*.zan'):
         if MARKER in old.read_text(encoding='utf-8', errors='ignore'):
             old.unlink()
     modules = []
@@ -412,21 +418,23 @@ def main():
         for path in sorted(root.rglob('*.cs')):
             rendered = render_module(group, root, path, mode, index, models)
             if rendered is None: continue
-            cls, entries, text = rendered
+            cls, dom, entries, text = rendered
+            dom_dir = OUTPUT / dom
+            dom_dir.mkdir(parents=True, exist_ok=True)
             filename = cls + '.zan'
             # A class name can collide for partial files with generic suffixes;
             # preserve every source surface by adding a stable numeric suffix.
-            target = OUTPUT / filename
+            target = dom_dir / filename
             suffix = 2
             while target.exists() and MARKER in target.read_text(encoding='utf-8', errors='ignore'):
                 filename = cls + str(suffix) + '.zan'
-                target = OUTPUT / filename
+                target = dom_dir / filename
                 suffix += 1
-            target.write_text(text.replace(f'class {cls} {{', f'class {target.stem} {{')
+            target.write_text(text.replace(f'public class {cls} {{', f'public class {target.stem} {{')
                                    .replace(f'public {cls}(', f'public {target.stem}('),
                               encoding='utf-8', newline='\n')
             modules.append({'group': group, 'source': path.relative_to(root).as_posix(),
-                            'file': filename, 'class': target.stem, 'mode': mode,
+                            'file': f'{dom}/{filename}', 'class': target.stem, 'mode': mode,
                             'methods': [{k: v for k, v in entry.items() if not k.startswith('_')} for entry in entries]})
     models.render_domains(
         PKG_WECHAT / 'Models/TenPay', 'Sdk.Wechat.Models.TenPay', MARKER,
