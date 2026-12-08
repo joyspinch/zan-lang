@@ -1,0 +1,219 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Data;
+using System.Data.Orm;
+using System.Data.Sqlite;
+using System.IO;
+
+namespace Conf;
+
+class LinqItem {
+    public int id;
+    public string name;
+    public int grp;
+    public LinqItem(int id, string name, int grp) {
+        this.id = id;
+        this.name = name;
+        this.grp = grp;
+    }
+}
+
+class Dept {
+    [Column(IsPrimary = true)]
+    public int id;
+    public string title;
+}
+
+class Emp {
+    [Column(IsPrimary = true)]
+    public int id;
+    public int deptId;
+    public Dept dept;
+    public string name;
+    public int score;
+}
+
+class LinqOrmDeepHardeningTest {
+    static void TestLinqNullAndCorrectness() {
+        List<int> nilInts = null;
+        List<string> nilStrs = null;
+        if (Enumerable.LastOrDefault<int>(nilInts) != 0) { throw new Exception("nil LastOrDefault"); }
+        if (Enumerable.SingleOrDefault<int>(nilInts) != 0) { throw new Exception("nil SingleOrDefault"); }
+        if (Enumerable.Contains<int>(nilInts, 1)) { throw new Exception("nil Contains"); }
+        if (Enumerable.ContainsStr(nilStrs, "a")) { throw new Exception("nil ContainsStr"); }
+        if (Enumerable.Take<int>(nilInts, 5).Count != 0) { throw new Exception("nil Take"); }
+        if (Enumerable.Skip<int>(nilInts, 2).Count != 0) { throw new Exception("nil Skip"); }
+        if (Enumerable.Reverse<int>(nilInts).Count != 0) { throw new Exception("nil Reverse"); }
+        if (Enumerable.Distinct<int>(nilInts).Count != 0) { throw new Exception("nil Distinct"); }
+        if (Enumerable.GroupBy<int>(nilInts, (int x) => x).Count != 0) { throw new Exception("nil GroupBy"); }
+        if (Enumerable.InStr(nilStrs, new List<string>() { "a" }).Count != 0) { throw new Exception("nil InStr"); }
+        if (Enumerable.TakeTop<int>(nilInts, (int x) => x, 3).Count != 0) { throw new Exception("nil TakeTop"); }
+        if (Enumerable.ToDictInt<int>(nilInts, (int x) => x).Count != 0) { throw new Exception("nil ToDictInt"); }
+
+        // GroupBy int key must also populate g.Key string
+        List<LinqItem> items = new List<LinqItem>() {
+            new LinqItem(1, "a", 10),
+            new LinqItem(2, "b", 20),
+            new LinqItem(3, "c", 10)
+        };
+        List<Grouping<LinqItem>> gs = items.GroupBy((LinqItem x) => x.grp);
+        if (gs.Count != 2 || gs[0].IntKey != 10 || gs[0].Key != "10" || gs[0].Items.Count != 2) {
+            throw new Exception("GroupBy Key/IntKey parity broken");
+        }
+
+        // MergeSortKeys* immutability + ordering
+        List<int> ik = new List<int>() { 30, 10, 20 };
+        List<LinqItem> sortedI = items.OrderByKeysInt(ik);
+        if (sortedI[0].id != 2 || sortedI[1].id != 3 || sortedI[2].id != 1 || ik[0] != 30) {
+            throw new Exception("MergeSortKeysInt broken");
+        }
+        List<string> sk = new List<string>() { "c", "a", "b" };
+        List<LinqItem> sortedS = items.OrderByKeysStr(sk);
+        if (sortedS[0].id != 2 || sortedS[2].id != 1 || sk[0] != "c") {
+            throw new Exception("MergeSortKeysStr broken");
+        }
+        List<double> dk = new List<double>() { 3.5, 1.5, 2.5 };
+        List<LinqItem> sortedD = items.OrderByKeysNumDescending(dk);
+        if (sortedD[0].id != 1 || sortedD[2].id != 2 || dk[0] != 3.5) {
+            throw new Exception("MergeSortKeysNum broken");
+        }
+
+        // Stream inline scan ops
+        List<int> nums = new List<int>() { 1, 2, 2, 3, 4, 5, 6 };
+        Stream<int> st = nums.AsStream().Where((int x) => x >= 2).Distinct().Skip(1).Take(3);
+        if (!st.Any() || st.First() != 3 || st.Last() != 5 || st.ElementAt(1) != 4 || st.ElementAtOrDefault(5, -9) != -9) {
+            throw new Exception("Stream inline ops broken");
+        }
+        Console.WriteLine("linq_hardening_ok");
+    }
+
+    static void TestOrmSecurityAndEscape() {
+        string dbPath = "_scratch/linq_orm_deep.db";
+        if (File.Exists(dbPath)) { File.Delete(dbPath); }
+        SqliteConnection db = SqliteConnection.Open(dbPath);
+        db.Execute("CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)");
+        db.Execute("INSERT INTO products (name) VALUES (?)", new DbParams().Add("100% real_deal!ok"));
+        db.Execute("INSERT INTO products (name) VALUES (?)", new DbParams().Add("100X realYdealZok"));
+
+        QueryBuilder qb = QueryBuilder.From("products").WhereContains("name", "100% real_deal!");
+        DbResult r = db.Query(qb.BuildSelectParams("id, name"), qb.SelectParams());
+        if (r.RowCount() != 1 || r.GetString(0, 1) != "100% real_deal!ok") {
+            throw new Exception("QueryBuilder WhereContains LIKE escape broken");
+        }
+        QueryBuilder qbSw = QueryBuilder.From("products").WhereStartsWith("name", "100%");
+        DbResult rSw = db.Query(qbSw.BuildSelectParams("id"), qbSw.SelectParams());
+        if (rSw.RowCount() != 1) { throw new Exception("QueryBuilder WhereStartsWith LIKE escape broken"); }
+
+        // SQLi rejection on Having/Join/BuildSelectParams & Select.GroupBy/OB/OBD
+        int rejected = 0;
+        try { QueryBuilder.From("products").Having("1=1; DROP TABLE products"); } catch (Exception) { rejected = rejected + 1; }
+        try { QueryBuilder.From("products").Join("other", "a=b -- comment"); } catch (Exception) { rejected = rejected + 1; }
+        try { QueryBuilder.From("products").BuildSelectParams("id FROM products; --"); } catch (Exception) { rejected = rejected + 1; }
+        List<int> tooMany = new List<int>();
+        for (int i = 0; i < 2005; i = i + 1) { tooMany.Add(i); }
+        try { QueryBuilder.From("products").WhereInInts("id", tooMany); } catch (Exception) { rejected = rejected + 1; }
+
+        Meta pm = Meta.Of("Product", "products");
+        pm.Col("id", "id", DbParams.KindInt, true, true, true, true, 0);
+        pm.Col("name", "name", DbParams.KindText, false, false, false, true, 64);
+        pm.Seal();
+        Select sel = Select.Create(db, pm);
+        try { sel.OB("id; DROP TABLE products"); } catch (Exception) { rejected = rejected + 1; }
+        try { sel.GroupBy("name /* inject */"); } catch (Exception) { rejected = rejected + 1; }
+        if (rejected != 6) {
+            throw new Exception("SQL fragment injection guard missed cases: " + Convert.ToString(rejected));
+        }
+
+        sel.WhereLikeAny("name", "real_deal!");
+        DbResult rAny = sel.Rows();
+        if (rAny.RowCount() != 1) { throw new Exception("Select.WhereLikeAny LIKE escape broken"); }
+
+        db.Close();
+        if (File.Exists(dbPath)) { File.Delete(dbPath); }
+        Console.WriteLine("orm_security_ok");
+    }
+
+    static async bool TestOrmBatchAndIncludeAsync() {
+        string dbPath = "_scratch/linq_orm_batch.db";
+        if (File.Exists(dbPath)) { File.Delete(dbPath); }
+        SqliteConnection db = SqliteConnection.Open(dbPath);
+        IZanSql orm = ZanSql.FromConnection(db);
+        orm.SyncStructure<Dept>();
+        orm.SyncStructure<Emp>();
+
+        List<Dept> depts = new List<Dept>();
+        for (int i = 1; i <= 3; i = i + 1) {
+            Dept d = new Dept();
+            d.id = i;
+            d.title = "D" + Convert.ToString(i);
+            depts.Add(d);
+        }
+        if (orm.Insert<Dept>(depts).ExecuteAffrows() != 3) { throw new Exception("EntityRows Dept insert failed"); }
+
+        List<Emp> emps = new List<Emp>();
+        for (int i = 1; i <= 12; i = i + 1) {
+            Emp e = new Emp();
+            e.id = i;
+            e.deptId = ((i - 1) % 3) + 1;
+            e.name = "E" + Convert.ToString(i);
+            e.score = 100 - i;
+            emps.Add(e);
+        }
+        if (orm.Insert<Emp>(emps).ExecuteAffrows() != 12) { throw new Exception("EntityRows Emp insert failed"); }
+
+        // Batch Include sync + async
+        List<Emp> gotSync = orm.Select<Emp>().OrderBy((Emp x) => x.id).Include((Emp x) => x.dept).ToList();
+        if (gotSync.Count != 12 || gotSync[0].dept == null || gotSync[0].dept.title != "D1" || gotSync[4].dept?.title != "D2") {
+            throw new Exception("Batch Include sync failed");
+        }
+        List<Emp> gotAsync = await orm.Select<Emp>().OrderBy((Emp x) => x.id).Include((Emp x) => x.dept).ToListAsync();
+        if (gotAsync.Count != 12 || gotAsync[11].dept == null || gotAsync[11].dept.title != "D3") {
+            throw new Exception("Batch Include async failed");
+        }
+
+        // Fast Any & Skip/Limit edge cases
+        if (!orm.Select<Emp>().Any() || orm.Select<Emp>().Limit(0).Any() || orm.Select<Emp>().Skip(99).Any()) {
+            throw new Exception("Any fast path semantics failed");
+        }
+        if (!(await orm.Select<Emp>().AnyAsync()) || (await orm.Select<Emp>().Skip(99).AnyAsync())) {
+            throw new Exception("AnyAsync fast path semantics failed");
+        }
+
+        // BaseRepository batch FindByIds / UpdateBatch / DeleteByIds
+        BaseRepository<Emp> repo = new BaseRepository<Emp>(orm);
+        List<int> qIds = new List<int>() { 2, 4, 6, 8 };
+        List<Emp> found = repo.FindByIds(qIds);
+        if (found.Count != 4) { throw new Exception("Repo FindByIds count mismatch"); }
+        for (int i = 0; i < found.Count; i = i + 1) { found[i].score = 777; }
+        if (repo.UpdateBatch(found) != 4) { throw new Exception("Repo UpdateBatch failed"); }
+        List<Emp> foundA = await repo.FindByIdsAsync(qIds);
+        if (foundA.Count != 4 || foundA[0].score != 777) { throw new Exception("Repo UpdateBatch/FindByIdsAsync verify failed"); }
+        if (repo.DeleteByIds(new List<int>() { 2, 4 }) != 2) { throw new Exception("Repo DeleteByIds failed"); }
+        if (await repo.DeleteByIdsAsync(new List<int>() { 6, 8 }) != 2) { throw new Exception("Repo DeleteByIdsAsync failed"); }
+        if (orm.Select<Emp>().Count() != 8) { throw new Exception("Post-delete count mismatch"); }
+
+        // SqliteConnection.ExecuteAsync cached stmt path
+        for (int i = 0; i < 10; i = i + 1) {
+            int aff = await db.ExecuteAsync("UPDATE Emp SET score = ? WHERE id = ?", new DbParams().AddInt(500 + i).AddInt(1));
+            if (aff != 1) { throw new Exception("Sqlite ExecuteAsync failed"); }
+        }
+
+        db.Close();
+        if (File.Exists(dbPath)) { File.Delete(dbPath); }
+        Console.WriteLine("orm_batch_ok");
+        return true;
+    }
+
+    static async int RunAll() {
+        TestLinqNullAndCorrectness();
+        TestOrmSecurityAndEscape();
+        await TestOrmBatchAndIncludeAsync();
+        Console.WriteLine("ALL_LINQ_ORM_OK");
+        return 0;
+    }
+
+    static void Main() {
+        int _r = await RunAll();
+    }
+}

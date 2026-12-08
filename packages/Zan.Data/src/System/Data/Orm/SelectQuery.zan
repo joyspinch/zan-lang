@@ -519,12 +519,13 @@ public class SelectQuery<T> {
 
     // 基于主键游标的分页不改写调用方的查询条件或排序。
     void ConfigureSeek(long lastCursor, int pageSize, bool asc) {
-        string pk = Dialect.QuoteIdentifier(this.inner.Provider(), QueryBuilder.RequireIdent(this.PkName()));
+        string pkCol = this.PkName();
+        string pk = Dialect.QuoteIdentifier(this.inner.Provider(), QueryBuilder.RequireIdent(pkCol));
         if (lastCursor > 0) {
             this.inner.W(pk + (asc ? " > ?" : " < ?"));
             this.inner.Pl(lastCursor);
         }
-        this.OrderBy(pk + (asc ? " ASC" : " DESC"));
+        if (asc) { this.OrderBySafe(pkCol); } else { this.OrderBySafeDesc(pkCol); }
         this.Limit(pageSize < 2147483647 ? pageSize + 1 : pageSize, 0);
     }
 
@@ -878,8 +879,8 @@ public class SelectQuery<T> {
         Select select = client ? this.Unpaged() : this.inner;
         List<T> items = this.FilterRows(select.Rows(), true,
             client ? this.inner.offN : 0, client ? this.inner.limN : -1);
-        if (this.includeFields.Count > 0) {
-            for (int i = 0; i < items.Count; i = i + 1) { this.PopulateNavigations(items[i]); }
+        if (this.includeFields.Count > 0 && items.Count > 0) {
+            this.PopulateNavigationsBatch(items);
         }
         return items;
     }
@@ -891,8 +892,8 @@ public class SelectQuery<T> {
         DbResult rows = await select.RowsAsync();
         List<T> items = this.FilterRows(rows, true,
             client ? this.inner.offN : 0, client ? this.inner.limN : -1);
-        if (this.includeFields.Count > 0) {
-            for (int i = 0; i < items.Count; i = i + 1) { await this.PopulateNavigationsAsync(items[i]); }
+        if (this.includeFields.Count > 0 && items.Count > 0) {
+            await this.PopulateNavigationsBatchAsync(items);
         }
         return items;
     }
@@ -916,21 +917,137 @@ public class SelectQuery<T> {
         return "SELECT * FROM " + QueryBuilder.RequireIdent(owner.GetFieldType(field)) + " WHERE id = ?";
     }
 
-    static void SetNavigation(object item, int fieldIdx, TypeInfo type, DbResult rows) {
-        if (rows == null || rows.RowCount() == 0) { return; }
+    static object MapNavigationRow(TypeInfo type, DbResult rows, int rowIdx) {
         object nav = type.CreateInstance();
         for (int i = 0; i < type.FieldCount; i = i + 1) {
             string name = type.GetFieldName(i);
             int col = rows.GetColumnIndex(name);
             if (col < 0) { continue; }
             string kind = type.GetFieldType(i);
-            if (kind == "string") { nav.SetFieldStringAt(i, rows.GetString(0, col)); }
-            else if (kind == "bool") { nav.SetFieldBoolAt(i, rows.GetInt(0, col) != 0); }
-            else if (kind == "double" || kind == "float") { nav.SetFieldDoubleAt(i, rows.GetDouble(0, col)); }
-            else if (kind == "long" || kind == "ulong") { nav.SetFieldLongAt(i, rows.GetLong(0, col)); }
-            else { nav.SetFieldIntAt(i, rows.GetInt(0, col)); }
+            if (kind == "string") { nav.SetFieldStringAt(i, rows.GetString(rowIdx, col)); }
+            else if (kind == "bool") { nav.SetFieldBoolAt(i, rows.GetInt(rowIdx, col) != 0); }
+            else if (kind == "double" || kind == "float") { nav.SetFieldDoubleAt(i, rows.GetDouble(rowIdx, col)); }
+            else if (kind == "long" || kind == "ulong") { nav.SetFieldLongAt(i, rows.GetLong(rowIdx, col)); }
+            else { nav.SetFieldIntAt(i, rows.GetInt(rowIdx, col)); }
         }
-        item.SetFieldObjectAt(fieldIdx, nav);
+        return nav;
+    }
+
+    static void SetNavigation(object item, int fieldIdx, TypeInfo type, DbResult rows) {
+        if (rows == null || rows.RowCount() == 0) { return; }
+        item.SetFieldObjectAt(fieldIdx, MapNavigationRow(type, rows, 0));
+    }
+
+    static string NavigationBatchSql(TypeInfo owner, int field, int idCount) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("SELECT * FROM ");
+        sb.Append(QueryBuilder.RequireIdent(owner.GetFieldType(field)));
+        sb.Append(" WHERE id IN (");
+        for (int i = 0; i < idCount; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            sb.Append("?");
+        }
+        sb.Append(")");
+        return sb.ToString();
+    }
+
+    void PopulateNavigationsBatch(List<T> items) {
+        if (items == null || items.Count == 0 || this.db == null) { return; }
+        if (items.Count == 1) { this.PopulateNavigations(items[0]); return; }
+        TypeInfo owner = this.NavigationOwnerType();
+        for (int fi = 0; fi < this.includeFields.Count; fi = fi + 1) {
+            int keyIdx = -1;
+            int field = this.NavigationField(owner, this.includeFields[fi], out keyIdx);
+            if (field < 0 || keyIdx < 0) { continue; }
+            Dictionary<int, bool> seen = new Dictionary<int, bool>();
+            List<int> ids = new List<int>();
+            for (int r = 0; r < items.Count; r = r + 1) {
+                if (items[r] == null) { continue; }
+                int fk = ((object)items[r]).GetFieldIntAt(keyIdx);
+                bool ign = false;
+                if (!seen.TryGetValue(fk, out ign)) {
+                    seen[fk] = true;
+                    ids.Add(fk);
+                }
+            }
+            if (ids.Count == 0) { continue; }
+            TypeInfo targetType = owner.GetFieldTypeInfo(field);
+            Dictionary<int, object> byId = new Dictionary<int, object>();
+            int off = 0;
+            while (off < ids.Count) {
+                int take = ids.Count - off;
+                if (take > 500) { take = 500; }
+                DbParams ps = new DbParams();
+                for (int k = 0; k < take; k = k + 1) { ps.AddInt(ids[off + k]); }
+                DbResult rows = this.db.Query(NavigationBatchSql(owner, field, take), ps);
+                if (rows != null) {
+                    int idCol = rows.GetColumnIndex("id");
+                    if (idCol >= 0) {
+                        for (int rr = 0; rr < rows.RowCount(); rr = rr + 1) {
+                            byId[rows.GetInt(rr, idCol)] = MapNavigationRow(targetType, rows, rr);
+                        }
+                    }
+                }
+                off = off + take;
+            }
+            for (int r = 0; r < items.Count; r = r + 1) {
+                if (items[r] == null) { continue; }
+                object obj = (object)items[r];
+                int fk = obj.GetFieldIntAt(keyIdx);
+                object nav = null;
+                if (byId.TryGetValue(fk, out nav)) { obj.SetFieldObjectAt(field, nav); }
+            }
+        }
+    }
+
+    async bool PopulateNavigationsBatchAsync(List<T> items) {
+        if (items == null || items.Count == 0 || this.db == null) { return true; }
+        if (items.Count == 1) { return await this.PopulateNavigationsAsync(items[0]); }
+        TypeInfo owner = this.NavigationOwnerType();
+        for (int fi = 0; fi < this.includeFields.Count; fi = fi + 1) {
+            int keyIdx = -1;
+            int field = this.NavigationField(owner, this.includeFields[fi], out keyIdx);
+            if (field < 0 || keyIdx < 0) { continue; }
+            Dictionary<int, bool> seen = new Dictionary<int, bool>();
+            List<int> ids = new List<int>();
+            for (int r = 0; r < items.Count; r = r + 1) {
+                if (items[r] == null) { continue; }
+                int fk = ((object)items[r]).GetFieldIntAt(keyIdx);
+                bool ign = false;
+                if (!seen.TryGetValue(fk, out ign)) {
+                    seen[fk] = true;
+                    ids.Add(fk);
+                }
+            }
+            if (ids.Count == 0) { continue; }
+            TypeInfo targetType = owner.GetFieldTypeInfo(field);
+            Dictionary<int, object> byId = new Dictionary<int, object>();
+            int off = 0;
+            while (off < ids.Count) {
+                int take = ids.Count - off;
+                if (take > 500) { take = 500; }
+                DbParams ps = new DbParams();
+                for (int k = 0; k < take; k = k + 1) { ps.AddInt(ids[off + k]); }
+                DbResult rows = await this.db.QueryAsync(NavigationBatchSql(owner, field, take), ps);
+                if (rows != null) {
+                    int idCol = rows.GetColumnIndex("id");
+                    if (idCol >= 0) {
+                        for (int rr = 0; rr < rows.RowCount(); rr = rr + 1) {
+                            byId[rows.GetInt(rr, idCol)] = MapNavigationRow(targetType, rows, rr);
+                        }
+                    }
+                }
+                off = off + take;
+            }
+            for (int r = 0; r < items.Count; r = r + 1) {
+                if (items[r] == null) { continue; }
+                object obj = (object)items[r];
+                int fk = obj.GetFieldIntAt(keyIdx);
+                object nav = null;
+                if (byId.TryGetValue(fk, out nav)) { obj.SetFieldObjectAt(field, nav); }
+            }
+        }
+        return true;
     }
 
     public void PopulateNavigations(T item) {
@@ -1034,21 +1151,41 @@ public class SelectQuery<T> {
         List<string> keys = new List<string>();
         Dictionary<string, List<object>> groups = this.GroupRows(rows, keys);
         if (this.orderByLongFn != null && keys.Count > 1) {
-            Dictionary<string, long> order = new Dictionary<string, long>();
-            for (int i = 0; i < keys.Count; i = i + 1) {
-                order[keys[i]] = this.GroupSortKey(groups[keys[i]]);
+            int kn = keys.Count;
+            string[] ka = new string[kn];
+            string[] kb = new string[kn];
+            long[] wa = new long[kn];
+            long[] wb = new long[kn];
+            for (int i = 0; i < kn; i = i + 1) {
+                ka[i] = keys[i];
+                wa[i] = this.GroupSortKey(groups[keys[i]]);
             }
-            for (int i = 0; i < keys.Count - 1; i = i + 1) {
-                for (int j = 0; j < keys.Count - 1 - i; j = j + 1) {
-                    long left = order[keys[j]];
-                    long right = order[keys[j + 1]];
-                    if (this.orderByDesc ? (left < right) : (left > right)) {
-                        string tmp = keys[j];
-                        keys[j] = keys[j + 1];
-                        keys[j + 1] = tmp;
+            int width = 1;
+            while (width < kn) {
+                int lo = 0;
+                while (lo < kn) {
+                    int mid = lo + width;
+                    if (mid > kn) { mid = kn; }
+                    int hi = lo + width + width;
+                    if (hi > kn) { hi = kn; }
+                    int l = lo;
+                    int r = mid;
+                    int o = lo;
+                    while (l < mid && r < hi) {
+                        bool takeLeft = this.orderByDesc ? (wa[l] >= wa[r]) : (wa[l] <= wa[r]);
+                        if (takeLeft) { kb[o] = ka[l]; wb[o] = wa[l]; l = l + 1; }
+                        else { kb[o] = ka[r]; wb[o] = wa[r]; r = r + 1; }
+                        o = o + 1;
                     }
+                    while (l < mid) { kb[o] = ka[l]; wb[o] = wa[l]; l = l + 1; o = o + 1; }
+                    while (r < hi) { kb[o] = ka[r]; wb[o] = wa[r]; r = r + 1; o = o + 1; }
+                    lo = hi;
                 }
+                string[] tk = ka; ka = kb; kb = tk;
+                long[] tw = wa; wa = wb; wb = tw;
+                width = width + width;
             }
+            for (int i = 0; i < kn; i = i + 1) { keys[i] = ka[i]; }
         }
         int remaining = this.inner.offN > 0 ? this.inner.offN : 0;
         int limit = this.inner.limN;
@@ -1178,6 +1315,7 @@ public class SelectQuery<T> {
         if (r == null) { return list; }
         List<int> colIndices = ResolveColIndices(r, this.meta);
         int totalRows = r.RowCount();
+        if (totalRows > 0) { list.Reserve(totalRows); }
         for (int i = 0; i < totalRows; i = i + 1) {
             list.Add(MapRow(r, i, this.meta, colIndices));
         }
@@ -1207,10 +1345,16 @@ public class SelectQuery<T> {
     }
 
     public bool Any() {
+        SelectQuery<T> query = this.Snapshot();
+        if (query.inner.limN == 0) { return false; }
+        if (query.inner.offN <= 0 && !query.CountOnClient()) { return query.inner.Any(); }
         return this.First() != null;
     }
 
     public async bool AnyAsync() {
+        SelectQuery<T> query = this.Snapshot();
+        if (query.inner.limN == 0) { return false; }
+        if (query.inner.offN <= 0 && !query.CountOnClient()) { return await query.inner.AnyAsync(); }
         return (await this.FirstAsync()) != null;
     }
 }

@@ -126,6 +126,34 @@ public class QueryBuilder {
         return s;
     }
 
+    // 校验手工传入的 SQL 片段（HAVING/JOIN ON/投影列表等）：拒绝 NUL、分号（语句拼接）与注释符（-- / /* / */）。
+    public static string RequireSafeSqlFragment(string s) {
+        if (s == null) { return ""; }
+        int n = s.Length;
+        bool inStr = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 0) { throw new Exception("unsafe SQL fragment: NUL byte"); }
+            if (c == 39) {
+                if (inStr && i + 1 < n && (s[i + 1] & 255) == 39) { i = i + 1; }
+                else { inStr = !inStr; }
+                continue;
+            }
+            if (inStr) { continue; }
+            if (c == 59) { throw new Exception("unsafe SQL fragment: semicolon"); }
+            if (c == 45 && i + 1 < n && (s[i + 1] & 255) == 45) {
+                throw new Exception("unsafe SQL fragment: line comment");
+            }
+            if (c == 47 && i + 1 < n && (s[i + 1] & 255) == 42) {
+                throw new Exception("unsafe SQL fragment: block comment");
+            }
+            if (c == 42 && i + 1 < n && (s[i + 1] & 255) == 47) {
+                throw new Exception("unsafe SQL fragment: block comment");
+            }
+        }
+        return s;
+    }
+
     // 对已通过 IsIdent 校验的标识符计算方言引号包装后的精确字节数并直接写入缓冲（零中间字符串）。
     private int OpenQuoteByte() {
         if (this.dialect == SqlDialect.SqlServer) { return 91; }
@@ -295,10 +323,14 @@ public class QueryBuilder {
         return this.AppendWhereQuotedOp(col, " = ?");
     }
 
+    private static int MaxInPlaceholders = 2000;
+
     private QueryBuilder AppendWhereIn(string column, string op, int count) {
         QueryBuilder.RequireIdent(column);
         if (count < 0) { count = 0; }
-        if (count > 715827882) { throw new ArgumentException("too many SQL placeholders"); }
+        if (count > QueryBuilder.MaxInPlaceholders) {
+            throw new ArgumentException("too many SQL placeholders (limit 2000)");
+        }
         StringBuilder wb = this.EnsureWhereBuf();
         if (wb.Length > 0) { wb.Append(" AND "); }
         this.AppendQuotedIdentTo(wb, column);
@@ -347,9 +379,15 @@ public class QueryBuilder {
 
     public QueryBuilder WhereLike(string column, string pattern) { return this.AppendCmpStr(column, " LIKE ?", pattern); }
     public QueryBuilder WhereNotLike(string column, string pattern) { return this.AppendCmpStr(column, " NOT LIKE ?", pattern); }
-    public QueryBuilder WhereContains(string column, string val) { return this.WhereLike(column, "%" + (val != null ? val : "") + "%"); }
-    public QueryBuilder WhereStartsWith(string column, string val) { return this.WhereLike(column, (val != null ? val : "") + "%"); }
-    public QueryBuilder WhereEndsWith(string column, string val) { return this.WhereLike(column, "%" + (val != null ? val : "")); }
+
+    private QueryBuilder AppendEscapedLike(string column, string val, int wrap) {
+        string pat = ExprSql.EscapeLikeWrappedWith(val != null ? val : "", wrap, 33, this.dialect == SqlDialect.SqlServer);
+        return this.AppendCmpStr(column, " LIKE ? ESCAPE '!'", pat);
+    }
+
+    public QueryBuilder WhereContains(string column, string val) { return this.AppendEscapedLike(column, val, 3); }
+    public QueryBuilder WhereStartsWith(string column, string val) { return this.AppendEscapedLike(column, val, 1); }
+    public QueryBuilder WhereEndsWith(string column, string val) { return this.AppendEscapedLike(column, val, 2); }
 
     public QueryBuilder WhereAnyLike(List<string> columns, string val) {
         if (columns == null || columns.Count == 0) { return this; }
@@ -357,14 +395,14 @@ public class QueryBuilder {
         for (int i = 0; i < n; i = i + 1) {
             QueryBuilder.RequireIdent(columns[i]);
         }
-        string pat = "%" + (val != null ? val : "") + "%";
+        string pat = ExprSql.EscapeLikeWrappedWith(val != null ? val : "", 3, 33, this.dialect == SqlDialect.SqlServer);
         StringBuilder wb = this.EnsureWhereBuf();
         if (wb.Length > 0) { wb.Append(" AND "); }
         wb.Append("(");
         for (int i = 0; i < n; i = i + 1) {
             if (i > 0) { wb.Append(" OR "); }
             this.AppendQuotedIdentTo(wb, columns[i]);
-            wb.Append(" LIKE ?");
+            wb.Append(" LIKE ? ESCAPE '!'");
             this.whereParams.Add(pat);
         }
         wb.Append(")");
@@ -424,17 +462,18 @@ public class QueryBuilder {
     }
 
     public QueryBuilder Having(string condition) {
-        this.havingClause = condition != null ? condition : "";
+        this.havingClause = QueryBuilder.RequireSafeSqlFragment(condition);
         return this;
     }
 
     private QueryBuilder AddJoin(string keyword, string table, string on) {
         string t = QueryBuilder.RequireIdent(table);
+        string safeOn = QueryBuilder.RequireSafeSqlFragment(on);
         StringBuilder jb = this.EnsureJoinBuf();
         jb.Append(keyword);
         jb.Append(t);
         jb.Append(" ON ");
-        if (on != null && on.Length > 0) { jb.Append(on); }
+        if (safeOn.Length > 0) { jb.Append(safeOn); }
         return this;
     }
 
@@ -486,6 +525,7 @@ public class QueryBuilder {
 
     public string BuildSelectParams(string columns) {
         if (columns == null) { columns = "*"; }
+        else { columns = QueryBuilder.RequireSafeSqlFragment(columns); }
         string tbl = QueryBuilder.RequireIdent(this.tableName);
         string jc = this.MaterializeJoin();
         string wc = this.MaterializeWhere();
