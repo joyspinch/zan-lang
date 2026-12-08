@@ -426,6 +426,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | C0006 | E | LLVM optimization pass pipeline failed |
 | C0007 | E | failed to emit object file |
 | C0008 | E | failed to write LLVM bitcode file |
+| C0012 | E | target CPU profile does not support hardware intrinsic |
 | C0020 | E | invalid or missing --embed resource path |
 | C0099 | E | internal codegen error |
 | D0001 | E | input file or pattern not found |
@@ -433,6 +434,8 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | D0003 | W | no .zan files found in directory |
 | D0004 | W | search root or package directory does not exist |
 | D0005 | E | invalid target specification |
+| D0006 | E | --cpu-profile target restriction |
+| D0007 | E | unresolved imported namespace(s) |
 | D0010 | E | package generator staging failed |
 | D0011 | E | package generator could not be located or run |
 | D0020 | W | `--runtime-from-source`: runtime sources not found; the prebuilt runtime is linked |
@@ -453,8 +456,6 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | L0013 | E | #else without matching #if |
 | L0014 | E | duplicate #else directive |
 | L0015 | E | #endif without matching #if |
-| L0016 | E | #error |
-| L0017 | W | #warning |
 | M0001 | E | MIR instruction destination local out of bounds in the basic block |
 | M0002 | E | MIR instruction source local out of bounds in the basic block |
 | M0003 | E | unreachable basic block |

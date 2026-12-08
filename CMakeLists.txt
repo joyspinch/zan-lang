@@ -10135,20 +10135,15 @@ add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   VERBATIM)
 
 set(_zanc2_stage2_check "${CMAKE_BINARY_DIR}/zanc2_stage2.checked")
-add_custom_command(OUTPUT "${_zanc2_stage2_check}"
+set(_zanc_promoted_exe "${CMAKE_BINARY_DIR}/zanc${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(OUTPUT "${_zanc2_stage2_check}" "${_zanc_promoted_exe}"
   COMMAND "${_zanc2_stage2_exe}" --check-only ${_zanc2_stdlib} ${_zanc2_srcs}
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_zanc2_stage2_exe}" "${_zanc_promoted_exe}"
   COMMAND ${CMAKE_COMMAND} -E touch "${_zanc2_stage2_check}"
   DEPENDS "${_zanc2_stage2_exe}" ${_zanc2_srcs} ${_stdlib_srcs}
-  COMMENT "Checking the compiler sources with Stage2"
+  COMMENT "Checking compiler sources and promoting pure-Zan Stage2 as zanc"
   VERBATIM)
 add_custom_target(${_zanc2_s2_tgt} ALL DEPENDS "${_zanc2_stage2_check}")
-
-set(_zanc_promoted_exe "${CMAKE_BINARY_DIR}/zanc${CMAKE_EXECUTABLE_SUFFIX}")
-add_custom_command(OUTPUT "${_zanc_promoted_exe}"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_zanc2_stage2_exe}" "${_zanc_promoted_exe}"
-  DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}"
-  COMMENT "Promoting pure-Zan Stage2 compiler as zanc"
-  VERBATIM)
 add_custom_target(zanc ALL DEPENDS "${_zanc_promoted_exe}" zanc_host_toolchain)
 
 # ---- Self-host gates: stdout differential + byte-level fixed point ----
