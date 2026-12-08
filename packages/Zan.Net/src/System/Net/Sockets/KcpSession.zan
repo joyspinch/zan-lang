@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace System.Net.Sockets;
 
@@ -53,8 +54,9 @@ public class KcpSession {
     private int fastLimit;
     private bool nocwnd;
 
-    private List<KcpSegment> sndQueue;
+    private Queue<KcpSegment> sndQueue;
     private List<KcpSegment> rcvQueue;
+    private int rcvHead;
     private List<KcpSegment> sndBuf;
     private List<KcpSegment> rcvBuf;
     private List<int> ackSn;
@@ -76,8 +78,9 @@ public class KcpSession {
         this.tsFlush = INTERVAL;
         this.ssthresh = 2;
         this.fastLimit = 5;
-        this.sndQueue = new List<KcpSegment>();
+        this.sndQueue = new Queue<KcpSegment>();
         this.rcvQueue = new List<KcpSegment>();
+        this.rcvHead = 0;
         this.sndBuf = new List<KcpSegment>();
         this.rcvBuf = new List<KcpSegment>();
         this.ackSn = new List<int>();
@@ -121,18 +124,44 @@ public class KcpSession {
     }
 
     public int WaitSnd() {
-        return this.sndBuf.Count + this.sndQueue.Count;
+        return this.sndBuf.Count + this.sndQueue.Count();
+    }
+
+    private int RcvQueueCount() {
+        return this.rcvQueue.Count - this.rcvHead;
+    }
+
+    private void CompactRcvQueue() {
+        int count = this.rcvQueue.Count;
+        int head = this.rcvHead;
+        if (head <= 0) { return; }
+        if (head >= count) {
+            this.rcvQueue.Clear();
+            this.rcvHead = 0;
+            return;
+        }
+        if (head >= 32 && head * 2 >= count) {
+            int remain = count - head;
+            for (int i = 0; i < remain; i = i + 1) {
+                this.rcvQueue[i] = this.rcvQueue[head + i];
+            }
+            for (int i = count - 1; i >= remain; i = i - 1) {
+                this.rcvQueue.RemoveAt(i);
+            }
+            this.rcvHead = 0;
+        }
     }
 
     // 窥视下一条完整可读消息的字节长度；无完整消息返回 -1。
     public int PeekSize() {
-        if (this.rcvQueue.Count == 0) { return -1; }
-        KcpSegment head = this.rcvQueue[0];
+        int qCount = this.RcvQueueCount();
+        if (qCount == 0) { return -1; }
+        KcpSegment head = this.rcvQueue[this.rcvHead];
         if (head.frg == 0) { return head.len; }
-        if (this.rcvQueue.Count < head.frg + 1) { return -1; }
+        if (qCount < head.frg + 1) { return -1; }
         int total = 0;
         bool foundEnd = false;
-        for (int i = 0; i < this.rcvQueue.Count; i = i + 1) {
+        for (int i = this.rcvHead; i < this.rcvQueue.Count; i = i + 1) {
             KcpSegment seg = this.rcvQueue[i];
             if (seg.len < 0 || total > 2147483647 - seg.len) { return -1; }
             total = total + seg.len;
@@ -156,11 +185,11 @@ public class KcpSession {
         for (int i = 0; i < count; i = i + 1) {
             int size = remain > this.mss ? this.mss : remain;
             KcpSegment seg = new KcpSegment(size);
-            for (int j = 0; j < size; j = j + 1) {
-                seg.data[j] = data[pos + j];
+            if (size > 0) {
+                NativeMemory.Copy((nint)seg.data, (nint)data + (nint)pos, size);
             }
             seg.frg = count - i - 1;
-            this.sndQueue.Add(seg);
+            this.sndQueue.Enqueue(seg);
             pos = pos + size;
             remain = remain - size;
         }
@@ -176,20 +205,22 @@ public class KcpSession {
     public byte[] Recv() {
         int peek = this.PeekSize();
         if (peek < 0) { return null; }
-        bool recover = this.rcvQueue.Count >= this.rcvWnd;
+        bool recover = this.RcvQueueCount() >= this.rcvWnd;
         byte[] result = new byte[peek];
         int pos = 0;
-        while (this.rcvQueue.Count > 0) {
-            KcpSegment seg = this.rcvQueue[0];
-            this.rcvQueue.RemoveAt(0);
-            for (int i = 0; i < seg.len; i = i + 1) {
-                result[pos + i] = seg.data[i];
+        while (this.rcvHead < this.rcvQueue.Count) {
+            KcpSegment seg = this.rcvQueue[this.rcvHead];
+            this.rcvQueue[this.rcvHead] = null;
+            this.rcvHead = this.rcvHead + 1;
+            if (seg.len > 0) {
+                NativeMemory.Copy((nint)result + (nint)pos, (nint)seg.data, seg.len);
             }
             pos = pos + seg.len;
             if (seg.frg == 0) { break; }
         }
+        this.CompactRcvQueue();
         this.MoveRcvBufToQueue();
-        if (this.rcvQueue.Count < this.rcvWnd && recover) {
+        if (this.RcvQueueCount() < this.rcvWnd && recover) {
             this.probe = this.probe | ASK_TELL;
         }
         return result;
@@ -252,8 +283,8 @@ public class KcpSession {
                         seg.ts = ts;
                         seg.sn = sn;
                         seg.una = una;
-                        for (int i = 0; i < segLen; i = i + 1) {
-                            seg.data[i] = packet[pos + i];
+                        if (segLen > 0) {
+                            NativeMemory.Copy((nint)seg.data, (nint)packet + (nint)pos, segLen);
                         }
                         this.ParseData(seg);
                     }
@@ -363,9 +394,8 @@ public class KcpSession {
         if (!this.nocwnd && this.cwnd < cwndEff) { cwndEff = this.cwnd; }
         if (cwndEff < 1 && this.rmtWnd > 0) { cwndEff = 1; }
 
-        while (TimeDiff(this.sndNxt, this.sndUna + cwndEff) < 0 && this.sndQueue.Count > 0) {
-            KcpSegment seg = this.sndQueue[0];
-            this.sndQueue.RemoveAt(0);
+        while (TimeDiff(this.sndNxt, this.sndUna + cwndEff) < 0 && this.sndQueue.Count() > 0) {
+            KcpSegment seg = this.sndQueue.Dequeue();
             seg.conv = this.conv;
             seg.cmd = CMD_PUSH;
             seg.wnd = wndUnused;
@@ -423,8 +453,8 @@ public class KcpSession {
                     bufPos = 0;
                 }
                 bufPos = this.EncodeHeader(bufPos, seg.cmd, seg.frg, seg.wnd, seg.ts, seg.sn, seg.una, seg.len);
-                for (int j = 0; j < seg.len; j = j + 1) {
-                    this.outBuf[bufPos + j] = seg.data[j];
+                if (seg.len > 0) {
+                    NativeMemory.Copy((nint)this.outBuf + (nint)bufPos, (nint)seg.data, seg.len);
                 }
                 bufPos = bufPos + seg.len;
             }
@@ -456,7 +486,7 @@ public class KcpSession {
     private void EmitOutput(int len) {
         if (len <= 0 || this.output == null) { return; }
         byte[] pkt = new byte[len];
-        for (int i = 0; i < len; i = i + 1) { pkt[i] = this.outBuf[i]; }
+        NativeMemory.Copy((nint)pkt, (nint)this.outBuf, len);
         this.output(pkt, len);
     }
 
@@ -473,8 +503,9 @@ public class KcpSession {
     }
 
     private int WndUnused() {
-        if (this.rcvQueue.Count < this.rcvWnd) {
-            return this.rcvWnd - this.rcvQueue.Count;
+        int qCount = this.RcvQueueCount();
+        if (qCount < this.rcvWnd) {
+            return this.rcvWnd - qCount;
         }
         return 0;
     }
@@ -516,14 +547,28 @@ public class KcpSession {
         }
     }
 
-    private void ParseUna(int una) {
-        while (this.sndBuf.Count > 0) {
-            if (TimeDiff(una, this.sndBuf[0].sn) > 0) {
-                this.sndBuf.RemoveAt(0);
-            } else {
-                break;
-            }
+    private static void DropPrefix(List<KcpSegment> list, int drop) {
+        int count = list.Count;
+        if (drop <= 0) { return; }
+        if (drop >= count) {
+            list.Clear();
+            return;
         }
+        int remain = count - drop;
+        for (int i = 0; i < remain; i = i + 1) {
+            list[i] = list[i + drop];
+        }
+        for (int i = count - 1; i >= remain; i = i - 1) {
+            list.RemoveAt(i);
+        }
+    }
+
+    private void ParseUna(int una) {
+        int drop = 0;
+        while (drop < this.sndBuf.Count && TimeDiff(una, this.sndBuf[drop].sn) > 0) {
+            drop = drop + 1;
+        }
+        KcpSession.DropPrefix(this.sndBuf, drop);
     }
 
     private void ParseFastAck(int sn) {
@@ -555,16 +600,18 @@ public class KcpSession {
     }
 
     private void MoveRcvBufToQueue() {
-        while (this.rcvBuf.Count > 0) {
-            KcpSegment seg = this.rcvBuf[0];
-            if (seg.sn == this.rcvNxt && this.rcvQueue.Count < this.rcvWnd) {
-                this.rcvBuf.RemoveAt(0);
+        int moved = 0;
+        while (moved < this.rcvBuf.Count) {
+            KcpSegment seg = this.rcvBuf[moved];
+            if (seg.sn == this.rcvNxt && this.RcvQueueCount() < this.rcvWnd) {
                 this.rcvQueue.Add(seg);
                 this.rcvNxt = this.rcvNxt + 1;
+                moved = moved + 1;
             } else {
                 break;
             }
         }
+        KcpSession.DropPrefix(this.rcvBuf, moved);
     }
 
     private static int TimeDiff(int later, int earlier) { return later - earlier; }

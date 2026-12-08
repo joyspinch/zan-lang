@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading;
 
 namespace System.Net.Http.Client;
@@ -6,7 +7,7 @@ namespace System.Net.Http.Client;
 public class SseSink {
     private string path;
     private string donePath;
-    private nint fp;
+    private FileStream fp;
     // 分段保存 chunk 避免长流每拍 buf+=piece 造成 O(n²) 拷贝，也便于 Since 增量读取。
     private List<string> parts;
     private int cut;
@@ -22,20 +23,19 @@ public class SseSink {
     private Gate ready;
     private nint lockHandle;
 
-    [DllImport("crt", EntryPoint = "zan_file_fopen")]
-    private static extern nint fopen(string path, string mode);
-
-    [DllImport("crt", EntryPoint = "fclose")]
-    private static extern int fclose(nint fp);
-
-    [DllImport("crt", EntryPoint = "fwrite")]
-    private static extern long fwrite(string buf, long size, long count, nint fp);
+    private static FileStream TryOpenFile(string p, string mode) {
+        try {
+            return FileStream.Open(p, mode);
+        } catch (Exception _e) {
+            return null;
+        }
+    }
 
     private static SseSink Create(string outFile, string doneFile) {
         SseSink s = new SseSink();
         s.path = outFile;
         s.donePath = doneFile;
-        s.fp = 0;
+        s.fp = null;
         s.parts = new List<string>();
         s.cut = 0;
         s.attempt = "";
@@ -56,19 +56,19 @@ public class SseSink {
     public static SseSink ToMemory() { return SseSink.Create("", ""); }
 
     public void Begin() {
-        nint newFp = 0;
+        FileStream newFp = null;
         if (this.path != "") {
-            nint t = SseSink.fopen(this.path, "wb");
-            if (t != 0) { SseSink.fclose(t); }
-            newFp = SseSink.fopen(this.path, "ab");
+            FileStream t = SseSink.TryOpenFile(this.path, "wb");
+            if (t != null) { t.Close(); }
+            newFp = SseSink.TryOpenFile(this.path, "ab");
         }
         nint lk = this.lockHandle;
         if (lk == 0) {
-            if (newFp != 0) { SseSink.fclose(newFp); }
+            if (newFp != null) { newFp.Close(); }
             return;
         }
         Mutex.Lock(lk);
-        if (this.fp != 0) { SseSink.fclose(this.fp); this.fp = 0; }
+        if (this.fp != null) { this.fp.Close(); this.fp = null; }
         this.fp = newFp;
         this.parts = new List<string>();
         this.cut = 0;
@@ -109,8 +109,8 @@ public class SseSink {
             overflow = true;
             limit = maxCap;
         } else if (!stopped && this.path != "") {
-            if (this.fp != 0) {
-                long _w = SseSink.fwrite(piece, 1, piece.Length, this.fp);
+            if (this.fp != null) {
+                this.fp.WriteFrom((nint)piece, piece.Length);
                 this.total = this.total + piece.Length;
             }
             Mutex.Unlock(lk);
@@ -231,7 +231,7 @@ public class SseSink {
             if (this.attempt.Length > 0) {
                 already = true;
             } else {
-                if (this.fp != 0) { SseSink.fclose(this.fp); this.fp = 0; }
+                if (this.fp != null) { this.fp.Close(); this.fp = null; }
                 this.attempt = marker;
                 if (this.path != "") { this.done = marker; }
             }
@@ -240,12 +240,14 @@ public class SseSink {
         }
         if (already) { return; }
         if (this.donePath != "") {
-            nint dp = SseSink.fopen(this.donePath, "ab");
-            if (dp != 0) {
+            FileStream dp = SseSink.TryOpenFile(this.donePath, "ab");
+            if (dp != null) {
                 try {
-                    long _w = SseSink.fwrite(marker, 1, marker.Length, dp);
+                    if (marker != null && marker.Length > 0) {
+                        dp.WriteFrom((nint)marker, marker.Length);
+                    }
                 } finally {
-                    SseSink.fclose(dp);
+                    dp.Close();
                 }
             }
         }
@@ -400,14 +402,14 @@ public class SseSink {
             Mutex.Lock(lk);
             try {
                 this.aborted = true;
-                if (this.fp != 0) { SseSink.fclose(this.fp); this.fp = 0; }
+                if (this.fp != null) { this.fp.Close(); this.fp = null; }
             } finally {
                 Mutex.Unlock(lk);
             }
             Mutex.Destroy(lk);
-        } else if (this.fp != 0) {
-            SseSink.fclose(this.fp);
-            this.fp = 0;
+        } else if (this.fp != null) {
+            this.fp.Close();
+            this.fp = null;
         }
         if (gate != null) { gate.SignalAll(); }
     }
