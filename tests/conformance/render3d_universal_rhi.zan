@@ -292,6 +292,54 @@ public static class Program {
             Check(imB >= 120 && imB > imR + 40, "d3d12-def-sky-ibl");
 
             NativeMemory.Free(dpx);
+
+            // 5b) D3D12 Compute SSR + 8 帧 Halton 乒乓重投影 TAA + 零拷贝 PostProcess 闭环
+            D3D12SsrTaa3D ssrTaa = new D3D12SsrTaa3D(d3d);
+            D3D12PostProcess3D ssrPost = new D3D12PostProcess3D(d3d);
+            if (ssrTaa.Initialize(320, 180) && ssrPost.Initialize(320, 180)) {
+                nint sInst = NativeMemory.Alloc(2 * 80);
+                D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(sInst, 0, 0.0f,-0.25f, 0.0f, 30.0f,0.5f,30.0f, 0.85f,0.85f,0.85f,1.0f);
+                D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(sInst, 1, 0.0f, 2.5f, -3.5f,  4.0f,5.0f, 1.0f, 1.00f,0.04f,0.03f,1.0f);
+                def.UploadInstances(sInst, 2); NativeMemory.Free(sInst);
+
+                float[] sBaseVp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                    0.0f, 2.2f, 6.0f, 0.0f, 0.8f, -3.5f, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 60.0f, true);
+                dsc.ViewProjColMajor = sBaseVp;
+                dsc.CamPosX = 0.0f; dsc.CamPosY = 2.2f; dsc.CamPosZ = 6.0f;
+                dsc.LightDirX = 0.2f; dsc.LightDirY = 0.6f; dsc.LightDirZ = 0.8f;
+                dsc.SunIntensity = 2.5f; dsc.Ambient = 0.70f; dsc.IblStrength = 0.05f;
+                dsc.Roughness = 0.05f; dsc.Metallic = 0.88f; dsc.PointLightCount = 0;
+
+                nint sRaw = NativeMemory.Alloc(320 * 180 * 4);
+                nint sOut = NativeMemory.Alloc(320 * 180 * 4);
+                Check(def.RenderDeferred(dvb, 24, dib, 36, 2, dsc, true) && def.ReadbackRgba8(sRaw), "d3d12-ssr-raw");
+                D3D12SsrTaaConfig3D stCfg = new D3D12SsrTaaConfig3D();
+                stCfg.EnableSsr = true; stCfg.EnableTaa = false;
+                stCfg.SsrMaxSteps = 48; stCfg.SsrStepSize = 0.22f; stCfg.SsrThickness = 0.85f; stCfg.SsrStrength = 0.95f;
+                Check(ssrTaa.ExecuteFromDeferredPipeline(def, sBaseVp, sBaseVp, 0.0f, 2.2f, 6.0f, stCfg, true) && ssrTaa.ReadbackRgba8(sOut), "d3d12-ssr-exec");
+                int sGain = 0;
+                for (int y = 115; y < 170; y = y + 2) {
+                    int r0; int g0; int b0; ReadRgb(sRaw, 320, 160, y, out r0, out g0, out b0);
+                    int r1; int g1; int b1; ReadRgb(sOut, 320, 160, y, out r1, out g1, out b1);
+                    int g = (r1 - g1) - (r0 - g0);
+                    if (g > sGain) { sGain = g; }
+                }
+                Check(sGain >= 70, "d3d12-ssr-reflection");
+
+                stCfg.EnableTaa = true; stCfg.TaaAlpha = 0.16f;
+                float[] prevVp = sBaseVp;
+                for (int f = 0; f < 4; f = f + 1) {
+                    float[] jVp = D3D12SsrTaa3D.BuildJitteredViewProj(sBaseVp, 320, 180, f);
+                    dsc.ViewProjColMajor = jVp;
+                    def.RenderDeferred(dvb, 24, dib, 36, 2, dsc, false);
+                    Check(ssrTaa.ExecuteFromDeferredPipeline(def, jVp, prevVp, 0.0f, 2.2f, 6.0f, stCfg, f == 3), "d3d12-taa-frame");
+                    prevVp = jVp;
+                }
+                D3D12PostConfig3D spCfg = new D3D12PostConfig3D();
+                Check(ssrPost.ExecuteFromSsrTaa(ssrTaa, spCfg, true) && ssrPost.ReadbackRgba8(sOut), "d3d12-ssr-taa-post");
+                NativeMemory.Free(sOut); NativeMemory.Free(sRaw);
+            }
+            ssrPost.Dispose(); ssrTaa.Dispose();
             d3d.DestroyBuffer(dib); d3d.DestroyBuffer(dvb);
         }
         def.Dispose();
