@@ -346,41 +346,52 @@ export function cloneGraph(graph: ZanWorkflowGraph): ZanWorkflowGraph {
 export function normalizeWorkflowGraph(raw: Partial<ZanWorkflowGraph> | null | undefined): ZanWorkflowGraph {
   const vp = raw?.viewport;
   const nodes: WorkflowNode[] = Array.isArray(raw?.nodes)
-    ? raw!.nodes.map((n, idx) => ({
-        id: String(n?.id || `n_${idx + 1}`),
-        type: String(n?.type || 'generic'),
-        category: String(n?.category || 'general'),
-        title: String(n?.title || `节点 ${idx + 1}`),
-        subtitle: n?.subtitle ? String(n.subtitle) : '',
-        x: Number.isFinite(Number(n?.x)) ? Number(n.x) : 80 + idx * 280,
-        y: Number.isFinite(Number(n?.y)) ? Number(n.y) : 140,
-        w: Number.isFinite(Number(n?.w)) && Number(n.w) >= 160 ? Number(n.w) : DEFAULT_NODE_WIDTH,
-        h: Number.isFinite(Number(n?.h)) && Number(n.h) > 0 ? Number(n.h) : undefined,
-        color: n?.color ? String(n.color) : '',
-        collapsed: Boolean(n?.collapsed),
-        inputs: Array.isArray(n?.inputs)
-          ? n.inputs.map((p, pi) => ({
-              id: String(p?.id || `in_${pi}`),
-              label: String(p?.label || '输入'),
-              dataType: (p?.dataType || 'any') as WorkflowPortDataType,
-              multiple: Boolean(p?.multiple)
-            }))
-          : [],
-        outputs: Array.isArray(n?.outputs)
-          ? n.outputs.map((p, pi) => ({
-              id: String(p?.id || `out_${pi}`),
-              label: String(p?.label || '输出'),
-              dataType: (p?.dataType || 'any') as WorkflowPortDataType,
-              multiple: p?.multiple !== false
-            }))
-          : [],
-        params: n?.params && typeof n.params === 'object' ? { ...n.params } : {},
-        paramSchema: Array.isArray(n?.paramSchema) ? n.paramSchema : undefined,
-        status: n?.status || 'idle',
-        progress: Number.isFinite(Number(n?.progress)) ? Number(n.progress) : 0,
-        durationMs: Number.isFinite(Number(n?.durationMs)) ? Number(n.durationMs) : 0,
-        preview: n?.preview
-      }))
+    ? raw!.nodes.map((n: any, idx) => {
+        const rawW = Number(n?.w ?? n?.width);
+        const rawH = Number(n?.h ?? n?.height);
+        const rawPreview = n?.preview;
+        const preview =
+          typeof rawPreview === 'string'
+            ? rawPreview
+              ? { kind: 'text' as const, value: rawPreview }
+              : undefined
+            : rawPreview;
+        return {
+          id: String(n?.id || `n_${idx + 1}`),
+          type: String(n?.type || n?.kind || 'generic'),
+          category: String(n?.category || 'general'),
+          title: String(n?.title || `节点 ${idx + 1}`),
+          subtitle: n?.subtitle ? String(n.subtitle) : '',
+          x: Number.isFinite(Number(n?.x)) ? Number(n.x) : 80 + idx * 280,
+          y: Number.isFinite(Number(n?.y)) ? Number(n.y) : 140,
+          w: Number.isFinite(rawW) && rawW >= 140 ? rawW : DEFAULT_NODE_WIDTH,
+          h: Number.isFinite(rawH) && rawH > 0 ? rawH : undefined,
+          color: n?.color ? String(n.color) : '',
+          collapsed: Boolean(n?.collapsed),
+          inputs: Array.isArray(n?.inputs)
+            ? n.inputs.map((p: any, pi: number) => ({
+                id: String(p?.id || `in_${pi}`),
+                label: String(p?.label || '输入'),
+                dataType: (p?.dataType || 'any') as WorkflowPortDataType,
+                multiple: Boolean(p?.multiple)
+              }))
+            : [],
+          outputs: Array.isArray(n?.outputs)
+            ? n.outputs.map((p: any, pi: number) => ({
+                id: String(p?.id || `out_${pi}`),
+                label: String(p?.label || '输出'),
+                dataType: (p?.dataType || 'any') as WorkflowPortDataType,
+                multiple: p?.multiple !== false
+              }))
+            : [],
+          params: n?.params && typeof n.params === 'object' ? { ...n.params } : {},
+          paramSchema: Array.isArray(n?.paramSchema) ? n.paramSchema : undefined,
+          status: n?.status || 'idle',
+          progress: Number.isFinite(Number(n?.progress)) ? Number(n.progress) : 0,
+          durationMs: Number.isFinite(Number(n?.durationMs)) ? Number(n.durationMs) : 0,
+          preview
+        };
+      })
     : [];
 
   const nodeSet = new Set(nodes.map(n => n.id));
@@ -399,14 +410,15 @@ export function normalizeWorkflowGraph(raw: Partial<ZanWorkflowGraph> | null | u
     : [];
 
   const groups: WorkflowGroup[] = Array.isArray(raw?.groups)
-    ? raw!.groups.map((g, idx) => ({
+    ? raw!.groups.map((g: any, idx) => ({
         id: String(g?.id || `g_${idx + 1}`),
         title: String(g?.title || `分组 ${idx + 1}`),
         x: Number(g?.x) || 40,
         y: Number(g?.y) || 40,
-        w: Math.max(160, Number(g?.w) || 420),
-        h: Math.max(120, Number(g?.h) || 260),
-        color: g?.color ? String(g.color) : ''
+        w: Math.max(160, Number(g?.w ?? g?.width) || 420),
+        h: Math.max(120, Number(g?.h ?? g?.height) || 260),
+        color: g?.color ? String(g.color) : '',
+        collapsed: Boolean(g?.collapsed)
       }))
     : [];
 

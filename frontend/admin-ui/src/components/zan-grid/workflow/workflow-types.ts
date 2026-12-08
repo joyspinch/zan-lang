@@ -60,6 +60,7 @@ export interface WorkflowEdge {
   fromPort: string;
   toNode: string;
   toPort: string;
+  dataType?: WorkflowPortDataType;
   label?: string;
   animated?: boolean;
 }
@@ -72,6 +73,21 @@ export interface WorkflowGroup {
   w: number;
   h: number;
   color?: string;
+  collapsed?: boolean;
+}
+
+export interface AlignmentGuide {
+  axis: 'x' | 'y';
+  coord: number;
+  from: number;
+  to: number;
+}
+
+export interface WorkflowClipboardFragment {
+  kind: 'zan-workflow-fragment';
+  version: 1;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
 }
 
 export interface WorkflowViewport {

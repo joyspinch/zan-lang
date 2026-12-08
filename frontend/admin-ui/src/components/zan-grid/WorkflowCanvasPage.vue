@@ -14,11 +14,14 @@ import {
 import { request } from '@/service/request';
 import {
   PORT_TYPE_META,
+  type AlignmentGuide,
   type WorkflowEdge,
+  type WorkflowGroup,
   type WorkflowNode,
   type WorkflowNodeTemplate,
   type WorkflowPageConf,
   type WorkflowPort,
+  type WorkflowViewport,
   type ZanWorkflowGraph
 } from './workflow/workflow-types';
 import {
@@ -42,6 +45,21 @@ import {
   topologicalLayers,
   zoomAtPoint
 } from './workflow/workflow-engine';
+import {
+  computeNodeCacheKey,
+  computeSmartSnap,
+  deleteNodesWithStitch,
+  extractClipboardFragment,
+  filterCompatibleTemplates,
+  findEdgesCrossedByLine,
+  findSpliceableEdgeForNode,
+  groupSelectedNodes,
+  isEdgeInViewport,
+  isLodOverview,
+  isNodeInViewport,
+  pasteClipboardFragment,
+  spliceNodeIntoEdge
+} from './workflow/workflow-interactions';
 
 defineOptions({ name: 'WorkflowCanvasPage' });
 
@@ -84,6 +102,74 @@ const saving = ref(false);
 // Selection state
 const selectedNodeIds = ref<Set<string>>(new Set());
 const selectedEdgeId = ref<string>('');
+const selectedGroupId = ref<string>('');
+
+// Stage dimensions (for viewport virtualization culling)
+const stageWidth = ref(1200);
+const stageHeight = ref(720);
+const lodOverview = computed(() => isLodOverview(graph.value.viewport.zoom));
+
+// Smart alignment guides, splice highlight, Alt-scissor blade, drop-wire quick-add & context menu
+const alignmentGuides = ref<AlignmentGuide[]>([]);
+const spliceEdgeId = ref<string>('');
+const scissorLine = ref<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+const quickAddPopup = ref<{
+  screenX: number;
+  screenY: number;
+  worldX: number;
+  worldY: number;
+  fromNode: string;
+  fromPort: string;
+  fromType: string;
+  keyword: string;
+} | null>(null);
+const contextMenu = ref<{
+  screenX: number;
+  screenY: number;
+  worldX: number;
+  worldY: number;
+  targetKind: 'stage' | 'node' | 'edge' | 'group';
+  targetId: string;
+} | null>(null);
+const wireWarning = ref<{ screenX: number; screenY: number; text: string } | null>(null);
+const groupDrag = ref<{
+  groupId: string;
+  mode: 'move' | 'resize';
+  startWorldX: number;
+  startWorldY: number;
+  origX: number;
+  origY: number;
+  origW: number;
+  origH: number;
+  childOrigins: Map<string, { x: number; y: number }>;
+  moved: boolean;
+} | null>(null);
+
+// Node execution cache (maps nodeId -> { cacheKey, durationMs, preview })
+const runCache = ref<Map<string, { cacheKey: string; durationMs: number; previewValue: string }>>(new Map());
+let memoryClipboard = '';
+let cameraRaf = 0;
+
+function animateViewportTo(target: WorkflowViewport, durationMs = 180) {
+  if (cameraRaf) cancelAnimationFrame(cameraRaf);
+  const startVp = { ...graph.value.viewport };
+  const startAt = performance.now();
+  const step = (now: number) => {
+    const t = Math.min(1, (now - startAt) / durationMs);
+    const ease = 1 - (1 - t) ** 3;
+    graph.value.viewport = {
+      x: startVp.x + (target.x - startVp.x) * ease,
+      y: startVp.y + (target.y - startVp.y) * ease,
+      zoom: startVp.zoom + (target.zoom - startVp.zoom) * ease
+    };
+    if (t < 1) {
+      cameraRaf = requestAnimationFrame(step);
+    } else {
+      cameraRaf = 0;
+    }
+  };
+  cameraRaf = requestAnimationFrame(step);
+}
 
 // Undo / redo history stack
 const historyPast = ref<ZanWorkflowGraph[]>([]);
@@ -158,6 +244,27 @@ const selectedNode = computed<WorkflowNode | null>(() => {
   return graph.value.nodes.find(n => n.id === id) || null;
 });
 
+const selectedEdge = computed<WorkflowEdge | null>(() => {
+  if (!selectedEdgeId.value) return null;
+  return graph.value.edges.find(e => e.id === selectedEdgeId.value) || null;
+});
+
+const selectedGroup = computed<WorkflowGroup | null>(() => {
+  if (!selectedGroupId.value) return null;
+  return graph.value.groups.find(g => g.id === selectedGroupId.value) || null;
+});
+
+const quickAddOptions = computed(() => {
+  if (!quickAddPopup.value) return [];
+  return filterCompatibleTemplates(catalog.value, quickAddPopup.value.fromType, quickAddPopup.value.keyword);
+});
+
+const visibleNodes = computed(() => {
+  const nodes = graph.value.nodes;
+  if (nodes.length <= 120) return nodes;
+  return nodes.filter(n => isNodeInViewport(n, graph.value.viewport, stageWidth.value, stageHeight.value, 220));
+});
+
 const nodeById = computed(() => {
   const m = new Map<string, WorkflowNode>();
   for (const n of graph.value.nodes) m.set(n.id, n);
@@ -185,13 +292,17 @@ const worldTransformStyle = computed(() => {
 
 const zoomPercent = computed(() => `${Math.round(graph.value.viewport.zoom * 100)}%`);
 
-// Rendered SVG edges
+// Rendered SVG edges (with viewport AABB culling for large graphs)
 const renderedEdges = computed(() => {
+  const cull = graph.value.edges.length > 120;
   return graph.value.edges
     .map(edge => {
       const src = nodeById.value.get(edge.fromNode);
       const dst = nodeById.value.get(edge.toNode);
       if (!src || !dst) return null;
+      if (cull && !isEdgeInViewport(src, dst, graph.value.viewport, stageWidth.value, stageHeight.value, 240)) {
+        return null;
+      }
       const p1 = getPortAnchor(src, 'out', edge.fromPort);
       const p2 = getPortAnchor(dst, 'in', edge.toPort);
       const { d, midX, midY } = computeCubicEdgePath(p1.x, p1.y, p2.x, p2.y);
@@ -203,7 +314,8 @@ const renderedEdges = computed(() => {
         midX,
         midY,
         stroke,
-        selected: selectedEdgeId.value === edge.id
+        selected: selectedEdgeId.value === edge.id,
+        spliceHighlight: spliceEdgeId.value === edge.id
       };
     })
     .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -270,36 +382,62 @@ function getStageLocalPoint(ev: PointerEvent | WheelEvent | DragEvent): { x: num
   return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
 }
 
-function fitToView() {
+function fitToView(animate = true) {
   const el = stageRef.value;
   if (!el) return;
-  graph.value.viewport = computeFitViewport(graph.value, el.clientWidth, el.clientHeight, 64);
+  stageWidth.value = el.clientWidth;
+  stageHeight.value = el.clientHeight;
+  const target = computeFitViewport(graph.value, el.clientWidth, el.clientHeight, 64);
+  if (animate) animateViewportTo(target, 180);
+  else graph.value.viewport = target;
 }
 
 function stepZoom(factor: number) {
   const el = stageRef.value;
   const cx = el ? el.clientWidth / 2 : 500;
   const cy = el ? el.clientHeight / 2 : 300;
-  graph.value.viewport = zoomAtPoint(graph.value.viewport, graph.value.viewport.zoom * factor, cx, cy);
+  animateViewportTo(zoomAtPoint(graph.value.viewport, graph.value.viewport.zoom * factor, cx, cy), 130);
 }
 
 function resetZoom() {
   const el = stageRef.value;
   const cx = el ? el.clientWidth / 2 : 500;
   const cy = el ? el.clientHeight / 2 : 300;
-  graph.value.viewport = zoomAtPoint(graph.value.viewport, 1, cx, cy);
+  animateViewportTo(zoomAtPoint(graph.value.viewport, 1, cx, cy), 160);
 }
 
 function handleWheel(ev: WheelEvent) {
   ev.preventDefault();
+  if (cameraRaf) {
+    cancelAnimationFrame(cameraRaf);
+    cameraRaf = 0;
+  }
   const pt = getStageLocalPoint(ev);
+  // 触控板双指平移（无 ctrlKey 且存在横向分量或极小纵向步长）vs 滚轮/捏合缩放
+  const isTrackpadPan = !ev.ctrlKey && !ev.metaKey && (Math.abs(ev.deltaX) > 0 || (Math.abs(ev.deltaY) < 40 && ev.deltaMode === 0));
+  if (isTrackpadPan) {
+    graph.value.viewport.x -= ev.deltaX;
+    graph.value.viewport.y -= ev.deltaY;
+    return;
+  }
   const factor = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
   graph.value.viewport = zoomAtPoint(graph.value.viewport, graph.value.viewport.zoom * factor, pt.x, pt.y);
 }
 
 function handleStagePointerDown(ev: PointerEvent) {
+  quickAddPopup.value = null;
+  contextMenu.value = null;
   const pt = getStageLocalPoint(ev);
   selectedEdgeId.value = '';
+  selectedGroupId.value = '';
+
+  // Alt + 左键拖动：划断连线刀切手势
+  if (ev.altKey && ev.button === 0 && !readOnly.value) {
+    const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
+    scissorLine.value = { x1: wpt.x, y1: wpt.y, x2: wpt.x, y2: wpt.y };
+    return;
+  }
+
   if (ev.button === 1 || spaceHeld.value || (!ev.shiftKey && ev.button === 0)) {
     if (!ev.shiftKey && ev.button === 0) {
       selectedNodeIds.value = new Set();
@@ -315,6 +453,166 @@ function handleStagePointerDown(ev: PointerEvent) {
   if (ev.shiftKey && ev.button === 0) {
     marquee.value = { startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y };
   }
+}
+
+function openContextMenu(ev: MouseEvent, targetKind: 'stage' | 'node' | 'edge' | 'group', targetId = '') {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect) return;
+  const sx = ev.clientX - rect.left;
+  const sy = ev.clientY - rect.top;
+  const wpt = screenToWorld(sx, sy, graph.value.viewport);
+  if (targetKind === 'node' && !selectedNodeIds.value.has(targetId)) {
+    selectedNodeIds.value = new Set([targetId]);
+    selectedEdgeId.value = '';
+    selectedGroupId.value = '';
+  } else if (targetKind === 'edge') {
+    selectedEdgeId.value = targetId;
+    selectedNodeIds.value = new Set();
+    selectedGroupId.value = '';
+  } else if (targetKind === 'group') {
+    selectedGroupId.value = targetId;
+    selectedNodeIds.value = new Set();
+    selectedEdgeId.value = '';
+  }
+  contextMenu.value = {
+    screenX: Math.min(sx, Math.max(20, rect.width - 180)),
+    screenY: Math.min(sy, Math.max(20, rect.height - 220)),
+    worldX: wpt.x,
+    worldY: wpt.y,
+    targetKind,
+    targetId
+  };
+}
+
+function handleGroupPointerDown(ev: PointerEvent, grp: WorkflowGroup, mode: 'move' | 'resize') {
+  if (ev.button !== 0 || readOnly.value) return;
+  ev.stopPropagation();
+  selectedGroupId.value = grp.id;
+  selectedNodeIds.value = new Set();
+  selectedEdgeId.value = '';
+  const pt = getStageLocalPoint(ev);
+  const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
+  const childOrigins = new Map<string, { x: number; y: number }>();
+  if (mode === 'move') {
+    for (const n of graph.value.nodes) {
+      const cx = n.x + (n.w || DEFAULT_NODE_WIDTH) / 2;
+      const cy = n.y + estimateNodeHeight(n) / 2;
+      if (cx >= grp.x && cx <= grp.x + grp.w && cy >= grp.y && cy <= grp.y + grp.h) {
+        childOrigins.set(n.id, { x: n.x, y: n.y });
+      }
+    }
+  }
+  groupDrag.value = {
+    groupId: grp.id,
+    mode,
+    startWorldX: wpt.x,
+    startWorldY: wpt.y,
+    origX: grp.x,
+    origY: grp.y,
+    origW: grp.w,
+    origH: grp.h,
+    childOrigins,
+    moved: false
+  };
+}
+
+function handleGroupSelected() {
+  if (readOnly.value || selectedNodeIds.value.size === 0) return;
+  const created = groupSelectedNodes(graph.value, selectedNodeIds.value);
+  if (!created) return;
+  pushHistory();
+  graph.value.groups.push(created);
+  selectedGroupId.value = created.id;
+  contextMenu.value = null;
+  window.$message?.success(`已创建分组：${created.title}`);
+}
+
+function handlePortHoverEnter(ev: PointerEvent, node: WorkflowNode, port: WorkflowPort, dir: 'in' | 'out') {
+  hoveredPort.value = { nodeId: node.id, portId: port.id, dir };
+  if (dir === 'in' && wiring.value && !isPortCompatibleTarget(node, port)) {
+    const pt = getStageLocalPoint(ev);
+    const reason =
+      wiring.value.fromNode === node.id
+        ? '不能连接到同一节点'
+        : `${PORT_TYPE_META[wiring.value.fromType as keyof typeof PORT_TYPE_META]?.label || wiring.value.fromType} 不可接入 ${PORT_TYPE_META[port.dataType]?.label || port.dataType}`;
+    wireWarning.value = { screenX: pt.x + 14, screenY: pt.y - 12, text: reason };
+  }
+}
+
+function handlePortHoverLeave() {
+  hoveredPort.value = null;
+  wireWarning.value = null;
+}
+
+function createNodeFromQuickAdd(tpl: WorkflowNodeTemplate, targetPortId: string) {
+  if (!quickAddPopup.value) return;
+  const pop = quickAddPopup.value;
+  quickAddPopup.value = null;
+  pushHistory();
+  const created = instantiateNode(tpl, pop.worldX, pop.worldY - 56, graph.value.nodes.length + 1);
+  graph.value.nodes.push(created);
+  const res = addEdgeSafe(
+    graph.value,
+    { fromNode: pop.fromNode, fromPort: pop.fromPort, toNode: created.id, toPort: targetPortId },
+    { allowCycles: allowCycles.value }
+  );
+  if (res.ok) graph.value.edges = res.edges;
+  selectedNodeIds.value = new Set([created.id]);
+  selectedEdgeId.value = '';
+}
+
+function addDynamicOutputPort(node: WorkflowNode) {
+  if (readOnly.value) return;
+  pushHistory();
+  const idx = node.outputs.length + 1;
+  node.outputs.push({
+    id: `branch_${idx}`,
+    label: `分支 ${idx}`,
+    dataType: node.outputs[0]?.dataType || 'flow',
+    multiple: true
+  });
+}
+
+function removeDynamicOutputPort(node: WorkflowNode, portId: string) {
+  if (readOnly.value || node.outputs.length <= 1) return;
+  pushHistory();
+  node.outputs = node.outputs.filter(p => p.id !== portId);
+  graph.value.edges = graph.value.edges.filter(e => !(e.fromNode === node.id && e.fromPort === portId));
+}
+
+async function copySelectionToClipboard() {
+  const frag = extractClipboardFragment(graph.value, selectedNodeIds.value);
+  if (!frag) return;
+  const text = JSON.stringify(frag, null, 2);
+  memoryClipboard = text;
+  try {
+    await navigator.clipboard?.writeText(text);
+  } catch {
+    // fallback to in-memory clipboard
+  }
+  window.$message?.success(`已复制 ${frag.nodes.length} 个节点（可跨端粘贴到 Zan.Gui 桌面画布）`);
+}
+
+async function pasteFromClipboard(offsetX = 40, offsetY = 40) {
+  if (readOnly.value) return;
+  let text = memoryClipboard;
+  try {
+    const clip = await navigator.clipboard?.readText();
+    if (clip && clip.trim().startsWith('{')) text = clip;
+  } catch {
+    // use memoryClipboard
+  }
+  if (!text) return;
+  const pasted = pasteClipboardFragment(text, offsetX, offsetY, snapEnabled.value);
+  if (!pasted) return;
+  pushHistory();
+  graph.value.nodes.push(...pasted.nodes);
+  graph.value.edges.push(...pasted.edges);
+  selectedNodeIds.value = new Set(pasted.nodes.map(n => n.id));
+  selectedEdgeId.value = '';
+  window.$message?.success(`已粘贴 ${pasted.nodes.length} 个节点`);
 }
 
 function handleNodePointerDown(ev: PointerEvent, node: WorkflowNode) {
@@ -387,6 +685,45 @@ useEventListener(window, 'pointermove', (ev: PointerEvent) => {
     graph.value.viewport.y = panDrag.value.origY + (ev.clientY - panDrag.value.startY);
     return;
   }
+  if (scissorLine.value) {
+    const pt = getStageLocalPoint(ev);
+    const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
+    scissorLine.value.x2 = wpt.x;
+    scissorLine.value.y2 = wpt.y;
+    return;
+  }
+  if (groupDrag.value) {
+    const pt = getStageLocalPoint(ev);
+    const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
+    const dx = wpt.x - groupDrag.value.startWorldX;
+    const dy = wpt.y - groupDrag.value.startWorldY;
+    if (!groupDrag.value.moved && (Math.abs(dx) > 2 || Math.abs(dy) > 2)) {
+      pushHistory();
+      groupDrag.value.moved = true;
+    }
+    const grp = graph.value.groups.find(g => g.id === groupDrag.value!.groupId);
+    if (grp && groupDrag.value.moved) {
+      if (groupDrag.value.mode === 'move') {
+        const nextX = snapCoord(groupDrag.value.origX + dx, snapEnabled.value);
+        const nextY = snapCoord(groupDrag.value.origY + dy, snapEnabled.value);
+        const realDx = nextX - groupDrag.value.origX;
+        const realDy = nextY - groupDrag.value.origY;
+        grp.x = nextX;
+        grp.y = nextY;
+        for (const [nid, orig] of groupDrag.value.childOrigins.entries()) {
+          const child = nodeById.value.get(nid);
+          if (child) {
+            child.x = orig.x + realDx;
+            child.y = orig.y + realDy;
+          }
+        }
+      } else {
+        grp.w = Math.max(180, snapCoord(groupDrag.value.origW + dx, snapEnabled.value));
+        grp.h = Math.max(120, snapCoord(groupDrag.value.origH + dy, snapEnabled.value));
+      }
+    }
+    return;
+  }
   if (nodeDrag.value) {
     const pt = getStageLocalPoint(ev);
     const wpt = screenToWorld(pt.x, pt.y, graph.value.viewport);
@@ -397,11 +734,28 @@ useEventListener(window, 'pointermove', (ev: PointerEvent) => {
       nodeDrag.value.moved = true;
     }
     if (nodeDrag.value.moved) {
-      for (const [id, orig] of nodeDrag.value.origins.entries()) {
+      alignmentGuides.value = [];
+      spliceEdgeId.value = '';
+      if (nodeDrag.value.origins.size === 1) {
+        const [[id, orig]] = Array.from(nodeDrag.value.origins.entries());
         const target = nodeById.value.get(id);
         if (target) {
-          target.x = snapCoord(orig.x + dx, snapEnabled.value);
-          target.y = snapCoord(orig.y + dy, snapEnabled.value);
+          const rawX = orig.x + dx;
+          const rawY = orig.y + dy;
+          const smart = computeSmartSnap(target, rawX, rawY, graph.value.nodes, selectedNodeIds.value, 7);
+          target.x = smart.snappedX ? smart.x : snapCoord(rawX, snapEnabled.value);
+          target.y = smart.snappedY ? smart.y : snapCoord(rawY, snapEnabled.value);
+          alignmentGuides.value = smart.guides;
+          const splice = findSpliceableEdgeForNode(graph.value, target, 34);
+          spliceEdgeId.value = splice ? splice.id : '';
+        }
+      } else {
+        for (const [id, orig] of nodeDrag.value.origins.entries()) {
+          const target = nodeById.value.get(id);
+          if (target) {
+            target.x = snapCoord(orig.x + dx, snapEnabled.value);
+            target.y = snapCoord(orig.y + dy, snapEnabled.value);
+          }
         }
       }
     }
@@ -421,7 +775,50 @@ useEventListener(window, 'pointermove', (ev: PointerEvent) => {
   }
 });
 
-useEventListener(window, 'pointerup', () => {
+useEventListener(window, 'pointerup', (ev: PointerEvent) => {
+  if (scissorLine.value) {
+    const line = scissorLine.value;
+    scissorLine.value = null;
+    const crossed = findEdgesCrossedByLine(graph.value, line.x1, line.y1, line.x2, line.y2);
+    if (crossed.length > 0) {
+      pushHistory();
+      const cutSet = new Set(crossed);
+      graph.value.edges = graph.value.edges.filter(e => !cutSet.has(e.id));
+      window.$message?.success(`已划断 ${crossed.length} 条连线`);
+    }
+  }
+  if (nodeDrag.value && nodeDrag.value.moved && spliceEdgeId.value && nodeDrag.value.origins.size === 1) {
+    const [nodeId] = Array.from(nodeDrag.value.origins.keys());
+    const spliced = spliceNodeIntoEdge(graph.value, nodeId, spliceEdgeId.value);
+    if (spliced.ok) {
+      graph.value.edges = spliced.edges;
+      window.$message?.success('节点已自动串入连线');
+    }
+  }
+  if (wiring.value) {
+    // 拖线落空到画布空白区：原地弹出只过滤兼容端口类型的快速建节点菜单
+    const draft = wiring.value;
+    wiring.value = null;
+    wireWarning.value = null;
+    const dist = Math.hypot(draft.curX - draft.startX, draft.curY - draft.startY);
+    if (dist > 28 && stageRef.value) {
+      const rect = stageRef.value.getBoundingClientRect();
+      const sx = ev.clientX - rect.left;
+      const sy = ev.clientY - rect.top;
+      if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
+        quickAddPopup.value = {
+          screenX: Math.min(sx, Math.max(20, rect.width - 230)),
+          screenY: Math.min(sy, Math.max(20, rect.height - 240)),
+          worldX: draft.curX,
+          worldY: draft.curY,
+          fromNode: draft.fromNode,
+          fromPort: draft.fromPort,
+          fromType: draft.fromType,
+          keyword: ''
+        };
+      }
+    }
+  }
   if (marquee.value) {
     const x1 = Math.min(marquee.value.startX, marquee.value.curX);
     const y1 = Math.min(marquee.value.startY, marquee.value.curY);
@@ -440,9 +837,11 @@ useEventListener(window, 'pointerup', () => {
     selectedNodeIds.value = hit;
     marquee.value = null;
   }
+  alignmentGuides.value = [];
+  spliceEdgeId.value = '';
   panDrag.value = null;
   nodeDrag.value = null;
-  wiring.value = null;
+  groupDrag.value = null;
 });
 
 function addNodeFromTemplate(tpl: WorkflowNodeTemplate, worldX?: number, worldY?: number) {
@@ -477,8 +876,15 @@ function handleStageDrop(ev: DragEvent) {
   addNodeFromTemplate(tpl, wpt.x - DEFAULT_NODE_WIDTH / 2, wpt.y - 24);
 }
 
-function deleteSelected() {
+function deleteSelected(stitch = false) {
   if (readOnly.value) return;
+  contextMenu.value = null;
+  if (selectedGroupId.value) {
+    pushHistory();
+    graph.value.groups = graph.value.groups.filter(g => g.id !== selectedGroupId.value);
+    selectedGroupId.value = '';
+    return;
+  }
   if (selectedEdgeId.value) {
     pushHistory();
     graph.value.edges = graph.value.edges.filter(e => e.id !== selectedEdgeId.value);
@@ -487,9 +893,18 @@ function deleteSelected() {
   }
   if (selectedNodeIds.value.size === 0) return;
   pushHistory();
-  const removed = selectedNodeIds.value;
-  graph.value.nodes = graph.value.nodes.filter(n => !removed.has(n.id));
-  graph.value.edges = graph.value.edges.filter(e => !removed.has(e.fromNode) && !removed.has(e.toNode));
+  if (stitch) {
+    const res = deleteNodesWithStitch(graph.value, selectedNodeIds.value);
+    graph.value.nodes = res.nodes;
+    graph.value.edges = res.edges;
+    if (res.stitchedCount > 0) {
+      window.$message?.success(`已缝合重连 ${res.stitchedCount} 条上下游连线`);
+    }
+  } else {
+    const removed = selectedNodeIds.value;
+    graph.value.nodes = graph.value.nodes.filter(n => !removed.has(n.id));
+    graph.value.edges = graph.value.edges.filter(e => !removed.has(e.fromNode) && !removed.has(e.toNode));
+  }
   selectedNodeIds.value = new Set();
 }
 
@@ -539,8 +954,14 @@ function handleMinimapClick(ev: MouseEvent) {
   const worldX = mx / minimapData.value.scale + minimapData.value.minX;
   const worldY = my / minimapData.value.scale + minimapData.value.minY;
   const z = graph.value.viewport.zoom;
-  graph.value.viewport.x = Math.round(stageRef.value.clientWidth / 2 - worldX * z);
-  graph.value.viewport.y = Math.round(stageRef.value.clientHeight / 2 - worldY * z);
+  animateViewportTo(
+    {
+      x: Math.round(stageRef.value.clientWidth / 2 - worldX * z),
+      y: Math.round(stageRef.value.clientHeight / 2 - worldY * z),
+      zoom: z
+    },
+    160
+  );
 }
 
 async function handleSave() {
@@ -628,38 +1049,69 @@ async function handleRun() {
     return;
   }
 
-  // 本地拓扑流式试跑演示
+  // 本地拓扑流式试跑（带节点级哈希缓存：未改动上游自动命中缓存秒跳过）
   const layers = topologicalLayers(graph.value.nodes, graph.value.edges);
+  const resolvedKeys = new Map<string, string>();
+  let cacheHits = 0;
+
   for (const layer of layers) {
     if (runCancelled) break;
     const layerSet = new Set(layer);
+    const toCompute: Array<{ node: WorkflowNode; key: string }> = [];
+
     for (const id of layer) {
       const node = nodeById.value.get(id);
-      if (node) {
-        node.status = 'running';
-        node.progress = 35;
+      if (!node) continue;
+      const upstream: Record<string, string> = {};
+      for (const e of graph.value.edges) {
+        if (e.toNode === id) {
+          upstream[`${e.toPort}<-${e.fromNode}.${e.fromPort}`] = resolvedKeys.get(e.fromNode) || '';
+        }
       }
-    }
-    for (const e of graph.value.edges) {
-      e.animated = layerSet.has(e.toNode);
-    }
-    await new Promise(resolve => setTimeout(resolve, 360));
-    if (runCancelled) break;
-    for (const id of layer) {
-      const node = nodeById.value.get(id);
-      if (node) {
+      const key = computeNodeCacheKey(node, upstream);
+      resolvedKeys.set(id, key);
+      const cached = runCache.value.get(id);
+      if (cached && cached.cacheKey === key) {
+        cacheHits += 1;
         node.status = 'done';
         node.progress = 100;
-        node.durationMs = 120 + Math.floor(Math.random() * 240);
-        node.preview = { kind: 'text', value: `已完成（${node.durationMs}ms）` };
+        node.durationMs = 0;
+        node.preview = { kind: 'text', value: `缓存命中 · 0ms` };
+      } else {
+        node.status = 'running';
+        node.progress = 35;
+        toCompute.push({ node, key });
+      }
+    }
+
+    if (toCompute.length > 0) {
+      for (const e of graph.value.edges) {
+        e.animated = layerSet.has(e.toNode);
+      }
+      await new Promise(resolve => setTimeout(resolve, 320));
+      if (runCancelled) break;
+      for (const { node, key } of toCompute) {
+        node.status = 'done';
+        node.progress = 100;
+        node.durationMs = 90 + Math.floor(Math.random() * 180);
+        const val = `已完成（${node.durationMs}ms）`;
+        node.preview = { kind: 'text', value: val };
+        runCache.value.set(node.id, { cacheKey: key, durationMs: node.durationMs, previewValue: val });
       }
     }
   }
   for (const e of graph.value.edges) e.animated = false;
   running.value = false;
   if (!runCancelled) {
-    window.$message?.success('工作流试跑完成');
+    window.$message?.success(
+      cacheHits > 0 ? `工作流试跑完成（${cacheHits} 个节点命中缓存跳过）` : '工作流试跑完成'
+    );
   }
+}
+
+function clearRunCache() {
+  runCache.value.clear();
+  window.$message?.info('已清空节点运行缓存');
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -679,6 +1131,11 @@ useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
     return;
   }
   if (isEditableTarget(ev.target)) return;
+  if (ev.key === 'Escape') {
+    quickAddPopup.value = null;
+    contextMenu.value = null;
+    return;
+  }
   if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') {
     ev.preventDefault();
     undo();
@@ -688,9 +1145,21 @@ useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'd') {
     ev.preventDefault();
     duplicateSelected();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'g') {
+    ev.preventDefault();
+    handleGroupSelected();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
+    ev.preventDefault();
+    void copySelectionToClipboard();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
+    ev.preventDefault();
+    void pasteFromClipboard();
   } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
     ev.preventDefault();
-    deleteSelected();
+    deleteSelected(ev.shiftKey);
+  } else if (!ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 'f') {
+    ev.preventDefault();
+    fitToView(true);
   } else if (ev.shiftKey && ev.key.toLowerCase() === 'a') {
     ev.preventDefault();
     showPalette.value = true;
@@ -728,6 +1197,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   runCancelled = true;
+  if (cameraRaf) cancelAnimationFrame(cameraRaf);
 });
 
 const scenarioOptions = [
@@ -774,6 +1244,9 @@ const scenarioOptions = [
           </template>
           Ctrl+Y
         </NTooltip>
+        <NButton size="small" quaternary :disabled="readOnly || selectedNodeIds.size === 0" @click="handleGroupSelected">
+          编组
+        </NButton>
         <NButton size="small" quaternary :disabled="readOnly" @click="handleAutoLayout">自动整理</NButton>
         <NButton size="small" :type="snapEnabled ? 'primary' : 'default'" quaternary @click="snapEnabled = !snapEnabled">
           {{ snapEnabled ? '网格吸附: 开' : '网格吸附: 关' }}
@@ -781,6 +1254,12 @@ const scenarioOptions = [
         <NButton size="small" quaternary @click="triggerImportFile">导入</NButton>
         <input ref="fileInputRef" type="file" accept=".json,.zanflow.json" class="hidden" @change="handleImportFile" />
         <NButton size="small" :loading="saving" @click="handleSave">保存 / 导出</NButton>
+        <NTooltip v-if="runCache.size > 0" trigger="hover">
+          <template #trigger>
+            <NButton size="small" quaternary @click="clearRunCache">清缓存({{ runCache.size }})</NButton>
+          </template>
+          再次运行时未变动上游节点自动命中缓存跳过
+        </NTooltip>
         <NButton size="small" :type="running ? 'error' : 'primary'" @click="handleRun">
           {{ running ? '停止' : '运行试跑' }}
         </NButton>
@@ -826,49 +1305,63 @@ const scenarioOptions = [
       <main
         ref="stageRef"
         class="wf-stage"
-        :class="{ 'is-panning': Boolean(panDrag) || spaceHeld }"
+        :class="{ 'is-panning': Boolean(panDrag) || spaceHeld, 'is-cutting': Boolean(scissorLine), 'is-lod': lodOverview }"
         :style="stageGridStyle"
         @wheel="handleWheel"
         @pointerdown="handleStagePointerDown"
+        @contextmenu="openContextMenu($event, 'stage')"
         @dragover.prevent
         @drop.prevent="handleStageDrop"
       >
         <div class="wf-world" :style="worldTransformStyle">
-          <!-- 分组框层 -->
+          <!-- 分组框层（支持拖拽整组移动、右下角缩放与双击折叠） -->
           <div
             v-for="grp in graph.groups"
             :key="grp.id"
             class="wf-group"
+            :class="{ 'is-selected': selectedGroupId === grp.id, 'is-collapsed': grp.collapsed }"
             :style="{
               left: `${grp.x}px`,
               top: `${grp.y}px`,
               width: `${grp.w}px`,
-              height: `${grp.h}px`,
-              borderColor: grp.color || 'rgba(var(--primary-color), 0.32)'
+              height: grp.collapsed ? '42px' : `${grp.h}px`,
+              borderColor: selectedGroupId === grp.id ? 'rgb(var(--primary-color))' : grp.color || 'rgba(var(--primary-color), 0.32)'
             }"
+            @contextmenu="openContextMenu($event, 'group', grp.id)"
           >
-            <div class="wf-group-title" :style="{ color: grp.color || 'rgb(var(--primary-color))' }">
-              {{ grp.title }}
+            <div
+              class="wf-group-title"
+              :style="{ color: grp.color || 'rgb(var(--primary-color))' }"
+              @pointerdown="handleGroupPointerDown($event, grp, 'move')"
+              @dblclick.stop="grp.collapsed = !grp.collapsed"
+            >
+              <span>{{ grp.collapsed ? '▸ ' : '▾ ' }}{{ grp.title }}</span>
             </div>
+            <div
+              v-if="!grp.collapsed && !readOnly"
+              class="wf-group-resize"
+              title="拖拽调整分组尺寸"
+              @pointerdown="handleGroupPointerDown($event, grp, 'resize')"
+            />
           </div>
 
-          <!-- SVG 贝塞尔连线层 -->
+          <!-- SVG 贝塞尔连线、智能对齐参考线与 Alt 划断轨迹 -->
           <svg class="wf-edges-svg" aria-hidden="true">
             <g v-for="item in renderedEdges" :key="item.edge.id">
-              <!-- 宽透明命中区，便于点击选中连线 -->
               <path
                 :d="item.d"
                 class="wf-edge-hit"
-                @pointerdown.stop="selectedEdgeId = item.edge.id; selectedNodeIds = new Set()"
+                @pointerdown.stop="selectedEdgeId = item.edge.id; selectedNodeIds = new Set(); selectedGroupId = ''"
+                @contextmenu="openContextMenu($event, 'edge', item.edge.id)"
               />
               <path
                 :d="item.d"
                 class="wf-edge-path"
-                :class="{ 'is-selected': item.selected, 'is-animated': item.edge.animated }"
-                :style="{ stroke: item.selected ? 'rgb(var(--primary-color))' : item.stroke }"
+                :class="{ 'is-selected': item.selected || item.spliceHighlight, 'is-animated': item.edge.animated, 'is-splice': item.spliceHighlight }"
+                :style="{ stroke: item.selected || item.spliceHighlight ? 'rgb(var(--primary-color))' : item.stroke }"
               />
-              <g v-if="item.edge.label" :transform="`translate(${item.midX}, ${item.midY})`">
-                <rect x="-24" y="-10" width="48" height="20" rx="10" class="wf-edge-label-bg" />
+              <g v-if="item.edge.label && !lodOverview" :transform="`translate(${item.midX}, ${item.midY})`">
+                <rect :x="-Math.max(24, item.edge.label.length * 6 + 10)" y="-10" :width="Math.max(48, item.edge.label.length * 12 + 20)" height="20" rx="10" class="wf-edge-label-bg" />
                 <text text-anchor="middle" dominant-baseline="central" class="wf-edge-label-text">
                   {{ item.edge.label }}
                 </text>
@@ -882,11 +1375,32 @@ const scenarioOptions = [
               class="wf-edge-draft"
               :style="{ stroke: portTypeColor(wiring.fromType) }"
             />
+
+            <!-- 智能对齐参考线 -->
+            <line
+              v-for="(g, gi) in alignmentGuides"
+              :key="`guide_${gi}`"
+              :x1="g.axis === 'x' ? g.coord : g.from"
+              :y1="g.axis === 'y' ? g.coord : g.from"
+              :x2="g.axis === 'x' ? g.coord : g.to"
+              :y2="g.axis === 'y' ? g.coord : g.to"
+              class="wf-align-guide"
+            />
+
+            <!-- Alt 划断连线轨迹 -->
+            <line
+              v-if="scissorLine"
+              :x1="scissorLine.x1"
+              :y1="scissorLine.y1"
+              :x2="scissorLine.x2"
+              :y2="scissorLine.y2"
+              class="wf-scissor-line"
+            />
           </svg>
 
-          <!-- HTML 节点卡片层 -->
+          <!-- HTML 节点卡片层（大图视口虚拟化 + 缩放 <45% LOD 概览） -->
           <div
-            v-for="node in graph.nodes"
+            v-for="node in visibleNodes"
             :key="node.id"
             class="wf-node"
             :class="{
@@ -902,6 +1416,7 @@ const scenarioOptions = [
               '--node-accent': node.color || 'rgb(var(--primary-color))'
             }"
             @pointerdown="handleNodePointerDown($event, node)"
+            @contextmenu="openContextMenu($event, 'node', node.id)"
           >
             <div class="wf-node-head" @dblclick.stop="node.collapsed = !node.collapsed">
               <span class="wf-node-accent-bar" />
@@ -931,8 +1446,8 @@ const scenarioOptions = [
                       'is-compatible': isPortCompatibleTarget(node, port),
                       'is-dimmed': Boolean(wiring) && !isPortCompatibleTarget(node, port)
                     }"
-                    @pointerenter="hoveredPort = { nodeId: node.id, portId: port.id, dir: 'in' }"
-                    @pointerleave="hoveredPort = null"
+                    @pointerenter="handlePortHoverEnter($event, node, port, 'in')"
+                    @pointerleave="handlePortHoverLeave"
                     @pointerup="handleInputPortPointerUp($event, node, port)"
                   >
                     <span
@@ -977,15 +1492,80 @@ const scenarioOptions = [
         <!-- Shift 框选矩形 -->
         <div v-if="marquee" class="wf-marquee" :style="marqueeStyle" />
 
+        <!-- 连线不兼容即时提示气泡 -->
+        <div
+          v-if="wireWarning"
+          class="wf-wire-warn"
+          :style="{ left: `${wireWarning.screenX}px`, top: `${wireWarning.screenY}px` }"
+        >
+          {{ wireWarning.text }}
+        </div>
+
+        <!-- 拖线落空快捷创建兼容节点菜单 -->
+        <div
+          v-if="quickAddPopup"
+          class="wf-quick-add"
+          :style="{ left: `${quickAddPopup.screenX}px`, top: `${quickAddPopup.screenY}px` }"
+          @pointerdown.stop
+        >
+          <div class="mb-6px flex items-center justify-between text-11px font-600 opacity-70">
+            <span>连接兼容节点 ({{ PORT_TYPE_META[quickAddPopup.fromType as keyof typeof PORT_TYPE_META]?.label || quickAddPopup.fromType }})</span>
+            <button type="button" class="cursor-pointer border-0 bg-transparent text-inherit opacity-60 hover:opacity-100" @click="quickAddPopup = null">✕</button>
+          </div>
+          <NInput v-model:value="quickAddPopup.keyword" size="tiny" placeholder="筛选兼容节点..." autofocus />
+          <div class="mt-6px max-h-180px overflow-y-auto">
+            <button
+              v-for="opt in quickAddOptions"
+              :key="opt.template.type"
+              type="button"
+              class="wf-quick-item"
+              @click="createNodeFromQuickAdd(opt.template, opt.targetPortId)"
+            >
+              <span class="wf-palette-dot" :style="{ backgroundColor: opt.template.color || 'rgb(var(--primary-color))' }" />
+              <span class="truncate text-12px font-500">{{ opt.template.title }}</span>
+            </button>
+            <div v-if="quickAddOptions.length === 0" class="py-8px text-center text-11.5px opacity-55">
+              无匹配兼容节点
+            </div>
+          </div>
+        </div>
+
+        <!-- 右键上下文菜单 -->
+        <div
+          v-if="contextMenu"
+          class="wf-ctx-menu"
+          :style="{ left: `${contextMenu.screenX}px`, top: `${contextMenu.screenY}px` }"
+          @pointerdown.stop
+        >
+          <template v-if="contextMenu.targetKind === 'node'">
+            <button type="button" class="wf-ctx-item" @click="duplicateSelected(); contextMenu = null">复制节点 (Ctrl+D)</button>
+            <button type="button" class="wf-ctx-item" @click="copySelectionToClipboard(); contextMenu = null">跨端复制 (Ctrl+C)</button>
+            <button type="button" class="wf-ctx-item" @click="handleGroupSelected()">编组选中节点 (Ctrl+G)</button>
+            <button type="button" class="wf-ctx-item" @click="deleteSelected(true)">缝合删除 (Shift+Del)</button>
+            <button type="button" class="wf-ctx-item is-danger" @click="deleteSelected(false)">删除节点 (Del)</button>
+          </template>
+          <template v-else-if="contextMenu.targetKind === 'edge'">
+            <button type="button" class="wf-ctx-item is-danger" @click="deleteSelected(false)">断开连线 (Del)</button>
+          </template>
+          <template v-else-if="contextMenu.targetKind === 'group'">
+            <button type="button" class="wf-ctx-item is-danger" @click="deleteSelected(false)">解散分组 (Del)</button>
+          </template>
+          <template v-else>
+            <button type="button" class="wf-ctx-item" @click="pasteFromClipboard(40, 40); contextMenu = null">粘贴节点 (Ctrl+V)</button>
+            <button type="button" class="wf-ctx-item" @click="handleAutoLayout(); contextMenu = null">一键拓扑整理</button>
+            <button type="button" class="wf-ctx-item" @click="fitToView(true); contextMenu = null">适配视口 (F)</button>
+          </template>
+        </div>
+
         <!-- 左下角视口缩放 HUD -->
         <div class="wf-hud" @pointerdown.stop>
           <NButtonGroup size="tiny">
             <NButton @click="stepZoom(1 / 1.15)">−</NButton>
             <NButton class="tabular-nums" @click="resetZoom">{{ zoomPercent }}</NButton>
             <NButton @click="stepZoom(1.15)">+</NButton>
-            <NButton @click="fitToView">适应</NButton>
+            <NButton @click="fitToView(true)">适应</NButton>
           </NButtonGroup>
-          <span class="text-11px opacity-55 lt-md:hidden">滚轮缩放 · 拖空白平移 · Shift 框选</span>
+          <span class="text-11px opacity-55 lt-md:hidden">Alt+划断边 · 拖线落空建节点 · Shift+Del 缝合删 · Ctrl+G 编组</span>
         </div>
 
         <!-- 右下角交互式小地图 -->
@@ -1021,7 +1601,7 @@ const scenarioOptions = [
         <template v-if="selectedNode">
           <div class="wf-inspector-head">
             <span class="text-13px font-600">节点属性</span>
-            <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected">删除</NButton>
+            <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">删除</NButton>
           </div>
           <div class="wf-inspector-body">
             <label class="wf-field">
@@ -1078,8 +1658,52 @@ const scenarioOptions = [
               </div>
             </div>
 
+            <div class="mt-10px border-t border-black/8 pt-10px dark:border-white/10">
+              <div class="mb-6px flex items-center justify-between">
+                <span class="text-11.5px font-600 opacity-65">输出端口 ({{ selectedNode.outputs.length }})</span>
+                <NButton size="tiny" quaternary :disabled="readOnly" @click="addDynamicOutputPort(selectedNode)">+ 分支</NButton>
+              </div>
+              <div v-for="op in selectedNode.outputs" :key="op.id" class="mb-4px flex items-center justify-between gap-6px text-12px">
+                <NInput v-model:value="op.label" size="tiny" :disabled="readOnly" />
+                <NButton v-if="selectedNode.outputs.length > 1" size="tiny" quaternary type="error" :disabled="readOnly" @click="removeDynamicOutputPort(selectedNode, op.id)">✕</NButton>
+              </div>
+            </div>
+
             <div class="mt-10px border-t border-black/8 pt-10px text-11.5px opacity-65 tabular-nums dark:border-white/10">
               坐标：({{ Math.round(selectedNode.x) }}, {{ Math.round(selectedNode.y) }}) · 类型：{{ selectedNode.type }}
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="selectedEdge">
+          <div class="wf-inspector-head">
+            <span class="text-13px font-600">连线属性</span>
+            <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">断开</NButton>
+          </div>
+          <div class="wf-inspector-body">
+            <label class="wf-field">
+              <span class="wf-field-label">分支/条件标签</span>
+              <NInput v-model:value="selectedEdge.label" size="small" placeholder="例如：score >= 0.85" :disabled="readOnly" />
+            </label>
+            <div class="text-11.5px opacity-65">
+              {{ selectedEdge.fromNode }}.{{ selectedEdge.fromPort }} → {{ selectedEdge.toNode }}.{{ selectedEdge.toPort }}
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="selectedGroup">
+          <div class="wf-inspector-head">
+            <span class="text-13px font-600">分组属性</span>
+            <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">解散</NButton>
+          </div>
+          <div class="wf-inspector-body">
+            <label class="wf-field">
+              <span class="wf-field-label">分组名称</span>
+              <NInput v-model:value="selectedGroup.title" size="small" :disabled="readOnly" />
+            </label>
+            <div class="flex items-center justify-between py-4px text-12px">
+              <span class="opacity-70">折叠状态</span>
+              <NSwitch v-model:value="selectedGroup.collapsed" size="small" :disabled="readOnly" />
             </div>
           </div>
         </template>
@@ -1519,5 +2143,114 @@ const scenarioOptions = [
 .wf-field-label {
   font-size: 11.5px;
   opacity: 0.72;
+}
+
+.wf-stage.is-cutting {
+  cursor: crosshair;
+}
+
+.wf-stage.is-lod .wf-node-body,
+.wf-stage.is-lod .wf-node-head .opacity-60 {
+  opacity: 0.12;
+  pointer-events: none;
+}
+
+.wf-group.is-selected {
+  box-shadow: 0 0 0 2px rgba(var(--primary-color), 0.25);
+}
+
+.wf-group-title {
+  pointer-events: auto;
+  cursor: grab;
+  user-select: none;
+}
+
+.wf-group-resize {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  pointer-events: auto;
+  border-right: 2px solid rgba(var(--primary-color), 0.55);
+  border-bottom: 2px solid rgba(var(--primary-color), 0.55);
+  border-radius: 0 0 6px 0;
+}
+
+.wf-edge-path.is-splice {
+  stroke-width: 3.8;
+  stroke-dasharray: 6 4;
+}
+
+.wf-align-guide {
+  stroke: rgb(var(--primary-color));
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  opacity: 0.85;
+}
+
+.wf-scissor-line {
+  stroke: #ef4444;
+  stroke-width: 2.2;
+  stroke-dasharray: 5 4;
+  stroke-linecap: round;
+}
+
+.wf-wire-warn {
+  position: absolute;
+  z-index: 30;
+  pointer-events: none;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: #fff;
+  background: #dc2626;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+}
+
+.wf-quick-add,
+.wf-ctx-menu {
+  position: absolute;
+  z-index: 35;
+  width: 218px;
+  padding: 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(var(--base-text-color), 0.14);
+  background: rgb(var(--container-bg-color));
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
+}
+
+.wf-ctx-menu {
+  width: 184px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wf-quick-item,
+.wf-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wf-quick-item:hover,
+.wf-ctx-item:hover {
+  background: rgba(var(--primary-color), 0.1);
+}
+
+.wf-ctx-item.is-danger {
+  color: #dc2626;
 }
 </style>
