@@ -35,6 +35,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
 
     private GpuCapabilities3D caps;
     private bool ready;
+    private bool surfaceExtensionsEnabled;
     private nint instance;
     private nint physicalDevice;
     private nint device;
@@ -105,15 +106,32 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     public GpuBackendKind3D BackendKind { get { return GpuBackendKind3D.Vulkan; } }
     public GpuCapabilities3D Capabilities { get { return this.caps; } }
     public bool IsReady { get { return this.ready; } }
+    public bool SurfaceExtensionsEnabled { get { return this.surfaceExtensionsEnabled; } }
 
+    internal nint RawInstance { get { return this.instance; } }
+    internal nint RawPhysicalDevice { get { return this.physicalDevice; } }
     internal nint RawDevice { get { return this.device; } }
     internal nint RawQueue { get { return this.queue; } }
+    internal uint QueueFamilyIndex { get { return this.queueFamilyIndex; } }
     internal nint RawCommandBuffer { get { return this.commandBuffer; } }
     internal ulong RawFence { get { return this.fence; } }
+    internal nint FnQueueSubmit { get { return this.fnQueueSubmit; } }
+    internal nint FnWaitForFences { get { return this.fnWaitForFences; } }
+    internal nint FnResetFences { get { return this.fnResetFences; } }
+    internal nint FnResetCommandBuffer { get { return this.fnResetCommandBuffer; } }
+    internal nint FnBeginCommandBuffer { get { return this.fnBeginCommandBuffer; } }
+    internal nint FnEndCommandBuffer { get { return this.fnEndCommandBuffer; } }
     internal nint FnAllocateMemory { get { return this.fnAllocateMemory; } }
     internal nint FnFreeMemory { get { return this.fnFreeMemory; } }
     internal nint FnCreateShaderModule { get { return this.fnCreateShaderModule; } }
     internal nint FnDestroyShaderModule { get { return this.fnDestroyShaderModule; } }
+    internal nint FnCreateDescSetLayout { get { return this.fnCreateDescSetLayout; } }
+    internal nint FnDestroyDescSetLayout { get { return this.fnDestroyDescSetLayout; } }
+    internal nint FnCreateDescPool { get { return this.fnCreateDescPool; } }
+    internal nint FnDestroyDescPool { get { return this.fnDestroyDescPool; } }
+    internal nint FnAllocDescSets { get { return this.fnAllocDescSets; } }
+    internal nint FnUpdateDescSets { get { return this.fnUpdateDescSets; } }
+    internal nint FnCmdBindDescriptorSets { get { return this.fnCmdBindDescriptorSets; } }
     internal nint FnCreatePipelineLayout { get { return this.fnCreatePipelineLayout; } }
     internal nint FnDestroyPipelineLayout { get { return this.fnDestroyPipelineLayout; } }
     internal nint FnDestroyPipeline { get { return this.fnDestroyPipeline; } }
@@ -202,7 +220,18 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     }
 
     public bool Initialize() {
-        if (this.ready) { return true; }
+        return this.InitializeInternal(false);
+    }
+
+    // 启用 WSI 窗口呈现扩展（VK_KHR_surface + 平台 Surface + VK_KHR_swapchain）初始化原生 Vulkan 设备。
+    public bool InitializeWithSurface() {
+        return this.InitializeInternal(true);
+    }
+
+    private bool InitializeInternal(bool enableSurface) {
+        if (this.ready) {
+            return !enableSurface || this.surfaceExtensionsEnabled;
+        }
         if (!VulkanLoader.Load()) { return false; }
 
         uint instVer = (1u << 22); // 1.0 fallback
@@ -230,8 +259,30 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         NativeMemory.Write<uint>(instInfo + (nint)0, 1u); // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
         NativeMemory.Write<nint>(instInfo + (nint)24, appInfo);
 
+        nint extSurf = (nint)0;
+        nint extPlat = (nint)0;
+        nint extArr = (nint)0;
+        if (enableSurface) {
+            extSurf = Marshal.StringToHGlobalUtf8("VK_KHR_surface");
+#if WINDOWS
+            extPlat = Marshal.StringToHGlobalUtf8("VK_KHR_win32_surface");
+#elif MACOS
+            extPlat = Marshal.StringToHGlobalUtf8("VK_EXT_metal_surface");
+#else
+            extPlat = Marshal.StringToHGlobalUtf8("VK_KHR_xlib_surface");
+#endif
+            extArr = NativeMemory.Alloc(16);
+            NativeMemory.Write<nint>(extArr + (nint)0, extSurf);
+            NativeMemory.Write<nint>(extArr + (nint)8, extPlat);
+            NativeMemory.Write<uint>(instInfo + (nint)48, 2u);
+            NativeMemory.Write<nint>(instInfo + (nint)56, extArr);
+        }
+
         nint inst = (nint)0;
         int rc = NativeMemory.Invoke<int>(VulkanLoader.FnCreateInstance, instInfo, (nint)0, ref inst);
+        if (extArr != (nint)0) { NativeMemory.Free(extArr); }
+        if (extPlat != (nint)0) { Marshal.FreeHGlobal(extPlat); }
+        if (extSurf != (nint)0) { Marshal.FreeHGlobal(extSurf); }
         NativeMemory.Free(instInfo);
         NativeMemory.Free(appInfo);
         Marshal.FreeHGlobal(appName);
@@ -241,10 +292,11 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
 
         if (!this.LoadInstanceProcs()) { this.Dispose(); return false; }
         if (!this.SelectPhysicalDevice()) { this.Dispose(); return false; }
-        if (!this.CreateLogicalDeviceAndQueue()) { this.Dispose(); return false; }
+        if (!this.CreateLogicalDeviceAndQueue(enableSurface)) { this.Dispose(); return false; }
         if (!this.LoadDeviceProcs()) { this.Dispose(); return false; }
         if (!this.CreateCommandInfra()) { this.Dispose(); return false; }
 
+        this.surfaceExtensionsEnabled = enableSurface;
         this.ready = true;
         return true;
     }
@@ -383,7 +435,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         return "0x" + vid.ToString("X");
     }
 
-    private bool CreateLogicalDeviceAndQueue() {
+    private bool CreateLogicalDeviceAndQueue(bool enableSwapchain) {
         nint prio = NativeMemory.Alloc(4);
         NativeMemory.Write<float>(prio, 1.0f);
         nint qci = NativeMemory.Alloc(40);
@@ -399,8 +451,20 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         NativeMemory.Write<uint>(dci + (nint)20, 1u);
         NativeMemory.Write<nint>(dci + (nint)24, qci);
 
+        nint extSwap = (nint)0;
+        nint extArr = (nint)0;
+        if (enableSwapchain) {
+            extSwap = Marshal.StringToHGlobalUtf8("VK_KHR_swapchain");
+            extArr = NativeMemory.Alloc(8);
+            NativeMemory.Write<nint>(extArr, extSwap);
+            NativeMemory.Write<uint>(dci + (nint)48, 1u);
+            NativeMemory.Write<nint>(dci + (nint)56, extArr);
+        }
+
         nint dev = (nint)0;
         int rc = NativeMemory.Invoke<int>(this.fnCreateDevice, this.physicalDevice, dci, (nint)0, ref dev);
+        if (extArr != (nint)0) { NativeMemory.Free(extArr); }
+        if (extSwap != (nint)0) { Marshal.FreeHGlobal(extSwap); }
         NativeMemory.Free(dci);
         NativeMemory.Free(qci);
         NativeMemory.Free(prio);
