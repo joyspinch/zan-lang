@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
@@ -251,9 +252,12 @@ public partial class MirCodegen {
                     this.RunCodegenUnitAndExit(passPipeline);
                 }
             }
+            bool profCg = Environment.GetEnvironmentVariable("ZAN_CODEGEN_TIME") == "1";
+            long tCg0 = profCg ? Stopwatch.GetTimestamp() : 0L;
             if (!this.BuildModuleBodies()) {
                 return false;
             }
+            double msBodies = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
             this.ApplyPerFunctionSections();
             if (!this.ApplyAndValidateCpuProfile(cpu, features)) {
                 return false;
@@ -266,6 +270,9 @@ public partial class MirCodegen {
                     return false;
                 }
             }
+            double msPreOpt = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
+            double msPasses = msPreOpt;
+            double msClosure = msPreOpt;
             if (passPipeline.Length > 0) {
                 string passErr = "";
                 if (!this.tm.RunPasses(this.mod, passPipeline, out passErr)) {
@@ -276,8 +283,10 @@ public partial class MirCodegen {
                     }
                     return false;
                 }
-                bool optSize = passPipeline.IndexOf("<Os>") >= 0 || passPipeline.IndexOf("<Oz>") >= 0;
+                msPasses = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
+                bool optSize = this.opts.OptimizeForSize || passPipeline.IndexOf("<Os>") >= 0 || passPipeline.IndexOf("<Oz>") >= 0;
                 ClosureInliner.Run(this.mod, this.tm, optSize);
+                msClosure = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
             }
 
             string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
@@ -317,6 +326,13 @@ public partial class MirCodegen {
                     this.ReportError("C0007", "failed to emit object file: " + emitErr);
                     return false;
                 }
+            }
+            if (profCg) {
+                double msEnd = Stopwatch.GetElapsedTimeMilliseconds(tCg0);
+                double pMs = msPasses - msPreOpt;
+                double cMs = msClosure - msPasses;
+                double eMs = msEnd - msClosure;
+                Console.ErrorWriteLine("[codegen-time] bodies=" + msBodies.ToString("F1") + "ms passes=" + pMs.ToString("F1") + "ms closure=" + cMs.ToString("F1") + "ms emit=" + eMs.ToString("F1") + "ms");
             }
 
             return true;
@@ -551,10 +567,14 @@ public partial class MirCodegen {
         return this.rt.GetEhTlsGet(out ty);
     }
 
-    // Native thread_local EH block cache (EhCodegen.TlsCache): Darwin and non-Android Linux only;
-    // the runtime parks exited threads' blocks on exactly these targets (CoreEh.EhTlsExit).
+    // Native thread_local EH block cache (EhCodegen.TlsCache): Darwin, non-Android Linux, and
+    // Windows executables (non-DLL, native TLS); the runtime parks exited threads' blocks on these targets (CoreEh.EhTlsExit).
     private bool EhTlsCacheTarget(string triple) {
-        if (triple == null || triple.Length == 0 || this.IsWindowsTriple(triple)) { return false; }
+        if (triple == null || triple.Length == 0) { return false; }
+        if (this.IsWindowsTriple(triple)) {
+            if (this.opts != null && this.opts.EmitLib) { return false; }
+            return this.tm == null || !this.tm.UsesEmulatedTls();
+        }
         string low = triple.ToLower();
         if (low.Contains("android") || low.Contains("ohos") || low.Contains("wasm")) { return false; }
         if (this.tm != null && this.tm.UsesEmulatedTls()) { return false; }

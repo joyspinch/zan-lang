@@ -50,6 +50,7 @@ public partial class MirCodegen {
     private nint fnIndexAddrSoft;
     private nint fnIndexAddrSoftTy;
     private nint mdUnlikelyBranch;
+    private nint mdLikelyBranch;
     // Guarded receiver pointer ComputeFieldPtr uses instead of reloading the local.
     private int curRecvOverrideLocal = -1;
     private nint curRecvOverrideVal;
@@ -275,27 +276,55 @@ public partial class MirCodegen {
     private const int SoftScratchPayload = 65536;
 
     /// Thread-local soft-fail stand-in object `{ i64 header, [64 KiB] payload }`:
-    /// immortal, zero-initialised, one per thread. Returns the payload address.
-    private nint GetSoftScratchPayload() {
+    /// immortal, zero-initialised, lazily allocated per thread only if a soft-fail trap runs,
+    /// keeping `.tls` on disk at pointer size (0 bytes in .tbss / 8 bytes in PE .tls).
+    private nint GetSoftScratchPayload(nint ownerFn) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
         if (this.softScratchGlobal == 0) {
-            nint i8 = this.ctx.Int8Type();
-            nint[] fields = new nint[2];
-            fields[0] = this.ctx.Int64Type();
-            fields[1] = this.ctx.ArrayType(i8, (ulong)SoftScratchPayload);
-            nint ty = this.ctx.StructType(fields, false);
-            nint g = this.mod.AddGlobal(ty, "zan_soft_scratch");
-            nint[] vals = new nint[2];
-            vals[0] = this.ctx.ConstInt(this.ctx.Int64Type(), MirCodegen.SoftScratchHeader(0), false);
-            vals[1] = this.ctx.ConstNull(fields[1]);
-            this.mod.SetInitializer(g, this.ctx.ConstStruct(vals, false));
+            int ptrBytes = this.mapper != null ? this.mapper.PointerSizeBytes() : 8;
+            nint g = this.mod.AddGlobal(ptrTy, "zan_soft_scratch_ptr");
+            this.mod.SetInitializer(g, this.ctx.ConstPointerNull(ptrTy));
             this.mod.SetLinkage(g, LlvmLinkage.Internal);
-            this.mod.SetAlignment(g, 16U);
-            this.MarkThreadLocal(g, "zan_soft_scratch", ty, 16);
+            this.mod.SetAlignment(g, (uint)ptrBytes);
+            this.MarkThreadLocal(g, "zan_soft_scratch_ptr", ptrTy, ptrBytes);
             this.softScratchGlobal = g;
         }
+        nint slot = this.TlsAddress(this.softScratchGlobal);
+        nint cur = this.builder.BuildLoad2(ptrTy, slot, "soft.p");
+        nint entryBb = this.builder.GetInsertBlock();
+        nint allocBb = this.mod.AppendBasicBlock(ownerFn, "soft.alloc");
+        nint doneBb = this.mod.AppendBasicBlock(ownerFn, "soft.ready");
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, cur, this.ctx.ConstPointerNull(ptrTy), "soft.nil");
+        this.MarkUnlikelyTrue(this.builder.BuildCondBr(isNull, allocBb, doneBb));
+
+        this.builder.PositionAtEnd(allocBb);
+        nint[] cParams = new nint[2];
+        cParams[0] = i64Ty;
+        cParams[1] = i64Ty;
+        nint callocTy = 0;
+        nint callocFn = this.GetOrDeclLibcFn("calloc", ptrTy, cParams, out callocTy);
+        nint[] cArgs = new nint[2];
+        cArgs[0] = this.ctx.ConstInt(i64Ty, 1UL, false);
+        cArgs[1] = this.ctx.ConstInt(i64Ty, (ulong)(8 + SoftScratchPayload), false);
+        nint fresh = this.builder.BuildCall2(callocTy, callocFn, cArgs, "soft.mem");
+        this.builder.BuildStore(this.ctx.ConstInt(i64Ty, MirCodegen.SoftScratchHeader(0), false), fresh);
+        this.builder.BuildStore(fresh, slot);
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        nint basePhi = this.builder.BuildPhi(ptrTy, "soft.base");
+        nint[] pVals = new nint[2];
+        nint[] pBbs = new nint[2];
+        pVals[0] = cur;
+        pBbs[0] = entryBb;
+        pVals[1] = fresh;
+        pBbs[1] = allocBb;
+        this.builder.AddIncoming(basePhi, pVals, pBbs);
+
         nint[] idx = new nint[1];
-        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), 8UL, false);
-        return this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), this.TlsAddress(this.softScratchGlobal), idx, "soft.obj");
+        idx[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        return this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), basePhi, idx, "soft.obj");
     }
 
     /// Class-object header word: immortal RC, class marker + immortal flag, site id.
@@ -348,7 +377,7 @@ public partial class MirCodegen {
         nint[] gArgs = new nint[1];
         gArgs[0] = this.ctx.ConstInt(this.ctx.Int32Type(), 2UL, false);
         this.builder.BuildCall2(guardTy, guardFn, gArgs, "");
-        nint stand = this.GetSoftScratchPayload();
+        nint stand = this.GetSoftScratchPayload(fn);
         nint hdr = this.mod.GetParam(fn, 1U);
         nint hasHdr = this.builder.BuildICmp(LlvmIntPredicate.Ne, hdr, this.ctx.ConstInt(i64, 0UL, false), "has.hdr");
         this.builder.BuildCondBr(hasHdr, hdrBb, vtChkBb);
@@ -438,7 +467,7 @@ public partial class MirCodegen {
         this.builder.PositionAtEnd(softBb);
     }
 
-    /// `!prof` weights marking the true edge of a null check as cold.
+    /// `!prof` weights marking the true edge of a null/oob check as cold.
     private void MarkUnlikelyTrue(nint condBr) {
         if (condBr == 0) { return; }
         if (this.mdUnlikelyBranch == 0) {
@@ -449,6 +478,23 @@ public partial class MirCodegen {
             this.mdUnlikelyBranch = this.ctx.MetadataAsValue(this.ctx.MDNode(ops));
         }
         this.builder.SetMetadata(condBr, this.ctx.GetMDKindID("prof"), this.mdUnlikelyBranch);
+    }
+
+    /// `!prof` weights marking the true edge as hot (1048575:1) and false edge as cold.
+    private void MarkUnlikelyFalse(nint condBr) {
+        if (condBr == 0) { return; }
+        if (this.mdLikelyBranch == 0) {
+            nint[] ops = new nint[3];
+            ops[0] = this.ctx.MDString("branch_weights");
+            ops[1] = this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1048575UL, false));
+            ops[2] = this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false));
+            this.mdLikelyBranch = this.ctx.MetadataAsValue(this.ctx.MDNode(ops));
+        }
+        this.builder.SetMetadata(condBr, this.ctx.GetMDKindID("prof"), this.mdLikelyBranch);
+    }
+
+    private bool IsLocalNonNull(int loc) {
+        return !this.curNullGuardOff && this.curNonNull != null && loc >= 0 && loc < this.curNonNull.Length && this.curNonNull[loc];
     }
 
     private bool NullGuardApplies(int recv) {
@@ -571,7 +617,7 @@ public partial class MirCodegen {
         this.builder.PositionAtEnd(throwBb);
         this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
         this.builder.PositionAtEnd(softBb);
-        this.builder.BuildRet(this.GetSoftScratchPayload());
+        this.builder.BuildRet(this.GetSoftScratchPayload(fn));
 
         if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
         return fn;
