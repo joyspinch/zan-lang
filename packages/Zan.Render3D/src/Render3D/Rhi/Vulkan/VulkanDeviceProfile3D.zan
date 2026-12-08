@@ -1,0 +1,162 @@
+// VulkanDeviceProfile3D.zan: 跨设备/跨厂商 Vulkan 硬件分级画像与自适应降级配置器。
+//
+// 面向真实异构硬件（NVIDIA/AMD 独显、Intel/AMD 轻薄本核显、Apple Silicon MoltenVK、
+// Android/OHOS Adreno/Mali 移动端 TBDR、低显存旧卡与 CPU 软光栅/Lavapipe/SwiftShader）：
+//   - 基于真实探测到的设备类型、VRAM 大小、纹理尺寸上限、MRT 附件数、Compute 共享内存与工作组上限，
+//     自动判定硬件档位并给出安全不崩溃的渲染预算（CSM 瓦片尺寸自动钳位 <= maxTex2D/3，
+//     移动端 TBDR 或不支持 RGBA16F MRT / 256 线程工作组的设备自动切换 ForwardCsm3Cascade）。
+
+using System;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.Vulkan;
+
+public enum VulkanHardwareTier3D {
+    LowEndOrSoftware = 0,
+    IntegratedOrMobile = 1,
+    MidRangeDesktop = 2,
+    HighEndDesktop = 3
+}
+
+public sealed class VulkanDeviceProfile3D {
+    public VulkanHardwareTier3D HardwareTier;
+    public VulkanQualityPreset3D RecommendedPreset;
+    public VulkanRenderPath3D RecommendedRenderPath;
+    public float RecommendedRenderScale;
+    public int SafeCsmTileSize;
+    public int SafeMaxPointLights;
+    public int SafeMaxInstances;
+    public bool RecommendGpuCulling;
+    public bool RecommendSsao;
+    public bool RecommendSsr;
+    public bool RecommendTaa;
+    public int RecommendSsrSteps;
+    public string Summary;
+
+    public static int ClampCsmTileSize(int requestedTileSize, int maxImageDim2D) {
+        int maxAllowed = (maxImageDim2D > 0 ? maxImageDim2D : 4096) / 3;
+        // 向下对齐到 64 像素边界
+        maxAllowed = (maxAllowed / 64) * 64;
+        if (maxAllowed < 64) { maxAllowed = 64; }
+        int t = requestedTileSize < 64 ? 64 : requestedTileSize;
+        if (t > maxAllowed) { t = maxAllowed; }
+        return t;
+    }
+
+    public static VulkanDeviceProfile3D FromDevice(VulkanDevice3D vk) {
+        VulkanDeviceProfile3D p = new VulkanDeviceProfile3D();
+        if (vk == null || !vk.IsReady) {
+            p.HardwareTier = VulkanHardwareTier3D.LowEndOrSoftware;
+            p.RecommendedPreset = VulkanQualityPreset3D.Low;
+            p.RecommendedRenderPath = VulkanRenderPath3D.ForwardCsm3Cascade;
+            p.RecommendedRenderScale = 0.75f;
+            p.SafeCsmTileSize = 512;
+            p.SafeMaxPointLights = 32;
+            p.SafeMaxInstances = 2000;
+            p.RecommendGpuCulling = false;
+            p.RecommendSsao = false;
+            p.RecommendSsr = false;
+            p.RecommendTaa = false;
+            p.RecommendSsrSteps = 0;
+            p.Summary = "NoVulkan(Fallback)";
+            return p;
+        }
+
+        uint dType = vk.PhysicalDeviceType; // 1=Integrated, 2=Discrete, 3=Virtual, 4=CPU
+        long vramMb = vk.Capabilities.DedicatedVideoMemoryBytes / (1024L * 1024L);
+        bool isTbdr = vk.Capabilities.IsTileBasedGpu;
+        bool canDeferred = vk.SupportsDeferredMrt;
+        int maxTex = vk.MaxImageDimension2D > 0 ? vk.MaxImageDimension2D : 4096;
+
+        // 分级判定：兼顾独立显卡、高配核显/Apple Silicon、轻薄本核显/移动 GPU、虚拟卡/软件实现
+        if (dType == 4u || dType == 3u || !vk.SupportsDepth32Sampled || maxTex < 4096) {
+            p.HardwareTier = VulkanHardwareTier3D.LowEndOrSoftware;
+        } else if (dType == 2u && vramMb >= 6000L && canDeferred) {
+            p.HardwareTier = VulkanHardwareTier3D.HighEndDesktop;
+        } else if (dType == 2u && vramMb >= 2500L) {
+            p.HardwareTier = VulkanHardwareTier3D.MidRangeDesktop;
+        } else if (dType == 1u || isTbdr) {
+            p.HardwareTier = VulkanHardwareTier3D.IntegratedOrMobile;
+        } else {
+            p.HardwareTier = VulkanHardwareTier3D.LowEndOrSoftware;
+        }
+
+        if (p.HardwareTier == VulkanHardwareTier3D.HighEndDesktop) {
+            p.RecommendedPreset = VulkanQualityPreset3D.Ultra;
+            p.RecommendedRenderPath = canDeferred ? VulkanRenderPath3D.DeferredTiled1024 : VulkanRenderPath3D.ForwardCsm3Cascade;
+            p.RecommendedRenderScale = 1.0f;
+            p.SafeCsmTileSize = ClampCsmTileSize(2048, maxTex);
+            p.SafeMaxPointLights = 1024;
+            p.SafeMaxInstances = 50000;
+            p.RecommendGpuCulling = true;
+            p.RecommendSsao = vk.SupportsStorageRgba8 && vk.SupportsDepth32Sampled;
+            p.RecommendSsr = canDeferred;
+            p.RecommendTaa = canDeferred;
+            p.RecommendSsrSteps = 40;
+        } else if (p.HardwareTier == VulkanHardwareTier3D.MidRangeDesktop) {
+            p.RecommendedPreset = VulkanQualityPreset3D.High;
+            p.RecommendedRenderPath = canDeferred ? VulkanRenderPath3D.DeferredTiled1024 : VulkanRenderPath3D.ForwardCsm3Cascade;
+            p.RecommendedRenderScale = 1.0f;
+            p.SafeCsmTileSize = ClampCsmTileSize(1024, maxTex);
+            p.SafeMaxPointLights = 512;
+            p.SafeMaxInstances = 20000;
+            p.RecommendGpuCulling = true;
+            p.RecommendSsao = vk.SupportsStorageRgba8 && vk.SupportsDepth32Sampled;
+            p.RecommendSsr = canDeferred;
+            p.RecommendTaa = canDeferred;
+            p.RecommendSsrSteps = 24;
+        } else if (p.HardwareTier == VulkanHardwareTier3D.IntegratedOrMobile) {
+            // 核显与移动 TBDR：禁用高带宽全屏 SSR，优先省带宽路径（TBDR 优先 ForwardCsm，桌面核显支持 Deferred 时亦可用中等光照预算）
+            p.RecommendedPreset = VulkanQualityPreset3D.Medium;
+            p.RecommendedRenderPath = (!isTbdr && canDeferred) ? VulkanRenderPath3D.DeferredTiled1024 : VulkanRenderPath3D.ForwardCsm3Cascade;
+            p.RecommendedRenderScale = 0.85f;
+            p.SafeCsmTileSize = ClampCsmTileSize(1024, maxTex);
+            p.SafeMaxPointLights = 256;
+            p.SafeMaxInstances = 8000;
+            p.RecommendGpuCulling = true;
+            p.RecommendSsao = vk.SupportsStorageRgba8 && vk.SupportsDepth32Sampled;
+            p.RecommendSsr = false;
+            p.RecommendTaa = false;
+            p.RecommendSsrSteps = 0;
+        } else {
+            // 低端设备 / 虚拟机 / CPU 软实现：极简低带宽保守配置
+            p.RecommendedPreset = VulkanQualityPreset3D.Low;
+            p.RecommendedRenderPath = VulkanRenderPath3D.ForwardCsm3Cascade;
+            p.RecommendedRenderScale = 0.75f;
+            p.SafeCsmTileSize = ClampCsmTileSize(512, maxTex);
+            p.SafeMaxPointLights = 64;
+            p.SafeMaxInstances = 2000;
+            p.RecommendGpuCulling = false;
+            p.RecommendSsao = false;
+            p.RecommendSsr = false;
+            p.RecommendTaa = false;
+            p.RecommendSsrSteps = 0;
+        }
+
+        string tierName = p.HardwareTier == VulkanHardwareTier3D.HighEndDesktop ? "HighEndDesktop"
+            : (p.HardwareTier == VulkanHardwareTier3D.MidRangeDesktop ? "MidRangeDesktop"
+            : (p.HardwareTier == VulkanHardwareTier3D.IntegratedOrMobile ? "IntegratedOrMobile" : "LowEndOrSoftware"));
+        p.Summary = vk.Capabilities.RendererName + " [" + vk.Capabilities.VendorName + " "
+            + vk.Capabilities.ApiMajorVersion + "." + vk.Capabilities.ApiMinorVersion
+            + ", tier=" + tierName + ", vramMB=" + vramMb + ", maxTex=" + maxTex
+            + ", deferred=" + (canDeferred ? "yes" : "no") + ", csmTile=" + p.SafeCsmTileSize + "]";
+        return p;
+    }
+
+    public void ApplyToMasterConfig(VulkanMasterConfig3D cfg) {
+        if (cfg == null) { return; }
+        cfg.ApplyPreset(this.RecommendedPreset);
+        cfg.RenderPath = this.RecommendedRenderPath;
+        cfg.EnableGpuCulling = this.RecommendGpuCulling;
+        cfg.EnableSsao = this.RecommendSsao;
+        cfg.EnableSsr = this.RecommendSsr;
+        cfg.EnableTaa = this.RecommendTaa;
+        cfg.CsmTileSize = this.SafeCsmTileSize;
+        cfg.MaxInstances = this.SafeMaxInstances;
+        if (cfg.SsrTaaConfig != null) {
+            cfg.SsrTaaConfig.EnableSsr = this.RecommendSsr;
+            cfg.SsrTaaConfig.EnableTaa = this.RecommendTaa;
+            if (this.RecommendSsrSteps > 0) { cfg.SsrTaaConfig.SsrMaxSteps = this.RecommendSsrSteps; }
+        }
+    }
+}

@@ -147,6 +147,7 @@ public sealed class VulkanMasterRenderer3D {
     private int lastOutputStage; // 1=Deferred, 2=Csm, 3=Ssao, 4=SsrTaa, 5=Post
     private ulong lastOutputImage;
     private VulkanMasterFrameStats3D stats;
+    private VulkanDeviceProfile3D activeProfile;
 
     public VulkanMasterRenderer3D() {
         this.ownsDevice = true;
@@ -167,8 +168,33 @@ public sealed class VulkanMasterRenderer3D {
     public VulkanDevice3D Device { get { return this.vk; } }
     public VulkanMasterConfig3D Config { get { return this.config; } }
     public VulkanMasterFrameStats3D LastFrameStats { get { return this.stats; } }
+    public VulkanDeviceProfile3D ActiveDeviceProfile { get { return this.activeProfile; } }
     public VulkanGpuCuller3D GpuCuller { get { return this.culler; } }
     public VulkanSwapchain3D Swapchain { get { return this.swapchain; } }
+
+    public static bool IsHardwareVulkanAvailable() {
+        return VulkanDevice3D.IsRuntimeAvailable();
+    }
+
+    // 跨设备自适应零配置初始化：自动探测当前机器 GPU 档位（独显/核显/移动 TBDR/低端卡）并应用安全画质预算。
+    public bool InitializeAuto(int targetWidth, int targetHeight, bool enableSurface) {
+        if (targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.DisposeSubsystemsOnly();
+        if (this.vk == null) {
+            this.vk = new VulkanDevice3D();
+            this.ownsDevice = true;
+        }
+        if (!this.vk.IsReady) {
+            bool devOk = enableSurface ? this.vk.InitializeWithSurface() : this.vk.Initialize();
+            if (!devOk) { return false; }
+        }
+        VulkanDeviceProfile3D prof = VulkanDeviceProfile3D.FromDevice(this.vk);
+        VulkanMasterConfig3D autoCfg = new VulkanMasterConfig3D();
+        autoCfg.EnableSurface = enableSurface;
+        prof.ApplyToMasterConfig(autoCfg);
+        this.activeProfile = prof;
+        return this.Initialize(autoCfg, targetWidth, targetHeight);
+    }
 
     public bool Initialize(VulkanMasterConfig3D masterConfig, int targetWidth, int targetHeight) {
         if (targetWidth <= 0 || targetHeight <= 0) { return false; }
@@ -188,6 +214,20 @@ public sealed class VulkanMasterRenderer3D {
             bool devOk = this.config.EnableSurface ? this.vk.InitializeWithSurface() : this.vk.Initialize();
             if (!devOk) { return false; }
         }
+        this.activeProfile = VulkanDeviceProfile3D.FromDevice(this.vk);
+        // 硬件安全保护：若当前 GPU 不支持 3-MRT Deferred 或 Compute Storage，自动降级为 ForwardCsm3Cascade
+        if (this.config.RenderPath == VulkanRenderPath3D.DeferredTiled1024 && !this.vk.SupportsDeferredMrt) {
+            this.config.RenderPath = VulkanRenderPath3D.ForwardCsm3Cascade;
+            this.config.EnableSsr = false;
+            this.config.EnableTaa = false;
+        }
+        if (!this.vk.SupportsStorageRgba8) {
+            this.config.EnableSsao = false;
+            this.config.EnableSsr = false;
+            this.config.EnableTaa = false;
+            this.config.EnablePostProcess = false;
+        }
+        this.config.CsmTileSize = VulkanDeviceProfile3D.ClampCsmTileSize(this.config.CsmTileSize, this.vk.MaxImageDimension2D);
 
         if (!this.InitActiveStages()) {
             this.DisposeSubsystemsOnly();

@@ -10,6 +10,13 @@ using Render3D.Rhi;
 
 namespace Render3D.Rhi.Vulkan;
 
+public enum VulkanDevicePreference3D {
+    AutoBest = 0,
+    DiscreteOnly = 1,
+    IntegratedPreferred = 2,
+    CpuOrAny = 3
+}
+
 internal sealed class VkBufferEntry {
     public long Handle;
     public ulong Buffer;
@@ -56,7 +63,19 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private nint fnGetPhysFeatures;
     private nint fnGetPhysMemProps;
     private nint fnGetPhysQueueProps;
+    private nint fnGetPhysFormatProps;
+    private nint fnEnumDeviceExts;
     private nint fnCreateDevice;
+    private uint physicalDeviceType;
+    private int availableDeviceCount;
+    private int maxImageDim2D;
+    private int maxFragColorAttachments;
+    private int maxComputeSharedMemBytes;
+    private int maxComputeWorkGroupInvocations;
+    private bool supportsStorageRgba8;
+    private bool supportsFloat16Mrt;
+    private bool supportsDepth32Sampled;
+    private bool supportsDeferredMrt;
     private nint fnDestroyDevice;
     private nint fnGetDeviceQueue;
     private nint fnQueueSubmit;
@@ -114,6 +133,16 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     public bool SurfaceExtensionsEnabled { get { return this.surfaceExtensionsEnabled; } }
     public int FramesInFlightCapacity { get { return 3; } }
     public int CurrentRingSlot { get { return this.ringCursor; } }
+    public uint PhysicalDeviceType { get { return this.physicalDeviceType; } }
+    public int AvailablePhysicalDeviceCount { get { return this.availableDeviceCount; } }
+    public int MaxImageDimension2D { get { return this.maxImageDim2D; } }
+    public int MaxFragmentOutputAttachments { get { return this.maxFragColorAttachments; } }
+    public int MaxComputeSharedMemorySize { get { return this.maxComputeSharedMemBytes; } }
+    public int MaxComputeWorkGroupInvocations { get { return this.maxComputeWorkGroupInvocations; } }
+    public bool SupportsStorageRgba8 { get { return this.supportsStorageRgba8; } }
+    public bool SupportsFloat16Mrt { get { return this.supportsFloat16Mrt; } }
+    public bool SupportsDepth32Sampled { get { return this.supportsDepth32Sampled; } }
+    public bool SupportsDeferredMrt { get { return this.supportsDeferredMrt; } }
 
     internal nint RawInstance { get { return this.instance; } }
     internal nint RawPhysicalDevice { get { return this.physicalDevice; } }
@@ -285,15 +314,26 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     }
 
     public bool Initialize() {
-        return this.InitializeInternal(false);
+        return this.InitializeInternal(false, VulkanDevicePreference3D.AutoBest, -1);
     }
 
     // 启用 WSI 窗口呈现扩展（VK_KHR_surface + 平台 Surface + VK_KHR_swapchain）初始化原生 Vulkan 设备。
     public bool InitializeWithSurface() {
-        return this.InitializeInternal(true);
+        return this.InitializeInternal(true, VulkanDevicePreference3D.AutoBest, -1);
     }
 
-    private bool InitializeInternal(bool enableSurface) {
+    // 按指定 GPU 选型策略初始化（支持在多卡机器上显式选择独显/核显/任意兼容设备）。
+    public bool InitializeWithPreference(VulkanDevicePreference3D preference, bool enableSurface) {
+        return this.InitializeInternal(enableSurface, preference, -1);
+    }
+
+    // 按物理设备索引显式初始化（用于多 GPU 遍历验证与指定适配器绑定）。
+    public bool InitializeByDeviceIndex(int physicalDeviceIndex, bool enableSurface) {
+        if (physicalDeviceIndex < 0) { return false; }
+        return this.InitializeInternal(enableSurface, VulkanDevicePreference3D.AutoBest, physicalDeviceIndex);
+    }
+
+    private bool InitializeInternal(bool enableSurface, VulkanDevicePreference3D preference, int forcedIndex) {
         if (this.ready) {
             return !enableSurface || this.surfaceExtensionsEnabled;
         }
@@ -326,26 +366,48 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
 
         nint extSurf = (nint)0;
         nint extPlat = (nint)0;
+        nint extPort = (nint)0;
         nint extArr = (nint)0;
+        uint extCnt = 0u;
         if (enableSurface) {
             extSurf = Marshal.StringToHGlobalUtf8("VK_KHR_surface");
 #if WINDOWS
             extPlat = Marshal.StringToHGlobalUtf8("VK_KHR_win32_surface");
 #elif MACOS
             extPlat = Marshal.StringToHGlobalUtf8("VK_EXT_metal_surface");
+#elif ANDROID
+            extPlat = Marshal.StringToHGlobalUtf8("VK_KHR_android_surface");
 #else
             extPlat = Marshal.StringToHGlobalUtf8("VK_KHR_xlib_surface");
 #endif
-            extArr = NativeMemory.Alloc(16);
-            NativeMemory.Write<nint>(extArr + (nint)0, extSurf);
-            NativeMemory.Write<nint>(extArr + (nint)8, extPlat);
-            NativeMemory.Write<uint>(instInfo + (nint)48, 2u);
+            extCnt = 2u;
+        }
+#if MACOS
+        // macOS MoltenVK 需要启用 VK_KHR_portability_enumeration 才能枚举金属转译物理设备
+        extPort = Marshal.StringToHGlobalUtf8("VK_KHR_portability_enumeration");
+        NativeMemory.Write<uint>(instInfo + (nint)16, 1u); // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+        extCnt = extCnt + 1u;
+#endif
+        if (extCnt > 0u) {
+            extArr = NativeMemory.Alloc((long)extCnt * 8L);
+            uint ei = 0u;
+            if (extSurf != (nint)0) { NativeMemory.Write<nint>(extArr + (nint)(ei * 8u), extSurf); ei = ei + 1u; }
+            if (extPlat != (nint)0) { NativeMemory.Write<nint>(extArr + (nint)(ei * 8u), extPlat); ei = ei + 1u; }
+            if (extPort != (nint)0) { NativeMemory.Write<nint>(extArr + (nint)(ei * 8u), extPort); ei = ei + 1u; }
+            NativeMemory.Write<uint>(instInfo + (nint)48, extCnt);
             NativeMemory.Write<nint>(instInfo + (nint)56, extArr);
         }
 
         nint inst = (nint)0;
         int rc = NativeMemory.Invoke<int>(VulkanLoader.FnCreateInstance, instInfo, (nint)0, ref inst);
+        if ((rc != VkSuccess || inst == (nint)0) && extPort != (nint)0) {
+            // 兼容旧版未支持 portability_enumeration 的 Loader，退化重试
+            NativeMemory.Write<uint>(instInfo + (nint)16, 0u);
+            NativeMemory.Write<uint>(instInfo + (nint)48, enableSurface ? 2u : 0u);
+            rc = NativeMemory.Invoke<int>(VulkanLoader.FnCreateInstance, instInfo, (nint)0, ref inst);
+        }
         if (extArr != (nint)0) { NativeMemory.Free(extArr); }
+        if (extPort != (nint)0) { Marshal.FreeHGlobal(extPort); }
         if (extPlat != (nint)0) { Marshal.FreeHGlobal(extPlat); }
         if (extSurf != (nint)0) { Marshal.FreeHGlobal(extSurf); }
         NativeMemory.Free(instInfo);
@@ -356,7 +418,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.instance = inst;
 
         if (!this.LoadInstanceProcs()) { this.Dispose(); return false; }
-        if (!this.SelectPhysicalDevice()) { this.Dispose(); return false; }
+        if (!this.SelectPhysicalDevice(preference, forcedIndex)) { this.Dispose(); return false; }
         if (!this.CreateLogicalDeviceAndQueue(enableSurface)) { this.Dispose(); return false; }
         if (!this.LoadDeviceProcs()) { this.Dispose(); return false; }
         if (!this.CreateCommandInfra()) { this.Dispose(); return false; }
@@ -373,18 +435,43 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.fnGetPhysFeatures = VulkanLoader.GetInstanceProc(this.instance, "vkGetPhysicalDeviceFeatures");
         this.fnGetPhysMemProps = VulkanLoader.GetInstanceProc(this.instance, "vkGetPhysicalDeviceMemoryProperties");
         this.fnGetPhysQueueProps = VulkanLoader.GetInstanceProc(this.instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+        this.fnGetPhysFormatProps = VulkanLoader.GetInstanceProc(this.instance, "vkGetPhysicalDeviceFormatProperties");
+        this.fnEnumDeviceExts = VulkanLoader.GetInstanceProc(this.instance, "vkEnumerateDeviceExtensionProperties");
         this.fnCreateDevice = VulkanLoader.GetInstanceProc(this.instance, "vkCreateDevice");
         return this.fnDestroyInstance != (nint)0 && this.fnEnumeratePhysicalDevices != (nint)0
             && this.fnGetPhysProps != (nint)0 && this.fnGetPhysMemProps != (nint)0
             && this.fnGetPhysQueueProps != (nint)0 && this.fnCreateDevice != (nint)0;
     }
 
-    private bool SelectPhysicalDevice() {
+    private static int ScorePhysicalDevice(uint devType, VulkanDevicePreference3D pref) {
+        if (pref == VulkanDevicePreference3D.DiscreteOnly) {
+            return devType == 2u ? 1000 : -1;
+        }
+        if (pref == VulkanDevicePreference3D.IntegratedPreferred) {
+            if (devType == 1u) { return 1000; }
+            if (devType == 2u) { return 500; }
+            return 100;
+        }
+        if (pref == VulkanDevicePreference3D.CpuOrAny) {
+            if (devType == 4u) { return 1000; }
+            if (devType == 1u) { return 600; }
+            if (devType == 2u) { return 400; }
+            return 200;
+        }
+        // AutoBest: Discrete > Integrated > Virtual > CPU/Other
+        if (devType == 2u) { return 1000; }
+        if (devType == 1u) { return 600; }
+        if (devType == 3u) { return 300; }
+        return 100;
+    }
+
+    private bool SelectPhysicalDevice(VulkanDevicePreference3D preference, int forcedIndex) {
         uint devCount = 0u;
         if (NativeMemory.Invoke<int>(this.fnEnumeratePhysicalDevices, this.instance, ref devCount, (nint)0) != VkSuccess
             || devCount == 0u) {
             return false;
         }
+        this.availableDeviceCount = (int)devCount;
         nint devs = NativeMemory.Alloc((long)devCount * (long)sizeof(nint));
         int rc = NativeMemory.Invoke<int>(this.fnEnumeratePhysicalDevices, this.instance, ref devCount, devs);
         if (rc != VkSuccess || devCount == 0u) { NativeMemory.Free(devs); return false; }
@@ -396,6 +483,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         uint bestQueueIdx = 0u;
 
         for (int i = 0; i < (int)devCount; i = i + 1) {
+            if (forcedIndex >= 0 && i != forcedIndex) { continue; }
             nint pd = NativeMemory.Read<nint>(devs + (nint)((long)i * (long)sizeof(nint)));
             if (pd == (nint)0) { continue; }
             NativeMemory.Fill(props, 0, 1024);
@@ -423,7 +511,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             if (foundQ < 0) { continue; }
 
             uint devType = NativeMemory.Read<uint>(props + (nint)16);
-            int score = devType == 2u ? 1000 : (devType == 1u ? 500 : 100);
+            int score = forcedIndex >= 0 ? 1000 : ScorePhysicalDevice(devType, preference);
             if (score > bestScore) {
                 bestScore = score;
                 bestDev = pd;
@@ -440,7 +528,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.physicalDevice = bestDev;
         this.queueFamilyIndex = bestQueueIdx;
 
-        // 填充真实硬件 GpuCapabilities3D
+        // 填充真实硬件 GpuCapabilities3D 与精确限制（跨 NVIDIA/AMD/Intel/Apple/Adreno/Mali/CPU）
         NativeMemory.Fill(props, 0, 1024);
         NativeMemory.InvokeVoid(this.fnGetPhysProps, bestDev, props);
         uint apiVer = NativeMemory.Read<uint>(props + (nint)0);
@@ -448,12 +536,23 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         uint dType = NativeMemory.Read<uint>(props + (nint)16);
         string devName = Marshal.PtrToStringUtf8(props + (nint)20);
         uint maxTex2D = NativeMemory.Read<uint>(props + (nint)300);
+        uint maxColorAtts = NativeMemory.Read<uint>(props + (nint)500);
+        uint maxCompShared = NativeMemory.Read<uint>(props + (nint)512);
+        uint maxCompInvoc = NativeMemory.Read<uint>(props + (nint)528);
+
+        this.physicalDeviceType = dType;
+        this.maxImageDim2D = maxTex2D > 0u ? (int)maxTex2D : 4096;
+        this.maxFragColorAttachments = maxColorAtts > 0u ? (int)maxColorAtts : 4;
+        this.maxComputeSharedMemBytes = maxCompShared > 0u ? (int)maxCompShared : 16384;
+        this.maxComputeWorkGroupInvocations = maxCompInvoc > 0u ? (int)maxCompInvoc : 128;
+
+        this.ProbeOptimalFormats(bestDev);
 
         bool mdiSupported = false;
         if (this.fnGetPhysFeatures != (nint)0) {
             NativeMemory.Fill(feats, 0, 256);
             NativeMemory.InvokeVoid(this.fnGetPhysFeatures, bestDev, feats);
-            mdiSupported = NativeMemory.Read<uint>(feats + (nint)36) != 0u; // feature index 9 = multiDrawIndirect
+            mdiSupported = NativeMemory.Read<uint>(feats + (nint)36) != 0u;
         }
 
         if (this.memPropsBuf == (nint)0) { this.memPropsBuf = NativeMemory.Alloc(520); }
@@ -468,26 +567,82 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             if ((hFlags & 1u) != 0u) { vramBytes = vramBytes + (long)hSize; }
         }
 
+        bool isMobileTbdr = (vendorId == 0x106Bu || vendorId == 0x5143u || vendorId == 0x13B5u || vendorId == 0x1010u);
+
         this.caps.Backend = GpuBackendKind3D.Vulkan;
         this.caps.RendererName = (devName != null && devName.Length > 0) ? devName : "Vulkan GPU";
         this.caps.VendorName = VendorNameFromId(vendorId);
         this.caps.ApiMajorVersion = (int)((apiVer >> 22) & 0x7Fu);
         this.caps.ApiMinorVersion = (int)((apiVer >> 12) & 0x3FFu);
         this.caps.DedicatedVideoMemoryBytes = vramBytes;
-        this.caps.MaxTextureSize = maxTex2D > 0u ? (int)maxTex2D : 16384;
-        this.caps.MaxInstancesPerDraw = 1048576;
-        this.caps.MaxDynamicLights = 512;
+        this.caps.MaxTextureSize = this.maxImageDim2D;
+        this.caps.MaxInstancesPerDraw = dType == 2u ? 1048576 : 65536;
+        this.caps.MaxDynamicLights = this.supportsDeferredMrt ? 1024 : 128;
         this.caps.SupportsInstancing = true;
         this.caps.SupportsCompute = true;
         this.caps.SupportsIndirectDraw = true;
         this.caps.SupportsMultiDrawIndirect = mdiSupported;
         this.caps.SupportsBindlessTextures = this.caps.ApiMajorVersion > 1 || this.caps.ApiMinorVersion >= 2;
         this.caps.SupportsExplicitCommandLists = true;
-        this.caps.IsTileBasedGpu = dType == 1u;
+        this.caps.IsTileBasedGpu = isMobileTbdr;
 
         NativeMemory.Free(props);
         NativeMemory.Free(feats);
         return true;
+    }
+
+    private void ProbeOptimalFormats(nint pd) {
+        if (this.fnGetPhysFormatProps == (nint)0) {
+            this.supportsStorageRgba8 = true;
+            this.supportsFloat16Mrt = true;
+            this.supportsDepth32Sampled = true;
+            this.supportsDeferredMrt = true;
+            return;
+        }
+        nint fp = NativeMemory.Alloc(12);
+        // VK_FORMAT_R8G8B8A8_UNORM (37): SAMPLED(0x1) | STORAGE(0x2) | COLOR_ATT(0x80) = 0x0083
+        NativeMemory.Fill(fp, 0, 12);
+        NativeMemory.InvokeVoid(this.fnGetPhysFormatProps, pd, 37u, fp);
+        uint fRgba8 = NativeMemory.Read<uint>(fp + (nint)4);
+        this.supportsStorageRgba8 = (fRgba8 & 0x0083u) == 0x0083u;
+
+        // VK_FORMAT_R16G16B16A16_SFLOAT (97): SAMPLED(0x1) | COLOR_ATT(0x80)
+        NativeMemory.Fill(fp, 0, 12);
+        NativeMemory.InvokeVoid(this.fnGetPhysFormatProps, pd, 97u, fp);
+        uint fRgba16f = NativeMemory.Read<uint>(fp + (nint)4);
+        this.supportsFloat16Mrt = (fRgba16f & 0x0081u) == 0x0081u;
+
+        // VK_FORMAT_D32_SFLOAT (126): SAMPLED(0x1) | DEPTH_STENCIL_ATT(0x200)
+        NativeMemory.Fill(fp, 0, 12);
+        NativeMemory.InvokeVoid(this.fnGetPhysFormatProps, pd, 126u, fp);
+        uint fD32 = NativeMemory.Read<uint>(fp + (nint)4);
+        this.supportsDepth32Sampled = (fD32 & 0x0201u) == 0x0201u;
+        NativeMemory.Free(fp);
+
+        this.supportsDeferredMrt = this.supportsStorageRgba8 && this.supportsFloat16Mrt && this.supportsDepth32Sampled
+            && this.maxFragColorAttachments >= 3
+            && this.maxComputeWorkGroupInvocations >= 256
+            && this.maxComputeSharedMemBytes >= 1024;
+    }
+
+    private bool HasDeviceExtension(string extName) {
+        if (this.fnEnumDeviceExts == (nint)0 || this.physicalDevice == (nint)0) { return false; }
+        uint cnt = 0u;
+        if (NativeMemory.Invoke<int>(this.fnEnumDeviceExts, this.physicalDevice, (nint)0, ref cnt, (nint)0) != VkSuccess || cnt == 0u) {
+            return false;
+        }
+        // sizeof(VkExtensionProperties) = 260 bytes (char[256] + uint32 specVersion)
+        nint buf = NativeMemory.Alloc((long)cnt * 260L);
+        int rc = NativeMemory.Invoke<int>(this.fnEnumDeviceExts, this.physicalDevice, (nint)0, ref cnt, buf);
+        bool found = false;
+        if (rc == VkSuccess) {
+            for (int i = 0; i < (int)cnt; i = i + 1) {
+                string n = Marshal.PtrToStringUtf8(buf + (nint)((long)i * 260L));
+                if (n == extName) { found = true; break; }
+            }
+        }
+        NativeMemory.Free(buf);
+        return found;
     }
 
     private static string VendorNameFromId(uint vid) {
@@ -517,18 +672,25 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         NativeMemory.Write<nint>(dci + (nint)24, qci);
 
         nint extSwap = (nint)0;
+        nint extPortSub = (nint)0;
         nint extArr = (nint)0;
-        if (enableSwapchain) {
-            extSwap = Marshal.StringToHGlobalUtf8("VK_KHR_swapchain");
-            extArr = NativeMemory.Alloc(8);
-            NativeMemory.Write<nint>(extArr, extSwap);
-            NativeMemory.Write<uint>(dci + (nint)48, 1u);
+        uint devExtCnt = 0u;
+        bool needPortSub = this.HasDeviceExtension("VK_KHR_portability_subset");
+        if (enableSwapchain) { extSwap = Marshal.StringToHGlobalUtf8("VK_KHR_swapchain"); devExtCnt = devExtCnt + 1u; }
+        if (needPortSub) { extPortSub = Marshal.StringToHGlobalUtf8("VK_KHR_portability_subset"); devExtCnt = devExtCnt + 1u; }
+        if (devExtCnt > 0u) {
+            extArr = NativeMemory.Alloc((long)devExtCnt * 8L);
+            uint di = 0u;
+            if (extSwap != (nint)0) { NativeMemory.Write<nint>(extArr + (nint)(di * 8u), extSwap); di = di + 1u; }
+            if (extPortSub != (nint)0) { NativeMemory.Write<nint>(extArr + (nint)(di * 8u), extPortSub); di = di + 1u; }
+            NativeMemory.Write<uint>(dci + (nint)48, devExtCnt);
             NativeMemory.Write<nint>(dci + (nint)56, extArr);
         }
 
         nint dev = (nint)0;
         int rc = NativeMemory.Invoke<int>(this.fnCreateDevice, this.physicalDevice, dci, (nint)0, ref dev);
         if (extArr != (nint)0) { NativeMemory.Free(extArr); }
+        if (extPortSub != (nint)0) { Marshal.FreeHGlobal(extPortSub); }
         if (extSwap != (nint)0) { Marshal.FreeHGlobal(extSwap); }
         NativeMemory.Free(dci);
         NativeMemory.Free(qci);
