@@ -4,11 +4,12 @@ using System.Net.External;
 using System.Net.Http;
 using System.Net.Http.Client;
 using System.Threading;
+using Sdk.Core.Http;
 
 namespace Sdk.Jushuitan;
 
-// 聚水潭开放平台客户端（单实例或 WithAccessToken 多租户会话）。
-public partial class JushuitanClient {
+// 聚水潭开放平台客户端（单实例或 WithAccessToken 多租户会话，内置连接池复用）。
+public partial class JushuitanClient : IDisposable {
     public static const string ProductionGateway = "https://openapi.jushuitan.com";
     public static const string HangzhouGateway = "https://openapi-hz.jushuitan.com";
     private static const string FormContentType = "application/x-www-form-urlencoded;charset=UTF-8";
@@ -22,6 +23,7 @@ public partial class JushuitanClient {
     private bool timeoutCustomized;
     private int maxRetries;
     private bool plainHttp;
+    private SdkHttpPool httpPool;
 
     public JushuitanClient(string appKey, string appSecret)
         : this(appKey, appSecret, "", ExternalCallPolicy.Default()) {}
@@ -36,10 +38,15 @@ public partial class JushuitanClient {
         this.timeoutCustomized = false;
         this.maxRetries = 2;
         this.plainHttp = false;
+        this.httpPool = new SdkHttpPool();
         this.WithCallPolicy(policy);
         if (gateway != null && gateway.Length > 0) {
             this.Server(gateway);
         }
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
     }
 
     public string AccessToken {
@@ -68,6 +75,7 @@ public partial class JushuitanClient {
     public JushuitanClient Server(string gateway) {
         if (gateway == null || gateway.Length == 0) {
             this.gatewayOverride = null;
+            this.httpPool.Invalidate();
             return this;
         }
         ExternalTarget target = ExternalTarget.Parse(gateway);
@@ -78,6 +86,7 @@ public partial class JushuitanClient {
             throw new JushuitanException("client.invalidGateway", "非环回地址必须使用 HTTPS 网关", 0, "");
         }
         this.gatewayOverride = target;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -89,6 +98,7 @@ public partial class JushuitanClient {
         if (ms > 0) {
             this.timeoutMs = ms;
             this.timeoutCustomized = true;
+            this.httpPool.Invalidate();
         }
         return this;
     }
@@ -101,6 +111,7 @@ public partial class JushuitanClient {
 
     public JushuitanClient PlainHttpMode() {
         this.plainHttp = true;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -110,6 +121,7 @@ public partial class JushuitanClient {
             throw new JushuitanException("client.invalidPolicy", "聚水潭请求需要关闭重定向和传输层自动重试", 0, "");
         }
         this.policy = next;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -171,7 +183,7 @@ public partial class JushuitanClient {
             throw new JushuitanException("client.invalidGateway", "请提供 HTTPS 网关地址，或使用 PlainHttpMode 并放行环回策略", 0, "");
         }
         ExternalCallPolicy effectivePolicy = this.timeoutCustomized
-            ? JushuitanClient.ClonePolicyWithTimeout(this.policy, this.timeoutMs)
+            ? SdkHttpPolicy.CloneWithTimeout(this.policy, this.timeoutMs)
             : this.policy;
 
         int attempt = 0;
@@ -187,10 +199,9 @@ public partial class JushuitanClient {
             string body = JushuitanSign.FormEncode(fields);
 
             try {
-                using (HttpClient http = new HttpClient(target.Host(), target.Port())) {
-                    if (target.IsTls() && !this.plainHttp) { http.UseTls(); }
-                    http.SetTimeout(this.timeoutMs);
-                    http.SetCallPolicy(effectivePolicy);
+                using (SdkHttpLease lease = this.httpPool.Acquire(target.Host(), target.Port(),
+                    effectiveTls, this.timeoutMs, effectivePolicy)) {
+                    HttpClient http = lease.Client;
                     http.SetHeader("Content-Type", JushuitanClient.FormContentType);
                     HttpResponse response;
                     try {
@@ -201,12 +212,17 @@ public partial class JushuitanClient {
                     if (response == null) {
                         throw new JushuitanException("client.networkError", "聚水潭未返回 HTTP 响应", 0, "");
                     }
+                    int sc = 0;
+                    string rb = "";
                     using (response) {
-                        if (response.statusCode == 0) {
-                            throw new JushuitanException("client.networkError", "聚水潭未返回 HTTP 响应", 0, "");
-                        }
-                        return JushuitanResponse.Parse(response.statusCode, response.body, mode);
+                        sc = response.statusCode;
+                        rb = response.body;
                     }
+                    if (sc == 0) {
+                        throw new JushuitanException("client.networkError", "聚水潭未返回 HTTP 响应", 0, "");
+                    }
+                    lease.MarkHealthy();
+                    return JushuitanResponse.Parse(sc, rb, mode);
                 }
             } catch (JushuitanException e) {
                 if (!e.IsRateLimited || attempt >= this.maxRetries) {
@@ -219,36 +235,7 @@ public partial class JushuitanClient {
     }
 
     private static bool IsSafePath(string path) {
-        if (path == null || path.Length == 0 || !path.StartsWith("/")
-            || path.Contains("?") || path.Contains("#") || path.Contains("..") || path.Contains("\\")) {
-            return false;
-        }
-        for (int i = 0; i < path.Length; i = i + 1) {
-            int c = path[i] & 255;
-            if (c <= 32 || c == 127) { return false; }
-        }
-        return true;
-    }
-
-    private static ExternalCallPolicy ClonePolicyWithTimeout(ExternalCallPolicy src, int totalMs) {
-        ExternalCallPolicy dst = ExternalCallPolicy.Default()
-            .ConnectTimeout(src.ConnectTimeoutMs())
-            .WriteTimeout(src.WriteTimeoutMs())
-            .ReadTimeout(src.ReadTimeoutMs())
-            .IdleTimeout(src.IdleTimeoutMs())
-            .TotalTimeout(totalMs)
-            .RequestLimit(src.MaxRequestBytes())
-            .ResponseLimit(src.MaxResponseBytes())
-            .ErrorLimit(src.MaxErrorBytes())
-            .StreamLimit(src.MaxStreamBytes())
-            .Redirects(src.MaxRedirects())
-            .RetryAttempts(src.RetryAttempts())
-            .RetryBackoff(src.RetryBackoffMs());
-        if (src.AllowsHttp() && src.AllowsLoopback()) { dst.AllowLocalHttp(); }
-        else if (src.AllowsLoopback()) { dst.AllowLoopback(); }
-        if (src.AllowsPrivate()) { dst.AllowPrivate(); }
-        if (src.IsIdempotent()) { dst.Idempotent(src.IdempotencyKey()); }
-        return dst;
+        return SdkHttpPolicy.IsSafePath(path, false);
     }
 
     private static void RequireValue(string value, string field) {

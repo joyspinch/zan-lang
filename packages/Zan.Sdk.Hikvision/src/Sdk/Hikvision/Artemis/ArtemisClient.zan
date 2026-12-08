@@ -3,14 +3,15 @@ using System.Json;
 using System.Net.Http;
 using System.Net.Http.Client;
 using System.Net.External;
+using Sdk.Core.Http;
 using Sdk.Hikvision;
 
 namespace Sdk.Hikvision.Artemis;
 
 // 海康开放平台 / 综合安防管理平台（iSecure Center / Artemis HTTPS OpenAPI）客户端。
-// 内置 AK/SK HMAC-SHA256 签名，覆盖资源管理、视频预览/抓图、云台控制、录像回放、
+// 内置 AK/SK HMAC-SHA256 签名与 HTTP 连接池复用，覆盖资源管理、视频预览/抓图、云台控制、录像回放、
 // 事件订阅、人员与门禁控门/通行记录及任意接口透传。
-public class ArtemisClient {
+public class ArtemisClient : IDisposable {
     string appKey;
     string appSecret;
     string host;
@@ -20,6 +21,7 @@ public class ArtemisClient {
     bool includeContentMd5;
     int timeoutMs;
     ExternalCallPolicy callPolicy;
+    SdkHttpPool httpPool;
 
     public ArtemisClient(string host, int port, string appKey, string appSecret) {
         if (host == null || host.Length == 0 || !HikvisionUtil.IsSafeToken(host)) {
@@ -40,6 +42,11 @@ public class ArtemisClient {
         this.includeContentMd5 = false;
         this.timeoutMs = 30000;
         this.callPolicy = null;
+        this.httpPool = new SdkHttpPool();
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
     }
 
     // 设置网关前缀（默认 "/artemis"；若直连自定义网关可传 ""）。
@@ -57,11 +64,13 @@ public class ArtemisClient {
     // 切换 HTTP 明文模式（默认 HTTPS；适用于内网网关或本地测试，目标策略仍受 ExternalCallPolicy 约束）。
     public ArtemisClient PlainHttpMode() {
         this.useTls = false;
+        this.httpPool.Invalidate();
         return this;
     }
 
     public ArtemisClient UseTls(bool enable) {
         this.useTls = enable;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -76,11 +85,13 @@ public class ArtemisClient {
             throw new HikvisionException("client.paramError", "timeoutMs 必须 > 0", "");
         }
         this.timeoutMs = ms;
+        this.httpPool.Invalidate();
         return this;
     }
 
     public ArtemisClient WithCallPolicy(ExternalCallPolicy policy) {
         this.callPolicy = policy;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -339,7 +350,8 @@ public class ArtemisClient {
         string sig = ArtemisSigner.Sign(this.appSecret, toSign);
 
         try {
-            using (HttpClient http = this.NewHttp()) {
+            using (SdkHttpLease lease = this.AcquireHttpLease()) {
+                HttpClient http = lease.Client;
                 http.SetHeader("Accept", accept);
                 http.SetHeader("Content-Type", contentType);
                 if (contentMd5.Length > 0) {
@@ -350,9 +362,14 @@ public class ArtemisClient {
                 http.SetHeader("X-Ca-Timestamp", ts);
                 http.SetHeader("X-Ca-Signature-Headers", ArtemisSigner.SignatureHeaders);
                 http.SetHeader("X-Ca-Signature", sig);
+                int sc = 0;
+                string rb = "";
                 using (HttpResponse resp = await http.SendAsync(reqMethod, fullPath, reqBody)) {
-                    return ArtemisResponse.Parse(resp.statusCode, resp.body);
+                    sc = resp.statusCode;
+                    rb = resp.body;
                 }
+                lease.MarkHealthy();
+                return ArtemisResponse.Parse(sc, rb);
             }
         } catch (HikvisionException e) {
             throw e;
@@ -362,10 +379,7 @@ public class ArtemisClient {
         }
     }
 
-    private HttpClient NewHttp() {
-        HttpClient http = new HttpClient(this.host, this.port);
-        if (this.useTls) { http.UseTls(); }
-        http.SetTimeout(this.timeoutMs);
+    private SdkHttpLease AcquireHttpLease() {
         ExternalCallPolicy policy = this.callPolicy;
         if (policy == null) {
             policy = ExternalCallPolicy.Default().TotalTimeout(this.timeoutMs);
@@ -375,8 +389,7 @@ public class ArtemisClient {
                 policy.AllowLoopback().AllowPrivate();
             }
         }
-        http.SetCallPolicy(policy);
-        return http;
+        return this.httpPool.Acquire(this.host, this.port, this.useTls, this.timeoutMs, policy);
     }
 
     private static JsonValue PageBody(int pageNo, int pageSize) {

@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Net.External;
 using System.Net.Http.Client;
 using System.Net.Tls;
-using System.Threading;
 
 namespace Sdk.Core.Http;
 
@@ -13,7 +12,7 @@ namespace Sdk.Core.Http;
 // - 内置 generation 版本号：客户端变更 Server/Timeout/Policy/TLS 配置调用 Invalidate() 时，
 //   在途请求归还的旧代连接自动销毁，绝不污染新配置
 public class SdkHttpPool : IDisposable {
-    private Mutex gate;
+    private object gate;
     private Dictionary<string, Queue<HttpClient>> buckets;
     private int totalIdle;
     private int maxIdlePerEndpoint;
@@ -22,7 +21,7 @@ public class SdkHttpPool : IDisposable {
     private bool disposed;
 
     public SdkHttpPool(int maxIdlePerEndpoint = 4, int maxTotalIdle = 16) {
-        this.gate = new Mutex();
+        this.gate = new object();
         this.buckets = new Dictionary<string, Queue<HttpClient>>();
         this.totalIdle = 0;
         this.maxIdlePerEndpoint = maxIdlePerEndpoint > 0 ? maxIdlePerEndpoint : 4;
@@ -33,22 +32,16 @@ public class SdkHttpPool : IDisposable {
 
     public int IdleCount {
         get {
-            this.gate.WaitOne();
-            try {
+            lock (this.gate) {
                 return this.totalIdle;
-            } finally {
-                this.gate.ReleaseMutex();
             }
         }
     }
 
     public int Generation {
         get {
-            this.gate.WaitOne();
-            try {
+            lock (this.gate) {
                 return this.generation;
-            } finally {
-                this.gate.ReleaseMutex();
             }
         }
     }
@@ -61,15 +54,14 @@ public class SdkHttpPool : IDisposable {
     public SdkHttpLease Acquire(string host, int port, bool useTls, int timeoutMs,
                                 ExternalCallPolicy? policy = null,
                                 List<string>? tlsPins = null,
-                                CertPolicyFn? certPolicy = null,
+                                CertPolicyFn certPolicy = null,
                                 string clientCertFile = "",
                                 string clientKeyFile = "") {
         string key = SdkHttpPool.EndpointKey(host, port, useTls);
         HttpClient? reused = null;
         int gen = 0;
 
-        this.gate.WaitOne();
-        try {
+        lock (this.gate) {
             gen = this.generation;
             if (!this.disposed) {
                 Queue<HttpClient> q = null;
@@ -78,8 +70,6 @@ public class SdkHttpPool : IDisposable {
                     this.totalIdle = this.totalIdle - 1;
                 }
             }
-        } finally {
-            this.gate.ReleaseMutex();
         }
 
         if (reused != null) {
@@ -98,7 +88,7 @@ public class SdkHttpPool : IDisposable {
                 }
             }
             if (certPolicy != null) {
-                created.SetCertPolicy((CertPolicyFn)certPolicy);
+                created.SetCertPolicy(certPolicy);
             }
             if (clientCertFile != null && clientCertFile.Length > 0
                 && clientKeyFile != null && clientKeyFile.Length > 0) {
@@ -121,8 +111,7 @@ public class SdkHttpPool : IDisposable {
         }
         client.ClearHeaders();
         bool keep = false;
-        this.gate.WaitOne();
-        try {
+        lock (this.gate) {
             if (!this.disposed && leaseGeneration == this.generation && this.totalIdle < this.maxTotalIdle) {
                 Queue<HttpClient> q = null;
                 if (!this.buckets.TryGetValue(endpointKey, out q) || q == null) {
@@ -135,8 +124,6 @@ public class SdkHttpPool : IDisposable {
                     keep = true;
                 }
             }
-        } finally {
-            this.gate.ReleaseMutex();
         }
         if (!keep) {
             client.Dispose();
@@ -146,12 +133,9 @@ public class SdkHttpPool : IDisposable {
     // 配置变更时调用：递增版本号并关闭所有空闲连接；在途连接归还时将自动销毁。
     public void Invalidate() {
         List<HttpClient> toClose = new List<HttpClient>();
-        this.gate.WaitOne();
-        try {
+        lock (this.gate) {
             this.generation = this.generation + 1;
             this.DrainLocked(toClose);
-        } finally {
-            this.gate.ReleaseMutex();
         }
         for (int i = 0; i < toClose.Count; i = i + 1) {
             toClose[i].Dispose();
@@ -160,23 +144,15 @@ public class SdkHttpPool : IDisposable {
 
     public void Dispose() {
         List<HttpClient> toClose = new List<HttpClient>();
-        bool shouldDisposeGate = false;
-        this.gate.WaitOne();
-        try {
+        lock (this.gate) {
             if (!this.disposed) {
                 this.disposed = true;
                 this.generation = this.generation + 1;
                 this.DrainLocked(toClose);
-                shouldDisposeGate = true;
             }
-        } finally {
-            this.gate.ReleaseMutex();
         }
         for (int i = 0; i < toClose.Count; i = i + 1) {
             toClose[i].Dispose();
-        }
-        if (shouldDisposeGate) {
-            this.gate.Dispose();
         }
     }
 

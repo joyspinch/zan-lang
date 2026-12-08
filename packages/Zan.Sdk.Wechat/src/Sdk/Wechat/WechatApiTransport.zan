@@ -5,11 +5,12 @@ using System.Net.Http;
 using System.Net.Http.Client;
 using System.Net.External;
 using System.Net.Tls;
+using Sdk.Core.Http;
 
 namespace Sdk.Wechat;
 
-// 微信各产品线共用的 HTTP/HTTPS 传输层。
-public class WechatApiTransport {
+// 微信各产品线共用的 HTTP/HTTPS 连接池传输层。
+public class WechatApiTransport : IDisposable {
     string host;
     int port;
     int timeoutMs;
@@ -19,6 +20,7 @@ public class WechatApiTransport {
     ExternalCallPolicy callPolicy;
     List<string> tlsPins;
     CertPolicyFn certPolicy;
+    SdkHttpPool httpPool;
 
     public WechatApiTransport(string host) {
         this.host = host;
@@ -30,23 +32,33 @@ public class WechatApiTransport {
         this.callPolicy = ExternalCallPolicy.Default();
         this.tlsPins = null;
         this.certPolicy = null;
+        this.httpPool = new SdkHttpPool();
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
     }
 
     public WechatApiTransport Server(string host, int port) {
         this.host = host;
         this.port = port;
+        this.httpPool.Invalidate();
         return this;
     }
 
     public WechatApiTransport PlainHttpMode() {
         this.plainHttp = true;
+        this.httpPool.Invalidate();
         return this;
     }
 
     public bool IsPlainHttp() { return this.plainHttp; }
 
     public WechatApiTransport Timeout(int ms) {
-        if (ms > 0) { this.timeoutMs = ms; }
+        if (ms > 0) {
+            this.timeoutMs = ms;
+            this.httpPool.Invalidate();
+        }
         return this;
     }
 
@@ -55,11 +67,13 @@ public class WechatApiTransport {
     public WechatApiTransport SetClientCertificate(string certFile, string keyFile) {
         this.clientCertificateFile = certFile;
         this.clientPrivateKeyFile = keyFile;
+        this.httpPool.Invalidate();
         return this;
     }
 
     public WechatApiTransport SetCallPolicy(ExternalCallPolicy policy) {
         this.callPolicy = policy == null ? ExternalCallPolicy.Default() : policy;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -71,12 +85,14 @@ public class WechatApiTransport {
         if (spkiSha256Base64 != null && spkiSha256Base64.Length > 0) {
             if (this.tlsPins == null) { this.tlsPins = new List<string>(); }
             this.tlsPins.Add(spkiSha256Base64);
+            this.httpPool.Invalidate();
         }
         return this;
     }
 
     public WechatApiTransport SetCertPolicy(CertPolicyFn fn) {
         this.certPolicy = fn;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -116,24 +132,10 @@ public class WechatApiTransport {
                                              string body, string contentType,
                                              List<string> headers) {
         try {
-            using (HttpClient http = new HttpClient(this.host, this.port)) {
-                if (!this.plainHttp) {
-                    http.UseTls();
-                    if (this.tlsPins != null) {
-                        for (int pi = 0; pi < this.tlsPins.Count; pi = pi + 1) {
-                            http.PinPublicKey(this.tlsPins[pi]);
-                        }
-                    }
-                    if (this.certPolicy != null) { http.SetCertPolicy(this.certPolicy); }
-                }
-                http.SetTimeout(this.timeoutMs);
-                http.SetCallPolicy(this.callPolicy);
-                if (!this.plainHttp
-                    && this.clientCertificateFile.Length > 0
-                    && this.clientPrivateKeyFile.Length > 0) {
-                    http.SetClientCertificate(this.clientCertificateFile,
-                                              this.clientPrivateKeyFile);
-                }
+            using (SdkHttpLease lease = this.httpPool.Acquire(this.host, this.port, !this.plainHttp,
+                this.timeoutMs, this.callPolicy, this.tlsPins, this.certPolicy,
+                this.clientCertificateFile, this.clientPrivateKeyFile)) {
+                HttpClient http = lease.Client;
                 if (contentType.Length > 0) { http.SetHeader("Content-Type", contentType); }
                 if (headers != null) {
                     for (int i = 0; i < headers.Count; i = i + 1) {
@@ -149,9 +151,12 @@ public class WechatApiTransport {
                         }
                     }
                 }
+                WechatRawResponse result;
                 using (HttpResponse response = await http.SendAsync(method, path, body)) {
-                    return WechatRawResponse.FromHttp(response);
+                    result = WechatRawResponse.FromHttp(response);
                 }
+                lease.MarkHealthy();
+                return result;
             }
         } catch (WechatException e) {
             throw e;

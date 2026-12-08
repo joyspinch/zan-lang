@@ -4,11 +4,13 @@ using System.Text;
 using System.Net.Http;
 using System.Net.Http.Client;
 using System.Net.External;
+using Sdk.Core;
+using Sdk.Core.Http;
 
 namespace Sdk.Jd;
 
-// 京东开放平台（JOS）客户端（支持 WithAccessToken 多租户派生与限流退避重试）。
-public class JdClient {
+// 京东开放平台（JOS）客户端（支持 WithAccessToken 多租户派生、连接池复用与限流退避重试）。
+public class JdClient : IDisposable {
     static string PARAM_JSON = "360buy_param_json";
     static string PARAM_METHOD = "method";
     static string PARAM_APP_KEY = "app_key";
@@ -31,6 +33,7 @@ public class JdClient {
     int maxRetries;
     int tzOffsetMinutes;
     ExternalCallPolicy callPolicy;
+    SdkHttpPool httpPool;
 
     public JdClient(string appKey, string appSecret) {
         this.appKey = appKey;
@@ -45,6 +48,11 @@ public class JdClient {
         this.maxRetries = 3;
         this.tzOffsetMinutes = 480;
         this.callPolicy = null;
+        this.httpPool = new SdkHttpPool();
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
     }
 
     public string AccessToken { get { return this.accessToken; } }
@@ -71,14 +79,13 @@ public class JdClient {
     }
 
     public JdClient Server(string host, int port, string path, bool useTls) {
-        if (host == null || host.Length == 0 || !JdClient.IsSafeToken(host)) {
+        if (!SdkHttpPolicy.IsSafeToken(host)) {
             throw new JdException("client.paramError", "网关 host 无效", "");
         }
         if (port < 1 || port > 65535) {
             throw new JdException("client.paramError", "网关 port 必须在 1..65535 范围内", "");
         }
-        if (path == null || !path.StartsWith("/") || path.Contains("?") || path.Contains("#")
-            || path.Contains("..") || path.Contains("\\") || !JdClient.IsSafeToken(path)) {
+        if (!SdkHttpPolicy.IsSafePath(path, false)) {
             throw new JdException("client.paramError", "网关 path 格式无效", "");
         }
         if (!useTls && !ExternalTargetPolicy.IsLoopback(host)) {
@@ -88,6 +95,7 @@ public class JdClient {
         this.port = port;
         this.path = path;
         this.useTls = useTls;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -104,6 +112,7 @@ public class JdClient {
         if (ms > 0) {
             this.timeoutMs = ms;
             this.timeoutCustomized = true;
+            this.httpPool.Invalidate();
         }
         return this;
     }
@@ -120,6 +129,7 @@ public class JdClient {
             throw new JdException("client.invalidPolicy", "京东请求需要关闭重定向和传输层自动重试", "");
         }
         this.callPolicy = policy;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -152,13 +162,17 @@ public class JdClient {
             string raw = "";
             int statusCode = 200;
             try {
-                using (HttpClient http = this.NewHttp()) {
+                using (SdkHttpLease lease = this.AcquireHttpLease()) {
+                    HttpClient http = lease.Client;
                     http.SetHeader("Content-Type", "application/x-www-form-urlencoded");
                     using (HttpResponse httpResp = await http.SendAsync("POST", this.path, body)) {
                         statusCode = httpResp.statusCode;
                         raw = httpResp.body;
                     }
+                    lease.MarkHealthy();
                 }
+            } catch (JdException e) {
+                throw e;
             } catch (Exception e) {
                 throw new JdException("client.networkError", e.Message, "");
             }
@@ -185,17 +199,14 @@ public class JdClient {
         }
     }
 
-    private HttpClient NewHttp() {
-        HttpClient http = new HttpClient(this.host, this.port);
-        if (this.useTls) { http.UseTls(); }
-        http.SetTimeout(this.timeoutMs);
+    private SdkHttpLease AcquireHttpLease() {
         ExternalCallPolicy effectivePolicy;
         if (this.callPolicy != null) {
             if (this.callPolicy.MaxRedirects() != 0 || this.callPolicy.RetryAttempts() != 0) {
                 throw new JdException("client.invalidPolicy", "京东请求需要关闭重定向和传输层自动重试", "");
             }
             effectivePolicy = this.timeoutCustomized
-                ? JdClient.ClonePolicyWithTimeout(this.callPolicy, this.timeoutMs)
+                ? SdkHttpPolicy.CloneWithTimeout(this.callPolicy, this.timeoutMs)
                 : this.callPolicy;
         } else {
             effectivePolicy = ExternalCallPolicy.Default();
@@ -210,37 +221,7 @@ public class JdClient {
                 effectivePolicy.TotalTimeout(this.timeoutMs);
             }
         }
-        http.SetCallPolicy(effectivePolicy);
-        return http;
-    }
-
-    private static bool IsSafeToken(string s) {
-        for (int i = 0; i < s.Length; i = i + 1) {
-            int c = s[i] & 255;
-            if (c <= 32 || c == 127) { return false; }
-        }
-        return true;
-    }
-
-    private static ExternalCallPolicy ClonePolicyWithTimeout(ExternalCallPolicy src, int totalMs) {
-        ExternalCallPolicy dst = ExternalCallPolicy.Default()
-            .ConnectTimeout(src.ConnectTimeoutMs())
-            .WriteTimeout(src.WriteTimeoutMs())
-            .ReadTimeout(src.ReadTimeoutMs())
-            .IdleTimeout(src.IdleTimeoutMs())
-            .TotalTimeout(totalMs)
-            .RequestLimit(src.MaxRequestBytes())
-            .ResponseLimit(src.MaxResponseBytes())
-            .ErrorLimit(src.MaxErrorBytes())
-            .StreamLimit(src.MaxStreamBytes())
-            .Redirects(src.MaxRedirects())
-            .RetryAttempts(src.RetryAttempts())
-            .RetryBackoff(src.RetryBackoffMs());
-        if (src.AllowsHttp() && src.AllowsLoopback()) { dst.AllowLocalHttp(); }
-        else if (src.AllowsLoopback()) { dst.AllowLoopback(); }
-        if (src.AllowsPrivate()) { dst.AllowPrivate(); }
-        if (src.IsIdempotent()) { dst.Idempotent(src.IdempotencyKey()); }
-        return dst;
+        return this.httpPool.Acquire(this.host, this.port, this.useTls, this.timeoutMs, effectivePolicy);
     }
 
     private string BuildBody(JdRequest request) {
@@ -255,7 +236,7 @@ public class JdClient {
             p.Add(PARAM_TOKEN, this.accessToken);
         }
         p.Add(PARAM_SIGN, JdSign.Compute(p, this.appSecret));
-        return JdClient.FormEncode(p);
+        return SdkFormUrlCodec.BuildSortedQuery(p);
     }
 
     private string Timestamp() {
@@ -281,19 +262,5 @@ public class JdClient {
             return buf.ToStr(0, 2);
         }
         return Convert.ToString(n);
-    }
-
-    private static string FormEncode(Dictionary<string, string> p) {
-        StringBuilder sb = new StringBuilder();
-        List<string> ks = p.Keys;
-        int n = ks.Count;
-        for (int i = 0; i < n; i = i + 1) {
-            string k = ks[i];
-            if (i > 0) { sb.Append("&"); }
-            sb.Append(Encoding.UrlEncode(k));
-            sb.Append("=");
-            sb.Append(Encoding.UrlEncode(p[k]));
-        }
-        return sb.ToString();
     }
 }

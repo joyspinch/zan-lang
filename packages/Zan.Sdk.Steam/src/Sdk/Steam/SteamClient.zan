@@ -5,12 +5,13 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Client;
 using System.Net.External;
+using Sdk.Core.Http;
 
 namespace Sdk.Steam;
 
-// Steamworks Web API（api.steampowered.com）客户端。
+// Steamworks Web API（api.steampowered.com）客户端（内置连接池复用）。
 // 失败一律抛 SteamException；AuthenticateUserTicketAsync 须使用发行商 Web API key。
-public class SteamClient {
+public class SteamClient : IDisposable {
     static string DEFAULT_HOST = "api.steampowered.com";
     static int DEFAULT_PORT = 443;
 
@@ -21,6 +22,7 @@ public class SteamClient {
     int timeoutMs;
     bool plainHttp;
     ExternalCallPolicy callPolicy;
+    SdkHttpPool httpPool;
 
     public SteamClient(string key, int appId) {
         this.key = key != null ? key : "";
@@ -30,11 +32,17 @@ public class SteamClient {
         this.timeoutMs = 30000;
         this.plainHttp = false;
         this.callPolicy = ExternalCallPolicy.Default();
+        this.httpPool = new SdkHttpPool();
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
     }
 
     // 仅关闭 TLS，目标仍受 ExternalCallPolicy 约束（本地回环须配 AllowLocalHttp）。
     public SteamClient PlainHttpMode() {
         this.plainHttp = true;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -47,6 +55,7 @@ public class SteamClient {
         }
         this.host = host;
         this.port = port;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -55,6 +64,7 @@ public class SteamClient {
             throw new SteamException("client.paramError", "timeoutMs 必须 > 0", "");
         }
         this.timeoutMs = ms;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -75,6 +85,7 @@ public class SteamClient {
 
     public SteamClient WithCallPolicy(ExternalCallPolicy policy) {
         this.callPolicy = policy == null ? ExternalCallPolicy.Default() : policy;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -296,16 +307,20 @@ public class SteamClient {
     private async SteamResponse SendAsync(string method, string path,
                                           string body, string contentType) {
         try {
-            using (HttpClient http = new HttpClient(this.host, this.port)) {
-                if (!this.plainHttp) { http.UseTls(); }
-                http.SetTimeout(this.timeoutMs);
-                http.SetCallPolicy(this.callPolicy);
+            using (SdkHttpLease lease = this.httpPool.Acquire(this.host, this.port, !this.plainHttp,
+                this.timeoutMs, this.callPolicy)) {
+                HttpClient http = lease.Client;
                 if (contentType.Length > 0) {
                     http.SetHeader("Content-Type", contentType);
                 }
+                int sc = 0;
+                string rb = "";
                 using (HttpResponse parsed = await http.SendAsync(method, path, body)) {
-                    return SteamResponse.Parse(parsed.statusCode, parsed.body);
+                    sc = parsed.statusCode;
+                    rb = parsed.body;
                 }
+                lease.MarkHealthy();
+                return SteamResponse.Parse(sc, rb);
             }
         } catch (SteamException e) {
             throw e;

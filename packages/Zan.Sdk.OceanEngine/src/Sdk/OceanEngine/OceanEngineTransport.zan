@@ -5,11 +5,12 @@ using System.Net.Http;
 using System.Net.Http.Client;
 using System.Net.Tls;
 using System.Text;
+using Sdk.Core.Http;
 
 namespace Sdk.OceanEngine;
 
-// 巨量引擎各平台共享的 HTTP/HTTPS 传输、令牌与限流退避层。
-public class OceanEngineTransport {
+// 巨量引擎各平台共享的 HTTP/HTTPS 连接池传输、令牌与限流退避层。
+public class OceanEngineTransport : IDisposable {
     private string serverHost;
     private int serverPort;
     private bool useTls;
@@ -20,9 +21,10 @@ public class OceanEngineTransport {
     private string appAccessToken;
     private ExternalCallPolicy callPolicy;
     private List<string>? tlsPins;
-    private CertPolicyFn? certPolicy;
+    private CertPolicyFn certPolicy;
     private string clientCertificateFile;
     private string clientPrivateKeyFile;
+    private SdkHttpPool httpPool;
 
     public OceanEngineTransport() {
         this.serverHost = "";
@@ -38,6 +40,11 @@ public class OceanEngineTransport {
         this.certPolicy = null;
         this.clientCertificateFile = "";
         this.clientPrivateKeyFile = "";
+        this.httpPool = new SdkHttpPool();
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
     }
 
     public string AccessToken { get { return this.accessToken; } }
@@ -84,12 +91,14 @@ public class OceanEngineTransport {
         this.serverHost = host;
         this.serverPort = port;
         this.useTls = useTls;
+        this.httpPool.Invalidate();
     }
 
     public void Timeout(int ms) {
         if (ms > 0) {
             this.timeoutMs = ms;
             this.timeoutCustomized = true;
+            this.httpPool.Invalidate();
         }
     }
 
@@ -100,28 +109,33 @@ public class OceanEngineTransport {
     public void WithCallPolicy(ExternalCallPolicy policy) {
         if (policy == null) {
             this.callPolicy = ExternalCallPolicy.Default();
+            this.httpPool.Invalidate();
             return;
         }
         if (policy.MaxRedirects() > 0 || policy.RetryAttempts() != 0) {
             throw new ArgumentException("巨量引擎请求不允许重定向或传输层自动重试");
         }
         this.callPolicy = policy;
+        this.httpPool.Invalidate();
     }
 
     public void PinPublicKey(string spkiSha256Base64) {
         if (spkiSha256Base64 != null && spkiSha256Base64.Length > 0) {
             if (this.tlsPins == null) { this.tlsPins = new List<string>(); }
             this.tlsPins.Add(spkiSha256Base64);
+            this.httpPool.Invalidate();
         }
     }
 
     public void SetCertPolicy(CertPolicyFn fn) {
         this.certPolicy = fn;
+        this.httpPool.Invalidate();
     }
 
     public void SetClientCertificate(string certFile, string keyFile) {
         this.clientCertificateFile = certFile == null ? "" : certFile;
         this.clientPrivateKeyFile = keyFile == null ? "" : keyFile;
+        this.httpPool.Invalidate();
     }
 
     public async OceanEngineResponse GetAsync(OceanEngineGateway gateway, string path, JsonValue? query,
@@ -241,27 +255,16 @@ public class OceanEngineTransport {
         string responseBody = "";
         string requestId = "";
         try {
-            using (HttpClient http = new HttpClient(host, this.serverPort)) {
-                if (this.useTls) {
-                    http.UseTls();
-                    if (this.tlsPins != null) {
-                        for (int pi = 0; pi < this.tlsPins.Count; pi = pi + 1) {
-                            http.PinPublicKey(this.tlsPins[pi]);
-                        }
-                    }
-                    if (this.certPolicy != null) { http.SetCertPolicy((CertPolicyFn)this.certPolicy); }
-                    if (this.clientCertificateFile.Length > 0 && this.clientPrivateKeyFile.Length > 0) {
-                        http.SetClientCertificate(this.clientCertificateFile, this.clientPrivateKeyFile);
-                    }
-                }
-                http.SetTimeout(this.timeoutMs);
-                ExternalCallPolicy effectivePolicy = this.timeoutCustomized
-                    ? OceanEngineTransport.ClonePolicyWithTimeout(this.callPolicy, this.timeoutMs)
-                    : this.callPolicy;
-                http.SetCallPolicy(effectivePolicy);
-                if (http.CallPolicy().MaxRedirects() > 0) {
-                    throw new ArgumentException("巨量引擎请求不允许重定向");
-                }
+            ExternalCallPolicy effectivePolicy = this.timeoutCustomized
+                ? SdkHttpPolicy.CloneWithTimeout(this.callPolicy, this.timeoutMs)
+                : this.callPolicy;
+            if (effectivePolicy.MaxRedirects() > 0) {
+                throw new ArgumentException("巨量引擎请求不允许重定向");
+            }
+            using (SdkHttpLease lease = this.httpPool.Acquire(host, this.serverPort, this.useTls,
+                this.timeoutMs, effectivePolicy, this.tlsPins, this.certPolicy,
+                this.clientCertificateFile, this.clientPrivateKeyFile)) {
+                HttpClient http = lease.Client;
                 if (contentType.Length > 0) { http.SetHeader("Content-Type", contentType); }
                 if (authHeader.Length > 0) { http.SetHeader(authHeader, token); }
                 HttpResponse received;
@@ -278,6 +281,7 @@ public class OceanEngineTransport {
                     string headerId = response.GetHeader("X-Request-Id");
                     if (headerId.Length > 0) { requestId = headerId; }
                 }
+                lease.MarkHealthy();
             }
         } catch (ArgumentException e) {
             throw e;
@@ -286,26 +290,5 @@ public class OceanEngineTransport {
             throw new OceanEngineException("client.networkError", "巨量引擎请求未完成", 0, "");
         }
         return OceanEngineResponse.Parse(status, responseBody, requestId, directArray);
-    }
-
-    private static ExternalCallPolicy ClonePolicyWithTimeout(ExternalCallPolicy src, int totalMs) {
-        ExternalCallPolicy dst = ExternalCallPolicy.Default()
-            .ConnectTimeout(src.ConnectTimeoutMs())
-            .WriteTimeout(src.WriteTimeoutMs())
-            .ReadTimeout(src.ReadTimeoutMs())
-            .IdleTimeout(src.IdleTimeoutMs())
-            .TotalTimeout(totalMs)
-            .RequestLimit(src.MaxRequestBytes())
-            .ResponseLimit(src.MaxResponseBytes())
-            .ErrorLimit(src.MaxErrorBytes())
-            .StreamLimit(src.MaxStreamBytes())
-            .Redirects(src.MaxRedirects())
-            .RetryAttempts(src.RetryAttempts())
-            .RetryBackoff(src.RetryBackoffMs());
-        if (src.AllowsHttp() && src.AllowsLoopback()) { dst.AllowLocalHttp(); }
-        else if (src.AllowsLoopback()) { dst.AllowLoopback(); }
-        if (src.AllowsPrivate()) { dst.AllowPrivate(); }
-        if (src.IsIdempotent()) { dst.Idempotent(src.IdempotencyKey()); }
-        return dst;
     }
 }
