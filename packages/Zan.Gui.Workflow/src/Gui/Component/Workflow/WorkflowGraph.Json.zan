@@ -61,6 +61,7 @@ public partial class WorkflowGraph {
             w.WriteProperty("width", g.Width);
             w.WriteProperty("height", g.Height);
             if (g.Color != null && g.Color != "") { w.WriteProperty("color", g.Color); }
+            if (g.Collapsed) { w.WriteProperty("collapsed", true); }
             w.WriteEndObject();
         }
         w.WriteEndArray();
@@ -181,14 +182,17 @@ public partial class WorkflowGraph {
                 if (gv == null || !gv.IsObject()) { continue; }
                 string gid = gv.Str("id", "");
                 if (gid == "") { gid = g.NextId("group"); }
+                double gw = gv.Double("width", gv.Double("w", 320.0));
+                double gh = gv.Double("height", gv.Double("h", 220.0));
                 WorkflowGroup grp = new WorkflowGroup(
                     gid,
                     gv.Str("title", ""),
                     gv.Double("x", 0.0),
                     gv.Double("y", 0.0),
-                    gv.Double("width", 320.0),
-                    gv.Double("height", 220.0));
+                    gw,
+                    gh);
                 grp.Color = gv.Str("color", "");
+                grp.Collapsed = gv.Bool("collapsed", false);
                 g.Groups.Add(grp);
             }
         }
@@ -198,20 +202,26 @@ public partial class WorkflowGraph {
     private static WorkflowNode ReadNodeJson(JsonValue nv, WorkflowGraph g) {
         string nid = nv.Str("id", "");
         if (nid == "") { nid = g.NextId("node"); }
+        string kind = nv.Str("kind", "");
+        if (kind == "") { kind = nv.Str("type", "custom"); }
         WorkflowNode node = new WorkflowNode(
             nid,
-            nv.Str("kind", "custom"),
+            kind,
             nv.Str("category", "action"),
             nv.Str("title", nid),
             nv.Double("x", 0.0),
             nv.Double("y", 0.0));
         node.Subtitle = nv.Str("subtitle", "");
-        double w = nv.Double("width", WorkflowNode.DefaultWidth);
+        double w = nv.Double("width", nv.Double("w", WorkflowNode.DefaultWidth));
         node.Width = w >= 140.0 ? w : WorkflowNode.DefaultWidth;
         node.Collapsed = nv.Bool("collapsed", false);
         node.Status = nv.Str("status", "idle");
         node.Progress = nv.Int("progress", 0);
-        node.Preview = nv.Str("preview", "");
+        JsonValue prevVal = nv.Get("preview");
+        if (prevVal != null) {
+            if (prevVal.IsObject()) { node.Preview = prevVal.Str("value", ""); }
+            else { node.Preview = prevVal.AsString(""); }
+        }
         WorkflowGraph.ReadPortsJson(nv.Get("inputs"), node.Inputs);
         WorkflowGraph.ReadPortsJson(nv.Get("outputs"), node.Outputs);
 
@@ -241,5 +251,77 @@ public partial class WorkflowGraph {
             bool pmulti = pv.Bool("multiple", false);
             dest.Add(new WorkflowPort(pid, plabel, ptype, pmulti));
         }
+    }
+
+    // 提取选中节点及内部连线为跨端剪贴板片段 JSON（与 AdminUI Ctrl+C/V 1:1 互通）。
+    public string ExtractFragmentJson(List<string> nodeIds) {
+        if (nodeIds == null || nodeIds.Count == 0) { return ""; }
+        Dict<string, bool> set = new Dict<string, bool>();
+        for (int i = 0; i < nodeIds.Count; i = i + 1) { set[nodeIds[i]] = true; }
+        StringBuilder sb = new StringBuilder();
+        JsonWriter w = new JsonWriter(sb);
+        w.WriteStartObject();
+        w.WriteProperty("kind", "zan-workflow-fragment");
+        w.WriteProperty("version", 1);
+        w.WritePropertyName("nodes");
+        w.WriteStartArray();
+        for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+            if (set.ContainsKey(this.Nodes[i].Id)) {
+                WorkflowGraph.WriteNodeJson(w, this.Nodes[i]);
+            }
+        }
+        w.WriteEndArray();
+        w.WritePropertyName("edges");
+        w.WriteStartArray();
+        for (int i = 0; i < this.Edges.Count; i = i + 1) {
+            WorkflowEdge e = this.Edges[i];
+            if (set.ContainsKey(e.FromNode) && set.ContainsKey(e.ToNode)) {
+                w.WriteStartObject();
+                w.WriteProperty("id", e.Id);
+                w.WriteProperty("fromNode", e.FromNode);
+                w.WriteProperty("fromPort", e.FromPort);
+                w.WriteProperty("toNode", e.ToNode);
+                w.WriteProperty("toPort", e.ToPort);
+                w.WriteProperty("dataType", WorkflowPort.NormalizeDataType(e.DataType));
+                if (e.Label != null && e.Label != "") { w.WriteProperty("label", e.Label); }
+                w.WriteEndObject();
+            }
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        return sb.ToString();
+    }
+
+    // 粘贴跨端剪贴板片段（自动重映射节点/连线 ID 并偏移落位），返回新增节点 ID 列表。
+    public List<string> PasteFragmentJson(string json, double offsetX, double offsetY, int gridSnap) {
+        List<string> createdIds = new List<string>();
+        if (json == null || json.Trim() == "") { return createdIds; }
+        WorkflowGraph frag = WorkflowGraph.FromJson(json);
+        if (frag.Nodes.Count == 0) { return createdIds; }
+
+        Dict<string, string> idMap = new Dict<string, string>();
+        for (int i = 0; i < frag.Nodes.Count; i = i + 1) {
+            WorkflowNode n = frag.Nodes[i].Clone();
+            string oldId = n.Id;
+            string newId = this.NextId("node");
+            idMap[oldId] = newId;
+            n.Id = newId;
+            n.X = WorkflowViewport.Snap(n.X + offsetX, gridSnap);
+            n.Y = WorkflowViewport.Snap(n.Y + offsetY, gridSnap);
+            n.Status = "idle";
+            n.Progress = 0;
+            this.Nodes.Add(n);
+            createdIds.Add(newId);
+        }
+        for (int i = 0; i < frag.Edges.Count; i = i + 1) {
+            WorkflowEdge e = frag.Edges[i];
+            if (idMap.ContainsKey(e.FromNode) && idMap.ContainsKey(e.ToNode)) {
+                string err = "";
+                WorkflowEdge added = this.AddEdgeSafe(
+                    idMap[e.FromNode], e.FromPort, idMap[e.ToNode], e.ToPort, out err);
+                if (added != null && e.Label != "") { added.Label = e.Label; }
+            }
+        }
+        return createdIds;
     }
 }

@@ -1,0 +1,123 @@
+using System;
+using System.Collections.Generic;
+using Zan.Workflow;
+
+// 纯无头 Zan.Workflow 执行引擎回归（零 GUI 依赖，服务端与桌面共用）：
+// 1. 拓扑调度与端口数据透传；
+// 2. 确定性节点缓存断点续跑（改下游参数时，上游节点命中缓存跳过不重跑）；
+// 3. 修改上游参数自动穿透失效下游缓存；
+// 4. 上游失败时自动隔离并跳过下游节点；
+// 5. WorkflowRunEvent.ToSseFrame() 标准 SSE 帧格式校验。
+class CountingRunner : IWorkflowNodeRunner {
+    public int Calls;
+    public bool FailOnFlag;
+
+    public CountingRunner() {
+        this.Calls = 0;
+        this.FailOnFlag = false;
+    }
+
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        this.Calls = this.Calls + 1;
+        if (this.FailOnFlag && ctx.GetParam("fail", "") == "1") {
+            return WorkflowNodeResult.Fail("boom");
+        }
+        string input = ctx.GetInput("in", "");
+        string tag = ctx.GetParam("tag", "v1");
+        string val = (input != "" ? (input + "->") : "") + ctx.NodeId + ":" + tag;
+        WorkflowNodeResult r = WorkflowNodeResult.Success(val);
+        r.DurationMs = 7;
+        r.SetOutput("out", val);
+        return r;
+    }
+}
+
+class Program {
+    static int fails;
+
+    static void True(string what, bool ok) {
+        if (ok) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what);
+    }
+
+    static void EqInt(string what, int got, int want) {
+        if (got == want) { return; }
+        fails = fails + 1;
+        Console.WriteLine("FAIL " + what + ": got " + Convert.ToString(got) + " want " + Convert.ToString(want));
+    }
+
+    static string BuildGraphJson(string tag1, string tag2, string tag3, string fail2) {
+        return "{\"version\":1,\"name\":\"HeadlessTest\",\"nodes\":["
+            + "{\"id\":\"n1\",\"type\":\"step\",\"category\":\"trigger\",\"title\":\"N1\",\"outputs\":[{\"id\":\"out\",\"dataType\":\"text\"}],\"params\":{\"tag\":\"" + tag1 + "\"}},"
+            + "{\"id\":\"n2\",\"type\":\"step\",\"category\":\"ai\",\"title\":\"N2\",\"inputs\":[{\"id\":\"in\",\"dataType\":\"text\"}],\"outputs\":[{\"id\":\"out\",\"dataType\":\"text\"}],\"params\":{\"tag\":\"" + tag2 + "\",\"fail\":\"" + fail2 + "\"}},"
+            + "{\"id\":\"n3\",\"type\":\"step\",\"category\":\"action\",\"title\":\"N3\",\"inputs\":[{\"id\":\"in\",\"dataType\":\"text\"}],\"outputs\":[{\"id\":\"out\",\"dataType\":\"text\"}],\"params\":{\"tag\":\"" + tag3 + "\"}}"
+            + "],\"edges\":["
+            + "{\"id\":\"e1\",\"fromNode\":\"n1\",\"fromPort\":\"out\",\"toNode\":\"n2\",\"toPort\":\"in\"},"
+            + "{\"id\":\"e2\",\"fromNode\":\"n2\",\"fromPort\":\"out\",\"toNode\":\"n3\",\"toPort\":\"in\"}"
+            + "]}";
+    }
+
+    static void Main() {
+        fails = 0;
+
+        CountingRunner stepRunner = new CountingRunner();
+        stepRunner.FailOnFlag = true;
+
+        WorkflowRunner engine = new WorkflowRunner();
+        engine.RegisterRunner("step", stepRunner);
+
+        // 第 1 次运行：全量执行 3 个节点
+        List<WorkflowRunEvent> ev1 = engine.RunJson(BuildGraphJson("a", "b", "c", "0"), null);
+        EqInt("run1 calls", stepRunner.Calls, 3);
+        EqInt("cache entries after run1", engine.Cache().Count(), 3);
+
+        // 验证 SSE 帧格式
+        bool sawN3Preview = false;
+        for (int i = 0; i < ev1.Count; i = i + 1) {
+            if (ev1[i].NodeId == "n3" && ev1[i].EventType == "node_done") {
+                True("data propagated n1->n2->n3", ev1[i].Preview == "n1:a->n2:b->n3:c");
+                string sse = ev1[i].ToSseFrame();
+                True("sse starts with event:", sse.StartsWith("event: node_done\ndata: {"));
+                sawN3Preview = true;
+            }
+        }
+        True("saw n3 done event", sawN3Preview);
+
+        // 第 2 次运行：只改 n3 的参数，n1/n2 必须命中缓存跳过（Calls 仅 +1）
+        List<WorkflowRunEvent> ev2 = engine.RunJson(BuildGraphJson("a", "b", "c2", "0"), null);
+        EqInt("run2 calls only recomputed n3", stepRunner.Calls, 4);
+        int cachedHits = 0;
+        for (int i = 0; i < ev2.Count; i = i + 1) {
+            if (ev2[i].EventType == "node_cached" && ev2[i].CacheHit) {
+                cachedHits = cachedHits + 1;
+            }
+            if (ev2[i].NodeId == "n3" && ev2[i].EventType == "node_done") {
+                True("n3 received cached upstream output", ev2[i].Preview == "n1:a->n2:b->n3:c2");
+            }
+        }
+        EqInt("run2 upstream cache hits", cachedHits, 2);
+
+        // 第 3 次运行：改 n1 参数，下游 n2/n3 缓存全部穿透失效（Calls +3）
+        engine.RunJson(BuildGraphJson("a2", "b", "c2", "0"), null);
+        EqInt("run3 upstream change invalidates chain", stepRunner.Calls, 7);
+
+        // 第 4 次运行：n2 失败，StopOnError=false 时 n3 被上游失败隔离跳过，不执行 n3
+        engine.StopOnError = false;
+        int beforeErr = stepRunner.Calls;
+        List<WorkflowRunEvent> ev4 = engine.RunJson(BuildGraphJson("a2", "b", "c2", "1"), null);
+        // n1 命中缓存，n2 执行并失败（+1），n3 被跳过（+0）
+        EqInt("run4 only n2 attempted on fail", stepRunner.Calls - beforeErr, 1);
+        int errEvents = 0;
+        for (int i = 0; i < ev4.Count; i = i + 1) {
+            if (ev4[i].EventType == "node_error") { errEvents = errEvents + 1; }
+        }
+        EqInt("run4 node_error count (n2 + skipped n3)", errEvents, 2);
+
+        if (fails == 0) {
+            Console.WriteLine("PASS workflow_runtime_test");
+        } else {
+            Console.WriteLine("FAILS=" + Convert.ToString(fails));
+        }
+    }
+}

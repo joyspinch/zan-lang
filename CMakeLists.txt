@@ -6930,6 +6930,20 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
   set_tests_properties(conformance_gui_workflow_canvas PROPERTIES
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
 
+  # 纯无头 Zan.Workflow 执行引擎回归（零 GUI 依赖：拓扑调度、确定性哈希缓存断点续跑、
+  # 上游失败隔离与标准 SSE 帧序列化）。
+  add_test(NAME conformance_workflow_runtime
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${_conformance_compiler}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/workflow_runtime_test.zan
+      "-DZANC_ARGS=--auto-stdlib;-g;--strict-runtime;--check-leaks;--arc-guard"
+      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/workflow_runtime.out
+      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_workflow_runtime${_exe_ext}
+      -DWORKDIR=${CMAKE_SOURCE_DIR}
+      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+  set_tests_properties(conformance_workflow_runtime PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
+
   # calendar 坐标系回归（此前"整类零实现"：10 个官方 calendar 示例在
   # 注册表里挂着但渲染全空）。覆盖分发（option.calendar[] -> kind
   # "calendar"）、range 归一化（整年/整月/单日/数组）、orient/cellSize/

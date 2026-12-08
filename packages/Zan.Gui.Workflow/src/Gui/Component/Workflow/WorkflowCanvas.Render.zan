@@ -5,8 +5,8 @@ using Gui.Graphics.Vector;
 
 namespace Gui.Component.Workflow;
 
-// WorkflowCanvas 矢量渲染层：自适应点阵网格、泳道分组、抗锯齿三次贝塞尔连线、
-// 皮肤令牌驱动节点卡片、端口高亮、框选矩形、小地图与 HUD 状态条。
+// WorkflowCanvas 矢量渲染层：自适应低开销点阵网格、可折叠分组框、视口裁剪 + Path2D 缓存的
+// 抗锯齿三次贝塞尔连线、边标签、智能对齐参考线、Alt 划断刀痕、LOD 语义缩放、不兼容端口气泡与小地图。
 public partial class WorkflowCanvas {
     public override void OnPaint(App app) {
         if (app == null || app.canvas == null || this.bw <= 0 || this.bh <= 0) { return; }
@@ -26,12 +26,19 @@ public partial class WorkflowCanvas {
             this.PaintDotGrid(c, gridCol);
         }
         if (this.graph != null) {
-            this.PaintGroups(app, c);
+            this.PaintGroups(app, c, primaryCol);
             this.PaintEdges(app, c, primaryCol);
             this.PaintDraftWire(c);
+            this.PaintAlignmentGuides(c, primaryCol);
+            if (this.dragMode == 6) {
+                this.PaintScissorBlade(c);
+            }
             this.PaintNodes(app, c, primaryCol);
             if (this.dragMode == 4) {
                 this.PaintMarquee(c, primaryCol);
+            }
+            if (this.dragMode == 3 && this.wireWarnText != null && this.wireWarnText != "") {
+                this.PaintWireWarning(c);
             }
             if (this.ShowMinimap && this.bw >= 240 && this.bh >= 180) {
                 this.PaintMinimap(app, c, primaryCol);
@@ -47,13 +54,14 @@ public partial class WorkflowCanvas {
         c.PopClipRect();
     }
 
+    // 自适应降采样点阵网格：缩小时倍增步长，确保任意分辨率下绘制调用保持低开销。
     private void PaintDotGrid(Canvas c, int dotCol) {
         WorkflowViewport vp = this.graph != null && this.graph.Viewport != null
             ? this.graph.Viewport : new WorkflowViewport();
         double baseStep = this.GridSize > 4 ? (double)this.GridSize : 20.0;
         double step = baseStep * vp.Zoom;
-        while (step < 14.0) { step = step * 2.0; }
-        while (step > 48.0) { step = step * 0.5; }
+        while (step < 18.0) { step = step * 2.0; }
+        while (step > 52.0) { step = step * 0.5; }
         double ox = vp.X % step;
         double oy = vp.Y % step;
         if (ox < 0.0) { ox = ox + step; }
@@ -68,7 +76,7 @@ public partial class WorkflowCanvas {
         }
     }
 
-    private void PaintGroups(App app, Canvas c) {
+    private void PaintGroups(App app, Canvas c, int primaryCol) {
         StyleBox gs = Style.Part(app, "workflow", "group", "", this.Class, "", Style.SNormal());
         int fill = gs.BgOr(unchecked((int)0x18285EC7));
         int border = gs.BorderOr(unchecked((int)0x55285EC7));
@@ -79,55 +87,166 @@ public partial class WorkflowCanvas {
             int sx = this.bx + (int)Math.Round(vp.WorldToScreenX(g.X));
             int sy = this.by + (int)Math.Round(vp.WorldToScreenY(g.Y));
             int sw = (int)Math.Round(g.Width * vp.Zoom);
-            int sh = (int)Math.Round(g.Height * vp.Zoom);
+            int sh = (int)Math.Round(g.EffectiveHeight() * vp.Zoom);
             if (sx + sw < this.bx || sx > this.bx + this.bw
                 || sy + sh < this.by || sy > this.by + this.bh) { continue; }
             int rad = (int)Math.Round(12.0 * vp.Zoom);
             if (rad < 4) { rad = 4; }
-            c.SurfaceRoundRect(sx, sy, sw, sh, rad, fill, border, 1);
-            if (g.Title != null && g.Title != "" && vp.Zoom >= 0.45) {
+            bool sel = g.Id == this.selectedGroupId;
+            c.SurfaceRoundRect(sx, sy, sw, sh, rad, fill, sel ? primaryCol : border, sel ? 2 : 1);
+            if (g.Title != null && g.Title != "" && vp.Zoom >= 0.35) {
                 int fz = (int)Math.Round(12.0 * vp.Zoom);
                 if (fz < 9) { fz = 9; }
-                c.DrawTextBold(sx + 10, sy + 8, g.Title, titleCol, fz);
+                string prefix = g.Collapsed ? "> " : "v ";
+                c.DrawTextBold(sx + 10, sy + 8, prefix + g.Title, titleCol, fz);
+            }
+            if (!g.Collapsed && !this.ReadOnly && vp.Zoom >= 0.5) {
+                // 右下角分组缩放把手
+                int hs = 8;
+                c.FillRect(sx + sw - hs - 3, sy + sh - 5, hs, 2, ColorMath.WithAlpha(primaryCol, 150));
+                c.FillRect(sx + sw - 5, sy + sh - hs - 3, 2, hs, ColorMath.WithAlpha(primaryCol, 150));
             }
         }
     }
 
-    private void PaintEdges(App app, Canvas c, int primaryCol) {
-        StyleBox es = Style.Part(app, "workflow", "edge", "", this.Class, "", Style.SNormal());
-        int fallbackCol = es.FgOr(unchecked((int)0xFF94A3B8));
+    private void EnsureEdgePathCache() {
         WorkflowViewport vp = this.graph.Viewport;
+        bool stale = this.edgeCacheBuiltVersion != this.edgeCacheVersion
+            || this.edgeCacheZoom != vp.Zoom
+            || this.edgeCachePanX != vp.X
+            || this.edgeCachePanY != vp.Y
+            || this.edgeCacheBx != this.bx
+            || this.edgeCacheBy != this.by;
+        if (!stale) { return; }
+
+        this.cachedEdgePaths.Clear();
         for (int i = 0; i < this.graph.Edges.Count; i = i + 1) {
             WorkflowEdge e = this.graph.Edges[i];
             WorkflowNode src = this.graph.FindNode(e.FromNode);
             WorkflowNode dst = this.graph.FindNode(e.ToNode);
             if (src == null || dst == null) { continue; }
-            int outIdx = src.OutputIndexOf(e.FromPort);
-            int inIdx = dst.InputIndexOf(e.ToPort);
             double x0 = (double)this.bx + vp.WorldToScreenX(src.PortAnchorX(true));
-            double y0 = (double)this.by + vp.WorldToScreenY(src.PortAnchorY(true, outIdx));
+            double y0 = (double)this.by + vp.WorldToScreenY(src.PortAnchorY(true, src.OutputIndexOf(e.FromPort)));
             double x1 = (double)this.bx + vp.WorldToScreenX(dst.PortAnchorX(false));
-            double y1 = (double)this.by + vp.WorldToScreenY(dst.PortAnchorY(false, inIdx));
+            double y1 = (double)this.by + vp.WorldToScreenY(dst.PortAnchorY(false, dst.InputIndexOf(e.ToPort)));
+            this.cachedEdgePaths[e.Id] = WorkflowCanvas.BuildCubicEdgePath(x0, y0, x1, y1, vp.Zoom);
+        }
+        this.edgeCacheBuiltVersion = this.edgeCacheVersion;
+        this.edgeCacheZoom = vp.Zoom;
+        this.edgeCachePanX = vp.X;
+        this.edgeCachePanY = vp.Y;
+        this.edgeCacheBx = this.bx;
+        this.edgeCacheBy = this.by;
+    }
+
+    private void PaintEdges(App app, Canvas c, int primaryCol) {
+        StyleBox es = Style.Part(app, "workflow", "edge", "", this.Class, "", Style.SNormal());
+        int fallbackCol = es.FgOr(unchecked((int)0xFF94A3B8));
+        StyleBox ms = Style.Part(app, "workflow", "minimap", "", this.Class, "", Style.SNormal());
+        int lblBg = ms.BgOr(unchecked((int)0xF0FFFFFF));
+        int lblFg = ms.FgOr(unchecked((int)0xFF334155));
+
+        this.EnsureEdgePathCache();
+        WorkflowViewport vp = this.graph.Viewport;
+        bool lod = this.IsLodOverview();
+
+        for (int i = 0; i < this.graph.Edges.Count; i = i + 1) {
+            WorkflowEdge e = this.graph.Edges[i];
+            WorkflowNode src = this.graph.FindNode(e.FromNode);
+            WorkflowNode dst = this.graph.FindNode(e.ToNode);
+            if (src == null || dst == null) { continue; }
+
+            double x0 = (double)this.bx + vp.WorldToScreenX(src.PortAnchorX(true));
+            double y0 = (double)this.by + vp.WorldToScreenY(src.PortAnchorY(true, src.OutputIndexOf(e.FromPort)));
+            double x1 = (double)this.bx + vp.WorldToScreenX(dst.PortAnchorX(false));
+            double y1 = (double)this.by + vp.WorldToScreenY(dst.PortAnchorY(false, dst.InputIndexOf(e.ToPort)));
+
+            // 视口 AABB 裁剪：完全在屏幕外的连线跳过光栅化。
+            double minEx = (x0 < x1 ? x0 : x1) - 120.0;
+            double maxEx = (x0 > x1 ? x0 : x1) + 120.0;
+            double minEy = (y0 < y1 ? y0 : y1) - 40.0;
+            double maxEy = (y0 > y1 ? y0 : y1) + 40.0;
+            if (maxEx < (double)this.bx || minEx > (double)(this.bx + this.bw)
+                || maxEy < (double)this.by || minEy > (double)(this.by + this.bh)) { continue; }
 
             bool isSel = e.Id == this.selectedEdgeId;
+            bool isSplice = e.Id == this.spliceEdgeId;
             bool isHov = e.Id == this.hoveredEdgeId;
             int col = e.DataType != "any" ? WorkflowPort.PortColor(e.DataType) : fallbackCol;
-            if (isSel) { col = primaryCol; }
-            double width = (isSel ? 3.2 : (isHov ? 2.8 : 2.1)) * vp.Zoom;
-            if (width < 1.4) { width = 1.4; }
+            if (isSel || isSplice) { col = primaryCol; }
+            double width = ((isSel || isSplice) ? 3.4 : (isHov ? 2.8 : 2.1)) * vp.Zoom;
+            if (width < 1.3) { width = 1.3; }
 
-            Path2D p = WorkflowCanvas.BuildCubicEdgePath(x0, y0, x1, y1, vp.Zoom);
-            if (isSel) {
+            Path2D p = this.cachedEdgePaths.ContainsKey(e.Id)
+                ? this.cachedEdgePaths[e.Id]
+                : WorkflowCanvas.BuildCubicEdgePath(x0, y0, x1, y1, vp.Zoom);
+
+            if (isSel || isSplice) {
                 c.StrokePath(p, new StrokeStyle(width + 4.0, LineCap.Round, LineJoin.Round),
-                    ColorMath.WithAlpha(primaryCol, 55));
+                    ColorMath.WithAlpha(primaryCol, 60));
             }
             StrokeStyle stroke = new StrokeStyle(width, LineCap.Round, LineJoin.Round);
-            if (e.Animated) {
+            if (e.Animated || isSplice) {
                 double[] dash = new double[] { 8.0 * vp.Zoom, 5.0 * vp.Zoom };
                 stroke = stroke.WithDash(dash, (double)(this.animPhase % 26));
             }
             c.StrokePath(p, stroke, col);
+
+            if (!lod && e.Label != null && e.Label != "") {
+                int mx = (int)Math.Round((x0 + x1) * 0.5);
+                int my = (int)Math.Round((y0 + y1) * 0.5);
+                int fz = 10;
+                int tw = Canvas.MeasureText(e.Label, fz);
+                int pw = tw + 12;
+                int ph = 18;
+                c.SurfaceRoundRect(mx - pw / 2, my - ph / 2, pw, ph, 9, lblBg, col, 1);
+                c.DrawText(mx - tw / 2, Canvas.CenterTextY(my - ph / 2, ph, fz), e.Label, lblFg, fz);
+            }
         }
+    }
+
+    private void PaintAlignmentGuides(Canvas c, int primaryCol) {
+        if (this.activeGuides == null || this.activeGuides.Count == 0 || this.graph == null) { return; }
+        WorkflowViewport vp = this.graph.Viewport;
+        double[] dash = new double[] { 4.0, 3.0 };
+        StrokeStyle st = new StrokeStyle(1.1, LineCap.Butt, LineJoin.Miter).WithDash(dash, 0.0);
+        int col = ColorMath.WithAlpha(primaryCol, 220);
+        for (int i = 0; i < this.activeGuides.Count; i = i + 1) {
+            WorkflowGuide g = this.activeGuides[i];
+            if (g.Axis == WorkflowGuide.AxisX) {
+                double sx = (double)this.bx + vp.WorldToScreenX(g.Coord);
+                double sy0 = (double)this.by + vp.WorldToScreenY(g.From);
+                double sy1 = (double)this.by + vp.WorldToScreenY(g.To);
+                c.DrawLineF(sx, sy0, sx, sy1, st, col);
+            } else {
+                double sy = (double)this.by + vp.WorldToScreenY(g.Coord);
+                double sx0 = (double)this.bx + vp.WorldToScreenX(g.From);
+                double sx1 = (double)this.bx + vp.WorldToScreenX(g.To);
+                c.DrawLineF(sx0, sy, sx1, sy, st, col);
+            }
+        }
+    }
+
+    private void PaintScissorBlade(Canvas c) {
+        WorkflowViewport vp = this.graph.Viewport;
+        double x0 = (double)this.bx + vp.WorldToScreenX(this.scissorX0);
+        double y0 = (double)this.by + vp.WorldToScreenY(this.scissorY0);
+        double x1 = (double)this.bx + vp.WorldToScreenX(this.scissorX1);
+        double y1 = (double)this.by + vp.WorldToScreenY(this.scissorY1);
+        double[] dash = new double[] { 6.0, 4.0 };
+        StrokeStyle st = new StrokeStyle(2.2, LineCap.Round, LineJoin.Round).WithDash(dash, 0.0);
+        c.DrawLineF(x0, y0, x1, y1, st, unchecked((int)0xFFEF4444));
+    }
+
+    private void PaintWireWarning(Canvas c) {
+        int fz = 11;
+        int tw = Canvas.MeasureText(this.wireWarnText, fz);
+        int pw = tw + 14;
+        int ph = 22;
+        int px = this.bx + (int)Math.Round(this.wireWarnScreenX) + 12;
+        int py = this.by + (int)Math.Round(this.wireWarnScreenY) - 12;
+        c.FillRoundRect(px, py, pw, ph, 6, unchecked((int)0xFFDC2626));
+        c.DrawText(px + 7, Canvas.CenterTextY(py, ph, fz), this.wireWarnText, unchecked((int)0xFFFFFFFF), fz);
     }
 
     private void PaintDraftWire(Canvas c) {
@@ -154,6 +273,7 @@ public partial class WorkflowCanvas {
         int subCol = ColorMath.WithAlpha(titleCol, 160);
         int headerTint = ColorMath.WithAlpha(cardBorder, 48);
         WorkflowViewport vp = this.graph.Viewport;
+        bool lod = this.IsLodOverview();
 
         for (int i = 0; i < this.graph.Nodes.Count; i = i + 1) {
             WorkflowNode n = this.graph.Nodes[i];
@@ -169,39 +289,44 @@ public partial class WorkflowCanvas {
             int rad = (int)Math.Round(10.0 * vp.Zoom);
             if (rad < 4) { rad = 4; }
 
-            // 轻投影 + 卡片主体
-            c.ShadowRoundRect(sx, sy + 2, sw, sh, rad, 8, unchecked((int)0x18000000));
+            if (!lod) {
+                c.ShadowRoundRect(sx, sy + 2, sw, sh, rad, 8, unchecked((int)0x18000000));
+            }
             int bCol = selected ? primaryCol : (hovered ? ColorMath.LerpColor(cardBorder, primaryCol, 450) : cardBorder);
             int bThick = selected ? 2 : 1;
             c.SurfaceRoundRect(sx, sy, sw, sh, rad, cardBg, bCol, bThick);
 
-            // 顶部语义分类色条
             int catCol = WorkflowPort.CategoryColor(n.Category);
-            int barH = (int)Math.Round(3.5 * vp.Zoom);
+            int barH = lod ? 5 : (int)Math.Round(3.5 * vp.Zoom);
             if (barH < 2) { barH = 2; }
             c.FillRoundRect(sx + 1, sy + 1, sw - 2, barH + 1, rad, catCol);
 
-            // 标题栏分隔线
+            // LOD 语义缩放（zoom < 45%）：隐藏端口细节，只保留高对比色条与居中粗体标题。
+            if (lod) {
+                int lodFz = 10;
+                c.PushClipRect(sx + 4, sy + barH + 2, sw - 8, sh - barH - 4);
+                c.DrawTextBold(sx + 6, Canvas.CenterTextY(sy + barH, sh - barH, lodFz), n.Title, titleCol, lodFz);
+                c.PopClipRect();
+                continue;
+            }
+
             int hdrH = (int)Math.Round(WorkflowNode.HeaderHeight * vp.Zoom);
             if (!n.Collapsed) {
                 c.FillRect(sx + 1, sy + hdrH, sw - 2, 1, headerTint);
             }
 
-            if (vp.Zoom >= 0.42) {
-                int titleFz = (int)Math.Round(13.0 * vp.Zoom);
-                if (titleFz < 9) { titleFz = 9; }
-                int padX = (int)Math.Round(12.0 * vp.Zoom);
-                c.PushClipRect(sx + padX, sy + barH, sw - padX * 2, hdrH - barH);
-                c.DrawTextBold(sx + padX, sy + barH + (int)Math.Round(5.0 * vp.Zoom), n.Title, titleCol, titleFz);
-                if (n.Subtitle != null && n.Subtitle != "" && vp.Zoom >= 0.6) {
-                    int subFz = (int)Math.Round(10.5 * vp.Zoom);
-                    if (subFz < 8) { subFz = 8; }
-                    c.DrawText(sx + padX, sy + barH + (int)Math.Round(21.0 * vp.Zoom), n.Subtitle, subCol, subFz);
-                }
-                c.PopClipRect();
+            int titleFz = (int)Math.Round(13.0 * vp.Zoom);
+            if (titleFz < 9) { titleFz = 9; }
+            int padX = (int)Math.Round(12.0 * vp.Zoom);
+            c.PushClipRect(sx + padX, sy + barH, sw - padX * 2, hdrH - barH);
+            c.DrawTextBold(sx + padX, sy + barH + (int)Math.Round(5.0 * vp.Zoom), n.Title, titleCol, titleFz);
+            if (n.Subtitle != null && n.Subtitle != "" && vp.Zoom >= 0.6) {
+                int subFz = (int)Math.Round(10.5 * vp.Zoom);
+                if (subFz < 8) { subFz = 8; }
+                c.DrawText(sx + padX, sy + barH + (int)Math.Round(21.0 * vp.Zoom), n.Subtitle, subCol, subFz);
             }
+            c.PopClipRect();
 
-            // 状态小圆点（右上角）
             if (n.Status != null && n.Status != "" && n.Status != "idle") {
                 int stCol = n.Status == "done" ? unchecked((int)0xFF16A34A)
                     : (n.Status == "error" ? unchecked((int)0xFFDC2626) : unchecked((int)0xFF2563EB));
@@ -345,7 +470,6 @@ public partial class WorkflowCanvas {
             c.FillRoundRect(nx, ny, nw, nh, 2, ColorMath.WithAlpha(col, 190));
         }
 
-        // 当前视口框
         WorkflowViewport vp = this.graph.Viewport;
         double vx0 = vp.ScreenToWorldX(0.0);
         double vy0 = vp.ScreenToWorldY(0.0);
@@ -370,6 +494,9 @@ public partial class WorkflowCanvas {
         string text = Convert.ToString(pct) + "%  ·  "
             + Convert.ToString(this.graph.Nodes.Count) + WorkflowLang.T(" 节点", " nodes") + "  ·  "
             + Convert.ToString(this.graph.Edges.Count) + WorkflowLang.T(" 连线", " edges");
+        if (this.IsLodOverview()) {
+            text = text + WorkflowLang.T("  ·  概览(LOD)", "  ·  LOD");
+        }
         int fz = 11;
         int tw = Canvas.MeasureText(text, fz);
         int pw = tw + 20;
@@ -400,7 +527,6 @@ public partial class WorkflowCanvas {
         maxX = maxX + pad; maxY = maxY + pad;
     }
 
-    // 水平切线三次贝塞尔路径（与 AdminUI computeCubicEdgePath 几何同源）。
     public static Path2D BuildCubicEdgePath(double x0, double y0, double x1, double y1, double zoom) {
         double dx = Math.Abs(x1 - x0);
         double minCtrl = 48.0 * (zoom > 0.2 ? zoom : 0.2);

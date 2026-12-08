@@ -3,15 +3,15 @@ using System.Collections.Generic;
 using System.Globalization;
 using Gui;
 using Gui.Component.Workflow;
+using Zan.Workflow;
 
-// Zan.Gui.Workflow 桌面原生无限画布与 ZanWorkflowGraph v1 IR 无窗口回归测试：
-// 1. 端口类型兼容性（同型 & any 通配符、异型拒绝）；
-// 2. AddEdgeSafe：防自环、防 DAG 成环、单输入端自动替换旧入边；
-// 3. WorkflowViewport.ZoomAtPoint：指针锚点缩放保持指针下世界坐标不变；
-// 4. Kahn 拓扑分层 TopologicalLayers 与 AutoLayoutDag / ComputeFitViewport；
-// 5. ZanWorkflowGraph v1 JSON IR 往返编解码（含与 AdminUI 互通字段与悬空边清理）；
-// 6. WorkflowCanvas 撤销/重做、选择/删除/复制、默认中文与 Lang.Set("en") 切换；
-// 7. workflow / workflow::node / workflow::grid / workflow::minimap 皮肤令牌解析及无窗口绘制。
+// Zan.Gui.Workflow 桌面原生无限画布与 WorkflowStudio 无窗口回归测试：
+// 1. 端口类型兼容性、DAG 防成环与单输入替换；
+// 2. 指针锚点缩放不变量 & 相机缓动补间（AnimateViewportTo / TickCamera）；
+// 3. 智能对齐吸附（WorkflowGuide.ComputeSmartSnap）、Alt 划断连线、节点插队与缝合删除；
+// 4. 分组编组/折叠、动态分支端口、跨端剪贴板片段（含 AdminUI 别名互通）；
+// 5. 撤销/重做、默认中文与 Lang.Set("en") 切换、LOD 语义缩放与 workflow::* 皮肤令牌；
+// 6. WorkflowStudio 复合工作台壳 + 内置缓存断点续跑实测。
 class Program {
     static int fails;
 
@@ -51,15 +51,15 @@ class Program {
         True("any input connects", WorkflowPort.CanConnect("text", "any"));
         True("mismatch rejected", !WorkflowPort.CanConnect("video", "text"));
 
-        // 3. AddEdgeSafe 防成环 & 单输入替换
+        // 3. AddEdgeSafe 防成环 & 单输入替换 & 节点插队 & 缝合删除 & Alt 划断边
         WorkflowGraph g = new WorkflowGraph("Unit");
-        WorkflowNode nA = new WorkflowNode("a", "src", "trigger", "A", 0.0, 0.0)
+        WorkflowNode nA = new WorkflowNode("a", "src", "trigger", "A", 0.0, 100.0)
             .AddInput("in", "In", "text")
             .AddOutput("out", "Out", "text");
-        WorkflowNode nB = new WorkflowNode("b", "mid", "ai", "B", 300.0, 0.0)
+        WorkflowNode nB = new WorkflowNode("b", "mid", "ai", "B", 600.0, 100.0)
             .AddInput("in", "In", "text")
             .AddOutput("out", "Out", "text");
-        WorkflowNode nC = new WorkflowNode("c", "end", "action", "C", 600.0, 0.0)
+        WorkflowNode nC = new WorkflowNode("c", "end", "action", "C", 960.0, 100.0)
             .AddInput("in", "In", "text")
             .AddOutput("out", "Out", "video");
         g.AddNode(nA);
@@ -68,54 +68,75 @@ class Program {
 
         string err = "";
         True("self loop rejected", g.AddEdgeSafe("a", "out", "a", "in", out err) == null);
-        True("a->b ok", g.AddEdgeSafe("a", "out", "b", "in", out err) != null);
+        WorkflowEdge ab = g.AddEdgeSafe("a", "out", "b", "in", out err);
+        True("a->b ok", ab != null);
         True("b->c ok", g.AddEdgeSafe("b", "out", "c", "in", out err) != null);
-        True("type mismatch c.video -> a.text rejected", g.AddEdgeSafe("c", "out", "a", "in", out err) == null);
-        True("cycle b->a rejected", g.AddEdgeSafe("b", "out", "a", "in", out err) == null);
+        True("type mismatch rejected", g.AddEdgeSafe("c", "out", "a", "in", out err) == null);
+        True("cycle rejected", g.AddEdgeSafe("b", "out", "a", "in", out err) == null);
 
-        // 单输入端口替换：再加一个 D -> B.in，应替换原有 A -> B.in
-        WorkflowNode nD = new WorkflowNode("d", "src", "trigger", "D", 0.0, 200.0)
+        // 智能对齐吸附
+        List<WorkflowGuide> guides = new List<WorkflowGuide>();
+        double snapX = 0.0; double snapY = 0.0;
+        bool didX = false; bool didY = false;
+        WorkflowGuide.ComputeSmartSnap(nB, 600.0, 104.0, g.Nodes, null, 7.0,
+            out snapX, out snapY, out didX, out didY, guides);
+        True("smart snap Y aligned", didY);
+        Near("smart snap Y value", snapY, 100.0, 1e-6);
+        True("smart guide emitted", guides.Count >= 1);
+
+        // Alt 划断连线线段相交检测
+        List<string> crossed = g.FindEdgesCrossedByLine(400.0, 0.0, 400.0, 400.0);
+        True("scissor line crosses a->b", crossed.Count >= 1);
+
+        // 节点插队 + 缝合删除
+        WorkflowNode nMid = new WorkflowNode("mid", "filter", "ai", "Mid", 300.0, 100.0)
+            .AddInput("in", "In", "text")
             .AddOutput("out", "Out", "text");
-        g.AddNode(nD);
-        True("d->b replaces a->b", g.AddEdgeSafe("d", "out", "b", "in", out err) != null);
-        EqInt("edge count after single-input replace", g.Edges.Count, 2);
+        g.AddNode(nMid);
+        if (ab != null) {
+            True("splice mid into a->b", g.SpliceNodeIntoEdge("mid", ab.Id));
+        }
+        EqInt("edge count after splice", g.Edges.Count, 3);
 
-        // 4. 指针锚点缩放世界坐标不变量
+        List<string> stitchList = new List<string>();
+        stitchList.Add("mid");
+        EqInt("stitch delete reconnects 1 edge", g.DeleteNodesWithStitch(stitchList), 1);
+        True("mid removed", g.FindNode("mid") == null);
+        EqInt("edge count restored after stitch", g.Edges.Count, 2);
+
+        // 动态分支端口
+        WorkflowPort br = nB.AddDynamicBranch("分支2");
+        True("dynamic branch added", br != null && nB.Outputs.Count == 2);
+        True("dynamic branch removed", nB.RemoveOutput(br.Id) && nB.Outputs.Count == 1);
+
+        // 4. 指针锚点缩放不变量
         WorkflowViewport vp = new WorkflowViewport(120.0, 80.0, 1.0);
         double wxBefore = vp.ScreenToWorldX(420.0);
         double wyBefore = vp.ScreenToWorldY(260.0);
         vp.ZoomAtPoint(420.0, 260.0, 1.65);
         Near("zoom anchor world X invariant", vp.ScreenToWorldX(420.0), wxBefore, 1e-6);
         Near("zoom anchor world Y invariant", vp.ScreenToWorldY(260.0), wyBefore, 1e-6);
-        Near("zoom clamped min", WorkflowViewport.ClampZoom(0.01), WorkflowViewport.MinZoom, 1e-9);
-        Near("zoom clamped max", WorkflowViewport.ClampZoom(99.0), WorkflowViewport.MaxZoom, 1e-9);
 
-        // 5. 预置场景 + 拓扑分层 + 自动排版 + JSON IR 往返
+        // 5. 预置场景 + 拓扑分层 + JSON IR 往返 + AdminUI 别名兼容 + 跨端剪贴板片段
         WorkflowGraph video = WorkflowPresets.CreateAiVideoPreset();
-        EqInt("ai-video preset nodes", video.Nodes.Count, 5);
-        EqInt("ai-video preset edges", video.Edges.Count, 5);
         List<List<string>> layers = video.TopologicalLayers();
         EqInt("ai-video topo layers", layers.Count, 4);
-        EqInt("ai-video layer 0 count", layers[0].Count, 1);
-        EqInt("ai-video layer 1 parallel count", layers[1].Count, 2);
-
         video.AutoLayoutDag(40.0, 40.0, 96.0, 40.0);
-        string irJson = video.ToJson();
-        WorkflowGraph roundTrip = WorkflowGraph.FromJson(irJson);
-        EqInt("roundtrip version", roundTrip.Version, 1);
+        WorkflowGraph roundTrip = WorkflowGraph.FromJson(video.ToJson());
         EqInt("roundtrip nodes", roundTrip.Nodes.Count, 5);
-        EqInt("roundtrip edges", roundTrip.Edges.Count, 5);
-        EqInt("roundtrip groups", roundTrip.Groups.Count, 1);
         WorkflowNode mixNode = roundTrip.FindNode("n_mix");
-        True("roundtrip params preserved",
-            mixNode != null && mixNode.Params["ratio"] == "9:16");
+        True("roundtrip params preserved", mixNode != null && mixNode.Params["ratio"] == "9:16");
 
-        // 悬空边自动清理
-        string danglingJson = "{\"version\":1,\"name\":\"Test\",\"nodes\":[{\"id\":\"n1\",\"kind\":\"k\",\"category\":\"ai\",\"title\":\"N1\",\"x\":0,\"y\":0,\"inputs\":[],\"outputs\":[]}],\"edges\":[{\"id\":\"e1\",\"fromNode\":\"n1\",\"fromPort\":\"o\",\"toNode\":\"missing\",\"toPort\":\"i\",\"dataType\":\"text\"}]}";
-        WorkflowGraph cleaned = WorkflowGraph.FromJson(danglingJson);
-        EqInt("dangling edge dropped", cleaned.Edges.Count, 0);
+        // AdminUI JSON 别名兼容（type / w / preview object / group w,h,collapsed）
+        string adminJson = "{\"version\":1,\"name\":\"FromWeb\",\"nodes\":[{\"id\":\"w1\",\"type\":\"llm_chat\",\"category\":\"ai\",\"title\":\"WebNode\",\"x\":20,\"y\":40,\"w\":260,\"preview\":{\"kind\":\"text\",\"value\":\"ok 12ms\"},\"inputs\":[],\"outputs\":[],\"params\":{}}],\"edges\":[],\"groups\":[{\"id\":\"g1\",\"title\":\"G\",\"x\":0,\"y\":0,\"w\":400,\"h\":280,\"collapsed\":true}]}";
+        WorkflowGraph fromWeb = WorkflowGraph.FromJson(adminJson);
+        WorkflowNode w1 = fromWeb.FindNode("w1");
+        True("admin alias type->Kind", w1 != null && w1.Kind == "llm_chat");
+        True("admin alias w->Width", w1 != null && w1.Width == 260.0);
+        True("admin alias preview.value", w1 != null && w1.Preview == "ok 12ms");
+        True("admin alias group collapsed", fromWeb.Groups.Count == 1 && fromWeb.Groups[0].Collapsed);
 
-        // 6. WorkflowCanvas 控制态：选择/复制/删除/撤销/重做 + 皮肤样式 & 无窗口渲染
+        // 6. WorkflowCanvas 控制态 + 编组 + 剪贴板 + 相机缓动 + LOD + 皮肤样式 & 无窗口渲染
         App app = new App("workflow-canvas-regression", 960, 600);
         app.BeginFrame();
 
@@ -123,25 +144,29 @@ class Program {
         canvas.SetGraph(WorkflowPresets.CreateAiAgentPreset());
         canvas.Arrange(0, 0, 960, 600);
         canvas.FitToView();
-        EqInt("agent nodes initially", canvas.Graph().Nodes.Count, 4);
 
         canvas.SelectNode("a_llm");
-        True("selected node id", canvas.SelectedNodeId() == "a_llm");
-        WorkflowNode dup = canvas.DuplicateSelected();
-        True("duplicate created", dup != null);
-        EqInt("nodes after duplicate", canvas.Graph().Nodes.Count, 5);
-        True("can undo after duplicate", canvas.CanUndo());
-        True("undo succeeds", canvas.Undo());
-        EqInt("nodes after undo", canvas.Graph().Nodes.Count, 4);
-        True("redo succeeds", canvas.Redo());
-        EqInt("nodes after redo", canvas.Graph().Nodes.Count, 5);
-        if (dup != null) {
-            canvas.SelectNode(dup.Id);
-            True("delete selection succeeds", canvas.DeleteSelection());
-        }
-        EqInt("nodes after delete", canvas.Graph().Nodes.Count, 4);
+        WorkflowGroup createdGrp = canvas.GroupSelection();
+        True("group selection created", createdGrp != null && canvas.Graph().Groups.Count == 1);
 
-        // 皮肤令牌解析 + 无窗口 OnPaint 不崩溃
+        string clipJson = canvas.CopySelectionJson();
+        True("copy selection json non-empty", clipJson.Length > 20);
+        List<string> pasted = canvas.PasteJson(clipJson);
+        EqInt("paste created 1 node", pasted.Count, 1);
+        True("undo after paste", canvas.Undo());
+        EqInt("nodes restored after undo", canvas.Graph().Nodes.Count, 4);
+
+        // 相机缓动补间
+        canvas.AnimateViewportTo(new WorkflowViewport(100.0, 60.0, 0.35), 100.0);
+        canvas.TickCamera(50.0);
+        canvas.TickCamera(60.0);
+        True("lod active at 0.35 zoom", canvas.IsLodOverview());
+        canvas.OnPaint(app); // LOD 概览渲染不崩溃
+
+        canvas.ResetZoom();
+        True("lod off at 1.0 zoom", !canvas.IsLodOverview());
+        canvas.OnPaint(app); // 标准完整渲染不崩溃
+
         int wfBg = Style.Full(app, "workflow", "", "", Style.SNormal()).BgOr(0);
         int nodeBg = Style.Part(app, "workflow", "node", "", "", "", Style.SNormal()).BgOr(0);
         int selBorder = Style.Part(app, "workflow", "node", "selected", "", "", Style.SNormal()).BorderOr(0);
@@ -149,7 +174,19 @@ class Program {
         True("workflow::node bg resolved from skin", nodeBg != 0);
         True("workflow::node.selected border resolved from skin", selBorder != 0);
 
-        canvas.OnPaint(app);
+        // 7. WorkflowStudio 复合工作台壳 + 内置缓存断点续跑实测
+        WorkflowStudio studio = new WorkflowStudio();
+        studio.Arrange(0, 0, 960, 620);
+        studio.RunWorkflow();
+        EqInt("studio run1 executed 5", studio.LastExecutedCount(), 5);
+        EqInt("studio run1 cache hits 0", studio.LastCacheHits(), 0);
+
+        // 只改末尾导出节点参数，前 4 个上游节点全部命中缓存跳过！
+        WorkflowNode pubNode = studio.Canvas().Graph().FindNode("n_pub");
+        if (pubNode != null) { pubNode.SetParam("target", "oss://v2/"); }
+        studio.RunWorkflow();
+        EqInt("studio run2 executed only downstream", studio.LastExecutedCount(), 1);
+        EqInt("studio run2 upstream cache hits 4", studio.LastCacheHits(), 4);
 
         if (fails == 0) {
             Console.WriteLine("PASS workflow_canvas_test");

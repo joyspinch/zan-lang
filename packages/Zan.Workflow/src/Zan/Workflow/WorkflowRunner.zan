@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+
+namespace Zan.Workflow;
+
+// 无头 DAG 工作流执行器：按拓扑顺序调度节点、自动上游产物哈希缓存断点续跑、
+// 失败隔离并产出可直推 SSE 的 WorkflowRunEvent 事件流。
+public class WorkflowRunner {
+    private Dict<string, IWorkflowNodeRunner> runners;
+    private IWorkflowNodeRunner defaultRunner;
+    private WorkflowCacheStore cache;
+
+    public bool EnableCache;
+    public bool StopOnError;
+
+    public WorkflowRunner() {
+        this.runners = new Dict<string, IWorkflowNodeRunner>();
+        this.defaultRunner = null;
+        this.cache = new WorkflowCacheStore();
+        this.EnableCache = true;
+        this.StopOnError = true;
+    }
+
+    public WorkflowCacheStore Cache() { return this.cache; }
+    public void ClearCache() { this.cache.Clear(); }
+
+    public WorkflowRunner RegisterRunner(string kind, IWorkflowNodeRunner runner) {
+        if (kind != null && kind != "" && runner != null) {
+            this.runners[kind] = runner;
+        }
+        return this;
+    }
+
+    public WorkflowRunner SetDefaultRunner(IWorkflowNodeRunner runner) {
+        this.defaultRunner = runner;
+        return this;
+    }
+
+    public List<WorkflowRunEvent> RunJson(string workflowJson, IWorkflowEventSink sink) {
+        List<WorkflowRunEvent> events = new List<WorkflowRunEvent>();
+        List<WorkflowSpecNode> nodes = new List<WorkflowSpecNode>();
+        List<WorkflowSpecEdge> edges = new List<WorkflowSpecEdge>();
+        this.ParseSpec(workflowJson, nodes, edges);
+
+        WorkflowRunEvent startEvt = new WorkflowRunEvent("run_start", "", "running", 0);
+        this.Emit(events, sink, startEvt);
+
+        List<string> order = this.TopoOrder(nodes, edges);
+        Dict<string, WorkflowSpecNode> nodeMap = new Dict<string, WorkflowSpecNode>();
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            nodeMap[nodes[i].Id] = nodes[i];
+        }
+
+        Dict<string, Dict<string, string>> outputsByNode = new Dict<string, Dict<string, string>>();
+        Dict<string, string> keysByNode = new Dict<string, string>();
+        Dict<string, bool> failedNodes = new Dict<string, bool>();
+        bool anyFailed = false;
+
+        for (int i = 0; i < order.Count; i = i + 1) {
+            string nid = order[i];
+            if (!nodeMap.ContainsKey(nid)) { continue; }
+            WorkflowSpecNode node = nodeMap[nid];
+
+            // 若上游节点失败，自动跳过依赖它的下游节点。
+            if (this.HasFailedUpstream(nid, edges, failedNodes)) {
+                failedNodes[nid] = true;
+                WorkflowRunEvent skipEvt = new WorkflowRunEvent("node_error", nid, "error", 0);
+                skipEvt.Error = "skipped due to upstream failure";
+                this.Emit(events, sink, skipEvt);
+                continue;
+            }
+
+            Dict<string, string> inputs = new Dict<string, string>();
+            Dict<string, string> upKeys = new Dict<string, string>();
+            for (int eIdx = 0; eIdx < edges.Count; eIdx = eIdx + 1) {
+                WorkflowSpecEdge e = edges[eIdx];
+                if (e.ToNode != nid) { continue; }
+                string uKey = keysByNode.ContainsKey(e.FromNode) ? keysByNode[e.FromNode] : "";
+                upKeys[e.ToPort + "<-" + e.FromNode + "." + e.FromPort] = uKey;
+                if (outputsByNode.ContainsKey(e.FromNode)) {
+                    Dict<string, string> srcOut = outputsByNode[e.FromNode];
+                    if (srcOut.ContainsKey(e.FromPort)) {
+                        inputs[e.ToPort] = srcOut[e.FromPort];
+                    } else if (srcOut.ContainsKey("default")) {
+                        inputs[e.ToPort] = srcOut["default"];
+                    }
+                }
+            }
+
+            string cacheKey = WorkflowCacheStore.ComputeKey(node.Kind, node.Params, upKeys);
+            keysByNode[nid] = cacheKey;
+
+            if (this.EnableCache) {
+                WorkflowCacheEntry hit = this.cache.TryGet(nid, cacheKey);
+                if (hit != null) {
+                    outputsByNode[nid] = hit.CloneOutputs();
+                    WorkflowRunEvent hitEvt = new WorkflowRunEvent("node_cached", nid, "done", 100);
+                    hitEvt.CacheHit = true;
+                    hitEvt.DurationMs = 0;
+                    hitEvt.Preview = hit.Preview != "" ? hit.Preview : "cached";
+                    this.Emit(events, sink, hitEvt);
+                    continue;
+                }
+            }
+
+            this.Emit(events, sink, new WorkflowRunEvent("node_start", nid, "running", 20));
+
+            WorkflowRunContext ctx = new WorkflowRunContext();
+            ctx.NodeId = node.Id;
+            ctx.Kind = node.Kind;
+            ctx.Category = node.Category;
+            ctx.Title = node.Title;
+            ctx.CacheKey = cacheKey;
+            ctx.Params = node.Params;
+            ctx.Inputs = inputs;
+
+            WorkflowNodeResult res = this.InvokeRunner(node, ctx);
+            if (res == null) {
+                res = WorkflowNodeResult.Fail("runner returned null");
+            }
+            if (res.Ok) {
+                outputsByNode[nid] = res.Outputs;
+                if (this.EnableCache) {
+                    this.cache.Put(nid, cacheKey, res);
+                }
+                WorkflowRunEvent doneEvt = new WorkflowRunEvent("node_done", nid, "done", 100);
+                doneEvt.DurationMs = res.DurationMs;
+                doneEvt.Preview = res.Preview;
+                this.Emit(events, sink, doneEvt);
+            } else {
+                anyFailed = true;
+                failedNodes[nid] = true;
+                WorkflowRunEvent errEvt = new WorkflowRunEvent("node_error", nid, "error", 0);
+                errEvt.Error = res.Error;
+                this.Emit(events, sink, errEvt);
+                if (this.StopOnError) { break; }
+            }
+        }
+
+        WorkflowRunEvent finEvt = new WorkflowRunEvent("run_done", "", anyFailed ? "error" : "done", 100);
+        this.Emit(events, sink, finEvt);
+        return events;
+    }
+
+    private WorkflowNodeResult InvokeRunner(WorkflowSpecNode node, WorkflowRunContext ctx) {
+        if (this.runners.ContainsKey(node.Kind)) {
+            return this.runners[node.Kind].Execute(ctx);
+        }
+        if (this.defaultRunner != null) {
+            return this.defaultRunner.Execute(ctx);
+        }
+        // 内置默认演示执行器：透传输入并生成确定性摘要，便于零配置试跑。
+        WorkflowNodeResult r = WorkflowNodeResult.Success("ok:" + node.Kind);
+        r.DurationMs = 12;
+        for (int i = 0; i < node.OutputPorts.Count; i = i + 1) {
+            r.SetOutput(node.OutputPorts[i], node.Id + ":" + node.OutputPorts[i] + "@" + ctx.CacheKey);
+        }
+        r.SetOutput("default", node.Id + "@" + ctx.CacheKey);
+        return r;
+    }
+
+    private bool HasFailedUpstream(string nodeId, List<WorkflowSpecEdge> edges, Dict<string, bool> failed) {
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            WorkflowSpecEdge e = edges[i];
+            if (e.ToNode == nodeId && failed.ContainsKey(e.FromNode)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void Emit(List<WorkflowRunEvent> list, IWorkflowEventSink sink, WorkflowRunEvent evt) {
+        list.Add(evt);
+        if (sink != null) { sink.OnEvent(evt); }
+    }
+
+    private void ParseSpec(string json, List<WorkflowSpecNode> nodes, List<WorkflowSpecEdge> edges) {
+        if (json == null || json.Trim() == "") { return; }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(json); } catch (Exception) { return; }
+        if (root == null || !root.IsObject()) { return; }
+
+        JsonValue nArr = root.Get("nodes");
+        if (nArr != null && nArr.IsArray()) {
+            int cnt = nArr.Count();
+            for (int i = 0; i < cnt; i = i + 1) {
+                JsonValue nv = nArr.At(i);
+                if (nv == null || !nv.IsObject()) { continue; }
+                string id = nv.Str("id", "n_" + Convert.ToString(i));
+                string kind = nv.Str("kind", "");
+                if (kind == "") { kind = nv.Str("type", "generic"); }
+                WorkflowSpecNode spec = new WorkflowSpecNode(
+                    id, kind, nv.Str("category", "action"), nv.Str("title", id));
+                JsonValue outs = nv.Get("outputs");
+                if (outs != null && outs.IsArray()) {
+                    for (int oi = 0; oi < outs.Count(); oi = oi + 1) {
+                        JsonValue ov = outs.At(oi);
+                        if (ov != null && ov.IsObject()) {
+                            spec.OutputPorts.Add(ov.Str("id", "out"));
+                        }
+                    }
+                }
+                JsonValue prm = nv.Get("params");
+                if (prm != null && prm.IsObject() && prm.keys != null && prm.vals != null) {
+                    int pc = prm.keys.Count < prm.vals.Count ? prm.keys.Count : prm.vals.Count;
+                    for (int pi = 0; pi < pc; pi = pi + 1) {
+                        string pk = prm.keys[pi];
+                        JsonValue pv = prm.vals[pi];
+                        if (pk != null && pk != "") {
+                            spec.Params[pk] = pv != null ? pv.AsString("") : "";
+                        }
+                    }
+                }
+                nodes.Add(spec);
+            }
+        }
+
+        JsonValue eArr = root.Get("edges");
+        if (eArr != null && eArr.IsArray()) {
+            int cnt = eArr.Count();
+            for (int i = 0; i < cnt; i = i + 1) {
+                JsonValue ev = eArr.At(i);
+                if (ev == null || !ev.IsObject()) { continue; }
+                edges.Add(new WorkflowSpecEdge(
+                    ev.Str("fromNode", ""),
+                    ev.Str("fromPort", "out"),
+                    ev.Str("toNode", ""),
+                    ev.Str("toPort", "in")));
+            }
+        }
+    }
+
+    private List<string> TopoOrder(List<WorkflowSpecNode> nodes, List<WorkflowSpecEdge> edges) {
+        List<string> order = new List<string>();
+        Dict<string, int> indeg = new Dict<string, int>();
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            indeg[nodes[i].Id] = 0;
+        }
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            WorkflowSpecEdge e = edges[i];
+            if (indeg.ContainsKey(e.FromNode) && indeg.ContainsKey(e.ToNode)) {
+                indeg[e.ToNode] = indeg[e.ToNode] + 1;
+            }
+        }
+        Dict<string, bool> placed = new Dict<string, bool>();
+        while (placed.Count < nodes.Count) {
+            List<string> layer = new List<string>();
+            for (int i = 0; i < nodes.Count; i = i + 1) {
+                string nid = nodes[i].Id;
+                if (!placed.ContainsKey(nid) && indeg[nid] == 0) {
+                    layer.Add(nid);
+                }
+            }
+            if (layer.Count == 0) {
+                for (int i = 0; i < nodes.Count; i = i + 1) {
+                    string nid = nodes[i].Id;
+                    if (!placed.ContainsKey(nid)) { layer.Add(nid); }
+                }
+            }
+            for (int i = 0; i < layer.Count; i = i + 1) {
+                placed[layer[i]] = true;
+                order.Add(layer[i]);
+            }
+            for (int i = 0; i < layer.Count; i = i + 1) {
+                string nid = layer[i];
+                for (int j = 0; j < edges.Count; j = j + 1) {
+                    WorkflowSpecEdge e = edges[j];
+                    if (e.FromNode == nid && indeg.ContainsKey(e.ToNode)) {
+                        int d = indeg[e.ToNode] - 1;
+                        indeg[e.ToNode] = d > 0 ? d : 0;
+                    }
+                }
+            }
+        }
+        return order;
+    }
+}
