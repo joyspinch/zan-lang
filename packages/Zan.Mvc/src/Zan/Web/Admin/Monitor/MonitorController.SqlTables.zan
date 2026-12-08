@@ -1,0 +1,394 @@
+using System;
+using System.Diagnostics;
+using System.Json;
+using System.Text;
+using System.Threading;
+using System.Web;
+using Zan.Web.AdminUi;
+using Zan.Web.Core;
+using Zan.Web.Modules.Sys.Controller.Admin.Monitor;
+using Zan.Web.Security;
+using Zan.Web.Services;
+using Zan.Web;
+
+namespace Zan.Web.Admin.Monitor;
+
+
+public partial class MonitorController : AdminController {
+    /* SQL 模板统计屏（纯 JSON 表格协议） */
+    [HttpGet]
+    [Custom(IsMenu = true, Icon = "mdi:database-search", Perm = PermBit.View)]
+    [Description("SQL 统计")]
+    public void Sql() {
+        this.SqlConf();
+    }
+
+    [HttpPut]
+    [Route("/admin/monitor/monitor/sql/conf")]
+    [Custom(Perm = PermBit.View)]
+    [Description("SQL 统计表格配置")]
+    public void SqlConf() {
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("PageType", "table");
+        w.WritePropertyName("Conf");
+        w.WriteStartObject();
+        w.WriteProperty("showPages", true);
+        w.WriteProperty("pageSize", 50);
+        w.WriteProperty("pageSizes", "20,50,100");
+        w.WriteProperty("Local", false);
+        w.WriteProperty("TreeData", false);
+        w.WriteProperty("import", false);
+        w.WriteProperty("export", true);
+        w.WriteProperty("innerKey", "id");
+        w.WriteProperty("innerName", "SQL 模板");
+        w.WriteEndObject();
+
+        w.WritePropertyName("Columns");
+        w.WriteStartArray();
+        WriteMonCol(w, "SQL 模板", "sql", "text", 420);
+        WriteMonCol(w, "执行次数", "calls", "number", 100);
+        WriteMonCol(w, "慢查询数", "slow", "number", 100);
+        WriteMonCol(w, "慢查询率", "slowRate", "text", 100);
+        WriteMonCol(w, "平均耗时", "avg", "text", 110);
+        WriteMonCol(w, "最大耗时", "max", "text", 110);
+        WriteMonCol(w, "总耗时", "total", "text", 120);
+        w.WriteEndArray();
+
+        w.WritePropertyName("Filters");
+        w.WriteStartArray();
+        w.WriteStartObject();
+        w.WriteProperty("Name", "时间窗");
+        w.WriteProperty("Field", "h");
+        w.WriteProperty("Type", "Select");
+        w.WritePropertyName("Options");
+        AdminUiProtocol.WriteOptArray(w, "24=近 24 小时,1=近 1 小时,6=近 6 小时,72=近 3 天,168=近 7 天");
+        w.WriteEndObject();
+        w.WriteStartObject();
+        w.WriteProperty("Name", "SQL 关键词");
+        w.WriteProperty("Field", "kw");
+        w.WriteProperty("Type", "Input");
+        w.WriteProperty("placeholder", "过滤 SQL 语句");
+        w.WriteEndObject();
+        w.WriteEndArray();
+
+        w.WritePropertyName("FilterRight");
+        w.WriteStartArray();
+        w.WriteEndArray();
+
+        w.WritePropertyName("Tools");
+        w.WriteStartArray();
+        AdminUiProtocol.WriteDownloadAction(w, "导出 CSV", "info", "/admin/monitor/monitor/sqlexport");
+        w.WriteEndArray();
+
+        w.WritePropertyName("MenuItems");
+        w.WriteStartArray();
+        AdminUiProtocol.WriteDetailAction(w, "查看 SQL 详情", "");
+        w.WriteEndArray();
+
+        w.WritePropertyName("Tabs");
+        w.WriteStartArray();
+        WriteTab(w, "按调用次数", "by", "calls");
+        WriteTab(w, "按总耗时", "by", "time");
+        WriteTab(w, "按慢查询数", "by", "slow");
+        w.WriteEndArray();
+
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    [HttpPost]
+    [Route("/admin/monitor/monitor/sql/list")]
+    [Custom(Perm = PermBit.View)]
+    [Description("SQL 统计分页数据")]
+    public async void SqlList() {
+        MetricWindow win = Window(this.InAny("d"), this.InAny("d2"),
+            this.InAnyInt("h", 24));
+        string by = "calls";
+        if (this.InAny("by") == "time") { by = "time"; }
+        if (this.InAny("by") == "slow") { by = "slow"; }
+        string kw = this.InAny("kw").Trim();
+        ListQuery q = this.PagedAny("id", 50);
+
+        int _w = await MetricsStore.Flush();
+        List<MetricSql> tops = await MetricsStore.SqlTotals(win.from, win.to,
+            MaxRoutes, by);
+
+        List<MetricSql> matched = new List<MetricSql>();
+        for (int i = 0; i < tops.Count; i = i + 1) {
+            if (kw.Length > 0 && !tops[i].sql.Contains(kw)) { continue; }
+            matched.Add(tops[i]);
+        }
+
+        int total = matched.Count;
+        int start = q.Skip();
+        int end = start + q.Limit();
+        if (end > total) { end = total; }
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        for (int i = start; i < end; i = i + 1) {
+            MetricSql e = matched[i];
+            w.WriteStartObject();
+            w.WriteProperty("id", i + 1);
+            w.WriteProperty("sql", e.sql);
+            w.WriteProperty("calls", e.calls);
+            w.WriteProperty("slow", e.slow);
+            w.WriteProperty("slowRate", Rate(e.slow, e.calls));
+            w.WriteProperty("avg", Fmt.Dur(Avg(e.totalUs, e.calls)));
+            w.WriteProperty("max", Fmt.Dur(e.maxUs));
+            w.WriteProperty("total", Fmt.Dur(e.totalUs));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        AdminUiProtocol.WriteListData(this, total, w.ToString());
+    }
+
+    /* SQL 详情 JSON：从当前窗口查找已保存模板，不回显任意输入。 */
+    [HttpGet]
+    [Route("/admin/monitor/sql/detail")]
+    [Custom(Perm = PermBit.View)]
+    [Description("SQL 模板详情")]
+    public async void SqlDetail() {
+        MetricWindow win = Window(this.InAny("d"), this.InAny("d2"),
+            this.InAnyInt("h", 24));
+        int _w = await MetricsStore.Flush();
+        MetricSql e = await MetricsStore.SqlOne(win.from, win.to, this.InAny("sql"));
+        if (e == null) { this.Fail(404, "0404", "SQL 模板不存在或已超出统计窗口"); return; }
+        string label = Convert.ToString(win.hours) + " 小时";
+        if (win.dated) {
+            label = win.day;
+            if (win.day2 != win.day) { label = label + " → " + win.day2; }
+        }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("window", label);
+        w.WriteProperty("sql", e.sql);
+        w.WriteProperty("calls", e.calls);
+        w.WriteProperty("slow", e.slow);
+        w.WriteProperty("avg", Fmt.Dur(Avg(e.totalUs, e.calls)));
+        w.WriteProperty("max", Fmt.Dur(e.maxUs));
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    /* 与屏同窗的 SQL 统计导出；同一条目上限，查询串不能一次拉走整库。 */
+    [HttpGet]
+    [Custom(Perm = PermBit.Export)]
+    [Description("导出 SQL 统计")]
+    public async void SqlExport() {
+        MetricWindow win = Window(this.In("d"), this.In("d2"),
+            this.InInt("h", 24));
+        string by = "calls";
+        if (this.In("by") == "time") { by = "time"; }
+        if (this.In("by") == "slow") { by = "slow"; }
+        int _w = await MetricsStore.Flush();
+        List<MetricSql> tops = await MetricsStore.SqlTotals(win.from, win.to,
+            MaxRoutes, by);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("sql,calls,slow,avg_us,max_us,total_us\n");
+        for (int i = 0; i < tops.Count; i = i + 1) {
+            MetricSql e = tops[i];
+            sb.Append(Cell(e.sql));
+            sb.Append(",");
+            sb.Append(Convert.ToString(e.calls));
+            sb.Append(",");
+            sb.Append(Convert.ToString(e.slow));
+            sb.Append(",");
+            sb.Append(Convert.ToString(Avg(e.totalUs, e.calls)));
+            sb.Append(",");
+            sb.Append(Convert.ToString(e.maxUs));
+            sb.Append(",");
+            sb.Append(Convert.ToString(e.totalUs));
+            sb.Append("\n");
+        }
+        this.Ctx().Download("sql-metrics.csv", "text/csv; charset=utf-8",
+            sb.ToString());
+    }
+
+    /* 顶栏铃铛的数据源：无状态即算即答，不存告警历史——历史是错误日志与 指标屏的职责，这里只回答"现在有事吗"。三信号：5 分钟窗错误率（调用量 达到门槛才评，避免深夜个位数请求一个 500 就是 100%）、窗内最差分钟档 P95 耗时、工作进程掉线（发布停止超过时效）。 */
+    static int AlertWindowSec = 300;
+
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("运行告警")]
+    public async void Alerts() {
+        List<string> alerts = new List<string>();
+        if (Cfg.Metrics.enabled && MetricsStore.Ready()) {
+            int _w = await MetricsStore.Flush();
+            long to = (long)WebApp.NowSeconds();
+            long from = to - AlertWindowSec;
+            MetricMinute tot = await MetricsStore.WindowTotals(from, to, "", "");
+            if (Cfg.Metrics.alertErrPct > 0
+                    && tot.calls >= (long)Cfg.Metrics.alertErrCalls) {
+                long rate10 = tot.errors * 1000 / tot.calls;
+                if (rate10 >= (long)Cfg.Metrics.alertErrPct * 10) {
+                    alerts.Add("近 5 分钟错误率 "
+                        + Tenths(rate10) + "%（"
+                        + Convert.ToString(tot.errors) + "/"
+                        + Convert.ToString(tot.calls) + "）");
+                }
+            }
+            if (Cfg.Metrics.alertP95Ms > 0) {
+                List<MetricMinute> rows = await MetricsStore.HistoryBuckets(
+                    from, to, "", "", 60, MaxRows);
+                long worst = 0;
+                for (int i = 0; i < rows.Count; i = i + 1) {
+                    if (rows[i].p95Us > worst) { worst = rows[i].p95Us; }
+                }
+                if (worst >= (long)Cfg.Metrics.alertP95Ms * 1000) {
+                    alerts.Add("近 5 分钟 P95 耗时 "
+                        + Fmt.Dur(worst));
+                }
+            }
+            if (Cfg.Worker.count > 1) {
+                List<LiveRow> lives = await MetricsCluster.LiveRows("snapshot",
+                    MetricsCluster.FreshSeconds);
+                if (lives.Count < Cfg.Worker.count) {
+                    alerts.Add("工作进程 "
+                        + Convert.ToString(lives.Count) + "/"
+                        + Convert.ToString(Cfg.Worker.count) + " 在线");
+                }
+            }
+        }
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WritePropertyName("alerts");
+        w.WriteStartArray();
+        for (int i = 0; i < alerts.Count; i = i + 1) {
+            w.WriteStartObject();
+            w.WriteProperty("msg", alerts[i]);
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteProperty("ts", (long)WebApp.NowSeconds());
+        w.WriteEndObject();
+        this.Json(w.ToString());
+    }
+
+    /* 本进程映射的共享内存（纯 JSON 表格协议） */
+    [HttpGet]
+    [Custom(IsMenu = true, Icon = "mdi:memory", Perm = PermBit.View)]
+    [Description("共享内存表")]
+    public void Tables() {
+        this.TablesConf();
+    }
+
+    [HttpPut]
+    [Route("/admin/monitor/monitor/tables/conf")]
+    [Custom(Perm = PermBit.View)]
+    [Description("共享内存表配置")]
+    public void TablesConf() {
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("PageType", "table");
+        w.WritePropertyName("Conf");
+        w.WriteStartObject();
+        w.WriteProperty("showPages", false);
+        w.WriteProperty("pageSize", 100);
+        w.WriteProperty("pageSizes", "50,100");
+        w.WriteProperty("Local", false);
+        w.WriteProperty("TreeData", false);
+        w.WriteProperty("import", false);
+        w.WriteProperty("export", true);
+        w.WriteProperty("innerKey", "id");
+        w.WriteProperty("innerName", "共享内存表");
+        w.WriteEndObject();
+
+        w.WritePropertyName("Columns");
+        w.WriteStartArray();
+        WriteMonCol(w, "表名", "name", "text", 200);
+        WriteMonCol(w, "已用行", "used", "number", 100);
+        WriteMonCol(w, "容量", "capacity", "number", 100);
+        WriteMonCol(w, "填充率", "fill", "text", 90);
+        WriteMonCol(w, "行步长", "stride", "number", 90);
+        WriteMonCol(w, "键长", "keySize", "number", 80);
+        WriteMonCol(w, "列数", "columns", "number", 80);
+        WriteMonCol(w, "预留空间", "reserved", "text", 110);
+        WriteMonCol(w, "实际驻留", "resident", "text", 110);
+        w.WriteStartObject();
+        w.WriteProperty("headerName", "状态");
+        w.WriteProperty("field", "state");
+        w.WriteProperty("type", "dict");
+        w.WriteProperty("width", 100);
+        w.WritePropertyName("options");
+        AdminUiProtocol.WriteOptArray(w, "正常=正常,接近容量=接近容量");
+        w.WriteEndObject();
+        w.WriteEndArray();
+
+        w.WritePropertyName("Filters");
+        w.WriteStartArray();
+        w.WriteEndArray();
+        w.WritePropertyName("FilterRight");
+        w.WriteStartArray();
+        w.WriteEndArray();
+        w.WritePropertyName("Tools");
+        w.WriteStartArray();
+        w.WriteEndArray();
+        w.WritePropertyName("MenuItems");
+        w.WriteStartArray();
+        AdminUiProtocol.WriteDetailAction(w, "查看详情", "");
+        w.WriteEndArray();
+        w.WritePropertyName("Tabs");
+        w.WriteStartArray();
+        w.WriteEndArray();
+
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    [HttpPost]
+    [Route("/admin/monitor/monitor/tables/list")]
+    [Custom(Perm = PermBit.View)]
+    [Description("共享内存表数据")]
+    public void TablesList() {
+        long reserved = 0;
+        long resident = 0;
+        long usedTotal = 0;
+        long capacityTotal = 0;
+        int pressure = 0;
+        int n = SharedTable.OpenCount();
+
+        JsonWriter rows = new JsonWriter();
+        rows.WriteStartArray();
+        for (int i = 0; i < n; i = i + 1) {
+            long res = SharedTable.OpenStat(i, SharedTable.STAT_RESERVED);
+            long live = SharedTable.OpenStat(i, SharedTable.STAT_RESIDENT);
+            long cap = SharedTable.OpenStat(i, SharedTable.STAT_CAPACITY);
+            long used = SharedTable.OpenStat(i, SharedTable.STAT_COUNT);
+            long pct = cap > 0 ? used * 100 / cap : 0;
+            string state = pct >= 80 ? "接近容量" : "正常";
+            if (pct >= 80) { pressure = pressure + 1; }
+            usedTotal = usedTotal + used;
+            capacityTotal = capacityTotal + cap;
+            reserved = reserved + res;
+            if (live >= 0) { resident = resident + live; }
+
+            rows.WriteStartObject();
+            rows.WriteProperty("id", i + 1);
+            rows.WriteProperty("name", SharedTable.OpenLabel(i));
+            rows.WriteProperty("used", used);
+            rows.WriteProperty("capacity", cap);
+            rows.WriteProperty("fill", Rate(used, cap));
+            rows.WriteProperty("stride", SharedTable.OpenStat(i, SharedTable.STAT_ROW_STRIDE));
+            rows.WriteProperty("keySize", SharedTable.OpenStat(i, SharedTable.STAT_KEY_SIZE));
+            rows.WriteProperty("columns", SharedTable.OpenStat(i, SharedTable.STAT_COLUMNS));
+            rows.WriteProperty("reserved", Fmt.Bytes(res));
+            rows.WriteProperty("resident", Fmt.Bytes(live));
+            rows.WriteProperty("state", state);
+            rows.WriteEndObject();
+        }
+        rows.WriteEndArray();
+
+        JsonWriter sum = new JsonWriter();
+        sum.WriteStartArray();
+        WriteSum(sum, "映射表数", Convert.ToString(n));
+        WriteSum(sum, "总填充率", Rate(usedTotal, capacityTotal));
+        WriteSum(sum, "预留空间", Fmt.Bytes(reserved));
+        WriteSum(sum, "实际驻留", Fmt.Bytes(resident));
+        WriteSum(sum, "高压表", Convert.ToString(pressure));
+        sum.WriteEndArray();
+
+        AdminUiProtocol.Ok(this, "{\"total\":" + Convert.ToString(n) + ",\"data\":" + rows.ToString() + ",\"Summary\":" + sum.ToString() + "}");
+    }
+}

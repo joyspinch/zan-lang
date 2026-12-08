@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Data;
 using System.Data.MySql;
@@ -11,12 +12,33 @@ using Zan.Web.Services;
 
 namespace Zan.Web.Core;
 
-/* 数据库/Redis 启动引导，由 config/app.json 的 [database] 和 [cache] 段驱动。主进程调用 OpenPool/OpenRedis，注入 DbContext/CacheContext。支持 sqlite / mysql / mariadb / postgres / postgresql / kingbase / opengauss / sqlserver / mssql / odbc / oracle / dm 全系 ORM 驱动无缝互换。*/
+public delegate DbPool DbPoolFactoryFn(string sqlitePath, string host, int port,
+    string name, string user, string password, string dsn, bool tls, int size);
+
+/* 数据库/Redis 启动引导，由 config/app.json 的 [database] 和 [cache] 段驱动。主进程调用 OpenPool/OpenRedis，注入 DbContext/CacheContext。内置支持 sqlite / mysql / mariadb / postgres / postgresql / kingbase / opengauss / sqlserver / mssql / odbc / oracle / dm，亦可通过 Db.RegisterDriver 注册自定义或扩展驱动。*/
 public class Db {
+    private static object driverLock = new object();
+    private static Dictionary<string, DbPoolFactoryFn> customDrivers = new Dictionary<string, DbPoolFactoryFn>();
+
+    /* 注册自定义数据库驱动工厂（driver 名称大小写不敏感），优先于内置驱动匹配。*/
+    public static void RegisterDriver(string driver, DbPoolFactoryFn factory) {
+        if (driver == null || driver.Length == 0 || factory == null) { return; }
+        lock (Db.driverLock) {
+            Db.customDrivers[driver.Trim().ToLower()] = factory;
+        }
+    }
+
     private static DbPool BuildPool(string driver, string sqlitePath, string host, int port,
             string name, string user, string password, string dsn, bool tls, int size) {
         if (size < 1) { size = 1; }
-        string drv = driver != null ? driver.ToLower() : "sqlite";
+        string drv = driver != null ? driver.Trim().ToLower() : "sqlite";
+        DbPoolFactoryFn custom = null;
+        lock (Db.driverLock) {
+            Db.customDrivers.TryGetValue(drv, out custom);
+        }
+        if (custom != null) {
+            return custom(sqlitePath, host, port, name, user, password, dsn, tls, size);
+        }
         if (drv == "mysql" || drv == "mariadb") {
             /* 协程驱动：等待空闲连接和等待服务端均挂起协程，单 worker 可同时有 poolSize 个查询在途。*/
             return MySqlAsyncConnector.Pool(host, port > 0 ? port : 3306, name, user, password, size);
