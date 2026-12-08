@@ -1356,6 +1356,7 @@ onBeforeUnmount(() => {
   font-weight: 700;
   line-height: 1.15;
   letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
 }
@@ -1375,16 +1376,16 @@ onBeforeUnmount(() => {
 .metric-soft-card {
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--n-border-color, #e5e7eb);
-  border-left: 3px solid #6366f1;
-  background: var(--n-card-color, #ffffff);
-  color: #1f2937;
+  border: 1px solid var(--n-border-color, rgba(148, 163, 184, 0.24));
+  border-left: 3px solid rgb(var(--primary-color));
+  background: var(--n-card-color, rgb(var(--container-bg-color)));
+  color: rgb(var(--base-text-color));
 }
 
 :global(.dark) .metric-soft-card {
-  background: rgba(24, 24, 28, 0.9);
+  background: rgb(var(--container-bg-color));
   border-color: rgba(255, 255, 255, 0.12);
-  color: #e5e7eb;
+  border-left-color: rgb(var(--primary-color));
 }
 
 .metric-soft-label {
@@ -1396,6 +1397,7 @@ onBeforeUnmount(() => {
   margin-top: 4px;
   font-size: 20px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .panel-card {
@@ -1414,8 +1416,8 @@ onBeforeUnmount(() => {
 .health-box {
   padding: 10px 12px;
   border-radius: 10px;
-  background: rgba(16, 185, 129, 0.06);
-  border: 1px solid rgba(16, 185, 129, 0.16);
+  background: rgba(22, 163, 74, 0.06);
+  border: 1px solid rgba(22, 163, 74, 0.18);
 }
 
 .quick-grid {
@@ -1431,7 +1433,7 @@ onBeforeUnmount(() => {
   padding: 9px 10px;
   border-radius: 10px;
   border: 1px solid var(--n-border-color, rgba(148, 163, 184, 0.24));
-  background: var(--n-card-color, #ffffff);
+  background: var(--n-card-color, rgb(var(--container-bg-color)));
   color: var(--n-text-color, inherit);
   text-align: left;
   cursor: pointer;
@@ -1439,14 +1441,19 @@ onBeforeUnmount(() => {
 }
 
 :global(.dark) .quick-item {
-  background: rgba(24, 24, 28, 0.9);
+  background: rgb(var(--container-bg-color));
   border-color: rgba(255, 255, 255, 0.12);
 }
 
 .quick-item:hover {
-  border-color: rgba(99, 102, 241, 0.45);
+  border-color: rgba(var(--primary-color), 0.45);
   transform: translateY(-1px);
-  box-shadow: 0 4px 10px rgba(99, 102, 241, 0.08);
+  box-shadow: 0 4px 10px rgba(var(--primary-color), 0.1);
+}
+
+.quick-item:focus-visible {
+  outline: 2px solid rgba(var(--primary-color), 0.5);
+  outline-offset: 2px;
 }
 
 .quick-icon {

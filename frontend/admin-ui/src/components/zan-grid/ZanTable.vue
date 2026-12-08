@@ -1688,13 +1688,14 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   padding: 10px 14px;
   border: 1px solid var(--n-border-color, rgba(148, 163, 184, 0.24));
-  border-left: 3px solid var(--kpi-accent, #6366f1);
-  background: linear-gradient(135deg, var(--n-color, #fff) 72%, color-mix(in srgb, var(--kpi-accent, #6366f1) 8%, transparent));
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.03);
-  transition: transform 0.15s ease, box-shadow 0.15s ease;
+  border-left: 3px solid var(--kpi-accent, rgb(var(--primary-color)));
+  background: var(--n-color, rgb(var(--container-bg-color)));
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
 }
 
 .summary-kpi-card:hover {
+  border-color: color-mix(in srgb, var(--kpi-accent, rgb(var(--primary-color))) 35%, var(--n-border-color, rgba(148, 163, 184, 0.24)));
   transform: translateY(-1px);
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
 }
@@ -1709,6 +1710,7 @@ onBeforeUnmount(() => {
   font-size: 19px;
   font-weight: 700;
   letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
 }
 
 .summary-kpi-suffix {

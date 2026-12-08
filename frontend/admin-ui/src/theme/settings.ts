@@ -4,13 +4,13 @@ export const themeSettings: App.Theme.ThemeSetting = {
   grayscale: false,
   colourWeakness: false,
   recommendColor: false,
-  themeColor: '#646cff',
-  themeRadius: 6,
+  themeColor: '#2563eb',
+  themeRadius: 8,
   otherColor: {
-    info: '#2080f0',
-    success: '#52c41a',
-    warning: '#faad14',
-    error: '#f5222d'
+    info: '#0284c7',
+    success: '#16a34a',
+    warning: '#d97706',
+    error: '#dc2626'
   },
   isInfoFollowPrimary: true,
   layout: {
@@ -22,7 +22,7 @@ export const themeSettings: App.Theme.ThemeSetting = {
     animateMode: 'fade-slide'
   },
   header: {
-    height: 56,
+    height: 52,
     breadcrumb: {
       visible: true,
       showIcon: true
@@ -37,14 +37,14 @@ export const themeSettings: App.Theme.ThemeSetting = {
   tab: {
     visible: true,
     cache: true,
-    height: 44,
-    mode: 'chrome',
-    closeTabByMiddleClick: false
+    height: 40,
+    mode: 'slider',
+    closeTabByMiddleClick: true
   },
   fixedHeaderAndTab: true,
   sider: {
     inverted: false,
-    width: 220,
+    width: 224,
     collapsedWidth: 64,
     mixWidth: 90,
     mixCollapsedWidth: 64,
@@ -54,7 +54,7 @@ export const themeSettings: App.Theme.ThemeSetting = {
   footer: {
     visible: true,
     fixed: false,
-    height: 48,
+    height: 36,
     right: true
   },
   watermark: {
@@ -68,21 +68,26 @@ export const themeSettings: App.Theme.ThemeSetting = {
     light: {
       colors: {
         container: 'rgb(255, 255, 255)',
-        layout: 'rgb(247, 250, 252)',
-        inverted: 'rgb(0, 20, 40)',
-        'base-text': 'rgb(31, 31, 31)'
+        layout: 'rgb(245, 247, 250)',
+        inverted: 'rgb(15, 23, 42)',
+        'base-text': 'rgb(15, 23, 42)'
       },
       boxShadow: {
-        header: '0 1px 2px rgb(0, 21, 41, 0.08)',
-        sider: '2px 0 8px 0 rgb(29, 35, 41, 0.05)',
-        tab: '0 1px 2px rgb(0, 21, 41, 0.08)'
+        header: '0 1px 0 rgb(15 23 42 / 0.06)',
+        sider: '1px 0 0 rgb(15 23 42 / 0.06)',
+        tab: '0 1px 0 rgb(15 23 42 / 0.06)'
       }
     },
     dark: {
       colors: {
-        container: 'rgb(28, 28, 28)',
-        layout: 'rgb(18, 18, 18)',
-        'base-text': 'rgb(224, 224, 224)'
+        container: 'rgb(24, 27, 34)',
+        layout: 'rgb(15, 17, 23)',
+        'base-text': 'rgb(232, 236, 243)'
+      },
+      boxShadow: {
+        header: '0 1px 0 rgb(255 255 255 / 0.07)',
+        sider: '1px 0 0 rgb(255 255 255 / 0.07)',
+        tab: '0 1px 0 rgb(255 255 255 / 0.07)'
       }
     }
   }

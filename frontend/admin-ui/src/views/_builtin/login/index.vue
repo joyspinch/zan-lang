@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { NAlert, NButton, NCollapse, NCollapseItem, NForm, NFormItem, NInput, NSpace } from 'naive-ui';
-import { getPaletteColorByNumber, mixColor } from '@sa/color';
 import { loginModuleRecord } from '@/constants/app';
 import { request } from '@/service/request';
 import { useAppStore } from '@/store/modules/app';
@@ -161,30 +160,31 @@ const displayTitle = computed(() => {
   return $t('system.title');
 });
 
-const bgThemeColor = computed(() =>
-  themeStore.darkMode ? getPaletteColorByNumber(themeStore.themeColor, 600) : themeStore.themeColor
-);
-
-const bgColor = computed(() => {
-  const COLOR_WHITE = '#ffffff';
-  const ratio = themeStore.darkMode ? 0.5 : 0.2;
-  return mixColor(COLOR_WHITE, themeStore.themeColor, ratio);
-});
 </script>
 
 <template>
-  <div class="relative size-full flex-center overflow-hidden" :style="{ backgroundColor: bgColor }">
-    <WaveBg :theme-color="bgThemeColor" />
-    <NCard :bordered="false" class="relative z-4 w-auto rd-12px" style="padding-left: 15px; padding-top: 15px">
-      <div class="w-400px lt-sm:w-300px">
-        <header class="flex-y-center justify-between">
-          <SystemLogo class="size-64px lt-sm:size-48px" />
-          <h3 class="text-24px text-primary font-500 lt-sm:text-20px">{{ displayTitle }}</h3>
-          <div class="i-flex-col">
+  <div class="login-shell relative size-full flex-center overflow-hidden px-16px py-24px">
+    <div class="login-backdrop" aria-hidden="true" />
+    <div class="login-grid" aria-hidden="true" />
+    <NCard :bordered="false" class="login-card relative z-4 max-w-420px w-full">
+      <div class="login-card-inner">
+        <header class="flex-y-center justify-between gap-12px">
+          <div class="flex-y-center gap-12px min-w-0">
+            <SystemLogo class="size-42px shrink-0 lt-sm:size-36px" />
+            <div class="min-w-0">
+              <h1 class="m-0 truncate text-20px font-600 tracking--0.015em lt-sm:text-18px">
+                {{ displayTitle }}
+              </h1>
+              <p v-if="shellStore.loginSubtitle && !hasExternalAuth" class="m-0 mt-2px truncate text-12px opacity-65">
+                {{ shellStore.loginSubtitle }}
+              </p>
+            </div>
+          </div>
+          <div class="flex-y-center gap-2px shrink-0">
             <ThemeSchemaSwitch
               :theme-schema="themeStore.themeScheme"
               :show-tooltip="false"
-              class="text-20px lt-sm:text-18px"
+              class="text-18px"
               @switch="themeStore.toggleThemeScheme"
             />
             <LangSwitch
@@ -196,7 +196,7 @@ const bgColor = computed(() => {
             />
           </div>
         </header>
-        <main class="pt-24px" style="padding-left: 15px; padding-right: 30px; padding-bottom: 30px">
+        <main class="pt-24px">
           <NTabs v-if="hasExternalAuth" v-model:value="activeTab" type="segment" animated>
             <NTabPane name="external" :tab="shellStore.externalAuth?.modeLabel || '授权登录'">
               <NSpace vertical :size="14" class="pt-16px">
@@ -205,10 +205,10 @@ const bgColor = computed(() => {
                   type="info"
                   :title="`检测到工作台容器环境：${qnInfo.userNick || '正在识别账号...'}`"
                 />
-                <NButton type="primary" size="large" round block :loading="extLoading" @click="startExternalAuth">
+                <NButton type="primary" size="large" block :loading="extLoading" @click="startExternalAuth">
                   {{ shellStore.externalAuth?.primaryButtonText || shellStore.externalAuth?.modeLabel || '立即前往授权登录' }}
                 </NButton>
-                <div v-if="shellStore.loginSubtitle" class="text-12px text-gray-500 text-center">
+                <div v-if="shellStore.loginSubtitle" class="text-12px opacity-65 text-center">
                   {{ shellStore.loginSubtitle }}
                 </div>
 
@@ -272,10 +272,10 @@ const bgColor = computed(() => {
             </NTabPane>
           </NTabs>
           <template v-else>
-            <h3 class="text-18px text-primary font-medium">{{ $t(loginModuleRecord['pwd-login']) }}</h3>
-            <div class="pt-24px">
-              <PwdLogin />
+            <div class="mb-16px text-13px font-500 opacity-65">
+              {{ $t(loginModuleRecord['pwd-login']) }}
             </div>
+            <PwdLogin />
           </template>
         </main>
       </div>
@@ -283,4 +283,49 @@ const bgColor = computed(() => {
   </div>
 </template>
 
-<style scoped></style>
+<style scoped>
+.login-shell {
+  background-color: rgb(var(--layout-bg-color));
+}
+
+.login-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(620px 360px at 50% 0%, rgba(var(--primary-color), 0.12), transparent 68%),
+    radial-gradient(520px 320px at 85% 100%, rgba(var(--primary-color), 0.07), transparent 65%);
+}
+
+.login-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(rgba(var(--base-text-color), 0.08) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 68% 64% at 50% 45%, #000 35%, transparent 100%);
+}
+
+.login-card {
+  border-radius: 14px;
+  border: 1px solid rgba(var(--base-text-color), 0.08);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 18px 40px -12px rgba(15, 23, 42, 0.1);
+}
+
+:global(.dark) .login-card {
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 24px 56px -12px rgba(0, 0, 0, 0.52);
+}
+
+.login-card-inner {
+  padding: 20px 18px 16px;
+}
+
+@media (max-width: 640px) {
+  .login-card-inner {
+    padding: 12px 6px 8px;
+  }
+}
+</style>

@@ -250,13 +250,21 @@ export function getNaiveTheme(
   const theme: GlobalThemeOverrides = {
     common: {
       ...getNaiveThemeColors(colors, settings.recommendColor),
-      borderRadius: `${settings.themeRadius}px`
+      borderRadius: `${settings.themeRadius}px`,
+      borderRadiusSmall: `${Math.max(4, settings.themeRadius - 2)}px`,
+      fontFamily:
+        "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif",
+      fontFamilyMono:
+        "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
+    },
+    Card: {
+      borderRadius: `${Math.min(14, settings.themeRadius + 2)}px`
     },
     LoadingBar: {
       colorLoading
     },
     Tag: {
-      borderRadius: `${settings.themeRadius}px`
+      borderRadius: `${Math.max(4, settings.themeRadius - 2)}px`
     }
   };
 
