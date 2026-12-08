@@ -62,6 +62,7 @@ public sealed class D3D12DeferredPipeline3D {
     private const uint StateUnorderedAccess = 0x8u;
     private const uint StateDepthWrite = 0x10u;
     private const uint StateNonPixelShaderResource = 0x40u;
+    private const uint StateIndirectArgument = 0x200u;
     private const uint StateCopySource = 0x800u;
 
     private D3D12Device3D d3d;
@@ -164,19 +165,40 @@ public sealed class D3D12DeferredPipeline3D {
     // 单次提交完成 Pass 1（3-MRT 硬件实例化 G-Buffer）+ Pass 2（16×16 分块 1,024 动态点光源 + 天空 IBL Compute）。
     public bool RenderDeferred(long vertexBuf, int vertexCount, long indexBuf, int indexCount,
                                int instanceCount, D3D12DeferredScene3D scene, bool copyToReadback) {
-        if (!this.ready || scene == null || vertexCount <= 0 || indexCount <= 0 || instanceCount <= 0 || instanceCount > this.maxInstCap) {
+        return this.RenderDeferredCore(null, vertexBuf, vertexCount, indexBuf, indexCount, instanceCount, null, scene, copyToReadback);
+    }
+
+    // 零 CPU 回读 GPU-Driven 延迟渲染：单命令列表串联 Compute 视锥剔除 -> ExecuteIndirect 3-MRT G-Buffer -> 16×16 分块 1,024 动态点光源。
+    public bool RenderDeferredGpuDriven(D3D12GpuCuller3D culler, long vertexBuf, int vertexCount, long indexBuf, int indexCount,
+                                        int totalInstances, float[] cullViewProjColMajor,
+                                        D3D12DeferredScene3D scene, bool copyToReadback) {
+        if (culler == null || !culler.IsReady || totalInstances <= 0 || totalInstances > culler.MaxCapacity) { return false; }
+        float[] vpCull = cullViewProjColMajor != null ? cullViewProjColMajor : (scene != null ? scene.ViewProjColMajor : null);
+        if (vpCull == null || vpCull.Length < 16) { return false; }
+        return this.RenderDeferredCore(culler, vertexBuf, vertexCount, indexBuf, indexCount, totalInstances, vpCull, scene, copyToReadback);
+    }
+
+    private bool RenderDeferredCore(D3D12GpuCuller3D culler, long vertexBuf, int vertexCount, long indexBuf, int indexCount,
+                                    int instanceCount, float[] cullVp, D3D12DeferredScene3D scene, bool copyToReadback) {
+        bool useIndirect = culler != null;
+        if (!this.ready || scene == null || vertexCount <= 0 || indexCount <= 0 || instanceCount <= 0) {
             return false;
         }
+        if (!useIndirect && instanceCount > this.maxInstCap) { return false; }
         nint vbRes = this.d3d.GetResourcePtr(vertexBuf);
         nint ibRes = this.d3d.GetResourcePtr(indexBuf);
         nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
-        nint instRes = this.d3d.GetResourcePtr(this.instanceBuf);
+        nint instRes = useIndirect ? culler.VisibleInstancesResource : this.d3d.GetResourcePtr(this.instanceBuf);
+        nint indRes = useIndirect ? culler.IndirectArgsResource : (nint)0;
+        nint cmdSig = useIndirect ? culler.DrawIndexedCommandSignature : (nint)0;
         nint lgtRes = this.d3d.GetResourcePtr(this.lightsBuf);
         nint rbRes = this.d3d.GetResourcePtr(this.readbackBuf);
         if (vbRes == (nint)0 || ibRes == (nint)0 || cbRes == (nint)0 || instRes == (nint)0 || lgtRes == (nint)0 || rbRes == (nint)0) {
             return false;
         }
+        if (useIndirect && (indRes == (nint)0 || cmdSig == (nint)0)) { return false; }
         if (!this.UploadSceneCb(scene)) { return false; }
+        if (useIndirect && !culler.PrepareCullForCommandList(cullVp, instanceCount, indexCount)) { return false; }
 
         ulong vbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(vbRes, 11), vbRes);
         ulong ibGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(ibRes, 11), ibRes);
@@ -226,6 +248,13 @@ public sealed class D3D12DeferredPipeline3D {
         ulong gOutUav  = this.heapGpuBase + 3UL * (ulong)this.heapInc;
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            if (useIndirect) {
+                culler.RecordCullPass(cl, bars, instanceCount);
+                WriteTransition(bars + (nint)0,  instRes, StateUnorderedAccess, StateNonPixelShaderResource);
+                WriteTransition(bars + (nint)32, indRes,  StateUnorderedAccess, StateIndirectArgument);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bars);
+            }
+
             // Pass 1: 3-MRT G-Buffer Geometry Pass
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.geomPso);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 30), cl, this.geomRootSig);
@@ -233,7 +262,7 @@ public sealed class D3D12DeferredPipeline3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 1u, instGpu);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 21), cl, 1u, vp);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 22), cl, 1u, sc);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 46), cl, 3u, rtvBaseArr, 1, dsvPtr); // 3 contiguous RTVs
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 46), cl, 3u, rtvBaseArr, 1, dsvPtr);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 48), cl, this.rtvCpuBase + 0UL * (ulong)this.rtvInc, zeroClear, 0u, (nint)0);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 48), cl, this.rtvCpuBase + 1UL * (ulong)this.rtvInc, zeroClear, 0u, (nint)0);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 48), cl, this.rtvCpuBase + 2UL * (ulong)this.rtvInc, zeroClear, 0u, (nint)0);
@@ -241,7 +270,14 @@ public sealed class D3D12DeferredPipeline3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 20), cl, 4u);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 44), cl, 0u, 1u, vbv);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 43), cl, ibv);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 13), cl, uIdx, uInst, 0u, 0, 0u);
+            if (useIndirect) {
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 59), cl, cmdSig, 1u, indRes, 0UL, (nint)0, 0UL);
+                WriteTransition(bars + (nint)0,  instRes, StateNonPixelShaderResource, StateUnorderedAccess);
+                WriteTransition(bars + (nint)32, indRes,  StateIndirectArgument, StateUnorderedAccess);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bars);
+            } else {
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 13), cl, uIdx, uInst, 0u, 0, 0u);
+            }
 
             // 3-MRT 屏障：RENDER_TARGET -> NON_PIXEL_SHADER_RESOURCE
             WriteTransition(bars + (nint)0,  this.gbAlbedoTex, StateRenderTarget, StateNonPixelShaderResource);

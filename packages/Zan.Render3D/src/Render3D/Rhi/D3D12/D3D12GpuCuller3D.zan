@@ -29,6 +29,7 @@ public sealed class D3D12GpuCuller3D {
 
     private nint rootSig;
     private nint computePso;
+    private nint drawIndexedCmdSig;
 
     private long cbBuf;
     private long srcInstBuf;
@@ -46,6 +47,9 @@ public sealed class D3D12GpuCuller3D {
     public int MaxCapacity { get { return this.maxCap; } }
     public long VisibleInstancesBufferHandle { get { return this.visInstBuf; } }
     public long IndirectArgsBufferHandle { get { return this.indirectBuf; } }
+    internal nint DrawIndexedCommandSignature { get { return this.drawIndexedCmdSig; } }
+    internal nint VisibleInstancesResource { get { return this.d3d != null ? this.d3d.GetResourcePtr(this.visInstBuf) : (nint)0; } }
+    internal nint IndirectArgsResource { get { return this.d3d != null ? this.d3d.GetResourcePtr(this.indirectBuf) : (nint)0; } }
 
     public bool Initialize(int maxInstanceCapacity) {
         if (this.d3d == null || !this.d3d.IsReady) { return false; }
@@ -91,16 +95,13 @@ public sealed class D3D12GpuCuller3D {
             && this.d3d.UploadBuffer(this.sphereBuf, spheres16B, (long)count * (long)SphereStrideBytes, 0L);
     }
 
-    // 执行 GPU Compute 6 平面视锥剔除与实例压缩；copyArgsToReadback=true 时回拷 20B 间接参数供 CPU 统计。
-    public bool ExecuteCull(float[] viewProjColMajor, int totalInstances, int meshIndexCount, bool copyArgsToReadback) {
+    // 零 CPU 回读 GPU-Driven 辅助：上传剔除 UBO + 初始化 20B 间接参数模板（供调用方与 ExecuteIndirect 合入同一命令列表）。
+    internal bool PrepareCullForCommandList(float[] viewProjColMajor, int totalInstances, int meshIndexCount) {
         if (!this.ready || viewProjColMajor == null || viewProjColMajor.Length < 16 || totalInstances <= 0 || totalInstances > this.maxCap) {
             return false;
         }
-
-        // 从列主序 ViewProj（D3D/Vulkan [0,1] 深度）提取 6 个归一化的内向视锥平面
         float[] planes = new float[24];
         ExtractFrustumPlanes(viewProjColMajor, planes);
-
         nint cb = NativeMemory.Alloc(256); NativeMemory.Fill(cb, 0, 256);
         for (int i = 0; i < 24; i = i + 1) { NativeMemory.At<float>(cb, (long)i) = planes[i]; }
         NativeMemory.Write<uint>(cb + (nint)96, (uint)totalInstances);
@@ -109,52 +110,62 @@ public sealed class D3D12GpuCuller3D {
         NativeMemory.Free(cb);
         if (!upCb) { return false; }
 
-        // 初始化 20B IndirectArgs 模板：{ indexCount, 0, 0, 0, 0 }
         nint initArgs = NativeMemory.Alloc(20); NativeMemory.Fill(initArgs, 0, 20);
         NativeMemory.Write<uint>(initArgs + (nint)0, (uint)meshIndexCount);
         bool upInit = this.d3d.UploadBuffer(this.indirectInitBuf, initArgs, 20L, 0L);
         NativeMemory.Free(initArgs);
-        if (!upInit) { return false; }
+        return upInit;
+    }
 
+    // 在调用方已打开的命令列表上录制 Compute 视锥剔除（结束后 visInstBuf 与 indirectBuf 处于 UAV 状态且带 UAV 屏障）。
+    internal void RecordCullPass(nint cl, nint bar, int totalInstances) {
         nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
         nint srcRes = this.d3d.GetResourcePtr(this.srcInstBuf);
         nint sphRes = this.d3d.GetResourcePtr(this.sphereBuf);
         nint visRes = this.d3d.GetResourcePtr(this.visInstBuf);
         nint indRes = this.d3d.GetResourcePtr(this.indirectBuf);
         nint initRes = this.d3d.GetResourcePtr(this.indirectInitBuf);
-        nint rbRes = this.d3d.GetResourcePtr(this.readbackArgsBuf);
 
         ulong cbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(cbRes, 11), cbRes);
         ulong srcGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(srcRes, 11), srcRes);
         ulong sphGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(sphRes, 11), sphRes);
         ulong visGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(visRes, 11), visRes);
         ulong indGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(indRes, 11), indRes);
-
         uint groups = (uint)((totalInstances + 63) / 64);
+
+        if (!this.uavInitialized) {
+            EmitTransition(cl, bar, visRes, StateCommon, StateUnorderedAccess);
+            EmitTransition(cl, bar, indRes, StateCommon, StateCopyDest);
+            this.uavInitialized = true;
+        } else {
+            EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopyDest);
+        }
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 15), cl, indRes, 0UL, initRes, 0UL, 20UL);
+        EmitTransition(cl, bar, indRes, StateCopyDest, StateUnorderedAccess);
+
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.computePso);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 1u, srcGpu);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 2u, sphGpu);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 3u, visGpu);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 4u, indGpu);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, groups, 1u, 1u);
+        EmitUavBarrier(cl, bar, visRes);
+        EmitUavBarrier(cl, bar, indRes);
+    }
+
+    // 执行 GPU Compute 6 平面视锥剔除与实例压缩；copyArgsToReadback=true 时回拷 20B 间接参数供 CPU 统计。
+    public bool ExecuteCull(float[] viewProjColMajor, int totalInstances, int meshIndexCount, bool copyArgsToReadback) {
+        if (!this.PrepareCullForCommandList(viewProjColMajor, totalInstances, meshIndexCount)) {
+            return false;
+        }
+        nint indRes = this.d3d.GetResourcePtr(this.indirectBuf);
+        nint rbRes = this.d3d.GetResourcePtr(this.readbackArgsBuf);
         nint bar = NativeMemory.Alloc(32);
-        bool firstUse = !this.uavInitialized;
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
-            if (firstUse) {
-                EmitTransition(cl, bar, visRes, StateCommon, StateUnorderedAccess);
-                EmitTransition(cl, bar, indRes, StateCommon, StateCopyDest);
-            } else {
-                EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopyDest);
-            }
-            // 清零 visibleCount 并写入 indexCount
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 15), cl, indRes, 0UL, initRes, 0UL, 20UL); // CopyBufferRegion
-            EmitTransition(cl, bar, indRes, StateCopyDest, StateUnorderedAccess);
-
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.computePso); // SetPipelineState
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);    // SetComputeRootSignature
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);       // b0 CBV
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 1u, srcGpu);      // t0 src instances
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 2u, sphGpu);      // t1 spheres
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 3u, visGpu);      // u0 visible instances
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 4u, indGpu);      // u1 indirect args
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, groups, 1u, 1u);  // Dispatch
-
-            EmitUavBarrier(cl, bar, indRes);
+            this.RecordCullPass(cl, bar, totalInstances);
             if (copyArgsToReadback) {
                 EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopySource);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 15), cl, rbRes, 0UL, indRes, 0UL, 20UL);
@@ -162,7 +173,6 @@ public sealed class D3D12GpuCuller3D {
             }
         });
         NativeMemory.Free(bar);
-        if (ok) { this.uavInitialized = true; }
         return ok;
     }
 
@@ -282,6 +292,19 @@ public sealed class D3D12GpuCuller3D {
         D3D12Com.Release(ref csBlob);
         if (hr < 0 || psoObj == (nint)0) { return false; }
         this.computePso = psoObj;
+
+        // 创建 DRAW_INDEXED ID3D12CommandSignature（slot 41，20B stride，供 ExecuteIndirect 零 CPU 回读绘制）
+        nint argDesc = NativeMemory.Alloc(16); NativeMemory.Fill(argDesc, 0, 16);
+        NativeMemory.Write<uint>(argDesc + (nint)0, 1u); // D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+        nint sigDesc = NativeMemory.Alloc(24); NativeMemory.Fill(sigDesc, 0, 24);
+        NativeMemory.Write<uint>(sigDesc + (nint)0, 20u); // ByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS)
+        NativeMemory.Write<uint>(sigDesc + (nint)4, 1u);  // NumArgumentDescs
+        NativeMemory.Write<nint>(sigDesc + (nint)8, argDesc);
+        nint cmdSigObj = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 41), dev, sigDesc, (nint)0, D3D12Com.IidD3D12CommandSignature, ref cmdSigObj);
+        NativeMemory.Free(sigDesc); NativeMemory.Free(argDesc);
+        if (hr < 0 || cmdSigObj == (nint)0) { return false; }
+        this.drawIndexedCmdSig = cmdSigObj;
         return true;
     }
 
@@ -302,6 +325,7 @@ public sealed class D3D12GpuCuller3D {
             if (this.srcInstBuf != 0L) { this.d3d.DestroyBuffer(this.srcInstBuf); this.srcInstBuf = 0L; }
             if (this.cbBuf != 0L) { this.d3d.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
         }
+        D3D12Com.Release(ref this.drawIndexedCmdSig);
         D3D12Com.Release(ref this.computePso);
         D3D12Com.Release(ref this.rootSig);
         this.ready = false;
