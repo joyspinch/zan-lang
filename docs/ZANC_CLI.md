@@ -3,8 +3,8 @@
 一份把 zanc 的命令面说全的文档：全部参数、全部交叉目标、全部环境变量、
 各场景的标准配方（可直接复制）、以及反复踩过的坑。会话里"命令搞不清"
 时先查这里；本文与 `zanc --help` / `--list-targets` 同步维护，改了参数
-解析（`src/compiler_c/main_options_parse.c`）或帮助文本
-（`src/compiler_c/main_options_parse.c`）必须同提交更新本文。
+解析（纯 Zan 驱动 `src/compiler/Driver/CompileOptions.zan`，`src/compiler_c/` 为冻结归档）或帮助文本
+必须同提交更新本文。
 
 --------------------------------------------------------------------------------
 
@@ -409,8 +409,8 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 ## 2. 全参数表（与 `zanc --help` 同源）
 
 > 分组与 `zanc --help` 一致：**常用 / 发布 / 调试 / 打包 / 内部（未稳定）**。
-> 默认值与联动关系以 `src/compiler_c/main_options_parse.c` 的解析和
-> `src/compiler_c/main.c` 的落值为准；标「(内部/未稳定)」的不是公共契约。
+> 默认值与联动关系以纯 Zan 驱动 `src/compiler/Driver/CompileOptions.zan` 与
+> `src/compiler/Driver/Program.zan` 的落值为准；`src/compiler_c/` 为冻结归档；标「(内部/未稳定)」的不是公共契约。
 
 ### 2.1 常用（Common）
 | 参数 | 取值 / 默认 | 说明 |
@@ -760,9 +760,9 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 #### 优化、调试、包发现与链接
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
-| `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` | `-O2` | 优化级别（`--publish` 下默认 `-Os`）。zanc2 的 `-Os` 为 O2 pass 管线 + 每个函数打 `optsize` 属性（LLVM 23 已不接受 `default<Os>`） |
-| `--publish` | 关 | 发布构建，默认 `-Os`，启用链接期死代码裁剪，并默认将纯 Zan 运行时编入符合下述条件的可执行文件 |
-| `--release` | 关 | 同一发布链路，默认 `-O2`。处理该旗标时关闭调试信息，后续的 `-g` 可重新开启 |
+| `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` | `-O2` | 优化级别（`--publish` 下默认 `-Os`，`--release` 下默认 `-O2`）。`-O1`/`-O2`/`-O3`/`-Os` 在 LLVM 管线前置 `globaldce`（`globaldce,default<O*>`），在 CGSCC/SROA/InstCombine 之前先裁掉未被引用的内部标准库与源码运行时函数；zanc2 的 `-Os` 为 `globaldce,default<O2>` + 每个函数打 `optsize` 属性（冷路径/初始化/守卫等附加 `minsize`，LLVM 23 已不接受 `default<Os>`） |
+| `--publish` | 关 | 发布构建，默认 `-Os` + `--no-fast-alloc`，启用链接期死代码裁剪，并默认将纯 Zan 运行时编入符合下述条件的可执行文件 |
+| `--release` | 关 | 高性能发布构建，沿用同一闭世界发布裁剪与源码运行时链路，但默认 `-O2` 并保持开启 `--fast-alloc`（兼顾约 50–65 KB 体积与 slab 吞吐）。处理该旗标时关闭调试信息，后续的 `-g` 可重新开启 |
 | `--strip`, `--strip-symbols` | 关 | 剥离链接产物调试符号 |
 | `-g`, `--debug` | 关 | 通过 LLVM DIBuilder 发射 DWARF / CodeView 调试信息。启用调试信息且未显式指定优化级别时使用 `-O0` |
 | `-D <SYM>`, `--define <SYM>` | 可重复 | 定义预处理器条件编译符号（支持 `-DFOO` / `-D FOO` / `--define FOO`） |
@@ -790,9 +790,9 @@ Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认�
 
 编译器优先从 `$ZAN_RUNTIME_SRC` 查找运行时源码，然后查找编译器及工作目录附近的 `runtime/` 或 `src/runtime`。缺少源码时发出 `D0020`，用户的全局类型遮蔽运行时使用的类型时发出 `D0021`。两种情况均尝试原有的运行时链接路径，链接仍需目标所需的运行时产物。
 
-在源码模式下，纯 Zan 运行时与程序编成同一个 LLVM 模块。运行时定义默认采用内部链接，供原生链接器 `--wrap` 使用的分配器入口保留外部链接。强定义优先于同名 `[Weak]` 回退（含 codegen 自发射的 `zan_backend_delegate_invoke`），LLVM 可跨运行时与应用内联和裁剪。运行时类型省去 vtable 和反射记录，crash 的 `[ModuleInitializer]` 仅在程序需要 IO/async 时保留。系统库、原生驱动及 `libzancrypto.a`（C SIMD 成员）照常链接。
+在源码模式下，纯 Zan 运行时与程序编成同一个 LLVM 模块。运行时定义默认采用内部链接，供原生链接器 `--wrap` 使用的分配器入口保留外部链接。强定义优先于同名 `[Weak]` 回退（含 codegen 自发射的 `zan_backend_delegate_invoke`），LLVM 可跨运行时与应用内联和裁剪。运行时类型省去 vtable 和反射记录，crash 的 `[ModuleInitializer]` 仅在程序需要 IO/async 时保留。编译器还会将 `MirCodegen` 已可直接写入静态 `.data` 段的常量标量静态初值（不含非零指针型）在 `@main` 入口静默省略，避免覆盖 MinGW CRT 预初始化 wrapper 状态（如 `ZanMemRuntime.s_fls`）；同时 MIR `ArcNeutralCallPass` 消除无释放函数链中参数借用字段的冗余 ARC retain/release，字符串判等发射 `streq.ptreq` 指针同址快路径并对只读串运行时函数标注只读属性。Windows/Linux/macOS 原生桌面可执行文件的 `CoreEh` 线程异常状态块统一使用原生 TLS 缓存与线程退出停靠链表（不立即归还分配器）。系统库、原生驱动及 `libzancrypto.a`（C SIMD 成员）照常链接；`zan_embed_*` 与 `zan_inflate*` 同口触发 inflate 运行时按需拉入。
 
-各运行时文件组沿用预编译配置。Core 保留运行时检查，IO 多 worker 版使用 `-O2 -DZAN_CO_DRIVER`，inflate 使用 `-O2`，timer/crash/sync/file/decimal 使用 `-Os`。除 Core 外沿用 `--no-runtime-checks`。`-Os` 组的函数打 `optsize`，`-O2` 组省去该属性。目标支持且启用 `--fast-alloc` 时加入 slab 分配器。源码模式以单模块出码，省去 codegen unit 分片。
+各运行时文件组沿用预编译配置。Core 保留运行时检查，IO 多 worker 版使用 `-O2 -DZAN_CO_DRIVER`，inflate 使用 `-O2`，timer/crash/sync/file/decimal 使用 `-Os`。除 Core 外沿用 `--no-runtime-checks`。`-Os` 组的函数打 `optsize`，`-O2` 组省去该属性。目标支持且启用 `--fast-alloc` 时加入 slab 分配器（`SmallSlow`/`BuildClassesLocked`/`EnsureClasses` 与 `CoreMem.GuardFail`/`Panic*` 标记 `[Cold]`/`[NoInline]` 隔离出热路径）。源码模式以单模块出码，省去 codegen unit 分片。
 
 #### 移动端打包（APK / IPA / HAP，纯 Zan 实现于 `src/compiler/Packaging`）
 | 参数 | 取值 / 默认 | 说明 |

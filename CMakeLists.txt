@@ -4091,6 +4091,50 @@ if(WIN32)
   set_tests_properties(case_runtime_from_source_fast_alloc PROPERTIES TIMEOUT 600 LABELS stage2)
 endif()
 
+# Constant scalar static initializers skipped at @main entry must never clobber pre-main CRT
+# fast-alloc state, and must still hold exact values across integers, enums, floats, and generics.
+add_test(NAME case_const_static_init_fast_alloc
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${_zanc2_stage2_exe}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/const_static_init_fast_alloc.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/const_static_init_fast_alloc.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/const_static_init_fast_alloc${_exe_ext}
+    "-DEXTRA_FLAGS=--publish;--fast-alloc"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_const_static_init_fast_alloc PROPERTIES TIMEOUT 600 LABELS "full;standard;stage2")
+
+add_test(NAME case_const_static_init_release
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${_zanc2_stage2_exe}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/const_static_init_fast_alloc.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/const_static_init_fast_alloc.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/const_static_init_release${_exe_ext}
+    "-DEXTRA_FLAGS=--release;--check-leaks"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_const_static_init_release PROPERTIES TIMEOUT 600 LABELS "full;standard;stage2")
+
+# Multi-threaded slab allocations, cross-thread frees, and short-lived thread EH teardown.
+add_test(NAME case_mt_slab_eh_stress
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${_zanc2_stage2_exe}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/mt_slab_eh_stress.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/mt_slab_eh_stress.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/mt_slab_eh_stress${_exe_ext}
+    "-DEXTRA_FLAGS=-O2;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_mt_slab_eh_stress PROPERTIES TIMEOUT 600 LABELS "full;standard")
+
+add_test(NAME case_mt_slab_eh_release
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${_zanc2_stage2_exe}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/mt_slab_eh_stress.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/mt_slab_eh_stress.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/mt_slab_eh_release${_exe_ext}
+    "-DEXTRA_FLAGS=--release"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_mt_slab_eh_release PROPERTIES TIMEOUT 600 LABELS "full;standard;stage2")
+
 # `(Interface)null` casts in argument / ctor-initializer / return / lambda positions. The
 # frozen Stage0 parser rejects the argument form (E0032), so this is a zanc2-only case.
 add_test(NAME case_zanc2_cast_null_interface
@@ -4651,6 +4695,27 @@ add_test(NAME case_arc_neutral_call_parity
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_arc_neutral_call_parity PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+add_test(NAME case_arc_borrowed_collection_parity
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/arc_borrowed_collection_parity.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/arc_borrowed_collection_parity.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/arc_borrowed_collection_parity${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_arc_borrowed_collection_parity PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+add_test(NAME case_arc_borrowed_collection_release
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${_zanc2_stage2_exe}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/arc_borrowed_collection_parity.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/arc_borrowed_collection_parity.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/arc_borrowed_collection_release${_exe_ext}
+    "-DEXTRA_FLAGS=--release"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_arc_borrowed_collection_release PROPERTIES TIMEOUT 600
+  LABELS "full;standard;stage2")
 add_test(NAME case_foreach_list_lowering
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}

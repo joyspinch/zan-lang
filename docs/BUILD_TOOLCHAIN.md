@@ -99,7 +99,7 @@ release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums
   旧链 `scripts\bootstrap.*` 已随旧自举参考链退役一并删除。
 - 从已有纯 Zan SDK 自举时，在 CMake 配置命令中加入 `-DZAN_BOOTSTRAP_SEED=<宿主编译器绝对路径>`。
   种子先从当前源码生成 Core，再编译 `zanc2`。Windows 构建 `zanc2_stage2`，Linux/macOS 构建 `zanc2_stage2_bin`。
-  种子应位于本次构建的编译器输出之外，并配有该宿主所需的 LLVM 和链接工具。此配置下，由 conformance 源清单注册的 `case_*` 和 `case_det_*` 使用自编的第二代。整个 SDK 的默认 `zanc` 仍由 Stage0 构建。
+  种子应位于本次构建的编译器输出之外，并配有该宿主所需的 LLVM 和链接工具。常规构建中 CMake 会将自举验证通过的 `zanc2_stage2` 直接提升为 `build/zanc`；`src/compiler_c/` 仅作为冻结的 Stage0 后备引导保留。
 - 验证源码运行时时，将 `ZAN_RUNTIME_SRC` 指向 SDK 提供的有效运行时源码目录，将 `ZAN_RUNTIME_CACHE_DIR` 指向独立空目录，再从该环境启动候选编译器。Core 和有源码的配套单元从指定源树编译，后续构建复用缓存。显式 `--runtime-obj` 可为固定点各代指定同一个 Core。平台工具链和原生库仍按目标提供。
 - zanc 自己的链接 ABI 是 `x86_64-w64-windows-gnu`（自带 mingw 工具链包），
   所以给原生运行时交叉编译时也用 `clang --target=x86_64-w64-windows-gnu`，
