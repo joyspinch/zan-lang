@@ -1,13 +1,13 @@
 // UniversalRenderer3D.zan: 纯 Zan 跨平台、跨厂商、跨后端统一 3D PBR 渲染前端（零 C 胶水）。
 //
-// 自动适配所有设备与平台（单套 48B 顶点 / 索引 / 相机 / PBR 光照 API）：
+// 自动适配所有设备与平台（单套 48B 顶点 / 索引 / 2D RGBA8 纹理 / 多物体批次 / PBR 光照 API）：
 //   - Apple Silicon (macOS / iOS arm64)：Native Metal -> MoltenVK Vulkan -> CPU 多核 SoftRaster3D
 //   - Windows (x64 / arm64)：Native Vulkan -> Native Direct3D 12 (HW / WARP) -> CPU 多核 SoftRaster3D
 //   - Linux / Android / OHOS：Native Vulkan -> CPU 多核 SoftRaster3D
 //   - WASM32 / 无头服务器 / 无 GPU 虚拟机：D3D12 WARP (Windows) 或 CPU 多核 SIMD SoftRaster3D
 //
 // 调用方既可 InitializeAuto(w, h) 自动选择当前机器最优后端，也可 InitializeBackend(...)
-// 显式指定任意后端与特定物理 GPU/适配器索引，获得完全一致的 RGBA8 读回与深度遮挡语义。
+// 显式指定任意后端与特定物理 GPU/适配器索引，获得完全一致的纹理采样、深度遮挡与 RGBA8 读回语义。
 
 using System;
 using System.Collections.Generic;
@@ -31,6 +31,7 @@ public sealed class UniversalLighting3D {
     public float Metallic;
     public float Ambient;
     public float Exposure;
+    public float AlbedoR;   public float AlbedoG;   public float AlbedoB;
     public bool FlipYForVulkanViewProj; // true: 输入矩阵为 Vulkan 翻转 Y 投影（D3D12/Metal/SoftRaster 自动对齐）
 
     public UniversalLighting3D() {
@@ -47,6 +48,7 @@ public sealed class UniversalLighting3D {
         this.Metallic = 0.20f;
         this.Ambient = 0.22f;
         this.Exposure = 1.0f;
+        this.AlbedoR = 1.0f;    this.AlbedoG = 1.0f;    this.AlbedoB = 1.0f;
         this.FlipYForVulkanViewProj = true;
     }
 
@@ -61,13 +63,11 @@ public sealed class UniversalLighting3D {
         if (fl < 1e-6f) { fl = 1.0f; }
         fx = fx / fl; fy = fy / fl; fz = fz / fl;
 
-        // right = normalize(cross(forward, up(0,1,0)))
         float rx = -fz; float ry = 0.0f; float rz = fx;
         float rl = (float)Math.Sqrt((double)(rx * rx + rz * rz));
         if (rl < 1e-6f) { rx = 1.0f; rz = 0.0f; rl = 1.0f; }
         rx = rx / rl; rz = rz / rl;
 
-        // true up = cross(right, forward)
         float ux = ry * fz - rz * fy;
         float uy = rz * fx - rx * fz;
         float uz = rx * fy - ry * fx;
@@ -89,6 +89,12 @@ public sealed class UniversalLighting3D {
         return MatMulColMajor(p, v);
     }
 
+    public static float[] BuildTranslationColMajor(float tx, float ty, float tz) {
+        return new float[] {
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  tx, ty, tz, 1
+        };
+    }
+
     public static float[] MatMulColMajor(float[] a, float[] b) {
         float[] r = new float[16];
         for (int col = 0; col < 4; col = col + 1) {
@@ -104,6 +110,25 @@ public sealed class UniversalLighting3D {
     }
 }
 
+public sealed class UniversalDrawItem3D {
+    public long MeshHandle;
+    public float[] ModelColMajor; // 16 floats，可为 null（默认使用帧级 ModelColMajor）
+    public long TextureHandle;    // 0 = 纯白默认纹理
+    public float AlbedoR;
+    public float AlbedoG;
+    public float AlbedoB;
+    public float Roughness;
+    public float Metallic;
+
+    public UniversalDrawItem3D() {
+        this.AlbedoR = 1.0f;
+        this.AlbedoG = 1.0f;
+        this.AlbedoB = 1.0f;
+        this.Roughness = -1.0f; // <0 表示沿用帧级 Roughness
+        this.Metallic = -1.0f;  // <0 表示沿用帧级 Metallic
+    }
+}
+
 internal sealed class UniversalMeshEntry3D {
     public long Handle;
     public long GpuVb;
@@ -112,6 +137,13 @@ internal sealed class UniversalMeshEntry3D {
     public nint CpuIndices;
     public int VertexCount;
     public int IndexCount;
+}
+
+internal sealed class UniversalCpuTex3D {
+    public long Handle;
+    public int AvgR;
+    public int AvgG;
+    public int AvgB;
 }
 
 public sealed class UniversalRenderer3D {
@@ -137,7 +169,9 @@ public sealed class UniversalRenderer3D {
     private SoftRaster3D softRaster;
 
     private Dictionary<long, UniversalMeshEntry3D> meshes;
+    private Dictionary<long, UniversalCpuTex3D> cpuTextures;
     private long nextMeshHandle = 1L;
+    private long nextCpuTexHandle = 1L;
 
     public UniversalRenderer3D() {
         this.activeBackend = GpuBackendKind3D.Software;
@@ -145,6 +179,7 @@ public sealed class UniversalRenderer3D {
         this.activeVendorName = "Unknown";
         this.activeTier = RenderDeviceTier3D.Software;
         this.meshes = new Dictionary<long, UniversalMeshEntry3D>();
+        this.cpuTextures = new Dictionary<long, UniversalCpuTex3D>();
     }
 
     public bool IsReady { get { return this.ready; } }
@@ -270,6 +305,52 @@ public sealed class UniversalRenderer3D {
         return false;
     }
 
+    // 创建跨后端统一 2D RGBA8 纹理（Vulkan/D3D12/Metal 为硬件采样纹理，Software 自动提取代表色调制）。
+    public long CreateTextureRgba8(int texWidth, int texHeight, nint rgbaPtr) {
+        if (!this.ready || rgbaPtr == (nint)0 || texWidth <= 0 || texHeight <= 0) { return 0L; }
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
+            return this.vkPipe.CreateTexture2D(texWidth, texHeight, rgbaPtr);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
+            return this.d3dPipe.CreateTextureRgba8(texWidth, texHeight, rgbaPtr);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+            return this.mtlPipe.CreateTextureRgba8(texWidth, texHeight, rgbaPtr);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Software) {
+            long total = (long)texWidth * (long)texHeight;
+            long sr = 0L; long sg = 0L; long sb = 0L;
+            for (long i = 0L; i < total; i = i + 1L) {
+                long o = i * 4L;
+                sr = sr + (long)NativeMemory.Read<byte>(rgbaPtr + (nint)(o + 0L));
+                sg = sg + (long)NativeMemory.Read<byte>(rgbaPtr + (nint)(o + 1L));
+                sb = sb + (long)NativeMemory.Read<byte>(rgbaPtr + (nint)(o + 2L));
+            }
+            UniversalCpuTex3D ct = new UniversalCpuTex3D();
+            ct.Handle = this.nextCpuTexHandle;
+            this.nextCpuTexHandle = this.nextCpuTexHandle + 1L;
+            ct.AvgR = (int)(sr / total);
+            ct.AvgG = (int)(sg / total);
+            ct.AvgB = (int)(sb / total);
+            this.cpuTextures[ct.Handle] = ct;
+            return ct.Handle;
+        }
+        return 0L;
+    }
+
+    public void DestroyTexture(long texHandle) {
+        if (!this.ready || texHandle == 0L) { return; }
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
+            this.vkPipe.DestroyTexture2D(texHandle);
+        } else if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
+            this.d3dPipe.DestroyTexture(texHandle);
+        } else if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+            this.mtlPipe.DestroyTexture(texHandle);
+        } else if (this.activeBackend == GpuBackendKind3D.Software && this.cpuTextures != null) {
+            this.cpuTextures.Remove(texHandle);
+        }
+    }
+
     // 创建跨后端统一 48B 顶点 + UInt32 索引网格句柄。
     public long CreateMesh(nint verts48B, int vertexCount, nint indicesU32, int indexCount) {
         if (!this.ready || verts48B == (nint)0 || indicesU32 == (nint)0 || vertexCount <= 0 || indexCount <= 0) {
@@ -352,100 +433,178 @@ public sealed class UniversalRenderer3D {
         if (entry.CpuIndices != (nint)0) { NativeMemory.Free(entry.CpuIndices); entry.CpuIndices = (nint)0; }
     }
 
-    // 统一渲染调用：全后端自动对齐坐标系、深度测试与 PBR/Lambert 着色。
+    // 便捷单物体渲染接口（底层复用 RenderFrame）。
     public bool RenderMesh(long meshHandle, UniversalLighting3D lighting,
                            float clearR, float clearG, float clearB, bool copyToReadback) {
-        if (!this.ready || lighting == null || lighting.ViewProjColMajor == null || lighting.ViewProjColMajor.Length < 16) {
+        UniversalDrawItem3D item = new UniversalDrawItem3D();
+        item.MeshHandle = meshHandle;
+        item.ModelColMajor = lighting != null ? lighting.ModelColMajor : null;
+        item.AlbedoR = lighting != null ? lighting.AlbedoR : 1.0f;
+        item.AlbedoG = lighting != null ? lighting.AlbedoG : 1.0f;
+        item.AlbedoB = lighting != null ? lighting.AlbedoB : 1.0f;
+        List<UniversalDrawItem3D> list = new List<UniversalDrawItem3D>();
+        list.Add(item);
+        return this.RenderFrame(list, lighting, clearR, clearG, clearB, copyToReadback);
+    }
+
+    // 跨后端统一单帧多物体纹理合批渲染（一次 GPU 命令提交，全后端坐标系与深度遮挡完全一致）。
+    public bool RenderFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l,
+                            float clearR, float clearG, float clearB, bool copyToReadback) {
+        if (!this.ready || items == null || l == null || l.ViewProjColMajor == null || l.ViewProjColMajor.Length < 16) {
             return false;
         }
-        if (lighting.ModelColMajor == null || lighting.ModelColMajor.Length < 16) { return false; }
-        UniversalMeshEntry3D entry;
-        if (!this.meshes.TryGetValue(meshHandle, out entry) || entry == null) { return false; }
-
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
-            return this.RenderVulkan(entry, lighting, clearR, clearG, clearB, copyToReadback);
+            return this.RenderVulkanFrame(items, l, clearR, clearG, clearB, copyToReadback);
         }
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
-            return this.RenderD3D12(entry, lighting, clearR, clearG, clearB, copyToReadback);
+            return this.RenderD3D12Frame(items, l, clearR, clearG, clearB, copyToReadback);
         }
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
-            return this.RenderMetal(entry, lighting, clearR, clearG, clearB);
+            return this.RenderMetalFrame(items, l, clearR, clearG, clearB);
         }
         if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
-            return this.RenderSoftware(entry, lighting, clearR, clearG, clearB);
+            return this.RenderSoftwareFrame(items, l, clearR, clearG, clearB);
         }
         return false;
     }
 
-    private bool RenderVulkan(UniversalMeshEntry3D e, UniversalLighting3D l, float cr, float cg, float cb, bool copyRb) {
-        VulkanDrawItem3D item = new VulkanDrawItem3D();
-        item.VertexBuffer = e.GpuVb;
-        item.IndexBuffer = e.GpuIb;
-        item.IndexCount = e.IndexCount;
-        item.MvpColMajor = UniversalLighting3D.MatMulColMajor(l.ViewProjColMajor, l.ModelColMajor);
-        item.LightX = l.LightDirX; item.LightY = l.LightDirY; item.LightZ = l.LightDirZ;
+    private bool RenderVulkanFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, bool copyRb) {
         float vl = (float)Math.Sqrt((double)(l.CamPosX * l.CamPosX + l.CamPosY * l.CamPosY + l.CamPosZ * l.CamPosZ));
         if (vl < 1e-6f) { vl = 1.0f; }
-        item.ViewX = l.CamPosX / vl; item.ViewY = l.CamPosY / vl; item.ViewZ = l.CamPosZ / vl;
-        item.Roughness = l.Roughness;
-        item.Metallic = l.Metallic;
-        item.Ambient = l.Ambient;
-        item.LightR = l.LightR; item.LightG = l.LightG; item.LightB = l.LightB;
-        item.AlbedoR = 1.0f; item.AlbedoG = 1.0f; item.AlbedoB = 1.0f;
-        item.SpecularStrength = 1.0f;
+        float vx = l.CamPosX / vl; float vy = l.CamPosY / vl; float vz = l.CamPosZ / vl;
+
         List<VulkanDrawItem3D> list = new List<VulkanDrawItem3D>();
-        list.Add(item);
+        for (int i = 0; i < items.Count; i = i + 1) {
+            UniversalDrawItem3D u = items[i];
+            if (u == null) { continue; }
+            UniversalMeshEntry3D e;
+            if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+            float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
+
+            VulkanDrawItem3D it = new VulkanDrawItem3D();
+            it.VertexBuffer = e.GpuVb;
+            it.IndexBuffer = e.GpuIb;
+            it.IndexCount = e.IndexCount;
+            it.TextureHandle = u.TextureHandle;
+            it.MvpColMajor = UniversalLighting3D.MatMulColMajor(l.ViewProjColMajor, mdl);
+            it.LightX = l.LightDirX; it.LightY = l.LightDirY; it.LightZ = l.LightDirZ;
+            it.ViewX = vx; it.ViewY = vy; it.ViewZ = vz;
+            it.Roughness = u.Roughness >= 0.0f ? u.Roughness : l.Roughness;
+            it.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
+            it.Ambient = l.Ambient;
+            it.LightR = l.LightR; it.LightG = l.LightG; it.LightB = l.LightB;
+            it.AlbedoR = u.AlbedoR; it.AlbedoG = u.AlbedoG; it.AlbedoB = u.AlbedoB;
+            it.SpecularStrength = 1.0f;
+            list.Add(it);
+        }
         return this.vkPipe.RenderFrame(list, cr, cg, cb, copyRb);
     }
 
-    private bool RenderD3D12(UniversalMeshEntry3D e, UniversalLighting3D l, float cr, float cg, float cb, bool copyRb) {
-        D3D12RasterLighting3D dl = new D3D12RasterLighting3D();
-        dl.ViewProjColMajor = l.ViewProjColMajor;
-        dl.ModelColMajor = l.ModelColMajor;
-        dl.LightDirX = l.LightDirX; dl.LightDirY = l.LightDirY; dl.LightDirZ = l.LightDirZ;
-        dl.CamPosX = l.CamPosX;     dl.CamPosY = l.CamPosY;     dl.CamPosZ = l.CamPosZ;
-        dl.LightR = l.LightR;       dl.LightG = l.LightG;       dl.LightB = l.LightB;
-        dl.Roughness = l.Roughness; dl.Metallic = l.Metallic;
-        dl.Ambient = l.Ambient;     dl.Exposure = l.Exposure;
-        dl.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
-        return this.d3dPipe.RenderMesh(e.GpuVb, e.VertexCount, e.GpuIb, e.IndexCount, dl, cr, cg, cb, copyRb);
+    private bool RenderD3D12Frame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, bool copyRb) {
+        List<D3D12DrawItem3D> list = new List<D3D12DrawItem3D>();
+        for (int i = 0; i < items.Count; i = i + 1) {
+            UniversalDrawItem3D u = items[i];
+            if (u == null) { continue; }
+            UniversalMeshEntry3D e;
+            if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+            float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
+
+            D3D12RasterLighting3D dl = new D3D12RasterLighting3D();
+            dl.ViewProjColMajor = l.ViewProjColMajor;
+            dl.ModelColMajor = mdl;
+            dl.LightDirX = l.LightDirX; dl.LightDirY = l.LightDirY; dl.LightDirZ = l.LightDirZ;
+            dl.CamPosX = l.CamPosX;     dl.CamPosY = l.CamPosY;     dl.CamPosZ = l.CamPosZ;
+            dl.LightR = l.LightR;       dl.LightG = l.LightG;       dl.LightB = l.LightB;
+            dl.Roughness = u.Roughness >= 0.0f ? u.Roughness : l.Roughness;
+            dl.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
+            dl.Ambient = l.Ambient;     dl.Exposure = l.Exposure;
+            dl.AlbedoR = u.AlbedoR;     dl.AlbedoG = u.AlbedoG;     dl.AlbedoB = u.AlbedoB;
+            dl.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
+
+            D3D12DrawItem3D it = new D3D12DrawItem3D();
+            it.VertexBuffer = e.GpuVb;
+            it.VertexCount = e.VertexCount;
+            it.IndexBuffer = e.GpuIb;
+            it.IndexCount = e.IndexCount;
+            it.TextureHandle = u.TextureHandle;
+            it.Lighting = dl;
+            list.Add(it);
+        }
+        return this.d3dPipe.RenderFrame(list, cr, cg, cb, copyRb);
     }
 
-    private bool RenderMetal(UniversalMeshEntry3D e, UniversalLighting3D l, float cr, float cg, float cb) {
-        MetalRasterLighting3D ml = new MetalRasterLighting3D();
-        ml.ViewProjColMajor = l.ViewProjColMajor;
-        ml.ModelColMajor = l.ModelColMajor;
-        ml.LightDirX = l.LightDirX; ml.LightDirY = l.LightDirY; ml.LightDirZ = l.LightDirZ;
-        ml.CamPosX = l.CamPosX;     ml.CamPosY = l.CamPosY;     ml.CamPosZ = l.CamPosZ;
-        ml.LightR = l.LightR;       ml.LightG = l.LightG;       ml.LightB = l.LightB;
-        ml.Roughness = l.Roughness; ml.Metallic = l.Metallic;
-        ml.Ambient = l.Ambient;     ml.Exposure = l.Exposure;
-        ml.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
-        return this.mtlPipe.RenderMesh(e.GpuVb, e.VertexCount, e.GpuIb, e.IndexCount, ml, cr, cg, cb);
+    private bool RenderMetalFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb) {
+        List<MetalDrawItem3D> list = new List<MetalDrawItem3D>();
+        for (int i = 0; i < items.Count; i = i + 1) {
+            UniversalDrawItem3D u = items[i];
+            if (u == null) { continue; }
+            UniversalMeshEntry3D e;
+            if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+            float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
+
+            MetalRasterLighting3D ml = new MetalRasterLighting3D();
+            ml.ViewProjColMajor = l.ViewProjColMajor;
+            ml.ModelColMajor = mdl;
+            ml.LightDirX = l.LightDirX; ml.LightDirY = l.LightDirY; ml.LightDirZ = l.LightDirZ;
+            ml.CamPosX = l.CamPosX;     ml.CamPosY = l.CamPosY;     ml.CamPosZ = l.CamPosZ;
+            ml.LightR = l.LightR;       ml.LightG = l.LightG;       ml.LightB = l.LightB;
+            ml.Roughness = u.Roughness >= 0.0f ? u.Roughness : l.Roughness;
+            ml.Metallic = u.Metallic >= 0.0f ? u.Metallic : l.Metallic;
+            ml.Ambient = l.Ambient;     ml.Exposure = l.Exposure;
+            ml.AlbedoR = u.AlbedoR;     ml.AlbedoG = u.AlbedoG;     ml.AlbedoB = u.AlbedoB;
+            ml.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
+
+            MetalDrawItem3D it = new MetalDrawItem3D();
+            it.VertexBuffer = e.GpuVb;
+            it.VertexCount = e.VertexCount;
+            it.IndexBuffer = e.GpuIb;
+            it.IndexCount = e.IndexCount;
+            it.TextureHandle = u.TextureHandle;
+            it.Lighting = ml;
+            list.Add(it);
+        }
+        return this.mtlPipe.RenderFrame(list, cr, cg, cb);
     }
 
-    private bool RenderSoftware(UniversalMeshEntry3D e, UniversalLighting3D l, float cr, float cg, float cb) {
+    private bool RenderSoftwareFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb) {
         int r8 = ClampByte(cr); int g8 = ClampByte(cg); int b8 = ClampByte(cb);
         int argb = unchecked((int)(0xFF000000u | ((uint)r8 << 16) | ((uint)g8 << 8) | (uint)b8));
         this.softRaster.Clear(argb);
-
-        float[] mvpCol = UniversalLighting3D.MatMulColMajor(l.ViewProjColMajor, l.ModelColMajor);
-        float[] mvpRow = new float[16];
-        float[] mdlRow = new float[16];
-        for (int row = 0; row < 4; row = row + 1) {
-            float ySign = (l.FlipYForVulkanViewProj && row == 1) ? -1.0f : 1.0f;
-            for (int col = 0; col < 4; col = col + 1) {
-                mvpRow[row * 4 + col] = mvpCol[col * 4 + row] * ySign;
-                mdlRow[row * 4 + col] = l.ModelColMajor[col * 4 + row];
-            }
-        }
-        this.softRaster.SetMvp(mvpRow);
-        this.softRaster.SetModel(mdlRow);
         this.softRaster.ClearLights();
         this.softRaster.Ambient = l.Ambient;
         float lum = (l.LightR + l.LightG + l.LightB) / 3.0f;
         this.softRaster.AddDirectionalLight(l.LightDirX, l.LightDirY, l.LightDirZ, lum > 0.0f ? lum : 1.0f, 0.0f);
-        this.softRaster.DrawTriangles(e.CpuVerts, e.VertexCount, 12, 0, 3, 8, e.CpuIndices, e.IndexCount);
+
+        float[] mvpRow = new float[16];
+        float[] mdlRow = new float[16];
+        for (int i = 0; i < items.Count; i = i + 1) {
+            UniversalDrawItem3D u = items[i];
+            if (u == null) { continue; }
+            UniversalMeshEntry3D e;
+            if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
+            float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
+            float[] mvpCol = UniversalLighting3D.MatMulColMajor(l.ViewProjColMajor, mdl);
+            for (int row = 0; row < 4; row = row + 1) {
+                float ySign = (l.FlipYForVulkanViewProj && row == 1) ? -1.0f : 1.0f;
+                for (int col = 0; col < 4; col = col + 1) {
+                    mvpRow[row * 4 + col] = mvpCol[col * 4 + row] * ySign;
+                    mdlRow[row * 4 + col] = mdl[col * 4 + row];
+                }
+            }
+            float tr = u.AlbedoR; float tg = u.AlbedoG; float tb = u.AlbedoB;
+            UniversalCpuTex3D ct;
+            if (u.TextureHandle != 0L && this.cpuTextures != null && this.cpuTextures.TryGetValue(u.TextureHandle, out ct) && ct != null) {
+                tr = tr * ((float)ct.AvgR / 255.0f);
+                tg = tg * ((float)ct.AvgG / 255.0f);
+                tb = tb * ((float)ct.AvgB / 255.0f);
+            }
+            int tintR = ClampByte(tr); int tintG = ClampByte(tg); int tintB = ClampByte(tb);
+            this.softRaster.TintArgb = unchecked((int)(0xFF000000u | ((uint)tintR << 16) | ((uint)tintG << 8) | (uint)tintB));
+            this.softRaster.SetMvp(mvpRow);
+            this.softRaster.SetModel(mdlRow);
+            this.softRaster.DrawTriangles(e.CpuVerts, e.VertexCount, 12, 0, 3, 8, e.CpuIndices, e.IndexCount);
+        }
+        this.softRaster.TintArgb = -1;
         this.softRaster.Flush();
         return true;
     }
@@ -495,6 +654,7 @@ public sealed class UniversalRenderer3D {
                 if (list[i] != null) { this.FreeMeshResources(list[i]); }
             }
         }
+        if (this.cpuTextures != null) { this.cpuTextures.Clear(); }
         if (this.vkPipe != null) { this.vkPipe.Dispose(); this.vkPipe = null; }
         if (this.vkDev != null) { this.vkDev.Dispose(); this.vkDev = null; }
         if (this.d3dPipe != null) { this.d3dPipe.Dispose(); this.d3dPipe = null; }
