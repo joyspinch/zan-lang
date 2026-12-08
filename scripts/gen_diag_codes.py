@@ -364,19 +364,22 @@ def main():
     # --- the frozen C header: semantic comparison, comments are not authoritative
     # The C header mirrors the C host's rows only; the pure-Zan families (L/P/S/
     # C/D/K/A/W22xx) live in their own number space and the frozen archive
-    # cannot grow them.
-    c_entries = c_header_entries(c_path)
-    docs_c_host = {code: num for code, _l, num, _m, pz in entries if not pz}
-    missing = sorted(set(docs_c_host) - set(c_entries))
-    extra = sorted(set(c_entries) - set(docs_c_host))
-    renumbered = sorted(c for c in set(c_entries) & set(docs_c_host)
-                        if c_entries[c] != docs_c_host[c])
-    if missing:
-        problems.append("C header lacks codes present in the docs table: %s" % missing[:10])
-    if extra:
-        problems.append("C header has codes absent from the docs table: %s" % extra[:10])
-    if renumbered:
-        problems.append("C header renumbers codes: %s" % renumbered[:10])
+    # cannot grow them. Once src/compiler_c is retired after bootstrap seed
+    # transition, only the pure-Zan registry and emitted codes are checked.
+    c_entries = {}
+    if os.path.exists(c_path):
+        c_entries = c_header_entries(c_path)
+        docs_c_host = {code: num for code, _l, num, _m, pz in entries if not pz}
+        missing = sorted(set(docs_c_host) - set(c_entries))
+        extra = sorted(set(c_entries) - set(docs_c_host))
+        renumbered = sorted(c for c in set(c_entries) & set(docs_c_host)
+                            if c_entries[c] != docs_c_host[c])
+        if missing:
+            problems.append("C header lacks codes present in the docs table: %s" % missing[:10])
+        if extra:
+            problems.append("C header has codes absent from the docs table: %s" % extra[:10])
+        if renumbered:
+            problems.append("C header renumbers codes: %s" % renumbered[:10])
 
     # --- usage direction: every code the pure-Zan compiler emits must be registered
     emitted = scan_emitted(compiler_dir)

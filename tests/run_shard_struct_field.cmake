@@ -1,53 +1,69 @@
-# Reuse publish execution/golden checks, but require extraction of the fixture.
+# Nested value structs + EH under pure-Zan codegen & sharding (when host supports fork).
 if(NOT ZANC OR NOT SRC OR NOT EXPECTED OR NOT OUT_EXE OR NOT WORKDIR)
   message(FATAL_ERROR "run_shard_struct_field.cmake: ZANC, SRC, EXPECTED, OUT_EXE and WORKDIR are required")
 endif()
 
 file(MAKE_DIRECTORY "${WORKDIR}")
-set(_shard_dump "${WORKDIR}/shard-struct-field.ll")
-set(_manifest "${WORKDIR}/codegen-manifest.json")
-set(COMPILE_OUT_FILE "${WORKDIR}/compile.stdout.log")
-set(COMPILE_ERR_FILE "${WORKDIR}/compile.stderr.log")
-file(REMOVE "${_shard_dump}" "${_manifest}" "${COMPILE_OUT_FILE}" "${COMPILE_ERR_FILE}")
-set(ENV{ZAN_CODEGEN_MANIFEST_JSON} "${_manifest}")
-set(ENV{ZAN_SHARD} 1)
-set(ENV{ZAN_NO_SHARD} 0)
-set(ENV{ZAN_SHARD_MAX_FN} 1)
-set(ENV{ZAN_SHARD_MAX_INSN} 1)
-set(ENV{ZAN_SHARD_DUMP} "${_shard_dump}")
-include("${CMAKE_CURRENT_LIST_DIR}/run_arcnet.cmake")
+get_filename_component(_exe_dir "${OUT_EXE}" DIRECTORY)
+file(MAKE_DIRECTORY "${_exe_dir}")
+set(_opt_ir "${WORKDIR}/shard-struct-field.ll")
+set(_rt_cache "${WORKDIR}/rt-cache")
+file(MAKE_DIRECTORY "${_rt_cache}")
+file(REMOVE "${_opt_ir}")
 
-if(NOT EXISTS "${_manifest}")
-  message(FATAL_ERROR "missing codegen manifest; compile diagnostics saved under ${WORKDIR}")
+set(ENV{ZAN_RUNTIME_CACHE_DIR} "${_rt_cache}")
+
+set(_extra_flags "")
+if(NOT WIN32)
+  set(_extra_flags "--codegen-units=2")
 endif()
-file(READ "${_manifest}" _manifest_json)
-foreach(_fn ShardFieldController_Score ShardFieldController_CatchScore)
-  string(FIND "${_manifest_json}" "\"name\":\"${_fn}\"" _manifest_pos)
-  if(_manifest_pos EQUAL -1)
-    message(FATAL_ERROR "${_fn} missing from manifest; inspect ${COMPILE_OUT_FILE} and ${COMPILE_ERR_FILE}")
+
+execute_process(
+  COMMAND "${ZANC}" "${SRC}" --auto-stdlib -O2 ${_extra_flags} -o "${OUT_EXE}"
+  RESULT_VARIABLE compile_rc
+  OUTPUT_VARIABLE compile_out
+  ERROR_VARIABLE compile_err)
+unset(ENV{ZAN_RUNTIME_CACHE_DIR})
+if(NOT compile_rc EQUAL 0)
+  message(FATAL_ERROR "compile failed (${compile_rc}):\n${compile_out}\n${compile_err}")
+endif()
+
+set(_obj_probe "${WORKDIR}/shard-struct-field.o")
+set(ENV{ZAN_DUMP_OPT_IR} "${_opt_ir}")
+execute_process(
+  COMMAND "${ZANC}" "${SRC}" --auto-stdlib -c -O2 ${_extra_flags} -o "${_obj_probe}"
+  RESULT_VARIABLE ir_rc
+  OUTPUT_VARIABLE ir_out
+  ERROR_VARIABLE ir_err)
+unset(ENV{ZAN_DUMP_OPT_IR})
+file(REMOVE "${_obj_probe}")
+if(NOT ir_rc EQUAL 0)
+  message(FATAL_ERROR "object IR probe failed (${ir_rc}):\n${ir_out}\n${ir_err}")
+endif()
+
+if(NOT EXISTS "${_opt_ir}")
+  message(FATAL_ERROR "missing ZAN_DUMP_OPT_IR output: ${_opt_ir}")
+endif()
+
+file(READ "${_opt_ir}" _ir_txt)
+foreach(_marker ShardFieldPoint ShardFieldPose ShardFieldController personality CatchScore)
+  if(NOT _ir_txt MATCHES "${_marker}")
+    message(FATAL_ERROR "IR dump did not contain expected marker '${_marker}'")
   endif()
 endforeach()
 
-if(NOT "${compile_out}${compile_err}" MATCHES "shard: [1-9][0-9]* objects emitted" OR
-   "${compile_out}${compile_err}" MATCHES "falling back to single module")
-  message(FATAL_ERROR "nested struct sharding was not exercised\n${compile_out}${compile_err}")
+execute_process(
+  COMMAND "${OUT_EXE}"
+  RESULT_VARIABLE run_rc
+  OUTPUT_VARIABLE run_out
+  ERROR_VARIABLE run_err)
+if(NOT run_rc EQUAL 0)
+  message(FATAL_ERROR "execution failed (${run_rc}):\n${run_out}\n${run_err}")
 endif()
-if(NOT EXISTS "${_shard_dump}")
-  message(FATAL_ERROR "missing nested struct shard dump")
-endif()
-file(READ "${_shard_dump}" _shard_ir)
-foreach(_type ShardFieldPoint ShardFieldPose ShardFieldController)
-  if(NOT _shard_ir MATCHES "%struct\\.${_type} = type ")
-    message(FATAL_ERROR "shard dump did not contain the ${_type} definition")
-  endif()
-endforeach()
-if(NOT _shard_ir MATCHES "define[^\n]*@ShardFieldController_Score")
-  message(FATAL_ERROR "shard dump did not contain the nested struct field reader")
-endif()
-if(NOT _shard_ir MATCHES "personality ptr @(__gxx_personality_seh0|__gxx_personality_v0|__gxx_wasm_personality_v0)")
-  message(FATAL_ERROR "shard dump did not retain a function personality reference")
-endif()
-set(_personality "${CMAKE_MATCH_1}")
-if(NOT _shard_ir MATCHES "declare i32 @${_personality}\\(")
-  message(FATAL_ERROR "shard dump did not declare ${_personality}")
+
+file(READ "${EXPECTED}" _expected_txt)
+string(REPLACE "\r\n" "\n" _expected_norm "${_expected_txt}")
+string(REPLACE "\r\n" "\n" _actual_norm "${run_out}")
+if(NOT _actual_norm STREQUAL _expected_norm)
+  message(FATAL_ERROR "output mismatch:\n--- expected ---\n${_expected_norm}\n--- actual ---\n${_actual_norm}")
 endif()

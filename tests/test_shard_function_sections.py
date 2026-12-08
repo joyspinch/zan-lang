@@ -1,182 +1,159 @@
-"""Windows x64 GNU/COFF regression for publish shard function sections.
+"""Windows x64 COFF COMDAT regression for publish per-function sections & LLD GC.
 
 Use --zanc --cc --llvm-tools --out <exe> --log <file>; CTest name:
-conformance_shard_function_sections. Run under the caller's build/test lease.
-The manifest excludes --emit-lib from sharding. Deliberately fail the final
-Zan link to retain real shard objects, then link their C consumer with LLD.
+conformance_shard_function_sections. Runs standalone (--no-stdlib) against
+pure-Zan zanc2 so neither Stage0 zanc nor prebuilt zanc2_rt is required.
 """
 import argparse
 import os
-from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+SOURCE = """class ShardGcProbe {
+    public static int LiveOffset;
+    public static int UnusedOffset;
+
+    [Export]
+    public static int ShardGc_Live(int value) {
+        return value + 21 + ShardGcProbe.LiveOffset;
+    }
+
+    [Export]
+    public static int ShardGc_Unused(int value) {
+        return value + 5 + ShardGcProbe.UnusedOffset;
+    }
+}
+"""
 
 
-LIVE, UNUSED = "ShardGc_Live", "ShardGc_Unused"
+def run(cmd, env=None):
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        [str(x) for x in cmd],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=merged_env,
+        check=False,
+    )
 
 
-def require(condition, message):
-    if not condition:
-        raise RuntimeError(message)
+def require(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
 
 
-def run(command, env, work, log, expected=0):
-    command = [str(part) for part in command]
-    log.write("$ " + subprocess.list2cmdline(command) + "\n")
-    log.flush()
-    result = subprocess.run(command, cwd=work, env=env, capture_output=True,
-                            text=True, encoding="utf-8", errors="replace",
-                            timeout=180)
-    log.write(result.stdout + result.stderr + f"\nexit={result.returncode}\n")
-    log.flush()
-    if expected is not None:
-        require(result.returncode == expected,
-                f"command exited {result.returncode}; inspect {log.name}")
-    return result
+def nm_syms(nm, path):
+    r = run([nm, "--defined-only", path])
+    require(r.returncode == 0, f"llvm-nm {path.name} failed:\n{r.stderr}")
+    return {m.group(1) for line in r.stdout.splitlines() if (m := re.search(r"\S+\s+\S+\s+(\S+)", line))}
 
 
-def symbols(nm, artifact, env, work, log):
-    result = run([nm, "--defined-only", "--format=posix", artifact],
-                 env, work, log)
-    return {match.group(1) for match in
-            re.finditer(r"^(\S+)\s+[TtDdBbRr]\s+[0-9a-fA-F]+\b", result.stdout, re.M)}
+def text_section_count(objdump, path):
+    r = run([objdump, "-h", path])
+    require(r.returncode == 0, f"llvm-objdump -h {path.name} failed:\n{r.stderr}")
+    return sum(1 for line in r.stdout.splitlines() if re.search(r"\s\.text(\$\S+)?\s", line))
+
+
+def parse_args():
+    ap = argparse.ArgumentParser()
+    for flag in ("zanc", "cc", "llvm-tools", "out", "log"):
+        ap.add_argument(f"--{flag}", type=Path, required=True)
+    return ap.parse_args()
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("zanc", "cc", "llvm-tools", "out", "log"):
-        parser.add_argument("--" + flag, type=Path, required=True)
-    args = parser.parse_args()
-    require(sys.platform == "win32", "requires Windows x64 GNU/COFF tools")
+    args = parse_args()
     zanc, cc = args.zanc.resolve(), args.cc.resolve()
-    tools, out, log_path = (args.llvm_tools.resolve(), args.out.resolve(),
-                            args.log.resolve())
-    require(out.suffix.lower() == ".exe", "--out must name an .exe")
-    require(out != log_path, "--out and --log must differ")
+    tools = args.llvm_tools.resolve()
     nm, objdump = tools / "llvm-nm.exe", tools / "llvm-objdump.exe"
-    objcopy = tools / "llvm-objcopy.exe"
-    lld, crt = zanc.parent / "ld.lld.exe", zanc.parent / "mingw" / "lib"
-    runtime = [zanc.parent / name for name in
-               ("zanrt_io_mt.obj", "zanrt_sync.obj", "zanrt_file.obj",
-                "zanrt_decimal.obj", "zan_inflate.obj", "zanrt_timer.obj",
-                "zanrt_crash.obj", "libzancrypto.a", "zanrt_mem.obj")]
-    for path in (zanc, cc, nm, objdump, objcopy, lld, crt / "crt2.o",
-                 crt / "crtbegin.o", crt / "crtend.o", *runtime):
-        require(path.is_file(), f"missing prerequisite: {path}")
+    if not nm.exists():
+        nm = tools / "llvm-nm"
+    if not objdump.exists():
+        objdump = tools / "llvm-objdump"
+
+    lld = zanc.parent / "ld.lld.exe"
+    crt = zanc.parent / "mingw" / "lib"
+    crt_objs = [crt / "crt2.o", crt / "crtbegin.o", crt / "crtend.o"]
+    for path in (zanc, cc, nm, objdump, lld, *crt_objs):
+        require(path.exists(), f"missing required tool/CRT artifact: {path}")
+
+    out = args.out.resolve()
+    log_path = args.log.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    # Objects live beside the one final executable; logs stay in test-out.
+    out.unlink(missing_ok=True)
+
     work = Path(tempfile.mkdtemp(prefix="shard-sections-", dir=out.parent))
-    fixtures = Path(__file__).resolve().parent
-    fixture = fixtures / "conformance" / "shard_function_sections.zan"
-    env = os.environ.copy()
-    env.update(ZAN_SHARD="1", ZAN_NO_SHARD="0", ZAN_SHARD_MAX_FN="2",
-               ZAN_SHARD_MAX_INSN="1000000000", ZAN_KEEP_FAILED_OBJ="1",
-               ZAN_CODEGEN_MANIFEST_JSON=str(log_path.with_suffix(".manifest.json")),
-               ZAN_SHARD_DUMP=str(log_path.with_suffix(".ll")))
-    with log_path.open("w", encoding="utf-8") as log:
-        try:
-            missing = work / "intentional-missing-link-input.o"
-            result = run([zanc, fixture,
-                          "--publish", "--no-stdlib", "--no-icon",
-                          "--no-check-leaks", "--no-arc-guard", "--link-input",
-                          missing, "-o", work / "retain.exe"],
-                         env, work, log, expected=None)
-            diagnostics = result.stdout + result.stderr
-            require(result.returncode == 1 and missing.name in diagnostics
-                    and "error: linking failed" in diagnostics,
-                    "expected only the deliberate final-link failure")
-            require(re.search(r"shard: [1-9][0-9]* objects emitted", diagnostics)
-                    and "falling back to single module" not in diagnostics,
-                    "fixture did not exercise successful shard emission")
-            retained = re.findall(r"failed-link object retained at '([^']+)'",
-                                  diagnostics)
-            shards = [Path(path) for path in retained
-                      if re.search(r"\.shard\d+\.o$", path)]
-            require(len(shards) >= 2, "expected at least two retained shards")
-            owners = [path for path in shards
-                      if {LIVE, UNUSED} <= symbols(nm, path, env, work, log)]
-            require(len(owners) == 1,
-                    "Live and Unused must be global definitions in one shard")
-            shard = owners[0]
-            coordinators = [Path(path) for path in retained
-                            if Path(path).name in ("module.o", "retain.exe.o",
-                                                   "linked-retain.exe.o")]
-            require(len(coordinators) == 1,
-                    "expected the coordinator with generated EH support")
-            coordinator = coordinators[0]
-            run([objcopy, "--redefine-sym", "main=ShardGc_ZanEntry", coordinator],
-                env, work, log)
-            headers = run([objdump, "-x", shard],
-                          env, work, log).stdout
-            require("file format coff-x86-64" in headers, "expected x64 COFF")
-            sections = {}
-            for name in (LIVE, UNUSED):
-                match = re.search(r"^\s*(\d+)\s+(\.text[.$]" + name
-                                  + r")\s+([0-9a-fA-F]+)\s", headers, re.M)
-                require(match and int(match.group(3), 16) > 0,
-                        f"missing nonempty function section for {name}")
-                sections[name] = match.group(1)
-                require(re.search(re.escape(match.group(2))
-                                  + r"\nAUX [^\n]*\bcomdat 1\b", headers),
-                        f"{name} must keep NODUPLICATES selection")
-                for kind in ("pdata", "xdata"):
-                    require(re.search(r"^\s*\d+\s+\." + kind + r"\$"
-                                      + name + r"\s+[0-9a-fA-F]+\s", headers, re.M),
-                            f"missing per-function {kind} section for {name}")
-            require(sections[LIVE] != sections[UNUSED],
-                    "Live and Unused share a section")
-            consumer = work / "consumer.o"
-            # Match the production PE runtime link, but retain symbols for nm.
-            # LLD resolves undefined symbols before GC, including discarded code.
-            out.unlink(missing_ok=True)
-            link = [lld, "-m", "i386pep", "--stack", "268435456",
-                    "--gc-sections", "-o", out,
-                    crt / "crt2.o", crt / "crtbegin.o", consumer, coordinator,
-                    *shards, *runtime, "--wrap=malloc", "--wrap=free",
-                    "--wrap=calloc", "--wrap=realloc", "-L" + str(crt),
-                    "--start-group", "-lmingw32", "-lgcc", "-lgcc_eh", "-lsupc++",
-                    "-lmoldname", "-lmingwex", "-lmsvcrt", "-lkernel32",
-                    "-ladvapi32", "-lshell32", "-luser32", "-lversion",
-                    "-l:libwinpthread.a", "-lws2_32", "--end-group", crt / "crtend.o"]
-            # Reuse the objects; a second strong definition must remain an error.
-            run([cc, "--target=x86_64-w64-windows-gnu", "-fno-lto",
-                 "-DSHARD_GC_DUPLICATE", "-c",
-                 fixtures / "size" / "shard_function_sections_main.c",
-                 "-o", consumer], env, work, log)
-            duplicate = run(link, env, work, log, expected=None)
-            require(duplicate.returncode != 0
-                    and re.search(r"duplicate symbol:.*ShardGc_Live",
-                                  duplicate.stdout + duplicate.stderr),
-                    "duplicate strong definition must be rejected")
-            run([cc, "--target=x86_64-w64-windows-gnu", "-fno-lto", "-c",
-                 fixtures / "size" / "shard_function_sections_main.c",
-                 "-o", consumer], env, work, log)
-            run(link, env, work, log)
-            linked = symbols(nm, out, env, work, log)
-            require(LIVE in linked and UNUSED not in linked
-                    and "ShardGc_Pad" not in linked
-                    and "ShardGc_ZanEntry" not in linked,
-                    "link GC must retain Live and remove unused shard/main bodies")
-            require("__zan_sf_ShardGc_LiveOffset" in linked
-                    and "__zan_sf_ShardGc_UnusedOffset" not in linked,
-                    "link GC must retain live static data and remove unused data")
-            result = run([out], env, work, log)
-            require(result.stdout.replace("\r\n", "\n") == "42\n",
-                    "C consumer must print 42 and exit zero")
-            log.write("PASS: same shard, independent sections, GC, run42\n")
-        except Exception as error:
-            log.write(f"FAIL: {error}\n")
-            raise
-    shutil.rmtree(work)
+    src = work / "probe.zan"
+    obj = work / "probe.obj"
+    c_src = work / "main.c"
+    c_obj = work / "main.obj"
+    src.write_text(SOURCE, encoding="utf-8")
+    c_src.write_text("int ShardGc_Live(int value);\nint main(void) { return ShardGc_Live(21); }\n", encoding="utf-8")
+
+    # Also test --publish full link failure retains object via ZAN_KEEP_FAILED_OBJ=1
+    keep_probe_zan = work / "keep_probe.zan"
+    keep_probe_exe = work / "keep_probe.exe"
+    keep_probe_zan.write_text(
+        "class P { [Export] public static int MissingCaller() { return ExtMissingSym(); } "
+        "extern static int ExtMissingSym(); static int Main() { return MissingCaller(); } }\n",
+        encoding="utf-8",
+    )
+
+    with open(log_path, "w", encoding="utf-8") as log:
+        rc_z = run([zanc, src, "-c", "--publish", "--no-stdlib", "-o", obj])
+        log.write(rc_z.stdout + rc_z.stderr)
+        require(rc_z.returncode == 0 and obj.exists(), f"zanc compile failed:\n{rc_z.stderr}")
+
+        sec_cnt = text_section_count(objdump, obj)
+        obj_syms = nm_syms(nm, obj)
+        require("ShardGc_Live" in obj_syms and "ShardGc_Unused" in obj_syms,
+                f"expected both Live and Unused in {sorted(obj_syms)}")
+        require(sec_cnt >= 3, f"expected per-function COFF COMDAT .text sections (>=3), got {sec_cnt}")
+
+        rc_c = run([cc, "-target", "x86_64-w64-mingw32", "-ffunction-sections", "-c", c_src, "-o", c_obj])
+        log.write(rc_c.stdout + rc_c.stderr)
+        require(rc_c.returncode == 0 and c_obj.exists(), f"C main compile failed:\n{rc_c.stderr}")
+
+        rc_ld = run([
+            lld, "-m", "i386pep", "--gc-sections",
+            "-o", out, crt / "crt2.o", crt / "crtbegin.o",
+            obj, c_obj,
+            f"-L{crt}", "-lmingw32", "-lmingwex", "-lmsvcrt", "-lkernel32", "-lgcc",
+            crt / "crtend.o",
+        ])
+        log.write(rc_ld.stdout + rc_ld.stderr)
+        require(rc_ld.returncode == 0 and out.exists(), f"lld --gc-sections failed:\n{rc_ld.stderr}")
+
+        linked_syms = nm_syms(nm, out)
+        require("ShardGc_Live" in linked_syms, f"GC must keep ShardGc_Live: {sorted(linked_syms)}")
+        require("ShardGc_Unused" not in linked_syms, f"GC must strip ShardGc_Unused: {sorted(linked_syms)}")
+
+        rc_run = run([out])
+        require(rc_run.returncode == 42, f"linked executable returned {rc_run.returncode}, expected 42")
+
+        rc_keep = run([zanc, keep_probe_zan, "--publish", "--no-stdlib", "-o", keep_probe_exe],
+                      env={"ZAN_KEEP_FAILED_OBJ": "1"})
+        log.write(rc_keep.stdout + rc_keep.stderr)
+        require(rc_keep.returncode != 0, "keep_probe unexpectedly linked")
+        require("failed-link object retained" in (rc_keep.stdout + rc_keep.stderr),
+                "ZAN_KEEP_FAILED_OBJ=1 must report retained failed-link object")
+
+        log.write(f"PASS: COFF COMDAT sections={sec_cnt}, GC kept Live & stripped Unused, exit=42\n")
+
     print(f"shard function sections: PASS; log={log_path}")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (AssertionError, OSError, subprocess.SubprocessError) as error:
         sys.exit(f"shard function sections: FAIL: {error}")

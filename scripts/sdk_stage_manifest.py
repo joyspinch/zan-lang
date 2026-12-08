@@ -28,11 +28,9 @@ EXCLUDED_FILES = {".gitignore", ".gitattributes", ".DS_Store", "Thumbs.db"}
 EXCLUDED_SUFFIXES = {".log", ".tmp", ".bak", ".swp", ".pdb", ".ilk", ".exp", ".pyc"}
 
 
-POSIX_SOURCE_DIRS = ("stdlib", "templates", "examples")
+POSIX_SOURCE_DIRS = ("stdlib", "templates", "examples", "runtime", "accel")
 POSIX_COMMANDS = ("zanc", "zan-mvc", "zan-lsp", "zan-dap", "zanfmt", "zandoc", "zan-check", "llvm-ar")
-POSIX_RUNTIME = ("zanrt_timer.o", "zanrt_io.o", "zanrt_io_mt.o", "zanrt_sync.o", "zanrt_file.o",
-                 "zanrt_decimal.o", "zanrt_crash.o", "zanrt_mem.o", "zan_embed_api.o", "zan_inflate.o",
-                 "libzancrypto.a")
+POSIX_RUNTIME = ()
 CONSOLE_TEMPLATE = "console/console-args"
 
 def load(path):
@@ -211,17 +209,20 @@ def stage_posix_sources(repo, sdk):
     # Use the same file scope as the observed release build. Keep tracked
     # scaffold files and native assets even if they match an ignore rule.
     paths = identity.git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
-                         "--", "VERSION", *POSIX_SOURCE_DIRS)
+                         "--", "VERSION", "stdlib", "templates", "examples", "src/runtime", "src/accel")
     canonical_paths = {}
     for raw in sorted(set(paths.split(b"\0")) - {b""}):
         relative = os.fsdecode(raw)
         if safe_relative(relative) != relative:
             raise ValueError("Invalid SDK source path: " + relative)
-        check_posix_path_alias(relative, canonical_paths)
         source = repo / relative
+        dest_rel = relative[len("src/"):] if relative.startswith(("src/runtime/", "src/accel/")) else relative
+        if relative.startswith(("src/runtime/", "src/accel/")) and not relative.endswith((".zan", ".h", ".c", ".txt", ".md")):
+            continue
+        check_posix_path_alias(dest_rel, canonical_paths)
         if not stat.S_ISREG(source.lstat().st_mode) or source.resolve(strict=True) != source:
             raise ValueError("SDK source must be a regular file without symlink ancestors: " + relative)
-        target = sdk / relative
+        target = sdk / dest_rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(source, target)
 
@@ -387,16 +388,22 @@ def consume_selfhost(sdk, output):
     stdlib_args = ["--stdlib-path", str(sdk / "stdlib")]
 
     system = Path(os.environ["SystemRoot"])
+    rt_cache = output / "rt_cache"
+    rt_cache.mkdir(parents=True, exist_ok=True)
     env = {"SystemRoot": str(system), "PATH": os.pathsep.join((str(system / "System32"), str(system))),
-           "TEMP": str(work), "TMP": str(work)}
+           "TEMP": str(work), "TMP": str(work), "ZAN_RUNTIME_CACHE_DIR": str(rt_cache)}
     toolchain = sdk / "toolchain"
     default = toolchain / "zanc.exe"
     seed = toolchain / "zanc-seed.exe"
+    selfhost = toolchain / "zanc-selfhost.exe"
     if seed.is_file():
         compiler = default
-    else:
-        compiler = toolchain / "zanc-selfhost.exe"
+    elif selfhost.is_file():
+        compiler = selfhost
         seed = default
+    else:
+        compiler = default
+        seed = None
     compiler_identity = identity.required_identity(compiler)
     disabled_seed = toolchain / "zanc.disabled"
     bootstrap = sdk / "bootstrap"
@@ -419,7 +426,8 @@ def consume_selfhost(sdk, output):
     # chain (zanc2) and the C host (zanc) print different version strings, and the
     # new chain prints the same one for every generation. The generation suffix
     # "(genN)" is dropped before comparing, so the check accepts both chains.
-    seed.rename(disabled_seed)
+    if seed is not None:
+        seed.rename(disabled_seed)
     try:
         seed_version = run_sdk_probe_step([str(compiler), "--version"], work, env,
                                            work / "seed-version.json", 30).strip()
@@ -437,7 +445,8 @@ def consume_selfhost(sdk, output):
             compiler = binary
         probe = run_windows_bootstrap_probe(compiler, work, env, stdlib_args)
     finally:
-        disabled_seed.rename(seed)
+        if seed is not None and disabled_seed.exists():
+            disabled_seed.rename(seed)
         for binary in generations:
             binary.unlink(missing_ok=True)
     return {"compiler": compiler_identity, **probe, "bootstrap": evidence}
@@ -612,7 +621,8 @@ def consume_archive(archive, output):
     home, temp = output / "home", output / "tmp"
     home.mkdir()
     temp.mkdir()
-    env = {"HOME": str(home), "TMPDIR": str(temp), "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    env = {"HOME": str(home), "TMPDIR": str(temp), "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+           "ZAN_RUNTIME_CACHE_DIR": str(output / "rt_cache")}
     acceptance = output / "acceptance"
     with tempfile.TemporaryDirectory(prefix="extract-", dir=output) as extracted:
         sdk, record = extract_posix_archive(archive, Path(extracted))
@@ -653,7 +663,8 @@ def consume(args):
     output = args.output.resolve()
     if output.exists():
         raise ValueError("Consumption output must be a new directory")
-    command, selected, runs = consume_templates(sdk, output, sdk / "toolchain/zanc.exe", args.filter)
+    tpl_env = dict(os.environ, ZAN_RUNTIME_CACHE_DIR=str(output / "rt_cache"))
+    command, selected, runs = consume_templates(sdk, output, sdk / "toolchain/zanc.exe", args.filter, env=tpl_env)
     selfhost = consume_selfhost(sdk, output)
     after = verify_sdk(sdk)
     if after != manifest:

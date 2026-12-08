@@ -31,8 +31,15 @@ trap 'rm -rf "$staging"' EXIT
 stage="$staging/$name"
 mkdir -p "$stage/toolchain"
 
-# compiler + companion CLIs
-for exe in zanc zan-mvc zan-lsp zan-dap zanfmt zandoc zan-check; do
+# compiler (prefer pure-Zan Stage2 promoted as zanc) + companion CLIs
+if [ -x "$build/zanc2_stage2" ]; then
+    cp "$build/zanc2_stage2" "$stage/toolchain/zanc"
+elif [ -x "$build/zanc2" ]; then
+    cp "$build/zanc2" "$stage/toolchain/zanc"
+else
+    cp "$build/zanc" "$stage/toolchain/zanc"
+fi
+for exe in zan-mvc zan-lsp zan-dap zanfmt zandoc zan-check; do
     cp "$build/$exe" "$stage/toolchain/"
 done
 
@@ -74,6 +81,25 @@ if [ -z "$llvm_ar" ]; then
 fi
 cp "$llvm_ar" "$stage/toolchain/llvm-ar"
 
+# Bundle LLVM shared library next to pure-Zan toolchain/zanc when available.
+llvm_lib_candidates=()
+[ -z "${ZAN_LLVM_LIB:-}" ] || llvm_lib_candidates+=("$ZAN_LLVM_LIB")
+if [ "$os" = macos ]; then
+    llvm_lib_name="libLLVM.dylib"
+    [ -z "$llvm_dir" ] || llvm_lib_candidates+=("$llvm_dir/../../libLLVM.dylib" "$llvm_dir/../../../lib/libLLVM.dylib")
+    [ -z "$llvm_bin" ] || llvm_lib_candidates+=("$llvm_bin/../lib/libLLVM.dylib")
+else
+    llvm_lib_name="libLLVM.so"
+    [ -z "$llvm_dir" ] || llvm_lib_candidates+=("$llvm_dir/../../libLLVM.so" "$llvm_dir/../../../lib/libLLVM.so" "$llvm_dir/../../libLLVM-20.so" "$llvm_dir/../../../lib/libLLVM-20.so")
+    [ -z "$llvm_bin" ] || llvm_lib_candidates+=("$llvm_bin/../lib/libLLVM.so" "$llvm_bin/../lib/libLLVM-20.so")
+fi
+for candidate in "${llvm_lib_candidates[@]}"; do
+    if [ -f "$candidate" ]; then
+        cp -L "$candidate" "$stage/toolchain/$llvm_lib_name"
+        break
+    fi
+done
+
 if [ "$os" = macos ]; then
     macos_args=(relocate-macos --sdk "$stage" --build "$build" --archiver "$llvm_ar")
     if [ -n "$llvm_dir" ] && [ -d "$llvm_dir/../.." ]; then
@@ -85,15 +111,14 @@ if [ "$os" = macos ]; then
     python3 -I -B scripts/sdk_stage_manifest.py "${macos_args[@]}"
 fi
 
-# cross sysroot + runtime objects that travel next to zanc
+# cross sysroots that travel next to zanc (runtime & accel compile from kernel sources)
 for sys in linux-musl linux-arm64 win-x64 win-arm64 wasm32 linux-riscv64 macos ohos-x64 ohos-arm64; do
     if [ -d "$build/$sys" ]; then
         cp -R "$build/$sys" "$stage/toolchain/"
     fi
 done
-cp "$build"/zanrt_*.o "$build/zan_embed_api.o" "$build/zan_inflate.o" "$build/libzancrypto.a" "$stage/toolchain/"
 
-# Stage platform-neutral sources from the release Git worktree inventory.
+# Stage platform-neutral sources (including runtime/ & accel/ kernels) from Git inventory.
 python3 -I -B scripts/sdk_stage_manifest.py stage-posix-sources --repo "$root" --sdk "$stage"
 
 cat > "$stage/README.txt" <<EOF
@@ -108,7 +133,7 @@ This bundle ships the Zan compiler and CLIs as an SDK:
   toolchain/zanfmt       formatter
   toolchain/zandoc       doc generator
   toolchain/zan-check    one-command check report (compile + leak gate, JSON)
-  stdlib/ templates/ examples/
+  stdlib/ runtime/ accel/ templates/ examples/
 
 Build and run a program with the host C toolchain (cc on PATH):
   /path/to/${name}/toolchain/zanc hello.zan -o hello --auto-stdlib

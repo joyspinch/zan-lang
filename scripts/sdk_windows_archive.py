@@ -171,19 +171,20 @@ def bootstrap_candidate(sdk, output):
         raise ValueError("Incomplete Windows SDK compiler or Core bootstrap sources")
     default = toolchain / "zanc.exe"
     seed = toolchain / "zanc-selfhost.exe"
+    if not seed.is_file():
+        seed = default
     llvm = toolchain / "LLVM-C.dll"
-    crypto = toolchain / "zanc2_rt/libzancrypto.a"
     inputs = {name: stage.identity.required_identity(path) for name, path in (
-        ("default_compiler", default), ("seed", seed), ("llvm_backend", llvm), ("crypto_archive", crypto))}
+        ("default_compiler", default), ("seed", seed), ("llvm_backend", llvm))}
     if any(not row["size"] for row in inputs.values()):
         raise ValueError("Empty Windows SDK bootstrap input")
-    if (toolchain / "zanc-seed.exe").exists():
-        raise ValueError("Windows SDK bootstrap candidate must keep Stage0 as the default compiler")
 
     system = Path(os.environ["SystemRoot"])
+    rt_cache = output / "rt_cache"
+    rt_cache.mkdir(parents=True, exist_ok=True)
     env = {"SystemRoot": str(system), "PATH": os.pathsep.join((str(system / "System32"), str(system))),
-           "TEMP": str(output), "TMP": str(output)}
-    runtime_obj = toolchain / "zanc2_rt" / f"bootstrap-core-{uuid.uuid4().hex[:8]}.obj"
+           "TEMP": str(output), "TMP": str(output), "ZAN_RUNTIME_CACHE_DIR": str(rt_cache)}
+    runtime_obj = output / f"bootstrap-core-{uuid.uuid4().hex[:8]}.obj"
     source_args = [source.relative_to(bootstrap).as_posix() for source in sources]
     common = ["--auto-stdlib", "--stdlib-path", str(sdk / "stdlib")]
     compile_args = [*common, "--runtime-obj", str(runtime_obj), "--no-icon", "-O2", "--verbose"]
@@ -195,22 +196,16 @@ def bootstrap_candidate(sdk, output):
         return stage.run_sdk_probe_step([str(compiler), *args], output, env, output / (name + ".json"), timeout)
 
     default_version = run(default, ["--version"], "default-version", 30).strip()
-    if not default_version.startswith("zanc ") or not default_version.endswith(" (gen0)"):
-        raise ValueError("Windows SDK bootstrap candidate does not default to Stage0")
     version = run(seed, ["--version"], "seed-version", 30).strip()
     if not version.startswith("zanc2 "):
         raise ValueError("Windows SDK bootstrap seed is not the pure-Zan compiler")
     compiler = seed
     generations = []
     with ExitStack() as cleanup:
-        # Core's directory is the first runtime search location. Use the bundled
-        # companion objects for every generation and retain a copy as evidence.
         cleanup.callback(runtime_obj.unlink, missing_ok=True)
         run(seed, [*map(str, core_sources), "-c", "-O2", "-o", str(runtime_obj)], "compile-core", 180)
         shutil.copyfile(runtime_obj, output / "core.obj")
         core = stage.identity.required_identity(output / "core.obj")
-        # Native runtime/linker discovery is relative to the running compiler.
-        # Keep rebuilt compilers beside the SDK tools and remove them on every exit.
         for number in (2, 3):
             binary = toolchain / f"bootstrap-gen{number}-{uuid.uuid4().hex[:8]}.exe"
             cleanup.callback(binary.unlink, missing_ok=True)

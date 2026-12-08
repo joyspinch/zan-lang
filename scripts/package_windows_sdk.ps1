@@ -31,7 +31,10 @@ $knowledge = Join-Path $buildDir 'knowledge'
 $knowledgeFiles = @('symbols.json', 'gallery.json', 'packages-catalog.json', 'examples-catalog.json')
 $mcp = Join-Path $buildDir 'zan-mcp.exe'
 if ($Action -eq 'Prepare') {
-    $compiler = Join-Path $buildDir 'zanc.exe'
+    $compiler = Join-Path $buildDir 'zanc2_stage2.exe'
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        $compiler = Join-Path $buildDir 'zanc.exe'
+    }
     Assert-SdkFile $compiler
     foreach ($name in $knowledgeFiles) {
         $out = Join-Path $knowledge $name
@@ -75,6 +78,8 @@ function New-SdkPlan([string]$PlanPath, [string]$ToolInputs) {
         $copies.Add(@{ source = $Source; destination = $Destination; tree = [bool]$Tree; source_only = [bool]$SourceOnly })
     }
     foreach ($tree in @('stdlib', 'packages')) { Add-SdkCopy (Join-Path $root $tree) $tree -Tree }
+    Add-SdkCopy (Join-Path $root 'src/runtime') 'runtime' -Tree -SourceOnly
+    Add-SdkCopy (Join-Path $root 'src/accel') 'accel' -Tree -SourceOnly
     foreach ($tree in @('examples', 'templates', 'tools')) { Add-SdkCopy (Join-Path $root $tree) $tree -Tree -SourceOnly }
     Add-SdkCopy (Join-Path $root 'VERSION') 'VERSION'
     $compilerList = Join-Path $PSScriptRoot 'compiler_sources.txt'

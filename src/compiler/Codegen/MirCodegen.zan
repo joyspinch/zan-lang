@@ -254,6 +254,7 @@ public partial class MirCodegen {
             if (!this.BuildModuleBodies()) {
                 return false;
             }
+            this.ApplyPerFunctionSections();
             if (!this.ApplyAndValidateCpuProfile(cpu, features)) {
                 return false;
             }
@@ -277,6 +278,11 @@ public partial class MirCodegen {
                 }
                 bool optSize = passPipeline.IndexOf("<Os>") >= 0 || passPipeline.IndexOf("<Oz>") >= 0;
                 ClosureInliner.Run(this.mod, this.tm, optSize);
+            }
+
+            string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
+            if (dumpOptIr != null && dumpOptIr.Length > 0) {
+                File.WriteAllText(dumpOptIr, this.mod.PrintToString());
             }
 
             if (hasIr) {
@@ -459,6 +465,56 @@ public partial class MirCodegen {
             f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
         }
         return true;
+    }
+
+    private void ApplyPerFunctionSections() {
+        if (this.opts == null || (!this.opts.Publish && this.opts.OptLevel <= 0 && !this.opts.OptimizeForSize)) {
+            return;
+        }
+        if (LlvmLib.FnGetFirstFunction == 0 || LlvmLib.FnGetNextFunction == 0 ||
+            LlvmLib.FnIsDeclaration == 0 || LlvmLib.FnGetLinkage == 0 || LlvmLib.FnGetValueName2 == 0) {
+            return;
+        }
+        bool isElf = !this.isWindowsTarget && this.mir != null && this.mir.Target != null &&
+            this.mir.Target.Os != TargetOs.MacOS && this.mir.Target.Os != TargetOs.IOS && !this.mir.Target.IsWasm;
+        if (this.isWindowsTarget) {
+            if (LlvmLib.FnGetComdat == 0 || LlvmLib.FnGetOrInsertComdat == 0 ||
+                LlvmLib.FnSetComdat == 0 || LlvmLib.FnSetComdatSelectionKind == 0) {
+                return;
+            }
+        } else if (isElf) {
+            if (LlvmLib.FnSetSection == 0) { return; }
+        } else {
+            return;
+        }
+
+        nint m = this.mod.Handle;
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 &&
+                NativeMemory.Invoke<int>(LlvmLib.FnGetLinkage, f) == 0) {
+                string name = this.GetLlvmValueName(f);
+                if (name.Length > 0 && !name.StartsWith("llvm.")) {
+                    if (this.isWindowsTarget) {
+                        if (NativeMemory.Invoke<nint>(LlvmLib.FnGetComdat, f) == 0) {
+                            nint namePtr = LlvmLib.AllocCString(name);
+                            nint comdat = NativeMemory.Invoke<nint>(LlvmLib.FnGetOrInsertComdat, m, namePtr);
+                            LlvmLib.FreeCString(namePtr);
+                            if (comdat != 0) {
+                                // 3 = LLVMNoDeduplicateComdatSelectionKind (COFF IMAGE_COMDAT_SELECT_NODUPLICATES).
+                                NativeMemory.InvokeVoid(LlvmLib.FnSetComdatSelectionKind, comdat, 3);
+                                NativeMemory.InvokeVoid(LlvmLib.FnSetComdat, f, comdat);
+                            }
+                        }
+                    } else if (isElf) {
+                        nint secPtr = LlvmLib.AllocCString(".text." + name);
+                        NativeMemory.InvokeVoid(LlvmLib.FnSetSection, f, secPtr);
+                        LlvmLib.FreeCString(secPtr);
+                    }
+                }
+            }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
     }
 
     private void AddFnStringAttr(nint fn, string key, string val) {

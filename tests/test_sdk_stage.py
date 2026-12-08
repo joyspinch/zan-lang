@@ -49,13 +49,9 @@ class SdkStageTests(unittest.TestCase):
 
     def stage_fixture(self):
         build = self.base / "build"
-        names = ["zanc.exe", "zanc2.exe", "zan-mvc.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe", "zandoc.exe",
-                 "zan-check.exe", "ld.exe", "ld.lld.exe", "llvm-ar.exe", "llvm-nm.exe", "opt.exe", "llc.exe", "LLVM-C.dll",
-                 "zanrt_timer.obj", "zanrt_io.obj", "zanrt_io_mt.obj", "zanrt_sync.obj", "zanrt_file.obj", "zanrt_decimal.obj",
-                 "zan_embed_api.obj", "zan_inflate.obj", "zanrt_crash.obj", "libzancrypto.a"]
-        names += ["zanc2_rt/" + n for n in ("zanc2_zanrt_core.obj", "libzantimer.a", "libzancrash.a", "zanrt_io.obj",
-                  "zanrt_io_mt.obj", "zanrt_mem.obj", "zanrt_sync.obj", "zanrt_file.obj", "zanrt_decimal.obj",
-                  "zan_embed_api.obj", "zan_inflate.obj", "zanrt_co.obj")]
+        names = ["zanc.exe", "zanc2.exe", "zanc2_stage2.exe", "zan-mvc.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe",
+                 "zandoc.exe", "zan-check.exe", "ld.exe", "ld.lld.exe", "llvm-ar.exe", "llvm-nm.exe", "opt.exe", "llc.exe",
+                 "LLVM-C.dll"]
         names += ["mingw/lib/" + n for n in ("crt2.o", "libmingw32.a", "libkernel32.a")]
         names += ["linux-musl/" + n for n in ("libc.a", "crt1.o", "crti.o", "crtn.o", "zanrt_timer.o", "zanrt_io.o",
                   "zanrt_io_mt.o", "zanrt_sync.o", "zanrt_file.o", "zanrt_decimal.o", "zan_embed_api.o", "zan_inflate.o", "libzancrypto.a")]
@@ -68,13 +64,8 @@ class SdkStageTests(unittest.TestCase):
         build = self.stage_fixture()
         dest = self.base / "stage"
         marker = self.write(dest / "marker", "preserve")
-        # The staged "selfhost" compiler comes from build/zanc2.exe (the pure-Zan
-        # chain) but is staged under the SDK layout name zanc-selfhost.exe, so the
-        # missing-input report names the staged name.
-        for source, reported in (("zan-lsp.exe", "zan-lsp.exe"), ("zanc2.exe", "zanc-selfhost.exe"),
-                                 ("llvm-nm.exe", "llvm-nm.exe"), ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe"),
-                                 ("LLVM-C.dll", "LLVM-C.dll"),
-                                 ("zanc2_rt/zanc2_zanrt_core.obj", str(Path("zanc2_rt/zanc2_zanrt_core.obj")))):
+        for source, reported in (("zan-lsp.exe", "zan-lsp.exe"), ("llvm-nm.exe", "llvm-nm.exe"),
+                                 ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe"), ("LLVM-C.dll", "LLVM-C.dll")):
             with self.subTest(name=source):
                 (build / source).unlink()
                 result = self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
@@ -83,6 +74,15 @@ class SdkStageTests(unittest.TestCase):
                 self.assertEqual(marker.read_text(), "preserve")
                 self.assertFalse((dest / "zanc.exe").exists())
                 self.write(build / source, "current " + source)
+
+        # Removing all compiler executables reports zanc.exe missing cleanly.
+        for comp in ("zanc2_stage2.exe", "zanc2.exe", "zanc.exe"):
+            (build / comp).unlink()
+        result = self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
+                           "-Build", build, "-Dest", dest, "-IncludeSelfhost", success=False)
+        self.assertIn("zanc.exe", result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "preserve")
+        self.assertFalse((dest / "zanc.exe").exists())
 
     @unittest.skipUnless(POWERSHELL and os.name == "nt", "Windows PowerShell staging contract")
     def test_future_mtime_stale_cli_is_replaced_by_content(self):
@@ -102,11 +102,9 @@ class SdkStageTests(unittest.TestCase):
         self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1", "-Build", build,
                   "-Dest", dest, "-IncludeSelfhost", "-InputList", inputs, env=env)
         self.assertEqual(old.read_bytes(), (build / "zan-lsp.exe").read_bytes())
-        runtime = "zanc2_rt/zanc2_zanrt_core.obj"
-        self.assertEqual((dest / runtime).read_bytes(), (build / runtime).read_bytes())
         mappings = {row["destination"]: Path(row["source"]) for row in SDK.load(inputs)}
-        for name, source in (("zanc-selfhost.exe", "zanc2.exe"), ("llvm-nm.exe", "llvm-nm.exe"),
-                             ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe")):
+        for name, source in (("zanc.exe", "zanc2_stage2.exe"), ("llvm-nm.exe", "llvm-nm.exe"),
+                             ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe"), ("LLVM-C.dll", "LLVM-C.dll")):
             with self.subTest(name=name):
                 self.assertEqual(mappings[name].resolve(), (build / source).resolve())
                 self.assertEqual((dest / name).read_bytes(), (build / source).read_bytes())
@@ -118,8 +116,7 @@ class SdkStageTests(unittest.TestCase):
         inputs = self.base / "inputs.json"
         command = (POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
                    "-Build", build, "-Dest", dest, "-IncludeSelfhost", "-SelfhostDefault")
-        expected = {"zanc.exe": (build / "zanc2.exe").resolve(),
-                    "zanc-seed.exe": (build / "zanc.exe").resolve()}
+        expected = {"zanc.exe": (build / "zanc2_stage2.exe").resolve()}
 
         self.call(*command, "-PreflightOnly", "-InputList", inputs)
         self.assertFalse(dest.exists())
@@ -135,9 +132,7 @@ class SdkStageTests(unittest.TestCase):
     def test_seeded_toolchain_requires_and_stages_matching_payload(self):
         build = self.stage_fixture()
         seeded = self.base / "seeded"
-        runtime = seeded / "zanc2_rt"
-        shutil.copytree(build / "zanc2_rt", runtime)
-        compiler = self.write(seeded / "zanc2_stage2.exe", "seeded stage2")
+        compiler_path = seeded / "zanc2_stage2.exe"
         llvm_bin = self.base / "llvm/bin"
         (build / "LLVM-C.dll").unlink()
         dll = self.write(llvm_bin / "LLVM-C.dll", "configured backend")
@@ -146,13 +141,12 @@ class SdkStageTests(unittest.TestCase):
         command = (POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
                    "-Build", build, "-Dest", dest, "-IncludeSelfhost", "-SelfhostBuild", seeded)
         failure = self.call(*command, success=False)
-        self.assertIn("libzancrypto.a", failure.stdout + failure.stderr)
+        self.assertIn("zanc.exe", failure.stdout + failure.stderr)
         self.assertFalse(dest.exists())
-        archive = self.write(runtime / "libzancrypto.a", "seeded crypto")
+        compiler = self.write(compiler_path, "seeded stage2")
         self.call(*command, "-InputList", inputs)
         mappings = {Path(row["destination"]): Path(row["source"]).resolve() for row in SDK.load(inputs)}
-        for name, source in (("zanc.exe", build / "zanc.exe"), ("zanc-selfhost.exe", compiler),
-                             ("zanc2_rt/libzancrypto.a", archive), ("LLVM-C.dll", dll)):
+        for name, source in (("zanc.exe", compiler), ("LLVM-C.dll", dll)):
             with self.subTest(name=name):
                 self.assertEqual(mappings[Path(name)], source.resolve())
                 self.assertEqual((dest / name).read_bytes(), source.read_bytes())
@@ -492,10 +486,8 @@ class SdkStageTests(unittest.TestCase):
     def test_candidate_bootstrap_builds_core_and_checks_fixed_point(self):
         sdk = self.base / "candidate"
         toolchain = sdk / "toolchain"
-        seed = self.write(toolchain / "zanc-selfhost.exe")
-        default = self.write(toolchain / "zanc.exe", "Stage0")
+        seed = self.write(toolchain / "zanc.exe", "pure-Zan")
         self.write(toolchain / "LLVM-C.dll")
-        self.write(toolchain / "zanc2_rt/libzancrypto.a")
         core = self.write(sdk / "bootstrap/runtime/Core/CoreAbi.zan")
         self.write(sdk / "bootstrap/compiler_sources.txt", "compiler/Driver/Program\n")
         source = self.write(sdk / "bootstrap/compiler/Driver/Program.zan")
@@ -506,19 +498,18 @@ class SdkStageTests(unittest.TestCase):
         def run(command, work, env, log, timeout):
             self.assertNotIn("ZAN_LLVM_LIB", env)
             self.assertNotIn("ZAN_CLANG", env)
+            self.assertIn("ZAN_RUNTIME_CACHE_DIR", env)
             if command[1:] == ["--version"]:
-                return "zanc 1.2.3 (gen0)\n" if command[0] == str(default) else version
-            self.assertNotEqual(command[0], str(default))
+                return version
             self.write(log, "probe log")
             if command[1:] == [token]:
                 return token + "\n"
             if log.stem == "compile-core":
                 self.assertEqual(command[:-1], [str(seed), str(core), "-c", "-O2", "-o"])
-                self.assertEqual(Path(command[-1]).parent, toolchain / "zanc2_rt")
+                self.assertTrue(Path(command[-1]).parent.name in ("pass", "fail"))
             if log.stem in ("gen2-compile", "gen3-compile"):
                 self.assertEqual(work / command[1], source)
                 runtime = Path(command[command.index("--runtime-obj") + 1])
-                self.assertEqual(runtime.parent, toolchain / "zanc2_rt")
                 self.assertTrue(runtime.is_file())
                 self.assertIn("--no-icon", command)
             if "-o" in command:
@@ -541,7 +532,7 @@ class SdkStageTests(unittest.TestCase):
                 WINDOWS_ARCHIVE.bootstrap_candidate(sdk, output)
             self.assertTrue((output / "fixed-point-mismatch.json").is_file())
         self.assertEqual(list(toolchain.glob("bootstrap-gen*.exe")), [])
-        self.assertEqual(default.read_text(), "Stage0")
+        self.assertEqual(seed.read_text(), "pure-Zan")
 
     def test_sdk_inventory_preserves_debugger_bin_and_detects_tampering(self):
         sdk = self.base / "sdk"
@@ -569,7 +560,7 @@ class SdkStageTests(unittest.TestCase):
             SDK.windows_bootstrap_command("zanc.exe", ["\U0001f680" * 16380], [])
 
     def test_consumption_receipt_requires_restricted_selfhost_run(self):
-        self.check_selfhost_consumption("zanc-selfhost.exe", "zanc.exe")
+        self.check_selfhost_consumption("zanc.exe", None)
 
     def test_selfhost_default_consumption_uses_zanc_for_templates_and_bootstrap(self):
         self.check_selfhost_consumption("zanc.exe", "zanc-seed.exe")
@@ -579,7 +570,7 @@ class SdkStageTests(unittest.TestCase):
         toolchain = sdk / "toolchain"
         default_compiler = toolchain / "zanc.exe"
         compiler = self.write(toolchain / compiler_name, "selfhost compiler")
-        seed = self.write(toolchain / seed_name, "C bootstrap seed")
+        seed = self.write(toolchain / seed_name, "C bootstrap seed") if seed_name else None
         disabled_seed = toolchain / "zanc.disabled"
         self.write(sdk / "bootstrap/compiler_sources.txt", "# Canonical compiler sources\n\ncompiler/Driver/Program\n")
         bootstrap_source = self.write(sdk / "bootstrap/compiler/Driver/Program.zan")
@@ -597,7 +588,8 @@ class SdkStageTests(unittest.TestCase):
         def run(command, **options):
             if command[0] == sys.executable:
                 self.assertEqual(Path(command[command.index("--zanc") + 1]), default_compiler)
-                self.assertTrue(seed.is_file())
+                if seed is not None:
+                    self.assertTrue(seed.is_file())
                 output = Path(command[command.index("--output") + 1])
                 SDK.identity.atomic_json(output / "results.json", {"complete": True, "selected": 1,
                                          "rows": [{"template": "console/test", "status": "pass"}]})
@@ -605,14 +597,14 @@ class SdkStageTests(unittest.TestCase):
             work, env = options["cwd"], options["env"]
             self.assertEqual(env["PATH"].split(os.pathsep), [str(system / "System32"), str(system)])
             self.assertNotIn("ZAN_CLANG", env)
-            self.assertFalse(seed.exists())
-            self.assertEqual(disabled_seed.read_text(), "C bootstrap seed")
+            self.assertIn("ZAN_RUNTIME_CACHE_DIR", env)
+            if seed is not None:
+                self.assertFalse(seed.exists())
+                self.assertEqual(disabled_seed.read_text(), "C bootstrap seed")
             artifact = work / "probe.exe"
             if command[1:] == ["--version"]:
                 if Path(command[0]) in (gen2, gen3):
                     return subprocess.CompletedProcess(command, 0, "zanc 1.2.3 (gen1)\n", "")
-                # The seed compiler's own version: the manifest compares identities
-                # with the "(genN)" suffix stripped.
                 return subprocess.CompletedProcess(command, 0, "zanc 1.2.3 (gen0)\n", "")
             if command[0] in (str(compiler), str(gen2)):
                 target = gen2 if command[0] == str(compiler) else gen3
@@ -641,7 +633,8 @@ class SdkStageTests(unittest.TestCase):
             self.assertEqual(Path(evidence["compile_log"]["path"]).parent, args.output / "selfhost")
             self.assertEqual(Path(evidence["artifact"]["path"]).parent, args.output / "selfhost")
             self.assertEqual([row["artifact"]["path"] for row in evidence["bootstrap"]], [str(gen2), str(gen3)])
-            self.assertEqual(seed.read_text(), "C bootstrap seed")
+            if seed is not None:
+                self.assertEqual(seed.read_text(), "C bootstrap seed")
             self.assertFalse(gen2.exists())
             self.assertFalse(gen3.exists())
 
@@ -663,7 +656,7 @@ class SdkStageTests(unittest.TestCase):
         else:
             self.assertEqual(SDK.verify_sdk(sdk)["phase"], "staged")
         toolchain = sdk / "toolchain"
-        compiler_name = "zanc.exe" if (toolchain / "zanc-seed.exe").is_file() else "zanc-selfhost.exe"
+        compiler_name = "zanc-selfhost.exe" if (toolchain / "zanc-selfhost.exe").is_file() else "zanc.exe"
         compiler = toolchain / compiler_name
         stdlib = sdk / "stdlib"
         self.assertTrue(compiler.is_file(), compiler)
@@ -705,9 +698,10 @@ class SdkStageTests(unittest.TestCase):
 
     def posix_payload(self, sdk, reverse=False):
         files = {"VERSION": "1.2.3\n", "README.txt": "SDK\n", "stdlib/System/Test.zan": "stdlib fixture",
+                 "runtime/Core/CoreAbi.zan": "runtime fixture", "accel/HwAes.zan": "accel fixture",
                  "templates/console/console-args/zan.proj": "entry = src/main.zan\n",
                  "examples/html_gallery/zan.proj": "gallery fixture"}
-        files.update({"toolchain/" + name: name for name in SDK.POSIX_COMMANDS + SDK.POSIX_RUNTIME})
+        files.update({"toolchain/" + name: name for name in SDK.POSIX_COMMANDS})
         for name in reversed(files) if reverse else files:
             path = self.write(sdk / name, files[name])
             mode = 0o711 if name.removeprefix("toolchain/") in SDK.POSIX_COMMANDS else 0o600
@@ -747,12 +741,13 @@ class SdkStageTests(unittest.TestCase):
         sdk = self.base / name
         archive = self.base / (name + ".tar.gz")
         self.posix_payload(sdk)
-        runtime = sdk / "toolchain/zan_embed_api.o"
-        runtime.unlink()
-        with self.assertRaisesRegex(ValueError, "zan_embed_api[.]o"):
+        runtime_dir = sdk / "runtime"
+        disabled_runtime = sdk / "runtime.disabled"
+        runtime_dir.rename(disabled_runtime)
+        with self.assertRaisesRegex(ValueError, "runtime"):
             SDK.write_posix_archive(sdk, archive)
         self.assertFalse(archive.exists())
-        self.write(runtime)
+        disabled_runtime.rename(runtime_dir)
         compiler = sdk / "toolchain/zanc"
         compiler.unlink()
         with self.assertRaisesRegex(ValueError, "toolchain/zanc"):
@@ -913,8 +908,10 @@ class SdkStageTests(unittest.TestCase):
         self.write(template / "seed.db", "tracked template asset")
         self.write(template / "work.db", "ignored local database")
         self.write(template / "scratch/upload.bin", "ignored local upload")
+        self.write(repo / "src/runtime/Core/CoreAbi.zan", "runtime fixture")
+        self.write(repo / "src/accel/HwAes.zan", "accel fixture")
         self.call("git", "-C", repo, "init", "-q")
-        self.call("git", "-C", repo, "add", ".gitignore", "VERSION", "stdlib", "templates")
+        self.call("git", "-C", repo, "add", ".gitignore", "VERSION", "stdlib", "templates", "src/runtime", "src/accel")
         self.call("git", "-C", repo, "add", "-f", "templates/console/console-args/seed.db")
         self.write(build / "llvm-ar", r"""#!/bin/sh
 set -eu
@@ -928,7 +925,9 @@ esac
 set -eu
 sdk=$(cd "$(dirname "$0")/.." && pwd)
 test -f "$sdk/stdlib/System/Test.zan"
-test -f "$sdk/toolchain/zanrt_timer.o"
+test -f "$sdk/runtime/Core/CoreAbi.zan"
+test -f "$sdk/accel/HwAes.zan"
+test -d "$ZAN_RUNTIME_CACHE_DIR" || mkdir -p "$ZAN_RUNTIME_CACHE_DIR"
 test "$PATH" = /usr/bin:/bin
 test -z "${ZAN_LLVM_AR:-}${LLVM_AR:-}${LD_LIBRARY_PATH:-}${DYLD_LIBRARY_PATH:-}${ZAN_CLANG:-}"
 test -d "$HOME"
@@ -969,11 +968,11 @@ fi
         self.write(template / "work.db", "changed ignored database")
         self.call(*pack, env=env)
         self.assertEqual(archive.read_bytes(), initial)
-        (build / "zanrt_sync.o").unlink()
+        (build / "zan-check").unlink()
         result = self.call(*pack, env=env, success=False)
-        self.assertIn("zanrt_sync.o", result.stderr)
+        self.assertIn("zan-check", result.stderr)
         self.assertEqual(archive.read_bytes(), initial)
-        (build / "zanrt_sync.o").write_text("zanrt_sync.o")
+        self.write(build / "zan-check", "zan-check").chmod(0o755)
         self.write(build / "zanc", compiler.replace('"words":2', '"words":1')).chmod(0o755)
         passed_archive_dir = self.base / "passing-sdk"
         (repo / "out").rename(passed_archive_dir)

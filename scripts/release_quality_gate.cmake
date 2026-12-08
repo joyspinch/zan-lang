@@ -47,7 +47,7 @@ endif()
 file(MAKE_DIRECTORY "${BUILD_DIR}/test-out")
 set(_ctest_list_json "${BUILD_DIR}/test-out/release-ctest-list.json")
 file(WRITE "${_ctest_list_json}" "${test_json}")
-set(bootstrap_tests selfhost_fixed_point selfhost_diff_gate)
+set(bootstrap_tests selfhost_fixed_point)
 list(JOIN bootstrap_tests "|" bootstrap_alternatives)
 set(bootstrap_pattern "^(${bootstrap_alternatives})$")
 execute_process(

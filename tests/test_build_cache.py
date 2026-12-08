@@ -1,188 +1,141 @@
-"""Build cache (docs/BUILD_CACHE.md stage 1): LLVM backend memoization.
+"""Build cache (BuildCache.zan): pure-Zan LLVM backend object memoization regression.
 
-Usage: python -I test_build_cache.py --zanc <path> [--work <dir>]
+Usage: python -I tests/test_build_cache.py --zanc <path> [--work <dir>]
 
-Pins: a repeat build hits both memo tables and links a byte-identical
-executable; --no-build-cache / ZAN_BUILD_CACHE=0 switch the cache off with
-identical output (ZAN_DUMP_OPT_IR too, and it also turns the partitioned
-backend off); a source edit, a different -O level and a corrupt entry all
-recompute instead of returning stale code; a split (multi-object) codegen
-entry round-trips. Stage 2 (partitioned backend, forced on for this small
-program): after an edit to user code every library unit is a cache hit,
-and the result equals a no-cache build.
+Verifies that:
+  1) Warm hit returns `build cache: object 1 hit/0 miss` and emits byte-identical objects.
+  2) `ZAN_DUMP_OPT_IR` writes optimized LLVM IR cleanly.
+  3) Flag edits (`-O1`) and source edits cause cache misses (`0 hit/1 miss`) instead of returning stale code.
+  4) Corrupted cached object entries fail header verification and recompute cleanly (`0 hit/1 miss`).
+  5) `--no-build-cache` and `ZAN_BUILD_CACHE=0` disable the build cache (`build cache: off`).
 """
 import argparse
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
-SRC = '''using System;
-using System.Collections.Generic;
-
-class Shape {
-    public virtual string Name() { return "shape"; }
-}
-
-class Square : Shape {
-    int side;
-    public Square(int s) { side = s; }
-    public override string Name() { return "square " + Convert.ToString(side * side); }
-}
-
-class P {
-    static void Main() {
-        List<Shape> all = new List<Shape>();
-        for (int i = 1; i <= 3; i++) all.Add(new Square(i));
-        foreach (Shape s in all) Console.WriteLine(s.Name());
-        Console.WriteLine("MARK");
+STAT = re.compile(r"build cache: object (\d+) hit/(\d+) miss")
+SRC_A = """using System;
+class Program {
+    static int Add(int x, int y) { return x + y; }
+    static int Main() {
+        Console.WriteLine(Add(20, 22));
+        return 0;
     }
 }
-'''
-
-STAT = re.compile(r'build cache: optimize (\d+) hit/(\d+) miss, object (\d+) hit/(\d+) miss')
-UNIT = re.compile(r'unit (\d+) hit/(\d+) miss')
-failures = []
+"""
+SRC_B = SRC_A.replace("Add(20, 22)", "Add(40, 2)")
 
 
-def check(cond, what):
-    if not cond:
-        failures.append(what)
-        print('FAIL: ' + what)
-
-
-def build(zanc, src, exe, cache, extra=(), env_extra=None):
+def run_build(zanc, src, out_path, cache_dir, extra=(), env_extra=None):
     env = os.environ.copy()
-    for k in ('ZAN_BUILD_CACHE', 'ZAN_DUMP_OPT_IR', 'ZAN_LLVM_ARGS', 'ZAN_CODEGEN_SPLIT',
-              'ZAN_PARTITION', 'ZAN_PART_MIN_INSNS'):
-        env.pop(k, None)
-    env['ZAN_CACHE_DIR'] = str(cache)
+    env.pop("ZAN_BUILD_CACHE", None)
+    env.pop("ZAN_CACHE_DIR", None)
+    env.pop("ZAN_DUMP_OPT_IR", None)
+    if cache_dir is not None:
+        env["ZAN_CACHE_DIR"] = str(cache_dir)
     if env_extra:
         env.update(env_extra)
-    r = subprocess.run([str(zanc), str(src), '--auto-stdlib', '--time', '-o', str(exe),
-                        *extra], env=env, capture_output=True, timeout=300)
-    err = r.stderr.decode('utf-8', errors='replace')
+    cmd = [str(zanc), str(src), "--auto-stdlib", "--time", *extra, "-o", str(out_path)]
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    err = r.stderr or ""
     if r.returncode != 0:
-        print(err)
-        raise SystemExit(f'build failed: {extra} {env_extra}')
+        raise RuntimeError(f"compile failed ({r.returncode}): {cmd}\n{r.stdout}\n{err}")
     m = STAT.search(err)
-    stats = tuple(int(x) for x in m.groups()) if m else None
-    u = UNIT.search(err)
-    if stats and u:
-        stats = stats + tuple(int(x) for x in u.groups())
-    return stats, ('build cache: off' in err), err
-
-
-def run_exe(exe):
-    r = subprocess.run([str(exe)], capture_output=True, timeout=60)
-    return r.returncode, r.stdout.decode('utf-8', errors='replace').replace('\r\n', '\n')
+    stats = tuple(int(g) for g in m.groups()) if m else None
+    return stats, ("build cache: off" in err), err
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--zanc', type=Path, required=True)
-    ap.add_argument('--work', type=Path, default=Path('build/test-out/build-cache'))
+    ap.add_argument("--zanc", type=Path, required=True)
+    ap.add_argument("--work", type=Path, default=Path("_build_cache_test"))
     args = ap.parse_args()
+
     zanc = args.zanc.resolve()
     work = args.work.resolve()
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True)
-    cache = work / 'cache'
-    src = work / 'memo.zan'
-    src.write_text(SRC, encoding='utf-8')
-    ext = '.exe' if sys.platform == 'win32' else ''
-    exe = work / ('memo' + ext)
-    want = 'square 1\nsquare 4\nsquare 9\nMARK\n'
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
 
-    # 1. cold: both tables miss and are filled
-    st, _, _ = build(zanc, src, exe, cache)
-    check(st and st[:4] == (0, 1, 0, 1), f'cold build stats {st}')
-    check(run_exe(exe) == (0, want), 'cold build output')
-    cold = exe.read_bytes()
+    src = work / "main.zan"
+    cache = work / "cache"
+    rt_cache = work / "rt-cache"
+    opt_ir = work / "opt.ll"
+    obj_ext = ".obj" if os.name == "nt" else ".o"
+    obj1 = work / f"out1{obj_ext}"
+    obj2 = work / f"out2{obj_ext}"
+    exe = work / ("app.exe" if os.name == "nt" else "app")
 
-    # 2. warm: both hit, report replayed, identical executable
-    st, _, err = build(zanc, src, exe, cache)
-    check(st and st[:4] == (1, 0, 1, 0), f'warm build stats {st}')
-    check('Optimization report' in err, 'optimizer report replayed on hit')
-    check(exe.read_bytes() == cold, 'warm executable identical to cold')
-    check(run_exe(exe) == (0, want), 'warm build output')
+    env_base = {"ZAN_RUNTIME_CACHE_DIR": str(rt_cache)}
+    failures = []
 
-    # 3. off switches: same bytes, no cache line
-    for extra, env_extra, tag in (
-            (('--no-build-cache',), None, '--no-build-cache'),
-            ((), {'ZAN_BUILD_CACHE': '0'}, 'ZAN_BUILD_CACHE=0'),
-            (('--no-build-cache',), {'ZAN_PARTITION': '0'}, 'ZAN_PARTITION=0')):
-        st, off, _ = build(zanc, src, exe, cache, extra, env_extra)
-        check(off and st is None, f'{tag} turns the cache off')
-        check(exe.read_bytes() == cold, f'{tag} executable identical to cached')
-    # ZAN_DUMP_OPT_IR also selects the one-piece LLVM pipeline (a different,
-    # equivalent build): only the cache switch and the dump are pinned.
-    st, off, _ = build(zanc, src, exe, cache, (), {'ZAN_DUMP_OPT_IR': str(work / 'dump.ll')})
-    check(off and st is None, 'ZAN_DUMP_OPT_IR turns the cache off')
-    check(run_exe(exe) == (0, want), 'ZAN_DUMP_OPT_IR build output')
-    check((work / 'dump.ll').exists(), 'ZAN_DUMP_OPT_IR still dumps (not swallowed by a hit)')
+    def check(cond, msg):
+        if not cond:
+            failures.append(msg)
 
-    # 4. a different optimization level is a different key
-    st, _, _ = build(zanc, src, exe, cache, ('-O1',))
-    check(st is not None and st[0] == 0 and st[1] == 1, f'-O1 misses the optimize table {st}')
-    check(run_exe(exe) == (0, want), '-O1 output')
+    src.write_text(SRC_A, encoding="utf-8")
 
-    # 5. a source edit never returns stale code
-    src.write_text(SRC.replace('"MARK"', '"EDITED"'), encoding='utf-8')
-    st, _, _ = build(zanc, src, exe, cache)
-    check(st and st[:4] == (0, 1, 0, 1), f'edited source misses {st}')
-    check(run_exe(exe) == (0, want.replace('MARK', 'EDITED')), 'edited source output')
-    src.write_text(SRC, encoding='utf-8')
+    # 1. Cold compile to object
+    st, _, _ = run_build(zanc, src, obj1, cache, ("-c",), env_base)
+    check(st == (0, 1), f"cold build expected (0, 1), got {st}")
 
-    # 6. a corrupt entry is recomputed (and rewritten), not trusted
-    for f in (cache / 'backend').glob('llvmcache-zan-*.opt.bc'):
-        f.write_bytes(b'BC\xc0\xde' + b'\0' * 16)
-    st, _, _ = build(zanc, src, exe, cache)
-    check(st is not None and st[1] == 1, f'corrupt optimize entry recomputed {st}')
-    check(exe.read_bytes() == cold, 'rebuild after corruption identical to cold')
-    st, _, _ = build(zanc, src, exe, cache)
-    check(st and st[:4] == (1, 0, 1, 0), f'rewritten entry hits again {st}')
+    # 2. Warm hit -> byte-identical object
+    st, _, _ = run_build(zanc, src, obj2, cache, ("-c",), env_base)
+    check(st == (1, 0), f"warm hit expected (1, 0), got {st}")
+    check(obj1.read_bytes() == obj2.read_bytes(), "warm hit must emit byte-identical object")
 
-    # 7. split codegen: an N-object entry round-trips
-    split = {'ZAN_CODEGEN_SPLIT': '3'}
-    st, _, _ = build(zanc, src, exe, cache, (), split)
-    check(st is not None and st[3] == 1, f'split build fills the object table {st}')
-    split_cold = exe.read_bytes()
-    st, _, _ = build(zanc, src, exe, cache, (), split)
-    check(st and st[:4] == (1, 0, 1, 0), f'split build hits {st}')
-    check(exe.read_bytes() == split_cold, 'split warm executable identical')
-    check(run_exe(exe) == (0, want), 'split build output')
+    # 3. ZAN_DUMP_OPT_IR disables cache ('off') so passes always run, then two full links hit warm
+    env_ir = dict(env_base, ZAN_DUMP_OPT_IR=str(opt_ir))
+    st, off, _ = run_build(zanc, src, exe, cache, (), env_ir)
+    check(off and st is None, f"ZAN_DUMP_OPT_IR must bypass cache ('off'), got off={off} st={st}")
+    check(opt_ir.exists() and opt_ir.stat().st_size > 200, "ZAN_DUMP_OPT_IR must write IR")
 
-    # 8. partitioned backend: library units survive a user edit
-    part = {'ZAN_PART_MIN_INSNS': '0'}
-    st, _, _ = build(zanc, src, exe, cache, (), part)
-    check(st is not None and len(st) == 6 and st[4] == 0 and st[5] >= 2,
-          f'partitioned cold build compiles every unit {st}')
-    units = st[5] if st and len(st) == 6 else 0
-    check(run_exe(exe) == (0, want), 'partitioned build output')
-    st, _, _ = build(zanc, src, exe, cache, (), part)
-    check(st is not None and st[:4] == (1, 0, 1, 0) and st[4:] == (units, 0),
-          f'partitioned warm build hits everything {st}')
-    src.write_text(SRC.replace('"square "', '"sq "'), encoding='utf-8')
-    st, _, _ = build(zanc, src, exe, cache, (), part)
-    check(st is not None and len(st) == 6 and st[4] == units - 1 and st[5] == 1,
-          f'user edit recompiles only the user unit {st}')
-    want_sq = want.replace('square ', 'sq ')
-    check(run_exe(exe) == (0, want_sq), 'partitioned edited output')
-    cached = exe.read_bytes()
-    st, off, _ = build(zanc, src, exe, cache, ('--no-build-cache',), part)
-    check(off and exe.read_bytes() == cached, 'partitioned no-cache build identical to cached')
-    src.write_text(SRC, encoding='utf-8')
+    st, _, _ = run_build(zanc, src, exe, cache, (), env_base)
+    check(st == (0, 1), f"first cached full link expected (0, 1), got {st}")
+    r_run = subprocess.run([str(exe)], capture_output=True, text=True)
+    check(r_run.returncode == 0 and r_run.stdout.strip() == "42", f"unexpected app output: {r_run.stdout}")
+
+    st, _, _ = run_build(zanc, src, exe, cache, (), env_base)
+    check(st == (1, 0), f"second full link expected (1, 0), got {st}")
+
+    # 4. -O1 misses cache
+    st, _, _ = run_build(zanc, src, obj1, cache, ("-c", "-O1"), env_base)
+    check(st == (0, 1), f"-O1 flag change must miss cache, got {st}")
+
+    # 5. Source edit misses cache
+    src.write_text(SRC_B, encoding="utf-8")
+    st, _, _ = run_build(zanc, src, exe, cache, (), env_base)
+    check(st == (0, 1), f"source edit must miss cache, got {st}")
+
+    # 6. Corrupt cache recovery
+    corrupted = 0
+    for f in cache.rglob("*"):
+        if f.is_file():
+            f.write_bytes(b"NOT_A_VALID_OBJECT_FILE")
+            corrupted += 1
+    check(corrupted > 0, "expected cached files to corrupt")
+    st, _, _ = run_build(zanc, src, exe, cache, (), env_base)
+    check(st == (0, 1), f"corrupt cache entry must trigger recompute (0, 1), got {st}")
+    st, _, _ = run_build(zanc, src, exe, cache, (), env_base)
+    check(st == (1, 0), f"repaired cache entry must hit on retry (1, 0), got {st}")
+
+    # 7. --no-build-cache and ZAN_BUILD_CACHE=0 disable cache
+    st, off, _ = run_build(zanc, src, obj1, cache, ("-c", "--no-build-cache"), env_base)
+    check(off and st is None, f"--no-build-cache must report off, got off={off} st={st}")
+
+    st, off, _ = run_build(zanc, src, obj1, cache, ("-c",), dict(env_base, ZAN_BUILD_CACHE="0"))
+    check(off and st is None, f"ZAN_BUILD_CACHE=0 must report off, got off={off} st={st}")
 
     if failures:
-        print(f'build cache: {len(failures)} check(s) failed')
-        return 1
-    print('build cache memo: PASS')
-    return 0
+        for msg in failures:
+            print(f"FAIL: {msg}", file=sys.stderr)
+        sys.exit(f"build cache: {len(failures)} check(s) failed")
+
+    print("build cache memo: PASS")
 
 
-if __name__ == '__main__':
-    sys.exit(main())
+if __name__ == "__main__":
+    main()

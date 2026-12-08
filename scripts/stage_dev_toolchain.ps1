@@ -38,28 +38,28 @@ function Add-StageInput([string]$Source, [string]$Name, [switch]$Directory, [swi
     $actions.Add([pscustomobject]@{ source = $full; name = $Name; directory = [bool]$Directory })
 }
 if ($SelfhostDefault -and -not $IncludeSelfhost) { throw 'STAGE_FAILED: SelfhostDefault requires IncludeSelfhost' }
-# A separately seeded build supplies both the compiler and its matching runtime.
-# The other tools and Stage0 still come from the host build.
-$selfhostCompiler = 'zanc2.exe'
+# Stage pure-Zan zanc2_stage2.exe (or zanc2.exe) as the default compiler zanc.exe;
+# no prebuilt zanc2_rt or host Stage0 runtime objects are shipped in SDKs.
+$selfhostCompiler = 'zanc2_stage2.exe'
 $seededBuild = [bool]$SelfhostBuild
 if ($seededBuild) {
     if (-not $IncludeSelfhost) { throw 'STAGE_FAILED: SelfhostBuild requires IncludeSelfhost' }
     $SelfhostBuild = (Resolve-Path -LiteralPath $SelfhostBuild).Path
-    $selfhostCompiler = 'zanc2_stage2.exe'
 } else {
     $SelfhostBuild = $Build
+    if (-not (Test-Path -LiteralPath (Join-Path $SelfhostBuild $selfhostCompiler) -PathType Leaf)) {
+        if (Test-Path -LiteralPath (Join-Path $SelfhostBuild 'zanc2.exe') -PathType Leaf) {
+            $selfhostCompiler = 'zanc2.exe'
+        } else {
+            $selfhostCompiler = 'zanc.exe'
+        }
+    }
 }
-if ($SelfhostDefault) {
-    Add-StageInput (Join-Path $SelfhostBuild $selfhostCompiler) 'zanc.exe' -Required
-    Add-StageInput (Join-Path $Build 'zanc.exe') 'zanc-seed.exe' -Required
-} else {
-    Add-StageInput (Join-Path $Build 'zanc.exe') 'zanc.exe' -Required
-    if ($IncludeSelfhost) { Add-StageInput (Join-Path $SelfhostBuild $selfhostCompiler) 'zanc-selfhost.exe' -Required }
-}
+Add-StageInput (Join-Path $SelfhostBuild $selfhostCompiler) 'zanc.exe' -Required
 foreach ($exe in @('zan-mvc.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.exe', 'ld.lld.exe')) {
     Add-StageInput (Join-Path $Build $exe) $exe -Required
 }
-if ($IncludeSelfhost) {
+if ($IncludeSelfhost -or $selfhostCompiler -ne 'zanc.exe') {
     foreach ($exe in @('llvm-nm.exe', 'opt.exe', 'llc.exe')) {
         Add-StageInput (Join-Path $Build $exe) $exe -Required
     }
@@ -70,23 +70,9 @@ if ($IncludeSelfhost) {
         if ($llc) { $llvmDll = Join-Path (Split-Path -Parent $llc.Matches[0].Groups[1].Value) 'LLVM-C.dll' }
     }
     Add-StageInput $llvmDll 'LLVM-C.dll' -Required
-    Assert-SdkFile (Join-Path $Build 'zanrt_crash.obj')
-    # Keep the self-host runtime separate from the Stage0 runtime.
-    foreach ($name in @('zanc2_zanrt_core.obj', 'libzantimer.a', 'libzancrash.a',
-                        'zanrt_io.obj', 'zanrt_io_mt.obj', 'zanrt_mem.obj', 'zanrt_sync.obj',
-                        'zanrt_file.obj', 'zanrt_decimal.obj', 'zan_embed_api.obj', 'zan_inflate.obj', 'zanrt_co.obj')) {
-        $runtime = Join-Path 'zanc2_rt' $name
-        Add-StageInput (Join-Path $SelfhostBuild $runtime) $runtime -Required
-    }
-    $crypto = Join-Path 'zanc2_rt' 'libzancrypto.a'
-    Add-StageInput (Join-Path $SelfhostBuild $crypto) $crypto -Required:$seededBuild
 }
 Add-StageInput (Join-Path $Build 'mingw') 'mingw' -Directory -Required
 Add-StageInput (Find-HostLlvmAr $Build) 'llvm-ar.exe' -Required
-foreach ($runtime in @('zanrt_timer.obj', 'zanrt_io.obj', 'zanrt_io_mt.obj', 'zanrt_sync.obj', 'zanrt_file.obj',
-                        'zanrt_decimal.obj', 'zan_embed_api.obj', 'zan_inflate.obj', 'libzancrypto.a')) {
-    Add-StageInput (Join-Path $Build $runtime) $runtime -Required
-}
 foreach ($sub in @('linux-musl', 'linux-arm64', 'linux-riscv64', 'win-x64', 'win-arm64', 'wasm32',
                    'riscv64', 'macos', 'ios', 'ohos-x64', 'ohos-arm64')) {
     $src = Join-Path $Build $sub
@@ -94,10 +80,6 @@ foreach ($sub in @('linux-musl', 'linux-arm64', 'linux-riscv64', 'win-x64', 'win
     # The advertised Linux x64 target is part of the Windows SDK contract.
     Add-StageInput $src $sub -Directory -Required:($sub -eq 'linux-musl')
 }
-foreach ($rt in (Get-ChildItem -LiteralPath $Build -File | Where-Object {
-    ($_.Name -like 'zanrt_*' -or $_.Name -like 'zan_inflate*' -or $_.Name -like 'zan_embed_api*' -or $_.Name -like 'libzancrypto*' -or $_.Name -like 'libzantimer*' -or $_.Name -like 'libzancrash*') -and
-    $_.Extension -in '.o', '.obj', '.a'
-})) { Add-StageInput $rt.FullName $rt.Name }
 # All self-developed Windows native drivers (gui/image/audio/video/game) are
 # now pure-Zan inside packages/; nothing to stage here.
 if ($IncludeDebugger) {
