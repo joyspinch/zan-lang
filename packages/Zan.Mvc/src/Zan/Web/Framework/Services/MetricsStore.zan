@@ -178,6 +178,27 @@ public class MetricsStore {
         Task.Spawn(MetricsCluster.Loop());
     }
 
+    private static void TrimFront<T>(List<T> list, int cap) {
+        int count = list.Count;
+        if (cap < 0) { cap = 0; }
+        if (count <= cap) { return; }
+        if (cap == 0) {
+            list.Clear();
+            return;
+        }
+        int drop = count - cap;
+        for (int i = 0; i < cap; i = i + 1) {
+            list[i] = list[i + drop];
+        }
+        for (int i = count - 1; i >= cap; i = i - 1) {
+            list.RemoveAt(i);
+        }
+    }
+
+    private static string BucketKey(long minute, string method, string path) {
+        return Convert.ToString(minute) + "\x01" + method + "\x01" + path;
+    }
+
     /* 获取当前分钟的桶，不存在则创建。 */
     public static MinuteBucket Bucket(string method, string path) {
         Arm();
@@ -198,9 +219,7 @@ public class MetricsStore {
  屏上实时 P95 与这里落库的 P95 可互相对照。 */
         b2.hist = new long[ServerMetrics.HIST_BINS];
         buckets.Add(b2);
-        while (buckets.Count > maxBuckets) {
-            buckets.RemoveAt(0);
-        }
+        TrimFront<MinuteBucket>(buckets, maxBuckets);
         return b2;
     }
 
@@ -297,9 +316,7 @@ public class MetricsStore {
         n.day = day;
         n.sql = norm;
         rows.Add(n);
-        while (rows.Count > maxSqlShapes + 1) {
-            rows.RemoveAt(0);
-        }
+        TrimFront<MetricSql>(rows, maxSqlShapes + 1);
         return n;
     }
 
@@ -312,9 +329,7 @@ public class MetricsStore {
         e.detail = detail;
         lock (batchLock) {
             errors.Add(e);
-            while (errors.Count > maxErrors) {
-                errors.RemoveAt(0);
-            }
+            TrimFront<MetricError>(errors, maxErrors);
         }
     }
 
@@ -358,21 +373,26 @@ public class MetricsStore {
 
     /* 在 batchLock 内、开始任何 await 之前合并；重试期间同键只留一行。 P95 与数据库冲突更新一致，取各摘取批次的最大值，而非重算分位数。 容量按每个队列限制，活动队列仍独立接收刷新期间的新记录。 */
     public static void MergeRetry() {
+        Dictionary<string, MinuteBucket> retryIdx = null;
+        if (buckets.Count > 0) {
+            retryIdx = new Dictionary<string, MinuteBucket>();
+            for (int j = 0; j < retryBuckets.Count; j = j + 1) {
+                MinuteBucket rb = retryBuckets[j];
+                retryIdx[BucketKey(rb.row.minute, rb.row.method, rb.row.path)] = rb;
+            }
+        }
         for (int i = 0; i < buckets.Count; i = i + 1) {
             MinuteBucket add = buckets[i];
             add.row.p95Us = HistP95(add.hist, add.row.calls,
                 add.row.maxUs);
             MinuteBucket hit = null;
-            for (int j = 0; j < retryBuckets.Count; j = j + 1) {
-                MinuteBucket b = retryBuckets[j];
-                if (b.row.minute == add.row.minute
-                    && b.row.method == add.row.method && b.row.path == add.row.path) {
-                    hit = b;
-                    break;
-                }
+            string bkey = retryIdx != null ? BucketKey(add.row.minute, add.row.method, add.row.path) : "";
+            if (retryIdx != null) {
+                retryIdx.TryGetValue(bkey, out hit);
             }
             if (hit == null) {
                 retryBuckets.Add(add);
+                if (retryIdx != null) { retryIdx[bkey] = add; }
             } else {
                 hit.row.calls = hit.row.calls + add.row.calls;
                 hit.row.errors = hit.row.errors + add.row.errors;
@@ -386,9 +406,7 @@ public class MetricsStore {
                 }
             }
         }
-        while (retryBuckets.Count > maxBuckets) {
-            retryBuckets.RemoveAt(0);
-        }
+        TrimFront<MinuteBucket>(retryBuckets, maxBuckets);
         for (int i = 0; i < sqlBuckets.Count; i = i + 1) {
             MetricSql add = sqlBuckets[i];
             MetricSql hit = SqlEntryIn(retrySqlBuckets,
@@ -399,9 +417,7 @@ public class MetricsStore {
             if (add.maxUs > hit.maxUs) { hit.maxUs = add.maxUs; }
         }
         retryErrors.AddRange(errors);
-        while (retryErrors.Count > maxErrors) {
-            retryErrors.RemoveAt(0);
-        }
+        TrimFront<MetricError>(retryErrors, maxErrors);
     }
 
     /* 事务性刷新所有缓冲数据，当前分钟也写入以防进程退出丢失。 */
