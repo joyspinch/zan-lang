@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing.Imaging.Codecs;
 using System.IO;
 using System.IO.Compression;
 using Document.Pdf;
@@ -1211,69 +1212,63 @@ public class PdfCanvas {
             return jpgObj;
         }
 
-        // 2. PNG / BMP / GIF / WebP: 经无头 zan_image 解码为直通 ARGB32，提取 RGB24 + 可选 Alpha /SMask
-        this.imgSeq = this.imgSeq + 1;
-        string key = "mem:pdf_img_" + this.imgSeq.ToString();
-        int loadedW = PdfCanvas.zan_image_load_mem_bytes(key, data, data.Length);
-        if (loadedW <= 0) { return null; }
+        // 2. PNG / BMP / GIF / WebP / TGA / PNM / SVG: 经纯 Zan ImageDecoder 解码为直通 RGBA8888，提取 RGB24 + 可选 Alpha /SMask
+        DecodedImage decoded = ImageDecoder.Decode(data);
+        if (decoded == null || !decoded.IsValid()) { return null; }
+        if (decoded.IsPremultiplied) { decoded.UnpremultiplyAlpha(); }
 
-        try {
-            int iw = PdfCanvas.zan_image_width(key);
-            int ih = PdfCanvas.zan_image_height(key);
-            if (iw <= 0 || ih <= 0) { return null; }
-            long totalPix = (long)iw * (long)ih;
-            // 单张非 JPEG 光栅像素上限收紧至 16M 像素（约 4096×4096，防 ARGB+RGB+Alpha 瞬时 >512MB 峰值）
-            if (totalPix <= 0 || totalPix > 16777216) { return null; }
-            int nPix = (int)totalPix;
-            byte[] argb = new byte[nPix * 4];
-            int copied = PdfCanvas.zan_image_copy_argb(key, argb, nPix);
-            if (copied <= 0) { return null; }
+        int iw = decoded.Width;
+        int ih = decoded.Height;
+        if (iw <= 0 || ih <= 0) { return null; }
+        long totalPix = (long)iw * (long)ih;
+        // 单张非 JPEG 光栅像素上限收紧至 16M 像素（约 4096×4096，防 RGBA+RGB+Alpha 瞬时 >512MB 峰值）
+        if (totalPix <= 0 || totalPix > 16777216) { return null; }
+        int nPix = (int)totalPix;
+        byte[] rgba = decoded.Pixels;
+        if (rgba == null || rgba.Length < nPix * 4) { return null; }
 
-            byte[] rgb = new byte[nPix * 3];
-            byte[] alpha = new byte[nPix];
-            bool hasAlpha = false;
-            for (int p = 0; p < nPix; p = p + 1) {
-                int sOff = p * 4;
-                int dOff = p * 3;
-                rgb[dOff] = argb[sOff + 2];
-                rgb[dOff + 1] = argb[sOff + 1];
-                rgb[dOff + 2] = argb[sOff];
-                byte a = argb[sOff + 3];
-                alpha[p] = a;
-                if ((a & 255) < 255) { hasAlpha = true; }
-            }
-
-            byte[] rgbCompressed = Deflate.ZlibCompress(rgb, 6);
-            string rgbFilter = "/FlateDecode";
-            if (rgbCompressed == null || rgbCompressed.Length == 0) {
-                rgbCompressed = rgb;
-                rgbFilter = "";
-            }
-
-            byte[] smaskBytes = null;
-            string smaskFilter = "";
-            if (hasAlpha) {
-                smaskBytes = Deflate.ZlibCompress(alpha, 6);
-                smaskFilter = "/FlateDecode";
-                if (smaskBytes == null || smaskBytes.Length == 0) {
-                    smaskBytes = alpha;
-                    smaskFilter = "";
-                }
-            }
-
-            PdfImageObj pngObj = new PdfImageObj(imName, iw, ih, "/DeviceRGB", 8,
-                rgbFilter, rgbCompressed, smaskFilter, smaskBytes,
-                data.Length, hash, data);
-            this.images.Add(pngObj);
-            if (bucket == null) {
-                bucket = new List<PdfImageObj>();
-                this.imageBuckets[bKey] = bucket;
-            }
-            bucket.Add(pngObj);
-            return pngObj;
-        } finally {
-            PdfCanvas.zan_image_evict(key);
+        byte[] rgb = new byte[nPix * 3];
+        byte[] alpha = new byte[nPix];
+        bool hasAlpha = false;
+        for (int p = 0; p < nPix; p = p + 1) {
+            int sOff = p * 4;
+            int dOff = p * 3;
+            rgb[dOff] = rgba[sOff];
+            rgb[dOff + 1] = rgba[sOff + 1];
+            rgb[dOff + 2] = rgba[sOff + 2];
+            byte a = rgba[sOff + 3];
+            alpha[p] = a;
+            if ((a & 255) < 255) { hasAlpha = true; }
         }
+
+        byte[] rgbCompressed = Deflate.ZlibCompress(rgb, 6);
+        string rgbFilter = "/FlateDecode";
+        if (rgbCompressed == null || rgbCompressed.Length == 0) {
+            rgbCompressed = rgb;
+            rgbFilter = "";
+        }
+
+        byte[] smaskBytes = null;
+        string smaskFilter = "";
+        if (hasAlpha) {
+            smaskBytes = Deflate.ZlibCompress(alpha, 6);
+            smaskFilter = "/FlateDecode";
+            if (smaskBytes == null || smaskBytes.Length == 0) {
+                smaskBytes = alpha;
+                smaskFilter = "";
+            }
+        }
+
+        PdfImageObj pngObj = new PdfImageObj(imName, iw, ih, "/DeviceRGB", 8,
+            rgbFilter, rgbCompressed, smaskFilter, smaskBytes,
+            data.Length, hash, data);
+        this.images.Add(pngObj);
+        if (bucket == null) {
+            bucket = new List<PdfImageObj>();
+            this.imageBuckets[bKey] = bucket;
+        }
+        bucket.Add(pngObj);
+        return pngObj;
     }
 
     static bool TryParseJpegSof(byte[] data, out int width, out int height, out string colorSpace) {
@@ -1343,21 +1338,6 @@ public class PdfCanvas {
         }
         return true;
     }
-
-    [DllImport("zan_image")]
-    private static extern int zan_image_load_mem_bytes(string key, byte[] data, int len);
-
-    [DllImport("zan_image")]
-    private static extern int zan_image_width(string key);
-
-    [DllImport("zan_image")]
-    private static extern int zan_image_height(string key);
-
-    [DllImport("zan_image")]
-    private static extern int zan_image_copy_argb(string key, byte[] dst, int max);
-
-    [DllImport("zan_image")]
-    private static extern void zan_image_evict(string key);
 
     // ---- 序列化与写盘 ----
 
