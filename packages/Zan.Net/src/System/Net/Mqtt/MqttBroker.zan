@@ -1,4 +1,5 @@
 using System;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Json;
 using System.Threading;
@@ -293,6 +294,7 @@ public class MqttBroker : IDisposable {
     // 工业级上限防护：单条保留消息 payload 限制最大 64KB，总保留消息条数上限 4096 条，
     // 超过上限时拒绝新主题存入，防止恶意客户端发布大量随机主题耗尽 Broker 堆内存。
     private void SaveRetained(string topic, string payload, int payloadLen, int qos) {
+        lock (this) {
         this.EnsureRetainedMapSynced();
         MqttRetainedMessage existing = null;
         if (this.retainedMap.TryGetValue(topic, out existing)) {
@@ -331,6 +333,7 @@ public class MqttBroker : IDisposable {
                 this.wal.LogRetainSet(topic, qos, safePayload);
             }
         }
+        }
     }
 
     // 同一报文的线上总长（1 固定头 + varint 长度 + 剩余），
@@ -360,12 +363,18 @@ public class MqttBroker : IDisposable {
     // 采用非阻塞直接发送优先策略，避免单连接拥塞挂起整个广播循环。
     // 发送失败或断开的连接立即标记清理。
     public async int PublishLocal(string topic, string payload, int payloadLen) {
-        if (this.sessions.Count == 0) { return 0; }
+        List<MqttSession> snap = null;
+        lock (this) {
+            if (this.sessions.Count == 0) { return 0; }
+            snap = new List<MqttSession>();
+            snap.Reserve(this.sessions.Count);
+            for (int k = 0; k < this.sessions.Count; k = k + 1) { snap.Add(this.sessions[k]); }
+        }
         byte[] packet = BuildPublish(topic, payload, payloadLen);
         int packetLen = this.PublishPacketLen(topic, payloadLen);
         int receivers = 0;
-        for (int i = 0; i < this.sessions.Count; i = i + 1) {
-            MqttSession sess = this.sessions[i];
+        for (int i = 0; i < snap.Count; i = i + 1) {
+            MqttSession sess = snap[i];
             if (sess.alive) {
                 bool match = false;
                 for (int j = 0; j < sess.subscriptions.Count; j = j + 1) {
@@ -408,6 +417,7 @@ public class MqttBroker : IDisposable {
     // 增长（每个条目还保留整条 lastPayload）。达到上限后新主题
     // 不再建条目，已有主题的计数照常累加。
     private void Touch(string topic, string payload) {
+        lock (this) {
         this.EnsureTopicMapSynced();
         MqttTopicStat existing = null;
         if (this.topicMap.TryGetValue(topic, out existing)) {
@@ -428,6 +438,7 @@ public class MqttBroker : IDisposable {
         t.lastPayload = k > 4096 ? payload.Substring(0, 4096) : payload;
         this.topics.Add(t);
         this.topicMap[topic] = t;
+        }
     }
 
     // 管理端注入：以 broker 自身身份发布消息，
@@ -663,12 +674,14 @@ public class MqttBroker : IDisposable {
                 await gate.Wait(1000);
                 if (!this.keepAliveRunning) { break; }
                 int now = MqttBroker.Now();
-                for (int i = 0; i < this.sessions.Count; i = i + 1) {
-                    MqttSession s = this.sessions[i];
-                    if (s.alive && s.connected && s.keepAlive > 0) {
-                        if (now - s.lastSeen > s.keepAlive + s.keepAlive / 2) {
-                            s.alive = false;
-                            Socket.ShutdownBoth(s.sock);
+                lock (this) {
+                    for (int i = 0; i < this.sessions.Count; i = i + 1) {
+                        MqttSession s = this.sessions[i];
+                        if (s.alive && s.connected && s.keepAlive > 0) {
+                            if (now - s.lastSeen > s.keepAlive + s.keepAlive / 2) {
+                                s.alive = false;
+                                Socket.ShutdownBoth(s.sock);
+                            }
                         }
                     }
                 }
@@ -727,48 +740,51 @@ public class MqttBroker : IDisposable {
         sess.connected = true;
         sess.keepAlive = ((body[8] & 255) << 8) + (body[9] & 255);
         int cur = 10;
-        if (cur + 2 <= remainLen) {
-            int wireIdLen = ((body[cur] & 255) << 8) + (body[cur + 1] & 255);
-            cur = cur + 2;
-            if (cur + wireIdLen > remainLen) { return false; }
-            int keepIdLen = wireIdLen > 128 ? 128 : wireIdLen;
-            sess.clientId = body.ToStr(cur, keepIdLen);
-            cur = cur + wireIdLen;
-        }
-        if (sess.willFlag && cur + 2 <= remainLen) {
+        if (cur + 2 > remainLen) { return false; }
+        int wireIdLen = ((body[cur] & 255) << 8) + (body[cur + 1] & 255);
+        cur = cur + 2;
+        if (cur + wireIdLen > remainLen) { return false; }
+        int keepIdLen = wireIdLen > 128 ? 128 : wireIdLen;
+        if (keepIdLen > 0 && NativeMemory.Find((nint)body + (nint)cur, 0, 0, keepIdLen) >= 0) { return false; }
+        sess.clientId = body.ToStr(cur, keepIdLen);
+        cur = cur + wireIdLen;
+        if (sess.willFlag) {
+            if (cur + 2 > remainLen) { return false; }
             int wtLen = ((body[cur] & 255) << 8) + (body[cur + 1] & 255);
             cur = cur + 2;
-            if (cur + wtLen <= remainLen) {
-                sess.willTopic = body.ToStr(cur, wtLen);
-                cur = cur + wtLen;
+            if (wtLen <= 0 || cur + wtLen > remainLen) { return false; }
+            if (NativeMemory.Find((nint)body + (nint)cur, 0, 0, wtLen) >= 0) { return false; }
+            sess.willTopic = body.ToStr(cur, wtLen);
+            for (int wti = 0; wti < sess.willTopic.Length; wti = wti + 1) {
+                int wc = sess.willTopic[wti] & 255;
+                if (wc == 43 || wc == 35 || wc == 0) { return false; }
             }
-            if (cur + 2 <= remainLen) {
-                int wmLen = ((body[cur] & 255) << 8) + (body[cur + 1] & 255);
-                cur = cur + 2;
-                if (cur + wmLen <= remainLen) {
-                    sess.willMessage = body.ToStr(cur, wmLen);
-                    cur = cur + wmLen;
-                }
-            }
+            cur = cur + wtLen;
+            if (cur + 2 > remainLen) { return false; }
+            int wmLen = ((body[cur] & 255) << 8) + (body[cur + 1] & 255);
+            cur = cur + 2;
+            if (cur + wmLen > remainLen) { return false; }
+            sess.willMessage = body.ToStr(cur, wmLen);
+            cur = cur + wmLen;
         }
         bool hasUser = (connFlags & 128) != 0;
         bool hasPass = (connFlags & 64) != 0;
         if (!hasUser && hasPass) { return false; } // MQTT-3.1.2-22: password flag must be 0 if username flag is 0
-        if (hasUser && cur + 2 <= remainLen) {
+        if (hasUser) {
+            if (cur + 2 > remainLen) { return false; }
             int uLen = ((body[cur] & 255) << 8) + (body[cur + 1] & 255);
             cur = cur + 2;
-            if (cur + uLen <= remainLen) {
-                sess.username = body.ToStr(cur, uLen);
-                cur = cur + uLen;
-            }
+            if (cur + uLen > remainLen) { return false; }
+            sess.username = body.ToStr(cur, uLen);
+            cur = cur + uLen;
         }
-        if (hasPass && cur + 2 <= remainLen) {
+        if (hasPass) {
+            if (cur + 2 > remainLen) { return false; }
             int pLen = ((body[cur] & 255) << 8) + (body[cur + 1] & 255);
             cur = cur + 2;
-            if (cur + pLen <= remainLen) {
-                sess.password = body.ToStr(cur, pLen);
-                cur = cur + pLen;
-            }
+            if (cur + pLen > remainLen) { return false; }
+            sess.password = body.ToStr(cur, pLen);
+            cur = cur + pLen;
         }
         if (sess.clientId.Length == 0) {
             sess.clientId = "anon-" + Convert.ToString(sess.id);
@@ -782,16 +798,18 @@ public class MqttBroker : IDisposable {
             int _una = await Socket.SendAsync(sock, unauth, 4);
             return false;
         }
-        for (int s = this.sessions.Count - 1; s >= 0; s = s - 1) {
-            MqttSession old = this.sessions[s];
-            if (old != sess && old.clientId == sess.clientId) {
-                old.alive = false;
-                Socket.ShutdownBoth(old.sock);
-                this.sessions.RemoveAt(s);
+        lock (this) {
+            for (int s = this.sessions.Count - 1; s >= 0; s = s - 1) {
+                MqttSession old = this.sessions[s];
+                if (old != sess && old.clientId == sess.clientId) {
+                    old.alive = false;
+                    Socket.ShutdownBoth(old.sock);
+                    this.sessions.RemoveAt(s);
+                }
             }
+            this.totalConnections = this.totalConnections + 1;
+            this.sessions.Add(sess);
         }
-        this.totalConnections = this.totalConnections + 1;
-        this.sessions.Add(sess);
         byte[] connack = new byte[4];
         connack[0] = (byte)(MqttPacketType.CONNACK << 4);
         connack[1] = 2;
@@ -813,16 +831,18 @@ public class MqttBroker : IDisposable {
         int offset = 2 + topicLen;
         if (topicLen <= 0 || offset > remainLen
                 || (qos > 0 && offset + 2 > remainLen)) { return false; }
+        if (NativeMemory.Find((nint)body + 2, 0, 0, topicLen) >= 0) { return false; }
         string topic = body.ToStr(2, topicLen);
         bool badTopic = false;
         for (int ti = 0; ti < topic.Length; ti = ti + 1) {
             int c = topic[ti] & 255;
-            if (c == 43 || c == 35) { badTopic = true; break; }
+            if (c == 43 || c == 35 || c == 0) { badTopic = true; break; }
         }
         if (badTopic) { return false; }
         int pid = 0;
         if (qos > 0) {
             pid = ((body[offset] & 255) << 8) + (body[offset + 1] & 255);
+            if (pid == 0) { return false; } // MQTT-2.3.1-1: 包标识符必须非零
             offset = offset + 2;
         }
         int payloadLen = remainLen - offset;
@@ -873,6 +893,7 @@ public class MqttBroker : IDisposable {
             int fLen = ((body[offset] & 255) << 8) + (body[offset + 1] & 255);
             offset = offset + 2;
             if (fLen <= 0 || offset + fLen + 1 > remainLen) { malformed = true; break; }
+            if (NativeMemory.Find((nint)body + (nint)offset, 0, 0, fLen) >= 0) { malformed = true; break; }
             string filter = body.ToStr(offset, fLen);
             offset = offset + fLen;
             int reqQos = body[offset] & 255;
@@ -985,9 +1006,15 @@ public class MqttBroker : IDisposable {
 
         MqttReader reader = new MqttReader(sock);
         bool active = true;
+        HttpDeadlineToken preConnWatch = HttpDeadline.Arm(sock, 10000);
+        try {
         while (active) {
             MqttPacket pkt = await reader.ReadPacketAsync();
             if (pkt == null) { break; }
+            if (preConnWatch != null) {
+                HttpDeadline.Disarm(preConnWatch);
+                preConnWatch = null;
+            }
             sess.lastSeen = MqttBroker.Now();
             int b0 = (pkt.packetType << 4) | (pkt.flags & 15);
             int remainLen = pkt.bodyLen;
@@ -1057,11 +1084,16 @@ public class MqttBroker : IDisposable {
         }
 
         sess.alive = false;
-        for (int k2 = 0; k2 < this.sessions.Count; k2 = k2 + 1) {
-            if (this.sessions[k2] == sess) {
-                this.sessions.RemoveAt(k2);
-                break;
+        lock (this) {
+            for (int k2 = 0; k2 < this.sessions.Count; k2 = k2 + 1) {
+                if (this.sessions[k2] == sess) {
+                    this.sessions.RemoveAt(k2);
+                    break;
+                }
             }
+        }
+        } finally {
+            HttpDeadline.Disarm(preConnWatch);
         }
         if (!sess.receivedDisconnect && sess.willFlag && sess.willTopic.Length > 0) {
             await this.PublishToSubscribers(sess.willTopic, sess.willMessage, sess.willMessage.Length);

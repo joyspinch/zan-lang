@@ -29,6 +29,7 @@ public class WebSocketServer : IDisposable {
     public WebSocketConnectionHandler closeHandler;
 
     public List<WebSocketConnection> connections;
+    public List<string> allowedOrigins;
     private Mutex connLock;
 
     public WebSocketServer(string host, int port) {
@@ -43,7 +44,17 @@ public class WebSocketServer : IDisposable {
         this.connectHandler = null;
         this.closeHandler = null;
         this.connections = new List<WebSocketConnection>();
+        this.allowedOrigins = null;
         this.connLock = new Mutex();
+    }
+
+    // 配置允许跨域握手的 Origin 白名单（防止跨站 WebSocket 劫持 CSWSH）。
+    public WebSocketServer AllowOrigin(string origin) {
+        if (origin != null && origin.Length > 0) {
+            if (this.allowedOrigins == null) { this.allowedOrigins = new List<string>(); }
+            this.allowedOrigins.Add(origin);
+        }
+        return this;
     }
 
     public WebSocketServer OnMessage(WebSocketMessageHandler handler) {
@@ -138,12 +149,19 @@ public class WebSocketServer : IDisposable {
             string head = reader.Slice(headerEnd + 4);
             HttpRequest req = HttpRequest.Parse(head);
 
-            // 2. 校验 RFC 6455 升级握手格式
+            // 2. 校验 RFC 6455 升级握手格式与 Origin 白名单
             if (!WsHandshake.Valid(req)) {
                 HttpDeadline.Disarm(watch);
                 watch = null;
                 string bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 await client.SendAsync(bad);
+                return;
+            }
+            if (!WsHandshake.IsOriginAllowed(req, this.allowedOrigins)) {
+                HttpDeadline.Disarm(watch);
+                watch = null;
+                string forb = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                await client.SendAsync(forb);
                 return;
             }
 
@@ -252,10 +270,11 @@ public class WebSocketServer : IDisposable {
                 continue;
             }
             if (frame.opcode == WsOpcode.Close) {
-                // 优雅双向关闭握手
-                WsFrame closeResp = WsFrame.CloseFrame();
+                // RFC 6455 §5.5.1 关闭帧状态码及原因 UTF-8 / NUL 校验
+                int closeCode = WsHandshake.IsValidClosePayload(frame.payload, frame.payloadLen) ? 1000 : 1002;
+                WsFrame closeResp = WsFrame.CloseFrameWithCode(closeCode);
                 byte[] enc = closeResp.Encode();
-                int _c = await conn.SendEncodedAsync(enc, 2);
+                int _c = await conn.SendEncodedAsync(enc, 4);
                 conn.connected = false;
                 return;
             }

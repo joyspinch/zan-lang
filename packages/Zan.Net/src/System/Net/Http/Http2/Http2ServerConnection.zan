@@ -38,6 +38,8 @@ public class Http2ServerConnection : IDisposable {
     public int maxRequestBytes = 8388608;
     public int maxConcurrentStreams = 16;
     public int timeoutMs = 30000;
+    private int rstCount = 0;
+    private long rstWindowStartMs = 0L;
 
     public Http2ServerConnection(HttpFramer framer, HttpRequestHandler handler, Http2SendFn sendFn) {
         this.framer = framer;
@@ -104,11 +106,20 @@ public class Http2ServerConnection : IDisposable {
             byte[] hdr = new byte[9];
             Http2Frame frame = new Http2Frame();
             byte[] payload = this.readPayloadBuf;
+            long lastActivityMs = Stopwatch.GetMilliseconds();
             while (this.connected && !this.framer.Closed()) {
                 if (!Http2ServerConnection.TryReadExactSync(this.framer, hdr, 9)) {
                     int n = await Http2ServerConnection.ReadExactAsync(this.framer, hdr, 9);
                     if (n != 9) { break; }
                 }
+                long nowMs = Stopwatch.GetMilliseconds();
+                if (watch != null) {
+                    HttpDeadline.Touch(watch, this.timeoutMs);
+                } else if (this.timeoutMs > 0 && (nowMs - lastActivityMs) > (long)this.timeoutMs) {
+                    await this.FailAsync(11);
+                    break;
+                }
+                lastActivityMs = nowMs;
                 if (!Http2Frame.DecodeHeaderInto(hdr, 0, frame) || frame.length > 16384) {
                     await this.FailAsync(Http2Error.FRAME_SIZE_ERROR); break;
                 }
@@ -283,6 +294,16 @@ public class Http2ServerConnection : IDisposable {
                 return -Http2Error.FRAME_SIZE_ERROR;
             }
             if (frame.streamId > this.lastStreamId) { throw new IOException("HTTP2 reset on idle stream"); }
+            long nowMs = Stopwatch.GetMilliseconds();
+            if (this.rstWindowStartMs == 0L || (nowMs - this.rstWindowStartMs) > 1000L) {
+                this.rstWindowStartMs = nowMs;
+                this.rstCount = 0;
+            }
+            this.rstCount = this.rstCount + 1;
+            if (this.rstCount > 200) {
+                // Rapid Reset (CVE-2023-44487): 回复 ENHANCE_YOUR_CALM (11) 并断开连接
+                return -11;
+            }
             Http2ServerStream stream = this.FindPendingStream(frame.streamId);
             if (stream != null) {
                 bool needRemove = false;

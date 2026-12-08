@@ -20,6 +20,7 @@ public class KcpUdpServer : IDisposable {
     private int intervalMs;
     private int fastResend;
     private int nocwnd;
+    private int maxClients = 4096;
     private KcpPeerEventFn onConnected;
     private KcpPeerEventFn onDisconnected;
 
@@ -92,15 +93,30 @@ public class KcpUdpServer : IDisposable {
             for (int iter = 0; iter < 256; iter = iter + 1) {
                 int n = this.udp.RecvBytesFrom(this.recvBuf, this.recvBuf.Length);
                 if (n <= 0) { break; }
-                if (n < KcpSession.OVERHEAD) { continue; }
+                if (!KcpSession.IsValidPacketHeader(this.recvBuf, n)) { continue; }
                 string ip = Socket.PeerIp();
                 int port = Socket.PeerPort();
                 if (ip == null || ip.Length == 0 || port <= 0) { continue; }
                 int conv = ReadU32LE(this.recvBuf, 0);
+                KcpClientConn existing = this.FindByConv(conv);
+                if (existing != null) {
+                    if (existing.Session.Input(this.recvBuf, n) != 0) { continue; }
+                    // 仅当报文通过 KCP 会话校验（sn/una/frg 均合法）后再更新 NAT 漂移端点与保活时间戳。
+                    if (existing.RemotePort != port || existing.RemoteIp != ip) {
+                        existing.UpdateEndpoint(ip, port);
+                    }
+                    existing.LastActiveMs = nowMs;
+                    for (int r = 0; r < 64; r = r + 1) {
+                        byte[] msg = existing.Session.Recv();
+                        if (msg == null) { break; }
+                        this.incoming.Enqueue(new KcpPacket(existing.PeerId, existing.Conv, existing.RemoteIp, existing.RemotePort, msg));
+                    }
+                    continue;
+                }
                 KcpClientConn conn = this.FindOrAccept(conv, ip, port, nowMs);
                 if (conn == null) { continue; }
+                if (conn.Session.Input(this.recvBuf, n) != 0) { continue; }
                 conn.LastActiveMs = nowMs;
-                conn.Session.Input(this.recvBuf, n);
                 for (int r = 0; r < 64; r = r + 1) {
                     byte[] msg = conn.Session.Recv();
                     if (msg == null) { break; }
@@ -158,12 +174,9 @@ public class KcpUdpServer : IDisposable {
     private KcpClientConn FindOrAccept(int conv, string ip, int port, int nowMs) {
         KcpClientConn existing = this.FindByConv(conv);
         if (existing != null) {
-            // NAT 漂移/重绑定：同一 conv 来自新端口时自动更新回包地址
-            if (existing.RemotePort != port || existing.RemoteIp != ip) {
-                existing.UpdateEndpoint(ip, port);
-            }
             return existing;
         }
+        if (this.clients.Count >= this.maxClients) { return null; }
         int peerId = this.nextPeerId;
         this.nextPeerId = this.nextPeerId + 1;
 

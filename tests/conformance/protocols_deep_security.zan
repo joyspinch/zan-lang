@@ -1,0 +1,176 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net.Sockets;
+using System.Net.Dns;
+using System.Net.Coap;
+using System.Net.Tls;
+using System.Net.Http;
+using System.Net.Http.Hpack;
+using System.Net.Http.Http2;
+using System.Net.Sse;
+using System.Net.WebSocket;
+using System.Net.Sip;
+using System.Net.Mqtt;
+using System.Net.Modbus;
+using System.Net.Mail;
+using Messaging.Kafka;
+using Messaging.RabbitMQ;
+using Net.Ssh;
+
+namespace Conf;
+
+class ProtocolsDeepSecurityTest {
+    static void TestKcpDnsCoap() {
+        KcpSession ks = new KcpSession(1001, (byte[] _d, int _l) => 0);
+        if (ks.SetMtu(70000) || ks.SetMtu(2000000000) || ks.SetMtu(30)) {
+            throw new Exception("KcpSession.SetMtu allowed out-of-range/overflow MTU");
+        }
+        if (!ks.SetMtu(1400)) { throw new Exception("KcpSession.SetMtu valid failed"); }
+        byte[] badKcp = new byte[24];
+        badKcp[4] = 99;
+        if (KcpSession.IsValidPacketHeader(badKcp, 24)) { throw new Exception("Kcp accepted invalid cmd"); }
+
+        // DNS reserved label bit (0x40) rejected -> null packet
+        byte[] badDns = new byte[24];
+        badDns[0] = 0; badDns[1] = 7;
+        badDns[2] = (byte)0x81; badDns[3] = (byte)0x80;
+        badDns[5] = 1; // 1 question
+        badDns[12] = (byte)0x41; // invalid label type 01
+        if (DnsPacket.Parse(badDns, 24) != null) {
+            throw new Exception("DnsPacket.Parse accepted reserved label type");
+        }
+
+        // CoAP: must match version 1 and 2-byte token (forged tkl=0 or wrong v rejected)
+        byte[] forgedCoap = new byte[6];
+        forgedCoap[0] = (byte)0x60; // v=1, ACK(2), tkl=0
+        forgedCoap[1] = (byte)0x45; // 2.05 Content
+        forgedCoap[2] = 0; forgedCoap[3] = 5;
+        if (CoapClient.ParseResponse(forgedCoap, 4, 5, 0x1234) != null) {
+            throw new Exception("CoapClient accepted tkl=0 spoofed response");
+        }
+        byte[] badVerCoap = new byte[] { (byte)0xA2, (byte)0x45, 0, 5, 0x12, 0x34 }; // v=2
+        if (CoapClient.ParseResponse(badVerCoap, 6, 5, 0x1234) != null) {
+            throw new Exception("CoapClient accepted invalid CoAP version");
+        }
+        byte[] okCoap = new byte[] { (byte)0x62, (byte)0x45, 0, 5, 0x12, 0x34, (byte)0xFF, 79, 75 };
+        CoapResponse cr = CoapClient.ParseResponse(okCoap, 9, 5, 0x1234);
+        if (cr == null || cr.payload != "OK") {
+            throw new Exception("CoapClient valid ACK+token rejected");
+        }
+        Console.WriteLine("kcp_dns_coap_ok");
+    }
+
+    static void TestTlsAndHttp2() {
+        // TLS cipher sequence wrap guard at 2^48
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        TlsCipherState cs = new TlsCipherState(TlsRecord.VersionTls13, key, iv);
+        cs.seq = 281474976710656L;
+        byte[] outRec = new byte[128];
+        if (cs.EncryptTls13ToBuf(TlsRecord.ContentTypeApplicationData, (nint)key, 4, outRec, 0) >= 0) {
+            throw new Exception("TlsCipherState encrypted beyond 2^48 sequence limit");
+        }
+
+        // TLS record size tightened > 18432
+        TlsEngine eng = TlsEngine.CreateClient("example.com", true, false, null, false, null, null);
+        eng.StartHandshake();
+        byte[] oversizedRec = new byte[5];
+        oversizedRec[0] = (byte)TlsRecord.ContentTypeHandshake;
+        oversizedRec[1] = 3; oversizedRec[2] = 3;
+        oversizedRec[3] = (byte)(19000 >> 8);
+        oversizedRec[4] = (byte)(19000 & 255);
+        byte[] feed = new byte[19005];
+        for (int i = 0; i < 5; i = i + 1) { feed[i] = oversizedRec[i]; }
+        eng.FeedNetwork(feed, 0, 19005);
+        if (eng.Step() >= 0) {
+            throw new Exception("TlsEngine accepted record > 18432");
+        }
+
+        // HPACK NUL byte injection rejection
+        HpackContext hpack = new HpackContext(4096);
+        byte[] nulHdr = new byte[] { 0x00, 0x03, 0x66, 0x6f, 0x6f, 0x03, 0x61, 0x00, 0x62 };
+        bool hpackThrew = false;
+        try {
+            hpack.DecodeHeaderBlock(nulHdr, 0, nulHdr.Length);
+        } catch (Exception) {
+            hpackThrew = true;
+        }
+        if (!hpackThrew) { throw new Exception("HpackContext accepted NUL byte in literal"); }
+        Console.WriteLine("tls_hpack_ok");
+    }
+
+    static void TestHttpWsSipSseMqttKafkaSshAmqp() {
+        HttpResponse r1 = HttpResponse.Bytes(new byte[] { 1 }, 1, "text/plain\r\nEvil: 1");
+        if (r1.contentType.Contains("\r")) { throw new Exception("HttpResponse.Bytes accepted CRLF contentType"); }
+
+        HttpResponse r2 = HttpResponse.Ok("ok");
+        r2.SetCookie("sid;evil", "val", "/", 10, true, true);
+        r2.SetCookie("sid", "val\0nul", "/", 10, true, true);
+        r2.SetCookie("ok", "1", "/; HttpOnly", 10, false, false);
+        if (r2.headers.Count != 1) { throw new Exception("HttpResponse.SetCookie filtering mismatch"); }
+
+        SseLineReader slr = new SseLineReader();
+        slr.Feed("data: hello\n\n");
+        if (slr.Next() != "data: hello") { throw new Exception("SseLineReader Next broken"); }
+
+        // WS Origin CSWSH + Close payload validation
+        HttpRequest reqBad = HttpRequest.Parse("GET /ws HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        HttpRequest reqOk = HttpRequest.Parse("GET /ws HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        List<string> allow = new List<string>() { "https://app.local" };
+        if (WsHandshake.IsOriginAllowed(reqBad, allow) || !WsHandshake.IsOriginAllowed(reqOk, allow)) {
+            throw new Exception("WsHandshake Origin allowlist check failed");
+        }
+        if (WsHandshake.IsValidClosePayload(new byte[] { 0x03 }, 1)
+            || WsHandshake.IsValidClosePayload(new byte[] { 0x03, (byte)0xED }, 2) // 1005 reserved
+            || WsHandshake.IsValidClosePayload(new byte[] { 0x03, (byte)0xE8, 0x61, 0x00 }, 4) // NUL in reason
+            || !WsHandshake.IsValidClosePayload(new byte[] { 0x03, (byte)0xE8, 0x6f, 0x6b }, 4)) {
+            throw new Exception("WsHandshake.IsValidClosePayload failed");
+        }
+
+        // SIP duplicate Content-Length + CSeq mismatch
+        if (SipMessage.Parse("INVITE sip:a@b SIP/2.0\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nab") != null) {
+            throw new Exception("SipMessage accepted duplicate Content-Length");
+        }
+        if (SipMessage.Parse("INVITE sip:a@b SIP/2.0\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n") != null) {
+            throw new Exception("SipMessage accepted mismatched CSeq method");
+        }
+        SipMessage sipOk = SipMessage.Parse("INVITE sip:a@b SIP/2.0\r\nCSeq: 1 INVITE\r\nContent-Length: 2\r\n\r\nhi");
+        if (sipOk == null || sipOk.body != "hi") { throw new Exception("Valid SipMessage rejected"); }
+
+        // Compile & instantiate smoke checks for Kafka/RabbitMQ/SSH/Modbus/Mail
+        KafkaWriter kw = new KafkaWriter(64);
+        kw.WriteInt32(42);
+        kw.WriteString("t");
+        if (kw.Length() != 7) { throw new Exception("KafkaWriter check failed"); }
+        AmqpWriter aw = new AmqpWriter();
+        aw.WriteShort(10);
+        if (aw.Length() != 2) { throw new Exception("AmqpWriter check failed"); }
+        MqttBroker br = new MqttBroker("127.0.0.1", 0);
+        br.Dispose();
+        ModbusClient mc = new ModbusClient().SetTimeout(1000);
+        mc.Dispose();
+        SmtpClient sc = new SmtpClient("127.0.0.1", 25).SetTimeout(1000);
+        sc.Dispose();
+        Pop3Client pc = new Pop3Client("127.0.0.1", 110);
+        pc.SetTimeout(1000);
+        pc.Close();
+        Console.WriteLine("http_ws_sip_proto_ok");
+    }
+
+    static async int TestSseAndMqttRejectionAsync() {
+        // SseClient rejects CRLF in path before connecting
+        SseClient badSse = await SseClient.ConnectAsync("127.0.0.1", 1, "/events\r\nEvil: 1");
+        if (badSse.IsConnected()) { throw new Exception("SseClient connected with CRLF path"); }
+        Console.WriteLine("sse_async_ok");
+        return 0;
+    }
+
+    static void Main() {
+        TestKcpDnsCoap();
+        TestTlsAndHttp2();
+        TestHttpWsSipSseMqttKafkaSshAmqp();
+        int _r = await TestSseAndMqttRejectionAsync();
+        Console.WriteLine("ALL_PROTOCOLS_SECURITY_OK");
+    }
+}

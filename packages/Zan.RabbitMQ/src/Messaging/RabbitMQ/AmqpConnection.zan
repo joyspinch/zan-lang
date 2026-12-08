@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Net.Tls;
+using System.Net.Http;
 using System.Threading;
 
 namespace Messaging.RabbitMQ;
@@ -413,9 +414,14 @@ public class AmqpConnection : IDisposable {
 
             byte[] payload = null;
             if (frame.length > 0) {
-                payload = new byte[frame.length];
-                int rPayload = await this.ReadExactAsync(payload, frame.length);
-                if (rPayload < frame.length) { break; }
+                if (frame.length <= 65536) {
+                    payload = new byte[frame.length];
+                    int rPayload = await this.ReadExactAsync(payload, frame.length);
+                    if (rPayload < frame.length) { break; }
+                } else {
+                    payload = await this.ReadIncrementalPayloadAsync(frame.length);
+                    if (payload == null) { break; }
+                }
             }
             frame.payload = payload;
 
@@ -596,10 +602,65 @@ public class AmqpConnection : IDisposable {
         }
     }
 
+    // 增量分配/读取大于 64 KiB 的 AMQP 帧载荷，防止对端仅凭 7 字节帧头诱导一次巨额预分配。
+    private async byte[] ReadIncrementalPayloadAsync(int totalLen) {
+        if (totalLen <= 0) { return null; }
+        int cap = 65536;
+        if (cap > totalLen) { cap = totalLen; }
+        byte[] buf = new byte[cap];
+        byte[] tmp = new byte[65536];
+        int received = 0;
+        int readTimeoutMs = this.heartbeatSec > 0 ? this.heartbeatSec * 2000 : 0;
+        while (received < totalLen && this.connected) {
+            int want = totalLen - received;
+            if (want > tmp.Length) { want = tmp.Length; }
+            int n = 0;
+            TlsStream ts = null;
+            nint s = -1;
+            lock (this) {
+                if (!this.connected || this.closed) { return null; }
+                ts = this.tls;
+                s = this.sock;
+                if (ts == null && s < 0) { return null; }
+                this.ioUsers = this.ioUsers + 1;
+            }
+            try {
+                if (ts != null) {
+                    HttpDeadlineToken watch = (readTimeoutMs > 0 && s >= 0) ? HttpDeadline.Arm(s, readTimeoutMs) : null;
+                    try {
+                        n = await ts.RecvBytesAsync(tmp, 0, want);
+                    } finally {
+                        if (watch != null) { HttpDeadline.Disarm(watch); }
+                    }
+                    if (watch != null && HttpDeadline.Expired(watch)) { n = 0; }
+                } else {
+                    n = readTimeoutMs > 0 ? await Socket.RecvBytesAsync(s, tmp, want, readTimeoutMs) : await Socket.RecvPtrAsync(s, (nint)tmp, want);
+                }
+            } finally {
+                this.ReleaseIoUser();
+            }
+            if (n <= 0) { return null; }
+            if (received + n > cap) {
+                long nc = (long)cap * 2L;
+                if (nc < (long)(received + n)) { nc = (long)(received + n); }
+                if (nc > (long)totalLen) { nc = (long)totalLen; }
+                byte[] grown = new byte[(int)nc];
+                if (received > 0) { NativeMemory.Copy((nint)grown, (nint)buf, received); }
+                buf = grown;
+                cap = (int)nc;
+            }
+            NativeMemory.Copy((nint)buf + (nint)received, (nint)tmp, n);
+            received = received + n;
+        }
+        return received == totalLen ? buf : null;
+    }
+
     // 从套接字读取精确指定字节数
     private async int ReadExactAsync(byte[] outBuf, int count) {
         if (outBuf == null || count <= 0) { return 0; }
         int received = 0;
+        int readTimeoutMs = this.heartbeatSec > 0 ? this.heartbeatSec * 2000 : 0;
+        byte[] tmp = readTimeoutMs > 0 ? new byte[count < 65536 ? count : 65536] : null;
         while (received < count && this.connected) {
             int want = count - received;
             int n = 0;
@@ -614,7 +675,17 @@ public class AmqpConnection : IDisposable {
             }
             try {
                 if (ts != null) {
-                    n = await ts.RecvBytesAsync(outBuf, received, want);
+                    HttpDeadlineToken watch = (readTimeoutMs > 0 && s >= 0) ? HttpDeadline.Arm(s, readTimeoutMs) : null;
+                    try {
+                        n = await ts.RecvBytesAsync(outBuf, received, want);
+                    } finally {
+                        if (watch != null) { HttpDeadline.Disarm(watch); }
+                    }
+                    if (watch != null && HttpDeadline.Expired(watch)) { n = 0; }
+                } else if (readTimeoutMs > 0) {
+                    if (want > tmp.Length) { want = tmp.Length; }
+                    n = await Socket.RecvBytesAsync(s, tmp, want, readTimeoutMs);
+                    if (n > 0) { NativeMemory.Copy((nint)outBuf + (nint)received, (nint)tmp, n); }
                 } else {
                     n = await Socket.RecvPtrAsync(s, (nint)outBuf + (nint)received, want);
                 }

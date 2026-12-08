@@ -40,6 +40,8 @@ public class SshClient : IDisposable {
     private Queue<byte[]> pending;
     private byte[] sharedSecret;
     private byte[] exchangeHash;
+    private bool strictKex;
+    private bool kexCompleted;
 
     public SshClient(string host, int port, string user) {
         this.host = host;
@@ -68,6 +70,8 @@ public class SshClient : IDisposable {
         this.remoteWindow = 0;
         this.remoteMaxPacket = 32768;
         this.pending = new Queue<byte[]>();
+        this.strictKex = false;
+        this.kexCompleted = false;
     }
 
     public void Connect() {
@@ -179,6 +183,7 @@ public class SshClient : IDisposable {
         SshKexInit init = new SshKexInit();
         init.kexAlgorithms.Add("curve25519-sha256");
         init.kexAlgorithms.Add("curve25519-sha256@libssh.org");
+        init.kexAlgorithms.Add("kex-strict-c-v00@openssh.com");
         init.hostKeyAlgorithms.Add("ecdsa-sha2-nistp256");
         init.encryptionC2S.Add("aes256-gcm@openssh.com");
         init.encryptionS2C.Add("aes256-gcm@openssh.com");
@@ -190,6 +195,14 @@ public class SshClient : IDisposable {
     }
 
     private void Negotiate(SshKexInit local, SshKexInit remote) {
+        if (remote.kexAlgorithms != null) {
+            for (int ki = 0; ki < remote.kexAlgorithms.Count; ki = ki + 1) {
+                if (remote.kexAlgorithms[ki] == "kex-strict-s-v00@openssh.com") {
+                    this.strictKex = true;
+                    break;
+                }
+            }
+        }
         this.negotiatedKex = SshNegotiation.Choose(local.kexAlgorithms, remote.kexAlgorithms);
         if (this.negotiatedKex == null) {
             throw new SshException(SshError.NoCommonAlgorithm, "no common key exchange algorithm");
@@ -281,6 +294,7 @@ public class SshClient : IDisposable {
         if (ivS2C != null) { NativeMemory.Fill((nint)ivS2C, 0, ivS2C.Length); }
         this.packets.outCipher = outState;
         this.packets.inCipher = inState;
+        this.kexCompleted = true;
     }
 
     private void VerifyHostKey(byte[] hostKeyBlob) {
@@ -650,7 +664,12 @@ public class SshClient : IDisposable {
         while (true) {
             byte[] payload = this.packets.Recv();
             int message = payload[0] & 255;
-            if (message == SshMessage.Ignore || message == SshMessage.Debug) { continue; }
+            if (message == SshMessage.Ignore || message == SshMessage.Debug) {
+                if (this.strictKex && !this.kexCompleted) {
+                    throw new SshException(SshError.UnexpectedMessage, "strict kex forbids Ignore/Debug before NewKeys");
+                }
+                continue;
+            }
             if (message == SshMessage.Disconnect) {
                 SshClient.ThrowDisconnect(payload, "peer disconnected");
             }
