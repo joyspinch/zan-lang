@@ -297,6 +297,56 @@ internal static class GameGpuDriven {
         return ok == 1;
     }
 
+    // GPU-Driven 阴影通道（在 ShadowBegin / CsmBegin 通道内按光空间视锥做 Compute 剔除 + 间接绘制）
+    public static bool CullAndDrawShadow(int surfaceId, int meshId, nint lightVpColMajor, nint lightPlanes24,
+                                         uint allSsbo, uint visibleVbo, uint indirectBuf, int totalCount, int gpuCap,
+                                         ulong gpuEpoch) {
+        GameGpuState.EnsureInit();
+        if (surfaceId < 0 || surfaceId != GameGpuState.ShadowSurface || meshId <= 0 || totalCount <= 0
+            || lightVpColMajor == (nint)0 || lightPlanes24 == (nint)0
+            || allSsbo == 0U || visibleVbo == 0U || indirectBuf == 0U || !IsSupported()) {
+            return false;
+        }
+        GpuFrameInfo frame = GameGpuState.ShadowFrame;
+        if (!GameGpuResources.PrepareFast(frame) || frame.Epoch != gpuEpoch || !EnsureCullProgram()) {
+            return false;
+        }
+        GpuMesh mesh = GameGpuResources.FindMesh(meshId, frame.Epoch);
+        if (mesh == null || mesh.IndexCount <= 0) { return false; }
+
+        if (cmdScratch == (nint)0) { cmdScratch = NativeMemory.Alloc(IndirectCmdBytes); }
+        Span<uint> cmd = new Span<uint>(cmdScratch, 5);
+        cmd[0] = (uint)mesh.IndexCount;
+        cmd[1] = 0U; cmd[2] = 0U; cmd[3] = 0U; cmd[4] = 0U;
+        GuiGlBindings.BindBuffer(GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
+        GuiGlBindings.BufferSubData(GuiGlBindings.GlDrawIndirectBuffer, (nint)0, (nint)IndirectCmdBytes, cmdScratch);
+        GuiGlBindings.BindBuffer(GuiGlBindings.GlDrawIndirectBuffer, 0U);
+
+        GuiGlBindings.UseProgram(cullProg);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 0U, allSsbo);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 1U, visibleVbo);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 2U, indirectBuf);
+        GuiGlBindings.Uniform1i(uTotalCount, totalCount);
+        GuiGlBindings.Uniform1i(uMaxVisible, gpuCap);
+        GuiGlBindings.Uniform4fv(uPlanes, 6, lightPlanes24);
+        GuiGlBindings.UniformMatrix4fv(uVp, 1, (byte)0, lightVpColMajor);
+        GuiGlBindings.Uniform1i(uHiZEnabled, 0);
+        uint groups = (uint)((totalCount + 63) / 64);
+        GuiGlBindings.DispatchCompute(groups, 1U, 1U);
+        GuiGlBindings.MemoryBarrier(
+            GuiGlBindings.GlCommandBarrierBit
+            | GuiGlBindings.GlShaderStorageBarrierBit
+            | GuiGlBindings.GlVertexAttribArrayBarrierBit);
+
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 0U, 0U);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 1U, 0U);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 2U, 0U);
+        GameGpuState.ShadowCurProg = 0u;
+        GameGpuState.CurProg = 0u;
+
+        return GameGpuRenderer.Draw3DIndirectShadow(surfaceId, meshId, visibleVbo, indirectBuf) == 1;
+    }
+
     // 诊断用回读（仅测试或统计面板主动查询时调用，热路径绝不回读）
     public static int ReadVisibleCount(int surfaceId, uint indirectBuf, ulong gpuEpoch) {
         GameGpuState.EnsureInit();

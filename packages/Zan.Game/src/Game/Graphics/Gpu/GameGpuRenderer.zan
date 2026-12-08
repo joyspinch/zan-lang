@@ -100,8 +100,13 @@ internal static class GameGpuRenderer {
             gl.Uniform3fv(prog.UPointColor, GameGpuState.MaxPointLights, fb + GameGpuState.OffPointColor);
         }
         if (prog.UPointCount >= 0) { gl.Uniform1i(prog.UPointCount, GameGpuState.PointCount); }
-        if (GameGpuState.PointCount > GameGpuState.MaxPointLights && prog.UPointLightTex >= 0) {
+        bool tiledOn = GameGpuState.TiledLightOn != 0 && GameGpuTiledLights.Ready && GameGpuTiledLights.TileGridTex != 0u;
+        if (prog.UTiledLightOn >= 0) { gl.Uniform1i(prog.UTiledLightOn, tiledOn ? 1 : 0); }
+        if ((GameGpuState.PointCount > GameGpuState.MaxPointLights || tiledOn) && prog.UPointLightTex >= 0) {
             GameGpuResources.BindPointLightTexture(gl);
+        }
+        if (tiledOn && prog.UTileLightTex >= 0) {
+            GameGpuResources.BindTexUnit(gl, (int)GameGpuResources.TileLightTextureUnit, GameGpuTiledLights.TileGridTex);
         }
         if (prog.USpotPos >= 0 && gl.HasUniform4fv) {
             gl.Uniform4fv(prog.USpotPos, GameGpuState.MaxLights, fb + GameGpuState.OffSpotPos);
@@ -445,6 +450,10 @@ internal static class GameGpuRenderer {
 
     public static void EndFrame3D() {
         GameGpuState.DepthPrePassActive = false;
+        if (GameGpuState.TiledLightOn != 0) {
+            GameGpuState.TiledLightOn = 0;
+            GameGpuState.LightVersion = GameGpuState.LightVersion + 1u;
+        }
         if (GameGpuState.FrameSurface >= 0) {
             int sid = GameGpuState.FrameSurface;
             GlApi gl = GameGpuState.Gl;
@@ -813,6 +822,118 @@ internal static class GameGpuRenderer {
         Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
         GameGpuFrameStats.Draw(1);
         Gui.Graphics.Gl.GuiGlBindings.DrawElementsIndirect(GlBridge.TRIANGLES, GlBridge.UNSIGNED_SHORT, (nint)0);
+        Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, 0U);
+        return 1;
+    }
+
+    // GPU-Driven 单网格间接阴影绘制（在 ShadowBegin / CsmBegin 通道内执行，零 CPU 剔除）
+    public static int Draw3DIndirectShadow(int surfaceId, int meshId, uint visibleVbo, uint indirectBuf) {
+        if (surfaceId < 0 || surfaceId != GameGpuState.ShadowSurface || meshId <= 0
+            || visibleVbo == 0u || indirectBuf == 0u) { return 0; }
+        if (!Gui.Graphics.Gl.GuiGlBindings.HasComputeIndirect) { return 0; }
+        GpuFrameInfo frame = GameGpuState.ShadowFrame;
+        if (!GameGpuResources.PrepareFast(frame)) { return 0; }
+        GpuMesh mesh = GameGpuResources.FindMesh(meshId, frame.Epoch);
+        if (mesh == null) { return 0; }
+        GpuShadowProgram prog = GameGpuResources.GetShadowInstProgram();
+        if (prog == null) { return 0; }
+        GlApi gl = GameGpuState.Gl;
+        if (GameGpuState.ShadowCurProg != prog.Program) {
+            GameGpuFrameStats.ProgramSwitches = GameGpuFrameStats.ProgramSwitches + 1;
+            gl.UseProgram(prog.Program);
+            gl.UniformMatrix4fv(prog.ULightVp, 1, 0, GameGpuState.FloatBuf + GameGpuState.OffShadowLightVp);
+            GameGpuState.ShadowCurProg = prog.Program;
+        }
+        if (prog.UWindParams >= 0) {
+            gl.Uniform4f(prog.UWindParams, GameGpuState.WindAmp, GameGpuState.WindFreq, GameGpuState.WindPhase, GameGpuState.WindHScale);
+        }
+        gl.BindVertexArray(mesh.Vao);
+        gl.BindBuffer(GlBridge.ARRAY_BUFFER, visibleVbo);
+        int stride = GameGpuState.InstanceFloats * 4;
+        for (int i = 0; i < 4; i = i + 1) {
+            uint loc = (uint)(GameGpuResources.LocIMvp + i);
+            gl.EnableVertexAttribArray(loc);
+            gl.VertexAttribDivisor(loc, 1u);
+            gl.VertexAttribPointer(loc, 4, GlBridge.FLOAT, 0, stride, (nint)(i * 16));
+        }
+        gl.EnableVertexAttribArray((uint)GameGpuResources.LocITint);
+        gl.VertexAttribDivisor((uint)GameGpuResources.LocITint, 1u);
+        gl.VertexAttribPointer((uint)GameGpuResources.LocITint, 4, GlBridge.FLOAT, 0, stride, (nint)64);
+        gl.BindBuffer(GlBridge.ARRAY_BUFFER, 0u);
+        mesh.InstReady = false;
+        mesh.LastInstOffset = -1;
+
+        Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
+        GameGpuFrameStats.Draw(1);
+        Gui.Graphics.Gl.GuiGlBindings.DrawElementsIndirect(GlBridge.TRIANGLES, GlBridge.UNSIGNED_SHORT, (nint)0);
+        Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, 0U);
+        return 1;
+    }
+
+    // GPU-Driven 多网格 Mega-VAO 单次 MultiDrawElementsIndirect 绘制（所有不同网格 1 Draw Call）
+    public static int Draw3DMultiIndirectLit(int surfaceId, uint megaVao, string texture, nint vp,
+                                             uint indirectBuf, int drawCount) {
+        if (surfaceId < 0 || vp == 0 || megaVao == 0u || indirectBuf == 0u || drawCount <= 0) { return 0; }
+        if (!Gui.Graphics.Gl.GuiGlBindings.HasComputeIndirect) { return 0; }
+        GpuFrameInfo frame;
+        bool clipEmpty = false;
+        if (surfaceId == GameGpuState.FrameSurface) {
+            frame = GameGpuState.FrameGpu;
+            clipEmpty = GameGpuState.FrameClipEmpty;
+        } else if (surfaceId == GameGpuState.BatchSurface) {
+            frame = GameGpuState.BatchFrame;
+            clipEmpty = GameGpuState.BatchClipEmpty;
+        } else {
+            return 0;
+        }
+        if (clipEmpty) { return 1; }
+        if (!GameGpuResources.PrepareFast(frame)) { return 0; }
+        GpuProgram prog = GameGpuResources.GetProgram(false, 2, !GameGpuState.IsVfxActive());
+        if (prog == null) { return 0; }
+        GlApi gl = GameGpuState.Gl;
+        uint tex = GameGpuResources.ResolveTex(texture, true);
+        if (tex == 0u) { return 0; }
+
+        ApplyBlendState(gl);
+        GameGpuResources.UseProgram(gl, prog);
+        UploadLights(gl, prog);
+        gl.UniformMatrix4fv(prog.UVp, 1, 0, vp);
+        BindShadowAndMatUniforms(gl, prog, 0, true);
+        GameGpuResources.BindTexUnit(gl, 0, tex);
+
+        gl.BindVertexArray(megaVao);
+        Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
+        GameGpuFrameStats.Draw(1);
+        Gui.Graphics.Gl.GuiGlBindings.MultiDrawElementsIndirect(
+            GlBridge.TRIANGLES, Gui.Graphics.Gl.GuiGlBindings.GlUnsignedInt, (nint)0, drawCount, 20);
+        Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, 0U);
+        return 1;
+    }
+
+    // GPU-Driven 多网格 Mega-VAO 单次 MultiDrawElementsIndirect 阴影绘制
+    public static int Draw3DMultiIndirectShadow(int surfaceId, uint megaVao, uint indirectBuf, int drawCount) {
+        if (surfaceId < 0 || surfaceId != GameGpuState.ShadowSurface
+            || megaVao == 0u || indirectBuf == 0u || drawCount <= 0) { return 0; }
+        if (!Gui.Graphics.Gl.GuiGlBindings.HasComputeIndirect) { return 0; }
+        GpuFrameInfo frame = GameGpuState.ShadowFrame;
+        if (!GameGpuResources.PrepareFast(frame)) { return 0; }
+        GpuShadowProgram prog = GameGpuResources.GetShadowInstProgram();
+        if (prog == null) { return 0; }
+        GlApi gl = GameGpuState.Gl;
+        if (GameGpuState.ShadowCurProg != prog.Program) {
+            GameGpuFrameStats.ProgramSwitches = GameGpuFrameStats.ProgramSwitches + 1;
+            gl.UseProgram(prog.Program);
+            gl.UniformMatrix4fv(prog.ULightVp, 1, 0, GameGpuState.FloatBuf + GameGpuState.OffShadowLightVp);
+            GameGpuState.ShadowCurProg = prog.Program;
+        }
+        if (prog.UWindParams >= 0) {
+            gl.Uniform4f(prog.UWindParams, GameGpuState.WindAmp, GameGpuState.WindFreq, GameGpuState.WindPhase, GameGpuState.WindHScale);
+        }
+        gl.BindVertexArray(megaVao);
+        Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
+        GameGpuFrameStats.Draw(1);
+        Gui.Graphics.Gl.GuiGlBindings.MultiDrawElementsIndirect(
+            GlBridge.TRIANGLES, Gui.Graphics.Gl.GuiGlBindings.GlUnsignedInt, (nint)0, drawCount, 20);
         Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, 0U);
         return 1;
     }
