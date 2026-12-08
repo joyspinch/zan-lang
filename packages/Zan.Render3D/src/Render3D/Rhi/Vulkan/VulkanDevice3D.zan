@@ -29,6 +29,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private const uint VkBufferUsageTransferDstBit = 2u;
     private const uint VkBufferUsageUniformBit = 16u;
     private const uint VkBufferUsageStorageBit = 32u;
+    private const uint VkBufferUsageIndexBit = 64u;
+    private const uint VkBufferUsageVertexBit = 128u;
     private const uint VkBufferUsageIndirectBit = 256u;
 
     private GpuCapabilities3D caps;
@@ -103,6 +105,97 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     public GpuBackendKind3D BackendKind { get { return GpuBackendKind3D.Vulkan; } }
     public GpuCapabilities3D Capabilities { get { return this.caps; } }
     public bool IsReady { get { return this.ready; } }
+
+    internal nint RawDevice { get { return this.device; } }
+    internal nint RawQueue { get { return this.queue; } }
+    internal nint RawCommandBuffer { get { return this.commandBuffer; } }
+    internal ulong RawFence { get { return this.fence; } }
+    internal nint FnAllocateMemory { get { return this.fnAllocateMemory; } }
+    internal nint FnFreeMemory { get { return this.fnFreeMemory; } }
+    internal nint FnCreateShaderModule { get { return this.fnCreateShaderModule; } }
+    internal nint FnDestroyShaderModule { get { return this.fnDestroyShaderModule; } }
+    internal nint FnCreatePipelineLayout { get { return this.fnCreatePipelineLayout; } }
+    internal nint FnDestroyPipelineLayout { get { return this.fnDestroyPipelineLayout; } }
+    internal nint FnDestroyPipeline { get { return this.fnDestroyPipeline; } }
+    internal nint FnCmdBindPipeline { get { return this.fnCmdBindPipeline; } }
+
+    internal int FindMemoryTypeIndex(uint typeBits, uint requiredFlags) {
+        return this.FindMemoryType(typeBits, requiredFlags);
+    }
+
+    internal bool SubmitCommandInternal(Action record) {
+        return this.BeginAndSubmitCommand(record);
+    }
+
+    internal ulong GetVkBufferHandle(long bufferHandle) {
+        VkBufferEntry e;
+        if (this.buffers != null && this.buffers.TryGetValue(bufferHandle, out e) && e != null) {
+            return e.Buffer;
+        }
+        return 0UL;
+    }
+
+    // 创建可用于顶点/索引缓冲的 Vulkan 显存缓冲（同时兼容 Upload/DeviceLocal/Transfer）
+    public long CreateGeometryBuffer(long sizeBytes, bool isIndexBuffer, bool hostVisible) {
+        if (!this.ready || sizeBytes <= 0L) { return 0L; }
+        uint vkUsage = VkBufferUsageTransferSrcBit | VkBufferUsageTransferDstBit
+            | (isIndexBuffer ? VkBufferUsageIndexBit : VkBufferUsageVertexBit);
+        nint bci = NativeMemory.Alloc(56);
+        NativeMemory.Fill(bci, 0, 56);
+        NativeMemory.Write<uint>(bci + (nint)0, 12u);
+        NativeMemory.Write<ulong>(bci + (nint)24, (ulong)sizeBytes);
+        NativeMemory.Write<uint>(bci + (nint)32, vkUsage);
+        ulong buf = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnCreateBuffer, this.device, bci, (nint)0, ref buf);
+        NativeMemory.Free(bci);
+        if (rc != VkSuccess || buf == 0UL) { return 0L; }
+
+        nint memReq = NativeMemory.Alloc(24);
+        NativeMemory.InvokeVoid(this.fnGetBufferMemReq, this.device, buf, memReq);
+        ulong allocSize = NativeMemory.Read<ulong>(memReq + (nint)0);
+        uint typeBits = NativeMemory.Read<uint>(memReq + (nint)16);
+        NativeMemory.Free(memReq);
+
+        uint reqFlags = hostVisible
+            ? (VkMemoryPropertyHostVisibleBit | VkMemoryPropertyHostCoherentBit)
+            : VkMemoryPropertyDeviceLocalBit;
+        int memIdx = this.FindMemoryType(typeBits, reqFlags);
+        if (memIdx < 0 && !hostVisible) {
+            hostVisible = true;
+            memIdx = this.FindMemoryType(typeBits, VkMemoryPropertyHostVisibleBit | VkMemoryPropertyHostCoherentBit);
+        }
+        if (memIdx < 0) {
+            NativeMemory.InvokeVoid(this.fnDestroyBuffer, this.device, buf, (nint)0);
+            return 0L;
+        }
+        nint mai = NativeMemory.Alloc(32);
+        NativeMemory.Fill(mai, 0, 32);
+        NativeMemory.Write<uint>(mai + (nint)0, 5u);
+        NativeMemory.Write<ulong>(mai + (nint)16, allocSize);
+        NativeMemory.Write<uint>(mai + (nint)24, (uint)memIdx);
+        ulong mem = 0UL;
+        rc = NativeMemory.Invoke<int>(this.fnAllocateMemory, this.device, mai, (nint)0, ref mem);
+        NativeMemory.Free(mai);
+        if (rc != VkSuccess || mem == 0UL) {
+            NativeMemory.InvokeVoid(this.fnDestroyBuffer, this.device, buf, (nint)0);
+            return 0L;
+        }
+        rc = NativeMemory.Invoke<int>(this.fnBindBufferMemory, this.device, buf, mem, 0UL);
+        if (rc != VkSuccess) {
+            NativeMemory.InvokeVoid(this.fnFreeMemory, this.device, mem, (nint)0);
+            NativeMemory.InvokeVoid(this.fnDestroyBuffer, this.device, buf, (nint)0);
+            return 0L;
+        }
+        VkBufferEntry e = new VkBufferEntry();
+        e.Handle = this.nextBufHandle;
+        this.nextBufHandle = this.nextBufHandle + 1L;
+        e.Buffer = buf;
+        e.Memory = mem;
+        e.Size = sizeBytes;
+        e.HostVisible = hostVisible;
+        this.buffers[e.Handle] = e;
+        return e.Handle;
+    }
 
     public static bool IsRuntimeAvailable() {
         return VulkanLoader.Load();

@@ -1,0 +1,682 @@
+// VulkanRasterPipeline3D.zan: 纯 Zan 原生 Vulkan 1.2/1.4 硬件 3D 光栅化渲染管线（零 C 胶水、零 OpenGL 依赖）。
+//
+// 完整端到端硬件 3D 渲染闭环：
+//   - DeviceLocal VRAM 离屏 RGBA8 颜色附件 + D32_SFLOAT 硬件深度缓冲；
+//   - 原生 VkRenderPass + VkFramebuffer + VkGraphicsPipeline（硬件深度测试/写深度 + PushConstant MVP/光源）；
+//   - 内置纯 SPIR-V 1.0 顶点与片元着色器（Lambert 方向光 + 环境光 + 顶点色彩）；
+//   - 单次提交多物体 RenderFrame + 可选主机可见 RGBA8 像素回读（ReadbackRgba8）。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.Vulkan;
+
+public sealed class VulkanDrawItem3D {
+    public long VertexBuffer;
+    public long IndexBuffer;
+    public int IndexCount;
+    public float[] MvpColMajor; // 16 floats (column-major)
+    public float LightX;
+    public float LightY;
+    public float LightZ;
+}
+
+public sealed class VulkanRasterPipeline3D {
+    public const int VertexStrideBytes = 40; // vec3 pos(12) + vec3 normal(12) + vec4 color(16)
+    private const int VkSuccess = 0;
+    private const uint VkFormatR8G8B8A8Unorm = 37u;
+    private const uint VkFormatD32Sfloat = 126u;
+    private const uint VkMemoryPropertyDeviceLocalBit = 1u;
+
+    private VulkanDevice3D vk;
+    private int width;
+    private int height;
+    private bool ready;
+
+    // Graphics device procs
+    private nint fnCreateImage;
+    private nint fnDestroyImage;
+    private nint fnGetImageMemReq;
+    private nint fnBindImageMemory;
+    private nint fnCreateImageView;
+    private nint fnDestroyImageView;
+    private nint fnCreateRenderPass;
+    private nint fnDestroyRenderPass;
+    private nint fnCreateFramebuffer;
+    private nint fnDestroyFramebuffer;
+    private nint fnCreateGraphicsPipelines;
+    private nint fnCmdBeginRenderPass;
+    private nint fnCmdEndRenderPass;
+    private nint fnCmdSetViewport;
+    private nint fnCmdSetScissor;
+    private nint fnCmdBindVertexBuffers;
+    private nint fnCmdBindIndexBuffer;
+    private nint fnCmdPushConstants;
+    private nint fnCmdDrawIndexed;
+    private nint fnCmdCopyImageToBuffer;
+
+    // GPU targets & pipeline
+    private ulong colorImage;
+    private ulong colorMem;
+    private ulong colorView;
+    private ulong depthImage;
+    private ulong depthMem;
+    private ulong depthView;
+    private ulong renderPass;
+    private ulong framebuffer;
+    private ulong vertShader;
+    private ulong fragShader;
+    private ulong pipeLayout;
+    private ulong graphicsPipeline;
+    private long readbackBuf;
+
+    public VulkanRasterPipeline3D(VulkanDevice3D device) {
+        this.vk = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+
+    public bool Initialize(int targetWidth, int targetHeight) {
+        if (this.vk == null || !this.vk.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.Dispose();
+        this.width = targetWidth;
+        this.height = targetHeight;
+
+        if (!this.LoadGraphicsProcs()) { this.Dispose(); return false; }
+        if (!this.CreateImage2D(VkFormatR8G8B8A8Unorm, 0x11u, 1u, out this.colorImage, out this.colorMem, out this.colorView)) {
+            this.Dispose(); return false;
+        }
+        if (!this.CreateImage2D(VkFormatD32Sfloat, 0x20u, 2u, out this.depthImage, out this.depthMem, out this.depthView)) {
+            this.Dispose(); return false;
+        }
+        if (!this.CreateRenderPassAndFramebuffer()) { this.Dispose(); return false; }
+        if (!this.CreateGraphicsPipeline()) { this.Dispose(); return false; }
+
+        long rbBytes = (long)this.width * (long)this.height * 4L;
+        this.readbackBuf = this.vk.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
+        if (this.readbackBuf == 0L) { this.Dispose(); return false; }
+
+        this.ready = true;
+        return true;
+    }
+
+    private bool LoadGraphicsProcs() {
+        nint d = this.vk.RawDevice;
+        this.fnCreateImage = VulkanLoader.GetDeviceProc(d, "vkCreateImage");
+        this.fnDestroyImage = VulkanLoader.GetDeviceProc(d, "vkDestroyImage");
+        this.fnGetImageMemReq = VulkanLoader.GetDeviceProc(d, "vkGetImageMemoryRequirements");
+        this.fnBindImageMemory = VulkanLoader.GetDeviceProc(d, "vkBindImageMemory");
+        this.fnCreateImageView = VulkanLoader.GetDeviceProc(d, "vkCreateImageView");
+        this.fnDestroyImageView = VulkanLoader.GetDeviceProc(d, "vkDestroyImageView");
+        this.fnCreateRenderPass = VulkanLoader.GetDeviceProc(d, "vkCreateRenderPass");
+        this.fnDestroyRenderPass = VulkanLoader.GetDeviceProc(d, "vkDestroyRenderPass");
+        this.fnCreateFramebuffer = VulkanLoader.GetDeviceProc(d, "vkCreateFramebuffer");
+        this.fnDestroyFramebuffer = VulkanLoader.GetDeviceProc(d, "vkDestroyFramebuffer");
+        this.fnCreateGraphicsPipelines = VulkanLoader.GetDeviceProc(d, "vkCreateGraphicsPipelines");
+        this.fnCmdBeginRenderPass = VulkanLoader.GetDeviceProc(d, "vkCmdBeginRenderPass");
+        this.fnCmdEndRenderPass = VulkanLoader.GetDeviceProc(d, "vkCmdEndRenderPass");
+        this.fnCmdSetViewport = VulkanLoader.GetDeviceProc(d, "vkCmdSetViewport");
+        this.fnCmdSetScissor = VulkanLoader.GetDeviceProc(d, "vkCmdSetScissor");
+        this.fnCmdBindVertexBuffers = VulkanLoader.GetDeviceProc(d, "vkCmdBindVertexBuffers");
+        this.fnCmdBindIndexBuffer = VulkanLoader.GetDeviceProc(d, "vkCmdBindIndexBuffer");
+        this.fnCmdPushConstants = VulkanLoader.GetDeviceProc(d, "vkCmdPushConstants");
+        this.fnCmdDrawIndexed = VulkanLoader.GetDeviceProc(d, "vkCmdDrawIndexed");
+        this.fnCmdCopyImageToBuffer = VulkanLoader.GetDeviceProc(d, "vkCmdCopyImageToBuffer");
+        return this.fnCreateImage != (nint)0 && this.fnCreateRenderPass != (nint)0
+            && this.fnCreateGraphicsPipelines != (nint)0 && this.fnCmdDrawIndexed != (nint)0
+            && this.fnCmdCopyImageToBuffer != (nint)0;
+    }
+
+    private bool CreateImage2D(uint format, uint usage, uint aspectMask,
+                               out ulong outImg, out ulong outMem, out ulong outView) {
+        outImg = 0UL; outMem = 0UL; outView = 0UL;
+        nint dev = this.vk.RawDevice;
+        nint ici = NativeMemory.Alloc(88);
+        NativeMemory.Fill(ici, 0, 88);
+        NativeMemory.Write<uint>(ici + (nint)0, 14u); // VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
+        NativeMemory.Write<uint>(ici + (nint)20, 1u); // VK_IMAGE_TYPE_2D
+        NativeMemory.Write<uint>(ici + (nint)24, format);
+        NativeMemory.Write<uint>(ici + (nint)28, (uint)this.width);
+        NativeMemory.Write<uint>(ici + (nint)32, (uint)this.height);
+        NativeMemory.Write<uint>(ici + (nint)36, 1u);
+        NativeMemory.Write<uint>(ici + (nint)40, 1u); // mipLevels
+        NativeMemory.Write<uint>(ici + (nint)44, 1u); // arrayLayers
+        NativeMemory.Write<uint>(ici + (nint)48, 1u); // samples
+        NativeMemory.Write<uint>(ici + (nint)52, 0u); // OPTIMAL
+        NativeMemory.Write<uint>(ici + (nint)56, usage);
+        ulong img = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnCreateImage, dev, ici, (nint)0, ref img);
+        NativeMemory.Free(ici);
+        if (rc != VkSuccess || img == 0UL) { return false; }
+
+        nint memReq = NativeMemory.Alloc(24);
+        NativeMemory.InvokeVoid(this.fnGetImageMemReq, dev, img, memReq);
+        ulong allocSz = NativeMemory.Read<ulong>(memReq + (nint)0);
+        uint typeBits = NativeMemory.Read<uint>(memReq + (nint)16);
+        NativeMemory.Free(memReq);
+
+        int memIdx = this.vk.FindMemoryTypeIndex(typeBits, VkMemoryPropertyDeviceLocalBit);
+        if (memIdx < 0) { memIdx = this.vk.FindMemoryTypeIndex(typeBits, 0u); }
+        if (memIdx < 0) {
+            NativeMemory.InvokeVoid(this.fnDestroyImage, dev, img, (nint)0);
+            return false;
+        }
+        nint mai = NativeMemory.Alloc(32);
+        NativeMemory.Fill(mai, 0, 32);
+        NativeMemory.Write<uint>(mai + (nint)0, 5u);
+        NativeMemory.Write<ulong>(mai + (nint)16, allocSz);
+        NativeMemory.Write<uint>(mai + (nint)24, (uint)memIdx);
+        ulong mem = 0UL;
+        rc = NativeMemory.Invoke<int>(this.vk.FnAllocateMemory, dev, mai, (nint)0, ref mem);
+        NativeMemory.Free(mai);
+        if (rc != VkSuccess || mem == 0UL) {
+            NativeMemory.InvokeVoid(this.fnDestroyImage, dev, img, (nint)0);
+            return false;
+        }
+        rc = NativeMemory.Invoke<int>(this.fnBindImageMemory, dev, img, mem, 0UL);
+        if (rc != VkSuccess) {
+            NativeMemory.InvokeVoid(this.vk.FnFreeMemory, dev, mem, (nint)0);
+            NativeMemory.InvokeVoid(this.fnDestroyImage, dev, img, (nint)0);
+            return false;
+        }
+
+        nint ivci = NativeMemory.Alloc(80);
+        NativeMemory.Fill(ivci, 0, 80);
+        NativeMemory.Write<uint>(ivci + (nint)0, 15u); // VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+        NativeMemory.Write<ulong>(ivci + (nint)24, img);
+        NativeMemory.Write<uint>(ivci + (nint)32, 1u); // VIEW_TYPE_2D
+        NativeMemory.Write<uint>(ivci + (nint)36, format);
+        NativeMemory.Write<uint>(ivci + (nint)56, aspectMask);
+        NativeMemory.Write<uint>(ivci + (nint)64, 1u); // levelCount
+        NativeMemory.Write<uint>(ivci + (nint)72, 1u); // layerCount
+        ulong view = 0UL;
+        rc = NativeMemory.Invoke<int>(this.fnCreateImageView, dev, ivci, (nint)0, ref view);
+        NativeMemory.Free(ivci);
+        if (rc != VkSuccess || view == 0UL) {
+            NativeMemory.InvokeVoid(this.vk.FnFreeMemory, dev, mem, (nint)0);
+            NativeMemory.InvokeVoid(this.fnDestroyImage, dev, img, (nint)0);
+            return false;
+        }
+        outImg = img; outMem = mem; outView = view;
+        return true;
+    }
+
+    private bool CreateRenderPassAndFramebuffer() {
+        nint dev = this.vk.RawDevice;
+        nint atts = NativeMemory.Alloc(72); // 2 * 36B
+        NativeMemory.Fill(atts, 0, 72);
+        // Attachment 0: RGBA8 Color
+        NativeMemory.Write<uint>(atts + (nint)4, VkFormatR8G8B8A8Unorm);
+        NativeMemory.Write<uint>(atts + (nint)8, 1u);  // samples
+        NativeMemory.Write<uint>(atts + (nint)12, 1u); // loadOp = CLEAR
+        NativeMemory.Write<uint>(atts + (nint)16, 0u); // storeOp = STORE
+        NativeMemory.Write<uint>(atts + (nint)20, 2u); // stencilLoad = DONT_CARE
+        NativeMemory.Write<uint>(atts + (nint)24, 1u); // stencilStore = DONT_CARE
+        NativeMemory.Write<uint>(atts + (nint)28, 0u); // initialLayout = UNDEFINED
+        NativeMemory.Write<uint>(atts + (nint)32, 6u); // finalLayout = TRANSFER_SRC_OPTIMAL
+        // Attachment 1: D32 Depth
+        nint a1 = atts + (nint)36;
+        NativeMemory.Write<uint>(a1 + (nint)4, VkFormatD32Sfloat);
+        NativeMemory.Write<uint>(a1 + (nint)8, 1u);
+        NativeMemory.Write<uint>(a1 + (nint)12, 1u); // CLEAR
+        NativeMemory.Write<uint>(a1 + (nint)16, 1u); // DONT_CARE
+        NativeMemory.Write<uint>(a1 + (nint)20, 2u);
+        NativeMemory.Write<uint>(a1 + (nint)24, 1u);
+        NativeMemory.Write<uint>(a1 + (nint)28, 0u);
+        NativeMemory.Write<uint>(a1 + (nint)32, 3u); // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+
+        nint colorRef = NativeMemory.Alloc(8);
+        NativeMemory.Write<uint>(colorRef + (nint)0, 0u);
+        NativeMemory.Write<uint>(colorRef + (nint)4, 2u); // COLOR_ATTACHMENT_OPTIMAL
+        nint depthRef = NativeMemory.Alloc(8);
+        NativeMemory.Write<uint>(depthRef + (nint)0, 1u);
+        NativeMemory.Write<uint>(depthRef + (nint)4, 3u); // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+
+        nint subpass = NativeMemory.Alloc(72);
+        NativeMemory.Fill(subpass, 0, 72);
+        NativeMemory.Write<uint>(subpass + (nint)24, 1u);
+        NativeMemory.Write<nint>(subpass + (nint)32, colorRef);
+        NativeMemory.Write<nint>(subpass + (nint)48, depthRef);
+
+        nint rpci = NativeMemory.Alloc(64);
+        NativeMemory.Fill(rpci, 0, 64);
+        NativeMemory.Write<uint>(rpci + (nint)0, 38u); // VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO
+        NativeMemory.Write<uint>(rpci + (nint)20, 2u);
+        NativeMemory.Write<nint>(rpci + (nint)24, atts);
+        NativeMemory.Write<uint>(rpci + (nint)32, 1u);
+        NativeMemory.Write<nint>(rpci + (nint)40, subpass);
+
+        ulong rp = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnCreateRenderPass, dev, rpci, (nint)0, ref rp);
+        NativeMemory.Free(rpci);
+        NativeMemory.Free(subpass);
+        NativeMemory.Free(depthRef);
+        NativeMemory.Free(colorRef);
+        NativeMemory.Free(atts);
+        if (rc != VkSuccess || rp == 0UL) { return false; }
+        this.renderPass = rp;
+
+        nint views = NativeMemory.Alloc(16);
+        NativeMemory.Write<ulong>(views + (nint)0, this.colorView);
+        NativeMemory.Write<ulong>(views + (nint)8, this.depthView);
+        nint fbci = NativeMemory.Alloc(64);
+        NativeMemory.Fill(fbci, 0, 64);
+        NativeMemory.Write<uint>(fbci + (nint)0, 37u); // VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO
+        NativeMemory.Write<ulong>(fbci + (nint)24, this.renderPass);
+        NativeMemory.Write<uint>(fbci + (nint)32, 2u);
+        NativeMemory.Write<nint>(fbci + (nint)40, views);
+        NativeMemory.Write<uint>(fbci + (nint)48, (uint)this.width);
+        NativeMemory.Write<uint>(fbci + (nint)52, (uint)this.height);
+        NativeMemory.Write<uint>(fbci + (nint)56, 1u);
+        ulong fb = 0UL;
+        rc = NativeMemory.Invoke<int>(this.fnCreateFramebuffer, dev, fbci, (nint)0, ref fb);
+        NativeMemory.Free(fbci);
+        NativeMemory.Free(views);
+        if (rc != VkSuccess || fb == 0UL) { return false; }
+        this.framebuffer = fb;
+        return true;
+    }
+
+    private static uint SpvOp(int wc, int opcode) {
+        return ((uint)wc << 16) | (uint)opcode;
+    }
+
+    // 纯 SPIR-V 1.0 顶点着色器：location 0 pos, 1 normal, 2 color; PushConstant { mat4 uMVP; vec4 uLightDir; }
+    private static uint[] BuildVertexSpirv() {
+        List<uint> w = new List<uint>();
+        w.Add(0x07230203u); w.Add(0x00010000u); w.Add(0u); w.Add(40u); w.Add(0u);
+        w.Add(SpvOp(2, 17)); w.Add(1u); // OpCapability Shader
+        w.Add(SpvOp(3, 14)); w.Add(0u); w.Add(1u); // OpMemoryModel Logical GLSL450
+        // OpEntryPoint Vertex %25 "main" %18 %19 %20 %21 %22 %23
+        w.Add(SpvOp(11, 15)); w.Add(0u); w.Add(25u); w.Add(0x6E69616Du); w.Add(0u);
+        w.Add(18u); w.Add(19u); w.Add(20u); w.Add(21u); w.Add(22u); w.Add(23u);
+        // Decorations
+        w.Add(SpvOp(5, 72)); w.Add(11u); w.Add(0u); w.Add(11u); w.Add(0u); // gl_PerVertex.0 BuiltIn Position
+        w.Add(SpvOp(3, 71)); w.Add(11u); w.Add(2u); // Block
+        w.Add(SpvOp(4, 71)); w.Add(19u); w.Add(30u); w.Add(0u); // inPos loc 0
+        w.Add(SpvOp(4, 71)); w.Add(20u); w.Add(30u); w.Add(1u); // inNormal loc 1
+        w.Add(SpvOp(4, 71)); w.Add(21u); w.Add(30u); w.Add(2u); // inColor loc 2
+        w.Add(SpvOp(4, 71)); w.Add(22u); w.Add(30u); w.Add(0u); // outNormal loc 0
+        w.Add(SpvOp(4, 71)); w.Add(23u); w.Add(30u); w.Add(1u); // outColor loc 1
+        w.Add(SpvOp(4, 72)); w.Add(13u); w.Add(0u); w.Add(5u); // pc.0 ColMajor
+        w.Add(SpvOp(5, 72)); w.Add(13u); w.Add(0u); w.Add(35u); w.Add(0u); // pc.0 Offset 0
+        w.Add(SpvOp(5, 72)); w.Add(13u); w.Add(0u); w.Add(7u); w.Add(16u); // pc.0 MatrixStride 16
+        w.Add(SpvOp(5, 72)); w.Add(13u); w.Add(1u); w.Add(35u); w.Add(64u); // pc.1 Offset 64
+        w.Add(SpvOp(3, 71)); w.Add(13u); w.Add(2u); // pc Block
+        // Types
+        w.Add(SpvOp(2, 19)); w.Add(1u); // void
+        w.Add(SpvOp(3, 33)); w.Add(2u); w.Add(1u); // fn() -> void
+        w.Add(SpvOp(3, 22)); w.Add(3u); w.Add(32u); // f32
+        w.Add(SpvOp(4, 21)); w.Add(4u); w.Add(32u); w.Add(1u); // i32
+        w.Add(SpvOp(4, 23)); w.Add(5u); w.Add(3u); w.Add(3u); // vec3
+        w.Add(SpvOp(4, 23)); w.Add(6u); w.Add(3u); w.Add(4u); // vec4
+        w.Add(SpvOp(4, 24)); w.Add(7u); w.Add(6u); w.Add(4u); // mat4
+        w.Add(SpvOp(4, 32)); w.Add(8u); w.Add(1u); w.Add(5u); // Input* vec3
+        w.Add(SpvOp(4, 32)); w.Add(9u); w.Add(1u); w.Add(6u); // Input* vec4
+        w.Add(SpvOp(4, 32)); w.Add(10u); w.Add(3u); w.Add(5u); // Output* vec3
+        w.Add(SpvOp(3, 30)); w.Add(11u); w.Add(6u); // struct gl_PerVertex { vec4 }
+        w.Add(SpvOp(4, 32)); w.Add(12u); w.Add(3u); w.Add(11u); // Output* gl_PerVertex
+        w.Add(SpvOp(4, 30)); w.Add(13u); w.Add(7u); w.Add(6u); // struct PC { mat4; vec4 }
+        w.Add(SpvOp(4, 32)); w.Add(14u); w.Add(9u); w.Add(13u); // PushConstant* PC
+        w.Add(SpvOp(4, 32)); w.Add(15u); w.Add(9u); w.Add(7u); // PushConstant* mat4
+        w.Add(SpvOp(4, 32)); w.Add(16u); w.Add(3u); w.Add(6u); // Output* vec4
+        w.Add(SpvOp(4, 43)); w.Add(4u); w.Add(17u); w.Add(0u); // i32(0)
+        w.Add(SpvOp(4, 43)); w.Add(3u); w.Add(24u); w.Add(0x3F800000u); // 1.0f
+        // Variables
+        w.Add(SpvOp(4, 59)); w.Add(12u); w.Add(18u); w.Add(3u); // gl_PerVertex
+        w.Add(SpvOp(4, 59)); w.Add(8u);  w.Add(19u); w.Add(1u); // inPos
+        w.Add(SpvOp(4, 59)); w.Add(8u);  w.Add(20u); w.Add(1u); // inNormal
+        w.Add(SpvOp(4, 59)); w.Add(9u);  w.Add(21u); w.Add(1u); // inColor
+        w.Add(SpvOp(4, 59)); w.Add(10u); w.Add(22u); w.Add(3u); // outNormal
+        w.Add(SpvOp(4, 59)); w.Add(16u); w.Add(23u); w.Add(3u); // outColor
+        w.Add(SpvOp(4, 59)); w.Add(14u); w.Add(26u); w.Add(9u); // pc
+        // Function main (%25)
+        w.Add(SpvOp(5, 54)); w.Add(1u); w.Add(25u); w.Add(0u); w.Add(2u);
+        w.Add(SpvOp(2, 248)); w.Add(27u);
+        w.Add(SpvOp(5, 65)); w.Add(15u); w.Add(28u); w.Add(26u); w.Add(17u); // &pc.uMVP
+        w.Add(SpvOp(4, 61)); w.Add(7u);  w.Add(29u); w.Add(28u); // mvp
+        w.Add(SpvOp(4, 61)); w.Add(5u);  w.Add(30u); w.Add(19u); // pos3
+        w.Add(SpvOp(5, 80)); w.Add(6u);  w.Add(31u); w.Add(30u); w.Add(24u); // vec4(pos3, 1.0)
+        w.Add(SpvOp(5, 145)); w.Add(6u); w.Add(32u); w.Add(29u); w.Add(31u); // mvp * pos4
+        w.Add(SpvOp(5, 65)); w.Add(16u); w.Add(33u); w.Add(18u); w.Add(17u); // &gl_Position
+        w.Add(SpvOp(3, 62)); w.Add(33u); w.Add(32u); // gl_Position = clip
+        w.Add(SpvOp(4, 61)); w.Add(5u);  w.Add(34u); w.Add(20u); // norm
+        w.Add(SpvOp(3, 62)); w.Add(22u); w.Add(34u); // outNormal = norm
+        w.Add(SpvOp(4, 61)); w.Add(6u);  w.Add(35u); w.Add(21u); // col
+        w.Add(SpvOp(3, 62)); w.Add(23u); w.Add(35u); // outColor = col
+        w.Add(SpvOp(1, 253));
+        w.Add(SpvOp(1, 56));
+        uint[] arr = new uint[w.Count];
+        for (int i = 0; i < w.Count; i = i + 1) { arr[i] = w[i]; }
+        return arr;
+    }
+
+    // 纯 SPIR-V 1.0 片元着色器：Lambert 方向光照 + 环境光
+    private static uint[] BuildFragmentSpirv() {
+        List<uint> w = new List<uint>();
+        w.Add(0x07230203u); w.Add(0x00010000u); w.Add(0u); w.Add(44u); w.Add(0u);
+        w.Add(SpvOp(2, 17)); w.Add(1u); // OpCapability Shader
+        // %30 = OpExtInstImport "GLSL.std.450"
+        w.Add(SpvOp(6, 11)); w.Add(30u); w.Add(0x4C534C47u); w.Add(0x6474732Eu); w.Add(0x3035342Eu); w.Add(0u);
+        w.Add(SpvOp(3, 14)); w.Add(0u); w.Add(1u); // OpMemoryModel Logical GLSL450
+        // OpEntryPoint Fragment %20 "main" %16 %17 %18
+        w.Add(SpvOp(8, 15)); w.Add(4u); w.Add(20u); w.Add(0x6E69616Du); w.Add(0u); w.Add(16u); w.Add(17u); w.Add(18u);
+        w.Add(SpvOp(3, 16)); w.Add(20u); w.Add(7u); // OriginUpperLeft
+        // Decorations
+        w.Add(SpvOp(4, 71)); w.Add(16u); w.Add(30u); w.Add(0u); // inNormal loc 0
+        w.Add(SpvOp(4, 71)); w.Add(17u); w.Add(30u); w.Add(1u); // inColor loc 1
+        w.Add(SpvOp(4, 71)); w.Add(18u); w.Add(30u); w.Add(0u); // outFrag loc 0
+        w.Add(SpvOp(4, 72)); w.Add(11u); w.Add(0u); w.Add(5u); // ColMajor
+        w.Add(SpvOp(5, 72)); w.Add(11u); w.Add(0u); w.Add(35u); w.Add(0u);
+        w.Add(SpvOp(5, 72)); w.Add(11u); w.Add(0u); w.Add(7u); w.Add(16u);
+        w.Add(SpvOp(5, 72)); w.Add(11u); w.Add(1u); w.Add(35u); w.Add(64u);
+        w.Add(SpvOp(3, 71)); w.Add(11u); w.Add(2u); // Block
+        // Types & Constants
+        w.Add(SpvOp(2, 19)); w.Add(1u); // void
+        w.Add(SpvOp(3, 33)); w.Add(2u); w.Add(1u); // fn() -> void
+        w.Add(SpvOp(3, 22)); w.Add(3u); w.Add(32u); // f32
+        w.Add(SpvOp(4, 21)); w.Add(4u); w.Add(32u); w.Add(1u); // i32
+        w.Add(SpvOp(4, 23)); w.Add(5u); w.Add(3u); w.Add(3u); // vec3
+        w.Add(SpvOp(4, 23)); w.Add(6u); w.Add(3u); w.Add(4u); // vec4
+        w.Add(SpvOp(4, 24)); w.Add(7u); w.Add(6u); w.Add(4u); // mat4
+        w.Add(SpvOp(4, 32)); w.Add(8u); w.Add(1u); w.Add(5u); // Input* vec3
+        w.Add(SpvOp(4, 32)); w.Add(9u); w.Add(1u); w.Add(6u); // Input* vec4
+        w.Add(SpvOp(4, 32)); w.Add(10u); w.Add(3u); w.Add(6u); // Output* vec4
+        w.Add(SpvOp(4, 30)); w.Add(11u); w.Add(7u); w.Add(6u); // struct PC { mat4; vec4 }
+        w.Add(SpvOp(4, 32)); w.Add(12u); w.Add(9u); w.Add(11u); // PushConstant* PC
+        w.Add(SpvOp(4, 32)); w.Add(13u); w.Add(9u); w.Add(6u); // PushConstant* vec4
+        w.Add(SpvOp(4, 43)); w.Add(4u); w.Add(14u); w.Add(1u); // i32(1)
+        w.Add(SpvOp(4, 43)); w.Add(3u); w.Add(15u); w.Add(0u); // 0.0f
+        w.Add(SpvOp(4, 43)); w.Add(3u); w.Add(21u); w.Add(0x3F400000u); // 0.75f
+        w.Add(SpvOp(4, 43)); w.Add(3u); w.Add(22u); w.Add(0x3E800000u); // 0.25f
+        // Variables
+        w.Add(SpvOp(4, 59)); w.Add(8u);  w.Add(16u); w.Add(1u); // inNormal
+        w.Add(SpvOp(4, 59)); w.Add(9u);  w.Add(17u); w.Add(1u); // inColor
+        w.Add(SpvOp(4, 59)); w.Add(10u); w.Add(18u); w.Add(3u); // outFrag
+        w.Add(SpvOp(4, 59)); w.Add(12u); w.Add(19u); w.Add(9u); // pc
+        // Function main (%20)
+        w.Add(SpvOp(5, 54)); w.Add(1u); w.Add(20u); w.Add(0u); w.Add(2u);
+        w.Add(SpvOp(2, 248)); w.Add(23u);
+        w.Add(SpvOp(4, 61)); w.Add(5u); w.Add(24u); w.Add(16u); // rawN
+        w.Add(SpvOp(6, 12)); w.Add(5u); w.Add(25u); w.Add(30u); w.Add(69u); w.Add(24u); // N = Normalize(rawN)
+        w.Add(SpvOp(5, 65)); w.Add(13u); w.Add(26u); w.Add(19u); w.Add(14u); // &pc.uLightDir
+        w.Add(SpvOp(4, 61)); w.Add(6u); w.Add(27u); w.Add(26u); // lightDir4
+        w.Add(SpvOp(8, 79)); w.Add(5u); w.Add(28u); w.Add(27u); w.Add(27u); w.Add(0u); w.Add(1u); w.Add(2u); // L3
+        w.Add(SpvOp(5, 148)); w.Add(3u); w.Add(29u); w.Add(25u); w.Add(28u); // ndl = dot(N, L3)
+        w.Add(SpvOp(7, 12)); w.Add(3u); w.Add(31u); w.Add(30u); w.Add(40u); w.Add(29u); w.Add(15u); // FMax(ndl, 0)
+        w.Add(SpvOp(5, 133)); w.Add(3u); w.Add(32u); w.Add(31u); w.Add(21u); // * 0.75
+        w.Add(SpvOp(5, 129)); w.Add(3u); w.Add(33u); w.Add(32u); w.Add(22u); // + 0.25
+        w.Add(SpvOp(4, 61)); w.Add(6u); w.Add(34u); w.Add(17u); // col4
+        w.Add(SpvOp(8, 79)); w.Add(5u); w.Add(35u); w.Add(34u); w.Add(34u); w.Add(0u); w.Add(1u); w.Add(2u); // rgb
+        w.Add(SpvOp(5, 142)); w.Add(5u); w.Add(36u); w.Add(35u); w.Add(33u); // litRgb = rgb * lam
+        w.Add(SpvOp(5, 81)); w.Add(3u); w.Add(37u); w.Add(34u); w.Add(3u); // a = col4.w
+        w.Add(SpvOp(5, 80)); w.Add(6u); w.Add(38u); w.Add(36u); w.Add(37u); // vec4(litRgb, a)
+        w.Add(SpvOp(3, 62)); w.Add(18u); w.Add(38u); // outFrag = vec4
+        w.Add(SpvOp(1, 253));
+        w.Add(SpvOp(1, 56));
+        uint[] arr = new uint[w.Count];
+        for (int i = 0; i < w.Count; i = i + 1) { arr[i] = w[i]; }
+        return arr;
+    }
+
+    private ulong CreateShaderModule(uint[] words) {
+        int bytes = words.Length * 4;
+        nint pCode = NativeMemory.Alloc(bytes);
+        for (int i = 0; i < words.Length; i = i + 1) { NativeMemory.At<uint>(pCode, (long)i) = words[i]; }
+        nint smci = NativeMemory.Alloc(40);
+        NativeMemory.Fill(smci, 0, 40);
+        NativeMemory.Write<uint>(smci + (nint)0, 16u);
+        NativeMemory.Write<ulong>(smci + (nint)24, (ulong)bytes);
+        NativeMemory.Write<nint>(smci + (nint)32, pCode);
+        ulong mod = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.vk.FnCreateShaderModule, this.vk.RawDevice, smci, (nint)0, ref mod);
+        NativeMemory.Free(smci);
+        NativeMemory.Free(pCode);
+        return rc == VkSuccess ? mod : 0UL;
+    }
+
+    private bool CreateGraphicsPipeline() {
+        nint dev = this.vk.RawDevice;
+        this.vertShader = this.CreateShaderModule(BuildVertexSpirv());
+        this.fragShader = this.CreateShaderModule(BuildFragmentSpirv());
+        if (this.vertShader == 0UL || this.fragShader == 0UL) { return false; }
+
+        // PipelineLayout with 80-byte PushConstant (VERTEX | FRAGMENT)
+        nint pcr = NativeMemory.Alloc(12);
+        NativeMemory.Write<uint>(pcr + (nint)0, 0x11u); // VERTEX_BIT | FRAGMENT_BIT
+        NativeMemory.Write<uint>(pcr + (nint)4, 0u);
+        NativeMemory.Write<uint>(pcr + (nint)8, 80u);
+        nint plci = NativeMemory.Alloc(48);
+        NativeMemory.Fill(plci, 0, 48);
+        NativeMemory.Write<uint>(plci + (nint)0, 30u);
+        NativeMemory.Write<uint>(plci + (nint)32, 1u);
+        NativeMemory.Write<nint>(plci + (nint)40, pcr);
+        ulong pl = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.vk.FnCreatePipelineLayout, dev, plci, (nint)0, ref pl);
+        NativeMemory.Free(plci);
+        NativeMemory.Free(pcr);
+        if (rc != VkSuccess || pl == 0UL) { return false; }
+        this.pipeLayout = pl;
+
+        nint mainName = Marshal.StringToHGlobalUtf8("main");
+        nint stages = NativeMemory.Alloc(96); // 2 * 48B
+        NativeMemory.Fill(stages, 0, 96);
+        NativeMemory.Write<uint>(stages + (nint)0, 18u);
+        NativeMemory.Write<uint>(stages + (nint)20, 0x01u); // VERTEX
+        NativeMemory.Write<ulong>(stages + (nint)24, this.vertShader);
+        NativeMemory.Write<nint>(stages + (nint)32, mainName);
+        NativeMemory.Write<uint>(stages + (nint)48, 18u);
+        NativeMemory.Write<uint>(stages + (nint)68, 0x10u); // FRAGMENT
+        NativeMemory.Write<ulong>(stages + (nint)72, this.fragShader);
+        NativeMemory.Write<nint>(stages + (nint)80, mainName);
+
+        nint bindDesc = NativeMemory.Alloc(12);
+        NativeMemory.Write<uint>(bindDesc + (nint)0, 0u);
+        NativeMemory.Write<uint>(bindDesc + (nint)4, (uint)VertexStrideBytes);
+        NativeMemory.Write<uint>(bindDesc + (nint)8, 0u); // VERTEX
+
+        nint attrDesc = NativeMemory.Alloc(48); // 3 * 16B
+        NativeMemory.Write<uint>(attrDesc + (nint)0, 0u);  NativeMemory.Write<uint>(attrDesc + (nint)4, 0u);
+        NativeMemory.Write<uint>(attrDesc + (nint)8, 106u); NativeMemory.Write<uint>(attrDesc + (nint)12, 0u);
+        NativeMemory.Write<uint>(attrDesc + (nint)16, 1u); NativeMemory.Write<uint>(attrDesc + (nint)20, 0u);
+        NativeMemory.Write<uint>(attrDesc + (nint)24, 106u); NativeMemory.Write<uint>(attrDesc + (nint)28, 12u);
+        NativeMemory.Write<uint>(attrDesc + (nint)32, 2u); NativeMemory.Write<uint>(attrDesc + (nint)36, 0u);
+        NativeMemory.Write<uint>(attrDesc + (nint)40, 109u); NativeMemory.Write<uint>(attrDesc + (nint)44, 24u);
+
+        nint vi = NativeMemory.Alloc(48); NativeMemory.Fill(vi, 0, 48);
+        NativeMemory.Write<uint>(vi + (nint)0, 19u);
+        NativeMemory.Write<uint>(vi + (nint)20, 1u); NativeMemory.Write<nint>(vi + (nint)24, bindDesc);
+        NativeMemory.Write<uint>(vi + (nint)32, 3u); NativeMemory.Write<nint>(vi + (nint)40, attrDesc);
+
+        nint ia = NativeMemory.Alloc(32); NativeMemory.Fill(ia, 0, 32);
+        NativeMemory.Write<uint>(ia + (nint)0, 20u);
+        NativeMemory.Write<uint>(ia + (nint)20, 3u); // TRIANGLE_LIST
+
+        nint vp = NativeMemory.Alloc(48); NativeMemory.Fill(vp, 0, 48);
+        NativeMemory.Write<uint>(vp + (nint)0, 22u);
+        NativeMemory.Write<uint>(vp + (nint)20, 1u);
+        NativeMemory.Write<uint>(vp + (nint)32, 1u);
+
+        nint rs = NativeMemory.Alloc(64); NativeMemory.Fill(rs, 0, 64);
+        NativeMemory.Write<uint>(rs + (nint)0, 23u);
+        NativeMemory.Write<float>(rs + (nint)56, 1.0f); // lineWidth = 1.0f
+
+        nint ms = NativeMemory.Alloc(48); NativeMemory.Fill(ms, 0, 48);
+        NativeMemory.Write<uint>(ms + (nint)0, 24u);
+        NativeMemory.Write<uint>(ms + (nint)20, 1u); // SAMPLE_COUNT_1_BIT
+
+        nint ds = NativeMemory.Alloc(104); NativeMemory.Fill(ds, 0, 104);
+        NativeMemory.Write<uint>(ds + (nint)0, 25u);
+        NativeMemory.Write<uint>(ds + (nint)20, 1u); // depthTestEnable
+        NativeMemory.Write<uint>(ds + (nint)24, 1u); // depthWriteEnable
+        NativeMemory.Write<uint>(ds + (nint)28, 3u); // LESS_OR_EQUAL
+
+        nint cba = NativeMemory.Alloc(32); NativeMemory.Fill(cba, 0, 32);
+        NativeMemory.Write<uint>(cba + (nint)28, 0xFu); // colorWriteMask = RGBA
+
+        nint cb = NativeMemory.Alloc(56); NativeMemory.Fill(cb, 0, 56);
+        NativeMemory.Write<uint>(cb + (nint)0, 26u);
+        NativeMemory.Write<uint>(cb + (nint)28, 1u);
+        NativeMemory.Write<nint>(cb + (nint)32, cba);
+
+        nint dynArr = NativeMemory.Alloc(8);
+        NativeMemory.Write<uint>(dynArr + (nint)0, 0u); // VIEWPORT
+        NativeMemory.Write<uint>(dynArr + (nint)4, 1u); // SCISSOR
+        nint dyn = NativeMemory.Alloc(32); NativeMemory.Fill(dyn, 0, 32);
+        NativeMemory.Write<uint>(dyn + (nint)0, 27u);
+        NativeMemory.Write<uint>(dyn + (nint)20, 2u);
+        NativeMemory.Write<nint>(dyn + (nint)24, dynArr);
+
+        nint gpci = NativeMemory.Alloc(144); NativeMemory.Fill(gpci, 0, 144);
+        NativeMemory.Write<uint>(gpci + (nint)0, 28u); // VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO
+        NativeMemory.Write<uint>(gpci + (nint)20, 2u);
+        NativeMemory.Write<nint>(gpci + (nint)24, stages);
+        NativeMemory.Write<nint>(gpci + (nint)32, vi);
+        NativeMemory.Write<nint>(gpci + (nint)40, ia);
+        NativeMemory.Write<nint>(gpci + (nint)56, vp);
+        NativeMemory.Write<nint>(gpci + (nint)64, rs);
+        NativeMemory.Write<nint>(gpci + (nint)72, ms);
+        NativeMemory.Write<nint>(gpci + (nint)80, ds);
+        NativeMemory.Write<nint>(gpci + (nint)88, cb);
+        NativeMemory.Write<nint>(gpci + (nint)96, dyn);
+        NativeMemory.Write<ulong>(gpci + (nint)104, this.pipeLayout);
+        NativeMemory.Write<ulong>(gpci + (nint)112, this.renderPass);
+        NativeMemory.Write<int>(gpci + (nint)136, -1);
+
+        ulong pipe = 0UL;
+        rc = NativeMemory.Invoke<int>(this.fnCreateGraphicsPipelines, dev, 0UL, 1u, gpci, (nint)0, ref pipe);
+
+        NativeMemory.Free(gpci);
+        NativeMemory.Free(dyn); NativeMemory.Free(dynArr);
+        NativeMemory.Free(cb); NativeMemory.Free(cba);
+        NativeMemory.Free(ds); NativeMemory.Free(ms); NativeMemory.Free(rs);
+        NativeMemory.Free(vp); NativeMemory.Free(ia); NativeMemory.Free(vi);
+        NativeMemory.Free(attrDesc); NativeMemory.Free(bindDesc);
+        NativeMemory.Free(stages);
+        Marshal.FreeHGlobal(mainName);
+
+        if (rc != VkSuccess || pipe == 0UL) { return false; }
+        this.graphicsPipeline = pipe;
+        return true;
+    }
+
+    // 在原生 Vulkan 硬件 RenderPass 中清空颜色+深度缓冲并绘制全部 3D 网格项；可选 copyToReadback=true 拷至主机可读缓冲。
+    public bool RenderFrame(List<VulkanDrawItem3D> items, float clearR, float clearG, float clearB, bool copyToReadback) {
+        if (!this.ready || items == null) { return false; }
+        nint clearVals = NativeMemory.Alloc(32);
+        NativeMemory.Write<float>(clearVals + (nint)0, clearR);
+        NativeMemory.Write<float>(clearVals + (nint)4, clearG);
+        NativeMemory.Write<float>(clearVals + (nint)8, clearB);
+        NativeMemory.Write<float>(clearVals + (nint)12, 1.0f);
+        NativeMemory.Write<float>(clearVals + (nint)16, 1.0f);
+        NativeMemory.Write<uint>(clearVals + (nint)20, 0u);
+
+        nint rpbi = NativeMemory.Alloc(64);
+        NativeMemory.Fill(rpbi, 0, 64);
+        NativeMemory.Write<uint>(rpbi + (nint)0, 43u); // VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
+        NativeMemory.Write<ulong>(rpbi + (nint)16, this.renderPass);
+        NativeMemory.Write<ulong>(rpbi + (nint)24, this.framebuffer);
+        NativeMemory.Write<uint>(rpbi + (nint)40, (uint)this.width);
+        NativeMemory.Write<uint>(rpbi + (nint)44, (uint)this.height);
+        NativeMemory.Write<uint>(rpbi + (nint)48, 2u);
+        NativeMemory.Write<nint>(rpbi + (nint)56, clearVals);
+
+        nint vpStruct = NativeMemory.Alloc(24);
+        NativeMemory.Write<float>(vpStruct + (nint)0, 0.0f);
+        NativeMemory.Write<float>(vpStruct + (nint)4, 0.0f);
+        NativeMemory.Write<float>(vpStruct + (nint)8, (float)this.width);
+        NativeMemory.Write<float>(vpStruct + (nint)12, (float)this.height);
+        NativeMemory.Write<float>(vpStruct + (nint)16, 0.0f);
+        NativeMemory.Write<float>(vpStruct + (nint)20, 1.0f);
+
+        nint scStruct = NativeMemory.Alloc(16);
+        NativeMemory.Write<int>(scStruct + (nint)0, 0);
+        NativeMemory.Write<int>(scStruct + (nint)4, 0);
+        NativeMemory.Write<uint>(scStruct + (nint)8, (uint)this.width);
+        NativeMemory.Write<uint>(scStruct + (nint)12, (uint)this.height);
+
+        nint pcBuf = NativeMemory.Alloc(80);
+        nint vbArr = NativeMemory.Alloc(8);
+        nint vbOff = NativeMemory.Alloc(8);
+        NativeMemory.Write<ulong>(vbOff, 0UL);
+
+        nint copyRegion = NativeMemory.Alloc(56);
+        NativeMemory.Fill(copyRegion, 0, 56);
+        NativeMemory.Write<uint>(copyRegion + (nint)16, 1u); // COLOR aspect
+        NativeMemory.Write<uint>(copyRegion + (nint)28, 1u); // layerCount
+        NativeMemory.Write<uint>(copyRegion + (nint)44, (uint)this.width);
+        NativeMemory.Write<uint>(copyRegion + (nint)48, (uint)this.height);
+        NativeMemory.Write<uint>(copyRegion + (nint)52, 1u);
+
+        ulong rbVkBuf = this.vk.GetVkBufferHandle(this.readbackBuf);
+        nint cmd = this.vk.RawCommandBuffer;
+        bool ok = this.vk.SubmitCommandInternal(() => {
+            NativeMemory.InvokeVoid(this.fnCmdBeginRenderPass, cmd, rpbi, 0u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdBindPipeline, cmd, 0u, this.graphicsPipeline);
+            NativeMemory.InvokeVoid(this.fnCmdSetViewport, cmd, 0u, 1u, vpStruct);
+            NativeMemory.InvokeVoid(this.fnCmdSetScissor, cmd, 0u, 1u, scStruct);
+            for (int i = 0; i < items.Count; i = i + 1) {
+                VulkanDrawItem3D it = items[i];
+                if (it == null || it.IndexCount <= 0 || it.MvpColMajor == null || it.MvpColMajor.Length < 16) { continue; }
+                ulong vbuf = this.vk.GetVkBufferHandle(it.VertexBuffer);
+                ulong ibuf = this.vk.GetVkBufferHandle(it.IndexBuffer);
+                if (vbuf == 0UL || ibuf == 0UL) { continue; }
+                for (int k = 0; k < 16; k = k + 1) { NativeMemory.At<float>(pcBuf, (long)k) = it.MvpColMajor[k]; }
+                NativeMemory.At<float>(pcBuf, 16L) = it.LightX;
+                NativeMemory.At<float>(pcBuf, 17L) = it.LightY;
+                NativeMemory.At<float>(pcBuf, 18L) = it.LightZ;
+                NativeMemory.At<float>(pcBuf, 19L) = 0.0f;
+                NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pipeLayout, 0x11u, 0u, 80u, pcBuf);
+                NativeMemory.Write<ulong>(vbArr, vbuf);
+                NativeMemory.InvokeVoid(this.fnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
+                NativeMemory.InvokeVoid(this.fnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u); // UINT32
+                NativeMemory.InvokeVoid(this.fnCmdDrawIndexed, cmd, (uint)it.IndexCount, 1u, 0u, 0, 0u);
+            }
+            NativeMemory.InvokeVoid(this.fnCmdEndRenderPass, cmd);
+            if (copyToReadback && rbVkBuf != 0UL) {
+                NativeMemory.InvokeVoid(this.fnCmdCopyImageToBuffer, cmd, this.colorImage, 6u, rbVkBuf, 1u, copyRegion);
+            }
+        });
+
+        NativeMemory.Free(copyRegion);
+        NativeMemory.Free(vbOff);
+        NativeMemory.Free(vbArr);
+        NativeMemory.Free(pcBuf);
+        NativeMemory.Free(scStruct);
+        NativeMemory.Free(vpStruct);
+        NativeMemory.Free(rpbi);
+        NativeMemory.Free(clearVals);
+        return ok;
+    }
+
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+        if (!this.ready || dstRgbaPtr == (nint)0 || this.readbackBuf == 0L) { return false; }
+        long bytes = (long)this.width * (long)this.height * 4L;
+        return this.vk.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, bytes, 0L);
+    }
+
+    public void Dispose() {
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.WaitIdle();
+            nint dev = this.vk.RawDevice;
+            if (this.readbackBuf != 0L) { this.vk.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.graphicsPipeline != 0UL) { NativeMemory.InvokeVoid(this.vk.FnDestroyPipeline, dev, this.graphicsPipeline, (nint)0); this.graphicsPipeline = 0UL; }
+            if (this.pipeLayout != 0UL) { NativeMemory.InvokeVoid(this.vk.FnDestroyPipelineLayout, dev, this.pipeLayout, (nint)0); this.pipeLayout = 0UL; }
+            if (this.vertShader != 0UL) { NativeMemory.InvokeVoid(this.vk.FnDestroyShaderModule, dev, this.vertShader, (nint)0); this.vertShader = 0UL; }
+            if (this.fragShader != 0UL) { NativeMemory.InvokeVoid(this.vk.FnDestroyShaderModule, dev, this.fragShader, (nint)0); this.fragShader = 0UL; }
+            if (this.framebuffer != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyFramebuffer, dev, this.framebuffer, (nint)0); this.framebuffer = 0UL; }
+            if (this.renderPass != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyRenderPass, dev, this.renderPass, (nint)0); this.renderPass = 0UL; }
+            if (this.depthView != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImageView, dev, this.depthView, (nint)0); this.depthView = 0UL; }
+            if (this.depthImage != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImage, dev, this.depthImage, (nint)0); this.depthImage = 0UL; }
+            if (this.depthMem != 0UL) { NativeMemory.InvokeVoid(this.vk.FnFreeMemory, dev, this.depthMem, (nint)0); this.depthMem = 0UL; }
+            if (this.colorView != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImageView, dev, this.colorView, (nint)0); this.colorView = 0UL; }
+            if (this.colorImage != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImage, dev, this.colorImage, (nint)0); this.colorImage = 0UL; }
+            if (this.colorMem != 0UL) { NativeMemory.InvokeVoid(this.vk.FnFreeMemory, dev, this.colorMem, (nint)0); this.colorMem = 0UL; }
+        }
+        this.ready = false;
+    }
+}
