@@ -5,26 +5,48 @@ using Gui;
 namespace Gui.Hmi;
 
 public class AlarmBuffer {
-    // 记录列表（追加序，下标 0 最旧）。
+    // 记录列表（追加序，配合 head 游标实现均摊 O(1) 淘汰，避免满载时每次 Raise RemoveAt(0)）。
     public List<AlarmItem> items;
+    private int head;
     // 容量上限（超出时淘汰最旧记录）。
     public int limit;
 
     // 默认容量 500。
     public AlarmBuffer() {
         items = new List<AlarmItem>();
+        head = 0;
         limit = 500;
     }
 
+    private void CompactIfNeeded() {
+        int count = items.Count;
+        if (head <= 0) { return; }
+        if (head >= count) {
+            items.Clear();
+            head = 0;
+            return;
+        }
+        if (head >= 64 && head * 2 >= count) {
+            int remain = count - head;
+            for (int i = 0; i < remain; i = i + 1) {
+                items[i] = items[head + i];
+            }
+            for (int i = count - 1; i >= remain; i = i - 1) {
+                items.RemoveAt(i);
+            }
+            head = 0;
+        }
+    }
+
     // 记录条数 / 按下标取记录（下标 0 最旧）。
-    public int Count() { return items.Count; }
+    public int Count() { return items.Count - head; }
     // 第 i 条记录（不查越界）。
-    public AlarmItem At(int i) { return items[i]; }
+    public AlarmItem At(int i) { return items[head + i]; }
 
     // 未确认的报警条数（报警栏据此闪烁）。
     public int UnackedCount() {
         int n = 0;
-        for (int i = 0; i < items.Count; i = i + 1) {
+        for (int i = head; i < items.Count; i = i + 1) {
             if (!items[i].IsAcked()) { n = n + 1; }
         }
         return n;
@@ -32,40 +54,49 @@ public class AlarmBuffer {
 
     // 最新一条未确认报警，没有则返回 null。
     public AlarmItem Newest() {
-        for (int i = items.Count - 1; i >= 0; i = i - 1) {
+        for (int i = items.Count - 1; i >= head; i = i - 1) {
             if (!items[i].IsAcked()) { return items[i]; }
         }
         return null;
     }
 
-    // 产生一条报警；超出容量上限（默认 500）时淘汰最旧记录。
+    // 产生一条报警；超出容量上限（默认 500）时均摊 O(1) 淘汰最旧记录。
     public AlarmItem Raise(string tagName, string text, int prio) {
         AlarmItem a = new AlarmItem(tagName, text, prio);
         items.Add(a);
-        while (items.Count > limit) { items.RemoveAt(0); }
+        int cap = limit > 0 ? limit : 1;
+        int excess = (items.Count - head) - cap;
+        if (excess > 0) {
+            for (int i = 0; i < excess; i = i + 1) {
+                items[head + i] = null;
+            }
+            head = head + excess;
+            this.CompactIfNeeded();
+        }
         return a;
     }
 
     // 确认全部报警。
     public void AckAll() {
-        for (int i = 0; i < items.Count; i = i + 1) { items[i].Ack(); }
+        for (int i = head; i < items.Count; i = i + 1) { items[i].Ack(); }
     }
 
     // 移除已确认且已复归的记录。
     public void Purge() {
         List<AlarmItem> keep = new List<AlarmItem>();
-        for (int i = 0; i < items.Count; i = i + 1) {
+        for (int i = head; i < items.Count; i = i + 1) {
             AlarmItem a = items[i];
             if (!a.IsAcked() || a.IsActive()) { keep.Add(a); }
         }
         items = keep;
+        head = 0;
     }
 
     // 扫描位号表：越限的位号若还没有在册的活动报警就产生一条，
     // 回到限内则把对应记录置为已复归。预先按位号建索引，复杂度 O(T + A)。
     public void Scan(TagTable io) {
         Dictionary<string, AlarmItem> active = new Dictionary<string, AlarmItem>();
-        for (int i = items.Count - 1; i >= 0; i = i - 1) {
+        for (int i = items.Count - 1; i >= head; i = i - 1) {
             AlarmItem a = items[i];
             if (a.IsActive()) {
                 string pt = a.Point();
@@ -92,7 +123,7 @@ public class AlarmBuffer {
 
     // 该位号仍然成立的报警记录，没有则 null。
     public AlarmItem ActiveOf(string tagName) {
-        for (int i = items.Count - 1; i >= 0; i = i - 1) {
+        for (int i = items.Count - 1; i >= head; i = i - 1) {
             if (items[i].Point() == tagName && items[i].IsActive()) {
                 return items[i];
             }
