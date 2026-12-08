@@ -59,6 +59,10 @@ public class WindowsMfDecoder : IDisposable {
 
     // 实例状态
     private nint reader = (nint)0;
+    private bool dxvaActive = false;
+    private nint dxvaStagingTex = (nint)0;
+    private int dxvaStagingW = 0;
+    private int dxvaStagingH = 0;
     private int videoStreamIdx = -1;
     private int audioStreamIdx = -1;
     private int width = 0;
@@ -234,14 +238,30 @@ public class WindowsMfDecoder : IDisposable {
 
         nint attrs = (nint)0;
         nint rdr = (nint)0;
+        bool dxvaAttached = false;
         nint wUrl = Wide.Of(url);
         if (wUrl == (nint)0) { return null; }
         try {
             if (NativeMemory.Invoke<int>(sFnMfCreateAttributes, ref attrs, 4U) >= 0 && attrs != (nint)0) {
                 AttrSetUint32(attrs, GuidHwTransforms, 1U);
-                AttrSetUint32(attrs, GuidVideoProcessing, 1U);
+                dxvaAttached = WindowsD3d11Dxva.AttachToSourceReaderAttrs(attrs);
+                if (!dxvaAttached) {
+                    // MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING 与 D3D_MANAGER 互斥，仅无 DXVA 时启用
+                    AttrSetUint32(attrs, GuidVideoProcessing, 1U);
+                }
             }
             int hr = NativeMemory.Invoke<int>(sFnMfCreateSourceReaderFromUrl, wUrl, attrs, ref rdr);
+            if ((hr < 0 || rdr == (nint)0) && dxvaAttached) {
+                // 驱动不支持该容器/编码的 DXVA 时，自动退回无 D3D Manager 的常规 SourceReader
+                ComRelease(attrs);
+                attrs = (nint)0;
+                dxvaAttached = false;
+                if (NativeMemory.Invoke<int>(sFnMfCreateAttributes, ref attrs, 4U) >= 0 && attrs != (nint)0) {
+                    AttrSetUint32(attrs, GuidHwTransforms, 1U);
+                    AttrSetUint32(attrs, GuidVideoProcessing, 1U);
+                }
+                hr = NativeMemory.Invoke<int>(sFnMfCreateSourceReaderFromUrl, wUrl, attrs, ref rdr);
+            }
             if (hr < 0 || rdr == (nint)0) {
                 return null;
             }
@@ -252,6 +272,7 @@ public class WindowsMfDecoder : IDisposable {
 
         WindowsMfDecoder dec = new WindowsMfDecoder();
         dec.reader = rdr;
+        dec.dxvaActive = dxvaAttached;
         if (!dec.ConfigureStreams()) {
             dec.Close();
             return null;
@@ -316,7 +337,7 @@ public class WindowsMfDecoder : IDisposable {
             }
         }
         this.metadata.HasVideo = true;
-        this.metadata.VideoCodec = "mf-hw-nv12";
+        this.metadata.VideoCodec = this.dxvaActive ? "mf-dxva-nv12" : "mf-hw-nv12";
         return true;
     }
 
@@ -502,6 +523,11 @@ public class WindowsMfDecoder : IDisposable {
             return false;
         }
         try {
+            if (this.dxvaActive && WindowsD3d11Dxva.TryCopyDxgiBufferToNv12(
+                buf, w, h, this.nv12Buf,
+                ref this.dxvaStagingTex, ref this.dxvaStagingW, ref this.dxvaStagingH)) {
+                return true;
+            }
             int cw = (w + 1) / 2;
             int ch = (h + 1) / 2;
             int uvRowBytes = cw * 2;
@@ -671,6 +697,12 @@ public class WindowsMfDecoder : IDisposable {
         if (this.reader != (nint)0) {
             ComRelease(this.reader);
             this.reader = (nint)0;
+        }
+        if (this.dxvaStagingTex != (nint)0) {
+            WindowsD3d11Dxva.ComRelease(this.dxvaStagingTex);
+            this.dxvaStagingTex = (nint)0;
+            this.dxvaStagingW = 0;
+            this.dxvaStagingH = 0;
         }
         if (this.nv12Buf != (nint)0) {
             NativeMemory.Free(this.nv12Buf);

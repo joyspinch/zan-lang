@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Net.Sockets;
 using System.Platform;
 using System.Text;
+using System.Threading;
 
 namespace System.Media.Video.Engine;
 
@@ -43,9 +44,10 @@ public class RtspH264StreamSource : IDisposable {
 
     // 接收缓冲与 FU-A / Access-Unit 零分配复用缓冲
     private byte[] rxBuf = new byte[65536];
-    private string rxRecvStr = null;
     private int rxStart = 0;
     private int rxEnd = 0;
+    public static int ConnectTimeoutMs = 3000;
+    public static int IoTimeoutMs = 4000;
     private byte[] rtpPktBuf = new byte[65536];
     private byte[] fuaBuf = new byte[524288];
     private int fuaLen = 0;
@@ -126,9 +128,10 @@ public class RtspH264StreamSource : IDisposable {
         nint s = Socket.CreateTcp();
         if (!Socket.IsValidHandle(s)) { return false; }
         this.sock = s;
+        Socket.SetNonBlocking(s);
         Socket.SetNoDelay(s);
-        this.SetSocketRecvTimeout(4000);
-        if (Socket.Connect(s, this.host, this.port) != 0) {
+        int cr = Socket.Connect(s, this.host, this.port);
+        if (cr != 0 && !this.WaitNonBlockingConnect(s, ConnectTimeoutMs > 0 ? ConnectTimeoutMs : 3000)) {
             return false;
         }
 
@@ -176,31 +179,21 @@ public class RtspH264StreamSource : IDisposable {
         return true;
     }
 
-    private void SetSocketRecvTimeout(int ms) {
-        if (!Socket.IsValidHandle(this.sock) || ms <= 0) { return; }
-#if WINDOWS
-        byte[] opt = new byte[4];
-        opt[0] = (byte)(ms & 255);
-        opt[1] = (byte)((ms >> 8) & 255);
-        opt[2] = (byte)((ms >> 16) & 255);
-        opt[3] = (byte)((ms >> 24) & 255);
-        string sOpt = NativeMemory.GetString((nint)opt, 0, 4);
-        Pal.Network.SetSocketOption(this.sock, 0xFFFF, 0x1006, sOpt, 4); // SOL_SOCKET, SO_RCVTIMEO
-#else
-        byte[] tv = new byte[16];
-        long sec = (long)(ms / 1000);
-        long usec = (long)(ms % 1000) * 1000L;
-        Marshal.WriteInt64((nint)tv, 0, sec);
-        Marshal.WriteInt64((nint)tv, 8, usec);
-        string sTv = NativeMemory.GetString((nint)tv, 0, 16);
-        int solSock = 1;
-        int soRcvTimeo = 20;
-#if MACOS || IOS
-        solSock = 0xFFFF;
-        soRcvTimeo = 0x1006;
-#endif
-        Pal.Network.SetSocketOption(this.sock, solSock, soRcvTimeo, sTv, 16);
-#endif
+    private bool WaitNonBlockingConnect(nint s, int timeoutMs) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)timeoutMs;
+        int sleepMs = 1;
+        while (!this.closed) {
+            int st = Socket.ConnectStatus(s);
+            if (st == 0) { return true; }
+            if (st != -2) { return false; }
+            long rem = deadline - Stopwatch.GetMilliseconds();
+            if (rem <= 0L) { return false; }
+            int d = (long)sleepMs < rem ? sleepMs : (int)rem;
+            if (d < 1) { d = 1; }
+            Thread.Sleep(d);
+            if (sleepMs < 10) { sleepMs = sleepMs * 2; if (sleepMs > 10) { sleepMs = 10; } }
+        }
+        return false;
     }
 
     private bool ParseSdp(string sdp) {
@@ -697,26 +690,44 @@ public class RtspH264StreamSource : IDisposable {
         if (!Socket.IsValidHandle(this.sock) || text == null || text.Length == 0) { return false; }
         int total = text.Length;
         int sent = 0;
-        while (sent < total) {
-            string chunk = sent == 0 ? text : text.Substring(sent);
-            int n = Socket.Send(this.sock, chunk, total - sent);
-            if (n <= 0) { return false; }
-            sent = sent + n;
+        long deadline = Stopwatch.GetMilliseconds() + (long)(IoTimeoutMs > 0 ? IoTimeoutMs : 4000);
+        int sleepMs = 1;
+        while (sent < total && !this.closed) {
+            long n = Socket.ReactorSendPtr(this.sock, (nint)text + (nint)sent, (long)(total - sent), 0);
+            if (n > 0L) {
+                sent = sent + (int)n;
+                sleepMs = 1;
+            } else if (n == -1L) {
+                if (Stopwatch.GetMilliseconds() >= deadline) { return false; }
+                Thread.Sleep(sleepMs);
+                if (sleepMs < 5) { sleepMs = sleepMs + 1; }
+            } else {
+                return false;
+            }
         }
-        return true;
+        return sent == total;
     }
 
     private bool RefillRx() {
-        if (!Socket.IsValidHandle(this.sock)) { return false; }
-        if (this.rxRecvStr == null) {
-            this.rxRecvStr = NativeMemory.GetString((nint)this.rxBuf, 0, this.rxBuf.Length);
+        if (!Socket.IsValidHandle(this.sock) || this.closed) { return false; }
+        long deadline = Stopwatch.GetMilliseconds() + (long)(IoTimeoutMs > 0 ? IoTimeoutMs : 4000);
+        int sleepMs = 1;
+        while (!this.closed) {
+            long n = Socket.ReactorRecvPtr(this.sock, (nint)this.rxBuf, (long)this.rxBuf.Length, 0);
+            if (n > 0L) {
+                this.rxStart = 0;
+                this.rxEnd = (int)n;
+                return true;
+            }
+            if (n == -1L) {
+                if (Stopwatch.GetMilliseconds() >= deadline) { return false; }
+                Thread.Sleep(sleepMs);
+                if (sleepMs < 5) { sleepMs = sleepMs + 1; }
+                continue;
+            }
+            return false;
         }
-        int n = Socket.Recv(this.sock, this.rxRecvStr, this.rxBuf.Length);
-        if (n <= 0) { return false; }
-        NativeMemory.Copy((nint)this.rxBuf, (nint)this.rxRecvStr, n);
-        this.rxStart = 0;
-        this.rxEnd = n;
-        return true;
+        return false;
     }
 
     private bool ReadExactByte(out byte b) {

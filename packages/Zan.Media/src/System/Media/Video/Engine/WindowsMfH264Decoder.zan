@@ -53,6 +53,10 @@ public class WindowsMfH264Decoder : IDisposable {
     private RtspH264StreamSource rtsp = null;
     private nint mft = (nint)0;
     private bool mftProvidesSamples = false;
+    private bool dxvaActive = false;
+    private nint dxvaStagingTex = (nint)0;
+    private int dxvaStagingW = 0;
+    private int dxvaStagingH = 0;
     private int outputBufBytes = 0;
     private int width = 0;
     private int height = 0;
@@ -202,7 +206,15 @@ public class WindowsMfH264Decoder : IDisposable {
 
         WindowsMfH264Decoder dec = new WindowsMfH264Decoder();
         dec.rtsp = src;
-        if (!dec.InitMft() || !dec.ProbeFirstFrame()) {
+        if (!dec.InitMft(true)) {
+            if (dec.mft != (nint)0) { ComRelease(dec.mft); dec.mft = (nint)0; }
+            dec.dxvaActive = false;
+            if (!dec.InitMft(false)) {
+                dec.Close();
+                return null;
+            }
+        }
+        if (!dec.ProbeFirstFrame()) {
             dec.Close();
             return null;
         }
@@ -255,7 +267,7 @@ public class WindowsMfH264Decoder : IDisposable {
         }
     }
 
-    private bool InitMft() {
+    private bool InitMft(bool tryDxva) {
         if (sFnCoInitializeEx != (nint)0) {
             NativeMemory.Invoke<int>(sFnCoInitializeEx, (nint)0, 0U);
         }
@@ -277,6 +289,9 @@ public class WindowsMfH264Decoder : IDisposable {
             AttrSetUint32(attrs, GuidLowLatency, 1U);
             ComRelease(attrs);
         }
+
+        // 优先绑定进程共享 D3D11 IMFDXGIDeviceManager，开启真 GPU DXVA 硬解
+        this.dxvaActive = tryDxva && WindowsD3d11Dxva.AttachToMft(this.mft);
 
         // 设置输入类型：MFMediaType_Video / MFVideoFormat_H264 或 MFVideoFormat_HEVC
         nint inMt = (nint)0;
@@ -393,7 +408,10 @@ public class WindowsMfH264Decoder : IDisposable {
     private bool ProbeFirstFrame() {
         this.metadata.HasVideo = true;
         this.metadata.HasAudio = false;
-        this.metadata.VideoCodec = (this.rtsp != null && this.rtsp.IsHevc) ? "mf-rtsp-hevc" : "mf-rtsp-h264";
+        bool isHevc = this.rtsp != null && this.rtsp.IsHevc;
+        this.metadata.VideoCodec = this.dxvaActive
+            ? (isHevc ? "mf-dxva-rtsp-hevc" : "mf-dxva-rtsp-h264")
+            : (isHevc ? "mf-rtsp-hevc" : "mf-rtsp-h264");
         this.metadata.FpsNum = this.rtsp.SdpFps > 0 ? this.rtsp.SdpFps : 25;
         this.metadata.FpsDen = 1;
         for (int i = 0; i < 64; i = i + 1) {
@@ -555,6 +573,11 @@ public class WindowsMfH264Decoder : IDisposable {
             return false;
         }
         try {
+            if (this.dxvaActive && WindowsD3d11Dxva.TryCopyDxgiBufferToNv12(
+                buf, w, h, this.nv12Buf,
+                ref this.dxvaStagingTex, ref this.dxvaStagingW, ref this.dxvaStagingH)) {
+                return true;
+            }
             nint buf2d = (nint)0;
             if (NativeMemory.Invoke<int>(VtblFn(buf, 0), buf, GuidPtr(GuidIid2DBuffer), ref buf2d) >= 0 && buf2d != (nint)0) {
                 try {
@@ -651,6 +674,12 @@ public class WindowsMfH264Decoder : IDisposable {
         if (this.mft != (nint)0) {
             ComRelease(this.mft);
             this.mft = (nint)0;
+        }
+        if (this.dxvaStagingTex != (nint)0) {
+            WindowsD3d11Dxva.ComRelease(this.dxvaStagingTex);
+            this.dxvaStagingTex = (nint)0;
+            this.dxvaStagingW = 0;
+            this.dxvaStagingH = 0;
         }
         if (this.reuseOutSample != (nint)0) {
             ComRelease(this.reuseOutSample);

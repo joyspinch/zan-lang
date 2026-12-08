@@ -20,6 +20,8 @@ public class VideoPlayer : Control, IDisposable {
     public bool AutoPlay = false;
     public bool Loop = false;
     public bool ShowControls = true;
+    public bool AsyncOpen = false;
+    public int CornerRadius = 0;
     public VideoWatermark Watermark = null;
 
     private List<VideoWatermark> extraWatermarks = null;
@@ -155,6 +157,14 @@ public class VideoPlayer : Control, IDisposable {
         }
     }
 
+    private static bool IsNetworkSource(string src) {
+        if (src == null || src.Length < 7) { return false; }
+        string low = src.ToLower();
+        return low.StartsWith("rtsp://") || low.StartsWith("rtsps://")
+            || low.StartsWith("http://") || low.StartsWith("https://")
+            || low.StartsWith("rtmp://");
+    }
+
     private void ResolveSource() {
         if (this.disposed) return;
         string src = this.Src != null ? this.Src.Get() : "";
@@ -175,6 +185,11 @@ public class VideoPlayer : Control, IDisposable {
             this.session = new MediaPlaybackSession();
         }
         this.session.Loop = this.Loop;
+        if (this.AsyncOpen || VideoPlayer.IsNetworkSource(src)) {
+            this.session.OpenAsync(src, this.AutoPlay);
+            this.RequestRedraw();
+            return;
+        }
         if (this.session.Open(src)) {
             this.SyncFrameToKey();
             if (this.AutoPlay) {
@@ -259,8 +274,14 @@ public class VideoPlayer : Control, IDisposable {
         }
 
         Canvas c = app.canvas;
+        int radiusPx = this.CornerRadius > 0 ? app.Scale(this.CornerRadius) : 0;
         // 黑色影院底（派生自主题 scrim，保证明暗皮肤下视频对比度一致）
-        c.FillRect(this.bx, this.by, this.bw, this.bh, ColorMath.WithAlpha(app.theme.scrim, 255));
+        int bgCol = ColorMath.WithAlpha(app.theme.scrim, 255);
+        if (radiusPx > 0) {
+            c.FillRoundRect(this.bx, this.by, this.bw, this.bh, radiusPx, bgCol);
+        } else {
+            c.FillRect(this.bx, this.by, this.bw, this.bh, bgCol);
+        }
 
         int vx = this.bx;
         int vy = this.by;
@@ -268,8 +289,15 @@ public class VideoPlayer : Control, IDisposable {
         int vhOut = this.bh;
         if (this.session != null && this.session.VideoWidth > 0 && this.session.VideoHeight > 0
             && (this.session.HasYuvFrame || this.currentKey != "")) {
-            this.BlitVideo(c, this.session.VideoWidth, this.session.VideoHeight,
+            this.BlitVideo(c, this.session.VideoWidth, this.session.VideoHeight, radiusPx,
                            out vx, out vy, out vwOut, out vhOut);
+        } else if (this.session != null && this.session.IsConnecting) {
+            int fsConn = Style.FontFallback(app, "small");
+            string msg = "正在连接视频流...";
+            int tw = Canvas.MeasureText(msg, fsConn);
+            int tx = this.bx + (this.bw - tw) / 2;
+            int ty = Canvas.CenterTextY(this.by, this.bh, fsConn);
+            c.DrawText(tx, ty, msg, ColorMath.ScaleAlpha(app.theme.onScrim, 720), fsConn);
         }
 
         bool ctrlVisible = this.IsControlBarVisible(app);
@@ -311,6 +339,7 @@ public class VideoPlayer : Control, IDisposable {
         }
         if (this.HasPausedDynamicWatermark()) { return now + 16; }
         bool active = this.session.State == PlaybackState.Playing
+            || this.session.IsConnecting
             || this.session.HasPendingSeek
             || (this.session.FrameVersion > 0 && this.session.FrameVersion != this.publishedVersion);
         if (!active) { return -1; }
@@ -432,7 +461,7 @@ public class VideoPlayer : Control, IDisposable {
         else { c.DrawText(tx, ty, text, fg, fs); }
     }
 
-    private void BlitVideo(Canvas c, int vw, int vh, out int vx, out int vy, out int vwOut, out int vhOut) {
+    private void BlitVideo(Canvas c, int vw, int vh, int radiusPx, out int vx, out int vy, out int vwOut, out int vhOut) {
         c.PushClip(this.bx, this.by, this.bw, this.bh);
         int dx = this.bx;
         int dy = this.by;
@@ -466,18 +495,18 @@ public class VideoPlayer : Control, IDisposable {
                 ulong gpuSerial = epochPrefix | ((ulong)ver & 0xFFFFFFFFFFUL);
                 bool drew;
                 if (yuv.Format == YuvFrameBuffer.FormatNv12) {
-                    drew = c.BlitNv12(
+                    drew = c.BlitNv12Rounded(
                         yuv.YPtr, yuv.YStride, yuv.UPtr, yuv.UStride,
                         yuv.Width, yuv.Height, yuv.ColorSpace,
                         this.streamId, gpuSerial,
-                        dx, dy, dw, dh, 0, 0, 0, 0
+                        dx, dy, dw, dh, 0, 0, 0, 0, radiusPx
                     );
                 } else {
-                    drew = c.BlitYuv420(
+                    drew = c.BlitYuv420Rounded(
                         yuv.YPtr, yuv.YStride, yuv.UPtr, yuv.UStride, yuv.VPtr, yuv.VStride,
                         yuv.Width, yuv.Height, yuv.ColorSpace,
                         this.streamId, gpuSerial,
-                        dx, dy, dw, dh, 0, 0, 0, 0
+                        dx, dy, dw, dh, 0, 0, 0, 0, radiusPx
                     );
                 }
                 if (drew) { blittedVer = ver; }
@@ -625,6 +654,9 @@ public class VideoPlayer : Control, IDisposable {
             this.extraWatermarks = null;
         }
         this.ReleaseTextures();
+        if (this.streamId != 0UL) {
+            Canvas.EvictYuvStream(this.streamId);
+        }
         if (this.session != null) {
             this.session.OnFrameReady = null;
             this.session.Dispose();
