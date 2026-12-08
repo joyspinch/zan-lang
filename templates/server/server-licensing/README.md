@@ -69,7 +69,8 @@ src/Feature/LicenseFlow.zan       授权核心域：激活/登录/心跳/登出/
 src/Model/Lic/                    lic_* 五张表实体
 src/Framework/LicenseSeed.zan     授权域种子（示例产品、演示码；建表与
                                   sys 域种子由 Zan.Mvc 包 Schema 负责）
-views/Admin/Lic/                  管理界面视图
+views/                            公开前台与账号 SSR 视图（管理后台统一由 AdminUI SPA /ui/ 承载；
+                                  运行前用 scripts/sync_admin_ui.ps1 同步 wwwroot/ui 或设 ZAN_SPA_DIR）
 ```
 
 内置角色：`admin`（全部）与 `operator`（授权运营，只见 /admin/lic/*，

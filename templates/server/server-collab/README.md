@@ -61,9 +61,11 @@ wwwroot/                the ONLY web-reachable directory, served at /static
 
 `views/` and `wwwroot/` sit next to `src/`, not inside it, because both are read
 at run time: a release is a copy of the executable plus `config/`, `views/` and
-`wwwroot/` — `src/` is a build input and never ships. The view keys derive from
-the directory path (`View.LoadRec`), so `views/Admin/Oa/Docs.Index.html` is
-`Admin.Oa.Docs.Index`, matching the controller namespaces.
+`wwwroot/` — `src/` is a build input and never ships. Public/account SSR pages
+live in `views/`; the entire `/admin/*` management console is served by the
+unified `frontend/admin-ui` SPA mounted at `/ui` (sync into `wwwroot/ui` with
+`pwsh -File scripts/sync_admin_ui.ps1 -Target templates/server/server-collab`
+or point `ZAN_SPA_DIR` to `frontend/admin-ui/dist`).
 
 ## Attribute-driven routes
 

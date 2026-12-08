@@ -1425,7 +1425,7 @@ onBeforeUnmount(() => {
         v-for="(card, idx) in summaryCards"
         :key="idx"
         class="summary-kpi-card"
-        :style="{ '--kpi-accent': ['#6366f1', '#0ea5e9', '#8b5cf6', '#10b981'][idx % 4] }"
+        :style="{ '--kpi-accent': ['rgb(var(--primary-color))', '#0ea5e9', '#7c3aed', '#16a34a'][idx % 4] }"
       >
         <div class="summary-kpi-label">{{ card.label }}</div>
         <div class="summary-kpi-value tabular-nums">

@@ -158,8 +158,8 @@ export function buildOverviewKpis(
       subText: sseConnected ? 'SSE 实时流采集' : '当前实例总吞吐',
       badgeText: '流量',
       icon: 'mdi:chart-areaspline',
-      gradient: 'linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%)',
-      accent: '#6366f1'
+      gradient: 'linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%)',
+      accent: '#2563eb'
     },
     {
       key: 'errors',
@@ -208,8 +208,8 @@ export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] 
       subText: '当日累计处理请求数',
       badgeText: '吞吐',
       icon: 'mdi:chart-areaspline',
-      gradient: 'linear-gradient(135deg, #4f46e5 0%, #6366f1 100%)',
-      accent: '#6366f1'
+      gradient: 'linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%)',
+      accent: '#2563eb'
     },
     {
       key: 'today_errors',
@@ -256,8 +256,8 @@ export function buildHistoryKpis(historyData: Record<string, any>): KpiCardItem[
       value: String(historyData.window || '24 小时'),
       subText: '当前聚合时间范围',
       icon: 'mdi:calendar-clock',
-      gradient: 'linear-gradient(135deg, #6366f1 0%, #818cf8 100%)',
-      accent: '#6366f1'
+      gradient: 'linear-gradient(135deg, #2563eb 0%, #3b82f6 100%)',
+      accent: '#2563eb'
     },
     {
       key: 'calls',

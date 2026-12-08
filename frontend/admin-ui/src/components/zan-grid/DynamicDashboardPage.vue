@@ -219,12 +219,12 @@ const monitorKpis = computed(() => buildMonitorKpis(todayData.value));
 const historyKpis = computed(() => buildHistoryKpis(historyData.value));
 
 const QUICK_LINK_PALETTE = [
-  { color: '#6366f1', bg: 'rgba(99,102,241,0.1)' },
-  { color: '#8b5cf6', bg: 'rgba(139,92,246,0.1)' },
-  { color: '#0ea5e9', bg: 'rgba(14,165,233,0.1)' },
-  { color: '#10b981', bg: 'rgba(16,185,129,0.1)' },
-  { color: '#f59e0b', bg: 'rgba(245,158,11,0.1)' },
-  { color: '#ec4899', bg: 'rgba(236,72,153,0.1)' }
+  { color: 'rgb(var(--primary-color))', bg: 'rgba(var(--primary-color), 0.1)' },
+  { color: '#0284c7', bg: 'rgba(2, 132, 199, 0.1)' },
+  { color: '#16a34a', bg: 'rgba(22, 163, 74, 0.1)' },
+  { color: '#d97706', bg: 'rgba(217, 119, 6, 0.1)' },
+  { color: '#7c3aed', bg: 'rgba(124, 58, 237, 0.1)' },
+  { color: '#e11d48', bg: 'rgba(225, 29, 72, 0.1)' }
 ];
 
 const monitorUrl = computed(() => String(props.conf?.monitorUrl || '').trim());
@@ -919,7 +919,7 @@ onBeforeUnmount(() => {
           <NCard v-if="showServerMetrics" size="small" class="panel-card lg:col-span-8" :bordered="false">
             <template #header>
               <div class="flex items-center gap-2">
-                <span class="panel-accent-dot" style="background: #6366f1" />
+                <span class="panel-accent-dot" style="background: rgb(var(--primary-color))" />
                 <span class="font-semibold">实时请求吞吐与延迟趋势</span>
               </div>
             </template>

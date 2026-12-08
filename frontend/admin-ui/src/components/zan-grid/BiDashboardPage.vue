@@ -422,7 +422,7 @@ onBeforeUnmount(() => {
             class="bi-kpi-card"
             :class="{ 'cursor-pointer hover:border-primary': Boolean(card.route) }"
             :style="{
-              '--kpi-accent': ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'][idx % 6],
+              '--kpi-accent': ['rgb(var(--primary-color))', '#0ea5e9', '#16a34a', '#d97706', '#7c3aed', '#e11d48'][idx % 6],
               backgroundColor: themeVars.cardColor,
               borderColor: themeVars.borderColor
             }"
@@ -541,6 +541,6 @@ onBeforeUnmount(() => {
   top: 0;
   bottom: 0;
   width: 3px;
-  background: var(--kpi-accent, #6366f1);
+  background: var(--kpi-accent, rgb(var(--primary-color)));
 }
 </style>

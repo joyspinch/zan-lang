@@ -45,7 +45,6 @@ export default defineConfig(configEnv => {
       BUILD_TIME: JSON.stringify(buildTime)
     },
     server: {
-      allowedHosts: ['jdtool.frp.wolahuo.com'],
       host: '0.0.0.0',
       port: 9527,
       open: true,

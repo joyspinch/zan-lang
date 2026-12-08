@@ -25,22 +25,25 @@ The template holds config, the `[mqtt]` config shim, controllers and views.
 ## Layout
 
 ```
-config/app.json                         server/mqtt/webhook/auth/database settings
-views/Admin/IotAdminController.*.html   Zan.Mvc 企业级后台视图 (Index, Clients, Retained, Webhooks, Console)
+config/app.json                         server/mqtt/webhook/auth/database settings（含 spaDir: wwwroot/ui）
 src/main.zan                            Worker("mqtt") + Worker("http"), MqttWebhook 注入
 src/Framework/MqttCfg.zan               配置加载器 (包含 [mqtt] 与 [webhook] 节)
 src/Framework/MqttWebhook.zan           非阻塞异步 Webhook 数据转发与审计引擎
-src/controller/Admin/IotAdminController.zan  Zan.Mvc 后台管理控制器 (带侧边栏与权限)
+src/controller/HomeController.zan       根入口重定向至 /admin/iot（由统一 AdminUI SPA 承载）
+src/controller/Admin/IotAdminController.zan  Zan.Mvc AdminUI SPA 协议后台控制器 (带侧边栏与权限)
 src/controller/IotController.zan        REST API (clients, kick, retained, webhook, publish)
 ```
 
 ## Build & run
 
 ```
-# 1. 编译全部源码
+# 1. 同步统一 AdminUI SPA 壳到 wwwroot/ui（或在启动前设置 ZAN_SPA_DIR 指向 frontend/admin-ui/dist）
+pwsh -File scripts/sync_admin_ui.ps1 -Target templates/server/server-iot
+
+# 2. 编译全部源码
 zan-mvc zanc app src --auto-stdlib -o app.exe
 
-# 2. 启动服务 — MQTT 监听 :1883，管理后台监听 http://127.0.0.1:8080
+# 3. 启动服务 — MQTT 监听 :1883，管理后台监听 http://127.0.0.1:8080
 app.exe
 ```
 

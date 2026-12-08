@@ -299,75 +299,22 @@ int changed = await this.SysUser.ResetPassword(id, hash, now);
 复用原租约，避免另借连接造成池等待或跨连接丢失事务；预借租约则把吞吐
 锁死在「池大小 / 整个请求耗时」。）
 
-## 视觉与交互规范（设计系统）
+## 视觉与交互规范（双轨 UI 架构）
 
-后台的样子不再由"每个页面各自调 CSS"决定，而是四层结构：
+`Zan.Mvc` 已经将**管理后台**与**公开前台**收口为双轨架构，避免每个服务端模板维护平行后台样式副本：
 
-| 层 | 文件 | 约束 |
+| 轨道 | 承载方式 | 静态资产真源 |
 |---|---|---|
-| 令牌 | `wwwroot/css/tokens.css` | 颜色/字号/间距/圆角/阴影/动效的**唯一真源** |
-| 组件 | `wwwroot/css/admin.css` | 只写选择器，值一律 `var(--*)` |
-| 页面配方 | 列表 / 表单 / 详情 / 看板 / 设置 / 异常 | 新页面选配方填槽位，不重新设计 |
-| 样板页 | `wwwroot/design/kit.html`（`/static/design/kit.html`） | 增组件先加到这里，加不进来 = 不规范 |
+| 管理后台（`/admin/*` → `/ui/*`） | 统一 SPA 壳 `frontend/admin-ui`（Vue 3 + Naive UI + ZanGrid），通过 `/api/shell/*` 与各控制器 `PUT .../conf` 驱动 | `frontend/admin-ui`（执行 `pwsh -File scripts/sync_admin_ui.ps1 -Target <proj>` 同步至 `wwwroot/ui`，或运行期设 `ZAN_SPA_DIR`） |
+| 公开前台（`/`、`/login`、`/register`、`/forgot` 等 SSR 页） | 轻量服务端渲染视图（`views/` + `views/Account/`） | `wwwroot/css/tokens.css`（唯一令牌真源）+ `wwwroot/css/app.css` + `wwwroot/js/theme.js` |
 
-硬约束（改样式前先读）：
+公开前台 CSS 硬约束（改样式前先读）：
 
 - **字号只准 8 档** `--fs-xs/sm/md/lg/xl/2xl/3xl/4xl`（12/13/14/15/18/22/28/34），
-  **字重只准 400/500/600**——480/550/650 在中文字体上会被合成，渲染发灰；
-- **间距只准 4 的倍数**（`--space-1..12`）；圆角只准 2/3/4 + 胶囊；
-  阴影只有两层 + 浮层；动效时长只准 100/200/300ms（`--dur-*`）；
-- **颜色只准令牌**：组件规则里出现裸 `#hex` 即缺陷（令牌文件顶部的 primitive 除外）；
-- **品牌只隔离在 3 个变量里**（`--brand`、`--font-sans`、logo），换客户品牌改 3 行。
-
-暗色不是另做一套皮肤：`tokens.css` 里 `[data-theme="dark"]` 只覆盖 semantic 变量，
-组件规则零改动。`js/theme.js` 在首帧前落 `data-theme`（显式选择 > 系统偏好，
-存 localStorage），顶栏的 `[data-theme-toggle]` 一键切换；独立文件而非内联脚本，
-是为了开 CSP 时不被拦掉。登录页（`app.css` 末尾）已并入同一套语言，不再有
-"深色玻璃登录页 + 浅色后台"两套皮肤。
-
-为什么这么做：此前 2000 行 admin.css 里有 14 档字号、6 档字重、5 档圆角、两个
-品牌蓝，同一个语义（卡片内衬、表头、按钮高度）在不同页面取值不同——"看着
-总觉得不齐"不是审美问题，是没有单点约束。
-
-**布局基线（页面级，写死在这几条规则里，不再逐页手摆）**：
-
-| 项 | 值 | 落点 |
-|---|---|---|
-| 内容左基线 | 侧栏右缘 + 8px（`--ui-gutter`） | 顶栏标题、首个页签、面板、卡片左缘同一条线 |
-| 卡内横向内衬 | 12px（`--ui-pad-x`） | 卡片头、卡片身、KPI、表格单元格、工具条、分页 |
-| 卡内纵向内衬 | 8px（`--ui-pad-y`） | 卡片头、卡片身、KPI、工具条、表格单元格、分页 |
-| 间距 | 8px（`--ui-gap`，横竖同值） | `.ad-panel > * + *`、`.grid`、`.dash` |
-| 行高 | 一行 40px | 14px 正文 × 1.6 + 8px 上下内衬 + 1px 线 |
-| 控件高 | 28px（舒适档 32，--ui-control-h） | 按钮、输入、选择 |
-| 列表头 | 一行 | 搜索 + 查询/重置 + 新增/批量 + 表内筛选/列/密度同排（.list-head） |
-| 列表卡 | 吃满面板高、分页贴底 | .list-card + .pager { margin-top:auto } |
-| 仪表盘 | KPI 按内容高、内容卡吃满余量 | .dash |
-| 圆角 | 5 / 8 / 12 + 胶囊 | 控件 5、卡片 8、弹窗 12 |
-
-> 间距只有一把 4pt 尺（4–48，`--space-*`），外边距/块距统一 8、卡内横向统一 12、纵向统一 8，
-> 不再出现 6/10/14/18 这类"看着差不多"的值。密度默认紧凑，
-> 顶栏 ▤ 可切到舒适档（同一组 `--ui-*` 令牌整体放大，组件规则不动）。
-**收口验收（当前状态）**：admin.css 里裸 `font-size` 0 处、非标准字重 0 处、
-裸圆角 0 处、裸过渡时长 0 处、裸间距 2 处（见例外清单）、裸色值只剩
-`var(--on-brand, #fff)` 的兜底。改完样式跑一遍：
-
-```powershell
-$c = Get-Content packages/Zan.Mvc/wwwroot/css/admin.css -Raw
-([regex]::Matches($c,'font-size:\s*[0-9.]+px')).Count        # 0
-([regex]::Matches($c,'font-weight:\s*(?!400\b|500\b|600\b)[0-9]+')).Count  # 0
-([regex]::Matches($c,'border-radius:\s*[0-9]+px')).Count      # 0
-([regex]::Matches($c,'transition:[^;]*[0-9.]+s\b')).Count     # 0
-```
-
-**允许的例外**（写进规则之前先看这里，别把功能性值当成违规）：
-
-| 例外 | 为什么 |
-|---|---|
-| 功能性透明度 `rgba()`：开关滑钮阴影、toast 深色底、抽屉投影 | 它们是"浮在内容之上的黑胶"，与主题明暗无关 |
-| 1px `inset` 阴影画 hairline（表格钉住列、页签下划线） | 引擎没有 sub-pixel border 原语；换成 border 会改变盒模型 |
-| `margin: -1px` 页签重叠、`min(12vh, 88px)` 垂直居中 | 布局技巧与视口相关值，不属于间距阶梯 |
-| `width/height` 等控件几何（图标 18px、开关 36×20） | 阶梯管留白，不管形状 |
-| `i.c-*` 图表图例色点 | 色值即 `--viz-*`/语义色，与 admin.js 画布 series（`themeVar`）同源；这里的例外只指"色点是 8px 几何" |
+  **字重只准 400/500/600**；
+- **间距只准 4 的倍数**（`--space-1..12`），**颜色只准令牌**（`tokens.css` 顶部的 primitive 除外）；
+- **品牌只隔离在 3 个变量里**（`--brand`、`--font-sans`、logo），与 `frontend/admin-ui` 默认主色 `#2563eb` 对齐；
+- 暗色通过 `tokens.css` 的 `[data-theme="dark"]` 覆写 semantic 变量，`js/theme.js` 在首帧前落 `data-theme`（显式选择 > 系统偏好，存 localStorage），独立文件避免触发 CSP 拦截。
 
 ## 配置驱动的管理屏（Modules/Crud）
 

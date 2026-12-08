@@ -26,7 +26,7 @@ const workspaceTitle = computed(() => shellStore.displayBrand || '管理控制�
             欢迎回来，{{ displayName }}
           </h2>
           <p class="m-0 mt-8px text-13.5px leading-1.6 opacity-70">
-            从左侧导航栏选择业务模块开始工作，或使用顶栏搜索快速定位页面与功能。
+            从左侧导航栏选择业务模块开始工作，或按 <kbd class="home-kbd">Ctrl+K</kbd> 快速搜索菜单与业务数据。
           </p>
         </div>
       </div>
@@ -43,5 +43,15 @@ const workspaceTitle = computed(() => shellStore.displayBrand || '管理控制�
 
 :global(.dark) .home-welcome-card {
   border-color: rgba(255, 255, 255, 0.1);
+}
+
+.home-kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: rgba(var(--base-text-color), 0.06);
+  border: 1px solid rgba(var(--base-text-color), 0.14);
 }
 </style>

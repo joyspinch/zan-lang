@@ -91,6 +91,7 @@ export interface ZanFormTab {
 
 export interface ZanFormLayout {
   labelWidth?: number;
+  labelPlacement?: 'left' | 'top';
   columns?: number;
 }
 
