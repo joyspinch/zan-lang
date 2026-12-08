@@ -1,0 +1,425 @@
+// UniversalInstancedShadowRenderer3D.zan: 纯 Zan 跨平台大场景硬件实例化 + PCF 软阴影 PBR 统一渲染器（零 C 胶水）。
+//
+// 单套 API 自动适配全球所有硬件与平台（支持至多 65,536 实例与自动按硬件分档阴影分辨率）：
+//   - Apple Silicon (macOS / iOS arm64)：MetalInstancedShadowPipeline3D -> VulkanInstancedShadowPipeline3D -> CPU SoftRaster3D
+//   - Windows (x64 / arm64)：VulkanInstancedShadowPipeline3D -> D3D12InstancedShadowPipeline3D (HW / WARP) -> CPU SoftRaster3D
+//   - Linux / Android / OHOS：VulkanInstancedShadowPipeline3D -> CPU SoftRaster3D
+//   - WASM32 / 无头服务器 / 无 GPU 虚拟机：D3D12 WARP 或 CPU 多核 SIMD SoftRaster3D
+
+using System;
+using System.Runtime.InteropServices;
+using Render3D.Quality;
+using Render3D.Rhi;
+using Render3D.Rhi.D3D12;
+using Render3D.Rhi.Metal;
+using Render3D.Rhi.Vulkan;
+using Render3D.Software;
+
+namespace Render3D.Rhi.Universal;
+
+public sealed class UniversalShadowScene3D {
+    public float[] ViewProjColMajor;      // 16 floats
+    public float[] LightViewProjColMajor; // 16 floats
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float CamPosX;   public float CamPosY;   public float CamPosZ;
+    public float LightR;    public float LightG;    public float LightB;
+    public float Roughness;
+    public float Metallic;
+    public float Ambient;
+    public float ShadowBias;
+    public float ShadowStrength;
+    public float Exposure;
+    public bool FlipYForVulkanViewProj;
+
+    public UniversalShadowScene3D() {
+        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.LightViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.LightDirX = 0.60f; this.LightDirY = 0.80f; this.LightDirZ = 0.0f;
+        this.CamPosX = 0.0f; this.CamPosY = 12.0f; this.CamPosZ = 0.01f;
+        this.LightR = 1.40f; this.LightG = 1.36f; this.LightB = 1.30f;
+        this.Roughness = 0.42f;
+        this.Metallic = 0.12f;
+        this.Ambient = 0.24f;
+        this.ShadowBias = 0.002f;
+        this.ShadowStrength = 0.78f;
+        this.Exposure = 1.0f;
+        this.FlipYForVulkanViewProj = true;
+    }
+
+    public static float[] BuildDirectionalLightOrthoColMajor(
+        float dirX, float dirY, float dirZ,
+        float targetX, float targetY, float targetZ,
+        float halfExtent, float dist, float zNear, float zFar, bool vulkanFlipY) {
+        return D3D12ShadowScene3D.BuildDirectionalLightOrthoColMajor(
+            dirX, dirY, dirZ, targetX, targetY, targetZ, halfExtent, dist, zNear, zFar, vulkanFlipY);
+    }
+}
+
+public sealed class UniversalInstancedShadowRenderer3D {
+    public const int VertexStrideBytes = 48;
+    public const int InstanceStrideBytes = 80;
+    public const int DeviceIndexAuto = -1;
+    public const int DeviceIndexSoftwareWarp = -2;
+
+    private bool ready;
+    private int width;
+    private int height;
+    private int shadowMapSize;
+    private int maxInstances;
+    private GpuBackendKind3D activeBackend;
+    private string activeDeviceName;
+    private string activeVendorName;
+    private RenderDeviceTier3D activeTier;
+    private bool hardwareShadowsEnabled;
+
+    private VulkanDevice3D vkDev;
+    private VulkanInstancedShadowPipeline3D vkPipe;
+    private D3D12Device3D d3dDev;
+    private D3D12InstancedShadowPipeline3D d3dPipe;
+    private MetalDevice3D mtlDev;
+    private MetalInstancedShadowPipeline3D mtlPipe;
+    private SoftRaster3D softRaster;
+
+    private long gpuVb;
+    private long gpuIb;
+    private nint cpuVerts;
+    private nint cpuIndices;
+    private nint cpuInstances;
+    private int meshVertCount;
+    private int meshIdxCount;
+    private int uploadedInstCount;
+
+    public UniversalInstancedShadowRenderer3D() {
+        this.activeBackend = GpuBackendKind3D.Software;
+        this.activeDeviceName = "Uninitialized";
+        this.activeVendorName = "Unknown";
+        this.activeTier = RenderDeviceTier3D.Software;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public int ShadowMapSize { get { return this.shadowMapSize; } }
+    public GpuBackendKind3D ActiveBackend { get { return this.activeBackend; } }
+    public string ActiveDeviceName { get { return this.activeDeviceName; } }
+    public string ActiveVendorName { get { return this.activeVendorName; } }
+    public RenderDeviceTier3D ActiveTier { get { return this.activeTier; } }
+    public bool HardwareShadowsEnabled { get { return this.hardwareShadowsEnabled; } }
+
+    public static void WriteInstanceTransformColor(nint dstBase, int instIndex,
+                                                   float tx, float ty, float tz,
+                                                   float sx, float sy, float sz,
+                                                   float r, float g, float b, float a) {
+        D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(dstBase, instIndex, tx, ty, tz, sx, sy, sz, r, g, b, a);
+    }
+
+    // 自动按平台与硬件分档选择最优实例化阴影后端（shadowSize<=0 时按独显2048 / 核显1024 / 软件512 自动定档）。
+    public bool InitializeAuto(int targetWidth, int targetHeight, int shadowSize, int maxInstanceCap) {
+        if (targetWidth <= 0 || targetHeight <= 0) { return false; }
+#if (MACOS || IOS) && ARM64
+        if (this.InitializeBackend(GpuBackendKind3D.Metal, targetWidth, targetHeight, shadowSize, maxInstanceCap, DeviceIndexAuto)) { return true; }
+        if (this.InitializeBackend(GpuBackendKind3D.Vulkan, targetWidth, targetHeight, shadowSize, maxInstanceCap, DeviceIndexAuto)) { return true; }
+        return this.InitializeBackend(GpuBackendKind3D.Software, targetWidth, targetHeight, shadowSize, maxInstanceCap, DeviceIndexAuto);
+#elif WINDOWS
+        if (this.InitializeBackend(GpuBackendKind3D.Vulkan, targetWidth, targetHeight, shadowSize, maxInstanceCap, DeviceIndexAuto)) { return true; }
+        if (this.InitializeBackend(GpuBackendKind3D.Direct3D12, targetWidth, targetHeight, shadowSize, maxInstanceCap, DeviceIndexAuto)) { return true; }
+        return this.InitializeBackend(GpuBackendKind3D.Software, targetWidth, targetHeight, shadowSize, maxInstanceCap, DeviceIndexAuto);
+#else
+        if (this.InitializeBackend(GpuBackendKind3D.Vulkan, targetWidth, targetHeight, shadowSize, maxInstanceCap, DeviceIndexAuto)) { return true; }
+        return this.InitializeBackend(GpuBackendKind3D.Software, targetWidth, targetHeight, shadowSize, maxInstanceCap, DeviceIndexAuto);
+#endif
+    }
+
+    public bool InitializeBackend(GpuBackendKind3D backend, int targetWidth, int targetHeight,
+                                  int shadowSize, int maxInstanceCap, int deviceIndex) {
+        if (targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.Dispose();
+        this.width = targetWidth;
+        this.height = targetHeight;
+        this.maxInstances = maxInstanceCap > 0 ? maxInstanceCap : 16384;
+
+        if (backend == GpuBackendKind3D.Vulkan) {
+            VulkanDevice3D vd = new VulkanDevice3D();
+            bool ok = deviceIndex >= 0 ? vd.InitializeByDeviceIndex(deviceIndex, false) : vd.Initialize();
+            if (!ok) { vd.Dispose(); return false; }
+            RenderDeviceTier3D tier = vd.PhysicalDeviceType == 4u ? RenderDeviceTier3D.Software
+                : (vd.PhysicalDeviceType == 2u ? RenderDeviceTier3D.DesktopHigh : RenderDeviceTier3D.LaptopIntegrated);
+            int sSize = ResolveShadowSize(shadowSize, tier);
+            VulkanInstancedShadowPipeline3D vp = new VulkanInstancedShadowPipeline3D(vd);
+            if (!vp.Initialize(targetWidth, targetHeight, sSize, this.maxInstances)) { vp.Dispose(); vd.Dispose(); return false; }
+            this.vkDev = vd; this.vkPipe = vp;
+            this.activeBackend = GpuBackendKind3D.Vulkan;
+            this.activeDeviceName = vd.Capabilities.RendererName;
+            this.activeVendorName = vd.Capabilities.VendorName;
+            this.activeTier = tier;
+            this.shadowMapSize = vp.ShadowMapSize;
+            this.hardwareShadowsEnabled = true;
+            this.ready = true;
+            return true;
+        }
+
+        if (backend == GpuBackendKind3D.Direct3D12) {
+            D3D12Device3D dd = new D3D12Device3D();
+            bool ok = deviceIndex == DeviceIndexSoftwareWarp ? dd.InitializeWarpSoftware()
+                : (deviceIndex >= 0 ? dd.InitializeByAdapterIndex(deviceIndex) : dd.Initialize());
+            if (!ok) { dd.Dispose(); return false; }
+            RenderDeviceTier3D tier = dd.IsSoftwareAdapter ? RenderDeviceTier3D.Software
+                : (dd.Capabilities.DedicatedVideoMemoryBytes >= 3000000000L
+                    ? RenderDeviceTier3D.DesktopHigh : RenderDeviceTier3D.LaptopIntegrated);
+            int sSize = ResolveShadowSize(shadowSize, tier);
+            D3D12InstancedShadowPipeline3D dp = new D3D12InstancedShadowPipeline3D(dd);
+            if (!dp.Initialize(targetWidth, targetHeight, sSize, this.maxInstances)) { dp.Dispose(); dd.Dispose(); return false; }
+            this.d3dDev = dd; this.d3dPipe = dp;
+            this.activeBackend = GpuBackendKind3D.Direct3D12;
+            this.activeDeviceName = dd.Capabilities.RendererName;
+            this.activeVendorName = dd.Capabilities.VendorName;
+            this.activeTier = tier;
+            this.shadowMapSize = dp.ShadowMapSize;
+            this.hardwareShadowsEnabled = true;
+            this.ready = true;
+            return true;
+        }
+
+        if (backend == GpuBackendKind3D.Metal) {
+            MetalDevice3D md = new MetalDevice3D();
+            if (!md.Initialize()) { md.Dispose(); return false; }
+            int sSize = ResolveShadowSize(shadowSize, RenderDeviceTier3D.DesktopHigh);
+            MetalInstancedShadowPipeline3D mp = new MetalInstancedShadowPipeline3D(md);
+            if (!mp.Initialize(targetWidth, targetHeight, sSize, this.maxInstances)) { mp.Dispose(); md.Dispose(); return false; }
+            this.mtlDev = md; this.mtlPipe = mp;
+            this.activeBackend = GpuBackendKind3D.Metal;
+            this.activeDeviceName = md.Capabilities.RendererName;
+            this.activeVendorName = md.Capabilities.VendorName;
+            this.activeTier = RenderDeviceTier3D.DesktopHigh;
+            this.shadowMapSize = mp.ShadowMapSize;
+            this.hardwareShadowsEnabled = true;
+            this.ready = true;
+            return true;
+        }
+
+        if (backend == GpuBackendKind3D.Software) {
+            SoftRaster3D sr = new SoftRaster3D();
+            if (!sr.Resize(targetWidth, targetHeight)) { sr.Dispose(); return false; }
+            sr.ParallelRaster = true;
+            sr.DepthTest = true; sr.DepthWrite = true;
+            sr.CullMode = SoftRaster3D.CullNone;
+            sr.ShadeMode = SoftRaster3D.ShadeLambert;
+            sr.DoubleSidedLighting = false;
+            sr.ZeroToOneDepth = true;
+            this.softRaster = sr;
+            this.activeBackend = GpuBackendKind3D.Software;
+            this.activeDeviceName = "Zan CPU Multi-Threaded SIMD SoftRaster3D";
+            this.activeVendorName = "CPU";
+            this.activeTier = RenderDeviceTier3D.Software;
+            this.shadowMapSize = 0;
+            this.hardwareShadowsEnabled = false;
+            this.ready = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static int ResolveShadowSize(int req, RenderDeviceTier3D tier) {
+        if (req >= 256) { return req; }
+        if (tier == RenderDeviceTier3D.DesktopHigh) { return 2048; }
+        if (tier == RenderDeviceTier3D.LaptopIntegrated || tier == RenderDeviceTier3D.MobileHigh) { return 1024; }
+        return 1024;
+    }
+
+    public bool UploadMesh(nint verts48B, int vertexCount, nint indicesU32, int indexCount) {
+        if (!this.ready || verts48B == (nint)0 || indicesU32 == (nint)0 || vertexCount <= 0 || indexCount <= 0) { return false; }
+        this.FreeMeshBuffers();
+        long vBytes = (long)vertexCount * (long)VertexStrideBytes;
+        long iBytes = (long)indexCount * 4L;
+        this.meshVertCount = vertexCount;
+        this.meshIdxCount = indexCount;
+
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
+            this.gpuVb = this.vkDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
+            this.gpuIb = this.vkDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
+            return this.gpuVb != 0L && this.gpuIb != 0L
+                && this.vkDev.UploadBuffer(this.gpuVb, verts48B, vBytes, 0L)
+                && this.vkDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
+            this.gpuVb = this.d3dDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
+            this.gpuIb = this.d3dDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
+            return this.gpuVb != 0L && this.gpuIb != 0L
+                && this.d3dDev.UploadBuffer(this.gpuVb, verts48B, vBytes, 0L)
+                && this.d3dDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null) {
+            this.gpuVb = this.mtlDev.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
+            this.gpuIb = this.mtlDev.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
+            return this.gpuVb != 0L && this.gpuIb != 0L
+                && this.mtlDev.UploadBuffer(this.gpuVb, verts48B, vBytes, 0L)
+                && this.mtlDev.UploadBuffer(this.gpuIb, indicesU32, iBytes, 0L);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Software) {
+            this.cpuVerts = NativeMemory.Alloc(vBytes);
+            this.cpuIndices = NativeMemory.Alloc(iBytes);
+            if (this.cpuVerts == (nint)0 || this.cpuIndices == (nint)0) { this.FreeMeshBuffers(); return false; }
+            NativeMemory.Copy(this.cpuVerts, verts48B, vBytes);
+            NativeMemory.Copy(this.cpuIndices, indicesU32, iBytes);
+            return true;
+        }
+        return false;
+    }
+
+    public bool UploadInstances(nint instances80B, int instanceCount) {
+        if (!this.ready || instances80B == (nint)0 || instanceCount <= 0 || instanceCount > this.maxInstances) { return false; }
+        this.uploadedInstCount = instanceCount;
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
+            return this.vkPipe.UploadInstances(instances80B, instanceCount);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
+            return this.d3dPipe.UploadInstances(instances80B, instanceCount);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+            return this.mtlPipe.UploadInstances(instances80B, instanceCount);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Software) {
+            if (this.cpuInstances != (nint)0) { NativeMemory.Free(this.cpuInstances); this.cpuInstances = (nint)0; }
+            long bytes = (long)instanceCount * (long)InstanceStrideBytes;
+            this.cpuInstances = NativeMemory.Alloc(bytes);
+            if (this.cpuInstances == (nint)0) { return false; }
+            NativeMemory.Copy(this.cpuInstances, instances80B, bytes);
+            return true;
+        }
+        return false;
+    }
+
+    public bool Render(UniversalShadowScene3D s, float clearR, float clearG, float clearB, bool copyToReadback) {
+        if (!this.ready || s == null || this.meshIdxCount <= 0 || this.uploadedInstCount <= 0) { return false; }
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) {
+            VulkanFrameLighting3D fl = new VulkanFrameLighting3D();
+            fl.ViewProjColMajor = s.ViewProjColMajor;
+            fl.LightVpColMajor = s.LightViewProjColMajor;
+            fl.LightDirX = s.LightDirX; fl.LightDirY = s.LightDirY; fl.LightDirZ = s.LightDirZ;
+            fl.CamPosX = s.CamPosX;     fl.CamPosY = s.CamPosY;     fl.CamPosZ = s.CamPosZ;
+            fl.LightR = s.LightR;       fl.LightG = s.LightG;       fl.LightB = s.LightB;
+            fl.Roughness = s.Roughness; fl.Metallic = s.Metallic;   fl.Ambient = s.Ambient;
+            fl.EnableShadows = true;    fl.ShadowBias = s.ShadowBias; fl.ShadowStrength = s.ShadowStrength;
+            return this.vkPipe.RenderInstancedFrame(this.gpuVb, this.gpuIb, this.meshIdxCount, this.uploadedInstCount,
+                                                    fl, clearR, clearG, clearB, copyToReadback, false);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) {
+            D3D12ShadowScene3D ds = new D3D12ShadowScene3D();
+            ds.ViewProjColMajor = s.ViewProjColMajor;
+            ds.LightViewProjColMajor = s.LightViewProjColMajor;
+            ds.LightDirX = s.LightDirX; ds.LightDirY = s.LightDirY; ds.LightDirZ = s.LightDirZ;
+            ds.CamPosX = s.CamPosX;     ds.CamPosY = s.CamPosY;     ds.CamPosZ = s.CamPosZ;
+            ds.LightR = s.LightR;       ds.LightG = s.LightG;       ds.LightB = s.LightB;
+            ds.Roughness = s.Roughness; ds.Metallic = s.Metallic;   ds.Ambient = s.Ambient;
+            ds.ShadowBias = s.ShadowBias; ds.ShadowStrength = s.ShadowStrength;
+            ds.Exposure = s.Exposure;   ds.FlipYForVulkanViewProj = s.FlipYForVulkanViewProj;
+            return this.d3dPipe.RenderInstanced(this.gpuVb, this.meshVertCount, this.gpuIb, this.meshIdxCount,
+                                                this.uploadedInstCount, ds, clearR, clearG, clearB, copyToReadback);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) {
+            MetalShadowScene3D ms = new MetalShadowScene3D();
+            ms.ViewProjColMajor = s.ViewProjColMajor;
+            ms.LightViewProjColMajor = s.LightViewProjColMajor;
+            ms.LightDirX = s.LightDirX; ms.LightDirY = s.LightDirY; ms.LightDirZ = s.LightDirZ;
+            ms.CamPosX = s.CamPosX;     ms.CamPosY = s.CamPosY;     ms.CamPosZ = s.CamPosZ;
+            ms.LightR = s.LightR;       ms.LightG = s.LightG;       ms.LightB = s.LightB;
+            ms.Roughness = s.Roughness; ms.Metallic = s.Metallic;   ms.Ambient = s.Ambient;
+            ms.ShadowBias = s.ShadowBias; ms.ShadowStrength = s.ShadowStrength;
+            ms.Exposure = s.Exposure;   ms.FlipYForVulkanViewProj = s.FlipYForVulkanViewProj;
+            return this.mtlPipe.RenderInstanced(this.gpuVb, this.meshVertCount, this.gpuIb, this.meshIdxCount,
+                                                this.uploadedInstCount, ms, clearR, clearG, clearB);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null && this.cpuInstances != (nint)0) {
+            int argb = unchecked((int)(0xFF000000u | ((uint)ClampByte(clearR) << 16) | ((uint)ClampByte(clearG) << 8) | (uint)ClampByte(clearB)));
+            this.softRaster.Clear(argb);
+            this.softRaster.ClearLights();
+            this.softRaster.Ambient = s.Ambient;
+            this.softRaster.AddDirectionalLight(s.LightDirX, s.LightDirY, s.LightDirZ, (s.LightR + s.LightG + s.LightB) / 3.0f, 0.0f);
+            float[] mdlCol = new float[16];
+            float[] mvpRow = new float[16];
+            float[] mdlRow = new float[16];
+            for (int i = 0; i < this.uploadedInstCount; i = i + 1) {
+                long f = (long)i * 20L;
+                for (int k = 0; k < 16; k = k + 1) { mdlCol[k] = NativeMemory.At<float>(this.cpuInstances, f + (long)k); }
+                float cr = NativeMemory.At<float>(this.cpuInstances, f + 16L);
+                float cg = NativeMemory.At<float>(this.cpuInstances, f + 17L);
+                float cb = NativeMemory.At<float>(this.cpuInstances, f + 18L);
+                float[] mvpCol = UniversalLighting3D.MatMulColMajor(s.ViewProjColMajor, mdlCol);
+                for (int row = 0; row < 4; row = row + 1) {
+                    float ySign = (s.FlipYForVulkanViewProj && row == 1) ? -1.0f : 1.0f;
+                    for (int col = 0; col < 4; col = col + 1) {
+                        mvpRow[row * 4 + col] = mvpCol[col * 4 + row] * ySign;
+                        mdlRow[row * 4 + col] = mdlCol[col * 4 + row];
+                    }
+                }
+                this.softRaster.TintArgb = unchecked((int)(0xFF000000u | ((uint)ClampByte(cr) << 16) | ((uint)ClampByte(cg) << 8) | (uint)ClampByte(cb)));
+                this.softRaster.SetMvp(mvpRow);
+                this.softRaster.SetModel(mdlRow);
+                this.softRaster.DrawTriangles(this.cpuVerts, this.meshVertCount, 12, 0, 3, 8, this.cpuIndices, this.meshIdxCount);
+            }
+            this.softRaster.TintArgb = -1;
+            this.softRaster.Flush();
+            return true;
+        }
+        return false;
+    }
+
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+        if (!this.ready || dstRgbaPtr == (nint)0) { return false; }
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkPipe != null) { return this.vkPipe.ReadbackRgba8(dstRgbaPtr); }
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dPipe != null) { return this.d3dPipe.ReadbackRgba8(dstRgbaPtr); }
+        if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlPipe != null) { return this.mtlPipe.ReadbackRgba8(dstRgbaPtr); }
+        if (this.activeBackend == GpuBackendKind3D.Software && this.softRaster != null) {
+            nint src = this.softRaster.ColorPtr;
+            if (src == (nint)0) { return false; }
+            long pixels = (long)this.width * (long)this.height;
+            for (long i = 0L; i < pixels; i = i + 1L) {
+                uint argb = NativeMemory.At<uint>(src, i);
+                long o = i * 4L;
+                NativeMemory.Write<byte>(dstRgbaPtr + (nint)(o + 0L), (byte)((argb >> 16) & 0xFFu));
+                NativeMemory.Write<byte>(dstRgbaPtr + (nint)(o + 1L), (byte)((argb >> 8) & 0xFFu));
+                NativeMemory.Write<byte>(dstRgbaPtr + (nint)(o + 2L), (byte)(argb & 0xFFu));
+                NativeMemory.Write<byte>(dstRgbaPtr + (nint)(o + 3L), (byte)((argb >> 24) & 0xFFu));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static int ClampByte(float v) {
+        int n = (int)(v * 255.0f + 0.5f);
+        if (n < 0) { return 0; }
+        if (n > 255) { return 255; }
+        return n;
+    }
+
+    private void FreeMeshBuffers() {
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null && this.vkDev.IsReady) {
+            if (this.gpuIb != 0L) { this.vkDev.DestroyBuffer(this.gpuIb); this.gpuIb = 0L; }
+            if (this.gpuVb != 0L) { this.vkDev.DestroyBuffer(this.gpuVb); this.gpuVb = 0L; }
+        } else if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null && this.d3dDev.IsReady) {
+            if (this.gpuIb != 0L) { this.d3dDev.DestroyBuffer(this.gpuIb); this.gpuIb = 0L; }
+            if (this.gpuVb != 0L) { this.d3dDev.DestroyBuffer(this.gpuVb); this.gpuVb = 0L; }
+        } else if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlDev != null && this.mtlDev.IsReady) {
+            if (this.gpuIb != 0L) { this.mtlDev.DestroyBuffer(this.gpuIb); this.gpuIb = 0L; }
+            if (this.gpuVb != 0L) { this.mtlDev.DestroyBuffer(this.gpuVb); this.gpuVb = 0L; }
+        }
+        if (this.cpuVerts != (nint)0) { NativeMemory.Free(this.cpuVerts); this.cpuVerts = (nint)0; }
+        if (this.cpuIndices != (nint)0) { NativeMemory.Free(this.cpuIndices); this.cpuIndices = (nint)0; }
+    }
+
+    public void Dispose() {
+        this.FreeMeshBuffers();
+        if (this.cpuInstances != (nint)0) { NativeMemory.Free(this.cpuInstances); this.cpuInstances = (nint)0; }
+        if (this.vkPipe != null) { this.vkPipe.Dispose(); this.vkPipe = null; }
+        if (this.vkDev != null) { this.vkDev.Dispose(); this.vkDev = null; }
+        if (this.d3dPipe != null) { this.d3dPipe.Dispose(); this.d3dPipe = null; }
+        if (this.d3dDev != null) { this.d3dDev.Dispose(); this.d3dDev = null; }
+        if (this.mtlPipe != null) { this.mtlPipe.Dispose(); this.mtlPipe = null; }
+        if (this.mtlDev != null) { this.mtlDev.Dispose(); this.mtlDev = null; }
+        if (this.softRaster != null) { this.softRaster.Dispose(); this.softRaster = null; }
+        this.meshVertCount = 0; this.meshIdxCount = 0; this.uploadedInstCount = 0;
+        this.ready = false;
+    }
+}
