@@ -6,10 +6,10 @@
 
 - **`Sdk.Hikvision`**：统一异常（`HikvisionException`）、RTSP 地址构造（`HikvisionRtsp`）、PTZ 命令常量（`HikvisionPtzCommand`）、时间与原生内存工具（`HikvisionUtil`）。
 - **`Sdk.Hikvision.Discovery`**：纯 Zan **SADP**（UDP 37020）局域网一键扫描海康设备（型号、IP、MAC、序列号、端口、激活状态）。
-- **`Sdk.Hikvision.Isapi`**：纯 Zan **ISAPI**（HTTP/HTTPS + 自动 RFC 2617/7616 Digest MD5/SHA-256），覆盖设备管理、抓图、PTZ、录像查询下载、门禁远程开门/人员/卡片/人脸/通行记录，以及 **`IsapiAlertSubscriber`** 长连接实时告警推送流（替代 HCNetSDK 报警布防）。
-- **`Sdk.Hikvision.Rtsp`**：纯 Zan **RTSP / RTP-over-TCP** 客户端（Digest/Basic 认证、`OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN` + RFC 6184 H.264 Single/STAP-A/FU-A 重组为 Annex-B 裸流帧）。
+- **`Sdk.Hikvision.Isapi`**：纯 Zan **ISAPI**（HTTP/HTTPS + 自动 RFC 2617/7616 Digest MD5/SHA-256），覆盖设备管理、抓图、PTZ、录像查询下载、门禁远程开门/人员/卡片/人脸 URL 与 **`multipart/form-data` 二进制直传**、通行记录、**车牌识别 ANPR (`IsapiAnprEvent`)**、**双向语音对讲**、**热成像测温**，以及 **`IsapiAlertSubscriber`** 长连接实时告警推送流（含指数退避断线重连 `ListenWithReconnectAsync`）。
+- **`Sdk.Hikvision.Rtsp`**：纯 Zan **RTSP / RTP-over-TCP** 客户端（`RtspClient.FromUrl`、Digest/Basic 认证、`OPTIONS/DESCRIBE/SETUP/PLAY/GET_PARAMETER 心跳/ReconnectAsync 重连/TEARDOWN` + RFC 6184 **H.264** 与 RFC 7798 **H.265/HEVC** 重组为 Annex-B 裸流帧）。
 - **`Sdk.Hikvision.Artemis`**：纯 Zan **综合安防管理平台 / 开放平台**（iSecure Center / Artemis HTTPS OpenAPI，AK/SK HMAC-SHA256 签名）。
-- **`Sdk.Hikvision.GigEVision`**：纯 Zan **AIA GigE Vision 工业相机协议栈**（GVCP UDP 3956 发现/控制权/寄存器与 GenICam URL 读取 + GVSP 图像流重组），直接对接海康机器人网口工业相机，无需 `MvCameraControl.dll`。
+- **`Sdk.Hikvision.GigEVision`**：纯 Zan **AIA GigE Vision 工业相机协议栈**（GVCP UDP 3956 发现/控制权/心跳保活/寄存器与 GenICam URL 读取 + GVSP 图像流重组），直接对接海康机器人网口工业相机，无需 `MvCameraControl.dll`。
 
 ## 可选原生动态库绑定（未部署库时安全降级返回 false）
 

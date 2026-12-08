@@ -1,0 +1,249 @@
+using System;
+using System.Xml;
+using System.Net.Sockets;
+using System.Net.Http;
+using System.Net.External;
+using Sdk.Hikvision;
+using Sdk.Hikvision.Isapi;
+using Sdk.Hikvision.Rtsp;
+using Sdk.Hikvision.GigEVision;
+
+class Program {
+    static int RTSP_PORT = 19611;
+    static int ALERT_PORT = 19612;
+    static int HTTP_PORT = 19613;
+    static int GVCP_PORT = 19614;
+
+    static int reconnectEvents = 0;
+    static string faceUploadCheck = "";
+
+    static void TestH265AndAnpr() {
+        // 1. H.265 SDP + RFC 7798 Single / AP / FU 重组验证
+        string sdpText = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\n"
+            + "a=fmtp:96 sprop-vps=QAEMAf//AWAAAAMAgAAAAwAAAwCWAACWAQ==; sprop-sps=QgEBAWAAAAMAgAAAAwAAAwCWAACgDw==; sprop-pps=RAHA8vA8kAA=\r\n"
+            + "a=control:trackID=1\r\n";
+        RtspSdpInfo sdp = RtspSdpInfo.Parse(sdpText);
+        Console.WriteLine("h265Sdp=" + Convert.ToString(sdp.IsH265) + "/" + Convert.ToString(sdp.VpsBase64.Length > 0)
+            + "/" + Convert.ToString(sdp.SpsBase64.Length > 0) + "/" + Convert.ToString(sdp.PpsBase64.Length > 0));
+
+        RtspH265Assembler asm = new RtspH265Assembler();
+        // Single NALU: VPS (type=32 -> b0 = 32<<1 = 64, b1 = 1)
+        byte[] vps = asm.PushRtpPayload(new byte[] { 64, 1, 12, 1, 255 });
+        // AP (type=48 -> b0 = 48<<1 = 96, b1 = 1): 2 字节长 + SPS(type=33 -> 66,1,9) + 2 字节长 + PPS(type=34 -> 68,1,8)
+        byte[] ap = asm.PushRtpPayload(new byte[] { 96, 1, 0, 3, 66, 1, 9, 0, 3, 68, 1, 8 });
+        // FU (type=49 -> b0 = 49<<1 = 98, b1 = 1): Start+IDR_W_RADL(19) => fuHdr = 128|19 = 147; End+19 => 64|19 = 83
+        byte[] fuMid = asm.PushRtpPayload(new byte[] { 98, 1, 147, 10, 20, 30 });
+        byte[] fuDone = asm.PushRtpPayload(new byte[] { 98, 1, 83, 40, 50 });
+
+        int apLen = ap != null ? ap.Length : -1;
+        Console.WriteLine("h265Nal=" + Convert.ToString(RtspH265Assembler.NalUnitType(vps))
+            + "/apLen=" + Convert.ToString(apLen)
+            + "/midNull=" + Convert.ToString(fuMid == null)
+            + "/fuType=" + Convert.ToString(RtspH265Assembler.NalUnitType(fuDone))
+            + "/key=" + Convert.ToString(RtspH265Assembler.IsKeyframe(fuDone)));
+
+        // 2. ISAPI ANPR 车牌识别事件解析验证
+        string anprXml = "<EventNotificationAlert version=\"2.0\"><ipAddress>192.168.1.88</ipAddress>"
+            + "<channelID>1</channelID><dateTime>2026-12-08T15:00:00+08:00</dateTime>"
+            + "<eventType>ANPR</eventType><ANPR><country>CHN</country><licensePlate>ZheA88888</licensePlate>"
+            + "<line>2</line><direction>forward</direction><confidenceLevel>97</confidenceLevel>"
+            + "<plateColor>blue</plateColor><vehicleType>vehicle</vehicleType></ANPR></EventNotificationAlert>";
+        IsapiAnprEvent anpr = IsapiAnprEvent.ParseXml(anprXml);
+        if (anpr != null) {
+            Console.WriteLine("anpr=" + anpr.LicensePlate + "/" + anpr.PlateColor + "/lane" + Convert.ToString(anpr.LaneNo)
+                + "/conf" + Convert.ToString(anpr.ConfidenceLevel));
+        }
+    }
+
+    static async int RunMockRtspServer(TcpListener listener) {
+        for (int conn = 1; conn <= 2; conn = conn + 1) {
+            using (TcpClient c = await listener.AcceptTcpClientAsync()) {
+                byte[] buf = new byte[4096];
+                string sid = "SESS" + Convert.ToString(conn);
+                while (true) {
+                    int n = await c.RecvBytesAsync(buf, buf.Length, 3000);
+                    if (n <= 0) { break; }
+                    string req = buf.ToStr(0, n);
+                    string cseq = "1";
+                    int csIdx = req.IndexOf("CSeq:");
+                    if (csIdx >= 0) {
+                        int eol = req.IndexOf("\r\n", csIdx);
+                        if (eol > csIdx) { cseq = req.Substring(csIdx + 5, eol - csIdx - 5).Trim(); }
+                    }
+                    if (req.StartsWith("OPTIONS ")) {
+                        await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, GET_PARAMETER, TEARDOWN\r\n\r\n");
+                    } else if (req.StartsWith("DESCRIBE ")) {
+                        string sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=control:trackID=1\r\n";
+                        await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nContent-Length: " + Convert.ToString(sdp.Length) + "\r\n\r\n" + sdp);
+                    } else if (req.StartsWith("SETUP ")) {
+                        await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nSession: " + sid + "\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+                    } else if (req.StartsWith("PLAY ")) {
+                        await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nSession: " + sid + "\r\n\r\n");
+                    } else if (req.StartsWith("GET_PARAMETER ")) {
+                        await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nSession: " + sid + "\r\n\r\n");
+                    } else if (req.StartsWith("TEARDOWN ")) {
+                        await c.SendAsync("RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\n\r\n");
+                        break;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    static async int RunMockReconnectAlertServer(TcpListener listener) {
+        for (int round = 1; round <= 2; round = round + 1) {
+            using (TcpClient c = await listener.AcceptTcpClientAsync()) {
+                byte[] b = new byte[2048];
+                int _n = await c.RecvBytesAsync(b, b.Length, 3000);
+                string body = "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n"
+                    + "--b\r\nContent-Type: application/xml\r\n\r\n"
+                    + "<EventNotificationAlert version=\"2.0\"><channelID>" + Convert.ToString(round)
+                    + "</channelID><eventType>VMD</eventType><eventState>active</eventState></EventNotificationAlert>\r\n";
+                await c.SendAsync(body);
+                await Task.Delay(20);
+                // 主动断开第 1 次连接，触发客户端指数退避重连
+            }
+        }
+        return 0;
+    }
+
+    static bool OnReconnectAlert(IsapiAlertEvent ev) {
+        reconnectEvents = reconnectEvents + 1;
+        return reconnectEvents < 2;
+    }
+
+    static async HttpResponse HandleIsapiHttp(HttpRequest req) {
+        if (req.path == "/ISAPI/Intelligent/FDLib/FaceDataRecord") {
+            bool hasMeta = req.body.IndexOf("\"FPID\":\"E009\"") >= 0;
+            bool hasImgField = req.body.IndexOf("name=\"FaceImage\"") >= 0;
+            faceUploadCheck = Convert.ToString(hasMeta) + "/" + Convert.ToString(hasImgField);
+            return HttpResponse.Json("{\"statusCode\":1,\"statusString\":\"OK\",\"subStatusCode\":\"ok\"}");
+        }
+        if (req.path == "/ISAPI/System/TwoWayAudio/channels/1/open" || req.path == "/ISAPI/System/TwoWayAudio/channels/1/close") {
+            return HttpResponse.Ok("<ResponseStatus><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>");
+        }
+        if (req.path == "/ISAPI/Thermal/channels/2/thermometry/1/rulesTemperatureInfo") {
+            return HttpResponse.Ok("<ThermometryUploadList><ThermometryUpload><maxTemperature>36.8</maxTemperature><minTemperature>24.1</minTemperature></ThermometryUpload></ThermometryUploadList>");
+        }
+        return HttpResponse.WithStatus(404, "Not Found", "");
+    }
+
+    static async int RunMockGvcpHeartbeatServer() {
+        int hbTimeout = 0;
+        int ccp = 2;
+        UdpClient sock = UdpClient.Bind("127.0.0.1", GVCP_PORT);
+        if (sock == null) { return -1; }
+        try {
+            byte[] buf = new byte[512];
+            long deadline = DateTime.GetCurrentUnixMilliseconds() + 3000L;
+            while (DateTime.GetCurrentUnixMilliseconds() < deadline) {
+                int n = sock.RecvBytesFrom(buf, buf.Length);
+                if (n < GvcpPacket.HeaderSize) { await Task.Delay(2); continue; }
+                string peerIp = UdpClient.PeerIp();
+                int peerPort = UdpClient.PeerPort();
+                int cmd = GvcpPacket.ReadUInt16BE(buf, 2);
+                int reqId = GvcpPacket.ReadUInt16BE(buf, 6);
+                if (cmd == GvcpPacket.CmdWriteReg) {
+                    int addr = GvcpPacket.ReadInt32BE(buf, 8);
+                    int val = GvcpPacket.ReadInt32BE(buf, 12);
+                    if (addr == GvcpPacket.RegHeartbeatTimeout) { hbTimeout = val; }
+                    if (addr == GvcpPacket.RegCcp) { ccp = val; }
+                    byte[] ack = new byte[12];
+                    GvcpPacket.WriteUInt16BE(ack, 0, 0);
+                    GvcpPacket.WriteUInt16BE(ack, 2, GvcpPacket.AckWriteReg);
+                    GvcpPacket.WriteUInt16BE(ack, 4, 4);
+                    GvcpPacket.WriteUInt16BE(ack, 6, reqId);
+                    GvcpPacket.WriteInt32BE(ack, 8, 1);
+                    await sock.SendBytesToAsync(ack, ack.Length, peerIp, peerPort);
+                    if (addr == GvcpPacket.RegCcp && val == 0) { break; }
+                } else if (cmd == GvcpPacket.CmdReadReg) {
+                    int addr = GvcpPacket.ReadInt32BE(buf, 8);
+                    int val = addr == GvcpPacket.RegHeartbeatTimeout ? hbTimeout : ccp;
+                    byte[] ack = new byte[12];
+                    GvcpPacket.WriteUInt16BE(ack, 0, 0);
+                    GvcpPacket.WriteUInt16BE(ack, 2, GvcpPacket.AckReadReg);
+                    GvcpPacket.WriteUInt16BE(ack, 4, 4);
+                    GvcpPacket.WriteUInt16BE(ack, 6, reqId);
+                    GvcpPacket.WriteInt32BE(ack, 8, val);
+                    await sock.SendBytesToAsync(ack, ack.Length, peerIp, peerPort);
+                }
+            }
+        } finally {
+            sock.Close();
+        }
+        return 0;
+    }
+
+    static async int Run() {
+        TestH265AndAnpr();
+        Socket.Initialize();
+
+        // 3. RTSP FromUrl + GetParameter 保活 + ReconnectAsync 重连
+        using (TcpListener rtspSrv = TcpListener.CreateAndStart("127.0.0.1", RTSP_PORT, 8)) {
+            Task.Spawn(RunMockRtspServer(rtspSrv));
+            string url = "rtsp://admin:pass123@127.0.0.1:" + Convert.ToString(RTSP_PORT) + "/Streaming/Channels/101";
+            using (RtspClient rtsp = RtspClient.FromUrl(url).Timeout(3000)) {
+                RtspSdpInfo s1 = await rtsp.OpenStreamAsync();
+                string sid1 = rtsp.SessionId;
+                bool ka = await rtsp.GetParameterAsync();
+                RtspSdpInfo s2 = await rtsp.ReconnectAsync();
+                string sid2 = rtsp.SessionId;
+                await rtsp.TeardownAsync();
+                Console.WriteLine("rtspAdv=" + s1.VideoCodec + "/" + sid1 + "/ka=" + Convert.ToString(ka) + "/" + sid2 + "/" + s2.VideoCodec);
+            }
+        }
+
+        // 4. ISAPI AlertStream 断线自动重连验证
+        using (TcpListener alertSrv = TcpListener.CreateAndStart("127.0.0.1", ALERT_PORT, 8)) {
+            Task.Spawn(RunMockReconnectAlertServer(alertSrv));
+            IsapiAlertSubscriber sub = new IsapiAlertSubscriber("127.0.0.1", ALERT_PORT, "admin", "123")
+                .Timeouts(3000, 3000);
+            int total = await sub.ListenWithReconnectAsync(OnReconnectAlert, 2, 3, 30);
+            Console.WriteLine("alertReconnect=" + Convert.ToString(total));
+        }
+
+        // 5. ISAPI 二进制人脸上传 + 双向语音对讲 + 热成像测温验证
+        HttpServer httpSrv = new HttpServer("127.0.0.1", HTTP_PORT);
+        httpSrv.OnRequest(HandleIsapiHttp);
+        Task.Spawn(httpSrv.Start());
+        await Task.Delay(40);
+        try {
+            IsapiClient isapi = new IsapiClient("127.0.0.1", HTTP_PORT, "admin", "123")
+                .UseTls(false)
+                .UseBasicAuth(true)
+                .WithCallPolicy(ExternalCallPolicy.Default().AllowLocalHttp())
+                .Timeout(3000);
+            byte[] fakeJpeg = new byte[] { 255, 216, 255, 224, 0, 16, 74, 70, 73, 70 };
+            IsapiResponse faceResp = await isapi.UploadFaceBytesAsync("E009", fakeJpeg, "1");
+            IsapiResponse openAudio = await isapi.OpenTwoWayAudioAsync(1);
+            IsapiResponse closeAudio = await isapi.CloseTwoWayAudioAsync(1);
+            XmlDocument therm = await isapi.GetThermalTemperatureAsync(2);
+            XmlNode root = therm.RootElement();
+            XmlNode up = root != null ? root.Element("ThermometryUpload") : null;
+            XmlNode maxNode = up != null ? up.Element("maxTemperature") : null;
+            string maxTemp = maxNode != null ? maxNode.InnerText().Trim() : "";
+            Console.WriteLine("isapiAdv=" + Convert.ToString(faceResp.IsSuccess) + "/" + faceUploadCheck
+                + "/audio=" + Convert.ToString(openAudio.IsSuccess && closeAudio.IsSuccess) + "/temp=" + maxTemp);
+        } finally {
+            httpSrv.Stop();
+        }
+
+        // 6. GigE Vision 心跳超时与心跳维持验证
+        Task.Spawn(RunMockGvcpHeartbeatServer());
+        await Task.Delay(30);
+        using (GigEVisionClient gige = new GigEVisionClient("127.0.0.1", GVCP_PORT).Timeout(3000)) {
+            await gige.SetHeartbeatTimeoutAsync(5000);
+            int hbVal = await gige.ReadRegisterAsync(GvcpPacket.RegHeartbeatTimeout);
+            bool hbOk = await gige.SendHeartbeatAsync();
+            await gige.ReleaseControlAsync();
+            Console.WriteLine("gigeHb=" + Convert.ToString(hbVal) + "/" + Convert.ToString(hbOk));
+        }
+
+        return 0;
+    }
+
+    static async void Main() {
+        int _rc = await Run();
+    }
+}

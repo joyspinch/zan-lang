@@ -1,0 +1,189 @@
+using System;
+using System.IO;
+using System.Text;
+
+// 生成标准 YUV4MPEG2 (.y4m) 25fps 实时动态监控演示流文件（纯 Zan 零外部依赖）。
+// 供 Zan.Gui.Media.VideoPlayer 经真实 MediaPlaybackSession 后台解码线程 25fps 流畅播放；
+// 接入真实海康设备时，VideoPlayer 可无缝切换为 rtsp://user:pass@ip:554/Streaming/Channels/101 真流地址。
+public class DemoStreamGenerator {
+    public const int FrameWidth = 320;
+    public const int FrameHeight = 180;
+    public const int FrameCount = 50; // 25fps x 2s 无缝循环
+
+    // 在系统临时目录生成 4 路不同安防主题的 25fps Y4M 视频流并返回文件路径列表。
+    public static List<string> EnsureDemoStreams() {
+        string baseTmp = Path.GetTempPath();
+        if (baseTmp == null || baseTmp.Length == 0) { baseTmp = Environment.ExeDir(); }
+        string dir = baseTmp + "/zan_hikvision_vms_streams";
+        Directory.CreateDirectoryRecursive(dir);
+        List<string> paths = new List<string>();
+        string[] kinds = new string[] { "gate", "garage", "perimeter", "server" };
+        for (int i = 0; i < 4; i = i + 1) {
+            string path = dir + "/cam_demo_v2_" + kinds[i] + ".y4m";
+            if (!File.Exists(path)) {
+                DemoStreamGenerator.WriteY4mFile(path, i);
+            }
+            paths.Add(path);
+        }
+        return paths;
+    }
+
+    private static void WriteY4mFile(string path, int variant) {
+        int w = DemoStreamGenerator.FrameWidth;
+        int h = DemoStreamGenerator.FrameHeight;
+        int cw = w / 2;
+        int ch = h / 2;
+        int ySize = w * h;
+        int uvSize = cw * ch;
+        int framePayload = ySize + uvSize * 2;
+        string header = "YUV4MPEG2 W320 H180 F25:1 Ip C420jpeg\n";
+        string frameMark = "FRAME\n";
+
+        int totalSize = header.Length + DemoStreamGenerator.FrameCount * (frameMark.Length + framePayload);
+        byte[] fileData = new byte[totalSize];
+        NativeMemory.Copy((nint)fileData, (nint)header, header.Length);
+        int cursor = header.Length;
+
+        for (int f = 0; f < DemoStreamGenerator.FrameCount; f = f + 1) {
+            NativeMemory.Copy((nint)fileData + (nint)cursor, (nint)frameMark, frameMark.Length);
+            cursor = cursor + frameMark.Length;
+            DemoStreamGenerator.RenderFrame(fileData, cursor, w, h, cw, ch, variant, f);
+            cursor = cursor + framePayload;
+        }
+        File.WriteAllBytes(path, fileData);
+    }
+
+    private static void RenderFrame(byte[] dst, int baseOff, int w, int h, int cw, int ch, int variant, int frameIdx) {
+        int yOff = baseOff;
+        int uOff = baseOff + w * h;
+        int vOff = uOff + cw * ch;
+
+        // 1. 背景色度（U/V）基调：gate=冷蓝安防, garage=青蓝地库, perimeter=红外夜视暗绿, server=冷灰机房
+        byte baseU = (byte)(variant == 0 ? 142 : (variant == 1 ? 148 : (variant == 2 ? 122 : 138)));
+        byte baseV = (byte)(variant == 0 ? 118 : (variant == 1 ? 116 : (variant == 2 ? 116 : 122)));
+        NativeMemory.Fill((nint)dst + (nint)uOff, baseU & 255, cw * ch);
+        NativeMemory.Fill((nint)dst + (nint)vOff, baseV & 255, cw * ch);
+
+        // 2. 亮度背景渐变 + 透视地面网格
+        int horizon = 78;
+        for (int y = 0; y < h; y = y + 1) {
+            int rowBase = yOff + y * w;
+            byte lum = (byte)(y < horizon ? (20 + (y * 18) / horizon) : (16 + ((y - horizon) * 20) / (h - horizon)));
+            NativeMemory.Fill((nint)dst + (nint)rowBase, lum & 255, w);
+            if (y == horizon || y == horizon + 24 || y == horizon + 54 || y == horizon + 88) {
+                for (int x = 0; x < w; x = x + 1) {
+                    dst[rowBase + x] = (byte)((lum & 255) + 22);
+                }
+            }
+        }
+
+        // 地面透视斜线
+        for (int g = -3; g <= 3; g = g + 1) {
+            int topX = 160 + g * 24;
+            int botX = 160 + g * 68;
+            for (int y = horizon; y < h; y = y + 1) {
+                int x = topX + ((botX - topX) * (y - horizon)) / (h - horizon);
+                if (x >= 0 && x < w) {
+                    dst[yOff + y * w + x] = 66;
+                }
+            }
+        }
+
+        // 3. 动态运动目标（25fps 平滑移动）与 AI 跟踪框 + 场景特征
+        int phase = (frameIdx * 4) % 200;
+        int moveX = 36 + (phase <= 100 ? phase * 2 : (200 - phase) * 2);
+
+        if (variant == 0) {
+            // 东大门：横向道闸栏杆 + 移动车辆 + 绿色 AI 识别框
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, 24, 52, 272, 26, 48, 140, 120);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, 34, 72, 10, 26, 178, 86, 146);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, 44, 78, 150, 4, 140, 110, 210);
+            // 移动车辆与车灯
+            int cx = moveX > 220 ? 220 : moveX;
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, cx, 106, 62, 34, 88, 134, 124);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, cx + 6, 112, 12, 8, 226, 118, 132);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, cx + 44, 112, 12, 8, 226, 118, 132);
+            DemoStreamGenerator.DrawBoxYuv(dst, yOff, uOff, vOff, w, cw, cx - 4, 100, 70, 46, 190, 96, 84);
+        } else if (variant == 1) {
+            // 地库坡道：顶部荧光灯带 + 立柱 + 移动车位识别框
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, 20, 34, 22, 74, 56, 136, 124);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, 278, 34, 22, 74, 56, 136, 124);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, 74, 44, 172, 8, 196, 168, 92);
+            int cx = 64 + ((moveX - 36) * 2) / 3;
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, cx, 108, 72, 36, 76, 146, 120);
+            DemoStreamGenerator.DrawBoxYuv(dst, yOff, uOff, vOff, w, cw, cx - 4, 102, 80, 48, 195, 176, 88);
+        } else if (variant == 2) {
+            // 红外周界：斜向警戒线 + 扫频脉冲 + 移动人形目标框
+            for (int x = 16; x < w - 16; x = x + 1) {
+                int ly = 132 - (x * 24) / w;
+                DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, x, ly, 1, 2, 184, 72, 168);
+            }
+            int scanX = 16 + ((frameIdx * 6) % (w - 32));
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, scanX, 24, 2, 136, 136, 112, 118);
+            int px = 56 + ((moveX - 36) * 3) / 4;
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, px + 8, 92, 12, 12, 146, 124, 124);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, px + 4, 106, 20, 34, 122, 124, 124);
+            DemoStreamGenerator.DrawBoxYuv(dst, yOff, uOff, vOff, w, cw, px, 86, 28, 60, 198, 70, 176);
+        } else {
+            // 核心机房：5 组机柜 + 实时闪烁状态 LED + 巡检波纹
+            for (int r = 0; r < 5; r = r + 1) {
+                int rx = 36 + r * 52;
+                DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, rx, 36, 40, 96, 46, 138, 124);
+                DemoStreamGenerator.DrawBoxYuv(dst, yOff, uOff, vOff, w, cw, rx, 36, 40, 96, 86, 142, 122);
+                bool ledOn = ((frameIdx / 4 + r) % 2) == 0;
+                DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, rx + 8, 46, 6, 4,
+                    ledOn ? 210 : 70, ledOn ? 92 : 128, ledOn ? 82 : 128);
+                bool led2 = ((frameIdx / 3 + r * 2) % 3) == 0;
+                DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, rx + 18, 46, 6, 4,
+                    led2 ? 200 : 80, 172, 92);
+            }
+            int barX = 36 + ((frameIdx * 5) % 236);
+            DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, barX, 146, 24, 6, 168, 160, 98);
+        }
+
+        // 4. 录制指示灯（右上角每 12 帧呼吸闪烁）与四角取景标线
+        bool recBright = (frameIdx / 12) % 2 == 0;
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, w - 22, 12, 8, 8,
+            recBright ? 132 : 52, recBright ? 96 : 122, recBright ? 228 : 148);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, 10, 10, 14, 2, 150, 128, 128);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, 10, 10, 2, 14, 150, 128, 128);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, w - 24, h - 12, 14, 2, 150, 128, 128);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, w - 12, h - 24, 2, 14, 150, 128, 128);
+    }
+
+    private static void FillRectYuv(byte[] dst, int yOff, int uOff, int vOff, int w, int cw,
+            int rx, int ry, int rw, int rh, int yVal, int uVal, int vVal) {
+        int x0 = rx < 0 ? 0 : rx;
+        int y0 = ry < 0 ? 0 : ry;
+        int x1 = rx + rw;
+        int y1 = ry + rh;
+        if (x1 > w) { x1 = w; }
+        int h = cw == 160 ? 180 : 180;
+        if (y1 > h) { y1 = h; }
+        if (x1 <= x0 || y1 <= y0) { return; }
+
+        int span = x1 - x0;
+        for (int y = y0; y < y1; y = y + 1) {
+            NativeMemory.Fill((nint)dst + (nint)(yOff + y * w + x0), yVal, span);
+        }
+        int cx0 = x0 / 2;
+        int cy0 = y0 / 2;
+        int cx1 = (x1 + 1) / 2;
+        int cy1 = (y1 + 1) / 2;
+        int cSpan = cx1 - cx0;
+        if (cSpan > 0) {
+            for (int cy = cy0; cy < cy1; cy = cy + 1) {
+                NativeMemory.Fill((nint)dst + (nint)(uOff + cy * cw + cx0), uVal, cSpan);
+                NativeMemory.Fill((nint)dst + (nint)(vOff + cy * cw + cx0), vVal, cSpan);
+            }
+        }
+    }
+
+    private static void DrawBoxYuv(byte[] dst, int yOff, int uOff, int vOff, int w, int cw,
+            int rx, int ry, int rw, int rh, int yVal, int uVal, int vVal) {
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, rx, ry, rw, 2, yVal, uVal, vVal);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, rx, ry + rh - 2, rw, 2, yVal, uVal, vVal);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, rx, ry, 2, rh, yVal, uVal, vVal);
+        DemoStreamGenerator.FillRectYuv(dst, yOff, uOff, vOff, w, cw, rx + rw - 2, ry, 2, rh, yVal, uVal, vVal);
+    }
+}

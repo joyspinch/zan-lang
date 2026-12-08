@@ -12,6 +12,7 @@ public class GigEVisionClient : IDisposable {
     int timeoutMs;
     int nextReqId;
     UdpClient ctrlSocket;
+    bool heartbeatRunning;
 
     public GigEVisionClient(string cameraIp, int controlPort) {
         if (cameraIp == null || cameraIp.Length == 0 || !HikvisionUtil.IsSafeToken(cameraIp)) {
@@ -22,6 +23,7 @@ public class GigEVisionClient : IDisposable {
         this.timeoutMs = 3000;
         this.nextReqId = 1;
         this.ctrlSocket = null;
+        this.heartbeatRunning = false;
     }
 
     public GigEVisionClient(string cameraIp) : this(cameraIp, GvcpPacket.DefaultPort) { }
@@ -129,7 +131,45 @@ public class GigEVisionClient : IDisposable {
 
     // 释放控制权（写 CCP 0x0A00 = 0）。
     public async void ReleaseControlAsync() {
+        this.StopHeartbeatLoop();
         await this.WriteRegisterAsync(GvcpPacket.RegCcp, 0);
+    }
+
+    // 配置相机心跳超时时间（毫秒，默认海康相机通常为 3000ms；写 Bootstrap 寄存器 0x0938）。
+    public async void SetHeartbeatTimeoutAsync(int timeoutMs) {
+        int t = timeoutMs >= 500 ? timeoutMs : 3000;
+        await this.WriteRegisterAsync(GvcpPacket.RegHeartbeatTimeout, t);
+    }
+
+    // 发送单次 GVCP 心跳（读 CCP 寄存器维持控制通道活跃），返回相机是否正常响应。
+    public async bool SendHeartbeatAsync() {
+        try {
+            int _v = await this.ReadRegisterAsync(GvcpPacket.RegCcp);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // 启动后台协程周期性心跳保活（默认 1000ms 一次，防止控制权因超时被相机收回）。
+    public void StartHeartbeatLoop(int intervalMs) {
+        if (this.heartbeatRunning) { return; }
+        this.heartbeatRunning = true;
+        int step = intervalMs > 0 ? intervalMs : 1000;
+        Task.Spawn(this.HeartbeatWorkerAsync(step));
+    }
+
+    public void StopHeartbeatLoop() {
+        this.heartbeatRunning = false;
+    }
+
+    private async int HeartbeatWorkerAsync(int intervalMs) {
+        while (this.heartbeatRunning) {
+            await Task.Delay(intervalMs);
+            if (!this.heartbeatRunning) { break; }
+            bool _ok = await this.SendHeartbeatAsync();
+        }
+        return 0;
     }
 
     // 配置相机流通道 0 的目标主机 IP、UDP 端口与单包大小（例如 1500 或巨帧 8164）。
@@ -165,6 +205,7 @@ public class GigEVisionClient : IDisposable {
     }
 
     public void Close() {
+        this.StopHeartbeatLoop();
         if (this.ctrlSocket != null) {
             this.ctrlSocket.Close();
             this.ctrlSocket = null;

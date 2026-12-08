@@ -21,6 +21,8 @@ public class HikvisionVms {
     JsonValue model;
 
     List<CameraChannel> channels = new List<CameraChannel>();
+    List<VideoPlayer> cellPlayers = new List<VideoPlayer>();
+    List<string> cellPlayerSrcs = new List<string>();
     List<string> alarms = new List<string>();
     int splitCols = 2;       // 1 / 2 / 3 / 4 -> 对应 1 / 4 / 9 / 16 画面
     int pageIndex = 0;
@@ -53,9 +55,10 @@ public class HikvisionVms {
         this.model = JsonValue.NewObject();
         this.InitModelDefaults();
         this.InitDemoChannels();
+        this.InitCellPlayers();
         this.InitBinder();
 
-        this.PushAlarm("系统", "监控中心已就绪（Zero-DLL ISAPI / SADP / RTSP）");
+        this.PushAlarm("系统", "监控中心已就绪（Zero-DLL ISAPI / SADP / RTSP / 25fps 视频解码）");
         this.PushAlarm("CH01", "车辆入场抓拍 · 车牌识别已激活");
         this.PushAlarm("CH03", "北周界越界侦测布防中");
 
@@ -64,7 +67,24 @@ public class HikvisionVms {
         this.ApplySplitLayout();
         this.RenderVisibleCells();
         this.SyncDetailPanel();
-        this.SyncStatusBar("就绪 · 演示模式（填入真机 IP 点「连接真机」可接入实时画面）");
+        this.SyncStatusBar("正在准备 25fps 实时解码视频流（填入真机 RTSP/IP 可实时拉流）...");
+
+        // 后台异步准备 25fps Y4M 实时演示视频流并接入 VideoPlayer，UI 线程零阻塞
+        CameraBackend.StartPrepareDemoStreams(this.app, (List<string> paths) => {
+            if (paths == null || paths.Count == 0) { return; }
+            for (int i = 0; i < this.channels.Count; i = i + 1) {
+                CameraChannel ch = this.channels[i];
+                if (!ch.Online) { continue; }
+                ch.ActiveStreamSource = paths[i % paths.Count];
+                ch.UseVideoStream = true;
+                ch.VideoCodec = "YUV420";
+            }
+            this.RenderVisibleCells();
+            this.SyncDetailPanel();
+            this.SyncStatusBar("25fps 实时解码视频流已启动（支持填入真机 RTSP/MP4 地址直接拉流）");
+        });
+
+        this.form.OnExit(() => { this.DisposeAllPlayers(); });
 
         this.form.Every(1000, () => {
             if (!this.autoRefresh) { return; }
@@ -99,6 +119,7 @@ public class HikvisionVms {
         this.SetModelStr("inputPort", "80");
         this.SetModelStr("inputUser", "admin");
         this.SetModelStr("inputPass", "");
+        this.SetModelStr("inputStream", "");
         this.SetModelStr("detailState", "");
         this.SetModelStr("detailName", "");
         this.SetModelStr("detailZone", "");
@@ -124,6 +145,7 @@ public class HikvisionVms {
         this.binder.Handle("OnToggleRefresh", () => { this.OnToggleRefresh(); });
         this.binder.Handle("OnOpenDoor", () => { this.OnOpenDoor(); });
         this.binder.Handle("OnConnectRealCamera", () => { this.OnConnectRealCamera(); });
+        this.binder.Handle("OnOpenStreamUrl", () => { this.OnOpenStreamUrl(); });
         this.binder.Handle("OnClearAlarms", () => { this.OnClearAlarms(); });
         this.binder.Handle("OnTriggerDemoAlarm", () => { this.OnTriggerDemoAlarm(); });
 
@@ -275,46 +297,113 @@ public class HikvisionVms {
         this.app.RequestRedraw();
     }
 
+    void InitCellPlayers() {
+        this.cellPlayers.Clear();
+        this.cellPlayerSrcs.Clear();
+        for (int i = 0; i < 16; i = i + 1) {
+            VideoPlayer vp = new VideoPlayer();
+            vp.Fit = "cover";
+            vp.AutoPlay = true;
+            vp.Loop = true;
+            vp.ShowControls = false;
+            vp.SetVolume(0.0);
+            vp.WithClass("cam-img");
+            vp.Grow();
+            vp.Visible = false;
+            Control stage = this.Ctl("CellStage" + Convert.ToString(i));
+            if (stage != null) {
+                stage.Add(vp);
+            }
+            this.cellPlayers.Add(vp);
+            this.cellPlayerSrcs.Add("");
+        }
+    }
+
+    void DisposeAllPlayers() {
+        for (int i = 0; i < this.cellPlayers.Count; i = i + 1) {
+            VideoPlayer vp = this.cellPlayers[i];
+            if (vp != null) { vp.Dispose(); }
+        }
+        this.cellPlayers.Clear();
+    }
+
+    void SyncCellMedia(int cellId, CameraChannel ch, string nowText) {
+        Image imgCtl = (Image)this.Ctl("CellImg" + Convert.ToString(cellId));
+        VideoPlayer vp = cellId < this.cellPlayers.Count ? this.cellPlayers[cellId] : null;
+        bool wantVideo = ch != null && ch.Online && ch.UseVideoStream
+            && ch.ActiveStreamSource != null && ch.ActiveStreamSource.Length > 0 && vp != null;
+
+        if (wantVideo) {
+            if (imgCtl != null) { imgCtl.Visible = false; }
+            vp.Visible = true;
+            if (this.cellPlayerSrcs[cellId] != ch.ActiveStreamSource) {
+                this.cellPlayerSrcs[cellId] = ch.ActiveStreamSource;
+                vp.Src = ch.ActiveStreamSource;
+                vp.Play();
+            }
+            if (!this.autoRefresh) { vp.Pause(); } else { vp.Play(); }
+            return;
+        }
+
+        if (vp != null) {
+            if (vp.Visible) { vp.Stop(); }
+            vp.Visible = false;
+            this.cellPlayerSrcs[cellId] = "";
+        }
+        if (imgCtl != null) {
+            imgCtl.Visible = true;
+            if (ch == null) {
+                imgCtl.SetSrc("");
+            } else if (ch.LiveIsapi && ch.LastMemKey.Length > 0) {
+                imgCtl.SetSrc(ch.LastMemKey);
+            } else {
+                imgCtl.SetSrc(CameraSceneSvg.BuildDataUri(ch, nowText, this.animTick));
+            }
+        }
+    }
+
     void RenderVisibleCells() {
         int cols = this.splitCols;
         int perPage = cols * cols;
         string nowText = DateTime.Now().ToString();
 
-        for (int r = 0; r < cols; r = r + 1) {
-            for (int c = 0; c < cols; c = c + 1) {
+        for (int r = 0; r < 4; r = r + 1) {
+            for (int c = 0; c < 4; c = c + 1) {
                 int cellId = r * 4 + c;
+                bool visible = (r < cols) && (c < cols);
+                if (!visible) {
+                    VideoPlayer hiddenVp = cellId < this.cellPlayers.Count ? this.cellPlayers[cellId] : null;
+                    if (hiddenVp != null && hiddenVp.Visible) {
+                        hiddenVp.Pause();
+                        hiddenVp.Visible = false;
+                    }
+                    continue;
+                }
                 int chIdx = this.pageIndex * perPage + (r * cols + c);
                 Label titleLbl = (Label)this.Ctl("CellTitle" + Convert.ToString(cellId));
                 Label metaLbl = (Label)this.Ctl("CellMeta" + Convert.ToString(cellId));
-                Image imgCtl = (Image)this.Ctl("CellImg" + Convert.ToString(cellId));
 
                 if (chIdx >= this.channels.Count) {
                     if (titleLbl != null) { titleLbl.Text = "空通道"; }
                     if (metaLbl != null) { metaLbl.Text = ""; }
-                    if (imgCtl != null) { imgCtl.SetSrc(""); }
+                    this.SyncCellMedia(cellId, null, nowText);
                     continue;
                 }
                 CameraChannel ch = this.channels[chIdx];
                 if (titleLbl != null) {
-                    string dot = ch.Online ? (ch.LiveIsapi ? "★ " : "● ") : "○ ";
+                    string dot = ch.Online ? (ch.UseVideoStream ? "▶ " : (ch.LiveIsapi ? "★ " : "● ")) : "○ ";
                     titleLbl.Text = dot + ch.Code + " " + ch.Name;
                 }
                 if (metaLbl != null) {
                     if (!ch.Online) {
                         metaLbl.Text = "离线";
                     } else if (cols >= 4) {
-                        metaLbl.Text = ch.Recording ? "REC · 25fps" : "25fps";
+                        metaLbl.Text = Convert.ToString(ch.Fps) + "fps";
                     } else {
-                        metaLbl.Text = ch.Resolution + " · " + Convert.ToString(ch.Fps) + "fps";
+                        metaLbl.Text = (ch.UseVideoStream ? "LIVE " : "") + ch.Resolution + " · " + Convert.ToString(ch.Fps) + "fps";
                     }
                 }
-                if (imgCtl != null) {
-                    if (ch.LiveIsapi && ch.LastMemKey.Length > 0) {
-                        imgCtl.SetSrc(ch.LastMemKey);
-                    } else {
-                        imgCtl.SetSrc(CameraSceneSvg.BuildDataUri(ch, nowText, this.animTick));
-                    }
-                }
+                this.SyncCellMedia(cellId, ch, nowText);
             }
         }
         this.app.RequestRedraw();
@@ -352,6 +441,45 @@ public class HikvisionVms {
             this.RenderVisibleCells();
             this.PushAlarm("SADP", "发现 " + Convert.ToString(found.Count) + " 台海康设备并已填入通道表");
             this.SyncStatusBar("SADP 扫描完成：发现 " + Convert.ToString(found.Count) + " 台设备");
+        });
+    }
+
+    // ---- 后台异步真机 RTSP / 视频流直连播放 ----
+
+    void OnOpenStreamUrl() {
+        string url = this.ReadInput("StreamInput", "").Trim();
+        int chIdx = this.selectedChannel;
+        CameraChannel ch = this.channels[chIdx];
+        if (url.Length == 0) {
+            url = ch.RtspUrlWithSecret();
+        }
+        if (url.Length == 0) {
+            this.SyncStatusBar("请先输入 RTSP / MP4 / Y4M 视频流地址");
+            return;
+        }
+        this.SyncStatusBar("正在后台探测并拉取视频流: " + url + " ...");
+        CameraBackend.StartProbeVideoStream(this.app, url,
+                (bool ok, string codec, int w, int h, int fps, string err) => {
+            CameraChannel target = this.channels[chIdx];
+            if (!ok) {
+                this.PushAlarm(target.Code, "拉流失败: " + err);
+                this.SyncStatusBar("拉流失败: " + err);
+                return;
+            }
+            target.Online = true;
+            target.LiveIsapi = false;
+            target.UseVideoStream = true;
+            target.ActiveStreamSource = url;
+            target.VideoCodec = codec;
+            if (w > 0 && h > 0) {
+                target.Resolution = Convert.ToString(w) + "x" + Convert.ToString(h);
+            }
+            target.Fps = fps > 0 ? fps : 25;
+            this.ApplySplitLayout();
+            this.RenderVisibleCells();
+            this.SyncDetailPanel();
+            this.PushAlarm(target.Code, "真视频流已连接：" + codec + " " + target.Resolution + " @" + Convert.ToString(target.Fps) + "fps");
+            this.SyncStatusBar("已开启实时视频流播放：" + target.Code + " (" + codec + ")");
         });
     }
 
@@ -393,13 +521,31 @@ public class HikvisionVms {
             }
             target.Online = true;
             if (jpeg != null && jpeg.Length > 0) {
+                target.UseVideoStream = false;
                 this.PublishLiveJpeg(target, jpeg);
             }
             this.ApplySplitLayout();
             this.RenderVisibleCells();
             this.SyncDetailPanel();
             this.PushAlarm(target.Code, "已接入真机 ISAPI：" + target.Model + " (" + host + ")");
-            this.SyncStatusBar("真机 ISAPI 已连接：" + target.Code + " " + target.Model);
+            this.SyncStatusBar("真机 ISAPI 已连接：" + target.Code + " " + target.Model + "（正在尝试升级 RTSP 实时流...）");
+            // 自动异步尝试升级为该真机的 25fps RTSP 主码流（若不可达则平稳保留 ISAPI 实景）
+            string rtspUrl = target.RtspUrlWithSecret();
+            if (rtspUrl.Length > 0) {
+                CameraBackend.StartProbeVideoStream(this.app, rtspUrl,
+                        (bool ok, string codec, int w, int h, int fps, string _err) => {
+                    if (!ok) { return; }
+                    target.UseVideoStream = true;
+                    target.ActiveStreamSource = rtspUrl;
+                    target.VideoCodec = codec;
+                    if (w > 0 && h > 0) { target.Resolution = Convert.ToString(w) + "x" + Convert.ToString(h); }
+                    target.Fps = fps > 0 ? fps : 25;
+                    this.RenderVisibleCells();
+                    this.SyncDetailPanel();
+                    this.PushAlarm(target.Code, "已升级为真机 RTSP 视频流：" + codec + " " + target.Resolution);
+                    this.SyncStatusBar("真机 RTSP 实时流播放中：" + target.Code);
+                });
+            }
         });
     }
 
@@ -504,7 +650,8 @@ public class HikvisionVms {
     void OnToggleRefresh() {
         this.autoRefresh = !this.autoRefresh;
         this.SetModelStr("refreshBtnText", this.autoRefresh ? "暂停刷新" : "恢复刷新");
-        this.SyncStatusBar(this.autoRefresh ? "已恢复实时画面刷新" : "已暂停画面刷新");
+        this.RenderVisibleCells();
+        this.SyncStatusBar(this.autoRefresh ? "已恢复实时视频流播放" : "已暂停视频流播放");
     }
 
     void OnTriggerDemoAlarm() {
@@ -554,6 +701,7 @@ public class HikvisionVms {
         this.WriteInput("PortInput", Convert.ToString(ch.HttpPort));
         this.WriteInput("UserInput", ch.Username);
         this.WriteInput("PassInput", ch.Password);
+        this.WriteInput("StreamInput", ch.RtspUrl());
     }
 
     void SyncDetailPanel() {
