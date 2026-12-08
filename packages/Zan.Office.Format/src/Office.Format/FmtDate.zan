@@ -1,0 +1,448 @@
+using System;
+
+namespace Office.Format;
+
+// 日期/时间节渲染（1900 日期系统，含 Excel 1900-02-29 假闰日兼容，COM 实测对齐）：
+//   serial ≤ 59  → 1900-01-01 起顺推（serial 1 = 1900-01-01，无偏移）；
+//   serial 60    → 1900-02-29（Excel 假闰日，yyyy-mm-dd 显示 1900-02-29）；
+//   serial ≥ 61  → 1900-01-01 + (serial-2) 天（serial 61 = 1900-03-01）；
+//   serial ≤ 0   → "1900-01-00"（January 0，实测）；
+//   星期 = (serial-1) mod 7，0 = Sunday（Excel 自身口径；serial 60 → Wednesday）；
+//   serial < 0 或 ≥ 2^31 → 42 个 "#"（Excel 日期上下文不可显示填充实测；上限
+//   2^31 由语料两点定标：serial 1000000 正常渲染、999999999999 → ####）。
+// 时间口径：显示按秒四舍五入——在 15 位有效数字十进制串上做半精度进位
+//   （0.500005787037037 → 43200.4999...6 → 12:00:00；二进制浮点直接 +0.5 会
+//   误进位，实测差异）；整秒进位跨日（0.99999999 → 次日 0:00:00，实测）；
+//   亚秒（s 后跟 .00 类占位）按亚秒位四舍五入（0.5000065625 → "00.57"）。
+// m 语义：前一记号是 h/hh/[h]/[hh] 或后续（可隔字面量）下一个日期字母是 s/ss
+//   → 分钟（"h:m"、"mm:ss" 均成立），否则月份。
+// elapsed [h]/[m]/[s]：绝对时长；[m]/[s] 纯时长节接受负值且带负号；含 [h] 的
+//   节小时数 ≥ 2^31 → "####"（实测 serial 1000000 → 24000000:00:00 正常）。
+// 大数时长（[s] n:1E+20 → 8640000000000000000000000）走字符串精确运算并过
+//   15 位有效数字渲染（Excel 显示管线口径，实测 1234567890123 天 →
+//   ...627000 而非精确 ...627200）。
+public class FmtDate {
+    public static readonly long DayLimit = 2147483648L;      // 2^31：日期上下文显示上限（定标）
+
+    public static string[] MonthNames() {
+        string[] m = new string[12];
+        m[0] = "Jan"; m[1] = "Feb"; m[2] = "Mar"; m[3] = "Apr";
+        m[4] = "May"; m[5] = "Jun"; m[6] = "Jul"; m[7] = "Aug";
+        m[8] = "Sep"; m[9] = "Oct"; m[10] = "Nov"; m[11] = "Dec";
+        return m;
+    }
+
+    public static string[] MonthFull() {
+        string[] m = new string[12];
+        m[0] = "January"; m[1] = "February"; m[2] = "March"; m[3] = "April";
+        m[4] = "May"; m[5] = "June"; m[6] = "July"; m[7] = "August";
+        m[8] = "September"; m[9] = "October"; m[10] = "November"; m[11] = "December";
+        return m;
+    }
+
+    public static string[] WeekNames() {
+        string[] m = new string[7];
+        m[0] = "Sunday"; m[1] = "Monday"; m[2] = "Tuesday";
+        m[3] = "Wednesday"; m[4] = "Thursday"; m[5] = "Friday"; m[6] = "Saturday";
+        return m;
+    }
+
+    public static string[] WeekShort() {
+        string[] m = new string[7];
+        m[0] = "Sun"; m[1] = "Mon"; m[2] = "Tue";
+        m[3] = "Wed"; m[4] = "Thu"; m[5] = "Fri"; m[6] = "Sat";
+        return m;
+    }
+
+    // 不可显示（负 serial / 超上限 / elapsed 小时溢出）→ 42 个 '#'。
+    public static string HashFill() {
+        return "##########################################";
+    }
+
+    // serial → 日历分量。0 ≤ days ≤ DayLimit。
+    public static void SplitSerial(long days, out int year, out int month, out int day, out int weekday) {
+        if (days <= 0) {
+            year = 1900;
+            month = 1;
+            day = (int)days;
+            weekday = (int)(((days - 1) % 7 + 7) % 7);
+            return;
+        }
+        if (days == 60) {
+            year = 1900;
+            month = 2;
+            day = 29;
+            weekday = 3;                              // (60-1) mod 7
+            return;
+        }
+        long epochDays;
+        if (days <= 59) {
+            epochDays = days - 1 - 25567;             // Unix 纪元天：1900-01-01 = -25567
+        } else {
+            epochDays = days - 2 - 25567;             // 假闰日桥接（≥61）
+        }
+        DateTime.CivilFromDays((int)epochDays, out year, out month, out day);
+        weekday = (int)(((days - 1) % 7 + 7) % 7);
+    }
+
+    // frac（FmtDec，0 ≤ v < 1）× N 的整数秒：十进制串上 half-up（与 Excel 显示
+    // 管线一致）。N = 86400 × scale（scale = 10^subDigits）。
+    public static long ExactRoundFrac(FmtDec frac, long n) {
+        if (frac.zero) { return 0; }
+        string mStr = FmtDec.MulAddString(frac.digits, n, 0);
+        int m = frac.digits.Length - frac.point;      // 十进制位数
+        if (m <= 0) {
+            return long.Parse(mStr) * (long)FmtDate.Pow10(0 - m);
+        }
+        // 补前导零到 m+1 位，整数段 = 前 len-m 位，丢弃首字符 ≥5 进位
+        string padded = mStr.Length > m ? mStr : FmtDec.PadLeftZeros(mStr, m + 1);
+        int intLen = padded.Length - m;
+        string intPart = padded.Substring(0, intLen);
+        int dropped = padded[intLen];
+        if (dropped >= 53) {
+            intPart = FmtDec.IncString(intPart);
+        }
+        return long.Parse(intPart);
+    }
+
+    // 整数字符串过 15 位有效数字（Excel 显示管线）：超 15 位时 16 位起 half-up
+    // 舍入，尾部按原位数补零（106666665706627200 → 106666665706627000，实测）。
+    public static string FifteenSig(string digits) {
+        int lead = 0;
+        while (lead < digits.Length && digits[lead] == 48) { lead = lead + 1; }
+        if (lead >= digits.Length) { return "0"; }
+        string body = digits.Substring(lead);
+        if (body.Length <= 15) { return body; }
+        int dropped = body[15];
+        string kept = body.Substring(0, 15);
+        if (dropped >= 53) {
+            kept = FmtDec.IncString(kept);
+        }
+        int totalLen = body.Length - (kept.Length - 15);
+        return kept + FmtDec.Zeros(totalLen - 15);
+    }
+
+    // 主入口。
+    public static string Render(FmtSection sec, double serial) {
+        if (serial != serial || serial > 1.7976931348623157e+308 || serial < -1.7976931348623157e+308) {
+            return "#NUM!";
+        }
+        // 纯时长节：只有 [m]/[mm]/[s]/[ss]（无 h/日期字母/AMPM）→ 数值化时长，负值合法
+        if (FmtDate.IsPureDuration(sec)) {
+            return FmtDate.RenderDuration(sec, serial);
+        }
+        if (serial < 0.0 || serial >= 2958466.0) {
+            // Excel 日期系统上限 9999-12-31 = 2958465；越界（含负）→ "####"
+            return FmtDate.HashFill();
+        }
+        // 15 位有效数字口径的 serial 拆解
+        FmtDec d = FmtDec.FromDouble(serial);
+        d.Round15();
+        string daysStr = d.IntDigits();
+        long days = long.Parse(daysStr);
+        FmtDec frac = d.FracPart();
+        // 亚秒位数：首个 s 记号后紧跟 DOT + 连续 DIG（钳制 <= 9 防止 Pow10 溢出除零）
+        int subDigits = 0;
+        for (int i = 0; i < sec.toks.Count; i = i + 1) {
+            FmtTok t = sec.toks[i];
+            if (t.kind == FmtTokKind.Dtok && t.text == "s") {
+                if (i + 1 < sec.toks.Count && sec.toks[i + 1].kind == FmtTokKind.Dot) {
+                    int j = i + 2;
+                    while (j < sec.toks.Count && FmtNumber.IsDig(sec.toks[j].kind)) { j = j + 1; }
+                    subDigits = j - (i + 2);
+                }
+                break;
+            }
+        }
+        int effSub = subDigits > 9 ? 9 : subDigits;
+        long scale = FmtDate.Pow10(effSub);
+        long secRawPre = FmtDate.ExactRoundFrac(frac, 86400 * scale);
+        int dayShift = 0;
+        long secRaw = secRawPre;
+        if (secRaw >= 86400 * scale) {
+            secRaw = secRaw - 86400 * scale;
+            dayShift = 1;
+        }
+        int dispSec = (int)(secRaw / scale);
+        int subPart = (int)(secRaw % scale);
+        int h24 = dispSec / 3600;
+        int minute = (dispSec % 3600) / 60;
+        int second = dispSec % 60;
+        // AM/PM 预扫
+        bool hasAmpm = false;
+        for (int i = 0; i < sec.toks.Count; i = i + 1) {
+            if (sec.toks[i].kind == FmtTokKind.Ampm) { hasAmpm = true; break; }
+        }
+        int hour12 = h24 % 12;
+        if (hour12 == 0) { hour12 = 12; }
+        bool isPM = h24 >= 12;
+        // 日历分量（含整秒跨日进位）
+        int year = 0;
+        int month = 0;
+        int day = 0;
+        int weekday = 0;
+        FmtDate.SplitSerial(days + dayShift, out year, out month, out day, out weekday);
+        // 发射
+        StringBuilder sb = new StringBuilder();
+        int prevTok = 0;                             // 0 无 / 1 h 类 / 2 其他 / 3 刚出 s
+        for (int i = 0; i < sec.toks.Count; i = i + 1) {
+            FmtTok t = sec.toks[i];
+            int k = t.kind;
+            if (k == FmtTokKind.Dtok) {
+                int run = t.num;
+                string letter = t.text;
+                if (letter == "y") {
+                    if (run <= 2) {
+                        sb.Append(FmtDate.Pad2(year % 100));
+                    } else {
+                        sb.Append(FmtDate.Pad4(year));
+                    }
+                    prevTok = 2;
+                    continue;
+                }
+                if (letter == "m") {
+                    bool asMinute = run <= 2 && (prevTok == 1 || FmtDate.NextLetterIsSec(sec.toks, i));
+                    if (asMinute) {
+                        sb.Append(FmtDate.PadNum(minute, run));
+                    } else if (run == 1) {
+                        sb.Append(month.ToString());
+                    } else if (run == 2) {
+                        sb.Append(FmtDate.Pad2(month));
+                    } else if (run == 3) {
+                        sb.Append(FmtDate.MonthNames()[(month - 1 + 12) % 12]);
+                    } else if (run == 4) {
+                        sb.Append(FmtDate.MonthFull()[(month - 1 + 12) % 12]);
+                    } else {
+                        sb.Append(FmtDate.MonthFull()[(month - 1 + 12) % 12].Substring(0, 1));
+                    }
+                    prevTok = 2;
+                    continue;
+                }
+                if (letter == "d") {
+                    if (run <= 1) {
+                        sb.Append(day.ToString());
+                    } else if (run == 2) {
+                        sb.Append(FmtDate.Pad2(day));
+                    } else if (run == 3) {
+                        sb.Append(FmtDate.WeekShort()[weekday]);
+                    } else {
+                        sb.Append(FmtDate.WeekNames()[weekday]);
+                    }
+                    prevTok = 2;
+                    continue;
+                }
+                if (letter == "h") {
+                    int hv = hasAmpm ? hour12 : h24;
+                    sb.Append(FmtDate.PadNum(hv, run));
+                    prevTok = 1;
+                    continue;
+                }
+                if (letter == "s") {
+                    sb.Append(FmtDate.PadNum(second, run));
+                    prevTok = 3;
+                    continue;
+                }
+                prevTok = 2;
+                continue;
+            }
+            if (k == FmtTokKind.Dot) {
+                if (prevTok == 3 && subDigits > 0) {
+                    sb.Append(".");
+                    sb.Append(FmtDec.PadLeftZeros(subPart.ToString(), effSub));
+                    if (subDigits > effSub) {
+                        sb.Append(FmtDec.Zeros(subDigits - effSub));
+                    }
+                    i = i + subDigits;               // 跳过亚秒占位
+                    prevTok = 2;
+                    continue;
+                }
+                sb.Append(".");
+                continue;
+            }
+            if (k == FmtTokKind.Ampm) {
+                string p = t.text;
+                bool upper = p.Length > 0 && p[0] >= 65 && p[0] <= 90;
+                if (p.Length == 5) {
+                    sb.Append(isPM ? (upper ? "PM" : "pm") : (upper ? "AM" : "am"));
+                } else {
+                    sb.Append(isPM ? (upper ? "P" : "p") : (upper ? "A" : "a"));
+                }
+                prevTok = 2;
+                continue;
+            }
+            if (k == FmtTokKind.Bracket) {
+                string bl = t.text.ToLower();
+                // elapsed：总秒 = days×86400 + 进位前整秒（[h] 0.99999999 → 24:00:00 实测）
+                long totalSec = days * 86400 + secRawPre / scale;
+                if (bl == "h" || bl == "hh") {
+                    long hv = totalSec / 3600;
+                    if (hv >= FmtDate.DayLimit) { return FmtDate.HashFill(); }
+                    sb.Append(bl == "hh" ? FmtDec.PadLeftZeros(hv.ToString(), 2) : hv.ToString());
+                    prevTok = 1;
+                    continue;
+                }
+                if (bl == "m" || bl == "mm") {
+                    long mv = totalSec / 60;
+                    sb.Append(bl == "mm" ? FmtDec.PadLeftZeros(mv.ToString(), 2) : mv.ToString());
+                    prevTok = 1;
+                    continue;
+                }
+                if (bl == "s" || bl == "ss") {
+                    sb.Append(bl == "ss" ? FmtDec.PadLeftZeros(totalSec.ToString(), 2) : totalSec.ToString());
+                    prevTok = 1;
+                    continue;
+                }
+                // 颜色/条件/其他括号段不渲染
+                continue;
+            }
+            if (k == FmtTokKind.Lit) { sb.Append(t.text); continue; }
+            if (k == FmtTokKind.Under) { sb.Append(" "); continue; }
+            if (k == FmtTokKind.Slash) { sb.Append("/"); continue; }
+            if (k == FmtTokKind.Comma) { sb.Append(","); continue; }
+            if (k == FmtTokKind.Percent) { sb.Append("%"); continue; }
+            if (k == FmtTokKind.Dig0 || k == FmtTokKind.DigHash || k == FmtTokKind.DigQ) {
+                sb.Append(t.text);                    // 日期节裸数字按字面透出
+                continue;
+            }
+            // Star / At / 其他 → 跳过
+        }
+        return sb.ToString();
+    }
+
+    // [m]/[mm]/[s]/[ss] 纯时长节（负值合法，输出带符号；大数走字符串精确运算）。
+    public static bool IsPureDuration(FmtSection sec) {
+        bool hasElapsed = false;
+        for (int i = 0; i < sec.toks.Count; i = i + 1) {
+            FmtTok t = sec.toks[i];
+            if (t.kind == FmtTokKind.Bracket) {
+                string bl = t.text.ToLower();
+                if (bl == "h" || bl == "hh") { return false; }
+                if (bl == "m" || bl == "mm" || bl == "s" || bl == "ss") { hasElapsed = true; }
+                continue;
+            }
+            if (t.kind == FmtTokKind.Dtok) { return false; }
+            if (t.kind == FmtTokKind.Ampm) { return false; }
+        }
+        return hasElapsed;
+    }
+
+    // 节内是否含 elapsed 括号记号（h/hh/m/mm/s/ss）→ 日期/时长渲染。
+    public static bool HasElapsed(FmtSection sec) {
+        for (int i = 0; i < sec.toks.Count; i = i + 1) {
+            if (sec.toks[i].kind != FmtTokKind.Bracket) { continue; }
+            string bl = sec.toks[i].text.ToLower();
+            if (bl == "h" || bl == "hh" || bl == "m" || bl == "mm" || bl == "s" || bl == "ss") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static string RenderDuration(FmtSection sec, double serial) {
+        bool neg = serial < 0.0;
+        double a = neg ? 0.0 - serial : serial;
+        // 检测 [s]/[ss] 后的亚秒占位（如 [s].00）
+        int subDigits = 0;
+        for (int i = 0; i < sec.toks.Count; i = i + 1) {
+            FmtTok t = sec.toks[i];
+            if (t.kind == FmtTokKind.Bracket) {
+                string bl = t.text.ToLower();
+                if (bl == "s" || bl == "ss") {
+                    if (i + 1 < sec.toks.Count && sec.toks[i + 1].kind == FmtTokKind.Dot) {
+                        int j = i + 2;
+                        while (j < sec.toks.Count && FmtNumber.IsDig(sec.toks[j].kind)) { j = j + 1; }
+                        subDigits = j - (i + 2);
+                    }
+                    break;
+                }
+            }
+        }
+        int effSub = subDigits > 9 ? 9 : subDigits;
+        long subScale = FmtDate.Pow10(effSub);
+        double totalD = 0.0;
+        long subVal = 0;
+        if (a != a || a > 1.0e300) {
+            return "#NUM!";
+        }
+        if (effSub > 0 && a * 86400.0 * (double)subScale < 9.0e15) {
+            long scaled = (long)Math.Floor(a * 86400.0 * (double)subScale + 0.5);
+            totalD = (double)(scaled / subScale);
+            subVal = scaled % subScale;
+        } else {
+            totalD = Math.Floor(a * 86400.0 + 0.5);
+        }
+        string totalStr;
+        if (totalD >= 9.2e18) {
+            totalStr = FmtDate.FifteenSig(FmtDec.FromDouble(totalD).IntDigits());
+        } else {
+            totalStr = FmtDate.FifteenSig(((long)totalD).ToString());
+        }
+        StringBuilder sb = new StringBuilder();
+        bool justSec = false;
+        for (int i = 0; i < sec.toks.Count; i = i + 1) {
+            FmtTok t = sec.toks[i];
+            if (t.kind == FmtTokKind.Bracket) {
+                string bl = t.text.ToLower();
+                if (bl == "m" || bl == "mm") {
+                    string mv = FmtDate.FifteenSig(FmtDec.DivSmall(totalStr, 60));
+                    sb.Append(bl == "mm" ? FmtDec.PadLeftZeros(mv, 2) : mv);
+                    justSec = false;
+                    continue;
+                }
+                if (bl == "s" || bl == "ss") {
+                    sb.Append(bl == "ss" ? FmtDec.PadLeftZeros(totalStr, 2) : totalStr);
+                    justSec = true;
+                    continue;
+                }
+                continue;
+            }
+            if (t.kind == FmtTokKind.Dot && justSec && subDigits > 0) {
+                sb.Append(".");
+                sb.Append(FmtDec.PadLeftZeros(subVal.ToString(), effSub));
+                if (subDigits > effSub) {
+                    sb.Append(FmtDec.Zeros(subDigits - effSub));
+                }
+                i = i + subDigits;
+                justSec = false;
+                continue;
+            }
+            if (t.kind == FmtTokKind.Lit) { sb.Append(t.text); justSec = false; continue; }
+            if (t.kind == FmtTokKind.Under) { sb.Append(" "); justSec = false; continue; }
+        }
+        string body = sb.ToString();
+        return neg ? "-" + body : body;
+    }
+
+    // 后续（可隔字面量）下一个日期字母是否 s/ss（m 的分钟判定：mm:ss 同样成立）。
+    public static bool NextLetterIsSec(List<FmtTok> toks, int i) {
+        for (int j = i + 1; j < toks.Count; j = j + 1) {
+            FmtTok n = toks[j];
+            if (n.kind == FmtTokKind.Dtok) { return n.text == "s"; }
+            if (n.kind == FmtTokKind.Ampm || n.kind == FmtTokKind.At) { return false; }
+        }
+        return false;
+    }
+
+    public static long Pow10(int n) {
+        long v = 1;
+        for (int i = 0; i < n; i = i + 1) { v = v * 10; }
+        return v;
+    }
+
+    public static string PadNum(int v, int run) {
+        if (run >= 2) { return FmtDate.Pad2(v); }
+        return v.ToString();
+    }
+
+    public static string Pad2(int v) {
+        string d = v.ToString();
+        if (d.Length < 2) { return "0" + d; }
+        return d;
+    }
+
+    public static string Pad4(int v) {
+        string d = v.ToString();
+        while (d.Length < 4) { d = "0" + d; }
+        return d;
+    }
+}

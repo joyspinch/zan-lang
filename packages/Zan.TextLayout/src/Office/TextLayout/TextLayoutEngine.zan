@@ -1,0 +1,193 @@
+using Office;
+
+namespace Office.TextLayout;
+
+// 排版引擎门面：单段排版 / 多段流式排版与分页 / 垂直对齐偏移。
+// 全静态纯函数，无实例状态；产出 LayoutFacts（渲染器无关），调用方拿去画。
+public class TextLayoutEngine {
+    // 单段排版（不加分页）。baselineY 是段落流内坐标：首行基线 = Ascent，
+    // 之后按行进距递增；pageIndex 恒 0。
+    public static List<LayoutLine> LayoutParagraph(string text, IFontMetrics fm, ParagraphStyle style, double boxWidth) {
+        return LineBreaker.Break(text, fm, style, boxWidth, 0);
+    }
+
+    // 多 Run 混排单段排版：不同 byte 区间使用各自的 IFontMetrics 准确测量折行与对齐。
+    public static List<LayoutLine> LayoutParagraphSpans(string text, IFontMetrics fallbackFm,
+        List<TextMetricSpan> spans, ParagraphStyle style, double boxWidth) {
+        return LineBreaker.BreakSpans(text, fallbackFm, spans, style, boxWidth, 0);
+    }
+
+    // 行进距：(Ascent + Descent + LineGap) × lineSpacing 系数。
+    // UI 复现行堆叠 / 计算内容总高（行数 × 行进距）都用它。
+    public static double LineAdvance(IFontMetrics fm, ParagraphStyle style) {
+        if (fm == null) { return 0.0; }
+        double factor = (style != null && style.lineSpacing > 0.0) ? style.lineSpacing : 1.0;
+        return (fm.Ascent() + fm.Descent() + fm.LineGap()) * factor;
+    }
+
+    // 多段流式排版 + 分页。
+    // boxWidth 是排版盒（文本列）宽；pageHeight 是页高——行放得下当且仅当
+    // 基线 y + Descent() <= pageHeight（y 为页内坐标，页首基线 = Ascent）。
+    // 显式分页符：TextParagraph.text 里的 \f（U+000C）先把段拆成子段，
+    // 后续子段标 pageBreakBefore——即"此处在页边界断开"。
+    // pageBreakBefore 只有当前页已有行时才真正换页（页首不重复换页）。
+    // 边界：pageHeight 放不下一行时，每页仍先放一行再换页（不产空页、不死循环）。
+    public static LayoutFacts Layout(List<TextParagraph> paragraphs, IFontMetrics fm, double boxWidth, double pageHeight) {
+        LayoutFacts facts = new LayoutFacts();
+        if (paragraphs == null || fm == null) { return facts; }
+        double ascent = fm.Ascent();
+        double descent = fm.Descent();
+        int pageIndex = 0;
+        LayoutPage page = null;      // 惰性建页：没有行就没有页
+        double y = ascent;
+        int np = paragraphs.Count;
+        int pi = 0;
+        while (pi < np) {
+            TextParagraph para = paragraphs[pi];
+            if (para == null) { pi = pi + 1; continue; }
+            ParagraphStyle baseSt = para.style != null ? para.style : new ParagraphStyle();
+            List<string> segs = TextLayoutEngine.SplitOnPageBreak(para.text != null ? para.text : "");
+            int ns = segs.Count;
+            int k = 0;
+            int paraLineOffset = 0;
+            int segByteOffset = 0;
+            while (k < ns) {
+                ParagraphStyle st = baseSt;
+                if (k > 0) {
+                    st = baseSt.Clone();
+                    st.pageBreakBefore = true;   // \f 之后的子段起新页
+                    st.firstLineIndent = 0.0;    // 同段分页续行不重复施加首行缩进
+                }
+                bool pendingBreak = st.pageBreakBefore;
+                List<LayoutLine> plines = LineBreaker.Break(segs[k], fm, st, boxWidth, pi);
+                double lineAdvance = TextLayoutEngine.LineAdvance(fm, st);
+                int lc = plines.Count;
+
+                // 计算当前页剩余可容纳行数，供 keepLinesTogether / keepWithNext / widowControl 决策。
+                int remainFit = 0;
+                if (page != null && page.lines.Count > 0 && lc > 0 && lineAdvance > 0.0) {
+                    double probeY = y;
+                    while (probeY + descent <= pageHeight && remainFit < lc + 2) {
+                        remainFit = remainFit + 1;
+                        probeY = probeY + lineAdvance;
+                    }
+                }
+                int fullPageFit = 0;
+                if (lc > 0 && lineAdvance > 0.0) {
+                    double fy = ascent;
+                    while (fy + descent <= pageHeight && fullPageFit < lc + 2) {
+                        fullPageFit = fullPageFit + 1;
+                        fy = fy + lineAdvance;
+                    }
+                    if (fullPageFit < 1) { fullPageFit = 1; }
+                }
+                if (!pendingBreak && page != null && page.lines.Count > 0 && lc > 0) {
+                    // 1. 段中不分页：当前页放不下整段但空页放得下，整段推至下一页。
+                    if (st.keepLinesTogether && remainFit < lc && fullPageFit >= lc) {
+                        pendingBreak = true;
+                    }
+                    // 2. 与下段同页（仅末子段且后有段落）：本段 + 下段首行需同页。
+                    if (!pendingBreak && st.keepWithNext && k == ns - 1 && pi + 1 < np) {
+                        TextParagraph nextPara = paragraphs[pi + 1];
+                        if (nextPara != null) {
+                            ParagraphStyle nextSt = nextPara.style != null ? nextPara.style : new ParagraphStyle();
+                            double nextAdv = TextLayoutEngine.LineAdvance(fm, nextSt);
+                            double needEnd = y + (double)(lc - 1) * lineAdvance + nextAdv + descent;
+                            double fullEnd = ascent + (double)(lc - 1) * lineAdvance + nextAdv + descent;
+                            if (needEnd > pageHeight && fullEnd <= pageHeight) {
+                                pendingBreak = true;
+                            }
+                        }
+                    }
+                    // 3. 寡行控制（段尾留 1 行在页底）：≥3 行段落若本页仅能放 1 行且空页可放 ≥2 行，整段推至下一页。
+                    if (!pendingBreak && st.widowControl && lc >= 3 && remainFit == 1 && fullPageFit >= 2) {
+                        pendingBreak = true;
+                    }
+                }
+
+                // 孤行控制（下一页页首仅剩 1 行）：若本段 ≥4 行、当前页刚好放 lc-1 行（剩 1 行到下页），
+                // 则提前在 lc-2 处换页，让最后 2 行一起落到下一页。
+                int widowPullIdx = 0 - 1;
+                if (!pendingBreak && st.widowControl && lc >= 4 && page != null && page.lines.Count > 0
+                    && remainFit == lc - 1 && fullPageFit >= 2) {
+                    widowPullIdx = lc - 2;
+                }
+
+                int li = 0;
+                while (li < lc) {
+                    LayoutLine ln = plines[li];
+                    if (k > 0) {
+                        ln.lineIndex = paraLineOffset + ln.lineIndex;
+                        ln.byteStart = segByteOffset + ln.byteStart;
+                        ln.byteEnd = segByteOffset + ln.byteEnd;
+                    }
+                    if (k < ns - 1 && li == lc - 1) {
+                        ln.hardBreak = true;
+                        ln.paraLastLine = false;
+                    }
+                    bool forcePull = (widowPullIdx >= 0 && li == widowPullIdx);
+                    if (page != null && page.lines.Count > 0 &&
+                        (pendingBreak || forcePull || y + descent > pageHeight)) {
+                        pageIndex = pageIndex + 1;
+                        page = new LayoutPage(pageIndex);
+                        facts.pages.Add(page);
+                        y = ascent;
+                    }
+                    if (page == null) {
+                        page = new LayoutPage(pageIndex);
+                        facts.pages.Add(page);
+                        y = ascent;
+                    }
+                    pendingBreak = false;
+                    ln.pageIndex = page.index;
+                    ln.baselineY = y;
+                    page.lines.Add(ln);
+                    facts.lines.Add(ln);
+                    y = y + lineAdvance;
+                    li = li + 1;
+                }
+                paraLineOffset = paraLineOffset + lc;
+                segByteOffset = segByteOffset + segs[k].Length + 1;
+                k = k + 1;
+            }
+            pi = pi + 1;
+        }
+        return facts;
+    }
+
+    // 按 \f（字节 0x0C，ASCII 单字节，按字节扫描安全）拆段。返回值至少一段；
+    // 空文本 → [""]. \f 本身不保留。
+    public static List<string> SplitOnPageBreak(string text) {
+        List<string> segs = new List<string>();
+        if (text == null) { segs.Add(""); return segs; }
+        int n = text.Length;
+        int first = 0 - 1;
+        for (int k = 0; k < n; k = k + 1) {
+            if (text[k] == 12) { first = k; break; }
+        }
+        if (first < 0) { segs.Add(text); return segs; }
+        int start = 0;
+        int i = first;
+        while (i < n) {
+            if (text[i] == 12) {
+                segs.Add(text.Substring(start, i - start));
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        segs.Add(text.Substring(start, n - start));
+        return segs;
+    }
+
+    // 垂直对齐偏移（文本框/表格单元格用）：内容总高 contentHeight 放进
+    // boxHeight 的盒里，内容顶部相对盒顶的偏移。Top（及其余 v1 不支持的
+    // 取值 General/Justify/Distributed）= 0；Center 居中；Bottom 底对齐；
+    // 溢出（内容高于盒）一律 0。
+    public static double VerticalOffset(Office.VAlign v, double contentHeight, double boxHeight) {
+        double free = boxHeight - contentHeight;
+        if (free <= 0.0) { return 0.0; }
+        if (v == Office.VAlign.Center) { return free / 2.0; }
+        if (v == Office.VAlign.Bottom) { return free; }
+        return 0.0;
+    }
+}

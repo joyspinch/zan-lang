@@ -1,0 +1,826 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Office;
+
+namespace Office.Docx;
+
+// Headless RTF 1.x (.rtf) <-> DocDocument bidirectional codec.
+// Supports:
+//   - Group state stack ({ ... }), ignorable destinations (\*), fonttbl, colortbl, stylesheet, info
+//   - Character formatting: \b/\b0, \i/\i0, \ul/\ulnone, \strike/\strike0, \fsN (half-pt), \cfN, \fN
+//   - Paragraph formatting: \pard, \ql/\qc/\qr/\qj, \liN, \riN, \fiN, \sbN, \saN, \par, \line, \tab
+//   - Unicode escapes \uN + \ucN replacement skip, hex escapes \'xx (UTF-8/CP1252)
+//   - Basic RTF tables (\trowd ... \intbl ... \cell ... \row) <-> DocTable
+public static class RtfCodec {
+    private class RtfState {
+        public bool bold;
+        public bool italic;
+        public bool underline;
+        public bool strike;
+        public int fsHalf;
+        public int cfIdx;
+        public int fontIdx;
+        public int ucSkip;
+        public string jc;
+        public int indLeft;
+        public int indRight;
+        public int firstLine;
+        public int before;
+        public int after;
+        public bool inTable;
+        public bool skipDest;
+
+        public RtfState() {
+            this.bold = false;
+            this.italic = false;
+            this.underline = false;
+            this.strike = false;
+            this.fsHalf = 22;
+            this.cfIdx = 0;
+            this.fontIdx = 0;
+            this.ucSkip = 1;
+            this.jc = "";
+            this.indLeft = 0;
+            this.indRight = 0;
+            this.firstLine = 0;
+            this.before = 0;
+            this.after = 0;
+            this.inTable = false;
+            this.skipDest = false;
+        }
+
+        public RtfState Clone() {
+            RtfState s = new RtfState();
+            s.bold = this.bold;
+            s.italic = this.italic;
+            s.underline = this.underline;
+            s.strike = this.strike;
+            s.fsHalf = this.fsHalf;
+            s.cfIdx = this.cfIdx;
+            s.fontIdx = this.fontIdx;
+            s.ucSkip = this.ucSkip;
+            s.jc = this.jc;
+            s.indLeft = this.indLeft;
+            s.indRight = this.indRight;
+            s.firstLine = this.firstLine;
+            s.before = this.before;
+            s.after = this.after;
+            s.inTable = this.inTable;
+            s.skipDest = this.skipDest;
+            return s;
+        }
+    }
+
+    public static DocDocument Parse(string rtf) {
+        DocDocument doc = new DocDocument();
+        if (rtf == null || rtf == "") {
+            doc.AddParagraph(new DocParagraph());
+            return doc;
+        }
+        List<Argb> colorTable = new List<Argb>();
+        colorTable.Add(Argb.None()); // index 0 = auto
+        Dictionary<int, string> fontTable = new Dictionary<int, string>();
+
+        // Pre-scan \colortbl and \fonttbl groups so forward/inline refs resolve cleanly.
+        RtfCodec.ScanColorTable(rtf, colorTable);
+        RtfCodec.ScanFontTable(rtf, fontTable);
+
+        List<RtfState> stack = new List<RtfState>();
+        RtfState st = new RtfState();
+        DocParagraph curPara = new DocParagraph();
+        StringBuilder curBuf = new StringBuilder();
+        DocRunFormat curRunFmt = RtfCodec.BuildRunFormat(st, colorTable, fontTable);
+
+        // Table accumulation
+        DocTable activeTable = null;
+        List<DocParagraph> curCellParas = new List<DocParagraph>();
+        List<DocTableCell> curRowCells = new List<DocTableCell>();
+
+        int i = 0;
+        int n = rtf.Length;
+        while (i < n) {
+            int b = rtf[i] & 255;
+            if (b == 123) { // '{'
+                RtfCodec.FlushText(curPara, curBuf, curRunFmt);
+                curBuf = new StringBuilder();
+                stack.Add(st);
+                st = st.Clone();
+                curRunFmt = RtfCodec.BuildRunFormat(st, colorTable, fontTable);
+                i = i + 1;
+                continue;
+            }
+            if (b == 125) { // '}'
+                RtfCodec.FlushText(curPara, curBuf, curRunFmt);
+                curBuf = new StringBuilder();
+                if (stack.Count > 0) {
+                    st = stack[stack.Count - 1];
+                    stack.RemoveAt(stack.Count - 1);
+                }
+                curRunFmt = RtfCodec.BuildRunFormat(st, colorTable, fontTable);
+                i = i + 1;
+                continue;
+            }
+            if (b == 13 || b == 10) {
+                i = i + 1;
+                continue;
+            }
+            if (b == 92) { // '\'
+                i = i + 1;
+                if (i >= n) { break; }
+                int c = rtf[i] & 255;
+                // Control symbols
+                if (c == 92 || c == 123 || c == 125) { // \\ \{ \}
+                    if (!st.skipDest) { curBuf.Append(rtf.Substring(i, 1)); }
+                    i = i + 1;
+                    continue;
+                }
+                if (c == 42) { // \* ignorable destination
+                    st.skipDest = true;
+                    i = i + 1;
+                    continue;
+                }
+                if (c == 126) { // \~ non-breaking space
+                    if (!st.skipDest) { curBuf.Append(" "); }
+                    i = i + 1;
+                    continue;
+                }
+                if (c == 45 || c == 95) { // \- optional hyphen, \_ non-breaking hyphen
+                    if (!st.skipDest && c == 95) { curBuf.Append("-"); }
+                    i = i + 1;
+                    continue;
+                }
+                if (c == 13 || c == 10) { // \<CR>/<LF> = \par
+                    if (!st.skipDest) {
+                        RtfCodec.FlushText(curPara, curBuf, curRunFmt);
+                        curBuf = new StringBuilder();
+                        RtfCodec.ApplyParaState(curPara, st);
+                        if (st.inTable) {
+                            curCellParas.Add(curPara);
+                        } else {
+                            if (activeTable != null) { doc.blocks.Add(activeTable); activeTable = null; }
+                            doc.AddParagraph(curPara);
+                        }
+                        curPara = new DocParagraph();
+                    }
+                    i = i + 1;
+                    continue;
+                }
+                if (c == 39) { // \'xx hex escape (collect consecutive \'xx for UTF-8)
+                    List<byte> hexBytes = new List<byte>();
+                    while (i + 2 < n && (rtf[i] & 255) == 39) {
+                        int hv = RtfCodec.HexByte(rtf, i + 1);
+                        if (hv < 0) { break; }
+                        hexBytes.Add((byte)hv);
+                        i = i + 3;
+                        if (i + 3 < n && (rtf[i] & 255) == 92 && (rtf[i + 1] & 255) == 39) {
+                            i = i + 1; // point to next '\''
+                        } else {
+                            break;
+                        }
+                    }
+                    if (!st.skipDest && hexBytes.Count > 0) {
+                        byte[] arr = new byte[hexBytes.Count];
+                        for (int k = 0; k < hexBytes.Count; k = k + 1) { arr[k] = hexBytes[k]; }
+                        curBuf.Append(Encoding.GetString(arr));
+                    }
+                    continue;
+                }
+                // Control word: ASCII letters + optional signed int param + optional trailing space
+                int wStart = i;
+                while (i < n) {
+                    int ch = rtf[i] & 255;
+                    if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) { i = i + 1; }
+                    else { break; }
+                }
+                string word = rtf.Substring(wStart, i - wStart);
+                bool hasParam = false;
+                int param = 0;
+                bool neg = false;
+                if (i < n && (rtf[i] & 255) == 45) {
+                    neg = true;
+                    i = i + 1;
+                }
+                int pStart = i;
+                while (i < n) {
+                    int ch = rtf[i] & 255;
+                    if (ch >= 48 && ch <= 57) {
+                        param = param * 10 + (ch - 48);
+                        hasParam = true;
+                        i = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (neg && hasParam) { param = 0 - param; }
+                else if (neg && !hasParam) { i = pStart - 1; }
+                if (i < n && (rtf[i] & 255) == 32) { i = i + 1; } // consume delimiter space
+
+                // Skip destination groups
+                if (word == "fonttbl" || word == "colortbl" || word == "stylesheet"
+                    || word == "info" || word == "pict" || word == "header" || word == "footer"
+                    || word == "listtable" || word == "listoverridetable" || word == "generator") {
+                    st.skipDest = true;
+                    continue;
+                }
+                if (st.skipDest) { continue; }
+
+                // Unicode \uN
+                if (word == "u" && hasParam) {
+                    int cp = param < 0 ? (param + 65536) : param;
+                    curBuf.Append(Encoding.Utf8FromCodePoint(cp));
+                    // Skip st.ucSkip replacement characters
+                    int toSkip = st.ucSkip;
+                    while (toSkip > 0 && i < n) {
+                        int nb = rtf[i] & 255;
+                        if (nb == 123 || nb == 125) { break; }
+                        if (nb == 92 && i + 3 < n && (rtf[i + 1] & 255) == 39) {
+                            i = i + 4;
+                        } else {
+                            i = i + 1;
+                        }
+                        toSkip = toSkip - 1;
+                    }
+                    continue;
+                }
+                if (word == "uc" && hasParam) {
+                    st.ucSkip = param >= 0 ? param : 1;
+                    continue;
+                }
+                if (word == "tab") {
+                    curBuf.Append("\t");
+                    continue;
+                }
+                if (word == "line") {
+                    RtfCodec.FlushText(curPara, curBuf, curRunFmt);
+                    curBuf = new StringBuilder();
+                    DocRun brRun = curPara.AddRunWith("", curRunFmt.Clone());
+                    brRun.brType = DocBreakKind.Line;
+                    continue;
+                }
+                if (word == "par") {
+                    RtfCodec.FlushText(curPara, curBuf, curRunFmt);
+                    curBuf = new StringBuilder();
+                    RtfCodec.ApplyParaState(curPara, st);
+                    if (st.inTable) {
+                        curCellParas.Add(curPara);
+                    } else {
+                        if (activeTable != null) { doc.blocks.Add(activeTable); activeTable = null; }
+                        doc.AddParagraph(curPara);
+                    }
+                    curPara = new DocParagraph();
+                    continue;
+                }
+                if (word == "trowd") {
+                    if (activeTable == null) {
+                        activeTable = RtfCodec.NewDefaultTable();
+                    }
+                    curRowCells = new List<DocTableCell>();
+                    curCellParas = new List<DocParagraph>();
+                    continue;
+                }
+                if (word == "intbl") {
+                    st.inTable = true;
+                    continue;
+                }
+                if (word == "cell") {
+                    RtfCodec.FlushText(curPara, curBuf, curRunFmt);
+                    curBuf = new StringBuilder();
+                    RtfCodec.ApplyParaState(curPara, st);
+                    curCellParas.Add(curPara);
+                    curPara = new DocParagraph();
+                    DocTableCell tc = new DocTableCell();
+                    for (int pi = 0; pi < curCellParas.Count; pi = pi + 1) {
+                        tc.blocks.Add(curCellParas[pi]);
+                    }
+                    if (tc.blocks.Count == 0) { tc.blocks.Add(new DocParagraph()); }
+                    curRowCells.Add(tc);
+                    curCellParas = new List<DocParagraph>();
+                    continue;
+                }
+                if (word == "row") {
+                    if (activeTable == null) { activeTable = RtfCodec.NewDefaultTable(); }
+                    DocTableRow tr = activeTable.AddRow();
+                    for (int ci = 0; ci < curRowCells.Count; ci = ci + 1) {
+                        tr.cells.Add(curRowCells[ci]);
+                    }
+                    while (activeTable.grid.Count < tr.cells.Count) {
+                        activeTable.grid.Add(2400);
+                    }
+                    curRowCells = new List<DocTableCell>();
+                    continue;
+                }
+
+                // Paragraph formatting reset & props
+                if (word == "pard") {
+                    st.jc = "";
+                    st.indLeft = 0;
+                    st.indRight = 0;
+                    st.firstLine = 0;
+                    st.before = 0;
+                    st.after = 0;
+                    st.inTable = false;
+                    continue;
+                }
+                if (word == "ql") { st.jc = "left"; continue; }
+                if (word == "qc") { st.jc = "center"; continue; }
+                if (word == "qr") { st.jc = "right"; continue; }
+                if (word == "qj") { st.jc = "both"; continue; }
+                if (word == "li" && hasParam) { st.indLeft = param; continue; }
+                if (word == "ri" && hasParam) { st.indRight = param; continue; }
+                if (word == "fi" && hasParam) { st.firstLine = param; continue; }
+                if (word == "sb" && hasParam) { st.before = param; continue; }
+                if (word == "sa" && hasParam) { st.after = param; continue; }
+
+                // Character formatting transitions -> flush pending text first
+                bool fmtChanged = false;
+                if (word == "plain") {
+                    st.bold = false; st.italic = false; st.underline = false; st.strike = false;
+                    st.fsHalf = 22; st.cfIdx = 0;
+                    fmtChanged = true;
+                } else if (word == "b") {
+                    st.bold = !hasParam || param != 0;
+                    fmtChanged = true;
+                } else if (word == "i") {
+                    st.italic = !hasParam || param != 0;
+                    fmtChanged = true;
+                } else if (word == "ul") {
+                    st.underline = !hasParam || param != 0;
+                    fmtChanged = true;
+                } else if (word == "ulnone") {
+                    st.underline = false;
+                    fmtChanged = true;
+                } else if (word == "strike") {
+                    st.strike = !hasParam || param != 0;
+                    fmtChanged = true;
+                } else if (word == "fs" && hasParam) {
+                    st.fsHalf = param > 0 ? param : 22;
+                    fmtChanged = true;
+                } else if (word == "cf" && hasParam) {
+                    st.cfIdx = param >= 0 ? param : 0;
+                    fmtChanged = true;
+                } else if (word == "f" && hasParam) {
+                    st.fontIdx = param >= 0 ? param : 0;
+                    fmtChanged = true;
+                }
+                if (fmtChanged) {
+                    RtfCodec.FlushText(curPara, curBuf, curRunFmt);
+                    curBuf = new StringBuilder();
+                    curRunFmt = RtfCodec.BuildRunFormat(st, colorTable, fontTable);
+                }
+                continue;
+            }
+            // Literal character
+            if (!st.skipDest) {
+                int step = RtfCodec.Utf8CharLen(b);
+                if (i + step > n) { step = n - i; }
+                curBuf.Append(rtf.Substring(i, step));
+                i = i + step;
+            } else {
+                i = i + 1;
+            }
+        }
+
+        RtfCodec.FlushText(curPara, curBuf, curRunFmt);
+        if (activeTable != null) {
+            doc.blocks.Add(activeTable);
+        }
+        if (curPara.runs.Count > 0) {
+            RtfCodec.ApplyParaState(curPara, st);
+            doc.AddParagraph(curPara);
+        }
+        if (doc.blocks.Count == 0) {
+            doc.AddParagraph(new DocParagraph());
+        }
+        return doc;
+    }
+
+    public static string Serialize(DocDocument doc) {
+        if (doc == null) { return "{\\rtf1\\ansi\\deff0}"; }
+        // Collect unique fonts & colors
+        List<string> fonts = new List<string>();
+        fonts.Add("Calibri");
+        List<Argb> colors = new List<Argb>();
+        colors.Add(Argb.None()); // cf0 = auto
+
+        if (doc.blocks != null) {
+            for (int bi = 0; bi < doc.blocks.Count; bi = bi + 1) {
+                RtfCodec.CollectBlockAssets(doc.blocks[bi], fonts, colors);
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\\rtf1\\ansi\\ansicpg65001\\deff0\\uc1\n");
+        // Font table
+        sb.Append("{\\fonttbl");
+        for (int fi = 0; fi < fonts.Count; fi = fi + 1) {
+            sb.Append("{\\f");
+            sb.Append(fi.ToString());
+            sb.Append("\\fnil ");
+            sb.Append(RtfCodec.EscapeRtfText(fonts[fi]));
+            sb.Append(";}");
+        }
+        sb.Append("}\n");
+        // Color table
+        sb.Append("{\\colortbl;");
+        for (int ci = 1; ci < colors.Count; ci = ci + 1) {
+            Argb c = colors[ci];
+            sb.Append("\\red");
+            sb.Append(c.R().ToString());
+            sb.Append("\\green");
+            sb.Append(c.G().ToString());
+            sb.Append("\\blue");
+            sb.Append(c.B().ToString());
+            sb.Append(";");
+        }
+        sb.Append("}\n");
+
+        if (doc.blocks != null) {
+            for (int bi = 0; bi < doc.blocks.Count; bi = bi + 1) {
+                DocBlock blk = doc.blocks[bi];
+                if (blk == null) { continue; }
+                if (blk.kind == DocBlockKind.Paragraph) {
+                    RtfCodec.SerializeParagraph(sb, (DocParagraph)blk, fonts, colors, false);
+                    sb.Append("\\par\n");
+                } else if (blk.kind == DocBlockKind.Table) {
+                    RtfCodec.SerializeTable(sb, (DocTable)blk, fonts, colors);
+                }
+            }
+        }
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    public static DocDocument LoadFile(string path, out string err) {
+        err = "";
+        try {
+            string txt = File.ReadAllText(path);
+            return RtfCodec.Parse(txt);
+        } catch (Exception ex) {
+            err = "rtf: " + ex.Message;
+            return null;
+        }
+    }
+
+    public static bool SaveFile(DocDocument doc, string path, out string err) {
+        err = "";
+        try {
+            string rtf = RtfCodec.Serialize(doc);
+            File.WriteAllText(path, rtf);
+            return true;
+        } catch (Exception ex) {
+            err = "rtf: " + ex.Message;
+            return false;
+        }
+    }
+
+    // ---- Internal helpers ----
+
+    static DocRunFormat BuildRunFormat(RtfState st, List<Argb> colors, Dictionary<int, string> fonts) {
+        DocRunFormat rf = new DocRunFormat();
+        if (st.bold) { rf.bold = DocTriState.On; }
+        if (st.italic) { rf.italic = DocTriState.On; }
+        if (st.underline) { rf.underline = "single"; }
+        if (st.strike) { rf.strike = DocTriState.On; }
+        if (st.fsHalf > 0 && st.fsHalf != 22) { rf.szHalf = st.fsHalf; }
+        if (st.cfIdx > 0 && st.cfIdx < colors.Count) { rf.color = colors[st.cfIdx]; }
+        string fn = "";
+        if (fonts.TryGetValue(st.fontIdx, out fn) && fn != null && fn != "") {
+            rf.fontName = fn;
+        }
+        return rf;
+    }
+
+    static void FlushText(DocParagraph p, StringBuilder buf, DocRunFormat rf) {
+        if (buf.Length == 0) { return; }
+        p.AddRunWith(buf.ToString(), rf.Clone());
+    }
+
+    static void ApplyParaState(DocParagraph p, RtfState st) {
+        if (st.jc != "") { p.paraFormat.jc = st.jc; }
+        if (st.indLeft != 0) { p.paraFormat.indLeft = st.indLeft; }
+        if (st.indRight != 0) { p.paraFormat.indRight = st.indRight; }
+        if (st.firstLine > 0) { p.paraFormat.firstLine = st.firstLine; }
+        else if (st.firstLine < 0) { p.paraFormat.hanging = 0 - st.firstLine; }
+        if (st.before > 0) { p.paraFormat.before = st.before; }
+        if (st.after > 0) { p.paraFormat.after = st.after; }
+    }
+
+    static DocTable NewDefaultTable() {
+        DocTable tbl = new DocTable();
+        tbl.borders.top.val = "single"; tbl.borders.top.sz = 4; tbl.borders.top.color = Argb.FromRgb(180, 180, 180);
+        tbl.borders.bottom.val = "single"; tbl.borders.bottom.sz = 4; tbl.borders.bottom.color = Argb.FromRgb(180, 180, 180);
+        tbl.borders.left.val = "single"; tbl.borders.left.sz = 4; tbl.borders.left.color = Argb.FromRgb(180, 180, 180);
+        tbl.borders.right.val = "single"; tbl.borders.right.sz = 4; tbl.borders.right.color = Argb.FromRgb(180, 180, 180);
+        tbl.borders.insideH.val = "single"; tbl.borders.insideH.sz = 4; tbl.borders.insideH.color = Argb.FromRgb(180, 180, 180);
+        tbl.borders.insideV.val = "single"; tbl.borders.insideV.sz = 4; tbl.borders.insideV.color = Argb.FromRgb(180, 180, 180);
+        return tbl;
+    }
+
+    static void ScanColorTable(string rtf, List<Argb> outColors) {
+        int idx = rtf.IndexOf("{\\colortbl");
+        if (idx < 0) { return; }
+        int end = rtf.IndexOf("}", idx);
+        if (end < 0) { return; }
+        string sub = rtf.Substring(idx + 10, end - idx - 10);
+        // Split entries by ';'
+        int pos = 0;
+        bool first = true;
+        while (pos < sub.Length) {
+            int semi = sub.IndexOf(";", pos);
+            if (semi < 0) { break; }
+            string entry = sub.Substring(pos, semi - pos).Trim();
+            pos = semi + 1;
+            if (first && entry == "") {
+                first = false;
+                continue; // index 0 already seeded as Argb.None()
+            }
+            first = false;
+            int rr = RtfCodec.ExtractCtrlNum(entry, "\\red");
+            int gg = RtfCodec.ExtractCtrlNum(entry, "\\green");
+            int bb = RtfCodec.ExtractCtrlNum(entry, "\\blue");
+            if (rr < 0) { rr = 0; } if (rr > 255) { rr = 255; }
+            if (gg < 0) { gg = 0; } if (gg > 255) { gg = 255; }
+            if (bb < 0) { bb = 0; } if (bb > 255) { bb = 255; }
+            outColors.Add(Argb.FromRgb(rr, gg, bb));
+        }
+    }
+
+    static void ScanFontTable(string rtf, Dictionary<int, string> outFonts) {
+        int idx = rtf.IndexOf("{\\fonttbl");
+        if (idx < 0) { return; }
+        // Find matching brace for {\fonttbl ...}
+        int depth = 0;
+        int end = idx;
+        while (end < rtf.Length) {
+            int b = rtf[end] & 255;
+            if (b == 123) { depth = depth + 1; }
+            else if (b == 125) {
+                depth = depth - 1;
+                if (depth == 0) { break; }
+            }
+            end = end + 1;
+        }
+        string sub = rtf.Substring(idx + 9, end - idx - 9);
+        int pos = 0;
+        while (pos < sub.Length) {
+            int fPos = sub.IndexOf("\\f", pos);
+            if (fPos < 0) { break; }
+            int dPos = fPos + 2;
+            int fNum = 0;
+            bool hasDigits = false;
+            while (dPos < sub.Length) {
+                int ch = sub[dPos] & 255;
+                if (ch >= 48 && ch <= 57) {
+                    fNum = fNum * 10 + (ch - 48);
+                    hasDigits = true;
+                    dPos = dPos + 1;
+                } else { break; }
+            }
+            if (!hasDigits) { pos = fPos + 2; continue; }
+            int semi = sub.IndexOf(";", dPos);
+            if (semi < 0) { break; }
+            // Font name is after the last space before ';'
+            string seg = sub.Substring(dPos, semi - dPos);
+            int lastSp = seg.LastIndexOf(" ");
+            string fname = lastSp >= 0 ? seg.Substring(lastSp + 1).Trim() : seg.Trim();
+            if (fname != "" && !fname.StartsWith("\\")) {
+                outFonts[fNum] = fname;
+            }
+            pos = semi + 1;
+        }
+    }
+
+    static int ExtractCtrlNum(string s, string key) {
+        int p = s.IndexOf(key);
+        if (p < 0) { return 0; }
+        int i = p + key.Length;
+        int v = 0;
+        while (i < s.Length) {
+            int ch = s[i] & 255;
+            if (ch >= 48 && ch <= 57) { v = v * 10 + (ch - 48); i = i + 1; }
+            else { break; }
+        }
+        return v;
+    }
+
+    static int HexByte(string s, int idx) {
+        if (idx + 1 >= s.Length) { return 0 - 1; }
+        int hi = RtfCodec.HexDigit(s[idx] & 255);
+        int lo = RtfCodec.HexDigit(s[idx + 1] & 255);
+        if (hi < 0 || lo < 0) { return 0 - 1; }
+        return (hi << 4) | lo;
+    }
+
+    static int HexDigit(int b) {
+        if (b >= 48 && b <= 57) { return b - 48; }
+        if (b >= 65 && b <= 70) { return b - 55; }
+        if (b >= 97 && b <= 102) { return b - 87; }
+        return 0 - 1;
+    }
+
+    static int Utf8CharLen(int b0) {
+        if ((b0 & 0x80) == 0) { return 1; }
+        if ((b0 & 0xE0) == 0xC0) { return 2; }
+        if ((b0 & 0xF0) == 0xE0) { return 3; }
+        if ((b0 & 0xF8) == 0xF0) { return 4; }
+        return 1;
+    }
+
+    static int FindOrAddFont(List<string> fonts, string name) {
+        if (name == null || name == "") { return 0; }
+        for (int i = 0; i < fonts.Count; i = i + 1) {
+            if (fonts[i] == name) { return i; }
+        }
+        fonts.Add(name);
+        return fonts.Count - 1;
+    }
+
+    static int FindOrAddColor(List<Argb> colors, Argb c) {
+        if (c.IsNone()) { return 0; }
+        for (int i = 1; i < colors.Count; i = i + 1) {
+            if (colors[i].R() == c.R() && colors[i].G() == c.G() && colors[i].B() == c.B()) { return i; }
+        }
+        colors.Add(c);
+        return colors.Count - 1;
+    }
+
+    static void CollectBlockAssets(DocBlock blk, List<string> fonts, List<Argb> colors) {
+        if (blk == null) { return; }
+        if (blk.kind == DocBlockKind.Paragraph) {
+            DocParagraph p = (DocParagraph)blk;
+            if (p.runs == null) { return; }
+            for (int i = 0; i < p.runs.Count; i = i + 1) {
+                DocRun r = p.runs[i];
+                if (r == null || r.runFormat == null) { continue; }
+                RtfCodec.FindOrAddFont(fonts, r.runFormat.fontName);
+                RtfCodec.FindOrAddColor(colors, r.runFormat.color);
+            }
+        } else if (blk.kind == DocBlockKind.Table) {
+            DocTable tbl = (DocTable)blk;
+            for (int r = 0; r < tbl.rows.Count; r = r + 1) {
+                DocTableRow tr = tbl.rows[r];
+                for (int c = 0; c < tr.cells.Count; c = c + 1) {
+                    DocTableCell tc = tr.cells[c];
+                    for (int bi = 0; bi < tc.blocks.Count; bi = bi + 1) {
+                        RtfCodec.CollectBlockAssets(tc.blocks[bi], fonts, colors);
+                    }
+                }
+            }
+        }
+    }
+
+    static void SerializeParagraph(StringBuilder sb, DocParagraph p, List<string> fonts, List<Argb> colors, bool inTable) {
+        sb.Append("\\pard");
+        if (inTable) { sb.Append("\\intbl"); }
+        if (p.paraFormat != null) {
+            string jc = p.paraFormat.jc == null ? "" : p.paraFormat.jc;
+            if (jc == "center") { sb.Append("\\qc"); }
+            else if (jc == "right") { sb.Append("\\qr"); }
+            else if (jc == "both" || jc == "distribute") { sb.Append("\\qj"); }
+            else if (jc == "left") { sb.Append("\\ql"); }
+            if (p.paraFormat.indLeft != 0) {
+                sb.Append("\\li");
+                sb.Append(p.paraFormat.indLeft.ToString());
+            }
+            if (p.paraFormat.indRight != 0) {
+                sb.Append("\\ri");
+                sb.Append(p.paraFormat.indRight.ToString());
+            }
+            if (p.paraFormat.firstLine > 0) {
+                sb.Append("\\fi");
+                sb.Append(p.paraFormat.firstLine.ToString());
+            } else if (p.paraFormat.hanging > 0) {
+                sb.Append("\\fi-");
+                sb.Append(p.paraFormat.hanging.ToString());
+            }
+            if (p.paraFormat.before > 0) {
+                sb.Append("\\sb");
+                sb.Append(p.paraFormat.before.ToString());
+            }
+            if (p.paraFormat.after > 0) {
+                sb.Append("\\sa");
+                sb.Append(p.paraFormat.after.ToString());
+            }
+        }
+        sb.Append(" ");
+        if (p.runs == null) { return; }
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            DocRun r = p.runs[i];
+            if (r == null) { continue; }
+            if (r.brType == DocBreakKind.Line) {
+                sb.Append("\\line ");
+            }
+            DocRunFormat rf = r.runFormat;
+            sb.Append("{");
+            if (rf != null) {
+                int fIdx = RtfCodec.FindOrAddFont(fonts, rf.fontName);
+                if (fIdx > 0) {
+                    sb.Append("\\f");
+                    sb.Append(fIdx.ToString());
+                }
+                int sz = rf.szHalf > 0 ? rf.szHalf : 22;
+                sb.Append("\\fs");
+                sb.Append(sz.ToString());
+                if (rf.bold == DocTriState.On) { sb.Append("\\b"); }
+                if (rf.italic == DocTriState.On) { sb.Append("\\i"); }
+                if (rf.underline != null && rf.underline != "" && rf.underline != "none") { sb.Append("\\ul"); }
+                if (rf.strike == DocTriState.On) { sb.Append("\\strike"); }
+                int cIdx = RtfCodec.FindOrAddColor(colors, rf.color);
+                if (cIdx > 0) {
+                    sb.Append("\\cf");
+                    sb.Append(cIdx.ToString());
+                }
+                sb.Append(" ");
+            }
+            sb.Append(RtfCodec.EscapeRtfText(r.text == null ? "" : r.text));
+            sb.Append("}");
+        }
+    }
+
+    static void SerializeTable(StringBuilder sb, DocTable tbl, List<string> fonts, List<Argb> colors) {
+        if (tbl == null || tbl.rows == null) { return; }
+        for (int r = 0; r < tbl.rows.Count; r = r + 1) {
+            DocTableRow tr = tbl.rows[r];
+            sb.Append("\\trowd\\trgaph108");
+            int accX = 0;
+            for (int c = 0; c < tr.cells.Count; c = c + 1) {
+                int cw = (c < tbl.grid.Count && tbl.grid[c] > 0) ? tbl.grid[c] : 2400;
+                accX = accX + cw;
+                sb.Append("\\cellx");
+                sb.Append(accX.ToString());
+            }
+            sb.Append("\n");
+            for (int c = 0; c < tr.cells.Count; c = c + 1) {
+                DocTableCell tc = tr.cells[c];
+                bool wrotePara = false;
+                for (int bi = 0; bi < tc.blocks.Count; bi = bi + 1) {
+                    if (tc.blocks[bi] != null && tc.blocks[bi].kind == DocBlockKind.Paragraph) {
+                        if (wrotePara) { sb.Append("\\par\n"); }
+                        RtfCodec.SerializeParagraph(sb, (DocParagraph)tc.blocks[bi], fonts, colors, true);
+                        wrotePara = true;
+                    }
+                }
+                if (!wrotePara) { sb.Append("\\pard\\intbl "); }
+                sb.Append("\\cell\n");
+            }
+            sb.Append("\\row\n");
+        }
+    }
+
+    static string EscapeRtfText(string text) {
+        if (text == null || text == "") { return ""; }
+        StringBuilder sb = new StringBuilder();
+        byte[] bytes = Encoding.GetBytes(text);
+        int i = 0;
+        int n = bytes.Length;
+        while (i < n) {
+            int b0 = bytes[i] & 255;
+            if (b0 < 0x80) {
+                if (b0 == 92) { sb.Append("\\\\"); }
+                else if (b0 == 123) { sb.Append("\\{"); }
+                else if (b0 == 125) { sb.Append("\\}"); }
+                else if (b0 == 9) { sb.Append("\\tab "); }
+                else if (b0 == 10) { sb.Append("\\line "); }
+                else if (b0 >= 32) {
+                    sb.Append(Encoding.Utf8FromCodePoint(b0));
+                }
+                i = i + 1;
+                continue;
+            }
+            int cp = 0;
+            int step = 1;
+            if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
+                cp = ((b0 & 0x1F) << 6) | (bytes[i + 1] & 0x3F);
+                step = 2;
+            } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
+                cp = ((b0 & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F);
+                step = 3;
+            } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
+                cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) | ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F);
+                step = 4;
+            } else {
+                cp = 63;
+            }
+            i = i + step;
+            if (cp <= 0xFFFF) {
+                int signed16 = cp > 32767 ? (cp - 65536) : cp;
+                sb.Append("\\u");
+                sb.Append(signed16.ToString());
+                sb.Append("?");
+            } else {
+                // UTF-16 surrogate pair for astral codepoints
+                int u = cp - 0x10000;
+                int hi = 0xD800 + (u >> 10);
+                int lo = 0xDC00 + (u & 0x3FF);
+                sb.Append("\\u");
+                sb.Append((hi - 65536).ToString());
+                sb.Append("?\\u");
+                sb.Append((lo - 65536).ToString());
+                sb.Append("?");
+            }
+        }
+        return sb.ToString();
+    }
+}

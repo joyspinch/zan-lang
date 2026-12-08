@@ -1,0 +1,1659 @@
+using System;
+
+namespace Office.Bitable;
+
+// 单条记录（键控字段存储，不反向持有 BitableTable，防止 ARC 环）。
+public class BitableRecord {
+    public string id;
+    public Dictionary<string, CellData> cells;
+    public long createdAtMs;
+    public long updatedAtMs;
+    public List<BitableComment> comments;
+    public List<BitableChangeLogEntry> changeLogs;
+
+    public BitableRecord(string id) {
+        this.id = id == null ? "" : id;
+        this.cells = new Dictionary<string, CellData>();
+        this.createdAtMs = 0L;
+        this.updatedAtMs = 0L;
+        this.comments = new List<BitableComment>();
+        this.changeLogs = new List<BitableChangeLogEntry>();
+    }
+
+    public CellData GetCell(string fieldId) {
+        if (fieldId == null || fieldId == "") { return null; }
+        CellData c = null;
+        if (this.cells.TryGetValue(fieldId, out c)) { return c; }
+        return null;
+    }
+
+    public void SetCell(string fieldId, CellData v) {
+        if (fieldId == null || fieldId == "") { return; }
+        if (v == null) {
+            this.cells.Remove(fieldId);
+            this.updatedAtMs = DateTime.UtcNow().ToUnixMilliseconds();
+            return;
+        }
+        this.cells[fieldId] = v;
+        this.updatedAtMs = DateTime.UtcNow().ToUnixMilliseconds();
+    }
+
+    public void AddCommentEntry(BitableComment cm) {
+        if (cm == null) { return; }
+        this.comments.Add(cm);
+        while (this.comments.Count > 200) { this.comments.RemoveAt(0); }
+    }
+
+    public bool RemoveCommentEntry(string commentId) {
+        if (commentId == null || commentId == "") { return false; }
+        for (int i = this.comments.Count - 1; i >= 0; i = i - 1) {
+            if (this.comments[i].id == commentId) {
+                this.comments.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void AddChangeLogEntry(BitableChangeLogEntry entry) {
+        if (entry == null) { return; }
+        this.changeLogs.Add(entry);
+        while (this.changeLogs.Count > 200) { this.changeLogs.RemoveAt(0); }
+    }
+
+    public BitableRecord Clone() {
+        BitableRecord r = new BitableRecord(this.id);
+        r.createdAtMs = this.createdAtMs;
+        r.updatedAtMs = this.updatedAtMs;
+        List<string> ks = this.cells.Keys;
+        for (int i = 0; i < ks.Count; i = i + 1) {
+            CellData cd = null;
+            if (this.cells.TryGetValue(ks[i], out cd) && cd != null) {
+                r.cells[ks[i]] = cd.Clone();
+            }
+        }
+        for (int i = 0; i < this.comments.Count; i = i + 1) {
+            r.comments.Add(this.comments[i].Clone());
+        }
+        for (int i = 0; i < this.changeLogs.Count; i = i + 1) {
+            r.changeLogs.Add(this.changeLogs[i].Clone());
+        }
+        return r;
+    }
+}
+
+// 数据表：字段模式 + 记录集合 + 视图集合。
+public class BitableTable {
+    public string id;
+    public string name;
+    public List<FieldDef> fields;
+    public List<BitableRecord> records;
+    public List<BitableView> views;
+    public string activeViewId;
+    public int nextFieldSeq;
+    public int nextRecordSeq;
+    public int nextViewSeq;
+    public int nextAutoNumberSeq;
+    // 公式字段拓扑排序缓存（模式指纹变化时自动失效，零 ARC 环）。
+    public string formulaTopoSig;
+    public long formulaTopoHash;
+    public int formulaTopoFieldCount;
+    public List<int> formulaTopoOrder;
+    public List<int> formulaCycleIndices;
+
+    private Dictionary<string, FieldDef> fieldById;
+    private Dictionary<string, FieldDef> fieldByName;
+    private Dictionary<string, BitableRecord> recordById;
+
+    public BitableTable(string id, string name) {
+        this.id = id == null ? "tbl_1" : id;
+        this.name = name == null ? "数据表" : name;
+        this.fields = new List<FieldDef>();
+        this.records = new List<BitableRecord>();
+        this.views = new List<BitableView>();
+        this.activeViewId = "";
+        this.nextFieldSeq = 1;
+        this.nextRecordSeq = 1;
+        this.nextViewSeq = 1;
+        this.nextAutoNumberSeq = 1;
+        this.formulaTopoSig = "";
+        this.formulaTopoHash = 0L;
+        this.formulaTopoFieldCount = -1;
+        this.formulaTopoOrder = null;
+        this.formulaCycleIndices = null;
+        this.fieldById = new Dictionary<string, FieldDef>();
+        this.fieldByName = new Dictionary<string, FieldDef>();
+        this.recordById = new Dictionary<string, BitableRecord>();
+    }
+
+    public void RebuildIndexes() {
+        this.fieldById.Clear();
+        this.fieldByName.Clear();
+        for (int i = 0; i < this.fields.Count; i = i + 1) {
+            FieldDef f = this.fields[i];
+            this.fieldById[f.id] = f;
+            this.fieldByName[f.name] = f;
+        }
+        this.recordById.Clear();
+        for (int i = 0; i < this.records.Count; i = i + 1) {
+            BitableRecord r = this.records[i];
+            this.recordById[r.id] = r;
+        }
+    }
+
+    public FieldDef GetField(string fieldId) {
+        if (fieldId == null) { return null; }
+        FieldDef f = null;
+        if (this.fieldById.TryGetValue(fieldId, out f)) { return f; }
+        return null;
+    }
+
+    public FieldDef FindFieldByName(string name) {
+        if (name == null) { return null; }
+        FieldDef f = null;
+        if (this.fieldByName.TryGetValue(name, out f)) { return f; }
+        return null;
+    }
+
+    public BitableRecord GetRecord(string recordId) {
+        if (recordId == null) { return null; }
+        BitableRecord r = null;
+        if (this.recordById.TryGetValue(recordId, out r)) { return r; }
+        return null;
+    }
+
+    public int IndexOfRecord(string recordId) {
+        for (int i = 0; i < this.records.Count; i = i + 1) {
+            if (this.records[i].id == recordId) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    public FieldDef AddField(string name, FieldKind kind) {
+        string clean = (name == null || name.Trim() == "") ? ("字段 " + this.nextFieldSeq.ToString()) : name.Trim();
+        // 避免重名
+        string unique = clean;
+        int suffix = 2;
+        while (this.fieldByName.ContainsKey(unique)) {
+            unique = clean + " " + suffix.ToString();
+            suffix = suffix + 1;
+        }
+        string fid = "fld_" + this.nextFieldSeq.ToString();
+        this.nextFieldSeq = this.nextFieldSeq + 1;
+        FieldDef f = new FieldDef(fid, unique, kind);
+        this.fields.Add(f);
+        this.fieldById[f.id] = f;
+        this.fieldByName[f.name] = f;
+        if (FieldKindUtil.IsSystemField(kind)) {
+            this.RefreshSystemFields();
+        }
+        return f;
+    }
+
+    public bool RenameField(string fieldId, string newName) {
+        if (newName == null || newName.Trim() == "") { return false; }
+        string clean = newName.Trim();
+        FieldDef f = this.GetField(fieldId);
+        if (f == null) { return false; }
+        if (f.name == clean) { return true; }
+        if (this.fieldByName.ContainsKey(clean)) { return false; }
+        string oldName = f.name;
+        this.fieldByName.Remove(oldName);
+        f.name = clean;
+        this.fieldByName[clean] = f;
+        for (int i = 0; i < this.fields.Count; i = i + 1) {
+            FieldDef ff = this.fields[i];
+            if (ff.kind == FieldKind.Formula && ff.formula != "") {
+                ff.formula = BitableFormulaEngine.ReplaceFieldRef(ff.formula, oldName, clean);
+            }
+        }
+        BitableFormulaEngine.RecalcAll(this);
+        return true;
+    }
+
+    public bool RemoveField(string fieldId) {
+        if (this.fields.Count <= 1) { return false; }
+        for (int i = 0; i < this.fields.Count; i = i + 1) {
+            if (this.fields[i].id == fieldId) {
+                FieldDef f = this.fields[i];
+                this.fields.RemoveAt(i);
+                this.fieldById.Remove(f.id);
+                this.fieldByName.Remove(f.name);
+                for (int r = 0; r < this.records.Count; r = r + 1) {
+                    this.records[r].cells.Remove(fieldId);
+                }
+                for (int vi = 0; vi < this.views.Count; vi = vi + 1) {
+                    BitableView v = this.views[vi];
+                    for (int k = v.filters.Count - 1; k >= 0; k = k - 1) {
+                        if (v.filters[k].fieldId == fieldId) { v.filters.RemoveAt(k); }
+                    }
+                    for (int k = v.sorts.Count - 1; k >= 0; k = k - 1) {
+                        if (v.sorts[k].fieldId == fieldId) { v.sorts.RemoveAt(k); }
+                    }
+                    if (v.groupByFieldId == fieldId) { v.groupByFieldId = ""; }
+                    if (v.kanbanFieldId == fieldId) { v.kanbanFieldId = ""; }
+                    for (int k = v.hiddenFieldIds.Count - 1; k >= 0; k = k - 1) {
+                        if (v.hiddenFieldIds[k] == fieldId) { v.hiddenFieldIds.RemoveAt(k); }
+                    }
+                    if (v.summaryModes.ContainsKey(fieldId)) {
+                        v.summaryModes.Remove(fieldId);
+                    }
+                }
+                BitableFormulaEngine.RecalcAll(this);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public BitableRecord AddRecord() {
+        string rid = "rec_" + this.nextRecordSeq.ToString();
+        this.nextRecordSeq = this.nextRecordSeq + 1;
+        BitableRecord rec = new BitableRecord(rid);
+        long nowMs = DateTime.UtcNow().ToUnixMilliseconds();
+        rec.createdAtMs = nowMs;
+        rec.updatedAtMs = nowMs;
+        this.records.Add(rec);
+        this.recordById[rid] = rec;
+        this.RefreshSystemFieldsForRecord(rec);
+        return rec;
+    }
+
+    public void RefreshSystemFieldsForRecord(BitableRecord rec) {
+        if (rec == null) { return; }
+        long prevUpd = rec.updatedAtMs;
+        for (int i = 0; i < this.fields.Count; i = i + 1) {
+            FieldDef f = this.fields[i];
+            if (f.kind == FieldKind.AutoNumber) {
+                CellData cur = rec.GetCell(f.id);
+                if (cur == null || !cur.hasValue) {
+                    int num = this.nextAutoNumberSeq;
+                    this.nextAutoNumberSeq = this.nextAutoNumberSeq + 1;
+                    rec.SetCell(f.id, CellData.FromNumber((double)num));
+                }
+            } else if (f.kind == FieldKind.CreatedTime) {
+                string ts = BitableUtil.FormatTimestampMs(rec.createdAtMs);
+                rec.SetCell(f.id, CellData.FromText(ts));
+            } else if (f.kind == FieldKind.ModifiedTime) {
+                string ts = BitableUtil.FormatTimestampMs(prevUpd > 0L ? prevUpd : rec.createdAtMs);
+                rec.SetCell(f.id, CellData.FromText(ts));
+            }
+        }
+        rec.updatedAtMs = prevUpd;
+    }
+
+    public void RefreshSystemFields() {
+        for (int r = 0; r < this.records.Count; r = r + 1) {
+            this.RefreshSystemFieldsForRecord(this.records[r]);
+        }
+    }
+
+    public bool DeleteRecord(string recordId) {
+        for (int i = 0; i < this.records.Count; i = i + 1) {
+            if (this.records[i].id == recordId) {
+                this.records.RemoveAt(i);
+                this.recordById.Remove(recordId);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void InsertRecordAt(int index, BitableRecord rec) {
+        if (rec == null) { return; }
+        int pos = index;
+        if (pos < 0) { pos = 0; }
+        if (pos > this.records.Count) { pos = this.records.Count; }
+        this.records.Insert(pos, rec);
+        this.recordById[rec.id] = rec;
+    }
+
+    public bool HasRelationFields() {
+        for (int i = 0; i < this.fields.Count; i = i + 1) {
+            FieldKind k = this.fields[i].kind;
+            if (k == FieldKind.Relation || k == FieldKind.Lookup || k == FieldKind.Rollup) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public BitableView AddView(string name, ViewKind kind) {
+        string vid = "viw_" + this.nextViewSeq.ToString();
+        this.nextViewSeq = this.nextViewSeq + 1;
+        string clean = (name == null || name.Trim() == "") ? ViewKindUtil.Label(kind) : name.Trim();
+        BitableView v = new BitableView(vid, clean, kind);
+        this.views.Add(v);
+        if (this.activeViewId == "") { this.activeViewId = vid; }
+        return v;
+    }
+
+    public BitableView ActiveView() {
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            if (this.views[i].id == this.activeViewId) { return this.views[i]; }
+        }
+        if (this.views.Count > 0) {
+            this.activeViewId = this.views[0].id;
+            return this.views[0];
+        }
+        return null;
+    }
+
+    public bool RemoveView(string viewId) {
+        if (this.views.Count <= 1) { return false; }
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            if (this.views[i].id == viewId) {
+                this.views.RemoveAt(i);
+                if (this.activeViewId == viewId && this.views.Count > 0) {
+                    this.activeViewId = this.views[0].id;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public bool RenameView(string viewId, string newName) {
+        if (newName == null || newName.Trim() == "") { return false; }
+        string clean = newName.Trim();
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            if (this.views[i].id == viewId) {
+                this.views[i].name = clean;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public BitableView DuplicateView(string viewId) {
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            if (this.views[i].id == viewId) {
+                BitableView copy = this.views[i].Clone();
+                copy.id = "viw_" + this.nextViewSeq.ToString();
+                this.nextViewSeq = this.nextViewSeq + 1;
+                copy.name = copy.name + " 副本";
+                this.views.Insert(i + 1, copy);
+                this.activeViewId = copy.id;
+                return copy;
+            }
+        }
+        return null;
+    }
+
+    public BitableTable Clone() {
+        BitableTable t = new BitableTable(this.id, this.name);
+        t.activeViewId = this.activeViewId;
+        t.nextFieldSeq = this.nextFieldSeq;
+        t.nextRecordSeq = this.nextRecordSeq;
+        t.nextViewSeq = this.nextViewSeq;
+        t.nextAutoNumberSeq = this.nextAutoNumberSeq;
+        for (int i = 0; i < this.fields.Count; i = i + 1) {
+            t.fields.Add(this.fields[i].Clone());
+        }
+        for (int i = 0; i < this.records.Count; i = i + 1) {
+            t.records.Add(this.records[i].Clone());
+        }
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            t.views.Add(this.views[i].Clone());
+        }
+        t.RebuildIndexes();
+        return t;
+    }
+}
+
+// 单个单元格差量变更记录（供批量 Delta Undo 复用，无环）。
+public class BitableCellChange {
+    public string recordId;
+    public string fieldId;
+    public CellData beforeCell;
+    public CellData afterCell;
+
+    public BitableCellChange(string recordId, string fieldId, CellData beforeCell, CellData afterCell) {
+        this.recordId = recordId == null ? "" : recordId;
+        this.fieldId = fieldId == null ? "" : fieldId;
+        this.beforeCell = beforeCell == null ? null : beforeCell.Clone();
+        this.afterCell = afterCell == null ? null : afterCell.Clone();
+    }
+}
+
+// 跨表关系裁剪快照（记录删行撤销时恢复指向被删记录的所有单向/双向关联）。
+public class BitablePrunedRelation {
+    public string tableId;
+    public string recordId;
+    public string fieldId;
+    public CellData beforeCell;
+
+    public BitablePrunedRelation(string tableId, string recordId, string fieldId, CellData beforeCell) {
+        this.tableId = tableId == null ? "" : tableId;
+        this.recordId = recordId == null ? "" : recordId;
+        this.fieldId = fieldId == null ? "" : fieldId;
+        this.beforeCell = beforeCell == null ? null : beforeCell.Clone();
+    }
+}
+
+// 撤销条目（支持 O(1) 单元格/记录差量 Delta Undo 与结构变更表快照混合栈，无环）。
+public class BitableUndoEntry {
+    public int mode;               // 0=TableSnapshot, 1=CellDelta, 2=AddRecordDelta, 3=DeleteRecordDelta, 4=BatchCellDelta
+    public string label;
+    public string tableId;
+    public BitableTable snapshot;
+    public List<BitableTable> tableSnapshots;
+    public string recordId;
+    public string fieldId;
+    public CellData beforeCell;
+    public CellData afterCell;
+    public int recordIndex;
+    public BitableRecord recordSnap;
+    public List<BitableCellChange> batchChanges;
+    public List<BitablePrunedRelation> prunedRelations;
+
+    public BitableUndoEntry(string label, string tableId, BitableTable snap) {
+        this.mode = 0;
+        this.label = label == null ? "编辑" : label;
+        this.tableId = tableId == null ? "" : tableId;
+        this.snapshot = snap;
+        this.recordId = "";
+        this.fieldId = "";
+        this.beforeCell = null;
+        this.afterCell = null;
+        this.recordIndex = 0;
+        this.recordSnap = null;
+        this.batchChanges = null;
+        this.prunedRelations = null;
+    }
+
+    public static BitableUndoEntry CellDelta(string label, string tableId, string recordId, string fieldId, CellData beforeCell, CellData afterCell) {
+        BitableUndoEntry e = new BitableUndoEntry(label, tableId, null);
+        e.mode = 1;
+        e.recordId = recordId == null ? "" : recordId;
+        e.fieldId = fieldId == null ? "" : fieldId;
+        e.beforeCell = beforeCell == null ? null : beforeCell.Clone();
+        e.afterCell = afterCell == null ? null : afterCell.Clone();
+        return e;
+    }
+
+    public static BitableUndoEntry AddRecordDelta(string label, string tableId, BitableRecord added, int index) {
+        BitableUndoEntry e = new BitableUndoEntry(label, tableId, null);
+        e.mode = 2;
+        e.recordId = added == null ? "" : added.id;
+        e.recordIndex = index;
+        e.recordSnap = added == null ? null : added.Clone();
+        return e;
+    }
+
+    public static BitableUndoEntry DeleteRecordDelta(string label, string tableId, BitableRecord deleted, int index) {
+        BitableUndoEntry e = new BitableUndoEntry(label, tableId, null);
+        e.mode = 3;
+        e.recordId = deleted == null ? "" : deleted.id;
+        e.recordIndex = index;
+        e.recordSnap = deleted == null ? null : deleted.Clone();
+        return e;
+    }
+
+    public static BitableUndoEntry BatchCellDelta(string label, string tableId, List<BitableCellChange> changes) {
+        BitableUndoEntry e = new BitableUndoEntry(label, tableId, null);
+        e.mode = 4;
+        e.batchChanges = changes;
+        return e;
+    }
+}
+
+// 多维表格根文档（Base）。
+public class BitableBase {
+    public string name;
+    public List<BitableTable> tables;
+    public string activeTableId;
+    public int nextTableSeq;
+    public bool dirty;
+    public List<AutomationRule> automations;
+    public List<AutomationRunLog> automationLogs;
+    public int nextAutomationSeq;
+    public int nextCommentSeq;
+    public int nextLogSeq;
+    public int editSeq;
+
+    private List<BitableUndoEntry> undoStack;
+    private List<BitableUndoEntry> redoStack;
+    private string lastRelEvictKey;
+    private List<BitablePrunedRelation> lastRelEvicted;
+    public const int MaxUndoDepth = 80;
+
+    public BitableBase(string name) {
+        this.name = name == null ? "未命名多维表格" : name;
+        this.tables = new List<BitableTable>();
+        this.activeTableId = "";
+        this.nextTableSeq = 1;
+        this.dirty = false;
+        this.editSeq = 0;
+        this.automations = new List<AutomationRule>();
+        this.automationLogs = new List<AutomationRunLog>();
+        this.nextAutomationSeq = 1;
+        this.nextCommentSeq = 1;
+        this.nextLogSeq = 1;
+        this.undoStack = new List<BitableUndoEntry>();
+        this.redoStack = new List<BitableUndoEntry>();
+        this.lastRelEvictKey = "";
+        this.lastRelEvicted = null;
+    }
+
+    public void BumpEditSeq() {
+        this.editSeq = this.editSeq + 1;
+    }
+
+    // ---- 评论、字段变更审计与自动化规则管理 ----
+
+    public BitableComment AddRecordComment(string tableId, string recordId, string author, string body) {
+        if (body == null || body.Trim() == "") { return null; }
+        BitableTable tbl = this.GetTable(tableId);
+        if (tbl == null) { tbl = this.ActiveTable(); }
+        if (tbl == null) { return null; }
+        BitableRecord rec = tbl.GetRecord(recordId);
+        if (rec == null) { return null; }
+        string cid = "cmt_" + this.nextCommentSeq.ToString();
+        this.nextCommentSeq = this.nextCommentSeq + 1;
+        BitableComment cm = new BitableComment(cid, author, body.Trim(), 0L);
+        rec.AddCommentEntry(cm);
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+        return cm;
+    }
+
+    public bool DeleteRecordComment(string tableId, string recordId, string commentId) {
+        BitableTable tbl = this.GetTable(tableId);
+        if (tbl == null) { tbl = this.ActiveTable(); }
+        if (tbl == null) { return false; }
+        BitableRecord rec = tbl.GetRecord(recordId);
+        if (rec == null) { return false; }
+        bool ok = rec.RemoveCommentEntry(commentId);
+        if (ok) { this.dirty = true; this.editSeq = this.editSeq + 1; }
+        return ok;
+    }
+
+    public void AppendRecordChangeLog(BitableRecord rec, FieldDef field, string oldValue, string newValue, string actor) {
+        if (rec == null || field == null) { return; }
+        string ov = oldValue == null ? "" : oldValue;
+        string nv = newValue == null ? "" : newValue;
+        if (ov == nv) { return; }
+        string lid = "chg_" + this.nextLogSeq.ToString();
+        this.nextLogSeq = this.nextLogSeq + 1;
+        BitableChangeLogEntry entry = new BitableChangeLogEntry(lid, field.id, field.name, ov, nv, actor, 0L);
+        rec.AddChangeLogEntry(entry);
+    }
+
+    public AutomationRule AddAutomationRule(string name, string tableId) {
+        string aid = "auto_" + this.nextAutomationSeq.ToString();
+        this.nextAutomationSeq = this.nextAutomationSeq + 1;
+        AutomationRule rule = new AutomationRule(aid, name, tableId);
+        this.automations.Add(rule);
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+        return rule;
+    }
+
+    public bool RemoveAutomationRule(string ruleId) {
+        for (int i = 0; i < this.automations.Count; i = i + 1) {
+            if (this.automations[i].id == ruleId) {
+                this.automations.RemoveAt(i);
+                this.dirty = true;
+                this.editSeq = this.editSeq + 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void AppendAutomationLog(AutomationRule rule, string tableId, string recordId, string summary, bool ok) {
+        string rid = rule != null ? rule.id : "";
+        string rname = rule != null ? rule.name : "";
+        this.automationLogs.Add(new AutomationRunLog(rid, rname, tableId, recordId, summary, ok, 0L));
+        while (this.automationLogs.Count > BitableAutomationEngine.MaxLogEntries) {
+            this.automationLogs.RemoveAt(0);
+        }
+    }
+
+    public int NotifyRecordCreated(BitableTable tbl, BitableRecord rec) {
+        if (tbl == null || rec == null) { return 0; }
+        return BitableAutomationEngine.EvaluateOnRecordCreated(this, tbl, rec, 0);
+    }
+
+    public int NotifyCellEdited(BitableTable tbl, BitableRecord rec, FieldDef field, CellData beforeCell, CellData afterCell, string actor) {
+        if (tbl == null || rec == null || field == null) { return 0; }
+        string oldText = beforeCell != null ? beforeCell.DisplayText(field) : "";
+        string newText = afterCell != null ? afterCell.DisplayText(field) : "";
+        this.AppendRecordChangeLog(rec, field, oldText, newText, actor);
+        return BitableAutomationEngine.EvaluateOnCellChanged(this, tbl, rec, field.id, 0);
+    }
+
+    public BitableTable ActiveTable() {
+        for (int i = 0; i < this.tables.Count; i = i + 1) {
+            if (this.tables[i].id == this.activeTableId) { return this.tables[i]; }
+        }
+        if (this.tables.Count > 0) {
+            this.activeTableId = this.tables[0].id;
+            return this.tables[0];
+        }
+        return null;
+    }
+
+    public BitableTable GetTable(string tableId) {
+        for (int i = 0; i < this.tables.Count; i = i + 1) {
+            if (this.tables[i].id == tableId) { return this.tables[i]; }
+        }
+        return null;
+    }
+
+    public BitableTable AddTable(string name) {
+        string tid = "tbl_" + this.nextTableSeq.ToString();
+        this.nextTableSeq = this.nextTableSeq + 1;
+        string clean = (name == null || name.Trim() == "") ? ("数据表 " + (this.tables.Count + 1).ToString()) : name.Trim();
+        BitableTable t = new BitableTable(tid, clean);
+        this.tables.Add(t);
+        if (this.activeTableId == "") { this.activeTableId = tid; }
+        return t;
+    }
+
+    public BitableTable CreateStarterTable(string name) {
+        BitableTable t = this.AddTable(name);
+        FieldDef fTitle = t.AddField("名称", FieldKind.Text);
+        fTitle.widthPx = 200;
+        FieldDef fNote = t.AddField("说明", FieldKind.Text);
+        fNote.widthPx = 220;
+        BitableView v = t.AddView("表格视图", ViewKind.Grid);
+        t.activeViewId = v.id;
+        this.activeTableId = t.id;
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+        return t;
+    }
+
+    public bool RenameTable(string tableId, string newName) {
+        if (newName == null || newName.Trim() == "") { return false; }
+        BitableTable t = this.GetTable(tableId);
+        if (t == null) { return false; }
+        t.name = newName.Trim();
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+        return true;
+    }
+
+    public bool RemoveTable(string tableId) {
+        if (this.tables.Count <= 1) { return false; }
+        for (int i = 0; i < this.tables.Count; i = i + 1) {
+            if (this.tables[i].id == tableId) {
+                this.tables.RemoveAt(i);
+                if (this.activeTableId == tableId && this.tables.Count > 0) {
+                    this.activeTableId = this.tables[0].id;
+                }
+                this.dirty = true;
+                this.editSeq = this.editSeq + 1;
+                this.RecalcRelations();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---- 跨表关系引擎（Relation / Lookup / Rollup）----
+
+    public bool HasAnyRelationFields() {
+        for (int i = 0; i < this.tables.Count; i = i + 1) {
+            if (this.tables[i].HasRelationFields()) { return true; }
+        }
+        return false;
+    }
+
+    public static string PrimaryDisplayText(BitableTable tbl, BitableRecord rec) {
+        if (tbl == null || rec == null) { return ""; }
+        if (tbl.fields.Count > 0) {
+            FieldDef primary = tbl.fields[0];
+            CellData cd = rec.GetCell(primary.id);
+            if (cd != null) {
+                string s = cd.DisplayText(primary);
+                if (s != "") { return s; }
+            }
+        }
+        return rec.id;
+    }
+
+    // 创建双向对称关联字段对（srcTable.fieldName <-> targetTable.backFieldName）。
+    public FieldDef CreateBidirectionalRelation(
+        BitableTable srcTable, string fieldName,
+        BitableTable targetTable, string backFieldName,
+        bool allowMulti
+    ) {
+        if (srcTable == null || targetTable == null) { return null; }
+        FieldDef fSrc = srcTable.AddField(fieldName, FieldKind.Relation);
+        fSrc.relationTableId = targetTable.id;
+        fSrc.relationAllowMulti = allowMulti;
+        if (backFieldName != null && backFieldName.Trim() != "") {
+            FieldDef fBack = targetTable.AddField(backFieldName, FieldKind.Relation);
+            fBack.relationTableId = srcTable.id;
+            fBack.relationAllowMulti = true;
+            fSrc.relationBackFieldId = fBack.id;
+            fBack.relationBackFieldId = fSrc.id;
+        }
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+        return fSrc;
+    }
+
+    // 更新单条记录的 Relation 关联集合，并自动同步对端双向关联字段 + 重算 Lookup/Rollup/Formula。
+    public bool SetRelationLinks(
+        BitableTable srcTable, string srcRecordId, string relFieldId, List<string> targetRecordIds
+    ) {
+        if (srcTable == null || srcRecordId == null || relFieldId == null) { return false; }
+        BitableRecord srcRec = srcTable.GetRecord(srcRecordId);
+        FieldDef relField = srcTable.GetField(relFieldId);
+        if (srcRec == null || relField == null || relField.kind != FieldKind.Relation) { return false; }
+
+        List<string> oldIds = new List<string>();
+        CellData prevCell = srcRec.GetCell(relFieldId);
+        if (prevCell != null) {
+            for (int i = 0; i < prevCell.selected.Count; i = i + 1) {
+                oldIds.Add(prevCell.selected[i]);
+            }
+        }
+
+        List<string> cleanIds = new List<string>();
+        if (targetRecordIds != null) {
+            for (int i = 0; i < targetRecordIds.Count; i = i + 1) {
+                string tid = targetRecordIds[i] == null ? "" : targetRecordIds[i].Trim();
+                if (tid == "") { continue; }
+                bool dup = false;
+                for (int j = 0; j < cleanIds.Count; j = j + 1) {
+                    if (cleanIds[j] == tid) { dup = true; break; }
+                }
+                if (!dup) {
+                    cleanIds.Add(tid);
+                    if (!relField.relationAllowMulti) { break; }
+                }
+            }
+        }
+        srcRec.SetCell(relFieldId, CellData.FromRelation(cleanIds));
+
+        // 同步双向反向关联字段（先捕获可能被单选反向字段驱逐的原关联快照，支持 SetRelationLinks 后调用 PushCellUndo）
+        this.lastRelEvictKey = srcTable.id + "\n" + srcRecordId + "\n" + relFieldId;
+        this.lastRelEvicted = this.CaptureEvictedRelations(srcTable, srcRecordId, relField, oldIds, cleanIds);
+        if (relField.relationTableId != "" && relField.relationBackFieldId != "") {
+            BitableTable targetTbl = this.GetTable(relField.relationTableId);
+            FieldDef backField = targetTbl != null ? targetTbl.GetField(relField.relationBackFieldId) : null;
+            if (targetTbl != null && backField != null && backField.kind == FieldKind.Relation) {
+                // 从已移除的目标记录中删掉 srcRecordId
+                for (int i = 0; i < oldIds.Count; i = i + 1) {
+                    string oldTid = oldIds[i];
+                    if (!BitableBase.ListContainsStr(cleanIds, oldTid)) {
+                        BitableRecord tRec = targetTbl.GetRecord(oldTid);
+                        if (tRec != null) {
+                            BitableBase.RemoveLinkId(tRec, backField.id, srcRecordId);
+                        }
+                    }
+                }
+                // 向新增的目标记录中补入 srcRecordId
+                for (int i = 0; i < cleanIds.Count; i = i + 1) {
+                    string newTid = cleanIds[i];
+                    if (!BitableBase.ListContainsStr(oldIds, newTid)) {
+                        this.LinkBackOnTarget(srcTable, srcRecordId, relField, targetTbl, backField, newTid);
+                    }
+                }
+            }
+        }
+
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+        this.RecalcRelations();
+        return true;
+    }
+
+    private List<BitablePrunedRelation> CaptureEvictedRelations(
+        BitableTable srcTbl, string srcRecordId, FieldDef relField, List<string> oldIds, List<string> newIds
+    ) {
+        List<BitablePrunedRelation> outList = new List<BitablePrunedRelation>();
+        if (srcTbl == null || relField == null || relField.kind != FieldKind.Relation) { return outList; }
+        if (relField.relationTableId == "" || relField.relationBackFieldId == "") { return outList; }
+        BitableTable targetTbl = this.GetTable(relField.relationTableId);
+        FieldDef backField = targetTbl != null ? targetTbl.GetField(relField.relationBackFieldId) : null;
+        if (targetTbl == null || backField == null || backField.kind != FieldKind.Relation || backField.relationAllowMulti) {
+            return outList;
+        }
+        if (newIds == null || newIds.Count == 0) { return outList; }
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        for (int i = 0; i < newIds.Count; i = i + 1) {
+            string newTid = newIds[i];
+            if (oldIds != null && BitableBase.ListContainsStr(oldIds, newTid)) { continue; }
+            BitableRecord tRec = targetTbl.GetRecord(newTid);
+            if (tRec == null) { continue; }
+            CellData oldBack = tRec.GetCell(backField.id);
+            if (oldBack == null || oldBack.selected.Count == 0) { continue; }
+            bool hasOther = false;
+            for (int oi = 0; oi < oldBack.selected.Count; oi = oi + 1) {
+                string oldSrcId = oldBack.selected[oi];
+                if (oldSrcId == srcRecordId) { continue; }
+                hasOther = true;
+                BitableRecord oldSrcRec = srcTbl.GetRecord(oldSrcId);
+                if (oldSrcRec != null) {
+                    string skey = srcTbl.id + "\n" + oldSrcId + "\n" + relField.id;
+                    if (!seen.ContainsKey(skey)) {
+                        seen[skey] = true;
+                        outList.Add(new BitablePrunedRelation(srcTbl.id, oldSrcId, relField.id, oldSrcRec.GetCell(relField.id)));
+                    }
+                }
+            }
+            if (hasOther) {
+                string bkey = targetTbl.id + "\n" + newTid + "\n" + backField.id;
+                if (!seen.ContainsKey(bkey)) {
+                    seen[bkey] = true;
+                    outList.Add(new BitablePrunedRelation(targetTbl.id, newTid, backField.id, oldBack));
+                }
+            }
+        }
+        return outList;
+    }
+
+    private void LinkBackOnTarget(BitableTable srcTbl, string srcRecordId, FieldDef relField,
+        BitableTable targetTbl, FieldDef backField, string targetRecordId) {
+        if (srcTbl == null || relField == null || targetTbl == null || backField == null) { return; }
+        BitableRecord tRec = targetTbl.GetRecord(targetRecordId);
+        if (tRec == null) { return; }
+        if (!backField.relationAllowMulti) {
+            CellData oldBack = tRec.GetCell(backField.id);
+            if (oldBack != null && oldBack.selected.Count > 0) {
+                for (int oi = 0; oi < oldBack.selected.Count; oi = oi + 1) {
+                    string oldSrcId = oldBack.selected[oi];
+                    if (oldSrcId != srcRecordId) {
+                        BitableRecord oldSrcRec = srcTbl.GetRecord(oldSrcId);
+                        if (oldSrcRec != null) {
+                            BitableBase.RemoveLinkId(oldSrcRec, relField.id, targetRecordId);
+                        }
+                    }
+                }
+            }
+        }
+        BitableBase.AddLinkId(tRec, backField.id, srcRecordId, backField.relationAllowMulti);
+    }
+
+    private void RestoreRecordBackRelations(BitableTable tbl, BitableRecord rec) {
+        if (tbl == null || rec == null) { return; }
+        for (int fi = 0; fi < tbl.fields.Count; fi = fi + 1) {
+            FieldDef f = tbl.fields[fi];
+            if (f.kind != FieldKind.Relation || f.relationTableId == "" || f.relationBackFieldId == "") { continue; }
+            CellData cd = rec.GetCell(f.id);
+            if (cd == null || cd.selected.Count == 0) { continue; }
+            BitableTable targetTbl = this.GetTable(f.relationTableId);
+            FieldDef backField = targetTbl != null ? targetTbl.GetField(f.relationBackFieldId) : null;
+            if (targetTbl == null || backField == null || backField.kind != FieldKind.Relation) { continue; }
+            for (int ti = 0; ti < cd.selected.Count; ti = ti + 1) {
+                this.LinkBackOnTarget(tbl, rec.id, f, targetTbl, backField, cd.selected[ti]);
+            }
+        }
+    }
+
+    private void SyncBackRelationsDelta(BitableTable tbl, string recId, string fieldId, CellData prevVal, CellData nextVal) {
+        if (tbl == null || recId == "" || fieldId == "") { return; }
+        FieldDef f = tbl.GetField(fieldId);
+        if (f == null || f.kind != FieldKind.Relation || f.relationTableId == "" || f.relationBackFieldId == "") { return; }
+        BitableTable targetTbl = this.GetTable(f.relationTableId);
+        FieldDef backField = targetTbl != null ? targetTbl.GetField(f.relationBackFieldId) : null;
+        if (targetTbl == null || backField == null || backField.kind != FieldKind.Relation) { return; }
+        List<string> prevIds = prevVal != null ? prevVal.selected : new List<string>();
+        List<string> nextIds = nextVal != null ? nextVal.selected : new List<string>();
+        for (int i = 0; i < prevIds.Count; i = i + 1) {
+            if (!BitableBase.ListContainsStr(nextIds, prevIds[i])) {
+                BitableRecord tRec = targetTbl.GetRecord(prevIds[i]);
+                if (tRec != null) { BitableBase.RemoveLinkId(tRec, backField.id, recId); }
+            }
+        }
+        for (int i = 0; i < nextIds.Count; i = i + 1) {
+            if (!BitableBase.ListContainsStr(prevIds, nextIds[i])) {
+                this.LinkBackOnTarget(tbl, recId, f, targetTbl, backField, nextIds[i]);
+            }
+        }
+    }
+
+    private static bool ListContainsStr(List<string> list, string val) {
+        if (list == null) { return false; }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == val) { return true; }
+        }
+        return false;
+    }
+
+    private static void AddLinkId(BitableRecord rec, string fieldId, string id, bool allowMulti) {
+        CellData cd = rec.GetCell(fieldId);
+        List<string> ids = new List<string>();
+        if (cd != null && allowMulti) {
+            for (int i = 0; i < cd.selected.Count; i = i + 1) {
+                ids.Add(cd.selected[i]);
+            }
+        }
+        if (!BitableBase.ListContainsStr(ids, id)) {
+            ids.Add(id);
+        }
+        rec.SetCell(fieldId, CellData.FromRelation(ids));
+    }
+
+    private static void RemoveLinkId(BitableRecord rec, string fieldId, string id) {
+        CellData cd = rec.GetCell(fieldId);
+        if (cd == null) { return; }
+        List<string> ids = new List<string>();
+        for (int i = 0; i < cd.selected.Count; i = i + 1) {
+            if (cd.selected[i] != id) { ids.Add(cd.selected[i]); }
+        }
+        rec.SetCell(fieldId, CellData.FromRelation(ids));
+    }
+
+    // 快照整个 Base 内所有指向 targetTableId/targetRecordId 的关联单元格（供删行 Undo 恢复单向/双向关联）。
+    private List<BitablePrunedRelation> CaptureIncomingRelations(string targetTableId, string targetRecordId) {
+        List<BitablePrunedRelation> outList = new List<BitablePrunedRelation>();
+        if (targetTableId == null || targetTableId == "" || targetRecordId == null || targetRecordId == "") { return outList; }
+        for (int ti = 0; ti < this.tables.Count; ti = ti + 1) {
+            BitableTable t = this.tables[ti];
+            for (int fi = 0; fi < t.fields.Count; fi = fi + 1) {
+                FieldDef f = t.fields[fi];
+                if (f.kind != FieldKind.Relation || f.relationTableId != targetTableId) { continue; }
+                for (int ri = 0; ri < t.records.Count; ri = ri + 1) {
+                    BitableRecord rec = t.records[ri];
+                    CellData cd = rec.GetCell(f.id);
+                    if (cd == null || cd.selected.Count == 0) { continue; }
+                    if (BitableBase.ListContainsStr(cd.selected, targetRecordId)) {
+                        outList.Add(new BitablePrunedRelation(t.id, rec.id, f.id, cd));
+                    }
+                }
+            }
+        }
+        return outList;
+    }
+
+    private void RestorePrunedRelations(List<BitablePrunedRelation> list) {
+        if (list == null || list.Count == 0) { return; }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            BitablePrunedRelation pr = list[i];
+            BitableTable t = this.GetTable(pr.tableId);
+            if (t == null) { continue; }
+            BitableRecord rec = t.GetRecord(pr.recordId);
+            if (rec == null) { continue; }
+            rec.SetCell(pr.fieldId, pr.beforeCell == null ? null : pr.beforeCell.Clone());
+        }
+    }
+
+    private void RestorePrunedRelationsReverse(List<BitablePrunedRelation> list) {
+        if (list == null || list.Count == 0) { return; }
+        for (int i = list.Count - 1; i >= 0; i = i - 1) {
+            BitablePrunedRelation pr = list[i];
+            BitableTable t = this.GetTable(pr.tableId);
+            if (t == null) { continue; }
+            BitableRecord rec = t.GetRecord(pr.recordId);
+            if (rec == null) { continue; }
+            rec.SetCell(pr.fieldId, pr.beforeCell == null ? null : pr.beforeCell.Clone());
+        }
+    }
+
+    // 删行后清理整个 Base 内所有指向 targetTableId/deletedRecordId 的悬挂关联 ID。
+    public void PruneDanglingRelations(string targetTableId, string deletedRecordId) {
+        if (targetTableId == null || targetTableId == "" || deletedRecordId == null || deletedRecordId == "") { return; }
+        for (int ti = 0; ti < this.tables.Count; ti = ti + 1) {
+            BitableTable t = this.tables[ti];
+            for (int fi = 0; fi < t.fields.Count; fi = fi + 1) {
+                FieldDef f = t.fields[fi];
+                if (f.kind != FieldKind.Relation || f.relationTableId != targetTableId) { continue; }
+                for (int ri = 0; ri < t.records.Count; ri = ri + 1) {
+                    BitableRecord rec = t.records[ri];
+                    CellData cd = rec.GetCell(f.id);
+                    if (cd == null || cd.selected.Count == 0) { continue; }
+                    if (BitableBase.ListContainsStr(cd.selected, deletedRecordId)) {
+                        BitableBase.RemoveLinkId(rec, f.id, deletedRecordId);
+                    }
+                }
+            }
+        }
+    }
+
+    // 刷新整个 Base 内所有表的 Relation 展示标题、Lookup、Rollup 及下游 Formula（同时清理已删除目标记录的悬挂 ID）。
+    public void RecalcRelations() {
+        // 第零遍：先重算各表自身的基础 Formula，确保主字段公式与被 Lookup/Rollup 引用的公式字段先就绪
+        for (int ti = 0; ti < this.tables.Count; ti = ti + 1) {
+            BitableFormulaEngine.RecalcAll(this.tables[ti]);
+        }
+
+        // 第一遍：清理悬挂关联 ID 并更新各表 Relation 的主字段展示文本
+        this.RefreshRelationDisplayTitles(true);
+
+        // 第二遍（两轮收敛）：计算所有表的 Lookup / Rollup 并级联重算 Formula，覆盖任意表序及 2-hop 跨表依赖
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            for (int ti = 0; ti < this.tables.Count; ti = ti + 1) {
+                BitableTable t = this.tables[ti];
+                for (int fi = 0; fi < t.fields.Count; fi = fi + 1) {
+                    FieldDef f = t.fields[fi];
+                    if (f.kind != FieldKind.Lookup && f.kind != FieldKind.Rollup) { continue; }
+                    FieldDef relField = t.GetField(f.lookupRelationFieldId);
+                    BitableTable targetTbl = (relField != null && relField.kind == FieldKind.Relation)
+                        ? this.GetTable(relField.relationTableId)
+                        : null;
+                    FieldDef targetField = (targetTbl != null && f.lookupTargetFieldId != "")
+                        ? targetTbl.GetField(f.lookupTargetFieldId)
+                        : null;
+                    for (int ri = 0; ri < t.records.Count; ri = ri + 1) {
+                        BitableRecord rec = t.records[ri];
+                        long prevUpd = rec.updatedAtMs;
+                        CellData computed = BitableBase.ComputeLookupOrRollup(f, relField, targetTbl, targetField, rec);
+                        rec.SetCell(f.id, computed);
+                        rec.updatedAtMs = prevUpd;
+                    }
+                }
+            }
+            for (int ti = 0; ti < this.tables.Count; ti = ti + 1) {
+                BitableFormulaEngine.RecalcAll(this.tables[ti]);
+            }
+        }
+
+        // 末尾再轻刷一次 Relation 展示文本，覆盖目标表主字段依赖 Lookup/Rollup 的情形
+        this.RefreshRelationDisplayTitles(false);
+    }
+
+    private void RefreshRelationDisplayTitles(bool pruneDangling) {
+        for (int ti = 0; ti < this.tables.Count; ti = ti + 1) {
+            BitableTable t = this.tables[ti];
+            for (int fi = 0; fi < t.fields.Count; fi = fi + 1) {
+                FieldDef f = t.fields[fi];
+                if (f.kind != FieldKind.Relation) { continue; }
+                BitableTable targetTbl = this.GetTable(f.relationTableId);
+                for (int ri = 0; ri < t.records.Count; ri = ri + 1) {
+                    BitableRecord rec = t.records[ri];
+                    CellData cd = rec.GetCell(f.id);
+                    if (cd == null || cd.selected.Count == 0) { continue; }
+                    List<string> titles = new List<string>();
+                    List<string> alive = (pruneDangling && targetTbl != null) ? new List<string>() : null;
+                    bool pruned = false;
+                    for (int li = 0; li < cd.selected.Count; li = li + 1) {
+                        string tid = cd.selected[li];
+                        BitableRecord tr = targetTbl != null ? targetTbl.GetRecord(tid) : null;
+                        if (tr != null) {
+                            titles.Add(BitableBase.PrimaryDisplayText(targetTbl, tr));
+                            if (alive != null) { alive.Add(tid); }
+                        } else if (pruneDangling && targetTbl != null) {
+                            pruned = true;
+                        }
+                    }
+                    if (pruned && alive != null) {
+                        cd.selected = alive;
+                    }
+                    cd.hasValue = cd.selected.Count > 0;
+                    cd.text = BitableUtil.JoinComma(titles);
+                }
+            }
+        }
+    }
+
+    private static CellData ComputeLookupOrRollup(
+        FieldDef f, FieldDef relField, BitableTable targetTbl, FieldDef targetField, BitableRecord rec
+    ) {
+        if (relField == null || targetTbl == null) {
+            return CellData.Empty();
+        }
+        CellData relCell = rec.GetCell(relField.id);
+        if (relCell == null || relCell.selected.Count == 0) {
+            if (f.kind == FieldKind.Rollup) {
+                string aggEmpty = f.rollupAgg == null ? "sum" : f.rollupAgg.ToLower();
+                if (aggEmpty == "count" || aggEmpty == "counta" || aggEmpty == "sum") {
+                    return CellData.FromNumber(0.0);
+                }
+            }
+            return CellData.Empty();
+        }
+
+        if (f.kind == FieldKind.Lookup) {
+            List<string> vals = new List<string>();
+            HashSet<string> seenRecIds = new HashSet<string>();
+            int totalBytes = 0;
+            for (int i = 0; i < relCell.selected.Count && vals.Count < 1024; i = i + 1) {
+                string rid = relCell.selected[i];
+                if (rid == null || seenRecIds.Contains(rid)) { continue; }
+                seenRecIds.Add(rid);
+                BitableRecord tr = targetTbl.GetRecord(rid);
+                if (tr == null) { continue; }
+                string txt = "";
+                if (targetField != null) {
+                    CellData tcd = tr.GetCell(targetField.id);
+                    if (tcd != null) { txt = tcd.DisplayText(targetField); }
+                } else {
+                    txt = BitableBase.PrimaryDisplayText(targetTbl, tr);
+                }
+                if (txt != "") {
+                    if (totalBytes + txt.Length + 2 > 65536) { break; }
+                    totalBytes = totalBytes + txt.Length + 2;
+                    vals.Add(txt);
+                }
+            }
+            CellData outCd = new CellData();
+            outCd.selected = vals;
+            if (vals.Count > 0) {
+                outCd.hasValue = true;
+                outCd.text = BitableUtil.JoinComma(vals);
+            }
+            return outCd;
+        }
+
+        // Rollup 汇总（仅 join 聚合分配文本列表，数值/计数聚合零 DisplayText 分配）
+        string agg = (f.rollupAgg == null || f.rollupAgg == "") ? "sum" : f.rollupAgg.ToLower();
+        bool needJoin = (agg == "join");
+        bool needNumeric = (agg == "sum" || agg == "avg" || agg == "min" || agg == "max");
+        int linkedCount = 0;
+        int nonEmptyCount = 0;
+        int numCount = 0;
+        double sum = 0.0;
+        double minV = 0.0;
+        double maxV = 0.0;
+        bool hasNum = false;
+        List<string> joined = needJoin ? new List<string>() : null;
+
+        for (int i = 0; i < relCell.selected.Count; i = i + 1) {
+            BitableRecord tr = targetTbl.GetRecord(relCell.selected[i]);
+            if (tr == null) { continue; }
+            linkedCount = linkedCount + 1;
+            if (targetField == null || agg == "count") { continue; }
+            CellData tcd = tr.GetCell(targetField.id);
+            if (tcd == null || tcd.IsEmpty(targetField)) { continue; }
+            nonEmptyCount = nonEmptyCount + 1;
+            if (needJoin) {
+                string disp = tcd.DisplayText(targetField);
+                if (disp != "") { joined.Add(disp); }
+            } else if (needNumeric) {
+                if (tcd.err != null && tcd.err != "") { continue; }
+                double dv = 0.0;
+                bool okNum = false;
+                if (targetField.kind == FieldKind.Number || targetField.kind == FieldKind.Rating || targetField.kind == FieldKind.AutoNumber) {
+                    dv = tcd.AsDouble(targetField);
+                    okNum = true;
+                } else if (targetField.kind == FieldKind.Formula || targetField.kind == FieldKind.Rollup) {
+                    if (tcd.resultKind == 1 || (tcd.resultKind == 0 && tcd.text == "")) {
+                        dv = tcd.number;
+                        okNum = true;
+                    } else {
+                        okNum = NumText.TryParse(tcd.DisplayText(targetField), out dv);
+                    }
+                } else {
+                    okNum = NumText.TryParse(tcd.DisplayText(targetField), out dv);
+                }
+                if (!okNum) { continue; }
+                sum = sum + dv;
+                numCount = numCount + 1;
+                if (!hasNum || dv < minV) { minV = dv; }
+                if (!hasNum || dv > maxV) { maxV = dv; }
+                hasNum = true;
+            }
+        }
+
+        if (agg == "count") { return CellData.FromNumber((double)linkedCount); }
+        if (agg == "counta") { return CellData.FromNumber((double)nonEmptyCount); }
+        if (agg == "join") {
+            if (joined.Count == 0) { return CellData.Empty(); }
+            return CellData.FromText(BitableUtil.JoinComma(joined));
+        }
+        if (agg == "avg") {
+            return numCount > 0 ? CellData.FromNumber(sum / (double)numCount) : CellData.Empty();
+        }
+        if (agg == "min") { return hasNum ? CellData.FromNumber(minV) : CellData.Empty(); }
+        if (agg == "max") { return hasNum ? CellData.FromNumber(maxV) : CellData.Empty(); }
+        return CellData.FromNumber(sum);
+    }
+
+    // 判断编辑某表的指定字段是否可能影响跨表 Relation / Lookup / Rollup。
+    public bool FieldAffectsRelations(BitableTable tbl, string fieldId) {
+        if (tbl == null || fieldId == null || fieldId == "") { return true; }
+        FieldDef edited = tbl.GetField(fieldId);
+        if (edited == null || edited.kind == FieldKind.Relation || edited.kind == FieldKind.Lookup || edited.kind == FieldKind.Rollup) {
+            return true;
+        }
+        // 主键首列常作为 Relation 显示文本；若首列为公式列，本表任意字段改动均可能改变主列显示值。
+        bool isPrimary = tbl.fields.Count > 0 && tbl.fields[0].id == fieldId;
+        bool primaryMayChange = isPrimary || (tbl.fields.Count > 0 && tbl.fields[0].kind == FieldKind.Formula);
+        for (int ti = 0; ti < this.tables.Count; ti = ti + 1) {
+            BitableTable other = this.tables[ti];
+            for (int fi = 0; fi < other.fields.Count; fi = fi + 1) {
+                FieldDef of = other.fields[fi];
+                if (of.kind == FieldKind.Relation && primaryMayChange && of.relationTableId == tbl.id) {
+                    return true;
+                }
+                if (of.kind == FieldKind.Lookup || of.kind == FieldKind.Rollup) {
+                    FieldDef relF = other.GetField(of.lookupRelationFieldId);
+                    if (relF != null && relF.relationTableId == tbl.id) {
+                        if (of.lookupTargetFieldId == fieldId || of.lookupTargetFieldId == "") { return true; }
+                        // 若目标字段是本表公式字段，本表任一字段改动可能间接改变该公式。
+                        FieldDef tf = tbl.GetField(of.lookupTargetFieldId);
+                        if (tf != null && tf.kind == FieldKind.Formula) { return true; }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // 单单元格修改后的智能重算：同步系统时间戳；无跨表依赖影响时 O(F) 单行公式重算；仅受关系引用时级联更新。
+    public void RecalcAfterCellEdit(BitableTable tbl, BitableRecord rec) {
+        this.RecalcAfterCellEdit(tbl, rec, "");
+    }
+
+    public void RecalcAfterCellEdit(BitableTable tbl, BitableRecord rec, string editedFieldId) {
+        if (tbl == null) { return; }
+        if (rec != null) {
+            tbl.RefreshSystemFieldsForRecord(rec);
+            BitableFormulaEngine.RecalcRecord(tbl, rec);
+        } else {
+            tbl.RefreshSystemFields();
+            BitableFormulaEngine.RecalcAll(tbl);
+        }
+        if (this.HasAnyRelationFields() && this.FieldAffectsRelations(tbl, editedFieldId)) {
+            this.RecalcRelations();
+        }
+    }
+
+    // ---- 区域 TSV 复制 / 粘贴 / 下拉填充（带 O(N) 批量 Delta Undo）----
+
+    public static string CopyRangeToTsv(BitableTable tbl, List<int> recordIndices, List<FieldDef> fields, int r0, int c0, int r1, int c1) {
+        if (tbl == null || recordIndices == null || fields == null) { return ""; }
+        if (r0 > r1) { int t = r0; r0 = r1; r1 = t; }
+        if (c0 > c1) { int t = c0; c0 = c1; c1 = t; }
+        if (r0 < 0) { r0 = 0; }
+        if (c0 < 0) { c0 = 0; }
+        if (r1 >= recordIndices.Count) { r1 = recordIndices.Count - 1; }
+        if (c1 >= fields.Count) { c1 = fields.Count - 1; }
+        if (r0 > r1 || c0 > c1) { return ""; }
+
+        StringBuilder sb = new StringBuilder();
+        for (int r = r0; r <= r1; r = r + 1) {
+            if (r > r0) { sb.Append("\n"); }
+            int recIdx = recordIndices[r];
+            if (recIdx < 0 || recIdx >= tbl.records.Count) { continue; }
+            BitableRecord rec = tbl.records[recIdx];
+            for (int c = c0; c <= c1; c = c + 1) {
+                if (c > c0) { sb.Append("\t"); }
+                FieldDef f = fields[c];
+                CellData cd = rec.GetCell(f.id);
+                string txt = "";
+                if (cd != null && cd.hasValue) {
+                    if (f.kind == FieldKind.Number || f.kind == FieldKind.Rating || f.kind == FieldKind.AutoNumber) {
+                        txt = Office.Xlsx.NumText.Encode(cd.number);
+                    } else if (f.kind == FieldKind.Checkbox) {
+                        txt = cd.flag ? "true" : "false";
+                    } else {
+                        txt = cd.DisplayText(f);
+                    }
+                }
+                txt = txt.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ");
+                sb.Append(txt);
+            }
+        }
+        return sb.ToString();
+    }
+
+    public int PasteTsvAt(BitableTable tbl, List<int> recordIndices, List<FieldDef> fields, int startRow, int startCol, string tsv) {
+        if (tbl == null || recordIndices == null || fields == null || tsv == null || tsv == "") { return 0; }
+        if (startRow < 0 || startCol < 0 || startCol >= fields.Count) { return 0; }
+
+        // 切分 TSV 行列（支持 \r\n 与 \n）
+        List<List<string>> matrix = new List<List<string>>();
+        string norm = tsv.Replace("\r\n", "\n").Replace("\r", "\n");
+        int n = norm.Length;
+        int lineStart = 0;
+        for (int i = 0; i <= n; i = i + 1) {
+            if (i == n || (norm[i] & 255) == 10) {
+                string line = norm.Substring(lineStart, i - lineStart);
+                if (i == n && line == "" && matrix.Count > 0) { break; }
+                List<string> cols = new List<string>();
+                int cs = 0;
+                for (int j = 0; j <= line.Length; j = j + 1) {
+                    if (j == line.Length || (line[j] & 255) == 9) {
+                        cols.Add(line.Substring(cs, j - cs));
+                        cs = j + 1;
+                    }
+                }
+                matrix.Add(cols);
+                lineStart = i + 1;
+            }
+        }
+        if (matrix.Count == 0) { return 0; }
+
+        List<BitableCellChange> changes = new List<BitableCellChange>();
+        int modified = 0;
+        bool hasAnyRel = this.HasAnyRelationFields();
+        bool relAffected = false;
+        for (int r = 0; r < matrix.Count; r = r + 1) {
+            int dstR = startRow + r;
+            if (dstR < 0 || dstR >= recordIndices.Count) { break; }
+            int recIdx = recordIndices[dstR];
+            if (recIdx < 0 || recIdx >= tbl.records.Count) { continue; }
+            BitableRecord rec = tbl.records[recIdx];
+            List<string> rowVals = matrix[r];
+            for (int c = 0; c < rowVals.Count; c = c + 1) {
+                int dstC = startCol + c;
+                if (dstC < 0 || dstC >= fields.Count) { break; }
+                FieldDef f = fields[dstC];
+                if (FieldKindUtil.IsComputed(f.kind) || f.kind == FieldKind.Relation) { continue; }
+                CellData prevCell = rec.GetCell(f.id);
+                CellData nextCell = CellData.ParseInput(f, rowVals[c]);
+                rec.SetCell(f.id, nextCell);
+                BitableCellChange ch = new BitableCellChange(rec.id, f.id, prevCell, nextCell);
+                changes.Add(ch);
+                modified = modified + 1;
+                if (hasAnyRel && !relAffected && this.FieldAffectsRelations(tbl, f.id)) {
+                    relAffected = true;
+                }
+            }
+            tbl.RefreshSystemFieldsForRecord(rec);
+            BitableFormulaEngine.RecalcRecord(tbl, rec);
+        }
+        if (changes.Count > 0) {
+            this.PushBatchCellUndo("粘贴区域", tbl, changes);
+            if (relAffected) { this.RecalcRelations(); }
+        }
+        return modified;
+    }
+
+    public int FillDownColumn(BitableTable tbl, List<int> recordIndices, FieldDef field, int srcRow, int targetRow) {
+        if (tbl == null || recordIndices == null || field == null) { return 0; }
+        if (FieldKindUtil.IsComputed(field.kind) || field.kind == FieldKind.Relation) { return 0; }
+        if (srcRow < 0 || srcRow >= recordIndices.Count || targetRow < 0 || targetRow >= recordIndices.Count || srcRow == targetRow) { return 0; }
+
+        int srcRecIdx = recordIndices[srcRow];
+        if (srcRecIdx < 0 || srcRecIdx >= tbl.records.Count) { return 0; }
+        BitableRecord srcRec = tbl.records[srcRecIdx];
+        CellData srcCell = srcRec.GetCell(field.id);
+
+        int step = targetRow > srcRow ? 1 : (0 - 1);
+        List<BitableCellChange> changes = new List<BitableCellChange>();
+        int filled = 0;
+        int cur = srcRow + step;
+        int seq = 1;
+        while (true) {
+            int recIdx = recordIndices[cur];
+            if (recIdx >= 0 && recIdx < tbl.records.Count) {
+                BitableRecord rec = tbl.records[recIdx];
+                CellData prevCell = rec.GetCell(field.id);
+                CellData nextCell = null;
+                if (srcCell == null || !srcCell.hasValue) {
+                    nextCell = CellData.Empty();
+                } else if (field.kind == FieldKind.Number) {
+                    nextCell = CellData.FromNumber(srcCell.number + (double)(seq * step));
+                } else {
+                    nextCell = srcCell.Clone();
+                }
+                rec.SetCell(field.id, nextCell);
+                BitableCellChange ch = new BitableCellChange(rec.id, field.id, prevCell, nextCell);
+                changes.Add(ch);
+                tbl.RefreshSystemFieldsForRecord(rec);
+                BitableFormulaEngine.RecalcRecord(tbl, rec);
+                filled = filled + 1;
+            }
+            if (cur == targetRow) { break; }
+            cur = cur + step;
+            seq = seq + 1;
+        }
+        if (changes.Count > 0) {
+            this.PushBatchCellUndo("自动填充", tbl, changes);
+            if (this.HasAnyRelationFields()) { this.RecalcRelations(); }
+        }
+        return filled;
+    }
+
+    // ---- 撤销/重做（Delta Undo + 表快照混合栈）----
+
+    public bool CanUndo { get { return this.undoStack.Count > 0; } }
+    public bool CanRedo { get { return this.redoStack.Count > 0; } }
+    public int UndoCount() { return this.undoStack.Count; }
+
+    private void PushUndoEntry(BitableUndoEntry entry) {
+        this.undoStack.Add(entry);
+        if (this.undoStack.Count > BitableBase.MaxUndoDepth) {
+            this.undoStack.RemoveAt(0);
+        }
+        this.redoStack.Clear();
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+    }
+
+    // 关联重算可能修改其他表，宏在一份完整的表集合上运行。
+    public List<BitableTable> BeginTableEdit() {
+        List<BitableTable> previous = this.tables;
+        List<BitableTable> working = new List<BitableTable>();
+        for (int i = 0; i < previous.Count; i = i + 1) { working.Add(previous[i].Clone()); }
+        this.tables = working;
+        return previous;
+    }
+
+    public void CommitTableEdit(string label, List<BitableTable> previous) {
+        BitableUndoEntry entry = new BitableUndoEntry(label, this.activeTableId, null);
+        entry.tableSnapshots = previous;
+        this.PushUndoEntry(entry);
+    }
+
+    // 结构变更（增删改字段、视图配置等）使用表级快照。
+    public void PushUndo(string label, BitableTable tbl) {
+        if (tbl == null) { return; }
+        this.PushUndoEntry(new BitableUndoEntry(label, tbl.id, tbl.Clone()));
+    }
+
+    // 单单元格修改使用 O(1) Delta Undo，零整表克隆开销（双向单选关联自动记录被驱逐的原关联快照）。
+    public void PushCellUndo(
+        string label, BitableTable tbl, string recordId, string fieldId, CellData beforeCell, CellData afterCell
+    ) {
+        if (tbl == null || recordId == null || fieldId == null) { return; }
+        BitableUndoEntry entry = BitableUndoEntry.CellDelta(label, tbl.id, recordId, fieldId, beforeCell, afterCell);
+        FieldDef f = tbl.GetField(fieldId);
+        if (f != null && f.kind == FieldKind.Relation && f.relationTableId != "" && f.relationBackFieldId != "") {
+            List<string> prevIds = beforeCell != null ? beforeCell.selected : new List<string>();
+            List<string> nextIds = afterCell != null ? afterCell.selected : new List<string>();
+            List<BitablePrunedRelation> ev = this.CaptureEvictedRelations(tbl, recordId, f, prevIds, nextIds);
+            if (ev.Count == 0) {
+                string k = tbl.id + "\n" + recordId + "\n" + fieldId;
+                if (this.lastRelEvictKey == k && this.lastRelEvicted != null && this.lastRelEvicted.Count > 0) {
+                    ev = this.lastRelEvicted;
+                }
+            }
+            this.lastRelEvictKey = "";
+            this.lastRelEvicted = null;
+            if (ev.Count > 0) {
+                entry.prunedRelations = ev;
+            }
+        }
+        this.PushUndoEntry(entry);
+    }
+
+    // 新增单行记录使用 O(1) Delta Undo。
+    public void PushAddRecordUndo(string label, BitableTable tbl, BitableRecord added, int index) {
+        if (tbl == null || added == null) { return; }
+        this.PushUndoEntry(BitableUndoEntry.AddRecordDelta(label, tbl.id, added, index));
+    }
+
+    // 删除单行记录使用 O(1) Delta Undo（同时快照所有指向该记录的单向/双向关联）。
+    public void PushDeleteRecordUndo(string label, BitableTable tbl, BitableRecord deleted, int index) {
+        if (tbl == null || deleted == null) { return; }
+        BitableUndoEntry entry = BitableUndoEntry.DeleteRecordDelta(label, tbl.id, deleted, index);
+        entry.prunedRelations = this.CaptureIncomingRelations(tbl.id, deleted.id);
+        this.PushUndoEntry(entry);
+    }
+
+    // 批量单元格修改（粘贴/填充柄）使用差量列表 Delta Undo。
+    public void PushBatchCellUndo(string label, BitableTable tbl, List<BitableCellChange> changes) {
+        if (tbl == null || changes == null || changes.Count == 0) { return; }
+        BitableUndoEntry entry = BitableUndoEntry.BatchCellDelta(label, tbl.id, changes);
+        List<BitablePrunedRelation> allEv = new List<BitablePrunedRelation>();
+        for (int i = 0; i < changes.Count; i = i + 1) {
+            BitableCellChange ch = changes[i];
+            FieldDef f = tbl.GetField(ch.fieldId);
+            if (f != null && f.kind == FieldKind.Relation && f.relationTableId != "" && f.relationBackFieldId != "") {
+                List<string> pIds = ch.beforeCell != null ? ch.beforeCell.selected : new List<string>();
+                List<string> nIds = ch.afterCell != null ? ch.afterCell.selected : new List<string>();
+                List<BitablePrunedRelation> ev = this.CaptureEvictedRelations(tbl, ch.recordId, f, pIds, nIds);
+                for (int ei = 0; ei < ev.Count; ei = ei + 1) { allEv.Add(ev[ei]); }
+            }
+        }
+        if (allEv.Count > 0) { entry.prunedRelations = allEv; }
+        this.PushUndoEntry(entry);
+    }
+
+    public bool Undo() {
+        if (this.undoStack.Count == 0) { return false; }
+        int last = this.undoStack.Count - 1;
+        BitableUndoEntry entry = this.undoStack[last];
+        this.undoStack.RemoveAt(last);
+        return this.ApplyUndoEntry(entry, true);
+    }
+
+    public bool Redo() {
+        if (this.redoStack.Count == 0) { return false; }
+        int last = this.redoStack.Count - 1;
+        BitableUndoEntry entry = this.redoStack[last];
+        this.redoStack.RemoveAt(last);
+        return this.ApplyUndoEntry(entry, false);
+    }
+
+    private bool ApplyUndoEntry(BitableUndoEntry entry, bool isUndo) {
+        if (entry == null) { return false; }
+        if (entry.tableSnapshots != null) {
+            BitableUndoEntry inv = new BitableUndoEntry(entry.label, this.activeTableId, null);
+            inv.tableSnapshots = this.tables;
+            this.tables = entry.tableSnapshots;
+            this.activeTableId = entry.tableId;
+            if (isUndo) { this.redoStack.Add(inv); } else { this.undoStack.Add(inv); }
+            this.dirty = true;
+            this.editSeq = this.editSeq + 1;
+            return true;
+        }
+        int tblIdx = -1;
+        for (int i = 0; i < this.tables.Count; i = i + 1) {
+            if (this.tables[i].id == entry.tableId) { tblIdx = i; break; }
+        }
+        if (tblIdx < 0) { return false; }
+        BitableTable tbl = this.tables[tblIdx];
+
+        if (entry.mode == 0) {
+            BitableUndoEntry inv = new BitableUndoEntry(entry.label, entry.tableId, tbl.Clone());
+            this.tables[tblIdx] = entry.snapshot;
+            if (isUndo) { this.redoStack.Add(inv); } else { this.undoStack.Add(inv); }
+            this.activeTableId = entry.tableId;
+            this.dirty = true;
+            this.editSeq = this.editSeq + 1;
+            if (this.HasAnyRelationFields()) { this.RecalcRelations(); }
+            return true;
+        }
+
+        if (entry.mode == 1) {
+            BitableRecord rec = tbl.GetRecord(entry.recordId);
+            if (rec == null) { return false; }
+            CellData prevVal = isUndo ? entry.afterCell : entry.beforeCell;
+            CellData targetVal = isUndo ? entry.beforeCell : entry.afterCell;
+            if (!isUndo) {
+                FieldDef rf = tbl.GetField(entry.fieldId);
+                if (rf != null && rf.kind == FieldKind.Relation && rf.relationTableId != "" && rf.relationBackFieldId != "") {
+                    List<string> pIds = prevVal != null ? prevVal.selected : new List<string>();
+                    List<string> nIds = targetVal != null ? targetVal.selected : new List<string>();
+                    entry.prunedRelations = this.CaptureEvictedRelations(tbl, entry.recordId, rf, pIds, nIds);
+                }
+            }
+            rec.SetCell(entry.fieldId, targetVal == null ? null : targetVal.Clone());
+            this.SyncBackRelationsDelta(tbl, entry.recordId, entry.fieldId, prevVal, targetVal);
+            if (isUndo && entry.prunedRelations != null && entry.prunedRelations.Count > 0) {
+                this.RestorePrunedRelations(entry.prunedRelations);
+            }
+            if (isUndo) { this.redoStack.Add(entry); } else { this.undoStack.Add(entry); }
+            this.activeTableId = entry.tableId;
+            this.dirty = true;
+            this.editSeq = this.editSeq + 1;
+            this.RecalcAfterCellEdit(tbl, rec, entry.fieldId);
+            return true;
+        }
+
+        if (entry.mode == 2) {
+            if (isUndo) {
+                entry.prunedRelations = this.CaptureIncomingRelations(tbl.id, entry.recordId);
+                tbl.DeleteRecord(entry.recordId);
+                this.PruneDanglingRelations(tbl.id, entry.recordId);
+            } else if (entry.recordSnap != null) {
+                BitableRecord restored = entry.recordSnap.Clone();
+                tbl.InsertRecordAt(entry.recordIndex, restored);
+                this.RestoreRecordBackRelations(tbl, restored);
+                this.RestorePrunedRelations(entry.prunedRelations);
+            }
+            if (isUndo) { this.redoStack.Add(entry); } else { this.undoStack.Add(entry); }
+            this.activeTableId = entry.tableId;
+            this.dirty = true;
+            this.editSeq = this.editSeq + 1;
+            if (this.HasAnyRelationFields()) { this.RecalcRelations(); }
+            return true;
+        }
+
+        if (entry.mode == 3) {
+            if (isUndo) {
+                if (entry.recordSnap != null) {
+                    BitableRecord restored = entry.recordSnap.Clone();
+                    tbl.InsertRecordAt(entry.recordIndex, restored);
+                    this.RestoreRecordBackRelations(tbl, restored);
+                    this.RestorePrunedRelations(entry.prunedRelations);
+                }
+            } else {
+                entry.prunedRelations = this.CaptureIncomingRelations(tbl.id, entry.recordId);
+                tbl.DeleteRecord(entry.recordId);
+                this.PruneDanglingRelations(tbl.id, entry.recordId);
+            }
+            if (isUndo) { this.redoStack.Add(entry); } else { this.undoStack.Add(entry); }
+            this.activeTableId = entry.tableId;
+            this.dirty = true;
+            this.editSeq = this.editSeq + 1;
+            if (this.HasAnyRelationFields()) { this.RecalcRelations(); }
+            return true;
+        }
+
+        if (entry.mode == 4 && entry.batchChanges != null) {
+            if (!isUndo) {
+                List<BitablePrunedRelation> reEv = new List<BitablePrunedRelation>();
+                for (int i = 0; i < entry.batchChanges.Count; i = i + 1) {
+                    BitableCellChange ch = entry.batchChanges[i];
+                    FieldDef rf = tbl.GetField(ch.fieldId);
+                    if (rf != null && rf.kind == FieldKind.Relation && rf.relationTableId != "" && rf.relationBackFieldId != "") {
+                        List<string> pIds = ch.beforeCell != null ? ch.beforeCell.selected : new List<string>();
+                        List<string> nIds = ch.afterCell != null ? ch.afterCell.selected : new List<string>();
+                        List<BitablePrunedRelation> ev = this.CaptureEvictedRelations(tbl, ch.recordId, rf, pIds, nIds);
+                        for (int ei = 0; ei < ev.Count; ei = ei + 1) { reEv.Add(ev[ei]); }
+                    }
+                }
+                entry.prunedRelations = reEv;
+            }
+            // 批量 Undo 必须逆序应用以正确恢复同一单元格在批内的最早初值，并按唯一记录去重重算公式。
+            Dictionary<string, BitableRecord> touchedRecs = new Dictionary<string, BitableRecord>();
+            int bcCount = entry.batchChanges.Count;
+            for (int step = 0; step < bcCount; step = step + 1) {
+                int i = isUndo ? (bcCount - 1 - step) : step;
+                BitableCellChange ch = entry.batchChanges[i];
+                BitableRecord rec = tbl.GetRecord(ch.recordId);
+                if (rec == null) { continue; }
+                CellData prevV = isUndo ? ch.afterCell : ch.beforeCell;
+                CellData val = isUndo ? ch.beforeCell : ch.afterCell;
+                rec.SetCell(ch.fieldId, val == null ? null : val.Clone());
+                this.SyncBackRelationsDelta(tbl, ch.recordId, ch.fieldId, prevV, val);
+                touchedRecs[ch.recordId] = rec;
+            }
+            List<string> touchedIds = touchedRecs.Keys;
+            for (int ti = 0; ti < touchedIds.Count; ti = ti + 1) {
+                BitableRecord trec = null;
+                if (touchedRecs.TryGetValue(touchedIds[ti], out trec) && trec != null) {
+                    BitableFormulaEngine.RecalcRecord(tbl, trec);
+                }
+            }
+            if (isUndo && entry.prunedRelations != null && entry.prunedRelations.Count > 0) {
+                this.RestorePrunedRelationsReverse(entry.prunedRelations);
+            }
+            if (isUndo) { this.redoStack.Add(entry); } else { this.undoStack.Add(entry); }
+            this.activeTableId = entry.tableId;
+            this.dirty = true;
+            this.editSeq = this.editSeq + 1;
+            if (this.HasAnyRelationFields()) { this.RecalcRelations(); }
+            return true;
+        }
+
+        return false;
+    }
+
+    public void ClearHistory() {
+        this.undoStack.Clear();
+        this.redoStack.Clear();
+    }
+}

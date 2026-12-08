@@ -1,0 +1,368 @@
+using System;
+
+namespace Office.Xlsx;
+
+// 内建数字格式表 + 日期格式识别 + 最小格式化（TEXT 函数与 CSV 输出共用）。
+//
+// xlsx 口径：numFmtId 0..163 为内建保留段（代码不在文件里，读侧按本表还原）；
+// ≥164 为自定义（styles.xml <numFmts> 显式给出）。日期是否按日期呈现由格式串决定
+// （Core 冻结口径：值一律序列值存 number）。
+//
+// 格式化只实现"常规/数值/百分比/日期时间"子集——TEXT() 与 CSV 展示足够；
+// 货币符号、颜色段、条件段留扩展位（返回未格式化的 Encode 文本兜底）。
+public class NumFmt {
+    // 内建 id → 格式代码（只列本包会遇上的内建段；未列出的按 General 处理）。
+    // 0=General、1=0、2=0.00、3=#,##0、4=#,##0.00、9=0%、10=0.00%、
+    // 11=0.00E+00、12=# ?/?、14..22=日期时间段、37..40=会计段、45..47=时间段。
+    public static string BuiltinCode(int id) {
+        if (id == 0) { return "General"; }
+        if (id == 1) { return "0"; }
+        if (id == 2) { return "0.00"; }
+        if (id == 3) { return "#,##0"; }
+        if (id == 4) { return "#,##0.00"; }
+        if (id == 9) { return "0%"; }
+        if (id == 10) { return "0.00%"; }
+        if (id == 11) { return "0.00E+00"; }
+        if (id == 14) { return "m/d/yyyy"; }
+        if (id == 15) { return "d-mmm-yy"; }
+        if (id == 16) { return "d-mmm"; }
+        if (id == 17) { return "mmm-yy"; }
+        if (id == 18) { return "h:mm AM/PM"; }
+        if (id == 19) { return "h:mm:ss AM/PM"; }
+        if (id == 20) { return "h:mm"; }
+        if (id == 21) { return "h:mm:ss"; }
+        if (id == 22) { return "m/d/yyyy h:mm"; }
+        if (id == 37) { return "#,##0;(#,##0)"; }
+        if (id == 38) { return "#,##0;[Red](#,##0)"; }
+        if (id == 39) { return "#,##0.00;(#,##0.00)"; }
+        if (id == 40) { return "#,##0.00;[Red](#,##0.00)"; }
+        if (id == 45) { return "mm:ss"; }
+        if (id == 46) { return "[h]:mm:ss"; }
+        if (id == 47) { return "mmss.0"; }
+        return "";
+    }
+
+    // 格式串是否是日期/时间呈现（值应按序列值展示为日期）。
+    // 规则：内建日期段 id（BuiltinCode 覆盖的 14..22、45..47）直接判定；
+    // 自定义 id 扫引号段外的 y/m/d/h/s 字母。未列入内建表的 id（27..36 等本地化
+    // 日期变体）本包按 General 处理——numberFormat 与日期判定保持同一口径，
+    // 避免"格式串未知却按日期展示"的错位（已知保真度限制，见 API.md）。
+    public static bool IsDateFormat(int numFmtId, string code) {
+        if (numFmtId >= 14 && numFmtId <= 22) { return true; }
+        if (numFmtId >= 45 && numFmtId <= 47) { return true; }
+        if (code == null) { return false; }
+        bool inQuote = false;
+        bool inBracket = false;
+        int brStart = -1;
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int c = code[i];
+            if (c == 34) { inQuote = !inQuote; continue; }   // '"'
+            if (inQuote) { continue; }
+            if (c == 92) { i = i + 1; continue; }            // '\' 转义下一字符
+            if (c == 91) {                                   // '['：颜色/区域/条件标签或耗时 [h]/[m]/[s]
+                inBracket = true;
+                brStart = i + 1;
+                continue;
+            }
+            if (c == 93 && inBracket) {                      // ']'
+                int blen = i - brStart;
+                if (blen == 1 || blen == 2) {
+                    int b0 = code[brStart];
+                    if (b0 >= 65 && b0 <= 90) { b0 = b0 + 32; }
+                    if (b0 == 104 || b0 == 109 || b0 == 115) {
+                        bool same = true;
+                        if (blen == 2) {
+                            int b1 = code[brStart + 1];
+                            if (b1 >= 65 && b1 <= 90) { b1 = b1 + 32; }
+                            if (b1 != b0) { same = false; }
+                        }
+                        if (same) { return true; }
+                    }
+                }
+                inBracket = false;
+                brStart = -1;
+                continue;
+            }
+            if (inBracket) { continue; }
+            if (c == 121 || c == 109 || c == 100 || c == 104 || c == 115) {
+                return true;                                  // y m d h s（小写判据；大写 yyyy 罕见，罕见即当非日期——保守）
+            }
+        }
+        return false;
+    }
+
+    // ---- 最小格式化 ----
+
+    // 按格式串格式化值（TEXT/CSV 展示）。未知/复杂格式回落 General 编码。
+    public static string Apply(string code, double v, out bool isDate) {
+        isDate = false;
+        if (code == null || code.Length == 0 || code == "General") {
+            return NumText.Encode(v);
+        }
+        if (NumFmt.IsDateFormat(200, code)) {
+            isDate = true;
+            return NumFmt.ApplyDateCode(code, v);
+        }
+        // 数值段：剥掉正负分节的第二段（负数形态），取第一段。
+        string primary = NumFmt.PrimarySection(code);
+        // 科学计数/分数等未支持形态 → General 兜底（宁可 General 不出错码）。
+        if (primary.IndexOf("E+") >= 0 || primary.IndexOf("E-") >= 0 ||
+            primary.IndexOf("?") >= 0 || primary.IndexOf("/") >= 0) {
+            return NumText.Encode(v);
+        }
+        bool percent = primary.IndexOf("%") >= 0;
+        double x = percent ? v * 100.0 : v;
+        bool thousands = primary.IndexOf(",") >= 0;
+        int dot = primary.IndexOf(".");
+        int decimals = 0;
+        if (dot >= 0) {
+            for (int i = dot + 1; i < primary.Length; i = i + 1) {
+                int c = primary[i];
+                if (c == 48 || c == 35) { decimals = decimals + 1; }   // 0 #
+                else { break; }
+            }
+        }
+        return NumFmt.ApplyNumber(x, decimals, thousands, percent);
+    }
+
+    // 取分号分隔的主段（第一段；正值用它）。
+    public static string PrimarySection(string code) {
+        int semi = code.IndexOf(";");
+        if (semi < 0) { return code; }
+        // 条件段如 [Red] 在分号前——主段可能带括号（负数段才是括号）……简化：
+        // 第一段就是主段（负数用第二段形态的需求 v1 不做，负值直接 - 前缀）。
+        return code.Substring(0, semi);
+    }
+
+    // 数值格式化：小数位 + 千分位 + 百分号。四舍五入用"加 0.5 远离零"（对齐 Units.RoundHalfUp）。
+    public static string ApplyNumber(double v, int decimals, bool thousands, bool percent) {
+        double scale = Math.Pow(10.0, decimals);
+        double scaled = v * scale;
+        if ((scaled - scaled) != 0.0 || scaled >= 9.0e18 || scaled <= -9.0e18) {
+            string fb = NumText.Encode(v);
+            return percent ? (fb + "%") : fb;
+        }
+        double r = scaled >= 0.0 ? Math.Floor(scaled + 0.5) : Math.Ceiling(scaled - 0.5);
+        bool isNeg = r < 0.0;
+        double absR = isNeg ? (0.0 - r) : r;
+        long absScaled = (long)absR;
+        long whole = absScaled;
+        long frac = 0;
+        if (decimals > 0) {
+            long div = 1;
+            for (int i = 0; i < decimals; i = i + 1) { div = div * 10; }
+            frac = absScaled % div;
+            whole = absScaled / div;
+        }
+        string body = NumFmt.GroupDigits(whole, thousands);
+        if (isNeg && (whole > 0 || frac > 0)) { body = "-" + body; }
+        if (decimals > 0) {
+            StringBuilder fb = new StringBuilder();
+            long div = 1;
+            for (int i = 0; i < decimals; i = i + 1) { div = div * 10; }
+            long fv = frac;
+            for (int i = 0; i < decimals; i = i + 1) {
+                div = div / 10;
+                int d = (int)(fv / div);
+                fv = fv - d * div;
+                fb.Append(((char)(48 + d)).ToString());
+            }
+            body = body + "." + fb.ToString();
+        }
+        if (percent) { body = body + "%"; }
+        return body;
+    }
+
+    // 千分位分组（负号已在外部处理；此处只拼整数位）。
+    public static string GroupDigits(long v, bool thousands) {
+        bool neg = v < 0;
+        long x = neg ? (0 - v) : v;
+        string digits = x.ToString();
+        if (!thousands || digits.Length <= 3) {
+            return (neg ? "-" : "") + digits;
+        }
+        string grouped = "";
+        int count = 0;
+        for (int i = digits.Length - 1; i >= 0; i = i - 1) {
+            grouped = digits.Substring(i, 1) + grouped;
+            count = count + 1;
+            if (count % 3 == 0 && i > 0) { grouped = "," + grouped; }
+        }
+        return (neg ? "-" : "") + grouped;
+    }
+
+    // 序列值 → "yyyy-mm-dd hh:mm:ss"（尾部零点时间略去；日期呈现的基准形）。
+    public static string ApplyDate(double serial) {
+        int year = 0; int month = 0; int day = 0;
+        int hour = 0; int minute = 0; int second = 0;
+        NumFmt.SplitSerial(serial, out year, out month, out day, out hour, out minute, out second);
+        string s = NumFmt.Pad4(year) + "-" + NumFmt.Pad2(month) + "-" + NumFmt.Pad2(day);
+        if (hour != 0 || minute != 0 || second != 0) {
+            s = s + " " + NumFmt.Pad2(hour) + ":" + NumFmt.Pad2(minute) + ":" + NumFmt.Pad2(second);
+        }
+        return s;
+    }
+
+    // 按格式代码渲染序列值（m/d/yyyy、h:mm、yyyy"年"m"月"、AM/PM 等子集）。
+    // 支持记号：yyyy/yy、m/mm（月）+ mmm（英文月名缩写）、d/dd、h/hh、mm（h 后=分）、
+    // ss、AM/PM（12 小时制）、双引号字面量、方括号段（[Red] 等）剔除、其余字符原样。
+    // 不认识的形态按字面透出（不猜测）。
+    public static string ApplyDateCode(string code, double serial) {
+        int year = 0; int month = 0; int day = 0;
+        int hour = 0; int minute = 0; int second = 0;
+        NumFmt.SplitSerial(serial, out year, out month, out day, out hour, out minute, out second);
+        string[] monthNames = NumFmt.MonthNames();
+        bool pmMode = false;
+        bool ampmUsed = false;
+        // 先探 AM/PM（决定 12 小时制）。
+        string upper = code.ToUpper();
+        if (upper.IndexOf("AM/PM") >= 0) {
+            ampmUsed = true;
+            pmMode = hour >= 12;
+        }
+        int displayHour = hour;
+        if (ampmUsed) {
+            displayHour = hour % 12;
+            if (displayHour == 0) { displayHour = 12; }
+        }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        bool prevTimeToken = false;   // 上一记号是 h/hh/mm(分)/ss → m 记号按"分"解释
+        while (i < code.Length) {
+            int c = code[i];
+            // 双引号字面量。
+            if (c == 34) {
+                int end = code.IndexOf("\"", i + 1);
+                if (end < 0) { end = code.Length; }
+                sb.Append(code.Substring(i + 1, end - i - 1));
+                i = end + 1;
+                continue;
+            }
+            // 方括号段（[Red]/[h] 等）：[h]/[hh] 按累计小时不区分——本包按小时数渲染。
+            if (c == 91) {                                    // '['
+                int end2 = code.IndexOf("]", i + 1);
+                if (end2 < 0) { end2 = code.Length; }
+                string bracket = code.Substring(i + 1, end2 - i - 1);
+                string bl = bracket.ToLower();
+                if (bl.Length > 0 && (bl[0] == 104)) {        // 'h'：累计小时
+                    double totalHours = Math.Floor(serial) * 24.0 + hour;
+                    sb.Append(NumFmt.Pad2((int)totalHours));
+                    prevTimeToken = true;
+                }
+                i = end2 + 1;
+                continue;
+            }
+            // 反斜杠转义下一字符。
+            if (c == 92 && i + 1 < code.Length) {             // '\\'
+                sb.Append(code.Substring(i + 1, 1));
+                i = i + 2;
+                continue;
+            }
+            // 记号字母连跑。
+            if (c == 121 || c == 109 || c == 100 || c == 104 || c == 115) {   // y m d h s
+                int start = i;
+                while (i < code.Length && code[i] == c) { i = i + 1; }
+                int run = i - start;
+                if (c == 121) {                               // y
+                    if (run <= 2) { sb.Append(NumFmt.Pad2(year % 100)); }
+                    else { sb.Append(NumFmt.Pad4(year)); }
+                    prevTimeToken = false;
+                } else if (c == 109) {                        // m：上下文决定月/分
+                    if (prevTimeToken) { sb.Append(NumFmt.Pad2(minute)); }
+                    else if (run >= 3) {
+                        int mi = month - 1;
+                        if (mi < 0) { mi = 0; }
+                        if (mi > 11) { mi = 11; }
+                        sb.Append(monthNames[mi]);
+                    } else if (run == 2) { sb.Append(NumFmt.Pad2(month)); }
+                    else { sb.Append(month.ToString()); }     // 单 m：无前导零（Excel 口径）
+                    prevTimeToken = false;
+                } else if (c == 100) {                        // d
+                    sb.Append(run >= 2 ? NumFmt.Pad2(day) : day.ToString());
+                    prevTimeToken = false;
+                } else if (c == 104) {                        // h
+                    sb.Append(run >= 2 ? NumFmt.Pad2(displayHour) : displayHour.ToString());
+                    prevTimeToken = true;
+                } else {                                      // s
+                    sb.Append(run >= 2 ? NumFmt.Pad2(second) : second.ToString());
+                    prevTimeToken = true;
+                }
+                continue;
+            }
+            // AM/PM 记号（大写匹配）。
+            if (c == 65 && i + 4 < code.Length && code.Substring(i, 5) == "AM/PM") {
+                sb.Append(pmMode ? "PM" : "AM");
+                i = i + 5;
+                prevTimeToken = true;
+                continue;
+            }
+            if (c == 97 && i + 4 < code.Length) {             // 'a'
+                string low = code.Substring(i, 5);
+                if (low == "am/pm") { sb.Append(pmMode ? "PM" : "AM"); i = i + 5; continue; }
+            }
+            // 其余字符原样（/ - : . , 空格等）。
+            sb.Append(code.Substring(i, 1));
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+
+    // 英文月名缩写（Jan..Dec）。
+    private static string[] MonthNames() {
+        string[] m = new string[12];
+        m[0] = "Jan"; m[1] = "Feb"; m[2] = "Mar"; m[3] = "Apr";
+        m[4] = "May"; m[5] = "Jun"; m[6] = "Jul"; m[7] = "Aug";
+        m[8] = "Sep"; m[9] = "Oct"; m[10] = "Nov"; m[11] = "Dec";
+        return m;
+    }
+
+    // Excel 序列值 → 日历分量。1900 日期系统口径（serial 1 = 1900-01-01）；
+    // serial 60 是 Excel 的假闰日（1900-02-29），映射到 1900-02-28 并入 serial 59 段。
+    // 时间部分四舍五入到秒。
+    public static void SplitSerial(double serial, out int year, out int month, out int day,
+                                   out int hour, out int minute, out int second) {
+        year = 0; month = 0; day = 0; hour = 0; minute = 0; second = 0;
+        double s = serial;
+        if ((s - s) != 0.0 || s < 0.0) { s = 0.0; }
+        if (s > 2958465.99999) { s = 2958465.99999; }
+        double days = Math.Floor(s);
+        double frac = s - days;
+        // 时间分量（对齐 Excel：显示口径四舍五入到秒）。
+        double secs = frac * 86400.0;
+        long secL = (long)Math.Floor(secs + 0.5);
+        if (secL >= 86400) { secL = 86399; }
+        hour = (int)(secL / 3600);
+        minute = (int)((secL % 3600) / 60);
+        second = (int)(secL % 60);
+        // 日期分量（1900 系统的假闰日桥接）。
+        long epochDays;
+        if (days <= 59) { epochDays = (long)days - 25568; }
+        else { epochDays = (long)days - 25569; }         // ≥61；60 落到 59 段的次日=03-01（桥接近似）
+        if (days == 60) { epochDays = (long)59 - 25568; }
+        DateTime.CivilFromDays((int)epochDays, out year, out month, out day);
+    }
+
+    // 日历分量 → Excel 序列值（1900 系统；DATE 函数与写侧共用）。
+    // 1900-03-01 起走假闰日桥接（+1）。
+    public static double SerialFromParts(int year, int month, int day, int hour, int minute, int second) {
+        int epochDays = DateTime.DaysFromCivil(year, month, day);
+        long days = epochDays;
+        if (days >= -25508) { days = days + 1; }          // -25508 = 1900-03-01
+        double serial = (double)days + 25568.0;
+        serial = serial + (hour * 3600.0 + minute * 60.0 + second) / 86400.0;
+        return serial;
+    }
+
+    // 两位/四位补零。
+    public static string Pad2(int v) {
+        string d = v.ToString();
+        if (d.Length < 2) { return "0" + d; }
+        return d;
+    }
+
+    public static string Pad4(int v) {
+        string d = v.ToString();
+        while (d.Length < 4) { d = "0" + d; }
+        return d;
+    }
+}

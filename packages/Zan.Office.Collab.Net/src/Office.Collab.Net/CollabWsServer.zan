@@ -1,0 +1,1247 @@
+using System;
+using System.Collections.Generic;
+using System.Net.Sockets;
+using System.Net.WebSocket;
+using System.Net.WebSocket.Secure;
+using System.Text;
+using System.Threading;
+using Office.Collab;
+
+namespace Office.Collab.Net;
+
+public class CollabClientConn {
+    public static readonly int MaxOutboundQueue = 1024;
+
+    public WebSocketConnection wsConn;
+    public WssConnection wssConn;
+    private Mutex sendLock;
+    private List<string> sendQueue;
+    private int sendHead;
+    private bool sendDraining;
+
+    public CollabClientConn(WebSocketConnection wsConn, WssConnection wssConn) {
+        this.wsConn = wsConn;
+        this.wssConn = wssConn;
+        this.sendLock = new Mutex();
+        this.sendQueue = new List<string>();
+        this.sendHead = 0;
+        this.sendDraining = false;
+    }
+
+    public bool IsConnected() {
+        if (this.wsConn != null) { return this.wsConn.connected; }
+        if (this.wssConn != null) { return this.wssConn.connected; }
+        return false;
+    }
+
+    public bool SameAs(WebSocketConnection ws, WssConnection wss) {
+        if (ws != null && this.wsConn == ws) { return true; }
+        if (wss != null && this.wssConn == wss) { return true; }
+        return false;
+    }
+
+    public bool SameHandle(CollabClientConn other) {
+        if (other == null) { return false; }
+        if (this.wsConn != null && other.wsConn == this.wsConn) { return true; }
+        if (this.wssConn != null && other.wssConn == this.wssConn) { return true; }
+        return false;
+    }
+
+    private async int RawSendAsync(string text) {
+        if (this.wsConn != null) { return await this.wsConn.SendAsync(text); }
+        if (this.wssConn != null) { return await this.wssConn.SendAsync(text); }
+        return -1;
+    }
+
+    // 非阻塞入队（可在外层持有 stateLock 时按全局 serverRev 顺序调用）：
+    // 返回 true 表示当前连接尚未运行写泵，调用方须在释放外层锁后调用 DrainOutboundAsync()。
+    public bool EnqueueOutbound(string text, out bool overflow) {
+        overflow = false;
+        if (text == null || !this.IsConnected()) { return false; }
+        bool needDrain = false;
+        this.sendLock.WaitOne();
+        try {
+            int pending = this.sendQueue.Count - this.sendHead;
+            if (pending >= CollabClientConn.MaxOutboundQueue) {
+                overflow = true;
+                this.sendQueue.Clear();
+                this.sendHead = 0;
+                return false;
+            }
+            this.sendQueue.Add(text);
+            if (!this.sendDraining) {
+                this.sendDraining = true;
+                needDrain = true;
+            }
+        } finally {
+            this.sendLock.ReleaseMutex();
+        }
+        return needDrain;
+    }
+
+    // 单写者泵：严格按 FIFO 顺序串行发送，消除同连接并发 SendAsync 竞态与 serverRev 乱序。
+    public async int DrainOutboundAsync() {
+        int lastRes = 0;
+        while (true) {
+            string next = null;
+            this.sendLock.WaitOne();
+            try {
+                if (!this.IsConnected() || this.sendHead >= this.sendQueue.Count) {
+                    this.sendQueue.Clear();
+                    this.sendHead = 0;
+                    this.sendDraining = false;
+                    return lastRes;
+                }
+                next = this.sendQueue[this.sendHead];
+                this.sendHead = this.sendHead + 1;
+                if (this.sendHead >= this.sendQueue.Count) {
+                    this.sendQueue.Clear();
+                    this.sendHead = 0;
+                } else if (this.sendHead >= 64) {
+                    List<string> rest = new List<string>();
+                    for (int i = this.sendHead; i < this.sendQueue.Count; i = i + 1) {
+                        rest.Add(this.sendQueue[i]);
+                    }
+                    this.sendQueue = rest;
+                    this.sendHead = 0;
+                }
+            } finally {
+                this.sendLock.ReleaseMutex();
+            }
+            if (next != null) {
+                try {
+                    lastRes = await this.RawSendAsync(next);
+                } catch (Exception) {
+                    lastRes = -1;
+                }
+                if (lastRes < 0 || !this.IsConnected()) {
+                    this.sendLock.WaitOne();
+                    try {
+                        this.sendQueue.Clear();
+                        this.sendHead = 0;
+                        this.sendDraining = false;
+                    } finally {
+                        this.sendLock.ReleaseMutex();
+                    }
+                    return lastRes;
+                }
+            }
+        }
+    }
+
+    // 非阻塞并发启动单连接写泵，避免广播循环中慢连接队头阻塞其余健康客户端。
+    public async void StartDrainOutboundAsync() {
+        try {
+            int ignored = await this.DrainOutboundAsync();
+        } catch (Exception) { }
+    }
+
+    public async int SendAsync(string text) {
+        bool overflow = false;
+        bool needDrain = this.EnqueueOutbound(text, out overflow);
+        if (overflow) {
+            this.CloseNowAsync();
+            return -1;
+        }
+        if (needDrain) {
+            return await this.DrainOutboundAsync();
+        }
+        return 0;
+    }
+
+    public void CloseNowAsync() {
+        this.sendLock.WaitOne();
+        try {
+            this.sendQueue.Clear();
+            this.sendHead = 0;
+        } finally {
+            this.sendLock.ReleaseMutex();
+        }
+        if (this.wsConn != null) {
+            try { this.wsConn.CloseAsync(); } catch (Exception) { }
+        }
+        if (this.wssConn != null) {
+            try { this.wssConn.CloseAsync(); } catch (Exception) { }
+        }
+    }
+}
+
+public class CollabOutPacket {
+    public CollabClientConn conn;
+    public string payload;
+
+    public CollabOutPacket(CollabClientConn conn, string payload) {
+        this.conn = conn;
+        this.payload = payload;
+    }
+}
+
+public class CollabConnBinding {
+    public CollabClientConn conn;
+    public string clientId;
+    public string userId;
+    public List<string> roomIds;
+    public long lastSeenMs;
+    public double rateTokens;
+    public long rateLastRefillMs;
+
+    public CollabConnBinding(CollabClientConn conn, string clientId) {
+        this.conn = conn;
+        this.clientId = clientId == null ? "" : clientId;
+        this.userId = "";
+        this.roomIds = new List<string>();
+        long now = Environment.TickCount64;
+        this.lastSeenMs = now;
+        this.rateTokens = 60.0;
+        this.rateLastRefillMs = now;
+    }
+
+    public void Touch(long nowMs) {
+        this.lastSeenMs = nowMs;
+    }
+
+    // 令牌桶速率限制：支持突发 burst + 平滑补充 refillPerSec；返回 false 表示触发限流。
+    public bool TryConsumeRateToken(long nowMs, double maxBurst, double refillPerSec, double cost) {
+        if (maxBurst <= 0.0) { return true; }
+        if (this.rateTokens > maxBurst) { this.rateTokens = maxBurst; }
+        long elapsedMs = nowMs - this.rateLastRefillMs;
+        if (elapsedMs > 0L) {
+            if (refillPerSec > 0.0) {
+                double add = ((double)elapsedMs / 1000.0) * refillPerSec;
+                this.rateTokens = this.rateTokens + add;
+                if (this.rateTokens > maxBurst) { this.rateTokens = maxBurst; }
+            }
+            this.rateLastRefillMs = nowMs;
+        }
+        double need = cost > 0.0 ? cost : 1.0;
+        if (this.rateTokens < need) {
+            return false;
+        }
+        this.rateTokens = this.rateTokens - need;
+        return true;
+    }
+
+    public void AddRoom(string roomId) {
+        if (roomId == null || roomId == "") { return; }
+        for (int i = 0; i < this.roomIds.Count; i = i + 1) {
+            if (this.roomIds[i] == roomId) { return; }
+        }
+        this.roomIds.Add(roomId);
+    }
+
+    public void RemoveRoom(string roomId) {
+        if (roomId == null || roomId == "") { return; }
+        for (int i = this.roomIds.Count - 1; i >= 0; i = i - 1) {
+            if (this.roomIds[i] == roomId) {
+                this.roomIds.RemoveAt(i);
+            }
+        }
+    }
+}
+
+// 生产级多房间 WebSocket 协同服务端：
+//   - 基于 Zan.Net RFC 6455 WebSocketServer / WssServer（可选 TLS）
+//   - 房间自动路由、新房间可由首个 JoinReq 种子快照初始化或从磁盘 WAL+Snapshot 恢复
+//   - Mutex 只保护内存房间状态与磁盘追平；所有网络 SendAsync 都在锁外发送，彻底避免死锁
+public class CollabWsServer : IDisposable {
+    public string host;
+    public int port;
+    public string storeDir;
+    public string certFile;
+    public string keyFile;
+    public bool useTls;
+    public CollabRoomStore store;
+    public WebSocketServer ws;
+    public WssServer wss;
+    private Mutex stateLock;
+    public Dictionary<string, CollabServerRoom> rooms;
+    public Dictionary<string, CollabClientConn> clientConns;
+    public List<CollabConnBinding> connBindings;
+    public bool running;
+    public string authToken;
+    public string jwtSecret;
+
+    public CollabWsServer(string host, int port, string storeDir)
+        : this(host, port, storeDir, "", "") {
+    }
+
+    public CollabWsServer(string host, int port, string storeDir, string certFile, string keyFile) {
+        this.host = (host == null || host == "") ? "127.0.0.1" : host;
+        this.port = port > 0 ? port : 9640;
+        this.storeDir = storeDir == null ? "" : storeDir;
+        this.certFile = certFile == null ? "" : certFile;
+        this.keyFile = keyFile == null ? "" : keyFile;
+        this.useTls = (this.certFile != "" && this.keyFile != "");
+        this.store = (this.storeDir != "") ? new CollabRoomStore(this.storeDir) : null;
+        this.ws = null;
+        this.wss = null;
+        if (this.useTls) {
+            this.wss = WssServer.Create(this.host, this.port, this.certFile, this.keyFile);
+            if (this.wss == null) {
+                throw new InvalidOperationException("无法加载 TLS 证书或私钥: cert=" + this.certFile + " key=" + this.keyFile);
+            }
+            this.wss.maxConnections = CollabWsServer.MaxActiveBindings;
+        } else {
+            this.ws = new WebSocketServer(this.host, this.port);
+            this.ws.maxConnections = CollabWsServer.MaxActiveBindings;
+        }
+        this.stateLock = new Mutex();
+        this.rooms = new Dictionary<string, CollabServerRoom>();
+        this.clientConns = new Dictionary<string, CollabClientConn>();
+        this.connBindings = new List<CollabConnBinding>();
+        this.running = false;
+        this.authToken = "";
+        this.jwtSecret = "";
+        this.authTokenDirectory = new Dictionary<string, CollabUserCtx>();
+        this.requireAuthoritativeAuth = false;
+        this.rateLimitBurst = 60.0;
+        this.rateLimitPerSec = 30.0;
+        this.idleTimeoutMs = 60000L;
+        this.lastSweepMs = 0L;
+        this.LoadPersistedRooms();
+    }
+
+    public static readonly int MaxRawMsgBytes = 34000000;
+    public static readonly int MaxOpsPerMsg = 256;
+    public static readonly int MaxActiveBindings = 512;
+
+    public Dictionary<string, CollabUserCtx> authTokenDirectory;
+    public bool requireAuthoritativeAuth;
+    public double rateLimitBurst;
+    public double rateLimitPerSec;
+    public long idleTimeoutMs;
+    long lastSweepMs;
+
+    // 常量时间令牌比对，防止共享密钥时序侧信道泄露。
+    public static bool ConstantTimeEquals(string a, string b) {
+        if (a == null || b == null) { return false; }
+        int diff = a.Length ^ b.Length;
+        int maxLen = a.Length > b.Length ? a.Length : b.Length;
+        for (int i = 0; i < maxLen; i = i + 1) {
+            int ca = i < a.Length ? (a[i] & 255) : 0;
+            int cb = i < b.Length ? (b[i] & 255) : 0;
+            diff = diff | (ca ^ cb);
+        }
+        return diff == 0;
+    }
+
+    private void EnqueuePacketsLocked(List<CollabOutPacket> packets, List<CollabClientConn> drainTargets, List<CollabClientConn> overflowEvict) {
+        if (packets == null) { return; }
+        for (int i = 0; i < packets.Count; i = i + 1) {
+            CollabOutPacket pkt = packets[i];
+            if (pkt == null || pkt.conn == null || !pkt.conn.IsConnected()) { continue; }
+            bool overflow = false;
+            bool needDrain = pkt.conn.EnqueueOutbound(pkt.payload, out overflow);
+            if (overflow) {
+                if (overflowEvict != null) { overflowEvict.Add(pkt.conn); }
+            } else if (needDrain && drainTargets != null) {
+                drainTargets.Add(pkt.conn);
+            }
+        }
+    }
+
+    void DrainTargetsFireAndForgetAsync(List<CollabClientConn> drainTargets) {
+        if (drainTargets == null) { return; }
+        for (int i = 0; i < drainTargets.Count; i = i + 1) {
+            CollabClientConn c = drainTargets[i];
+            if (c != null) {
+                c.StartDrainOutboundAsync();
+            }
+        }
+    }
+
+    // 主动清扫超时未发心跳的半开死连接，避免僵尸连接占满绑定槽或永久锁死同 clientId 重连。
+    public int SweepIdleConnections(long nowMs) {
+        int evicted = 0;
+        List<CollabClientConn> toClose = new List<CollabClientConn>();
+        List<CollabOutPacket> leavePackets = new List<CollabOutPacket>();
+        List<CollabClientConn> drainTargets = new List<CollabClientConn>();
+        this.stateLock.WaitOne();
+        try {
+            evicted = this.SweepIdleConnectionsLocked(nowMs, toClose, leavePackets);
+            this.EnqueuePacketsLocked(leavePackets, drainTargets, toClose);
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+        for (int i = 0; i < toClose.Count; i = i + 1) {
+            if (toClose[i] != null) { toClose[i].CloseNowAsync(); }
+        }
+        if (drainTargets.Count > 0) {
+            this.DrainTargetsFireAndForgetAsync(drainTargets);
+        }
+        return evicted;
+    }
+
+    private int SweepIdleConnectionsLocked(long nowMs, List<CollabClientConn> toClose, List<CollabOutPacket> outPackets) {
+        if (this.idleTimeoutMs <= 0L) { return 0; }
+        int evicted = 0;
+        for (int i = this.connBindings.Count - 1; i >= 0; i = i - 1) {
+            CollabConnBinding b = this.connBindings[i];
+            if (b == null) {
+                this.connBindings.RemoveAt(i);
+                continue;
+            }
+            bool dead = (b.conn == null || !b.conn.IsConnected());
+            bool idle = (nowMs - b.lastSeenMs) >= this.idleTimeoutMs;
+            if (!dead && !idle) { continue; }
+            this.connBindings.RemoveAt(i);
+            evicted = evicted + 1;
+            if (b.conn != null && toClose != null) {
+                toClose.Add(b.conn);
+            }
+            if (b.clientId != "") {
+                CollabClientConn cur = null;
+                if (this.clientConns.TryGetValue(b.clientId, out cur) && cur != null && cur.SameHandle(b.conn)) {
+                    this.clientConns.Remove(b.clientId);
+                    for (int ri = 0; ri < b.roomIds.Count; ri = ri + 1) {
+                        CollabServerRoom room = null;
+                        if (this.rooms.TryGetValue(b.roomIds[ri], out room) && room != null) {
+                            List<CollabDispatchItem> leaveItems = room.RemoveMember(b.clientId);
+                            if (outPackets != null && leaveItems != null) {
+                                for (int li = 0; li < leaveItems.Count; li = li + 1) {
+                                    CollabDispatchItem item = leaveItems[li];
+                                    if (item == null || item.envelope == null) { continue; }
+                                    CollabClientConn dstConn = null;
+                                    if (this.clientConns.TryGetValue(item.targetClientId, out dstConn)
+                                        && dstConn != null && dstConn.IsConnected()) {
+                                        outPackets.Add(new CollabOutPacket(dstConn, item.envelope.EncodeJson()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return evicted;
+    }
+
+    public void RegisterAuthToken(string token, CollabUserCtx authoritativeCtx) {
+        if (token == null || token == "" || authoritativeCtx == null) { return; }
+        this.stateLock.WaitOne();
+        try {
+            CollabUserCtx copy = authoritativeCtx.Clone();
+            copy.authToken = "";
+            this.authTokenDirectory[token] = copy;
+            List<string> rkeys = this.rooms.Keys;
+            for (int i = 0; i < rkeys.Count; i = i + 1) {
+                CollabServerRoom r = null;
+                if (this.rooms.TryGetValue(rkeys[i], out r) && r != null) {
+                    r.RegisterAuthToken(token, copy);
+                }
+            }
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    public void SetRequireAuthoritativeAuth(bool strict) {
+        this.stateLock.WaitOne();
+        try {
+            this.requireAuthoritativeAuth = strict;
+            List<string> rkeys = this.rooms.Keys;
+            for (int i = 0; i < rkeys.Count; i = i + 1) {
+                CollabServerRoom r = null;
+                if (this.rooms.TryGetValue(rkeys[i], out r) && r != null) {
+                    r.SetRequireAuthoritativeAuth(strict);
+                }
+            }
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    private void SyncAuthPolicyToRoomLocked(CollabServerRoom room) {
+        if (room == null) { return; }
+        if (this.authToken != "" && room.authToken == "") {
+            room.authToken = this.authToken;
+        }
+        room.requireAuthoritativeAuth = this.requireAuthoritativeAuth;
+        List<string> tkeys = this.authTokenDirectory.Keys;
+        for (int i = 0; i < tkeys.Count; i = i + 1) {
+            CollabUserCtx uctx = null;
+            if (this.authTokenDirectory.TryGetValue(tkeys[i], out uctx) && uctx != null) {
+                room.RegisterAuthToken(tkeys[i], uctx);
+            }
+        }
+    }
+
+    public void SetJwtSecret(string secret) {
+        this.stateLock.WaitOne();
+        try {
+            this.jwtSecret = secret == null ? "" : secret;
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    public void SetAuthToken(string token) {
+        this.stateLock.WaitOne();
+        try {
+            this.authToken = token == null ? "" : token;
+            List<string> rkeys = this.rooms.Keys;
+            for (int i = 0; i < rkeys.Count; i = i + 1) {
+                CollabServerRoom r = null;
+                if (this.rooms.TryGetValue(rkeys[i], out r) && r != null) {
+                    r.authToken = this.authToken;
+                }
+            }
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    public void LoadPersistedRooms() {
+        if (this.store == null) { return; }
+        List<CollabServerRoom> loaded = this.store.LoadAllRooms();
+        this.stateLock.WaitOne();
+        try {
+            for (int i = 0; i < loaded.Count; i = i + 1) {
+                CollabServerRoom r = loaded[i];
+                if (r != null && r.roomId != "") {
+                    r.creatorAssigned = true;
+                    this.SyncAuthPolicyToRoomLocked(r);
+                    this.rooms[r.roomId] = r;
+                }
+            }
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    public void RegisterRoom(CollabServerRoom room) {
+        if (room == null || room.roomId == "") { return; }
+        this.stateLock.WaitOne();
+        try {
+            this.SyncAuthPolicyToRoomLocked(room);
+            if (room.serverRev > 0L || room.snapshotRev > 0L || room.cachedSnapshotData != "") {
+                room.creatorAssigned = true;
+            }
+            this.rooms[room.roomId] = room;
+            if (this.store != null) {
+                this.store.SaveRoomSnapshot(room);
+            }
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    public int RoomCount() {
+        this.stateLock.WaitOne();
+        try {
+            return this.rooms.Count;
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    public long RoomServerRev(string roomId) {
+        this.stateLock.WaitOne();
+        try {
+            CollabServerRoom r = null;
+            if (this.rooms.TryGetValue(roomId, out r) && r != null) {
+                return r.serverRev;
+            }
+            return -1L;
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    public void StartBackground() {
+        if (this.running) { return; }
+        Socket.Initialize();
+        this.running = true;
+        if (this.wss != null) {
+            this.wss.OnContextMessage(this.OnWssMessage);
+            this.wss.OnClose(this.OnWssClose);
+            Task.Spawn(this.wss.Start());
+        } else if (this.ws != null) {
+            this.ws.OnContextMessage(this.OnWsMessage);
+            this.ws.OnClose(this.OnWsClose);
+            Task.Spawn(this.ws.Start());
+        }
+    }
+
+    public async void StartAsync() {
+        if (this.running) { return; }
+        Socket.Initialize();
+        this.running = true;
+        if (this.wss != null) {
+            this.wss.OnContextMessage(this.OnWssMessage);
+            this.wss.OnClose(this.OnWssClose);
+            await this.wss.Start();
+        } else if (this.ws != null) {
+            this.ws.OnContextMessage(this.OnWsMessage);
+            this.ws.OnClose(this.OnWsClose);
+            await this.ws.Start();
+        }
+    }
+
+    public void Stop() {
+        this.running = false;
+        if (this.ws != null) {
+            this.ws.OnContextMessage(null);
+            this.ws.OnClose(null);
+            this.ws.OnConnect(null);
+            this.ws.OnMessage(null);
+            this.ws.Stop();
+        }
+        if (this.wss != null) {
+            this.wss.OnContextMessage(null);
+            this.wss.OnClose(null);
+            this.wss.OnConnect(null);
+            this.wss.OnMessage(null);
+            this.wss.Stop();
+        }
+        this.stateLock.WaitOne();
+        try {
+            if (this.store != null) {
+                List<string> rkeys = this.rooms.Keys;
+                for (int i = 0; i < rkeys.Count; i = i + 1) {
+                    CollabServerRoom r = null;
+                    if (this.rooms.TryGetValue(rkeys[i], out r) && r != null) {
+                        this.store.SaveRoom(r);
+                    }
+                }
+            }
+            this.clientConns.Clear();
+            this.connBindings.Clear();
+            this.rooms.Clear();
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    public void Dispose() {
+        this.Stop();
+    }
+
+    CollabConnBinding FindBindingLocked(CollabClientConn conn) {
+        for (int i = 0; i < this.connBindings.Count; i = i + 1) {
+            if (this.connBindings[i].conn != null && this.connBindings[i].conn.SameHandle(conn)) {
+                return this.connBindings[i];
+            }
+        }
+        return null;
+    }
+
+    CollabConnBinding FindOrAddBindingLocked(CollabClientConn conn, string clientId) {
+        for (int i = 0; i < this.connBindings.Count; i = i + 1) {
+            if (this.connBindings[i].conn != null && this.connBindings[i].conn.SameHandle(conn)) {
+                if (clientId != null && clientId != "" && this.connBindings[i].clientId == "") {
+                    this.connBindings[i].clientId = clientId;
+                }
+                return this.connBindings[i];
+            }
+        }
+        CollabConnBinding b = new CollabConnBinding(conn, clientId);
+        this.connBindings.Add(b);
+        return b;
+    }
+
+    CollabConnBinding RemoveBindingLocked(CollabClientConn conn) {
+        for (int i = 0; i < this.connBindings.Count; i = i + 1) {
+            if (this.connBindings[i].conn != null && this.connBindings[i].conn.SameHandle(conn)) {
+                CollabConnBinding b = this.connBindings[i];
+                this.connBindings.RemoveAt(i);
+                return b;
+            }
+        }
+        return null;
+    }
+
+    CollabConnBinding RemoveWsBindingLocked(WebSocketConnection wsConn) {
+        for (int i = 0; i < this.connBindings.Count; i = i + 1) {
+            if (this.connBindings[i].conn != null && this.connBindings[i].conn.SameAs(wsConn, null)) {
+                CollabConnBinding b = this.connBindings[i];
+                this.connBindings.RemoveAt(i);
+                return b;
+            }
+        }
+        return null;
+    }
+
+    CollabConnBinding RemoveWssBindingLocked(WssConnection wssConn) {
+        for (int i = 0; i < this.connBindings.Count; i = i + 1) {
+            if (this.connBindings[i].conn != null && this.connBindings[i].conn.SameAs(null, wssConn)) {
+                CollabConnBinding b = this.connBindings[i];
+                this.connBindings.RemoveAt(i);
+                return b;
+            }
+        }
+        return null;
+    }
+
+    static string BuildRejectJson(string roomId, string docId, string ackOpId, string reason) {
+        CollabEnvelope rej = new CollabEnvelope();
+        rej.kind = CollabMsgKind.OpReject;
+        rej.roomId = roomId == null ? "" : roomId;
+        rej.docId = docId == null ? "" : docId;
+        rej.senderClientId = "server";
+        rej.ackOpId = ackOpId == null ? "" : ackOpId;
+        rej.reason = reason == null ? "" : reason;
+        return rej.EncodeJson();
+    }
+
+    private CollabClientConn ResolveCanonicalConn(WebSocketConnection wsConn, WssConnection wssConn) {
+        CollabClientConn found = null;
+        this.stateLock.WaitOne();
+        try {
+            for (int i = 0; i < this.connBindings.Count; i = i + 1) {
+                CollabConnBinding b = this.connBindings[i];
+                if (b != null && b.conn != null && b.conn.SameAs(wsConn, wssConn)) {
+                    found = b.conn;
+                    break;
+                }
+            }
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+        if (found != null) { return found; }
+        return new CollabClientConn(wsConn, wssConn);
+    }
+
+    async string OnWsMessage(WebSocketConnection conn, string rawMsg) {
+        if (conn == null) { return ""; }
+        return await this.HandleMessageAsync(this.ResolveCanonicalConn(conn, null), rawMsg);
+    }
+
+    async string OnWssMessage(WssConnection conn, string rawMsg) {
+        if (conn == null) { return ""; }
+        return await this.HandleMessageAsync(this.ResolveCanonicalConn(null, conn), rawMsg);
+    }
+
+    private bool IsBoundConnection(CollabClientConn conn) {
+        if (conn == null) { return false; }
+        this.stateLock.WaitOne();
+        try {
+            CollabConnBinding preBind = this.FindBindingLocked(conn);
+            return preBind != null && preBind.clientId != "";
+        } finally {
+            this.stateLock.ReleaseMutex();
+        }
+    }
+
+    // 顶层 JSON 轻量预扫描（仅扫描 depth==1 的键，正确跳过字符串字面量与转义，防止伪造字符串绕过未鉴权大包闸门）。
+    private static bool TryScanTopLevelJsonHeader(string raw, int maxScan,
+        out int outKind, out string outRoomId, out string outSenderCid, out string outPermJson) {
+        outKind = 0 - 1;
+        outRoomId = "";
+        outSenderCid = "";
+        outPermJson = "";
+        if (raw == null || raw.Length == 0) { return false; }
+        byte[] b = Encoding.GetBytes(raw.Length > maxScan ? raw.Substring(0, maxScan) : raw);
+        int n = b.Length;
+        int i = 0;
+        while (i < n && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13)) { i = i + 1; }
+        if (i >= n || b[i] != 123) { return false; } // '{'
+        i = i + 1;
+        int depth = 1;
+        while (i < n && depth == 1) {
+            while (i < n && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13 || b[i] == 44)) { i = i + 1; }
+            if (i >= n || b[i] == 125) { break; }
+            if (b[i] != 34) { return false; } // expected '"' key
+            int ks = i + 1;
+            i = i + 1;
+            while (i < n) {
+                if (b[i] == 92) { i = i + 2; continue; }
+                if (b[i] == 34) { break; }
+                i = i + 1;
+            }
+            if (i >= n) { break; }
+            string key = b.ToStr(ks, i - ks);
+            i = i + 1;
+            while (i < n && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13)) { i = i + 1; }
+            if (i >= n || b[i] != 58) { return false; } // ':'
+            i = i + 1;
+            while (i < n && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13)) { i = i + 1; }
+            if (i >= n) { break; }
+            if (key == "snapshotData") {
+                // 不扫描超大 snapshotData 内容；若仍缺 permJson，调用方可回退检查尾部小窗。
+                break;
+            }
+            if (b[i] == 34) {
+                int vs = i;
+                i = i + 1;
+                while (i < n) {
+                    if (b[i] == 92) { i = i + 2; continue; }
+                    if (b[i] == 34) { break; }
+                    i = i + 1;
+                }
+                if (i >= n) { break; }
+                int ve = i + 1;
+                i = ve;
+                if (key == "roomId" || key == "senderClientId" || key == "permJson") {
+                    string quoted = b.ToStr(vs, ve - vs);
+                    JsonValue jv = CollabJsonUtil.SafeParse("{\"v\":" + quoted + "}");
+                    string sVal = (jv != null && jv.IsObject()) ? jv.Str("v", "") : "";
+                    if (key == "roomId") { outRoomId = sVal; }
+                    else if (key == "senderClientId") { outSenderCid = sVal; }
+                    else { outPermJson = sVal; }
+                }
+            } else if (b[i] == 123 || b[i] == 91) {
+                int sub = 1;
+                i = i + 1;
+                while (i < n && sub > 0) {
+                    if (b[i] == 34) {
+                        i = i + 1;
+                        while (i < n) {
+                            if (b[i] == 92) { i = i + 2; continue; }
+                            if (b[i] == 34) { break; }
+                            i = i + 1;
+                        }
+                    } else if (b[i] == 123 || b[i] == 91) { sub = sub + 1; }
+                    else if (b[i] == 125 || b[i] == 93) { sub = sub - 1; }
+                    i = i + 1;
+                }
+            } else {
+                int vs = i;
+                while (i < n && b[i] != 44 && b[i] != 125 && b[i] != 32 && b[i] != 9 && b[i] != 10 && b[i] != 13) {
+                    i = i + 1;
+                }
+                if (key == "kind" && i > vs) {
+                    int val = 0;
+                    bool allDigits = true;
+                    for (int di = vs; di < i; di = di + 1) {
+                        if (b[di] >= 48 && b[di] <= 57) {
+                            val = val * 10 + (int)(b[di] - 48);
+                        } else {
+                            allDigits = false;
+                            break;
+                        }
+                    }
+                    if (allDigits) { outKind = val; }
+                }
+            }
+        }
+        return outKind >= 0;
+    }
+
+    private static string ExtractTailPermJson(string rawMsg) {
+        if (rawMsg == null || rawMsg.Length <= 8192) { return ""; }
+        int tailStart = rawMsg.Length - 8192;
+        int searchEnd = rawMsg.Length;
+        for (int attempt = 0; attempt < 4 && searchEnd > tailStart; attempt = attempt + 1) {
+            string window = rawMsg.Substring(tailStart, searchEnd - tailStart);
+            int relIdx = window.LastIndexOf("\"permJson\"");
+            if (relIdx < 0) { break; }
+            int pIdx = tailStart + relIdx;
+            string tailObj = "{" + rawMsg.Substring(pIdx);
+            JsonValue tj = CollabJsonUtil.SafeParse(tailObj);
+            if (tj != null && tj.IsObject() && tj.Get("permJson") != null) {
+                return tj.Str("permJson", "");
+            }
+            searchEnd = pIdx;
+        }
+        return "";
+    }
+
+    private bool CheckPreAuthTokenLocked(string permJson) {
+        bool needAuth = this.authTokenDirectory.Count > 0 || this.requireAuthoritativeAuth
+            || this.authToken != "" || this.jwtSecret != "";
+        if (!needAuth) { return true; }
+        CollabUserCtx jctx = CollabUserCtx.DecodeJson(permJson);
+        string tok = jctx != null ? jctx.authToken : "";
+        if (this.jwtSecret != "" && tok != "" && tok.IndexOf(".") >= 0) {
+            CollabUserCtx jwtCtx = CollabJwt.VerifyToUserCtx(tok, this.jwtSecret, "", 0L);
+            if (jwtCtx != null) { return true; }
+        }
+        if (this.authTokenDirectory.Count > 0 || this.requireAuthoritativeAuth) {
+            CollabUserCtx dirCtx = null;
+            return tok != "" && this.authTokenDirectory.TryGetValue(tok, out dirCtx) && dirCtx != null;
+        }
+        if (this.authToken != "") {
+            return jctx != null && CollabWsServer.ConstantTimeEquals(jctx.authToken, this.authToken);
+        }
+        return false;
+    }
+
+    async string HandleMessageAsync(CollabClientConn conn, string rawMsg) {
+        if (conn == null || rawMsg == null || rawMsg == "") { return ""; }
+        if (rawMsg.Length > CollabWsServer.MaxRawMsgBytes) {
+            if (conn.IsConnected()) {
+                try {
+                    await conn.SendAsync(CollabWsServer.BuildRejectJson("", "", "", "消息体积超过上限"));
+                } catch (Exception) { }
+            }
+            return "";
+        }
+        if (rawMsg.Trim() == "ping") {
+            if (conn.IsConnected()) {
+                try { await conn.SendAsync("pong"); } catch (Exception) { }
+            }
+            return "";
+        }
+        // 未完成身份绑定的连接限制首包大小：非 JoinReq 限 128KB；含初始化快照的 JoinReq 允许至 33MB，
+        // 但必须在解析超大 JSON 前校验顶层 kind==1、非空 roomId/senderClientId 及（若启用认证）有效令牌，阻断未鉴权 33MB 解析 DoS。
+        if (rawMsg.Length > 131072 && !this.IsBoundConnection(conn)) {
+            int preKind = 0 - 1;
+            string preRoom = "";
+            string preCid = "";
+            string prePerm = "";
+            bool hdrOk = CollabWsServer.TryScanTopLevelJsonHeader(rawMsg, 8192, out preKind, out preRoom, out preCid, out prePerm);
+            if (hdrOk && preKind == 1 && prePerm == "" && rawMsg.Length > 8192) {
+                prePerm = CollabWsServer.ExtractTailPermJson(rawMsg);
+            }
+            bool preAuthOk = false;
+            if (hdrOk && preKind == 1 && preRoom != "" && preCid != "" && rawMsg.Length <= 34603008) {
+                this.stateLock.WaitOne();
+                try {
+                    preAuthOk = this.CheckPreAuthTokenLocked(prePerm);
+                } finally {
+                    this.stateLock.ReleaseMutex();
+                }
+            }
+            if (!preAuthOk) {
+                if (conn.IsConnected()) {
+                    try {
+                        await conn.SendAsync(CollabWsServer.BuildRejectJson("", "", "", "未绑定连接首包体积超过上限或未通过预鉴权"));
+                    } catch (Exception) { }
+                }
+                return "";
+            }
+        }
+
+        CollabEnvelope env = null;
+        try {
+            env = CollabEnvelope.DecodeJson(rawMsg);
+        } catch (Exception) {
+            return "";
+        }
+        if (env == null) { return ""; }
+
+        if (env.kind == CollabMsgKind.Ping) {
+            this.stateLock.WaitOne();
+            try {
+                CollabConnBinding pb = this.FindBindingLocked(conn);
+                if (pb != null) { pb.Touch(Environment.TickCount64); }
+            } finally {
+                this.stateLock.ReleaseMutex();
+            }
+            if (conn.IsConnected()) {
+                CollabEnvelope pong = new CollabEnvelope();
+                pong.kind = CollabMsgKind.Pong;
+                pong.roomId = env.roomId;
+                pong.docId = env.docId;
+                pong.senderClientId = "server";
+                pong.rev = env.rev;
+                try { await conn.SendAsync(pong.EncodeJson()); } catch (Exception) { }
+            }
+            return "";
+        }
+
+        if (env.roomId == "") { return ""; }
+        if (env.ops != null && env.ops.Count > CollabWsServer.MaxOpsPerMsg) {
+            if (conn.IsConnected()) {
+                try {
+                    await conn.SendAsync(CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "单次提交操作数超过上限"));
+                } catch (Exception) { }
+            }
+            return "";
+        }
+
+        List<CollabOutPacket> packets = new List<CollabOutPacket>();
+        List<CollabClientConn> evictedConns = new List<CollabClientConn>();
+        List<CollabClientConn> drainTargets = new List<CollabClientConn>();
+        string senderCid = env.senderClientId == null ? "" : env.senderClientId;
+
+        this.stateLock.WaitOne();
+        try {
+            long nowMs = Environment.TickCount64;
+            if (env.kind == CollabMsgKind.JoinReq && (this.lastSweepMs == 0L || (nowMs - this.lastSweepMs) >= 10000L)) {
+                this.lastSweepMs = nowMs;
+                this.SweepIdleConnectionsLocked(nowMs, evictedConns, packets);
+            }
+            if (senderCid == "") {
+                if (conn.IsConnected()) {
+                    packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "缺少客户端标识")));
+                }
+            } else {
+                CollabConnBinding binding = this.FindBindingLocked(conn);
+                bool authBlocked = false;
+                CollabUserCtx authoritativeJoinCtx = null;
+
+                if (binding != null && binding.clientId != "") {
+                    binding.Touch(nowMs);
+                    if (senderCid != binding.clientId) {
+                        if (conn.IsConnected()) {
+                            packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "连接身份不匹配，禁止伪造 senderClientId")));
+                        }
+                        authBlocked = true;
+                    } else if (env.kind != CollabMsgKind.Leave) {
+                        double cost = env.kind == CollabMsgKind.Presence
+                            ? 0.5
+                            : ((env.ops != null && env.ops.Count > 1) ? (double)env.ops.Count : 1.0);
+                        if (!binding.TryConsumeRateToken(nowMs, this.rateLimitBurst, this.rateLimitPerSec, cost)) {
+                            if (conn.IsConnected()) {
+                                packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "请求频率超限，请稍后重试")));
+                            }
+                            authBlocked = true;
+                        }
+                    }
+                } else {
+                    if (env.kind != CollabMsgKind.JoinReq) {
+                        if (conn.IsConnected()) {
+                            packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "请先发送 JoinReq 完成身份绑定")));
+                        }
+                        authBlocked = true;
+                    } else if (this.connBindings.Count >= CollabWsServer.MaxActiveBindings) {
+                        if (conn.IsConnected()) {
+                            packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "服务端在线连接数已达上限")));
+                        }
+                        authBlocked = true;
+                    }
+                }
+
+                string incomingJoinUid = "";
+                if (!authBlocked && env.kind == CollabMsgKind.JoinReq) {
+                    CollabUserCtx jctx = CollabUserCtx.DecodeJson(env.permJson);
+                    if (jctx != null && jctx.userId != null) { incomingJoinUid = jctx.userId; }
+                    bool jwtAuthed = false;
+                    if (this.jwtSecret != "") {
+                        string jtok = jctx != null ? jctx.authToken : "";
+                        if (jtok != "" && jtok.IndexOf(".") >= 0) {
+                            CollabUserCtx jwtCtx = CollabJwt.VerifyToUserCtx(jtok, this.jwtSecret, env.roomId, 0L);
+                            if (jwtCtx != null) {
+                                authoritativeJoinCtx = jwtCtx;
+                                if (authoritativeJoinCtx.userId != null && authoritativeJoinCtx.userId != "") {
+                                    incomingJoinUid = authoritativeJoinCtx.userId;
+                                }
+                                jwtAuthed = true;
+                            }
+                        }
+                    }
+                    if (!jwtAuthed && (this.authTokenDirectory.Count > 0 || this.requireAuthoritativeAuth || this.jwtSecret != "")) {
+                        string tok = jctx != null ? jctx.authToken : "";
+                        CollabUserCtx dirCtx = null;
+                        if (tok == "" || !this.authTokenDirectory.TryGetValue(tok, out dirCtx) || dirCtx == null) {
+                            if (conn.IsConnected()) {
+                                packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "服务端权威令牌或 JWT 无效/已过期")));
+                            }
+                            authBlocked = true;
+                        } else {
+                            authoritativeJoinCtx = dirCtx.Clone();
+                            authoritativeJoinCtx.authToken = "";
+                            if (authoritativeJoinCtx.userId != null && authoritativeJoinCtx.userId != "") {
+                                incomingJoinUid = authoritativeJoinCtx.userId;
+                            }
+                        }
+                    } else if (!jwtAuthed && this.authToken != "") {
+                        if (jctx == null || !CollabWsServer.ConstantTimeEquals(jctx.authToken, this.authToken)) {
+                            if (conn.IsConnected()) {
+                                packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "服务端认证令牌无效或缺失")));
+                            }
+                            authBlocked = true;
+                        }
+                    }
+                    if (!authBlocked) {
+                        CollabClientConn existingConn = null;
+                        if (this.clientConns.TryGetValue(senderCid, out existingConn)
+                            && existingConn != null && !existingConn.SameHandle(conn) && existingConn.IsConnected()) {
+                            CollabConnBinding oldBind = this.FindBindingLocked(existingConn);
+                            string oldUid = (oldBind != null && oldBind.userId != null) ? oldBind.userId : "";
+                            bool identityMatch = (oldUid == "" || incomingJoinUid == "" || oldUid == incomingJoinUid);
+                            if (!identityMatch) {
+                                if (conn.IsConnected()) {
+                                    packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "客户端标识已在线连接，拒绝重复绑定")));
+                                }
+                                authBlocked = true;
+                            }
+                        }
+                    }
+                }
+
+                if (!authBlocked) {
+                    CollabServerRoom room = null;
+                    bool createdNewRoom = false;
+                    if (!this.rooms.TryGetValue(env.roomId, out room) || room == null) {
+                        if (env.kind == CollabMsgKind.JoinReq) {
+                            CollabUserCtx createCtx = authoritativeJoinCtx != null ? authoritativeJoinCtx : CollabUserCtx.DecodeJson(env.permJson);
+                            if (createCtx == null || !CollabPermissionEngine.HasBit(createCtx.baseBits, CollabPermBits.Edit)) {
+                                if (conn.IsConnected()) {
+                                    packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "无权创建协同房间")));
+                                }
+                            } else if (this.rooms.Count >= 256) {
+                                if (conn.IsConnected()) {
+                                    packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "协同房间数量已达上限")));
+                                }
+                            } else if (env.snapshotData != null && env.snapshotData.Length > 33554432) {
+                                if (conn.IsConnected()) {
+                                    packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "初始化快照体积超过 32MB 上限")));
+                                }
+                            } else {
+                                CollabDocKind dk = env.presence != null ? env.presence.docKind : CollabDocKind.Bitable;
+                                ICollabDocDriver drv = CollabRoomStore.CreateDriverFromSnapshot(dk, env.snapshotData);
+                                room = new CollabServerRoom(env.roomId, env.docId != "" ? env.docId : env.roomId, drv);
+                                this.SyncAuthPolicyToRoomLocked(room);
+                                createdNewRoom = true;
+                            }
+                        } else if (conn.IsConnected()) {
+                            packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "目标协同房间不存在")));
+                        }
+                    }
+
+                    if (room != null) {
+                        int prevLogCount = room.opLog.Count;
+                        long prevServerRev = room.serverRev;
+                        int prevNextVerSeq = room.nextVersionSeq;
+                        List<CollabDispatchItem> dispatches = room.ProcessEnvelope(senderCid, authoritativeJoinCtx, env);
+
+                        if (env.kind == CollabMsgKind.JoinReq) {
+                            bool joinAcked = false;
+                            for (int di = 0; di < dispatches.Count; di = di + 1) {
+                                if (dispatches[di] != null && dispatches[di].envelope != null
+                                    && dispatches[di].envelope.kind == CollabMsgKind.JoinAck) {
+                                    joinAcked = true;
+                                    break;
+                                }
+                            }
+                            if (joinAcked) {
+                                if (createdNewRoom) {
+                                    this.rooms[env.roomId] = room;
+                                    if (this.store != null) {
+                                        try { this.store.SaveRoomSnapshot(room); } catch (Exception) { }
+                                    }
+                                }
+                                CollabClientConn prevConn = null;
+                                if (this.clientConns.TryGetValue(senderCid, out prevConn)
+                                    && prevConn != null && !prevConn.SameHandle(conn)) {
+                                    this.RemoveBindingLocked(prevConn);
+                                    if (prevConn.IsConnected()) {
+                                        evictedConns.Add(prevConn);
+                                    }
+                                }
+                                CollabConnBinding bound = this.FindOrAddBindingLocked(conn, senderCid);
+                                if (incomingJoinUid != "") { bound.userId = incomingJoinUid; }
+                                bound.AddRoom(env.roomId);
+                                this.clientConns[senderCid] = bound.conn;
+                            }
+                        } else if (env.kind == CollabMsgKind.OpSubmit && this.store != null && room.serverRev > prevServerRev) {
+                            List<CollabOp> committed = new List<CollabOp>();
+                            int startIdx = prevLogCount;
+                            if (startIdx > room.opLog.Count) { startIdx = 0; }
+                            for (int oi = startIdx; oi < room.opLog.Count; oi = oi + 1) {
+                                if (room.opLog[oi].serverRev > prevServerRev) {
+                                    committed.Add(room.opLog[oi]);
+                                }
+                            }
+                            try {
+                                if (committed.Count > 0) {
+                                    this.store.AppendCommittedOps(room, committed);
+                                } else {
+                                    this.store.WriteMeta(room);
+                                }
+                            } catch (Exception) { }
+                        } else if (env.kind == CollabMsgKind.Leave) {
+                            CollabConnBinding leaveBind = this.FindBindingLocked(conn);
+                            if (leaveBind != null) {
+                                leaveBind.RemoveRoom(env.roomId);
+                            }
+                        } else if (env.kind == CollabMsgKind.VersionCreateReq && this.store != null && room.nextVersionSeq > prevNextVerSeq) {
+                            try { this.store.SaveRoomEx(room, false); } catch (Exception) { }
+                        } else if (env.kind == CollabMsgKind.VersionRestoreReq && this.store != null && room.serverRev > prevServerRev) {
+                            try { this.store.SaveRoomEx(room, true); } catch (Exception) { }
+                        }
+
+                        for (int i = 0; i < dispatches.Count; i = i + 1) {
+                            CollabDispatchItem item = dispatches[i];
+                            if (item == null || item.envelope == null) { continue; }
+                            CollabClientConn dstConn = null;
+                            this.clientConns.TryGetValue(item.targetClientId, out dstConn);
+                            if (dstConn == null && item.targetClientId == senderCid) {
+                                dstConn = conn;
+                            }
+                            if (dstConn != null && dstConn.IsConnected()) {
+                                packets.Add(new CollabOutPacket(dstConn, item.envelope.EncodeJson()));
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception) {
+            if (conn.IsConnected()) {
+                packets.Add(new CollabOutPacket(conn, CollabWsServer.BuildRejectJson(env.roomId, env.docId, "", "服务端内部处理异常")));
+            }
+        } finally {
+            // 在持有 stateLock 期间把出站包按全局 serverRev 顺序写入各连接 FIFO 队列，
+            // 释放锁后再由每连接单写者泵串行 SendAsync，根除乱序与并发写竞态。
+            this.EnqueuePacketsLocked(packets, drainTargets, evictedConns);
+            this.stateLock.ReleaseMutex();
+        }
+
+        for (int i = 0; i < evictedConns.Count; i = i + 1) {
+            if (evictedConns[i] != null) { evictedConns[i].CloseNowAsync(); }
+        }
+        for (int i = 0; i < drainTargets.Count; i = i + 1) {
+            CollabClientConn dc = drainTargets[i];
+            if (dc != null) {
+                dc.StartDrainOutboundAsync();
+            }
+        }
+        return "";
+    }
+
+    async void OnWsClose(WebSocketConnection conn) {
+        if (conn == null) { return; }
+        int ignored = await this.HandleCloseAsync(conn, null);
+    }
+
+    async void OnWssClose(WssConnection conn) {
+        if (conn == null) { return; }
+        int ignored = await this.HandleCloseAsync(null, conn);
+    }
+
+    async int HandleCloseAsync(WebSocketConnection wsConn, WssConnection wssConn) {
+        if (wsConn == null && wssConn == null) { return 0; }
+        List<CollabOutPacket> packets = new List<CollabOutPacket>();
+        List<CollabClientConn> drainTargets = new List<CollabClientConn>();
+        List<CollabClientConn> overflowEvict = new List<CollabClientConn>();
+
+        this.stateLock.WaitOne();
+        try {
+            CollabConnBinding binding = wsConn != null
+                ? this.RemoveWsBindingLocked(wsConn)
+                : this.RemoveWssBindingLocked(wssConn);
+            if (binding != null && binding.clientId != "") {
+                CollabClientConn cur = null;
+                bool hasCur = this.clientConns.TryGetValue(binding.clientId, out cur) && cur != null;
+                bool isCurrentConn = !hasCur || cur.SameAs(wsConn, wssConn);
+                if (hasCur && isCurrentConn) {
+                    this.clientConns.Remove(binding.clientId);
+                }
+                // 仅当关闭的是当前活跃连接时才移除房间成员，避免旧连接延迟断开误踢同 clientId 的新重连会话。
+                if (isCurrentConn) {
+                    for (int ri = 0; ri < binding.roomIds.Count; ri = ri + 1) {
+                        CollabServerRoom room = null;
+                        if (this.rooms.TryGetValue(binding.roomIds[ri], out room) && room != null) {
+                            List<CollabDispatchItem> dispatches = room.RemoveMember(binding.clientId);
+                            for (int di = 0; di < dispatches.Count; di = di + 1) {
+                                CollabDispatchItem item = dispatches[di];
+                                CollabClientConn dstConn = null;
+                                if (this.clientConns.TryGetValue(item.targetClientId, out dstConn) && dstConn != null && dstConn.IsConnected()) {
+                                    packets.Add(new CollabOutPacket(dstConn, item.envelope.EncodeJson()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception) {
+        } finally {
+            this.EnqueuePacketsLocked(packets, drainTargets, overflowEvict);
+            this.stateLock.ReleaseMutex();
+        }
+
+        for (int i = 0; i < overflowEvict.Count; i = i + 1) {
+            if (overflowEvict[i] != null) { overflowEvict[i].CloseNowAsync(); }
+        }
+        for (int i = 0; i < drainTargets.Count; i = i + 1) {
+            CollabClientConn dc = drainTargets[i];
+            if (dc != null) {
+                dc.StartDrainOutboundAsync();
+            }
+        }
+        return 0;
+    }
+}

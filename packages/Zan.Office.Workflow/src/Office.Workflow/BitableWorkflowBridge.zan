@@ -1,0 +1,509 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+using Office.Bitable;
+using Zan.Workflow;
+
+namespace Office.Workflow;
+
+// 多维表（BitableBase）与无限画布工作流（ZanWorkflowGraph v1 JSON IR）双向桥接引擎（纯 headless）。
+// 覆盖两大能力：
+//   1. 自动化编排画布：BitableBase.automations <-> ZanWorkflowGraph v1 JSON 双向同步 + 画布试跑执行；
+//   2. 表关系全景图（ER DAG）：扫描 BitableBase.tables 的 Relation / Lookup / Rollup 生成可视化拓扑图。
+public static class BitableWorkflowBridge {
+    // 将 BitableBase 里的全部 AutomationRule 映射为标准 ZanWorkflowGraph v1 JSON。
+    public static string BuildAutomationGraphJson(BitableBase model) {
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("version", 1);
+        string title = (model != null && model.name != "") ? (model.name + " · 自动化画布") : "多维表自动化画布";
+        root.PutStr("name", title);
+        root.PutStr("description", "触发器 -> 条件过滤 -> 自动动作（与多维表自动化引擎双向同步）");
+
+        JsonValue vp = JsonValue.NewObject();
+        vp.PutDouble("x", 40.0);
+        vp.PutDouble("y", 40.0);
+        vp.PutDouble("zoom", 1.0);
+        root.Put("viewport", vp);
+
+        JsonValue nodes = JsonValue.NewArray();
+        JsonValue edges = JsonValue.NewArray();
+        JsonValue groups = JsonValue.NewArray();
+
+        if (model != null && model.automations != null) {
+            double curY = 60.0;
+            for (int i = 0; i < model.automations.Count; i = i + 1) {
+                AutomationRule rule = model.automations[i];
+                if (rule == null) { continue; }
+                BitableTable tbl = rule.tableId != "" ? model.GetTable(rule.tableId) : model.ActiveTable();
+                string tblName = tbl != null ? tbl.name : (rule.tableId != "" ? rule.tableId : "默认表");
+
+                string trigId = "bt_trig_" + rule.id;
+                string condId = "bt_cond_" + rule.id;
+                string actId = "bt_act_" + rule.id;
+                bool hasCond = rule.condFieldId != null && rule.condFieldId != "";
+
+                // 泳道分组框
+                JsonValue grp = JsonValue.NewObject();
+                grp.PutStr("id", "grp_" + rule.id);
+                grp.PutStr("title", rule.name + (rule.enabled ? "" : "（已停用）"));
+                grp.PutDouble("x", 20.0);
+                grp.PutDouble("y", curY - 36.0);
+                grp.PutDouble("width", hasCond ? 1040.0 : 700.0);
+                grp.PutDouble("height", 200.0);
+                groups.Append(grp);
+
+                // 1) 触发器节点
+                JsonValue trig = JsonValue.NewObject();
+                trig.PutStr("id", trigId);
+                trig.PutStr("kind", "bitable_trigger");
+                trig.PutStr("category", "trigger");
+                trig.PutStr("title", AutomationRule.TriggerLabel(rule.triggerKind));
+                string watchName = BitableWorkflowBridge.FieldNameOrId(tbl, rule.watchFieldId, "任意字段");
+                trig.PutStr("subtitle", tblName + " · " + watchName);
+                trig.PutDouble("x", 40.0);
+                trig.PutDouble("y", curY);
+                trig.PutDouble("width", 260.0);
+                trig.PutStr("preview", "已执行 " + Convert.ToString(rule.runCount) + " 次");
+                trig.Put("inputs", JsonValue.NewArray());
+                JsonValue tOuts = JsonValue.NewArray();
+                tOuts.Append(BitableWorkflowBridge.PortObj("event", "触发记录", "json"));
+                trig.Put("outputs", tOuts);
+                JsonValue tParams = JsonValue.NewObject();
+                tParams.PutStr("ruleId", rule.id);
+                tParams.PutStr("ruleName", rule.name);
+                tParams.PutStr("enabled", rule.enabled ? "true" : "false");
+                tParams.PutStr("tableId", rule.tableId);
+                tParams.PutStr("triggerKind", Convert.ToString((int)rule.triggerKind));
+                tParams.PutStr("watchFieldId", rule.watchFieldId);
+                tParams.PutStr("scheduleIntervalSec", Convert.ToString(rule.scheduleIntervalSec));
+                trig.Put("params", tParams);
+                nodes.Append(trig);
+
+                double actX = 380.0;
+                string prevNode = trigId;
+                string prevPort = "event";
+
+                // 2) 条件节点（可选）
+                if (hasCond) {
+                    JsonValue cond = JsonValue.NewObject();
+                    cond.PutStr("id", condId);
+                    cond.PutStr("kind", "bitable_condition");
+                    cond.PutStr("category", "logic");
+                    cond.PutStr("title", "条件校验");
+                    string cfName = BitableWorkflowBridge.FieldNameOrId(tbl, rule.condFieldId, rule.condFieldId);
+                    cond.PutStr("subtitle", cfName + " " + BitableWorkflowBridge.FilterOpText(rule.condOp) + " " + rule.condValue);
+                    cond.PutDouble("x", 380.0);
+                    cond.PutDouble("y", curY);
+                    cond.PutDouble("width", 260.0);
+                    JsonValue cIns = JsonValue.NewArray();
+                    cIns.Append(BitableWorkflowBridge.PortObj("in", "输入记录", "json"));
+                    cond.Put("inputs", cIns);
+                    JsonValue cOuts = JsonValue.NewArray();
+                    cOuts.Append(BitableWorkflowBridge.PortObj("pass", "满足条件", "json"));
+                    cond.Put("outputs", cOuts);
+                    JsonValue cParams = JsonValue.NewObject();
+                    cParams.PutStr("ruleId", rule.id);
+                    cParams.PutStr("condFieldId", rule.condFieldId);
+                    cParams.PutStr("condOp", Convert.ToString((int)rule.condOp));
+                    cParams.PutStr("condValue", rule.condValue);
+                    cond.Put("params", cParams);
+                    nodes.Append(cond);
+
+                    edges.Append(BitableWorkflowBridge.EdgeObj("be_tc_" + rule.id, trigId, "event", condId, "in", "json", ""));
+                    prevNode = condId;
+                    prevPort = "pass";
+                    actX = 720.0;
+                }
+
+                // 3) 动作节点
+                JsonValue act = JsonValue.NewObject();
+                act.PutStr("id", actId);
+                act.PutStr("kind", "bitable_action");
+                act.PutStr("category", "action");
+                act.PutStr("title", AutomationRule.ActionLabel(rule.actionKind));
+                string afName = BitableWorkflowBridge.FieldNameOrId(tbl, rule.actionFieldId, "目标字段");
+                string actSub = rule.actionKind == AutomationActionKind.HttpWebhook
+                    ? (rule.webhookMethod + " " + rule.webhookUrl)
+                    : (afName + " = " + rule.actionValue);
+                act.PutStr("subtitle", actSub);
+                act.PutDouble("x", actX);
+                act.PutDouble("y", curY);
+                act.PutDouble("width", 280.0);
+                JsonValue aIns = JsonValue.NewArray();
+                aIns.Append(BitableWorkflowBridge.PortObj("in", "执行触发", "json"));
+                act.Put("inputs", aIns);
+                act.Put("outputs", JsonValue.NewArray());
+                JsonValue aParams = JsonValue.NewObject();
+                aParams.PutStr("ruleId", rule.id);
+                aParams.PutStr("actionKind", Convert.ToString((int)rule.actionKind));
+                aParams.PutStr("actionFieldId", rule.actionFieldId);
+                aParams.PutStr("actionValue", rule.actionValue);
+                aParams.PutStr("actionTargetTableId", rule.actionTargetTableId);
+                aParams.PutStr("webhookUrl", rule.webhookUrl);
+                aParams.PutStr("webhookMethod", rule.webhookMethod);
+                aParams.PutStr("webhookHeaders", rule.webhookHeaders);
+                act.Put("params", aParams);
+                nodes.Append(act);
+
+                edges.Append(BitableWorkflowBridge.EdgeObj("be_ca_" + rule.id, prevNode, prevPort, actId, "in", "json", ""));
+                curY = curY + 240.0;
+            }
+        }
+
+        root.Put("nodes", nodes);
+        root.Put("edges", edges);
+        root.Put("groups", groups);
+        return root.PrettyToJson();
+    }
+
+    // 将用户在画布编辑后的自动化图 JSON 反向同步回 BitableBase.automations。
+    public static bool SyncAutomationGraphToBase(string workflowJson, BitableBase model,
+                                                 out int updatedCount, out int addedCount) {
+        updatedCount = 0;
+        addedCount = 0;
+        if (model == null || workflowJson == null || workflowJson.Trim() == "") { return false; }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(workflowJson); } catch (Exception) { return false; }
+        if (root == null || !root.IsObject()) { return false; }
+
+        JsonValue nodesArr = root.Get("nodes");
+        JsonValue edgesArr = root.Get("edges");
+        if (nodesArr == null || !nodesArr.IsArray()) { return false; }
+
+        Dictionary<string, JsonValue> nodeById = new Dictionary<string, JsonValue>();
+        List<JsonValue> triggers = new List<JsonValue>();
+        for (int i = 0; i < nodesArr.Count(); i = i + 1) {
+            JsonValue nv = nodesArr.At(i);
+            if (nv == null || !nv.IsObject()) { continue; }
+            string nid = nv.Str("id", "");
+            if (nid == "") { continue; }
+            nodeById[nid] = nv;
+            if (nv.Str("kind", "") == "bitable_trigger") {
+                triggers.Add(nv);
+            }
+        }
+
+        Dictionary<string, string> nextNodeOf = new Dictionary<string, string>();
+        if (edgesArr != null && edgesArr.IsArray()) {
+            for (int i = 0; i < edgesArr.Count(); i = i + 1) {
+                JsonValue ev = edgesArr.At(i);
+                if (ev == null || !ev.IsObject()) { continue; }
+                string fn = ev.Str("fromNode", "");
+                string tn = ev.Str("toNode", "");
+                if (fn != "" && tn != "" && !nextNodeOf.ContainsKey(fn)) {
+                    nextNodeOf[fn] = tn;
+                }
+            }
+        }
+
+        for (int i = 0; i < triggers.Count; i = i + 1) {
+            JsonValue trig = triggers[i];
+            JsonValue tParams = trig.Get("params");
+            string ruleId = tParams != null ? tParams.Str("ruleId", "") : "";
+            string ruleName = tParams != null ? tParams.Str("ruleName", trig.Str("title", "画布规则")) : "画布规则";
+            string tableId = tParams != null ? tParams.Str("tableId", "") : "";
+            if (tableId == "" && model.ActiveTable() != null) { tableId = model.ActiveTable().id; }
+
+            AutomationRule rule = null;
+            if (ruleId != "") {
+                for (int r = 0; r < model.automations.Count; r = r + 1) {
+                    if (model.automations[r].id == ruleId) { rule = model.automations[r]; break; }
+                }
+            }
+            bool isNew = false;
+            if (rule == null) {
+                rule = model.AddAutomationRule(ruleName, tableId);
+                isNew = true;
+            }
+            rule.name = ruleName;
+            rule.tableId = tableId;
+            if (tParams != null) {
+                rule.enabled = tParams.Str("enabled", "true") != "false";
+                int tk = 2;
+                int.TryParse(tParams.Str("triggerKind", "2"), out tk);
+                if (tk == 1) { rule.triggerKind = AutomationTriggerKind.OnRecordCreated; }
+                else if (tk == 3) { rule.triggerKind = AutomationTriggerKind.OnConditionMatched; }
+                else if (tk == 4) { rule.triggerKind = AutomationTriggerKind.Scheduled; }
+                else { rule.triggerKind = AutomationTriggerKind.OnCellChanged; }
+                rule.watchFieldId = tParams.Str("watchFieldId", "");
+                int sec = 0;
+                int.TryParse(tParams.Str("scheduleIntervalSec", "0"), out sec);
+                rule.scheduleIntervalSec = sec;
+            }
+
+            // 沿出边解析可选条件节点与动作节点
+            rule.condFieldId = "";
+            rule.condValue = "";
+            string curId = trig.Str("id", "");
+            int guard = 0;
+            while (guard < 6 && nextNodeOf.ContainsKey(curId)) {
+                guard = guard + 1;
+                string nxtId = nextNodeOf[curId];
+                curId = nxtId;
+                JsonValue nxt = null;
+                if (!nodeById.TryGetValue(nxtId, out nxt) || nxt == null) { break; }
+                string nKind = nxt.Str("kind", "");
+                JsonValue np = nxt.Get("params");
+                if (nKind == "bitable_condition" && np != null) {
+                    rule.condFieldId = np.Str("condFieldId", "");
+                    int opInt = 2;
+                    int.TryParse(np.Str("condOp", "2"), out opInt);
+                    rule.condOp = FilterOpUtil.FromInt(opInt);
+                    rule.condValue = np.Str("condValue", "");
+                } else if (nKind == "bitable_action" && np != null) {
+                    int ak = 1;
+                    int.TryParse(np.Str("actionKind", "1"), out ak);
+                    if (ak == 2) { rule.actionKind = AutomationActionKind.AddRecord; }
+                    else if (ak == 3) { rule.actionKind = AutomationActionKind.AddComment; }
+                    else if (ak == 4) { rule.actionKind = AutomationActionKind.AppendLog; }
+                    else if (ak == 5) { rule.actionKind = AutomationActionKind.HttpWebhook; }
+                    else { rule.actionKind = AutomationActionKind.SetCell; }
+                    rule.actionFieldId = np.Str("actionFieldId", "");
+                    rule.actionValue = np.Str("actionValue", "");
+                    rule.actionTargetTableId = np.Str("actionTargetTableId", "");
+                    rule.webhookUrl = np.Str("webhookUrl", "");
+                    rule.webhookMethod = np.Str("webhookMethod", "POST");
+                    rule.webhookHeaders = np.Str("webhookHeaders", "");
+                    break;
+                }
+            }
+            if (isNew) { addedCount = addedCount + 1; } else { updatedCount = updatedCount + 1; }
+        }
+        model.dirty = true;
+        model.editSeq = model.editSeq + 1;
+        return true;
+    }
+
+    // 扫描 BitableBase 全部数据表及跨表 Relation / Lookup / Rollup 字段，生成 ER 关系全景图 JSON。
+    public static string BuildSchemaGraphJson(BitableBase model) {
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("version", 1);
+        string title = (model != null && model.name != "") ? (model.name + " · 表关系全景") : "多维表关系全景图";
+        root.PutStr("name", title);
+        root.PutStr("description", "展示各数据表字段结构与跨表 Relation / Lookup / Rollup 关联拓扑");
+
+        JsonValue vp = JsonValue.NewObject();
+        vp.PutDouble("x", 48.0);
+        vp.PutDouble("y", 48.0);
+        vp.PutDouble("zoom", 1.0);
+        root.Put("viewport", vp);
+
+        JsonValue nodes = JsonValue.NewArray();
+        JsonValue edges = JsonValue.NewArray();
+        int edgeSeq = 1;
+
+        if (model != null && model.tables != null) {
+            for (int ti = 0; ti < model.tables.Count; ti = ti + 1) {
+                BitableTable t = model.tables[ti];
+                if (t == null) { continue; }
+                int col = ti % 3;
+                int row = ti / 3;
+
+                JsonValue tn = JsonValue.NewObject();
+                tn.PutStr("id", "tblnode_" + t.id);
+                tn.PutStr("kind", "bitable_table");
+                tn.PutStr("category", ti == 0 ? "trigger" : "logic");
+                tn.PutStr("title", t.name);
+                tn.PutStr("subtitle", Convert.ToString(t.fields.Count) + " 字段 · " + Convert.ToString(t.records.Count) + " 条记录");
+                tn.PutDouble("x", 60.0 + (double)col * 360.0);
+                tn.PutDouble("y", 60.0 + (double)row * 260.0);
+                tn.PutDouble("width", 268.0);
+
+                JsonValue ins = JsonValue.NewArray();
+                ins.Append(BitableWorkflowBridge.PortObj("pk", "主键记录", "json"));
+
+                JsonValue outs = JsonValue.NewArray();
+                int shownFields = 0;
+                for (int fi = 0; fi < t.fields.Count; fi = fi + 1) {
+                    FieldDef f = t.fields[fi];
+                    if (f == null) { continue; }
+                    if (f.kind == FieldKind.Relation || f.kind == FieldKind.Lookup || f.kind == FieldKind.Rollup) {
+                        string pType = f.kind == FieldKind.Relation ? "json" : "text";
+                        outs.Append(BitableWorkflowBridge.PortObj(f.id, f.name + " [" + FieldKindUtil.Label(f.kind) + "]", pType));
+                        shownFields = shownFields + 1;
+                        if (f.kind == FieldKind.Relation && f.relationTableId != "" && f.relationTableId != t.id) {
+                            BitableTable target = model.GetTable(f.relationTableId);
+                            if (target != null) {
+                                edges.Append(BitableWorkflowBridge.EdgeObj(
+                                    "rel_" + Convert.ToString(edgeSeq),
+                                    "tblnode_" + t.id, f.id,
+                                    "tblnode_" + target.id, "pk",
+                                    "json",
+                                    f.name));
+                                edgeSeq = edgeSeq + 1;
+                            }
+                        }
+                    } else if (shownFields < 5) {
+                        outs.Append(BitableWorkflowBridge.PortObj(f.id, f.name + " (" + FieldKindUtil.Label(f.kind) + ")", "text"));
+                        shownFields = shownFields + 1;
+                    }
+                }
+                tn.Put("inputs", ins);
+                tn.Put("outputs", outs);
+                JsonValue prm = JsonValue.NewObject();
+                prm.PutStr("tableId", t.id);
+                prm.PutStr("recordCount", Convert.ToString(t.records.Count));
+                tn.Put("params", prm);
+                nodes.Append(tn);
+            }
+        }
+
+        root.Put("nodes", nodes);
+        root.Put("edges", edges);
+        root.Put("groups", JsonValue.NewArray());
+        return root.PrettyToJson();
+    }
+
+    // 创建绑定到指定 BitableBase 的自动化画布试跑 WorkflowRunner。
+    public static WorkflowRunner CreateAutomationRunner(BitableBase model) {
+        WorkflowRunner runner = new WorkflowRunner();
+        runner.EnableCache = false;
+        runner.RegisterRunner("bitable_trigger", new BitableTriggerNodeRunner(model));
+        runner.RegisterRunner("bitable_condition", new BitableConditionNodeRunner(model));
+        runner.RegisterRunner("bitable_action", new BitableActionNodeRunner(model));
+        return runner;
+    }
+
+    private static JsonValue PortObj(string id, string label, string dataType) {
+        JsonValue p = JsonValue.NewObject();
+        p.PutStr("id", id);
+        p.PutStr("label", label);
+        p.PutStr("dataType", dataType);
+        return p;
+    }
+
+    private static JsonValue EdgeObj(string id, string fn, string fp, string tn, string tp, string dt, string lbl) {
+        JsonValue e = JsonValue.NewObject();
+        e.PutStr("id", id);
+        e.PutStr("fromNode", fn);
+        e.PutStr("fromPort", fp);
+        e.PutStr("toNode", tn);
+        e.PutStr("toPort", tp);
+        e.PutStr("dataType", dt);
+        if (lbl != null && lbl != "") { e.PutStr("label", lbl); }
+        return e;
+    }
+
+    private static string FieldNameOrId(BitableTable tbl, string fieldId, string fallback) {
+        if (fieldId == null || fieldId == "") { return fallback; }
+        if (tbl != null) {
+            FieldDef f = tbl.GetField(fieldId);
+            if (f != null && f.name != "") { return f.name; }
+        }
+        return fieldId;
+    }
+
+    private static string FilterOpText(FilterOp op) {
+        if (op == FilterOp.Equals) { return "="; }
+        if (op == FilterOp.NotEquals) { return "!="; }
+        if (op == FilterOp.GreaterThan) { return ">"; }
+        if (op == FilterOp.LessThan) { return "<"; }
+        if (op == FilterOp.GreaterEq) { return ">="; }
+        if (op == FilterOp.LessEq) { return "<="; }
+        if (op == FilterOp.IsEmpty) { return "为空"; }
+        if (op == FilterOp.IsNotEmpty) { return "非空"; }
+        return "包含";
+    }
+}
+
+public class BitableTriggerNodeRunner : IWorkflowNodeRunner {
+    private BitableBase model;
+
+    public BitableTriggerNodeRunner(BitableBase model) {
+        this.model = model;
+    }
+
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        if (this.model == null) { return WorkflowNodeResult.Fail("未绑定多维表"); }
+        string tid = ctx.GetParam("tableId", "");
+        BitableTable tbl = tid != "" ? this.model.GetTable(tid) : this.model.ActiveTable();
+        if (tbl == null) { return WorkflowNodeResult.Fail("未找到数据表：" + tid); }
+        string rid = tbl.records.Count > 0 ? tbl.records[0].id : "";
+        JsonValue payload = JsonValue.NewObject();
+        payload.PutStr("tableId", tbl.id);
+        payload.PutStr("recordId", rid);
+        payload.PutStr("ruleId", ctx.GetParam("ruleId", ""));
+        string preview = tbl.name + " · " + Convert.ToString(tbl.records.Count) + " 条记录";
+        return WorkflowNodeResult.Success(preview)
+            .SetOutput("event", payload.ToJson())
+            .SetOutput("default", payload.ToJson());
+    }
+}
+
+public class BitableConditionNodeRunner : IWorkflowNodeRunner {
+    private BitableBase model;
+
+    public BitableConditionNodeRunner(BitableBase model) {
+        this.model = model;
+    }
+
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        if (this.model == null) { return WorkflowNodeResult.Fail("未绑定多维表"); }
+        string raw = ctx.GetInput("in", "{}");
+        JsonValue jo = null;
+        try { jo = JsonValue.Parse(raw); } catch (Exception) { jo = JsonValue.NewObject(); }
+        string tid = jo != null ? jo.Str("tableId", "") : "";
+        BitableTable tbl = tid != "" ? this.model.GetTable(tid) : this.model.ActiveTable();
+        if (tbl == null) { return WorkflowNodeResult.Fail("未找到数据表"); }
+
+        AutomationRule probe = new AutomationRule("probe", "probe", tbl.id);
+        probe.condFieldId = ctx.GetParam("condFieldId", "");
+        int opInt = 2;
+        int.TryParse(ctx.GetParam("condOp", "2"), out opInt);
+        probe.condOp = FilterOpUtil.FromInt(opInt);
+        probe.condValue = ctx.GetParam("condValue", "");
+
+        int matched = 0;
+        string firstId = "";
+        for (int i = 0; i < tbl.records.Count; i = i + 1) {
+            if (BitableAutomationEngine.MatchesCondition(tbl, tbl.records[i], probe)) {
+                matched = matched + 1;
+                if (firstId == "") { firstId = tbl.records[i].id; }
+            }
+        }
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutStr("tableId", tbl.id);
+        outObj.PutStr("recordId", firstId);
+        outObj.PutInt("matched", (long)matched);
+        return WorkflowNodeResult.Success("条件命中 " + Convert.ToString(matched) + " 条")
+            .SetOutput("pass", outObj.ToJson())
+            .SetOutput("default", outObj.ToJson());
+    }
+}
+
+public class BitableActionNodeRunner : IWorkflowNodeRunner {
+    private BitableBase model;
+
+    public BitableActionNodeRunner(BitableBase model) {
+        this.model = model;
+    }
+
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        if (this.model == null) { return WorkflowNodeResult.Fail("未绑定多维表"); }
+        string ruleId = ctx.GetParam("ruleId", "");
+        string raw = ctx.GetInput("in", "{}");
+        JsonValue jo = null;
+        try { jo = JsonValue.Parse(raw); } catch (Exception) { jo = JsonValue.NewObject(); }
+        string tid = jo != null ? jo.Str("tableId", "") : "";
+        string recId = jo != null ? jo.Str("recordId", "") : "";
+        BitableTable tbl = tid != "" ? this.model.GetTable(tid) : this.model.ActiveTable();
+        if (tbl == null) { return WorkflowNodeResult.Fail("未找到数据表"); }
+
+        AutomationRule rule = null;
+        for (int i = 0; i < this.model.automations.Count; i = i + 1) {
+            if (this.model.automations[i].id == ruleId) { rule = this.model.automations[i]; break; }
+        }
+        BitableRecord rec = recId != "" ? tbl.GetRecord(recId) : (tbl.records.Count > 0 ? tbl.records[0] : null);
+        if (rec == null) {
+            return WorkflowNodeResult.Success("无匹配记录可跳过");
+        }
+        int fired = 0;
+        if (rule != null && rule.enabled) {
+            fired = BitableAutomationEngine.EvaluateOnRecordCreated(this.model, tbl, rec, 0);
+            if (fired == 0) {
+                fired = BitableAutomationEngine.EvaluateOnCellChanged(this.model, tbl, rec, rule.watchFieldId, 0);
+            }
+        }
+        return WorkflowNodeResult.Success("动作完成 · 触发 " + Convert.ToString(fired) + " 次");
+    }
+}

@@ -1,0 +1,797 @@
+using System;
+using System.Text;
+using Office;
+
+namespace Office.Formula;
+
+// 公式函数表：内置 45 函数 + Register 扩展位（实例级状态——每引擎一份，不做包级
+// static，规避退出期泄漏）。实现方法组注册，大小写不敏感（键统一大写）。
+//
+// 聚合口径（对齐 Excel）：
+//   - 直接参数：文本严格数字解析（失败 #VALUE!）、布尔当 1/0、错误传播；
+//   - 区域参数：只取数字格，文本/布尔/空格跳过（SUM(A1:A3) 里文本不算数）；
+//   - COUNT 只数数字；COUNTA 数一切非空（含错误格）；AVERAGE 无数字 → #DIV/0!。
+public class FormulaFuncs {
+    // 函数实现签名（参数已求值；区域值保持惰性由实现决定如何消费）。
+    public delegate FormulaValue Fn(List<FormulaValue> args, FormulaEval.Ctx ctx);
+
+    private Dictionary<string, Fn> table;
+
+    public FormulaFuncs() {
+        this.table = new Dictionary<string, Fn>();
+        this.RegisterBuiltins();
+        // W4b 纯增量注册：新函数实现集中在 FormulaFuncsExt（不触碰上述内置 45）。
+        FormulaFuncsExt.RegisterAll(this);
+    }
+
+    // 扩展位：注册/覆盖一个函数实现（名字按大写归一）。
+    public void Register(string name, Fn impl) {
+        if (name == null || impl == null) { return; }
+        string key = name.ToUpper();
+        if (this.table.ContainsKey(key)) { this.table.Remove(key); }
+        this.table.Add(key, impl);
+    }
+
+    public bool Has(string name) {
+        if (name == null || name == "") { return false; }
+        return this.table.ContainsKey(FormulaFuncs.NormalizeFuncName(name));
+    }
+
+    // 统一规范化函数名：大写并循环剥离 Excel 写出时的 _xlfn. / _xlws. 兼容前缀。
+    public static string NormalizeFuncName(string name) {
+        if (name == null) { return ""; }
+        string key = name.ToUpper();
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            if (key.StartsWith("_XLFN.")) {
+                key = key.Substring(6);
+                changed = true;
+            } else if (key.StartsWith("_XLWS.")) {
+                key = key.Substring(6);
+                changed = true;
+            }
+        }
+        return key;
+    }
+
+    // 分派。未知函数 → #NAME?。
+    public static FormulaValue Call(string name, List<FormulaValue> args, FormulaEval.Ctx ctx) {
+        if (ctx.funcs == null) { return FormulaValue.Er(CellError.Calc, "函数表未挂载"); }
+        FormulaValue v = ctx.funcs.Dispatch(name, args, ctx);
+        return v;
+    }
+
+    private FormulaValue Dispatch(string name, List<FormulaValue> args, FormulaEval.Ctx ctx) {
+        if (name == null) { return FormulaValue.Er(CellError.Name, ""); }
+        Fn impl = null;
+        string key = FormulaFuncs.NormalizeFuncName(name);
+        if (!this.table.TryGetValue(key, out impl)) {
+            return FormulaValue.Er(CellError.Name, "未知函数 " + name);
+        }
+        return impl(args, ctx);
+    }
+
+    // ---- 聚合骨架（SUM/MIN/MAX/COUNT/COUNTA/AVERAGE 共用） ----
+
+    private static readonly int AggSum = 0;
+    private static readonly int AggMin = 1;
+    private static readonly int AggMax = 2;
+    private static readonly int AggCount = 3;
+    private static readonly int AggCountA = 4;
+    private static readonly int AggAvg = 5;
+
+    private static FormulaValue Aggregate(List<FormulaValue> args, FormulaEval.Ctx ctx, int mode) {
+        double sum = 0.0;
+        double minV = 0.0;
+        double maxV = 0.0;
+        bool extSet = false;
+        long countNum = 0;
+        long countAll = 0;
+        bool hasRangeErr = false;
+        CellError rangeErrCode = CellError.None;
+
+        FormulaEval.RangeVisitor visit = null;
+        visit = delegate(FormulaValue rv) {
+            if (rv == null) { return true; }
+            if (rv.kind == FValKind.Number) {
+                double n = rv.number;
+                countAll = countAll + 1;
+                if (mode != FormulaFuncs.AggCountA) {
+                    sum = sum + n;
+                    countNum = countNum + 1;
+                    if (!extSet) { minV = n; maxV = n; extSet = true; }
+                    else {
+                        if (n < minV) { minV = n; }
+                        if (n > maxV) { maxV = n; }
+                    }
+                }
+                return true;
+            }
+            if (rv.kind == FValKind.Error) {
+                if (mode == FormulaFuncs.AggCountA) { countAll = countAll + 1; return true; }
+                if (mode == FormulaFuncs.AggCount) { return true; }
+                if (!hasRangeErr) { hasRangeErr = true; rangeErrCode = rv.err; }
+                return false;
+            }
+            if (rv.kind == FValKind.Blank) { return true; }
+            if (mode == FormulaFuncs.AggCountA) { countAll = countAll + 1; }
+            return true;
+        };
+
+        for (int i = 0; i < args.Count; i = i + 1) {
+            FormulaValue v = args[i];
+            if (v == null) { continue; }
+            if (v.kind == FValKind.Range || v.kind == FValKind.Array) {
+                hasRangeErr = false;
+                rangeErrCode = CellError.None;
+                FormulaEval.RangeIteratePresent(v, ctx, visit);
+                if (hasRangeErr) {
+                    return FormulaValue.Er(rangeErrCode != CellError.None ? rangeErrCode : CellError.Value, "区域含错误值");
+                }
+                continue;
+            }
+            if (v.kind == FValKind.Error) {
+                if (mode == FormulaFuncs.AggCountA) { countAll = countAll + 1; continue; }
+                if (mode == FormulaFuncs.AggCount) { continue; }
+                return v;
+            }
+            if (v.kind == FValKind.Blank) { continue; }
+            countAll = countAll + 1;
+            if (mode == FormulaFuncs.AggCountA) { continue; }
+            double n = 0.0;
+            if (v.kind == FValKind.Number) { n = v.number; }
+            else if (v.kind == FValKind.Bool) { n = v.flag ? 1.0 : 0.0; }
+            else {
+                // 直接文本参数：数字模式要可解析（失败 #VALUE!）。
+                if (!NumText.TryParse(v.text, out n)) {
+                    if (mode == FormulaFuncs.AggCount) { continue; }
+                    return FormulaValue.Er(CellError.Value, "文本 '" + v.text + "' 不是数字");
+                }
+            }
+            sum = sum + n;
+            countNum = countNum + 1;
+            if (!extSet) { minV = n; maxV = n; extSet = true; }
+            else {
+                if (n < minV) { minV = n; }
+                if (n > maxV) { maxV = n; }
+            }
+        }
+        if (mode == FormulaFuncs.AggCount) { return FormulaValue.Num(countNum); }
+        if (mode == FormulaFuncs.AggCountA) { return FormulaValue.Num(countAll); }
+        if (mode == FormulaFuncs.AggSum) { return FormulaValue.Num(sum); }
+        if (mode == FormulaFuncs.AggMin) { return extSet ? FormulaValue.Num(minV) : FormulaValue.Num(0.0); }
+        if (mode == FormulaFuncs.AggMax) { return extSet ? FormulaValue.Num(maxV) : FormulaValue.Num(0.0); }
+        // AVERAGE。
+        if (countNum == 0) { return FormulaValue.Er(CellError.Div0, "无数字可平均"); }
+        return FormulaValue.Num(sum / countNum);
+    }
+
+    // ---- 内置注册 ----
+
+    private void RegisterBuiltins() {
+        Register("SUM", FnSum);
+        Register("AVERAGE", FnAverage);
+        Register("COUNT", FnCount);
+        Register("COUNTA", FnCountA);
+        Register("MIN", FnMin);
+        Register("MAX", FnMax);
+        Register("IF", FnIf);
+        Register("AND", FnAnd);
+        Register("OR", FnOr);
+        Register("NOT", FnNot);
+        Register("IFERROR", FnIfError);
+        Register("ISERROR", FnIsError);
+        Register("ISBLANK", FnIsBlank);
+        Register("ISNUMBER", FnIsNumber);
+        Register("ISTEXT", FnIsText);
+        Register("TRUE", FnTrue);
+        Register("FALSE", FnFalse);
+        Register("ROUND", FnRound);
+        Register("ABS", FnAbs);
+        Register("SQRT", FnSqrt);
+        Register("INT", FnInt);
+        Register("MOD", FnMod);
+        Register("POWER", FnPower);
+        Register("LEFT", FnLeft);
+        Register("RIGHT", FnRight);
+        Register("MID", FnMid);
+        Register("LEN", FnLen);
+        Register("TRIM", FnTrim);
+        Register("UPPER", FnUpper);
+        Register("LOWER", FnLower);
+        Register("CONCATENATE", FnConcat);
+        Register("TEXT", FnText);
+        Register("TODAY", FnToday);
+        Register("NOW", FnNow);
+        Register("DATE", FnDate);
+        Register("YEAR", FnYear);
+        Register("MONTH", FnMonth);
+        Register("DAY", FnDay);
+        Register("VLOOKUP", FormulaLookup.VLookup);
+        Register("HLOOKUP", FormulaLookup.HLookup);
+        Register("INDEX", FormulaLookup.Index);
+        Register("MATCH", FormulaLookup.Match);
+        Register("COUNTIF", FormulaLookup.CountIf);
+        Register("SUMIF", FormulaLookup.SumIf);
+        Register("AVERAGEIF", FormulaLookup.AverageIf);
+    }
+
+    // ---- 查找/条件函数适配（实现在 FormulaLookup） ----
+
+    private static FormulaValue FnVLookupAdapter(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.VLookup(a, ctx);
+    }
+
+    private static FormulaValue FnHLookupAdapter(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.HLookup(a, ctx);
+    }
+
+    private static FormulaValue FnIndexAdapter(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.Index(a, ctx);
+    }
+
+    private static FormulaValue FnMatchAdapter(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.Match(a, ctx);
+    }
+
+    private static FormulaValue FnCountIfAdapter(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.CountIf(a, ctx);
+    }
+
+    private static FormulaValue FnSumIfAdapter(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.SumIf(a, ctx);
+    }
+
+    private static FormulaValue FnAverageIfAdapter(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaLookup.AverageIf(a, ctx);
+    }
+
+    // ---- 数值/统计 ----
+
+    private static FormulaValue FnSum(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return Aggregate(a, ctx, FormulaFuncs.AggSum);
+    }
+
+    private static FormulaValue FnAverage(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return Aggregate(a, ctx, FormulaFuncs.AggAvg);
+    }
+
+    private static FormulaValue FnCount(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return Aggregate(a, ctx, FormulaFuncs.AggCount);
+    }
+
+    private static FormulaValue FnCountA(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return Aggregate(a, ctx, FormulaFuncs.AggCountA);
+    }
+
+    private static FormulaValue FnMin(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return Aggregate(a, ctx, FormulaFuncs.AggMin);
+    }
+
+    private static FormulaValue FnMax(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return Aggregate(a, ctx, FormulaFuncs.AggMax);
+    }
+
+    // ROUND(数, [位])：.5 远离零（Excel 口径；先按 15 位有效数字校正再舍入）。
+    private static FormulaValue FnRound(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = ArgNumber(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        if (v.number != v.number) { return FormulaValue.Er(CellError.Num, "ROUND NaN"); }
+        int digits = 0;
+        if (a.Count > 1) {
+            FormulaValue d = ArgNumber(a, 1, ctx);
+            if (d.kind == FValKind.Error) { return d; }
+            if (d.number > 308.0) { return FormulaValue.Num(v.number); }
+            if (d.number < 0.0 - 308.0) { return FormulaValue.Num(0.0); }
+            digits = (int)FormulaFuncsExt.TruncTowardZero(d.number);
+        }
+        double outp = 0.0;
+        if (digits >= 0) {
+            double scale = FormulaFuncsExt.Pow10Int(digits);
+            if (Math.Abs(v.number) >= 1.0e17 / scale) {
+                return FormulaValue.Num(v.number);
+            }
+            double scaled = v.number * scale;
+            double s = Math.Abs(scaled) >= 0.25 ? FormulaFuncsExt.Sig15(scaled) : scaled;
+            double r = s >= 0.0 ? Math.Floor(s + 0.5) : Math.Ceiling(s - 0.5);
+            outp = r / scale;
+        } else {
+            double inv = FormulaFuncsExt.Pow10Int(0 - digits);
+            double scaled = v.number / inv;
+            double s = Math.Abs(scaled) >= 0.25 ? FormulaFuncsExt.Sig15(scaled) : scaled;
+            double r = s >= 0.0 ? Math.Floor(s + 0.5) : Math.Ceiling(s - 0.5);
+            outp = r * inv;
+        }
+        if (outp == 0.0) { outp = 0.0; }
+        if (outp != outp || outp > 1.7976931348623157e+308 || outp < -1.7976931348623157e+308) {
+            return FormulaValue.Er(CellError.Num, "舍入溢出");
+        }
+        return FormulaValue.Num(outp);
+    }
+
+    private static FormulaValue FnAbs(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = ArgNumber(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        return FormulaValue.Num(Math.Abs(v.number));
+    }
+
+    private static FormulaValue FnSqrt(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = ArgNumber(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        if (v.number < 0.0) { return FormulaValue.Er(CellError.Num, "负数开平方"); }
+        return FormulaValue.Num(Math.Sqrt(v.number));
+    }
+
+    private static FormulaValue FnInt(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = ArgNumber(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        return FormulaValue.Num(Math.Floor(v.number));
+    }
+
+    // MOD(n, d)：结果符号随除数（n - d*FLOOR(n/d)）。d=0 → #DIV/0!。
+    private static FormulaValue FnMod(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue n = ArgNumber(a, 0, ctx);
+        if (n.kind == FValKind.Error) { return n; }
+        FormulaValue d = ArgNumber(a, 1, ctx);
+        if (d.kind == FValKind.Error) { return d; }
+        if (d.number == 0.0) { return FormulaValue.Er(CellError.Div0, "MOD 除零"); }
+        double q = Math.Floor(n.number / d.number);
+        return FormulaValue.Num(n.number - d.number * q);
+    }
+
+    private static FormulaValue FnPower(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue x = ArgNumber(a, 0, ctx);
+        if (x.kind == FValKind.Error) { return x; }
+        FormulaValue y = ArgNumber(a, 1, ctx);
+        if (y.kind == FValKind.Error) { return y; }
+        if (x.number == 0.0 && y.number == 0.0) { return FormulaValue.Er(CellError.Num, "0^0"); }
+        if (x.number == 0.0 && y.number < 0.0) { return FormulaValue.Er(CellError.Div0, "0^负数"); }
+        if (x.number < 0.0 && y.number != Math.Floor(y.number)) { return FormulaValue.Er(CellError.Num, "负数开非整数幂"); }
+        double r = Math.Pow(x.number, y.number);
+        if ((r - r) != 0.0) { return FormulaValue.Er(CellError.Num, "幂运算溢出"); }
+        return FormulaValue.Num(r);
+    }
+
+    // ---- 逻辑 ----
+
+    private static bool IsArrayLike(FormulaValue v) {
+        if (v == null) { return false; }
+        return v.kind == FValKind.Array || (v.kind == FValKind.Range && !v.range.IsSingleCell());
+    }
+
+    private static FormulaValue FnIf(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 2 || a.Count > 3) { return FormulaValue.Er(CellError.Value, "IF 需要 2..3 参数"); }
+        FormulaValue cArg = a[0];
+        FormulaValue tArg = a[1];
+        FormulaValue fArg = a.Count >= 3 ? a[2] : FormulaValue.Bl(false);
+        if (IsArrayLike(cArg) || IsArrayLike(tArg) || IsArrayLike(fArg)) {
+            int cr = 0; int cc = 0; List<FormulaValue> cItems = null; FormulaValue cErr = null;
+            if (!FormulaEval.ToMatrixAllowScalarError(cArg, ctx, out cr, out cc, out cItems, out cErr)) { return cErr; }
+            int tr = 0; int tc = 0; List<FormulaValue> tItems = null; FormulaValue tErr = null;
+            if (!FormulaEval.ToMatrixAllowScalarError(tArg, ctx, out tr, out tc, out tItems, out tErr)) { return tErr; }
+            int fr = 0; int fc = 0; List<FormulaValue> fItems = null; FormulaValue fErr = null;
+            if (!FormulaEval.ToMatrixAllowScalarError(fArg, ctx, out fr, out fc, out fItems, out fErr)) { return fErr; }
+            int outRows = cr > tr ? cr : tr;
+            if (fr > outRows) { outRows = fr; }
+            int outCols = cc > tc ? cc : tc;
+            if (fc > outCols) { outCols = fc; }
+            if (outRows <= 0 || outCols <= 0) { return FormulaValue.Er(CellError.Calc, "空数组"); }
+            if ((long)outRows * (long)outCols > 200000) {
+                return FormulaValue.Er(CellError.Num, "数组运算规模超限");
+            }
+            List<FormulaValue> res = new List<FormulaValue>();
+            for (int r = 0; r < outRows; r = r + 1) {
+                int rc = cr == 1 ? 0 : (r < cr ? r : (0 - 1));
+                int rt = tr == 1 ? 0 : (r < tr ? r : (0 - 1));
+                int rf = fr == 1 ? 0 : (r < fr ? r : (0 - 1));
+                for (int c = 0; c < outCols; c = c + 1) {
+                    int ccIdx = cc == 1 ? 0 : (c < cc ? c : (0 - 1));
+                    int tcIdx = tc == 1 ? 0 : (c < tc ? c : (0 - 1));
+                    int fcIdx = fc == 1 ? 0 : (c < fc ? c : (0 - 1));
+                    if (rc < 0 || ccIdx < 0) {
+                        res.Add(FormulaValue.Er(CellError.NA, "数组维度不匹配"));
+                        continue;
+                    }
+                    FormulaValue cv = cItems[rc * cc + ccIdx];
+                    if (cv == null) { cv = FormulaValue.Blank(); }
+                    if (cv.kind == FValKind.Error) { res.Add(cv); continue; }
+                    FormulaValue cb = FormulaEval.ToBool(cv);
+                    if (cb.kind == FValKind.Error) { res.Add(cb); continue; }
+                    if (cb.flag) {
+                        if (rt < 0 || tcIdx < 0) { res.Add(FormulaValue.Er(CellError.NA, "数组维度不匹配")); }
+                        else {
+                            FormulaValue tv = tItems[rt * tc + tcIdx];
+                            res.Add(tv != null ? tv : FormulaValue.Blank());
+                        }
+                    } else {
+                        if (rf < 0 || fcIdx < 0) { res.Add(FormulaValue.Er(CellError.NA, "数组维度不匹配")); }
+                        else {
+                            FormulaValue fv = fItems[rf * fc + fcIdx];
+                            res.Add(fv != null ? fv : FormulaValue.Blank());
+                        }
+                    }
+                }
+            }
+            return FormulaValue.Arr(outRows, outCols, res);
+        }
+        FormulaValue cond = FormulaEval.ToBool(Scalar(a, 0, ctx));
+        if (cond.kind == FValKind.Error) { return cond; }
+        if (cond.flag) { return Scalar(a, 1, ctx); }
+        if (a.Count >= 3) { return Scalar(a, 2, ctx); }
+        return FormulaValue.Bl(false);
+    }
+
+    private static FormulaValue FnAnd(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        bool result = true;
+        bool any = false;
+        FormulaValue err = LogicFold(a, ctx, out result, out any, true);
+        if (err != null) { return err; }
+        if (!any) { return FormulaValue.Er(CellError.Value, "AND 无逻辑值"); }
+        return FormulaValue.Bl(result);
+    }
+
+    private static FormulaValue FnOr(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        bool result = false;
+        bool any = false;
+        FormulaValue err = LogicFold(a, ctx, out result, out any, false);
+        if (err != null) { return err; }
+        if (!any) { return FormulaValue.Er(CellError.Value, "OR 无逻辑值"); }
+        return FormulaValue.Bl(result);
+    }
+
+    // AND/OR 共用折叠：直接参数强转（文本只认 TRUE/FALSE），区域只取逻辑/数字格。
+    private static FormulaValue LogicFold(List<FormulaValue> a, FormulaEval.Ctx ctx, out bool result, out bool any, bool isAnd) {
+        bool acc = isAnd;
+        bool saw = false;
+        List<FormulaValue> queue = new List<FormulaValue>(a);
+        for (int i = 0; i < queue.Count; i = i + 1) {
+            FormulaValue v = queue[i];
+            if (v == null) { continue; }
+            if (v.kind == FValKind.Range || v.kind == FValKind.Array) {
+                bool localSaw = saw;
+                bool localAcc = acc;
+                FormulaValue rangeErr = null;
+                FormulaEval.RangeVisitor visit = null;
+                visit = delegate(FormulaValue cell) {
+                    if (cell == null) { return true; }
+                    if (cell.kind == FValKind.Error) { rangeErr = cell; return false; }
+                    if (cell.kind == FValKind.Bool) { localSaw = true; localAcc = isAnd ? (localAcc && cell.flag) : (localAcc || cell.flag); return true; }
+                    if (cell.kind == FValKind.Number) { localSaw = true; bool b = cell.number != 0.0; localAcc = isAnd ? (localAcc && b) : (localAcc || b); return true; }
+                    return true;
+                };
+                FormulaEval.RangeIteratePresent(v, ctx, visit);
+                if (rangeErr != null) { result = acc; any = saw; return rangeErr; }
+                saw = localSaw;
+                acc = localAcc;
+                continue;
+            }
+            if (v.kind == FValKind.Error) { result = acc; any = saw; return v; }
+            if (v.kind == FValKind.Blank) { continue; }
+            FormulaValue b = FormulaEval.ToBool(v);
+            if (b.kind == FValKind.Error) { result = acc; any = saw; return b; }
+            saw = true;
+            acc = isAnd ? (acc && b.flag) : (acc || b.flag);
+        }
+        result = acc;
+        any = saw;
+        return null;
+    }
+
+    private static FormulaValue FnNot(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = FormulaEval.ToBool(Scalar(a, 0, ctx));
+        if (v.kind == FValKind.Error) { return v; }
+        return FormulaValue.Bl(!v.flag);
+    }
+
+    private static FormulaValue FnIfError(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count != 2) { return FormulaValue.Er(CellError.Value, "IFERROR 需要 2 参数"); }
+        if (IsArrayLike(a[0]) || IsArrayLike(a[1])) {
+            return FormulaFuncs.BroadcastErrorFallback(a[0], a[1], false, ctx);
+        }
+        FormulaValue v = Scalar(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return Scalar(a, 1, ctx); }
+        return v;
+    }
+
+    public static FormulaValue BroadcastErrorFallback(FormulaValue v0, FormulaValue v1, bool naOnly, FormulaEval.Ctx ctx) {
+        int ar = 0; int ac = 0; List<FormulaValue> aItems = null; FormulaValue aErr = null;
+        if (!FormulaEval.ToMatrixAllowScalarError(v0, ctx, out ar, out ac, out aItems, out aErr)) { return aErr; }
+        int br = 0; int bc = 0; List<FormulaValue> bItems = null; FormulaValue bErr = null;
+        if (!FormulaEval.ToMatrixAllowScalarError(v1, ctx, out br, out bc, out bItems, out bErr)) { return bErr; }
+        int outRows = ar > br ? ar : br;
+        int outCols = ac > bc ? ac : bc;
+        if (outRows <= 0 || outCols <= 0) { return FormulaValue.Er(CellError.Calc, "空数组"); }
+        if ((long)outRows * (long)outCols > 200000) {
+            return FormulaValue.Er(CellError.Num, "数组运算规模超限");
+        }
+        List<FormulaValue> res = new List<FormulaValue>();
+        for (int r = 0; r < outRows; r = r + 1) {
+            int ra = ar == 1 ? 0 : (r < ar ? r : (0 - 1));
+            int rb = br == 1 ? 0 : (r < br ? r : (0 - 1));
+            for (int c = 0; c < outCols; c = c + 1) {
+                int ca = ac == 1 ? 0 : (c < ac ? c : (0 - 1));
+                int cb = bc == 1 ? 0 : (c < bc ? c : (0 - 1));
+                if (ra < 0 || ca < 0) {
+                    res.Add(FormulaValue.Er(CellError.NA, "数组维度不匹配"));
+                    continue;
+                }
+                FormulaValue va = aItems[ra * ac + ca];
+                if (va == null) { va = FormulaValue.Blank(); }
+                bool hit = naOnly
+                    ? (va.kind == FValKind.Error && va.err == CellError.NA)
+                    : (va.kind == FValKind.Error);
+                if (!hit) {
+                    res.Add(va);
+                } else if (rb < 0 || cb < 0) {
+                    res.Add(FormulaValue.Er(CellError.NA, "数组维度不匹配"));
+                } else {
+                    FormulaValue vb = bItems[rb * bc + cb];
+                    res.Add(vb != null ? vb : FormulaValue.Blank());
+                }
+            }
+        }
+        return FormulaValue.Arr(outRows, outCols, res);
+    }
+
+    private static FormulaValue FnIsError(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = Scalar(a, 0, ctx);
+        return FormulaValue.Bl(v.kind == FValKind.Error);
+    }
+
+    private static FormulaValue FnIsBlank(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = Scalar(a, 0, ctx);
+        return FormulaValue.Bl(v.kind == FValKind.Blank);
+    }
+
+    private static FormulaValue FnIsNumber(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = Scalar(a, 0, ctx);
+        return FormulaValue.Bl(v.kind == FValKind.Number);
+    }
+
+    private static FormulaValue FnIsText(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = Scalar(a, 0, ctx);
+        return FormulaValue.Bl(v.kind == FValKind.Text);
+    }
+
+    private static FormulaValue FnTrue(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaValue.Bl(true);
+    }
+
+    private static FormulaValue FnFalse(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        return FormulaValue.Bl(false);
+    }
+
+    // ---- 文本（码点口径——中文 1 字 = 1 字符，不是 UTF-8 字节数） ----
+
+    private static FormulaValue FnLeft(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue t = FormulaEval.ToText(Scalar(a, 0, ctx));
+        if (t.kind == FValKind.Error) { return t; }
+        long n = 1;
+        if (a.Count > 1) {
+            FormulaValue nv = ArgNumber(a, 1, ctx);
+            if (nv.kind == FValKind.Error) { return nv; }
+            n = (long)Math.Floor(nv.number);
+        }
+        if (n < 0L) { return FormulaValue.Er(CellError.Value, "LEFT 位数负"); }
+        if (n > 2147483647L) { n = 2147483647L; }
+        return FormulaValue.Txt(FormulaFuncs.TextLeft(t.text, (int)n));
+    }
+
+    private static FormulaValue FnRight(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue t = FormulaEval.ToText(Scalar(a, 0, ctx));
+        if (t.kind == FValKind.Error) { return t; }
+        long n = 1;
+        if (a.Count > 1) {
+            FormulaValue nv = ArgNumber(a, 1, ctx);
+            if (nv.kind == FValKind.Error) { return nv; }
+            n = (long)Math.Floor(nv.number);
+        }
+        if (n < 0L) { return FormulaValue.Er(CellError.Value, "RIGHT 位数负"); }
+        if (n > 2147483647L) { n = 2147483647L; }
+        return FormulaValue.Txt(FormulaFuncs.TextRight(t.text, (int)n));
+    }
+
+    private static FormulaValue FnMid(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue t = FormulaEval.ToText(Scalar(a, 0, ctx));
+        if (t.kind == FValKind.Error) { return t; }
+        FormulaValue s = ArgNumber(a, 1, ctx);
+        if (s.kind == FValKind.Error) { return s; }
+        FormulaValue n = ArgNumber(a, 2, ctx);
+        if (n.kind == FValKind.Error) { return n; }
+        long start = (long)Math.Floor(s.number);
+        long len = (long)Math.Floor(n.number);
+        if (start < 1L || len < 0L) { return FormulaValue.Er(CellError.Value, "MID 参数越界"); }
+        if (start > 2147483647L) { return FormulaValue.Txt(""); }
+        if (len > 2147483647L) { len = 2147483647L; }
+        return FormulaValue.Txt(FormulaFuncs.TextMid(t.text, (int)start, (int)len));
+    }
+
+    private static FormulaValue FnLen(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue t = FormulaEval.ToText(Scalar(a, 0, ctx));
+        if (t.kind == FValKind.Error) { return t; }
+        return FormulaValue.Num(Encoding.CodePointCount(t.text));
+    }
+
+    // TRIM：去首尾 + 内部连续空格折叠为单个（Excel 口径）。
+    private static FormulaValue FnTrim(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue t = FormulaEval.ToText(Scalar(a, 0, ctx));
+        if (t.kind == FValKind.Error) { return t; }
+        List<string> parts = t.text.Split(" ");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            if (parts[i].Length == 0) { continue; }
+            if (sb.Length > 0) { sb.Append(" "); }
+            sb.Append(parts[i]);
+        }
+        return FormulaValue.Txt(sb.ToString());
+    }
+
+    private static FormulaValue FnUpper(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue t = FormulaEval.ToText(Scalar(a, 0, ctx));
+        if (t.kind == FValKind.Error) { return t; }
+        return FormulaValue.Txt(t.text.ToUpper());
+    }
+
+    private static FormulaValue FnLower(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue t = FormulaEval.ToText(Scalar(a, 0, ctx));
+        if (t.kind == FValKind.Error) { return t; }
+        return FormulaValue.Txt(t.text.ToLower());
+    }
+
+    private static FormulaValue FnConcat(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        StringBuilder sb = new StringBuilder();
+        int totalCp = 0;
+        for (int i = 0; i < a.Count; i = i + 1) {
+            FormulaValue v = a[i];
+            if (v == null) { continue; }
+            if (v.kind == FValKind.Error) { return v; }
+            if (v.kind == FValKind.Range) { return FormulaValue.Er(CellError.Value, "CONCATENATE 不接受区域"); }
+            FormulaValue t = FormulaEval.ToText(v);
+            if (t.kind == FValKind.Error) { return t; }
+            if (t.text.Length == 0) { continue; }
+            int addCp = Encoding.CodePointCount(t.text);
+            if (totalCp + addCp > 32767) { return FormulaValue.Er(CellError.Value, "结果超长"); }
+            totalCp = totalCp + addCp;
+            sb.Append(t.text);
+        }
+        return FormulaValue.Txt(sb.ToString());
+    }
+
+    private static FormulaValue FnText(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = Scalar(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        FormulaValue fmt = FormulaEval.ToText(Scalar(a, 1, ctx));
+        if (fmt.kind == FValKind.Error) { return fmt; }
+        if (v.kind == FValKind.Text) { return v; }
+        if (v.kind == FValKind.Blank) { return FormulaValue.Txt(""); }
+        FormulaValue n = FormulaEval.ToNumber(v);
+        if (n.kind == FValKind.Error) { return n; }
+        bool isDate = false;
+        string outp = NumFmt.Apply(fmt.text, n.number, out isDate);
+        return FormulaValue.Txt(outp);
+    }
+
+    // ---- 日期（1900 系统；序列值口径与 Core 一致） ----
+
+    private static FormulaValue FnToday(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        DateTime now = DateTime.LocalNow();
+        return FormulaValue.Num(NumFmt.SerialFromParts(now.year, now.month, now.day, 0, 0, 0));
+    }
+
+    private static FormulaValue FnNow(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        DateTime now = DateTime.LocalNow();
+        return FormulaValue.Num(NumFmt.SerialFromParts(now.year, now.month, now.day, now.hour, now.minute, now.second));
+    }
+
+    // DATE(y, m, d)：月份/日越界按 Excel 归一（DATE(2024,13,1)=2025-01-01）。
+    private static FormulaValue FnDate(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue yv = ArgNumber(a, 0, ctx);
+        if (yv.kind == FValKind.Error) { return yv; }
+        FormulaValue mv = ArgNumber(a, 1, ctx);
+        if (mv.kind == FValKind.Error) { return mv; }
+        FormulaValue dv = ArgNumber(a, 2, ctx);
+        if (dv.kind == FValKind.Error) { return dv; }
+        int y = (int)Math.Floor(yv.number);
+        if (y < 0 || y > 9999) { return FormulaValue.Er(CellError.Num, "年份越界"); }
+        if (y < 1900) { y = y + 1900; }
+        int m = (int)Math.Floor(mv.number);
+        int d = (int)Math.Floor(dv.number);
+        int m0 = m - 1;
+        int yOff = m0 >= 0 ? (m0 / 12) : ((m0 - 11) / 12);
+        y = y + yOff;
+        m = ((m0 % 12) + 12) % 12 + 1;
+        if (y < 1 || y > 9999) { return FormulaValue.Er(CellError.Num, "年份越界"); }
+        double serial = NumFmt.SerialFromParts(y, m, 1, 0, 0, 0) + (d - 1);
+        if (serial < 1.0) { return FormulaValue.Er(CellError.Num, "日期早于 1900-01-01"); }
+        return FormulaValue.Num(serial);
+    }
+
+    private static FormulaValue FnYear(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = ArgNumber(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        if (v.number < 0.0) { return FormulaValue.Er(CellError.Num, "序列值负"); }
+        int y = 0; int mo = 0; int d = 0; int h = 0; int mi = 0; int s = 0;
+        NumFmt.SplitSerial(Math.Floor(v.number), out y, out mo, out d, out h, out mi, out s);
+        return FormulaValue.Num(y);
+    }
+
+    private static FormulaValue FnMonth(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = ArgNumber(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        if (v.number < 0.0) { return FormulaValue.Er(CellError.Num, "序列值负"); }
+        int y = 0; int mo = 0; int d = 0; int h = 0; int mi = 0; int s = 0;
+        NumFmt.SplitSerial(Math.Floor(v.number), out y, out mo, out d, out h, out mi, out s);
+        return FormulaValue.Num(mo);
+    }
+
+    private static FormulaValue FnDay(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = ArgNumber(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        if (v.number < 0.0) { return FormulaValue.Er(CellError.Num, "序列值负"); }
+        int y = 0; int mo = 0; int d = 0; int h = 0; int mi = 0; int s = 0;
+        NumFmt.SplitSerial(Math.Floor(v.number), out y, out mo, out d, out h, out mi, out s);
+        return FormulaValue.Num(d);
+    }
+
+    // ---- 参数小件 ----
+
+    // 取第 i 个标量参数（区域单格解引用）；越界给 #VALUE!。
+    private static FormulaValue Scalar(List<FormulaValue> a, int i, FormulaEval.Ctx ctx) {
+        if (i >= a.Count) { return FormulaValue.Er(CellError.Value, "参数不足"); }
+        FormulaValue v = a[i];
+        if (v == null) { return FormulaValue.Blank(); }
+        if (v.kind == FValKind.Range || v.kind == FValKind.Array) { return FormulaEval.Scalarize(v, ctx); }
+        return v;
+    }
+
+    // 取第 i 个数字参数（接受 1x1 区域/数组，自动标量化）。
+    private static FormulaValue ArgNumber(List<FormulaValue> a, int i, FormulaEval.Ctx ctx) {
+        if (i >= a.Count) { return FormulaValue.Er(CellError.Value, "参数不足"); }
+        FormulaValue v = a[i];
+        if (v == null) { return FormulaValue.Num(0.0); }
+        if (v.kind == FValKind.Range || v.kind == FValKind.Array) {
+            v = FormulaEval.Scalarize(v, ctx);
+        }
+        if (v == null) { return FormulaValue.Num(0.0); }
+        if (v.kind == FValKind.Error) { return v; }
+        return FormulaEval.ToNumber(v);
+    }
+
+    // ---- 码点文本切片（UTF-8 字节串上按码点操作） ----
+
+    // 前缀第 n 个码点之前的字节长度。
+    public static int ByteOffsetOfCodePoint(string s, int n) {
+        if (n <= 0) { return 0; }
+        int byteIdx = 0;
+        int[] cp = new int[1];
+        int count = 0;
+        while (byteIdx < s.Length && count < n) {
+            int used = Encoding.DecodeCodePoint(s, byteIdx, cp);
+            if (used <= 0) { break; }
+            byteIdx = byteIdx + used;
+            count = count + 1;
+        }
+        return byteIdx;
+    }
+
+    public static string TextLeft(string s, int n) {
+        int cut = FormulaFuncs.ByteOffsetOfCodePoint(s, n);
+        return s.Substring(0, cut);
+    }
+
+    public static string TextRight(string s, int n) {
+        int total = Encoding.CodePointCount(s);
+        if (n >= total) { return s; }
+        int skip = FormulaFuncs.ByteOffsetOfCodePoint(s, total - n);
+        return s.Substring(skip);
+    }
+
+    public static string TextMid(string s, int start1, int n) {
+        int begin = FormulaFuncs.ByteOffsetOfCodePoint(s, start1 - 1);
+        if (begin >= s.Length) { return ""; }
+        string rest = s.Substring(begin);
+        int cut = FormulaFuncs.ByteOffsetOfCodePoint(rest, n);
+        return rest.Substring(0, cut);
+    }
+}

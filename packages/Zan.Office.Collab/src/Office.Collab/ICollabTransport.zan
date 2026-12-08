@@ -1,0 +1,160 @@
+using System;
+using System.Collections.Generic;
+
+namespace Office.Collab;
+
+// 协同收件箱契约（使用显式接口类替代保留闭包，彻底杜绝 ARC 引用环）。
+public abstract class CollabSink {
+    public abstract void OnEnvelope(CollabEnvelope env);
+    public abstract void OnConnectionChanged(bool connected);
+}
+
+// 通用传输层抽象（零网络实现绑定：企业可接自研 WebSocket / gRPC / HTTP 长连 / MQ）。
+public abstract class ICollabTransport {
+    public abstract bool IsConnected();
+    public abstract bool SendEnvelope(CollabEnvelope env);
+    public abstract void SetSink(CollabSink sink);
+}
+
+// 原生通讯协议线缆桥接器：
+// 公司外部网络层只需把收到的数据串喂给 FeedIncomingRaw(json)，
+// 并把 OutboundHook / PollOutbound() 接到现有 WS/TCP 发送通道即可。
+public class CollabWireBridge : ICollabTransport {
+    public bool connected;
+    public List<string> outboundWireQueue;
+    weak CollabSink sink;
+
+    public CollabWireBridge() {
+        this.connected = true;
+        this.outboundWireQueue = new List<string>();
+        this.sink = null;
+    }
+
+    public override bool IsConnected() {
+        return this.connected;
+    }
+
+    public override void SetSink(CollabSink sink) {
+        this.sink = sink;
+    }
+
+    public override bool SendEnvelope(CollabEnvelope env) {
+        if (!this.connected || env == null) { return false; }
+        this.outboundWireQueue.Add(env.EncodeJson());
+        return true;
+    }
+
+    // 外部通讯层调用：取出并清空待发送的 JSON 协议包。
+    public List<string> DrainOutboundRaw() {
+        List<string> batch = new List<string>();
+        for (int i = 0; i < this.outboundWireQueue.Count; i = i + 1) {
+            batch.Add(this.outboundWireQueue[i]);
+        }
+        this.outboundWireQueue.Clear();
+        return batch;
+    }
+
+    // 外部通讯层收到对端包后喂入本框架。
+    public bool FeedIncomingRaw(string jsonText) {
+        CollabEnvelope env = CollabEnvelope.DecodeJson(jsonText);
+        if (env == null) { return false; }
+        CollabSink s = this.sink;
+        if (s != null) { s.OnEnvelope(env); }
+        return true;
+    }
+
+    public void SetConnected(bool ok) {
+        this.connected = ok;
+        CollabSink s = this.sink;
+        if (s != null) { s.OnConnectionChanged(ok); }
+    }
+}
+
+// 内存协同总线端点（同进程多端协同、离线仿真与自动化门禁用）。
+public class InMemoryBusTransport : ICollabTransport {
+    public string clientId;
+    public bool online;
+    public List<CollabEnvelope> offlineHold;
+    weak CollabSink sink;
+    weak InMemoryCollabBus bus;
+
+    public InMemoryBusTransport(string clientId, InMemoryCollabBus bus) {
+        this.clientId = clientId == null ? "" : clientId;
+        this.online = true;
+        this.offlineHold = new List<CollabEnvelope>();
+        this.sink = null;
+        this.bus = bus;
+    }
+
+    public override bool IsConnected() { return this.online; }
+
+    public override void SetSink(CollabSink sink) {
+        this.sink = sink;
+    }
+
+    public override bool SendEnvelope(CollabEnvelope env) {
+        if (!this.online || env == null) { return false; }
+        InMemoryCollabBus b = this.bus;
+        if (b == null) { return false; }
+        b.SendFromClient(this.clientId, env.EncodeJson());
+        return true;
+    }
+
+    public void DeliverRaw(string rawJson) {
+        CollabEnvelope env = CollabEnvelope.DecodeJson(rawJson);
+        if (env == null) { return; }
+        if (!this.online) {
+            this.offlineHold.Add(env);
+            return;
+        }
+        CollabSink s = this.sink;
+        if (s != null) { s.OnEnvelope(env); }
+    }
+
+    public void SetOnline(bool ok) {
+        this.online = ok;
+        CollabSink s = this.sink;
+        if (s != null) { s.OnConnectionChanged(ok); }
+        if (ok) {
+            this.offlineHold.Clear();
+        }
+    }
+}
+
+// 应用操作返回结果。
+public class CollabApplyResult {
+    public bool ok;
+    public string error;
+    public string actualInvertJson; // 执行前采集的真实逆操作 JSON（用于回滚/个人撤销）
+
+    public CollabApplyResult(bool ok, string error, string invertJson) {
+        this.ok = ok;
+        this.error = error == null ? "" : error;
+        this.actualInvertJson = invertJson == null ? "{}" : invertJson;
+    }
+
+    public static CollabApplyResult Ok(string invertJson) {
+        return new CollabApplyResult(true, "", invertJson);
+    }
+
+    public static CollabApplyResult Fail(string err) {
+        return new CollabApplyResult(false, err, "{}");
+    }
+}
+
+// 引擎驱动接口：四大引擎（Bitable/Xlsx/Pptx/Docx）实现各自薄适配。
+public abstract class ICollabDocDriver {
+    public abstract CollabDocKind DocKind();
+    public abstract string ExportSnapshot();
+    public abstract bool ImportSnapshot(string snapshotData);
+    public abstract CollabApplyResult ApplyOp(CollabOp op);
+    public abstract bool ApplyInvert(CollabOp op);
+    public abstract CollabOp TransformOp(CollabOp pendingOp, CollabOp appliedRemoteOp);
+    public virtual List<CollabOp> TransformOpSplit(CollabOp pendingOp, CollabOp appliedRemoteOp) {
+        List<CollabOp> res = new List<CollabOp>();
+        CollabOp single = this.TransformOp(pendingOp, appliedRemoteOp);
+        if (single != null) { res.Add(single); }
+        return res;
+    }
+    public abstract CollabTargetMeta ExtractTargetMeta(CollabOp op);
+}
