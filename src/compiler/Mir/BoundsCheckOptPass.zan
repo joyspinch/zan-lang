@@ -115,10 +115,16 @@ public class BoundsCheckOptPass {
 
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
-                if (inst.Op == MirOp.BoundsCheck) {
+                bool isSoftArrIdx = (inst.Flags & MirInstFlags.SoftBoundsCheck()) != 0 &&
+                                    (inst.Flags & (MirInstFlags.MultiDimArray() | MirInstFlags.ArrayLength())) == 0 &&
+                                    (inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr);
+                if (inst.Op == MirOp.BoundsCheck || isSoftArrIdx) {
                     int arr = inst.SrcA;
                     int idx = inst.SrcB;
                     if (arr < 0 || arr >= nLocals || idx < 0 || idx >= nLocals) {
+                        continue;
+                    }
+                    if (isSoftArrIdx && MirCfgUtil.LocalTypeKind(mod, fn, arr) != TypeKind.Array) {
                         continue;
                     }
 
@@ -129,8 +135,8 @@ public class BoundsCheckOptPass {
                         proven = true;
                     }
 
-                    // 2. Same-block duplicate check (neither arr nor idx redefined since check).
-                    if (!proven) {
+                    // 2. Same-block duplicate check (hard BoundsCheck only: soft mode falls through on failure).
+                    if (!proven && inst.Op == MirOp.BoundsCheck) {
                         for (int k = 0; k < localArr.Count; k = k + 1) {
                             if (localArr[k] == arr && localIdx[k] == idx) {
                                 proven = true;
@@ -139,8 +145,8 @@ public class BoundsCheckOptPass {
                         }
                     }
 
-                    // 3. Strictly dominated duplicate check (when both arr and idx are single-def).
-                    if (!proven && defs[arr] <= 1 && defs[idx] <= 1) {
+                    // 3. Strictly dominated duplicate check (hard BoundsCheck only, single-def arr & idx).
+                    if (!proven && inst.Op == MirOp.BoundsCheck && defs[arr] <= 1 && defs[idx] <= 1) {
                         int d = idom[b];
                         int guardDepth = 0;
                         while (d >= 0 && d != b && guardDepth < nBlocks) {
@@ -159,6 +165,8 @@ public class BoundsCheckOptPass {
                     }
 
                     // 4. Loop induction-variable + dominating branch guards (`idx >= 0 && idx < arr.Length`).
+                    // Entering `idx < arr.Length` with `idx >= 0` also proves `arr != null` because
+                    // null.Length evaluates to 0, making `idx >= 0 && idx < 0` unsatisfiable.
                     if (!proven && !redefinedInBlock[arr] && !redefinedInBlock[idx]) {
                         bool lowerOk = alwaysNonNeg[idx] || (hasConstInt[idx] && constIntVal[idx] >= 0L);
                         bool upperOk = false;
@@ -186,15 +194,22 @@ public class BoundsCheckOptPass {
                     }
 
                     if (proven) {
-                        blk.Insts[i] = MirInst.MakeNop(inst.Span);
+                        if (isSoftArrIdx) {
+                            inst.Flags = inst.Flags & (~MirInstFlags.SoftBoundsCheck());
+                            blk.Insts[i] = inst;
+                        } else {
+                            blk.Insts[i] = MirInst.MakeNop(inst.Span);
+                        }
                         stats.BoundsChecksEliminated = stats.BoundsChecksEliminated + 1;
-                    } else {
+                    } else if (inst.Op == MirOp.BoundsCheck) {
                         localArr.Add(arr);
                         localIdx.Add(idx);
                         blockCheckedArr[b].Add(arr);
                         blockCheckedIdx[b].Add(idx);
                     }
-                    continue;
+                    if (inst.Op == MirOp.BoundsCheck) {
+                        continue;
+                    }
                 }
 
                 // Invalidate same-block facts when a local is written.

@@ -858,6 +858,81 @@ public partial class MirCodegen {
         this.StoreLocalRaw(inst.DstLocal, arrPtr, inst.TypeId);
     }
 
+    private nint EmitArrayGuardAndComputePtr(MirInst inst, nint elemTy, string tag, out nint doneBb) {
+        bool isMd = (inst.Flags & MirInstFlags.MultiDimArray()) != 0;
+        nint arrPtr = this.LoadLocal(inst.SrcA);
+        nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".oob");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".ok");
+        doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".done");
+
+        nint nullFrom = 0;
+        if (!isMd && this.IsLocalNonNull(inst.SrcA)) {
+            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".chk");
+            this.builder.BuildBr(chkBb);
+            this.builder.PositionAtEnd(chkBb);
+        } else {
+            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".chk");
+            nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, arrPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), tag + ".nn");
+            nullFrom = this.builder.GetInsertBlock();
+            this.MarkUnlikelyFalse(this.builder.BuildCondBr(nn, chkBb, oobBb));
+            this.builder.PositionAtEnd(chkBb);
+        }
+        nint flatIdx = 0;
+        nint inBounds = isMd
+            ? this.EmitMultiDimBoundsAndFlatIndex(arrPtr, inst.ArgStart, inst.ArgLen, out flatIdx)
+            : this.Emit1DBoundsCheckCond(arrPtr, inst.SrcB, out flatIdx);
+        nint oobFrom = this.builder.GetInsertBlock();
+        this.MarkUnlikelyFalse(this.builder.BuildCondBr(inBounds, okBb, oobBb));
+
+        this.builder.PositionAtEnd(oobBb);
+        if (nullFrom != 0) {
+            nint i8Ty = this.ctx.Int8Type();
+            nint isNullPhi = this.builder.BuildPhi(i8Ty, tag + ".isnull");
+            nint[] pVals = new nint[2];
+            nint[] pBbs = new nint[2];
+            pVals[0] = this.ctx.ConstInt(i8Ty, 1UL, false);
+            pBbs[0] = nullFrom;
+            pVals[1] = this.ctx.ConstInt(i8Ty, 0UL, false);
+            pBbs[1] = oobFrom;
+            this.builder.AddIncoming(isNullPhi, pVals, pBbs);
+            this.CallOobCheckThrowVal(isNullPhi);
+        } else {
+            this.CallOobCheckThrow(false);
+        }
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(okBb);
+        nint dataPtr = arrPtr;
+        if (isMd) {
+            nint[] dOff = new nint[1];
+            dOff[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(inst.ArgLen * 8), false);
+            dataPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, dOff, "md.data");
+        }
+        nint[] idxArr = new nint[1];
+        idxArr[0] = flatIdx;
+        return this.builder.BuildInBoundsGep2(elemTy, dataPtr, idxArr, "arr.ep");
+    }
+
+    private void EmitStoreArrayElemValue(nint elemPtr, nint elemTy, MirInst inst) {
+        nint newVal = this.LoadLocal(inst.SrcC);
+        if (newVal == 0) { return; }
+        newVal = this.CoerceValue(newVal, this.curFunc.Locals[inst.SrcC].TypeId, inst.TypeId);
+        if (this.StructHasRefFields(inst.TypeId, 0)) {
+            this.EmitStructPtrRelease(elemPtr, inst.TypeId, 0);
+            this.builder.BuildStore(newVal, elemPtr);
+            this.EmitStructPtrRetain(elemPtr, inst.TypeId, 0);
+        } else if (this.IsRefArcElementType(inst.TypeId)) {
+            nint oldVal = this.builder.BuildLoad2(elemTy, elemPtr, "arr.old");
+            this.EmitRetainValueByType(newVal, inst.TypeId);
+            this.EmitReleaseValueByType(oldVal, inst.TypeId);
+            nint st = this.builder.BuildStore(newVal, elemPtr);
+            if (this.tbaa != null) { this.tbaa.Attach(this.builder, st, inst.TypeId); }
+        } else {
+            nint st = this.builder.BuildStore(newVal, elemPtr);
+            if (this.tbaa != null) { this.tbaa.Attach(this.builder, st, inst.TypeId); }
+        }
+    }
+
     private void EmitSafeGetElem(MirInst inst) {
         if ((inst.Flags & MirInstFlags.ArrayLength()) != 0 && (inst.Flags & MirInstFlags.MultiDimArray()) != 0) {
             this.EmitMultiDimGetLength(inst);
@@ -880,51 +955,10 @@ public partial class MirCodegen {
             return;
         }
 
-        bool isMd = (inst.Flags & MirInstFlags.MultiDimArray()) != 0;
-        nint arrPtr = this.LoadLocal(inst.SrcA);
         nint elemTy2 = this.mapper.MapType(inst.TypeId);
         this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(elemTy2), inst.TypeId);
-
-        nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.roob");
-        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rok");
-        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rdone");
-
-        if (!isMd && this.IsLocalNonNull(inst.SrcA)) {
-            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rchk");
-            this.builder.BuildBr(chkBb);
-            this.builder.PositionAtEnd(chkBb);
-        } else {
-            nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rnull");
-            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.rchk");
-            nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, arrPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "arr.nn");
-            this.MarkUnlikelyFalse(this.builder.BuildCondBr(nn, chkBb, nullBb));
-
-            this.builder.PositionAtEnd(nullBb);
-            this.CallOobCheckThrow(true);
-            this.builder.BuildBr(doneBb);
-
-            this.builder.PositionAtEnd(chkBb);
-        }
-        nint flatIdx = 0;
-        nint inBounds = isMd
-            ? this.EmitMultiDimBoundsAndFlatIndex(arrPtr, inst.ArgStart, inst.ArgLen, out flatIdx)
-            : this.Emit1DBoundsCheckCond(arrPtr, inst.SrcB, out flatIdx);
-        this.MarkUnlikelyFalse(this.builder.BuildCondBr(inBounds, okBb, oobBb));
-
-        this.builder.PositionAtEnd(oobBb);
-        this.CallOobCheckThrow(false);
-        this.builder.BuildBr(doneBb);
-
-        this.builder.PositionAtEnd(okBb);
-        nint dataPtr = arrPtr;
-        if (isMd) {
-            nint[] dOff = new nint[1];
-            dOff[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(inst.ArgLen * 8), false);
-            dataPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, dOff, "md.data");
-        }
-        nint[] idxArr = new nint[1];
-        idxArr[0] = flatIdx;
-        nint ePtr2 = this.builder.BuildInBoundsGep2(elemTy2, dataPtr, idxArr, "arr.ep");
+        nint doneBb = 0;
+        nint ePtr2 = this.EmitArrayGuardAndComputePtr(inst, elemTy2, "arr.r", out doneBb);
         nint loaded = this.builder.BuildLoad2(elemTy2, ePtr2, "arr.ld");
         if (this.tbaa != null) { this.tbaa.Attach(this.builder, loaded, inst.TypeId); }
         this.StoreLocalRaw(inst.DstLocal, loaded, inst.TypeId);
@@ -953,68 +987,10 @@ public partial class MirCodegen {
             return;
         }
 
-        bool isMd = (inst.Flags & MirInstFlags.MultiDimArray()) != 0;
-        nint arrPtr = this.LoadLocal(inst.SrcA);
         nint elemTy = this.mapper.MapType(inst.TypeId);
-
-        nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.woob");
-        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wok");
-        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wdone");
-
-        if (!isMd && this.IsLocalNonNull(inst.SrcA)) {
-            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wchk");
-            this.builder.BuildBr(chkBb);
-            this.builder.PositionAtEnd(chkBb);
-        } else {
-            nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wnull");
-            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arr.wchk");
-            nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, arrPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "arr.nn");
-            this.MarkUnlikelyFalse(this.builder.BuildCondBr(nn, chkBb, nullBb));
-
-            this.builder.PositionAtEnd(nullBb);
-            this.CallOobCheckThrow(true);
-            this.builder.BuildBr(doneBb);
-
-            this.builder.PositionAtEnd(chkBb);
-        }
-        nint flatIdx = 0;
-        nint inBounds = isMd
-            ? this.EmitMultiDimBoundsAndFlatIndex(arrPtr, inst.ArgStart, inst.ArgLen, out flatIdx)
-            : this.Emit1DBoundsCheckCond(arrPtr, inst.SrcB, out flatIdx);
-        this.MarkUnlikelyFalse(this.builder.BuildCondBr(inBounds, okBb, oobBb));
-
-        this.builder.PositionAtEnd(oobBb);
-        this.CallOobCheckThrow(false);
-        this.builder.BuildBr(doneBb);
-
-        this.builder.PositionAtEnd(okBb);
-        nint dataPtr = arrPtr;
-        if (isMd) {
-            nint[] dOff = new nint[1];
-            dOff[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(inst.ArgLen * 8), false);
-            dataPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, dOff, "md.data");
-        }
-        nint[] idxArr = new nint[1];
-        idxArr[0] = flatIdx;
-        nint ePtr2 = this.builder.BuildInBoundsGep2(elemTy, dataPtr, idxArr, "arr.ep");
-        nint newVal = this.LoadLocal(inst.SrcC);
-        if (newVal != 0) {
-            newVal = this.CoerceValue(newVal, this.curFunc.Locals[inst.SrcC].TypeId, inst.TypeId);
-            if (this.StructHasRefFields(inst.TypeId, 0)) {
-                this.EmitStructPtrRelease(ePtr2, inst.TypeId, 0);
-                this.builder.BuildStore(newVal, ePtr2);
-                this.EmitStructPtrRetain(ePtr2, inst.TypeId, 0);
-            } else if (this.IsRefArcElementType(inst.TypeId)) {
-                nint oldVal = this.builder.BuildLoad2(elemTy, ePtr2, "arr.old");
-                this.EmitRetainValueByType(newVal, inst.TypeId);
-                this.EmitReleaseValueByType(oldVal, inst.TypeId);
-                nint st = this.builder.BuildStore(newVal, ePtr2);
-                if (this.tbaa != null) { this.tbaa.Attach(this.builder, st, inst.TypeId); }
-            } else {
-                nint st = this.builder.BuildStore(newVal, ePtr2);
-                if (this.tbaa != null) { this.tbaa.Attach(this.builder, st, inst.TypeId); }
-            }
-        }
+        nint doneBb = 0;
+        nint ePtr2 = this.EmitArrayGuardAndComputePtr(inst, elemTy, "arr.w", out doneBb);
+        this.EmitStoreArrayElemValue(ePtr2, elemTy, inst);
         this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(doneBb);
@@ -1227,9 +1203,13 @@ public partial class MirCodegen {
     }
 
     private void CallOobCheckThrow(bool isNull) {
+        this.CallOobCheckThrowVal(this.ctx.ConstInt(this.ctx.Int8Type(), isNull ? 1UL : 0UL, false));
+    }
+
+    private void CallOobCheckThrowVal(nint isNullVal) {
         nint fn = this.GetOrCreateOobCheckThrowFn();
         nint[] args = new nint[1];
-        args[0] = this.ctx.ConstInt(this.ctx.Int8Type(), isNull ? 1UL : 0UL, false);
+        args[0] = isNullVal;
         this.builder.BuildCall2(this.fnOobCheckThrowTy, fn, args, "");
         this.EmitPostCallEhCheck();
     }

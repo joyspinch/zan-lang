@@ -760,7 +760,7 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 #### 优化、调试、包发现与链接
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
-| `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` \| `-Oz` | `-O2` | 优化级别（`--publish` 下默认 `-Os` + `--fast-alloc` + `-s` 剥离，`-g` 时强制 `-O0`）。`-O1`..`-O3`/`-Os`/`-Oz` 在 LLVM 管线前置 `globaldce`（`globaldce,default<O*>`），`-Os`/`-Oz` 额外运行 `mergefunc` 折叠同构内部函数并为冷/错误/慢路径函数附加 `optsize`+`minsize`（`-Oz` 将 `minsize` 扩展到全模块非入口函数） |
+| `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` \| `-Oz` | `-O2` | 优化级别（`--publish` 下默认 `-Os` + `--fast-alloc` + `-s` 剥离，`-g` 时强制 `-O0`）。`-O1`..`-O3`/`-Os`/`-Oz` 在 LLVM 管线前置 `globaldce`（`globaldce,default<O*>`），`-Os`/`-Oz` 额外运行 `global-merge-func,mergefunc,constmerge` 折叠近似/同构函数与只读常量，并为冷/错误/慢路径函数附加 `optsize`+`minsize`（`-Oz` 将 `minsize` 扩展到全模块非入口函数） |
 | `--publish` | 关 | 发布构建，默认 `-Os` + `--fast-alloc`（平衡体积、堆性能与默认运行期守卫），启用链接期死代码裁剪，并默认将纯 Zan 运行时编入符合下述条件的可执行文件；需交还 CRT 分配器或压极限 15KB 时可用 `--no-fast-alloc` |
 | `--release` | 关 | 高性能发布构建，沿用同一闭世界发布裁剪与源码运行时链路，默认 `-O2` + `--fast-alloc`（追求吞吐）。处理该旗标时关闭调试信息，后续的 `-g` 可重新开启 |
 | `--strip`, `--strip-symbols` | 关 | 剥离链接产物调试符号 |
