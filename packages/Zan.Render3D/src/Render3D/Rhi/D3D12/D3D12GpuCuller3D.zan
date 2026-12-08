@@ -1,0 +1,309 @@
+// D3D12GpuCuller3D.zan: 纯 Zan 原生 Direct3D 12 Compute Shader GPU 视锥剔除 + 实例压缩管线（零 C 胶水）。
+//
+// 对齐 VulkanGpuCuller3D，全面覆盖 NVIDIA / AMD / Intel / Qualcomm / Microsoft WARP：
+//   - HLSL SM 5.0 Compute Shader ([numthreads(64,1,1)]) 并行执行 6 平面 Gribb-Hartmann 视锥球体剔除；
+//   - 全部 5 个绑定使用零描述符表 Root CBV / Root SRV / Root UAV 直连 GPU 虚拟地址，消除描述符间接开销；
+//   - 通过 InterlockedAdd 原子计数紧凑写入可见 80B 实例表（u0）及 20B DrawIndexedIndirect 参数缓冲（u1）；
+//   - 支持至多 65,536 实例单次 GPU Dispatch 剔除与可见数量精确回读。
+
+using System;
+using System.Runtime.InteropServices;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.D3D12;
+
+public sealed class D3D12GpuCuller3D {
+    public const int InstanceStrideBytes = 80;
+    public const int SphereStrideBytes = 16;
+    public const int MaxInstances = 65536;
+
+    private const uint StateCommon = 0u;
+    private const uint StateUnorderedAccess = 0x8u;
+    private const uint StateCopyDest = 0x400u;
+    private const uint StateCopySource = 0x800u;
+
+    private D3D12Device3D d3d;
+    private int maxCap;
+    private bool ready;
+    private bool uavInitialized;
+
+    private nint rootSig;
+    private nint computePso;
+
+    private long cbBuf;
+    private long srcInstBuf;
+    private long sphereBuf;
+    private long visInstBuf;     // DEFAULT + UAV (80B * maxCap)
+    private long indirectBuf;    // DEFAULT + UAV (20B)
+    private long indirectInitBuf; // UPLOAD (20B)
+    private long readbackArgsBuf; // READBACK (20B)
+
+    public D3D12GpuCuller3D(D3D12Device3D device) {
+        this.d3d = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int MaxCapacity { get { return this.maxCap; } }
+    public long VisibleInstancesBufferHandle { get { return this.visInstBuf; } }
+    public long IndirectArgsBufferHandle { get { return this.indirectBuf; } }
+
+    public bool Initialize(int maxInstanceCapacity) {
+        if (this.d3d == null || !this.d3d.IsReady) { return false; }
+        if (D3D12Com.FnD3D12SerializeRootSignature == (nint)0 || D3D12Com.FnD3DCompile == (nint)0) { return false; }
+        this.Dispose();
+
+        this.maxCap = maxInstanceCapacity > 0 ? maxInstanceCapacity : 16384;
+        if (this.maxCap > MaxInstances) { this.maxCap = MaxInstances; }
+
+        if (!this.CreateRootSigAndComputePso()) { this.Dispose(); return false; }
+
+        this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.srcInstBuf = this.d3d.CreateBuffer((long)this.maxCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
+        this.sphereBuf = this.d3d.CreateBuffer((long)this.maxCap * (long)SphereStrideBytes, GpuBufferUsage3D.Upload);
+        this.visInstBuf = this.d3d.CreateBuffer((long)this.maxCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Storage);
+        this.indirectBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Storage);
+        this.indirectInitBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.readbackArgsBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Readback);
+
+        if (this.cbBuf == 0L || this.srcInstBuf == 0L || this.sphereBuf == 0L || this.visInstBuf == 0L
+            || this.indirectBuf == 0L || this.indirectInitBuf == 0L || this.readbackArgsBuf == 0L) {
+            this.Dispose();
+            return false;
+        }
+        this.uavInitialized = false;
+        this.ready = true;
+        return true;
+    }
+
+    public static void WriteSphere(nint dstBase, int index, float cx, float cy, float cz, float radius) {
+        long f = (long)index * 4L;
+        NativeMemory.At<float>(dstBase, f + 0L) = cx;
+        NativeMemory.At<float>(dstBase, f + 1L) = cy;
+        NativeMemory.At<float>(dstBase, f + 2L) = cz;
+        NativeMemory.At<float>(dstBase, f + 3L) = radius;
+    }
+
+    public bool UploadScene(nint instances80B, nint spheres16B, int count) {
+        if (!this.ready || instances80B == (nint)0 || spheres16B == (nint)0 || count <= 0 || count > this.maxCap) {
+            return false;
+        }
+        return this.d3d.UploadBuffer(this.srcInstBuf, instances80B, (long)count * (long)InstanceStrideBytes, 0L)
+            && this.d3d.UploadBuffer(this.sphereBuf, spheres16B, (long)count * (long)SphereStrideBytes, 0L);
+    }
+
+    // 执行 GPU Compute 6 平面视锥剔除与实例压缩；copyArgsToReadback=true 时回拷 20B 间接参数供 CPU 统计。
+    public bool ExecuteCull(float[] viewProjColMajor, int totalInstances, int meshIndexCount, bool copyArgsToReadback) {
+        if (!this.ready || viewProjColMajor == null || viewProjColMajor.Length < 16 || totalInstances <= 0 || totalInstances > this.maxCap) {
+            return false;
+        }
+
+        // 从列主序 ViewProj（D3D/Vulkan [0,1] 深度）提取 6 个归一化的内向视锥平面
+        float[] planes = new float[24];
+        ExtractFrustumPlanes(viewProjColMajor, planes);
+
+        nint cb = NativeMemory.Alloc(256); NativeMemory.Fill(cb, 0, 256);
+        for (int i = 0; i < 24; i = i + 1) { NativeMemory.At<float>(cb, (long)i) = planes[i]; }
+        NativeMemory.Write<uint>(cb + (nint)96, (uint)totalInstances);
+        NativeMemory.Write<uint>(cb + (nint)100, (uint)meshIndexCount);
+        bool upCb = this.d3d.UploadBuffer(this.cbBuf, cb, 256L, 0L);
+        NativeMemory.Free(cb);
+        if (!upCb) { return false; }
+
+        // 初始化 20B IndirectArgs 模板：{ indexCount, 0, 0, 0, 0 }
+        nint initArgs = NativeMemory.Alloc(20); NativeMemory.Fill(initArgs, 0, 20);
+        NativeMemory.Write<uint>(initArgs + (nint)0, (uint)meshIndexCount);
+        bool upInit = this.d3d.UploadBuffer(this.indirectInitBuf, initArgs, 20L, 0L);
+        NativeMemory.Free(initArgs);
+        if (!upInit) { return false; }
+
+        nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
+        nint srcRes = this.d3d.GetResourcePtr(this.srcInstBuf);
+        nint sphRes = this.d3d.GetResourcePtr(this.sphereBuf);
+        nint visRes = this.d3d.GetResourcePtr(this.visInstBuf);
+        nint indRes = this.d3d.GetResourcePtr(this.indirectBuf);
+        nint initRes = this.d3d.GetResourcePtr(this.indirectInitBuf);
+        nint rbRes = this.d3d.GetResourcePtr(this.readbackArgsBuf);
+
+        ulong cbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(cbRes, 11), cbRes);
+        ulong srcGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(srcRes, 11), srcRes);
+        ulong sphGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(sphRes, 11), sphRes);
+        ulong visGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(visRes, 11), visRes);
+        ulong indGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(indRes, 11), indRes);
+
+        uint groups = (uint)((totalInstances + 63) / 64);
+        nint bar = NativeMemory.Alloc(32);
+        bool firstUse = !this.uavInitialized;
+
+        bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            if (firstUse) {
+                EmitTransition(cl, bar, visRes, StateCommon, StateUnorderedAccess);
+                EmitTransition(cl, bar, indRes, StateCommon, StateCopyDest);
+            } else {
+                EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopyDest);
+            }
+            // 清零 visibleCount 并写入 indexCount
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 15), cl, indRes, 0UL, initRes, 0UL, 20UL); // CopyBufferRegion
+            EmitTransition(cl, bar, indRes, StateCopyDest, StateUnorderedAccess);
+
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.computePso); // SetPipelineState
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);    // SetComputeRootSignature
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);       // b0 CBV
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 1u, srcGpu);      // t0 src instances
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 2u, sphGpu);      // t1 spheres
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 3u, visGpu);      // u0 visible instances
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 4u, indGpu);      // u1 indirect args
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, groups, 1u, 1u);  // Dispatch
+
+            EmitUavBarrier(cl, bar, indRes);
+            if (copyArgsToReadback) {
+                EmitTransition(cl, bar, indRes, StateUnorderedAccess, StateCopySource);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 15), cl, rbRes, 0UL, indRes, 0UL, 20UL);
+                EmitTransition(cl, bar, indRes, StateCopySource, StateUnorderedAccess);
+            }
+        });
+        NativeMemory.Free(bar);
+        if (ok) { this.uavInitialized = true; }
+        return ok;
+    }
+
+    public int ReadbackVisibleCount() {
+        if (!this.ready || this.readbackArgsBuf == 0L) { return -1; }
+        nint p = NativeMemory.Alloc(20);
+        bool ok = this.d3d.ReadbackBuffer(this.readbackArgsBuf, p, 20L, 0L);
+        int cnt = ok ? (int)NativeMemory.Read<uint>(p + (nint)4) : -1;
+        NativeMemory.Free(p);
+        return cnt;
+    }
+
+    private static void ExtractFrustumPlanes(float[] m, float[] p) {
+        // Row vectors of col-major matrix m: r_k = (m[k], m[4+k], m[8+k], m[12+k])
+        // Left: r3 + r0, Right: r3 - r0, Bottom: r3 + r1, Top: r3 - r1, Near ([0,1]): r2, Far: r3 - r2
+        SetNormPlane(p, 0,  m[3]+m[0], m[7]+m[4], m[11]+m[8],  m[15]+m[12]);
+        SetNormPlane(p, 4,  m[3]-m[0], m[7]-m[4], m[11]-m[8],  m[15]-m[12]);
+        SetNormPlane(p, 8,  m[3]+m[1], m[7]+m[5], m[11]+m[9],  m[15]+m[13]);
+        SetNormPlane(p, 12, m[3]-m[1], m[7]-m[5], m[11]-m[9],  m[15]-m[13]);
+        SetNormPlane(p, 16, m[2],      m[6],      m[10],       m[14]);
+        SetNormPlane(p, 20, m[3]-m[2], m[7]-m[6], m[11]-m[10], m[15]-m[14]);
+    }
+
+    private static void SetNormPlane(float[] p, int off, float a, float b, float c, float d) {
+        float l = (float)Math.Sqrt((double)(a * a + b * b + c * c));
+        if (l < 1e-6f) { l = 1.0f; }
+        p[off + 0] = a / l; p[off + 1] = b / l; p[off + 2] = c / l; p[off + 3] = d / l;
+    }
+
+    private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
+        NativeMemory.Fill(bar, 0, 32);
+        NativeMemory.Write<uint>(bar + (nint)0, 0u);
+        NativeMemory.Write<nint>(bar + (nint)8, res);
+        NativeMemory.Write<uint>(bar + (nint)16, 0xFFFFFFFFu);
+        NativeMemory.Write<uint>(bar + (nint)20, before);
+        NativeMemory.Write<uint>(bar + (nint)24, after);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
+    }
+
+    private static void EmitUavBarrier(nint cl, nint bar, nint res) {
+        NativeMemory.Fill(bar, 0, 32);
+        NativeMemory.Write<uint>(bar + (nint)0, 2u); // D3D12_RESOURCE_BARRIER_TYPE_UAV
+        NativeMemory.Write<nint>(bar + (nint)8, res);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
+    }
+
+    private static string BuildCullComputeHlsl() {
+        return "cbuffer CullCB : register(b0) {\n"
+             + "  float4 uPlanes[6];\n"
+             + "  uint4  uCounts;\n"
+             + "};\n"
+             + "struct InstanceData { float4 c0; float4 c1; float4 c2; float4 c3; float4 baseColor; };\n"
+             + "StructuredBuffer<InstanceData>   uSrcInst : register(t0);\n"
+             + "StructuredBuffer<float4>         uSpheres : register(t1);\n"
+             + "RWStructuredBuffer<InstanceData> uVisInst : register(u0);\n"
+             + "RWStructuredBuffer<uint>         uArgs    : register(u1);\n"
+             + "[numthreads(64, 1, 1)]\n"
+             + "void CSMain(uint3 dtid : SV_DispatchThreadID) {\n"
+             + "  uint idx = dtid.x;\n"
+             + "  if (idx >= uCounts.x) { return; }\n"
+             + "  float4 sph = uSpheres[idx];\n"
+             + "  [unroll] for (int i = 0; i < 6; i++) {\n"
+             + "    if (dot(uPlanes[i].xyz, sph.xyz) + uPlanes[i].w < -sph.w) { return; }\n"
+             + "  }\n"
+             + "  uint dstIdx;\n"
+             + "  InterlockedAdd(uArgs[1], 1u, dstIdx);\n"
+             + "  uVisInst[dstIdx] = uSrcInst[idx];\n"
+             + "}\n";
+    }
+
+    private bool CreateRootSigAndComputePso() {
+        nint dev = this.d3d.RawDevice;
+        // 5 Root Descriptors: [0]=CBV b0, [1]=SRV t0, [2]=SRV t1, [3]=UAV u0, [4]=UAV u1
+        nint rps = NativeMemory.Alloc(5 * 32); NativeMemory.Fill(rps, 0, 5 * 32);
+        WriteRootDesc(rps + (nint)0,   2u, 0u); // CBV b0
+        WriteRootDesc(rps + (nint)32,  3u, 0u); // SRV t0
+        WriteRootDesc(rps + (nint)64,  3u, 1u); // SRV t1
+        WriteRootDesc(rps + (nint)96,  4u, 0u); // UAV u0
+        WriteRootDesc(rps + (nint)128, 4u, 1u); // UAV u1
+
+        nint rsd = NativeMemory.Alloc(40); NativeMemory.Fill(rsd, 0, 40);
+        NativeMemory.Write<uint>(rsd + (nint)0, 5u);
+        NativeMemory.Write<nint>(rsd + (nint)8, rps);
+
+        nint rsBlob = (nint)0; nint errBlob = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, rsd, 1u, ref rsBlob, ref errBlob);
+        NativeMemory.Free(rsd); NativeMemory.Free(rps);
+        if (errBlob != (nint)0) { D3D12Com.Release(ref errBlob); }
+        if (hr < 0 || rsBlob == (nint)0) { return false; }
+
+        nint rsPtr = NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(rsBlob, 3), rsBlob);
+        ulong rsLen = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(rsBlob, 4), rsBlob);
+        nint rsObj = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 16), dev, 0u, rsPtr, rsLen, D3D12Com.IidD3D12RootSignature, ref rsObj);
+        D3D12Com.Release(ref rsBlob);
+        if (hr < 0 || rsObj == (nint)0) { return false; }
+        this.rootSig = rsObj;
+
+        string hlsl = BuildCullComputeHlsl();
+        nint pSrc = Marshal.StringToHGlobalUtf8(hlsl);
+        nint pEnt = Marshal.StringToHGlobalUtf8("CSMain");
+        nint pTgt = Marshal.StringToHGlobalUtf8("cs_5_0");
+        nint csBlob = (nint)0; nint cErr = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.FnD3DCompile,
+            pSrc, (ulong)hlsl.Length, (nint)0, (nint)0, (nint)0, pEnt, pTgt, 0u, 0u, ref csBlob, ref cErr);
+        if (cErr != (nint)0) { D3D12Com.Release(ref cErr); }
+        Marshal.FreeHGlobal(pTgt); Marshal.FreeHGlobal(pEnt); Marshal.FreeHGlobal(pSrc);
+        if (hr < 0 || csBlob == (nint)0) { return false; }
+
+        nint psoDesc = NativeMemory.Alloc(56); NativeMemory.Fill(psoDesc, 0, 56);
+        NativeMemory.Write<nint>(psoDesc + (nint)0, this.rootSig);
+        NativeMemory.Write<nint>(psoDesc + (nint)8, NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(csBlob, 3), csBlob));
+        NativeMemory.Write<ulong>(psoDesc + (nint)16, NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(csBlob, 4), csBlob));
+        nint psoObj = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 11), dev, psoDesc, D3D12Com.IidD3D12PipelineState, ref psoObj);
+        NativeMemory.Free(psoDesc);
+        D3D12Com.Release(ref csBlob);
+        if (hr < 0 || psoObj == (nint)0) { return false; }
+        this.computePso = psoObj;
+        return true;
+    }
+
+    private static void WriteRootDesc(nint dst, uint paramType, uint regIdx) {
+        NativeMemory.Write<uint>(dst + (nint)0, paramType);
+        NativeMemory.Write<uint>(dst + (nint)8, regIdx);
+        NativeMemory.Write<uint>(dst + (nint)24, 0u); // ALL
+    }
+
+    public void Dispose() {
+        if (this.d3d != null && this.d3d.IsReady) {
+            this.d3d.WaitIdle();
+            if (this.readbackArgsBuf != 0L) { this.d3d.DestroyBuffer(this.readbackArgsBuf); this.readbackArgsBuf = 0L; }
+            if (this.indirectInitBuf != 0L) { this.d3d.DestroyBuffer(this.indirectInitBuf); this.indirectInitBuf = 0L; }
+            if (this.indirectBuf != 0L) { this.d3d.DestroyBuffer(this.indirectBuf); this.indirectBuf = 0L; }
+            if (this.visInstBuf != 0L) { this.d3d.DestroyBuffer(this.visInstBuf); this.visInstBuf = 0L; }
+            if (this.sphereBuf != 0L) { this.d3d.DestroyBuffer(this.sphereBuf); this.sphereBuf = 0L; }
+            if (this.srcInstBuf != 0L) { this.d3d.DestroyBuffer(this.srcInstBuf); this.srcInstBuf = 0L; }
+            if (this.cbBuf != 0L) { this.d3d.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
+        }
+        D3D12Com.Release(ref this.computePso);
+        D3D12Com.Release(ref this.rootSig);
+        this.ready = false;
+    }
+}
