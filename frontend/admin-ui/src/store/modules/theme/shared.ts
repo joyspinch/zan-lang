@@ -243,13 +243,24 @@ function getNaiveThemeColors(colors: App.Theme.ThemeColor, recommended = false) 
 export function getNaiveTheme(
   colors: App.Theme.ThemeColor,
   settings: App.Theme.ThemeSetting,
+  darkMode = false,
   overrides?: GlobalThemeOverrides
 ) {
   const { primary: colorLoading } = colors;
+  const activeColors = darkMode
+    ? { ...settings.tokens.light.colors, ...settings.tokens.dark?.colors }
+    : settings.tokens.light.colors;
+  const surfaceBg = activeColors.container;
+  const layoutBg = activeColors.layout;
 
   const theme: GlobalThemeOverrides = {
     common: {
       ...getNaiveThemeColors(colors, settings.recommendColor),
+      bodyColor: layoutBg,
+      cardColor: surfaceBg,
+      modalColor: surfaceBg,
+      popoverColor: surfaceBg,
+      tableColor: surfaceBg,
       borderRadius: `${settings.themeRadius}px`,
       borderRadiusSmall: `${Math.max(4, settings.themeRadius - 2)}px`,
       fontFamily:
@@ -258,7 +269,10 @@ export function getNaiveTheme(
         "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
     },
     Card: {
-      borderRadius: `${Math.min(14, settings.themeRadius + 2)}px`
+      borderRadius: `${Math.min(14, settings.themeRadius + 2)}px`,
+      color: surfaceBg,
+      colorModal: surfaceBg,
+      colorPopover: surfaceBg
     },
     LoadingBar: {
       colorLoading

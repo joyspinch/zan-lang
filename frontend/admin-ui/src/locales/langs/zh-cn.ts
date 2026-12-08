@@ -62,7 +62,7 @@ const local: App.I18n.Schema = {
       appearance: '外观',
       layout: '布局',
       general: '通用',
-      preset: '预设'
+      preset: '皮肤'
     },
     appearance: {
       themeSchema: {
@@ -88,24 +88,32 @@ const local: App.I18n.Schema = {
       recommendColor: '应用推荐算法的颜色',
       recommendColorDesc: '推荐颜色的算法参照',
       preset: {
-        title: '主题预设',
+        title: 'Zan 皮肤预设',
         apply: '应用',
-        applySuccess: '预设应用成功',
-        default: {
-          name: '默认预设',
-          desc: 'Soybean 默认主题预设'
+        applySuccess: '皮肤已切换',
+        porcelain: {
+          name: '瓷白 Porcelain',
+          desc: '清透浅灰画布与钴蓝点缀，与 Zan.Gui 默认皮肤同源'
         },
-        dark: {
-          name: '暗色预设',
-          desc: '适用于夜间使用的暗色主题预设'
+        graphite: {
+          name: '石墨 Graphite',
+          desc: '中性低眩光深石墨工作台，适合长时间业务与数据作业'
+        },
+        obsidian: {
+          name: '黑曜 Obsidian',
+          desc: '极深黑曜沉浸暗色与明晰对比，适合监控与 IoT 运维看板'
+        },
+        linen: {
+          name: '亚麻 Linen',
+          desc: '温润暖纸质感与琥珀棕点缀，适合文档中心与审批阅读'
+        },
+        luxe: {
+          name: '黑金 Luxe',
+          desc: '乌木底面配克制拉丝金点缀，适合高阶管理驾驶舱'
         },
         compact: {
-          name: '紧凑型',
-          desc: '适用于小屏幕的紧凑布局预设'
-        },
-        azir: {
-          name: 'Azir的预设',
-          desc: '是 Azir 比较喜欢的莫兰迪色系冷淡风'
+          name: '高密工作台 Compact',
+          desc: '压缩顶栏与页签留白，最大化 ERP/WMS 多列数据视野'
         }
       }
     },

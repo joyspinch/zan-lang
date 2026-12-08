@@ -6,7 +6,7 @@ import { toggleHtmlClass } from '@/utils/common';
 import { $t } from '@/locales';
 
 export function setupLoading() {
-  const themeColor = localStg.get('themeColor') || '#2563eb';
+  const themeColor = localStg.get('themeColor') || '#285ec7';
   const darkMode = localStg.get('darkMode') || false;
   const palette = getColorPalette(themeColor);
 
@@ -18,8 +18,8 @@ export function setupLoading() {
     .map(([key, value]) => `--logo-color-${key}: ${value}`)
     .join(';');
 
-  const bgColor = darkMode ? '#0f1117' : '#f5f7fa';
-  const textColor = darkMode ? '#e8ecf3' : '#0f172a';
+  const bgColor = darkMode ? '#202226' : '#f6f7f9';
+  const textColor = darkMode ? '#eef0f3' : '#202938';
   const cssVars = `${primaryColor}; ${svgCssVars}; background-color: ${bgColor}; color: ${textColor};`;
 
   if (darkMode) {

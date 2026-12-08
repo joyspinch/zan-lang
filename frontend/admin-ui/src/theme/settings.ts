@@ -4,7 +4,7 @@ export const themeSettings: App.Theme.ThemeSetting = {
   grayscale: false,
   colourWeakness: false,
   recommendColor: false,
-  themeColor: '#2563eb',
+  themeColor: '#285ec7',
   themeRadius: 8,
   otherColor: {
     info: '#0284c7',
@@ -68,26 +68,26 @@ export const themeSettings: App.Theme.ThemeSetting = {
     light: {
       colors: {
         container: 'rgb(255, 255, 255)',
-        layout: 'rgb(245, 247, 250)',
-        inverted: 'rgb(15, 23, 42)',
-        'base-text': 'rgb(15, 23, 42)'
+        layout: 'rgb(246, 247, 249)',
+        inverted: 'rgb(23, 35, 55)',
+        'base-text': 'rgb(32, 41, 56)'
       },
       boxShadow: {
-        header: '0 1px 0 rgb(15 23 42 / 0.06)',
-        sider: '1px 0 0 rgb(15 23 42 / 0.06)',
-        tab: '0 1px 0 rgb(15 23 42 / 0.06)'
+        header: '0 1px 0 rgb(32 41 56 / 0.07)',
+        sider: '1px 0 0 rgb(32 41 56 / 0.07)',
+        tab: '0 1px 0 rgb(32 41 56 / 0.07)'
       }
     },
     dark: {
       colors: {
-        container: 'rgb(24, 27, 34)',
-        layout: 'rgb(15, 17, 23)',
-        'base-text': 'rgb(232, 236, 243)'
+        container: 'rgb(41, 44, 49)',
+        layout: 'rgb(32, 34, 38)',
+        'base-text': 'rgb(238, 240, 243)'
       },
       boxShadow: {
-        header: '0 1px 0 rgb(255 255 255 / 0.07)',
-        sider: '1px 0 0 rgb(255 255 255 / 0.07)',
-        tab: '0 1px 0 rgb(255 255 255 / 0.07)'
+        header: '0 1px 0 rgb(255 255 255 / 0.08)',
+        sider: '1px 0 0 rgb(255 255 255 / 0.08)',
+        tab: '0 1px 0 rgb(255 255 255 / 0.08)'
       }
     }
   }

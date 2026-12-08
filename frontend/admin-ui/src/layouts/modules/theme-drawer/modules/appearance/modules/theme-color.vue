@@ -14,22 +14,19 @@ function handleUpdateColor(color: string, key: App.Theme.ThemeColorKey) {
 }
 
 const swatches: string[] = [
-  '#3b82f6',
-  '#6366f1',
-  '#8b5cf6',
-  '#a855f7',
-  '#0ea5e9',
-  '#06b6d4',
-  '#f43f5e',
-  '#ef4444',
-  '#ec4899',
-  '#d946ef',
-  '#f97316',
-  '#f59e0b',
-  '#eab308',
-  '#84cc16',
-  '#22c55e',
-  '#10b981'
+  '#285ec7',
+  '#2563eb',
+  '#78a6f4',
+  '#7c7ff8',
+  '#0284c7',
+  '#0d9488',
+  '#16a34a',
+  '#99531e',
+  '#c2593f',
+  '#d4ad55',
+  '#d97706',
+  '#dc2626',
+  '#475569'
 ];
 </script>
 

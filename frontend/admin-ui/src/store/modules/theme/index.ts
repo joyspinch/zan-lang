@@ -61,7 +61,9 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
   });
 
   /** Naive theme */
-  const naiveTheme = computed(() => getNaiveTheme(themeColors.value, settings.value, naiveThemeOverrides.value));
+  const naiveTheme = computed(() =>
+    getNaiveTheme(themeColors.value, settings.value, darkMode.value, naiveThemeOverrides.value)
+  );
 
   /**
    * Settings json

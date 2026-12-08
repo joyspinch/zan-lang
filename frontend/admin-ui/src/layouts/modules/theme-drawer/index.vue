@@ -13,7 +13,7 @@ defineOptions({
 });
 
 const appStore = useAppStore();
-const activeTab = ref('appearance');
+const activeTab = ref('preset');
 
 const drawerWidth = computed(() => {
   const width = 400;
@@ -31,10 +31,10 @@ const drawerWidth = computed(() => {
   <NDrawer v-model:show="appStore.themeDrawerVisible" display-directive="show" :width="drawerWidth">
     <NDrawerContent :title="$t('theme.themeDrawerTitle')" :native-scrollbar="false" closable>
       <NTabs v-model:value="activeTab" type="segment" size="medium" class="mb-16px">
+        <NTab name="preset" :tab="$t('theme.tabs.preset')"></NTab>
         <NTab name="appearance" :tab="$t('theme.tabs.appearance')"></NTab>
         <NTab name="layout" :tab="$t('theme.tabs.layout')"></NTab>
         <NTab name="general" :tab="$t('theme.tabs.general')"></NTab>
-        <NTab name="preset" :tab="$t('theme.tabs.preset')"></NTab>
       </NTabs>
 
       <div class="min-h-400px">
