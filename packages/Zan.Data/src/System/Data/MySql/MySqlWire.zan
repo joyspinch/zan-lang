@@ -1,4 +1,5 @@
 using System;
+using System.Data;
 
 namespace System.Data.MySql;
 
@@ -261,5 +262,99 @@ public class MySqlWire {
         double v = m * pow2(exp - expBias);
         if (sign == 1) { v = 0.0 - v; }
         return Convert.ToString(v);
+    }
+
+    // 构造 COM_STMT_PREPARE (0x16) 负载，使用 NativeMemory.Copy 免去逐字节循环。
+    internal static byte[] BuildStmtPreparePayload(string sql, out int outLen) {
+        int slen = sql.Length;
+        outLen = slen + 1;
+        byte[] pay = new byte[outLen + 1];
+        pay[0] = (byte)22;
+        if (slen > 0) {
+            NativeMemory.Copy((nint)pay + (nint)1, (nint)sql, slen);
+        }
+        return pay;
+    }
+
+    // 构造 COM_STMT_CLOSE (0x19) 负载（固定 5 字节）。
+    internal static byte[] BuildStmtClosePayload(int stmtId) {
+        byte[] pay = new byte[6];
+        pay[0] = (byte)25;
+        pay[1] = (byte)(stmtId & 255);
+        pay[2] = (byte)((stmtId >> 8) & 255);
+        pay[3] = (byte)((stmtId >> 16) & 255);
+        pay[4] = (byte)((stmtId >> 24) & 255);
+        return pay;
+    }
+
+    // 构造 COM_STMT_EXECUTE (0x17) 二进制参数化负载（async 与 sync 共享，超 2GiB 返回 null）。
+    internal static byte[] BuildStmtExecutePayload(int stmtId, DbParams prms, out int outLen) {
+        outLen = 0;
+        int n = prms != null ? prms.Count() : 0;
+        int bitmapLen = (n + 7) / 8;
+        long totalL = 10L;
+        if (n > 0) {
+            totalL = totalL + (long)bitmapLen + 1L + 2L * (long)n;
+            for (int i = 0; i < n; i = i + 1) {
+                if (prms.KindAt(i) == DbParams.KindInt) { totalL = totalL + 8L; }
+                else if (!prms.IsNull(i)) { totalL = totalL + 9L + (long)prms.AsText(i).Length; }
+                if (totalL > 2147483600L) {
+                    return null;
+                }
+            }
+        }
+        int total = (int)totalL;
+        byte[] pay = new byte[total + 1];
+        pay[0] = (byte)23;
+        pay[1] = (byte)(stmtId & 255);
+        pay[2] = (byte)((stmtId >> 8) & 255);
+        pay[3] = (byte)((stmtId >> 16) & 255);
+        pay[4] = (byte)((stmtId >> 24) & 255);
+        pay[5] = (byte)0;
+        pay[6] = (byte)1; pay[7] = (byte)0; pay[8] = (byte)0; pay[9] = (byte)0;
+        int q = 10;
+        if (n > 0) {
+            for (int i = 0; i < n; i = i + 1) {
+                if (prms.IsNull(i)) {
+                    int off = q + i / 8;
+                    pay[off] = (byte)((pay[off] & 255) | (1 << (i % 8)));
+                }
+            }
+            q = q + bitmapLen;
+            pay[q] = (byte)1; q = q + 1;
+            for (int i = 0; i < n; i = i + 1) {
+                if (prms.IsNull(i)) { pay[q] = (byte)6; }
+                else if (prms.KindAt(i) == DbParams.KindInt) { pay[q] = (byte)8; }
+                else { pay[q] = (byte)253; }
+                pay[q + 1] = (byte)0;
+                q = q + 2;
+            }
+            for (int i = 0; i < n; i = i + 1) {
+                if (prms.IsNull(i)) { continue; }
+                if (prms.KindAt(i) == DbParams.KindInt) {
+                    long v = prms.IntAt(i);
+                    for (int j = 0; j < 8; j = j + 1) {
+                        pay[q + j] = (byte)((v >> (j * 8)) & 255);
+                    }
+                    q = q + 8;
+                } else {
+                    string t = prms.AsText(i);
+                    q = MySqlWire.WriteLenenc(pay, q, t.Length);
+                    if (t.Length > 0) {
+                        NativeMemory.Copy((nint)pay + (nint)q, (nint)t, t.Length);
+                        q = q + t.Length;
+                    }
+                }
+            }
+        }
+        outLen = q;
+        return pay;
+    }
+
+    // 解析 MySQL ERR (0xFF) 包的错误码与错误消息。
+    internal static string ParseErrPacket(byte[] pkt, int len, string prefix, out int outCode) {
+        outCode = len >= 3 ? ((pkt[1] & 255) | ((pkt[2] & 255) << 8)) : 0;
+        string msg = len > 9 ? MySqlWire.BytesToStr(pkt, 9, len - 9) : "";
+        return prefix + " " + Convert.ToString(outCode) + ": " + msg;
     }
 }

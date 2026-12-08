@@ -359,18 +359,16 @@ public partial class MySqlConnection : IDbConnection {
     // 的参数/列定义包。
     internal async bool stmtPrepare(string sql, List<int> outIds) {
         if (sql == null) { this.lastError = "sql is null"; return false; }
-        int len = sql.Length + 1;
-        byte[] pay = new byte[len + 1];
-        pay[0] = (byte)(22);  // COM_STMT_PREPARE
-        for (int i = 0; i < sql.Length; i = i + 1) { pay[i+1] = (byte)(sql[i] & 255); }
+        int len = 0;
+        byte[] pay = MySqlWire.BuildStmtPreparePayload(sql, out len);
         if (await this.writePacket(pay, len, 0) <= 0) { this.lastError = "failed to send prepare"; this.connected = false; return false; }
         byte[] r = await this.readPacket();
         if (r == null || this.lastLen < 1) { this.lastError = "connection closed"; this.connected = false; return false; }
         int b0 = r[0] & 255;
         if (b0 == 255) {
-            int code = this.lastLen >= 3 ? ((r[1]&255)|((r[2]&255)<<8)) : 0;
-            this.lastError = "prepare err " + Convert.ToString(code) + ": "
-                + (this.lastLen > 9 ? MySqlWire.BytesToStr(r, 9, this.lastLen - 9) : "");
+            int code = 0;
+            this.lastError = MySqlWire.ParseErrPacket(r, this.lastLen, "prepare err", out code);
+            this.lastNumber = code;
             return false;
         }
         if (this.lastLen < 9) { this.lastError = "truncated prepare response"; this.connected = false; return false; }
@@ -388,68 +386,14 @@ public partial class MySqlConnection : IDbConnection {
         return true;
     }
 
-    // 发送带类型化二进制参数的 COM_STMT_EXECUTE：
-    // 整数用 LONGLONG，文本/浮点用 VAR_STRING（长度编码，
-    // 服务器将文本转换到列类型），NULL 通过 null bitmap 标记。
+    // 发送带类型化二进制参数的 COM_STMT_EXECUTE（载荷编码复用 MySqlWire）。
     internal async int stmtExecute(int stmtId, DbParams prms) {
-        int n = prms != null ? prms.Count() : 0;
-        int bitmapLen = (n + 7) / 8;
-        long totalL = 10L;
-        if (n > 0) {
-            totalL = totalL + (long)bitmapLen + 1L + 2L * (long)n;
-            for (int i = 0; i < n; i = i + 1) {
-                if (prms.KindAt(i) == DbParams.KindInt) { totalL = totalL + 8L; }
-                else if (!prms.IsNull(i)) { totalL = totalL + 9L + (long)prms.AsText(i).Length; }
-                if (totalL > 2147483600L) {
-                    this.lastError = "prepared statement payload too large";
-                    this.hadError = true;
-                    return -1;
-                }
-            }
-        }
-        int total = (int)totalL;
-        byte[] pay = new byte[total + 1];
-        pay[0] = (byte)(23);  // COM_STMT_EXECUTE
-        pay[1] = (byte)(stmtId&255); pay[2] = (byte)((stmtId>>8)&255); pay[3] = (byte)((stmtId>>16)&255); pay[4] = (byte)((stmtId>>24)&255);
-        pay[5] = (byte)(0);  // CURSOR_TYPE_NO_CURSOR
-        pay[6] = (byte)(1); pay[7] = (byte)(0); pay[8] = (byte)(0); pay[9] = (byte)(0);  // 迭代次数 = 1
-        int q = 10;
-        if (n > 0) {
-            int i = 0;
-            for (; i < n; i = i + 1) {
-                if (prms.IsNull(i)) {
-                    int off = q + i / 8;
-                    pay[off] = (byte)((pay[off] & 255) | (1 << (i % 8)));
-                }
-            }
-            q = q + bitmapLen;
-            pay[q] = (byte)(1); q = q + 1;  // 新参数绑定标志
-            i = 0;
-            while (i < n) {
-                if (prms.IsNull(i)) { pay[q] = (byte)(6); }  // MYSQL_TYPE_NULL
-                else if (prms.KindAt(i) == DbParams.KindInt) { pay[q] = (byte)(8); }  // MYSQL_TYPE_LONGLONG
-                else { pay[q] = (byte)(253); }  // MYSQL_TYPE_VAR_STRING
-                pay[q+1] = (byte)(0);
-                q = q + 2;
-                i = i + 1;
-            }
-            i = 0;
-            while (i < n) {
-                if (prms.IsNull(i)) { i = i + 1; continue; }
-                if (prms.KindAt(i) == DbParams.KindInt) {
-                    long v = prms.IntAt(i);
-                    for (int j = 0; j < 8; j = j + 1) {
-                        pay[q+j] = (byte)((v >> (j * 8)) & 255);
-                    }
-                    q = q + 8;
-                } else {
-                    string t = prms.AsText(i);
-                    q = MySqlWire.WriteLenenc(pay, q, t.Length);
-                    for (int j = 0; j < t.Length; j = j + 1) { pay[q+j] = (byte)(t[j] & 255); }
-                    q = q + t.Length;
-                }
-                i = i + 1;
-            }
+        int q = 0;
+        byte[] pay = MySqlWire.BuildStmtExecutePayload(stmtId, prms, out q);
+        if (pay == null) {
+            this.lastError = "prepared statement payload too large";
+            this.hadError = true;
+            return -1;
         }
         int rc = await this.writePacket(pay, q, 0);
         return rc;
@@ -457,9 +401,7 @@ public partial class MySqlConnection : IDbConnection {
 
     // 关闭服务端预编译语句（发完即忘）。
     internal async int stmtClose(int stmtId) {
-        byte[] pay = new byte[6];
-        pay[0] = (byte)(25);  // COM_STMT_CLOSE
-        pay[1] = (byte)(stmtId&255); pay[2] = (byte)((stmtId>>8)&255); pay[3] = (byte)((stmtId>>16)&255); pay[4] = (byte)((stmtId>>24)&255);
+        byte[] pay = MySqlWire.BuildStmtClosePayload(stmtId);
         int rc = await this.writePacket(pay, 5, 0);
         return rc;
     }
