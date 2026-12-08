@@ -41,6 +41,7 @@ public class MediaPlaybackSession : IDisposable {
     private bool enableAudioOutput = true;
 
     public MediaInfo Info = new MediaInfo();
+    public Action OnFrameReady = null;
 
     public MediaPlaybackSession() {
         this.stateAtomic = AtomicInt.NativeCreate(0);
@@ -351,10 +352,20 @@ public class MediaPlaybackSession : IDisposable {
         }
     }
 
+    private void NotifyFrameReady() {
+        Action cb = this.OnFrameReady;
+        if (cb != null) { cb(); }
+    }
+
     private void DecodeLoop() {
-        long clockBasePtsMs = 0;
-        long clockBaseWallMs = Environment.TickCount64;
+        long clockBasePtsUs = 0L;
+        long clockBaseWallUs = Stopwatch.GetMicroseconds();
         bool clockInitialized = false;
+        long lastPtsUs = 0L;
+        long frameStepUs = (this.Info != null && this.Info.Fps > 0.5)
+            ? (long)(1000000.0 / this.Info.Fps)
+            : 33333L;
+        if (frameStepUs < 4000L) { frameStepUs = 4000L; }
 
         try {
             while (AtomicInt.NativeLoad(this.stopFlag) == 0) {
@@ -367,11 +378,13 @@ public class MediaPlaybackSession : IDisposable {
                         if (this.audioStream != null) {
                             this.audioStream.Flush();
                         }
-                        clockBasePtsMs = reqSeek;
-                        clockBaseWallMs = Environment.TickCount64;
+                        clockBasePtsUs = reqSeek * 1000L;
+                        clockBaseWallUs = Stopwatch.GetMicroseconds();
+                        lastPtsUs = clockBasePtsUs;
                         clockInitialized = true;
                         if (AtomicInt.NativeLoad(this.stateAtomic) != (long)PlaybackState.Playing) {
                             this.DecodeSingleVideoFrame(true);
+                            this.NotifyFrameReady();
                         }
                     }
                     AtomicInt.NativeStore(this.seekDecoding, 0);
@@ -403,8 +416,8 @@ public class MediaPlaybackSession : IDisposable {
                 if (kind == VideoStepKind.AudioFrame) {
                     if (this.audioStream != null && this.decoder.AudioSamples > 0) {
                         if (!clockInitialized) {
-                            clockBasePtsMs = this.decoder.AudioPtsMs;
-                            clockBaseWallMs = Environment.TickCount64;
+                            clockBasePtsUs = this.decoder.AudioPtsMs * 1000L;
+                            clockBaseWallUs = Stopwatch.GetMicroseconds();
                             clockInitialized = true;
                         }
                         nint ptr = this.decoder.AudioPcmPtr;
@@ -423,23 +436,33 @@ public class MediaPlaybackSession : IDisposable {
                     }
                 } else if (kind == VideoStepKind.VideoFrame) {
                     long pts = this.decoder.VideoPtsMs;
+                    long ptsUs = pts * 1000L;
                     if (!clockInitialized) {
-                        clockBasePtsMs = pts;
-                        clockBaseWallMs = Environment.TickCount64;
+                        clockBasePtsUs = ptsUs;
+                        clockBaseWallUs = Stopwatch.GetMicroseconds();
+                        lastPtsUs = ptsUs;
                         clockInitialized = true;
+                    } else if (ptsUs > lastPtsUs && (ptsUs - lastPtsUs) <= 200000L) {
+                        frameStepUs = ptsUs - lastPtsUs;
                     }
 
-                    // 音画同步等待：以音频硬件时钟优先，否则用单调系统时钟
+                    // 音画同步等待：音频硬件时钟优先，否则用高精度 QPC 微秒单调时钟（消除 15.6ms TickCount64 抖动）
                     while (AtomicInt.NativeLoad(this.stopFlag) == 0) {
                         if (AtomicInt.NativeLoad(this.seekPending) >= 0) break;
                         if (AtomicInt.NativeLoad(this.stateAtomic) != (long)PlaybackState.Playing) break;
-                        long curClockMs = this.useAudioClock && this.audioStream != null
-                            ? (clockBasePtsMs + this.audioStream.PlayedMs)
-                            : (clockBasePtsMs + (long)((double)(Environment.TickCount64 - clockBaseWallMs) * this.speed));
-                        long delay = pts - curClockMs;
-                        if (delay <= 3) break;
-                        int sleepMs = delay > 20 ? 10 : (int)delay;
-                        Thread.Sleep(sleepMs);
+                        long curClockUs = this.useAudioClock && this.audioStream != null
+                            ? (clockBasePtsUs + this.audioStream.PlayedMs * 1000L)
+                            : (clockBasePtsUs + (long)((double)(Stopwatch.GetMicroseconds() - clockBaseWallUs) * this.speed));
+                        long delayUs = ptsUs - curClockUs;
+                        if (delayUs <= 800L) break;
+                        if (delayUs > 3000L) {
+                            int sleepMs = (int)((delayUs - 1500L) / 1000L);
+                            if (sleepMs > 10) { sleepMs = 10; }
+                            if (sleepMs < 1) { sleepMs = 1; }
+                            Thread.Sleep(sleepMs);
+                        } else {
+                            Thread.Sleep(1);
+                        }
                     }
 
                     if (this.backFrame != null && this.frameLock != null && this.decoder.ReadVideoFrame(this.backFrame)) {
@@ -451,11 +474,28 @@ public class MediaPlaybackSession : IDisposable {
                         } finally {
                             this.frameLock.ReleaseMutex();
                         }
+                        lastPtsUs = ptsUs;
                         AtomicInt.NativeStore(this.positionMs, pts);
                         AtomicInt.NativeAdd(this.frameVersion, 1);
+                        this.NotifyFrameReady();
                     }
                 } else if (kind == VideoStepKind.EndOfStream) {
                     if (this.loop) {
+                        // 等满末帧时长后再回绕至第 0 帧，消除循环接缝跳帧卡顿
+                        long wrapTargetUs = lastPtsUs + frameStepUs;
+                        while (AtomicInt.NativeLoad(this.stopFlag) == 0) {
+                            if (AtomicInt.NativeLoad(this.seekPending) >= 0) break;
+                            if (AtomicInt.NativeLoad(this.stateAtomic) != (long)PlaybackState.Playing) break;
+                            long curClockUs = this.useAudioClock && this.audioStream != null
+                                ? (clockBasePtsUs + this.audioStream.PlayedMs * 1000L)
+                                : (clockBasePtsUs + (long)((double)(Stopwatch.GetMicroseconds() - clockBaseWallUs) * this.speed));
+                            long remUs = wrapTargetUs - curClockUs;
+                            if (remUs <= 800L) break;
+                            int sleepMs = (int)(remUs / 1000L);
+                            if (sleepMs > 10) { sleepMs = 10; }
+                            if (sleepMs < 1) { sleepMs = 1; }
+                            Thread.Sleep(sleepMs);
+                        }
                         AtomicInt.NativeStore(this.seekPending, 0);
                     } else {
                         AtomicInt.NativeStore(this.stateAtomic, (long)PlaybackState.Ended);
@@ -541,6 +581,7 @@ public class MediaPlaybackSession : IDisposable {
     }
 
     public void Dispose() {
+        this.OnFrameReady = null;
         lock (this.ctrlLock) {
             if (this.disposed) return;
             this.CloseLocked();
