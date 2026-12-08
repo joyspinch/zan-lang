@@ -22,12 +22,6 @@ namespace System.Resources;
 // 用各自 HKDF 派生的密钥加密，因此一个条目密钥泄露
 // 不会波及其他条目或主密钥。
 public class ResourcePackWriter {
-    [DllImport("crt", EntryPoint = "zan_file_fopen")] static extern nint fopen(string path, string mode);
-    [DllImport("crt")] static extern long fwrite(string buf, long size, long count, nint fp);
-    [DllImport("crt")] static extern int fclose(nint fp);
-    [DllImport("crt", EntryPoint = "zan_file_remove")] static extern int removeFile(string path);
-    [DllImport("crt", EntryPoint = "zan_file_rename")] static extern int renameFile(string oldname, string newname);
-
     public List<ResourceEntry> entries;
 
     // 构造写入器（空 pack，条目经 Add 入队）。
@@ -72,10 +66,10 @@ public class ResourcePackWriter {
         if (dataStartL > 2147483647L) { return false; }
 
         // 单趟构建明文 index 并用各自 HKDF 派生密钥加密负载。
-        byte[] idx = new byte[idxLen + 1];
+        byte[] idx = new byte[idxLen];
         ResourcePack.storeBE32(idx, 0, count);
         List<byte[]> cts = new List<byte[]>();
-        Dictionary<string, bool> seenNames = new Dictionary<string, bool>();
+        HashSet<string> seenNames = new HashSet<string>();
         long off = dataStartL;
         for (int i = 0; i < count; i = i + 1) {
             ResourceEntry entry = this.entries[i];
@@ -84,26 +78,25 @@ public class ResourcePackWriter {
             if (off + (long)entry.len > 2147483647L) { return false; }
             byte[] nh = ResourcePack.nameHash(entry.name);
             string hk = Hex.Encode(nh, 16);
-            if (seenNames.ContainsKey(hk)) { return false; }
-            seenNames.Add(hk, true);
+            if (!seenNames.Add(hk)) { return false; }
             byte[] iv = RandomNumberGenerator.GetBytes(12);
             if (iv == null) { return false; }
 
             int rec = 4 + 61 * i;
-            for (int j = 0; j < 16; j = j + 1) { idx[rec + j] = nh[j]; }
+            NativeMemory.Copy((nint)idx + (nint)rec, (nint)nh, 16);
             ResourcePack.StoreBE64Long(idx, rec + 16, off);
             ResourcePack.StoreBE64Long(idx, rec + 24, (long)entry.len);
             idx[rec + 32] = 0;  // 标志位（bit0 保留给压缩）
-            for (int j = 0; j < 12; j = j + 1) { idx[rec + 33 + j] = iv[j]; }
+            NativeMemory.Copy((nint)idx + (nint)(rec + 33), (nint)iv, 12);
 
             byte[] ek = ResourcePack.entryKey(masterKey, packId, nh);
             if (ek == null) { return false; }
-            byte[] tag = new byte[17];
+            byte[] tag = new byte[16];
             string entryData = entry.data != null ? entry.data : "";
             byte[] ct = AesGcm.Encrypt(ek, 32, iv, nh, 16, entryData, entry.len, tag);
             if (ct == null || ct.Length < entry.len) { return false; }
             cts.Add(ct);
-            for (int j = 0; j < 16; j = j + 1) { idx[rec + 45 + j] = tag[j]; }
+            NativeMemory.Copy((nint)idx + (nint)(rec + 45), (nint)tag, 16);
             off = off + (long)entry.len;
         }
 
@@ -115,48 +108,51 @@ public class ResourcePackWriter {
             if (sig == null || sig.Length < sigLen) { return false; }
         }
 
-        byte[] hdr = new byte[58];
+        byte[] hdr = new byte[57];
         ResourcePack.writeMagic(hdr);
-        for (int i = 0; i < 16; i = i + 1) { hdr[5 + i] = packId[i]; }
-        for (int i = 0; i < 12; i = i + 1) { hdr[21 + i] = idxIv[i]; }
+        NativeMemory.Copy((nint)hdr + (nint)5, (nint)packId, 16);
+        NativeMemory.Copy((nint)hdr + (nint)21, (nint)idxIv, 12);
         ResourcePack.storeBE32(hdr, 49, idxLen);
         ResourcePack.storeBE32(hdr, 53, sigLen);
 
         byte[] ik = ResourcePack.indexKey(masterKey, packId);
         if (ik == null) { return false; }
-        byte[] idxTag = new byte[17];
+        byte[] idxTag = new byte[16];
         byte[] idxCt = AesGcm.Encrypt(ik, 32, idxIv, hdr, 21, idx, idxLen, idxTag);
         if (idxCt == null || idxCt.Length < idxLen) { return false; }
-        for (int i = 0; i < 16; i = i + 1) { hdr[33 + i] = idxTag[i]; }
+        NativeMemory.Copy((nint)hdr + (nint)33, (nint)idxTag, 16);
 
         string tmpPath = path + ".tmp." + Hex.Encode(packId, 8);
-        nint fp = fopen(tmpPath, "wb");
-        if (fp == 0) { return false; }
         bool writeOk = false;
         try {
-            if (fwrite(hdr, 1, 57, fp) != 57L) { return false; }
-            if (idxLen > 0 && fwrite(idxCt, 1, idxLen, fp) != (long)idxLen) { return false; }
-            if (sigLen > 0 && fwrite(sig, 1, sigLen, fp) != (long)sigLen) { return false; }
-            for (int i = 0; i < count; i = i + 1) {
-                int elen = this.entries[i].len;
-                if (elen > 0 && fwrite(cts[i], 1, elen, fp) != (long)elen) { return false; }
+            using (FileStream fs = FileStream.OpenWrite(tmpPath)) {
+                if (fs.WriteFrom((nint)hdr, 57) != 57) { return false; }
+                if (idxLen > 0 && fs.WriteFrom((nint)idxCt, idxLen) != idxLen) { return false; }
+                if (sigLen > 0 && fs.WriteFrom((nint)sig, sigLen) != sigLen) { return false; }
+                for (int i = 0; i < count; i = i + 1) {
+                    int elen = this.entries[i].len;
+                    if (elen > 0 && fs.WriteFrom((nint)cts[i], elen) != elen) { return false; }
+                }
+                fs.Flush();
             }
             writeOk = true;
-        } finally {
-            if (fclose(fp) != 0) { writeOk = false; }
+        } catch (Exception _ex) {
+            writeOk = false;
         }
         if (!writeOk) {
-            removeFile(tmpPath);
+            if (File.Exists(tmpPath)) {
+                try { File.Delete(tmpPath); } catch (Exception _ex) { }
+            }
             return false;
         }
-        if (renameFile(tmpPath, path) != 0) {
-            // Windows 上目标已存在时 rename 可能失败，删除旧目标再重试一次。
-            removeFile(path);
-            if (renameFile(tmpPath, path) != 0) {
-                removeFile(tmpPath);
-                return false;
+        try {
+            File.Move(tmpPath, path, true);
+            return true;
+        } catch (Exception _ex) {
+            if (File.Exists(tmpPath)) {
+                try { File.Delete(tmpPath); } catch (Exception _del) { }
             }
+            return false;
         }
-        return true;
     }
 }
