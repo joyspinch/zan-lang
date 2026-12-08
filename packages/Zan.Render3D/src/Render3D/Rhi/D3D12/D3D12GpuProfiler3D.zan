@@ -1,0 +1,164 @@
+// D3D12GpuProfiler3D.zan: 纯 Zan 原生 Direct3D 12 硬件 GPU 时间戳性能分析器（零 C 胶水）。
+//
+// 基于硬件 ID3D12QueryHeap (D3D12_QUERY_HEAP_TYPE_TIMESTAMP) + ID3D12CommandQueue::GetTimestampFrequency：
+//   - 在任意命令列表内对渲染 Pass 精确打点（BeginPass / EndPass / ResolveQueries）；
+//   - 零 CPU 计时误差，直接按 GPU 硬件时钟频率换算每个 Pass 的真实毫秒耗时；
+//   - 全面兼容 NVIDIA / AMD / Intel / Qualcomm / Microsoft WARP。
+
+using System;
+using System.Runtime.InteropServices;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.D3D12;
+
+public sealed class D3D12GpuProfiler3D {
+    private const uint QueryHeapTypeTimestamp = 1u;
+    private const uint QueryTypeTimestamp = 2u;
+
+    private D3D12Device3D d3d;
+    private nint queryHeap;
+    private long readbackBuf;
+    private nint cpuTicksBuf;
+    private int maxPasses;
+    private int passCount;
+    private ulong tickFrequencyHz;
+    private string[] passNames;
+    private double[] passGpuMs;
+    private double totalGpuMs;
+    private bool ready;
+
+    public D3D12GpuProfiler3D(D3D12Device3D device) {
+        this.d3d = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int MaxPasses { get { return this.maxPasses; } }
+    public int RecordedPassCount { get { return this.passCount; } }
+    public ulong TickFrequencyHz { get { return this.tickFrequencyHz; } }
+    public double TotalGpuMs { get { return this.totalGpuMs; } }
+
+    public bool Initialize(int maxPassCapacity) {
+        if (this.d3d == null || !this.d3d.IsReady) { return false; }
+        if (D3D12Com.IidD3D12QueryHeap == (nint)0) { return false; }
+        this.Dispose();
+
+        this.maxPasses = maxPassCapacity > 0 ? (maxPassCapacity > 128 ? 128 : maxPassCapacity) : 32;
+        int totalQueries = this.maxPasses * 2;
+
+        // 读取硬件命令队列 GPU 时间戳频率（Hz）
+        ulong freq = 0UL;
+        nint queue = this.d3d.RawCommandQueue;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(queue, 16), queue, ref freq);
+        if (hr < 0 || freq == 0UL) { return false; }
+        this.tickFrequencyHz = freq;
+
+        // 创建 ID3D12QueryHeap（D3D12_QUERY_HEAP_DESC: sizeof=12, Type@0=1, Count@4, NodeMask@8=0）
+        nint desc = NativeMemory.Alloc(16L); NativeMemory.Fill(desc, 0, 16L);
+        NativeMemory.Write<uint>(desc + (nint)0, QueryHeapTypeTimestamp);
+        NativeMemory.Write<uint>(desc + (nint)4, (uint)totalQueries);
+        nint dev = this.d3d.RawDevice;
+        nint qh = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 39), dev, desc, D3D12Com.IidD3D12QueryHeap, ref qh);
+        NativeMemory.Free(desc);
+        if (hr < 0 || qh == (nint)0) { return false; }
+        this.queryHeap = qh;
+
+        long rbBytes = (long)totalQueries * 8L;
+        this.readbackBuf = this.d3d.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
+        this.cpuTicksBuf = NativeMemory.Alloc(rbBytes);
+        if (this.readbackBuf == 0L || this.cpuTicksBuf == (nint)0) { this.Dispose(); return false; }
+
+        this.passNames = new string[this.maxPasses];
+        this.passGpuMs = new double[this.maxPasses];
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+        this.ready = true;
+        return true;
+    }
+
+    public void BeginFrame() {
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+    }
+
+    public int BeginPass(nint cmdList, string passName) {
+        if (!this.ready || cmdList == (nint)0 || this.passCount >= this.maxPasses) { return -1; }
+        int idx = this.passCount;
+        this.passCount = this.passCount + 1;
+        this.passNames[idx] = passName != null ? passName : ("Pass" + idx);
+        this.passGpuMs[idx] = 0.0;
+        // ID3D12GraphicsCommandList::EndQuery (slot 53)
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cmdList, 53), cmdList, this.queryHeap, QueryTypeTimestamp, (uint)(idx * 2));
+        return idx;
+    }
+
+    public void EndPass(nint cmdList, int passId) {
+        if (!this.ready || cmdList == (nint)0 || passId < 0 || passId >= this.passCount) { return; }
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cmdList, 53), cmdList, this.queryHeap, QueryTypeTimestamp, (uint)(passId * 2 + 1));
+    }
+
+    public void ResolveQueries(nint cmdList) {
+        if (!this.ready || cmdList == (nint)0 || this.passCount <= 0) { return; }
+        nint rbRes = this.d3d.GetResourcePtr(this.readbackBuf);
+        if (rbRes == (nint)0) { return; }
+        // ID3D12GraphicsCommandList::ResolveQueryData (slot 54)
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cmdList, 54), cmdList,
+            this.queryHeap, QueryTypeTimestamp, 0u, (uint)(this.passCount * 2), rbRes, 0UL);
+    }
+
+    // 在 GPU 执行完成后回读硬件时间戳并换算每个 Pass 的毫秒耗时。
+    public bool ReadbackResults() {
+        if (!this.ready || this.passCount <= 0 || this.tickFrequencyHz == 0UL) { return false; }
+        long bytes = (long)this.passCount * 16L;
+        if (!this.d3d.ReadbackBuffer(this.readbackBuf, this.cpuTicksBuf, bytes, 0L)) { return false; }
+        double invFreqMs = 1000.0 / (double)this.tickFrequencyHz;
+        double sum = 0.0;
+        for (int i = 0; i < this.passCount; i = i + 1) {
+            ulong t0 = NativeMemory.Read<ulong>(this.cpuTicksBuf + (nint)((long)i * 16L));
+            ulong t1 = NativeMemory.Read<ulong>(this.cpuTicksBuf + (nint)((long)i * 16L + 8L));
+            double ms = t1 >= t0 ? ((double)(t1 - t0) * invFreqMs) : 0.0;
+            this.passGpuMs[i] = ms;
+            sum = sum + ms;
+        }
+        this.totalGpuMs = sum;
+        return true;
+    }
+
+    // 便捷测量单个 GPU 命令块并直接返回真实硬件 GPU 毫秒耗时（失败返回 -1.0）。
+    public double MeasureCommandBlock(string passName, Action<nint> record) {
+        if (!this.ready || record == null) { return -1.0; }
+        this.BeginFrame();
+        bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            int p = this.BeginPass(cl, passName);
+            record(cl);
+            this.EndPass(cl, p);
+            this.ResolveQueries(cl);
+        });
+        if (!ok || !this.ReadbackResults()) { return -1.0; }
+        return this.passGpuMs[0];
+    }
+
+    public string GetPassName(int index) {
+        if (this.passNames == null || index < 0 || index >= this.passCount) { return ""; }
+        return this.passNames[index];
+    }
+
+    public double GetPassGpuMs(int index) {
+        if (this.passGpuMs == null || index < 0 || index >= this.passCount) { return 0.0; }
+        return this.passGpuMs[index];
+    }
+
+    public void Dispose() {
+        this.ready = false;
+        this.passCount = 0;
+        this.totalGpuMs = 0.0;
+        if (this.cpuTicksBuf != (nint)0) { NativeMemory.Free(this.cpuTicksBuf); this.cpuTicksBuf = (nint)0; }
+        if (this.d3d != null && this.readbackBuf != 0L) {
+            this.d3d.DestroyBuffer(this.readbackBuf);
+            this.readbackBuf = 0L;
+        }
+        D3D12Com.Release(ref this.queryHeap);
+        this.passNames = null;
+        this.passGpuMs = null;
+    }
+}

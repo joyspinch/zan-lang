@@ -12,6 +12,7 @@ namespace Render3D.Rhi.D3D12;
 internal sealed class D3D12BufferEntry {
     public long Handle;
     public nint Resource;
+    public nint MappedPtr; // UPLOAD 堆持久映射指针（零每帧 Map/Unmap）
     public long Size;
     public int HeapType; // 1=DEFAULT, 2=UPLOAD, 3=READBACK
     public uint State;
@@ -41,6 +42,8 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
 
     private Dictionary<long, D3D12BufferEntry> buffers;
     private long nextBufHandle = 1L;
+    // 复用的 96B 设备热路径暂存区（+0:16B readRange, +16:16B emptyWritten, +32:8B listArr, +40:32B barrier）
+    private nint scratch;
 
     public D3D12Device3D() {
         this.caps = new GpuCapabilities3D();
@@ -76,10 +79,14 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         record(this.cmdList);
         hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 9), this.cmdList);
         if (hr < 0) { return false; }
-        nint listArr = NativeMemory.Alloc(sizeof(nint));
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint listArr = this.scratch != (nint)0 ? (this.scratch + (nint)32) : NativeMemory.Alloc(sizeof(nint));
         NativeMemory.Write<nint>(listArr, this.cmdList);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cmdQueue, 10), this.cmdQueue, 1u, listArr);
-        NativeMemory.Free(listArr);
+        if (this.scratch == (nint)0) { NativeMemory.Free(listArr); }
         this.WaitIdle();
         return true;
     }
@@ -290,9 +297,21 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         e.Handle = this.nextBufHandle;
         this.nextBufHandle = this.nextBufHandle + 1L;
         e.Resource = res;
+        e.MappedPtr = (nint)0;
         e.Size = sizeBytes;
         e.HeapType = heapType;
         e.State = initState;
+        if (heapType == 2) {
+            if (this.scratch == (nint)0) {
+                this.scratch = NativeMemory.Alloc(96L);
+                if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+            }
+            nint emptyRange = this.scratch != (nint)0 ? (this.scratch + (nint)16) : (nint)0;
+            if (emptyRange != (nint)0) { NativeMemory.Fill(emptyRange, 0, 16L); }
+            nint mapped = (nint)0;
+            int mhr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(res, 8), res, 0u, emptyRange, ref mapped);
+            if (mhr >= 0 && mapped != (nint)0) { e.MappedPtr = mapped; }
+        }
         this.buffers[e.Handle] = e;
         return e.Handle;
     }
@@ -302,11 +321,19 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         D3D12BufferEntry e;
         if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || e.HeapType != 2) { return false; }
         if (dstOffset < 0L || dstOffset + sizeBytes > e.Size) { return false; }
-        nint readRange = NativeMemory.Alloc(16);
-        NativeMemory.Fill(readRange, 0, 16); // End == Begin == 0 -> CPU won't read
+        if (e.MappedPtr != (nint)0) {
+            NativeMemory.Copy(e.MappedPtr + (nint)dstOffset, srcPtr, sizeBytes);
+            return true;
+        }
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint readRange = this.scratch != (nint)0 ? (this.scratch + (nint)16) : NativeMemory.Alloc(16);
+        NativeMemory.Fill(readRange, 0, 16);
         nint mapped = (nint)0;
         int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(e.Resource, 8), e.Resource, 0u, readRange, ref mapped);
-        NativeMemory.Free(readRange);
+        if (this.scratch == (nint)0) { NativeMemory.Free(readRange); }
         if (hr < 0 || mapped == (nint)0) { return false; }
         NativeMemory.Copy(mapped + (nint)dstOffset, srcPtr, sizeBytes);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, (nint)0);
@@ -318,32 +345,35 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         D3D12BufferEntry e;
         if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || e.HeapType != 3) { return false; }
         if (srcOffset < 0L || srcOffset + sizeBytes > e.Size) { return false; }
-        nint readRange = NativeMemory.Alloc(16);
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint readRange = this.scratch != (nint)0 ? (this.scratch + (nint)0) : NativeMemory.Alloc(16);
         NativeMemory.Write<ulong>(readRange + (nint)0, (ulong)srcOffset);
         NativeMemory.Write<ulong>(readRange + (nint)8, (ulong)(srcOffset + sizeBytes));
         nint mapped = (nint)0;
         int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(e.Resource, 8), e.Resource, 0u, readRange, ref mapped);
-        NativeMemory.Free(readRange);
+        if (this.scratch == (nint)0) { NativeMemory.Free(readRange); }
         if (hr < 0 || mapped == (nint)0) { return false; }
         NativeMemory.Copy(dstPtr, mapped + (nint)srcOffset, sizeBytes);
-        nint emptyWritten = NativeMemory.Alloc(16);
+        nint emptyWritten = this.scratch != (nint)0 ? (this.scratch + (nint)16) : NativeMemory.Alloc(16);
         NativeMemory.Fill(emptyWritten, 0, 16);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, emptyWritten);
-        NativeMemory.Free(emptyWritten);
+        if (this.scratch == (nint)0) { NativeMemory.Free(emptyWritten); }
         return true;
     }
 
     private void TransitionIfDefault(D3D12BufferEntry e, uint newState) {
         if (e.HeapType != 1 || e.State == newState) { return; }
-        nint bar = NativeMemory.Alloc(32);
-        NativeMemory.Fill(bar, 0, 32);
-        NativeMemory.Write<uint>(bar + (nint)0, 0u); // TRANSITION
-        NativeMemory.Write<nint>(bar + (nint)8, e.Resource);
-        NativeMemory.Write<uint>(bar + (nint)16, 0xFFFFFFFFu); // ALL_SUBRESOURCES
-        NativeMemory.Write<uint>(bar + (nint)20, e.State);
-        NativeMemory.Write<uint>(bar + (nint)24, newState);
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint bar = this.scratch != (nint)0 ? (this.scratch + (nint)40) : NativeMemory.Alloc(32);
+        D3D12Helper.WriteTransition(bar, e.Resource, e.State, newState);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cmdList, 26), this.cmdList, 1u, bar);
-        NativeMemory.Free(bar);
+        if (this.scratch == (nint)0) { NativeMemory.Free(bar); }
         e.State = newState;
     }
 
@@ -370,10 +400,10 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 9), this.cmdList); // Close
         if (hr < 0) { return false; }
 
-        nint listArr = NativeMemory.Alloc(sizeof(nint));
+        nint listArr = this.scratch != (nint)0 ? (this.scratch + (nint)32) : NativeMemory.Alloc(sizeof(nint));
         NativeMemory.Write<nint>(listArr, this.cmdList);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cmdQueue, 10), this.cmdQueue, 1u, listArr); // ExecuteCommandLists
-        NativeMemory.Free(listArr);
+        if (this.scratch == (nint)0) { NativeMemory.Free(listArr); }
 
         this.WaitIdle();
         return true;
@@ -383,6 +413,10 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         D3D12BufferEntry e;
         if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null) { return; }
         this.buffers.Remove(bufferHandle);
+        if (e.Resource != (nint)0 && e.MappedPtr != (nint)0) {
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, (nint)0);
+            e.MappedPtr = (nint)0;
+        }
         nint res = e.Resource;
         D3D12Com.Release(ref res);
         e.Resource = (nint)0;
@@ -406,6 +440,10 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
             foreach (long k in this.buffers.Keys) {
                 D3D12BufferEntry e = this.buffers[k];
                 if (e != null && e.Resource != (nint)0) {
+                    if (e.MappedPtr != (nint)0) {
+                        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, (nint)0);
+                        e.MappedPtr = (nint)0;
+                    }
                     nint r = e.Resource;
                     D3D12Com.Release(ref r);
                     e.Resource = (nint)0;
@@ -413,6 +451,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
             }
             this.buffers.Clear();
         }
+        if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
         if (this.fenceEvent != (nint)0 && D3D12Com.FnCloseHandle != (nint)0) {
             NativeMemory.Invoke<int>(D3D12Com.FnCloseHandle, this.fenceEvent);
             this.fenceEvent = (nint)0;

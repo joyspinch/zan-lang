@@ -769,6 +769,12 @@ public static class Program {
     }
 
     private static void TestTripleRingVolumetricAndRayTracing() {
+        // 跨平台画质预算下一代特性档位校验
+        RenderQualityBudget3D hiB = RenderQualityProfile3D.BuildPreset(RenderDeviceTier3D.DesktopHigh);
+        RenderQualityBudget3D swB = RenderQualityProfile3D.BuildPreset(RenderDeviceTier3D.Software);
+        Check(hiB.VolumetricFogEnabled && hiB.WboitEnabled && hiB.RayTracingEnabled && hiB.RayTracingShadowSamples == 8 && hiB.TripleFrameRingEnabled, "gov-budget-hi");
+        Check(!swB.VolumetricFogEnabled && !swB.WboitEnabled && !swB.RayTracingEnabled && !swB.TripleFrameRingEnabled, "gov-budget-sw");
+
         // 跨平台 Vulkan RayQuery GLSL 契约
         string vkRqGlsl = VulkanRayQuery3D.BuildRayQueryGlsl();
         Check(vkRqGlsl.Contains("GL_EXT_ray_query") && vkRqGlsl.Contains("rayQueryInitializeEXT"), "s42-vk-rq-glsl");
@@ -814,9 +820,14 @@ public static class Program {
         }
         ring.Dispose(); ps.Dispose();
 
-        // S41: Froxel 体积光雾 + 硬件 2-MRT WBOIT 顺序无关验证
+        // S41 + 硬件 GPU 时间戳分析器（D3D12GpuProfiler3D）: Froxel 体积光雾 + 硬件 2-MRT WBOIT 顺序无关验证
+        D3D12GpuProfiler3D prof = new D3D12GpuProfiler3D(d3d);
+        bool profOk = prof.Initialize(16);
+        Check(profOk && prof.TickFrequencyHz > 0UL, "gov-profiler-init");
+
         D3D12VolumetricWboit3D vw = new D3D12VolumetricWboit3D(d3d);
         if (vw.Initialize(160, 90)) {
+            if (profOk) { vw.Profiler = prof; }
             nint qR = NativeMemory.Alloc(4L * 48L); nint qB = NativeMemory.Alloc(4L * 48L);
             float[] xs = new float[] { -1.2f, 1.2f, 1.2f, -1.2f };
             float[] ys = new float[] { -1.2f, -1.2f, 1.2f, 1.2f };
@@ -846,6 +857,10 @@ public static class Program {
             int br; int bg; int bb; ReadRgb(fbA, 160, 18, 45, out br, out bg, out bb);
             int sr; int sg; int sb; ReadRgb(fbA, 160, 142, 45, out sr, out sg, out sb);
             Check((sr + sg + sb) > (br + bg + bb) + 80, "s41-froxel-shaft");
+            if (profOk) {
+                Check(prof.RecordedPassCount == 3 && prof.GetPassName(0) == "FroxelVolumetric"
+                      && prof.GetPassName(1) == "WboitAccum" && prof.GetPassName(2) == "Composite", "gov-profiler-vw-passes");
+            }
             NativeMemory.Free(fbB); NativeMemory.Free(fbA);
             d3d.DestroyBuffer(ib); d3d.DestroyBuffer(vbB); d3d.DestroyBuffer(vbR);
         }
@@ -854,6 +869,7 @@ public static class Program {
         // S42: 硬件 DXR 1.1 Inline RayQuery / Compute RT 实时软阴影 + 镜面反射
         D3D12RayTracing3D rt = new D3D12RayTracing3D(d3d);
         if (rt.Initialize(160, 90, true)) {
+            if (profOk) { rt.Profiler = prof; }
             nint tris = NativeMemory.Alloc(6L * 64L);
             D3D12RayTracing3D.WriteTriangle(tris, 0, -6,0,-6,  6,0,-6,  6,0,6,   0.78f,0.78f,0.80f, 0.75f);
             D3D12RayTracing3D.WriteTriangle(tris, 1, -6,0,-6,  6,0,6,  -6,0,6,   0.78f,0.78f,0.80f, 0.75f);
@@ -882,9 +898,38 @@ public static class Program {
             }
             NativeMemory.Free(fb);
             Check(maxL > minL + 80 && maxRd > 30, "s42-rt-shadow-refl");
+            if (profOk) { Check(prof.RecordedPassCount == 1 && prof.TotalGpuMs >= 0.0, "gov-profiler-rt-pass"); }
         }
         rt.Dispose();
+        prof.Dispose();
         d3d.Dispose();
+
+        // UniversalMasterRenderer3D 统一集成（三帧环 + GPU Profiler + 光追 + 32-bit 整字 BGRA 回读）
+        UniversalMasterRenderer3D mrD3d = new UniversalMasterRenderer3D();
+        if (mrD3d.InitializeBackend(GpuBackendKind3D.Direct3D12, 160, 90, 0, 16, UniversalMasterRenderer3D.DeviceIndexAuto)) {
+            Check(mrD3d.TripleFrameRingReady && mrD3d.GpuProfilerReady, "gov-mr-ring-prof");
+            if (mrD3d.EnableRayTracing(true)) {
+                nint mTris = NativeMemory.Alloc(2L * 64L);
+                D3D12RayTracing3D.WriteTriangle(mTris, 0, -4,-4,-1, 4,-4,-1, 4,4,-1, 1.0f, 0.05f, 0.05f, 0.0f);
+                D3D12RayTracing3D.WriteTriangle(mTris, 1, -4,-4,-1, 4,4,-1, -4,4,-1, 1.0f, 0.05f, 0.05f, 0.0f);
+                Check(mrD3d.BuildRayTracingScene(mTris, 2), "gov-mr-rt-build");
+                NativeMemory.Free(mTris);
+                D3D12RayTracingScene3D mSc = new D3D12RayTracingScene3D();
+                mSc.CamPosX = 0; mSc.CamPosY = 0; mSc.CamPosZ = 3.0f;
+                mSc.CamTargetX = 0; mSc.CamTargetY = 0; mSc.CamTargetZ = -1.0f;
+                mSc.LightDirX = 0; mSc.LightDirY = 0; mSc.LightDirZ = 1.0f;
+                Check(mrD3d.RenderRayTracedFrame(mSc, true), "gov-mr-rt-render");
+                nint hdr = mrD3d.ReadbackNativeBitmapPtr();
+                Check(hdr != (nint)0 && mrD3d.LastGpuFrameMs >= 0.0, "gov-mr-rt-bmp");
+                if (hdr != (nint)0) {
+                    nint px = NativeMemory.Read<nint>(hdr);
+                    uint argb = NativeMemory.At<uint>(px, 45L * 160L + 80L);
+                    int bR = (int)((argb >> 16) & 0xFFu); int bB = (int)(argb & 0xFFu);
+                    Check(bR > 180 && bR > bB + 100, "gov-mr-word-swizzle");
+                }
+            }
+        }
+        mrD3d.Dispose();
     }
 
     public static int Main() {

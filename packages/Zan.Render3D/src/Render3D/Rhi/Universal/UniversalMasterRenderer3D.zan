@@ -131,6 +131,10 @@ public sealed class UniversalMasterRenderer3D {
     private D3D12Ssao3D d3dSsao;
     private D3D12SsrTaa3D d3dSsrTaa;
     private D3D12PostProcess3D d3dPost;
+    private D3D12FrameRing3D d3dRing;
+    private D3D12GpuProfiler3D d3dProfiler;
+    private D3D12VolumetricWboit3D d3dVolWboit;
+    private D3D12RayTracing3D d3dRayTracing;
 
     private MetalDevice3D mtlDev;
     private MetalSwapchain3D mtlSwap;
@@ -150,6 +154,8 @@ public sealed class UniversalMasterRenderer3D {
     private bool lastFrameUsedSsrTaa;
     private bool lastFrameUsedSsao;
     private bool lastFrameUsedDeferred;
+    private bool lastFrameUsedVolumetric;
+    private bool lastFrameUsedRayTracing;
 
     // GuiRuntime.BlitPixels 兼容原生位图缓冲（{nint pixels(ARGB), int w, int h, int stride, ulong serial}）
     private nint nativeBitmapHdr;
@@ -177,6 +183,13 @@ public sealed class UniversalMasterRenderer3D {
     public bool SsaoReady { get { return this.ssaoReady; } }
     public bool SsrTaaReady { get { return this.ssrTaaReady; } }
     public bool WindowAttached { get { return this.windowAttached; } }
+    public bool TripleFrameRingReady { get { return this.d3dRing != null && this.d3dRing.IsReady; } }
+    public bool GpuProfilerReady { get { return this.d3dProfiler != null && this.d3dProfiler.IsReady; } }
+    public bool VolumetricWboitReady { get { return this.d3dVolWboit != null && this.d3dVolWboit.IsReady; } }
+    public bool RayTracingReady { get { return this.d3dRayTracing != null && this.d3dRayTracing.IsReady; } }
+    public bool RayTracingHardwareDxr11 { get { return this.d3dRayTracing != null && this.d3dRayTracing.UsingHardwareDxr11; } }
+    public double LastGpuFrameMs { get { return this.d3dProfiler != null && this.d3dProfiler.IsReady ? this.d3dProfiler.TotalGpuMs : 0.0; } }
+    public D3D12GpuProfiler3D GpuProfiler { get { return this.d3dProfiler; } }
 
     public void ResetTemporalHistory() {
         this.prevDeferredVp = null;
@@ -274,12 +287,19 @@ public sealed class UniversalMasterRenderer3D {
             return false;
         }
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dSwap != null && this.d3dSwap.IsReady) {
-            if (this.lastFrameUsedPost && this.d3dPost != null) { return this.d3dSwap.PresentFromResource(this.d3dPost.OutputResource, 0x8u, vsync); }
-            if (this.lastFrameUsedSsrTaa && this.d3dSsrTaa != null) { return this.d3dSwap.PresentFromResource(this.d3dSsrTaa.OutputResource, 0x8u, vsync); }
-            if (this.lastFrameUsedSsao && this.d3dSsao != null) { return this.d3dSwap.PresentFromResource(this.d3dSsao.OutputResource, 0x8u, vsync); }
-            if (this.lastFrameUsedDeferred && this.d3dDeferred != null) { return this.d3dSwap.PresentFromResource(this.d3dDeferred.OutputResource, 0x8u, vsync); }
-            if (this.d3dShadow != null) { return this.d3dSwap.PresentFromResource(this.d3dShadow.ColorResource, 0x4u, vsync); }
-            return false;
+            nint res = (nint)0; uint st = 0x8u;
+            if (this.lastFrameUsedRayTracing && this.d3dRayTracing != null) { res = this.d3dRayTracing.OutputResource; st = 0x8u; }
+            else if (this.lastFrameUsedVolumetric && this.d3dVolWboit != null) { res = this.d3dVolWboit.OutputResource; st = 0x8u; }
+            else if (this.lastFrameUsedPost && this.d3dPost != null) { res = this.d3dPost.OutputResource; st = 0x8u; }
+            else if (this.lastFrameUsedSsrTaa && this.d3dSsrTaa != null) { res = this.d3dSsrTaa.OutputResource; st = 0x8u; }
+            else if (this.lastFrameUsedSsao && this.d3dSsao != null) { res = this.d3dSsao.OutputResource; st = 0x8u; }
+            else if (this.lastFrameUsedDeferred && this.d3dDeferred != null) { res = this.d3dDeferred.OutputResource; st = 0x8u; }
+            else if (this.d3dShadow != null) { res = this.d3dShadow.ColorResource; st = 0x4u; }
+            if (res == (nint)0) { return false; }
+            if (this.d3dRing != null && this.d3dRing.IsReady) {
+                return this.d3dSwap.PresentFromResourcePipelined(this.d3dRing, res, st, vsync);
+            }
+            return this.d3dSwap.PresentFromResource(res, st, vsync);
         }
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlSwap != null && this.mtlSwap.IsReady && this.mtlShadow != null) {
             return this.mtlSwap.PresentFromTexture(this.mtlShadow.ColorTextureObj);
@@ -386,7 +406,12 @@ public sealed class UniversalMasterRenderer3D {
             D3D12PostProcess3D dp = new D3D12PostProcess3D(dd);
             bool postOk = dp.Initialize(targetWidth, targetHeight);
             if (!postOk) { dp.Dispose(); dp = null; }
+            D3D12FrameRing3D dring = new D3D12FrameRing3D(dd);
+            if (!dring.Initialize(16384)) { dring.Dispose(); dring = null; }
+            D3D12GpuProfiler3D dprof = new D3D12GpuProfiler3D(dd);
+            if (!dprof.Initialize(32)) { dprof.Dispose(); dprof = null; }
             this.d3dDev = dd; this.d3dShadow = ds; this.d3dDeferred = ddf; this.d3dSsao = dssao; this.d3dSsrTaa = dst; this.d3dPost = dp;
+            this.d3dRing = dring; this.d3dProfiler = dprof;
             this.activeBackend = GpuBackendKind3D.Direct3D12;
             this.activeDeviceName = dd.Capabilities.RendererName;
             this.activeVendorName = dd.Capabilities.VendorName;
@@ -521,6 +546,8 @@ public sealed class UniversalMasterRenderer3D {
         this.lastFrameUsedSsrTaa = false;
         this.lastFrameUsedSsao = false;
         this.lastFrameUsedDeferred = false;
+        this.lastFrameUsedVolumetric = false;
+        this.lastFrameUsedRayTracing = false;
 
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDeferred != null) {
             VulkanDeferredScene3D vs = new VulkanDeferredScene3D();
@@ -630,8 +657,11 @@ public sealed class UniversalMasterRenderer3D {
         bool wantSsao = postCfg != null && postCfg.EnableSsao && this.ssaoReady;
         bool wantPost = postCfg != null && postCfg.EnablePostProcess && this.postProcessReady;
         this.lastFrameUsedPost = false;
+        this.lastFrameUsedSsrTaa = false;
         this.lastFrameUsedSsao = false;
         this.lastFrameUsedDeferred = false;
+        this.lastFrameUsedVolumetric = false;
+        this.lastFrameUsedRayTracing = false;
 
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkShadow != null) {
             VulkanFrameLighting3D fl = new VulkanFrameLighting3D();
@@ -743,6 +773,56 @@ public sealed class UniversalMasterRenderer3D {
         return false;
     }
 
+    // 按需启用 Froxel 3D 体积光雾 + 硬件 2-MRT WBOIT 管线（自动挂接 GPU 时间戳分析器）。
+    public bool EnableVolumetricWboit() {
+        if (!this.ready || this.activeBackend != GpuBackendKind3D.Direct3D12 || this.d3dDev == null) { return false; }
+        if (this.d3dVolWboit != null && this.d3dVolWboit.IsReady) { return true; }
+        D3D12VolumetricWboit3D vw = new D3D12VolumetricWboit3D(this.d3dDev);
+        if (!vw.Initialize(this.width, this.height)) { vw.Dispose(); return false; }
+        vw.Profiler = this.d3dProfiler;
+        this.d3dVolWboit = vw;
+        return true;
+    }
+
+    public bool RenderVolumetricWboitFrame(D3D12VolumetricWboitConfig3D cfg, bool copyToReadback) {
+        if (!this.ready || cfg == null || !this.EnableVolumetricWboit() || this.d3dVolWboit == null) { return false; }
+        this.lastFrameUsedPost = false; this.lastFrameUsedSsrTaa = false; this.lastFrameUsedSsao = false;
+        this.lastFrameUsedDeferred = false; this.lastFrameUsedRayTracing = false; this.lastFrameUsedVolumetric = false;
+        long[] vbs = this.gpuVb != 0L ? new long[] { this.gpuVb } : null;
+        int[] vcs = this.gpuVb != 0L ? new int[] { this.vertCount } : null;
+        long[] ibs = this.gpuIb != 0L ? new long[] { this.gpuIb } : null;
+        int[] ics = this.gpuIb != 0L ? new int[] { this.idxCount } : null;
+        int layers = (this.gpuVb != 0L && this.gpuIb != 0L && this.idxCount > 0) ? 1 : 0;
+        if (!this.d3dVolWboit.RenderScene(vbs, vcs, ibs, ics, layers, cfg, copyToReadback)) { return false; }
+        this.lastFrameUsedVolumetric = true;
+        return true;
+    }
+
+    // 按需启用硬件 DXR 1.1 Inline RayQuery / Compute 光追管线（自动挂接 GPU 时间戳分析器）。
+    public bool EnableRayTracing(bool allowHardwareDxr) {
+        if (!this.ready || this.activeBackend != GpuBackendKind3D.Direct3D12 || this.d3dDev == null) { return false; }
+        if (this.d3dRayTracing != null && this.d3dRayTracing.IsReady) { return true; }
+        D3D12RayTracing3D rt = new D3D12RayTracing3D(this.d3dDev);
+        if (!rt.Initialize(this.width, this.height, allowHardwareDxr)) { rt.Dispose(); return false; }
+        rt.Profiler = this.d3dProfiler;
+        this.d3dRayTracing = rt;
+        return true;
+    }
+
+    public bool BuildRayTracingScene(nint triangles64B, int triCount) {
+        if (this.d3dRayTracing == null || !this.d3dRayTracing.IsReady) { return false; }
+        return this.d3dRayTracing.BuildScene(triangles64B, triCount);
+    }
+
+    public bool RenderRayTracedFrame(D3D12RayTracingScene3D scene, bool copyToReadback) {
+        if (!this.ready || scene == null || this.d3dRayTracing == null || !this.d3dRayTracing.IsReady) { return false; }
+        this.lastFrameUsedPost = false; this.lastFrameUsedSsrTaa = false; this.lastFrameUsedSsao = false;
+        this.lastFrameUsedDeferred = false; this.lastFrameUsedVolumetric = false; this.lastFrameUsedRayTracing = false;
+        if (!this.d3dRayTracing.TraceFrame(scene, copyToReadback)) { return false; }
+        this.lastFrameUsedRayTracing = true;
+        return true;
+    }
+
     public bool ReadbackRgba8(nint dstRgbaPtr) {
         if (!this.ready || dstRgbaPtr == (nint)0) { return false; }
         if (this.activeBackend == GpuBackendKind3D.Vulkan) {
@@ -753,6 +833,8 @@ public sealed class UniversalMasterRenderer3D {
             if (this.vkShadow != null) { return this.vkShadow.ReadbackRgba8(dstRgbaPtr); }
         }
         if (this.activeBackend == GpuBackendKind3D.Direct3D12) {
+            if (this.lastFrameUsedRayTracing && this.d3dRayTracing != null) { return this.d3dRayTracing.ReadbackRgba8(dstRgbaPtr); }
+            if (this.lastFrameUsedVolumetric && this.d3dVolWboit != null) { return this.d3dVolWboit.ReadbackRgba8(dstRgbaPtr); }
             if (this.lastFrameUsedPost && this.d3dPost != null) { return this.d3dPost.ReadbackRgba8(dstRgbaPtr); }
             if (this.lastFrameUsedSsrTaa && this.d3dSsrTaa != null) { return this.d3dSsrTaa.ReadbackRgba8(dstRgbaPtr); }
             if (this.lastFrameUsedSsao && this.d3dSsao != null) { return this.d3dSsao.ReadbackRgba8(dstRgbaPtr); }
@@ -794,12 +876,10 @@ public sealed class UniversalMasterRenderer3D {
             this.nativeArgbCap = bytes;
         }
         if (!this.ReadbackRgba8(this.nativeArgbBuf)) { return (nint)0; }
+        // 32-bit 整字 RGBA↔BGRA 通道交换（较逐字节 4 次内存访问提速 ~4×）
         for (long i = 0L; i < pixels; i = i + 1L) {
-            long o = i * 4L;
-            byte r = NativeMemory.Read<byte>(this.nativeArgbBuf + (nint)(o + 0L));
-            byte b = NativeMemory.Read<byte>(this.nativeArgbBuf + (nint)(o + 2L));
-            NativeMemory.Write<byte>(this.nativeArgbBuf + (nint)(o + 0L), b);
-            NativeMemory.Write<byte>(this.nativeArgbBuf + (nint)(o + 2L), r);
+            uint px = NativeMemory.At<uint>(this.nativeArgbBuf, i);
+            NativeMemory.At<uint>(this.nativeArgbBuf, i) = (px & 0xFF00FF00u) | ((px & 0x000000FFu) << 16) | ((px >> 16) & 0x000000FFu);
         }
         int ps = sizeof(nint);
         int hdrSz = ps == 8 ? 32 : 24;
@@ -852,6 +932,10 @@ public sealed class UniversalMasterRenderer3D {
         if (this.vkShadow != null) { this.vkShadow.Dispose(); this.vkShadow = null; }
         if (this.vkDev != null) { this.vkDev.Dispose(); this.vkDev = null; }
         if (this.d3dSwap != null) { this.d3dSwap.Dispose(); this.d3dSwap = null; }
+        if (this.d3dRayTracing != null) { this.d3dRayTracing.Dispose(); this.d3dRayTracing = null; }
+        if (this.d3dVolWboit != null) { this.d3dVolWboit.Dispose(); this.d3dVolWboit = null; }
+        if (this.d3dProfiler != null) { this.d3dProfiler.Dispose(); this.d3dProfiler = null; }
+        if (this.d3dRing != null) { this.d3dRing.Dispose(); this.d3dRing = null; }
         if (this.d3dPost != null) { this.d3dPost.Dispose(); this.d3dPost = null; }
         if (this.d3dSsrTaa != null) { this.d3dSsrTaa.Dispose(); this.d3dSsrTaa = null; }
         if (this.d3dSsao != null) { this.d3dSsao.Dispose(); this.d3dSsao = null; }

@@ -29,6 +29,7 @@ public sealed class D3D12Swapchain3D {
     private int width;
     private int height;
     private bool ready;
+    private nint barScratch; // 复用 64B Barrier 暂存区，消除每帧 Alloc/Free
 
     public D3D12Swapchain3D(D3D12Device3D device) {
         this.d3d = device;
@@ -89,6 +90,7 @@ public sealed class D3D12Swapchain3D {
         this.swapChain3 = sc3;
 
         if (!this.AcquireBackBuffers()) { this.Dispose(); return false; }
+        this.barScratch = NativeMemory.Alloc(64L);
         this.ready = true;
         return true;
 #else
@@ -135,17 +137,48 @@ public sealed class D3D12Swapchain3D {
         nint dstBb = this.backBuffers[(int)bbIdx];
         if (dstBb == (nint)0) { return false; }
 
-        nint bar = NativeMemory.Alloc(64);
+        nint bar = this.barScratch != (nint)0 ? this.barScratch : NativeMemory.Alloc(64);
         bool copyOk = this.d3d.ExecuteAndWaitInternal((nint cl) => {
-            WriteBarrier(bar + (nint)0, srcResource, srcCurrentState, StateCopySource);
-            WriteBarrier(bar + (nint)32, dstBb, StatePresent, StateCopyDest);
+            D3D12Helper.WriteTransition(bar + (nint)0, srcResource, srcCurrentState, StateCopySource);
+            D3D12Helper.WriteTransition(bar + (nint)32, dstBb, StatePresent, StateCopyDest);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bar); // ResourceBarrier
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 17), cl, dstBb, srcResource); // CopyResource
-            WriteBarrier(bar + (nint)0, srcResource, StateCopySource, srcCurrentState);
-            WriteBarrier(bar + (nint)32, dstBb, StateCopyDest, StatePresent);
+            D3D12Helper.WriteTransition(bar + (nint)0, srcResource, StateCopySource, srcCurrentState);
+            D3D12Helper.WriteTransition(bar + (nint)32, dstBb, StateCopyDest, StatePresent);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bar); // ResourceBarrier
         });
-        NativeMemory.Free(bar);
+        if (this.barScratch == (nint)0) { NativeMemory.Free(bar); }
+        if (!copyOk) { return false; }
+
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 8), this.swapChain3, vsync ? 1u : 0u, 0u);
+        return hr >= 0;
+#else
+        return false;
+#endif
+    }
+
+    // 三帧并行零拷贝非阻塞窗口直呈（经 D3D12FrameRing3D 异步提交 CopyResource，消除每帧 WaitIdle）。
+    public bool PresentFromResourcePipelined(D3D12FrameRing3D ring, nint srcResource, uint srcCurrentState, bool vsync) {
+#if WINDOWS
+        if (!this.ready || this.swapChain3 == (nint)0 || ring == null || !ring.IsReady || srcResource == (nint)0 || this.backBuffers == null) {
+            return false;
+        }
+        uint bbIdx = NativeMemory.Invoke<uint>(D3D12Com.VtblSlot(this.swapChain3, 36), this.swapChain3);
+        if ((int)bbIdx < 0 || (int)bbIdx >= this.backBuffers.Length) { return false; }
+        nint dstBb = this.backBuffers[(int)bbIdx];
+        if (dstBb == (nint)0) { return false; }
+
+        nint bar = this.barScratch != (nint)0 ? this.barScratch : NativeMemory.Alloc(64);
+        bool copyOk = ring.SubmitPipelined((int slot, nint cl) => {
+            D3D12Helper.WriteTransition(bar + (nint)0, srcResource, srcCurrentState, StateCopySource);
+            D3D12Helper.WriteTransition(bar + (nint)32, dstBb, StatePresent, StateCopyDest);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bar);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 17), cl, dstBb, srcResource);
+            D3D12Helper.WriteTransition(bar + (nint)0, srcResource, StateCopySource, srcCurrentState);
+            D3D12Helper.WriteTransition(bar + (nint)32, dstBb, StateCopyDest, StatePresent);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bar);
+        });
+        if (this.barScratch == (nint)0) { NativeMemory.Free(bar); }
         if (!copyOk) { return false; }
 
         int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 8), this.swapChain3, vsync ? 1u : 0u, 0u);
@@ -190,19 +223,11 @@ public sealed class D3D12Swapchain3D {
         this.backBuffers = null;
     }
 
-    private static void WriteBarrier(nint bar, nint res, uint before, uint after) {
-        NativeMemory.Fill(bar, 0, 32);
-        NativeMemory.Write<uint>(bar + (nint)0, 0u);
-        NativeMemory.Write<nint>(bar + (nint)8, res);
-        NativeMemory.Write<uint>(bar + (nint)16, 0xFFFFFFFFu);
-        NativeMemory.Write<uint>(bar + (nint)20, before);
-        NativeMemory.Write<uint>(bar + (nint)24, after);
-    }
-
     public void Dispose() {
         if (this.d3d != null && this.d3d.IsReady) {
             this.d3d.WaitIdle();
         }
+        if (this.barScratch != (nint)0) { NativeMemory.Free(this.barScratch); this.barScratch = (nint)0; }
         this.ReleaseBackBuffers();
         D3D12Com.Release(ref this.swapChain3);
         D3D12Com.Release(ref this.factory4);
