@@ -295,6 +295,82 @@ public static class Program {
             d3d.DestroyBuffer(dib); d3d.DestroyBuffer(dvb);
         }
         def.Dispose();
+
+        // 6) D3D12 3-Cascade CSM + 硬件计算 SSAO + 零拷贝 PostProcess 闭环
+        D3D12CsmPipeline3D csm = new D3D12CsmPipeline3D(d3d);
+        D3D12Ssao3D ssao = new D3D12Ssao3D(d3d);
+        D3D12PostProcess3D csmPost = new D3D12PostProcess3D(d3d);
+        if (csm.Initialize(320, 180, 512, 16) && ssao.Initialize(320, 180) && csmPost.Initialize(320, 180)) {
+            nint ccv; nint cci; AllocUnitCube(out ccv, out cci);
+            long cvb = d3d.CreateBuffer(24L * 48L, GpuBufferUsage3D.Upload);
+            long cib = d3d.CreateBuffer(36L * 4L, GpuBufferUsage3D.Upload);
+            d3d.UploadBuffer(cvb, ccv, 24L * 48L, 0L); d3d.UploadBuffer(cib, cci, 36L * 4L, 0L);
+            NativeMemory.Free(cci); NativeMemory.Free(ccv);
+
+            nint cInst = NativeMemory.Alloc(5 * 80);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 0,  0.0f,-0.25f,-40.0f, 40.0f,0.5f,100.0f, 0.86f,0.86f,0.86f,1.0f);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 1,  2.2f, 2.0f,  -6.0f,  1.6f,4.0f,  1.6f, 0.90f,0.30f,0.20f,1.0f);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 2,  2.6f, 2.5f, -22.0f,  2.2f,5.0f,  2.2f, 0.25f,0.85f,0.35f,1.0f);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 3,  3.2f, 3.5f, -52.0f,  3.2f,7.0f,  3.2f, 0.25f,0.45f,0.95f,1.0f);
+            D3D12InstancedShadowPipeline3D.WriteInstanceTransformColor(cInst, 4, -3.5f, 1.5f,  -8.0f,  4.0f,3.0f,  0.8f, 0.85f,0.85f,0.85f,1.0f);
+            csm.UploadInstances(cInst, 5); NativeMemory.Free(cInst);
+
+            D3D12CsmScene3D csc = new D3D12CsmScene3D();
+            csc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0.0f, 6.0f, 2.0f, 0.0f, 0.0f, -22.0f, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 100.0f, true);
+            csc.LightDirX = 0.65f; csc.LightDirY = 0.76f; csc.LightDirZ = 0.0f;
+            csc.ComputeCascadeSplitsAndMatrices(0.0f, 6.0f, 2.0f, 0.0f, -6.0f, -24.0f,
+                50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 100.0f, 0.65f, 512);
+
+            nint cOn = NativeMemory.Alloc(320 * 180 * 4);
+            nint cOff = NativeMemory.Alloc(320 * 180 * 4);
+            csc.EnableShadows = true;
+            Check(csm.RenderCsm(cvb, 24, cib, 36, 5, csc, 0.05f, 0.08f, 0.14f, true) && csm.ReadbackRgba8(cOn), "d3d12-csm-on");
+            csc.EnableShadows = false;
+            Check(csm.RenderCsm(cvb, 24, cib, 36, 5, csc, 0.05f, 0.08f, 0.14f, true) && csm.ReadbackRgba8(cOff), "d3d12-csm-off");
+            int dN = 0; int dM = 0; int dF = 0;
+            for (int x = 90; x < 230; x = x + 2) {
+                for (int y = 140; y < 175; y = y + 3) {
+                    int rA; int gA; int bA; ReadRgb(cOff, 320, x, y, out rA, out gA, out bA);
+                    int rB; int gB; int bB; ReadRgb(cOn,  320, x, y, out rB, out gB, out bB);
+                    int dd = (rA + gA + bA - rB - gB - bB) / 3; if (dd > dN) { dN = dd; }
+                }
+                for (int y = 85; y < 115; y = y + 3) {
+                    int rA; int gA; int bA; ReadRgb(cOff, 320, x, y, out rA, out gA, out bA);
+                    int rB; int gB; int bB; ReadRgb(cOn,  320, x, y, out rB, out gB, out bB);
+                    int dd = (rA + gA + bA - rB - gB - bB) / 3; if (dd > dM) { dM = dd; }
+                }
+                for (int y = 58; y < 82; y = y + 3) {
+                    int rA; int gA; int bA; ReadRgb(cOff, 320, x, y, out rA, out gA, out bA);
+                    int rB; int gB; int bB; ReadRgb(cOn,  320, x, y, out rB, out gB, out bB);
+                    int dd = (rA + gA + bA - rB - gB - bB) / 3; if (dd > dF) { dF = dd; }
+                }
+            }
+            Check(dN >= 40 && dM >= 40 && dF >= 40, "d3d12-csm-3cascades");
+
+            csc.EnableShadows = true;
+            csm.RenderCsm(cvb, 24, cib, 36, 5, csc, 0.05f, 0.08f, 0.14f, true);
+            csm.ReadbackRgba8(cOn);
+            D3D12SsaoConfig3D ssCfg = new D3D12SsaoConfig3D();
+            ssCfg.NearPlane = 0.2f; ssCfg.FarPlane = 100.0f; ssCfg.WorldRadius = 1.4f;
+            ssCfg.Intensity = 3.2f; ssCfg.MaxRange = 4.0f; ssCfg.Strength = 0.90f;
+            Check(ssao.ExecuteFromCsmPipeline(csm, ssCfg, true) && ssao.ReadbackRgba8(cOff), "d3d12-ssao-exec");
+            int crv = 0;
+            for (int y = 120; y < 155; y = y + 2) {
+                for (int x = 60; x < 130; x = x + 2) {
+                    int rA; int gA; int bA; ReadRgb(cOn,  320, x, y, out rA, out gA, out bA);
+                    int rB; int gB; int bB; ReadRgb(cOff, 320, x, y, out rB, out gB, out bB);
+                    int dk = (rA + gA + bA - rB - gB - bB) / 3; if (dk > crv) { crv = dk; }
+                }
+            }
+            Check(crv >= 18, "d3d12-ssao-crevice");
+            D3D12PostConfig3D cpCfg = new D3D12PostConfig3D();
+            Check(csmPost.ExecuteFromSsao(ssao, cpCfg, true) && csmPost.ReadbackRgba8(cOff), "d3d12-csm-ssao-post");
+
+            NativeMemory.Free(cOff); NativeMemory.Free(cOn);
+            d3d.DestroyBuffer(cib); d3d.DestroyBuffer(cvb);
+        }
+        csmPost.Dispose(); ssao.Dispose(); csm.Dispose();
         d3d.Dispose();
     }
 

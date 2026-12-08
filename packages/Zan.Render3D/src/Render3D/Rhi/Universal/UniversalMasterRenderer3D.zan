@@ -23,6 +23,10 @@ public sealed class UniversalPostConfig3D {
     public float VignetteStrength;
     public float FxaaStrength;
     public bool EnablePostProcess;
+    public bool EnableSsao;
+    public float SsaoStrength;
+    public float SsaoNearPlane;
+    public float SsaoFarPlane;
 
     public UniversalPostConfig3D() {
         this.BloomThreshold = 0.72f;
@@ -31,6 +35,10 @@ public sealed class UniversalPostConfig3D {
         this.VignetteStrength = 0.20f;
         this.FxaaStrength = 0.75f;
         this.EnablePostProcess = true;
+        this.EnableSsao = false;
+        this.SsaoStrength = 0.75f;
+        this.SsaoNearPlane = 0.2f;
+        this.SsaoFarPlane = 80.0f;
     }
 }
 
@@ -94,15 +102,18 @@ public sealed class UniversalMasterRenderer3D {
     private RenderDeviceTier3D activeTier;
     private bool postProcessReady;
     private bool deferredReady;
+    private bool ssaoReady;
 
     private VulkanDevice3D vkDev;
     private VulkanInstancedShadowPipeline3D vkShadow;
     private VulkanDeferredPipeline3D vkDeferred;
+    private VulkanSsao3D vkSsao;
     private VulkanPostProcess3D vkPost;
 
     private D3D12Device3D d3dDev;
     private D3D12InstancedShadowPipeline3D d3dShadow;
     private D3D12DeferredPipeline3D d3dDeferred;
+    private D3D12Ssao3D d3dSsao;
     private D3D12PostProcess3D d3dPost;
 
     private MetalDevice3D mtlDev;
@@ -119,6 +130,7 @@ public sealed class UniversalMasterRenderer3D {
     private int idxCount;
     private int instCount;
     private bool lastFrameUsedPost;
+    private bool lastFrameUsedSsao;
     private bool lastFrameUsedDeferred;
 
     // GuiRuntime.BlitPixels 兼容原生位图缓冲（{nint pixels(ARGB), int w, int h, int stride, ulong serial}）
@@ -144,6 +156,7 @@ public sealed class UniversalMasterRenderer3D {
     public RenderDeviceTier3D ActiveTier { get { return this.activeTier; } }
     public bool PostProcessReady { get { return this.postProcessReady; } }
     public bool DeferredReady { get { return this.deferredReady; } }
+    public bool SsaoReady { get { return this.ssaoReady; } }
 
     public static void WritePointLight(nint dstBase, int index,
                                        float px, float py, float pz, float radius,
@@ -187,16 +200,20 @@ public sealed class UniversalMasterRenderer3D {
             VulkanDeferredPipeline3D vdf = new VulkanDeferredPipeline3D(vd);
             bool defOk = vd.SupportsDeferredMrt && vdf.Initialize(targetWidth, targetHeight, this.maxInstances);
             if (!defOk) { vdf.Dispose(); vdf = null; }
+            VulkanSsao3D vssao = new VulkanSsao3D(vd);
+            bool ssaoOk = vd.SupportsStorageRgba8 && vssao.Initialize(targetWidth, targetHeight);
+            if (!ssaoOk) { vssao.Dispose(); vssao = null; }
             VulkanPostProcess3D vp = new VulkanPostProcess3D(vd);
             bool postOk = vd.SupportsStorageRgba8 && vp.Initialize(targetWidth, targetHeight);
             if (!postOk) { vp.Dispose(); vp = null; }
-            this.vkDev = vd; this.vkShadow = vs; this.vkDeferred = vdf; this.vkPost = vp;
+            this.vkDev = vd; this.vkShadow = vs; this.vkDeferred = vdf; this.vkSsao = vssao; this.vkPost = vp;
             this.activeBackend = GpuBackendKind3D.Vulkan;
             this.activeDeviceName = vd.Capabilities.RendererName;
             this.activeVendorName = vd.Capabilities.VendorName;
             this.activeTier = tier;
             this.shadowMapSize = vs.ShadowMapSize;
             this.deferredReady = defOk;
+            this.ssaoReady = ssaoOk;
             this.postProcessReady = postOk;
             this.ready = true;
             return true;
@@ -216,16 +233,20 @@ public sealed class UniversalMasterRenderer3D {
             D3D12DeferredPipeline3D ddf = new D3D12DeferredPipeline3D(dd);
             bool defOk = ddf.Initialize(targetWidth, targetHeight, this.maxInstances);
             if (!defOk) { ddf.Dispose(); ddf = null; }
+            D3D12Ssao3D dssao = new D3D12Ssao3D(dd);
+            bool ssaoOk = dssao.Initialize(targetWidth, targetHeight);
+            if (!ssaoOk) { dssao.Dispose(); dssao = null; }
             D3D12PostProcess3D dp = new D3D12PostProcess3D(dd);
             bool postOk = dp.Initialize(targetWidth, targetHeight);
             if (!postOk) { dp.Dispose(); dp = null; }
-            this.d3dDev = dd; this.d3dShadow = ds; this.d3dDeferred = ddf; this.d3dPost = dp;
+            this.d3dDev = dd; this.d3dShadow = ds; this.d3dDeferred = ddf; this.d3dSsao = dssao; this.d3dPost = dp;
             this.activeBackend = GpuBackendKind3D.Direct3D12;
             this.activeDeviceName = dd.Capabilities.RendererName;
             this.activeVendorName = dd.Capabilities.VendorName;
             this.activeTier = tier;
             this.shadowMapSize = ds.ShadowMapSize;
             this.deferredReady = defOk;
+            this.ssaoReady = ssaoOk;
             this.postProcessReady = postOk;
             this.ready = true;
             return true;
@@ -342,11 +363,13 @@ public sealed class UniversalMasterRenderer3D {
         return true;
     }
 
-    // 延迟多光源模式：3-MRT G-Buffer + 16×16 共享内存分块 1,024 动态点光源 + 程序天空 IBL + 可选 4-Pass Compute 后处理。
+    // 延迟多光源模式：3-MRT G-Buffer + 16×16 共享内存分块 1,024 动态点光源 + 程序天空 IBL + 可选 SSAO / 4-Pass Compute 后处理。
     public bool RenderDeferredFrame(UniversalDeferredScene3D s, UniversalPostConfig3D postCfg, bool copyToReadback) {
         if (!this.ready || s == null || this.idxCount <= 0 || this.instCount <= 0) { return false; }
+        bool wantSsao = postCfg != null && postCfg.EnableSsao && this.ssaoReady;
         bool wantPost = postCfg != null && postCfg.EnablePostProcess && this.postProcessReady;
         this.lastFrameUsedPost = false;
+        this.lastFrameUsedSsao = false;
         this.lastFrameUsedDeferred = false;
 
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDeferred != null) {
@@ -357,16 +380,25 @@ public sealed class UniversalMasterRenderer3D {
             vs.Roughness = s.Roughness; vs.Metallic = s.Metallic; vs.Ambient = s.Ambient;
             vs.IblStrength = s.IblStrength; vs.Exposure = s.Exposure; vs.PointLightCount = s.PointLightCount;
             if (!this.vkDeferred.RenderDeferredFrame(this.gpuVb, this.gpuIb, this.idxCount, this.instCount,
-                                                     vs, copyToReadback && !wantPost, false)) {
+                                                     vs, copyToReadback && !wantSsao && !wantPost, false)) {
                 return false;
             }
             this.lastFrameUsedDeferred = true;
+            if (wantSsao && this.vkSsao != null) {
+                VulkanSsaoConfig3D sc = new VulkanSsaoConfig3D();
+                sc.NearPlane = s.ZNear; sc.FarPlane = s.ZFar; sc.Strength = postCfg.SsaoStrength;
+                if (!this.vkDeferred.ExecuteSsao(this.vkSsao, sc, copyToReadback && !wantPost, false)) { return false; }
+                this.lastFrameUsedSsao = true;
+            }
             if (wantPost && this.vkPost != null) {
                 VulkanPostConfig3D vc = new VulkanPostConfig3D();
                 vc.BloomThreshold = postCfg.BloomThreshold; vc.BloomIntensity = postCfg.BloomIntensity;
                 vc.Exposure = postCfg.Exposure; vc.VignetteStrength = postCfg.VignetteStrength;
                 vc.FxaaStrength = postCfg.FxaaStrength;
-                if (!this.vkDeferred.ExecutePostProcess(this.vkPost, vc, copyToReadback, false)) { return false; }
+                bool pOk = this.lastFrameUsedSsao && this.vkSsao != null
+                    ? this.vkSsao.ExecutePostProcess(this.vkPost, vc, copyToReadback, false)
+                    : this.vkDeferred.ExecutePostProcess(this.vkPost, vc, copyToReadback, false);
+                if (!pOk) { return false; }
                 this.lastFrameUsedPost = true;
             }
             return true;
@@ -382,16 +414,25 @@ public sealed class UniversalMasterRenderer3D {
             ds.IblStrength = s.IblStrength; ds.Exposure = s.Exposure; ds.PointLightCount = s.PointLightCount;
             ds.FlipYForVulkanViewProj = true;
             if (!this.d3dDeferred.RenderDeferred(this.gpuVb, this.vertCount, this.gpuIb, this.idxCount,
-                                                 this.instCount, ds, copyToReadback && !wantPost)) {
+                                                 this.instCount, ds, copyToReadback && !wantSsao && !wantPost)) {
                 return false;
             }
             this.lastFrameUsedDeferred = true;
+            if (wantSsao && this.d3dSsao != null) {
+                D3D12SsaoConfig3D sc = new D3D12SsaoConfig3D();
+                sc.NearPlane = s.ZNear; sc.FarPlane = s.ZFar; sc.Strength = postCfg.SsaoStrength;
+                if (!this.d3dSsao.ExecuteFromDeferredPipeline(this.d3dDeferred, sc, copyToReadback && !wantPost)) { return false; }
+                this.lastFrameUsedSsao = true;
+            }
             if (wantPost && this.d3dPost != null) {
                 D3D12PostConfig3D dc = new D3D12PostConfig3D();
                 dc.BloomThreshold = postCfg.BloomThreshold; dc.BloomIntensity = postCfg.BloomIntensity;
                 dc.Exposure = postCfg.Exposure; dc.VignetteStrength = postCfg.VignetteStrength;
                 dc.FxaaStrength = postCfg.FxaaStrength;
-                if (!this.d3dPost.ExecuteFromDeferredPipeline(this.d3dDeferred, dc, copyToReadback)) { return false; }
+                bool pOk = this.lastFrameUsedSsao && this.d3dSsao != null
+                    ? this.d3dPost.ExecuteFromSsao(this.d3dSsao, dc, copyToReadback)
+                    : this.d3dPost.ExecuteFromDeferredPipeline(this.d3dDeferred, dc, copyToReadback);
+                if (!pOk) { return false; }
                 this.lastFrameUsedPost = true;
             }
             return true;
@@ -410,12 +451,14 @@ public sealed class UniversalMasterRenderer3D {
         return this.RenderFrame(fb, postCfg, 0.08f, 0.11f, 0.16f, copyToReadback);
     }
 
-    // 执行前向阴影全流程帧（阴影 + 硬件实例化 PBR + 可选 4-Pass Compute Bloom/FXAA/ACES 后处理）。
+    // 执行前向阴影全流程帧（阴影 + 硬件实例化 PBR + 可选 SSAO + 可选 4-Pass Compute Bloom/FXAA/ACES 后处理）。
     public bool RenderFrame(UniversalShadowScene3D s, UniversalPostConfig3D postCfg,
                             float clearR, float clearG, float clearB, bool copyToReadback) {
         if (!this.ready || s == null || this.idxCount <= 0 || this.instCount <= 0) { return false; }
+        bool wantSsao = postCfg != null && postCfg.EnableSsao && this.ssaoReady;
         bool wantPost = postCfg != null && postCfg.EnablePostProcess && this.postProcessReady;
         this.lastFrameUsedPost = false;
+        this.lastFrameUsedSsao = false;
         this.lastFrameUsedDeferred = false;
 
         if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkShadow != null) {
@@ -427,15 +470,24 @@ public sealed class UniversalMasterRenderer3D {
             fl.Roughness = s.Roughness; fl.Metallic = s.Metallic; fl.Ambient = s.Ambient;
             fl.EnableShadows = true; fl.ShadowBias = s.ShadowBias; fl.ShadowStrength = s.ShadowStrength;
             if (!this.vkShadow.RenderInstancedFrame(this.gpuVb, this.gpuIb, this.idxCount, this.instCount,
-                                                    fl, clearR, clearG, clearB, copyToReadback && !wantPost, false)) {
+                                                    fl, clearR, clearG, clearB, copyToReadback && !wantSsao && !wantPost, false)) {
                 return false;
+            }
+            if (wantSsao && this.vkSsao != null) {
+                VulkanSsaoConfig3D sc = new VulkanSsaoConfig3D();
+                sc.NearPlane = postCfg.SsaoNearPlane; sc.FarPlane = postCfg.SsaoFarPlane; sc.Strength = postCfg.SsaoStrength;
+                if (!this.vkSsao.ExecuteOnInstancedPipeline(this.vkShadow, sc, copyToReadback && !wantPost, false)) { return false; }
+                this.lastFrameUsedSsao = true;
             }
             if (wantPost && this.vkPost != null) {
                 VulkanPostConfig3D vc = new VulkanPostConfig3D();
                 vc.BloomThreshold = postCfg.BloomThreshold; vc.BloomIntensity = postCfg.BloomIntensity;
                 vc.Exposure = postCfg.Exposure; vc.VignetteStrength = postCfg.VignetteStrength;
                 vc.FxaaStrength = postCfg.FxaaStrength;
-                if (!this.vkPost.ExecuteOnInstancedPipeline(this.vkShadow, vc, copyToReadback, false)) { return false; }
+                bool pOk = this.lastFrameUsedSsao && this.vkSsao != null
+                    ? this.vkSsao.ExecutePostProcess(this.vkPost, vc, copyToReadback, false)
+                    : this.vkPost.ExecuteOnInstancedPipeline(this.vkShadow, vc, copyToReadback, false);
+                if (!pOk) { return false; }
                 this.lastFrameUsedPost = true;
             }
             return true;
@@ -451,15 +503,24 @@ public sealed class UniversalMasterRenderer3D {
             ds.ShadowBias = s.ShadowBias; ds.ShadowStrength = s.ShadowStrength;
             ds.Exposure = s.Exposure; ds.FlipYForVulkanViewProj = s.FlipYForVulkanViewProj;
             if (!this.d3dShadow.RenderInstanced(this.gpuVb, this.vertCount, this.gpuIb, this.idxCount,
-                                                this.instCount, ds, clearR, clearG, clearB, copyToReadback && !wantPost)) {
+                                                this.instCount, ds, clearR, clearG, clearB, copyToReadback && !wantSsao && !wantPost)) {
                 return false;
+            }
+            if (wantSsao && this.d3dSsao != null) {
+                D3D12SsaoConfig3D sc = new D3D12SsaoConfig3D();
+                sc.NearPlane = postCfg.SsaoNearPlane; sc.FarPlane = postCfg.SsaoFarPlane; sc.Strength = postCfg.SsaoStrength;
+                if (!this.d3dSsao.ExecuteFromInstancedShadowPipeline(this.d3dShadow, sc, copyToReadback && !wantPost)) { return false; }
+                this.lastFrameUsedSsao = true;
             }
             if (wantPost && this.d3dPost != null) {
                 D3D12PostConfig3D dc = new D3D12PostConfig3D();
                 dc.BloomThreshold = postCfg.BloomThreshold; dc.BloomIntensity = postCfg.BloomIntensity;
                 dc.Exposure = postCfg.Exposure; dc.VignetteStrength = postCfg.VignetteStrength;
                 dc.FxaaStrength = postCfg.FxaaStrength;
-                if (!this.d3dPost.ExecuteFromInstancedShadowPipeline(this.d3dShadow, dc, copyToReadback)) { return false; }
+                bool pOk = this.lastFrameUsedSsao && this.d3dSsao != null
+                    ? this.d3dPost.ExecuteFromSsao(this.d3dSsao, dc, copyToReadback)
+                    : this.d3dPost.ExecuteFromInstancedShadowPipeline(this.d3dShadow, dc, copyToReadback);
+                if (!pOk) { return false; }
                 this.lastFrameUsedPost = true;
             }
             return true;
@@ -514,11 +575,13 @@ public sealed class UniversalMasterRenderer3D {
         if (!this.ready || dstRgbaPtr == (nint)0) { return false; }
         if (this.activeBackend == GpuBackendKind3D.Vulkan) {
             if (this.lastFrameUsedPost && this.vkPost != null) { return this.vkPost.ReadbackRgba8(dstRgbaPtr); }
+            if (this.lastFrameUsedSsao && this.vkSsao != null) { return this.vkSsao.ReadbackRgba8(dstRgbaPtr); }
             if (this.lastFrameUsedDeferred && this.vkDeferred != null) { return this.vkDeferred.ReadbackRgba8(dstRgbaPtr); }
             if (this.vkShadow != null) { return this.vkShadow.ReadbackRgba8(dstRgbaPtr); }
         }
         if (this.activeBackend == GpuBackendKind3D.Direct3D12) {
             if (this.lastFrameUsedPost && this.d3dPost != null) { return this.d3dPost.ReadbackRgba8(dstRgbaPtr); }
+            if (this.lastFrameUsedSsao && this.d3dSsao != null) { return this.d3dSsao.ReadbackRgba8(dstRgbaPtr); }
             if (this.lastFrameUsedDeferred && this.d3dDeferred != null) { return this.d3dDeferred.ReadbackRgba8(dstRgbaPtr); }
             if (this.d3dShadow != null) { return this.d3dShadow.ReadbackRgba8(dstRgbaPtr); }
         }
@@ -608,10 +671,12 @@ public sealed class UniversalMasterRenderer3D {
         if (this.nativeBitmapHdr != (nint)0) { NativeMemory.Free(this.nativeBitmapHdr); this.nativeBitmapHdr = (nint)0; }
         if (this.nativeArgbBuf != (nint)0) { NativeMemory.Free(this.nativeArgbBuf); this.nativeArgbBuf = (nint)0; this.nativeArgbCap = 0L; }
         if (this.vkPost != null) { this.vkPost.Dispose(); this.vkPost = null; }
+        if (this.vkSsao != null) { this.vkSsao.Dispose(); this.vkSsao = null; }
         if (this.vkDeferred != null) { this.vkDeferred.Dispose(); this.vkDeferred = null; }
         if (this.vkShadow != null) { this.vkShadow.Dispose(); this.vkShadow = null; }
         if (this.vkDev != null) { this.vkDev.Dispose(); this.vkDev = null; }
         if (this.d3dPost != null) { this.d3dPost.Dispose(); this.d3dPost = null; }
+        if (this.d3dSsao != null) { this.d3dSsao.Dispose(); this.d3dSsao = null; }
         if (this.d3dDeferred != null) { this.d3dDeferred.Dispose(); this.d3dDeferred = null; }
         if (this.d3dShadow != null) { this.d3dShadow.Dispose(); this.d3dShadow = null; }
         if (this.d3dDev != null) { this.d3dDev.Dispose(); this.d3dDev = null; }
@@ -620,6 +685,7 @@ public sealed class UniversalMasterRenderer3D {
         if (this.softRaster != null) { this.softRaster.Dispose(); this.softRaster = null; }
         this.vertCount = 0; this.idxCount = 0; this.instCount = 0;
         this.deferredReady = false;
+        this.ssaoReady = false;
         this.postProcessReady = false;
         this.ready = false;
     }
