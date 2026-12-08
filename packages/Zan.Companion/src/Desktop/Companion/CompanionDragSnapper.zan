@@ -1,0 +1,171 @@
+using System.Windows;
+namespace Desktop.Companion;
+
+// 桌面陪伴窗口拖拽、惯性抛掷、边界防丢失回弹与任务栏/屏幕边缘磁吸物理控制器：
+// - 抓取移动不跳帧并平滑估算抛掷初速度（带最大速度限幅防止鼠标毛刺甩飞）；
+// - 松手后按指数空气阻尼与可选重力滑行；
+// - 撞击 WorkAreaRect 四边按恢复系数回弹并强制钳位在可见工作区内；
+// - 减速至阈值以下且贴近任务栏底边或屏幕左右顶边时自动磁吸停靠。
+public class CompanionDragSnapper {
+    public float X;
+    public float Y;
+    public float VelX;
+    public float VelY;
+    public int Width;
+    public int Height;
+
+    public bool IsDragging;
+    public int SnappedEdge;
+    public float SnapMarginPx;
+    public float SnapSpeedThreshold;
+    public float Friction;
+    public float Restitution;
+    public float GravityY;
+    public float MaxThrowSpeed;
+
+    private float grabOffsetX;
+    private float grabOffsetY;
+    private long lastDragMs;
+
+    public CompanionDragSnapper(float startX, float startY, int width, int height) {
+        this.X = startX;
+        this.Y = startY;
+        this.VelX = 0.0f;
+        this.VelY = 0.0f;
+        this.Width = width > 1 ? width : 128;
+        this.Height = height > 1 ? height : 128;
+        this.IsDragging = false;
+        this.SnappedEdge = SnapEdge.None;
+        this.SnapMarginPx = 24.0f;
+        this.SnapSpeedThreshold = 45.0f;
+        this.Friction = 4.5f;
+        this.Restitution = 0.45f;
+        this.GravityY = 0.0f;
+        this.MaxThrowSpeed = 2400.0f;
+        this.grabOffsetX = 0.0f;
+        this.grabOffsetY = 0.0f;
+        this.lastDragMs = 0;
+    }
+
+    public int IntX { get { return (int)Math.Round((double)this.X); } }
+    public int IntY { get { return (int)Math.Round((double)this.Y); } }
+
+    public void BeginDrag(float cursorX, float cursorY, long nowMs) {
+        this.IsDragging = true;
+        this.SnappedEdge = SnapEdge.None;
+        this.grabOffsetX = cursorX - this.X;
+        this.grabOffsetY = cursorY - this.Y;
+        this.VelX = 0.0f;
+        this.VelY = 0.0f;
+        this.lastDragMs = nowMs;
+    }
+
+    public void DragTo(float cursorX, float cursorY, long nowMs) {
+        if (!this.IsDragging) { return; }
+        float nextX = cursorX - this.grabOffsetX;
+        float nextY = cursorY - this.grabOffsetY;
+        long dtMs = nowMs - this.lastDragMs;
+        if (dtMs > 0) {
+            float dt = (float)dtMs / 1000.0f;
+            float instVx = (nextX - this.X) / dt;
+            float instVy = (nextY - this.Y) / dt;
+            // 指数平滑过滤鼠标采样抖动，保留真实抛掷手感
+            this.VelX = this.VelX * 0.35f + instVx * 0.65f;
+            this.VelY = this.VelY * 0.35f + instVy * 0.65f;
+            float speed = (float)Math.Sqrt((double)(this.VelX * this.VelX + this.VelY * this.VelY));
+            if (speed > this.MaxThrowSpeed && speed > 1e-4f) {
+                float s = this.MaxThrowSpeed / speed;
+                this.VelX = this.VelX * s;
+                this.VelY = this.VelY * s;
+            }
+            this.lastDragMs = nowMs;
+        }
+        this.X = nextX;
+        this.Y = nextY;
+    }
+
+    public void EndDrag() {
+        this.IsDragging = false;
+    }
+
+    public void Step(float dtSec, WorkAreaRect workArea) {
+        if (workArea == null || dtSec <= 0.0f) { return; }
+        if (dtSec > 0.1f) { dtSec = 0.1f; }
+
+        float minX = (float)workArea.Left;
+        float maxX = (float)(workArea.Right - this.Width);
+        if (maxX < minX) { maxX = minX; }
+        float minY = (float)workArea.Top;
+        float maxY = (float)(workArea.Bottom - this.Height);
+        if (maxY < minY) { maxY = minY; }
+
+        if (this.IsDragging) {
+            if (this.X < minX) { this.X = minX; }
+            if (this.X > maxX) { this.X = maxX; }
+            if (this.Y < minY) { this.Y = minY; }
+            if (this.Y > maxY) { this.Y = maxY; }
+            return;
+        }
+
+        // 重力与位置积分
+        this.VelY = this.VelY + this.GravityY * dtSec;
+        this.X = this.X + this.VelX * dtSec;
+        this.Y = this.Y + this.VelY * dtSec;
+
+        // 指数阻尼减速
+        float damp = (float)Math.Exp((double)(0.0f - this.Friction * dtSec));
+        this.VelX = this.VelX * damp;
+        if (this.GravityY == 0.0f) {
+            this.VelY = this.VelY * damp;
+        }
+
+        // 工作区边界碰撞弹性回弹与硬钳位（杜绝甩出可见屏幕）
+        if (this.X < minX) {
+            this.X = minX;
+            if (this.VelX < 0.0f) { this.VelX = (0.0f - this.VelX) * this.Restitution; }
+        } else if (this.X > maxX) {
+            this.X = maxX;
+            if (this.VelX > 0.0f) { this.VelX = (0.0f - this.VelX) * this.Restitution; }
+        }
+        if (this.Y < minY) {
+            this.Y = minY;
+            if (this.VelY < 0.0f) { this.VelY = (0.0f - this.VelY) * this.Restitution; }
+        } else if (this.Y > maxY) {
+            this.Y = maxY;
+            if (this.VelY > 0.0f) { this.VelY = (0.0f - this.VelY) * this.Restitution; }
+        }
+
+        float speed = (float)Math.Sqrt((double)(this.VelX * this.VelX + this.VelY * this.VelY));
+        if (speed <= this.SnapSpeedThreshold) {
+            this.SnappedEdge = SnapEdge.None;
+            float dBottom = maxY - this.Y;
+            float dLeft = this.X - minX;
+            float dRight = maxX - this.X;
+            float dTop = this.Y - minY;
+            // 优先磁吸任务栏底边，其次左右屏幕边，最后顶边
+            if (dBottom <= this.SnapMarginPx) {
+                this.Y = maxY;
+                this.VelY = 0.0f;
+                this.SnappedEdge = SnapEdge.Bottom;
+            } else if (dLeft <= this.SnapMarginPx) {
+                this.X = minX;
+                this.VelX = 0.0f;
+                this.SnappedEdge = SnapEdge.Left;
+            } else if (dRight <= this.SnapMarginPx) {
+                this.X = maxX;
+                this.VelX = 0.0f;
+                this.SnappedEdge = SnapEdge.Right;
+            } else if (dTop <= this.SnapMarginPx) {
+                this.Y = minY;
+                this.VelY = 0.0f;
+                this.SnappedEdge = SnapEdge.Top;
+            }
+            if (speed < 2.0f) {
+                this.VelX = 0.0f;
+                if (this.GravityY == 0.0f || this.Y >= maxY - 0.5f) {
+                    this.VelY = 0.0f;
+                }
+            }
+        }
+    }
+}
