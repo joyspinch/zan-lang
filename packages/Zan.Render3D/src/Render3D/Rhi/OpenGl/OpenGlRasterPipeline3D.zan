@@ -1,0 +1,491 @@
+// OpenGlRasterPipeline3D.zan: 纯 Zan 零 C 胶水原生 OpenGL 3.3 Core / GLSL 330 PBR 离屏 FBO 与多物体合批管线。
+//
+// 1:1 对齐 VulkanRasterPipeline3D / D3D12RasterPipeline3D / MetalRasterPipeline3D：
+//   - 统一 48B 顶点布局（pos3f + nrm3f + uv2f + col4f）+ UInt32 索引；
+//   - 支持 2D RGBA8 纹理采样、多物体同帧合批绘制（RenderFrame）、Cook-Torrance GGX PBR + ACES Filmic；
+//   - 内置 Vulkan/D3D12 [0,1] 深度与 +Y 坐标系自动对齐（cp.z = cp.z * 2 - cp.w），像素回读坐标 100% 一致；
+//   - 支持 glBlitFramebuffer + SwapBuffers 零 CPU 拷贝直出绑定窗口。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace Render3D.Rhi.OpenGl;
+
+public sealed class OpenGlLighting3D {
+    public float[] ViewProjColMajor;
+    public float[] ModelColMajor;
+    public float LightDirX; public float LightDirY; public float LightDirZ;
+    public float CamPosX;   public float CamPosY;   public float CamPosZ;
+    public float LightR;    public float LightG;    public float LightB;
+    public float Ambient;
+    public float Roughness;
+    public float Metallic;
+    public float Exposure;
+    public float AlbedoR;   public float AlbedoG;   public float AlbedoB;
+    public bool FlipYForVulkanViewProj;
+
+    public OpenGlLighting3D() {
+        this.ViewProjColMajor = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.ModelColMajor    = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.LightDirX = 0.35f; this.LightDirY = 0.80f; this.LightDirZ = 0.45f;
+        this.CamPosX = 0.0f; this.CamPosY = 0.0f; this.CamPosZ = 5.0f;
+        this.LightR = 1.25f; this.LightG = 1.25f; this.LightB = 1.20f;
+        this.Ambient = 0.22f; this.Roughness = 0.42f; this.Metallic = 0.08f;
+        this.Exposure = 1.0f;
+        this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+        this.FlipYForVulkanViewProj = true;
+    }
+}
+
+public sealed class OpenGlDrawItem3D {
+    public long MeshHandle;
+    public long TextureHandle;
+    public float[] ModelColMajor;
+    public float AlbedoR; public float AlbedoG; public float AlbedoB;
+
+    public OpenGlDrawItem3D() {
+        this.AlbedoR = 1.0f; this.AlbedoG = 1.0f; this.AlbedoB = 1.0f;
+    }
+}
+
+internal sealed class OpenGlMeshEntry {
+    public uint Vao;
+    public uint Vbo;
+    public uint Ebo;
+    public int IndexCount;
+}
+
+public sealed class OpenGlRasterPipeline3D {
+    public const int VertexStrideBytes = 48;
+
+    private const uint GlColorBufferBit = 0x4000u;
+    private const uint GlDepthBufferBit = 0x0100u;
+    private const uint GlDepthTest = 0x0B71u;
+    private const uint GlLequal = 0x0203u;
+    private const uint GlTriangles = 0x0004u;
+    private const uint GlUnsignedInt = 0x1405u;
+    private const uint GlFloat = 0x1406u;
+    private const uint GlUnsignedByte = 0x1401u;
+    private const uint GlArrayBuffer = 0x8892u;
+    private const uint GlElementArrayBuffer = 0x8893u;
+    private const uint GlStaticDraw = 0x88E4u;
+    private const uint GlVertexShader = 0x8B31u;
+    private const uint GlFragmentShader = 0x8B30u;
+    private const uint GlCompileStatus = 0x8B81u;
+    private const uint GlLinkStatus = 0x8B82u;
+    private const uint GlTexture2D = 0x0DE1u;
+    private const uint GlTexture0 = 0x84C0u;
+    private const uint GlRgba = 0x1908u;
+    private const uint GlRgba8 = 0x8058u;
+    private const uint GlTexMinFilter = 0x2801u;
+    private const uint GlTexMagFilter = 0x2800u;
+    private const uint GlTexWrapS = 0x2802u;
+    private const uint GlTexWrapT = 0x2803u;
+    private const int GlLinear = 0x2601;
+    private const int GlClampToEdge = 0x812F;
+    private const uint GlFramebuffer = 0x8D40u;
+    private const uint GlReadFramebuffer = 0x8CA8u;
+    private const uint GlDrawFramebuffer = 0x8CA9u;
+    private const uint GlRenderbuffer = 0x8D41u;
+    private const uint GlColorAttachment0 = 0x8CE0u;
+    private const uint GlDepthAttachment = 0x8D00u;
+    private const uint GlDepthComponent24 = 0x81A6u;
+    private const uint GlFramebufferComplete = 0x8CD5u;
+    private const uint GlPackAlignment = 0x0D05u;
+    private const uint GlUnpackAlignment = 0x0CF5u;
+
+    private OpenGlDevice3D gl;
+    private int width;
+    private int height;
+    private bool ready;
+
+    private uint program;
+    private uint fbo;
+    private uint colorTex;
+    private uint depthRbo;
+    private uint defaultWhiteTex;
+
+    private int locVp;
+    private int locModel;
+    private int locLightDir;
+    private int locCamPos;
+    private int locLightColAmb;
+    private int locPbrExpFlip;
+    private int locAlbedo;
+    private int locTex;
+
+    private long nextHandle;
+    private Dictionary<long, OpenGlMeshEntry> meshes;
+    private Dictionary<long, uint> textures;
+
+    public OpenGlRasterPipeline3D(OpenGlDevice3D device) {
+        this.gl = device;
+        this.nextHandle = 1L;
+        this.meshes = new Dictionary<long, OpenGlMeshEntry>();
+        this.textures = new Dictionary<long, uint>();
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+
+    public static string BuildPbrGlsl330Vertex() {
+        return "#version 330 core\n"
+             + "layout(location=0) in vec3 aPos;\n"
+             + "layout(location=1) in vec3 aNrm;\n"
+             + "layout(location=2) in vec2 aUv;\n"
+             + "layout(location=3) in vec4 aCol;\n"
+             + "uniform mat4 uViewProj;\n"
+             + "uniform mat4 uModel;\n"
+             + "uniform vec4 uPbrExpFlip;\n"
+             + "out vec3 vWPos;\n"
+             + "out vec3 vWNrm;\n"
+             + "out vec2 vUv;\n"
+             + "out vec4 vCol;\n"
+             + "void main() {\n"
+             + "  vec4 wp = uModel * vec4(aPos, 1.0);\n"
+             + "  vec4 cp = uViewProj * wp;\n"
+             + "  if (uPbrExpFlip.w > 0.5) { cp.y = -cp.y; }\n"
+             + "  cp.z = cp.z * 2.0 - cp.w;\n"
+             + "  gl_Position = cp;\n"
+             + "  vWPos = wp.xyz;\n"
+             + "  vWNrm = mat3(uModel) * aNrm;\n"
+             + "  vUv = aUv;\n"
+             + "  vCol = aCol;\n"
+             + "}\n";
+    }
+
+    public static string BuildPbrGlsl330Fragment() {
+        return "#version 330 core\n"
+             + "in vec3 vWPos;\n"
+             + "in vec3 vWNrm;\n"
+             + "in vec2 vUv;\n"
+             + "in vec4 vCol;\n"
+             + "uniform vec3 uLightDir;\n"
+             + "uniform vec3 uCamPos;\n"
+             + "uniform vec4 uLightColAmb;\n"
+             + "uniform vec4 uPbrExpFlip;\n"
+             + "uniform vec4 uAlbedo;\n"
+             + "uniform sampler2D uAlbedoTex;\n"
+             + "out vec4 FragColor;\n"
+             + "void main() {\n"
+             + "  vec3 N = normalize(vWNrm);\n"
+             + "  vec3 L = normalize(uLightDir);\n"
+             + "  vec3 V = normalize(uCamPos - vWPos);\n"
+             + "  vec3 H = normalize(L + V);\n"
+             + "  float ndl = max(dot(N, L), 0.0);\n"
+             + "  float ndh = max(dot(N, H), 0.0);\n"
+             + "  float ndv = max(dot(N, V), 0.001);\n"
+             + "  float vdh = max(dot(V, H), 0.0);\n"
+             + "  float rough = clamp(uPbrExpFlip.x, 0.04, 1.0);\n"
+             + "  float metal = clamp(uPbrExpFlip.y, 0.0, 1.0);\n"
+             + "  float a = rough * rough; float a2 = a * a;\n"
+             + "  float dT = ndh * ndh * (a2 - 1.0) + 1.0;\n"
+             + "  float ndf = a2 / max(3.14159265 * dT * dT, 1e-7);\n"
+             + "  float r1 = rough + 1.0; float k = (r1 * r1) * 0.125;\n"
+             + "  float gv = ndv / (ndv * (1.0 - k) + k);\n"
+             + "  float gl = ndl / (ndl * (1.0 - k) + k);\n"
+             + "  float specSc = (ndf * gv * gl) / max(4.0 * ndv * ndl, 0.001);\n"
+             + "  vec4 texC = texture(uAlbedoTex, vUv);\n"
+             + "  vec3 baseCol = vCol.rgb * uAlbedo.rgb * texC.rgb;\n"
+             + "  vec3 f0 = mix(vec3(0.04), baseCol, metal);\n"
+             + "  float omv = 1.0 - vdh; float omv2 = omv * omv;\n"
+             + "  vec3 F = f0 + (1.0 - f0) * (omv2 * omv2 * omv);\n"
+             + "  vec3 kD = (1.0 - F) * (1.0 - metal);\n"
+             + "  vec3 direct = (kD * baseCol + F * specSc) * uLightColAmb.rgb * ndl;\n"
+             + "  vec3 hdr = (direct + baseCol * uLightColAmb.w) * max(uPbrExpFlip.z, 0.001);\n"
+             + "  vec3 ldr = clamp((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14), 0.0, 1.0);\n"
+             + "  FragColor = vec4(ldr, vCol.a * texC.a);\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int targetWidth, int targetHeight) {
+        if (this.gl == null || !this.gl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        if (!this.gl.MakeCurrent()) { return false; }
+        this.DestroyTargetsOnly();
+        this.width = targetWidth;
+        this.height = targetHeight;
+
+        if (this.program == 0u && !this.CreateShaderProgram()) { return false; }
+        if (this.defaultWhiteTex == 0u) {
+            nint wp = NativeMemory.Alloc(4);
+            NativeMemory.Write<uint>(wp, 0xFFFFFFFFu);
+            this.defaultWhiteTex = this.CreateGlTex2D(1, 1, wp);
+            NativeMemory.Free(wp);
+            if (this.defaultWhiteTex == 0u) { return false; }
+        }
+        if (!this.CreateFboTargets()) { this.DestroyTargetsOnly(); return false; }
+        this.ready = true;
+        return true;
+    }
+
+    public long CreateMesh(nint verts48B, int vertexCount, nint indicesU32, int indexCount) {
+        if (!this.ready || verts48B == (nint)0 || indicesU32 == (nint)0 || vertexCount <= 0 || indexCount <= 0) { return 0L; }
+        if (!this.gl.MakeCurrent()) { return 0L; }
+        uint vao = 0u; uint vbo = 0u; uint ebo = 0u;
+        NativeMemory.InvokeVoid(this.gl.FnGenVertexArrays, 1, ref vao);
+        NativeMemory.InvokeVoid(this.gl.FnGenBuffers, 1, ref vbo);
+        NativeMemory.InvokeVoid(this.gl.FnGenBuffers, 1, ref ebo);
+        if (vao == 0u || vbo == 0u || ebo == 0u) { return 0L; }
+
+        NativeMemory.InvokeVoid(this.gl.FnBindVertexArray, vao);
+        NativeMemory.InvokeVoid(this.gl.FnBindBuffer, GlArrayBuffer, vbo);
+        NativeMemory.InvokeVoid(this.gl.FnBufferData, GlArrayBuffer, (nint)((long)vertexCount * 48L), verts48B, GlStaticDraw);
+        NativeMemory.InvokeVoid(this.gl.FnBindBuffer, GlElementArrayBuffer, ebo);
+        NativeMemory.InvokeVoid(this.gl.FnBufferData, GlElementArrayBuffer, (nint)((long)indexCount * 4L), indicesU32, GlStaticDraw);
+
+        NativeMemory.InvokeVoid(this.gl.FnEnableVertexAttribArray, 0u);
+        NativeMemory.InvokeVoid(this.gl.FnVertexAttribPointer, 0u, 3, GlFloat, (byte)0, 48, (nint)0);
+        NativeMemory.InvokeVoid(this.gl.FnEnableVertexAttribArray, 1u);
+        NativeMemory.InvokeVoid(this.gl.FnVertexAttribPointer, 1u, 3, GlFloat, (byte)0, 48, (nint)12);
+        NativeMemory.InvokeVoid(this.gl.FnEnableVertexAttribArray, 2u);
+        NativeMemory.InvokeVoid(this.gl.FnVertexAttribPointer, 2u, 2, GlFloat, (byte)0, 48, (nint)24);
+        NativeMemory.InvokeVoid(this.gl.FnEnableVertexAttribArray, 3u);
+        NativeMemory.InvokeVoid(this.gl.FnVertexAttribPointer, 3u, 4, GlFloat, (byte)0, 48, (nint)32);
+        NativeMemory.InvokeVoid(this.gl.FnBindVertexArray, 0u);
+
+        OpenGlMeshEntry e = new OpenGlMeshEntry();
+        e.Vao = vao; e.Vbo = vbo; e.Ebo = ebo; e.IndexCount = indexCount;
+        long h = this.nextHandle; this.nextHandle = this.nextHandle + 1L;
+        this.meshes[h] = e;
+        return h;
+    }
+
+    public void DestroyMesh(long handle) {
+        OpenGlMeshEntry e;
+        if (this.meshes == null || !this.meshes.TryGetValue(handle, out e)) { return; }
+        this.meshes.Remove(handle);
+        if (this.gl != null && this.gl.IsReady && this.gl.MakeCurrent()) {
+            uint v = e.Vao; uint b = e.Vbo; uint ib = e.Ebo;
+            if (v != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteVertexArrays, 1, ref v); }
+            if (b != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteBuffers, 1, ref b); }
+            if (ib != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteBuffers, 1, ref ib); }
+        }
+    }
+
+    public long CreateTextureRgba8(int texW, int texH, nint rgbaPtr) {
+        if (!this.ready || texW <= 0 || texH <= 0 || rgbaPtr == (nint)0 || !this.gl.MakeCurrent()) { return 0L; }
+        uint t = this.CreateGlTex2D(texW, texH, rgbaPtr);
+        if (t == 0u) { return 0L; }
+        long h = this.nextHandle; this.nextHandle = this.nextHandle + 1L;
+        this.textures[h] = t;
+        return h;
+    }
+
+    public void DestroyTexture(long handle) {
+        uint t;
+        if (this.textures == null || !this.textures.TryGetValue(handle, out t)) { return; }
+        this.textures.Remove(handle);
+        if (this.gl != null && this.gl.IsReady && this.gl.MakeCurrent() && t != 0u) {
+            NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref t);
+        }
+    }
+
+    public bool RenderFrame(List<OpenGlDrawItem3D> items, OpenGlLighting3D lit, float clearR, float clearG, float clearB) {
+        if (!this.ready || items == null || lit == null || !this.gl.MakeCurrent()) { return false; }
+
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, this.fbo);
+        NativeMemory.InvokeVoid(this.gl.FnViewport, 0, 0, this.width, this.height);
+        NativeMemory.InvokeVoid(this.gl.FnEnable, GlDepthTest);
+        NativeMemory.InvokeVoid(this.gl.FnDepthFunc, GlLequal);
+        NativeMemory.InvokeVoid(this.gl.FnClearColor, clearR, clearG, clearB, 1.0f);
+        NativeMemory.InvokeVoid(this.gl.FnClear, GlColorBufferBit | GlDepthBufferBit);
+        NativeMemory.InvokeVoid(this.gl.FnUseProgram, this.program);
+
+        nint matBuf = NativeMemory.Alloc(64);
+        WriteMat(matBuf, lit.ViewProjColMajor);
+        NativeMemory.InvokeVoid(this.gl.FnUniformMatrix4fv, this.locVp, 1, (byte)0, matBuf);
+        NativeMemory.InvokeVoid(this.gl.FnUniform3f, this.locLightDir, lit.LightDirX, lit.LightDirY, lit.LightDirZ);
+        NativeMemory.InvokeVoid(this.gl.FnUniform3f, this.locCamPos, lit.CamPosX, lit.CamPosY, lit.CamPosZ);
+        NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locLightColAmb, lit.LightR, lit.LightG, lit.LightB, lit.Ambient);
+        NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locPbrExpFlip, lit.Roughness, lit.Metallic, lit.Exposure, lit.FlipYForVulkanViewProj ? 1.0f : 0.0f);
+        NativeMemory.InvokeVoid(this.gl.FnUniform1i, this.locTex, 0);
+        NativeMemory.InvokeVoid(this.gl.FnActiveTexture, GlTexture0);
+
+        for (int i = 0; i < items.Count; i = i + 1) {
+            OpenGlDrawItem3D it = items[i];
+            if (it == null) { continue; }
+            OpenGlMeshEntry me;
+            if (!this.meshes.TryGetValue(it.MeshHandle, out me) || me == null) { continue; }
+            WriteMat(matBuf, it.ModelColMajor != null ? it.ModelColMajor : lit.ModelColMajor);
+            NativeMemory.InvokeVoid(this.gl.FnUniformMatrix4fv, this.locModel, 1, (byte)0, matBuf);
+            NativeMemory.InvokeVoid(this.gl.FnUniform4f, this.locAlbedo, it.AlbedoR * lit.AlbedoR, it.AlbedoG * lit.AlbedoG, it.AlbedoB * lit.AlbedoB, 1.0f);
+            uint tex = this.defaultWhiteTex;
+            if (it.TextureHandle != 0L) {
+                uint found;
+                if (this.textures.TryGetValue(it.TextureHandle, out found) && found != 0u) { tex = found; }
+            }
+            NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, tex);
+            NativeMemory.InvokeVoid(this.gl.FnBindVertexArray, me.Vao);
+            NativeMemory.InvokeVoid(this.gl.FnDrawElements, GlTriangles, me.IndexCount, GlUnsignedInt, (nint)0);
+        }
+
+        NativeMemory.Free(matBuf);
+        NativeMemory.InvokeVoid(this.gl.FnBindVertexArray, 0u);
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, 0u);
+        if (this.gl.FnFinish != (nint)0) { NativeMemory.InvokeVoid(this.gl.FnFinish); }
+        return true;
+    }
+
+    // 读回与 Vulkan/D3D12/Metal/SoftRaster3D 顶部原点完全一致的 RGBA8 像素缓冲。
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+        if (!this.ready || dstRgbaPtr == (nint)0 || !this.gl.MakeCurrent()) { return false; }
+        long rowBytes = (long)this.width * 4L;
+        long total = rowBytes * (long)this.height;
+        nint tmp = NativeMemory.Alloc(total);
+        if (tmp == (nint)0) { return false; }
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, this.fbo);
+        NativeMemory.InvokeVoid(this.gl.FnPixelStorei, GlPackAlignment, 1);
+        NativeMemory.InvokeVoid(this.gl.FnReadPixels, 0, 0, this.width, this.height, GlRgba, GlUnsignedByte, tmp);
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, 0u);
+        // OpenGL FBO 原点在左下角 -> 垂直翻转行序与 Vulkan/D3D12/Metal 完全对齐
+        for (int y = 0; y < this.height; y = y + 1) {
+            NativeMemory.Copy(dstRgbaPtr + (nint)((long)y * rowBytes),
+                              tmp + (nint)((long)(this.height - 1 - y) * rowBytes), rowBytes);
+        }
+        NativeMemory.Free(tmp);
+        return true;
+    }
+
+    public bool PresentToBoundWindow() {
+        if (!this.ready || !this.gl.MakeCurrent() || this.gl.FnBlitFramebuffer == (nint)0) { return false; }
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlReadFramebuffer, this.fbo);
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlDrawFramebuffer, 0u);
+        NativeMemory.InvokeVoid(this.gl.FnBlitFramebuffer, 0, 0, this.width, this.height,
+                                0, 0, this.width, this.height, GlColorBufferBit, (uint)GlLinear);
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, 0u);
+        return this.gl.SwapBuffers();
+    }
+
+    private uint CreateGlTex2D(int w, int h, nint rgbaPtr) {
+        uint t = 0u;
+        NativeMemory.InvokeVoid(this.gl.FnGenTextures, 1, ref t);
+        if (t == 0u) { return 0u; }
+        NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, t);
+        NativeMemory.InvokeVoid(this.gl.FnPixelStorei, GlUnpackAlignment, 1);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexMinFilter, GlLinear);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexMagFilter, GlLinear);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexWrapS, GlClampToEdge);
+        NativeMemory.InvokeVoid(this.gl.FnTexParameteri, GlTexture2D, GlTexWrapT, GlClampToEdge);
+        NativeMemory.InvokeVoid(this.gl.FnTexImage2D, GlTexture2D, 0, (int)GlRgba8, w, h, 0, GlRgba, GlUnsignedByte, rgbaPtr);
+        NativeMemory.InvokeVoid(this.gl.FnBindTexture, GlTexture2D, 0u);
+        return t;
+    }
+
+    private bool CreateFboTargets() {
+        uint fb = 0u; uint rb = 0u;
+        NativeMemory.InvokeVoid(this.gl.FnGenFramebuffers, 1, ref fb);
+        NativeMemory.InvokeVoid(this.gl.FnGenRenderbuffers, 1, ref rb);
+        uint ct = this.CreateGlTex2D(this.width, this.height, (nint)0);
+        if (fb == 0u || rb == 0u || ct == 0u) { return false; }
+
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, fb);
+        NativeMemory.InvokeVoid(this.gl.FnFramebufferTexture2D, GlFramebuffer, GlColorAttachment0, GlTexture2D, ct, 0);
+        NativeMemory.InvokeVoid(this.gl.FnBindRenderbuffer, GlRenderbuffer, rb);
+        NativeMemory.InvokeVoid(this.gl.FnRenderbufferStorage, GlRenderbuffer, GlDepthComponent24, this.width, this.height);
+        NativeMemory.InvokeVoid(this.gl.FnFramebufferRenderbuffer, GlFramebuffer, GlDepthAttachment, GlRenderbuffer, rb);
+        uint st = NativeMemory.Invoke<uint>(this.gl.FnCheckFramebufferStatus, GlFramebuffer);
+        NativeMemory.InvokeVoid(this.gl.FnBindFramebuffer, GlFramebuffer, 0u);
+        if (st != GlFramebufferComplete) { return false; }
+        this.fbo = fb; this.colorTex = ct; this.depthRbo = rb;
+        return true;
+    }
+
+    private uint CompileShader(uint stage, string src) {
+        uint sh = NativeMemory.Invoke<uint>(this.gl.FnCreateShader, stage);
+        if (sh == 0u) { return 0u; }
+        nint sPtr = Marshal.StringToHGlobalUtf8(src);
+        nint arr = NativeMemory.Alloc(8); NativeMemory.Write<nint>(arr, sPtr);
+        NativeMemory.InvokeVoid(this.gl.FnShaderSource, sh, 1, arr, (nint)0);
+        NativeMemory.InvokeVoid(this.gl.FnCompileShader, sh);
+        NativeMemory.Free(arr); Marshal.FreeHGlobal(sPtr);
+        int ok = 0;
+        NativeMemory.InvokeVoid(this.gl.FnGetShaderiv, sh, GlCompileStatus, ref ok);
+        if (ok == 0) { NativeMemory.InvokeVoid(this.gl.FnDeleteShader, sh); return 0u; }
+        return sh;
+    }
+
+    private bool CreateShaderProgram() {
+        uint vs = this.CompileShader(GlVertexShader, BuildPbrGlsl330Vertex());
+        uint fs = this.CompileShader(GlFragmentShader, BuildPbrGlsl330Fragment());
+        if (vs == 0u || fs == 0u) {
+            if (vs != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteShader, vs); }
+            if (fs != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteShader, fs); }
+            return false;
+        }
+        uint pr = NativeMemory.Invoke<uint>(this.gl.FnCreateProgram);
+        NativeMemory.InvokeVoid(this.gl.FnAttachShader, pr, vs);
+        NativeMemory.InvokeVoid(this.gl.FnAttachShader, pr, fs);
+        NativeMemory.InvokeVoid(this.gl.FnLinkProgram, pr);
+        NativeMemory.InvokeVoid(this.gl.FnDeleteShader, vs);
+        NativeMemory.InvokeVoid(this.gl.FnDeleteShader, fs);
+        int ok = 0;
+        NativeMemory.InvokeVoid(this.gl.FnGetProgramiv, pr, GlLinkStatus, ref ok);
+        if (ok == 0) { NativeMemory.InvokeVoid(this.gl.FnDeleteProgram, pr); return false; }
+        this.program = pr;
+        this.locVp = this.GetUni("uViewProj");
+        this.locModel = this.GetUni("uModel");
+        this.locLightDir = this.GetUni("uLightDir");
+        this.locCamPos = this.GetUni("uCamPos");
+        this.locLightColAmb = this.GetUni("uLightColAmb");
+        this.locPbrExpFlip = this.GetUni("uPbrExpFlip");
+        this.locAlbedo = this.GetUni("uAlbedo");
+        this.locTex = this.GetUni("uAlbedoTex");
+        return true;
+    }
+
+    private int GetUni(string name) {
+        nint s = Marshal.StringToHGlobalUtf8(name);
+        int loc = NativeMemory.Invoke<int>(this.gl.FnGetUniformLocation, this.program, s);
+        Marshal.FreeHGlobal(s);
+        return loc;
+    }
+
+    private static void WriteMat(nint dst, float[] m) {
+        NativeMemory.Fill(dst, 0, 64);
+        if (m != null && m.Length >= 16) {
+            for (int i = 0; i < 16; i = i + 1) { NativeMemory.At<float>(dst, (long)i) = m[i]; }
+        } else {
+            NativeMemory.At<float>(dst, 0L) = 1.0f; NativeMemory.At<float>(dst, 5L) = 1.0f;
+            NativeMemory.At<float>(dst, 10L) = 1.0f; NativeMemory.At<float>(dst, 15L) = 1.0f;
+        }
+    }
+
+    private void DestroyTargetsOnly() {
+        if (this.gl != null && this.gl.IsReady && this.gl.MakeCurrent()) {
+            if (this.fbo != 0u) { uint f = this.fbo; NativeMemory.InvokeVoid(this.gl.FnDeleteFramebuffers, 1, ref f); this.fbo = 0u; }
+            if (this.depthRbo != 0u) { uint r = this.depthRbo; NativeMemory.InvokeVoid(this.gl.FnDeleteRenderbuffers, 1, ref r); this.depthRbo = 0u; }
+            if (this.colorTex != 0u) { uint t = this.colorTex; NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref t); this.colorTex = 0u; }
+        }
+        this.ready = false;
+    }
+
+    public void Dispose() {
+        if (this.gl != null && this.gl.IsReady && this.gl.MakeCurrent()) {
+            if (this.meshes != null) {
+                foreach (long k in this.meshes.Keys) {
+                    OpenGlMeshEntry e = this.meshes[k];
+                    if (e != null) {
+                        uint v = e.Vao; uint b = e.Vbo; uint ib = e.Ebo;
+                        if (v != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteVertexArrays, 1, ref v); }
+                        if (b != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteBuffers, 1, ref b); }
+                        if (ib != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteBuffers, 1, ref ib); }
+                    }
+                }
+                this.meshes.Clear();
+            }
+            if (this.textures != null) {
+                foreach (long k in this.textures.Keys) {
+                    uint t = this.textures[k];
+                    if (t != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref t); }
+                }
+                this.textures.Clear();
+            }
+            this.DestroyTargetsOnly();
+            if (this.defaultWhiteTex != 0u) { uint w = this.defaultWhiteTex; NativeMemory.InvokeVoid(this.gl.FnDeleteTextures, 1, ref w); this.defaultWhiteTex = 0u; }
+            if (this.program != 0u) { NativeMemory.InvokeVoid(this.gl.FnDeleteProgram, this.program); this.program = 0u; }
+        }
+        this.ready = false;
+    }
+}
