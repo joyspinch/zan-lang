@@ -171,6 +171,7 @@ public static class GuiRuntime {
     private static long streamOwnerTid = 0L;
     private static bool streamEnabled = false;
     private static int streamHasPending = 0;
+    private static long renderThreadSyncCount = 0L;
 
     private static int[] EnsurePolyPtsScratchLocked(int needed) {
         if (GuiRuntime.polyPtsScratch == null || GuiRuntime.polyPtsScratch.Length < needed) {
@@ -263,6 +264,38 @@ public static class GuiRuntime {
         return GuiRuntime.renderThread != null && GuiRuntime.renderThread.IsRunning;
     }
 
+    public static long RenderThreadSyncCount() {
+        return GuiRuntime.renderThreadSyncCount;
+    }
+
+    public static void ResetRenderThreadSyncCount() {
+        GuiRuntime.renderThreadSyncCount = 0L;
+    }
+
+    // 把自定义渲染作业（如 3D 帧绘制）按提交顺序排入独立渲染线程，共享同一 GL 上下文且零同步停顿。
+    public static bool EnqueueRenderJob(Action job) {
+        if (job == null) { return false; }
+        GuiRenderThread rt = GuiRuntime.renderThread;
+        if (rt != null && rt.IsRunning && Thread.CurrentId() == GuiRuntime.streamOwnerTid) {
+            GuiCommandStream st = rt.RecordingStream;
+            if (!st.TryPushJob(job)) {
+                GuiRuntime.streamHasPending = 0;
+                rt.SubmitDrainAsync();
+                st = rt.RecordingStream;
+                if (!st.TryPushJob(job)) {
+                    GuiRuntime.SyncRenderThread();
+                    job();
+                    return true;
+                }
+            }
+            GuiRuntime.streamHasPending = 1;
+            return true;
+        }
+        GuiRuntime.FlushCommandStream();
+        job();
+        return true;
+    }
+
     public static void SyncRenderThread() {
         GuiRuntime.AcquireLock();
         try {
@@ -277,8 +310,18 @@ public static class GuiRuntime {
         if (h != null && !h.IsDisposed) {
             GuiRenderThread rt = GuiRuntime.renderThread;
             if (rt != null && rt.IsRunning) {
-                GuiRuntime.streamHasPending = 0;
-                rt.SyncForMainThread();
+                if (!rt.IsCurrentThread()) {
+                    GuiRuntime.streamHasPending = 0;
+                    GuiRuntime.renderThreadSyncCount = GuiRuntime.renderThreadSyncCount + 1L;
+                    // 阻塞等待渲染线程前先释放自旋锁，避免渲染线程内的自定义作业（如 3D 帧）回调 GuiRuntime 时发生 AB-BA 死锁。
+                    GuiRuntime.ReleaseLock();
+                    try {
+                        rt.SyncForMainThread();
+                    } finally {
+                        GuiRuntime.AcquireLock();
+                    }
+                    h = GuiRuntime.host;
+                }
             } else if (GuiRuntime.streamHasPending != 0 && GuiRuntime.inlineStream != null && GuiRuntime.inlineStream.Count > 0) {
                 GuiRuntime.streamHasPending = 0;
                 GuiRuntime.inlineStream.Execute(h);
@@ -1175,17 +1218,20 @@ public static class GuiRuntime {
     }
 
     public static void FillVGrad(int surfaceId, int x, int y, int w, int h, int colorTop, int colorBottom) {
-        GuiRuntime.AcquireLock();
-        try {
-            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
-            GuiSurface s = hostInst.GetSurface(surfaceId);
-            if (s != null && s.IsValid()) { hostInst.ActiveBackend.FillVGrad(s, x, y, w, h, 0, 15, (uint)colorTop, (uint)colorBottom); }
-        } finally {
-            GuiRuntime.ReleaseLock();
-        }
+        GuiRuntime.FillVGradMask(surfaceId, x, y, w, h, 0, 15, colorTop, colorBottom);
     }
 
     public static void FillVGradMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int colorTop, int colorBottom) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush9(GuiCommandStream.OpFillVGrad, surfaceId, x, y, w, h, radius, mask, colorTop, colorBottom)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush9(GuiCommandStream.OpFillVGrad, surfaceId, x, y, w, h, radius, mask, colorTop, colorBottom);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -1210,6 +1256,16 @@ public static class GuiRuntime {
     }
 
     public static void FillCircle(int surfaceId, int cx, int cy, int radius, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush5(GuiCommandStream.OpFillCircle, surfaceId, cx, cy, radius, color)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush5(GuiCommandStream.OpFillCircle, surfaceId, cx, cy, radius, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -1239,6 +1295,16 @@ public static class GuiRuntime {
     }
 
     public static void DrawCircle(int surfaceId, int cx, int cy, int radius, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush6(GuiCommandStream.OpDrawCircle, surfaceId, cx, cy, radius, color, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush6(GuiCommandStream.OpDrawCircle, surfaceId, cx, cy, radius, color, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -1290,6 +1356,21 @@ public static class GuiRuntime {
     }
 
     public static void DrawLine(int surfaceId, int x0, int y0, int x1, int y1, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush6(GuiCommandStream.OpDrawLine, surfaceId, x0, y0, x1, y1, color)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush6(GuiCommandStream.OpDrawLine, surfaceId, x0, y0, x1, y1, color);
+            }
+            // thickness 存放在槽位 7（紧随 color 之后）
+            long idx = (long)(st.Count - 1) * (long)GuiCommandStream.StrideInts;
+            if (idx >= 0L && st.BufferPtr != (nint)0) {
+                NativeMemory.At<int>(st.BufferPtr, idx + 7L) = thickness;
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -1902,11 +1983,14 @@ public static class GuiRuntime {
     }
 #endif
 
-    private static void DrawTextStyled(int surfaceId, int x, int y, string text, int color, int fontSize, bool bold, int angleDeg) {
-        if (text == null || text.Length == 0 || fontSize <= 0) { return; }
-        GuiRuntime.AcquireLock();
-        try {
-            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+    internal static void ExecuteTextCmdLocked(GuiHost hostInst, int surfaceId, int x, int y, string text,
+                                              int color, int fontSize, string fontFamily,
+                                              bool bold, bool italic, bool hasFamily, int angleDeg) {
+        if (hasFamily) {
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            if (rf == null || rf.FontId <= 0) { return; }
+            hostInst.DrawTextStyled(surfaceId, rf.FontId, x, y, text, (uint)color, (float)fontSize, rf.NeedFauxBold, rf.NeedOblique, angleDeg);
+        } else {
             bool drawn = false;
 #if MACOS
             if (GuiRuntime.useNativeDefaultFont && angleDeg % 360 == 0) {
@@ -1918,14 +2002,31 @@ public static class GuiRuntime {
                 if (fontId <= 0) { return; }
                 hostInst.DrawTextStyled(surfaceId, fontId, x, y, text, (uint)color, (float)fontSize, bold, false, angleDeg);
             }
-            if (GuiRuntime.textStatEnabled != 0) {
-                // 图集键表只为统计（TextStat 76-78）而存在：拼键+查表每次 DrawText
-                // 都分配字符串，只在统计开启时记账。
-                GuiRuntime.RecordTextAtlasLocked(text, fontSize, bold);
-                if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
-                GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
-                GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;
+        }
+        if (GuiRuntime.textStatEnabled != 0) {
+            GuiRuntime.RecordTextAtlasLocked(text, fontSize, bold);
+            if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
+            GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
+            GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;
+        }
+    }
+
+    private static void DrawTextStyled(int surfaceId, int x, int y, string text, int color, int fontSize, bool bold, int angleDeg) {
+        if (text == null || text.Length == 0 || fontSize <= 0) { return; }
+        if (GuiRuntime.CanRecordStreamFast() && GuiRuntime.textStatEnabled == 0) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPushText(surfaceId, x, y, text, color, fontSize, "", bold, false, angleDeg)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPushText(surfaceId, x, y, text, color, fontSize, "", bold, false, angleDeg);
             }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiRuntime.ExecuteTextCmdLocked(hostInst, surfaceId, x, y, text, color, fontSize, "", bold, false, false, angleDeg);
         } finally {
             GuiRuntime.ReleaseLock();
         }
@@ -2161,19 +2262,22 @@ public static class GuiRuntime {
     public static void DrawTextEx(int surfaceId, int x, int y, string text, int color,
         int fontSize, string fontFamily, bool bold, bool italic, int angleDeg) {
         if (text == null || text.Length == 0 || fontSize <= 0) { return; }
+        if (GuiRuntime.CanRecordStreamFast() && GuiRuntime.textStatEnabled == 0) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            string fam = fontFamily != null ? fontFamily : "";
+            if (!st.TryPushText(surfaceId, x, y, text, color, fontSize, fam, bold, italic, angleDeg)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPushText(surfaceId, x, y, text, color, fontSize, fam, bold, italic, angleDeg);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
-            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
-            if (rf == null || rf.FontId <= 0) { return; }
-            float sizePx = (float)fontSize;
-            hostInst.DrawTextStyled(surfaceId, rf.FontId, x, y, text, (uint)color, sizePx, rf.NeedFauxBold, rf.NeedOblique, angleDeg);
-            if (GuiRuntime.textStatEnabled != 0) {
-                GuiRuntime.RecordTextAtlasLocked(text, fontSize, bold);
-                if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
-                GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
-                GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;
-            }
+            GuiRuntime.ExecuteTextCmdLocked(hostInst, surfaceId, x, y, text, color, fontSize,
+                fontFamily != null ? fontFamily : "", bold, italic, true, angleDeg);
         } finally {
             GuiRuntime.ReleaseLock();
         }

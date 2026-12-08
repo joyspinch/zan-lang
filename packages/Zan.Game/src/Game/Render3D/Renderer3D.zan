@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.Intrinsics;
 using Gui;
+using Gui.Graphics;
 using Game.Graphics;
 using Game.Graphics.Gpu;
 using Render3D.Quality;
@@ -24,6 +25,9 @@ public class Renderer3D {
     Mat4 shadowView;
     Mat4 shadowProj;
     Mat4 shadowVp;
+    Frustum shadowFrustum;
+    bool shadowCacheValid;
+    int cachedShadowSize;
     float[] lightAmbient;
     float[] dirs1;
     float[] dirs2;
@@ -58,6 +62,8 @@ public class Renderer3D {
     public bool UseCpuLighting;
     // 是否启用主方向光 ShadowMap（3x3 PCF 软阴影）；缺省 false（保持旧合批零开销）。
     public bool EnableShadows;
+    // 静态阴影贴图缓存：开启后复用已生成的 ShadowMap 跳过每帧 Pass 1，光源或场景变动时调用 InvalidateShadowCache()。
+    public bool CacheStaticShadows;
     // ShadowMap 分辨率（256..4096，默认 1024）。
     public int ShadowMapSize;
     // 自动计算方向光正交投影时的半边长（世界单位，默认 12.0f）。
@@ -117,6 +123,10 @@ public class Renderer3D {
         this.shadowView = new Mat4();
         this.shadowProj = Mat4.Identity();
         this.shadowVp = new Mat4();
+        this.shadowFrustum = new Frustum();
+        this.shadowCacheValid = false;
+        this.cachedShadowSize = 0;
+        this.CacheStaticShadows = false;
         this.MaxDynamicLights = 8;
         this.lightAmbient = new float[3];
         this.dirs1 = new float[3];
@@ -201,6 +211,21 @@ public class Renderer3D {
         if (aux < 128) { aux = 128; }
         if (aux > 1024) { aux = 1024; }
         GameGpuResources.AuxTexMaxDim = aux;
+    }
+
+    public void InvalidateShadowCache() {
+        this.shadowCacheValid = false;
+        this.cachedShadowSize = 0;
+        GameGpuRenderer.ShadowClear();
+    }
+
+    // 异步提交 3D 帧到统一独立渲染线程（与 2D 共享同一 GL 上下文、零同步停顿）；未启用渲染线程时原地执行。
+    public bool DrawFrameAsync(Canvas canvas, RenderPlan plan) {
+        if (canvas == null || plan == null) { return false; }
+        if (GuiRuntime.IsRenderThreadActive()) {
+            return GuiRuntime.EnqueueRenderJob(() => { this.Draw(canvas, plan); });
+        }
+        return this.Draw(canvas, plan) != 0;
     }
 
     // 便捷：直接从当前 Skybox 同步天顶/地面颜色作为半球 IBL 环境光并开启。
@@ -563,12 +588,16 @@ public class Renderer3D {
         int batchCap = this.batch.Capacity();
         if (batchCap <= 0) { batchCap = 1; }
 
-        // Pass 1：方向光 ShadowMap 投射（连续同网格静态物体自动合批实例化，同时支持蒙皮网格）
+        // Pass 1：方向光 ShadowMap 投射（支持静态缓存 + 阴影视锥剔除 + 连续同网格实例化合批 + 蒙皮阴影）
         bool shadowActive = false;
         if (this.EnableShadows) {
             Mat4 lightVp = this.ResolveShadowLightVp(plan);
             int mapSz = this.ShadowMapSize >= 256 ? this.ShadowMapSize : 1024;
-            if (canvas.ShadowBegin(mapSz, lightVp) == 1) {
+            if (this.CacheStaticShadows && this.shadowCacheValid && this.cachedShadowSize == mapSz
+                && GameGpuState.ShadowReady && GameGpuState.ShadowTex != 0u) {
+                shadowActive = true;
+            } else if (canvas.ShadowBegin(mapSz, lightVp) == 1) {
+                Frustum shFrustum = Frustum.FromViewProjectionInto(lightVp, this.shadowFrustum);
                 RenderItem lastShadowWind = null;
                 int si = 0;
                 while (si < n) {
@@ -603,13 +632,20 @@ public class Renderer3D {
                         sj = sj + 1;
                     }
                     if (sj - si >= 2) {
-                        this.SubmitShadowRun(canvas, pool, ord, si, sj, it.MeshKey, batchCap);
+                        this.SubmitShadowRun(canvas, shFrustum, pool, ord, si, sj, it.MeshKey, batchCap);
                     } else {
-                        canvas.ShadowDraw(it.MeshKey, it.Model);
+                        float r = it.BoundsRadius;
+                        if (r <= 0.0f || shFrustum.ContainsSphere(it.Model.m[3], it.Model.m[7], it.Model.m[11], r)) {
+                            canvas.ShadowDraw(it.MeshKey, it.Model);
+                        }
                     }
                     si = sj;
                 }
                 shadowActive = canvas.ShadowEnd() == 1;
+                if (this.CacheStaticShadows && shadowActive) {
+                    this.shadowCacheValid = true;
+                    this.cachedShadowSize = mapSz;
+                }
             }
         }
 
@@ -702,12 +738,31 @@ public class Renderer3D {
             }
         }
         canvas.EndFrame3D();
-        if (shadowActive) { canvas.ShadowClear(); }
-        canvas.SetNormalMap3D("", 0.0f);
-        canvas.SetPbrMaps3D("", 1.0f);
-        canvas.SetAlphaCutoff3D(0.0f);
-        canvas.SetEmissiveMap3D("");
-        canvas.SetUvTransform3D(1.0f, 1.0f, 0.0f, 0.0f);
+        if (shadowActive && !this.CacheStaticShadows) { canvas.ShadowClear(); }
+        if (GameGpuState.NormalKey.Length > 0 || GameGpuState.NormalScale != 0.0f) { canvas.SetNormalMap3D("", 0.0f); }
+        if (GameGpuState.OrmKey.Length > 0 || GameGpuState.AoStrength != 1.0f) { canvas.SetPbrMaps3D("", 1.0f); }
+        if (GameGpuState.AlphaCutoff != 0.0f) { canvas.SetAlphaCutoff3D(0.0f); }
+        if (GameGpuState.EmissiveKey.Length > 0) { canvas.SetEmissiveMap3D(""); }
+        if (GameGpuState.UvScaleU != 1.0f || GameGpuState.UvScaleV != 1.0f || GameGpuState.UvOffsetU != 0.0f || GameGpuState.UvOffsetV != 0.0f) {
+            canvas.SetUvTransform3D(1.0f, 1.0f, 0.0f, 0.0f);
+        }
+        if (GameGpuState.WindAmp != 0.0f) { canvas.SetWindSway3D(false, 0.0f, 1.5f, 0.0f, 1.0f); }
+        if (GameGpuState.IsVfxActive()) {
+            this.ResetVfxState(canvas);
+        }
+        if (GameGpuState.CullMode != 0) { canvas.SetCull3D(0); }
+        canvas.SetMaterial3D(0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+        canvas.SetFog3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+        canvas.SetHemisphereAmbient3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        canvas.SetPointLights3D(null, null);
+        canvas.SetSpotLights3D(null, null, null);
+        if (drawn > 0 && this.PostProcess != null && this.PostProcess.HasGpuPassEffect()) {
+            canvas.PostProcess3D(this.PostProcess);
+        }
+        return drawn > 0 ? 1 : 0;
+    }
+
+    private void ResetVfxState(Canvas canvas) {
         canvas.SetRimLight3D(0.0f, 0.0f, 0.0f, 3.0f);
         canvas.SetToonShading3D(0.0f, 0.35f);
         canvas.SetDissolve3D(0.0f, 0.08f, 1.0f, 0.4f, 0.05f);
@@ -716,7 +771,6 @@ public class Renderer3D {
         canvas.SetHitFlash3D(1.0f, 1.0f, 1.0f, 0.0f);
         canvas.SetHoloScan3D(false, 12.0f, 0.0f, 0.0f, 0.0f, 0.9f, 1.0f);
         canvas.SetTopCover3D(false, 0.5f, 0.25f, 0.0f, 0.95f, 0.97f, 1.0f);
-        canvas.SetWindSway3D(false, 0.0f, 1.5f, 0.0f, 1.0f);
         canvas.SetDistanceFade3D(false, 0.5f, 2.0f);
         canvas.SetWorldGrid3D(false, 1.0f, 0.05f, 0.0f, 0.0f, 0.9f, 1.0f);
         canvas.SetWaterCaustics3D(false, 1.0f, 0.0f, 0.0f, 0.4f, 0.9f, 1.0f);
@@ -736,37 +790,35 @@ public class Renderer3D {
         canvas.SetVelvetSheen3D(false, 0.35f, 16.0f, 0.0f, 0.95f, 0.78f, 1.0f);
         canvas.SetSubsurfaceWrap3D(false, 0.5f, 0.0f, 3.0f, 1.0f, 0.35f, 0.20f);
         canvas.SetHeightFog3D(false, 0.0f, 1.0f, 0.8f, 0.0f, 0.0f, 0.0f);
-        canvas.SetCull3D(0);
-        canvas.SetMaterial3D(0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
-        canvas.SetFog3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
-        canvas.SetHemisphereAmbient3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-        canvas.SetPointLights3D(null, null);
-        canvas.SetSpotLights3D(null, null, null);
-        if (drawn > 0 && this.PostProcess != null && this.PostProcess.HasGpuPassEffect()) {
-            canvas.PostProcess3D(this.PostProcess);
-        }
-        return drawn > 0 ? 1 : 0;
     }
 
-    // 连续同网格阴影段直通填充：单线程紧循环免线程池唤醒与 ARC 跨核竞争。
-    private void SubmitShadowRun(Canvas canvas, List<RenderItem> pool, int[] ord, int start, int end, int meshKey, int batchCap) {
+    // 连续同网格阴影段直通填充（带阴影正交视锥剔除，跳过阴影范围外物体）。
+    private void SubmitShadowRun(Canvas canvas, Frustum shFrustum, List<RenderItem> pool, int[] ord,
+                                 int start, int end, int meshKey, int batchCap) {
         nint buf = this.batch.RawBuffer();
         int cap = batchCap < GameGpuState.InstanceCap ? batchCap : GameGpuState.InstanceCap;
         if (cap <= 0 || buf == (nint)0) { return; }
-        int pos = start;
-        while (pos < end) {
-            int chunk = end - pos;
-            if (chunk > cap) { chunk = cap; }
-            for (int i = 0; i < chunk; i = i + 1) {
-                float[] m = pool[ord[pos + i]].Model.m;
-                nint p = buf + (nint)(i * 80);
-                Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
-                Vector128.Store(p + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
-                Vector128.Store(p + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
-                Vector128.Store(p + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+        int outCount = 0;
+        for (int pos = start; pos < end; pos = pos + 1) {
+            RenderItem cur = pool[ord[pos]];
+            float[] m = cur.Model.m;
+            float r = cur.BoundsRadius;
+            if (r > 0.0f && !shFrustum.ContainsSphere(m[3], m[7], m[11], r)) {
+                continue;
             }
-            canvas.ShadowDrawBatch(meshKey, buf, chunk);
-            pos = pos + chunk;
+            nint p = buf + (nint)(outCount * 80);
+            Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
+            Vector128.Store(p + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+            Vector128.Store(p + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+            Vector128.Store(p + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+            outCount = outCount + 1;
+            if (outCount == cap) {
+                canvas.ShadowDrawBatch(meshKey, buf, outCount);
+                outCount = 0;
+            }
+        }
+        if (outCount > 0) {
+            canvas.ShadowDrawBatch(meshKey, buf, outCount);
         }
     }
 

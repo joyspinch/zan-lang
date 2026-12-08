@@ -984,23 +984,32 @@ public sealed class SoftRaster3D {
                     }
                 }
                 if (inXs < inXe) {
-                    for (int x = inXs; x < inXe; x = x + 1) {
-                        float pxc = (float)x + 0.5f;
-                        float z = zBase + dzdx * pxc;
-                        int o = row + x;
-                        if (z <= 1.0f && z < depth[o]) {
-                            w0 = c0 - k0 * pxc;
-                            w1 = c1 - k1 * pxc;
-                            w2 = c2 - k2 * pxc;
-                            float iw = w0 * awA + w1 * bwA + w2 * cwA;
-                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
-                            if (allOpaqueAlpha || (w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f) {
-                                float fr = (w0 * arA + w1 * brA + w2 * crA) * rw;
-                                float fg = (w0 * agA + w1 * bgA + w2 * cgA) * rw;
-                                float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
-                                color[o] = PackOpaque(fr, fg, fb);
-                                depth[o] = z;
-                                written = written + 1L;
+                    if (allOpaqueAlpha && inXe - inXs >= 8) {
+                        written = written + ExecTriGouraudSimd(colorPtr, depthPtr, row, inXs, inXe,
+                            zBase, dzdx,
+                            c0 * awA + c1 * bwA + c2 * cwA, -(k0 * awA + k1 * bwA + k2 * cwA),
+                            c0 * arA + c1 * brA + c2 * crA, -(k0 * arA + k1 * brA + k2 * crA),
+                            c0 * agA + c1 * bgA + c2 * cgA, -(k0 * agA + k1 * bgA + k2 * cgA),
+                            c0 * abA + c1 * bbA + c2 * cbA, -(k0 * abA + k1 * bbA + k2 * cbA));
+                    } else {
+                        for (int x = inXs; x < inXe; x = x + 1) {
+                            float pxc = (float)x + 0.5f;
+                            float z = zBase + dzdx * pxc;
+                            int o = row + x;
+                            if (z <= 1.0f && z < depth[o]) {
+                                w0 = c0 - k0 * pxc;
+                                w1 = c1 - k1 * pxc;
+                                w2 = c2 - k2 * pxc;
+                                float iw = w0 * awA + w1 * bwA + w2 * cwA;
+                                float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                                if ((w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f) {
+                                    float fr = (w0 * arA + w1 * brA + w2 * crA) * rw;
+                                    float fg = (w0 * agA + w1 * bgA + w2 * cgA) * rw;
+                                    float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
+                                    color[o] = PackOpaque(fr, fg, fb);
+                                    depth[o] = z;
+                                    written = written + 1L;
+                                }
                             }
                         }
                     }
@@ -1071,7 +1080,7 @@ public sealed class SoftRaster3D {
         return written;
     }
 
-    // 安全内区间 [inXs, inXe) 上的 4 宽 SIMD 深度测试与常量写回（供 fastConst 与 fastIds 共用）。
+    // 安全内区间 [inXs, inXe) 上的增量 SIMD 深度测试与常量写回（供 fastConst 与 fastIds 共用）。
     static long ExecTriInteriorSimd(nint dstPtr, nint depthPtr, int row, int inXs, int inXe,
                                     float zBase, float dzdx, Vector128 vDz, Vector128 vStep0123,
                                     Vector128 vPayload, uint payloadU32, bool isIds) {
@@ -1079,12 +1088,48 @@ public sealed class SoftRaster3D {
         float zL = zBase + dzdx * ((float)inXs + 0.5f);
         float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
         int x = inXs;
-        if (zL <= 1.0f && zR <= 1.0f) {
-            Vector128 vZBase = Vector128.Create(zBase);
+        if (zL <= 1.0f && zR <= 1.0f && inXe - inXs >= 4) {
+            Vector128 vz = Vector128.Create(zL, zL + dzdx, zL + dzdx * 2.0f, zL + dzdx * 3.0f);
+            Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
+            if (inXe - inXs >= 16) {
+                int lim8 = inXe - 7;
+                Vector256 vPay8 = Vector256.Create((int)payloadU32);
+                while (x < lim8) {
+                    Vector128 vz1 = Vector128.AddFloat(vz, vDz4);
+                    long off = (long)(row + x);
+                    nint dAddr0 = depthPtr + (nint)(off * 4L);
+                    nint dAddr1 = dAddr0 + (nint)16;
+                    Vector128 vd0 = Vector128.Load(dAddr0);
+                    Vector128 vd1 = Vector128.Load(dAddr1);
+                    int m0 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd0)) & 0x8888;
+                    int m1 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz1, vd1)) & 0x8888;
+                    if (m0 == 0x8888 && m1 == 0x8888) {
+                        Vector128.Store(dAddr0, vz);
+                        Vector128.Store(dAddr1, vz1);
+                        Vector256.Store(dstPtr + (nint)(off * 4L), vPay8);
+                        written = written + 8L;
+                    } else {
+                        if (m0 == 0x8888) {
+                            Vector128.Store(dAddr0, vz);
+                            Vector128.Store(dstPtr + (nint)(off * 4L), vPayload);
+                            written = written + 4L;
+                        } else if (m0 != 0) {
+                            written = written + WriteMasked4(dstPtr, depthPtr, off, m0, zBase, dzdx, x, payloadU32);
+                        }
+                        if (m1 == 0x8888) {
+                            Vector128.Store(dAddr1, vz1);
+                            Vector128.Store(dstPtr + (nint)((off + 4L) * 4L), vPayload);
+                            written = written + 4L;
+                        } else if (m1 != 0) {
+                            written = written + WriteMasked4(dstPtr, depthPtr, off + 4L, m1, zBase, dzdx, x + 4, payloadU32);
+                        }
+                    }
+                    vz = Vector128.AddFloat(vz1, vDz4);
+                    x = x + 8;
+                }
+            }
             int lim4 = inXe - 3;
             while (x < lim4) {
-                Vector128 vpx = Vector128.AddFloat(Vector128.Create((float)x), vStep0123);
-                Vector128 vz = Vector128.MultiplyAdd(vDz, vpx, vZBase);
                 long off = (long)(row + x);
                 nint dAddr = depthPtr + (nint)(off * 4L);
                 Vector128 vd = Vector128.Load(dAddr);
@@ -1094,27 +1139,9 @@ public sealed class SoftRaster3D {
                     Vector128.Store(dstPtr + (nint)(off * 4L), vPayload);
                     written = written + 4L;
                 } else if (zMask != 0) {
-                    if ((zMask & 0x0008) != 0) {
-                        NativeMemory.At<uint>(dstPtr, off) = payloadU32;
-                        NativeMemory.At<float>(depthPtr, off) = zBase + dzdx * ((float)x + 0.5f);
-                        written = written + 1L;
-                    }
-                    if ((zMask & 0x0080) != 0) {
-                        NativeMemory.At<uint>(dstPtr, off + 1L) = payloadU32;
-                        NativeMemory.At<float>(depthPtr, off + 1L) = zBase + dzdx * ((float)(x + 1) + 0.5f);
-                        written = written + 1L;
-                    }
-                    if ((zMask & 0x0800) != 0) {
-                        NativeMemory.At<uint>(dstPtr, off + 2L) = payloadU32;
-                        NativeMemory.At<float>(depthPtr, off + 2L) = zBase + dzdx * ((float)(x + 2) + 0.5f);
-                        written = written + 1L;
-                    }
-                    if ((zMask & 0x8000) != 0) {
-                        NativeMemory.At<uint>(dstPtr, off + 3L) = payloadU32;
-                        NativeMemory.At<float>(depthPtr, off + 3L) = zBase + dzdx * ((float)(x + 3) + 0.5f);
-                        written = written + 1L;
-                    }
+                    written = written + WriteMasked4(dstPtr, depthPtr, off, zMask, zBase, dzdx, x, payloadU32);
                 }
+                vz = Vector128.AddFloat(vz, vDz4);
                 x = x + 4;
             }
         }
@@ -1123,6 +1150,105 @@ public sealed class SoftRaster3D {
             long off = (long)(row + x);
             if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
                 NativeMemory.At<uint>(dstPtr, off) = payloadU32;
+                NativeMemory.At<float>(depthPtr, off) = z;
+                written = written + 1L;
+            }
+        }
+        return written;
+    }
+
+    static long WriteMasked4(nint dstPtr, nint depthPtr, long off, int zMask, float zBase, float dzdx, int x, uint payloadU32) {
+        long written = 0L;
+        if ((zMask & 0x0008) != 0) {
+            NativeMemory.At<uint>(dstPtr, off) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off) = zBase + dzdx * ((float)x + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x0080) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 1L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 1L) = zBase + dzdx * ((float)(x + 1) + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x0800) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 2L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 2L) = zBase + dzdx * ((float)(x + 2) + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x8000) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 3L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 3L) = zBase + dzdx * ((float)(x + 3) + 0.5f);
+            written = written + 1L;
+        }
+        return written;
+    }
+
+    // Gouraud 不透明内区间 [inXs, inXe)：4 宽 SIMD 深度早拒 + 线性化透视属性求值（被遮挡像素零颜色算术）。
+    static long ExecTriGouraudSimd(nint colorPtr, nint depthPtr, int row, int inXs, int inXe,
+                                   float zBase, float dzdx,
+                                   float iwBase, float diwdx,
+                                   float rBase, float drdx,
+                                   float gBase, float dgdx,
+                                   float bBase, float dbdx) {
+        long written = 0L;
+        float zL = zBase + dzdx * ((float)inXs + 0.5f);
+        float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
+        int x = inXs;
+        if (zL <= 1.0f && zR <= 1.0f) {
+            Vector128 vz = Vector128.Create(zL, zL + dzdx, zL + dzdx * 2.0f, zL + dzdx * 3.0f);
+            Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
+            int lim4 = inXe - 3;
+            while (x < lim4) {
+                long off = (long)(row + x);
+                nint dAddr = depthPtr + (nint)(off * 4L);
+                Vector128 vd = Vector128.Load(dAddr);
+                int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
+                if (zMask == 0) {
+                    vz = Vector128.AddFloat(vz, vDz4);
+                    x = x + 4;
+                    continue;
+                }
+                if (zMask == 0x8888) {
+                    Vector128.Store(dAddr, vz);
+                    for (int lane = 0; lane < 4; lane = lane + 1) {
+                        float pxc = (float)(x + lane) + 0.5f;
+                        float iw = iwBase + diwdx * pxc;
+                        float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                        NativeMemory.At<uint>(colorPtr, off + (long)lane) = PackOpaque(
+                            (rBase + drdx * pxc) * rw,
+                            (gBase + dgdx * pxc) * rw,
+                            (bBase + dbdx * pxc) * rw);
+                    }
+                    written = written + 4L;
+                } else {
+                    for (int lane = 0; lane < 4; lane = lane + 1) {
+                        if ((zMask & (8 << (lane * 4))) != 0) {
+                            float pxc = (float)(x + lane) + 0.5f;
+                            float iw = iwBase + diwdx * pxc;
+                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            NativeMemory.At<uint>(colorPtr, off + (long)lane) = PackOpaque(
+                                (rBase + drdx * pxc) * rw,
+                                (gBase + dgdx * pxc) * rw,
+                                (bBase + dbdx * pxc) * rw);
+                            NativeMemory.At<float>(depthPtr, off + (long)lane) = zBase + dzdx * pxc;
+                            written = written + 1L;
+                        }
+                    }
+                }
+                vz = Vector128.AddFloat(vz, vDz4);
+                x = x + 4;
+            }
+        }
+        for (; x < inXe; x = x + 1) {
+            float pxc = (float)x + 0.5f;
+            float z = zBase + dzdx * pxc;
+            long off = (long)(row + x);
+            if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                float iw = iwBase + diwdx * pxc;
+                float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                NativeMemory.At<uint>(colorPtr, off) = PackOpaque(
+                    (rBase + drdx * pxc) * rw,
+                    (gBase + dgdx * pxc) * rw,
+                    (bBase + dbdx * pxc) * rw);
                 NativeMemory.At<float>(depthPtr, off) = z;
                 written = written + 1L;
             }

@@ -5,8 +5,8 @@
 // 不透明 GPU 目标走 GuiGlBatcher 直写快路径，彻底消除逐图元锁与状态检查开销。
 
 using System;
+using Gui.Engine;
 using Gui.Engine.Core;
-using Gui.Graphics.Abstractions;
 using Gui.Graphics.Gl;
 
 namespace Gui.Graphics;
@@ -28,13 +28,27 @@ internal sealed class GuiCommandStream : IDisposable {
     public const int OpDrawCircle = 10;
     public const int OpPushClip = 11;
     public const int OpPopClip = 12;
+    public const int OpDrawLine = 13;
+    public const int OpDrawText = 14;
+    public const int OpCustomJob = 15;
+
+    public const int StringPoolCap = 1024;
+    public const int JobPoolCap = 64;
 
     private nint buf;
     private int count;
+    private string[] strPool;
+    private int strCount;
+    private Action[] jobPool;
+    private int jobCount;
 
     public GuiCommandStream() {
         this.buf = (nint)0;
         this.count = 0;
+        this.strPool = null;
+        this.strCount = 0;
+        this.jobPool = null;
+        this.jobCount = 0;
     }
 
     public int Count {
@@ -58,6 +72,70 @@ internal sealed class GuiCommandStream : IDisposable {
 
     public void Reset() {
         this.count = 0;
+        this.ClearManagedPools();
+    }
+
+    private void ClearManagedPools() {
+        if (this.strCount > 0 && this.strPool != null) {
+            int sc = this.strCount;
+            for (int i = 0; i < sc; i = i + 1) { this.strPool[i] = null; }
+            this.strCount = 0;
+        }
+        if (this.jobCount > 0 && this.jobPool != null) {
+            int jc = this.jobCount;
+            for (int i = 0; i < jc; i = i + 1) { this.jobPool[i] = null; }
+            this.jobCount = 0;
+        }
+    }
+
+    public bool TryPushText(int surfaceId, int x, int y, string text, int color, int fontSize,
+                            string fontFamily, bool bold, bool italic, int angleDeg) {
+        if (this.count >= Capacity) { return false; }
+        bool hasFamily = fontFamily != null && fontFamily.Length > 0;
+        int needStr = hasFamily ? 2 : 1;
+        if (this.strCount + needStr > StringPoolCap) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        if (this.strPool == null) { this.strPool = new string[StringPoolCap]; }
+        int textSlot = this.strCount;
+        this.strPool[textSlot] = text;
+        this.strCount = this.strCount + 1;
+        int famSlot = -1;
+        if (hasFamily) {
+            famSlot = this.strCount;
+            this.strPool[famSlot] = fontFamily;
+            this.strCount = this.strCount + 1;
+        }
+        int flags = (bold ? 1 : 0) | (italic ? 2 : 0) | (hasFamily ? 4 : 0);
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = OpDrawText;
+        NativeMemory.At<int>(p, baseIdx + 1L) = surfaceId;
+        NativeMemory.At<int>(p, baseIdx + 2L) = x;
+        NativeMemory.At<int>(p, baseIdx + 3L) = y;
+        NativeMemory.At<int>(p, baseIdx + 4L) = color;
+        NativeMemory.At<int>(p, baseIdx + 5L) = fontSize;
+        NativeMemory.At<int>(p, baseIdx + 6L) = flags;
+        NativeMemory.At<int>(p, baseIdx + 7L) = angleDeg;
+        NativeMemory.At<int>(p, baseIdx + 8L) = textSlot;
+        NativeMemory.At<int>(p, baseIdx + 9L) = famSlot;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool TryPushJob(Action job) {
+        if (job == null || this.count >= Capacity || this.jobCount >= JobPoolCap) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        if (this.jobPool == null) { this.jobPool = new Action[JobPoolCap]; }
+        int slot = this.jobCount;
+        this.jobPool[slot] = job;
+        this.jobCount = this.jobCount + 1;
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = OpCustomJob;
+        NativeMemory.At<int>(p, baseIdx + 1L) = -1;
+        NativeMemory.At<int>(p, baseIdx + 2L) = slot;
+        this.count = this.count + 1;
+        return true;
     }
 
     public bool TryPush2(int op, int surfaceId, int a0) {
@@ -164,20 +242,23 @@ internal sealed class GuiCommandStream : IDisposable {
     public void Execute(GuiHost host) {
         int n = this.count;
         if (n <= 0 || this.buf == (nint)0 || host == null || host.IsDisposed) {
-            this.count = 0;
+            this.Reset();
             return;
         }
         this.count = 0;
         nint p = this.buf;
-
-        if (host.IsGpuActive && host.GpuBackend != null) {
-            GuiCommandStream.ExecuteGpu(host, host.GpuBackend, p, n);
-            return;
+        try {
+            if (host.IsGpuActive && host.GpuBackend != null) {
+                GuiCommandStream.ExecuteGpu(host, host.GpuBackend, p, n, this.strPool, this.jobPool);
+            } else {
+                GuiCommandStream.ExecuteGeneric(host, p, n, this.strPool, this.jobPool);
+            }
+        } finally {
+            this.ClearManagedPools();
         }
-        GuiCommandStream.ExecuteGeneric(host, p, n);
     }
 
-    private static void ExecuteGpu(GuiHost host, GuiGlBackend gpu, nint p, int n) {
+    private static void ExecuteGpu(GuiHost host, GuiGlBackend gpu, nint p, int n, string[] strs, Action[] jobs) {
         GuiGlBatcher batcher = gpu.Batcher;
         int cachedSid = -1;
         GuiSurface cachedSurf = null;
@@ -196,6 +277,22 @@ internal sealed class GuiCommandStream : IDisposable {
             long b = (long)i * (long)StrideInts;
             int op = NativeMemory.At<int>(p, b);
             int sid = NativeMemory.At<int>(p, b + 1L);
+
+            if (op == OpCustomJob) {
+                if (anyDirty && cachedSurf != null) {
+                    batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+                    anyDirty = false;
+                }
+                fastActive = false;
+                batcher.Flush();
+                int jSlot = NativeMemory.At<int>(p, b + 2L);
+                if (jobs != null && jSlot >= 0 && jSlot < jobs.Length && jobs[jSlot] != null) {
+                    jobs[jSlot]();
+                }
+                cachedSid = -1;
+                cachedSurf = null;
+                continue;
+            }
 
             if (sid != cachedSid) {
                 if (anyDirty && cachedSurf != null) {
@@ -329,6 +426,24 @@ internal sealed class GuiCommandStream : IDisposable {
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
                     NativeMemory.At<int>(p, b + 4L), (uint)NativeMemory.At<int>(p, b + 5L),
                     NativeMemory.At<int>(p, b + 6L));
+            } else if (op == OpDrawLine) {
+                gpu.DrawLine(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    (uint)NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
+            } else if (op == OpDrawText) {
+                int tSlot = NativeMemory.At<int>(p, b + 8L);
+                int fSlot = NativeMemory.At<int>(p, b + 9L);
+                string txt = (strs != null && tSlot >= 0 && tSlot < strs.Length) ? strs[tSlot] : null;
+                string fam = (strs != null && fSlot >= 0 && fSlot < strs.Length) ? strs[fSlot] : "";
+                int flags = NativeMemory.At<int>(p, b + 6L);
+                if (txt != null && txt.Length > 0) {
+                    GuiRuntime.ExecuteTextCmdLocked(host, sid,
+                        NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                        txt, NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                        fam, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0,
+                        NativeMemory.At<int>(p, b + 7L));
+                }
             } else if (op == OpPushClip) {
                 s.PushClip(
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
@@ -345,13 +460,22 @@ internal sealed class GuiCommandStream : IDisposable {
         }
     }
 
-    private static void ExecuteGeneric(GuiHost host, nint p, int n) {
+    private static void ExecuteGeneric(GuiHost host, nint p, int n, string[] strs, Action[] jobs) {
         IGuiBackend be = host.ActiveBackend;
         int cachedSid = -1;
         GuiSurface cachedSurf = null;
         for (int i = 0; i < n; i = i + 1) {
             long b = (long)i * (long)StrideInts;
             int op = NativeMemory.At<int>(p, b);
+            if (op == OpCustomJob) {
+                int jSlot = NativeMemory.At<int>(p, b + 2L);
+                if (jobs != null && jSlot >= 0 && jSlot < jobs.Length && jobs[jSlot] != null) {
+                    jobs[jSlot]();
+                }
+                cachedSid = -1;
+                cachedSurf = null;
+                continue;
+            }
             int sid = NativeMemory.At<int>(p, b + 1L);
             if (sid != cachedSid) {
                 cachedSid = sid;
@@ -411,6 +535,24 @@ internal sealed class GuiCommandStream : IDisposable {
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
                     NativeMemory.At<int>(p, b + 4L), (uint)NativeMemory.At<int>(p, b + 5L),
                     NativeMemory.At<int>(p, b + 6L));
+            } else if (op == OpDrawLine) {
+                be.DrawLine(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    (uint)NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
+            } else if (op == OpDrawText) {
+                int tSlot = NativeMemory.At<int>(p, b + 8L);
+                int fSlot = NativeMemory.At<int>(p, b + 9L);
+                string txt = (strs != null && tSlot >= 0 && tSlot < strs.Length) ? strs[tSlot] : null;
+                string fam = (strs != null && fSlot >= 0 && fSlot < strs.Length) ? strs[fSlot] : "";
+                int flags = NativeMemory.At<int>(p, b + 6L);
+                if (txt != null && txt.Length > 0) {
+                    GuiRuntime.ExecuteTextCmdLocked(host, sid,
+                        NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                        txt, NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                        fam, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0,
+                        NativeMemory.At<int>(p, b + 7L));
+                }
             } else if (op == OpPushClip) {
                 s.PushClip(
                     NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
@@ -424,6 +566,7 @@ internal sealed class GuiCommandStream : IDisposable {
     }
 
     public void Dispose() {
+        this.ClearManagedPools();
         if (this.buf != (nint)0) {
             NativeMemory.Free(this.buf);
             this.buf = (nint)0;
