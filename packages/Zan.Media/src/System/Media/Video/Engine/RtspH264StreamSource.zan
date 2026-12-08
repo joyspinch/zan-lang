@@ -1,0 +1,854 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Platform;
+using System.Text;
+
+namespace System.Media.Video.Engine;
+
+// 跨平台纯 Zan RTSP/1.0 + RTP-over-TCP + RFC 6184 H.264 Annex-B 解封装拉流源（零原生 DLL）。
+// 为 Windows MF MFT / macOS VideoToolbox / Android MediaCodec / Linux 原生硬解器提供标准
+// Annex-B 访问单元（Access Unit，含 SPS/PPS 缓存自动前置），让 rtsp:// 真机监控流零 FFmpeg 直出。
+public class RtspH264StreamSource : IDisposable {
+    private nint sock = (nint)(0 - 1);
+    private string host = "";
+    private int port = 554;
+    private string baseUrl = "";
+    private string trackUrl = "";
+    private string username = "";
+    private string password = "";
+    private string sessionId = "";
+    private int cseq = 0;
+
+    // 认证状态（自动支持 Basic 与 MD5 Digest）
+    private bool useDigest = false;
+    private bool useBasic = false;
+    private string digestRealm = "";
+    private string digestNonce = "";
+    private string digestQop = "";
+    private int digestNc = 0;
+
+    // RTP / H.264 状态
+    private int videoChannel = 0;
+    private int h264PayloadType = -1;
+    private int sdpWidth = 0;
+    private int sdpHeight = 0;
+    private int sdpFps = 25;
+    private byte[] cachedSps = null;
+    private byte[] cachedPps = null;
+    private bool sentParameterSets = false;
+
+    // 接收缓冲与 FU-A / Access-Unit 组装缓冲
+    private byte[] rxBuf = new byte[65536];
+    private int rxStart = 0;
+    private int rxEnd = 0;
+    private byte[] fuaBuf = new byte[524288];
+    private int fuaLen = 0;
+    private bool fuaActive = false;
+    private byte[] auBuf = new byte[1048576];
+    private int auLen = 0;
+    private bool auHasTs = false;
+    private uint auRtpTs = 0U;
+    private bool hasBaseRtpTs = false;
+    private uint baseRtpTs = 0U;
+    private long lastKeepaliveMs = 0L;
+    private bool closed = false;
+
+    public int SdpWidth { get { return this.sdpWidth; } }
+    public int SdpHeight { get { return this.sdpHeight; } }
+    public int SdpFps { get { return this.sdpFps; } }
+    public byte[] CachedSps { get { return this.cachedSps; } }
+    public byte[] CachedPps { get { return this.cachedPps; } }
+
+    public static bool IsRtspUrl(string url) {
+        if (url == null || url.Length < 8) { return false; }
+        string low = url.ToLower();
+        return low.StartsWith("rtsp://");
+    }
+
+    public static RtspH264StreamSource Open(string url) {
+        if (!IsRtspUrl(url)) { return null; }
+        RtspH264StreamSource src = new RtspH264StreamSource();
+        if (!src.ConnectAndStart(url)) {
+            src.Close();
+            return null;
+        }
+        return src;
+    }
+
+    private bool ParseUrl(string url) {
+        string rest = url.Substring(7);
+        int slash = rest.IndexOf("/");
+        string authority = slash >= 0 ? rest.Substring(0, slash) : rest;
+        string path = slash >= 0 ? rest.Substring(slash) : "/";
+        string hostPort = authority;
+        int at = authority.IndexOf("@");
+        if (at >= 0) {
+            string creds = authority.Substring(0, at);
+            hostPort = authority.Substring(at + 1);
+            int colon = creds.IndexOf(":");
+            if (colon >= 0) {
+                this.username = creds.Substring(0, colon);
+                this.password = creds.Substring(colon + 1);
+            } else {
+                this.username = creds;
+            }
+        }
+        string h = hostPort;
+        int p = 554;
+        int pColon = hostPort.IndexOf(":");
+        if (pColon >= 0) {
+            h = hostPort.Substring(0, pColon);
+            int parsed = 554;
+            if (int.TryParse(hostPort.Substring(pColon + 1), out parsed) && parsed > 0 && parsed <= 65535) {
+                p = parsed;
+            }
+        }
+        if (h.Length == 0) { return false; }
+        this.host = h;
+        this.port = p;
+        this.baseUrl = "rtsp://" + h + ":" + Convert.ToString(p) + path;
+        this.trackUrl = this.baseUrl;
+        return true;
+    }
+
+    private bool ConnectAndStart(string url) {
+        if (!this.ParseUrl(url)) { return false; }
+        Socket.Initialize();
+        nint s = Socket.CreateTcp();
+        if (!Socket.IsValidHandle(s)) { return false; }
+        this.sock = s;
+        Socket.SetNoDelay(s);
+        this.SetSocketRecvTimeout(4000);
+        if (Socket.Connect(s, this.host, this.port) != 0) {
+            return false;
+        }
+
+        // 1. OPTIONS（探活与探测认证）
+        int code = 0;
+        string resp = this.SendRtspWithAuth("OPTIONS", this.baseUrl, "", out code);
+        if (code < 200 || code >= 300) {
+            // 部分精简 RTSP 服务跳过 OPTIONS 直接支持 DESCRIBE
+            if (code == 0) { return false; }
+        }
+
+        // 2. DESCRIBE 获取 SDP 并解析 H.264 轨道与 sprop-parameter-sets
+        resp = this.SendRtspWithAuth("DESCRIBE", this.baseUrl, "Accept: application/sdp\r\n", out code);
+        if (code != 200) { return false; }
+        int bodyIdx = resp.IndexOf("\r\n\r\n");
+        string sdp = bodyIdx >= 0 ? resp.Substring(bodyIdx + 4) : "";
+        if (!this.ParseSdp(sdp)) { return false; }
+
+        // 3. SETUP（强制 RTP-over-TCP 交织通道 0-1，穿透防火墙/NAT 无丢包）
+        resp = this.SendRtspWithAuth("SETUP", this.trackUrl,
+            "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n", out code);
+        if (code != 200) { return false; }
+        string sess = ExtractHeader(resp, "session");
+        if (sess.Length > 0) {
+            int semi = sess.IndexOf(";");
+            this.sessionId = semi >= 0 ? sess.Substring(0, semi).Trim() : sess.Trim();
+        }
+        string tr = ExtractHeader(resp, "transport");
+        int ilIdx = tr.ToLower().IndexOf("interleaved=");
+        if (ilIdx >= 0) {
+            string rem = tr.Substring(ilIdx + 12);
+            int dash = rem.IndexOf("-");
+            if (dash > 0) {
+                int chVal = 0;
+                if (int.TryParse(rem.Substring(0, dash), out chVal) && chVal >= 0 && chVal <= 255) {
+                    this.videoChannel = chVal;
+                }
+            }
+        }
+
+        // 4. PLAY 启动实时流推送
+        resp = this.SendRtspWithAuth("PLAY", this.baseUrl, "Range: npt=0.000-\r\n", out code);
+        if (code < 200 || code >= 300) { return false; }
+        this.lastKeepaliveMs = Stopwatch.GetMilliseconds();
+        return true;
+    }
+
+    private void SetSocketRecvTimeout(int ms) {
+        if (!Socket.IsValidHandle(this.sock) || ms <= 0) { return; }
+#if WINDOWS
+        byte[] opt = new byte[4];
+        opt[0] = (byte)(ms & 255);
+        opt[1] = (byte)((ms >> 8) & 255);
+        opt[2] = (byte)((ms >> 16) & 255);
+        opt[3] = (byte)((ms >> 24) & 255);
+        string sOpt = NativeMemory.GetString((nint)opt, 0, 4);
+        Pal.Network.SetSocketOption(this.sock, 0xFFFF, 0x1006, sOpt, 4); // SOL_SOCKET, SO_RCVTIMEO
+#else
+        byte[] tv = new byte[16];
+        long sec = (long)(ms / 1000);
+        long usec = (long)(ms % 1000) * 1000L;
+        Marshal.WriteInt64((nint)tv, 0, sec);
+        Marshal.WriteInt64((nint)tv, 8, usec);
+        string sTv = NativeMemory.GetString((nint)tv, 0, 16);
+        int solSock = 1;
+        int soRcvTimeo = 20;
+#if MACOS || IOS
+        solSock = 0xFFFF;
+        soRcvTimeo = 0x1006;
+#endif
+        Pal.Network.SetSocketOption(this.sock, solSock, soRcvTimeo, sTv, 16);
+#endif
+    }
+
+    private bool ParseSdp(string sdp) {
+        if (sdp == null || sdp.Length == 0) { return false; }
+        bool inVideo = false;
+        bool foundH264 = false;
+        int pos = 0;
+        while (pos < sdp.Length) {
+            int nl = sdp.IndexOf("\n", pos);
+            string line = nl >= 0 ? sdp.Substring(pos, nl - pos) : sdp.Substring(pos);
+            pos = nl >= 0 ? nl + 1 : sdp.Length;
+            line = line.Trim();
+            if (line.Length == 0) { continue; }
+            if (line.StartsWith("m=")) {
+                inVideo = line.StartsWith("m=video");
+                if (inVideo) {
+                    // m=video 0 RTP/AVP 96
+                    int lastSp = line.LastIndexOf(" ");
+                    if (lastSp > 0) {
+                        int pt = 0;
+                        if (int.TryParse(line.Substring(lastSp + 1), out pt) && pt >= 0 && pt <= 127) {
+                            this.h264PayloadType = pt;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (!inVideo) { continue; }
+            if (line.StartsWith("a=rtpmap:")) {
+                string low = line.ToLower();
+                if (low.IndexOf("h264") >= 0) {
+                    foundH264 = true;
+                    int sp = line.IndexOf(" ");
+                    if (sp > 9) {
+                        int pt = 0;
+                        if (int.TryParse(line.Substring(9, sp - 9), out pt)) {
+                            this.h264PayloadType = pt;
+                        }
+                    }
+                }
+            } else if (line.StartsWith("a=control:")) {
+                string ctrl = line.Substring(10).Trim();
+                if (ctrl.StartsWith("rtsp://")) {
+                    this.trackUrl = ctrl;
+                } else if (ctrl.Length > 0 && ctrl != "*") {
+                    string baseClean = this.baseUrl.EndsWith("/") ? this.baseUrl : (this.baseUrl + "/");
+                    this.trackUrl = ctrl.StartsWith("/") ? (baseClean + ctrl.Substring(1)) : (baseClean + ctrl);
+                }
+            } else if (line.StartsWith("a=fmtp:")) {
+                string low = line.ToLower();
+                int idx = low.IndexOf("sprop-parameter-sets=");
+                if (idx >= 0) {
+                    string rem = line.Substring(idx + 21);
+                    int semi = rem.IndexOf(";");
+                    if (semi >= 0) { rem = rem.Substring(0, semi); }
+                    int comma = rem.IndexOf(",");
+                    if (comma > 0) {
+                        this.cachedSps = DecodeBase64(rem.Substring(0, comma).Trim());
+                        this.cachedPps = DecodeBase64(rem.Substring(comma + 1).Trim());
+                    } else if (rem.Trim().Length > 0) {
+                        this.cachedSps = DecodeBase64(rem.Trim());
+                    }
+                }
+            } else if (line.StartsWith("a=framerate:")) {
+                string fStr = line.Substring(12).Trim();
+                int dot = fStr.IndexOf(".");
+                if (dot > 0) { fStr = fStr.Substring(0, dot); }
+                int fVal = 0;
+                if (int.TryParse(fStr, out fVal) && fVal > 0 && fVal <= 120) {
+                    this.sdpFps = fVal;
+                }
+            } else if (line.StartsWith("a=framesize:")) {
+                int sp = line.IndexOf(" ");
+                if (sp > 0) {
+                    string sz = line.Substring(sp + 1).Trim();
+                    int dash = sz.IndexOf("-");
+                    if (dash > 0) {
+                        int w = 0; int h = 0;
+                        if (int.TryParse(sz.Substring(0, dash), out w)
+                            && int.TryParse(sz.Substring(dash + 1), out h) && w > 0 && h > 0) {
+                            this.sdpWidth = w;
+                            this.sdpHeight = h;
+                        }
+                    }
+                }
+            }
+        }
+        return foundH264 || this.h264PayloadType >= 0;
+    }
+
+    // 读取下一帧完整 H.264 Annex-B Access Unit（可能含多条 Slice / SPS / PPS）。
+    public bool ReadAccessUnit(out byte[] annexB, out long ptsMs) {
+        annexB = null;
+        ptsMs = 0L;
+        if (this.closed || !Socket.IsValidHandle(this.sock)) { return false; }
+
+        // 每 25 秒发送一次 OPTIONS 保活，防止海康/大华等设备 60 秒无信令主动断链
+        long nowMs = Stopwatch.GetMilliseconds();
+        if (this.lastKeepaliveMs > 0L && nowMs - this.lastKeepaliveMs >= 25000L) {
+            this.lastKeepaliveMs = nowMs;
+            this.SendKeepaliveNoWait();
+        }
+
+        for (int guard = 0; guard < 1024; guard = guard + 1) {
+            byte b0 = 0;
+            if (!this.ReadExactByte(out b0)) { return false; }
+
+            if (b0 != (byte)'$') {
+                // 吞掉异步 RTSP 响应（如保活 OPTIONS 的 200 OK）
+                if (!this.SkipRtspMessageAfterFirstByte(b0)) { return false; }
+                continue;
+            }
+
+            byte ch = 0;
+            byte lenHi = 0;
+            byte lenLo = 0;
+            if (!this.ReadExactByte(out ch) || !this.ReadExactByte(out lenHi) || !this.ReadExactByte(out lenLo)) {
+                return false;
+            }
+            int pktLen = (((int)lenHi & 255) << 8) | ((int)lenLo & 255);
+            if (pktLen <= 0) { continue; }
+            byte[] pkt = new byte[pktLen];
+            if (!this.ReadExactBytes(pkt, 0, pktLen)) { return false; }
+
+            if ((int)ch != this.videoChannel || pktLen < 12) {
+                continue;
+            }
+
+            // 解析 RTP 头（RFC 3550）
+            int v = ((int)pkt[0] >> 6) & 3;
+            if (v != 2) { continue; }
+            bool padding = ((int)pkt[0] & 0x20) != 0;
+            bool ext = ((int)pkt[0] & 0x10) != 0;
+            int cc = (int)pkt[0] & 0x0F;
+            bool marker = ((int)pkt[1] & 0x80) != 0;
+            int pt = (int)pkt[1] & 0x7F;
+            if (this.h264PayloadType >= 0 && pt != this.h264PayloadType) { continue; }
+
+            uint rtpTs = (((uint)pkt[4] & 255U) << 24)
+                | (((uint)pkt[5] & 255U) << 16)
+                | (((uint)pkt[6] & 255U) << 8)
+                | ((uint)pkt[7] & 255U);
+
+            int payOff = 12 + cc * 4;
+            if (ext) {
+                if (payOff + 4 > pktLen) { continue; }
+                int extWords = (((int)pkt[payOff + 2] & 255) << 8) | ((int)pkt[payOff + 3] & 255);
+                payOff = payOff + 4 + extWords * 4;
+            }
+            int payEnd = pktLen;
+            if (padding) {
+                int padLen = (int)pkt[pktLen - 1] & 255;
+                payEnd = payEnd - padLen;
+            }
+            if (payOff >= payEnd) { continue; }
+
+            // 时间戳跳变且当前 AU 已有数据：先吐出上一帧 AU，再继续处理当前包
+            bool emitPrev = this.auHasTs && this.auLen > 0 && rtpTs != this.auRtpTs;
+            byte[] prevOut = null;
+            long prevPts = 0L;
+            if (emitPrev) {
+                prevOut = this.FinishAccessUnit(out prevPts);
+            }
+
+            if (!this.auHasTs) {
+                this.auHasTs = true;
+                this.auRtpTs = rtpTs;
+            } else if (emitPrev) {
+                this.auHasTs = true;
+                this.auRtpTs = rtpTs;
+            }
+
+            this.ProcessH264RtpPayload(pkt, payOff, payEnd - payOff);
+
+            if (emitPrev && prevOut != null) {
+                annexB = prevOut;
+                ptsMs = prevPts;
+                return true;
+            }
+
+            if (marker && this.auLen > 0) {
+                annexB = this.FinishAccessUnit(out ptsMs);
+                return annexB != null;
+            }
+        }
+        return false;
+    }
+
+    private void ProcessH264RtpPayload(byte[] pkt, int off, int len) {
+        if (len <= 0) { return; }
+        int nalHdr = (int)pkt[off] & 255;
+        int nalType = nalHdr & 0x1F;
+
+        if (nalType >= 1 && nalType <= 23) {
+            this.fuaActive = false;
+            this.AppendNalToAu(pkt, off, len, nalType);
+        } else if (nalType == 24) {
+            // STAP-A：长度前缀拼接的多个 NAL
+            this.fuaActive = false;
+            int p = off + 1;
+            int end = off + len;
+            while (p + 2 <= end) {
+                int nSz = (((int)pkt[p] & 255) << 8) | ((int)pkt[p + 1] & 255);
+                p = p + 2;
+                if (nSz <= 0 || p + nSz > end) { break; }
+                int t = (int)pkt[p] & 0x1F;
+                this.AppendNalToAu(pkt, p, nSz, t);
+                p = p + nSz;
+            }
+        } else if (nalType == 28 && len >= 2) {
+            // FU-A 分片重组
+            int fuHdr = (int)pkt[off + 1] & 255;
+            bool isStart = (fuHdr & 0x80) != 0;
+            bool isEnd = (fuHdr & 0x40) != 0;
+            int origType = fuHdr & 0x1F;
+            if (isStart) {
+                this.fuaActive = true;
+                this.fuaLen = 0;
+                this.EnsureFuaCap(len);
+                this.fuaBuf[0] = (byte)((nalHdr & 0xE0) | origType);
+                this.fuaLen = 1;
+                if (len > 2) {
+                    NativeMemory.Copy((nint)this.fuaBuf + (nint)1, (nint)pkt + (nint)(off + 2), len - 2);
+                    this.fuaLen = 1 + (len - 2);
+                }
+            } else if (this.fuaActive) {
+                int fragLen = len - 2;
+                if (fragLen > 0) {
+                    this.EnsureFuaCap(this.fuaLen + fragLen);
+                    NativeMemory.Copy((nint)this.fuaBuf + (nint)this.fuaLen, (nint)pkt + (nint)(off + 2), fragLen);
+                    this.fuaLen = this.fuaLen + fragLen;
+                }
+            }
+            if (isEnd && this.fuaActive && this.fuaLen > 0) {
+                this.fuaActive = false;
+                this.AppendNalToAu(this.fuaBuf, 0, this.fuaLen, origType);
+                this.fuaLen = 0;
+            }
+        }
+    }
+
+    private void AppendNalToAu(byte[] data, int off, int len, int nalType) {
+        if (len <= 0) { return; }
+        if (nalType == 7) {
+            this.cachedSps = new byte[len];
+            NativeMemory.Copy((nint)this.cachedSps, (nint)data + (nint)off, len);
+        } else if (nalType == 8) {
+            this.cachedPps = new byte[len];
+            NativeMemory.Copy((nint)this.cachedPps, (nint)data + (nint)off, len);
+        } else if (nalType == 5 && !this.sentParameterSets) {
+            // 首个 IDR 关键帧前自动前置 SDP 里的 SPS + PPS，让硬解器立刻锁帧
+            if (this.cachedSps != null && this.cachedSps.Length > 0) {
+                this.WriteAnnexBBytes(this.cachedSps, 0, this.cachedSps.Length);
+            }
+            if (this.cachedPps != null && this.cachedPps.Length > 0) {
+                this.WriteAnnexBBytes(this.cachedPps, 0, this.cachedPps.Length);
+            }
+            this.sentParameterSets = true;
+        }
+        this.WriteAnnexBBytes(data, off, len);
+    }
+
+    private void WriteAnnexBBytes(byte[] data, int off, int len) {
+        this.EnsureAuCap(this.auLen + 4 + len);
+        this.auBuf[this.auLen + 0] = (byte)0;
+        this.auBuf[this.auLen + 1] = (byte)0;
+        this.auBuf[this.auLen + 2] = (byte)0;
+        this.auBuf[this.auLen + 3] = (byte)1;
+        NativeMemory.Copy((nint)this.auBuf + (nint)(this.auLen + 4), (nint)data + (nint)off, len);
+        this.auLen = this.auLen + 4 + len;
+    }
+
+    private byte[] FinishAccessUnit(out long ptsMs) {
+        if (!this.hasBaseRtpTs) {
+            this.hasBaseRtpTs = true;
+            this.baseRtpTs = this.auRtpTs;
+        }
+        uint delta = this.auRtpTs - this.baseRtpTs;
+        ptsMs = ((long)delta * 1000L) / 90000L;
+        byte[] result = new byte[this.auLen];
+        NativeMemory.Copy((nint)result, (nint)this.auBuf, this.auLen);
+        this.auLen = 0;
+        this.auHasTs = false;
+        return result;
+    }
+
+    private void EnsureFuaCap(int needed) {
+        if (this.fuaBuf.Length >= needed) { return; }
+        int cap = this.fuaBuf.Length;
+        while (cap < needed) { cap = cap * 2; }
+        byte[] nb = new byte[cap];
+        if (this.fuaLen > 0) { NativeMemory.Copy((nint)nb, (nint)this.fuaBuf, this.fuaLen); }
+        this.fuaBuf = nb;
+    }
+
+    private void EnsureAuCap(int needed) {
+        if (this.auBuf.Length >= needed) { return; }
+        int cap = this.auBuf.Length;
+        while (cap < needed) { cap = cap * 2; }
+        byte[] nb = new byte[cap];
+        if (this.auLen > 0) { NativeMemory.Copy((nint)nb, (nint)this.auBuf, this.auLen); }
+        this.auBuf = nb;
+    }
+
+    private string SendRtspWithAuth(string method, string reqUrl, string extraHeaders, out int statusCode) {
+        string resp = this.SendRtspOnce(method, reqUrl, extraHeaders, out statusCode);
+        if (statusCode == 401 && this.username.Length > 0) {
+            this.ParseWwwAuthenticate(resp);
+            resp = this.SendRtspOnce(method, reqUrl, extraHeaders, out statusCode);
+        }
+        return resp;
+    }
+
+    private string SendRtspOnce(string method, string reqUrl, string extraHeaders, out int statusCode) {
+        statusCode = 0;
+        this.cseq = this.cseq + 1;
+        StringBuilder sb = new StringBuilder();
+        sb.Append(method).Append(" ").Append(reqUrl).Append(" RTSP/1.0\r\n");
+        sb.Append("CSeq: ").Append(Convert.ToString(this.cseq)).Append("\r\n");
+        sb.Append("User-Agent: ZanMedia/1.0\r\n");
+        if (this.sessionId.Length > 0) {
+            sb.Append("Session: ").Append(this.sessionId).Append("\r\n");
+        }
+        string authHdr = this.BuildAuthHeader(method, reqUrl);
+        if (authHdr.Length > 0) {
+            sb.Append("Authorization: ").Append(authHdr).Append("\r\n");
+        }
+        if (extraHeaders != null && extraHeaders.Length > 0) {
+            sb.Append(extraHeaders);
+        }
+        sb.Append("\r\n");
+        string req = sb.ToString();
+        if (!this.SendAllText(req)) { return ""; }
+
+        string resp = this.ReadRtspResponse();
+        statusCode = ParseStatusCode(resp);
+        return resp;
+    }
+
+    private void SendKeepaliveNoWait() {
+        this.cseq = this.cseq + 1;
+        StringBuilder sb = new StringBuilder();
+        sb.Append("OPTIONS ").Append(this.baseUrl).Append(" RTSP/1.0\r\n");
+        sb.Append("CSeq: ").Append(Convert.ToString(this.cseq)).Append("\r\n");
+        if (this.sessionId.Length > 0) {
+            sb.Append("Session: ").Append(this.sessionId).Append("\r\n");
+        }
+        string authHdr = this.BuildAuthHeader("OPTIONS", this.baseUrl);
+        if (authHdr.Length > 0) {
+            sb.Append("Authorization: ").Append(authHdr).Append("\r\n");
+        }
+        sb.Append("\r\n");
+        this.SendAllText(sb.ToString());
+    }
+
+    private bool SendAllText(string text) {
+        if (!Socket.IsValidHandle(this.sock) || text == null || text.Length == 0) { return false; }
+        int total = text.Length;
+        int sent = 0;
+        while (sent < total) {
+            string chunk = sent == 0 ? text : text.Substring(sent);
+            int n = Socket.Send(this.sock, chunk, total - sent);
+            if (n <= 0) { return false; }
+            sent = sent + n;
+        }
+        return true;
+    }
+
+    private bool RefillRx() {
+        if (!Socket.IsValidHandle(this.sock)) { return false; }
+        string tmp = NativeMemory.GetString((nint)this.rxBuf, 0, this.rxBuf.Length);
+        int n = Socket.Recv(this.sock, tmp, this.rxBuf.Length);
+        if (n <= 0) { return false; }
+        NativeMemory.Copy((nint)this.rxBuf, (nint)tmp, n);
+        this.rxStart = 0;
+        this.rxEnd = n;
+        return true;
+    }
+
+    private bool ReadExactByte(out byte b) {
+        b = (byte)0;
+        if (this.rxStart >= this.rxEnd) {
+            if (!this.RefillRx()) { return false; }
+        }
+        b = this.rxBuf[this.rxStart];
+        this.rxStart = this.rxStart + 1;
+        return true;
+    }
+
+    private bool ReadExactBytes(byte[] dst, int off, int count) {
+        int remain = count;
+        int cursor = off;
+        while (remain > 0) {
+            int avail = this.rxEnd - this.rxStart;
+            if (avail <= 0) {
+                if (!this.RefillRx()) { return false; }
+                avail = this.rxEnd - this.rxStart;
+            }
+            int take = avail < remain ? avail : remain;
+            NativeMemory.Copy((nint)dst + (nint)cursor, (nint)this.rxBuf + (nint)this.rxStart, take);
+            this.rxStart = this.rxStart + take;
+            cursor = cursor + take;
+            remain = remain - take;
+        }
+        return true;
+    }
+
+    private string ReadRtspResponse() {
+        byte[] hdr = new byte[16384];
+        int len = 0;
+        while (len < hdr.Length) {
+            byte b = 0;
+            if (!this.ReadExactByte(out b)) { break; }
+            hdr[len] = b;
+            len = len + 1;
+            if (len >= 4 && hdr[len - 4] == 13 && hdr[len - 3] == 10 && hdr[len - 2] == 13 && hdr[len - 1] == 10) {
+                break;
+            }
+        }
+        if (len == 0) { return ""; }
+        string headStr = NativeMemory.GetString((nint)hdr, 0, len);
+        string clStr = ExtractHeader(headStr, "content-length");
+        int cl = 0;
+        if (clStr.Length > 0 && int.TryParse(clStr, out cl) && cl > 0 && cl <= 131072) {
+            byte[] body = new byte[cl];
+            if (this.ReadExactBytes(body, 0, cl)) {
+                return headStr + NativeMemory.GetString((nint)body, 0, cl);
+            }
+        }
+        return headStr;
+    }
+
+    private bool SkipRtspMessageAfterFirstByte(byte firstByte) {
+        byte[] hdr = new byte[4096];
+        hdr[0] = firstByte;
+        int len = 1;
+        while (len < hdr.Length) {
+            byte b = 0;
+            if (!this.ReadExactByte(out b)) { return false; }
+            hdr[len] = b;
+            len = len + 1;
+            if (len >= 4 && hdr[len - 4] == 13 && hdr[len - 3] == 10 && hdr[len - 2] == 13 && hdr[len - 1] == 10) {
+                break;
+            }
+        }
+        string headStr = NativeMemory.GetString((nint)hdr, 0, len);
+        string clStr = ExtractHeader(headStr, "content-length");
+        int cl = 0;
+        if (clStr.Length > 0 && int.TryParse(clStr, out cl) && cl > 0 && cl <= 65536) {
+            byte[] skip = new byte[cl];
+            return this.ReadExactBytes(skip, 0, cl);
+        }
+        return true;
+    }
+
+    private static int ParseStatusCode(string resp) {
+        if (resp == null || resp.Length < 12) { return 0; }
+        int sp1 = resp.IndexOf(" ");
+        if (sp1 < 0 || sp1 + 4 > resp.Length) { return 0; }
+        int code = 0;
+        int.TryParse(resp.Substring(sp1 + 1, 3), out code);
+        return code;
+    }
+
+    private static string ExtractHeader(string resp, string nameLower) {
+        if (resp == null || resp.Length == 0) { return ""; }
+        int pos = 0;
+        while (pos < resp.Length) {
+            int nl = resp.IndexOf("\r\n", pos);
+            string line = nl >= 0 ? resp.Substring(pos, nl - pos) : resp.Substring(pos);
+            pos = nl >= 0 ? nl + 2 : resp.Length;
+            if (line.Length == 0) { break; }
+            int colon = line.IndexOf(":");
+            if (colon > 0 && line.Substring(0, colon).Trim().ToLower() == nameLower) {
+                return line.Substring(colon + 1).Trim();
+            }
+        }
+        return "";
+    }
+
+    private void ParseWwwAuthenticate(string resp) {
+        string hdr = ExtractHeader(resp, "www-authenticate");
+        if (hdr.Length == 0) { return; }
+        if (hdr.ToLower().StartsWith("digest ")) {
+            this.useDigest = true;
+            this.useBasic = false;
+            this.digestRealm = ExtractQuotedParam(hdr, "realm");
+            this.digestNonce = ExtractQuotedParam(hdr, "nonce");
+            this.digestQop = ExtractQuotedParam(hdr, "qop");
+            this.digestNc = 0;
+        } else if (hdr.ToLower().StartsWith("basic ")) {
+            this.useBasic = true;
+            this.useDigest = false;
+        }
+    }
+
+    private static string ExtractQuotedParam(string hdr, string key) {
+        string k = key + "=\"";
+        int idx = hdr.IndexOf(k);
+        if (idx < 0) { return ""; }
+        int start = idx + k.Length;
+        int end = hdr.IndexOf("\"", start);
+        return end > start ? hdr.Substring(start, end - start) : "";
+    }
+
+    private string BuildAuthHeader(string method, string uri) {
+        if (this.useBasic) {
+            return "Basic " + EncodeBase64(this.username + ":" + this.password);
+        }
+        if (this.useDigest && this.digestNonce.Length > 0) {
+            string ha1 = Md5Hex(this.username + ":" + this.digestRealm + ":" + this.password);
+            string ha2 = Md5Hex(method + ":" + uri);
+            string respHash = Md5Hex(ha1 + ":" + this.digestNonce + ":" + ha2);
+            return "Digest username=\"" + this.username + "\", realm=\"" + this.digestRealm
+                + "\", nonce=\"" + this.digestNonce + "\", uri=\"" + uri
+                + "\", response=\"" + respHash + "\"";
+        }
+        return "";
+    }
+
+    private static byte[] DecodeBase64(string b64) {
+        if (b64 == null || b64.Length == 0) { return null; }
+        int[] vals = new int[b64.Length];
+        int n = 0;
+        for (int i = 0; i < b64.Length; i = i + 1) {
+            char c = b64[i];
+            int v = -1;
+            if (c >= 'A' && c <= 'Z') { v = (int)c - 65; }
+            else if (c >= 'a' && c <= 'z') { v = (int)c - 97 + 26; }
+            else if (c >= '0' && c <= '9') { v = (int)c - 48 + 52; }
+            else if (c == '+') { v = 62; }
+            else if (c == '/') { v = 63; }
+            if (v >= 0) { vals[n] = v; n = n + 1; }
+        }
+        int outLen = (n * 3) / 4;
+        if (outLen <= 0) { return null; }
+        byte[] dst = new byte[outLen];
+        int di = 0;
+        int si = 0;
+        while (si + 1 < n && di < outLen) {
+            int a = vals[si];
+            int b = vals[si + 1];
+            int c = si + 2 < n ? vals[si + 2] : 0;
+            int d = si + 3 < n ? vals[si + 3] : 0;
+            dst[di] = (byte)((a << 2) | (b >> 4)); di = di + 1;
+            if (si + 2 < n && di < outLen) { dst[di] = (byte)(((b & 15) << 4) | (c >> 2)); di = di + 1; }
+            if (si + 3 < n && di < outLen) { dst[di] = (byte)(((c & 3) << 6) | d); di = di + 1; }
+            si = si + 4;
+        }
+        return dst;
+    }
+
+    private static string EncodeBase64(string text) {
+        const string tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        int len = text.Length;
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < len) {
+            int b0 = (int)text[i] & 255;
+            int b1 = i + 1 < len ? ((int)text[i + 1] & 255) : 0;
+            int b2 = i + 2 < len ? ((int)text[i + 2] & 255) : 0;
+            sb.Append(tbl[(b0 >> 2) & 63]);
+            sb.Append(tbl[((b0 & 3) << 4) | ((b1 >> 4) & 15)]);
+            sb.Append(i + 1 < len ? tbl[((b1 & 15) << 2) | ((b2 >> 6) & 3)] : '=');
+            sb.Append(i + 2 < len ? tbl[b2 & 63] : '=');
+            i = i + 3;
+        }
+        return sb.ToString();
+    }
+
+    // 自包含 RFC 1321 MD5（专供 RTSP Digest 认证，零额外包依赖）
+    private static uint RotL(uint x, int s) { return (x << s) | (x >>> (32 - s)); }
+
+    private static string Md5Hex(string text) {
+        int msgLen = text.Length;
+        int padLen = ((msgLen + 8) / 64 + 1) * 64;
+        byte[] buf = new byte[padLen];
+        for (int i = 0; i < msgLen; i = i + 1) { buf[i] = (byte)((int)text[i] & 255); }
+        buf[msgLen] = (byte)0x80;
+        ulong bitLen = (ulong)msgLen * 8UL;
+        for (int i = 0; i < 8; i = i + 1) {
+            buf[padLen - 8 + i] = (byte)((bitLen >> (i * 8)) & 255UL);
+        }
+        int[] sh = new int[] {
+            7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+            5, 9,14,20, 5, 9,14,20, 5, 9,14,20, 5, 9,14,20,
+            4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+            6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21
+        };
+        uint[] k = new uint[] {
+            0xd76aa478U,0xe8c7b756U,0x242070dbU,0xc1bdceeeU,0xf57c0fafU,0x4787c62aU,0xa8304613U,0xfd469501U,
+            0x698098d8U,0x8b44f7afU,0xffff5bb1U,0x895cd7beU,0x6b901122U,0xfd987193U,0xa679438eU,0x49b40821U,
+            0xf61e2562U,0xc040b340U,0x265e5a51U,0xe9b6c7aaU,0xd62f105dU,0x02441453U,0xd8a1e681U,0xe7d3fbc8U,
+            0x21e1cde6U,0xc33707d6U,0xf4d50d87U,0x455a14edU,0xa9e3e905U,0xfcefa3f8U,0x676f02d9U,0x8d2a4c8aU,
+            0xfffa3942U,0x8771f681U,0x6d9d6122U,0xfde5380cU,0xa4beea44U,0x4bdecfa9U,0xf6bb4b60U,0xbebfbc70U,
+            0x289b7ec6U,0xeaa127faU,0xd4ef3085U,0x04881d05U,0xd9d4d039U,0xe6db99e5U,0x1fa27cf8U,0xc4ac5665U,
+            0xf4292244U,0x432aff97U,0xab9423a7U,0xfc93a039U,0x655b59c3U,0x8f0ccc92U,0xffeff47dU,0x85845dd1U,
+            0x6fa87e4fU,0xfe2ce6e0U,0xa3014314U,0x4e0811a1U,0xf7537e82U,0xbd3af235U,0x2ad7d2bbU,0xeb86d391U
+        };
+        uint a0 = 0x67452301U;
+        uint b0 = 0xefcdab89U;
+        uint c0 = 0x98badcfeU;
+        uint d0 = 0x10325476U;
+        uint[] m = new uint[16];
+        for (int off = 0; off < padLen; off = off + 64) {
+            for (int j = 0; j < 16; j = j + 1) {
+                int p = off + j * 4;
+                m[j] = ((uint)buf[p] & 255U) | (((uint)buf[p + 1] & 255U) << 8)
+                     | (((uint)buf[p + 2] & 255U) << 16) | (((uint)buf[p + 3] & 255U) << 24);
+            }
+            uint a = a0; uint b = b0; uint c = c0; uint d = d0;
+            for (int i = 0; i < 64; i = i + 1) {
+                uint f; int g;
+                if (i < 16) { f = (b & c) | ((~b) & d); g = i; }
+                else if (i < 32) { f = (d & b) | ((~d) & c); g = (5 * i + 1) % 16; }
+                else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+                else { f = c ^ (b | (~d)); g = (7 * i) % 16; }
+                uint tmp = d;
+                d = c;
+                c = b;
+                b = b + RotL(a + f + k[i] + m[g], sh[i]);
+                a = tmp;
+            }
+            a0 = a0 + a; b0 = b0 + b; c0 = c0 + c; d0 = d0 + d;
+        }
+        uint[] digest = new uint[] { a0, b0, c0, d0 };
+        const string hex = "0123456789abcdef";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 4; i = i + 1) {
+            uint w = digest[i];
+            for (int j = 0; j < 4; j = j + 1) {
+                int bv = (int)((w >> (j * 8)) & 255U);
+                sb.Append(hex[(bv >> 4) & 15]);
+                sb.Append(hex[bv & 15]);
+            }
+        }
+        return sb.ToString();
+    }
+
+    public void Close() {
+        if (this.closed) { return; }
+        this.closed = true;
+        if (Socket.IsValidHandle(this.sock)) {
+            if (this.sessionId.Length > 0) {
+                this.cseq = this.cseq + 1;
+                string td = "TEARDOWN " + this.baseUrl + " RTSP/1.0\r\nCSeq: "
+                    + Convert.ToString(this.cseq) + "\r\nSession: " + this.sessionId + "\r\n\r\n";
+                this.SendAllText(td);
+            }
+            Socket.Close(this.sock);
+            this.sock = (nint)(0 - 1);
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}

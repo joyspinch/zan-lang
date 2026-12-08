@@ -1,0 +1,296 @@
+#if LINUX
+using System;
+using System.IO;
+using System.Threading;
+
+namespace System.Media.Video.Engine;
+
+// 零打包体积增量（0 KB）Linux 桌面原生解码器：
+// 动态加载系统自带 libgstreamer-1.0.so.0 + libgstapp-1.0.so.0（自动利用 VA-API / NVDEC 硬解），
+// 输出 NV12 平面帧直通 OpenGL 3.3 NV12 着色器；未装 GStreamer 的极简 Linux 服务器自动回退 FFmpeg。
+public class LinuxGstDecoder : IDisposable {
+    private const int GstStateNull = 1;
+    private const int GstStatePlaying = 4;
+    private const int GstFormatTime = 3;
+    private const int GstMapRead = 1;
+    private const int GstSeekFlushKeyUnit = 5; // GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT
+
+    private static int sInitLock = 0;
+    private static bool sInitTried = false;
+    private static bool sAvailable = false;
+    private static nint sFnInitCheck = (nint)0;
+    private static nint sFnParseLaunch = (nint)0;
+    private static nint sFnBinGetByName = (nint)0;
+    private static nint sFnSetState = (nint)0;
+    private static nint sFnSeekSimple = (nint)0;
+    private static nint sFnQueryDuration = (nint)0;
+    private static nint sFnObjUnref = (nint)0;
+    private static nint sFnPullSample = (nint)0;
+    private static nint sFnSampleGetBuf = (nint)0;
+    private static nint sFnSampleGetCaps = (nint)0;
+    private static nint sFnSampleUnref = (nint)0;
+    private static nint sFnCapsGetStruct = (nint)0;
+    private static nint sFnStructGetInt = (nint)0;
+    private static nint sFnBufMap = (nint)0;
+    private static nint sFnBufUnmap = (nint)0;
+
+    private nint pipeline = (nint)0;
+    private nint appSink = (nint)0;
+    private int width = 0;
+    private int height = 0;
+    private int colorSpace = 0;
+    private VideoMetadata metadata = new VideoMetadata();
+    private nint nv12Buf = (nint)0;
+    private int nv12Cap = 0;
+    private bool hasVideoFrame = false;
+    private bool pendingFirstFrame = false;
+    private long videoPtsMs = 0L;
+    private bool closed = false;
+
+    public VideoMetadata Metadata { get { return this.metadata; } }
+    public long VideoPtsMs { get { return this.closed ? 0L : this.videoPtsMs; } }
+    public bool HasCurrentFrame { get { return !this.closed && this.hasVideoFrame && this.nv12Buf != (nint)0; } }
+
+    private static void AcquireInitLock() {
+        while (true) {
+            if (Atomic.Load(ref LinuxGstDecoder.sInitLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref LinuxGstDecoder.sInitLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    private static void ReleaseInitLock() {
+        Atomic.Store(ref LinuxGstDecoder.sInitLock, 0, MemoryOrder.Release);
+    }
+
+    public static bool EnsureInitialized() {
+        AcquireInitLock();
+        try {
+            if (sInitTried) { return sAvailable; }
+            sInitTried = true;
+            nint gst = Interop.Load("libgstreamer-1.0.so.0");
+            nint app = Interop.Load("libgstapp-1.0.so.0");
+            if (gst == (nint)0 || app == (nint)0) { return false; }
+            sFnInitCheck = Interop.Symbol(gst, "gst_init_check");
+            sFnParseLaunch = Interop.Symbol(gst, "gst_parse_launch");
+            sFnBinGetByName = Interop.Symbol(gst, "gst_bin_get_by_name");
+            sFnSetState = Interop.Symbol(gst, "gst_element_set_state");
+            sFnSeekSimple = Interop.Symbol(gst, "gst_element_seek_simple");
+            sFnQueryDuration = Interop.Symbol(gst, "gst_element_query_duration");
+            sFnObjUnref = Interop.Symbol(gst, "gst_object_unref");
+            sFnSampleGetBuf = Interop.Symbol(gst, "gst_sample_get_buffer");
+            sFnSampleGetCaps = Interop.Symbol(gst, "gst_sample_get_caps");
+            sFnSampleUnref = Interop.Symbol(gst, "gst_mini_object_unref");
+            sFnCapsGetStruct = Interop.Symbol(gst, "gst_caps_get_structure");
+            sFnStructGetInt = Interop.Symbol(gst, "gst_structure_get_int");
+            sFnBufMap = Interop.Symbol(gst, "gst_buffer_map");
+            sFnBufUnmap = Interop.Symbol(gst, "gst_buffer_unmap");
+            sFnPullSample = Interop.Symbol(app, "gst_app_sink_pull_sample");
+            if (sFnInitCheck == (nint)0 || sFnParseLaunch == (nint)0 || sFnPullSample == (nint)0
+                || sFnBufMap == (nint)0 || sFnBufUnmap == (nint)0) {
+                return false;
+            }
+            if (NativeMemory.Invoke<int>(sFnInitCheck, (nint)0, (nint)0, (nint)0) == 0) {
+                return false;
+            }
+            sAvailable = true;
+            return true;
+        } finally {
+            ReleaseInitLock();
+        }
+    }
+
+    public static LinuxGstDecoder Open(string url) {
+        if (url == null || url.Length == 0 || url.ToLower().EndsWith(".y4m") || !EnsureInitialized()) {
+            return null;
+        }
+        string uri = url;
+        if (uri.IndexOf("://") < 0) {
+            string abs = Path.GetFullPath(uri);
+            uri = "file://" + abs;
+        }
+        string safeUri = uri.Replace("\"", "");
+        string pipeDesc = "uridecodebin uri=\"" + safeUri
+            + "\" ! videoconvert ! video/x-raw,format=NV12 ! appsink name=vsink sync=false max-buffers=2 drop=false";
+
+        LinuxGstDecoder dec = new LinuxGstDecoder();
+        nint descPtr = Marshal.StringToHGlobalUtf8(pipeDesc);
+        nint errPtr = (nint)0;
+        dec.pipeline = NativeMemory.Invoke<nint>(sFnParseLaunch, descPtr, ref errPtr);
+        Marshal.FreeHGlobal(descPtr);
+        if (dec.pipeline == (nint)0) { dec.Close(); return null; }
+
+        nint sinkName = Marshal.StringToHGlobalUtf8("vsink");
+        dec.appSink = NativeMemory.Invoke<nint>(sFnBinGetByName, dec.pipeline, sinkName);
+        Marshal.FreeHGlobal(sinkName);
+        if (dec.appSink == (nint)0) { dec.Close(); return null; }
+
+        NativeMemory.Invoke<int>(sFnSetState, dec.pipeline, GstStatePlaying);
+        dec.metadata.HasVideo = true;
+        dec.metadata.FpsNum = 30;
+        dec.metadata.FpsDen = 1;
+        dec.metadata.VideoCodec = "gst-nv12";
+
+        if (dec.PullOneFrame() != VideoStepResult.VideoFrame) {
+            dec.Close();
+            return null;
+        }
+        long durNs = 0L;
+        if (NativeMemory.Invoke<int>(sFnQueryDuration, dec.pipeline, GstFormatTime, ref durNs) != 0 && durNs > 0L) {
+            dec.metadata.DurationMs = durNs / 1000000L;
+        }
+        dec.pendingFirstFrame = true;
+        return dec;
+    }
+
+    public VideoStepResult Step() {
+        if (this.closed || this.appSink == (nint)0) { return VideoStepResult.Error; }
+        if (this.pendingFirstFrame) {
+            this.pendingFirstFrame = false;
+            return VideoStepResult.VideoFrame;
+        }
+        return this.PullOneFrame();
+    }
+
+    private VideoStepResult PullOneFrame() {
+        nint sample = NativeMemory.Invoke<nint>(sFnPullSample, this.appSink);
+        if (sample == (nint)0) { return VideoStepResult.Eof; }
+        try {
+            nint caps = NativeMemory.Invoke<nint>(sFnSampleGetCaps, sample);
+            if (caps != (nint)0) {
+                nint st = NativeMemory.Invoke<nint>(sFnCapsGetStruct, caps, 0U);
+                if (st != (nint)0) {
+                    int w = 0; int h = 0;
+                    nint kw = Marshal.StringToHGlobalUtf8("width");
+                    nint kh = Marshal.StringToHGlobalUtf8("height");
+                    if (NativeMemory.Invoke<int>(sFnStructGetInt, st, kw, ref w) != 0 && w > 0) {
+                        this.width = w; this.metadata.Width = w;
+                    }
+                    if (NativeMemory.Invoke<int>(sFnStructGetInt, st, kh, ref h) != 0 && h > 0) {
+                        this.height = h; this.metadata.Height = h;
+                    }
+                    Marshal.FreeHGlobal(kw);
+                    Marshal.FreeHGlobal(kh);
+                }
+            }
+            nint buf = NativeMemory.Invoke<nint>(sFnSampleGetBuf, sample);
+            if (buf == (nint)0 || this.width <= 0 || this.height <= 0) { return VideoStepResult.Error; }
+
+            // GstMapInfo 在 64 位 Linux 上约 104 字节，保守分配 128 字节：
+            // offset 0: memory*, offset 8: flags(4), offset 16: data*, offset 24: size(8)
+            nint mapInfo = NativeMemory.Alloc(128);
+            if (mapInfo == (nint)0) { return VideoStepResult.Error; }
+            NativeMemory.Fill(mapInfo, 0, 128);
+            try {
+                if (NativeMemory.Invoke<int>(sFnBufMap, buf, mapInfo, GstMapRead) == 0) {
+                    return VideoStepResult.Error;
+                }
+                try {
+                    nint dataPtr = Marshal.ReadIntPtr(mapInfo, 16);
+                    long dataSize = Marshal.ReadInt64(mapInfo, 24);
+                    int w = this.width;
+                    int h = this.height;
+                    int cw = (w + 1) / 2;
+                    int ch = (h + 1) / 2;
+                    int needed = w * h + cw * 2 * ch;
+                    if (dataPtr == (nint)0 || dataSize < (long)needed) { return VideoStepResult.Error; }
+                    if (this.nv12Buf == (nint)0 || this.nv12Cap < needed) {
+                        if (this.nv12Buf != (nint)0) { NativeMemory.Free(this.nv12Buf); }
+                        this.nv12Buf = NativeMemory.Alloc(needed);
+                        if (this.nv12Buf == (nint)0) { this.nv12Cap = 0; return VideoStepResult.Error; }
+                        this.nv12Cap = needed;
+                    }
+                    NativeMemory.Copy(this.nv12Buf, dataPtr, needed);
+                    this.colorSpace = h >= 720 ? 2 : 0;
+                    // GstBuffer.pts 在 64 位 GStreamer 1.x 中位于 offset 72
+                    long ptsNs = Marshal.ReadInt64(buf, 72);
+                    if (ptsNs >= 0L && ptsNs < 360000000000000L) {
+                        this.videoPtsMs = ptsNs / 1000000L;
+                    }
+                    this.hasVideoFrame = true;
+                    return VideoStepResult.VideoFrame;
+                } finally {
+                    NativeMemory.InvokeVoid(sFnBufUnmap, buf, mapInfo);
+                }
+            } finally {
+                NativeMemory.Free(mapInfo);
+            }
+        } finally {
+            NativeMemory.InvokeVoid(sFnSampleUnref, sample);
+        }
+    }
+
+    public bool CopyVideoYuv(nint yDst, int yStride, nint uDst, int uStride, int dstW, int dstH,
+        out int format, out int colorSpaceOut) {
+        format = 0;
+        colorSpaceOut = this.colorSpace;
+        if (!this.HasCurrentFrame || yDst == (nint)0 || uDst == (nint)0 || dstW != this.width || dstH != this.height) {
+            return false;
+        }
+        int w = this.width;
+        int h = this.height;
+        int cw = (w + 1) / 2;
+        int ch = (h + 1) / 2;
+        int uvRow = cw * 2;
+        NativeMemory.Copy2D(yDst, yStride >= w ? yStride : w, this.nv12Buf, w, w, h);
+        NativeMemory.Copy2D(uDst, uStride >= uvRow ? uStride : uvRow,
+            this.nv12Buf + (nint)(w * h), uvRow, uvRow, ch);
+        format = 2; // NV12
+        colorSpaceOut = this.colorSpace;
+        return true;
+    }
+
+    public bool CopyVideoArgb(nint dst, int dstW, int dstH, int dstStride) {
+        if (!this.HasCurrentFrame || dst == (nint)0 || dstW <= 0 || dstH <= 0 || dstStride < dstW) { return false; }
+        int cw = (this.width + 1) / 2;
+        int ch = (this.height + 1) / 2;
+        int uvRow = cw * 2;
+        Span<byte> ySpan = new Span<byte>(this.nv12Buf, this.width * this.height);
+        Span<byte> uvSpan = new Span<byte>(this.nv12Buf + (nint)(this.width * this.height), uvRow * ch);
+        Span<uint> outSpan = new Span<uint>(dst, dstStride * dstH);
+        for (int dy = 0; dy < dstH; dy = dy + 1) {
+            int sy = (int)(((long)dy * (long)this.height) / (long)dstH);
+            int cy = sy >> 1;
+            if (cy >= ch) { cy = ch - 1; }
+            for (int dx = 0; dx < dstW; dx = dx + 1) {
+                int sx = (int)(((long)dx * (long)this.width) / (long)dstW);
+                int cx = sx >> 1;
+                if (cx >= cw) { cx = cw - 1; }
+                int yv = (int)ySpan[sy * this.width + sx] - 16;
+                int d = (int)uvSpan[cy * uvRow + cx * 2] - 128;
+                int e = (int)uvSpan[cy * uvRow + cx * 2 + 1] - 128;
+                int r = (298 * yv + 409 * e + 128) >> 8;
+                int g = (298 * yv - 100 * d - 208 * e + 128) >> 8;
+                int b = (298 * yv + 516 * d + 128) >> 8;
+                if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
+                if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
+                if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
+                outSpan[dy * dstStride + dx] = 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+            }
+        }
+        return true;
+    }
+
+    public bool SeekMs(long targetMs) {
+        if (this.closed || this.pipeline == (nint)0) { return false; }
+        long ns = targetMs > 0L ? (targetMs * 1000000L) : 0L;
+        return NativeMemory.Invoke<int>(sFnSeekSimple, this.pipeline, GstFormatTime, GstSeekFlushKeyUnit, ns) != 0;
+    }
+
+    public void Close() {
+        if (this.closed) { return; }
+        this.closed = true;
+        if (this.pipeline != (nint)0) {
+            NativeMemory.Invoke<int>(sFnSetState, this.pipeline, GstStateNull);
+        }
+        if (this.appSink != (nint)0) { NativeMemory.InvokeVoid(sFnObjUnref, this.appSink); this.appSink = (nint)0; }
+        if (this.pipeline != (nint)0) { NativeMemory.InvokeVoid(sFnObjUnref, this.pipeline); this.pipeline = (nint)0; }
+        if (this.nv12Buf != (nint)0) { NativeMemory.Free(this.nv12Buf); this.nv12Buf = (nint)0; this.nv12Cap = 0; }
+        this.hasVideoFrame = false;
+    }
+
+    public void Dispose() { this.Close(); }
+}
+#endif
