@@ -1,0 +1,390 @@
+// WinDirectWrite.zan: Windows DirectWrite (dwrite.dll) native TrueType-hinted
+// glyph rasterizer loaded dynamically (zero external DLL dependencies).
+// Prefers IDWriteFactory2::CreateGlyphRunAnalysis with DWRITE_GRID_FIT_MODE_ENABLED
+// and DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE (exact 1-bpp antialiased grayscale,
+// matching Chromium/Direct2D with zero ClearType horizontal halo), falling back
+// to IDWriteFactory CLEARTYPE_3x1 downfiltered to A8 on older Windows 7 systems.
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using Gui.Engine.Font;
+
+namespace Gui.Graphics.Font;
+
+public static class WinDirectWrite {
+#if WINDOWS
+    private const int DwriteFactoryTypeShared = 0;
+    private const int DwriteRenderingModeNaturalSymmetric = 5;
+    private const int DwriteMeasuringModeNatural = 0;
+    private const int DwriteGridFitModeEnabled = 2;
+    private const int DwriteAntialiasModeGrayscale = 1;
+    private const int DwriteTextureAliased1x1 = 0;
+    private const int DwriteTextureClearType3x1 = 1;
+    private const int DwriteSimNone = 0;
+    private const int DwriteSimBold = 1;
+    private const int DwriteSimOblique = 2;
+    private const int MaxCachedFaces = 128;
+
+    private static bool initialized;
+    private static bool available;
+    private static bool hasFactory2;
+    private static nint factory;
+    private static Dictionary<string, nint> faceCache;
+
+    private static nint VtblFn(nint comObj, int slot) {
+        nint vtbl = Marshal.ReadIntPtr(comObj, 0);
+        return Marshal.ReadIntPtr(vtbl, slot * 8);
+    }
+
+    private static void ComRelease(nint comObj) {
+        if (comObj == (nint)0) { return; }
+        nint fn = WinDirectWrite.VtblFn(comObj, 2);
+        if (fn != (nint)0) {
+            NativeMemory.InvokeWithCC<uint>("c", fn, comObj);
+        }
+    }
+
+    private static nint AllocWideString(string s) {
+        if (s == null) { return (nint)0; }
+        byte[] utf8 = Encoding.GetBytes(s);
+        int maxUnits = utf8.Length + 2;
+        nint buf = Marshal.AllocHGlobal(maxUnits * 2);
+        int pos = 0;
+        int i = 0;
+        while (i < utf8.Length) {
+            int b0 = utf8[i] & 255;
+            int cp = 0;
+            if (b0 < 0x80) {
+                cp = b0;
+                i = i + 1;
+            } else if ((b0 & 0xE0) == 0xC0 && i + 1 < utf8.Length) {
+                cp = ((b0 & 0x1F) << 6) | (utf8[i + 1] & 0x3F);
+                i = i + 2;
+            } else if ((b0 & 0xF0) == 0xE0 && i + 2 < utf8.Length) {
+                cp = ((b0 & 0x0F) << 12) | ((utf8[i + 1] & 0x3F) << 6) | (utf8[i + 2] & 0x3F);
+                i = i + 3;
+            } else if ((b0 & 0xF8) == 0xF0 && i + 3 < utf8.Length) {
+                cp = ((b0 & 0x07) << 18) | ((utf8[i + 1] & 0x3F) << 12)
+                    | ((utf8[i + 2] & 0x3F) << 6) | (utf8[i + 3] & 0x3F);
+                i = i + 4;
+            } else {
+                cp = 0xFFFD;
+                i = i + 1;
+            }
+            if (cp <= 0xFFFF) {
+                Marshal.WriteInt16(buf, pos * 2, (short)cp);
+                pos = pos + 1;
+            } else {
+                int u = cp - 0x10000;
+                Marshal.WriteInt16(buf, pos * 2, (short)(0xD800 | (u >> 10)));
+                pos = pos + 1;
+                Marshal.WriteInt16(buf, pos * 2, (short)(0xDC00 | (u & 0x3FF)));
+                pos = pos + 1;
+            }
+        }
+        Marshal.WriteInt16(buf, pos * 2, (short)0);
+        return buf;
+    }
+
+    private static bool Initialize() {
+        if (WinDirectWrite.initialized) { return WinDirectWrite.available; }
+        WinDirectWrite.initialized = true;
+        string disable = Environment.GetEnvironmentVariable("ZAN_GUI_NO_DWRITE");
+        if (disable == "1" || disable == "true") { return false; }
+
+        nint dll = Interop.Load("dwrite.dll");
+        if (dll == (nint)0) { return false; }
+        nint createFn = Interop.Symbol(dll, "DWriteCreateFactory");
+        if (createFn == (nint)0) { return false; }
+
+        nint iid = Marshal.AllocHGlobal(16);
+        nint outFac = Marshal.AllocHGlobal(8);
+        try {
+            // Try IDWriteFactory2 first: 0439fc60-ca44-4994-8dee-3a9af7b732ec (Win 8.1/10/11)
+            Marshal.WriteInt32(iid, 0, 0x0439FC60);
+            Marshal.WriteInt16(iid, 4, unchecked((short)0xCA44));
+            Marshal.WriteInt16(iid, 6, (short)0x4994);
+            Marshal.WriteByte(iid, 8, (byte)0x8D);
+            Marshal.WriteByte(iid, 9, (byte)0xEE);
+            Marshal.WriteByte(iid, 10, (byte)0x3A);
+            Marshal.WriteByte(iid, 11, (byte)0x9A);
+            Marshal.WriteByte(iid, 12, (byte)0xF7);
+            Marshal.WriteByte(iid, 13, (byte)0xB7);
+            Marshal.WriteByte(iid, 14, (byte)0x32);
+            Marshal.WriteByte(iid, 15, (byte)0xEC);
+            Marshal.WriteIntPtr(outFac, 0, (nint)0);
+
+            int hr = NativeMemory.InvokeWithCC<int>("c", createFn,
+                WinDirectWrite.DwriteFactoryTypeShared, iid, outFac);
+            nint fac = hr >= 0 ? Marshal.ReadIntPtr(outFac, 0) : (nint)0;
+            if (fac != (nint)0) {
+                WinDirectWrite.factory = fac;
+                WinDirectWrite.hasFactory2 = true;
+                WinDirectWrite.faceCache = new Dictionary<string, nint>();
+                WinDirectWrite.available = true;
+                return true;
+            }
+
+            // Fallback to IDWriteFactory: b859ee5a-d838-4b5b-a2e8-1adc7d93db48
+            Marshal.WriteInt32(iid, 0, unchecked((int)0xB859EE5A));
+            Marshal.WriteInt16(iid, 4, unchecked((short)0xD838));
+            Marshal.WriteInt16(iid, 6, (short)0x4B5B);
+            Marshal.WriteByte(iid, 8, (byte)0xA2);
+            Marshal.WriteByte(iid, 9, (byte)0xE8);
+            Marshal.WriteByte(iid, 10, (byte)0x1A);
+            Marshal.WriteByte(iid, 11, (byte)0xDC);
+            Marshal.WriteByte(iid, 12, (byte)0x7D);
+            Marshal.WriteByte(iid, 13, (byte)0x93);
+            Marshal.WriteByte(iid, 14, (byte)0xDB);
+            Marshal.WriteByte(iid, 15, (byte)0x48);
+            Marshal.WriteIntPtr(outFac, 0, (nint)0);
+
+            hr = NativeMemory.InvokeWithCC<int>("c", createFn,
+                WinDirectWrite.DwriteFactoryTypeShared, iid, outFac);
+            if (hr < 0) { return false; }
+            fac = Marshal.ReadIntPtr(outFac, 0);
+            if (fac == (nint)0) { return false; }
+            WinDirectWrite.factory = fac;
+            WinDirectWrite.hasFactory2 = false;
+            WinDirectWrite.faceCache = new Dictionary<string, nint>();
+            WinDirectWrite.available = true;
+            return true;
+        } finally {
+            Marshal.FreeHGlobal(outFac);
+            Marshal.FreeHGlobal(iid);
+        }
+    }
+
+    private static nint GetOrCreateFace(string path, int faceIndex, int simulations) {
+        if (path == null || path.Length == 0 || faceIndex < 0) { return (nint)0; }
+        string key = path + "#" + Convert.ToString(faceIndex) + "#" + Convert.ToString(simulations);
+        nint cached = (nint)0;
+        if (WinDirectWrite.faceCache.TryGetValue(key, out cached)) {
+            return cached;
+        }
+        if (WinDirectWrite.faceCache.Count >= WinDirectWrite.MaxCachedFaces) {
+            foreach (nint oldFace in WinDirectWrite.faceCache.Values) {
+                WinDirectWrite.ComRelease(oldFace);
+            }
+            WinDirectWrite.faceCache.Clear();
+        }
+
+        nint wpath = WinDirectWrite.AllocWideString(path);
+        nint outFile = Marshal.AllocHGlobal(8);
+        nint outFace = Marshal.AllocHGlobal(8);
+        nint analyzeBuf = Marshal.AllocHGlobal(16);
+        nint fontFile = (nint)0;
+        nint fontFace = (nint)0;
+        try {
+            Marshal.WriteIntPtr(outFile, 0, (nint)0);
+            Marshal.WriteIntPtr(outFace, 0, (nint)0);
+            nint fnCreateFile = WinDirectWrite.VtblFn(WinDirectWrite.factory, 7);
+            int hr = NativeMemory.InvokeWithCC<int>("c", fnCreateFile,
+                WinDirectWrite.factory, wpath, (nint)0, outFile);
+            if (hr < 0) {
+                WinDirectWrite.faceCache[key] = (nint)0;
+                return (nint)0;
+            }
+            fontFile = Marshal.ReadIntPtr(outFile, 0);
+            if (fontFile == (nint)0) {
+                WinDirectWrite.faceCache[key] = (nint)0;
+                return (nint)0;
+            }
+
+            // IDWriteFontFile::Analyze (slot 5)
+            NativeMemory.Fill(analyzeBuf, 0, 16);
+            nint fnAnalyze = WinDirectWrite.VtblFn(fontFile, 5);
+            hr = NativeMemory.InvokeWithCC<int>("c", fnAnalyze,
+                fontFile, analyzeBuf, analyzeBuf + 4, analyzeBuf + 8, analyzeBuf + 12);
+            int isSupported = Marshal.ReadInt32(analyzeBuf, 0);
+            int faceType = Marshal.ReadInt32(analyzeBuf, 8);
+            uint numFaces = (uint)Marshal.ReadInt32(analyzeBuf, 12);
+            if (hr < 0 || isSupported == 0 || (uint)faceIndex >= numFaces) {
+                WinDirectWrite.faceCache[key] = (nint)0;
+                return (nint)0;
+            }
+
+            // IDWriteFactory::CreateFontFace (slot 9)
+            nint fnCreateFace = WinDirectWrite.VtblFn(WinDirectWrite.factory, 9);
+            hr = NativeMemory.InvokeWithCC<int>("c", fnCreateFace,
+                WinDirectWrite.factory, faceType, 1U, outFile, (uint)faceIndex, simulations, outFace);
+            if (hr >= 0) {
+                fontFace = Marshal.ReadIntPtr(outFace, 0);
+            }
+            WinDirectWrite.faceCache[key] = fontFace;
+            return fontFace;
+        } finally {
+            WinDirectWrite.ComRelease(fontFile);
+            Marshal.FreeHGlobal(analyzeBuf);
+            Marshal.FreeHGlobal(outFace);
+            Marshal.FreeHGlobal(outFile);
+            Marshal.FreeHGlobal(wpath);
+        }
+    }
+
+    public static GlyphBitmap TryRasterize(
+        TrueTypeFont font,
+        int glyphId,
+        int codepoint,
+        float pixelHeight,
+        bool bold,
+        bool oblique,
+        int subX
+    ) {
+        if (font == null || pixelHeight <= 0.0f) { return null; }
+        if (!WinDirectWrite.Initialize()) { return null; }
+
+        int localGlyph = 0;
+        double emRatio = 1.0;
+        TrueTypeFont owner = font.ResolveGlyphOwner(glyphId, out localGlyph, out emRatio);
+        if (owner == null || localGlyph < 0 || localGlyph > 65535) { return null; }
+        string path = owner.SourcePath;
+        if (path == null || path.Length == 0) { return null; }
+
+        int sims = WinDirectWrite.DwriteSimNone;
+        if (bold) { sims = sims | WinDirectWrite.DwriteSimBold; }
+        if (oblique) { sims = sims | WinDirectWrite.DwriteSimOblique; }
+
+        nint face = WinDirectWrite.GetOrCreateFace(path, owner.FontIndex, sims);
+        if (face == (nint)0) { return null; }
+
+        int advRaw = 0;
+        int lsbRaw = 0;
+        font.GetHorizontalMetrics(glyphId, out advRaw, out lsbRaw);
+        float scale = font.ScaleForMappingEmToPixels(pixelHeight);
+        float advanceX = (float)((double)advRaw * (double)scale);
+
+        // Scratch: glyphRun (48B) + glyphIndex (4B) + glyphAdvance (4B) + analysisOut (8B) + rect (16B) = 80B
+        nint scratch = Marshal.AllocHGlobal(80);
+        nint analysis = (nint)0;
+        nint alphaBuf = (nint)0;
+        try {
+            NativeMemory.Fill(scratch, 0, 80);
+            nint idxPtr = scratch + 48;
+            nint advPtr = scratch + 52;
+            nint outAnalysisPtr = scratch + 56;
+            nint rectPtr = scratch + 64;
+
+            Marshal.WriteInt16(idxPtr, 0, (short)localGlyph);
+            NativeMemory.Write<float>(advPtr, advanceX);
+
+            // Populate DWRITE_GLYPH_RUN (x64 layout = 48 bytes)
+            Marshal.WriteIntPtr(scratch, 0, face);
+            NativeMemory.Write<float>(scratch + 8, pixelHeight);
+            Marshal.WriteInt32(scratch, 12, 1);
+            Marshal.WriteIntPtr(scratch, 16, idxPtr);
+            Marshal.WriteIntPtr(scratch, 24, advPtr);
+            Marshal.WriteIntPtr(scratch, 32, (nint)0);
+            Marshal.WriteInt32(scratch, 40, 0);
+            Marshal.WriteInt32(scratch, 44, 0);
+
+            float subPx = (float)subX / (float)GlyphRasterizer.SubpixelSteps;
+            bool useGray1x1 = false;
+            int hr = -1;
+            if (WinDirectWrite.hasFactory2) {
+                // IDWriteFactory2::CreateGlyphRunAnalysis (slot 30): native grid-fitted grayscale
+                nint fnCreateAnalysis2 = WinDirectWrite.VtblFn(WinDirectWrite.factory, 30);
+                hr = NativeMemory.InvokeWithCC<int>("c", fnCreateAnalysis2,
+                    WinDirectWrite.factory,
+                    scratch,
+                    (nint)0,
+                    WinDirectWrite.DwriteRenderingModeNaturalSymmetric,
+                    WinDirectWrite.DwriteMeasuringModeNatural,
+                    WinDirectWrite.DwriteGridFitModeEnabled,
+                    WinDirectWrite.DwriteAntialiasModeGrayscale,
+                    subPx,
+                    0.0f,
+                    outAnalysisPtr);
+                if (hr >= 0) {
+                    analysis = Marshal.ReadIntPtr(outAnalysisPtr, 0);
+                    useGray1x1 = analysis != (nint)0;
+                }
+            }
+            if (analysis == (nint)0) {
+                nint fnCreateAnalysis = WinDirectWrite.VtblFn(WinDirectWrite.factory, 23);
+                hr = NativeMemory.InvokeWithCC<int>("c", fnCreateAnalysis,
+                    WinDirectWrite.factory,
+                    scratch,
+                    1.0f,
+                    (nint)0,
+                    WinDirectWrite.DwriteRenderingModeNaturalSymmetric,
+                    WinDirectWrite.DwriteMeasuringModeNatural,
+                    subPx,
+                    0.0f,
+                    outAnalysisPtr);
+                if (hr < 0) { return null; }
+                analysis = Marshal.ReadIntPtr(outAnalysisPtr, 0);
+                if (analysis == (nint)0) { return null; }
+            }
+
+            int texType = useGray1x1 ? WinDirectWrite.DwriteTextureAliased1x1 : WinDirectWrite.DwriteTextureClearType3x1;
+            int bpp = useGray1x1 ? 1 : 3;
+
+            // IDWriteGlyphRunAnalysis::GetAlphaTextureBounds (slot 3)
+            nint fnGetBounds = WinDirectWrite.VtblFn(analysis, 3);
+            hr = NativeMemory.InvokeWithCC<int>("c", fnGetBounds,
+                analysis, texType, rectPtr);
+            if (hr < 0) { return null; }
+
+            int left = Marshal.ReadInt32(rectPtr, 0);
+            int top = Marshal.ReadInt32(rectPtr, 4);
+            int right = Marshal.ReadInt32(rectPtr, 8);
+            int bottom = Marshal.ReadInt32(rectPtr, 12);
+            int w = right - left;
+            int h = bottom - top;
+            if (w <= 0 || h <= 0) {
+                return new GlyphBitmap(glyphId, codepoint, pixelHeight, 0, 0, 0, 0, advanceX, new byte[0]);
+            }
+            if (w > 2048 || h > 2048) { return null; }
+
+            long rawLenL = (long)w * (long)h * (long)bpp;
+            if (rawLenL <= 0L || rawLenL > 16777216L) { return null; }
+            int rawLen = (int)rawLenL;
+            alphaBuf = Marshal.AllocHGlobal(rawLen);
+
+            // IDWriteGlyphRunAnalysis::CreateAlphaTexture (slot 4)
+            nint fnCreateTex = WinDirectWrite.VtblFn(analysis, 4);
+            hr = NativeMemory.InvokeWithCC<int>("c", fnCreateTex,
+                analysis, texType, rectPtr, alphaBuf, (uint)rawLen);
+            if (hr < 0) { return null; }
+
+            int nPix = w * h;
+            byte[] cov = new byte[nPix];
+            if (useGray1x1) {
+                Marshal.Copy(alphaBuf, cov, 0, nPix);
+            } else {
+                byte[] rgb = new byte[rawLen];
+                Marshal.Copy(alphaBuf, rgb, 0, rawLen);
+                int si = 0;
+                for (int p = 0; p < nPix; p = p + 1) {
+                    int r = rgb[si] & 255;
+                    int g = rgb[si + 1] & 255;
+                    int b = rgb[si + 2] & 255;
+                    cov[p] = (byte)((r + g + b + 1) / 3);
+                    si = si + 3;
+                }
+            }
+            // DirectWrite rect.top is Y-down from baseline; GlyphBitmap.Top is Y-up from baseline.
+            return new GlyphBitmap(glyphId, codepoint, pixelHeight, w, h, left, -top, advanceX, cov);
+        } finally {
+            if (alphaBuf != (nint)0) { Marshal.FreeHGlobal(alphaBuf); }
+            WinDirectWrite.ComRelease(analysis);
+            Marshal.FreeHGlobal(scratch);
+        }
+    }
+#else
+    public static GlyphBitmap TryRasterize(
+        TrueTypeFont font,
+        int glyphId,
+        int codepoint,
+        float pixelHeight,
+        bool bold,
+        bool oblique,
+        int subX
+    ) {
+        return null;
+    }
+#endif
+}

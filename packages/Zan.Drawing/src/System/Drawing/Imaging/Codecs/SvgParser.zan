@@ -67,6 +67,8 @@ internal class SvgStyle {
     public uint StrokeColor;
     public double StrokeOpacity;
     public double StrokeWidth;
+    public int StrokeLineCap;
+    public int StrokeLineJoin;
     public double Opacity;
     public bool Visible;
     public SvgMatrix Transform;
@@ -80,6 +82,8 @@ internal class SvgStyle {
         this.StrokeColor = 0x000000FFU;
         this.StrokeOpacity = 1.0;
         this.StrokeWidth = 1.0;
+        this.StrokeLineCap = 0;
+        this.StrokeLineJoin = 1;
         this.Opacity = 1.0;
         this.Visible = true;
         this.Transform = SvgMatrix.Identity();
@@ -95,6 +99,8 @@ internal class SvgStyle {
         copy.StrokeColor = this.StrokeColor;
         copy.StrokeOpacity = this.StrokeOpacity;
         copy.StrokeWidth = this.StrokeWidth;
+        copy.StrokeLineCap = this.StrokeLineCap;
+        copy.StrokeLineJoin = this.StrokeLineJoin;
         copy.Opacity = this.Opacity;
         copy.Visible = this.Visible;
         copy.Transform = this.Transform.Clone();
@@ -796,6 +802,16 @@ public class SvgParser {
         } else if (key == "stroke-width") {
             double sw = SvgParser.ParseLength(val, 1.0);
             st.StrokeWidth = sw >= 0.0 ? sw : 0.0;
+        } else if (key == "stroke-linecap") {
+            string cap = val.Trim().ToLower();
+            if (cap == "round") { st.StrokeLineCap = 1; }
+            else if (cap == "square") { st.StrokeLineCap = 2; }
+            else if (cap == "butt") { st.StrokeLineCap = 0; }
+        } else if (key == "stroke-linejoin") {
+            string jn = val.Trim().ToLower();
+            if (jn == "round") { st.StrokeLineJoin = 1; }
+            else if (jn == "bevel") { st.StrokeLineJoin = 2; }
+            else if (jn == "miter") { st.StrokeLineJoin = 0; }
         } else if (key == "opacity") {
             st.Opacity = st.Opacity * SvgParser.Clamp01(SvgParser.ParseLength(val, 1.0));
         } else if (key == "display") {
@@ -1306,7 +1322,20 @@ public class SvgParser {
 
     // ---- Stroke Expansion to Filled Polygons ----
 
-    private static List<SvgSubpath> ExpandStroke(List<SvgSubpath> srcPaths, double halfWidth) {
+    private static void AddRoundDisk(List<SvgSubpath> dst, double cx, double cy, double radius) {
+        if (radius <= 0.05) { return; }
+        int steps = radius >= 2.0 ? 20 : 14;
+        SvgSubpath disk = new SvgSubpath();
+        disk.Closed = true;
+        // Clockwise in screen Y-down (positive winding) to match stroke quads under nonzero fill rule.
+        for (int k = 0; k < steps; k = k + 1) {
+            double ang = (2.0 * SvgParser.Pi * (double)k) / (double)steps;
+            disk.AddPoint(cx + Math.Cos(ang) * radius, cy + Math.Sin(ang) * radius);
+        }
+        dst.Add(disk);
+    }
+
+    private static List<SvgSubpath> ExpandStroke(List<SvgSubpath> srcPaths, double halfWidth, int lineCap, int lineJoin) {
         List<SvgSubpath> quads = new List<SvgSubpath>();
         if (halfWidth <= 0.05) {
             return quads;
@@ -1315,9 +1344,15 @@ public class SvgParser {
             SvgSubpath sp = srcPaths[p];
             int n = sp.Xs.Count;
             if (n < 2) {
+                if (n == 1 && lineCap == 1) {
+                    SvgParser.AddRoundDisk(quads, sp.Xs[0], sp.Ys[0], halfWidth);
+                }
                 continue;
             }
             int segCount = sp.Closed ? n : (n - 1);
+            bool hasFirstDir = false;
+            double firstUx = 0.0; double firstUy = 0.0;
+            double lastUx = 0.0; double lastUy = 0.0;
             for (int i = 0; i < segCount; i = i + 1) {
                 int j = (i + 1) % n;
                 double x0 = sp.Xs[i];
@@ -1330,33 +1365,60 @@ public class SvgParser {
                 if (segLen < 1e-6) {
                     continue;
                 }
-                double nx = -dy / segLen * halfWidth;
-                double ny = dx / segLen * halfWidth;
+                double ux = dx / segLen;
+                double uy = dy / segLen;
+                if (!hasFirstDir) {
+                    firstUx = ux; firstUy = uy;
+                    hasFirstDir = true;
+                }
+                lastUx = ux; lastUy = uy;
+                double nx = -uy * halfWidth;
+                double ny = ux * halfWidth;
+                // Clockwise in screen Y-down (positive winding) so quads + join/cap disks union cleanly
+                // under nonzero winding without cancelling each other at corners.
                 SvgSubpath q = new SvgSubpath();
                 q.Closed = true;
-                q.AddPoint(x0 + nx, y0 + ny);
-                q.AddPoint(x1 + nx, y1 + ny);
-                q.AddPoint(x1 - nx, y1 - ny);
                 q.AddPoint(x0 - nx, y0 - ny);
+                q.AddPoint(x1 - nx, y1 - ny);
+                q.AddPoint(x1 + nx, y1 + ny);
+                q.AddPoint(x0 + nx, y0 + ny);
                 quads.Add(q);
 
-                // Round join / cap disk at segment vertices when stroke > 1.5px
-                if (halfWidth > 0.75 && (sp.Closed || i > 0)) {
-                    SvgSubpath joinDisk = new SvgSubpath();
-                    joinDisk.Closed = true;
-                    int steps = 8;
-                    for (int k = 0; k < steps; k = k + 1) {
-                        double ang = (2.0 * SvgParser.Pi * (double)k) / (double)steps;
-                        joinDisk.AddPoint(x0 + Math.Cos(ang) * halfWidth, y0 + Math.Sin(ang) * halfWidth);
-                    }
-                    quads.Add(joinDisk);
+                if (sp.Closed || i > 0) {
+                    SvgParser.AddRoundDisk(quads, x0, y0, halfWidth);
+                }
+            }
+            if (!sp.Closed && hasFirstDir) {
+                if (lineCap == 1) {
+                    SvgParser.AddRoundDisk(quads, sp.Xs[0], sp.Ys[0], halfWidth);
+                    SvgParser.AddRoundDisk(quads, sp.Xs[n - 1], sp.Ys[n - 1], halfWidth);
+                } else if (lineCap == 2) {
+                    double sx0 = sp.Xs[0]; double sy0 = sp.Ys[0];
+                    double snx = -firstUy * halfWidth; double sny = firstUx * halfWidth;
+                    SvgSubpath c0 = new SvgSubpath();
+                    c0.Closed = true;
+                    c0.AddPoint(sx0 - firstUx * halfWidth - snx, sy0 - firstUy * halfWidth - sny);
+                    c0.AddPoint(sx0 - snx, sy0 - sny);
+                    c0.AddPoint(sx0 + snx, sy0 + sny);
+                    c0.AddPoint(sx0 - firstUx * halfWidth + snx, sy0 - firstUy * halfWidth + sny);
+                    quads.Add(c0);
+
+                    double ex1 = sp.Xs[n - 1]; double ey1 = sp.Ys[n - 1];
+                    double enx = -lastUy * halfWidth; double eny = lastUx * halfWidth;
+                    SvgSubpath c1 = new SvgSubpath();
+                    c1.Closed = true;
+                    c1.AddPoint(ex1 - enx, ey1 - eny);
+                    c1.AddPoint(ex1 + lastUx * halfWidth - enx, ey1 + lastUy * halfWidth - eny);
+                    c1.AddPoint(ex1 + lastUx * halfWidth + enx, ey1 + lastUy * halfWidth + eny);
+                    c1.AddPoint(ex1 + enx, ey1 + eny);
+                    quads.Add(c1);
                 }
             }
         }
         return quads;
     }
 
-    // ---- Analytic Horizontal x 4x Vertical Anti-Aliased Scanline Rasterizer ----
+    // ---- Analytic Horizontal x 16x Vertical Anti-Aliased Scanline Rasterizer ----
 
     private static void AddDirectedEdge(List<SvgEdge> edges, double x0, double y0, double x1, double y1) {
         double dy = y1 - y0;
@@ -1430,8 +1492,8 @@ public class SvgParser {
             int rowMinX = w;
             int rowMaxX = -1;
 
-            for (int sub = 0; sub < 4; sub = sub + 1) {
-                double sy = (double)y + ((double)sub + 0.5) * 0.25;
+            for (int sub = 0; sub < 16; sub = sub + 1) {
+                double sy = (double)y + ((double)sub + 0.5) * 0.0625;
                 int hitCount = 0;
                 for (int e = 0; e < edgeCount; e = e + 1) {
                     SvgEdge ed = edges[e];
@@ -1473,15 +1535,15 @@ public class SvgParser {
                     if (px1 > rowMaxX) { rowMaxX = px1; }
 
                     if (px0 == px1) {
-                        rowCov[px0] = rowCov[px0] + (x1 - x0) * 0.25;
+                        rowCov[px0] = rowCov[px0] + (x1 - x0) * 0.0625;
                     } else {
-                        rowCov[px0] = rowCov[px0] + ((double)(px0 + 1) - x0) * 0.25;
+                        rowCov[px0] = rowCov[px0] + ((double)(px0 + 1) - x0) * 0.0625;
                         for (int px = px0 + 1; px < px1; px = px + 1) {
-                            rowCov[px] = rowCov[px] + 0.25;
+                            rowCov[px] = rowCov[px] + 0.0625;
                         }
                         double tail = x1 - (double)px1;
                         if (tail > 0.0) {
-                            rowCov[px1] = rowCov[px1] + tail * 0.25;
+                            rowCov[px1] = rowCov[px1] + tail * 0.0625;
                         }
                     }
                 }
@@ -1679,7 +1741,7 @@ public class SvgParser {
 
             if (cur.HasStroke && cur.StrokeOpacity > 0.0 && cur.StrokeWidth > 0.0) {
                 double halfW = cur.StrokeWidth * cur.Transform.AverageScale() * 0.5;
-                List<SvgSubpath> strokePolys = SvgParser.ExpandStroke(shapes, halfW);
+                List<SvgSubpath> strokePolys = SvgParser.ExpandStroke(shapes, halfW, cur.StrokeLineCap, cur.StrokeLineJoin);
                 if (strokePolys.Count > 0) {
                     SvgParser.RasterizeSubpaths(
                         img,
