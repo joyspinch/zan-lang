@@ -105,9 +105,9 @@ sRGB 线性插值在蓝→紫、红→绿等跨色相过渡时会经过“灰泥
    - 理由：`skin.css` 在 `base.css` 之后匹配，裸覆写会盖掉 `base.css` 的禁用底色，让禁用输入框看起来像可编辑。
 4. **禁止在皮肤里裸写 `label { color: ...; }`**：
    - 理由：`base.css` 刻意用 `label:not(.button-caption):not(.tab-item-title)` 让按钮标题与标签页标题继承父控件前景色；皮肤里若裸写 `label { color: var(--text-primary); }`，会导致深色主按钮或选中标签上的文字锁死成正文色而完全看不清。
-5. **默认按钮样式一律走 `:root` 令牌，严禁手写长链 `button:not(...)`**：
-   - 正确写法：在皮肤 `:root` 覆写 `--btn-bg` / `--btn-hover-bg` / `--btn-active-bg` / `--btn-border` / `--btn-hover-border-color` / `--btn-active-border-color` / `--btn-shadow` / `--btn-hover-shadow` / `--btn-active-shadow` / `--btn-sheen` / `--btn-hover-sheen` / `--btn-radius` / `--btn-radius-small` / `--btn-active-transform` / `--anim-btn`，由 `base.css` 统一消费；
-   - 理由：`base.css` 天然让角色按钮（`.primary`/`.ghost`/`.secondary`/`.text`）与内部结构按钮（`.caption`/`.menu-item`/`.statusbar-btn`/`.ribbon-cmd`）各自安全覆盖默认按钮，彻底消除 30+ 项 `:not(...)` 复制粘贴与新增按钮漏排除风险。
+5. **按钮样式（默认/主/次/幽灵）一律走 `:root` 令牌，严禁手写长链 `button:not(...)`**：
+   - 正确写法：在皮肤 `:root` 覆写 `--btn-*`（含 `--btn-primary-*` / `--btn-secondary-*` / `--btn-ghost-*`）与 `--anim-btn`，由 `base.css` 统一消费；
+   - 理由：`base.css` 天然按层级排布默认/角色/变体/禁用与内部结构按钮（`.caption`/`.menu-item`/`.statusbar-btn`/`.ribbon-cmd`），彻底消除 10–30 项 `:not(...)` 排除链与新增按钮漏排除风险。
 6. **CSS 语法卫生**：
    - 8 位十六进制是 `#AARRGGBB`（alpha 在前），切勿按 Web 习惯写成 `#RRGGBBAA`；
    - 注释正文内禁止出现 `*/` 字符序列（注释卫生门禁会拦截）。
