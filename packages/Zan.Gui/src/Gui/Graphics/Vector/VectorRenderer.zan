@@ -182,27 +182,154 @@ public static class VectorDraw {
         GuiSavedRegion saved = m.W > 0 && m.H > 0 ? GuiRuntime.SaveRegion(surfaceId, m.X, m.Y, m.W, m.H) : null;
         return new VectorClipRegion(surfaceId, m, saved);
     }
+
+    // 轴对齐圆角矩形快速裁剪：仅保存/还原四个 r×r 小角块（相比整块保存省百倍带宽），
+    // 角块使用 4×4 亚像素覆盖率，与 GPU SDF 圆角边完全对齐、零毛刺。
+    public static VectorClipRegion BeginRoundCornerClip(int surfaceId, int x, int y, int w, int h,
+                                                        int radius, int corners,
+                                                        int bx0, int by0, int bx1, int by1) {
+        if (w <= 0 || h <= 0 || radius <= 0 || (corners & 15) == 0 || bx1 <= bx0 || by1 <= by0) {
+            return new VectorClipRegion(surfaceId, new CoverageMask(0, 0, 0, 0), null);
+        }
+        int r = radius;
+        if (r > w / 2) { r = w / 2; }
+        if (r > h / 2) { r = h / 2; }
+        if (r <= 0) {
+            return new VectorClipRegion(surfaceId, new CoverageMask(0, 0, 0, 0), null);
+        }
+        int[] bits = new int[] { 1, 2, 4, 8 }; // TL, TR, BR, BL
+        int[] zx = new int[] { x, x + w - r, x + w - r, x };
+        int[] zy = new int[] { y, y, y + h - r, y + h - r };
+        double[] ccx = new double[] { (double)(x + r), (double)(x + w - r), (double)(x + w - r), (double)(x + r) };
+        double[] ccy = new double[] { (double)(y + r), (double)(y + r), (double)(y + h - r), (double)(y + h - r) };
+
+        GuiSavedRegion[] saved = new GuiSavedRegion[4];
+        byte[][] masks = new byte[4][];
+        int[] rects = new int[16];
+        double rf = (double)r;
+        int count = 0;
+
+        for (int ci = 0; ci < 4; ci = ci + 1) {
+            if ((corners & bits[ci]) == 0) { continue; }
+            int qx0 = zx[ci] > bx0 ? zx[ci] : bx0;
+            int qy0 = zy[ci] > by0 ? zy[ci] : by0;
+            int qx1 = (zx[ci] + r) < bx1 ? (zx[ci] + r) : bx1;
+            int qy1 = (zy[ci] + r) < by1 ? (zy[ci] + r) : by1;
+            int qw = qx1 - qx0;
+            int qh = qy1 - qy0;
+            if (qw <= 0 || qh <= 0) { continue; }
+            GuiSavedRegion reg = GuiRuntime.SaveRegion(surfaceId, qx0, qy0, qw, qh);
+            if (reg == null) { continue; }
+            byte[] cov = new byte[qw * qh];
+            double cx = ccx[ci];
+            double cy = ccy[ci];
+            for (int j = 0; j < qh; j = j + 1) {
+                double pyBase = (double)(qy0 + j);
+                int row = j * qw;
+                for (int i = 0; i < qw; i = i + 1) {
+                    double pxBase = (double)(qx0 + i);
+                    double cdx = pxBase + 0.5 - cx;
+                    double cdy = pyBase + 0.5 - cy;
+                    double cdist = Math.Sqrt(cdx * cdx + cdy * cdy);
+                    double sd0 = cdist - rf;
+                    if (sd0 <= -1.25) {
+                        cov[row + i] = (byte)255;
+                    } else if (sd0 >= 1.25) {
+                        cov[row + i] = (byte)0;
+                    } else {
+                        double acc = 0.0;
+                        for (int sy = 0; sy < 4; sy = sy + 1) {
+                            double dy = pyBase + 0.125 + (double)sy * 0.25 - cy;
+                            double dy2 = dy * dy;
+                            for (int sx = 0; sx < 4; sx = sx + 1) {
+                                double dx = pxBase + 0.125 + (double)sx * 0.25 - cx;
+                                double sd = Math.Sqrt(dx * dx + dy2) - rf;
+                                double sub = 0.5 - sd * 4.0;
+                                if (sub > 1.0) { sub = 1.0; }
+                                else if (sub < 0.0) { sub = 0.0; }
+                                acc = acc + sub;
+                            }
+                        }
+                        int iv = (int)(acc * 0.0625 * 255.0 + 0.5);
+                        if (iv < 0) { iv = 0; }
+                        else if (iv > 255) { iv = 255; }
+                        cov[row + i] = (byte)iv;
+                    }
+                }
+            }
+            saved[count] = reg;
+            masks[count] = cov;
+            rects[count * 4 + 0] = qx0;
+            rects[count * 4 + 1] = qy0;
+            rects[count * 4 + 2] = qw;
+            rects[count * 4 + 3] = qh;
+            count = count + 1;
+        }
+        return new VectorClipRegion(surfaceId, x, y, w, h, saved, masks, rects, count);
+    }
 }
 
 public class VectorClipRegion {
     private int surfaceId;
     private CoverageMask mask;
     private GuiSavedRegion saved;
+    private GuiSavedRegion[] cornerSaved;
+    private byte[][] cornerMasks;
+    private int[] cornerRects;
+    private int cornerCount;
+    private int boxX;
+    private int boxY;
+    private int boxW;
+    private int boxH;
 
     internal VectorClipRegion(int surfaceId, CoverageMask mask, GuiSavedRegion saved) {
         this.surfaceId = surfaceId;
         this.mask = mask;
         this.saved = saved;
+        this.cornerCount = 0;
+        this.boxX = mask != null ? mask.X : 0;
+        this.boxY = mask != null ? mask.Y : 0;
+        this.boxW = mask != null ? mask.W : 0;
+        this.boxH = mask != null ? mask.H : 0;
+    }
+
+    internal VectorClipRegion(int surfaceId, int x, int y, int w, int h,
+                              GuiSavedRegion[] cornerSaved, byte[][] cornerMasks, int[] cornerRects, int cornerCount) {
+        this.surfaceId = surfaceId;
+        this.mask = null;
+        this.saved = null;
+        this.cornerSaved = cornerSaved;
+        this.cornerMasks = cornerMasks;
+        this.cornerRects = cornerRects;
+        this.cornerCount = cornerCount;
+        this.boxX = x;
+        this.boxY = y;
+        this.boxW = w;
+        this.boxH = h;
     }
 
     public int SurfaceId { get { return this.surfaceId; } }
-    public int X { get { return this.mask.X; } }
-    public int Y { get { return this.mask.Y; } }
-    public int Width { get { return this.mask.W; } }
-    public int Height { get { return this.mask.H; } }
+    public int X { get { return this.boxX; } }
+    public int Y { get { return this.boxY; } }
+    public int Width { get { return this.boxW; } }
+    public int Height { get { return this.boxH; } }
 
     public void Restore() {
-        if (this.saved != null && this.mask.W > 0 && this.mask.H > 0) {
+        if (this.cornerCount > 0 && this.cornerSaved != null) {
+            for (int i = 0; i < this.cornerCount; i = i + 1) {
+                GuiSavedRegion reg = this.cornerSaved[i];
+                if (reg != null) {
+                    int off = i * 4;
+                    GuiRuntime.RestoreMasked(this.surfaceId, reg, this.cornerMasks[i],
+                        this.cornerRects[off], this.cornerRects[off + 1],
+                        this.cornerRects[off + 2], this.cornerRects[off + 3]);
+                    this.cornerSaved[i] = null;
+                }
+            }
+            this.cornerCount = 0;
+            return;
+        }
+        if (this.saved != null && this.mask != null && this.mask.W > 0 && this.mask.H > 0) {
             GuiRuntime.RestoreMasked(this.surfaceId, this.saved, this.mask.Cov, this.mask.X, this.mask.Y, this.mask.W, this.mask.H);
         }
         this.saved = null;

@@ -345,6 +345,12 @@ public class GuiGlContext : IDisposable {
     private int lastBitmapW;
     private int lastBitmapH;
     private uint transientBitmapTex;
+    private const int StreamPoolSize = 32;
+    private uint[] streamTexIds;
+    private ulong[] streamSerials;
+    private int[] streamWidths;
+    private int[] streamHeights;
+    private int streamCursor;
     private GuiGlGlyphAtlas atlas1;
     private GuiGlGlyphAtlas atlas4;
     private ulong snapshotGen;
@@ -381,6 +387,11 @@ public class GuiGlContext : IDisposable {
         this.snapshots = new Dictionary<int, GuiGlSnapshotSlot>();
         this.bitmapCache = new Dictionary<ulong, GuiGlBitmapCacheEntry>();
         this.transientBitmapTex = 0U;
+        this.streamTexIds = new uint[StreamPoolSize];
+        this.streamSerials = new ulong[StreamPoolSize];
+        this.streamWidths = new int[StreamPoolSize];
+        this.streamHeights = new int[StreamPoolSize];
+        this.streamCursor = 0;
         this.atlas1 = new GuiGlGlyphAtlas(false);
         this.atlas4 = new GuiGlGlyphAtlas(true);
         this.snapshotGen = 1UL;
@@ -647,6 +658,10 @@ public class GuiGlContext : IDisposable {
         if (!this.IsReady || pixelsPtr == (nint)0 || !GuiBitmap.CheckDimensions(width, height) || stridePixels < width) {
             return 0U;
         }
+        bool isStreaming = serial != 0UL && (serial & 0xFFFFFFFFUL) >= 0x80000000UL;
+        if (isStreaming) {
+            return this.GetOrUploadStreamingTexture(pixelsPtr, width, height, stridePixels, serial);
+        }
         if (serial != 0UL) {
             if (this.lastBitmapSerial == serial && this.lastBitmapTex != 0U &&
                 this.lastBitmapW == width && this.lastBitmapH == height) {
@@ -715,6 +730,40 @@ public class GuiGlContext : IDisposable {
         return tex;
     }
 
+    // 流式视频/摄像头帧专用 32 槽复用纹理池：
+    // - 跳过高开销 GenerateMipmaps，且同尺寸复用已有 GL 纹理就地 UploadTexture（零建/删纹理抖动）；
+    // - 使用 Linear 放大滤波，消除多路视频墙缩放后的最近邻块状锯齿。
+    private uint GetOrUploadStreamingTexture(nint pixelsPtr, int width, int height, int stridePixels, ulong serial) {
+        for (int i = 0; i < StreamPoolSize; i = i + 1) {
+            if (this.streamSerials[i] == serial && this.streamTexIds[i] != 0U
+                && this.streamWidths[i] == width && this.streamHeights[i] == height) {
+                return this.streamTexIds[i];
+            }
+        }
+        if (!MakeCurrent()) { return 0U; }
+        int idx = this.streamCursor;
+        this.streamCursor = (idx + 1) & (StreamPoolSize - 1);
+        uint tex = this.streamTexIds[idx];
+        bool created = false;
+        if (tex == 0U) {
+            tex = this.device.CreateTexture(width, height, GpuFormat.Color, GpuFilter.Linear, GpuFilter.Linear);
+            created = true;
+        } else if (this.streamWidths[idx] != width || this.streamHeights[idx] != height) {
+            this.device.ResizeTexture(tex, width, height);
+        }
+        if (tex == 0U) { return 0U; }
+        this.device.UploadTexture(tex, 0, 0, width, height, pixelsPtr, stridePixels);
+        if (this.device.TakeError()) {
+            if (created) { this.device.DestroyTexture(tex); }
+            return 0U;
+        }
+        this.streamTexIds[idx] = tex;
+        this.streamSerials[idx] = serial;
+        this.streamWidths[idx] = width;
+        this.streamHeights[idx] = height;
+        return tex;
+    }
+
     private void EvictBitmapCacheToFit(long incomingBytes) {
         while (this.bitmapCache.Count >= MaxBitmapCacheEntries ||
                (this.bitmapCacheBytes > 0L && this.bitmapCacheBytes + incomingBytes > this.bitmapCacheBudget)) {
@@ -759,6 +808,17 @@ public class GuiGlContext : IDisposable {
             }
             if (this.transientBitmapTex != 0U) {
                 this.device.DestroyTexture(this.transientBitmapTex);
+            }
+            if (this.streamTexIds != null) {
+                for (int i = 0; i < StreamPoolSize; i = i + 1) {
+                    if (this.streamTexIds[i] != 0U) {
+                        this.device.DestroyTexture(this.streamTexIds[i]);
+                        this.streamTexIds[i] = 0U;
+                    }
+                    this.streamSerials[i] = 0UL;
+                    this.streamWidths[i] = 0;
+                    this.streamHeights[i] = 0;
+                }
             }
         }
         this.transientBitmapTex = 0U;
