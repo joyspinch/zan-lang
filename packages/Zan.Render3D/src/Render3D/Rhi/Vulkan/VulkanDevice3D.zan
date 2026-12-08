@@ -44,6 +44,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private ulong commandPool;
     private nint commandBuffer;
     private ulong fence;
+    private nint[] ringCmds;
+    private ulong[] ringFences;
+    private int ringCursor;
     private nint memPropsBuf; // 520B VkPhysicalDeviceMemoryProperties
 
     // Instance / Device function pointers
@@ -107,6 +110,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     public GpuCapabilities3D Capabilities { get { return this.caps; } }
     public bool IsReady { get { return this.ready; } }
     public bool SurfaceExtensionsEnabled { get { return this.surfaceExtensionsEnabled; } }
+    public int FramesInFlightCapacity { get { return 3; } }
+    public int CurrentRingSlot { get { return this.ringCursor; } }
 
     internal nint RawInstance { get { return this.instance; } }
     internal nint RawPhysicalDevice { get { return this.physicalDevice; } }
@@ -143,6 +148,60 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
 
     internal bool SubmitCommandInternal(Action record) {
         return this.BeginAndSubmitCommand(record);
+    }
+
+    // 三帧并发环（Triple Frames-in-Flight）：仅等待 3 帧前的同槽 Fence，CPU 录制与 GPU 执行完全流水线化不互等。
+    internal bool SubmitCommandPipelined(Action<nint> record, out int usedSlot) {
+        usedSlot = 0;
+        if (!this.ready || record == null || this.ringCmds == null || this.ringFences == null) { return false; }
+        int slot = this.ringCursor;
+        this.ringCursor = (slot + 1) % 3;
+        usedSlot = slot;
+        nint cmd = this.ringCmds[slot];
+        ulong f = this.ringFences[slot];
+
+        nint pF = NativeMemory.Alloc(8);
+        NativeMemory.Write<ulong>(pF, f);
+        NativeMemory.Invoke<int>(this.fnWaitForFences, this.device, 1u, pF, 1u, 0xFFFFFFFFFFFFFFFFUL);
+        NativeMemory.Invoke<int>(this.fnResetFences, this.device, 1u, pF);
+        NativeMemory.Free(pF);
+
+        NativeMemory.Invoke<int>(this.fnResetCommandBuffer, cmd, 0u);
+        nint cbbi = NativeMemory.Alloc(32);
+        NativeMemory.Fill(cbbi, 0, 32);
+        NativeMemory.Write<uint>(cbbi + (nint)0, 42u); // COMMAND_BUFFER_BEGIN_INFO
+        NativeMemory.Write<uint>(cbbi + (nint)16, 1u); // ONE_TIME_SUBMIT_BIT
+        int rc = NativeMemory.Invoke<int>(this.fnBeginCommandBuffer, cmd, cbbi);
+        NativeMemory.Free(cbbi);
+        if (rc != VkSuccess) { return false; }
+
+        record(cmd);
+
+        rc = NativeMemory.Invoke<int>(this.fnEndCommandBuffer, cmd);
+        if (rc != VkSuccess) { return false; }
+
+        nint pCmd = NativeMemory.Alloc(8);
+        NativeMemory.Write<nint>(pCmd, cmd);
+        nint si = NativeMemory.Alloc(72);
+        NativeMemory.Fill(si, 0, 72);
+        NativeMemory.Write<uint>(si + (nint)0, 4u); // SUBMIT_INFO
+        NativeMemory.Write<uint>(si + (nint)40, 1u);
+        NativeMemory.Write<nint>(si + (nint)48, pCmd);
+        rc = NativeMemory.Invoke<int>(this.fnQueueSubmit, this.queue, 1u, si, f);
+        NativeMemory.Free(si);
+        NativeMemory.Free(pCmd);
+        return rc == VkSuccess;
+    }
+
+    // 冲刷并等待全部并发帧环槽位在 GPU 执行完毕。
+    public void FlushFramesInFlight() {
+        if (!this.ready || this.ringFences == null) { return; }
+        nint pF = NativeMemory.Alloc(24);
+        for (int i = 0; i < 3; i = i + 1) {
+            NativeMemory.Write<ulong>(pF + (nint)(i * 8), this.ringFences[i]);
+        }
+        NativeMemory.Invoke<int>(this.fnWaitForFences, this.device, 3u, pF, 1u, 0xFFFFFFFFFFFFFFFFUL);
+        NativeMemory.Free(pF);
     }
 
     internal ulong GetVkBufferHandle(long bufferHandle) {
@@ -556,6 +615,37 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         NativeMemory.Free(fci);
         if (rc != VkSuccess || f == 0UL) { return false; }
         this.fence = f;
+
+        // 分配三帧并发环（Triple Frames-in-Flight：3x CommandBuffer + 3x 已置位 Fence）
+        nint rcbai = NativeMemory.Alloc(32);
+        NativeMemory.Fill(rcbai, 0, 32);
+        NativeMemory.Write<uint>(rcbai + (nint)0, 40u);
+        NativeMemory.Write<ulong>(rcbai + (nint)16, this.commandPool);
+        NativeMemory.Write<uint>(rcbai + (nint)24, 0u);
+        NativeMemory.Write<uint>(rcbai + (nint)28, 3u);
+        nint rcmds = NativeMemory.Alloc(24);
+        rc = NativeMemory.Invoke<int>(this.fnAllocateCommandBuffers, this.device, rcbai, rcmds);
+        NativeMemory.Free(rcbai);
+        if (rc != VkSuccess) { NativeMemory.Free(rcmds); return false; }
+        this.ringCmds = new nint[3];
+        for (int i = 0; i < 3; i = i + 1) {
+            this.ringCmds[i] = NativeMemory.Read<nint>(rcmds + (nint)(i * 8));
+        }
+        NativeMemory.Free(rcmds);
+
+        this.ringFences = new ulong[3];
+        nint rfci = NativeMemory.Alloc(24);
+        NativeMemory.Fill(rfci, 0, 24);
+        NativeMemory.Write<uint>(rfci + (nint)0, 8u);
+        NativeMemory.Write<uint>(rfci + (nint)16, 1u); // VK_FENCE_CREATE_SIGNALED_BIT
+        for (int i = 0; i < 3; i = i + 1) {
+            ulong rf = 0UL;
+            rc = NativeMemory.Invoke<int>(this.fnCreateFence, this.device, rfci, (nint)0, ref rf);
+            if (rc != VkSuccess || rf == 0UL) { NativeMemory.Free(rfci); return false; }
+            this.ringFences[i] = rf;
+        }
+        NativeMemory.Free(rfci);
+        this.ringCursor = 0;
         return true;
     }
 
@@ -906,6 +996,14 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             this.buffers.Clear();
         }
         if (this.device != (nint)0) {
+            if (this.ringFences != null && this.fnDestroyFence != (nint)0) {
+                for (int i = 0; i < this.ringFences.Length; i = i + 1) {
+                    if (this.ringFences[i] != 0UL) {
+                        NativeMemory.InvokeVoid(this.fnDestroyFence, this.device, this.ringFences[i], (nint)0);
+                        this.ringFences[i] = 0UL;
+                    }
+                }
+            }
             if (this.fence != 0UL && this.fnDestroyFence != (nint)0) {
                 NativeMemory.InvokeVoid(this.fnDestroyFence, this.device, this.fence, (nint)0);
             }
