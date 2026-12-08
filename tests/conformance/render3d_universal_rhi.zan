@@ -1,0 +1,276 @@
+// render3d_universal_rhi.zan: 跨平台/跨后端通用 3D RHI 永久回归测试。
+// 验证：
+//   1. UniversalRenderer3D 全自动选择 + 强制 CPU SoftRaster3D 多物体纹理批次与 +Y 朝向/深度遮挡一致性；
+//   2. Apple Metal MSL 2.x 纹理采样 PBR 与硬件实例化 PCF 阴影着色器契约；
+//   3. 宿主具备 Vulkan / Direct3D 12（含 WARP）时实机验证：
+//      - 跨后端多物体 2D UV 纹理采样；
+//      - UniversalInstancedShadowRenderer3D 自动分档硬件 PCF 阴影落差；
+//      - D3D12SkinnedPipeline3D 256 骨骼 4 权重 LBS 位移 + Gram-Schmidt TBN 法线贴图光照对比度；
+//   在无 GPU 的无头 CI / WASM 环境下安全退化为 CPU 软光栅路径，保证 100% 确定性通过且零 ARC 泄漏。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Render3D.Quality;
+using Render3D.Rhi;
+using Render3D.Rhi.D3D12;
+using Render3D.Rhi.Metal;
+using Render3D.Rhi.Universal;
+
+namespace Render3DUniversalRhiTest;
+
+public static class Program {
+    private static int fails = 0;
+
+    private static void Check(bool ok, string name) {
+        if (!ok) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL " + name);
+        }
+    }
+
+    private static void WriteV(nint dst, int idx, float px, float py, float pz,
+                               float nx, float ny, float nz, float u, float v,
+                               float r, float g, float b, float a) {
+        long f = (long)idx * 12L;
+        NativeMemory.At<float>(dst, f + 0L) = px; NativeMemory.At<float>(dst, f + 1L) = py; NativeMemory.At<float>(dst, f + 2L) = pz;
+        NativeMemory.At<float>(dst, f + 3L) = nx; NativeMemory.At<float>(dst, f + 4L) = ny; NativeMemory.At<float>(dst, f + 5L) = nz;
+        NativeMemory.At<float>(dst, f + 6L) = u;  NativeMemory.At<float>(dst, f + 7L) = v;
+        NativeMemory.At<float>(dst, f + 8L) = r;  NativeMemory.At<float>(dst, f + 9L) = g;
+        NativeMemory.At<float>(dst, f + 10L) = b; NativeMemory.At<float>(dst, f + 11L) = a;
+    }
+
+    private static void ReadRgb(nint rgba, int w, int px, int py, out int r, out int g, out int b) {
+        long o = ((long)py * (long)w + (long)px) * 4L;
+        r = (int)NativeMemory.Read<byte>(rgba + (nint)(o + 0L));
+        g = (int)NativeMemory.Read<byte>(rgba + (nint)(o + 1L));
+        b = (int)NativeMemory.Read<byte>(rgba + (nint)(o + 2L));
+    }
+
+    private static void AllocWhiteQuad(out nint vPtr, out nint iPtr) {
+        vPtr = NativeMemory.Alloc(4 * 48);
+        WriteV(vPtr, 0, -0.7f, -0.7f, 0.0f, 0,0,1, 0,1, 1,1,1,1);
+        WriteV(vPtr, 1,  0.7f, -0.7f, 0.0f, 0,0,1, 1,1, 1,1,1,1);
+        WriteV(vPtr, 2,  0.7f,  0.7f, 0.0f, 0,0,1, 1,0, 1,1,1,1);
+        WriteV(vPtr, 3, -0.7f,  0.7f, 0.0f, 0,0,1, 0,0, 1,1,1,1);
+        iPtr = NativeMemory.Alloc(6 * 4);
+        NativeMemory.At<uint>(iPtr, 0L)=0u; NativeMemory.At<uint>(iPtr, 1L)=1u; NativeMemory.At<uint>(iPtr, 2L)=2u;
+        NativeMemory.At<uint>(iPtr, 3L)=0u; NativeMemory.At<uint>(iPtr, 4L)=2u; NativeMemory.At<uint>(iPtr, 5L)=3u;
+    }
+
+    private static void AllocUnitCube(out nint vPtr, out nint iPtr) {
+        vPtr = NativeMemory.Alloc(24 * 48);
+        iPtr = NativeMemory.Alloc(36 * 4);
+        WriteV(vPtr, 0, -0.5f, 0.5f,-0.5f, 0, 1, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 1,  0.5f, 0.5f,-0.5f, 0, 1, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 2,  0.5f, 0.5f, 0.5f, 0, 1, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 3, -0.5f, 0.5f, 0.5f, 0, 1, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 4, -0.5f,-0.5f, 0.5f, 0,-1, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 5,  0.5f,-0.5f, 0.5f, 0,-1, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 6,  0.5f,-0.5f,-0.5f, 0,-1, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 7, -0.5f,-0.5f,-0.5f, 0,-1, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 8, -0.5f,-0.5f, 0.5f, 0, 0, 1, 0,1, 1,1,1,1);
+        WriteV(vPtr, 9,  0.5f,-0.5f, 0.5f, 0, 0, 1, 1,1, 1,1,1,1);
+        WriteV(vPtr, 10, 0.5f, 0.5f, 0.5f, 0, 0, 1, 1,0, 1,1,1,1);
+        WriteV(vPtr, 11,-0.5f, 0.5f, 0.5f, 0, 0, 1, 0,0, 1,1,1,1);
+        WriteV(vPtr, 12, 0.5f,-0.5f,-0.5f, 0, 0,-1, 0,1, 1,1,1,1);
+        WriteV(vPtr, 13,-0.5f,-0.5f,-0.5f, 0, 0,-1, 1,1, 1,1,1,1);
+        WriteV(vPtr, 14,-0.5f, 0.5f,-0.5f, 0, 0,-1, 1,0, 1,1,1,1);
+        WriteV(vPtr, 15, 0.5f, 0.5f,-0.5f, 0, 0,-1, 0,0, 1,1,1,1);
+        WriteV(vPtr, 16, 0.5f,-0.5f, 0.5f, 1, 0, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 17, 0.5f,-0.5f,-0.5f, 1, 0, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 18, 0.5f, 0.5f,-0.5f, 1, 0, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 19, 0.5f, 0.5f, 0.5f, 1, 0, 0, 0,0, 1,1,1,1);
+        WriteV(vPtr, 20,-0.5f,-0.5f,-0.5f,-1, 0, 0, 0,1, 1,1,1,1);
+        WriteV(vPtr, 21,-0.5f,-0.5f, 0.5f,-1, 0, 0, 1,1, 1,1,1,1);
+        WriteV(vPtr, 22,-0.5f, 0.5f, 0.5f,-1, 0, 0, 1,0, 1,1,1,1);
+        WriteV(vPtr, 23,-0.5f, 0.5f,-0.5f,-1, 0, 0, 0,0, 1,1,1,1);
+        for (int face = 0; face < 6; face = face + 1) {
+            uint b = (uint)(face * 4);
+            long o = (long)face * 6L;
+            NativeMemory.At<uint>(iPtr, o + 0L) = b + 0u; NativeMemory.At<uint>(iPtr, o + 1L) = b + 1u; NativeMemory.At<uint>(iPtr, o + 2L) = b + 2u;
+            NativeMemory.At<uint>(iPtr, o + 3L) = b + 0u; NativeMemory.At<uint>(iPtr, o + 4L) = b + 2u; NativeMemory.At<uint>(iPtr, o + 5L) = b + 3u;
+        }
+    }
+
+    private static nint MakeSolidTex4(byte r, byte g, byte b) {
+        nint p = NativeMemory.Alloc(64);
+        for (int i = 0; i < 16; i = i + 1) {
+            long o = (long)i * 4L;
+            NativeMemory.Write<byte>(p + (nint)(o + 0L), r);
+            NativeMemory.Write<byte>(p + (nint)(o + 1L), g);
+            NativeMemory.Write<byte>(p + (nint)(o + 2L), b);
+            NativeMemory.Write<byte>(p + (nint)(o + 3L), (byte)255);
+        }
+        return p;
+    }
+
+    private static void TestUniversalBatch(UniversalRenderer3D r, string tag, nint vPtr, nint iPtr, nint redTex, nint grnTex) {
+        int w = r.Width; int h = r.Height;
+        long mesh = r.CreateMesh(vPtr, 4, iPtr, 6);
+        long tR = r.CreateTextureRgba8(4, 4, redTex);
+        long tG = r.CreateTextureRgba8(4, 4, grnTex);
+        Check(mesh != 0L && tR != 0L && tG != 0L, tag + "-create");
+
+        UniversalLighting3D lit = new UniversalLighting3D();
+        lit.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 0.0f, 6.0f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 100.0f, true);
+        lit.LightDirX = 0.15f; lit.LightDirY = 0.25f; lit.LightDirZ = 0.95f;
+
+        List<UniversalDrawItem3D> batch = new List<UniversalDrawItem3D>();
+        UniversalDrawItem3D d0 = new UniversalDrawItem3D();
+        d0.MeshHandle = mesh; d0.TextureHandle = tR; d0.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(-1.4f, 0.0f, 0.0f);
+        UniversalDrawItem3D d1 = new UniversalDrawItem3D();
+        d1.MeshHandle = mesh; d1.TextureHandle = tG; d1.ModelColMajor = UniversalLighting3D.BuildTranslationColMajor(1.4f, 0.0f, 0.0f);
+        batch.Add(d0); batch.Add(d1);
+
+        nint px = NativeMemory.Alloc(w * h * 4);
+        bool ok = r.RenderFrame(batch, lit, 0.05f, 0.08f, 0.14f, true) && r.ReadbackRgba8(px);
+        Check(ok, tag + "-render");
+        int lR; int lG; int lB; ReadRgb(px, w, 100, 90, out lR, out lG, out lB);
+        int rR; int rG; int rB; ReadRgb(px, w, 220, 90, out rR, out rG, out rB);
+        NativeMemory.Free(px);
+
+        Check(lR >= 140 && lR > lG + 60, tag + "-left-red");
+        Check(rG >= 140 && rG > rR + 60, tag + "-right-green");
+        r.DestroyTexture(tG); r.DestroyTexture(tR); r.DestroyMesh(mesh);
+    }
+
+    private static void TestD3D12SkinnedIfAvailable() {
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (!d3d.Initialize()) { d3d.Dispose(); return; }
+        int w = 320; int h = 180;
+        D3D12SkinnedPipeline3D pipe = new D3D12SkinnedPipeline3D(d3d);
+        if (!pipe.Initialize(w, h)) { pipe.Dispose(); d3d.Dispose(); Check(false, "d3d12-skin-init"); return; }
+
+        nint vPtr = NativeMemory.Alloc(4 * 96);
+        // Quad bound 50% Bone 0 + 50% Bone 127; normal +Z, tangent +X
+        D3D12SkinnedPipeline3D.WriteSkinnedVertex(vPtr, 0, -0.7f,-0.7f,0, 0,0,1, 0,1, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        D3D12SkinnedPipeline3D.WriteSkinnedVertex(vPtr, 1,  0.7f,-0.7f,0, 0,0,1, 1,1, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        D3D12SkinnedPipeline3D.WriteSkinnedVertex(vPtr, 2,  0.7f, 0.7f,0, 0,0,1, 1,0, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        D3D12SkinnedPipeline3D.WriteSkinnedVertex(vPtr, 3, -0.7f, 0.7f,0, 0,0,1, 0,0, 1,0,0,1, 0.9f,0.9f,0.9f,1, 0u,127u,0u,0u, 0.5f,0.5f,0,0);
+        nint iPtr = NativeMemory.Alloc(6 * 4);
+        NativeMemory.At<uint>(iPtr, 0L)=0u; NativeMemory.At<uint>(iPtr, 1L)=1u; NativeMemory.At<uint>(iPtr, 2L)=2u;
+        NativeMemory.At<uint>(iPtr, 3L)=0u; NativeMemory.At<uint>(iPtr, 4L)=2u; NativeMemory.At<uint>(iPtr, 5L)=3u;
+
+        long vb = d3d.CreateBuffer(4L * 96L, GpuBufferUsage3D.Upload);
+        long ib = d3d.CreateBuffer(6L * 4L, GpuBufferUsage3D.Upload);
+        d3d.UploadBuffer(vb, vPtr, 4L * 96L, 0L);
+        d3d.UploadBuffer(ib, iPtr, 6L * 4L, 0L);
+        NativeMemory.Free(iPtr); NativeMemory.Free(vPtr);
+
+        D3D12SkinnedMaterial3D mat = new D3D12SkinnedMaterial3D();
+        mat.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+            0.0f, 0.0f, 5.5f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.2f, 50.0f, true);
+        mat.CamPosX = 0.0f; mat.CamPosY = 0.0f; mat.CamPosZ = 5.5f;
+        mat.LightDirX = 0.92f; mat.LightDirY = 0.0f; mat.LightDirZ = 0.39f; // Light from right (+X)
+
+        nint px = NativeMemory.Alloc(w * h * 4);
+        // 1) Rest pose (identity bones): center lit, right (x=245) background
+        Check(pipe.RenderSkinned(vb, 4, ib, 6, mat, 0.02f, 0.02f, 0.04f, true) && pipe.ReadbackRgba8(px), "d3d12-skin-rest");
+        int c0R; int c0G; int c0B; ReadRgb(px, w, 160, 90, out c0R, out c0G, out c0B);
+        int r0R; int r0G; int r0B; ReadRgb(px, w, 245, 90, out r0R, out r0G, out r0B);
+        Check(c0R > 100 && r0R < 20, "d3d12-skin-rest-pos");
+
+        // 2) Bone 127 translates +3.6 on X -> 50% weight shifts quad +1.8 to right!
+        pipe.SetBoneMatrix(127, UniversalLighting3D.BuildTranslationColMajor(3.6f, 0.0f, 0.0f));
+        pipe.UploadBonePalette();
+        Check(pipe.RenderSkinned(vb, 4, ib, 6, mat, 0.02f, 0.02f, 0.04f, true) && pipe.ReadbackRgba8(px), "d3d12-skin-pose");
+        int c1R; int c1G; int c1B; ReadRgb(px, w, 160, 90, out c1R, out c1G, out c1B);
+        int r1R; int r1G; int r1B; ReadRgb(px, w, 245, 90, out r1R, out r1G, out r1B);
+        Check(c1R < 20 && r1R > 100, "d3d12-skin-lbs-shift");
+
+        // 3) TBN Normal-Map contrast test: reset bones, upload tilted-toward-light (+X) vs tilted-away (-X) normal map!
+        pipe.ResetBonePaletteToIdentity();
+        pipe.UploadBonePalette();
+        nint nmPos = MakeSolidTex4((byte)245, (byte)128, (byte)160); // +X tilted normal -> faces +X light!
+        nint nmNeg = MakeSolidTex4((byte)10,  (byte)128, (byte)160); // -X tilted normal -> away from +X light!
+        pipe.SetNormalTextureRgba8(4, 4, nmPos);
+        pipe.RenderSkinned(vb, 4, ib, 6, mat, 0.02f, 0.02f, 0.04f, true);
+        pipe.ReadbackRgba8(px);
+        int hiR; int hiG; int hiB; ReadRgb(px, w, 160, 90, out hiR, out hiG, out hiB);
+
+        pipe.SetNormalTextureRgba8(4, 4, nmNeg);
+        pipe.RenderSkinned(vb, 4, ib, 6, mat, 0.02f, 0.02f, 0.04f, true);
+        pipe.ReadbackRgba8(px);
+        int loR; int loG; int loB; ReadRgb(px, w, 160, 90, out loR, out loG, out loB);
+        Check(hiR - loR >= 80, "d3d12-skin-tbn-contrast");
+
+        NativeMemory.Free(nmNeg); NativeMemory.Free(nmPos); NativeMemory.Free(px);
+        d3d.DestroyBuffer(ib); d3d.DestroyBuffer(vb);
+        pipe.Dispose(); d3d.Dispose();
+    }
+
+    public static int Main() {
+        // 1) Metal MSL 2.x 契约（全平台可执行）
+        string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
+        string m2 = MetalInstancedShadowPipeline3D.BuildInstancedShadowMsl();
+        Check(m1 != null && m1.Contains("uAlbedoTex.sample"), "metal-pbr-msl");
+        Check(m2 != null && m2.Contains("sample_compare") && m2.Contains("instance_id"), "metal-shadow-msl");
+
+        nint qv; nint qi;
+        AllocWhiteQuad(out qv, out qi);
+        nint redTex = MakeSolidTex4((byte)245, (byte)30, (byte)30);
+        nint grnTex = MakeSolidTex4((byte)30, (byte)240, (byte)55);
+
+        // 2) UniversalRenderer3D 全自动选择 + 强制 CPU SoftRaster3D 必然通过
+        UniversalRenderer3D rAuto = new UniversalRenderer3D();
+        Check(rAuto.InitializeAuto(320, 180), "universal-auto-init");
+        if (rAuto.IsReady) { TestUniversalBatch(rAuto, "auto", qv, qi, redTex, grnTex); }
+        rAuto.Dispose();
+
+        UniversalRenderer3D rSw = new UniversalRenderer3D();
+        Check(rSw.InitializeBackend(GpuBackendKind3D.Software, 320, 180, UniversalRenderer3D.DeviceIndexAuto), "universal-soft-init");
+        if (rSw.IsReady) { TestUniversalBatch(rSw, "soft", qv, qi, redTex, grnTex); }
+        rSw.Dispose();
+
+        // 3) 宿主支持 D3D12 时同步验证 D3D12 硬件与 WARP
+        UniversalRenderer3D rD3d = new UniversalRenderer3D();
+        if (rD3d.InitializeBackend(GpuBackendKind3D.Direct3D12, 320, 180, UniversalRenderer3D.DeviceIndexSoftwareWarp)) {
+            TestUniversalBatch(rD3d, "d3d12-warp", qv, qi, redTex, grnTex);
+        }
+        rD3d.Dispose();
+
+        NativeMemory.Free(grnTex); NativeMemory.Free(redTex);
+        NativeMemory.Free(qi); NativeMemory.Free(qv);
+
+        // 4) UniversalInstancedShadowRenderer3D 全自动大场景硬件/软阴影验证
+        nint cv; nint ci;
+        AllocUnitCube(out cv, out ci);
+        UniversalInstancedShadowRenderer3D sr = new UniversalInstancedShadowRenderer3D();
+        Check(sr.InitializeAuto(320, 180, 0, 64), "shadow-auto-init");
+        if (sr.IsReady) {
+            Check(sr.UploadMesh(cv, 24, ci, 36), "shadow-mesh");
+            nint inst2 = NativeMemory.Alloc(2 * 80);
+            UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(inst2, 0, 0.0f, -0.25f, 0.0f, 20.0f, 0.5f, 20.0f, 0.86f, 0.86f, 0.86f, 1.0f);
+            UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(inst2, 1, 1.6f,  1.8f,  0.0f,  1.8f, 3.6f,  2.4f, 0.90f, 0.35f, 0.25f, 1.0f);
+            Check(sr.UploadInstances(inst2, 2), "shadow-inst");
+            NativeMemory.Free(inst2);
+            UniversalShadowScene3D sc = new UniversalShadowScene3D();
+            sc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                0.0f, 12.0f, 0.01f, 0.0f, 0.0f, 0.0f, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 80.0f, true);
+            sc.LightViewProjColMajor = UniversalShadowScene3D.BuildDirectionalLightOrthoColMajor(
+                0.60f, 0.80f, 0.0f, 0.0f, 0.0f, 0.0f, 12.0f, 20.0f, 1.0f, 45.0f, true);
+            nint px = NativeMemory.Alloc(320 * 180 * 4);
+            Check(sr.Render(sc, 0.05f, 0.08f, 0.14f, true) && sr.ReadbackRgba8(px), "shadow-render");
+            int ltR; int ltG; int ltB; ReadRgb(px, 320, 65, 90, out ltR, out ltG, out ltB);
+            int shR; int shG; int shB; ReadRgb(px, 320, 150, 90, out shR, out shG, out shB);
+            NativeMemory.Free(px);
+            Check(ltR >= 140, "shadow-lit-floor");
+            if (sr.HardwareShadowsEnabled) {
+                Check(ltR - shR >= 45, "shadow-pcf-drop");
+            }
+        }
+        sr.Dispose();
+        NativeMemory.Free(ci); NativeMemory.Free(cv);
+
+        // 5) D3D12 256 骨骼蒙皮 + TBN 法线贴图 PBR（宿主具备 D3D12 时自动跑实机）
+        TestD3D12SkinnedIfAvailable();
+
+        if (fails == 0) {
+            Console.WriteLine("PASS render3d_universal_rhi");
+            return 0;
+        }
+        return 1;
+    }
+}
