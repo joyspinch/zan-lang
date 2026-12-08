@@ -10,18 +10,19 @@ namespace Ai;
 // 两个客户端共用连接缓存、POST 重试和错误解析，协议各自配置。
 internal class AiHttp : IDisposable {
     private static const int MaxCachedClients = 32;
+    private static const int MaxRetiredGrace = 8;
     // 按端点复用连接池。流式通路以 Canonical + "|sse" 区分。
     private object cacheLock;
     private Dictionary<string, HttpClient> clients;
-    private List<string> keyOrder;
-    // 已淘汰但可能仍有并发请求在途的客户端，统一在 Close() 时安全关闭。
-    private List<HttpClient> retired;
+    private Queue<string> keyOrder;
+    // 有界宽限队列：最近淘汰的客户端短暂保留，超出上限立即在锁外关闭，防止长驻服务句柄泄漏。
+    private Queue<HttpClient> retired;
 
     public AiHttp() {
         this.cacheLock = new object();
         this.clients = new Dictionary<string, HttpClient>();
-        this.keyOrder = new List<string>();
-        this.retired = new List<HttpClient>();
+        this.keyOrder = new Queue<string>();
+        this.retired = new Queue<HttpClient>();
     }
 
     // 关闭所有出网连接（进程退出前或长寿命客户端空闲时调用）。
@@ -38,10 +39,10 @@ internal class AiHttp : IDisposable {
             }
             this.clients.Clear();
             this.keyOrder.Clear();
-            for (int i = 0; i < this.retired.Count; i = i + 1) {
-                if (this.retired[i] != null) { toClose.Add(this.retired[i]); }
+            while (this.retired.Count() > 0) {
+                HttpClient rc = this.retired.Dequeue();
+                if (rc != null) { toClose.Add(rc); }
             }
-            this.retired.Clear();
         }
         for (int i = 0; i < toClose.Count; i = i + 1) {
             toClose[i].Close();
@@ -79,6 +80,7 @@ internal class AiHttp : IDisposable {
     // 返回已有实例并立即在锁外关闭未发布副本；超容量上限时淘汰最早条目（延迟至 Close 安全关闭）。
     public HttpClient CacheGetOrPut(string key, HttpClient candidate) {
         HttpClient toCloseNow = null;
+        List<HttpClient> retiredToClose = null;
         HttpClient winner = candidate;
         lock (this.cacheLock) {
             HttpClient existing = null;
@@ -88,20 +90,33 @@ internal class AiHttp : IDisposable {
                     toCloseNow = candidate;
                 }
             } else {
-                while (this.clients.Count >= AiHttp.MaxCachedClients && this.keyOrder.Count > 0) {
-                    string oldest = this.keyOrder[0];
-                    this.keyOrder.RemoveAt(0);
+                while (this.clients.Count >= AiHttp.MaxCachedClients && this.keyOrder.Count() > 0) {
+                    string oldest = this.keyOrder.Dequeue();
                     HttpClient oldClient = null;
                     if (this.clients.TryGetValue(oldest, out oldClient)) {
                         this.clients.Remove(oldest);
-                        if (oldClient != null) { this.retired.Add(oldClient); }
+                        if (oldClient != null) {
+                            this.retired.Enqueue(oldClient);
+                            while (this.retired.Count() > AiHttp.MaxRetiredGrace) {
+                                HttpClient drop = this.retired.Dequeue();
+                                if (drop != null) {
+                                    if (retiredToClose == null) { retiredToClose = new List<HttpClient>(); }
+                                    retiredToClose.Add(drop);
+                                }
+                            }
+                        }
                     }
                 }
                 this.clients[key] = candidate;
-                this.keyOrder.Add(key);
+                this.keyOrder.Enqueue(key);
             }
         }
         if (toCloseNow != null) { toCloseNow.Close(); }
+        if (retiredToClose != null) {
+            for (int i = 0; i < retiredToClose.Count; i = i + 1) {
+                retiredToClose[i].Close();
+            }
+        }
         return winner;
     }
 
@@ -148,7 +163,8 @@ internal class AiHttp : IDisposable {
                 if (status >= 200 && status < 300) {
                     return new AiPostResult(bodyText, null);
                 }
-                if (status < 500) {
+                // HTTP 429（限流）与 5xx 均允许退避重试；其余 4xx 立即失败。
+                if (status < 500 && status != 429) {
                     return new AiPostResult(null, AiHttp.HttpErrorMessage(status, bodyText, scope));
                 }
                 lastReason = scope + " 服务返回 " + status.ToString();
