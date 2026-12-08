@@ -464,33 +464,28 @@ public partial class MySqlConnection : IDbConnection {
         return rc;
     }
 
-    // sql 在语句缓存中的索引，找不到则为 -1。
-    private int stmtCacheFind(string sql) {
-        for (int i = 0; i < this.stmtCache.Count; i = i + 1) {
-            if (this.stmtCache[i].sql == sql) { return i; }
-        }
-        return -1;
-    }
-
-    // 缓存预编译语句 id，缓存满时
-    // 关闭最旧的条目（每连接 32 条）。
+    // 缓存预编译语句 id，缓存满时按 FIFO 淘汰最旧的有效条目（每连接 32 条，O(1) 查找与淘汰）。
     private async int stmtCacheAdd(string sql, int stmtId) {
-        if (this.stmtCache.Count >= 32) {
-            await this.stmtClose(this.stmtCache[0].id);
-            this.stmtCache.RemoveAt(0);
+        while (this.stmtBySql.Count >= 32 && this.stmtOrder.Count() > 0) {
+            string oldSql = this.stmtOrder.Dequeue();
+            int oldId = 0;
+            if (this.stmtBySql.TryGetValue(oldSql, out oldId)) {
+                this.stmtBySql.Remove(oldSql);
+                await this.stmtClose(oldId);
+                break;
+            }
         }
-        this.stmtCache.Add(new PreparedStmt(sql, stmtId));
+        bool existed = this.stmtBySql.ContainsKey(sql);
+        this.stmtBySql[sql] = stmtId;
+        if (!existed) {
+            this.stmtOrder.Enqueue(sql);
+        }
         return 0;
     }
 
     // 从缓存中移除一条语句（服务器出错后调用）。
-    private void stmtCacheRemove(int stmtId) {
-        for (int i = 0; i < this.stmtCache.Count; i = i + 1) {
-            if (this.stmtCache[i].id == stmtId) {
-                this.stmtCache.RemoveAt(i);
-                return;
-            }
-        }
+    private void stmtCacheRemove(string sql) {
+        this.stmtBySql.Remove(sql);
     }
 
     // 通过二进制预编译语句协议执行参数化查询
@@ -522,10 +517,7 @@ public partial class MySqlConnection : IDbConnection {
             this.fail();
         }
         int stmtId = 0;
-        int hit = this.stmtCacheFind(sql);
-        if (hit >= 0) {
-            stmtId = this.stmtCache[hit].id;
-        } else {
+        if (!this.stmtBySql.TryGetValue(sql, out stmtId)) {
             List<int> ids = new List<int>();
             bool ok = await this.stmtPrepare(sql, ids);
             if (!ok) { this.hadError = true; this.fail(); }
@@ -552,7 +544,7 @@ public partial class MySqlConnection : IDbConnection {
                 + (this.lastLen > 9 ? MySqlWire.BytesToStr(first, 9, this.lastLen - 9) : "");
             this.hadError = true;
             this.lastNumber = code;
-            this.stmtCacheRemove(stmtId);
+            this.stmtCacheRemove(sql);
             await this.stmtClose(stmtId);
             this.fail();
         }
@@ -800,7 +792,8 @@ public partial class MySqlConnection : IDbConnection {
         this.tls = null;
         nint s = this.sock;
         this.sock = -1;
-        this.stmtCache = new List<PreparedStmt>();
+        this.stmtBySql = new Dictionary<string, int>();
+        this.stmtOrder = new Queue<string>();
         try {
             if (t != null) { t.Close(); }
         } finally {
