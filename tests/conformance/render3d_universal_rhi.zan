@@ -17,6 +17,7 @@ using Render3D.Rhi;
 using Render3D.Rhi.D3D12;
 using Render3D.Rhi.Metal;
 using Render3D.Rhi.Universal;
+using Render3D.Rhi.WebGpu;
 
 namespace Render3DUniversalRhiTest;
 
@@ -441,6 +442,39 @@ public static class Program {
             d3d.DestroyBuffer(cib); d3d.DestroyBuffer(cvb);
         }
         csmPost.Dispose(); ssao.Dispose(); csm.Dispose();
+
+        // 7) D3D12 GPU Compute IBL Baker (Split-Sum GGX BRDF LUT + Irradiance + Prefilter) + GPU Particle Physics
+        D3D12IblBaker3D ibl = new D3D12IblBaker3D(d3d);
+        if (ibl.Initialize(64, 32, 16)) {
+            D3D12IblConfig3D ic = new D3D12IblConfig3D();
+            nint lut = NativeMemory.Alloc(64 * 64 * 4);
+            nint env = NativeMemory.Alloc(32 * 16 * 4);
+            Check(ibl.BakeAll(ic, true) && ibl.ReadbackBrdfLutRgba8(lut) && ibl.ReadbackIrradianceRgba8(env), "d3d12-ibl-bake");
+            int ns; int nb; int nd; ReadRgb(lut, 64, 61, 2, out ns, out nb, out nd);
+            int gs; int gb; ReadRgb(lut, 64, 2, 2, out gs, out gb, out nd);
+            int sr; int sg; int sb; ReadRgb(env, 32, 16, 1, out sr, out sg, out sb);
+            NativeMemory.Free(env); NativeMemory.Free(lut);
+            Check(ns >= 215 && nb <= 18 && gb >= 50 && sb > sr + 12, "d3d12-ibl-physics");
+        }
+        ibl.Dispose();
+
+        D3D12ParticleSystem3D ps = new D3D12ParticleSystem3D(d3d);
+        if (ps.Initialize(256, 4)) {
+            nint pInit = NativeMemory.Alloc(256 * 48); NativeMemory.Fill(pInit, 0, 256 * 48);
+            D3D12ParticleSystem3D.WriteParticle(pInit, 0, 0, 0.05f, 0, 0.1f,  0, -5.0f, 0, 5.0f,  1,0.5f,0.1f, 0.2f);
+            D3D12ParticleSystem3D.WriteParticle(pInit, 1, 5, 5.0f,  5, 0.99f, 0,  0.0f, 0, 1.0f,  0.2f,0.8f,1, 0.2f);
+            ps.UploadInitialParticles(pInit, 256); NativeMemory.Free(pInit);
+            D3D12ParticleSimConfig3D psc = new D3D12ParticleSimConfig3D();
+            psc.DeltaTime = 0.05f; psc.GroundY = 0.0f; psc.Restitution = 0.6f; psc.EmitY = 3.5f; psc.ActiveCount = 256;
+            nint pOut = NativeMemory.Alloc(4 * 48);
+            Check(ps.Step(psc, true) && ps.ReadbackSamples(pOut, 4), "d3d12-particles-step");
+            float py0 = NativeMemory.At<float>(pOut, 1L);
+            float vy0 = NativeMemory.At<float>(pOut, 5L);
+            float age1 = NativeMemory.At<float>(pOut, 15L);
+            NativeMemory.Free(pOut);
+            Check(py0 >= 0.0f && vy0 > 1.0f && age1 < 0.01f, "d3d12-particles-bounce-respawn");
+        }
+        ps.Dispose();
         d3d.Dispose();
     }
 
@@ -604,6 +638,14 @@ public static class Program {
         Check(m7 != null && m7.Contains("CsmShadowVS") && m7.Contains("uCascadeVp"), "metal-csm-msl");
         Check(m8 != null && m8.Contains("CSSsaoHalf") && m8.Contains("CSBilateral"), "metal-ssao-msl");
         Check(m9 != null && m9.Contains("CSSsr") && m9.Contains("CSTaa"), "metal-ssr-taa-msl");
+
+        // 1b) WebGPU WGSL 全着色器契约（全平台可执行）
+        string w1 = WebGpuDevice3D.BuildPbrWgsl();
+        string w2 = WebGpuDevice3D.BuildDeferredTiledLightsWgsl();
+        string w3 = WebGpuDevice3D.BuildParticleComputeWgsl();
+        Check(w1 != null && w1.Contains("textureSample"), "webgpu-pbr-wgsl");
+        Check(w2 != null && w2.Contains("workgroupBarrier"), "webgpu-deferred-wgsl");
+        Check(w3 != null && w3.Contains("@workgroup_size(64, 1, 1)"), "webgpu-particles-wgsl");
 
         nint qv; nint qi;
         AllocWhiteQuad(out qv, out qi);
