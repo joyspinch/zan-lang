@@ -41,14 +41,17 @@ public class RtspH264StreamSource : IDisposable {
     private byte[] cachedPps = null;
     private bool sentParameterSets = false;
 
-    // 接收缓冲与 FU-A / Access-Unit 组装缓冲
+    // 接收缓冲与 FU-A / Access-Unit 零分配复用缓冲
     private byte[] rxBuf = new byte[65536];
+    private string rxRecvStr = null;
     private int rxStart = 0;
     private int rxEnd = 0;
+    private byte[] rtpPktBuf = new byte[65536];
     private byte[] fuaBuf = new byte[524288];
     private int fuaLen = 0;
     private bool fuaActive = false;
     private byte[] auBuf = new byte[1048576];
+    private byte[] readyAuBuf = new byte[1048576];
     private int auLen = 0;
     private bool auHasTs = false;
     private uint auRtpTs = 0U;
@@ -305,9 +308,10 @@ public class RtspH264StreamSource : IDisposable {
         return foundH264 || this.h264PayloadType >= 0;
     }
 
-    // 读取下一帧完整 H.264 Annex-B Access Unit（可能含多条 Slice / SPS / PPS）。
-    public bool ReadAccessUnit(out byte[] annexB, out long ptsMs) {
-        annexB = null;
+    // 零分配读取下一帧完整 H.264/H.265 Annex-B Access Unit（指针在下一次 ReadAccessUnit* 前有效）。
+    public bool ReadAccessUnitSpan(out nint dataPtr, out int dataLen, out long ptsMs) {
+        dataPtr = (nint)0;
+        dataLen = 0;
         ptsMs = 0L;
         if (this.closed || !Socket.IsValidHandle(this.sock)) { return false; }
 
@@ -336,7 +340,10 @@ public class RtspH264StreamSource : IDisposable {
             }
             int pktLen = (((int)lenHi & 255) << 8) | ((int)lenLo & 255);
             if (pktLen <= 0) { continue; }
-            byte[] pkt = new byte[pktLen];
+            if (this.rtpPktBuf.Length < pktLen) {
+                this.rtpPktBuf = new byte[pktLen];
+            }
+            byte[] pkt = this.rtpPktBuf;
             if (!this.ReadExactBytes(pkt, 0, pktLen)) { return false; }
 
             if ((int)ch != this.videoChannel || pktLen < 12) {
@@ -371,18 +378,23 @@ public class RtspH264StreamSource : IDisposable {
             }
             if (payOff >= payEnd) { continue; }
 
-            // 时间戳跳变且当前 AU 已有数据：先吐出上一帧 AU，再继续处理当前包
+            // 时间戳跳变且当前 AU 已有数据：零拷贝交换 auBuf/readyAuBuf，吐出上一帧 AU 同时保留本包
             bool emitPrev = this.auHasTs && this.auLen > 0 && rtpTs != this.auRtpTs;
-            byte[] prevOut = null;
+            nint prevPtr = (nint)0;
+            int prevLen = 0;
             long prevPts = 0L;
             if (emitPrev) {
-                prevOut = this.FinishAccessUnit(out prevPts);
+                prevPts = this.ComputeCurrentAuPtsMs();
+                prevLen = this.auLen;
+                byte[] swap = this.readyAuBuf;
+                this.readyAuBuf = this.auBuf;
+                this.auBuf = swap;
+                prevPtr = (nint)this.readyAuBuf;
+                this.auLen = 0;
+                this.auHasTs = false;
             }
 
             if (!this.auHasTs) {
-                this.auHasTs = true;
-                this.auRtpTs = rtpTs;
-            } else if (emitPrev) {
                 this.auHasTs = true;
                 this.auRtpTs = rtpTs;
             }
@@ -393,18 +405,46 @@ public class RtspH264StreamSource : IDisposable {
                 this.ProcessH264RtpPayload(pkt, payOff, payEnd - payOff);
             }
 
-            if (emitPrev && prevOut != null) {
-                annexB = prevOut;
+            if (emitPrev && prevLen > 0) {
+                dataPtr = prevPtr;
+                dataLen = prevLen;
                 ptsMs = prevPts;
                 return true;
             }
 
             if (marker && this.auLen > 0) {
-                annexB = this.FinishAccessUnit(out ptsMs);
-                return annexB != null;
+                ptsMs = this.ComputeCurrentAuPtsMs();
+                dataPtr = (nint)this.auBuf;
+                dataLen = this.auLen;
+                this.auLen = 0;
+                this.auHasTs = false;
+                return true;
             }
         }
         return false;
+    }
+
+    // 兼容托管 byte[] 读取接口（内部复用零分配 ReadAccessUnitSpan）。
+    public bool ReadAccessUnit(out byte[] annexB, out long ptsMs) {
+        annexB = null;
+        nint ptr = (nint)0;
+        int len = 0;
+        if (!this.ReadAccessUnitSpan(out ptr, out len, out ptsMs) || ptr == (nint)0 || len <= 0) {
+            return false;
+        }
+        byte[] result = new byte[len];
+        NativeMemory.Copy((nint)result, ptr, len);
+        annexB = result;
+        return true;
+    }
+
+    private long ComputeCurrentAuPtsMs() {
+        if (!this.hasBaseRtpTs) {
+            this.hasBaseRtpTs = true;
+            this.baseRtpTs = this.auRtpTs;
+        }
+        uint delta = this.auRtpTs - this.baseRtpTs;
+        return ((long)delta * 1000L) / 90000L;
     }
 
     private void ProcessH264RtpPayload(byte[] pkt, int off, int len) {
@@ -584,20 +624,6 @@ public class RtspH264StreamSource : IDisposable {
         this.auLen = this.auLen + 4 + len;
     }
 
-    private byte[] FinishAccessUnit(out long ptsMs) {
-        if (!this.hasBaseRtpTs) {
-            this.hasBaseRtpTs = true;
-            this.baseRtpTs = this.auRtpTs;
-        }
-        uint delta = this.auRtpTs - this.baseRtpTs;
-        ptsMs = ((long)delta * 1000L) / 90000L;
-        byte[] result = new byte[this.auLen];
-        NativeMemory.Copy((nint)result, (nint)this.auBuf, this.auLen);
-        this.auLen = 0;
-        this.auHasTs = false;
-        return result;
-    }
-
     private void EnsureFuaCap(int needed) {
         if (this.fuaBuf.Length >= needed) { return; }
         int cap = this.fuaBuf.Length;
@@ -682,10 +708,12 @@ public class RtspH264StreamSource : IDisposable {
 
     private bool RefillRx() {
         if (!Socket.IsValidHandle(this.sock)) { return false; }
-        string tmp = NativeMemory.GetString((nint)this.rxBuf, 0, this.rxBuf.Length);
-        int n = Socket.Recv(this.sock, tmp, this.rxBuf.Length);
+        if (this.rxRecvStr == null) {
+            this.rxRecvStr = NativeMemory.GetString((nint)this.rxBuf, 0, this.rxBuf.Length);
+        }
+        int n = Socket.Recv(this.sock, this.rxRecvStr, this.rxBuf.Length);
         if (n <= 0) { return false; }
-        NativeMemory.Copy((nint)this.rxBuf, (nint)tmp, n);
+        NativeMemory.Copy((nint)this.rxBuf, (nint)this.rxRecvStr, n);
         this.rxStart = 0;
         this.rxEnd = n;
         return true;
@@ -817,6 +845,18 @@ public class RtspH264StreamSource : IDisposable {
         return end > start ? hdr.Substring(start, end - start) : "";
     }
 
+    private static string Hex8(uint v) {
+        const string hex = "0123456789abcdef";
+        char[] c = new char[8];
+        for (int i = 7; i >= 0; i = i - 1) {
+            c[i] = hex[(int)(v & 15U)];
+            v = v >>> 4;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 8; i = i + 1) { sb.Append(c[i]); }
+        return sb.ToString();
+    }
+
     private string BuildAuthHeader(string method, string uri) {
         if (this.useBasic) {
             return "Basic " + EncodeBase64(this.username + ":" + this.password);
@@ -824,10 +864,20 @@ public class RtspH264StreamSource : IDisposable {
         if (this.useDigest && this.digestNonce.Length > 0) {
             string ha1 = Md5Hex(this.username + ":" + this.digestRealm + ":" + this.password);
             string ha2 = Md5Hex(method + ":" + uri);
-            string respHash = Md5Hex(ha1 + ":" + this.digestNonce + ":" + ha2);
+            if (this.digestQop.ToLower().IndexOf("auth") >= 0) {
+                this.digestNc = this.digestNc + 1;
+                string ncHex = Hex8((uint)this.digestNc);
+                string cnonce = "zan" + Hex8((uint)(Stopwatch.GetMicroseconds() & 0xFFFFFFFFL));
+                string respHash = Md5Hex(ha1 + ":" + this.digestNonce + ":" + ncHex + ":" + cnonce + ":auth:" + ha2);
+                return "Digest username=\"" + this.username + "\", realm=\"" + this.digestRealm
+                    + "\", nonce=\"" + this.digestNonce + "\", uri=\"" + uri
+                    + "\", qop=auth, nc=" + ncHex + ", cnonce=\"" + cnonce
+                    + "\", response=\"" + respHash + "\"";
+            }
+            string respHash2069 = Md5Hex(ha1 + ":" + this.digestNonce + ":" + ha2);
             return "Digest username=\"" + this.username + "\", realm=\"" + this.digestRealm
                 + "\", nonce=\"" + this.digestNonce + "\", uri=\"" + uri
-                + "\", response=\"" + respHash + "\"";
+                + "\", response=\"" + respHash2069 + "\"";
         }
         return "";
     }

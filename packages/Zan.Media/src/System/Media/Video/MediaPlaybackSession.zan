@@ -34,6 +34,7 @@ public class MediaPlaybackSession : IDisposable {
     private nint seekDecoding = 0;       // 1 = 后台线程正在执行 Seek 与预览帧解码
     private nint positionMs = 0;
     private nint frameVersion = 0;
+    private nint reconnectCount = 0;
     private nint wakePending = 0;
     private Semaphore wakeSem = null;
     private Semaphore doneSem = null;
@@ -43,6 +44,8 @@ public class MediaPlaybackSession : IDisposable {
     private bool loop = false;
     private bool enableAudioOutput = true;
 
+    public bool AutoReconnect = true;
+    public int ReconnectInitialDelayMs = 1000;
     public MediaInfo Info = new MediaInfo();
     public Action OnFrameReady = null;
 
@@ -54,6 +57,7 @@ public class MediaPlaybackSession : IDisposable {
         this.seekDecoding = AtomicInt.NativeCreate(0);
         this.positionMs = AtomicInt.NativeCreate(0);
         this.frameVersion = AtomicInt.NativeCreate(0);
+        this.reconnectCount = AtomicInt.NativeCreate(0);
         this.wakePending = AtomicInt.NativeCreate(0);
         this.wakeSem = new Semaphore(0, 1);
         this.doneSem = new Semaphore(0, 1);
@@ -96,6 +100,14 @@ public class MediaPlaybackSession : IDisposable {
         get {
             lock (this.ctrlLock) {
                 return (!this.disposed && this.frameVersion != 0) ? AtomicInt.NativeLoad(this.frameVersion) : 0;
+            }
+        }
+    }
+
+    public int ReconnectCount {
+        get {
+            lock (this.ctrlLock) {
+                return (!this.disposed && this.reconnectCount != 0) ? (int)AtomicInt.NativeLoad(this.reconnectCount) : 0;
             }
         }
     }
@@ -170,6 +182,7 @@ public class MediaPlaybackSession : IDisposable {
             this.Info = dec.Info;
             AtomicInt.NativeStore(this.positionMs, 0);
             AtomicInt.NativeStore(this.frameVersion, 0);
+            AtomicInt.NativeStore(this.reconnectCount, 0);
             AtomicInt.NativeStore(this.seekPending, -1);
             AtomicInt.NativeStore(this.seekDecoding, 0);
 
@@ -242,7 +255,10 @@ public class MediaPlaybackSession : IDisposable {
                         break;
                     }
                 }
-                dec.SeekMs(0);
+                // 仅点播文件回绕到 0ms；实时流（DurationMs <= 0）跳过 Seek(0)，避免 Flush 丢弃参考帧导致首帧等待下一个 IDR。
+                if (dec.Info.DurationMs > 0L) {
+                    dec.SeekMs(0);
+                }
             }
 
             AtomicInt.NativeStore(this.stateAtomic, (long)PlaybackState.Paused);
@@ -441,6 +457,57 @@ public class MediaPlaybackSession : IDisposable {
         if (cb != null) { cb(); }
     }
 
+    private bool WaitReconnectBackoff(int delayMs) {
+        int waited = 0;
+        while (waited < delayMs) {
+            if (AtomicInt.NativeLoad(this.stopFlag) != 0) { return false; }
+            if (AtomicInt.NativeLoad(this.stateAtomic) != (long)PlaybackState.Playing) { return false; }
+            int step = delayMs - waited;
+            if (step > 50) { step = 50; }
+            Thread.Sleep(step);
+            waited = waited + step;
+        }
+        return AtomicInt.NativeLoad(this.stopFlag) == 0
+            && AtomicInt.NativeLoad(this.stateAtomic) == (long)PlaybackState.Playing;
+    }
+
+    private bool TryReconnectRtsp(int baseDelayMs, ref int reconnectDelayMs) {
+        if (!this.WaitReconnectBackoff(reconnectDelayMs)) { return false; }
+        VideoDecoder nextDec = VideoDecoder.Open(this.sourceUrl);
+        if (AtomicInt.NativeLoad(this.stopFlag) != 0) {
+            if (nextDec != null) { nextDec.Dispose(); }
+            return false;
+        }
+        if (nextDec == null) {
+            reconnectDelayMs = reconnectDelayMs * 2;
+            if (reconnectDelayMs > 10000) { reconnectDelayMs = 10000; }
+            return false;
+        }
+        if (this.decoder != null) {
+            this.decoder.Dispose();
+        }
+        this.decoder = nextDec;
+        this.Info = nextDec.Info;
+        if (!this.useYuvPipeline && nextDec.Info != null && nextDec.Info.Width > 0 && nextDec.Info.Height > 0
+            && this.frameLock != null) {
+            this.frameLock.WaitOne();
+            try {
+                if (this.frontFrame == null || this.frontFrame.Width != nextDec.Info.Width
+                    || this.frontFrame.Height != nextDec.Info.Height) {
+                    if (this.frontFrame != null) { this.frontFrame.Dispose(); }
+                    if (this.backFrame != null) { this.backFrame.Dispose(); }
+                    this.frontFrame = new ImageBuffer(nextDec.Info.Width, nextDec.Info.Height);
+                    this.backFrame = new ImageBuffer(nextDec.Info.Width, nextDec.Info.Height);
+                }
+            } finally {
+                this.frameLock.ReleaseMutex();
+            }
+        }
+        reconnectDelayMs = baseDelayMs;
+        AtomicInt.NativeAdd(this.reconnectCount, 1);
+        return true;
+    }
+
     private void DecodeLoop() {
         long clockBasePtsUs = 0L;
         long clockBaseWallUs = Stopwatch.GetMicroseconds();
@@ -450,6 +517,10 @@ public class MediaPlaybackSession : IDisposable {
             ? (long)(1000000.0 / this.Info.Fps)
             : 33333L;
         if (frameStepUs < 4000L) { frameStepUs = 4000L; }
+        bool isLive = (this.Info == null || this.Info.DurationMs <= 0L) && !this.useAudioClock;
+        bool isRtsp = this.sourceUrl != null && this.sourceUrl.ToLower().StartsWith("rtsp://");
+        int baseReconnectMs = this.ReconnectInitialDelayMs > 0 ? this.ReconnectInitialDelayMs : 1000;
+        int reconnectDelayMs = baseReconnectMs;
 
         try {
             while (AtomicInt.NativeLoad(this.stopFlag) == 0) {
@@ -519,6 +590,7 @@ public class MediaPlaybackSession : IDisposable {
                         }
                     }
                 } else if (kind == VideoStepKind.VideoFrame) {
+                    reconnectDelayMs = baseReconnectMs;
                     long pts = this.decoder.VideoPtsMs;
                     long ptsUs = pts * 1000L;
                     if (!clockInitialized) {
@@ -526,18 +598,34 @@ public class MediaPlaybackSession : IDisposable {
                         clockBaseWallUs = Stopwatch.GetMicroseconds();
                         lastPtsUs = ptsUs;
                         clockInitialized = true;
-                    } else if (ptsUs > lastPtsUs && (ptsUs - lastPtsUs) <= 200000L) {
-                        frameStepUs = ptsUs - lastPtsUs;
+                    } else {
+                        long ptsDiff = ptsUs - lastPtsUs;
+                        if (ptsDiff < -1000000L || ptsDiff > 1000000L) {
+                            // 时间戳跳变/回绕时重新锚定主时钟，避免长时间假死或突发追帧
+                            clockBasePtsUs = ptsUs;
+                            clockBaseWallUs = Stopwatch.GetMicroseconds();
+                        } else if (ptsDiff > 0L && ptsDiff <= 200000L) {
+                            frameStepUs = ptsDiff;
+                        }
                     }
 
                     // 音画同步等待：音频硬件时钟优先，否则用高精度 QPC 微秒单调时钟（消除 15.6ms TickCount64 抖动）
                     while (AtomicInt.NativeLoad(this.stopFlag) == 0) {
                         if (AtomicInt.NativeLoad(this.seekPending) >= 0) break;
                         if (AtomicInt.NativeLoad(this.stateAtomic) != (long)PlaybackState.Playing) break;
+                        long nowWallUs = Stopwatch.GetMicroseconds();
                         long curClockUs = this.useAudioClock && this.audioStream != null
                             ? (clockBasePtsUs + this.audioStream.PlayedMs * 1000L)
-                            : (clockBasePtsUs + (long)((double)(Stopwatch.GetMicroseconds() - clockBaseWallUs) * this.speed));
+                            : (clockBasePtsUs + (long)((double)(nowWallUs - clockBaseWallUs) * this.speed));
                         long delayUs = ptsUs - curClockUs;
+                        if (!this.useAudioClock) {
+                            long maxWaitUs = isLive ? 60000L : 500000L;
+                            if (delayUs > maxWaitUs || (isLive && delayUs < -100000L)) {
+                                clockBasePtsUs = ptsUs;
+                                clockBaseWallUs = nowWallUs;
+                                break;
+                            }
+                        }
                         if (delayUs <= 800L) break;
                         if (delayUs > 3000L) {
                             int sleepMs = (int)((delayUs - 1500L) / 1000L);
@@ -556,6 +644,14 @@ public class MediaPlaybackSession : IDisposable {
                         this.NotifyFrameReady();
                     }
                 } else if (kind == VideoStepKind.EndOfStream) {
+                    if (isRtsp && this.AutoReconnect
+                        && (int)AtomicInt.NativeLoad(this.stateAtomic) == (int)PlaybackState.Playing) {
+                        if (this.TryReconnectRtsp(baseReconnectMs, ref reconnectDelayMs)) {
+                            clockInitialized = false;
+                            lastPtsUs = 0L;
+                        }
+                        continue;
+                    }
                     if (this.loop) {
                         // 等满末帧时长后再回绕至第 0 帧，消除循环接缝跳帧卡顿
                         long wrapTargetUs = lastPtsUs + frameStepUs;
@@ -577,6 +673,14 @@ public class MediaPlaybackSession : IDisposable {
                         AtomicInt.NativeStore(this.stateAtomic, (long)PlaybackState.Ended);
                     }
                 } else {
+                    if (isRtsp && this.AutoReconnect
+                        && (int)AtomicInt.NativeLoad(this.stateAtomic) == (int)PlaybackState.Playing) {
+                        if (this.TryReconnectRtsp(baseReconnectMs, ref reconnectDelayMs)) {
+                            clockInitialized = false;
+                            lastPtsUs = 0L;
+                        }
+                        continue;
+                    }
                     AtomicInt.NativeStore(this.stateAtomic, (long)PlaybackState.Ended);
                 }
             }
@@ -679,6 +783,7 @@ public class MediaPlaybackSession : IDisposable {
             if (this.seekDecoding != 0) { AtomicInt.NativeDestroy(this.seekDecoding); this.seekDecoding = 0; }
             if (this.positionMs != 0) { AtomicInt.NativeDestroy(this.positionMs); this.positionMs = 0; }
             if (this.frameVersion != 0) { AtomicInt.NativeDestroy(this.frameVersion); this.frameVersion = 0; }
+            if (this.reconnectCount != 0) { AtomicInt.NativeDestroy(this.reconnectCount); this.reconnectCount = 0; }
             if (this.wakePending != 0) { AtomicInt.NativeDestroy(this.wakePending); this.wakePending = 0; }
             if (this.wakeSem != null) { this.wakeSem.Dispose(); this.wakeSem = null; }
             if (this.doneSem != null) { this.doneSem.Dispose(); this.doneSem = null; }

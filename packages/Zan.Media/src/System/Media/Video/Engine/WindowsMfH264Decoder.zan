@@ -63,6 +63,9 @@ public class WindowsMfH264Decoder : IDisposable {
 
     private nint nv12Buf = (nint)0;
     private int nv12Cap = 0;
+    private nint outDataScratch = (nint)0;
+    private nint reuseOutSample = (nint)0;
+    private int reuseOutSampleCap = 0;
     private bool hasVideoFrame = false;
     private bool pendingFirstFrame = false;
     private long videoPtsMs = 0L;
@@ -423,27 +426,28 @@ public class WindowsMfH264Decoder : IDisposable {
             if (outRes == 1) { return VideoStepResult.VideoFrame; }
             if (outRes < 0) { return VideoStepResult.Error; }
 
-            byte[] au = null;
+            nint auPtr = (nint)0;
+            int auLen = 0;
             long ptsMs = 0L;
-            if (!this.rtsp.ReadAccessUnit(out au, out ptsMs)) {
+            if (!this.rtsp.ReadAccessUnitSpan(out auPtr, out auLen, out ptsMs)) {
                 return VideoStepResult.Eof;
             }
-            if (au == null || au.Length == 0) { continue; }
-            if (!this.FeedInputSample(au, ptsMs)) {
+            if (auPtr == (nint)0 || auLen <= 0) { continue; }
+            if (!this.FeedInputSample(auPtr, auLen, ptsMs)) {
                 return VideoStepResult.Error;
             }
         }
         return VideoStepResult.Error;
     }
 
-    private bool FeedInputSample(byte[] annexB, long ptsMs) {
+    private bool FeedInputSample(nint annexBPtr, int annexBLen, long ptsMs) {
         nint sample = (nint)0;
         nint memBuf = (nint)0;
         if (NativeMemory.Invoke<int>(sFnMfCreateSample, ref sample) < 0 || sample == (nint)0) {
             return false;
         }
         try {
-            if (NativeMemory.Invoke<int>(sFnMfCreateMemoryBuffer, (uint)annexB.Length, ref memBuf) < 0 || memBuf == (nint)0) {
+            if (NativeMemory.Invoke<int>(sFnMfCreateMemoryBuffer, (uint)annexBLen, ref memBuf) < 0 || memBuf == (nint)0) {
                 return false;
             }
             try {
@@ -453,9 +457,9 @@ public class WindowsMfH264Decoder : IDisposable {
                 if (NativeMemory.Invoke<int>(VtblFn(memBuf, 3), memBuf, ref ptr, ref maxL, ref curL) < 0 || ptr == (nint)0) {
                     return false;
                 }
-                NativeMemory.Copy(ptr, (nint)annexB, annexB.Length);
+                NativeMemory.Copy(ptr, annexBPtr, annexBLen);
                 NativeMemory.Invoke<int>(VtblFn(memBuf, 4), memBuf);
-                NativeMemory.Invoke<int>(VtblFn(memBuf, 6), memBuf, (uint)annexB.Length);
+                NativeMemory.Invoke<int>(VtblFn(memBuf, 6), memBuf, (uint)annexBLen);
                 // IMFSample::AddBuffer = slot 42, SetSampleTime = slot 36
                 NativeMemory.Invoke<int>(VtblFn(sample, 42), sample, memBuf);
                 NativeMemory.Invoke<int>(VtblFn(sample, 36), sample, ptsMs * 10000L);
@@ -470,62 +474,64 @@ public class WindowsMfH264Decoder : IDisposable {
         }
     }
 
-    // 返回值：1=产出一帧 NV12，0=需要更多输入，-1=致命错误
+    // 返回值：1=产出一帧 NV12，0=需要更多输入，-1=致命错误（零每帧堆分配热路径）
     private int TryPullOutputFrame() {
-        nint outData = NativeMemory.Alloc(32);
-        if (outData == (nint)0) { return -1; }
-        nint allocSample = (nint)0;
-        try {
-            NativeMemory.Fill(outData, 0, 32);
-            if (!this.mftProvidesSamples) {
-                if (NativeMemory.Invoke<int>(sFnMfCreateSample, ref allocSample) < 0 || allocSample == (nint)0) {
-                    return -1;
-                }
-                int bufSize = this.outputBufBytes > 0 ? this.outputBufBytes : 4 * 1024 * 1024;
+        if (this.outDataScratch == (nint)0) {
+            this.outDataScratch = NativeMemory.Alloc(32);
+            if (this.outDataScratch == (nint)0) { return -1; }
+        }
+        nint outData = this.outDataScratch;
+        NativeMemory.Fill(outData, 0, 32);
+        if (!this.mftProvidesSamples) {
+            int wantCap = this.outputBufBytes > 0 ? this.outputBufBytes : 4 * 1024 * 1024;
+            if (this.reuseOutSample == (nint)0 || this.reuseOutSampleCap < wantCap) {
+                if (this.reuseOutSample != (nint)0) { ComRelease(this.reuseOutSample); this.reuseOutSample = (nint)0; }
+                nint s = (nint)0;
+                if (NativeMemory.Invoke<int>(sFnMfCreateSample, ref s) < 0 || s == (nint)0) { return -1; }
                 nint mb = (nint)0;
-                if (NativeMemory.Invoke<int>(sFnMfCreateMemoryBuffer, (uint)bufSize, ref mb) < 0 || mb == (nint)0) {
+                if (NativeMemory.Invoke<int>(sFnMfCreateMemoryBuffer, (uint)wantCap, ref mb) < 0 || mb == (nint)0) {
+                    ComRelease(s);
                     return -1;
                 }
-                NativeMemory.Invoke<int>(VtblFn(allocSample, 42), allocSample, mb);
+                NativeMemory.Invoke<int>(VtblFn(s, 42), s, mb);
                 ComRelease(mb);
-                Marshal.WriteIntPtr(outData, 8, allocSample);
+                this.reuseOutSample = s;
+                this.reuseOutSampleCap = wantCap;
             }
+            Marshal.WriteIntPtr(outData, 8, this.reuseOutSample);
+        }
 
-            uint status = 0U;
-            // IMFTransform::ProcessOutput = slot 25
-            int hr = NativeMemory.Invoke<int>(VtblFn(this.mft, 25), this.mft, 0U, 1U, outData, ref status);
-            nint events = Marshal.ReadIntPtr(outData, 24);
-            if (events != (nint)0) { ComRelease(events); }
+        uint status = 0U;
+        // IMFTransform::ProcessOutput = slot 25
+        int hr = NativeMemory.Invoke<int>(VtblFn(this.mft, 25), this.mft, 0U, 1U, outData, ref status);
+        nint events = Marshal.ReadIntPtr(outData, 24);
+        if (events != (nint)0) { ComRelease(events); }
 
-            if (hr == HrStreamChange) {
-                if (!this.SelectNv12OutputType()) { return -1; }
-                return 0;
-            }
-            if (hr == HrNeedMoreInput) {
-                return 0;
-            }
-            if (hr < 0) {
-                return -1;
-            }
+        if (hr == HrStreamChange) {
+            if (!this.SelectNv12OutputType()) { return -1; }
+            return 0;
+        }
+        if (hr == HrNeedMoreInput) {
+            return 0;
+        }
+        if (hr < 0) {
+            return -1;
+        }
 
-            nint outSample = Marshal.ReadIntPtr(outData, 8);
-            if (outSample == (nint)0) { return 0; }
-            try {
-                long ts100ns = 0L;
-                if (NativeMemory.Invoke<int>(VtblFn(outSample, 35), outSample, ref ts100ns) >= 0 && ts100ns >= 0L) {
-                    this.videoPtsMs = ts100ns / 10000L;
-                }
-                if (this.ExtractNv12FromSample(outSample)) {
-                    this.hasVideoFrame = true;
-                    return 1;
-                }
-                return 0;
-            } finally {
-                if (this.mftProvidesSamples) { ComRelease(outSample); }
+        nint outSample = Marshal.ReadIntPtr(outData, 8);
+        if (outSample == (nint)0) { return 0; }
+        try {
+            long ts100ns = 0L;
+            if (NativeMemory.Invoke<int>(VtblFn(outSample, 35), outSample, ref ts100ns) >= 0 && ts100ns >= 0L) {
+                this.videoPtsMs = ts100ns / 10000L;
             }
+            if (this.ExtractNv12FromSample(outSample)) {
+                this.hasVideoFrame = true;
+                return 1;
+            }
+            return 0;
         } finally {
-            if (!this.mftProvidesSamples && allocSample != (nint)0) { ComRelease(allocSample); }
-            NativeMemory.Free(outData);
+            if (this.mftProvidesSamples) { ComRelease(outSample); }
         }
     }
 
@@ -623,46 +629,9 @@ public class WindowsMfH264Decoder : IDisposable {
     }
 
     public bool CopyVideoArgb(nint dst, int dstW, int dstH, int dstStride) {
-        if (!this.HasCurrentFrame || dst == (nint)0 || dstW <= 0 || dstH <= 0 || dstStride < dstW) {
-            return false;
-        }
-        int srcW = this.width;
-        int srcH = this.height;
-        int cw = (srcW + 1) / 2;
-        int ch = (srcH + 1) / 2;
-        int uvRowBytes = cw * 2;
-        Span<byte> ySpan = new Span<byte>(this.nv12Buf, srcW * srcH);
-        Span<byte> uvSpan = new Span<byte>(this.nv12Buf + (nint)(srcW * srcH), uvRowBytes * ch);
-        Span<uint> outSpan = new Span<uint>(dst, dstStride * dstH);
-        bool sameSize = (dstW == srcW && dstH == srcH);
-        int cs = this.colorSpace;
-        for (int dy = 0; dy < dstH; dy = dy + 1) {
-            int sy = sameSize ? dy : (int)(((long)dy * (long)srcH) / (long)dstH);
-            int yRow = sy * srcW;
-            int cy = sy >> 1;
-            if (cy >= ch) { cy = ch - 1; }
-            int uvRow = cy * uvRowBytes;
-            int dRow = dy * dstStride;
-            for (int dx = 0; dx < dstW; dx = dx + 1) {
-                int sx = sameSize ? dx : (int)(((long)dx * (long)srcW) / (long)dstW);
-                int yv = (int)ySpan[yRow + sx];
-                int cx = sx >> 1;
-                if (cx >= cw) { cx = cw - 1; }
-                int uv = (int)uvSpan[uvRow + cx * 2];
-                int vv = (int)uvSpan[uvRow + cx * 2 + 1];
-                int d = uv - 128;
-                int e = vv - 128;
-                int c = yv - 16;
-                int r = cs >= 2 ? ((298 * c + 459 * e + 128) >> 8) : ((298 * c + 409 * e + 128) >> 8);
-                int g = cs >= 2 ? ((298 * c - 55 * d - 136 * e + 128) >> 8) : ((298 * c - 100 * d - 208 * e + 128) >> 8);
-                int b = cs >= 2 ? ((298 * c + 541 * d + 128) >> 8) : ((298 * c + 516 * d + 128) >> 8);
-                if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
-                if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
-                if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
-                outSpan[dRow + dx] = 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
-            }
-        }
-        return true;
+        if (!this.HasCurrentFrame) { return false; }
+        return YuvColorConvert.ConvertNv12ToArgb(
+            this.nv12Buf, this.width, this.height, this.colorSpace, dst, dstW, dstH, dstStride);
     }
 
     public bool SeekMs(long targetMs) {
@@ -682,6 +651,15 @@ public class WindowsMfH264Decoder : IDisposable {
         if (this.mft != (nint)0) {
             ComRelease(this.mft);
             this.mft = (nint)0;
+        }
+        if (this.reuseOutSample != (nint)0) {
+            ComRelease(this.reuseOutSample);
+            this.reuseOutSample = (nint)0;
+            this.reuseOutSampleCap = 0;
+        }
+        if (this.outDataScratch != (nint)0) {
+            NativeMemory.Free(this.outDataScratch);
+            this.outDataScratch = (nint)0;
         }
         if (this.nv12Buf != (nint)0) {
             NativeMemory.Free(this.nv12Buf);

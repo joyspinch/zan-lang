@@ -58,6 +58,7 @@ public class AppleVtRtspDecoder : IDisposable {
     private VideoMetadata metadata = new VideoMetadata();
     private nint nv12Buf = (nint)0;
     private int nv12Cap = 0;
+    private byte[] avccBuf = new byte[524288];
     private bool hasVideoFrame = false;
     private bool pendingFirstFrame = false;
     private long videoPtsMs = 0L;
@@ -324,19 +325,22 @@ public class AppleVtRtspDecoder : IDisposable {
         }
     }
 
-    // Annex-B (00 00 00 01) -> AVCC/HVCC 4 字节大端长度前缀（剔除 VPS/SPS/PPS，仅送视频条带）
-    private byte[] AnnexBToLengthPrefixed(byte[] annexB, bool isHevc) {
-        if (annexB == null || annexB.Length < 5) { return null; }
-        byte[] dst = new byte[annexB.Length + 16];
+    // 零分配 Annex-B (00 00 00 01) -> AVCC/HVCC 4 字节大端长度前缀（复用 this.avccBuf）
+    private int AnnexBToLengthPrefixed(nint annexBPtr, int n, bool isHevc) {
+        if (annexBPtr == (nint)0 || n < 5) { return 0; }
+        if (this.avccBuf.Length < n + 16) {
+            this.avccBuf = new byte[n + 16];
+        }
+        Span<byte> src = new Span<byte>(annexBPtr, n);
+        byte[] dst = this.avccBuf;
         int outLen = 0;
         int i = 0;
-        int n = annexB.Length;
         while (i + 4 <= n) {
-            if (annexB[i] == 0 && annexB[i + 1] == 0 && annexB[i + 2] == 0 && annexB[i + 3] == 1) {
+            if (src[i] == 0 && src[i + 1] == 0 && src[i + 2] == 0 && src[i + 3] == 1) {
                 int nalStart = i + 4;
                 int j = nalStart;
                 while (j + 4 <= n) {
-                    if (annexB[j] == 0 && annexB[j + 1] == 0 && annexB[j + 2] == 0 && annexB[j + 3] == 1) {
+                    if (src[j] == 0 && src[j + 1] == 0 && src[j + 2] == 0 && src[j + 3] == 1) {
                         break;
                     }
                     j = j + 1;
@@ -344,7 +348,7 @@ public class AppleVtRtspDecoder : IDisposable {
                 int nalEnd = (j + 4 <= n) ? j : n;
                 int nalLen = nalEnd - nalStart;
                 if (nalLen > 0) {
-                    int b0 = (int)annexB[nalStart] & 255;
+                    int b0 = (int)src[nalStart] & 255;
                     bool isParam = isHevc
                         ? (((b0 >> 1) & 0x3F) >= 32 && ((b0 >> 1) & 0x3F) <= 34)
                         : ((b0 & 0x1F) == 7 || (b0 & 0x1F) == 8);
@@ -353,7 +357,7 @@ public class AppleVtRtspDecoder : IDisposable {
                         dst[outLen + 1] = (byte)((nalLen >> 16) & 255);
                         dst[outLen + 2] = (byte)((nalLen >> 8) & 255);
                         dst[outLen + 3] = (byte)(nalLen & 255);
-                        NativeMemory.Copy((nint)dst + (nint)(outLen + 4), (nint)annexB + (nint)nalStart, nalLen);
+                        NativeMemory.Copy((nint)dst + (nint)(outLen + 4), annexBPtr + (nint)nalStart, nalLen);
                         outLen = outLen + 4 + nalLen;
                     }
                 }
@@ -362,10 +366,7 @@ public class AppleVtRtspDecoder : IDisposable {
                 i = i + 1;
             }
         }
-        if (outLen <= 0) { return null; }
-        byte[] trimmed = new byte[outLen];
-        NativeMemory.Copy((nint)trimmed, (nint)dst, outLen);
-        return trimmed;
+        return outLen;
     }
 
     private bool ProbeFirstFrame() {
@@ -391,25 +392,26 @@ public class AppleVtRtspDecoder : IDisposable {
 
     private VideoStepResult PumpOneVideoFrame() {
         for (int guard = 0; guard < 64; guard = guard + 1) {
-            byte[] au = null;
+            nint auPtr = (nint)0;
+            int auLen = 0;
             long ptsMs = 0L;
-            if (!this.rtsp.ReadAccessUnit(out au, out ptsMs)) { return VideoStepResult.Eof; }
+            if (!this.rtsp.ReadAccessUnitSpan(out auPtr, out auLen, out ptsMs)) { return VideoStepResult.Eof; }
             if (!this.EnsureSessionCreated()) { continue; }
-            byte[] avcc = this.AnnexBToLengthPrefixed(au, this.rtsp.IsHevc);
-            if (avcc == null || avcc.Length == 0) { continue; }
+            int avccLen = this.AnnexBToLengthPrefixed(auPtr, auLen, this.rtsp.IsHevc);
+            if (avccLen <= 0) { continue; }
 
             nint blockBuf = (nint)0;
             nint sampleBuf = (nint)0;
             if (NativeMemory.InvokeWithCC<int>("c", sFnBlockCreate,
-                (nint)0, (nint)0, (long)avcc.Length, (nint)0, (nint)0, 0L, (long)avcc.Length, 0U, ref blockBuf) != 0
+                (nint)0, (nint)0, (long)avccLen, (nint)0, (nint)0, 0L, (long)avccLen, 0U, ref blockBuf) != 0
                 || blockBuf == (nint)0) {
                 continue;
             }
             try {
-                if (NativeMemory.InvokeWithCC<int>("c", sFnBlockReplace, (nint)avcc, blockBuf, 0L, (long)avcc.Length) != 0) {
+                if (NativeMemory.InvokeWithCC<int>("c", sFnBlockReplace, (nint)this.avccBuf, blockBuf, 0L, (long)avccLen) != 0) {
                     continue;
                 }
-                long sz = (long)avcc.Length;
+                long sz = (long)avccLen;
                 if (NativeMemory.InvokeWithCC<int>("c", sFnSampleCreateReady,
                     (nint)0, blockBuf, this.fmtDesc, 1L, 0L, (nint)0, 1L, ref sz, ref sampleBuf) != 0
                     || sampleBuf == (nint)0) {
@@ -487,34 +489,9 @@ public class AppleVtRtspDecoder : IDisposable {
     }
 
     public bool CopyVideoArgb(nint dst, int dstW, int dstH, int dstStride) {
-        if (!this.HasCurrentFrame || dst == (nint)0 || dstW <= 0 || dstH <= 0 || dstStride < dstW) { return false; }
-        int cw = (this.width + 1) / 2;
-        int ch = (this.height + 1) / 2;
-        int uvRow = cw * 2;
-        Span<byte> ySpan = new Span<byte>(this.nv12Buf, this.width * this.height);
-        Span<byte> uvSpan = new Span<byte>(this.nv12Buf + (nint)(this.width * this.height), uvRow * ch);
-        Span<uint> outSpan = new Span<uint>(dst, dstStride * dstH);
-        for (int dy = 0; dy < dstH; dy = dy + 1) {
-            int sy = (int)(((long)dy * (long)this.height) / (long)dstH);
-            int cy = sy >> 1;
-            if (cy >= ch) { cy = ch - 1; }
-            for (int dx = 0; dx < dstW; dx = dx + 1) {
-                int sx = (int)(((long)dx * (long)this.width) / (long)dstW);
-                int cx = sx >> 1;
-                if (cx >= cw) { cx = cw - 1; }
-                int yv = (int)ySpan[sy * this.width + sx] - 16;
-                int d = (int)uvSpan[cy * uvRow + cx * 2] - 128;
-                int e = (int)uvSpan[cy * uvRow + cx * 2 + 1] - 128;
-                int r = (298 * yv + 409 * e + 128) >> 8;
-                int g = (298 * yv - 100 * d - 208 * e + 128) >> 8;
-                int b = (298 * yv + 516 * d + 128) >> 8;
-                if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
-                if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
-                if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
-                outSpan[dy * dstStride + dx] = 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
-            }
-        }
-        return true;
+        if (!this.HasCurrentFrame) { return false; }
+        return YuvColorConvert.ConvertNv12ToArgb(
+            this.nv12Buf, this.width, this.height, this.colorSpace, dst, dstW, dstH, dstStride);
     }
 
     public bool SeekMs(long targetMs) { return true; }

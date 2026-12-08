@@ -57,6 +57,7 @@ public class OhosAvCodecDecoder : IDisposable {
     private VideoMetadata metadata = new VideoMetadata();
     private nint nv12Buf = (nint)0;
     private int nv12Cap = 0;
+    private nint attrScratch = (nint)0;
     private bool hasVideoFrame = false;
     private long videoPtsMs = 0L;
     private bool closed = false;
@@ -286,21 +287,20 @@ public class OhosAvCodecDecoder : IDisposable {
             } finally { ReleaseSlotLock(); }
 
             if (hasIn && inBuf != (nint)0) {
-                byte[] au = null;
+                nint auPtr = (nint)0;
+                int auLen = 0;
                 long ptsMs = 0L;
-                if (!this.rtsp.ReadAccessUnit(out au, out ptsMs)) { return VideoStepResult.Eof; }
+                if (!this.rtsp.ReadAccessUnitSpan(out auPtr, out auLen, out ptsMs)) { return VideoStepResult.Eof; }
                 nint addr = NativeMemory.Invoke<nint>(sFnBufGetAddr, inBuf);
                 int cap = NativeMemory.Invoke<int>(sFnBufGetCap, inBuf);
-                if (au != null && au.Length > 0 && addr != (nint)0 && au.Length <= cap) {
-                    NativeMemory.Copy(addr, (nint)au, au.Length);
-                    // OH_AVCodecBufferAttr: pts(8), size(4), offset(4), flags(4)
-                    nint attr = NativeMemory.Alloc(24);
-                    if (attr != (nint)0) {
-                        NativeMemory.Fill(attr, 0, 24);
-                        Marshal.WriteInt64(attr, 0, ptsMs * 1000L);
-                        Marshal.WriteInt32(attr, 8, au.Length);
-                        NativeMemory.Invoke<int>(sFnBufSetAttr, inBuf, attr);
-                        NativeMemory.Free(attr);
+                if (auPtr != (nint)0 && auLen > 0 && addr != (nint)0 && auLen <= cap) {
+                    NativeMemory.Copy(addr, auPtr, auLen);
+                    if (this.attrScratch == (nint)0) { this.attrScratch = NativeMemory.Alloc(24); }
+                    if (this.attrScratch != (nint)0) {
+                        NativeMemory.Fill(this.attrScratch, 0, 24);
+                        Marshal.WriteInt64(this.attrScratch, 0, ptsMs * 1000L);
+                        Marshal.WriteInt32(this.attrScratch, 8, auLen);
+                        NativeMemory.Invoke<int>(sFnBufSetAttr, inBuf, this.attrScratch);
                     }
                     sSlotPts[this.slotIdx] = ptsMs;
                     NativeMemory.Invoke<int>(sFnVdecPushIn, this.vdec, inIdx);
@@ -362,34 +362,9 @@ public class OhosAvCodecDecoder : IDisposable {
     }
 
     public bool CopyVideoArgb(nint dst, int dstW, int dstH, int dstStride) {
-        if (!this.HasCurrentFrame || dst == (nint)0 || dstW <= 0 || dstH <= 0 || dstStride < dstW) { return false; }
-        int cw = (this.width + 1) / 2;
-        int ch = (this.height + 1) / 2;
-        int uvRow = cw * 2;
-        Span<byte> ySpan = new Span<byte>(this.nv12Buf, this.width * this.height);
-        Span<byte> uvSpan = new Span<byte>(this.nv12Buf + (nint)(this.width * this.height), uvRow * ch);
-        Span<uint> outSpan = new Span<uint>(dst, dstStride * dstH);
-        for (int dy = 0; dy < dstH; dy = dy + 1) {
-            int sy = (int)(((long)dy * (long)this.height) / (long)dstH);
-            int cy = sy >> 1;
-            if (cy >= ch) { cy = ch - 1; }
-            for (int dx = 0; dx < dstW; dx = dx + 1) {
-                int sx = (int)(((long)dx * (long)this.width) / (long)dstW);
-                int cx = sx >> 1;
-                if (cx >= cw) { cx = cw - 1; }
-                int yv = (int)ySpan[sy * this.width + sx] - 16;
-                int d = (int)uvSpan[cy * uvRow + cx * 2] - 128;
-                int e = (int)uvSpan[cy * uvRow + cx * 2 + 1] - 128;
-                int r = (298 * yv + 409 * e + 128) >> 8;
-                int g = (298 * yv - 100 * d - 208 * e + 128) >> 8;
-                int b = (298 * yv + 516 * d + 128) >> 8;
-                if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
-                if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
-                if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
-                outSpan[dy * dstStride + dx] = 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
-            }
-        }
-        return true;
+        if (!this.HasCurrentFrame) { return false; }
+        return YuvColorConvert.ConvertNv12ToArgb(
+            this.nv12Buf, this.width, this.height, this.colorSpace, dst, dstW, dstH, dstStride);
     }
 
     public bool SeekMs(long targetMs) {
@@ -421,6 +396,7 @@ public class OhosAvCodecDecoder : IDisposable {
             this.slotIdx = -1;
         }
         if (this.rtsp != null) { this.rtsp.Close(); this.rtsp = null; }
+        if (this.attrScratch != (nint)0) { NativeMemory.Free(this.attrScratch); this.attrScratch = (nint)0; }
         if (this.nv12Buf != (nint)0) { NativeMemory.Free(this.nv12Buf); this.nv12Buf = (nint)0; this.nv12Cap = 0; }
         this.hasVideoFrame = false;
     }

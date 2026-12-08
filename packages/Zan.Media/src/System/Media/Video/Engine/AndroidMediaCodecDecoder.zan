@@ -63,6 +63,7 @@ public class AndroidMediaCodecDecoder : IDisposable {
     private VideoMetadata metadata = new VideoMetadata();
     private nint planeBuf = (nint)0;
     private int planeCap = 0;
+    private nint infoScratch = (nint)0;
     private bool hasVideoFrame = false;
     private long videoPtsMs = 0L;
     private bool closed = false;
@@ -272,73 +273,72 @@ public class AndroidMediaCodecDecoder : IDisposable {
 
     public VideoStepResult Step() {
         if (this.closed || this.codec == (nint)0) { return VideoStepResult.Error; }
-        nint infoBuf = NativeMemory.Alloc(24); // AMediaCodecBufferInfo: offset(4), size(4), ptsUs(8), flags(4)
-        if (infoBuf == (nint)0) { return VideoStepResult.Error; }
-        try {
-            for (int guard = 0; guard < 128; guard = guard + 1) {
-                if (!this.inputEos) {
-                    long inIdx = NativeMemory.Invoke<long>(sFnCodecDeqIn, this.codec, 2000L);
-                    if (inIdx >= 0L) {
-                        long cap = 0L;
-                        nint inPtr = NativeMemory.Invoke<nint>(sFnCodecGetInBuf, this.codec, (ulong)inIdx, ref cap);
-                        if (this.rtsp != null) {
-                            byte[] au = null; long ptsMs = 0L;
-                            if (this.rtsp.ReadAccessUnit(out au, out ptsMs) && au != null && au.Length > 0 && (long)au.Length <= cap) {
-                                NativeMemory.Copy(inPtr, (nint)au, au.Length);
-                                NativeMemory.Invoke<int>(sFnCodecQueueIn, this.codec, (ulong)inIdx, 0UL, (ulong)au.Length, (ulong)(ptsMs * 1000L), 0U);
-                            } else {
-                                this.inputEos = true;
-                                NativeMemory.Invoke<int>(sFnCodecQueueIn, this.codec, (ulong)inIdx, 0UL, 0UL, 0UL, BufferFlagEos);
-                            }
-                        } else if (this.extractor != (nint)0) {
-                            long n = NativeMemory.Invoke<long>(sFnExReadSample, this.extractor, inPtr, (ulong)cap);
-                            if (n < 0L) {
-                                this.inputEos = true;
-                                NativeMemory.Invoke<int>(sFnCodecQueueIn, this.codec, (ulong)inIdx, 0UL, 0UL, 0UL, BufferFlagEos);
-                            } else {
-                                long ptsUs = NativeMemory.Invoke<long>(sFnExGetSampleTime, this.extractor);
-                                NativeMemory.Invoke<int>(sFnCodecQueueIn, this.codec, (ulong)inIdx, 0UL, (ulong)n, (ulong)(ptsUs > 0L ? ptsUs : 0L), 0U);
-                                NativeMemory.Invoke<int>(sFnExAdvance, this.extractor);
-                            }
+        if (this.infoScratch == (nint)0) {
+            this.infoScratch = NativeMemory.Alloc(24);
+            if (this.infoScratch == (nint)0) { return VideoStepResult.Error; }
+        }
+        nint infoBuf = this.infoScratch;
+        for (int guard = 0; guard < 128; guard = guard + 1) {
+            if (!this.inputEos) {
+                long inIdx = NativeMemory.Invoke<long>(sFnCodecDeqIn, this.codec, 2000L);
+                if (inIdx >= 0L) {
+                    long cap = 0L;
+                    nint inPtr = NativeMemory.Invoke<nint>(sFnCodecGetInBuf, this.codec, (ulong)inIdx, ref cap);
+                    if (this.rtsp != null) {
+                        nint auPtr = (nint)0; int auLen = 0; long ptsMs = 0L;
+                        if (this.rtsp.ReadAccessUnitSpan(out auPtr, out auLen, out ptsMs) && auPtr != (nint)0 && auLen > 0 && (long)auLen <= cap) {
+                            NativeMemory.Copy(inPtr, auPtr, auLen);
+                            NativeMemory.Invoke<int>(sFnCodecQueueIn, this.codec, (ulong)inIdx, 0UL, (ulong)auLen, (ulong)(ptsMs * 1000L), 0U);
+                        } else {
+                            this.inputEos = true;
+                            NativeMemory.Invoke<int>(sFnCodecQueueIn, this.codec, (ulong)inIdx, 0UL, 0UL, 0UL, BufferFlagEos);
+                        }
+                    } else if (this.extractor != (nint)0) {
+                        long n = NativeMemory.Invoke<long>(sFnExReadSample, this.extractor, inPtr, (ulong)cap);
+                        if (n < 0L) {
+                            this.inputEos = true;
+                            NativeMemory.Invoke<int>(sFnCodecQueueIn, this.codec, (ulong)inIdx, 0UL, 0UL, 0UL, BufferFlagEos);
+                        } else {
+                            long ptsUs = NativeMemory.Invoke<long>(sFnExGetSampleTime, this.extractor);
+                            NativeMemory.Invoke<int>(sFnCodecQueueIn, this.codec, (ulong)inIdx, 0UL, (ulong)n, (ulong)(ptsUs > 0L ? ptsUs : 0L), 0U);
+                            NativeMemory.Invoke<int>(sFnExAdvance, this.extractor);
                         }
                     }
                 }
-
-                NativeMemory.Fill(infoBuf, 0, 24);
-                long outIdx = NativeMemory.Invoke<long>(sFnCodecDeqOut, this.codec, infoBuf, 5000L);
-                if (outIdx == (long)InfoOutputFormatChanged) {
-                    this.RefreshOutputFormat();
-                    continue;
-                }
-                if (outIdx == (long)InfoOutputBuffersChanged || outIdx == (long)InfoTryAgainLater) {
-                    continue;
-                }
-                if (outIdx < 0L) { return VideoStepResult.Error; }
-
-                int off = Marshal.ReadInt32(infoBuf, 0);
-                int sz = Marshal.ReadInt32(infoBuf, 4);
-                long outPtsUs = Marshal.ReadInt64(infoBuf, 8);
-                uint flags = (uint)Marshal.ReadInt32(infoBuf, 16);
-                long outCap = 0L;
-                nint outPtr = NativeMemory.Invoke<nint>(sFnCodecGetOutBuf, this.codec, (ulong)outIdx, ref outCap);
-                bool copied = false;
-                if (outPtr != (nint)0 && sz > 0 && this.width > 0 && this.height > 0) {
-                    copied = this.CopyPlaneData(outPtr + (nint)off, sz);
-                }
-                NativeMemory.Invoke<int>(sFnCodecRelOut, this.codec, (ulong)outIdx, 0);
-                if (copied) {
-                    this.videoPtsMs = outPtsUs > 0L ? (outPtsUs / 1000L) : 0L;
-                    this.hasVideoFrame = true;
-                    return VideoStepResult.VideoFrame;
-                }
-                if ((flags & BufferFlagEos) != 0U) {
-                    return VideoStepResult.Eof;
-                }
             }
-            return VideoStepResult.Eof;
-        } finally {
-            NativeMemory.Free(infoBuf);
+
+            NativeMemory.Fill(infoBuf, 0, 24);
+            long outIdx = NativeMemory.Invoke<long>(sFnCodecDeqOut, this.codec, infoBuf, 5000L);
+            if (outIdx == (long)InfoOutputFormatChanged) {
+                this.RefreshOutputFormat();
+                continue;
+            }
+            if (outIdx == (long)InfoOutputBuffersChanged || outIdx == (long)InfoTryAgainLater) {
+                continue;
+            }
+            if (outIdx < 0L) { return VideoStepResult.Error; }
+
+            int off = Marshal.ReadInt32(infoBuf, 0);
+            int sz = Marshal.ReadInt32(infoBuf, 4);
+            long outPtsUs = Marshal.ReadInt64(infoBuf, 8);
+            uint flags = (uint)Marshal.ReadInt32(infoBuf, 16);
+            long outCap = 0L;
+            nint outPtr = NativeMemory.Invoke<nint>(sFnCodecGetOutBuf, this.codec, (ulong)outIdx, ref outCap);
+            bool copied = false;
+            if (outPtr != (nint)0 && sz > 0 && this.width > 0 && this.height > 0) {
+                copied = this.CopyPlaneData(outPtr + (nint)off, sz);
+            }
+            NativeMemory.Invoke<int>(sFnCodecRelOut, this.codec, (ulong)outIdx, 0);
+            if (copied) {
+                this.videoPtsMs = outPtsUs > 0L ? (outPtsUs / 1000L) : 0L;
+                this.hasVideoFrame = true;
+                return VideoStepResult.VideoFrame;
+            }
+            if ((flags & BufferFlagEos) != 0U) {
+                return VideoStepResult.Eof;
+            }
         }
+        return VideoStepResult.Eof;
     }
 
     private bool CopyPlaneData(nint src, int srcSize) {
@@ -396,35 +396,17 @@ public class AndroidMediaCodecDecoder : IDisposable {
     }
 
     public bool CopyVideoArgb(nint dst, int dstW, int dstH, int dstStride) {
-        if (!this.HasCurrentFrame || dst == (nint)0 || dstW <= 0 || dstH <= 0 || dstStride < dstW) { return false; }
-        int cw = (this.width + 1) / 2;
-        int ch = (this.height + 1) / 2;
-        bool isNv12 = this.yuvFormat == 2;
-        Span<byte> ySpan = new Span<byte>(this.planeBuf, this.width * this.height);
-        Span<byte> uSpan = new Span<byte>(this.planeBuf + (nint)(this.width * this.height), isNv12 ? (cw * 2 * ch) : (cw * ch));
-        Span<byte> vSpan = isNv12 ? uSpan : new Span<byte>(this.planeBuf + (nint)(this.width * this.height + cw * ch), cw * ch);
-        Span<uint> outSpan = new Span<uint>(dst, dstStride * dstH);
-        for (int dy = 0; dy < dstH; dy = dy + 1) {
-            int sy = (int)(((long)dy * (long)this.height) / (long)dstH);
-            int cy = sy >> 1;
-            if (cy >= ch) { cy = ch - 1; }
-            for (int dx = 0; dx < dstW; dx = dx + 1) {
-                int sx = (int)(((long)dx * (long)this.width) / (long)dstW);
-                int cx = sx >> 1;
-                if (cx >= cw) { cx = cw - 1; }
-                int yv = (int)ySpan[sy * this.width + sx] - 16;
-                int d = (isNv12 ? (int)uSpan[cy * cw * 2 + cx * 2] : (int)uSpan[cy * cw + cx]) - 128;
-                int e = (isNv12 ? (int)uSpan[cy * cw * 2 + cx * 2 + 1] : (int)vSpan[cy * cw + cx]) - 128;
-                int r = (298 * yv + 409 * e + 128) >> 8;
-                int g = (298 * yv - 100 * d - 208 * e + 128) >> 8;
-                int b = (298 * yv + 516 * d + 128) >> 8;
-                if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
-                if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
-                if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
-                outSpan[dy * dstStride + dx] = 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
-            }
+        if (!this.HasCurrentFrame) { return false; }
+        if (this.yuvFormat == 1) {
+            int cw = (this.width + 1) / 2;
+            int ch = (this.height + 1) / 2;
+            return YuvColorConvert.ConvertYuv420ToArgb(
+                this.planeBuf, this.planeBuf + (nint)(this.width * this.height),
+                this.planeBuf + (nint)(this.width * this.height + cw * ch),
+                this.width, this.height, this.colorSpace, dst, dstW, dstH, dstStride);
         }
-        return true;
+        return YuvColorConvert.ConvertNv12ToArgb(
+            this.planeBuf, this.width, this.height, this.colorSpace, dst, dstW, dstH, dstStride);
     }
 
     public bool SeekMs(long targetMs) {
@@ -451,6 +433,7 @@ public class AndroidMediaCodecDecoder : IDisposable {
             this.extractor = (nint)0;
         }
         if (this.rtsp != null) { this.rtsp.Close(); this.rtsp = null; }
+        if (this.infoScratch != (nint)0) { NativeMemory.Free(this.infoScratch); this.infoScratch = (nint)0; }
         if (this.planeBuf != (nint)0) { NativeMemory.Free(this.planeBuf); this.planeBuf = (nint)0; this.planeCap = 0; }
         this.hasVideoFrame = false;
     }
