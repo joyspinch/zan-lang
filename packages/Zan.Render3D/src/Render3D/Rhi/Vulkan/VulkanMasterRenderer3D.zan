@@ -1,0 +1,527 @@
+// VulkanMasterRenderer3D.zan: 纯 Zan 原生 Vulkan 1.4 统一 AAA 渲染管线编排器（Master Framegraph）。
+//
+// 一站式零拷贝串联全部原生 Vulkan 1.4 硬件子系统（零 C 胶水、零 OpenGL）：
+//   - 双主路径无缝切换：
+//       1) DeferredTiled1024：GPU 视锥剔除 -> 3-MRT G-Buffer -> 16x16 瓦片计算 1,024 动态点光 + 程序化大气天空与 IBL ->
+//                             Compute SSAO（直采 G-Buffer D32）-> Compute SSR + 8 帧 Halton(2,3) 重投影 TAA -> Compute Bloom/FXAA/Vignette -> Swapchain/Readback
+//       2) ForwardCsm3Cascade：GPU 视锥剔除 -> 单 RenderPass 3 级联 CSM 阴影图集 + 3x3 PCF PBR ->
+//                              Compute SSAO（直采 D32）-> Compute Bloom/FXAA/Vignette -> Swapchain/Readback
+//   - 内置四档商用画质预设（Low / Medium / High / Ultra）、自动 Halton(2,3) 亚像素抖动与历史矩阵追踪、
+//     无缝实时窗口缩放（Resize）、Win32 WSI 硬件交换链直出（AttachWin32Swapchain）与每帧管线遥测统计。
+
+using System;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.Vulkan;
+
+public enum VulkanRenderPath3D {
+    DeferredTiled1024 = 0,
+    ForwardCsm3Cascade = 1
+}
+
+public enum VulkanQualityPreset3D {
+    Low = 0,
+    Medium = 1,
+    High = 2,
+    Ultra = 3
+}
+
+public sealed class VulkanMasterConfig3D {
+    public VulkanRenderPath3D RenderPath;
+    public VulkanQualityPreset3D QualityPreset;
+    public bool EnableGpuCulling;
+    public bool EnableSsao;
+    public bool EnableSsr;
+    public bool EnableTaa;
+    public bool EnablePostProcess;
+    public bool EnableSurface;
+    public bool VSync;
+    public int MaxInstances;
+    public int CsmTileSize;
+    public VulkanSsaoConfig3D SsaoConfig;
+    public VulkanSsrTaaConfig3D SsrTaaConfig;
+    public VulkanPostConfig3D PostConfig;
+
+    public VulkanMasterConfig3D() {
+        this.RenderPath = VulkanRenderPath3D.DeferredTiled1024;
+        this.MaxInstances = 20000;
+        this.EnableSurface = false;
+        this.VSync = false;
+        this.SsaoConfig = new VulkanSsaoConfig3D();
+        this.SsrTaaConfig = new VulkanSsrTaaConfig3D();
+        this.PostConfig = new VulkanPostConfig3D();
+        this.ApplyPreset(VulkanQualityPreset3D.High);
+    }
+
+    public void ApplyPreset(VulkanQualityPreset3D preset) {
+        this.QualityPreset = preset;
+        if (preset == VulkanQualityPreset3D.Low) {
+            this.EnableGpuCulling = false;
+            this.EnableSsao = false;
+            this.EnableSsr = false;
+            this.EnableTaa = false;
+            this.EnablePostProcess = true;
+            this.CsmTileSize = 512;
+            this.PostConfig.BloomIntensity = 0.0f;
+            this.PostConfig.FxaaStrength = 0.85f;
+            this.PostConfig.VignetteStrength = 0.0f;
+        } else if (preset == VulkanQualityPreset3D.Medium) {
+            this.EnableGpuCulling = true;
+            this.EnableSsao = true;
+            this.EnableSsr = false;
+            this.EnableTaa = false;
+            this.EnablePostProcess = true;
+            this.CsmTileSize = 1024;
+            this.PostConfig.BloomIntensity = 0.45f;
+            this.PostConfig.FxaaStrength = 0.90f;
+            this.PostConfig.VignetteStrength = 0.20f;
+        } else if (preset == VulkanQualityPreset3D.High) {
+            this.EnableGpuCulling = true;
+            this.EnableSsao = true;
+            this.EnableSsr = true;
+            this.EnableTaa = true;
+            this.EnablePostProcess = true;
+            this.CsmTileSize = 1024;
+            this.SsrTaaConfig.EnableSsr = true;
+            this.SsrTaaConfig.EnableTaa = true;
+            this.SsrTaaConfig.SsrMaxSteps = 24;
+            this.PostConfig.BloomIntensity = 0.55f;
+            this.PostConfig.FxaaStrength = 0.75f;
+            this.PostConfig.VignetteStrength = 0.25f;
+        } else {
+            // Ultra
+            this.EnableGpuCulling = true;
+            this.EnableSsao = true;
+            this.EnableSsr = true;
+            this.EnableTaa = true;
+            this.EnablePostProcess = true;
+            this.CsmTileSize = 2048;
+            this.SsrTaaConfig.EnableSsr = true;
+            this.SsrTaaConfig.EnableTaa = true;
+            this.SsrTaaConfig.SsrMaxSteps = 40;
+            this.SsrTaaConfig.SsrStepSize = 0.20f;
+            this.PostConfig.BloomIntensity = 0.65f;
+            this.PostConfig.FxaaStrength = 0.70f;
+            this.PostConfig.VignetteStrength = 0.30f;
+        }
+    }
+}
+
+public sealed class VulkanMasterFrameStats3D {
+    public const uint StageGpuCull = 1u;
+    public const uint StageDeferred1024 = 2u;
+    public const uint StageForwardCsm = 4u;
+    public const uint StageSsao = 8u;
+    public const uint StageSsr = 16u;
+    public const uint StageTaa = 32u;
+    public const uint StagePostProcess = 64u;
+    public const uint StageSwapchainPresent = 128u;
+
+    public long FrameIndex;
+    public int TotalInstances;
+    public int RenderedWidth;
+    public int RenderedHeight;
+    public uint ActiveStageMask;
+    public VulkanRenderPath3D ActiveRenderPath;
+}
+
+public sealed class VulkanMasterRenderer3D {
+    private VulkanDevice3D vk;
+    private bool ownsDevice;
+    private VulkanMasterConfig3D config;
+    private int width;
+    private int height;
+    private bool ready;
+
+    private VulkanGpuCuller3D culler;
+    private VulkanDeferredPipeline3D deferredPipe;
+    private VulkanCsmPipeline3D csmPipe;
+    private VulkanSsao3D ssao;
+    private VulkanSsrTaa3D ssrTaa;
+    private VulkanPostProcess3D post;
+    private VulkanSwapchain3D swapchain;
+
+    private long frameIndex;
+    private float[] prevViewProj;
+    private float[] frustumPlanesScratch;
+    private int lastOutputStage; // 1=Deferred, 2=Csm, 3=Ssao, 4=SsrTaa, 5=Post
+    private ulong lastOutputImage;
+    private VulkanMasterFrameStats3D stats;
+
+    public VulkanMasterRenderer3D() {
+        this.ownsDevice = true;
+        this.frustumPlanesScratch = new float[24];
+        this.stats = new VulkanMasterFrameStats3D();
+    }
+
+    public VulkanMasterRenderer3D(VulkanDevice3D externalDevice) {
+        this.vk = externalDevice;
+        this.ownsDevice = false;
+        this.frustumPlanesScratch = new float[24];
+        this.stats = new VulkanMasterFrameStats3D();
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public VulkanDevice3D Device { get { return this.vk; } }
+    public VulkanMasterConfig3D Config { get { return this.config; } }
+    public VulkanMasterFrameStats3D LastFrameStats { get { return this.stats; } }
+    public VulkanGpuCuller3D GpuCuller { get { return this.culler; } }
+    public VulkanSwapchain3D Swapchain { get { return this.swapchain; } }
+
+    public bool Initialize(VulkanMasterConfig3D masterConfig, int targetWidth, int targetHeight) {
+        if (targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.DisposeSubsystemsOnly();
+
+        this.config = masterConfig != null ? masterConfig : new VulkanMasterConfig3D();
+        if (this.config.MaxInstances <= 0) { this.config.MaxInstances = 10000; }
+        if (this.config.CsmTileSize <= 0) { this.config.CsmTileSize = 1024; }
+        this.width = targetWidth;
+        this.height = targetHeight;
+
+        if (this.vk == null) {
+            this.vk = new VulkanDevice3D();
+            this.ownsDevice = true;
+        }
+        if (!this.vk.IsReady) {
+            bool devOk = this.config.EnableSurface ? this.vk.InitializeWithSurface() : this.vk.Initialize();
+            if (!devOk) { return false; }
+        }
+
+        if (!this.InitActiveStages()) {
+            this.DisposeSubsystemsOnly();
+            return false;
+        }
+
+        this.frameIndex = 0L;
+        this.prevViewProj = null;
+        this.lastOutputStage = 0;
+        this.lastOutputImage = 0UL;
+        this.ready = true;
+        return true;
+    }
+
+    public bool AttachWin32Swapchain(nint hinstance, nint hwnd) {
+        if (!this.ready || this.vk == null || !this.vk.SurfaceExtensionsEnabled || hwnd == (nint)0) { return false; }
+        if (this.swapchain != null) { this.swapchain.Dispose(); this.swapchain = null; }
+        this.swapchain = new VulkanSwapchain3D(this.vk);
+        if (!this.swapchain.InitializeWin32(hinstance, hwnd, this.width, this.height, this.config.VSync)) {
+            this.swapchain.Dispose();
+            this.swapchain = null;
+            return false;
+        }
+        return true;
+    }
+
+    public bool Resize(int newWidth, int newHeight) {
+        if (!this.ready || newWidth <= 0 || newHeight <= 0) { return false; }
+        if (newWidth == this.width && newHeight == this.height) { return true; }
+        this.vk.FlushFramesInFlight();
+        this.vk.WaitIdle();
+        this.width = newWidth;
+        this.height = newHeight;
+
+        if (this.deferredPipe != null && this.deferredPipe.IsReady) {
+            if (!this.deferredPipe.Initialize(this.width, this.height, this.config.MaxInstances)) { return false; }
+        }
+        if (this.csmPipe != null && this.csmPipe.IsReady) {
+            if (!this.csmPipe.Initialize(this.width, this.height, this.config.CsmTileSize, this.config.MaxInstances)) { return false; }
+        }
+        if (this.ssao != null && this.ssao.IsReady) {
+            if (!this.ssao.Initialize(this.width, this.height)) { return false; }
+        }
+        if (this.ssrTaa != null && this.ssrTaa.IsReady) {
+            if (!this.ssrTaa.Initialize(this.width, this.height)) { return false; }
+        }
+        if (this.post != null && this.post.IsReady) {
+            if (!this.post.Initialize(this.width, this.height)) { return false; }
+        }
+        if (this.swapchain != null && this.swapchain.IsReady) {
+            if (!this.swapchain.Resize(this.width, this.height, this.config.VSync)) { return false; }
+        }
+        this.prevViewProj = null;
+        return true;
+    }
+
+    public bool UploadInstances(nint srcPtr, int instanceCount) {
+        if (!this.ready || srcPtr == (nint)0 || instanceCount <= 0) { return false; }
+        bool ok = true;
+        if (this.config.EnableGpuCulling && this.culler != null && this.culler.IsReady) {
+            ok = ok && this.culler.UploadAllInstances(srcPtr, instanceCount);
+        }
+        if (this.deferredPipe != null && this.deferredPipe.IsReady) {
+            ok = ok && this.deferredPipe.UploadInstances(srcPtr, instanceCount);
+        }
+        if (this.csmPipe != null && this.csmPipe.IsReady) {
+            ok = ok && this.csmPipe.UploadInstances(srcPtr, instanceCount);
+        }
+        return ok;
+    }
+
+    public bool UploadPointLights(nint srcPtr, int lightCount) {
+        if (!this.ready || srcPtr == (nint)0 || lightCount <= 0) { return false; }
+        if (this.deferredPipe == null || !this.deferredPipe.IsReady) { return false; }
+        return this.deferredPipe.UploadPointLights(srcPtr, lightCount);
+    }
+
+    public void ResetTemporalHistory() {
+        this.prevViewProj = null;
+        if (this.ssrTaa != null && this.ssrTaa.IsReady) { this.ssrTaa.ResetHistory(); }
+    }
+
+    public void Flush() {
+        if (this.vk != null && this.vk.IsReady) { this.vk.FlushFramesInFlight(); }
+    }
+
+    // 执行完整延迟 AAA 帧图：[GPU 剔除] -> 3-MRT 延迟 1024 点光 + 天空/IBL -> [SSAO] -> [SSR+TAA] -> [Post] -> [Swapchain/Readback]
+    public bool RenderDeferredFrame(long vertexBuf, long indexBuf, int indexCount, int instanceCount,
+                                    VulkanDeferredScene3D scene, bool copyToReadback, bool pipelined) {
+        if (!this.ready || scene == null || scene.ViewProjColMajor == null || scene.ViewProjColMajor.Length < 16) { return false; }
+        if (!this.EnsureDeferredReady()) { return false; }
+
+        bool doSsao = this.config.EnableSsao && this.EnsureSsaoReady();
+        bool doSsr = this.config.EnableSsr;
+        bool doTaa = this.config.EnableTaa;
+        bool doSsrTaa = (doSsr || doTaa) && this.EnsureSsrTaaReady();
+        bool doPost = this.config.EnablePostProcess && this.EnsurePostReady();
+        bool doCull = this.config.EnableGpuCulling && this.EnsureCullerReady();
+
+        float[] baseVp = scene.ViewProjColMajor;
+        float[] activeVp = doTaa
+            ? VulkanSsrTaa3D.BuildJitteredViewProj(baseVp, this.width, this.height, (int)this.frameIndex)
+            : baseVp;
+        float[] prevVp = this.prevViewProj != null ? this.prevViewProj : activeVp;
+
+        scene.ViewProjColMajor = activeVp;
+        bool defIsLast = !doSsao && !doSsrTaa && !doPost;
+        bool ok;
+        uint mask = VulkanMasterFrameStats3D.StageDeferred1024;
+        if (doCull) {
+            ExtractFrustumPlanesColMajor(activeVp, this.frustumPlanesScratch);
+            ok = this.deferredPipe.RenderDeferredGpuDrivenFrame(this.culler, vertexBuf, indexBuf, indexCount,
+                instanceCount, this.frustumPlanesScratch, scene, defIsLast && copyToReadback, pipelined);
+            mask = mask | VulkanMasterFrameStats3D.StageGpuCull;
+        } else {
+            ok = this.deferredPipe.RenderDeferredFrame(vertexBuf, indexBuf, indexCount, instanceCount,
+                scene, defIsLast && copyToReadback, pipelined);
+        }
+        scene.ViewProjColMajor = baseVp;
+        if (!ok) { return false; }
+
+        ulong currImg = this.deferredPipe.RawOutputImage;
+        ulong currView = this.deferredPipe.RawOutputView;
+        this.lastOutputStage = 1;
+
+        if (doSsao) {
+            bool ssaoIsLast = !doSsrTaa && !doPost;
+            if (!this.ssao.Execute(currImg, currView, this.deferredPipe.RawDepthView,
+                                   this.config.SsaoConfig, ssaoIsLast && copyToReadback, pipelined)) { return false; }
+            currImg = this.ssao.RawOutputImage;
+            currView = this.ssao.RawOutputView;
+            this.lastOutputStage = 3;
+            mask = mask | VulkanMasterFrameStats3D.StageSsao;
+        }
+
+        if (doSsrTaa) {
+            bool stIsLast = !doPost;
+            this.config.SsrTaaConfig.EnableSsr = doSsr;
+            this.config.SsrTaaConfig.EnableTaa = doTaa;
+            if (!this.ssrTaa.Execute(currImg, currView,
+                                     this.deferredPipe.RawG0View, this.deferredPipe.RawG1View, this.deferredPipe.RawG2View,
+                                     activeVp, prevVp, scene.CamPosX, scene.CamPosY, scene.CamPosZ,
+                                     this.config.SsrTaaConfig, stIsLast && copyToReadback, pipelined)) { return false; }
+            currImg = this.ssrTaa.RawOutputImage;
+            currView = this.ssrTaa.RawOutputView;
+            this.lastOutputStage = 4;
+            if (doSsr) { mask = mask | VulkanMasterFrameStats3D.StageSsr; }
+            if (doTaa) { mask = mask | VulkanMasterFrameStats3D.StageTaa; }
+        }
+
+        if (doPost) {
+            if (!this.post.Execute(currImg, currView, this.config.PostConfig, copyToReadback, pipelined)) { return false; }
+            currImg = this.post.RawOutputImage;
+            this.lastOutputStage = 5;
+            mask = mask | VulkanMasterFrameStats3D.StagePostProcess;
+        }
+
+        this.lastOutputImage = currImg;
+        this.prevViewProj = CloneMat16(activeVp);
+        this.frameIndex = this.frameIndex + 1L;
+        this.UpdateStats(instanceCount, mask, VulkanRenderPath3D.DeferredTiled1024);
+        return true;
+    }
+
+    // 执行完整前向 3 级联 CSM 帧图：[GPU 剔除] -> 3 级联阴影图集 + 3x3 PCF PBR -> [SSAO] -> [Post] -> [Swapchain/Readback]
+    public bool RenderForwardCsmFrame(long vertexBuf, long indexBuf, int indexCount, int instanceCount,
+                                      VulkanCsmLighting3D lighting, float clearR, float clearG, float clearB,
+                                      bool copyToReadback, bool pipelined) {
+        if (!this.ready || lighting == null || lighting.ViewProjColMajor == null || lighting.ViewProjColMajor.Length < 16) { return false; }
+        if (!this.EnsureCsmReady()) { return false; }
+
+        bool doSsao = this.config.EnableSsao && this.EnsureSsaoReady();
+        bool doPost = this.config.EnablePostProcess && this.EnsurePostReady();
+        bool doCull = this.config.EnableGpuCulling && this.EnsureCullerReady();
+
+        bool csmIsLast = !doSsao && !doPost;
+        bool ok;
+        uint mask = VulkanMasterFrameStats3D.StageForwardCsm;
+        if (doCull) {
+            ExtractFrustumPlanesColMajor(lighting.ViewProjColMajor, this.frustumPlanesScratch);
+            ok = this.csmPipe.RenderCsmGpuDrivenFrame(this.culler, vertexBuf, indexBuf, indexCount, instanceCount,
+                this.frustumPlanesScratch, lighting, clearR, clearG, clearB, csmIsLast && copyToReadback, pipelined);
+            mask = mask | VulkanMasterFrameStats3D.StageGpuCull;
+        } else {
+            ok = this.csmPipe.RenderCsmFrame(vertexBuf, indexBuf, indexCount, instanceCount,
+                lighting, clearR, clearG, clearB, csmIsLast && copyToReadback, pipelined);
+        }
+        if (!ok) { return false; }
+
+        ulong currImg = this.csmPipe.RawColorImage;
+        ulong currView = this.csmPipe.RawColorView;
+        this.lastOutputStage = 2;
+
+        if (doSsao) {
+            bool ssaoIsLast = !doPost;
+            if (!this.ssao.Execute(currImg, currView, this.csmPipe.RawDepthView,
+                                   this.config.SsaoConfig, ssaoIsLast && copyToReadback, pipelined)) { return false; }
+            currImg = this.ssao.RawOutputImage;
+            currView = this.ssao.RawOutputView;
+            this.lastOutputStage = 3;
+            mask = mask | VulkanMasterFrameStats3D.StageSsao;
+        }
+
+        if (doPost) {
+            if (!this.post.Execute(currImg, currView, this.config.PostConfig, copyToReadback, pipelined)) { return false; }
+            currImg = this.post.RawOutputImage;
+            this.lastOutputStage = 5;
+            mask = mask | VulkanMasterFrameStats3D.StagePostProcess;
+        }
+
+        this.lastOutputImage = currImg;
+        this.frameIndex = this.frameIndex + 1L;
+        this.UpdateStats(instanceCount, mask, VulkanRenderPath3D.ForwardCsm3Cascade);
+        return true;
+    }
+
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+        if (!this.ready || dstRgbaPtr == (nint)0) { return false; }
+        if (this.lastOutputStage == 5 && this.post != null) { return this.post.ReadbackRgba8(dstRgbaPtr); }
+        if (this.lastOutputStage == 4 && this.ssrTaa != null) { return this.ssrTaa.ReadbackRgba8(dstRgbaPtr); }
+        if (this.lastOutputStage == 3 && this.ssao != null) { return this.ssao.ReadbackRgba8(dstRgbaPtr); }
+        if (this.lastOutputStage == 2 && this.csmPipe != null) { return this.csmPipe.ReadbackRgba8(dstRgbaPtr); }
+        if (this.lastOutputStage == 1 && this.deferredPipe != null) { return this.deferredPipe.ReadbackRgba8(dstRgbaPtr); }
+        return false;
+    }
+
+    public bool PresentToSwapchain() {
+        return this.PresentToSwapchain(this.swapchain);
+    }
+
+    public bool PresentToSwapchain(VulkanSwapchain3D targetSwapchain) {
+        if (!this.ready || targetSwapchain == null || !targetSwapchain.IsReady || this.lastOutputImage == 0UL) { return false; }
+        bool ok = targetSwapchain.PresentFromImage(this.lastOutputImage, this.width, this.height);
+        if (ok) { this.stats.ActiveStageMask = this.stats.ActiveStageMask | VulkanMasterFrameStats3D.StageSwapchainPresent; }
+        return ok;
+    }
+
+    private void UpdateStats(int instCount, uint mask, VulkanRenderPath3D path) {
+        this.stats.FrameIndex = this.frameIndex;
+        this.stats.TotalInstances = instCount;
+        this.stats.RenderedWidth = this.width;
+        this.stats.RenderedHeight = this.height;
+        this.stats.ActiveStageMask = mask;
+        this.stats.ActiveRenderPath = path;
+    }
+
+    private bool InitActiveStages() {
+        if (this.config.EnableGpuCulling && !this.EnsureCullerReady()) { return false; }
+        if (this.config.RenderPath == VulkanRenderPath3D.DeferredTiled1024) {
+            if (!this.EnsureDeferredReady()) { return false; }
+        } else {
+            if (!this.EnsureCsmReady()) { return false; }
+        }
+        if (this.config.EnableSsao && !this.EnsureSsaoReady()) { return false; }
+        if ((this.config.EnableSsr || this.config.EnableTaa) && this.config.RenderPath == VulkanRenderPath3D.DeferredTiled1024) {
+            if (!this.EnsureSsrTaaReady()) { return false; }
+        }
+        if (this.config.EnablePostProcess && !this.EnsurePostReady()) { return false; }
+        return true;
+    }
+
+    private bool EnsureCullerReady() {
+        if (this.culler != null && this.culler.IsReady) { return true; }
+        this.culler = new VulkanGpuCuller3D(this.vk);
+        return this.culler.Initialize(this.config.MaxInstances);
+    }
+
+    private bool EnsureDeferredReady() {
+        if (this.deferredPipe != null && this.deferredPipe.IsReady) { return true; }
+        this.deferredPipe = new VulkanDeferredPipeline3D(this.vk);
+        return this.deferredPipe.Initialize(this.width, this.height, this.config.MaxInstances);
+    }
+
+    private bool EnsureCsmReady() {
+        if (this.csmPipe != null && this.csmPipe.IsReady) { return true; }
+        this.csmPipe = new VulkanCsmPipeline3D(this.vk);
+        return this.csmPipe.Initialize(this.width, this.height, this.config.CsmTileSize, this.config.MaxInstances);
+    }
+
+    private bool EnsureSsaoReady() {
+        if (this.ssao != null && this.ssao.IsReady) { return true; }
+        this.ssao = new VulkanSsao3D(this.vk);
+        return this.ssao.Initialize(this.width, this.height);
+    }
+
+    private bool EnsureSsrTaaReady() {
+        if (this.ssrTaa != null && this.ssrTaa.IsReady) { return true; }
+        this.ssrTaa = new VulkanSsrTaa3D(this.vk);
+        return this.ssrTaa.Initialize(this.width, this.height);
+    }
+
+    private bool EnsurePostReady() {
+        if (this.post != null && this.post.IsReady) { return true; }
+        this.post = new VulkanPostProcess3D(this.vk);
+        return this.post.Initialize(this.width, this.height);
+    }
+
+    private static float[] CloneMat16(float[] src) {
+        float[] dst = new float[16];
+        for (int i = 0; i < 16; i = i + 1) { dst[i] = src[i]; }
+        return dst;
+    }
+
+    private static void ExtractFrustumPlanesColMajor(float[] vpColMajor, float[] outPlanes24) {
+        float[] row = new float[16];
+        for (int r = 0; r < 4; r = r + 1) {
+            for (int c = 0; c < 4; c = c + 1) { row[r * 4 + c] = vpColMajor[c * 4 + r]; }
+        }
+        VulkanGpuCuller3D.ExtractFrustumPlanesRowMajor(row, outPlanes24);
+    }
+
+    private void DisposeSubsystemsOnly() {
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.FlushFramesInFlight();
+            this.vk.WaitIdle();
+        }
+        if (this.swapchain != null) { this.swapchain.Dispose(); this.swapchain = null; }
+        if (this.post != null) { this.post.Dispose(); this.post = null; }
+        if (this.ssrTaa != null) { this.ssrTaa.Dispose(); this.ssrTaa = null; }
+        if (this.ssao != null) { this.ssao.Dispose(); this.ssao = null; }
+        if (this.csmPipe != null) { this.csmPipe.Dispose(); this.csmPipe = null; }
+        if (this.deferredPipe != null) { this.deferredPipe.Dispose(); this.deferredPipe = null; }
+        if (this.culler != null) { this.culler.Dispose(); this.culler = null; }
+        this.lastOutputStage = 0;
+        this.lastOutputImage = 0UL;
+        this.prevViewProj = null;
+        this.ready = false;
+    }
+
+    public void Dispose() {
+        this.DisposeSubsystemsOnly();
+        if (this.ownsDevice && this.vk != null) {
+            this.vk.Dispose();
+            this.vk = null;
+        }
+    }
+}
