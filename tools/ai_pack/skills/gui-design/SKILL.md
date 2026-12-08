@@ -14,7 +14,7 @@ description: Zan GUI（Zan.Gui 包）审美与排版规范——统一尺寸阶�
 | 现代交互体验（任务流/Undo/键盘/微文案/Critique） | `references/interaction-ux.md` |
 | 光学几何 / 排版降噪 / 弹簧微交互 / 空状态 | `references/aesthetic-craft.md` |
 | 选风格方向 / 13 张视觉配方卡 / 场景节奏 | `references/style-directions.md` |
-| 11 套内置皮肤 / 正交色系 / 两阶段级联红线 | `references/skin-materials.md` |
+| 10 套内置皮肤 / 正交色系 / 两阶段级联红线 | `references/skin-materials.md` |
 | 页面搭配模式与审美反模式 | `references/composition.md` |
 | 按截图严格还原界面 / 交互闭环基线 | `references/screenshot-restore.md` |
 | CSS 方言支持矩阵与解析坑 | `references/css-dialect.md` |
