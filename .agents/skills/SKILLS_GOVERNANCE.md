@@ -15,14 +15,15 @@
    东西要在同一提交里改掉引用（例如 GUI 源码位于 `packages/Zan.Gui/src/Gui`）。
    机器绝对路径一律换成仓库相对路径或 `<ZAN_SDK>` 一类占位符。
 
-## 当前 skill 清单（工作区 13 个）
+## 当前 skill 清单（工作区 14 个）
 
 | skill | 定位 | 发布包 |
 |---|---|---|
 | zan-dev-standards | Zan 开发总纲：工作流闭环、代码规范、验证纪律、沉淀纪律（验证/并发细节在 references/verification.md） | 是 |
 | zan-workflow | 版本提交与任务管理规范：提交信息格式、提交纪律、任务台账、会话卫生 | 是 |
 | app-migration | 业务程序迁移与复刻规范：C#/强类型/业务系统向 Zan 迁移的方法论与纪律 | 是 |
-| gui-design | GUI 排版与审美规范（含 references/ 细节） | 是 |
+| gui-design | GUI 排版、审美与现代交互体验规范（含 references/ 细节） | 是 |
+| web-design | 现代浏览器网页美学与交互体验规范（官网/落地页与高密度后台双轨，适配 Zan.Web） | 是 |
 | game-dev | 游戏帧循环/HUD/手感规范 | 是 |
 | server-dev-standards | 服务端架构规范 | 是 |
 | data-modeling | 数据建模通用准则（桌面/游戏/服务端） | 是 |
@@ -33,8 +34,8 @@
 | zan-mcp | 驱动 SDK 的 MCP 服务（SDK 使用面） | 是 |
 | zan-sdk-agent | 仓库内配套工具用法：查地图定位、查影响面、算该跑哪组 ctest | 否（仅工作区） |
 
-**活源与发布变体**：工作区 `.agents/skills/`（13 个）是活源；发布变体
-`tools/ai_pack/skills/`（12 个，不含仓库专属的 zan-sdk-agent）随 SDK 进
+**活源与发布变体**：工作区 `.agents/skills/`（14 个）是活源；发布变体
+`tools/ai_pack/skills/`（13 个，不含仓库专属的 zan-sdk-agent）随 SDK 进
 `dist/ai/skills/`。两处必须同一提交更新（规则 13），全局副本
 `~/.agents/skills/` 由 `scripts/sync_skills.ps1 -SyncGlobal` 同步。
 

@@ -11,6 +11,7 @@ description: Zan GUI（Zan.Gui 包）审美与排版规范——统一尺寸阶�
 
 | 场景 | 先读附册 |
 |---|---|
+| 现代交互体验（任务流/Undo/键盘/微文案/Critique） | `references/interaction-ux.md` |
 | 光学几何 / 排版降噪 / 弹簧微交互 / 空状态 | `references/aesthetic-craft.md` |
 | 选风格方向 / 13 张视觉配方卡 / 场景节奏 | `references/style-directions.md` |
 | 11 套内置皮肤 / 正交色系 / 两阶段级联红线 | `references/skin-materials.md` |
@@ -22,7 +23,7 @@ description: Zan GUI（Zan.Gui 包）审美与排版规范——统一尺寸阶�
 | 组件封装反哺 / 浮层防穿透 / 抗锯齿与 DPI / Chart | `references/component-recipes.md` / `references/overlay-modal.md` / `references/render-anim.md` / `references/chart-engine.md` |
 | 截图与实机像素验证定式 | `references/gui-verification.md` |
 
-> 迁移/复刻旧程序同时读 `app-migration`；实时帧循环游戏同时读 `game-dev`。**图形游戏使用 Gui 必须配游戏专属皮肤与 UI 素材，禁止以默认桌面外观交付。**
+> 迁移/复刻旧程序同时读 `app-migration`；实时帧循环游戏同时读 `game-dev`；**浏览器网页/Zan.Web 前端页面读 `web-design`（不与本规范混用）**。**图形游戏使用 Gui 必须配游戏专属皮肤与 UI 素材，禁止以默认桌面外观交付。**
 
 ---
 
@@ -89,4 +90,5 @@ description: Zan GUI（Zan.Gui 包）审美与排版规范——统一尺寸阶�
 4. **光学细节与手感**：嵌套容器满足同心圆角；不对称图标光学居中；入场有弹簧呼吸感、退场干脆利落；空状态/错误态端正完整。
 5. **单一语言**：全屏 Tab 激活态一致、无点击残框；树与列表无全员加粗、无文本/按钮重叠。
 6. **多皮肤验证**：浅色/深色/特色皮肤至少各看一眼无写死色与特异性污染；正文对比度 ≥ 4.5:1；改动皮肤时 `composed.Lint() == 0` 且人眼看图验收。
-7. **引擎机检清零**：`ZAN_GUI_OVERLAP=1`（`gui-overlap` 为 0）+ `ZAN_GUI_LAYOUTLINT=1`（`gui-lint` 为 0）。
+7. **体验与 Critique 过关**：按 `references/interaction-ux.md` 完成 P0–P2 挑刺精修（可逆操作走 Undo、防连点与九态齐全、键盘焦点归位、按钮用明确动宾文案）。
+8. **引擎机检清零**：`ZAN_GUI_OVERLAP=1`（`gui-overlap` 为 0）+ `ZAN_GUI_LAYOUTLINT=1`（`gui-lint` 为 0）。
