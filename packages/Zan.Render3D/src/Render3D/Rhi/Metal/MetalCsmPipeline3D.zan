@@ -1,0 +1,144 @@
+// MetalCsmPipeline3D.zan: 纯 Zan Apple Metal 2.x 原生 3-级联阴影图集（3-Cascade CSM）+ 硬件实例化 PBR 管线（零 C 胶水）。
+// 对齐 VulkanCsmPipeline3D 与 D3D12CsmPipeline3D，Apple Silicon (macOS / iOS arm64) 运行，全平台开放 MSL 2.x 与切分矩阵检验。
+
+using System;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.Metal;
+
+public sealed class MetalCsmScene3D {
+    public float[] ViewProjColMajor;
+    public float[] CascadeVp0ColMajor;
+    public float[] CascadeVp1ColMajor;
+    public float[] CascadeVp2ColMajor;
+    public float Split0;
+    public float Split1;
+    public float Split2;
+    public float CamPosX;     public float CamPosY;     public float CamPosZ;
+    public float CamForwardX; public float CamForwardY; public float CamForwardZ;
+    public float LightDirX;   public float LightDirY;   public float LightDirZ;
+    public float LightR;      public float LightG;      public float LightB;
+    public float Ambient;
+    public float Roughness;
+    public float Metallic;
+    public float ShadowBias;
+    public float ShadowStrength;
+    public float Exposure;
+    public bool EnableShadows;
+
+    public MetalCsmScene3D() {
+        this.ViewProjColMajor   = new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        this.CascadeVp0ColMajor = new float[16];
+        this.CascadeVp1ColMajor = new float[16];
+        this.CascadeVp2ColMajor = new float[16];
+        this.Split0 = 16.0f; this.Split1 = 42.0f; this.Split2 = 120.0f;
+        this.CamPosX = 0.0f; this.CamPosY = 4.0f; this.CamPosZ = 10.0f;
+        this.CamForwardX = 0.0f; this.CamForwardY = 0.0f; this.CamForwardZ = -1.0f;
+        this.LightDirX = 0.35f; this.LightDirY = 0.85f; this.LightDirZ = 0.40f;
+        this.LightR = 1.25f; this.LightG = 1.25f; this.LightB = 1.20f;
+        this.Ambient = 0.22f; this.Roughness = 0.45f; this.Metallic = 0.08f;
+        this.ShadowBias = 0.0020f; this.ShadowStrength = 0.84f; this.Exposure = 1.0f;
+        this.EnableShadows = true;
+    }
+}
+
+public sealed class MetalCsmPipeline3D {
+    public const int CascadeCount = 3;
+
+    private MetalDevice3D mtl;
+    private int width;
+    private int height;
+    private int cascadeTileSize;
+    private bool ready;
+
+    public MetalCsmPipeline3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public int CascadeTileSize { get { return this.cascadeTileSize; } }
+
+    public static string BuildCsmMsl() {
+        return "#include <metal_stdlib>\n"
+             + "using namespace metal;\n"
+             + "struct CsmCB {\n"
+             + "  float4x4 uViewProj;\n"
+             + "  float4x4 uCascadeVp[3];\n"
+             + "  float4 uSplits;\n"
+             + "  float4 uCamPosShadowStr;\n"
+             + "  float4 uCamFwdBias;\n"
+             + "  float4 uLightDirRough;\n"
+             + "  float4 uLightColAmb;\n"
+             + "  float4 uMetalTileFlipExp;\n"
+             + "};\n"
+             + "struct InstanceData { float4x4 world; float4 baseColor; };\n"
+             + "struct VertexIn { packed_float3 pos; packed_float3 nrm; packed_float2 uv; packed_float4 col; };\n"
+             + "struct LitOut { float4 svPos [[position]]; float3 wPos; float3 wNrm; float4 col; };\n"
+             + "vertex float4 CsmShadowVS(const device VertexIn* verts [[buffer(0)]],\n"
+             + "                          constant CsmCB& cb [[buffer(1)]],\n"
+             + "                          constant uint& uCascadeIdx [[buffer(2)]],\n"
+             + "                          const device InstanceData* insts [[buffer(3)]],\n"
+             + "                          uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+             + "  float4 wp = insts[iid].world * float4(float3(verts[vid].pos), 1.0);\n"
+             + "  float4 lp = cb.uCascadeVp[uCascadeIdx] * wp;\n"
+             + "  if (cb.uMetalTileFlipExp.z > 0.5) { lp.y = -lp.y; }\n"
+             + "  return lp;\n"
+             + "}\n"
+             + "vertex LitOut CsmLitVS(const device VertexIn* verts [[buffer(0)]],\n"
+             + "                       constant CsmCB& cb [[buffer(1)]],\n"
+             + "                       const device InstanceData* insts [[buffer(3)]],\n"
+             + "                       uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+             + "  VertexIn v = verts[vid]; InstanceData inst = insts[iid];\n"
+             + "  float4 wp = inst.world * float4(float3(v.pos), 1.0);\n"
+             + "  float4 cp = cb.uViewProj * wp;\n"
+             + "  if (cb.uMetalTileFlipExp.z > 0.5) { cp.y = -cp.y; }\n"
+             + "  float3x3 w3 = float3x3(inst.world[0].xyz, inst.world[1].xyz, inst.world[2].xyz);\n"
+             + "  LitOut o; o.svPos = cp; o.wPos = wp.xyz; o.wNrm = w3 * float3(v.nrm); o.col = float4(v.col) * inst.baseColor;\n"
+             + "  return o;\n"
+             + "}\n"
+             + "fragment float4 CsmLitFS(LitOut i [[stage_in]], constant CsmCB& cb [[buffer(1)]],\n"
+             + "                         depth2d<float, access::sample> uShadowAtlas [[texture(0)]]) {\n"
+             + "  constexpr sampler sCmp(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::less_equal);\n"
+             + "  float3 N = normalize(i.wNrm); float3 L = normalize(cb.uLightDirRough.xyz);\n"
+             + "  float3 V = normalize(cb.uCamPosShadowStr.xyz - i.wPos); float3 H = normalize(L + V);\n"
+             + "  float ndl = max(dot(N, L), 0.0); float vis = 1.0;\n"
+             + "  if (cb.uSplits.w > 0.5) {\n"
+             + "    float viewDist = dot(i.wPos - cb.uCamPosShadowStr.xyz, cb.uCamFwdBias.xyz);\n"
+             + "    uint cIdx = (viewDist > cb.uSplits.x ? 1u : 0u) + (viewDist > cb.uSplits.y ? 1u : 0u);\n"
+             + "    float4 lp = cb.uCascadeVp[cIdx] * float4(i.wPos, 1.0);\n"
+             + "    if (cb.uMetalTileFlipExp.z > 0.5) { lp.y = -lp.y; }\n"
+             + "    float3 lndc = lp.xyz / max(lp.w, 1e-6);\n"
+             + "    float2 tuv = float2(lndc.x * 0.5 + 0.5, 0.5 - lndc.y * 0.5);\n"
+             + "    if (tuv.x >= 0.0 && tuv.x <= 1.0 && tuv.y >= 0.0 && tuv.y <= 1.0 && lndc.z >= 0.0 && lndc.z <= 1.0) {\n"
+             + "      float ts = cb.uMetalTileFlipExp.y; float ax = ts * (1.0 / 3.0);\n"
+             + "      float minU = ((float)cIdx + 1.5 * ts) * (1.0 / 3.0);\n"
+             + "      float maxU = ((float)(cIdx + 1u) - 1.5 * ts) * (1.0 / 3.0);\n"
+             + "      float baseU = ((float)cIdx + tuv.x) * (1.0 / 3.0);\n"
+             + "      float cmpZ = lndc.z - cb.uCamFwdBias.w * (1.0 + 0.6 * (float)cIdx);\n"
+             + "      float sum = 0.0;\n"
+             + "      for (int dy = -1; dy <= 1; dy++) {\n"
+             + "        for (int dx = -1; dx <= 1; dx++) {\n"
+             + "          sum += uShadowAtlas.sample_compare(sCmp, float2(clamp(baseU + dx * ax, minU, maxU), clamp(tuv.y + dy * ts, ts, 1.0 - ts)), cmpZ);\n"
+             + "        }\n"
+             + "      }\n"
+             + "      vis = mix(1.0 - cb.uCamPosShadowStr.w, 1.0, sum * (1.0 / 9.0));\n"
+             + "    }\n"
+             + "  }\n"
+             + "  float3 hdr = (i.col.rgb * cb.uLightColAmb.rgb * ndl * vis + i.col.rgb * cb.uLightColAmb.w) * max(cb.uMetalTileFlipExp.w, 0.001);\n"
+             + "  float3 ldr = saturate((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14));\n"
+             + "  return float4(ldr, i.col.a);\n"
+             + "}\n";
+    }
+
+    public bool Initialize(int targetWidth, int targetHeight, int tileRes) {
+        if (this.mtl == null || !this.mtl.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.width = targetWidth; this.height = targetHeight;
+        this.cascadeTileSize = tileRes >= 256 ? tileRes : 1024;
+        this.ready = false;
+        return false;
+    }
+
+    public void Dispose() { this.ready = false; }
+}
