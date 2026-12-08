@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.Intrinsics;
 using Gui;
 using Game.Graphics;
 using Game.Graphics.Gpu;
@@ -106,7 +107,7 @@ public class Renderer3D {
     // 合批缓冲下限（= 单次 GL 实例化绘制上限）。capacity 只是提示：每次批满冲刷都要一次实例缓冲上传
     // 和一次绘制，Apple GL-on-Metal 上每次上传还会打断渲染通道（重开 render pass + 附件读写），
     // 批小于一个实例化块会把同一段实例拆成多次上传。下限的代价是每个渲染器约 320 KB 原生缓冲。
-    public const int MinBatchInstances = 4096;
+    public const int MinBatchInstances = 16384;
 
     public Renderer3D(int capacity) {
         this.scaleCtl = new RenderScaleController3D();
@@ -530,35 +531,22 @@ public class Renderer3D {
         if (!needMultiPass) {
             int cap = this.batch.Capacity();
             if (cap <= 0) { cap = 1; }
-            if (n <= cap) {
-                this.batch.Begin();
-                for (int i = 0; i < n; i = i + 1) {
-                    RenderItem it = items[i];
-                    if (it == null || it.MeshKey <= 0) { continue; }
-                    int tint = this.UseCpuLighting ? it.Tint : it.Albedo;
-                    this.batch.Add(it.MeshKey, it.TextureKey, it.Model, tint);
-                }
-                int batchOk = this.batch.DrawLit(canvas, vp);
-                if (batchOk == 1 && this.PostProcess != null && this.PostProcess.HasGpuPassEffect()) {
-                    canvas.PostProcess3D(this.PostProcess);
-                }
-                return batchOk;
-            }
             if (canvas.BeginFrame3D() == 0) { return 0; }
             int batchDrawn = 0;
-            this.batch.Begin();
-            for (int i = 0; i < n; i = i + 1) {
+            int i = 0;
+            while (i < n) {
                 RenderItem it = items[i];
-                if (it == null || it.MeshKey <= 0) { continue; }
-                int tint = this.UseCpuLighting ? it.Tint : it.Albedo;
-                this.batch.Add(it.MeshKey, it.TextureKey, it.Model, tint);
-                if (this.batch.Count() >= cap) {
-                    if (this.batch.DrawLit(canvas, vp) == 1) { batchDrawn = batchDrawn + 1; }
-                    this.batch.Begin();
+                if (it == null || it.MeshKey <= 0) { i = i + 1; continue; }
+                int j = i + 1;
+                while (j < n) {
+                    RenderItem nxt = items[j];
+                    if (nxt == null || nxt.MeshKey != it.MeshKey || nxt.TexGroup != it.TexGroup) { break; }
+                    j = j + 1;
                 }
-            }
-            if (this.batch.Count() > 0 && this.batch.DrawLit(canvas, vp) == 1) {
-                batchDrawn = batchDrawn + 1;
+                if (this.SubmitLitRun(canvas, vp, items, i, j, it.MeshKey, it.TextureKey, cap) > 0) {
+                    batchDrawn = batchDrawn + 1;
+                }
+                i = j;
             }
             canvas.EndFrame3D();
             if (batchDrawn > 0 && this.PostProcess != null && this.PostProcess.HasGpuPassEffect()) {
@@ -624,18 +612,7 @@ public class Renderer3D {
                         sj = sj + 1;
                     }
                     if (sj - si >= 2) {
-                        this.batch.Begin();
-                        for (int k = si; k < sj; k = k + 1) {
-                            RenderItem cur = items[k];
-                            this.batch.Add(cur.MeshKey, "", cur.Model, -1);
-                            if (this.batch.Count() >= batchCap) {
-                                this.batch.DrawShadow(canvas);
-                                this.batch.Begin();
-                            }
-                        }
-                        if (this.batch.Count() > 0) {
-                            this.batch.DrawShadow(canvas);
-                        }
+                        this.SubmitShadowRun(canvas, items, si, sj, it.MeshKey, batchCap);
                     } else {
                         canvas.ShadowDraw(it.MeshKey, it.Model);
                     }
@@ -688,20 +665,7 @@ public class Renderer3D {
                     oj = oj + 1;
                 }
                 if (oj - oi >= 2) {
-                    this.batch.Begin();
-                    int runOk = 0;
-                    for (int k = oi; k < oj; k = k + 1) {
-                        RenderItem cur = items[k];
-                        int curTint = this.UseCpuLighting ? cur.Tint : cur.Albedo;
-                        this.batch.Add(cur.MeshKey, cur.TextureKey, cur.Model, curTint);
-                        if (this.batch.Count() >= batchCap) {
-                            if (this.batch.DrawLit(canvas, vp) == 1) { runOk = runOk + this.batch.Count(); }
-                            this.batch.Begin();
-                        }
-                    }
-                    if (this.batch.Count() > 0 && this.batch.DrawLit(canvas, vp) == 1) {
-                        runOk = runOk + this.batch.Count();
-                    }
+                    int runOk = this.SubmitLitRun(canvas, vp, items, oi, oj, it.MeshKey, it.TextureKey, batchCap);
                     drawn = drawn + runOk;
                     oi = oj;
                     continue;
@@ -791,6 +755,69 @@ public class Renderer3D {
             canvas.PostProcess3D(this.PostProcess);
         }
         return drawn > 0 ? 1 : 0;
+    }
+
+    // 连续同网格阴影段直通填充：免逐实例 GetOrAddTexture / meshIds / tint 展开。
+    private void SubmitShadowRun(Canvas canvas, List<RenderItem> items, int start, int end, int meshKey, int batchCap) {
+        nint buf = this.batch.RawBuffer();
+        int cap = batchCap < GameGpuState.InstanceCap ? batchCap : GameGpuState.InstanceCap;
+        if (cap <= 0 || buf == (nint)0) { return; }
+        int pos = start;
+        while (pos < end) {
+            int chunk = end - pos;
+            if (chunk > cap) { chunk = cap; }
+            for (int i = 0; i < chunk; i = i + 1) {
+                float[] m = items[pos + i].Model.m;
+                nint p = buf + (nint)(i * 80);
+                Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
+                Vector128.Store(p + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+                Vector128.Store(p + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+                Vector128.Store(p + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+            }
+            canvas.ShadowDrawBatch(meshKey, buf, chunk);
+            pos = pos + chunk;
+        }
+    }
+
+    // 连续同网格/同贴图/同材质不透明段直通填充：在 BeginFrame3D 会话内直接 DrawMesh3DBatchLit，
+    // 免去逐实例 GetOrAddTexture、数组记录与重复 DrawMesh3DBatchBegin/End。
+    private int SubmitLitRun(Canvas canvas, Mat4 vp, List<RenderItem> items, int start, int end,
+                             int meshKey, string textureKey, int batchCap) {
+        nint buf = this.batch.RawBuffer();
+        int cap = batchCap < GameGpuState.InstanceCap ? batchCap : GameGpuState.InstanceCap;
+        if (cap <= 0 || buf == (nint)0) { return 0; }
+        bool useCpu = this.UseCpuLighting;
+        int drawn = 0;
+        int pos = start;
+        while (pos < end) {
+            int chunk = end - pos;
+            if (chunk > cap) { chunk = cap; }
+            for (int i = 0; i < chunk; i = i + 1) {
+                RenderItem cur = items[pos + i];
+                float[] m = cur.Model.m;
+                nint p = buf + (nint)(i * 80);
+                Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
+                Vector128.Store(p + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+                Vector128.Store(p + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+                Vector128.Store(p + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+                int tintArgb = useCpu ? cur.Tint : cur.Albedo;
+                if (tintArgb == -1) {
+                    Vector128.Store(p + (nint)64, Vector128.Create(1.0f));
+                } else {
+                    Vector128.Store(p + (nint)64, Vector128.Create(
+                        (float)((tintArgb >> 16) & 255) * 0.0039215686f,
+                        (float)((tintArgb >> 8) & 255) * 0.0039215686f,
+                        (float)(tintArgb & 255) * 0.0039215686f,
+                        (float)((tintArgb >> 24) & 255) * 0.0039215686f
+                    ));
+                }
+            }
+            if (canvas.DrawMesh3DBatchLit(meshKey, textureKey, vp, buf, chunk) == 1) {
+                drawn = drawn + chunk;
+            }
+            pos = pos + chunk;
+        }
+        return drawn;
     }
 
     private static bool SameWindSway(RenderItem a, RenderItem b) {

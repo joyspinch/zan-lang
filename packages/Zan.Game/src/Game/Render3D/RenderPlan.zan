@@ -39,6 +39,7 @@ public class RenderPlan {
     int[] idxB;
     long[] keyA;
     long[] keyB;
+    int[] radixCounts;
     string lastTexKey;
     int lastTexGroup;
     bool keysValid;
@@ -49,6 +50,13 @@ public class RenderPlan {
     int frameStamp;
     Mat4 frameVp;
     Frustum frameFrustum;
+    float frameCamX;
+    float frameCamY;
+    float frameCamZ;
+    float frameFwdX;
+    float frameFwdY;
+    float frameFwdZ;
+    Vector3 frameCamPos;
     // LOD 距离偏置（画质分级经 Renderer3D.ApplyQuality 写入）：>1 更早降级。
     public float LodBias;
     // 是否逐项做 CPU 光照着色写 Tint（缺省 true）。Renderer3D.Draw 按自身 UseCpuLighting 回写：
@@ -90,7 +98,8 @@ public class RenderPlan {
         this.ordered.Clear();
         this.poolCursor = 0;
         this.texGroups.Clear();
-        this.nextTexGroup = 0;
+        // 0 号纹理组固定保留给空纹理 ""，免每项无纹理节点进字典查表。
+        this.nextTexGroup = 1;
         this.lastTexKey = null;
         this.keysValid = true;
         this.considered = 0;
@@ -103,16 +112,32 @@ public class RenderPlan {
         Frustum frustum = Frustum.FromViewProjectionInto(vp, this.frameFrustum);
         Vector3 camPos = this.Camera.Position;
         Vector3 fwd = this.Camera.Forward();
-        this.Collect(root, this.identity, true, Quaternion.Identity,
-                    frustum, camPos, fwd, 0);
+        this.frameCamPos = camPos;
+        this.frameCamX = camPos.X;
+        this.frameCamY = camPos.Y;
+        this.frameCamZ = camPos.Z;
+        this.frameFwdX = fwd.X;
+        this.frameFwdY = fwd.Y;
+        this.frameFwdZ = fwd.Z;
+        this.Collect(root, this.identity, true, Quaternion.Identity, 0);
         this.SortItems();
     }
 
     // 遍历场景树。parentWorld / parentRot 是父级的世界变换与旋转；parentIdentity 为父级世界阵恒等
-    // （根与挂在恒等节点下的子树）时直接把局部变换写进世界阵，省掉一次 4x4 乘。
-    void Collect(SceneNode node, Mat4 parentWorld, bool parentIdentity, Quaternion parentRot,
-                 Frustum frustum, Vector3 camPos, Vector3 fwd, int depth) {
+    // （根与挂在恒等节点下的子树）时，叶节点直接用 Local.Position 先做 LOD / 视锥剔除，通过后再把
+    // 局部变换直写进 it.Model，彻底省掉被剔除物体的 4x4 矩阵计算与通过物体的 64B 拷贝。
+    void Collect(SceneNode node, Mat4 parentWorld, bool parentIdentity, Quaternion parentRot, int depth) {
         if (node == null || !node.Visible) { return; }
+        int childCount = node.Children.Count;
+        bool hasRenderable = node.MeshKey > 0 || node.Lod != null;
+
+        // 快路径：父级恒等变换的叶节点（大场景中占绝大部分）——先剔除再算矩阵，直写 it.Model。
+        if (parentIdentity && childCount == 0) {
+            if (!hasRenderable) { return; }
+            this.CollectIdentityLeaf(node);
+            return;
+        }
+
         Mat4 world = this.MatrixAt(depth * 2 + 1);
         bool localIdentity = IsIdentityTransform(node.Local);
         if (parentIdentity) {
@@ -125,74 +150,140 @@ public class RenderPlan {
             RenderTransform.MulInto(world, parentWorld, local);
         }
         bool worldIdentity = parentIdentity && localIdentity;
-        Quaternion worldRot = localIdentity ? parentRot : Quaternion.Multiply(parentRot, node.Local.Rotation);
+        Quaternion worldRot = (!this.CpuShading || localIdentity) ? parentRot : Quaternion.Multiply(parentRot, node.Local.Rotation);
 
-        if (node.MeshKey > 0 || node.Lod != null) {
+        if (hasRenderable) {
             this.considered = this.considered + 1;
-            Vector3 pos = new Vector3(world.m[3], world.m[7], world.m[11]);
+            float px = world.m[3];
+            float py = world.m[7];
+            float pz = world.m[11];
             float radius = node.BoundsRadius * MaxAbsScale(node.Local.Scale);
-            int meshKey = node.MeshKey;
-            if (node.Lod != null) {
-                // 距离 LOD（带滞回）：画质偏置放大有效距离，超距返回 0 视同剔除
-                float ddx = pos.X - camPos.X;
-                float ddy = pos.Y - camPos.Y;
-                float ddz = pos.Z - camPos.Z;
-                float dist = (float)Math.Sqrt((double)(ddx * ddx + ddy * ddy + ddz * ddz));
-                meshKey = node.Lod.SelectMeshKey(dist * this.LodBias);
-            }
-            if (meshKey > 0 && frustum.ContainsSphere(pos, radius)) {
-                Material mat = node.Material == null ? Material.Default : node.Material;
-                RenderItem it = this.TakeItem();
-                it.MeshKey = meshKey;
-                it.TextureKey = mat.TextureKey == null ? "" : mat.TextureKey;
-                it.TexGroup = this.TextureGroup(it.TextureKey);
-                it.Material = mat;
-                it.MaterialId = mat.Id;
-                it.NeedsMultiPass = mat.RequiresMultiPass(this.frameStamp);
-                RenderTransform.Copy(it.Model, world);
-                it.Layer = node.Layer;
-                it.NodeName = node.Name;
-                it.CastShadow = node.CastShadow;
-                it.ReceiveShadow = node.ReceiveShadow;
-                it.IsSkinned = node.IsSkinned;
-                it.Skeleton = node.Skeleton;
-                float viewDepth = Vector3.Dot(Vector3.Subtract(pos, camPos), fwd);
-                it.Depth = viewDepth;
-                it.Albedo = Lighting.PackArgb(mat.Red, mat.Green, mat.Blue, mat.Alpha);
-                if (this.CpuShading) {
-                    Vector3 normal = Quaternion.Rotate(node.Normal, worldRot);
-                    float r;
-                    float g;
-                    float b;
-                    Lighting.Shade(mat, pos, normal, this.Lights, camPos,
-                                   this.AmbientRed, this.AmbientGreen, this.AmbientBlue,
-                                   out r, out g, out b);
-                    float pr = 0.0f;
-                    float pg = 0.0f;
-                    float pb = 0.0f;
-                    if (this.Post != null) {
-                        this.Post.Apply(r, g, b, viewDepth, out pr, out pg, out pb);
-                    } else {
-                        pr = r;
-                        pg = g;
-                        pb = b;
-                    }
-                    it.Tint = Lighting.PackArgb(pr, pg, pb, mat.Alpha);
-                } else {
-                    it.Tint = it.Albedo;
+            if (this.frameFrustum.ContainsSphere(px, py, pz, radius)) {
+                int meshKey = node.MeshKey;
+                if (node.Lod != null) {
+                    float ddx = px - this.frameCamX;
+                    float ddy = py - this.frameCamY;
+                    float ddz = pz - this.frameCamZ;
+                    float dist = (float)Math.Sqrt((double)(ddx * ddx + ddy * ddy + ddz * ddz));
+                    meshKey = node.Lod.SelectMeshKey(dist * this.LodBias);
                 }
-                this.PushKey(it, this.items.Count);
-                this.items.Add(it);
+                if (meshKey > 0) {
+                    this.EmitItem(node, meshKey, world, false, px, py, pz, worldRot);
+                } else {
+                    this.culled = this.culled + 1;
+                }
             } else {
                 this.culled = this.culled + 1;
             }
         }
 
-        int n = node.Children.Count;
-        for (int i = 0; i < n; i = i + 1) {
-            this.Collect(node.Children[i], world, worldIdentity, worldRot,
-                         frustum, camPos, fwd, depth + 1);
+        if (worldIdentity) {
+            List<SceneNode> children = node.Children;
+            for (int i = 0; i < childCount; i = i + 1) {
+                SceneNode child = children[i];
+                if (child == null || !child.Visible) { continue; }
+                if (child.Children.Count == 0) {
+                    if (child.MeshKey > 0 || child.Lod != null) {
+                        this.CollectIdentityLeaf(child);
+                    }
+                } else {
+                    this.Collect(child, world, true, worldRot, depth + 1);
+                }
+            }
+            return;
         }
+        for (int i = 0; i < childCount; i = i + 1) {
+            this.Collect(node.Children[i], world, false, worldRot, depth + 1);
+        }
+    }
+
+    private void CollectIdentityLeaf(SceneNode node) {
+        this.considered = this.considered + 1;
+        Transform3D loc = node.Local;
+        float px = loc.Position.X;
+        float py = loc.Position.Y;
+        float pz = loc.Position.Z;
+        float sx = loc.Scale.X < 0.0f ? -loc.Scale.X : loc.Scale.X;
+        float sy = loc.Scale.Y < 0.0f ? -loc.Scale.Y : loc.Scale.Y;
+        float sz = loc.Scale.Z < 0.0f ? -loc.Scale.Z : loc.Scale.Z;
+        float maxS = sx > sy ? (sx > sz ? sx : sz) : (sy > sz ? sy : sz);
+        float radius = node.BoundsRadius * maxS;
+        if (!this.frameFrustum.ContainsSphere(px, py, pz, radius)) {
+            this.culled = this.culled + 1;
+            return;
+        }
+        int meshKey = node.MeshKey;
+        if (node.Lod != null) {
+            float ddx = px - this.frameCamX;
+            float ddy = py - this.frameCamY;
+            float ddz = pz - this.frameCamZ;
+            float dist = (float)Math.Sqrt((double)(ddx * ddx + ddy * ddy + ddz * ddz));
+            meshKey = node.Lod.SelectMeshKey(dist * this.LodBias);
+            if (meshKey <= 0) {
+                this.culled = this.culled + 1;
+                return;
+            }
+        }
+        this.EmitItem(node, meshKey, null, true, px, py, pz, loc.Rotation);
+    }
+
+    private void EmitItem(SceneNode node, int meshKey, Mat4 world, bool writeLocal,
+                          float px, float py, float pz, Quaternion worldRot) {
+        Material mat = node.Material == null ? Material.Default : node.Material;
+        RenderItem it = this.TakeItem();
+        it.MeshKey = meshKey;
+        string texKey = mat.TextureKey;
+        if (texKey == null || texKey.Length == 0) {
+            if (it.TextureKey != "") { it.TextureKey = ""; }
+            it.TexGroup = 0;
+        } else {
+            if ((object)it.TextureKey != (object)texKey) { it.TextureKey = texKey; }
+            it.TexGroup = this.TextureGroup(texKey);
+        }
+        if (it.Material != mat) { it.Material = mat; }
+        it.MaterialId = mat.Id;
+        it.NeedsMultiPass = mat.RequiresMultiPass(this.frameStamp);
+        if (writeLocal) {
+            RenderTransform.WriteModelMatrix(it.Model, node.Local);
+        } else {
+            RenderTransform.Copy(it.Model, world);
+        }
+        it.Layer = node.Layer;
+        if ((object)it.NodeName != (object)node.Name) { it.NodeName = node.Name; }
+        it.CastShadow = node.CastShadow;
+        it.ReceiveShadow = node.ReceiveShadow;
+        it.IsSkinned = node.IsSkinned;
+        if (it.Skeleton != node.Skeleton) { it.Skeleton = node.Skeleton; }
+        float viewDepth = (px - this.frameCamX) * this.frameFwdX
+                        + (py - this.frameCamY) * this.frameFwdY
+                        + (pz - this.frameCamZ) * this.frameFwdZ;
+        it.Depth = viewDepth;
+        int albedo = mat.PackedAlbedo(this.frameStamp);
+        it.Albedo = albedo;
+        if (this.CpuShading) {
+            Vector3 pos = new Vector3(px, py, pz);
+            Vector3 normal = Quaternion.Rotate(node.Normal, worldRot);
+            float r;
+            float g;
+            float b;
+            Lighting.Shade(mat, pos, normal, this.Lights, this.frameCamPos,
+                           this.AmbientRed, this.AmbientGreen, this.AmbientBlue,
+                           out r, out g, out b);
+            float pr = 0.0f;
+            float pg = 0.0f;
+            float pb = 0.0f;
+            if (this.Post != null) {
+                this.Post.Apply(r, g, b, viewDepth, out pr, out pg, out pb);
+            } else {
+                pr = r; pg = g; pb = b;
+            }
+            it.Tint = Lighting.PackArgb(pr, pg, pb, mat.Alpha);
+        } else {
+            it.Tint = albedo;
+        }
+        int idx = this.items.Count;
+        this.PushKey(it, idx);
+        this.items.Add(it);
     }
 
     // 排序：不透明项按 (网格, 纹理分组, 材质 id) 升序——同组相邻，批次能连成
@@ -250,16 +341,54 @@ public class RenderPlan {
         this.keyA[index] = k | (long)index;
     }
 
-    // 对 keyA[0..n) 升序归并；结果留在 keyA。
+    // 对 keyA[0..n) 升序稳定排序（结果留在 keyA）：
+    // 低 20 位为原始 index（天然升序），高 44 位（bit 20..62）为非负排序键。
+    // 大规模（n >= 256）采用按 8-bit 桶跳过的 LSD 基数排序（O(k·n)，同值字节直接跳过，常见场景仅 2 趟线性扫）；
+    // 小规模沿用插入 + 归并，已有序时 O(n) 直接返回。
     private void SortKeys(int n) {
         long[] a = this.keyA;
         bool sorted = true;
+        long diffMask = 0L;
+        long first = a[0];
         for (int i = 1; i < n; i = i + 1) {
-            if (a[i - 1] > a[i]) { sorted = false; break; }
+            long cur = a[i];
+            if (a[i - 1] > cur) { sorted = false; }
+            diffMask = diffMask | (cur ^ first);
         }
         if (sorted) { return; }
         long[] b = this.keyB;
-        // 先用插入排序把 16 个一组排好，减少归并趟数
+        if (n >= 256) {
+            if (this.radixCounts == null) { this.radixCounts = new int[256]; }
+            int[] counts = this.radixCounts;
+            for (int shift = 20; shift < 63; shift = shift + 8) {
+                if (((diffMask >>> shift) & 255L) == 0L) { continue; }
+                for (int c = 0; c < 256; c = c + 1) { counts[c] = 0; }
+                for (int i = 0; i < n; i = i + 1) {
+                    int bucket = (int)((a[i] >>> shift) & 255L);
+                    counts[bucket] = counts[bucket] + 1;
+                }
+                int sum = 0;
+                for (int c = 0; c < 256; c = c + 1) {
+                    int cnt = counts[c];
+                    counts[c] = sum;
+                    sum = sum + cnt;
+                }
+                for (int i = 0; i < n; i = i + 1) {
+                    long k = a[i];
+                    int bucket = (int)((k >>> shift) & 255L);
+                    int dst = counts[bucket];
+                    counts[bucket] = dst + 1;
+                    b[dst] = k;
+                }
+                long[] swap = a;
+                a = b;
+                b = swap;
+            }
+            this.keyA = a;
+            this.keyB = b;
+            return;
+        }
+        // 小规模：插入排序 + 归并
         int run = 16;
         int lo0 = 0;
         while (lo0 < n) {
