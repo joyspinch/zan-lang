@@ -156,11 +156,13 @@ public class Lz4Frame {
         return out2;
     }
 
-    // 解码 LZ4 frame。不校验 XXH32（本实现不带；读外部帧时校验
-    // 字节随块长边界自然被跳过——块长不含校验，EndMark 前的每块
-    // 按"最高位存储/否则压缩"处理后直接越过 4 字节校验）。
+    // 解码 LZ4 frame（默认 512 MiB 上限），校验头 HC、块 XXH32 与内容 XXH32。
     public static byte[] Decompress(byte[] src) {
-        if (src == null || src.Length < 7) { return null; }
+        return Lz4Frame.DecompressBounded(src, 536870912);
+    }
+
+    public static byte[] DecompressBounded(byte[] src, int maxOut) {
+        if (src == null || src.Length < 7 || maxOut < 0) { return null; }
         int ip = 0;
         if ((src[0] & 255) != 4 || (src[1] & 255) != 34
             || (src[2] & 255) != 77 || (src[3] & 255) != 24) {
@@ -173,6 +175,7 @@ public class Lz4Frame {
         if (((flg >> 6) & 3) != 1) { return null; }   // Version 必须为 01
         bool blockIndep = (flg & 32) != 0;
         bool hasContentSize = (flg & 8) != 0;
+        bool hasContentChecksum = (flg & 4) != 0;
         bool hasDictId = (flg & 1) != 0;
         bool hasBlockChecksum = (flg & 16) != 0;
         long contentSize = 0;
@@ -196,8 +199,10 @@ public class Lz4Frame {
         int bmaxCode = (bd >> 4) & 7;
         int blockMax = bmaxCode >= 4 ? 65536 << ((bmaxCode - 4) * 2) : 65536;
         // 不可信帧头声明的 contentSize 仅作初始缓冲提示且严控上限（≤ 4 MiB），防小包 OOM。
-        int maxFrameOut = 536870912;  // 512 MiB 硬上限
+        int maxFrameOut = maxOut;
+        if (hasContentSize && (contentSize < 0L || contentSize > (long)maxFrameOut)) { return null; }
         int initCap = 65536;
+        if (initCap > maxFrameOut && maxFrameOut > 0) { initCap = maxFrameOut; }
         if (hasContentSize && contentSize > 0L) {
             long hint = contentSize;
             if (hint > 4194304L) { hint = 4194304L; }
@@ -216,6 +221,7 @@ public class Lz4Frame {
             bool stored = (lenField & unchecked((int)0x80000000)) != 0;
             int dlen = lenField & 0x7FFFFFFF;
             if (dlen > src.Length - ip) { return null; }
+            int blockDataOff = ip;
             if (stored) {
                 if (dlen > blockMax || dlen > maxFrameOut - op) { return null; }
                 if (dlen > cap - op) {
@@ -235,8 +241,6 @@ public class Lz4Frame {
                 // 压缩块：直接解码至 out2[op..]，消除每块 4 MiB 临时缓冲与两次整块拷贝。
                 int maxAllowed = blockMax;
                 if (maxAllowed > maxFrameOut - op) { maxAllowed = maxFrameOut - op; }
-                // 若有可信 contentSize 提示且剩余恰好适配，直接解到当前缓冲区避免扩容，
-                // 否则确保预留 maxAllowed 空间（或首次尝试用已知剩余空间，失败再扩容）。
                 int trySpace = cap - op;
                 if (trySpace > maxAllowed) { trySpace = maxAllowed; }
                 int prefixLen = blockIndep ? 0 : (op > 65536 ? 65536 : op);
@@ -262,8 +266,21 @@ public class Lz4Frame {
             ip = ip + dlen;
             if (hasBlockChecksum) {
                 if (4 > src.Length - ip) { return null; }
+                uint expectedBlk = (uint)(src[ip] & 255)
+                    | ((uint)(src[ip + 1] & 255) << 8)
+                    | ((uint)(src[ip + 2] & 255) << 16)
+                    | ((uint)(src[ip + 3] & 255) << 24);
+                if (Lz4Frame.Xxh32(src, blockDataOff, dlen) != expectedBlk) { return null; }
                 ip = ip + 4;
             }
+        }
+        if (hasContentChecksum) {
+            if (4 > src.Length - ip) { return null; }
+            uint expectedContent = (uint)(src[ip] & 255)
+                | ((uint)(src[ip + 1] & 255) << 8)
+                | ((uint)(src[ip + 2] & 255) << 16)
+                | ((uint)(src[ip + 3] & 255) << 24);
+            if (Lz4Frame.Xxh32(out2, 0, op) != expectedContent) { return null; }
         }
         if (hasContentSize && (long)op != contentSize) { return null; }
         if (op == out2.Length) { return out2; }

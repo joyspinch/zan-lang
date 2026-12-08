@@ -879,24 +879,52 @@ public class Ai {
         return ids;
     }
 
-    /* 执行助手提议的建表语句：仅允许单条纯列定义 CREATE TABLE，禁止注释、CTAS/子查询、ATTACH/PRAGMA 及多语句。 */
+    /* 执行助手提议的建表语句：仅允许单条纯列定义 CREATE TABLE（禁止系统表 sys_*、注释、子查询/DDL 注入及多语句）。 */
     public static async AiReply ApplySchema(string sql) {
+        if (sql == null) { return AiReply.Bad("没有可执行的建表语句"); }
         string s = sql.Trim();
         while (s.EndsWith(";")) { s = s.Substring(0, s.Length - 1).Trim(); }
         if (s.Length == 0) { return AiReply.Bad("没有可执行的建表语句"); }
         if (s.Contains(";")) { return AiReply.Bad("一次只能执行一条建表语句"); }
-        string low = s.ToLower();
-        if (low.Contains("--") || low.Contains("/*")) {
+        if (s.Contains("--") || s.Contains("/*") || s.Contains("*/")) {
             return AiReply.Bad("语句包含注释，已拒绝");
         }
-        string norm = low.Replace("\r", " ").Replace("\n", " ").Replace("\t", " ");
-        while (norm.Contains("  ")) { norm = norm.Replace("  ", " "); }
+        // 单遍将所有 ASCII 空白/控制字符折成单空格并转小写，消除多遍 Replace 与 \v/\f 绕过。
+        byte[] nb = new byte[s.Length];
+        int nw = 0;
+        bool prevSpace = false;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c <= 32) {
+                if (!prevSpace && nw > 0) { nb[nw] = (byte)32; nw = nw + 1; prevSpace = true; }
+            } else {
+                if (c >= 65 && c <= 90) { c = c + 32; }
+                nb[nw] = (byte)c;
+                nw = nw + 1;
+                prevSpace = false;
+            }
+        }
+        while (nw > 0 && (nb[nw - 1] & 255) == 32) { nw = nw - 1; }
+        string norm = nb.ToStr(0, nw);
         if (!norm.StartsWith("create table ")) {
             return AiReply.Bad("只允许执行 CREATE TABLE 语句");
         }
-        if (!norm.Contains("(") || norm.Contains(" as ") || norm.Contains(" select ")
-            || norm.Contains("(select ") || norm.Contains(" attach ") || norm.Contains(" pragma ")) {
-            return AiReply.Bad("仅允许纯列定义 CREATE TABLE，禁止 AS SELECT / 子查询 / ATTACH / PRAGMA");
+        int openParen = norm.IndexOf("(");
+        if (openParen < 0 || !norm.EndsWith(")")) {
+            return AiReply.Bad("仅允许纯列定义 CREATE TABLE");
+        }
+        // 提取表名（支持 IF NOT EXISTS）并禁止操作 sys_* 系统表。
+        string header = norm.Substring(13, openParen - 13).Trim();
+        if (header.StartsWith("if not exists ")) {
+            header = header.Substring(14).Trim();
+        }
+        string tblClean = header.Replace("`", "").Replace("\"", "").Replace("[", "").Replace("]", "");
+        if (tblClean.Length == 0 || tblClean.Contains(" ") || tblClean.StartsWith("sys_")) {
+            return AiReply.Bad("表名非法或命中受保护的 sys_ 系统表前缀");
+        }
+        // 词法扫描整词关键字，拒绝子查询与非建表 DDL/DML 片段（防 ((select...))/check(select...) 绕过）。
+        if (Ai.ContainsForbiddenSqlToken(norm)) {
+            return AiReply.Bad("仅允许纯列定义 CREATE TABLE，禁止 AS SELECT / 子查询 / ATTACH / PRAGMA / 危险函数");
         }
         IDbConnection db = await AuthUser.Lease();
         if (db == null) { return AiReply.Bad("数据库不可用"); }
@@ -910,14 +938,47 @@ public class Ai {
         return AiReply.Good("建表成功");
     }
 
-    /* 安全的温度值：仅数字和小数点。 */
-    private static string Number(string v) {
-        if (v.Length == 0) { return "0.3"; }
-        for (int i = 0; i < v.Length; i = i + 1) {
-            string ch = v.Substring(i, 1);
-            bool digit = ch >= "0" && ch <= "9";
-            if (!digit && ch != ".") { return "0.3"; }
+    private static bool ContainsForbiddenSqlToken(string norm) {
+        int n = norm.Length;
+        int i = 0;
+        while (i < n) {
+            int c = norm[i] & 255;
+            bool isWord = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+            if (!isWord) { i = i + 1; continue; }
+            int start = i;
+            while (i < n) {
+                int w = norm[i] & 255;
+                if (!((w >= 97 && w <= 122) || (w >= 48 && w <= 57) || w == 95)) { break; }
+                i = i + 1;
+            }
+            string tok = norm.Substring(start, i - start);
+            if (tok == "select" || tok == "attach" || tok == "detach" || tok == "pragma"
+                || tok == "load_extension" || tok == "trigger" || tok == "view"
+                || tok == "drop" || tok == "delete" || tok == "insert" || tok == "update"
+                || tok == "alter" || tok == "union" || tok == "with" || tok == "as") {
+                return true;
+            }
         }
+        return false;
+    }
+
+    /* 安全的温度值：仅合法非负小数（至少一位数字，至多一个小数点）。 */
+    private static string Number(string v) {
+        if (v == null || v.Length == 0) { return "0.3"; }
+        int dots = 0;
+        int digits = 0;
+        for (int i = 0; i < v.Length; i = i + 1) {
+            int c = v[i] & 255;
+            if (c >= 48 && c <= 57) {
+                digits = digits + 1;
+            } else if (c == 46) {
+                dots = dots + 1;
+                if (dots > 1) { return "0.3"; }
+            } else {
+                return "0.3";
+            }
+        }
+        if (digits == 0) { return "0.3"; }
         return v;
     }
 }

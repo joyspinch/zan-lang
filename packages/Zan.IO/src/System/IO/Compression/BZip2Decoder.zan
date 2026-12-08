@@ -22,6 +22,7 @@ public class BZip2Decoder {
     static int FastBits = 10;
     static int FastSize = 1024;
     static int[] sharedCrcTable = null;
+    static object crcLock = new object();
 
     // ---- 输入（文件或内存）----
     nint fp;
@@ -39,6 +40,7 @@ public class BZip2Decoder {
     int outPos;
     List<byte[]> memOut;
     long outTotal;
+    long maxOutBytes;
 
     // ---- 每块状态 ----
     int[] tt;
@@ -74,6 +76,7 @@ public class BZip2Decoder {
         this.outPos = 0;
         this.memOut = null;
         this.outTotal = 0;
+        this.maxOutBytes = 2147483000L;
         this.failed = false;
         this.blockCrc = 0;
         this.combinedCrc = 0;
@@ -90,7 +93,11 @@ public class BZip2Decoder {
         this.fastLut = new int[MaxGroups * FastSize];
         this.tt = null;
         if (BZip2Decoder.sharedCrcTable == null) {
-            BZip2Decoder.sharedCrcTable = BZip2Decoder.BuildCrcTable();
+            lock (BZip2Decoder.crcLock) {
+                if (BZip2Decoder.sharedCrcTable == null) {
+                    BZip2Decoder.sharedCrcTable = BZip2Decoder.BuildCrcTable();
+                }
+            }
         }
         this.crcTable = BZip2Decoder.sharedCrcTable;
     }
@@ -214,19 +221,19 @@ public class BZip2Decoder {
         }
     }
 
-    // 冲出输出缓冲：文件模式写盘（短写标记失败），内存模式流式执行 2 GB 上限防解压炸弹 OOM。
+    // 冲出输出缓冲：文件与内存模式均执行 maxOutBytes 上限，防解压炸弹 OOM / 写满磁盘。
     void FlushOut() {
         if (this.outPos == 0 || this.failed) { return; }
         this.outTotal = this.outTotal + this.outPos;
+        if (this.maxOutBytes > 0L && this.outTotal > this.maxOutBytes) {
+            this.failed = true;
+            this.outPos = 0;
+            return;
+        }
         if (this.ofp != 0) {
             long w = BZip2Decoder.PlatFwrite(this.outBuf, 1, this.outPos, this.ofp);
             if (w != (long)this.outPos) { this.failed = true; }
         } else {
-            if (this.outTotal > 2147483000L) {
-                this.failed = true;
-                this.outPos = 0;
-                return;
-            }
             byte[] chunk = new byte[this.outPos];
             NativeMemory.Copy((nint)chunk, (nint)this.outBuf, this.outPos);
             this.memOut.Add(chunk);
@@ -236,10 +243,14 @@ public class BZip2Decoder {
 
     // ---- 驱动 ----
 
-    // 内存内解压：解析整个流并拼接输出；数据无效、解码失败或
-    // 输出超过约 2 GB 时返回 null。
+    // 内存内解压：解析整个流并拼接输出；数据无效、解码失败或超上限返回 null。
     public byte[] RunMemory(byte[] data) {
-        if (data == null || data.Length < 4) { return null; }
+        return this.RunMemoryBounded(data, 2147483000);
+    }
+
+    public byte[] RunMemoryBounded(byte[] data, int maxOut) {
+        if (data == null || data.Length < 4 || maxOut < 0) { return null; }
+        this.maxOutBytes = (long)maxOut;
         this.memSrc = data;
         this.inBuf = data;
         this.inLen = data.Length;
@@ -252,7 +263,7 @@ public class BZip2Decoder {
         if (!this.Decode()) { return null; }
         // 拼接输出块（单块零拷贝直返）。
         long total = this.outTotal;
-        if (total > 2147483000) { return null; }  // 内存模式上限
+        if (total > this.maxOutBytes) { return null; }
         if (this.memOut.Count == 1) { return this.memOut[0]; }
         byte[] all = new byte[(int)total];
         int pos = 0;
@@ -266,9 +277,14 @@ public class BZip2Decoder {
         return all;
     }
 
-    // 流式解压 srcPath 到 dstPath；源或目标打不开、解码失败时
-    // 返回 false（目标文件可能已写出部分内容）。
+    // 流式解压 srcPath 到 dstPath（默认上限 2 GiB）；失败返回 false。
     public bool RunFile(string srcPath, string dstPath) {
+        return this.RunFileBounded(srcPath, dstPath, 2147483000L);
+    }
+
+    public bool RunFileBounded(string srcPath, string dstPath, long maxOut) {
+        if (maxOut < 0L) { return false; }
+        this.maxOutBytes = maxOut;
         this.inBuf = new byte[65536];
         this.outBuf = new byte[262144];
         this.fp = BZip2Decoder.PlatFopen(srcPath, "rb");
