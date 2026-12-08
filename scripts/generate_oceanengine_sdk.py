@@ -326,10 +326,8 @@ class ModelCollector:
             source_var = "root"
         else:
             lines.append(f"    public static {class_name}? FromJson(JsonValue? obj) {{")
-            lines.append("        if (obj != null && obj.IsString()) {")
-            lines.append("            try { obj = JsonValue.Parse(obj.AsString(\"\")); } catch (Exception e) { }")
-            lines.append("        }")
-            lines.append("        if (obj == null || !obj.IsObject()) { return null; }")
+            lines.append("        obj = OceanEngineJson.UnwrapObject(obj);")
+            lines.append("        if (obj == null) { return null; }")
             lines.append(f"        {class_name} model = new {class_name}();")
             lines.append("        model.RawJson = obj;")
             source_var = "obj"
