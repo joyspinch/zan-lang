@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.Intrinsics;
+using System.Threading;
 using Gui;
 using Game.Animation;
 
@@ -29,7 +31,6 @@ public class RenderPlan {
     // 后处理参数。
     public PostProcess Post;
 
-    List<RenderItem> items;
     List<RenderItem> ordered;
     List<RenderItem> pool;
     List<Mat4> matrices;
@@ -37,12 +38,28 @@ public class RenderPlan {
     Mat4 identity;
     int[] idxA;
     int[] idxB;
+    int[] orderedIdx;
     long[] keyA;
     long[] keyB;
     int[] radixCounts;
+    byte[] parVis;
+    float[] parDepth;
+    nint soaMatBuf;
+    int soaMatCap;
     string lastTexKey;
     int lastTexGroup;
+    Material lastCollectMat;
+    string lastCollectTex;
+    int lastCollectTexGrp;
+    bool lastCollectMulti;
+    int lastCollectAlbedo;
+    int lastCollectShadeKey;
     bool keysValid;
+    bool orderedListDirty;
+    bool frameHasSkinned;
+    bool frameHasTransparent;
+    bool frameHasMultiPass;
+    int itemCount;
     int poolCursor;
     int nextTexGroup;
     int considered;
@@ -70,13 +87,16 @@ public class RenderPlan {
         this.AmbientGreen = 0.12f;
         this.AmbientBlue = 0.14f;
         this.Post = new PostProcess();
-        this.items = new List<RenderItem>();
         this.ordered = new List<RenderItem>();
         this.pool = new List<RenderItem>();
         this.matrices = new List<Mat4>();
         this.texGroups = new Dict<string, int>();
         this.identity = Mat4.Identity();
+        this.itemCount = 0;
         this.poolCursor = 0;
+        this.orderedListDirty = true;
+        this.soaMatBuf = (nint)0;
+        this.soaMatCap = 0;
         this.nextTexGroup = 0;
         this.considered = 0;
         this.culled = 0;
@@ -91,16 +111,17 @@ public class RenderPlan {
 
     // 重建一帧的计划。root 为空或没有相机时清空计划。
     public void Build(SceneNode root) {
-        // 回收上一帧的绘制项：pool 持有分配过的全部绘制项（每个只登记一次），
-        // 游标归零即整池可复用——不再把上一帧的项重复追加进池（那样池子
-        // 无界增长，且同一个项会在一帧里被发出两次）。
-        this.items.Clear();
-        this.ordered.Clear();
+        this.itemCount = 0;
         this.poolCursor = 0;
+        this.orderedListDirty = true;
+        this.frameHasSkinned = false;
+        this.frameHasTransparent = false;
+        this.frameHasMultiPass = false;
         this.texGroups.Clear();
         // 0 号纹理组固定保留给空纹理 ""，免每项无纹理节点进字典查表。
         this.nextTexGroup = 1;
         this.lastTexKey = null;
+        this.lastCollectMat = null;
         this.keysValid = true;
         this.considered = 0;
         this.culled = 0;
@@ -121,6 +142,246 @@ public class RenderPlan {
         this.frameFwdZ = fwd.Z;
         this.Collect(root, this.identity, true, Quaternion.Identity, 0);
         this.SortItems();
+    }
+
+    private void EnsureParallelScratch(int need) {
+        if (this.parVis != null && this.parVis.Length >= need) { return; }
+        int cap = this.parVis != null && this.parVis.Length > 0 ? this.parVis.Length : 1024;
+        while (cap < need) { cap = cap * 2; }
+        this.parVis = new byte[cap];
+        this.parDepth = new float[cap];
+    }
+
+    private void EnsureSoaMatBuf(int need) {
+        if (this.soaMatBuf != (nint)0 && this.soaMatCap >= need) { return; }
+        if (this.soaMatBuf != (nint)0) { NativeMemory.Free(this.soaMatBuf); }
+        int cap = this.soaMatCap > 0 ? this.soaMatCap : 1024;
+        while (cap < need) { cap = cap * 2; }
+        this.soaMatBuf = NativeMemory.Alloc((nint)(cap * 64));
+        this.soaMatCap = cap;
+    }
+
+    private static void WriteModelMatrixNative(nint dstPtr,
+                                               float px, float py, float pz,
+                                               float qx, float qy, float qz, float qw,
+                                               float sx, float sy, float sz) {
+        if (qx == 0.0f && qy == 0.0f && qz == 0.0f && (qw == 1.0f || qw == -1.0f)) {
+            Vector128.Store(dstPtr, Vector128.Create(sx, 0.0f, 0.0f, px));
+            Vector128.Store(dstPtr + (nint)16, Vector128.Create(0.0f, sy, 0.0f, py));
+            Vector128.Store(dstPtr + (nint)32, Vector128.Create(0.0f, 0.0f, sz, pz));
+            Vector128.Store(dstPtr + (nint)48, Vector128.Create(0.0f, 0.0f, 0.0f, 1.0f));
+            return;
+        }
+        float lenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+        if (lenSq > 1e-12f && (lenSq < 0.9999f || lenSq > 1.0001f)) {
+            float inv = 1.0f / (float)Math.Sqrt((double)lenSq);
+            qx = qx * inv; qy = qy * inv; qz = qz * inv; qw = qw * inv;
+        }
+        float xx = qx * qx; float yy = qy * qy; float zz = qz * qz;
+        float xy = qx * qy; float xz = qx * qz; float yz = qy * qz;
+        float wx = qw * qx; float wy = qw * qy; float wz = qw * qz;
+        Vector128.Store(dstPtr, Vector128.Create((1.0f - 2.0f * (yy + zz)) * sx, (2.0f * (xy - wz)) * sy, (2.0f * (xz + wy)) * sz, px));
+        Vector128.Store(dstPtr + (nint)16, Vector128.Create((2.0f * (xy + wz)) * sx, (1.0f - 2.0f * (xx + zz)) * sy, (2.0f * (yz - wx)) * sz, py));
+        Vector128.Store(dstPtr + (nint)32, Vector128.Create((2.0f * (xz - wy)) * sx, (2.0f * (yz + wx)) * sy, (1.0f - 2.0f * (xx + yy)) * sz, pz));
+        Vector128.Store(dstPtr + (nint)48, Vector128.Create(0.0f, 0.0f, 0.0f, 1.0f));
+    }
+
+    // 面向数据 SoA 场景极速构建：工作线程全程只读写原生/基本类型数组（零 ARC 竞争），
+    // 结合硬件 Vector128 4 宽 FMA 视锥剔除与多核并行矩阵写入。
+    public void BuildFromSoA(RenderWorldSoA world) {
+        this.itemCount = 0;
+        this.poolCursor = 0;
+        this.orderedListDirty = true;
+        this.frameHasSkinned = false;
+        this.frameHasTransparent = false;
+        this.frameHasMultiPass = false;
+        this.texGroups.Clear();
+        this.nextTexGroup = 1;
+        this.lastTexKey = null;
+        this.lastCollectMat = null;
+        this.keysValid = true;
+        this.considered = 0;
+        this.culled = 0;
+        this.frameStamp = this.frameStamp + 1;
+        if (this.frameStamp <= 0) { this.frameStamp = 1; }
+        if (world == null || world.count <= 0 || this.Camera == null) { return; }
+
+        int n = world.count;
+        Mat4 vp = this.Camera.ViewProjectionInto(this.frameVp);
+        Frustum frustum = Frustum.FromViewProjectionInto(vp, this.frameFrustum);
+        Vector3 camPos = this.Camera.Position;
+        Vector3 fwd = this.Camera.Forward();
+        this.frameCamPos = camPos;
+        this.frameCamX = camPos.X;
+        this.frameCamY = camPos.Y;
+        this.frameCamZ = camPos.Z;
+        this.frameFwdX = fwd.X;
+        this.frameFwdY = fwd.Y;
+        this.frameFwdZ = fwd.Z;
+
+        this.EnsureParallelScratch(n);
+        this.EnsureSoaMatBuf(n);
+
+        float[] posX = world.PosX;
+        float[] posY = world.PosY;
+        float[] posZ = world.PosZ;
+        float[] rotX = world.RotX;
+        float[] rotY = world.RotY;
+        float[] rotZ = world.RotZ;
+        float[] rotW = world.RotW;
+        float[] sclX = world.ScaleX;
+        float[] sclY = world.ScaleY;
+        float[] sclZ = world.ScaleZ;
+        float[] effR = world.EffectiveRadius;
+        int[] meshKeys = world.MeshKeys;
+        byte[] flags = world.Flags;
+        byte[] visArr = this.parVis;
+        float[] depthArr = this.parDepth;
+        nint matBuf = this.soaMatBuf;
+        float camX = this.frameCamX;
+        float camY = this.frameCamY;
+        float camZ = this.frameCamZ;
+        float fwdX = this.frameFwdX;
+        float fwdY = this.frameFwdY;
+        float fwdZ = this.frameFwdZ;
+
+        if (n >= 1024 && Parallel.ProcessorCount > 1) {
+            Parallel.ForRange(0, n, (int s, int e) => {
+                int i = s;
+                int lim4 = e - 3;
+                while (i < lim4) {
+                    int visMask = frustum.ContainsSpheres4(
+                        Vector128.Load(posX, i), Vector128.Load(posY, i),
+                        Vector128.Load(posZ, i), Vector128.Load(effR, i));
+                    if (visMask == 0) {
+                        visArr[i] = 0; visArr[i + 1] = 0; visArr[i + 2] = 0; visArr[i + 3] = 0;
+                        i = i + 4;
+                        continue;
+                    }
+                    for (int lane = 0; lane < 4; lane = lane + 1) {
+                        int k = i + lane;
+                        if ((visMask & (1 << lane)) != 0 && (flags[k] & RenderWorldSoA.FlagVisible) != 0 && meshKeys[k] > 0) {
+                            WriteModelMatrixNative(matBuf + (nint)(k * 64),
+                                posX[k], posY[k], posZ[k], rotX[k], rotY[k], rotZ[k], rotW[k],
+                                sclX[k], sclY[k], sclZ[k]);
+                            depthArr[k] = (posX[k] - camX) * fwdX + (posY[k] - camY) * fwdY + (posZ[k] - camZ) * fwdZ;
+                            visArr[k] = 1;
+                        } else {
+                            visArr[k] = 0;
+                        }
+                    }
+                    i = i + 4;
+                }
+                while (i < e) {
+                    if ((flags[i] & RenderWorldSoA.FlagVisible) != 0 && meshKeys[i] > 0 &&
+                        frustum.ContainsSphere(posX[i], posY[i], posZ[i], effR[i])) {
+                        WriteModelMatrixNative(matBuf + (nint)(i * 64),
+                            posX[i], posY[i], posZ[i], rotX[i], rotY[i], rotZ[i], rotW[i],
+                            sclX[i], sclY[i], sclZ[i]);
+                        depthArr[i] = (posX[i] - camX) * fwdX + (posY[i] - camY) * fwdY + (posZ[i] - camZ) * fwdZ;
+                        visArr[i] = 1;
+                    } else {
+                        visArr[i] = 0;
+                    }
+                    i = i + 1;
+                }
+            });
+        } else {
+            int i = 0;
+            int lim4 = n - 3;
+            while (i < lim4) {
+                int visMask = frustum.ContainsSpheres4(
+                    Vector128.Load(posX, i), Vector128.Load(posY, i),
+                    Vector128.Load(posZ, i), Vector128.Load(effR, i));
+                if (visMask == 0) {
+                    visArr[i] = 0; visArr[i + 1] = 0; visArr[i + 2] = 0; visArr[i + 3] = 0;
+                    i = i + 4;
+                    continue;
+                }
+                for (int lane = 0; lane < 4; lane = lane + 1) {
+                    int k = i + lane;
+                    if ((visMask & (1 << lane)) != 0 && (flags[k] & RenderWorldSoA.FlagVisible) != 0 && meshKeys[k] > 0) {
+                        WriteModelMatrixNative(matBuf + (nint)(k * 64),
+                            posX[k], posY[k], posZ[k], rotX[k], rotY[k], rotZ[k], rotW[k],
+                            sclX[k], sclY[k], sclZ[k]);
+                        depthArr[k] = (posX[k] - camX) * fwdX + (posY[k] - camY) * fwdY + (posZ[k] - camZ) * fwdZ;
+                        visArr[k] = 1;
+                    } else {
+                        visArr[k] = 0;
+                    }
+                }
+                i = i + 4;
+            }
+            while (i < n) {
+                if ((flags[i] & RenderWorldSoA.FlagVisible) != 0 && meshKeys[i] > 0 &&
+                    frustum.ContainsSphere(posX[i], posY[i], posZ[i], effR[i])) {
+                    WriteModelMatrixNative(matBuf + (nint)(i * 64),
+                        posX[i], posY[i], posZ[i], rotX[i], rotY[i], rotZ[i], rotW[i],
+                        sclX[i], sclY[i], sclZ[i]);
+                    depthArr[i] = (posX[i] - camX) * fwdX + (posY[i] - camY) * fwdY + (posZ[i] - camZ) * fwdZ;
+                    visArr[i] = 1;
+                } else {
+                    visArr[i] = 0;
+                }
+                i = i + 1;
+            }
+        }
+
+        Material[] mats = world.Materials;
+        byte[] layers = world.Layers;
+        int stamp = this.frameStamp;
+
+        for (int i = 0; i < n; i = i + 1) {
+            if ((flags[i] & RenderWorldSoA.FlagVisible) == 0 || meshKeys[i] <= 0) { continue; }
+            this.considered = this.considered + 1;
+            if (visArr[i] == 0) {
+                this.culled = this.culled + 1;
+                continue;
+            }
+            int idx = this.itemCount;
+            RenderItem it = this.TakeItem();
+            Material mat = mats[i] != null ? mats[i] : Material.Default;
+            if (mat != this.lastCollectMat) {
+                this.CacheCollectMaterial(mat, stamp);
+            }
+            NativeMemory.Copy((nint)it.Model.m, matBuf + (nint)(i * 64), (nint)64);
+            it.MeshKey = meshKeys[i];
+            if ((object)it.TextureKey != (object)this.lastCollectTex) { it.TextureKey = this.lastCollectTex; }
+            it.TexGroup = this.lastCollectTexGrp;
+            if (it.Material != mat) { it.Material = mat; }
+            it.MaterialId = this.lastCollectShadeKey;
+            it.NeedsMultiPass = this.lastCollectMulti;
+            int lay = (int)layers[i];
+            it.Layer = lay;
+            if (lay == 1) { this.frameHasTransparent = true; }
+            if (this.lastCollectMulti) { this.frameHasMultiPass = true; }
+            if ((object)it.NodeName != (object)"") { it.NodeName = ""; }
+            it.CastShadow = (flags[i] & RenderWorldSoA.FlagCastShadow) != 0;
+            it.ReceiveShadow = (flags[i] & RenderWorldSoA.FlagReceiveShadow) != 0;
+            it.IsSkinned = false;
+            if (it.Skeleton != null) { it.Skeleton = null; }
+            it.Depth = depthArr[i];
+            it.Albedo = this.lastCollectAlbedo;
+            it.Tint = this.lastCollectAlbedo;
+            this.PushKey(it, idx);
+            this.itemCount = idx + 1;
+        }
+        this.SortItems();
+    }
+
+    private void CacheCollectMaterial(Material mat, int stamp) {
+        this.lastCollectMat = mat;
+        string tk = mat.TextureKey;
+        if (tk == null || tk.Length == 0) {
+            this.lastCollectTex = "";
+            this.lastCollectTexGrp = 0;
+        } else {
+            this.lastCollectTex = tk;
+            this.lastCollectTexGrp = this.TextureGroup(tk);
+        }
+        this.lastCollectMulti = mat.RequiresMultiPass(stamp);
+        this.lastCollectAlbedo = mat.PackedAlbedo(stamp);
+        this.lastCollectShadeKey = mat.ShadingKey(stamp);
     }
 
     // 遍历场景树。parentWorld / parentRot 是父级的世界变换与旋转；parentIdentity 为父级世界阵恒等
@@ -230,35 +491,38 @@ public class RenderPlan {
     private void EmitItem(SceneNode node, int meshKey, Mat4 world, bool writeLocal,
                           float px, float py, float pz, Quaternion worldRot) {
         Material mat = node.Material == null ? Material.Default : node.Material;
+        if (mat != this.lastCollectMat) {
+            this.CacheCollectMaterial(mat, this.frameStamp);
+        }
+        int idx = this.itemCount;
         RenderItem it = this.TakeItem();
         it.MeshKey = meshKey;
-        string texKey = mat.TextureKey;
-        if (texKey == null || texKey.Length == 0) {
-            if (it.TextureKey != "") { it.TextureKey = ""; }
-            it.TexGroup = 0;
-        } else {
-            if ((object)it.TextureKey != (object)texKey) { it.TextureKey = texKey; }
-            it.TexGroup = this.TextureGroup(texKey);
-        }
+        if ((object)it.TextureKey != (object)this.lastCollectTex) { it.TextureKey = this.lastCollectTex; }
+        it.TexGroup = this.lastCollectTexGrp;
         if (it.Material != mat) { it.Material = mat; }
-        it.MaterialId = mat.Id;
-        it.NeedsMultiPass = mat.RequiresMultiPass(this.frameStamp);
+        it.MaterialId = this.lastCollectShadeKey;
+        it.NeedsMultiPass = this.lastCollectMulti;
+        if (this.lastCollectMulti) { this.frameHasMultiPass = true; }
         if (writeLocal) {
             RenderTransform.WriteModelMatrix(it.Model, node.Local);
         } else {
             RenderTransform.Copy(it.Model, world);
         }
-        it.Layer = node.Layer;
+        int lay = node.Layer;
+        it.Layer = lay;
+        if (lay == 1) { this.frameHasTransparent = true; }
         if ((object)it.NodeName != (object)node.Name) { it.NodeName = node.Name; }
         it.CastShadow = node.CastShadow;
         it.ReceiveShadow = node.ReceiveShadow;
-        it.IsSkinned = node.IsSkinned;
+        bool skinned = node.IsSkinned;
+        it.IsSkinned = skinned;
+        if (skinned) { this.frameHasSkinned = true; }
         if (it.Skeleton != node.Skeleton) { it.Skeleton = node.Skeleton; }
         float viewDepth = (px - this.frameCamX) * this.frameFwdX
                         + (py - this.frameCamY) * this.frameFwdY
                         + (pz - this.frameCamZ) * this.frameFwdZ;
         it.Depth = viewDepth;
-        int albedo = mat.PackedAlbedo(this.frameStamp);
+        int albedo = this.lastCollectAlbedo;
         it.Albedo = albedo;
         if (this.CpuShading) {
             Vector3 pos = new Vector3(px, py, pz);
@@ -281,26 +545,23 @@ public class RenderPlan {
         } else {
             it.Tint = albedo;
         }
-        int idx = this.items.Count;
         this.PushKey(it, idx);
-        this.items.Add(it);
+        this.itemCount = idx + 1;
     }
 
-    // 排序：不透明项按 (网格, 纹理分组, 材质 id) 升序——同组相邻，批次能连成
-    // 一段实例化绘制；透明项按视深从远到近。
-    // 快路径：每项压成一个 64 位排序键（层 | 网格 | 纹理组 | 材质 id 低 16 位，透明层为降序视深），
-    // 低 20 位放项序号，于是键比较即全序且天然稳定；对 long[] 做归并（已有序时 O(n) 直接返回，
-    // 静态场景逐帧几乎都命中）。字段超出位宽（网格键 ≥ 32768、纹理组 ≥ 2048、层号非 0/1、
-    // 项数 ≥ 2^20）时退回逐对象比较的慢路径。
     private void SortItems() {
-        int n = this.items.Count;
-        this.ordered.Clear();
+        int n = this.itemCount;
         if (n == 0) { return; }
+        if (this.orderedIdx == null || this.orderedIdx.Length < n) {
+            int cap = n < 64 ? 64 : n + n / 2 + 16;
+            this.orderedIdx = new int[cap];
+        }
         if (this.keysValid && n < 1048576) {
             this.SortKeys(n);
             long[] keys = this.keyA;
+            int[] ord = this.orderedIdx;
             for (int i = 0; i < n; i = i + 1) {
-                this.ordered.Add(this.items[(int)(keys[i] & 1048575L)]);
+                ord[i] = (int)(keys[i] & 1048575L);
             }
             return;
         }
@@ -482,13 +743,14 @@ public class RenderPlan {
             b = swap;
             width = width + width;
         }
-        for (int i = 0; i < n; i = i + 1) { this.ordered.Add(this.items[a[i]]); }
+        int[] ord = this.orderedIdx;
+        for (int i = 0; i < n; i = i + 1) { ord[i] = a[i]; }
     }
 
     // 比较两个绘制项（返回负数表示 a 在前）。
     private int Compare(int indexA, int indexB) {
-        RenderItem a = this.items[indexA];
-        RenderItem b = this.items[indexB];
+        RenderItem a = this.pool[indexA];
+        RenderItem b = this.pool[indexB];
         if (a.Layer != b.Layer) { return a.Layer < b.Layer ? -1 : 1; }
         if (a.Layer == 1) {
             // 透明：远 → 近。
@@ -559,15 +821,31 @@ public class RenderPlan {
     }
 
     // 计划里的绘制项数（已排序）。
-    public int Count() { return this.ordered.Count; }
+    public int Count() { return this.itemCount; }
 
-    // 已排序绘制项列表（只读借用，供 Renderer3D 热循环免去逐项方法调用与越界检查）。
-    internal List<RenderItem> OrderedItems() { return this.ordered; }
+    internal List<RenderItem> PoolItems() { return this.pool; }
+    internal int[] OrderedIndices() { return this.orderedIdx; }
+    internal bool HasAnyMultiPassOrSpecial() { return this.frameHasMultiPass || this.frameHasSkinned || this.frameHasTransparent; }
+    internal bool HasTransparentItems() { return this.frameHasTransparent; }
+
+    // 已排序绘制项列表（惰性物化：仅外部显式读取时构造，Renderer3D 热路径直接读 PoolItems + OrderedIndices 免 ARC 开销）。
+    internal List<RenderItem> OrderedItems() {
+        if (this.orderedListDirty) {
+            this.ordered.Clear();
+            int n = this.itemCount;
+            int[] ord = this.orderedIdx;
+            for (int i = 0; i < n; i = i + 1) {
+                this.ordered.Add(this.pool[ord[i]]);
+            }
+            this.orderedListDirty = false;
+        }
+        return this.ordered;
+    }
 
     // 取第 i 个绘制项（越界返回 null）。
     public RenderItem ItemAt(int index) {
-        if (index < 0 || index >= this.ordered.Count) { return null; }
-        return this.ordered[index];
+        if (index < 0 || index >= this.itemCount) { return null; }
+        return this.pool[this.orderedIdx[index]];
     }
 
     // 本帧考虑过的带网格节点数。

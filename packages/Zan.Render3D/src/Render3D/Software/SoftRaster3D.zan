@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.Intrinsics;
 using System.Threading;
 
 namespace Render3D.Software;
@@ -269,14 +270,35 @@ public sealed class SoftRaster3D {
     }
 
     static void ClearRows(nint cp, nint dp, nint ip, int W, int n, uint cv, int x0, int x1, int ys, int ye) {
-        Span<uint> c = new Span<uint>(cp != 0 ? cp : dp, cp != 0 ? n : 0);
-        Span<float> d = new Span<float>(dp != 0 ? dp : cp, dp != 0 ? n : 0);
-        Span<int> id = new Span<int>(ip != 0 ? ip : cp, ip != 0 ? n : 0);
+        int span = x1 - x0;
+        if (span <= 0) { return; }
+        Vector256 vc = Vector256.Create((int)cv);
+        Vector256 vd = Vector256.Create(NativeMemory.AsI32(3.0e38f));
+        int span8 = span & ~7;
+        int spanBytes = span * 4;
         for (int y = ys; y < ye; y = y + 1) {
-            int row = y * W;
-            if (cp != 0) { for (int x = x0; x < x1; x = x + 1) { c[row + x] = cv; } }
-            if (dp != 0) { for (int x = x0; x < x1; x = x + 1) { d[row + x] = 3.0e38f; } }
-            if (ip != 0) { for (int x = x0; x < x1; x = x + 1) { id[row + x] = 0; } }
+            long rowOffBytes = ((long)y * (long)W + (long)x0) * 4L;
+            if (cp != 0) {
+                nint p = cp + (nint)rowOffBytes;
+                for (int i = 0; i < span8; i = i + 8) {
+                    Vector256.Store(p + (nint)(i * 4), vc);
+                }
+                for (int i = span8; i < span; i = i + 1) {
+                    NativeMemory.At<uint>(p, (long)i) = cv;
+                }
+            }
+            if (dp != 0) {
+                nint p = dp + (nint)rowOffBytes;
+                for (int i = 0; i < span8; i = i + 8) {
+                    Vector256.Store(p + (nint)(i * 4), vd);
+                }
+                for (int i = span8; i < span; i = i + 1) {
+                    NativeMemory.At<float>(p, (long)i) = 3.0e38f;
+                }
+            }
+            if (ip != 0) {
+                NativeMemory.Fill(ip + (nint)rowOffBytes, 0, (nint)spanBytes);
+            }
         }
     }
 
@@ -814,6 +836,18 @@ public sealed class SoftRaster3D {
         bool fastIds = writeIds && depthTest;
         bool fastOpaqueGouraud = !writeIds && !constColor && !blend && depthTest && depthWrite;
         float px0 = (float)x0 + 0.5f;
+        float azA = az * invArea; float bzA = bz * invArea; float czA = cz * invArea;
+        float dzdx = -(k0 * azA + k1 * bzA + k2 * czA);
+        Vector128 vConstColor = Vector128.Create((int)constPacked);
+        Vector128 vEid = Vector128.Create(eid);
+        Vector128 vDz = Vector128.Create(dzdx);
+        Vector128 vStep0123 = Vector128.Create(0.5f, 1.5f, 2.5f, 3.5f);
+        bool allOpaqueAlpha = (aa == aw && ba == bw && ca == cw);
+        float awA = aw * invArea; float bwA = bw * invArea; float cwA = cw * invArea;
+        float arA = ar * invArea; float brA = br * invArea; float crA = cr * invArea;
+        float agA = ag * invArea; float bgA = bg * invArea; float cgA = cg * invArea;
+        float abA = ab * invArea; float bbA = bb * invArea; float cbA = cb * invArea;
+        float aaA = aa * invArea; float baA = ba * invArea; float caA = ca * invArea;
 
         for (int y = y0; y < y1; y = y + 1) {
             float py = (float)y + 0.5f;
@@ -823,8 +857,6 @@ public sealed class SoftRaster3D {
             float w0 = c0 - k0 * px0;
             float w1 = c1 - k1 * px0;
             float w2 = c2 - k2 * px0;
-            // 本行覆盖区间：逐条边由 w_i(x) = w_i + (x - x0) * dx_i >= 0 解出保守 [xs, xe)（各留 1 像素余量，
-            // 区间内仍逐像素做精确边测试），跳过包围盒里大片不覆盖的像素
             int xs = x0;
             int xe = x1;
             if (narrowRows && (!RowSpan(w0, e0dx, x0, ref xs, ref xe) || !RowSpan(w1, e1dx, x0, ref xs, ref xe)
@@ -832,8 +864,27 @@ public sealed class SoftRaster3D {
                 continue;
             }
             int row = y * W;
+            float zBase = c0 * azA + c1 * bzA + c2 * czA;
+
+            // 确认安全内区间 [inXs, inXe)：由于边函数关于 x 线性，只要两端点都在三角形内，
+            // 中间全部像素严格在内，可彻底省掉 3 次边测试并启用 4 宽 SIMD 深度测试与批量写回。
+            int inXs = xe;
+            int inXe = xe;
+            if (narrowRows && xe - xs >= 8) {
+                int candL = xs + 2;
+                int candR = xe - 2;
+                float fxL = (float)candL + 0.5f;
+                float fxR = (float)(candR - 1) + 0.5f;
+                if (c0 - k0 * fxL >= 0.0f && c1 - k1 * fxL >= 0.0f && c2 - k2 * fxL >= 0.0f
+                    && c0 - k0 * fxR >= 0.0f && c1 - k1 * fxR >= 0.0f && c2 - k2 * fxR >= 0.0f) {
+                    inXs = candL;
+                    inXe = candR;
+                }
+            }
+
             if (fastConst) {
-                for (int x = xs; x < xe; x = x + 1) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int x = xs; x < leftEnd; x = x + 1) {
                     float pxc = (float)x + 0.5f;
                     w0 = c0 - k0 * pxc;
                     if (w0 < 0.0f) { continue; }
@@ -841,7 +892,7 @@ public sealed class SoftRaster3D {
                     if (w1 < 0.0f) { continue; }
                     w2 = c2 - k2 * pxc;
                     if (w2 < 0.0f) { continue; }
-                    float z = (w0 * invArea) * az + (w1 * invArea) * bz + (w2 * invArea) * cz;
+                    float z = zBase + dzdx * pxc;
                     int o = row + x;
                     if (z <= 1.0f && z < depth[o]) {
                         color[o] = constPacked;
@@ -849,8 +900,29 @@ public sealed class SoftRaster3D {
                         written = written + 1L;
                     }
                 }
+                if (inXs < inXe) {
+                    written = written + ExecTriInteriorSimd(colorPtr, depthPtr, row, inXs, inXe,
+                        zBase, dzdx, vDz, vStep0123, vConstColor, constPacked, false);
+                    for (int rx = inXe; rx < xe; rx = rx + 1) {
+                        float pxc = (float)rx + 0.5f;
+                        w0 = c0 - k0 * pxc;
+                        if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc;
+                        if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc;
+                        if (w2 < 0.0f) { continue; }
+                        float z = zBase + dzdx * pxc;
+                        int o = row + rx;
+                        if (z <= 1.0f && z < depth[o]) {
+                            color[o] = constPacked;
+                            depth[o] = z;
+                            written = written + 1L;
+                        }
+                    }
+                }
             } else if (fastIds) {
-                for (int x = xs; x < xe; x = x + 1) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int x = xs; x < leftEnd; x = x + 1) {
                     float pxc = (float)x + 0.5f;
                     w0 = c0 - k0 * pxc;
                     if (w0 < 0.0f) { continue; }
@@ -858,7 +930,7 @@ public sealed class SoftRaster3D {
                     if (w1 < 0.0f) { continue; }
                     w2 = c2 - k2 * pxc;
                     if (w2 < 0.0f) { continue; }
-                    float z = (w0 * invArea) * az + (w1 * invArea) * bz + (w2 * invArea) * cz;
+                    float z = zBase + dzdx * pxc;
                     int o = row + x;
                     if (z <= 1.0f && z < depth[o]) {
                         ids[o] = eid;
@@ -866,8 +938,29 @@ public sealed class SoftRaster3D {
                         written = written + 1L;
                     }
                 }
+                if (inXs < inXe) {
+                    written = written + ExecTriInteriorSimd(idPtr, depthPtr, row, inXs, inXe,
+                        zBase, dzdx, vDz, vStep0123, vEid, (uint)eid, true);
+                    for (int rx = inXe; rx < xe; rx = rx + 1) {
+                        float pxc = (float)rx + 0.5f;
+                        w0 = c0 - k0 * pxc;
+                        if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc;
+                        if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc;
+                        if (w2 < 0.0f) { continue; }
+                        float z = zBase + dzdx * pxc;
+                        int o = row + rx;
+                        if (z <= 1.0f && z < depth[o]) {
+                            ids[o] = eid;
+                            depth[o] = z;
+                            written = written + 1L;
+                        }
+                    }
+                }
             } else if (fastOpaqueGouraud) {
-                for (int x = xs; x < xe; x = x + 1) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int x = xs; x < leftEnd; x = x + 1) {
                     float pxc = (float)x + 0.5f;
                     w0 = c0 - k0 * pxc;
                     if (w0 < 0.0f) { continue; }
@@ -875,22 +968,63 @@ public sealed class SoftRaster3D {
                     if (w1 < 0.0f) { continue; }
                     w2 = c2 - k2 * pxc;
                     if (w2 < 0.0f) { continue; }
-                    float l0 = w0 * invArea;
-                    float l1 = w1 * invArea;
-                    float l2 = w2 * invArea;
-                    float z = l0 * az + l1 * bz + l2 * cz;
+                    float z = zBase + dzdx * pxc;
                     int o = row + x;
                     if (z <= 1.0f && z < depth[o]) {
-                        float iw = l0 * aw + l1 * bw + l2 * cw;
+                        float iw = w0 * awA + w1 * bwA + w2 * cwA;
                         float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
-                        float fa = (l0 * aa + l1 * ba + l2 * ca) * rw;
-                        if (fa > 0.0f) {
-                            float fr = (l0 * ar + l1 * br + l2 * cr) * rw;
-                            float fg = (l0 * ag + l1 * bg + l2 * cg) * rw;
-                            float fb = (l0 * ab + l1 * bb + l2 * cb) * rw;
+                        if (allOpaqueAlpha || (w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f) {
+                            float fr = (w0 * arA + w1 * brA + w2 * crA) * rw;
+                            float fg = (w0 * agA + w1 * bgA + w2 * cgA) * rw;
+                            float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
                             color[o] = PackOpaque(fr, fg, fb);
                             depth[o] = z;
                             written = written + 1L;
+                        }
+                    }
+                }
+                if (inXs < inXe) {
+                    for (int x = inXs; x < inXe; x = x + 1) {
+                        float pxc = (float)x + 0.5f;
+                        float z = zBase + dzdx * pxc;
+                        int o = row + x;
+                        if (z <= 1.0f && z < depth[o]) {
+                            w0 = c0 - k0 * pxc;
+                            w1 = c1 - k1 * pxc;
+                            w2 = c2 - k2 * pxc;
+                            float iw = w0 * awA + w1 * bwA + w2 * cwA;
+                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            if (allOpaqueAlpha || (w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f) {
+                                float fr = (w0 * arA + w1 * brA + w2 * crA) * rw;
+                                float fg = (w0 * agA + w1 * bgA + w2 * cgA) * rw;
+                                float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
+                                color[o] = PackOpaque(fr, fg, fb);
+                                depth[o] = z;
+                                written = written + 1L;
+                            }
+                        }
+                    }
+                    for (int rx = inXe; rx < xe; rx = rx + 1) {
+                        float pxc = (float)rx + 0.5f;
+                        w0 = c0 - k0 * pxc;
+                        if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc;
+                        if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc;
+                        if (w2 < 0.0f) { continue; }
+                        float z = zBase + dzdx * pxc;
+                        int o = row + rx;
+                        if (z <= 1.0f && z < depth[o]) {
+                            float iw = w0 * awA + w1 * bwA + w2 * cwA;
+                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            if (allOpaqueAlpha || (w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f) {
+                                float fr = (w0 * arA + w1 * brA + w2 * crA) * rw;
+                                float fg = (w0 * agA + w1 * bgA + w2 * cgA) * rw;
+                                float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
+                                color[o] = PackOpaque(fr, fg, fb);
+                                depth[o] = z;
+                                written = written + 1L;
+                            }
                         }
                     }
                 }
@@ -932,6 +1066,65 @@ public sealed class SoftRaster3D {
                         }
                     }
                 }
+            }
+        }
+        return written;
+    }
+
+    // 安全内区间 [inXs, inXe) 上的 4 宽 SIMD 深度测试与常量写回（供 fastConst 与 fastIds 共用）。
+    static long ExecTriInteriorSimd(nint dstPtr, nint depthPtr, int row, int inXs, int inXe,
+                                    float zBase, float dzdx, Vector128 vDz, Vector128 vStep0123,
+                                    Vector128 vPayload, uint payloadU32, bool isIds) {
+        long written = 0L;
+        float zL = zBase + dzdx * ((float)inXs + 0.5f);
+        float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
+        int x = inXs;
+        if (zL <= 1.0f && zR <= 1.0f) {
+            Vector128 vZBase = Vector128.Create(zBase);
+            int lim4 = inXe - 3;
+            while (x < lim4) {
+                Vector128 vpx = Vector128.AddFloat(Vector128.Create((float)x), vStep0123);
+                Vector128 vz = Vector128.MultiplyAdd(vDz, vpx, vZBase);
+                long off = (long)(row + x);
+                nint dAddr = depthPtr + (nint)(off * 4L);
+                Vector128 vd = Vector128.Load(dAddr);
+                int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
+                if (zMask == 0x8888) {
+                    Vector128.Store(dAddr, vz);
+                    Vector128.Store(dstPtr + (nint)(off * 4L), vPayload);
+                    written = written + 4L;
+                } else if (zMask != 0) {
+                    if ((zMask & 0x0008) != 0) {
+                        NativeMemory.At<uint>(dstPtr, off) = payloadU32;
+                        NativeMemory.At<float>(depthPtr, off) = zBase + dzdx * ((float)x + 0.5f);
+                        written = written + 1L;
+                    }
+                    if ((zMask & 0x0080) != 0) {
+                        NativeMemory.At<uint>(dstPtr, off + 1L) = payloadU32;
+                        NativeMemory.At<float>(depthPtr, off + 1L) = zBase + dzdx * ((float)(x + 1) + 0.5f);
+                        written = written + 1L;
+                    }
+                    if ((zMask & 0x0800) != 0) {
+                        NativeMemory.At<uint>(dstPtr, off + 2L) = payloadU32;
+                        NativeMemory.At<float>(depthPtr, off + 2L) = zBase + dzdx * ((float)(x + 2) + 0.5f);
+                        written = written + 1L;
+                    }
+                    if ((zMask & 0x8000) != 0) {
+                        NativeMemory.At<uint>(dstPtr, off + 3L) = payloadU32;
+                        NativeMemory.At<float>(depthPtr, off + 3L) = zBase + dzdx * ((float)(x + 3) + 0.5f);
+                        written = written + 1L;
+                    }
+                }
+                x = x + 4;
+            }
+        }
+        for (; x < inXe; x = x + 1) {
+            float z = zBase + dzdx * ((float)x + 0.5f);
+            long off = (long)(row + x);
+            if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                NativeMemory.At<uint>(dstPtr, off) = payloadU32;
+                NativeMemory.At<float>(depthPtr, off) = z;
+                written = written + 1L;
             }
         }
         return written;

@@ -44,12 +44,12 @@ internal static class VectorRaster {
     private static int[] sOrder;
     private static int[] sSortTmp;
     private static int[] sActive;
-    private static long[] sActQ;
+    private static long[] sActX;
     private static long[] sActR;
-    private static long[] sActSq;
+    private static long[] sActStepX;
     private static long[] sActSr;
     private static long[] sActDy;
-    private static int[] sActSign;
+    private static int[] sActRemDir;
     private static long[] sXs;
     private static int[] sDs;
     private static int[] sPart;
@@ -68,12 +68,12 @@ internal static class VectorRaster {
         sOrder = new int[cap];
         sSortTmp = new int[cap];
         sActive = new int[cap];
-        sActQ = new long[cap];
+        sActX = new long[cap];
         sActR = new long[cap];
-        sActSq = new long[cap];
+        sActStepX = new long[cap];
         sActSr = new long[cap];
         sActDy = new long[cap];
-        sActSign = new int[cap];
+        sActRemDir = new int[cap];
         sXs = new long[cap];
         sDs = new int[cap];
     }
@@ -173,12 +173,12 @@ internal static class VectorRaster {
         int[] part = sPart;
         int[] full = sFull;
         int[] active = sActive;
-        long[] actQ = sActQ;
+        long[] actX = sActX;
         long[] actR = sActR;
-        long[] actSq = sActSq;
+        long[] actStepX = sActStepX;
         long[] actSr = sActSr;
         long[] actDy = sActDy;
-        int[] actSign = sActSign;
+        int[] actRemDir = sActRemDir;
         int activeN = 0;
         long[] xs = sXs;
         int[] ds = sDs;
@@ -189,26 +189,32 @@ internal static class VectorRaster {
         byte[] cov = mask.Cov;
 
         for (int row = by0; row < by1; row = row + 1) {
-            bool any = false;
+            int rowMin = w;
+            int rowMax = -1;
             long rowBase = (long)row * 256L + 8L;
             for (int sub = 0; sub < VectorRaster.Sub; sub = sub + 1) {
                 long ys = rowBase + (long)(sub << 4);
-                // 淘汰已结束的边并对其余活边做精确 Bresenham 步进（与 (ys-ey0)*dx/dy 严格逐位一致，免逐子行 64 位除法）。
+                // 淘汰已结束的边并做精确 Bresenham 步进；未淘汰时原地仅更新 actX/actR，免 5 组冗余写。
                 int k = 0;
                 for (int a = 0; a < activeN; a = a + 1) {
                     int ei = active[a];
                     if (ey1[ei] <= ys) { continue; }
                     long dy = actDy[a];
-                    long q = actQ[a] + actSq[a];
+                    long x = actX[a] + actStepX[a];
                     long r = actR[a] + actSr[a];
-                    if (r >= dy) { q = q + 1L; r = r - dy; }
-                    active[k] = ei;
-                    actQ[k] = q;
+                    if (r >= dy) {
+                        x = x + (long)actRemDir[a];
+                        r = r - dy;
+                    }
+                    if (k != a) {
+                        active[k] = ei;
+                        actStepX[k] = actStepX[a];
+                        actSr[k] = actSr[a];
+                        actDy[k] = dy;
+                        actRemDir[k] = actRemDir[a];
+                    }
+                    actX[k] = x;
                     actR[k] = r;
-                    actSq[k] = actSq[a];
-                    actSr[k] = actSr[a];
-                    actDy[k] = dy;
-                    actSign[k] = actSign[a];
                     k = k + 1;
                 }
                 activeN = k;
@@ -223,22 +229,51 @@ internal static class VectorRaster {
                     long adx = dx < 0L ? -dx : dx;
                     long num = (ys - ey0[ei]) * adx;
                     long stepNum = adx << 4;
+                    long initQ = num / dy;
+                    long stepQ = stepNum / dy;
                     active[activeN] = ei;
-                    actQ[activeN] = num / dy;
+                    actX[activeN] = sgn > 0 ? (ex0[ei] + initQ) : (ex0[ei] - initQ);
                     actR[activeN] = num % dy;
-                    actSq[activeN] = stepNum / dy;
+                    actStepX[activeN] = sgn > 0 ? stepQ : -stepQ;
                     actSr[activeN] = stepNum % dy;
                     actDy[activeN] = dy;
-                    actSign[activeN] = sgn;
+                    actRemDir[activeN] = sgn;
                     activeN = activeN + 1;
                 }
                 if (activeN == 0) { continue; }
-                // 交点（按 x 插入排序）。
+                // 凸多边形 / 简单双边快路径（绝大多数圆角/椭圆/矩形/三角形子扫描线）：免排序与绕数数组。
+                if (activeN == 2) {
+                    int d0 = edir[active[0]];
+                    int d1 = edir[active[1]];
+                    if (d0 + d1 == 0) {
+                        long xa = actX[0];
+                        long xb = actX[1];
+                        if (xa > xb) { long t = xa; xa = xb; xb = t; }
+                        if (xa < clipL) { xa = clipL; }
+                        if (xb > clipR) { xb = clipR; }
+                        if (xb > xa) {
+                            xa = xa - clipL; xb = xb - clipL;
+                            int ia = (int)(xa >> 8); int fa = (int)(xa & 255L);
+                            int ib = (int)(xb >> 8); int fb = (int)(xb & 255L);
+                            if (ia == ib) {
+                                part[ia] = part[ia] + (fb - fa);
+                            } else {
+                                part[ia] = part[ia] + (256 - fa);
+                                full[ia + 1] = full[ia + 1] + 256;
+                                full[ib] = full[ib] - 256;
+                                part[ib] = part[ib] + fb;
+                            }
+                            if (ia < rowMin) { rowMin = ia; }
+                            if (ib > rowMax) { rowMax = ib; }
+                        }
+                        continue;
+                    }
+                }
+                // 通用交点（按 x 插入排序）。
                 int nx = 0;
                 for (int a = 0; a < activeN; a = a + 1) {
-                    int ei = active[a];
-                    long x = actSign[a] > 0 ? (ex0[ei] + actQ[a]) : (ex0[ei] - actQ[a]);
-                    int d = edir[ei];
+                    long x = actX[a];
+                    int d = edir[active[a]];
                     int p = nx;
                     while (p > 0 && xs[p - 1] > x) { xs[p] = xs[p - 1]; ds[p] = ds[p - 1]; p = p - 1; }
                     xs[p] = x; ds[p] = d;
@@ -264,16 +299,17 @@ internal static class VectorRaster {
                         full[ib] = full[ib] - 256;
                         part[ib] = part[ib] + fb;
                     }
-                    any = true;
+                    if (ia < rowMin) { rowMin = ia; }
+                    if (ib > rowMax) { rowMax = ib; }
                 }
             }
-            if (!any) { continue; }
+            if (rowMax < 0) { continue; }
+            int endX = rowMax < w ? rowMax : (w - 1);
             int run = 0;
             int rowOff = (row - by0) * w;
-            for (int x = 0; x < w; x = x + 1) {
+            for (int x = rowMin; x <= endX; x = x + 1) {
                 run = run + full[x];
                 int total = run + part[x];
-                // total ∈ [0, 16·256]；换算到 0..255 并四舍五入。
                 int v = (total * 255 + 2048) >> 12;
                 if (v > 255) { v = 255; }
                 if (v < 0) { v = 0; }
@@ -281,7 +317,8 @@ internal static class VectorRaster {
                 part[x] = 0;
                 full[x] = 0;
             }
-            part[w] = 0; full[w] = 0; part[w + 1] = 0; full[w + 1] = 0;
+            part[endX + 1] = 0; full[endX + 1] = 0;
+            if (rowMax >= w) { part[w] = 0; full[w] = 0; part[w + 1] = 0; full[w + 1] = 0; }
         }
         return mask;
     }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using Gui.Engine;
 using Gui.Engine.Core;
 using Gui.Engine.Font;
@@ -165,6 +166,11 @@ public static class GuiRuntime {
     private static int[] polyPtsScratch = null;
     private static int[] polyCountsScratch = null;
     private static float[] quadBatchScratch = null;
+    private static GuiCommandStream inlineStream = null;
+    private static GuiRenderThread renderThread = null;
+    private static long streamOwnerTid = 0L;
+    private static bool streamEnabled = false;
+    private static int streamHasPending = 0;
 
     private static int[] EnsurePolyPtsScratchLocked(int needed) {
         if (GuiRuntime.polyPtsScratch == null || GuiRuntime.polyPtsScratch.Length < needed) {
@@ -200,12 +206,88 @@ public static class GuiRuntime {
         Atomic.Store(ref GuiRuntime.stateLock, 0, MemoryOrder.Release);
     }
 
+    private static GuiCommandStream ActiveRecordStream() {
+        GuiRenderThread rt = GuiRuntime.renderThread;
+        if (rt != null && rt.IsRunning) {
+            return rt.RecordingStream;
+        }
+        if (GuiRuntime.inlineStream == null) {
+            GuiRuntime.inlineStream = new GuiCommandStream();
+        }
+        return GuiRuntime.inlineStream;
+    }
+
+    private static bool CanRecordStreamFast() {
+        return GuiRuntime.streamEnabled && Thread.CurrentId() == GuiRuntime.streamOwnerTid;
+    }
+
+    // 刷新当前线程录制的命令缓冲：独立渲染线程开启时异步投递，否则单次持锁就地回放。
+    public static void FlushCommandStream() {
+        GuiRenderThread rt = GuiRuntime.renderThread;
+        if (rt != null && rt.IsRunning && Thread.CurrentId() == GuiRuntime.streamOwnerTid) {
+            GuiRuntime.streamHasPending = 0;
+            rt.SubmitDrainAsync();
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked();
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // 开启/关闭独立渲染线程（事件/UI 线程与 GPU 渲染/上屏线程解耦；WASM 等单线程目标返回 false）。
+    public static bool SetRenderThreadEnabled(bool enabled) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            if (enabled) {
+                if (GuiRuntime.renderThread == null) {
+                    GuiRuntime.renderThread = new GuiRenderThread();
+                }
+                GuiRuntime.streamOwnerTid = Thread.CurrentId();
+                GuiRuntime.streamEnabled = true;
+                return GuiRuntime.renderThread.Start(h);
+            }
+            if (GuiRuntime.renderThread != null && GuiRuntime.renderThread.IsRunning) {
+                GuiRuntime.renderThread.Stop();
+            }
+            return true;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static bool IsRenderThreadActive() {
+        return GuiRuntime.renderThread != null && GuiRuntime.renderThread.IsRunning;
+    }
+
+    public static void SyncRenderThread() {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked();
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
     private static GuiHost EnsureHostLocked() {
         GuiHost h = GuiRuntime.host;
         if (h != null && !h.IsDisposed) {
+            GuiRenderThread rt = GuiRuntime.renderThread;
+            if (rt != null && rt.IsRunning) {
+                GuiRuntime.streamHasPending = 0;
+                rt.SyncForMainThread();
+            } else if (GuiRuntime.streamHasPending != 0 && GuiRuntime.inlineStream != null && GuiRuntime.inlineStream.Count > 0) {
+                GuiRuntime.streamHasPending = 0;
+                GuiRuntime.inlineStream.Execute(h);
+            }
             return h;
         }
         GuiRuntime.host = new GuiHost(false);
+        GuiRuntime.streamOwnerTid = Thread.CurrentId();
+        GuiRuntime.streamEnabled = true;
         GuiRuntime.gpuCleanupHookBound = false;
         GuiRuntime.defaultFontId = 0;
         GuiRuntime.defaultFontTried = false;
@@ -583,6 +665,15 @@ public static class GuiRuntime {
     }
 
     public static void PushClip(int surfaceId, int x, int y, int w, int h) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush5(GuiCommandStream.OpPushClip, surfaceId, x, y, w, h)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush5(GuiCommandStream.OpPushClip, surfaceId, x, y, w, h);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -597,6 +688,15 @@ public static class GuiRuntime {
     }
 
     public static void PopClip(int surfaceId) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush2(GuiCommandStream.OpPopClip, surfaceId, 0)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush2(GuiCommandStream.OpPopClip, surfaceId, 0);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -778,6 +878,15 @@ public static class GuiRuntime {
     // ---- 2D Drawing Primitives ----
 
     public static void Clear(int surfaceId, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush2(GuiCommandStream.OpClear, surfaceId, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush2(GuiCommandStream.OpClear, surfaceId, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiRuntime.EnsureHostLocked().Clear(surfaceId, (uint)color);
@@ -787,6 +896,15 @@ public static class GuiRuntime {
     }
 
     public static void ClearRect(int surfaceId, int x, int y, int w, int h, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush6(GuiCommandStream.OpClearRect, surfaceId, x, y, w, h, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush6(GuiCommandStream.OpClearRect, surfaceId, x, y, w, h, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -798,6 +916,15 @@ public static class GuiRuntime {
     }
 
     public static void FillRect(int surfaceId, int x, int y, int w, int h, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush6(GuiCommandStream.OpFillRect, surfaceId, x, y, w, h, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush6(GuiCommandStream.OpFillRect, surfaceId, x, y, w, h, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiRuntime.EnsureHostLocked().FillRect(surfaceId, x, y, w, h, (uint)color);
@@ -865,6 +992,15 @@ public static class GuiRuntime {
     }
 
     public static void DrawRect(int surfaceId, int x, int y, int w, int h, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, 0, 15, color, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, 0, 15, color, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -876,6 +1012,15 @@ public static class GuiRuntime {
     }
 
     public static void FillRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush8(GuiCommandStream.OpFillRound, surfaceId, x, y, w, h, radius, 15, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush8(GuiCommandStream.OpFillRound, surfaceId, x, y, w, h, radius, 15, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -887,6 +1032,15 @@ public static class GuiRuntime {
     }
 
     public static void FillRoundedRectMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush8(GuiCommandStream.OpFillRound, surfaceId, x, y, w, h, radius, mask, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush8(GuiCommandStream.OpFillRound, surfaceId, x, y, w, h, radius, mask, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -907,6 +1061,15 @@ public static class GuiRuntime {
     }
 
     public static void DrawRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, radius, 15, color, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, radius, 15, color, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -918,6 +1081,15 @@ public static class GuiRuntime {
     }
 
     public static void DrawRoundedRectMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, radius, mask, color, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, radius, mask, color, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -929,6 +1101,15 @@ public static class GuiRuntime {
     }
 
     public static void SurfaceRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int fill, int border, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush10(GuiCommandStream.OpSurfaceRound, surfaceId, x, y, w, h, radius, 15, fill, border, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush10(GuiCommandStream.OpSurfaceRound, surfaceId, x, y, w, h, radius, 15, fill, border, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -940,6 +1121,15 @@ public static class GuiRuntime {
     }
 
     public static void SurfaceRoundedRectMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int fill, int border, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush10(GuiCommandStream.OpSurfaceRound, surfaceId, x, y, w, h, radius, mask, fill, border, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush10(GuiCommandStream.OpSurfaceRound, surfaceId, x, y, w, h, radius, mask, fill, border, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -951,6 +1141,15 @@ public static class GuiRuntime {
     }
 
     public static void ShadowRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int blur, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush8(GuiCommandStream.OpShadowRound, surfaceId, x, y, w, h, radius, blur, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush8(GuiCommandStream.OpShadowRound, surfaceId, x, y, w, h, radius, blur, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
@@ -2141,6 +2340,9 @@ public static class GuiRuntime {
     }
 
     public static int StatRead(int idx, int kind) {
+        if (GuiRuntime.streamHasPending != 0) {
+            GuiRuntime.FlushCommandStream();
+        }
         return CpuGuiBackend.ReadStat(idx, kind);
     }
 
@@ -2148,6 +2350,11 @@ public static class GuiRuntime {
 
     public static int PresentWindow(int surfaceId, nint nativeWindow) {
         if (nativeWindow == (nint)0) { return 0; }
+        GuiRenderThread rt = GuiRuntime.renderThread;
+        if (rt != null && rt.IsRunning && Thread.CurrentId() == GuiRuntime.streamOwnerTid) {
+            GuiRuntime.streamHasPending = 0;
+            return rt.SubmitPresentAsync(surfaceId, nativeWindow);
+        }
         GuiRuntime.AcquireLock();
         try {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();

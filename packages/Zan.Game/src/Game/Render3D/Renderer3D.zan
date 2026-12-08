@@ -490,7 +490,8 @@ public class Renderer3D {
         // GPU 光照时计划里的 CPU 着色结果（Tint）无人读取：下一帧 Build 起跳过逐项 Lighting.Shade
         plan.CpuShading = this.UseCpuLighting;
         int n = plan.Count();
-        List<RenderItem> items = plan.OrderedItems();
+        List<RenderItem> pool = plan.PoolItems();
+        int[] ord = plan.OrderedIndices();
         if (n <= 0) {
             if (this.Skybox != null) {
                 int skyOk = canvas.DrawSkybox3D(plan.Camera, this.Skybox);
@@ -512,20 +513,11 @@ public class Renderer3D {
             spotLightCount = this.ApplySpotLights(canvas, plan, pointLightCount);
         }
 
-        // 检查本帧是否需要高级多 Pass（阴影 / 蒙皮 / 透明层 / 点光源 / 聚光灯 / 半球 IBL / 距离雾 / 高度雾 / PBR 高光、自发光或法线贴图）
+        // O(1) 检查本帧是否需要高级多 Pass（Build 期间已汇总标志，免 2 万项全量扫描）。
         bool needMultiPass = this.EnableShadows || this.EnableFog || this.EnableHeightFog
             || this.EnableHemisphereAmbient || this.EnableClipPlane
-            || pointLightCount > 0 || spotLightCount > 0;
-        if (!needMultiPass) {
-            for (int i = 0; i < n; i = i + 1) {
-                RenderItem it = items[i];
-                if (it == null) { continue; }
-                if (it.IsSkinned || it.Layer == 1 || it.NeedsMultiPass) {
-                    needMultiPass = true;
-                    break;
-                }
-            }
-        }
+            || pointLightCount > 0 || spotLightCount > 0
+            || plan.HasAnyMultiPassOrSpecial();
 
         Mat4 vp = plan.Camera.ViewProjectionInto(this.frameVp);
         if (!needMultiPass) {
@@ -535,15 +527,15 @@ public class Renderer3D {
             int batchDrawn = 0;
             int i = 0;
             while (i < n) {
-                RenderItem it = items[i];
+                RenderItem it = pool[ord[i]];
                 if (it == null || it.MeshKey <= 0) { i = i + 1; continue; }
                 int j = i + 1;
                 while (j < n) {
-                    RenderItem nxt = items[j];
+                    RenderItem nxt = pool[ord[j]];
                     if (nxt == null || nxt.MeshKey != it.MeshKey || nxt.TexGroup != it.TexGroup) { break; }
                     j = j + 1;
                 }
-                if (this.SubmitLitRun(canvas, vp, items, i, j, it.MeshKey, it.TextureKey, cap) > 0) {
+                if (this.SubmitLitRun(canvas, vp, pool, ord, i, j, it.MeshKey, it.TextureKey, cap) > 0) {
                     batchDrawn = batchDrawn + 1;
                 }
                 i = j;
@@ -580,7 +572,7 @@ public class Renderer3D {
                 RenderItem lastShadowWind = null;
                 int si = 0;
                 while (si < n) {
-                    RenderItem it = items[si];
+                    RenderItem it = pool[ord[si]];
                     if (it == null || it.MeshKey <= 0 || !it.CastShadow || it.Layer == 1) {
                         si = si + 1;
                         continue;
@@ -599,12 +591,11 @@ public class Renderer3D {
                     int sj = si + 1;
                     Material shadowPrevMat = it.Material;
                     while (sj < n) {
-                        RenderItem nxt = items[sj];
+                        RenderItem nxt = pool[ord[sj]];
                         if (nxt == null || nxt.MeshKey <= 0 || !nxt.CastShadow || nxt.Layer == 1) {
                             break;
                         }
                         if (nxt.IsSkinned || nxt.MeshKey != it.MeshKey) { break; }
-                        // 与上一项同材质对象 → 必与段首风摆一致（上一项已比过），免逐项比字段
                         if (nxt.Material != shadowPrevMat) {
                             if (!SameWindSway(it, nxt)) { break; }
                             shadowPrevMat = nxt.Material;
@@ -612,7 +603,7 @@ public class Renderer3D {
                         sj = sj + 1;
                     }
                     if (sj - si >= 2) {
-                        this.SubmitShadowRun(canvas, items, si, sj, it.MeshKey, batchCap);
+                        this.SubmitShadowRun(canvas, pool, ord, si, sj, it.MeshKey, batchCap);
                     } else {
                         canvas.ShadowDraw(it.MeshKey, it.Model);
                     }
@@ -635,12 +626,11 @@ public class Renderer3D {
 
         int drawn = 0;
         RenderItem lastMat = null;
-        // Pass 2：不透明层（Layer == 0，同网格同贴图同材质连续静态段自动合批真光照实例化；
-        // 其余静态与蒙皮走持久上下文零冗余材质直通绘制）
+        // Pass 2：不透明层（Layer == 0，同网格同贴图同着色状态连续静态段自动合批真光照实例化）
         canvas.SetBlend3D(false, true);
         int oi = 0;
         while (oi < n) {
-            RenderItem it = items[oi];
+            RenderItem it = pool[ord[oi]];
             if (it == null || it.MeshKey <= 0 || it.Layer != 0) {
                 oi = oi + 1;
                 continue;
@@ -651,13 +641,12 @@ public class Renderer3D {
                 int oj = oi + 1;
                 Material runPrevMat = it.Material;
                 while (oj < n) {
-                    RenderItem nxt = items[oj];
+                    RenderItem nxt = pool[ord[oj]];
                     if (nxt == null || nxt.MeshKey <= 0 || nxt.Layer != 0 || nxt.IsSkinned) {
                         break;
                     }
                     if (shadowActive && !nxt.ReceiveShadow) { break; }
                     if (nxt.MeshKey != it.MeshKey || nxt.TexGroup != it.TexGroup) { break; }
-                    // 与上一项同材质对象 → 上一项已证明与段首着色一致，免逐项 ~60 字段比较
                     if (nxt.Material != runPrevMat) {
                         if (!SameMaterial(it, nxt)) { break; }
                         runPrevMat = nxt.Material;
@@ -665,7 +654,7 @@ public class Renderer3D {
                     oj = oj + 1;
                 }
                 if (oj - oi >= 2) {
-                    int runOk = this.SubmitLitRun(canvas, vp, items, oi, oj, it.MeshKey, it.TextureKey, batchCap);
+                    int runOk = this.SubmitLitRun(canvas, vp, pool, ord, oi, oj, it.MeshKey, it.TextureKey, batchCap);
                     drawn = drawn + runOk;
                     oi = oj;
                     continue;
@@ -685,30 +674,32 @@ public class Renderer3D {
             oi = oi + 1;
         }
 
-        // Pass 3：透明与加法辉光层（Layer == 1，RenderPlan 已按视深从远到近排序；支持标准 Alpha 与 Additive 混合且禁写深度）
-        bool hasTransparent = false;
-        for (int i = 0; i < n; i = i + 1) {
-            RenderItem it = items[i];
-            if (it != null && it.MeshKey > 0 && it.Layer == 1) {
-                hasTransparent = true;
-                canvas.SetBlendMode3D(it.Material.AdditiveBlend ? 2 : 1, false);
-                ApplyMaterial(canvas, it, lastMat);
-                lastMat = it;
-                RenderTransform.MulInto(this.scratch, vp, it.Model);
-                int tint = this.UseCpuLighting ? it.Tint : it.Albedo;
-                Mat4 modelMat = (!shadowActive || it.ReceiveShadow) ? it.Model : null;
-                int ok;
-                if (it.IsSkinned) {
-                    if (it.Skeleton != null) { canvas.SetBones3D(it.Skeleton); }
-                    ok = canvas.DrawMesh3DSkinned(it.MeshKey, this.scratch, modelMat, tint, it.TextureKey);
-                } else {
-                    ok = canvas.DrawMesh3DEx(it.MeshKey, this.scratch, modelMat, tint, it.TextureKey);
+        // Pass 3：透明与加法辉光层（仅当本帧存在透明项时执行，无透明物体时零扫描开销）
+        if (plan.HasTransparentItems()) {
+            bool hasTransparent = false;
+            for (int i = 0; i < n; i = i + 1) {
+                RenderItem it = pool[ord[i]];
+                if (it != null && it.MeshKey > 0 && it.Layer == 1) {
+                    hasTransparent = true;
+                    canvas.SetBlendMode3D(it.Material.AdditiveBlend ? 2 : 1, false);
+                    ApplyMaterial(canvas, it, lastMat);
+                    lastMat = it;
+                    RenderTransform.MulInto(this.scratch, vp, it.Model);
+                    int tint = this.UseCpuLighting ? it.Tint : it.Albedo;
+                    Mat4 modelMat = (!shadowActive || it.ReceiveShadow) ? it.Model : null;
+                    int ok;
+                    if (it.IsSkinned) {
+                        if (it.Skeleton != null) { canvas.SetBones3D(it.Skeleton); }
+                        ok = canvas.DrawMesh3DSkinned(it.MeshKey, this.scratch, modelMat, tint, it.TextureKey);
+                    } else {
+                        ok = canvas.DrawMesh3DEx(it.MeshKey, this.scratch, modelMat, tint, it.TextureKey);
+                    }
+                    if (ok == 1) { drawn = drawn + 1; }
                 }
-                if (ok == 1) { drawn = drawn + 1; }
             }
-        }
-        if (hasTransparent) {
-            canvas.SetBlend3D(false, true);
+            if (hasTransparent) {
+                canvas.SetBlend3D(false, true);
+            }
         }
         canvas.EndFrame3D();
         if (shadowActive) { canvas.ShadowClear(); }
@@ -757,8 +748,8 @@ public class Renderer3D {
         return drawn > 0 ? 1 : 0;
     }
 
-    // 连续同网格阴影段直通填充：免逐实例 GetOrAddTexture / meshIds / tint 展开。
-    private void SubmitShadowRun(Canvas canvas, List<RenderItem> items, int start, int end, int meshKey, int batchCap) {
+    // 连续同网格阴影段直通填充：单线程紧循环免线程池唤醒与 ARC 跨核竞争。
+    private void SubmitShadowRun(Canvas canvas, List<RenderItem> pool, int[] ord, int start, int end, int meshKey, int batchCap) {
         nint buf = this.batch.RawBuffer();
         int cap = batchCap < GameGpuState.InstanceCap ? batchCap : GameGpuState.InstanceCap;
         if (cap <= 0 || buf == (nint)0) { return; }
@@ -767,7 +758,7 @@ public class Renderer3D {
             int chunk = end - pos;
             if (chunk > cap) { chunk = cap; }
             for (int i = 0; i < chunk; i = i + 1) {
-                float[] m = items[pos + i].Model.m;
+                float[] m = pool[ord[pos + i]].Model.m;
                 nint p = buf + (nint)(i * 80);
                 Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
                 Vector128.Store(p + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
@@ -779,9 +770,8 @@ public class Renderer3D {
         }
     }
 
-    // 连续同网格/同贴图/同材质不透明段直通填充：在 BeginFrame3D 会话内直接 DrawMesh3DBatchLit，
-    // 免去逐实例 GetOrAddTexture、数组记录与重复 DrawMesh3DBatchBegin/End。
-    private int SubmitLitRun(Canvas canvas, Mat4 vp, List<RenderItem> items, int start, int end,
+    // 连续同网格/同贴图/同着色状态不透明段直通填充。
+    private int SubmitLitRun(Canvas canvas, Mat4 vp, List<RenderItem> pool, int[] ord, int start, int end,
                              int meshKey, string textureKey, int batchCap) {
         nint buf = this.batch.RawBuffer();
         int cap = batchCap < GameGpuState.InstanceCap ? batchCap : GameGpuState.InstanceCap;
@@ -793,7 +783,7 @@ public class Renderer3D {
             int chunk = end - pos;
             if (chunk > cap) { chunk = cap; }
             for (int i = 0; i < chunk; i = i + 1) {
-                RenderItem cur = items[pos + i];
+                RenderItem cur = pool[ord[pos + i]];
                 float[] m = cur.Model.m;
                 nint p = buf + (nint)(i * 80);
                 Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
