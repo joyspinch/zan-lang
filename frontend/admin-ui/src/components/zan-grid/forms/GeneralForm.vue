@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useEventListener } from '@vueuse/core';
 import { NAlert, NButton, NEmpty, NResult, NSpace, NSpin } from 'naive-ui';
 import { ZanNaiveFormRenderer, type ZanFormData, type ZanFormSchema, type ZanFormSubmitResult } from 'zan-admin-form/naive';
 import 'zan-admin-form/style';
@@ -609,6 +610,20 @@ onMounted(() => {
   loadFormConfig();
 });
 
+const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+const saveShortcutLabel = isMac ? '⌘S' : 'Ctrl+S';
+
+useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
+  if (!props.showActions || loading.value || submitting.value || !hasFormItems.value) return;
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
+    const key = ev.key.toLowerCase();
+    if (key === 's' || ev.key === 'Enter') {
+      ev.preventDefault();
+      void handleSubmit();
+    }
+  }
+});
+
 onBeforeUnmount(() => {
   isUnmounted = true;
   if (previewTimer) {
@@ -671,7 +686,8 @@ onBeforeUnmount(() => {
           <template #icon>
             <SvgIcon icon="material-symbols:save" />
           </template>
-          {{ submitText }}
+          <span>{{ submitText }}</span>
+          <span class="ml-6px text-11px opacity-70 font-mono lt-sm:hidden">{{ saveShortcutLabel }}</span>
         </NButton>
         <NButton :disabled="submitting || !hasFormItems" @click="handleReset">
           {{ resetText }}

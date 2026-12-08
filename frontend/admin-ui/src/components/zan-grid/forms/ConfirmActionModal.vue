@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref } from 'vue';
+import { useEventListener } from '@vueuse/core';
 import { NAlert, NButton, NCard, NInput, NSpace } from 'naive-ui';
+import type { InputInst } from 'naive-ui';
 import { postDataAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
@@ -38,13 +40,15 @@ const props = withDefaults(defineProps<Props>(), {
 const shellStore = useShellStore();
 const submitting = ref(false);
 const answer = ref('');
+const mathInputRef = ref<InputInst | null>(null);
 const mathQuestion = ref({ num1: 1, num2: 1, correctAnswer: 2 });
 
 const normalizedAction = computed(() => String(props.data?.Action || props.store || '').trim().toLowerCase());
 const requireDangerGuard = computed(() => {
   if (typeof props.data?.dangerGuard === 'boolean') return props.data.dangerGuard;
-  return normalizedAction.value === 'delete';
+  return normalizedAction.value === 'delete' && props.chooseRow.length >= 2;
 });
+const isDestructive = computed(() => normalizedAction.value === 'delete' || requireDangerGuard.value);
 const needRow = computed(() => {
   if (typeof props.data?.needRow === 'boolean') return props.data.needRow;
   if (typeof props.data?.NeedRow === 'boolean') return props.data.NeedRow;
@@ -54,8 +58,10 @@ const confirmText = computed(
   () =>
     String(props.data?.confirmText || props.data?.confirm || '').trim() ||
     (requireDangerGuard.value
-      ? '该操作具有高风险且可能不可恢复，请确认所选数据后再执行。'
-      : `确认对所选 ${props.chooseRow.length || 1} 条数据执行「${props.title}」吗？`)
+      ? `批量操作共影响 ${props.chooseRow.length} 条数据且不可恢复，请校验后执行。`
+      : isDestructive.value
+        ? `确认删除所选 ${props.chooseRow.length || 1} 条数据吗？删除后可能无法恢复。`
+        : `确认对所选 ${props.chooseRow.length || 1} 条数据执行「${props.title}」吗？`)
 );
 
 const isAnswerCorrect = computed(() => {
@@ -178,9 +184,23 @@ async function handleConfirm() {
   }
 }
 
+useEventListener(window, 'keydown', (ev: KeyboardEvent) => {
+  if (submitting.value) return;
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    props.onClose?.();
+  } else if (ev.key === 'Enter' && canConfirm.value) {
+    ev.preventDefault();
+    void handleConfirm();
+  }
+});
+
 onMounted(() => {
   if (requireDangerGuard.value) {
     generateMathQuestion();
+    nextTick(() => {
+      mathInputRef.value?.focus();
+    });
   }
 });
 </script>
@@ -188,7 +208,7 @@ onMounted(() => {
 <template>
   <div class="confirm-action-container">
     <div class="confirm-content">
-      <NAlert :type="requireDangerGuard ? 'error' : 'warning'" :show-icon="true" class="mb-12px">
+      <NAlert :type="isDestructive ? 'error' : 'warning'" :show-icon="true" class="mb-12px">
         {{ confirmText }}
       </NAlert>
 
@@ -202,13 +222,14 @@ onMounted(() => {
 
       <NCard v-if="requireDangerGuard" size="small" class="mt-12px">
         <div class="math-guard">
-          <div class="text-13px text-#666 mb-8px">高危操作二次确认，请计算结果：</div>
-          <div class="flex items-center gap-8px text-16px font-600">
+          <div class="text-13px opacity-75 mb-8px">高危批量操作二次确认，请计算结果：</div>
+          <div class="flex items-center gap-8px text-16px font-600 tabular-nums">
             <span>{{ mathQuestion.num1 }}</span>
             <span>+</span>
             <span>{{ mathQuestion.num2 }}</span>
             <span>=</span>
             <NInput
+              ref="mathInputRef"
               v-model:value="answer"
               placeholder="?"
               :disabled="submitting"
@@ -217,7 +238,7 @@ onMounted(() => {
               @keyup.enter="handleConfirm"
             />
           </div>
-          <div v-if="answer && !isAnswerCorrect" class="text-12px text-#d03050 mt-6px">
+          <div v-if="answer && !isAnswerCorrect" class="text-12px text-#dc2626 mt-6px">
             答案错误，请重新计算
           </div>
         </div>
@@ -227,13 +248,13 @@ onMounted(() => {
     <div class="confirm-actions">
       <NSpace>
         <NButton
-          :type="requireDangerGuard ? 'error' : 'primary'"
+          :type="isDestructive ? 'error' : 'primary'"
           :loading="submitting"
           :disabled="!canConfirm"
           @click="handleConfirm"
         >
           <template #icon>
-            <SvgIcon :icon="requireDangerGuard ? 'material-symbols:delete' : 'material-symbols:check'" />
+            <SvgIcon :icon="isDestructive ? 'material-symbols:delete' : 'material-symbols:check'" />
           </template>
           确认执行
         </NButton>

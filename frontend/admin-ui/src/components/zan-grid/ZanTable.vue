@@ -938,6 +938,14 @@ const visibleColumnValues = computed({
   }
 });
 
+let loadingDelayTimer: ReturnType<typeof setTimeout> | null = null;
+const clearLoadingDelayTimer = () => {
+  if (loadingDelayTimer !== null) {
+    clearTimeout(loadingDelayTimer);
+    loadingDelayTimer = null;
+  }
+};
+
 const getData = async () => {
   const apiObj = activeApiObj.value || props.apiObj;
   if (!apiObj || isUnmounted) return;
@@ -946,7 +954,12 @@ const getData = async () => {
   const controller = new AbortController();
   dataAbortController = controller;
   const seq = ++dataRequestSeq;
-  loading.value = true;
+  clearLoadingDelayTimer();
+  loadingDelayTimer = setTimeout(() => {
+    if (!isUnmounted && seq === dataRequestSeq) {
+      loading.value = true;
+    }
+  }, 120);
 
   try {
     const requestData: Record<string, any> = {
@@ -990,6 +1003,7 @@ const getData = async () => {
     console.error('获取数据失败:', error);
   } finally {
     if (seq === dataRequestSeq) {
+      clearLoadingDelayTimer();
       loading.value = false;
     }
   }
@@ -1370,6 +1384,7 @@ onActivated(() => {
 onDeactivated(() => {
   isPageActive = false;
   cancelScheduledResize();
+  clearLoadingDelayTimer();
   dataAbortController?.abort();
   confAbortController?.abort();
 });
@@ -1377,6 +1392,7 @@ onDeactivated(() => {
 onBeforeUnmount(() => {
   isUnmounted = true;
   isPageActive = false;
+  clearLoadingDelayTimer();
   cancelScheduledResize();
   dataAbortController?.abort();
   confAbortController?.abort();

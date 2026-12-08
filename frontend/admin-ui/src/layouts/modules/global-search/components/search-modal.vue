@@ -1,14 +1,14 @@
 <script lang="ts" setup>
-import { computed, ref, shallowRef } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { onKeyStroke, useDebounceFn } from '@vueuse/core';
 import { NSpin, NTag } from 'naive-ui';
+import type { InputInst } from 'naive-ui';
 import { useRouteStore } from '@/store/modules/route';
 import { useAppStore } from '@/store/modules/app';
 import { useShellStore } from '@/store/modules/shell';
 import { request } from '@/service/request';
 import { $t } from '@/locales';
-import SearchResult from './search-result.vue';
 import SearchFooter from './search-footer.vue';
 
 defineOptions({ name: 'SearchModal' });
@@ -20,6 +20,10 @@ interface RemoteSearchHit {
   link: string;
 }
 
+type SearchEntry =
+  | { kind: 'menu'; id: string; menu: App.Global.Menu }
+  | { kind: 'remote'; id: string; hit: RemoteSearchHit };
+
 const router = useRouter();
 const appStore = useAppStore();
 const routeStore = useRouteStore();
@@ -27,25 +31,69 @@ const shellStore = useShellStore();
 
 const isMobile = computed(() => appStore.isMobile);
 
+const inputRef = ref<InputInst | null>(null);
 const keyword = ref('');
-const activePath = ref('');
+const activeIndex = ref(0);
 const resultOptions = shallowRef<App.Global.Menu[]>([]);
 const remoteHits = shallowRef<RemoteSearchHit[]>([]);
 const remoteLoading = ref(false);
 let searchSeq = 0;
 
-const handleSearch = useDebounceFn(search, 260);
+const handleSearch = useDebounceFn(search, 220);
 
 const visible = defineModel<boolean>('show', { required: true });
+
+const defaultMenus = computed<App.Global.Menu[]>(() => routeStore.searchMenus.slice(0, 8));
+
+const displayedMenus = computed<App.Global.Menu[]>(() =>
+  keyword.value.trim().length > 0 ? resultOptions.value : defaultMenus.value
+);
+
+const isDefaultMode = computed(() => keyword.value.trim().length === 0);
+
+const flatEntries = computed<SearchEntry[]>(() => {
+  const list: SearchEntry[] = displayedMenus.value.map(menu => ({
+    kind: 'menu',
+    id: `menu:${menu.routePath}`,
+    menu
+  }));
+  remoteHits.value.forEach((hit, idx) => {
+    list.push({
+      kind: 'remote',
+      id: `remote:${hit.module}:${hit.link}:${idx}`,
+      hit
+    });
+  });
+  return list;
+});
+
+watch(visible, open => {
+  if (open) {
+    activeIndex.value = 0;
+    nextTick(() => {
+      inputRef.value?.focus();
+    });
+  }
+});
+
+watch(flatEntries, entries => {
+  if (entries.length === 0) {
+    activeIndex.value = -1;
+  } else if (activeIndex.value < 0 || activeIndex.value >= entries.length) {
+    activeIndex.value = 0;
+  }
+});
 
 async function search() {
   const trimKeyword = keyword.value.trim();
   const lower = trimKeyword.toLocaleLowerCase();
-  resultOptions.value = routeStore.searchMenus.filter(menu => {
-    const title = (menu.i18nKey ? $t(menu.i18nKey) : menu.label).toLocaleLowerCase();
-    return lower && title.includes(lower);
-  });
-  activePath.value = resultOptions.value[0]?.routePath ?? '';
+  resultOptions.value = lower
+    ? routeStore.searchMenus.filter(menu => {
+        const title = (menu.i18nKey ? $t(menu.i18nKey) : menu.label).toLocaleLowerCase();
+        return title.includes(lower) || menu.routePath.toLocaleLowerCase().includes(lower);
+      })
+    : [];
+  activeIndex.value = 0;
 
   const searchUrl = shellStore.globalSearchUrl;
   const seq = ++searchSeq;
@@ -88,7 +136,12 @@ function resetSearchState() {
   remoteHits.value = [];
   remoteLoading.value = false;
   keyword.value = '';
-  activePath.value = '';
+  activeIndex.value = 0;
+}
+
+function openMenu(menu: App.Global.Menu) {
+  handleClose();
+  router.push(menu.routePath);
 }
 
 function openRemoteHit(hit: RemoteSearchHit) {
@@ -101,50 +154,54 @@ function openRemoteHit(hit: RemoteSearchHit) {
   }
 }
 
+function openEntry(entry?: SearchEntry) {
+  if (!entry) return;
+  if (entry.kind === 'menu') {
+    openMenu(entry.menu);
+  } else {
+    openRemoteHit(entry.hit);
+  }
+}
+
+function scrollActiveIntoView() {
+  nextTick(() => {
+    const el = document.querySelector('[data-search-active="true"]');
+    el?.scrollIntoView({ block: 'nearest' });
+  });
+}
+
 function handleClose() {
   if (!visible.value) return;
   visible.value = false;
 }
 
 /** key up */
-function handleUp() {
+function handleUp(ev: KeyboardEvent) {
   if (!visible.value) return;
-  const { length } = resultOptions.value;
+  const { length } = flatEntries.value;
   if (length === 0) return;
-
-  const index = getActivePathIndex();
-  if (index === -1) return;
-
-  const activeIndex = index === 0 ? length - 1 : index - 1;
-
-  activePath.value = resultOptions.value[activeIndex].routePath;
+  ev.preventDefault();
+  activeIndex.value = activeIndex.value <= 0 ? length - 1 : activeIndex.value - 1;
+  scrollActiveIntoView();
 }
 
 /** key down */
-function handleDown() {
+function handleDown(ev: KeyboardEvent) {
   if (!visible.value) return;
-  const { length } = resultOptions.value;
+  const { length } = flatEntries.value;
   if (length === 0) return;
-
-  const index = getActivePathIndex();
-  if (index === -1) return;
-
-  const activeIndex = index === length - 1 ? 0 : index + 1;
-
-  activePath.value = resultOptions.value[activeIndex].routePath;
-}
-
-function getActivePathIndex() {
-  return resultOptions.value.findIndex(item => item.routePath === activePath.value);
+  ev.preventDefault();
+  activeIndex.value = activeIndex.value >= length - 1 ? 0 : activeIndex.value + 1;
+  scrollActiveIntoView();
 }
 
 /** key enter */
-function handleEnter() {
+function handleEnter(ev: KeyboardEvent) {
   if (!visible.value) return;
-  if (resultOptions.value?.length === 0 || activePath.value === '') return;
-  const target = activePath.value;
-  handleClose();
-  router.push(target);
+  const entry = flatEntries.value[activeIndex.value];
+  if (!entry) return;
+  ev.preventDefault();
+  openEntry(entry);
 }
 
 function registerShortcut() {
@@ -163,54 +220,83 @@ registerShortcut();
     :segmented="{ footer: 'soft' }"
     :closable="false"
     preset="card"
-    auto-focus
     footer-style="padding: 0; margin: 0"
     class="fixed left-0 right-0"
     :class="[isMobile ? 'size-full top-0px rounded-0' : 'w-630px top-50px']"
     @after-leave="resetSearchState"
   >
     <NInputGroup>
-      <NInput v-model:value="keyword" clearable :placeholder="$t('common.keywordSearch')" @input="handleSearch">
+      <NInput
+        ref="inputRef"
+        v-model:value="keyword"
+        clearable
+        :placeholder="$t('common.keywordSearch')"
+        @input="handleSearch"
+      >
         <template #prefix>
-          <icon-uil-search class="text-15px text-#c2c2c2" />
+          <icon-uil-search class="text-15px text-#94a3b8" />
         </template>
       </NInput>
       <NButton v-if="isMobile" type="primary" ghost @click="handleClose">{{ $t('common.cancel') }}</NButton>
     </NInputGroup>
 
-    <div class="mt-20px">
+    <div class="mt-16px">
       <NSpin :show="remoteLoading">
-        <NEmpty
-          v-if="resultOptions.length === 0 && remoteHits.length === 0"
-          :description="$t('common.noData')"
-        />
-        <template v-else>
-          <SearchResult
-            v-if="resultOptions.length > 0"
-            v-model:path="activePath"
-            :options="resultOptions"
-            @enter="handleEnter"
-          />
-          <div v-if="remoteHits.length > 0" class="mt-12px border-t border-black/8 pt-10px dark:border-white/10">
-            <div class="mb-6px text-12px font-medium opacity-65">业务记录</div>
-            <NScrollbar style="max-height: 240px">
-              <div class="flex flex-col gap-6px pb-6px">
+        <NEmpty v-if="flatEntries.length === 0" :description="$t('common.noData')" />
+        <NScrollbar v-else style="max-height: 360px">
+          <div class="flex flex-col gap-10px pb-6px pr-4px">
+            <div v-if="displayedMenus.length > 0">
+              <div class="mb-6px text-12px font-medium opacity-60">
+                {{ isDefaultMode ? '快捷菜单' : '菜单导航' }}
+              </div>
+              <div class="flex flex-col gap-5px">
+                <div
+                  v-for="(menu, idx) in displayedMenus"
+                  :key="menu.routePath"
+                  :data-search-active="activeIndex === idx ? 'true' : undefined"
+                  class="search-item"
+                  :class="{ 'is-active': activeIndex === idx }"
+                  @mouseenter="activeIndex = idx"
+                  @click="openMenu(menu)"
+                >
+                  <div class="flex min-w-0 items-center gap-10px">
+                    <component :is="menu.icon" v-if="menu.icon" class="shrink-0 text-16px opacity-80" />
+                    <span class="truncate text-13.5px font-500">
+                      {{ menu.i18nKey ? $t(menu.i18nKey) : menu.label }}
+                    </span>
+                    <span class="truncate text-11.5px opacity-50 font-mono">{{ menu.routePath }}</span>
+                  </div>
+                  <icon-ant-design-enter-outlined class="ml-8px shrink-0 text-15px opacity-60" />
+                </div>
+              </div>
+            </div>
+
+            <div
+              v-if="remoteHits.length > 0"
+              class="pt-8px"
+              :class="{ 'border-t border-black/8 dark:border-white/10': displayedMenus.length > 0 }"
+            >
+              <div class="mb-6px text-12px font-medium opacity-60">业务记录</div>
+              <div class="flex flex-col gap-5px">
                 <div
                   v-for="(hit, idx) in remoteHits"
                   :key="`${hit.module}-${hit.link}-${idx}`"
-                  class="flex cursor-pointer items-center justify-between rounded-6px bg-black/4 px-12px py-8px transition-colors hover:bg-primary/12 dark:bg-white/6"
+                  :data-search-active="activeIndex === displayedMenus.length + idx ? 'true' : undefined"
+                  class="search-item"
+                  :class="{ 'is-active': activeIndex === displayedMenus.length + idx }"
+                  @mouseenter="activeIndex = displayedMenus.length + idx"
                   @click="openRemoteHit(hit)"
                 >
                   <div class="flex min-w-0 items-center gap-8px">
                     <NTag size="small" :bordered="false" type="info">{{ hit.group }}</NTag>
                     <span class="truncate text-13px">{{ hit.title }}</span>
                   </div>
-                  <icon-ant-design-enter-outlined class="ml-8px shrink-0 text-16px opacity-60" />
+                  <icon-ant-design-enter-outlined class="ml-8px shrink-0 text-15px opacity-60" />
                 </div>
               </div>
-            </NScrollbar>
+            </div>
           </div>
-        </template>
+        </NScrollbar>
       </NSpin>
     </div>
     <template #footer>
@@ -219,4 +305,22 @@ registerShortcut();
   </NModal>
 </template>
 
-<style lang="scss" scoped></style>
+<style lang="scss" scoped>
+.search-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: rgba(var(--base-text-color), 0.03);
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.search-item.is-active {
+  background: rgba(var(--primary-color), 0.12);
+  border-color: rgba(var(--primary-color), 0.28);
+  color: rgb(var(--primary-color));
+}
+</style>
