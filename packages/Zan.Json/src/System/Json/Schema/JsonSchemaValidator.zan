@@ -24,8 +24,8 @@ public class JsonSchemaValidator {
     public JsonSchemaValidator(JsonSchema schema) {
         this.schema = schema;
         this.result = new JsonSchemaResult();
-        this.pathKeys = new string[68];
-        this.pathIdxs = new int[68];
+        this.pathKeys = new string[72];
+        this.pathIdxs = new int[72];
         this.pathDepth = 0;
         this.nodeList = null;
         this.nodes = null;
@@ -34,6 +34,32 @@ public class JsonSchemaValidator {
         if (schema != null && schema.root != null) {
             this.CompileSchema();
         }
+    }
+
+    internal JsonSchemaValidator(CompiledSchemaNode[] compiledNodes, int rootId) {
+        this.schema = null;
+        this.result = null;
+        this.pathKeys = new string[72];
+        this.pathIdxs = new int[72];
+        this.pathDepth = 0;
+        this.nodeList = null;
+        this.nodes = compiledNodes;
+        this.rootNodeId = rootId;
+        this.refCache = null;
+    }
+
+    internal CompiledSchemaNode[] CompiledNodes() {
+        return this.nodes;
+    }
+
+    internal int CompiledRootId() {
+        return this.rootNodeId;
+    }
+
+    public bool IsValid(JsonValue instance) {
+        if (this.rootNodeId < 0 || this.nodes == null) { return true; }
+        this.pathDepth = 0;
+        return this.CheckNode(this.rootNodeId, instance, 0, null, true);
     }
 
     private void CompileSchema() {
@@ -229,7 +255,10 @@ public class JsonSchemaValidator {
             } else if (c0 == 112) {
                 if (kl == 7 && k == "pattern") {
                     if (v.kind == 3) {
-                        node.pattern = v.strVal != null ? v.strVal : "";
+                        string pat = v.strVal != null ? v.strVal : "";
+                        node.pattern = pat;
+                        try { node.compiledPattern = Regex.Compile(pat); }
+                        catch (Exception _reEx) { node.compiledPattern = null; }
                         node.strMask = node.strMask | 4;
                         node.flags = node.flags | 128;
                     }
@@ -259,12 +288,17 @@ public class JsonSchemaValidator {
                         int pn = v.Count();
                         string[] pks = new string[pn];
                         int[] pns = new int[pn];
+                        Regex[] prs = new Regex[pn];
                         for (int j = 0; j < pn; j = j + 1) {
-                            pks[j] = v.KeyAt(j);
+                            string pk = v.KeyAt(j);
+                            pks[j] = pk;
                             pns[j] = this.CompileSubDepth(v.ValAt(j), depth + 1);
+                            try { prs[j] = Regex.Compile(pk); }
+                            catch (Exception _reEx2) { prs[j] = null; }
                         }
                         node.patKeys = pks;
                         node.patNodes = pns;
+                        node.patRegexes = prs;
                         node.flags = node.flags | 512;
                     }
                 } else if (kl == 11 && k == "prefixItems") {
@@ -385,19 +419,30 @@ public class JsonSchemaValidator {
     }
 
     // 自包含热路径校验：直读 JsonValue.kind/numI/numD/strVal/keys/vals/items，
-    // 消除跨单元方法调用、无错路径零分配。
+    // 消除跨单元方法调用、无错路径零分配。超深嵌套/循环 $ref 严格失败闭环，不放行未校验子树。
     bool CheckNode(int nodeId, JsonValue inst, int depth, List<JsonSchemaError> sink, bool fastFail) {
-        if (nodeId < 0 || depth > 64) { return true; }
+        if (nodeId < 0) { return true; }
+        if (depth > 64) {
+            if (!fastFail) { this.Fail(sink, "maxDepth", "validation nesting depth exceeds 64"); }
+            return false;
+        }
         CompiledSchemaNode node = this.nodes[nodeId];
         int flags = node.flags;
+        int refHops = 0;
+        while ((flags & 2) != 0) {
+            refHops = refHops + 1;
+            if (refHops > 64) {
+                throw new JsonException("JSON Schema cyclic $ref detected");
+            }
+            if (node.refTarget < 0) { return true; }
+            node = this.nodes[node.refTarget];
+            flags = node.flags;
+        }
         if (flags == 0) { return true; }
 
         if ((flags & 1) != 0) {
             if (!fastFail) { this.Fail(sink, "false", "schema is false"); }
             return false;
-        }
-        if ((flags & 2) != 0) {
-            return this.CheckNode(node.refTarget, inst, depth + 1, sink, fastFail);
         }
         if ((flags & 4) != 0) {
             if (!fastFail) { this.Fail(sink, "$ref", "unresolved $ref: " + node.refStr); }
@@ -530,7 +575,8 @@ public class JsonSchemaValidator {
                 }
             }
             if ((sm & 4) != 0) {
-                if (!Regex.IsMatch(s, node.pattern)) {
+                bool patOk = node.compiledPattern != null ? node.compiledPattern.IsMatch(s) : Regex.IsMatch(s, node.pattern);
+                if (!patOk) {
                     if (fastFail) { return false; }
                     valid = false;
                     this.Fail(sink, "pattern", "string does not match pattern");
@@ -620,8 +666,10 @@ public class JsonSchemaValidator {
                     if (patKeys != null) {
                         int patN = patKeys.Length;
                         int[] patNodes = node.patNodes;
+                        Regex[] prs = node.patRegexes;
                         for (int k = 0; k < patN; k = k + 1) {
-                            if (Regex.IsMatch(key, patKeys[k])) {
+                            bool patMatch = (prs != null && prs[k] != null) ? prs[k].IsMatch(key) : Regex.IsMatch(key, patKeys[k]);
+                            if (patMatch) {
                                 matched = true;
                                 int pd = this.pathDepth;
                                 this.pathKeys[pd] = key;

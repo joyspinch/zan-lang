@@ -1,0 +1,306 @@
+using System;
+using System.Text;
+using System.Json;
+using System.Json.Path;
+using System.Json.Schema;
+using System.Xml;
+using Formats.Yaml;
+using Formats.Toml;
+using Formats.Bson;
+using Formats.Cbor;
+using Formats.MsgPack;
+using Formats.Protobuf;
+using Formats.Csv;
+
+namespace Conf;
+
+class FormatsDeepSecurityTests {
+    static JsonValue BuildDagBomb(int levels) {
+        JsonValue cur = JsonValue.NewInt(1);
+        for (int i = 0; i < levels; i = i + 1) {
+            JsonValue pair = JsonValue.NewArray();
+            pair.Append(cur);
+            pair.Append(cur);
+            cur = pair;
+        }
+        return cur;
+    }
+
+    static void TestJsonSchema() {
+        JsonValue sdoc = JsonValue.Parse("{\"$defs\":{\"self\":{\"$ref\":\"#/$defs/self\"}},\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"pattern\":\"^[a-z]{3}[0-9]+$\"},\"next\":{\"type\":\"object\"}}}");
+        JsonSchema sc = JsonSchema.Of(sdoc);
+        JsonValue ok = JsonValue.Parse("{\"code\":\"abc123\"}");
+        JsonValue badPat = JsonValue.Parse("{\"code\":\"AB123\"}");
+        if (!sc.IsValid(ok)) { throw new Exception("schema valid failed"); }
+        if (sc.IsValid(badPat)) { throw new Exception("schema bad pattern accepted"); }
+        if (!sc.IsValid(ok)) { throw new Exception("schema cached re-eval failed"); }
+
+        // Deep instance (>64) MUST FAIL CLOSED when nested under typed schema
+        JsonSchema anyDeepSchema = JsonSchema.Of(JsonValue.Parse("{\"$defs\":{\"n\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/n\"}}},\"$ref\":\"#/$defs/n\"}"));
+        JsonValue d = JsonValue.NewArray();
+        for (int i = 0; i < 70; i = i + 1) {
+            JsonValue wrap = JsonValue.NewArray();
+            wrap.Append(d);
+            d = wrap;
+        }
+        if (anyDeepSchema.IsValid(d)) { throw new Exception("schema depth >64 failed open"); }
+        JsonSchemaResult vr = anyDeepSchema.Validate(d);
+        if (vr.IsValid()) { throw new Exception("schema Validate depth >64 failed open"); }
+
+        // Cyclic direct $ref throws instead of infinite recursion
+        JsonSchema cyc = JsonSchema.Of(JsonValue.Parse("{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}"));
+        bool cycThrew = false;
+        try {
+            cyc.IsValid(JsonValue.NewInt(1));
+        } catch (JsonException) {
+            cycThrew = true;
+        }
+        if (!cycThrew) { throw new Exception("cyclic $ref did not throw"); }
+        Console.WriteLine("json_schema_ok");
+    }
+
+    static void TestJsonCore() {
+        // ParseScoped exception safety on malformed escaped input
+        for (int i = 0; i < 64; i = i + 1) {
+            bool bthrew = false;
+            try {
+                JsonDoc.ParseScoped("{\"k\":\"v\\u123\"}", (JsonDoc _) => {});
+            } catch (JsonException) {
+                bthrew = true;
+            }
+            if (!bthrew) { throw new Exception("ParseScoped accepted malformed escape"); }
+        }
+        JsonDoc.ParseScoped("{\"k\":\"a\\\"b\",\"arr\":[10,20,30]}", (JsonDoc okDoc) => {
+            if (okDoc.GetString("k", "") != "a\"b") { throw new Exception("ParseScoped recovery failed"); }
+            if (okDoc.PathInt("arr[2]", 0) != 30) { throw new Exception("JsonDoc path index failed"); }
+            if (okDoc.Path("arr[21474836470]") >= 0) {
+                throw new Exception("ResolveSegDirect int overflow");
+            }
+        });
+
+        // Duplicate-key equality bug check
+        JsonValue eqA = JsonValue.Parse("{\"x\":1,\"x\":1}");
+        JsonValue eqB = JsonValue.Parse("{\"x\":1,\"y\":2}");
+        if (JsonEqual.DeepEquals(eqA, eqB)) { throw new Exception("JsonEqual false positive on dup keys"); }
+
+        // JsonReader lenient pos clamping & strict truncation failure & long ReadKey C0 control guard
+        JsonReader lr = JsonReader.Of("t");
+        JsonValue lv = lr.ReadValue();
+        if (lr.pos > lr.len || !lv.IsBool()) { throw new Exception("lenient pos clamp broken"); }
+
+        JsonReader sr = JsonReader.OfStrict("t");
+        sr.ReadValue();
+        if (!sr.Failed()) { throw new Exception("strict truncated literal accepted"); }
+
+        StringBuilder longBadKey = new StringBuilder();
+        longBadKey.Append("{\"");
+        for (int i = 0; i < 60; i = i + 1) { longBadKey.Append("a"); }
+        longBadKey.Append(Encoding.CharFromCode(1));
+        longBadKey.Append("\":1}");
+        JsonReader kr = JsonReader.OfStrict(longBadKey.ToString());
+        kr.ReadValue();
+        if (!kr.Failed()) { throw new Exception("long key control byte accepted"); }
+
+        // JsonWriter state transitions
+        bool wThrew1 = false;
+        try {
+            JsonWriter jw = new JsonWriter();
+            jw.WriteStartObject();
+            jw.WriteInt(42);
+        } catch (JsonException) { wThrew1 = true; }
+        if (!wThrew1) { throw new Exception("JsonWriter allowed value without key in object"); }
+
+        bool wThrew2 = false;
+        try {
+            JsonWriter jw2 = new JsonWriter();
+            jw2.WriteStartObject();
+            jw2.WritePropertyName("k");
+            jw2.WriteEndObject();
+        } catch (JsonException) { wThrew2 = true; }
+        if (!wThrew2) { throw new Exception("JsonWriter allowed EndObject after dangling key"); }
+
+        // JsonPath quote escapes & slice step/overflow checks
+        JsonValue jpObj = JsonValue.Parse("{\"a'b\":{\"x\":99},\"arr\":[{\"k\":\"x'y\",\"v\":7},{\"k\":\"z\",\"v\":8},{\"v\":9}]}");
+        JsonValue hit1 = JsonPath.First(jpObj, "$['a\\'b'].x", null);
+        if (hit1 == null || hit1.AsInt(0) != 99) { throw new Exception("JsonPath escaped bracket quote failed"); }
+        List<JsonValue> hitF = JsonPath.Query(jpObj, "$.arr[?(@.k == 'x\\'y')].v");
+        if (hitF.Count != 1 || hitF[0].AsInt(0) != 7) { throw new Exception("JsonPath filter escaped quote failed"); }
+
+        // DAG serialization bomb blocked cleanly
+        JsonValue bomb = BuildDagBomb(22);
+        bool dagThrew = false;
+        try { bomb.ToJson(); } catch (JsonException) { dagThrew = true; }
+        if (!dagThrew) { throw new Exception("ToJson DAG bomb did not hit budget"); }
+
+        Console.WriteLine("json_core_ok");
+    }
+
+    static void TestXml() {
+        // Serializer rejects injection in element names, attribute names, PIs, DOCTYPE, and C0 controls
+        XmlDocument dBad1 = new XmlDocument();
+        dBad1.children.Add(XmlNode.NewElement("a><evil"));
+        bool xt1 = false;
+        try { dBad1.ToXml(); } catch (XmlException) { xt1 = true; }
+        if (!xt1) { throw new Exception("Xml element name injection allowed"); }
+
+        XmlDocument dBad2 = new XmlDocument();
+        XmlNode nBad2 = XmlNode.NewElement("ok");
+        nBad2.SetAttr("k=\"1\" y", "v");
+        dBad2.children.Add(nBad2);
+        bool xt2 = false;
+        try { dBad2.ToXml(); } catch (XmlException) { xt2 = true; }
+        if (!xt2) { throw new Exception("Xml attr name injection allowed"); }
+
+        XmlDocument dBad3 = new XmlDocument();
+        dBad3.children.Add(XmlNode.NewDoctype("<!DOCTYPE foo><evil/>"));
+        bool xt3 = false;
+        try { dBad3.ToXml(); } catch (XmlException) { xt3 = true; }
+        if (!xt3) { throw new Exception("Xml doctype smuggling allowed"); }
+
+        XmlDocument dBad4 = new XmlDocument();
+        XmlNode nBad4 = XmlNode.NewElement("t");
+        nBad4.AddText("a" + Encoding.CharFromCode(1) + "b");
+        dBad4.children.Add(nBad4);
+        bool xt4 = false;
+        try { dBad4.ToXml(); } catch (XmlException) { xt4 = true; }
+        if (!xt4) { throw new Exception("Xml illegal C0 control serialized"); }
+
+        // Parser checks: '<' in attr, nested <?xml, digit-start name, C0 byte, MaxNodes counting comments
+        string[] badXmls = new string[] {
+            "<a k=\"1<2\"/>",
+            "<a><?xml version=\"1.0\"?></a>",
+            "<1bad/>",
+            "<a k=\"" + Encoding.CharFromCode(2) + "\"/>",
+            "<a><!--" + Encoding.CharFromCode(3) + "--></a>"
+        };
+        for (int i = 0; i < badXmls.Length; i = i + 1) {
+            bool caught = false;
+            try { XmlDocument.Parse(badXmls[i]); } catch (XmlException) { caught = true; }
+            if (!caught) { throw new Exception("Bad XML accepted at idx " + Convert.ToString(i)); }
+        }
+
+        // >16 attrs HashSet path + duplicate detection
+        StringBuilder manyAttrs = new StringBuilder();
+        manyAttrs.Append("<big");
+        for (int i = 0; i < 40; i = i + 1) {
+            manyAttrs.Append(" a" + Convert.ToString(i) + "=\"v" + Convert.ToString(i) + "\"");
+        }
+        manyAttrs.Append("/>");
+        XmlDocument okAttrs = XmlDocument.Parse(manyAttrs.ToString());
+        if (okAttrs.RootElement()?.Attr("a39") != "v39") { throw new Exception("Many attrs failed"); }
+
+        StringBuilder dupAttr = new StringBuilder();
+        dupAttr.Append("<big");
+        for (int i = 0; i < 30; i = i + 1) {
+            dupAttr.Append(" a" + Convert.ToString(i) + "=\"v\"");
+        }
+        dupAttr.Append(" a5=\"dup\"/>");
+        bool dupCaught = false;
+        try { XmlDocument.Parse(dupAttr.ToString()); } catch (XmlException) { dupCaught = true; }
+        if (!dupCaught) { throw new Exception("Duplicate attr >16 not caught"); }
+
+        int savedMaxNodes = XmlParser.MaxNodes;
+        XmlParser.MaxNodes = 5;
+        bool nodesCaught = false;
+        try {
+            XmlDocument.Parse("<a><!--1--><!--2--><!--3--><!--4--><!--5--><!--6--></a>");
+        } catch (XmlException) {
+            nodesCaught = true;
+        } finally {
+            XmlParser.MaxNodes = savedMaxNodes;
+        }
+        if (!nodesCaught) { throw new Exception("Xml MaxNodes did not count comments"); }
+
+        Console.WriteLine("xml_deep_ok");
+    }
+
+    static void TestFormats() {
+        // YAML trailing content after flow collection
+        bool yThrew = false;
+        try { Yaml.Parse("a: [1, 2] trailing"); } catch (YamlException) { yThrew = true; }
+        if (!yThrew) { throw new Exception("YAML trailing flow content accepted"); }
+
+        // DAG packed via BSON/CBOR/MsgPack/TOML hits budget instead of OOM
+        JsonValue dagRoot = JsonValue.NewObject();
+        dagRoot.Put("bomb", BuildDagBomb(22));
+        bool bThrew = false;
+        try { Bson.Pack(dagRoot); } catch (BsonException) { bThrew = true; }
+        if (!bThrew) { throw new Exception("Bson.Pack DAG bomb bypassed budget"); }
+
+        bool cThrew = false;
+        try { Cbor.Encode(dagRoot); } catch (CborException) { cThrew = true; }
+        if (!cThrew) { throw new Exception("Cbor.Encode DAG bomb bypassed budget"); }
+
+        bool mThrew = false;
+        try { MsgPack.Pack(dagRoot); } catch (MsgPackException) { mThrew = true; }
+        if (!mThrew) { throw new Exception("MsgPack.Pack DAG bomb bypassed budget"); }
+
+        bool tThrew = false;
+        try { Toml.ToToml(dagRoot); } catch (TomlException) { tThrew = true; }
+        if (!tThrew) { throw new Exception("Toml.ToToml DAG bomb bypassed budget"); }
+
+        // TOML leading zero rejections + valid date/hex/zero acceptance
+        string[] badToml = new string[] {
+            "n = 01",
+            "n = -01",
+            "f = 01.5",
+            "s = \"a" + Encoding.CharFromCode(1) + "b\""
+        };
+        for (int i = 0; i < badToml.Length; i = i + 1) {
+            bool caught = false;
+            try { Toml.Parse(badToml[i]); } catch (TomlException) { caught = true; }
+            if (!caught) { throw new Exception("Bad TOML accepted idx=" + Convert.ToString(i)); }
+        }
+        JsonValue goodToml = Toml.Parse("z = 0\nh = 0x10\nd = 2025-01-02\nt = 09:30:00\n");
+        if (goodToml.Get("z").AsInt(-1) != 0 || goodToml.Get("h").AsInt(-1) != 16) {
+            throw new Exception("Valid TOML zero/hex regressed");
+        }
+
+        // CBOR invalid UTF-8 in major 3 text string rejected
+        byte[] badCbor = new byte[] { (byte)0x62, (byte)0xFF, (byte)0xFE };
+        bool cbThrew = false;
+        try { Cbor.Decode(badCbor); } catch (CborException) { cbThrew = true; }
+        if (!cbThrew) { throw new Exception("CBOR invalid UTF-8 text accepted"); }
+
+        // CSV single-line MaxFieldsPerRecord enforced before newline
+        int savedFields = Csv.MaxFieldsPerRecord;
+        Csv.MaxFieldsPerRecord = 4;
+        bool csvThrew = false;
+        try {
+            Csv.Parse("a,b,c,d,e,f");
+        } catch (ArgumentException) {
+            csvThrew = true;
+        } finally {
+            Csv.MaxFieldsPerRecord = savedFields;
+        }
+        if (!csvThrew) { throw new Exception("CSV MaxFieldsPerRecord bypassed on single line"); }
+
+        // Protobuf + BSON roundtrip check after writer/reader hardening
+        ProtoWriter pw = new ProtoWriter();
+        pw.WriteVarint(1, 12345);
+        pw.WriteString(2, "zan-proto");
+        pw.WriteFixed32(3, 77);
+        pw.WriteFixed64(4, 9999999999L);
+        ProtoReader pr = new ProtoReader(pw.ToBytes());
+        int fcnt = 0;
+        while (pr.Next()) {
+            fcnt = fcnt + 1;
+            int fn = pr.FieldNumber();
+            if (fn == 1) { if (pr.ReadInt64() != 12345L) { throw new Exception("proto varint"); } }
+            else if (fn == 2) { if (pr.ReadString() != "zan-proto") { throw new Exception("proto str"); } }
+            else if (fn == 3) { if (pr.ReadFixed32() != 77) { throw new Exception("proto f32"); } }
+            else if (fn == 4) { if (pr.ReadFixed64() != 9999999999L) { throw new Exception("proto f64"); } }
+        }
+        if (fcnt != 4) { throw new Exception("proto field count"); }
+
+        Console.WriteLine("formats_deep_ok");
+    }
+
+    static void Main() {
+        TestJsonSchema();
+        TestJsonCore();
+        TestXml();
+        TestFormats();
+        Console.WriteLine("ALL_FORMATS_SECURITY_OK");
+    }
+}
