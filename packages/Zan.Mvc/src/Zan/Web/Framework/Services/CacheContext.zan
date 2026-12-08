@@ -1,18 +1,20 @@
 using System;
 using System.Data.Redis;
+using Data.Caching;
 using Zan.Web.Core;
 
 namespace Zan.Web.Services;
 
-/* 带注入 Redis 池的缓存。main.zan 根据 [cache] 配置构建池并注入（或传 null）。命名即语义：GetAsync/SetAsync/SetTtlAsync/DelAsync = 共享缓存（Redis，所有 worker 可见）；LocalGet/LocalSet/LocalSetTtl/LocalDel = 本 worker 私有内存。driver != "redis" 时无共享缓存，async 方法回退到本地内存（仅 worker.count=1 时正确）。Redis 不可达时读 MISS 写丢弃，调用方回退到数据库。 */
+/* 带注入 Redis 池的缓存。worker 本地内存复用 Data.Caching.MemoryCache（有界 LRU + 单调时钟 TTL + 线程安全）。 */
 public class CacheContext {
-    private StrMap store;
-    private StrMap expiry;
+    private static const int LocalCapacity = 16384;
+    private MemoryCache<string> local;
+    private object localLock;
     private RedisPool redis;
 
     public CacheContext(RedisPool redis) {
-        this.store = new StrMap();
-        this.expiry = new StrMap();
+        this.local = MemoryCache<string>.Synchronized(CacheContext.LocalCapacity, 0L);
+        this.localLock = new object();
         this.redis = redis;
     }
 
@@ -27,15 +29,8 @@ public class CacheContext {
 
     /* ---- worker 本地内存（不出进程）---- */
     public bool Alive(string key) {
-        if (!this.store.Has(key)) { return false; }
-        string expires = this.expiry.GetOr(key, "0");
-        if (expires == "0") { return true; }
-        if (WebApp.NowSeconds() >= Filter.ToInt(expires, 0)) {
-            this.store.Remove(key);
-            this.expiry.Remove(key);
-            return false;
-        }
-        return true;
+        if (key == null || key.Length == 0) { return false; }
+        return this.local.Contains(key);
     }
 
     public bool LocalHas(string key) {
@@ -43,28 +38,31 @@ public class CacheContext {
     }
 
     public string LocalGet(string key) {
-        if (!this.Alive(key)) { return ""; }
-        return this.store.Get(key);
+        if (key == null || key.Length == 0) { return ""; }
+        string v = this.local.Get(key);
+        return v != null ? v : "";
     }
 
     public string LocalGetOr(string key, string fallback) {
-        if (!this.Alive(key)) { return fallback; }
-        return this.store.Get(key);
+        if (key == null || key.Length == 0) { return fallback; }
+        string v = this.local.Get(key);
+        return v != null ? v : fallback;
     }
 
     public void LocalSet(string key, string text) {
-        this.store.Set(key, text);
-        this.expiry.Set(key, "0");
+        if (key == null || key.Length == 0) { return; }
+        this.local.Set(key, text != null ? text : "", 0L);
     }
 
     public void LocalSetTtl(string key, string text, int seconds) {
-        this.store.Set(key, text);
-        this.expiry.Set(key, Convert.ToString(WebApp.NowSeconds() + seconds));
+        if (key == null || key.Length == 0) { return; }
+        long ttlMs = seconds > 0 ? (long)seconds * 1000L : 0L;
+        this.local.Set(key, text != null ? text : "", ttlMs);
     }
 
     public void LocalDel(string key) {
-        this.store.Remove(key);
-        this.expiry.Remove(key);
+        if (key == null || key.Length == 0) { return; }
+        this.local.Remove(key);
     }
 
     /* ---- 共享缓存（Redis，所有 worker 看到同一值）---- */
@@ -125,15 +123,11 @@ public class CacheContext {
                     key, cooldownKey, ipKey, code, seconds, cooldownSeconds, windowSeconds, maxSends);
             }
             if (Cfg.Worker.count != 1 || Cfg.Cluster.enabled) { return -1; }
-            lock (this.store) {
+            lock (this.localLock) {
                 if (this.LocalGet(cooldownKey).Length > 0) { return 0; }
                 int count = Filter.ToInt(this.LocalGet(ipKey), 0);
                 if (count >= maxSends) { return 0; }
-                if (count == 0) {
-                    this.LocalSetTtl(ipKey, "1", windowSeconds);
-                } else {
-                    this.store.Set(ipKey, Convert.ToString(count + 1));
-                }
+                this.LocalSetTtl(ipKey, Convert.ToString(count + 1), windowSeconds);
                 this.LocalSetTtl(cooldownKey, "1", cooldownSeconds);
                 this.LocalSetTtl(key, code, seconds);
                 return 1;
@@ -181,7 +175,7 @@ public class CacheContext {
                 return await DistributedStateStore.UpsertCodeAsync(key, code, seconds);
             }
             if (Cfg.Worker.count != 1 || Cfg.Cluster.enabled) { return false; }
-            lock (this.store) {
+            lock (this.localLock) {
                 this.LocalSetTtl(key, code, seconds);
                 this.LocalDel(tryKey);
             }
@@ -213,7 +207,7 @@ public class CacheContext {
                 return await DistributedStateStore.ConsumeCodeAsync(key, code, CodeMaxTries);
             }
             if (Cfg.Worker.count != 1 || Cfg.Cluster.enabled) { return false; }
-            lock (this.store) {
+            lock (this.localLock) {
                 int tries = Filter.ToInt(this.LocalGet(tryKey), 0);
                 if (tries >= CodeMaxTries) {
                     this.LocalDel(key);
