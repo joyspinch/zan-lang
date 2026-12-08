@@ -760,6 +760,63 @@ internal static class GameGpuRenderer {
         return 1;
     }
 
+    // GPU-Driven 间接实例化绘制：实例数据由 Compute Shader 剔除后写入 visibleVbo（80B/实例），
+    // 实例数量与网格索引数存放在 indirectBuf（DrawElementsIndirectCommand），零 CPU 回读。
+    public static int Draw3DIndirectLit(int surfaceId, int meshId, string texture, nint vp, uint visibleVbo, uint indirectBuf) {
+        if (surfaceId < 0 || vp == 0 || meshId <= 0 || visibleVbo == 0u || indirectBuf == 0u) { return 0; }
+        if (!Gui.Graphics.Gl.GuiGlBindings.HasComputeIndirect) { return 0; }
+        GpuFrameInfo frame;
+        bool clipEmpty = false;
+        if (surfaceId == GameGpuState.FrameSurface) {
+            frame = GameGpuState.FrameGpu;
+            clipEmpty = GameGpuState.FrameClipEmpty;
+        } else if (surfaceId == GameGpuState.BatchSurface) {
+            frame = GameGpuState.BatchFrame;
+            clipEmpty = GameGpuState.BatchClipEmpty;
+        } else {
+            return 0;
+        }
+        if (clipEmpty) { return 1; }
+        if (!GameGpuResources.PrepareFast(frame)) { return 0; }
+        GpuMesh mesh = GameGpuResources.FindMesh(meshId, frame.Epoch);
+        if (mesh == null) { return 0; }
+        GpuProgram prog = GameGpuResources.GetProgram(mesh.Colored, 2, !GameGpuState.IsVfxActive());
+        if (prog == null) { return 0; }
+        GlApi gl = GameGpuState.Gl;
+        uint tex = GameGpuResources.ResolveTex(texture, true);
+        if (tex == 0u) { return 0; }
+
+        ApplyBlendState(gl);
+        GameGpuResources.UseProgram(gl, prog);
+        UploadLights(gl, prog);
+        gl.UniformMatrix4fv(prog.UVp, 1, 0, vp);
+        BindShadowAndMatUniforms(gl, prog, 0, true);
+        GameGpuResources.BindTexUnit(gl, 0, tex);
+
+        gl.BindVertexArray(mesh.Vao);
+        gl.BindBuffer(GlBridge.ARRAY_BUFFER, visibleVbo);
+        int stride = GameGpuState.InstanceFloats * 4;
+        for (int i = 0; i < 4; i = i + 1) {
+            uint loc = (uint)(GameGpuResources.LocIMvp + i);
+            gl.EnableVertexAttribArray(loc);
+            gl.VertexAttribDivisor(loc, 1u);
+            gl.VertexAttribPointer(loc, 4, GlBridge.FLOAT, 0, stride, (nint)(i * 16));
+        }
+        gl.EnableVertexAttribArray((uint)GameGpuResources.LocITint);
+        gl.VertexAttribDivisor((uint)GameGpuResources.LocITint, 1u);
+        gl.VertexAttribPointer((uint)GameGpuResources.LocITint, 4, GlBridge.FLOAT, 0, stride, (nint)64);
+        gl.BindBuffer(GlBridge.ARRAY_BUFFER, 0u);
+        // 标记常规 InstanceVbo 绑定失效，确保后续普通 MeshBatch 自动切回共享 InstanceVbo
+        mesh.InstReady = false;
+        mesh.LastInstOffset = -1;
+
+        Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
+        GameGpuFrameStats.Draw(1);
+        Gui.Graphics.Gl.GuiGlBindings.DrawElementsIndirect(GlBridge.TRIANGLES, GlBridge.UNSIGNED_SHORT, (nint)0);
+        Gui.Graphics.Gl.GuiGlBindings.BindBuffer(Gui.Graphics.Gl.GuiGlBindings.GlDrawIndirectBuffer, 0U);
+        return 1;
+    }
+
     public static int Draw3DBatchEnd(int surfaceId) {
         if (surfaceId < 0 || surfaceId != GameGpuState.BatchSurface) { return 0; }
         bool ownsGpu = GameGpuState.BatchOwnsGpu;
