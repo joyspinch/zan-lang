@@ -173,9 +173,11 @@ bool emit_native_memory_call(zan_irgen_t *g, zan_ast_node_t *expr,
     }
     char csym[512];
     bool has_csym = false;
+    bool is_export = false;
     if (msym && msym->decl) {
       if (method_c_export_name(msym->decl, csym, sizeof(csym))) {
         has_csym = true;
+        is_export = true;
       } else if (msym->decl->kind == AST_METHOD_DECL &&
                  msym->decl->method_decl.ext &&
                  msym->decl->method_decl.ext->extern_lib.str) {
@@ -192,6 +194,13 @@ bool emit_native_memory_call(zan_irgen_t *g, zan_ast_node_t *expr,
       if (!fn) {
         LLVMTypeRef vty = LLVMFunctionType(LLVMVoidTypeInContext(g->ctx), NULL, 0, 1);
         fn = LLVMAddFunction(g->mod, csym, vty);
+      }
+      /* Native code calls the pointer with the C ABI: struct parameters /
+       * results need an adapter (sret, byval, coerced eightbytes). */
+      if (fn && is_export) {
+        LLVMValueRef adapter = abi_export_thunk(g, csym, fn);
+        if (adapter)
+          fn = adapter;
       }
       if (fn) {
         *out = LLVMBuildPtrToInt(g->builder, fn, i64t, "nm.fnptr");
@@ -317,6 +326,19 @@ bool emit_native_memory_call(zan_irgen_t *g, zan_ast_node_t *expr,
     LLVMTypeRef fty = LLVMFunctionType(ret_lt, ptys,
                                        (unsigned)(is_variadic ? fixed_count : nparams),
                                        is_variadic ? 1 : 0);
+    /* Struct arguments / results follow the target C ABI (SysV x86-64:
+     * >16 bytes byval / sret, else coerced eightbytes; AAPCS64: non-HFA
+     * >16 bytes by pointer to a copy).  A first-class LLVM aggregate does
+     * not: on x86_64 an NSRect argument would land in xmm0-3. */
+    if (!is_variadic && !ret_nint_ptr) {
+      bool abi_done = false;
+      LLVMValueRef abi_rv =
+          abi_indirect_call(g, fty, fn_addr, pvals, call_cc, &abi_done);
+      if (abi_done) {
+        *out = (is_void || !abi_rv) ? zero64 : abi_rv;
+        return true;
+      }
+    }
     LLVMValueRef fptr = LLVMBuildIntToPtr(g->builder, fn_addr,
                                           LLVMPointerType(fty, 0), "nm.inv.fn");
     LLVMValueRef call = LLVMBuildCall2(g->builder, fty, fptr, pvals,

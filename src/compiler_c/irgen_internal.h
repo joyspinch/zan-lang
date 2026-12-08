@@ -486,7 +486,7 @@ void zan_irgen_emit_oom_check(zan_irgen_t *g, LLVMValueRef fn,
 LLVMValueRef zan_irgen_intern_string(zan_irgen_t *g, const char *text);
 LLVMValueRef zan_irgen_intern_type_name(zan_irgen_t *g, const char *text);
 
-/* --- From irgen_abi.c (6 functions) --- */
+/* --- From irgen_abi.c (8 functions) --- */
 void abi_add_int_ext_attrs(zan_irgen_t *g, LLVMValueRef fn, zan_type_t *ret,
                            zan_type_t **ptypes, int pc);
 unsigned long abi_align_of(LLVMTypeRef t);
@@ -495,6 +495,11 @@ LLVMValueRef abi_extern_sig_adapt_thunk(zan_irgen_t *g, const char *name,
                                         LLVMTypeRef zan_ft);
 LLVMValueRef abi_extern_thunk(zan_irgen_t *g, const char *name,
                               LLVMTypeRef zan_ft);
+LLVMValueRef abi_indirect_call(zan_irgen_t *g, LLVMTypeRef zan_ft,
+                               LLVMValueRef fn_addr, LLVMValueRef *zan_args,
+                               unsigned cc, bool *handled);
+LLVMValueRef abi_export_thunk(zan_irgen_t *g, const char *name,
+                              LLVMValueRef zan_fn);
 void abi_pending_report(zan_irgen_t *g);
 unsigned long abi_size_of(LLVMTypeRef t);
 

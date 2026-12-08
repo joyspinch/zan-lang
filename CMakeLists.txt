@@ -6291,6 +6291,31 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
           -P ${CMAKE_SOURCE_DIR}/tests/abi/run_zanc2_abi_case.cmake)
       set_tests_properties(case_abi_struct_sysv_x64 PROPERTIES TIMEOUT 180)
     endif()
+    # 同一用例走 Stage0 zanc（游戏与 tools/release 实际用的编译器）：NativeMemory.Invoke* 与 UCO 函数指针的结构 C ABI。
+    # 曾缺失：x86_64 上 NSRect 按值参数落进 xmm0-3，NSWindow/CALayer 拿到垃圾矩形，--target macos-x64 的 GUI 程序窗口全白。
+    add_test(NAME case_abi_struct_sysv_gen0
+      COMMAND ${CMAKE_COMMAND}
+        -DZANC=$<TARGET_FILE:zanc>
+        -DSRC=${CMAKE_SOURCE_DIR}/tests/abi/abi_struct_sysv.zan
+        "-DZANC_ARGS=--auto-stdlib"
+        -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/abi/abi_struct_sysv.out
+        -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_abi_struct_sysv_gen0${_exe_ext}
+        -DWORKDIR=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_SOURCE_DIR}/tests/abi/run_zanc2_abi_case.cmake)
+    set_tests_properties(case_abi_struct_sysv_gen0 PROPERTIES TIMEOUT 120)
+    if(_zan_rosetta_rc EQUAL 0)
+      add_test(NAME case_abi_struct_sysv_gen0_x64
+        COMMAND ${CMAKE_COMMAND}
+          -DZANC=$<TARGET_FILE:zanc>
+          -DSRC=${CMAKE_SOURCE_DIR}/tests/abi/abi_struct_sysv.zan
+          "-DZANC_ARGS=--auto-stdlib;--target;macos-x64"
+          "-DRUN_PREFIX=arch;-x86_64"
+          -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/abi/abi_struct_sysv.out
+          -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_abi_struct_sysv_gen0_x64
+          -DWORKDIR=${CMAKE_SOURCE_DIR}
+          -P ${CMAKE_SOURCE_DIR}/tests/abi/run_zanc2_abi_case.cmake)
+      set_tests_properties(case_abi_struct_sysv_gen0_x64 PROPERTIES TIMEOUT 180)
+    endif()
     # 纯 Zan macOS 平台层：触控板精细滚动跟手 1:1、突发移动/滚轮合并。
     add_test(NAME case_gui_mac_scroll_coalesce
       COMMAND ${CMAKE_COMMAND}

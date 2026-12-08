@@ -1,4 +1,4 @@
-# zanc2 ABI case: compile SRC with zanc2 (optionally cross, e.g. macos-x64), run it through an
+# ABI case: compile SRC with zanc2 or Stage0 zanc (optionally cross, e.g. macos-x64), run it through an
 # optional launcher (RUN_PREFIX, e.g. "arch;-x86_64" for Rosetta) and compare stdout with EXPECTED.
 #   cmake -DZANC=<zanc2> -DSRC=<.zan> -DEXPECTED=<.out> -DOUT_EXE=<exe>
 #         [-DZANC_ARGS=<args;...>] [-DRUN_PREFIX=<launcher;args>] -DWORKDIR=<dir> -P run_zanc2_abi_case.cmake

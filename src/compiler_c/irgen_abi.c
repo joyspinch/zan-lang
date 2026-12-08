@@ -498,117 +498,220 @@ void abi_pending_report(zan_irgen_t *g) {
     }
   }
 }
-LLVMValueRef abi_extern_thunk(zan_irgen_t *g, const char *name,
-                              LLVMTypeRef zan_ft) {
-  unsigned pc = LLVMCountParamTypes(zan_ft);
-  LLVMTypeRef *zan_params =
-      (LLVMTypeRef *)calloc(pc ? pc : 1, sizeof(LLVMTypeRef));
-  if (!zan_params)
-    return NULL;
-  LLVMGetParamTypes(zan_ft, zan_params);
-  LLVMTypeRef zan_ret = LLVMGetReturnType(zan_ft);
-
-  bool any = abi_is_aggregate(zan_ret);
-  for (unsigned i = 0; i < pc && !any; i++)
-    any = abi_is_aggregate(zan_params[i]);
-  if (!any) {
-    free(zan_params);
-    return NULL;
-  }
-
-  abi_target_t tgt = abi_target_of(g);
-  if (tgt == ABI_TARGET_UNSUPPORTED) {
-    abi_pending_add(g, name);
-    free(zan_params);
-    return NULL;
-  }
-
+/* A Zan-level function type (structs as first-class LLVM aggregates) lowered to
+ * the target C ABI: sret / byval / pointer-to-copy / coerced register views. */
+typedef struct {
+  abi_target_t tgt;
+  unsigned pc;
+  LLVMTypeRef *zan_params;
+  LLVMTypeRef zan_ret;
   abi_slot_t ret_slot;
-  abi_slot_t *arg_slots = (abi_slot_t *)calloc(pc ? pc : 1, sizeof(abi_slot_t));
-  LLVMTypeRef *c_params =
-      (LLVMTypeRef *)calloc((size_t)pc * 2 + 1, sizeof(LLVMTypeRef));
-  LLVMValueRef *c_args =
-      (LLVMValueRef *)calloc((size_t)pc * 2 + 1, sizeof(LLVMValueRef));
-  if (!arg_slots || !c_params || !c_args) {
-    free(arg_slots);
-    free(c_params);
-    free(c_args);
-    free(zan_params);
-    return NULL;
-  }
-  abi_classify(g, tgt, zan_ret, true, &ret_slot);
-  bool sret = (ret_slot.kind == ABI_SLOT_SRET);
-  /* A SysV hidden result pointer occupies the first integer argument register.
-   */
-  sysv_regs_t free_regs = {sret ? 5 : 6, 8};
-  for (unsigned i = 0; i < pc; i++) {
-    abi_classify(g, tgt, zan_params[i], false, &arg_slots[i]);
-    if (tgt == ABI_TARGET_SYSV64)
-      sysv_assign_arg_regs(&arg_slots[i], &free_regs);
-  }
+  abi_slot_t *arg_slots;
+  bool sret;
+  LLVMTypeRef c_ret;
+  LLVMTypeRef c_ft;
+} abi_sig_t;
 
+static void abi_sig_free(abi_sig_t *s) {
+  free(s->zan_params);
+  free(s->arg_slots);
+  s->zan_params = NULL;
+  s->arg_slots = NULL;
+}
+
+static bool abi_sig_has_aggregate(LLVMTypeRef zan_ft) {
+  if (abi_is_aggregate(LLVMGetReturnType(zan_ft)))
+    return true;
+  unsigned pc = LLVMCountParamTypes(zan_ft);
+  if (pc == 0)
+    return false;
+  LLVMTypeRef *ps = (LLVMTypeRef *)calloc(pc, sizeof(LLVMTypeRef));
+  if (!ps)
+    return false;
+  LLVMGetParamTypes(zan_ft, ps);
+  bool any = false;
+  for (unsigned i = 0; i < pc && !any; i++)
+    any = abi_is_aggregate(ps[i]);
+  free(ps);
+  return any;
+}
+
+/* 1 = lowered, 0 = no aggregate (call as declared), -1 = no ABI for target. */
+static int abi_sig_build(zan_irgen_t *g, LLVMTypeRef zan_ft, abi_sig_t *s) {
+  memset(s, 0, sizeof(*s));
+  if (!abi_sig_has_aggregate(zan_ft))
+    return 0;
+  s->tgt = abi_target_of(g);
+  if (s->tgt == ABI_TARGET_UNSUPPORTED)
+    return -1;
+  s->pc = LLVMCountParamTypes(zan_ft);
+  s->zan_params = (LLVMTypeRef *)calloc(s->pc ? s->pc : 1, sizeof(LLVMTypeRef));
+  s->arg_slots = (abi_slot_t *)calloc(s->pc ? s->pc : 1, sizeof(abi_slot_t));
+  LLVMTypeRef *c_params =
+      (LLVMTypeRef *)calloc((size_t)s->pc * 2 + 1, sizeof(LLVMTypeRef));
+  if (!s->zan_params || !s->arg_slots || !c_params) {
+    free(c_params);
+    abi_sig_free(s);
+    return -1;
+  }
+  if (s->pc)
+    LLVMGetParamTypes(zan_ft, s->zan_params);
+  s->zan_ret = LLVMGetReturnType(zan_ft);
+  abi_classify(g, s->tgt, s->zan_ret, true, &s->ret_slot);
+  s->sret = (s->ret_slot.kind == ABI_SLOT_SRET);
+  /* A SysV hidden result pointer occupies the first integer argument register. */
+  sysv_regs_t free_regs = {s->sret ? 5 : 6, 8};
+  for (unsigned i = 0; i < s->pc; i++) {
+    abi_classify(g, s->tgt, s->zan_params[i], false, &s->arg_slots[i]);
+    if (s->tgt == ABI_TARGET_SYSV64)
+      sysv_assign_arg_regs(&s->arg_slots[i], &free_regs);
+  }
   unsigned cn = 0;
   LLVMTypeRef ptr_ty = LLVMPointerType(LLVMInt8TypeInContext(g->ctx), 0);
-  if (sret)
+  if (s->sret)
     c_params[cn++] = ptr_ty;
-  for (unsigned i = 0; i < pc; i++) {
-    abi_slot_t *s = &arg_slots[i];
-    if (s->kind == ABI_SLOT_COERCE)
-      for (int k = 0; k < s->nparts; k++)
-        c_params[cn++] = s->parts[k];
-    else if (s->kind == ABI_SLOT_INDIRECT)
+  for (unsigned i = 0; i < s->pc; i++) {
+    abi_slot_t *a = &s->arg_slots[i];
+    if (a->kind == ABI_SLOT_COERCE)
+      for (int k = 0; k < a->nparts; k++)
+        c_params[cn++] = a->parts[k];
+    else if (a->kind == ABI_SLOT_INDIRECT)
       c_params[cn++] = ptr_ty;
     else
-      c_params[cn++] = zan_params[i];
+      c_params[cn++] = s->zan_params[i];
   }
-  LLVMTypeRef c_ret = LLVMVoidTypeInContext(g->ctx);
-  if (!sret) {
-    if (ret_slot.kind == ABI_SLOT_COERCE) {
-      c_ret = ret_slot.nparts == 1
-                  ? ret_slot.parts[0]
-                  : LLVMStructTypeInContext(g->ctx, ret_slot.parts, 2, 0);
-    } else {
-      c_ret = zan_ret;
+  s->c_ret = LLVMVoidTypeInContext(g->ctx);
+  if (!s->sret) {
+    if (s->ret_slot.kind == ABI_SLOT_COERCE)
+      s->c_ret = s->ret_slot.nparts == 1
+                     ? s->ret_slot.parts[0]
+                     : LLVMStructTypeInContext(g->ctx, s->ret_slot.parts, 2, 0);
+    else
+      s->c_ret = s->zan_ret;
+  }
+  s->c_ft = LLVMFunctionType(s->c_ret, c_params, cn, 0);
+  free(c_params);
+  return 1;
+}
+
+/* sret / byval / alignstack attributes on a C-ABI function (fn) or call site. */
+static void abi_sig_add_attrs(zan_irgen_t *g, const abi_sig_t *s,
+                              LLVMValueRef fn, LLVMValueRef call) {
+  if (s->sret) {
+    abi_add_type_attr(g, fn, call, 1, "sret", s->zan_ret);
+    abi_add_int_attr(g, fn, call, 1, "align", abi_align_of(s->zan_ret));
+  }
+  unsigned ai = s->sret ? 2 : 1;
+  for (unsigned i = 0; i < s->pc; i++) {
+    const abi_slot_t *a = &s->arg_slots[i];
+    if (a->kind == ABI_SLOT_COERCE) {
+      if (a->stack_align)
+        abi_add_int_attr(g, fn, call, ai, "alignstack", a->stack_align);
+      ai += (unsigned)a->nparts;
+      continue;
+    }
+    if (a->kind == ABI_SLOT_INDIRECT && a->byval) {
+      unsigned long al = abi_align_of(s->zan_params[i]);
+      abi_add_type_attr(g, fn, call, ai, "byval", s->zan_params[i]);
+      abi_add_int_attr(g, fn, call, ai, "align", al < 8 ? 8 : al);
+    }
+    if (a->stack_align)
+      abi_add_int_attr(g, fn, call, ai, "alignstack", a->stack_align);
+    ai++;
+  }
+}
+
+/* Emits a C-ABI call of callee (typed s->c_ft) at the builder position from
+ * Zan-level argument values; returns the Zan-level result (NULL for void). */
+static LLVMValueRef abi_sig_emit_call(zan_irgen_t *g, const abi_sig_t *s,
+                                      LLVMValueRef callee,
+                                      LLVMValueRef *zan_args, unsigned cc) {
+  LLVMValueRef *c_args =
+      (LLVMValueRef *)calloc((size_t)s->pc * 2 + 1, sizeof(LLVMValueRef));
+  if (!c_args)
+    return NULL;
+  unsigned an = 0;
+  LLVMValueRef ret_tmp = NULL;
+  if (s->sret) {
+    ret_tmp = emit_entry_alloca(g, s->zan_ret, "abi.sret");
+    LLVMSetAlignment(ret_tmp, (unsigned)abi_align_of(s->zan_ret));
+    c_args[an++] = ret_tmp;
+  }
+  for (unsigned i = 0; i < s->pc; i++) {
+    const abi_slot_t *a = &s->arg_slots[i];
+    LLVMValueRef v = zan_args[i];
+    if (a->kind == ABI_SLOT_DIRECT) {
+      c_args[an++] = v;
+      continue;
+    }
+    LLVMTypeRef storage = a->wide_storage ? a->wide_storage : a->ty;
+    LLVMValueRef tmp = emit_entry_alloca(g, storage, "abi.arg");
+    unsigned al = (unsigned)abi_align_of(storage);
+    LLVMSetAlignment(tmp, al < 8 ? 8 : al);
+    if (a->wide_storage)
+      LLVMBuildStore(g->builder, LLVMConstNull(a->wide_storage), tmp);
+    LLVMBuildStore(g->builder, v, tmp);
+    if (a->kind == ABI_SLOT_INDIRECT) {
+      c_args[an++] = tmp;
+      continue;
+    }
+    for (int k = 0; k < a->nparts; k++) {
+      LLVMValueRef p = abi_byte_ptr(g, tmp, (unsigned long)k * 8);
+      c_args[an++] = LLVMBuildLoad2(g->builder, a->parts[k], p, "abi.part");
     }
   }
-  LLVMTypeRef c_ft = LLVMFunctionType(c_ret, c_params, cn, 0);
+  LLVMValueRef call = LLVMBuildCall2(
+      g->builder, s->c_ft, callee, c_args, an,
+      LLVMGetTypeKind(s->c_ret) == LLVMVoidTypeKind ? "" : "abi.call");
+  LLVMSetInstructionCallConv(call, cc);
+  abi_sig_add_attrs(g, s, NULL, call);
+  free(c_args);
+
+  if (LLVMGetTypeKind(s->zan_ret) == LLVMVoidTypeKind)
+    return NULL;
+  if (s->sret)
+    return LLVMBuildLoad2(g->builder, s->zan_ret, ret_tmp, "abi.ret");
+  if (s->ret_slot.kind == ABI_SLOT_COERCE) {
+    LLVMTypeRef storage =
+        s->ret_slot.wide_storage ? s->ret_slot.wide_storage : s->zan_ret;
+    LLVMValueRef tmp = emit_entry_alloca(g, storage, "abi.rettmp");
+    unsigned al = (unsigned)abi_align_of(storage);
+    LLVMSetAlignment(tmp, al < 8 ? 8 : al);
+    for (int k = 0; k < s->ret_slot.nparts; k++) {
+      LLVMValueRef part =
+          s->ret_slot.nparts == 1
+              ? call
+              : LLVMBuildExtractValue(g->builder, call, (unsigned)k, "abi.rp");
+      LLVMBuildStore(g->builder, part,
+                     abi_byte_ptr(g, tmp, (unsigned long)k * 8));
+    }
+    return LLVMBuildLoad2(g->builder, s->zan_ret, tmp, "abi.ret");
+  }
+  return call;
+}
+
+LLVMValueRef abi_extern_thunk(zan_irgen_t *g, const char *name,
+                              LLVMTypeRef zan_ft) {
+  abi_sig_t s;
+  int r = abi_sig_build(g, zan_ft, &s);
+  if (r == 0)
+    return NULL;
+  if (r < 0) {
+    abi_pending_add(g, name);
+    return NULL;
+  }
 
   LLVMValueRef c_fn = LLVMGetNamedFunction(g->mod, name);
   if (!c_fn) {
-    c_fn = LLVMAddFunction(g->mod, name, c_ft);
-    if (sret) {
-      abi_add_type_attr(g, c_fn, NULL, 1, "sret", zan_ret);
-      abi_add_int_attr(g, c_fn, NULL, 1, "align", abi_align_of(zan_ret));
-    }
-    unsigned ai = sret ? 2 : 1;
-    for (unsigned i = 0; i < pc; i++) {
-      abi_slot_t *s = &arg_slots[i];
-      if (s->kind == ABI_SLOT_COERCE) {
-        if (s->stack_align)
-          abi_add_int_attr(g, c_fn, NULL, ai, "alignstack", s->stack_align);
-        ai += (unsigned)s->nparts;
-        continue;
-      }
-      if (s->kind == ABI_SLOT_INDIRECT && s->byval) {
-        abi_add_type_attr(g, c_fn, NULL, ai, "byval", zan_params[i]);
-        abi_add_int_attr(
-            g, c_fn, NULL, ai, "align",
-            abi_align_of(zan_params[i]) < 8 ? 8 : abi_align_of(zan_params[i]));
-      }
-      if (s->stack_align)
-        abi_add_int_attr(g, c_fn, NULL, ai, "alignstack", s->stack_align);
-      ai++;
-    }
+    c_fn = LLVMAddFunction(g->mod, name, s.c_ft);
+    abi_sig_add_attrs(g, &s, c_fn, NULL);
   }
 
   char tname[320];
   snprintf(tname, sizeof(tname), "zan.abi.%s", name);
   LLVMValueRef thunk = LLVMGetNamedFunction(g->mod, tname);
   if (thunk) {
-    free(arg_slots);
-    free(c_params);
-    free(c_args);
-    free(zan_params);
+    abi_sig_free(&s);
     return thunk;
   }
   thunk = LLVMAddFunction(g->mod, tname, zan_ft);
@@ -618,91 +721,151 @@ LLVMValueRef abi_extern_thunk(zan_irgen_t *g, const char *name,
   LLVMBasicBlockRef entry =
       LLVMAppendBasicBlockInContext(g->ctx, thunk, "entry");
   LLVMPositionBuilderAtEnd(g->builder, entry);
-
-  unsigned an = 0;
-  LLVMValueRef ret_tmp = NULL;
-  if (sret) {
-    ret_tmp = LLVMBuildAlloca(g->builder, zan_ret, "abi.sret");
-    LLVMSetAlignment(ret_tmp, (unsigned)abi_align_of(zan_ret));
-    c_args[an++] = ret_tmp;
-  }
-  for (unsigned i = 0; i < pc; i++) {
-    abi_slot_t *s = &arg_slots[i];
-    LLVMValueRef v = LLVMGetParam(thunk, i);
-    if (s->kind == ABI_SLOT_DIRECT) {
-      c_args[an++] = v;
-      continue;
-    }
-    LLVMValueRef tmp = abi_slot_alloca(g, s, "abi.arg");
-    if (s->wide_storage)
-      LLVMBuildStore(g->builder, LLVMConstNull(s->wide_storage), tmp);
-    LLVMBuildStore(g->builder, v, tmp);
-    if (s->kind == ABI_SLOT_INDIRECT) {
-      c_args[an++] = tmp;
-      continue;
-    }
-    for (int k = 0; k < s->nparts; k++) {
-      LLVMValueRef p = abi_byte_ptr(g, tmp, (unsigned long)k * 8);
-      c_args[an++] = LLVMBuildLoad2(g->builder, s->parts[k], p, "abi.part");
-    }
-  }
-
-  LLVMValueRef call = LLVMBuildCall2(
-      g->builder, c_ft, c_fn, c_args, an,
-      LLVMGetTypeKind(c_ret) == LLVMVoidTypeKind ? "" : "abi.call");
-  if (sret) {
-    abi_add_type_attr(g, NULL, call, 1, "sret", zan_ret);
-    abi_add_int_attr(g, NULL, call, 1, "align", abi_align_of(zan_ret));
-  }
-  {
-    unsigned ai = sret ? 2 : 1;
-    for (unsigned i = 0; i < pc; i++) {
-      abi_slot_t *s = &arg_slots[i];
-      if (s->kind == ABI_SLOT_COERCE) {
-        if (s->stack_align)
-          abi_add_int_attr(g, NULL, call, ai, "alignstack", s->stack_align);
-        ai += (unsigned)s->nparts;
-        continue;
-      }
-      if (s->kind == ABI_SLOT_INDIRECT && s->byval) {
-        abi_add_type_attr(g, NULL, call, ai, "byval", zan_params[i]);
-        abi_add_int_attr(
-            g, NULL, call, ai, "align",
-            abi_align_of(zan_params[i]) < 8 ? 8 : abi_align_of(zan_params[i]));
-      }
-      if (s->stack_align)
-        abi_add_int_attr(g, NULL, call, ai, "alignstack", s->stack_align);
-      ai++;
-    }
-  }
-
-  if (LLVMGetTypeKind(zan_ret) == LLVMVoidTypeKind) {
+  LLVMValueRef *args =
+      (LLVMValueRef *)calloc(s.pc ? s.pc : 1, sizeof(LLVMValueRef));
+  for (unsigned i = 0; args && i < s.pc; i++)
+    args[i] = LLVMGetParam(thunk, i);
+  LLVMValueRef rv = args ? abi_sig_emit_call(g, &s, c_fn, args,
+                                             LLVMGetFunctionCallConv(c_fn))
+                         : NULL;
+  if (LLVMGetTypeKind(s.zan_ret) == LLVMVoidTypeKind)
     LLVMBuildRetVoid(g->builder);
-  } else if (sret) {
-    LLVMBuildRet(g->builder,
-                 LLVMBuildLoad2(g->builder, zan_ret, ret_tmp, "abi.ret"));
-  } else if (ret_slot.kind == ABI_SLOT_COERCE) {
-    LLVMValueRef tmp = abi_slot_alloca(g, &ret_slot, "abi.rettmp");
-    for (int k = 0; k < ret_slot.nparts; k++) {
-      LLVMValueRef part =
-          ret_slot.nparts == 1
-              ? call
-              : LLVMBuildExtractValue(g->builder, call, (unsigned)k, "abi.rp");
-      LLVMBuildStore(g->builder, part,
-                     abi_byte_ptr(g, tmp, (unsigned long)k * 8));
+  else
+    LLVMBuildRet(g->builder, rv ? rv : LLVMGetUndef(s.zan_ret));
+  if (saved)
+    LLVMPositionBuilderAtEnd(g->builder, saved);
+  free(args);
+  abi_sig_free(&s);
+  return thunk;
+}
+
+/* Indirect C calls (NativeMemory.Invoke*, FunctionPointer of exports) are
+ * lowered on SysV x86-64 and AArch64 only, like zanc2's MirCodegen.CAbi;
+ * Windows x64 and wasm keep the plain by-value lowering they always had. */
+static bool abi_indirect_target(zan_irgen_t *g) {
+  abi_target_t t = abi_target_of(g);
+  return t == ABI_TARGET_SYSV64 || t == ABI_TARGET_AARCH64;
+}
+
+/* NativeMemory.Invoke* through a raw function address: lower struct
+ * arguments / results to the target C ABI at the call site.  *handled is false
+ * when the signature has no aggregates (or no ABI exists for the target) and
+ * the caller must emit its plain call. */
+LLVMValueRef abi_indirect_call(zan_irgen_t *g, LLVMTypeRef zan_ft,
+                               LLVMValueRef fn_addr, LLVMValueRef *zan_args,
+                               unsigned cc, bool *handled) {
+  *handled = false;
+  if (cc != LLVMCCallConv || !abi_indirect_target(g))
+    return NULL;
+  abi_sig_t s;
+  if (abi_sig_build(g, zan_ft, &s) != 1)
+    return NULL;
+  LLVMValueRef fptr = fn_addr;
+  if (LLVMGetTypeKind(LLVMTypeOf(fptr)) == LLVMIntegerTypeKind)
+    fptr = LLVMBuildIntToPtr(g->builder, fptr, LLVMPointerType(s.c_ft, 0),
+                             "abi.fn");
+  LLVMValueRef rv = abi_sig_emit_call(g, &s, fptr, zan_args, cc);
+  abi_sig_free(&s);
+  *handled = true;
+  return rv;
+}
+
+/* NativeMemory.FunctionPointer on an [UnmanagedCallersOnly]/[Export] function
+ * whose signature carries structs: native code calls it with the C ABI, so hand
+ * out an internal adapter that takes C-ABI parameters and forwards to the
+ * Zan-level body.  Returns NULL when no adapter is needed. */
+LLVMValueRef abi_export_thunk(zan_irgen_t *g, const char *name,
+                              LLVMValueRef zan_fn) {
+  if (!zan_fn || !abi_indirect_target(g))
+    return NULL;
+  LLVMTypeRef zan_ft = LLVMGlobalGetValueType(zan_fn);
+  if (!zan_ft || LLVMGetTypeKind(zan_ft) != LLVMFunctionTypeKind ||
+      LLVMIsFunctionVarArg(zan_ft))
+    return NULL;
+  abi_sig_t s;
+  if (abi_sig_build(g, zan_ft, &s) != 1)
+    return NULL;
+
+  char tname[320];
+  snprintf(tname, sizeof(tname), "zan.abi.export.%s", name);
+  LLVMValueRef thunk = LLVMGetNamedFunction(g->mod, tname);
+  if (thunk) {
+    abi_sig_free(&s);
+    return thunk;
+  }
+  thunk = LLVMAddFunction(g->mod, tname, s.c_ft);
+  LLVMSetLinkage(thunk, LLVMInternalLinkage);
+  abi_sig_add_attrs(g, &s, thunk, NULL);
+
+  LLVMBasicBlockRef saved = LLVMGetInsertBlock(g->builder);
+  LLVMBasicBlockRef entry =
+      LLVMAppendBasicBlockInContext(g->ctx, thunk, "entry");
+  LLVMPositionBuilderAtEnd(g->builder, entry);
+
+  LLVMValueRef *args =
+      (LLVMValueRef *)calloc(s.pc ? s.pc : 1, sizeof(LLVMValueRef));
+  unsigned pi = 0;
+  LLVMValueRef sret_ptr = NULL;
+  if (s.sret)
+    sret_ptr = LLVMGetParam(thunk, pi++);
+  for (unsigned i = 0; args && i < s.pc; i++) {
+    const abi_slot_t *a = &s.arg_slots[i];
+    if (a->kind == ABI_SLOT_DIRECT) {
+      args[i] = LLVMGetParam(thunk, pi++);
+      continue;
     }
-    LLVMBuildRet(g->builder,
-                 LLVMBuildLoad2(g->builder, zan_ret, tmp, "abi.ret"));
+    if (a->kind == ABI_SLOT_INDIRECT) {
+      args[i] = LLVMBuildLoad2(g->builder, s.zan_params[i],
+                               LLVMGetParam(thunk, pi++), "abi.in");
+      continue;
+    }
+    LLVMValueRef tmp = abi_slot_alloca(g, a, "abi.in.tmp");
+    for (int k = 0; k < a->nparts; k++)
+      LLVMBuildStore(g->builder, LLVMGetParam(thunk, pi++),
+                     abi_byte_ptr(g, tmp, (unsigned long)k * 8));
+    args[i] = LLVMBuildLoad2(g->builder, s.zan_params[i], tmp, "abi.in");
+  }
+  LLVMValueRef call = LLVMBuildCall2(
+      g->builder, zan_ft, zan_fn, args, s.pc,
+      LLVMGetTypeKind(s.zan_ret) == LLVMVoidTypeKind ? "" : "abi.body");
+  LLVMSetInstructionCallConv(call, LLVMGetFunctionCallConv(zan_fn));
+
+  if (LLVMGetTypeKind(s.zan_ret) == LLVMVoidTypeKind) {
+    LLVMBuildRetVoid(g->builder);
+  } else if (s.sret) {
+    LLVMBuildStore(g->builder, call, sret_ptr);
+    LLVMBuildRetVoid(g->builder);
+  } else if (s.ret_slot.kind == ABI_SLOT_COERCE) {
+    LLVMTypeRef storage =
+        s.ret_slot.wide_storage ? s.ret_slot.wide_storage : s.zan_ret;
+    LLVMValueRef tmp = LLVMBuildAlloca(g->builder, storage, "abi.out");
+    unsigned al = (unsigned)abi_align_of(storage);
+    LLVMSetAlignment(tmp, al < 8 ? 8 : al);
+    if (s.ret_slot.wide_storage)
+      LLVMBuildStore(g->builder, LLVMConstNull(storage), tmp);
+    LLVMBuildStore(g->builder, call, tmp);
+    LLVMValueRef rv;
+    if (s.ret_slot.nparts == 1) {
+      rv = LLVMBuildLoad2(g->builder, s.ret_slot.parts[0], tmp, "abi.out.v");
+    } else {
+      rv = LLVMGetUndef(s.c_ret);
+      for (int k = 0; k < s.ret_slot.nparts; k++) {
+        LLVMValueRef part = LLVMBuildLoad2(
+            g->builder, s.ret_slot.parts[k],
+            abi_byte_ptr(g, tmp, (unsigned long)k * 8), "abi.out.p");
+        rv = LLVMBuildInsertValue(g->builder, rv, part, (unsigned)k,
+                                  "abi.out.v");
+      }
+    }
+    LLVMBuildRet(g->builder, rv);
   } else {
     LLVMBuildRet(g->builder, call);
   }
 
   if (saved)
     LLVMPositionBuilderAtEnd(g->builder, saved);
-  free(arg_slots);
-  free(c_params);
-  free(c_args);
-  free(zan_params);
+  free(args);
+  abi_sig_free(&s);
   return thunk;
 }
 
