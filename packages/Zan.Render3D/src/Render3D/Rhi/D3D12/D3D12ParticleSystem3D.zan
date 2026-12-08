@@ -169,6 +169,69 @@ public sealed class D3D12ParticleSystem3D {
         return ok;
     }
 
+    // 三帧并行异步步进：通过 D3D12FrameRing3D 常驻常量环与异步提交消除每帧 WaitIdle 气泡。
+    public bool StepPipelined(D3D12FrameRing3D ring, D3D12ParticleSimConfig3D cfg) {
+        if (!this.ready || ring == null || !ring.IsReady || cfg == null) { return false; }
+        int cnt = cfg.ActiveCount > 0 ? cfg.ActiveCount : this.capacity;
+        if (cnt > this.capacity) { cnt = this.capacity; }
+
+        nint gpuRes = this.d3d.GetResourcePtr(this.gpuBuf);
+        ulong pGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(gpuRes, 11), gpuRes);
+        uint groups = (uint)((cnt + 63) / 64);
+        bool first = !this.uavInit;
+        nint bar = NativeMemory.Alloc(32);
+
+        bool ok = ring.SubmitPipelined((int slot, nint cl) => {
+            nint cbCpu; ulong cbGpu;
+            if (!ring.AllocateConstants(slot, 256, out cbCpu, out cbGpu)) { return; }
+            NativeMemory.Fill(cbCpu, 0, 256);
+            NativeMemory.At<float>(cbCpu, 0L) = cfg.DeltaTime;
+            NativeMemory.At<float>(cbCpu, 1L) = cfg.GravityY;
+            NativeMemory.At<float>(cbCpu, 2L) = cfg.Drag;
+            NativeMemory.At<float>(cbCpu, 3L) = cfg.VortexStrength;
+            NativeMemory.At<float>(cbCpu, 4L) = cfg.GroundY;
+            NativeMemory.At<float>(cbCpu, 5L) = cfg.Restitution;
+            NativeMemory.Write<uint>(cbCpu + (nint)24, (uint)cnt);
+            NativeMemory.At<float>(cbCpu, 8L) = cfg.EmitX;
+            NativeMemory.At<float>(cbCpu, 9L) = cfg.EmitY;
+            NativeMemory.At<float>(cbCpu, 10L) = cfg.EmitZ;
+
+            if (first) { EmitTransition(cl, bar, gpuRes, StateCommon, StateUnorderedAccess); }
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.computePso);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 1u, pGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, groups, 1u, 1u);
+            EmitUavBarrier(cl, bar, gpuRes);
+        });
+        NativeMemory.Free(bar);
+        if (ok) { this.uavInit = true; }
+        return ok;
+    }
+
+    public bool CopySamplesToReadback(int count) {
+        if (!this.ready || !this.uavInit || count <= 0) { return false; }
+        int rbCnt = count < this.readbackCap ? count : this.readbackCap;
+        ulong rbBytes = (ulong)((long)rbCnt * (long)ParticleStrideBytes);
+        nint gpuRes = this.d3d.GetResourcePtr(this.gpuBuf);
+        nint rbRes = this.d3d.GetResourcePtr(this.readbackBuf);
+        nint bar = NativeMemory.Alloc(32);
+        bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            EmitTransition(cl, bar, gpuRes, StateUnorderedAccess, StateCopySource);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 15), cl, rbRes, 0UL, gpuRes, 0UL, rbBytes);
+            EmitTransition(cl, bar, gpuRes, StateCopySource, StateUnorderedAccess);
+        });
+        NativeMemory.Free(bar);
+        return ok;
+    }
+
+    private static void EmitUavBarrier(nint cl, nint bar, nint res) {
+        NativeMemory.Fill(bar, 0, 32);
+        NativeMemory.Write<uint>(bar + (nint)0, 2u); // D3D12_RESOURCE_BARRIER_TYPE_UAV
+        NativeMemory.Write<nint>(bar + (nint)8, res);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
+    }
+
     public bool ReadbackSamples(nint dstParticles48B, int count) {
         if (!this.ready || dstParticles48B == (nint)0 || count <= 0 || count > this.readbackCap) { return false; }
         return this.d3d.ReadbackBuffer(this.readbackBuf, dstParticles48B, (long)count * (long)ParticleStrideBytes, 0L);
