@@ -461,3 +461,77 @@ export function computeNodeCacheKey(
   }
   return (h >>> 0).toString(16).padStart(8, '0');
 }
+
+/** 计算折叠分组的子图折叠视图：隐藏组内节点，并把跨组连线临时收束到折叠分组胶囊两侧。 */
+export function computeCollapsedGroupView(graph: ZanWorkflowGraph): {
+  hiddenNodeIds: Set<string>;
+  nodeToCollapsedGroup: Map<string, WorkflowGroup>;
+} {
+  const hiddenNodeIds = new Set<string>();
+  const nodeToCollapsedGroup = new Map<string, WorkflowGroup>();
+  const collapsedGroups = graph.groups.filter(g => g.collapsed);
+  if (collapsedGroups.length === 0) {
+    return { hiddenNodeIds, nodeToCollapsedGroup };
+  }
+  for (const n of graph.nodes) {
+    const cx = n.x + (n.w || DEFAULT_NODE_WIDTH) / 2;
+    const cy = n.y + estimateNodeHeight(n) / 2;
+    for (const g of collapsedGroups) {
+      if (cx >= g.x && cx <= g.x + g.w && cy >= g.y && cy <= g.y + g.h) {
+        hiddenNodeIds.add(n.id);
+        nodeToCollapsedGroup.set(n.id, g);
+        break;
+      }
+    }
+  }
+  return { hiddenNodeIds, nodeToCollapsedGroup };
+}
+
+export interface WorkflowSseEvent {
+  event: string;
+  nodeId: string;
+  status: 'idle' | 'running' | 'done' | 'error';
+  progress: number;
+  durationMs: number;
+  cacheHit: boolean;
+  preview: string;
+  error: string;
+}
+
+/** 增量解析标准 SSE 帧（兼容 Zan.Workflow.WorkflowRunEvent.ToSseFrame() 输出）。 */
+export function parseSseChunk(buffer: string): { events: WorkflowSseEvent[]; rest: string } {
+  const normalized = buffer.replace(/\r\n/g, '\n');
+  const blocks = normalized.split('\n\n');
+  const rest = blocks.pop() ?? '';
+  const events: WorkflowSseEvent[] = [];
+
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    try {
+      const payload = JSON.parse(dataLines.join('\n')) as Record<string, any>;
+      events.push({
+        event: String(payload.event || eventName),
+        nodeId: String(payload.nodeId || ''),
+        status: (payload.status || 'idle') as WorkflowSseEvent['status'],
+        progress: Number(payload.progress) || 0,
+        durationMs: Number(payload.durationMs) || 0,
+        cacheHit: Boolean(payload.cacheHit),
+        preview: String(payload.preview || ''),
+        error: String(payload.error || '')
+      });
+    } catch {
+      // Ignore malformed SSE data lines
+    }
+  }
+  return { events, rest };
+}

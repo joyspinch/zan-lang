@@ -46,6 +46,7 @@ import {
   zoomAtPoint
 } from './workflow/workflow-engine';
 import {
+  computeCollapsedGroupView,
   computeNodeCacheKey,
   computeSmartSnap,
   deleteNodesWithStitch,
@@ -57,6 +58,7 @@ import {
   isEdgeInViewport,
   isLodOverview,
   isNodeInViewport,
+  parseSseChunk,
   pasteClipboardFragment,
   spliceNodeIntoEdge
 } from './workflow/workflow-interactions';
@@ -96,6 +98,7 @@ const paletteSearch = ref('');
 const showPalette = ref(true);
 const showInspector = ref(true);
 const snapEnabled = ref(true);
+const wheelMode = ref<'mouse' | 'trackpad'>('mouse');
 const running = ref(false);
 const saving = ref(false);
 
@@ -259,10 +262,13 @@ const quickAddOptions = computed(() => {
   return filterCompatibleTemplates(catalog.value, quickAddPopup.value.fromType, quickAddPopup.value.keyword);
 });
 
+const collapsedView = computed(() => computeCollapsedGroupView(graph.value));
+
 const visibleNodes = computed(() => {
-  const nodes = graph.value.nodes;
-  if (nodes.length <= 120) return nodes;
-  return nodes.filter(n => isNodeInViewport(n, graph.value.viewport, stageWidth.value, stageHeight.value, 220));
+  const hidden = collapsedView.value.hiddenNodeIds;
+  const activeNodes = hidden.size > 0 ? graph.value.nodes.filter(n => !hidden.has(n.id)) : graph.value.nodes;
+  if (activeNodes.length <= 120) return activeNodes;
+  return activeNodes.filter(n => isNodeInViewport(n, graph.value.viewport, stageWidth.value, stageHeight.value, 220));
 });
 
 const nodeById = computed(() => {
@@ -292,19 +298,24 @@ const worldTransformStyle = computed(() => {
 
 const zoomPercent = computed(() => `${Math.round(graph.value.viewport.zoom * 100)}%`);
 
-// Rendered SVG edges (with viewport AABB culling for large graphs)
+// Rendered SVG edges (with viewport AABB culling + collapsed group anchor redirection)
 const renderedEdges = computed(() => {
   const cull = graph.value.edges.length > 120;
+  const grpMap = collapsedView.value.nodeToCollapsedGroup;
   return graph.value.edges
     .map(edge => {
       const src = nodeById.value.get(edge.fromNode);
       const dst = nodeById.value.get(edge.toNode);
       if (!src || !dst) return null;
-      if (cull && !isEdgeInViewport(src, dst, graph.value.viewport, stageWidth.value, stageHeight.value, 240)) {
+      const srcGrp = grpMap.get(edge.fromNode);
+      const dstGrp = grpMap.get(edge.toNode);
+      // 同一折叠分组内部的边隐藏
+      if (srcGrp && dstGrp && srcGrp.id === dstGrp.id) return null;
+      if (cull && !srcGrp && !dstGrp && !isEdgeInViewport(src, dst, graph.value.viewport, stageWidth.value, stageHeight.value, 240)) {
         return null;
       }
-      const p1 = getPortAnchor(src, 'out', edge.fromPort);
-      const p2 = getPortAnchor(dst, 'in', edge.toPort);
+      const p1 = srcGrp ? { x: srcGrp.x + srcGrp.w, y: srcGrp.y + 21 } : getPortAnchor(src, 'out', edge.fromPort);
+      const p2 = dstGrp ? { x: dstGrp.x, y: dstGrp.y + 21 } : getPortAnchor(dst, 'in', edge.toPort);
       const { d, midX, midY } = computeCubicEdgePath(p1.x, p1.y, p2.x, p2.y);
       const srcPort = findPort(src, 'out', edge.fromPort);
       const stroke = portTypeColor(srcPort?.dataType);
@@ -413,15 +424,39 @@ function handleWheel(ev: WheelEvent) {
     cameraRaf = 0;
   }
   const pt = getStageLocalPoint(ev);
-  // 触控板双指平移（无 ctrlKey 且存在横向分量或极小纵向步长）vs 滚轮/捏合缩放
-  const isTrackpadPan = !ev.ctrlKey && !ev.metaKey && (Math.abs(ev.deltaX) > 0 || (Math.abs(ev.deltaY) < 40 && ev.deltaMode === 0));
+  // 鼠标模式：纵向滚轮稳定缩放（避免 Windows 高精度鼠标被误判为触控板），仅横向 deltaX 或 Shift+滚轮平移；
+  // 触控板模式：双指无 ctrlKey 平移，捏合（ctrlKey）缩放。
+  const isTrackpadPan =
+    wheelMode.value === 'trackpad'
+      ? !ev.ctrlKey && !ev.metaKey
+      : !ev.ctrlKey && !ev.metaKey && (Math.abs(ev.deltaX) > 0 || ev.shiftKey);
   if (isTrackpadPan) {
-    graph.value.viewport.x -= ev.deltaX;
-    graph.value.viewport.y -= ev.deltaY;
+    const dx = ev.shiftKey && ev.deltaX === 0 ? ev.deltaY : ev.deltaX;
+    const dy = ev.shiftKey && ev.deltaX === 0 ? 0 : ev.deltaY;
+    graph.value.viewport.x -= dx;
+    graph.value.viewport.y -= dy;
     return;
   }
   const factor = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
   graph.value.viewport = zoomAtPoint(graph.value.viewport, graph.value.viewport.zoom * factor, pt.x, pt.y);
+}
+
+function handleQuickAddEnter() {
+  const first = quickAddOptions.value[0];
+  if (first) {
+    createNodeFromQuickAdd(first.template, first.targetPortId);
+  }
+}
+
+let inspectorUndoArmed = false;
+function beginInspectorEdit() {
+  if (!inspectorUndoArmed && !readOnly.value) {
+    pushHistory();
+    inspectorUndoArmed = true;
+  }
+}
+function endInspectorEdit() {
+  inspectorUndoArmed = false;
 }
 
 function handleStagePointerDown(ev: PointerEvent) {
@@ -1014,10 +1049,34 @@ async function handleImportFile(ev: Event) {
 }
 
 let runCancelled = false;
+let runAbortCtrl: AbortController | null = null;
+
+function applySseEventToGraph(evt: ReturnType<typeof parseSseChunk>['events'][number]) {
+  if (!evt.nodeId) return;
+  const node = nodeById.value.get(evt.nodeId);
+  if (!node) return;
+  node.status = evt.status;
+  node.progress = evt.progress;
+  node.durationMs = evt.durationMs;
+  if (evt.cacheHit) {
+    node.preview = { kind: 'text', value: '缓存命中 · 0ms' };
+  } else if (evt.error) {
+    node.preview = { kind: 'text', value: evt.error };
+  } else if (evt.preview) {
+    node.preview = { kind: 'text', value: evt.preview };
+  }
+  for (const e of graph.value.edges) {
+    if (e.toNode === evt.nodeId) {
+      e.animated = evt.status === 'running';
+    }
+  }
+}
 
 async function handleRun() {
   if (running.value) {
     runCancelled = true;
+    runAbortCtrl?.abort();
+    runAbortCtrl = null;
     running.value = false;
     return;
   }
@@ -1032,18 +1091,50 @@ async function handleRun() {
   for (const e of graph.value.edges) e.animated = false;
 
   if (props.conf?.runUrl) {
+    runAbortCtrl = new AbortController();
     try {
-      const res = await request<Record<string, any>>({
-        url: props.conf.runUrl,
-        method: 'post',
-        data: cloneGraph(graph.value)
+      const resp = await fetch(props.conf.runUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
+        body: JSON.stringify(cloneGraph(graph.value)),
+        signal: runAbortCtrl.signal
       });
-      if (res?.error) {
-        window.$message?.error((res.error as any)?.message || '工作流运行失败');
+      if (!resp.ok) {
+        window.$message?.error(`工作流运行失败（HTTP ${resp.status}）`);
+        return;
+      }
+      const ctype = resp.headers.get('content-type') || '';
+      if (ctype.includes('text/event-stream') && resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let cacheHits = 0;
+        while (!runCancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const parsed = parseSseChunk(buf);
+          buf = parsed.rest;
+          for (const evt of parsed.events) {
+            if (evt.cacheHit) cacheHits += 1;
+            applySseEventToGraph(evt);
+          }
+        }
+        if (!runCancelled) {
+          window.$message?.success(
+            cacheHits > 0 ? `服务端流式执行完成（${cacheHits} 个节点命中缓存）` : '服务端流式执行完成'
+          );
+        }
       } else {
         window.$message?.success('服务端已受理并完成工作流执行');
       }
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        window.$message?.error(err?.message || '工作流运行失败');
+      }
     } finally {
+      for (const e of graph.value.edges) e.animated = false;
+      runAbortCtrl = null;
       running.value = false;
     }
     return;
@@ -1180,7 +1271,18 @@ watch(
   }
 );
 
+let stageResizeObs: ResizeObserver | null = null;
+
 onMounted(async () => {
+  if (stageRef.value && typeof ResizeObserver !== 'undefined') {
+    stageResizeObs = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        stageWidth.value = entry.contentRect.width || stageWidth.value;
+        stageHeight.value = entry.contentRect.height || stageHeight.value;
+      }
+    });
+    stageResizeObs.observe(stageRef.value);
+  }
   if (props.conf?.dataUrl) {
     try {
       const res = await request<Partial<ZanWorkflowGraph>>({ url: props.conf.dataUrl, method: 'get' });
@@ -1192,11 +1294,14 @@ onMounted(async () => {
     }
   }
   await nextTick();
-  fitToView();
+  fitToView(false);
 });
 
 onBeforeUnmount(() => {
   runCancelled = true;
+  runAbortCtrl?.abort();
+  stageResizeObs?.disconnect();
+  stageResizeObs = null;
   if (cameraRaf) cancelAnimationFrame(cameraRaf);
 });
 
@@ -1250,6 +1355,9 @@ const scenarioOptions = [
         <NButton size="small" quaternary :disabled="readOnly" @click="handleAutoLayout">自动整理</NButton>
         <NButton size="small" :type="snapEnabled ? 'primary' : 'default'" quaternary @click="snapEnabled = !snapEnabled">
           {{ snapEnabled ? '网格吸附: 开' : '网格吸附: 关' }}
+        </NButton>
+        <NButton size="small" quaternary @click="wheelMode = wheelMode === 'mouse' ? 'trackpad' : 'mouse'">
+          {{ wheelMode === 'mouse' ? '滚轮: 缩放' : '触控板: 平移' }}
         </NButton>
         <NButton size="small" quaternary @click="triggerImportFile">导入</NButton>
         <input ref="fileInputRef" type="file" accept=".json,.zanflow.json" class="hidden" @change="handleImportFile" />
@@ -1512,7 +1620,13 @@ const scenarioOptions = [
             <span>连接兼容节点 ({{ PORT_TYPE_META[quickAddPopup.fromType as keyof typeof PORT_TYPE_META]?.label || quickAddPopup.fromType }})</span>
             <button type="button" class="cursor-pointer border-0 bg-transparent text-inherit opacity-60 hover:opacity-100" @click="quickAddPopup = null">✕</button>
           </div>
-          <NInput v-model:value="quickAddPopup.keyword" size="tiny" placeholder="筛选兼容节点..." autofocus />
+          <NInput
+            v-model:value="quickAddPopup.keyword"
+            size="tiny"
+            placeholder="筛选兼容节点，回车创建..."
+            autofocus
+            @keydown.enter.prevent="handleQuickAddEnter"
+          />
           <div class="mt-6px max-h-180px overflow-y-auto">
             <button
               v-for="opt in quickAddOptions"
@@ -1603,7 +1717,7 @@ const scenarioOptions = [
             <span class="text-13px font-600">节点属性</span>
             <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">删除</NButton>
           </div>
-          <div class="wf-inspector-body">
+          <div class="wf-inspector-body" @focusin="beginInspectorEdit" @focusout="endInspectorEdit">
             <label class="wf-field">
               <span class="wf-field-label">节点名称</span>
               <NInput v-model:value="selectedNode.title" size="small" :disabled="readOnly" />
@@ -1680,7 +1794,7 @@ const scenarioOptions = [
             <span class="text-13px font-600">连线属性</span>
             <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">断开</NButton>
           </div>
-          <div class="wf-inspector-body">
+          <div class="wf-inspector-body" @focusin="beginInspectorEdit" @focusout="endInspectorEdit">
             <label class="wf-field">
               <span class="wf-field-label">分支/条件标签</span>
               <NInput v-model:value="selectedEdge.label" size="small" placeholder="例如：score >= 0.85" :disabled="readOnly" />
@@ -1696,7 +1810,7 @@ const scenarioOptions = [
             <span class="text-13px font-600">分组属性</span>
             <NButton size="tiny" type="error" quaternary :disabled="readOnly" @click="deleteSelected(false)">解散</NButton>
           </div>
-          <div class="wf-inspector-body">
+          <div class="wf-inspector-body" @focusin="beginInspectorEdit" @focusout="endInspectorEdit">
             <label class="wf-field">
               <span class="wf-field-label">分组名称</span>
               <NInput v-model:value="selectedGroup.title" size="small" :disabled="readOnly" />

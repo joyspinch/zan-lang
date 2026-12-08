@@ -16,6 +16,7 @@ import {
   zoomAtPoint
 } from './workflow-engine.ts';
 import {
+  computeCollapsedGroupView,
   computeNodeCacheKey,
   computeSmartSnap,
   deleteNodesWithStitch,
@@ -25,6 +26,7 @@ import {
   groupSelectedNodes,
   isLodOverview,
   isNodeInViewport,
+  parseSseChunk,
   pasteClipboardFragment,
   segmentsIntersect,
   spliceNodeIntoEdge
@@ -167,4 +169,24 @@ test('quick-add compatible filter, clipboard fragment, group wrap, culling, LOD,
   const k3 = computeNodeCacheKey({ ...g.nodes[0], params: { ...g.nodes[0].params, changed: true } }, { a: '1' });
   assert.equal(k1, k2);
   assert.notEqual(k1, k3);
+});
+
+test('computeCollapsedGroupView hides child nodes and parseSseChunk decodes incremental SSE frames', () => {
+  const g = createScenarioPreset('ai-video');
+  const grp = groupSelectedNodes(g, new Set([g.nodes[1].id, g.nodes[2].id]), 'AI')!;
+  grp.collapsed = true;
+  g.groups.push(grp);
+  const view = computeCollapsedGroupView(g);
+  assert.equal(view.hiddenNodeIds.has(g.nodes[1].id), true);
+  assert.equal(view.hiddenNodeIds.has(g.nodes[2].id), true);
+  assert.equal(view.hiddenNodeIds.has(g.nodes[0].id), false);
+
+  const raw =
+    'event: node_cached\ndata: {"event":"node_cached","nodeId":"n1","status":"done","progress":100,"durationMs":0,"cacheHit":true,"preview":"cached"}\n\n' +
+    'event: node_progress\ndata: {"event":"node_progress","nodeId":"n2","status":"running","progress":60';
+  const parsed = parseSseChunk(raw);
+  assert.equal(parsed.events.length, 1);
+  assert.equal(parsed.events[0].nodeId, 'n1');
+  assert.equal(parsed.events[0].cacheHit, true);
+  assert.ok(parsed.rest.includes('node_progress'));
 });
