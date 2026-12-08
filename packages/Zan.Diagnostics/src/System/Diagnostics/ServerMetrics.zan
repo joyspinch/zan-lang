@@ -10,35 +10,21 @@ namespace System.Diagnostics;
 // 慢操作环形缓冲、每秒序列，以及 /admin/stats 形状的 JSON 快照。
 public class ServerMetrics {
     #if WINDOWS
-    [DllImport("kernel32", EntryPoint = "GetTickCount64")]
-    private static extern long GetTickCount64();
     [DllImport("kernel32", EntryPoint = "GetCurrentProcess")]
     private static extern nint GetCurrentProcess();
     [DllImport("kernel32", EntryPoint = "GetProcessTimes")]
     private static extern int GetProcessTimes(nint h, string cre, string ex, string kern, string usr);
     [DllImport("psapi", EntryPoint = "GetProcessMemoryInfo")]
     private static extern int GetProcessMemoryInfo(nint h, string counters, int cb);
-    #else
-    [DllImport("crt", EntryPoint = "gettimeofday")]
-    private static extern int gettimeofday(string tv, nint tz);
     #endif
     #if MACOS
     // libSystem: struct rusage (user/system CPU) and proc_pid_rusage
     // (rusage_info_v0.ri_resident_size -- the current resident set).
     [DllImport("crt", EntryPoint = "getrusage")]
     private static extern int getrusage(int who, string usage);
-    [DllImport("crt", EntryPoint = "getpid")]
-    private static extern int getpid();
     [DllImport("crt", EntryPoint = "proc_pid_rusage")]
     private static extern int proc_pid_rusage(int pid, int flavor, string buffer);
     #endif
-
-    [DllImport("crt")]
-    private static extern nint fopen(string path, string mode);
-    [DllImport("crt")]
-    private static extern long fwrite(string buf, long size, long count, nint fp);
-    [DllImport("crt")]
-    private static extern int fclose(nint fp);
 
     [DllImport("crt", EntryPoint = "zan_monotonic_us")]
     private static extern long NativeMonotonicUs();
@@ -51,7 +37,9 @@ public class ServerMetrics {
     int reqAggCap;  // distinct endpoints kept
     MetricsShard[] shards;
 
-    List<ErrEntry> errors;
+    ErrEntry[] errRing;
+    int errWrite;
+    int errCount;
     int errCap;  // entries kept in memory
     AtomicInt errTotal;  // errors seen since start
     object errLock;
@@ -94,8 +82,10 @@ public class ServerMetrics {
         this.slowQueryMs = 200;
         this.sqlAggCap = 200;
         this.reqAggCap = 200;
-        this.errors = new List<ErrEntry>();
         this.errCap = 100;
+        this.errRing = new ErrEntry[this.errCap];
+        this.errWrite = 0;
+        this.errCount = 0;
         this.errTotal = new AtomicInt(0);
         this.errLock = new object();
         this.errFileLock = new object();
@@ -304,13 +294,17 @@ public class ServerMetrics {
     // 向错误日志追加一行并在 close 时落盘，进程随即崩溃记录也能存活。
     // 错误罕见，不在任何热路径上；请求路径不碰磁盘。
     private void AppendErrLine(string line) {
-        if (this.errLogPath.Length == 0) { return; }
+        if (this.errLogPath.Length == 0 || line == null || line.Length == 0) { return; }
         string path = Log.Expand(this.errLogPath, DateTime.Now());
         Log.EnsureDirFor(path);
-        nint fp = fopen(path, "ab");
-        if (fp == 0) { return; }
-        long _w = fwrite(line, 1, line.Length, fp);
-        int _c = fclose(fp);
+        FileStream fs = null;
+        try {
+            fs = FileStream.Append(path);
+            fs.WriteFrom((nint)line, line.Length);
+        } catch (Exception _ex) {
+        } finally {
+            if (fs != null) { fs.Close(); }
+        }
     }
 
     public void RecordError(long ts, string origin, string detail) {
@@ -326,8 +320,11 @@ public class ServerMetrics {
             sink = this.errSink;
             dbg = this.errDebug;
             logPath = this.errLogPath;
-            this.errors.Add(new ErrEntry(ts, safeOrigin, safeDetail));
-            while (this.errors.Count > this.errCap) { this.errors.RemoveAt(0); }
+            if (this.errCap > 0) {
+                this.errRing[this.errWrite] = new ErrEntry(ts, safeOrigin, safeDetail);
+                this.errWrite = (this.errWrite + 1) % this.errCap;
+                if (this.errCount < this.errCap) { this.errCount = this.errCount + 1; }
+            }
         }
         if (logPath.Length > 0) {
             lock (this.errFileLock) {
@@ -350,10 +347,15 @@ public class ServerMetrics {
 
     public List<ServerErrorDoc> RecentErrors(int limit) {
         List<ServerErrorDoc> outp = new List<ServerErrorDoc>();
+        if (limit <= 0) { return outp; }
         lock (this.errLock) {
-            int n = this.errors.Count;
-            for (int i = n - 1; i >= 0 && outp.Count < limit; i = i - 1) {
-                ErrEntry e = this.errors[i];
+            int take = this.errCount < limit ? this.errCount : limit;
+            int idx = this.errWrite;
+            for (int k = 0; k < take; k = k + 1) {
+                idx = idx - 1;
+                if (idx < 0) { idx = this.errCap - 1; }
+                ErrEntry e = this.errRing[idx];
+                if (e == null) { continue; }
                 ServerErrorDoc d = new ServerErrorDoc();
                 d.ts = e.ts;
                 d.origin = e.origin;
@@ -443,7 +445,7 @@ public class ServerMetrics {
         // rusage_info_v0: uuid[16], then u64 user/system time, pkg idle and
         // interrupt wakeups, pageins, wired size, resident size (offset 64)
         byte[] info = new byte[256];
-        if (proc_pid_rusage(getpid(), 0, info) != 0) { return 0 - 1; }
+        if (proc_pid_rusage(Environment.ProcessId, 0, info) != 0) { return 0 - 1; }
         return ServerMetrics.LeInt(info, 64, 8);
         #else
         return 0 - 1;
@@ -496,11 +498,7 @@ public class ServerMetrics {
             shard.CountRequest(sec, status, us);
             shard.FoldEndpoint(slot, method, pattern, us, status, this.reqAggCap);
             if (us >= (long)this.slowReqMs * 1000) {
-                shard.slowReqs.Add(new SlowEntry(method + " " + pattern + " -> "
-                    + Convert.ToString(status), us));
-                if (shard.slowReqs.Count > this.ringCap) {
-                    shard.slowReqs.RemoveAt(0);
-                }
+                shard.RecordSlowReq(method + " " + pattern + " -> " + Convert.ToString(status), us, this.ringCap);
             }
         }
     }
@@ -528,10 +526,7 @@ public class ServerMetrics {
             shard.CountRequest(sec, status, us);
             shard.FoldEndpoint(0 - 1, method, folded, us, status, this.reqAggCap);
             if (us >= (long)this.slowReqMs * 1000) {
-                shard.slowReqs.Add(new SlowEntry(method + " " + path + " -> " + Convert.ToString(status), us));
-                if (shard.slowReqs.Count > this.ringCap) {
-                    shard.slowReqs.RemoveAt(0);
-                }
+                shard.RecordSlowReq(method + " " + path + " -> " + Convert.ToString(status), us, this.ringCap);
             }
         }
     }

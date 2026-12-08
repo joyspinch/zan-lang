@@ -1,0 +1,148 @@
+using System;
+
+namespace System.Media.AudioEngine;
+
+// for power-of-two block sizes N in 64..8192.
+internal class VorbisImdct {
+    int n;
+    int halfN;
+    int quarterN;
+    int logQ;
+
+    double[] twiddleCos;
+    double[] twiddleSin;
+    double[] fftCos;
+    double[] fftSin;
+    int[] bitRev;
+
+    // Reusable work buffers (zero allocation per frame).
+    double[] fftRe;
+    double[] fftIm;
+    double[] dct4;
+
+    public VorbisImdct(int blockSize) {
+        this.n = blockSize;
+        this.halfN = blockSize >> 1;
+        this.quarterN = blockSize >> 2;
+
+        int q = this.quarterN;
+        int lg = 0;
+        int t = q;
+        while (t > 1) {
+            lg = lg + 1;
+            t = t >> 1;
+        }
+        this.logQ = lg;
+
+        double pi = 3.14159265358979323846;
+        double twoPiOverN = (2.0 * pi) / (double)blockSize;
+
+        this.twiddleCos = new double[q];
+        this.twiddleSin = new double[q];
+        for (int k = 0; k < q; k++) {
+            double angle = twoPiOverN * ((double)k + 0.125);
+            this.twiddleCos[k] = Math.Cos(angle);
+            this.twiddleSin[k] = Math.Sin(angle);
+        }
+
+        // Precompute positive-angle (+2*pi*k/q) FFT twiddle factors for radix-2 stages.
+        int halfQ = q >> 1;
+        this.fftCos = new double[halfQ];
+        this.fftSin = new double[halfQ];
+        double twoPiOverQ = (2.0 * pi) / (double)q;
+        for (int k = 0; k < halfQ; k++) {
+            double angle = twoPiOverQ * (double)k;
+            this.fftCos[k] = Math.Cos(angle);
+            this.fftSin[k] = Math.Sin(angle);
+        }
+
+        this.bitRev = new int[q];
+        for (int i = 0; i < q; i++) {
+            int rev = 0;
+            int v = i;
+            for (int b = 0; b < lg; b++) {
+                rev = (rev << 1) | (v & 1);
+                v = v >> 1;
+            }
+            this.bitRev[i] = rev;
+        }
+
+        this.fftRe = new double[q];
+        this.fftIm = new double[q];
+        this.dct4 = new double[this.halfN];
+    }
+
+    public void Inverse(float[] spectrum, float[] timeOut) {
+        int q = this.quarterN;
+        int m = this.halfN;
+        double[] twC = this.twiddleCos;
+        double[] twS = this.twiddleSin;
+        double[] re = this.fftRe;
+        double[] im = this.fftIm;
+        int[] rev = this.bitRev;
+
+        // 1. Pre-twiddle and bit-reverse scatter into Q-point complex FFT buffer.
+        // a[p] = (X[2p] - i * X[M - 1 - 2p]) * exp(+i * 2*pi/N * (p + 1/8)).
+        for (int p = 0; p < q; p++) {
+            double xr = (double)spectrum[2 * p];
+            double xi = -(double)spectrum[m - 1 - 2 * p];
+            double c = twC[p];
+            double s = twS[p];
+            int dst = rev[p];
+            re[dst] = xr * c - xi * s;
+            im[dst] = xr * s + xi * c;
+        }
+
+        // 2. Iterative radix-2 complex FFT of length Q with exp(+i * 2*pi * p * k / Q).
+        double[] fCos = this.fftCos;
+        double[] fSin = this.fftSin;
+        int halfLen = 1;
+        int step = q >> 1;
+        while (halfLen < q) {
+            int fullLen = halfLen << 1;
+            for (int start = 0; start < q; start = start + fullLen) {
+                int twIdx = 0;
+                for (int j = 0; j < halfLen; j++) {
+                    int u = start + j;
+                    int v = u + halfLen;
+                    double wc = fCos[twIdx];
+                    double ws = fSin[twIdx];
+                    double vr = re[v] * wc - im[v] * ws;
+                    double vi = re[v] * ws + im[v] * wc;
+                    double ur = re[u];
+                    double ui = im[u];
+                    re[u] = ur + vr;
+                    im[u] = ui + vi;
+                    re[v] = ur - vr;
+                    im[v] = ui - vi;
+                    twIdx = twIdx + step;
+                }
+            }
+            halfLen = fullLen;
+            step = step >> 1;
+        }
+
+        // 3. Post-twiddle to obtain Type-IV DCT u[0..M-1].
+        double[] uBuf = this.dct4;
+        for (int k = 0; k < q; k++) {
+            double br = re[k];
+            double bi = im[k];
+            double c = twC[k];
+            double s = twS[k];
+            double zr = br * c - bi * s;
+            double zi = br * s + bi * c;
+            uBuf[2 * k] = zr;
+            uBuf[m - 1 - 2 * k] = zi;
+        }
+
+        // 4. Unfold 4 symmetric/anti-symmetric quarters into N time-domain samples.
+        int q2 = m;
+        int q3 = m + q;
+        for (int i = 0; i < q; i++) {
+            timeOut[i] = (float)uBuf[q + i];
+            timeOut[q + i] = (float)(-uBuf[m - 1 - i]);
+            timeOut[q2 + i] = (float)(-uBuf[q - 1 - i]);
+            timeOut[q3 + i] = (float)(-uBuf[i]);
+        }
+    }
+}

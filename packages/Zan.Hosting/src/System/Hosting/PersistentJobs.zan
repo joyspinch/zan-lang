@@ -16,6 +16,10 @@ public class PersistentJobs : BackgroundService {
     public int maxRetries = 3;
     // Retained for source compatibility; nonzero settings are rejected.
     public int maxParallel = 0;
+    private RetryPolicy cachedPolicy;
+    private int cachedMaxRetries;
+    private long cachedRetryDelayMs;
+    private Func<JobRecord, JobResult> cachedRun;
 
     public PersistentJobs(string storePath) {
         if (storePath == null || storePath.Length == 0) {
@@ -25,6 +29,25 @@ public class PersistentJobs : BackgroundService {
         this.intervalMs = 1000;
         this.storage = new ZanStoreCronStorage(storePath);
         this.jobs = new CronJobs(this.storage, new JobRegistry(), RetryPolicy.None());
+        this.cachedPolicy = null;
+        this.cachedMaxRetries = -2;
+        this.cachedRetryDelayMs = -1;
+        this.cachedRun = this.RunJobRecord;
+    }
+
+    private JobResult RunJobRecord(JobRecord record) {
+        try {
+            if (this.handler == null) {
+                this.lastError = "persistent job handler is not configured";
+                return JobResult.Retry(this.lastError);
+            }
+            if (this.handler(record.id, record.name, record.args)) { return JobResult.Success(); }
+            this.lastError = "persistent job handler returned false";
+            return JobResult.Retry(this.lastError);
+        } catch (Exception e) {
+            this.lastError = e.Message == null ? "handler threw" : e.Message;
+            return JobResult.Retry(this.lastError);
+        }
     }
 
     public bool StoreOk() { return this.storage.IsOpen(); }
@@ -91,24 +114,15 @@ public class PersistentJobs : BackgroundService {
             this.lastError = this.StoreError();
             return false;
         }
-        int attempts = this.maxRetries < 0 ? 1 : this.maxRetries;
-        if (this.maxRetries >= 0 && attempts < int.MaxValue) { attempts = attempts + 1; }
-        RetryPolicy policy = RetryPolicy.Fixed(attempts, this.retryDelayMs);
-        Func<JobRecord, JobResult> run = (JobRecord record) => {
-            try {
-                if (this.handler == null) {
-                    this.lastError = "persistent job handler is not configured";
-                    return JobResult.Retry(this.lastError);
-                }
-                if (this.handler(record.id, record.name, record.args)) { return JobResult.Success(); }
-                this.lastError = "persistent job handler returned false";
-                return JobResult.Retry(this.lastError);
-            } catch (Exception e) {
-                this.lastError = e.Message == null ? "handler threw" : e.Message;
-                return JobResult.Retry(this.lastError);
-            }
-        };
-        this.jobs.ProcessOnce(ct, policy, run);
+        if (this.cachedPolicy == null || this.cachedMaxRetries != this.maxRetries
+                || this.cachedRetryDelayMs != this.retryDelayMs) {
+            int attempts = this.maxRetries < 0 ? 1 : this.maxRetries;
+            if (this.maxRetries >= 0 && attempts < int.MaxValue) { attempts = attempts + 1; }
+            this.cachedPolicy = RetryPolicy.Fixed(attempts, this.retryDelayMs);
+            this.cachedMaxRetries = this.maxRetries;
+            this.cachedRetryDelayMs = this.retryDelayMs;
+        }
+        this.jobs.ProcessOnce(ct, this.cachedPolicy, this.cachedRun);
         return true;
     }
 }

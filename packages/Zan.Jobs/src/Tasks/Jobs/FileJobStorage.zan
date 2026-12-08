@@ -26,6 +26,9 @@ public class FileJobStorage : JobStorage {
     string path;
     string lockPath;
     Dictionary<string, JobRecord> index;
+    private bool cacheLoaded;
+    private long cachedSize;
+    private long cachedMtime;
 
     // 用 `path` 作为存储文件；同目录下的 `path + ".lock"` 是跨进程锁文件。
     public FileJobStorage(string path) {
@@ -35,6 +38,9 @@ public class FileJobStorage : JobStorage {
         this.path = path;
         this.lockPath = path + ".lock";
         this.index = new Dictionary<string, JobRecord>();
+        this.cacheLoaded = false;
+        this.cachedSize = -2;
+        this.cachedMtime = -2;
         this.Reload();
     }
 
@@ -61,6 +67,7 @@ public class FileJobStorage : JobStorage {
         lock (FileJobStorage.writeLock) {
             long handle = this.AcquireFileLock("");
             try {
+                this.cacheLoaded = false;
                 this.ReloadInternal();
             } finally {
                 File.Unlock(handle);
@@ -68,10 +75,27 @@ public class FileJobStorage : JobStorage {
         }
     }
 
-    // 须同时持 writeLock 与跨进程文件锁调用：从文件重建内存 index。
-    void ReloadInternal() {
-        Dictionary<string, JobRecord> fresh = new Dictionary<string, JobRecord>();
+    private void RefreshStatLocked() {
         if (File.Exists(this.path)) {
+            this.cachedSize = File.GetSize64(this.path);
+            this.cachedMtime = File.GetLastWriteTime(this.path);
+        } else {
+            this.cachedSize = -1;
+            this.cachedMtime = -1;
+        }
+        this.cacheLoaded = true;
+    }
+
+    // 须同时持 writeLock 与跨进程文件锁调用：文件尺寸与修改时间未变时跳过全量重读。
+    void ReloadInternal() {
+        bool exists = File.Exists(this.path);
+        long sz = exists ? File.GetSize64(this.path) : -1;
+        long mt = exists ? File.GetLastWriteTime(this.path) : -1;
+        if (this.cacheLoaded && sz == this.cachedSize && mt == this.cachedMtime) {
+            return;
+        }
+        Dictionary<string, JobRecord> fresh = new Dictionary<string, JobRecord>();
+        if (exists) {
             List<string> lines = File.ReadAllLines(this.path);
             for (int i = 0; i < lines.Count; i++) {
                 JobRecord r = JobRecord.FromJson(lines[i]);
@@ -81,12 +105,16 @@ public class FileJobStorage : JobStorage {
             }
         }
         this.index = fresh;
+        this.cachedSize = sz;
+        this.cachedMtime = mt;
+        this.cacheLoaded = true;
     }
 
-    // 须同时持 writeLock 与跨进程文件锁调用：追加一行并更新内存 index。
+    // 须同时持 writeLock 与跨进程文件锁调用：追加一行并更新内存 index 与 stat 缓存。
     void AppendLocked(JobRecord record) {
         File.AppendAllText(this.path, record.ToJson() + "\n");
         this.index[record.id] = record;
+        this.RefreshStatLocked();
     }
 
     public override void Append(JobRecord record) {
@@ -241,6 +269,7 @@ public class FileJobStorage : JobStorage {
                 string tmp = this.path + ".tmp";
                 File.WriteAllText(tmp, sb.ToString());
                 File.Move(tmp, this.path);
+                this.RefreshStatLocked();
             } finally {
                 File.Unlock(handle);
             }

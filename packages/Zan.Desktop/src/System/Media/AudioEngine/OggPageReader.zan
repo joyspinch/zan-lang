@@ -1,0 +1,280 @@
+using System;
+
+namespace System.Media.AudioEngine;
+
+// RFC 3533 Ogg page reader with CRC-32 validation and multi-page packet reassembly.
+internal class OggPageReader {
+    const uint OggCapture = 0x5367674FU; // "OggS" little-endian
+    const int MaxPacketBytes = 16 * 1024 * 1024;
+
+    static uint[] crcTable;
+
+    byte[] data;
+    int length;
+    int pos;
+    bool hasSerial;
+    uint targetSerial;
+    bool reachedEos;
+
+    // In-progress packet accumulation across pages.
+    byte[] accumBuf;
+    int accumLen;
+    bool packetOpen;
+
+    // Queue of completed packets decoded from the current Ogg page.
+    OggPacket[] queue;
+    int queueHead;
+    int queueCount;
+
+    static void EnsureCrcTable() {
+        if (OggPageReader.crcTable != null) {
+            return;
+        }
+        uint[] table = new uint[256];
+        for (int i = 0; i < 256; i++) {
+            uint r = (uint)i << 24;
+            for (int b = 0; b < 8; b++) {
+                if ((r & 0x80000000U) != 0U) {
+                    r = (r << 1) ^ 0x04C11DB7U;
+                } else {
+                    r = r << 1;
+                }
+            }
+            table[i] = r;
+        }
+        OggPageReader.crcTable = table;
+    }
+
+    static uint ReadU32LE(byte[] buf, int off) {
+        return (uint)buf[off]
+            | ((uint)buf[off + 1] << 8)
+            | ((uint)buf[off + 2] << 16)
+            | ((uint)buf[off + 3] << 24);
+    }
+
+    static long ReadI64LE(byte[] buf, int off) {
+        ulong lo = (ulong)OggPageReader.ReadU32LE(buf, off);
+        ulong hi = (ulong)OggPageReader.ReadU32LE(buf, off + 4);
+        return (long)(lo | (hi << 32));
+    }
+
+    static uint ComputePageCrc(byte[] buf, int pageStart, int pageLen) {
+        OggPageReader.EnsureCrcTable();
+        uint[] table = OggPageReader.crcTable;
+        uint crc = 0U;
+        for (int i = 0; i < pageLen; i++) {
+            byte b = (i >= 22 && i < 26) ? (byte)0 : buf[pageStart + i];
+            crc = (crc << 8) ^ table[((crc >> 24) ^ (uint)b) & 0xFFU];
+        }
+        return crc;
+    }
+
+    public static bool IsVorbisIdentBytes(byte[] buf, int off, int len) {
+        if (len < 7 || off < 0 || off + 7 > buf.Length) {
+            return false;
+        }
+        return buf[off] == (byte)1
+            && buf[off + 1] == (byte)118 // 'v'
+            && buf[off + 2] == (byte)111 // 'o'
+            && buf[off + 3] == (byte)114 // 'r'
+            && buf[off + 4] == (byte)98  // 'b'
+            && buf[off + 5] == (byte)105 // 'i'
+            && buf[off + 6] == (byte)115; // 's'
+    }
+
+    public OggPageReader(byte[] data) {
+        OggPageReader.EnsureCrcTable();
+        this.data = data;
+        this.length = data != null ? data.Length : 0;
+        this.pos = 0;
+        this.hasSerial = false;
+        this.targetSerial = 0U;
+        this.reachedEos = false;
+        this.accumBuf = new byte[4096];
+        this.accumLen = 0;
+        this.packetOpen = false;
+        this.queue = new OggPacket[32];
+        this.queueHead = 0;
+        this.queueCount = 0;
+    }
+
+    void AppendAccum(byte[] src, int srcOff, int count) {
+        if (count <= 0) {
+            return;
+        }
+        long needed = (long)this.accumLen + (long)count;
+        if (needed > (long)OggPageReader.MaxPacketBytes) {
+            throw new FormatException("Ogg packet exceeds maximum supported size.");
+        }
+        if ((int)needed > this.accumBuf.Length) {
+            int newCap = this.accumBuf.Length * 2;
+            while (newCap < (int)needed) {
+                newCap = newCap * 2;
+            }
+            byte[] grown = new byte[newCap];
+            if (this.accumLen > 0) {
+                NativeMemory.Copy((nint)grown, (nint)this.accumBuf, this.accumLen);
+            }
+            this.accumBuf = grown;
+        }
+        NativeMemory.Copy((nint)this.accumBuf + (nint)this.accumLen, (nint)src + (nint)srcOff, count);
+        this.accumLen = this.accumLen + count;
+    }
+
+    void EnqueuePacket(OggPacket pkt) {
+        if (this.queueHead + this.queueCount >= this.queue.Length) {
+            if (this.queueHead > 0) {
+                for (int i = 0; i < this.queueCount; i++) {
+                    this.queue[i] = this.queue[this.queueHead + i];
+                }
+                this.queueHead = 0;
+            }
+            if (this.queueCount >= this.queue.Length) {
+                OggPacket[] grown = new OggPacket[this.queue.Length * 2];
+                for (int i = 0; i < this.queueCount; i++) {
+                    grown[i] = this.queue[i];
+                }
+                this.queue = grown;
+            }
+        }
+        this.queue[this.queueHead + this.queueCount] = pkt;
+        this.queueCount = this.queueCount + 1;
+    }
+
+    bool ReadNextPage() {
+        while (this.pos + 27 <= this.length) {
+            if (OggPageReader.ReadU32LE(this.data, this.pos) != OggPageReader.OggCapture) {
+                if (!this.hasSerial) {
+                    throw new FormatException("Invalid Ogg capture pattern (expected 'OggS').");
+                }
+                // Scan forward for next OggS sync if trailing padding exists.
+                this.pos = this.pos + 1;
+                continue;
+            }
+
+            byte version = this.data[this.pos + 4];
+            if (version != (byte)0) {
+                throw new FormatException("Unsupported Ogg stream structure version.");
+            }
+            byte headerType = this.data[this.pos + 5];
+            long granulePos = OggPageReader.ReadI64LE(this.data, this.pos + 6);
+            uint serial = OggPageReader.ReadU32LE(this.data, this.pos + 14);
+            uint expectedCrc = OggPageReader.ReadU32LE(this.data, this.pos + 22);
+            int numSegments = (int)this.data[this.pos + 26];
+
+            int headerLen = 27 + numSegments;
+            if (this.pos + headerLen > this.length) {
+                throw new FormatException("Truncated Ogg page header.");
+            }
+
+            int bodyLen = 0;
+            int segTableOff = this.pos + 27;
+            for (int i = 0; i < numSegments; i++) {
+                bodyLen = bodyLen + (int)this.data[segTableOff + i];
+            }
+            int pageLen = headerLen + bodyLen;
+            if (this.pos + pageLen > this.length) {
+                throw new FormatException("Truncated Ogg page body.");
+            }
+
+            uint actualCrc = OggPageReader.ComputePageCrc(this.data, this.pos, pageLen);
+            if (actualCrc != expectedCrc) {
+                throw new FormatException("Ogg page CRC-32 checksum mismatch.");
+            }
+
+            int bodyOff = this.pos + headerLen;
+            bool isContinuation = (headerType & (byte)0x01) != (byte)0;
+            bool isBos = (headerType & (byte)0x02) != (byte)0;
+            bool isEos = (headerType & (byte)0x04) != (byte)0;
+
+            if (!this.hasSerial) {
+                if (isBos && OggPageReader.IsVorbisIdentBytes(this.data, bodyOff, bodyLen)) {
+                    this.hasSerial = true;
+                    this.targetSerial = serial;
+                } else {
+                    this.pos = this.pos + pageLen;
+                    continue;
+                }
+            } else if (serial != this.targetSerial) {
+                this.pos = this.pos + pageLen;
+                continue;
+            }
+
+            this.pos = this.pos + pageLen;
+
+            if (!isContinuation && this.packetOpen) {
+                // Previous page ended mid-packet, but this page is not marked continuation.
+                this.accumLen = 0;
+                this.packetOpen = false;
+            }
+
+            int cursor = bodyOff;
+            int completedOnPage = 0;
+            int firstQueueIdx = this.queueHead + this.queueCount;
+            for (int i = 0; i < numSegments; i++) {
+                int lacing = (int)this.data[segTableOff + i];
+                if (lacing > 0) {
+                    this.AppendAccum(this.data, cursor, lacing);
+                    cursor = cursor + lacing;
+                }
+                this.packetOpen = true;
+                if (lacing < 255) {
+                    byte[] pktBytes = new byte[this.accumLen];
+                    if (this.accumLen > 0) {
+                        NativeMemory.Copy((nint)pktBytes, (nint)this.accumBuf, this.accumLen);
+                    }
+                    this.EnqueuePacket(new OggPacket(pktBytes, this.accumLen, -1L, false, false));
+                    this.accumLen = 0;
+                    this.packetOpen = false;
+                    completedOnPage = completedOnPage + 1;
+                }
+            }
+
+            if (completedOnPage > 0) {
+                int lastIdx = this.queueHead + this.queueCount - 1;
+                OggPacket lastPkt = this.queue[lastIdx];
+                if (granulePos != -1L) {
+                    lastPkt.GranulePos = granulePos;
+                    lastPkt.HasGranule = true;
+                }
+                if (isEos) {
+                    lastPkt.IsEos = true;
+                }
+                // Guard unused local warning via direct check.
+                if (firstQueueIdx < 0) {
+                    return false;
+                }
+            }
+
+            if (isEos) {
+                this.reachedEos = true;
+            }
+            if (completedOnPage > 0) {
+                return true;
+            }
+            if (isEos) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    public OggPacket NextPacket() {
+        while (this.queueCount == 0) {
+            if (this.reachedEos) {
+                return null;
+            }
+            if (!this.ReadNextPage()) {
+                return null;
+            }
+        }
+        OggPacket pkt = this.queue[this.queueHead];
+        this.queue[this.queueHead] = null;
+        this.queueHead = this.queueHead + 1;
+        this.queueCount = this.queueCount - 1;
+        if (this.queueCount == 0) {
+            this.queueHead = 0;
+        }
+        return pkt;
+    }
+}
