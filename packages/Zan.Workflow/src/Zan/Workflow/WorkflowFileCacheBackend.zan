@@ -1,0 +1,98 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Json;
+
+namespace Zan.Workflow;
+
+// 零外部依赖的本地 JSON 文件缓存后端：将节点确定性产物落盘，进程重启后仍可断点续跑。
+public class WorkflowFileCacheBackend : IWorkflowCacheBackend {
+    private string filePath;
+    private Dict<string, WorkflowCacheEntry> diskMap;
+    private bool loaded;
+
+    public WorkflowFileCacheBackend(string path) {
+        this.filePath = path != null ? path : "";
+        this.diskMap = new Dict<string, WorkflowCacheEntry>();
+        this.loaded = false;
+    }
+
+    public WorkflowCacheEntry Load(string nodeId, string cacheKey) {
+        this.EnsureLoaded();
+        if (nodeId == null || !this.diskMap.ContainsKey(nodeId)) { return null; }
+        WorkflowCacheEntry e = this.diskMap[nodeId];
+        if (e != null && e.CacheKey == cacheKey) { return e; }
+        return null;
+    }
+
+    public void Save(string nodeId, WorkflowCacheEntry entry) {
+        this.EnsureLoaded();
+        if (nodeId == null || nodeId == "" || entry == null) { return; }
+        this.diskMap[nodeId] = entry;
+        this.Flush();
+    }
+
+    public void Clear() {
+        this.diskMap.Clear();
+        this.loaded = true;
+        if (this.filePath != "" && File.Exists(this.filePath)) {
+            File.Delete(this.filePath);
+        }
+    }
+
+    private void EnsureLoaded() {
+        if (this.loaded) { return; }
+        this.loaded = true;
+        if (this.filePath == "" || !File.Exists(this.filePath)) { return; }
+        string text = "";
+        try { text = File.ReadAllText(this.filePath); } catch (Exception) { return; }
+        if (text == null || text.Trim() == "") { return; }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(text); } catch (Exception) { return; }
+        if (root == null || !root.IsObject() || root.keys == null || root.vals == null) { return; }
+        int cnt = root.keys.Count < root.vals.Count ? root.keys.Count : root.vals.Count;
+        for (int i = 0; i < cnt; i = i + 1) {
+            string nid = root.keys[i];
+            JsonValue ev = root.vals[i];
+            if (nid == null || nid == "" || ev == null || !ev.IsObject()) { continue; }
+            string key = ev.Str("cacheKey", "");
+            string prev = ev.Str("preview", "");
+            Dict<string, string> outs = new Dict<string, string>();
+            JsonValue oObj = ev.Get("outputs");
+            if (oObj != null && oObj.IsObject() && oObj.keys != null && oObj.vals != null) {
+                int oc = oObj.keys.Count < oObj.vals.Count ? oObj.keys.Count : oObj.vals.Count;
+                for (int j = 0; j < oc; j = j + 1) {
+                    string ok = oObj.keys[j];
+                    JsonValue ov = oObj.vals[j];
+                    if (ok != null && ok != "") { outs[ok] = ov != null ? ov.AsString("") : ""; }
+                }
+            }
+            this.diskMap[nid] = new WorkflowCacheEntry(key, prev, outs);
+        }
+    }
+
+    private void Flush() {
+        if (this.filePath == "") { return; }
+        StringBuilder sb = new StringBuilder();
+        JsonWriter w = new JsonWriter(sb);
+        w.WriteStartObject();
+        foreach (string nid in this.diskMap.Keys) {
+            WorkflowCacheEntry e = this.diskMap[nid];
+            if (e == null) { continue; }
+            w.WritePropertyName(nid);
+            w.WriteStartObject();
+            w.WriteProperty("cacheKey", e.CacheKey);
+            w.WriteProperty("preview", e.Preview);
+            w.WritePropertyName("outputs");
+            w.WriteStartObject();
+            foreach (string ok in e.Outputs.Keys) {
+                w.WriteProperty(ok, e.Outputs[ok]);
+            }
+            w.WriteEndObject();
+            w.WriteEndObject();
+        }
+        w.WriteEndObject();
+        try { File.WriteAllText(this.filePath, sb.ToString()); } catch (Exception) { }
+    }
+}

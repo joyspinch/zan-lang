@@ -1,15 +1,16 @@
 using System;
 using System.Collections.Generic;
 using Gui;
+using Gui.Backend;
 using Gui.Graphics.Vector;
 using Zan.Workflow;
 
 namespace Gui.Component.Workflow;
 
 // 桌面原生无限画布工作流编辑器控件（StyleType == "workflow"，零外部依赖，
-// 支持指针锚点缩放、智能对齐吸附、插队连线、缝合删除、Alt 划断连线、分组交互、
-// 跨端剪贴板、LOD 语义缩放、视口裁剪 + 路径缓存、相机缓动与真执行引擎接入）。
-public partial class WorkflowCanvas : Control {
+// 支持指针锚点缩放、智能对齐吸附、插队连线、缝合删除、Alt 划断连线、真分组折叠、
+// 系统剪贴板跨端互贴、LOD 语义缩放、零重建平移边缓存、相机缓动与真执行引擎接入）。
+public partial class WorkflowCanvas : Control, AppLoopParticipant {
     public const int MaxHistory = 60;
     public const double LodOverviewZoom = 0.45;
 
@@ -83,14 +84,12 @@ public partial class WorkflowCanvas : Control {
     private double tweenEndY;
     private double tweenEndZoom;
 
-    // 边路径缓存（按几何版本号失效，避免静止/平移重复构造三次贝塞尔 Path2D）
+    // 边路径缓存（以缩放后世界坐标存储：纯平移期间 0 次重建 Path2D，仅节点变更或缩放变更时失效）
     private int edgeCacheVersion;
     private int edgeCacheBuiltVersion;
+    private int edgeCacheBuildCount;
     private double edgeCacheZoom;
-    private double edgeCachePanX;
-    private double edgeCachePanY;
-    private int edgeCacheBx;
-    private int edgeCacheBy;
+    private int lastTickMs;
     private Dict<string, Path2D> cachedEdgePaths;
     private int animPhase;
 
@@ -150,6 +149,9 @@ public partial class WorkflowCanvas : Control {
 
         this.edgeCacheVersion = 1;
         this.edgeCacheBuiltVersion = 0;
+        this.edgeCacheBuildCount = 0;
+        this.edgeCacheZoom = 0.0;
+        this.lastTickMs = 0;
         this.cachedEdgePaths = new Dict<string, Path2D>();
         this.animPhase = 0;
 
@@ -179,7 +181,63 @@ public partial class WorkflowCanvas : Control {
     public string LastError() { return this.lastError; }
     public string SelectedEdgeId() { return this.selectedEdgeId; }
     public string SelectedGroupId() { return this.selectedGroupId; }
+    public int EdgeCacheBuildCount() { return this.edgeCacheBuildCount; }
     public bool IsLodOverview() { return this.graph != null && this.graph.Viewport.Zoom < WorkflowCanvas.LodOverviewZoom; }
+
+    // 折叠分组子图查询：若节点中心落在某个已折叠分组内，返回该分组（隐藏节点并收束外部连线）。
+    public WorkflowGroup CollapsedGroupOfNode(WorkflowNode node) {
+        if (node == null || this.graph == null || this.graph.Groups.Count == 0) { return null; }
+        double cx = node.X + node.EffectiveWidth() * 0.5;
+        double cy = node.Y + node.EstimateHeight() * 0.5;
+        for (int i = 0; i < this.graph.Groups.Count; i = i + 1) {
+            WorkflowGroup g = this.graph.Groups[i];
+            if (!g.Collapsed) { continue; }
+            if (cx >= g.X && cx <= g.X + g.Width && cy >= g.Y && cy <= g.Y + g.Height) {
+                return g;
+            }
+        }
+        return null;
+    }
+
+    public bool IsNodeHiddenByCollapsedGroup(WorkflowNode node) {
+        return this.CollapsedGroupOfNode(node) != null;
+    }
+
+    public void SelectAll() {
+        if (this.graph == null) { return; }
+        this.selectedNodes.Clear();
+        this.selectedEdgeId = "";
+        this.selectedGroupId = "";
+        for (int i = 0; i < this.graph.Nodes.Count; i = i + 1) {
+            WorkflowNode n = this.graph.Nodes[i];
+            if (!this.IsNodeHiddenByCollapsedGroup(n)) {
+                this.selectedNodes.Add(n.Id);
+            }
+        }
+        this.Select.Raise(this);
+        this.InvalidateCanvas();
+    }
+
+    public void PanBy(double dx, double dy) {
+        if (this.graph == null) { return; }
+        this.graph.Viewport.X = this.graph.Viewport.X + dx;
+        this.graph.Viewport.Y = this.graph.Viewport.Y + dy;
+        this.InvalidateCanvas();
+    }
+
+    // AppLoopParticipant：自动驱动相机缓动补间。
+    public void Tick(App app, int now) {
+        if (!this.tweenActive) { this.lastTickMs = now; return; }
+        int dt = this.lastTickMs > 0 ? (now - this.lastTickMs) : 16;
+        if (dt <= 0 || dt > 100) { dt = 16; }
+        this.lastTickMs = now;
+        this.TickCamera((double)dt);
+    }
+
+    public int NextDeadline() {
+        if (!this.tweenActive) { return 0; }
+        return this.lastTickMs > 0 ? (this.lastTickMs + 16) : 16;
+    }
 
     public string SelectedNodeId() {
         return this.selectedNodes.Count > 0 ? this.selectedNodes[0] : "";
@@ -449,19 +507,35 @@ public partial class WorkflowCanvas : Control {
         return copy;
     }
 
-    // 跨端复制选中节点及内部连线为 ZanWorkflowFragment JSON。
+    // 跨端复制选中节点及内部连线为 ZanWorkflowFragment JSON（同步写入系统剪贴板）。
     public string CopySelectionJson() {
         if (this.graph == null || this.selectedNodes.Count == 0) { return ""; }
         string frag = this.graph.ExtractFragmentJson(this.selectedNodes);
-        if (frag != "") { this.memoryClipboard = frag; }
+        if (frag != "") {
+            this.memoryClipboard = frag;
+            App app = this.App;
+            if (app != null && app.window != null) {
+                Clipboard.SetText(frag);
+            }
+        }
         return frag;
     }
 
-    // 粘贴跨端片段 JSON（可接收来自 AdminUI Ctrl+C 的 JSON）。
+    // 粘贴跨端片段 JSON（优先尝试系统剪贴板，支持直接粘贴来自 AdminUI Ctrl+C 的 JSON）。
     public List<string> PasteJson(string json) {
         List<string> empty = new List<string>();
         if (this.ReadOnly || this.graph == null) { return empty; }
-        string payload = (json != null && json != "") ? json : this.memoryClipboard;
+        string payload = json != null ? json : "";
+        if (payload == "") {
+            App app = this.App;
+            if (app != null && app.window != null) {
+                string sysClip = Clipboard.GetText();
+                if (sysClip != null && sysClip.Trim().StartsWith("{")) {
+                    payload = sysClip;
+                }
+            }
+        }
+        if (payload == "") { payload = this.memoryClipboard; }
         if (payload == null || payload == "") { return empty; }
         this.PushUndoSnapshot();
         List<string> ids = this.graph.PasteFragmentJson(payload, 40.0, 40.0, this.SnapToGrid ? this.GridSize : 1);

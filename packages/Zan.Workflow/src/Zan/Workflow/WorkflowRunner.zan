@@ -4,8 +4,8 @@ using System.Json;
 
 namespace Zan.Workflow;
 
-// 无头 DAG 工作流执行器：按拓扑顺序调度节点、自动上游产物哈希缓存断点续跑、
-// 失败隔离并产出可直推 SSE 的 WorkflowRunEvent 事件流。
+// 无头 DAG 工作流执行器：显式成环拒绝、拓扑调度、上游产物哈希缓存（可接持久化后端）、
+// 单节点失败自动重试（params.retries）、协作取消、中途进度上报与标准 SSE 事件流。
 public class WorkflowRunner {
     private Dict<string, IWorkflowNodeRunner> runners;
     private IWorkflowNodeRunner defaultRunner;
@@ -38,15 +38,28 @@ public class WorkflowRunner {
     }
 
     public List<WorkflowRunEvent> RunJson(string workflowJson, IWorkflowEventSink sink) {
+        return this.RunJson(workflowJson, sink, null);
+    }
+
+    public List<WorkflowRunEvent> RunJson(string workflowJson, IWorkflowEventSink sink,
+                                          WorkflowCancelToken cancelToken) {
         List<WorkflowRunEvent> events = new List<WorkflowRunEvent>();
         List<WorkflowSpecNode> nodes = new List<WorkflowSpecNode>();
         List<WorkflowSpecEdge> edges = new List<WorkflowSpecEdge>();
         this.ParseSpec(workflowJson, nodes, edges);
 
-        WorkflowRunEvent startEvt = new WorkflowRunEvent("run_start", "", "running", 0);
-        this.Emit(events, sink, startEvt);
+        this.Emit(events, sink, new WorkflowRunEvent("run_start", "", "running", 0));
 
-        List<string> order = this.TopoOrder(nodes, edges);
+        // 显式 DAG 成环检测：若存在环，直接报错拒绝执行，避免上游输入缺失却静默跑过。
+        bool hasCycle = false;
+        List<string> order = this.TopoOrder(nodes, edges, out hasCycle);
+        if (hasCycle) {
+            WorkflowRunEvent cycEvt = new WorkflowRunEvent("run_done", "", "error", 0);
+            cycEvt.Error = "DAG cycle detected in workflow graph";
+            this.Emit(events, sink, cycEvt);
+            return events;
+        }
+
         Dict<string, WorkflowSpecNode> nodeMap = new Dict<string, WorkflowSpecNode>();
         for (int i = 0; i < nodes.Count; i = i + 1) {
             nodeMap[nodes[i].Id] = nodes[i];
@@ -56,13 +69,17 @@ public class WorkflowRunner {
         Dict<string, string> keysByNode = new Dict<string, string>();
         Dict<string, bool> failedNodes = new Dict<string, bool>();
         bool anyFailed = false;
+        bool wasCancelled = false;
 
         for (int i = 0; i < order.Count; i = i + 1) {
+            if (cancelToken != null && cancelToken.IsCancelled()) {
+                wasCancelled = true;
+                break;
+            }
             string nid = order[i];
             if (!nodeMap.ContainsKey(nid)) { continue; }
             WorkflowSpecNode node = nodeMap[nid];
 
-            // 若上游节点失败，自动跳过依赖它的下游节点。
             if (this.HasFailedUpstream(nid, edges, failedNodes)) {
                 failedNodes[nid] = true;
                 WorkflowRunEvent skipEvt = new WorkflowRunEvent("node_error", nid, "error", 0);
@@ -104,7 +121,7 @@ public class WorkflowRunner {
                 }
             }
 
-            this.Emit(events, sink, new WorkflowRunEvent("node_start", nid, "running", 20));
+            this.Emit(events, sink, new WorkflowRunEvent("node_start", nid, "running", 10));
 
             WorkflowRunContext ctx = new WorkflowRunContext();
             ctx.NodeId = node.Id;
@@ -114,8 +131,29 @@ public class WorkflowRunner {
             ctx.CacheKey = cacheKey;
             ctx.Params = node.Params;
             ctx.Inputs = inputs;
+            ctx.cancelToken = cancelToken;
+            ctx.eventLog = events;
+            ctx.eventSink = sink;
 
-            WorkflowNodeResult res = this.InvokeRunner(node, ctx);
+            int maxRetries = WorkflowRunner.ParseRetries(node.Params);
+            WorkflowNodeResult res = null;
+            int attempt = 0;
+            while (attempt <= maxRetries) {
+                if (cancelToken != null && cancelToken.IsCancelled()) {
+                    wasCancelled = true;
+                    break;
+                }
+                res = this.InvokeRunner(node, ctx);
+                if (res != null && res.Ok) { break; }
+                attempt = attempt + 1;
+            }
+
+            if (wasCancelled) {
+                WorkflowRunEvent cEvt = new WorkflowRunEvent("node_error", nid, "error", 0);
+                cEvt.Error = "cancelled";
+                this.Emit(events, sink, cEvt);
+                break;
+            }
             if (res == null) {
                 res = WorkflowNodeResult.Fail("runner returned null");
             }
@@ -138,9 +176,21 @@ public class WorkflowRunner {
             }
         }
 
-        WorkflowRunEvent finEvt = new WorkflowRunEvent("run_done", "", anyFailed ? "error" : "done", 100);
+        WorkflowRunEvent finEvt = new WorkflowRunEvent(
+            "run_done", "", (anyFailed || wasCancelled) ? "error" : "done", wasCancelled ? 0 : 100);
+        if (wasCancelled) { finEvt.Error = "cancelled"; }
         this.Emit(events, sink, finEvt);
         return events;
+    }
+
+    private static int ParseRetries(Dict<string, string> nodeParams) {
+        if (nodeParams == null || !nodeParams.ContainsKey("retries")) { return 0; }
+        string raw = nodeParams["retries"];
+        if (raw == null || raw == "") { return 0; }
+        int val = JsonValue.IntOf(raw);
+        if (val < 0) { return 0; }
+        if (val > 5) { return 5; }
+        return val;
     }
 
     private WorkflowNodeResult InvokeRunner(WorkflowSpecNode node, WorkflowRunContext ctx) {
@@ -150,7 +200,6 @@ public class WorkflowRunner {
         if (this.defaultRunner != null) {
             return this.defaultRunner.Execute(ctx);
         }
-        // 内置默认演示执行器：透传输入并生成确定性摘要，便于零配置试跑。
         WorkflowNodeResult r = WorkflowNodeResult.Success("ok:" + node.Kind);
         r.DurationMs = 12;
         for (int i = 0; i < node.OutputPorts.Count; i = i + 1) {
@@ -231,7 +280,8 @@ public class WorkflowRunner {
         }
     }
 
-    private List<string> TopoOrder(List<WorkflowSpecNode> nodes, List<WorkflowSpecEdge> edges) {
+    private List<string> TopoOrder(List<WorkflowSpecNode> nodes, List<WorkflowSpecEdge> edges, out bool hasCycle) {
+        hasCycle = false;
         List<string> order = new List<string>();
         Dict<string, int> indeg = new Dict<string, int>();
         for (int i = 0; i < nodes.Count; i = i + 1) {
@@ -253,10 +303,8 @@ public class WorkflowRunner {
                 }
             }
             if (layer.Count == 0) {
-                for (int i = 0; i < nodes.Count; i = i + 1) {
-                    string nid = nodes[i].Id;
-                    if (!placed.ContainsKey(nid)) { layer.Add(nid); }
-                }
+                hasCycle = true;
+                return order;
             }
             for (int i = 0; i < layer.Count; i = i + 1) {
                 placed[layer[i]] = true;

@@ -19,6 +19,10 @@ class CountingRunner : IWorkflowNodeRunner {
 
     public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
         this.Calls = this.Calls + 1;
+        ctx.ReportProgress(50, "half:" + ctx.NodeId);
+        if (ctx.GetParam("flaky", "") == "1" && this.Calls % 2 == 1) {
+            return WorkflowNodeResult.Fail("transient 503");
+        }
         if (this.FailOnFlag && ctx.GetParam("fail", "") == "1") {
             return WorkflowNodeResult.Fail("boom");
         }
@@ -113,6 +117,60 @@ class Program {
             if (ev4[i].EventType == "node_error") { errEvents = errEvents + 1; }
         }
         EqInt("run4 node_error count (n2 + skipped n3)", errEvents, 2);
+
+        // 第 5 项：显式成环拒绝（不得静默执行）
+        string cycleJson = "{\"version\":1,\"nodes\":[{\"id\":\"c1\",\"type\":\"step\"},{\"id\":\"c2\",\"type\":\"step\"}],\"edges\":[{\"fromNode\":\"c1\",\"fromPort\":\"out\",\"toNode\":\"c2\",\"toPort\":\"in\"},{\"fromNode\":\"c2\",\"fromPort\":\"out\",\"toNode\":\"c1\",\"toPort\":\"in\"}]}";
+        int callsBeforeCycle = stepRunner.Calls;
+        List<WorkflowRunEvent> cycEv = engine.RunJson(cycleJson, null);
+        EqInt("cycle does not execute any node", stepRunner.Calls, callsBeforeCycle);
+        True("cycle rejected with error",
+            cycEv.Count >= 2 && cycEv[cycEv.Count - 1].Status == "error"
+            && cycEv[cycEv.Count - 1].Error.Contains("cycle"));
+
+        // 第 6 项：中途进度上报 + 瞬时失败自动重试（retries=2）
+        CountingRunner retryRunner = new CountingRunner();
+        WorkflowRunner retryEngine = new WorkflowRunner();
+        retryEngine.RegisterRunner("step", retryRunner);
+        string flakyJson = "{\"version\":1,\"nodes\":[{\"id\":\"r1\",\"type\":\"step\",\"params\":{\"flaky\":\"1\",\"retries\":\"2\"}}],\"edges\":[]}";
+        List<WorkflowRunEvent> rev = retryEngine.RunJson(flakyJson, null);
+        EqInt("flaky node retried and succeeded on attempt 2", retryRunner.Calls, 2);
+        bool sawProgress = false;
+        bool sawRetryDone = false;
+        for (int i = 0; i < rev.Count; i = i + 1) {
+            if (rev[i].EventType == "node_progress" && rev[i].Progress == 50) { sawProgress = true; }
+            if (rev[i].EventType == "node_done" && rev[i].NodeId == "r1") { sawRetryDone = true; }
+        }
+        True("mid-flight node_progress emitted", sawProgress);
+        True("flaky node finished done after retry", sawRetryDone);
+
+        // 第 7 项：取消令牌协作中断
+        WorkflowCancelToken cancelTok = new WorkflowCancelToken();
+        cancelTok.Cancel();
+        int beforeCancel = retryRunner.Calls;
+        List<WorkflowRunEvent> cev = retryEngine.RunJson(BuildGraphJson("x", "y", "z", "0"), null, cancelTok);
+        EqInt("cancelled run skips nodes", retryRunner.Calls, beforeCancel);
+        True("cancelled run_done error", cev.Count >= 2 && cev[cev.Count - 1].Error == "cancelled");
+
+        // 第 8 项：本地文件持久化缓存后端（模拟进程重启新建 Runner 仍命中缓存）
+        string cacheFile = "_scratch/wf_runtime_cache_probe.json";
+        WorkflowFileCacheBackend disk1 = new WorkflowFileCacheBackend(cacheFile);
+        disk1.Clear();
+        CountingRunner persistRunner1 = new CountingRunner();
+        WorkflowRunner eng1 = new WorkflowRunner();
+        eng1.Cache().SetBackend(disk1);
+        eng1.RegisterRunner("step", persistRunner1);
+        eng1.RunJson(BuildGraphJson("p1", "p2", "p3", "0"), null);
+        EqInt("persist run1 calls", persistRunner1.Calls, 3);
+
+        // 新建完全独立的 Runner + Backend 读回同一文件，仅改 n3 参数，前 2 节点必须命中磁盘缓存！
+        WorkflowFileCacheBackend disk2 = new WorkflowFileCacheBackend(cacheFile);
+        CountingRunner persistRunner2 = new CountingRunner();
+        WorkflowRunner eng2 = new WorkflowRunner();
+        eng2.Cache().SetBackend(disk2);
+        eng2.RegisterRunner("step", persistRunner2);
+        eng2.RunJson(BuildGraphJson("p1", "p2", "p3_new", "0"), null);
+        EqInt("persist restart run2 only ran n3", persistRunner2.Calls, 1);
+        disk2.Clear();
 
         if (fails == 0) {
             Console.WriteLine("PASS workflow_runtime_test");
