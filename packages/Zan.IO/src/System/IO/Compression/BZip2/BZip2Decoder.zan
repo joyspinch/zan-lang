@@ -6,15 +6,6 @@ namespace System.IO.Compression.BZip2;
 // 纯 Zan 实现的 bzip2 流式/内存解压器（不依赖 libbz2，校验块 CRC）。
 // 每次解压新建一个实例；压缩请使用 Deflate / GZip。
 public class BZip2Decoder {
-    [DllImport("crt", EntryPoint = "zan_file_fopen")]
-    private static extern nint PlatFopen(string path, string mode);
-    [DllImport("crt", EntryPoint = "fread")]
-    private static extern long PlatFread(byte[] buf, long size, long count, nint fp);
-    [DllImport("crt", EntryPoint = "fwrite")]
-    private static extern long PlatFwrite(byte[] buf, long size, long count, nint fp);
-    [DllImport("crt", EntryPoint = "fclose")]
-    private static extern int PlatFclose(nint fp);
-
     static int MaxAlphaSize = 258;
     static int MaxGroups = 6;
     static int MaxCodeLen = 23;
@@ -25,7 +16,7 @@ public class BZip2Decoder {
     static object crcLock = new object();
 
     // ---- 输入（文件或内存）----
-    nint fp;
+    FileStream? inFs;
     byte[] inBuf;
     int inLen;
     int inPos;
@@ -35,7 +26,7 @@ public class BZip2Decoder {
     bool inEof;
 
     // ---- 输出（文件或内存）----
-    nint ofp;
+    FileStream? outFs;
     byte[] outBuf;
     int outPos;
     List<byte[]> memOut;
@@ -63,8 +54,8 @@ public class BZip2Decoder {
     // 构造解码器：分配固定大小的输入/输出缓冲并建 CRC 表；
     // 实际解压经 RunMemory / RunFile 驱动。
     public BZip2Decoder() {
-        this.fp = 0;
-        this.ofp = 0;
+        this.inFs = null;
+        this.outFs = null;
         this.inBuf = null;
         this.inLen = 0;
         this.inPos = 0;
@@ -134,13 +125,13 @@ public class BZip2Decoder {
         if (this.memSrc != null) {
             return false;  // 内存模式只有一段输入
         }
-        if (this.fp == 0) { return false; }
-        long got = BZip2Decoder.PlatFread(this.inBuf, 1, this.inBuf.Length, this.fp);
+        if (this.inFs == null) { return false; }
+        int got = ((FileStream)this.inFs).ReadInto((nint)this.inBuf, this.inBuf.Length);
         if (got <= 0) {
             this.inEof = true;
             return false;
         }
-        this.inLen = (int)got;
+        this.inLen = got;
         this.inPos = 0;
         return true;
     }
@@ -230,9 +221,9 @@ public class BZip2Decoder {
             this.outPos = 0;
             return;
         }
-        if (this.ofp != 0) {
-            long w = BZip2Decoder.PlatFwrite(this.outBuf, 1, this.outPos, this.ofp);
-            if (w != (long)this.outPos) { this.failed = true; }
+        if (this.outFs != null) {
+            int w = ((FileStream)this.outFs).WriteFrom((nint)this.outBuf, this.outPos);
+            if (w != this.outPos) { this.failed = true; }
         } else {
             byte[] chunk = new byte[this.outPos];
             NativeMemory.Copy((nint)chunk, (nint)this.outBuf, this.outPos);
@@ -287,25 +278,29 @@ public class BZip2Decoder {
         this.maxOutBytes = maxOut;
         this.inBuf = new byte[65536];
         this.outBuf = new byte[262144];
-        this.fp = BZip2Decoder.PlatFopen(srcPath, "rb");
-        if (this.fp == 0) { return false; }
-        this.ofp = BZip2Decoder.PlatFopen(dstPath, "wb");
-        if (this.ofp == 0) {
-            BZip2Decoder.PlatFclose(this.fp);
-            this.fp = 0;
+        try {
+            this.inFs = FileStream.OpenRead(srcPath);
+        } catch (Exception _e) {
+            return false;
+        }
+        try {
+            this.outFs = FileStream.OpenWrite(dstPath);
+        } catch (Exception _e) {
+            ((FileStream)this.inFs).Close();
+            this.inFs = null;
             return false;
         }
         bool ok = false;
         try {
             ok = this.Decode();
         } finally {
-            if (this.ofp != 0) {
-                BZip2Decoder.PlatFclose(this.ofp);
-                this.ofp = 0;
+            if (this.outFs != null) {
+                ((FileStream)this.outFs).Close();
+                this.outFs = null;
             }
-            if (this.fp != 0) {
-                BZip2Decoder.PlatFclose(this.fp);
-                this.fp = 0;
+            if (this.inFs != null) {
+                ((FileStream)this.inFs).Close();
+                this.inFs = null;
             }
         }
         return ok;
@@ -561,7 +556,7 @@ public class BZip2Decoder {
                     ipos = ipos + 1;
                     bcnt = bcnt + 8;
                 }
-                if (bcnt < FastBits && this.fp != 0) {
+                if (bcnt < FastBits && this.inFs != null) {
                     this.bitBuf = bbuf; this.bitCnt = bcnt; this.inPos = ipos;
                     this.RefillBits();
                     bbuf = this.bitBuf; bcnt = this.bitCnt; ipos = this.inPos; ilen = this.inLen;
@@ -613,7 +608,7 @@ public class BZip2Decoder {
                                 bcnt = bcnt + 8;
                             }
                             if (bcnt == 0) {
-                                if (this.fp != 0) {
+                                if (this.inFs != null) {
                                     this.bitBuf = bbuf; this.bitCnt = bcnt; this.inPos = ipos;
                                     this.RefillBits();
                                     bbuf = this.bitBuf; bcnt = this.bitCnt; ipos = this.inPos; ilen = this.inLen;

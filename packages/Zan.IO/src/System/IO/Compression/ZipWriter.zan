@@ -5,28 +5,8 @@ namespace System.IO.Compression;
 
 // 流式 ZIP 归档写出器（支持一次性条目与分块流式条目；中途放弃可调 Abort 清理半成品文件）。
 public class ZipWriter : IDisposable {
-    [DllImport("crt", EntryPoint = "zan_file_fopen")]
-    private static extern nint fopen(string path, string mode);
-    [DllImport("crt")]
-    private static extern int fclose(nint fp);
-    #if WINDOWS
-    [DllImport("crt", EntryPoint = "_fseeki64")]
-    private static extern int fseek64(nint fp, long offset, int origin);
-    [DllImport("crt", EntryPoint = "_ftelli64")]
-    private static extern long ftell64(nint fp);
-    #else
-    [DllImport("crt", EntryPoint = "fseeko")]
-    private static extern int fseek64(nint fp, long offset, int origin);
-    [DllImport("crt", EntryPoint = "ftello")]
-    private static extern long ftell64(nint fp);
-    #endif
-    [DllImport("crt")]
-    private static extern long fwrite(string buf, long size, long count, nint fp);
-    [DllImport("crt", EntryPoint = "zan_file_remove")]
-    private static extern int remove(string path);
-
-    // 归档文件的 FILE* 句柄；Close/Abort 后为 0。
-    nint fp;
+    // 归档文件的 64 位 FileStream；Close/Abort 后为 null。
+    FileStream? fs;
     // 归档文件路径（Abort 删除半成品用）。
     string path;
     // 中央目录累积：每结束一个条目记一笔，Close 时写出。
@@ -50,7 +30,7 @@ public class ZipWriter : IDisposable {
 
     // 构造空写出器；实例经 Open 创建。
     public ZipWriter() {
-        this.fp = 0;
+        this.fs = null;
         this.inEntry = false;
         this.offsets = new List<long>();
         this.names = new List<string>();
@@ -66,10 +46,9 @@ public class ZipWriter : IDisposable {
         if (path == null || path.Length == 0) {
             throw new IOException("ZipWriter: empty path");
         }
-        nint h = ZipWriter.fopen(path, "w+b");
-        if (h == 0) { throw new IOException("Could not open file for writing: " + path); }
+        FileStream stream = FileStream.Open(path, "w+b");
         ZipWriter w = new ZipWriter();
-        w.fp = h;
+        w.fs = stream;
         w.path = path;
         return w;
     }
@@ -77,7 +56,7 @@ public class ZipWriter : IDisposable {
     // 一次性写入整个条目（内容已在内存）。级别 0 存储，
     // 1-9 deflate；内容 < 64 字节时自动转为存储。
     public void AddEntry(string name, byte[] data, int level) {
-        if (this.fp == 0) { throw new IOException("ZipWriter: archive is closed"); }
+        if (this.fs == null) { throw new IOException("ZipWriter: archive is closed"); }
         if (this.inEntry) { throw new IOException("ZipWriter: finish current entry before AddEntry"); }
         if (name == null || name.Length > 65535) {
             throw new IOException("ZipWriter: entry name exceeds 16-bit ZIP limit");
@@ -105,7 +84,7 @@ public class ZipWriter : IDisposable {
     // 开始一个分块条目（先写占位本地头，EndEntry 时回填 CRC 与尺寸），配合 WriteData 喂数据；
     // 级别 0 表示存储，1-9 分块 deflate。
     public void BeginEntry(string name, int level) {
-        if (this.fp == 0) { throw new IOException("ZipWriter: archive is closed"); }
+        if (this.fs == null) { throw new IOException("ZipWriter: archive is closed"); }
         if (this.inEntry) { throw new IOException("ZipWriter: nested BeginEntry is not supported"); }
         if (name == null || name.Length > 65535) {
             throw new IOException("ZipWriter: entry name exceeds 16-bit ZIP limit");
@@ -135,7 +114,7 @@ public class ZipWriter : IDisposable {
 
     // 向进行中的分块条目追加一块数据。
     public void WriteData(byte[] chunk, int len) {
-        if (this.fp == 0) { throw new IOException("ZipWriter: archive is closed"); }
+        if (this.fs == null) { throw new IOException("ZipWriter: archive is closed"); }
         if (!this.inEntry) { throw new IOException("ZipWriter: WriteData called without active entry"); }
         if (len < 0) { throw new ArgumentOutOfRangeException("len"); }
         if (len == 0) { return; }
@@ -157,7 +136,7 @@ public class ZipWriter : IDisposable {
     // 结束进行中的分块条目：冲出压缩尾块、回填本地头的
     // CRC/尺寸、登记中央目录。
     public void EndEntry() {
-        if (this.fp == 0) { throw new IOException("ZipWriter: archive is closed"); }
+        if (this.fs == null) { throw new IOException("ZipWriter: archive is closed"); }
         if (!this.inEntry) { throw new IOException("ZipWriter: EndEntry called without active entry"); }
         this.inEntry = false;
         if (this.curMethod == Zip.MethodDeflate) {
@@ -194,7 +173,7 @@ public class ZipWriter : IDisposable {
 
     // 写中央目录与 EOCD，关闭文件。之后归档可读。
     public void Close() {
-        if (this.fp == 0) { return; }
+        if (this.fs == null) { return; }
         try {
             long cdPos = this.Tell();
             if (cdPos < 0 || cdPos > 2147483647L) {
@@ -243,8 +222,10 @@ public class ZipWriter : IDisposable {
             Zip.WriteU16(eocd, ref q, 0);
             this.WriteRaw(eocd, 22);
         } finally {
-            ZipWriter.fclose(this.fp);
-            this.fp = 0;
+            if (this.fs != null) {
+                ((FileStream)this.fs).Close();
+                this.fs = null;
+            }
         }
     }
 
@@ -252,17 +233,17 @@ public class ZipWriter : IDisposable {
     public void Abort() {
         this.inEntry = false;
         this.curChunker = null;
-        if (this.fp != 0) {
-            ZipWriter.fclose(this.fp);
-            this.fp = 0;
+        if (this.fs != null) {
+            ((FileStream)this.fs).Close();
+            this.fs = null;
         }
         if (this.path != null && this.path.Length > 0) {
-            ZipWriter.remove(this.path);
+            try { File.Delete(this.path); } catch (Exception _e) {}
         }
     }
 
     public void Dispose() {
-        if (this.fp != 0) {
+        if (this.fs != null) {
             this.Close();
         }
     }
@@ -299,33 +280,33 @@ public class ZipWriter : IDisposable {
 
     // 当前写入位置（距文件头的 64 位字节偏移）。
     long Tell() {
-        if (this.fp == 0) { throw new IOException("ZipWriter: archive is closed"); }
-        return ZipWriter.ftell64(this.fp);
+        if (this.fs == null) { throw new IOException("ZipWriter: archive is closed"); }
+        return ((FileStream)this.fs).Position();
     }
 
     // 定位到绝对偏移（回填本地头用）。
     void Seek(long pos) {
-        if (this.fp == 0) { throw new IOException("ZipWriter: archive is closed"); }
-        if (ZipWriter.fseek64(this.fp, pos, 0) != 0) {
+        if (this.fs == null) { throw new IOException("ZipWriter: archive is closed"); }
+        if (((FileStream)this.fs).Seek(pos, 0) < 0L) {
             throw new IOException("ZipWriter: seek failed");
         }
     }
     // 定位到文件尾（继续追加条目）。
     void SeekEnd() {
-        if (this.fp == 0) { throw new IOException("ZipWriter: archive is closed"); }
-        if (ZipWriter.fseek64(this.fp, 0L, 2) != 0) {
+        if (this.fs == null) { throw new IOException("ZipWriter: archive is closed"); }
+        if (((FileStream)this.fs).Seek(0L, 2) < 0L) {
             throw new IOException("ZipWriter: seek end failed");
         }
     }
 
     // 写入 len 字节；写不满抛 IOException。
     void WriteRaw(byte[] data, int len) {
-        if (this.fp == 0) { throw new IOException("ZipWriter: archive is closed"); }
+        if (this.fs == null) { throw new IOException("ZipWriter: archive is closed"); }
         if (len <= 0) { return; }
         if (data == null || len > data.Length) {
             throw new ArgumentOutOfRangeException("len");
         }
-        long put = ZipWriter.fwrite(data, 1, len, this.fp);
+        int put = ((FileStream)this.fs).WriteFrom((nint)data, len);
         if (put != len) {
             throw new IOException("ZipWriter: short write (" + Convert.ToString(put)
                 + "/" + Convert.ToString(len) + ")");
