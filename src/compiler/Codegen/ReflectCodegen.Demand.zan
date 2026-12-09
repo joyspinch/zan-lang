@@ -40,6 +40,9 @@ public partial class ReflectCodegen {
     private bool demandStaticFields;
     private bool demandTypeDeclAttrs;
     private bool demandTypeCustomAttrs;
+    private bool reflectAllTypes;
+    private HashSet<int> reflectedBaseSyms;
+    private HashSet<int> reflectedExactTypeIds;
     private HashSet<string> invokeNames;
     private HashSet<string> literalNames;
     private ulong unknownInstArities;
@@ -121,6 +124,9 @@ public partial class ReflectCodegen {
         } else if (kind == IntrinsicKind.ReflectTiGetFieldTypeInfo) {
             this.demandFields = true;
             this.demandFieldTypeInfo = true;
+            this.reflectAllTypes = true;
+        } else if (kind == IntrinsicKind.ReflectTiElemType || kind == IntrinsicKind.ReflectTiGetTypeArg) {
+            this.reflectAllTypes = true;
         } else if (kind == IntrinsicKind.ReflectTiGetFieldDeclAttrs) {
             this.demandFields = true;
             this.demandFieldDeclAttrs = true;
@@ -166,9 +172,13 @@ public partial class ReflectCodegen {
         this.demandScanned = true;
         this.invokeNames = new HashSet<string>();
         this.literalNames = new HashSet<string>();
+        this.reflectedBaseSyms = new HashSet<int>();
+        this.reflectedExactTypeIds = new HashSet<int>();
+        this.reflectAllTypes = false;
 
-        if (this.KeepAllMethodThunks || this.mir.Symbols == null || this.mir.Interner == null) {
+        if (this.KeepAllMethodThunks || this.ShardedUnit || this.mir.Symbols == null || this.mir.Interner == null) {
             this.invokeAnyName = true;
+            this.reflectAllTypes = true;
             this.SetAllMetadataDemanded();
             return;
         }
@@ -181,8 +191,19 @@ public partial class ReflectCodegen {
                     MirInst inst = blk.Insts[ii];
                     if (inst.Op == MirOp.ConstString) {
                         if (inst.StrId > 0) { this.NoteLiteral(this.mir.Interner.Get(inst.StrId)); }
+                    } else if (inst.Op == MirOp.TypeOf) {
+                        if (inst.FieldIdx > 0) { this.NoteReflectedExactType(inst.FieldIdx); }
                     } else if (inst.Op == MirOp.Call) {
                         this.NoteDemandCall(f, inst);
+                    }
+                }
+                if (blk.Term.Kind == MirTermKind.Invoke && (blk.Term.Flags & MirInstFlags.DirectFuncId()) == 0 && blk.Term.CallSymId > 0) {
+                    IntrinsicKind tik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, blk.Term.CallSymId);
+                    if (IntrinsicCatalog.IsReflect(tik)) {
+                        this.NoteMetadataIntrinsic(tik);
+                        if (tik >= IntrinsicKind.ReflectObjGetType && tik <= IntrinsicKind.ReflectObjInvokeTaskAt) {
+                            this.reflectAllTypes = true;
+                        }
                     }
                 }
             }
@@ -190,6 +211,116 @@ public partial class ReflectCodegen {
         if (!this.invokeAnyName && (this.unknownInstArities != 0UL || this.unknownStaticArities != 0UL)) {
             this.ScanDesignDocuments();
         }
+    }
+
+    private void NoteReflectedExactType(int typeId) {
+        if (typeId <= 0 || this.mir.Types == null) { return; }
+        this.reflectedExactTypeIds.Add(typeId);
+        SemaType ti = this.mir.Types.GetType(typeId);
+        if ((ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.Enum) && ti.SymId > 0) {
+            if (typeId == this.mir.Types.TypeObject) {
+                this.reflectAllTypes = true;
+            } else {
+                this.reflectedBaseSyms.Add(ti.SymId);
+            }
+        } else if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec sp = this.mir.FindGenericSpec(typeId);
+            if (sp != null && sp.TemplateSymId > 0) {
+                this.reflectedBaseSyms.Add(sp.TemplateSymId);
+            } else if (ti.SymId > 0) {
+                this.reflectedBaseSyms.Add(ti.SymId);
+            }
+        }
+    }
+
+    private void NoteReflectReceiverType(MirFunc f, MirInst inst) {
+        if (this.reflectAllTypes) { return; }
+        if (f == null || inst.ArgLen <= 0 || inst.ArgStart < 0 || inst.ArgStart >= f.ArgPool.Count || this.mir.Types == null) {
+            this.reflectAllTypes = true;
+            return;
+        }
+        int loc = f.ArgPool[inst.ArgStart];
+        for (int depth = 0; depth < 6; depth = depth + 1) {
+            if (loc < 0 || loc >= f.Locals.Count) {
+                this.reflectAllTypes = true;
+                return;
+            }
+            int tid = f.Locals[loc].TypeId;
+            if (tid <= 0) {
+                this.reflectAllTypes = true;
+                return;
+            }
+            SemaType ti = this.mir.Types.GetType(tid);
+            if ((ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.Enum) && ti.SymId > 0) {
+                if (tid != this.mir.Types.TypeObject) {
+                    this.reflectedExactTypeIds.Add(tid);
+                    this.reflectedBaseSyms.Add(ti.SymId);
+                    return;
+                }
+            } else if (ti.Kind == TypeKind.GenericInst) {
+                this.NoteReflectedExactType(tid);
+                return;
+            } else if (ti.Kind == TypeKind.String || ti.Kind == TypeKind.Array || ti.Kind == TypeKind.Nullable ||
+                       this.mir.Types.IsValueType(tid)) {
+                this.reflectedExactTypeIds.Add(tid);
+                return;
+            }
+            if (ti.Kind != TypeKind.Object && ti.Kind != TypeKind.Interface) {
+                this.reflectAllTypes = true;
+                return;
+            }
+            int defCount = 0;
+            int prevLoc = -1;
+            for (int b = 0; b < f.Blocks.Count; b = b + 1) {
+                MirBlock blk = f.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst ins = blk.Insts[i];
+                    if (ins.DstLocal != loc) { continue; }
+                    defCount = defCount + 1;
+                    if (defCount > 1) {
+                        this.reflectAllTypes = true;
+                        return;
+                    }
+                    if ((ins.Op == MirOp.Copy || ins.Op == MirOp.Move || ins.Op == MirOp.Cast) && ins.SrcA >= 0) {
+                        prevLoc = ins.SrcA;
+                    } else {
+                        this.reflectAllTypes = true;
+                        return;
+                    }
+                }
+            }
+            if (defCount != 1 || prevLoc < 0 || prevLoc == loc) {
+                this.reflectAllTypes = true;
+                return;
+            }
+            loc = prevLoc;
+        }
+        this.reflectAllTypes = true;
+    }
+
+    private bool IsTypeReflected(int typeId) {
+        this.EnsureDemandScan();
+        if (this.reflectAllTypes) { return true; }
+        if (typeId <= 0 || this.mir.Types == null) { return false; }
+        if (this.reflectedExactTypeIds.Contains(typeId)) { return true; }
+        if (this.reflectedBaseSyms.IsEmpty() || this.mir.Symbols == null) { return false; }
+        SemaType ti = this.mir.Types.GetType(typeId);
+        int cur = 0;
+        if (ti.Kind == TypeKind.GenericInst) {
+            MirGenericSpec sp = this.mir.FindGenericSpec(typeId);
+            cur = (sp != null && sp.TemplateSymId > 0) ? sp.TemplateSymId : ti.SymId;
+        } else {
+            cur = ti.SymId;
+        }
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            if (this.reflectedBaseSyms.Contains(cur)) { return true; }
+            Symbol s = this.mir.Symbols.GetSymbol(cur);
+            if (!s.IsValid() || s.BaseSymId <= 0 || s.BaseSymId == cur) { break; }
+            cur = s.BaseSymId;
+        }
+        return false;
     }
 
     private void NoteLiteral(string text) {
@@ -265,6 +396,9 @@ public partial class ReflectCodegen {
         if (kind != IntrinsicKind.None) {
             if (IntrinsicCatalog.IsReflect(kind)) {
                 this.NoteMetadataIntrinsic(kind);
+                if (kind >= IntrinsicKind.ReflectObjGetType && kind <= IntrinsicKind.ReflectObjInvokeTaskAt) {
+                    this.NoteReflectReceiverType(f, inst);
+                }
             }
             this.NoteInvokeIntrinsic(f, inst, kind);
             return;
