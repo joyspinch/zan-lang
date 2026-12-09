@@ -1,0 +1,343 @@
+using System;
+using System.Collections.Generic;
+using Gui;
+using Gui.Widget;
+namespace Gui.Diagnostics;
+
+internal class GuiDevToolsKeyRelay {
+    public weak App host;
+    public void OnKey(int keyCode) {
+        if (keyCode == 123) {
+            App live = host;
+            if (live != null) { GuiDevTools.Toggle(live); }
+        }
+    }
+}
+
+internal class GuiDevToolsActionRelay {
+    public weak App host;
+    public bool pickUnderCursor;
+    public void Invoke() {
+        App live = host;
+        if (live == null) { return; }
+        GuiDevTools.RunAction(live, pickUnderCursor);
+    }
+}
+
+internal class GuiDevToolsSession {
+    public weak App host;
+    public Drawer drawer;
+    public Label statsLabel;
+    public Label summaryLabel;
+    public Label rulesLabel;
+    public Label treeLabel;
+    public weak Control selected;
+    public bool hotkeyInstalled;
+    public GuiDevToolsKeyRelay keyRelay;
+    public GuiDevToolsActionRelay pickRelay;
+    public GuiDevToolsActionRelay refreshRelay;
+}
+
+// 独立可选装的 GUI 实时审查浮层服务（零 App 字段污染，发布态不引入则零体积开销）。
+//   GuiDevTools.Enable(app);          // 挂载帧剖析与 F12 开关快捷键
+//   GuiDevTools.Toggle(app);          // 打开/关闭右侧标准 Drawer 审查面板
+//   GuiDevTools.InspectAt(app, x, y); // 命中检测并返回盒模型与 CSS 级联命中链
+public class GuiDevTools {
+    private static List<GuiDevToolsSession> sessions;
+
+    private static GuiDevToolsSession FindOrCreate(App app, bool create) {
+        if (app == null) { return null; }
+        if (sessions == null) {
+            if (!create) { return null; }
+            sessions = new List<GuiDevToolsSession>();
+        }
+        for (int i = sessions.Count - 1; i >= 0; i = i - 1) {
+            App h = sessions[i].host;
+            if (h == null) { sessions.RemoveAt(i); continue; }
+            if (h == app) { return sessions[i]; }
+        }
+        if (!create) { return null; }
+        GuiDevToolsSession s = new GuiDevToolsSession();
+        s.host = app;
+        sessions.Add(s);
+        return s;
+    }
+
+    public static void Enable(App app) {
+        if (app == null) { return; }
+        GuiFrameProfiler.Enable(app);
+        GuiDevToolsSession s = GuiDevTools.FindOrCreate(app, true);
+        if (s != null && !s.hotkeyInstalled) {
+            s.hotkeyInstalled = true;
+            GuiDevToolsKeyRelay kr = new GuiDevToolsKeyRelay();
+            kr.host = app;
+            s.keyRelay = kr;
+            app.OnUnhandledKey(kr.OnKey);
+        }
+    }
+    internal static void RunAction(App live, bool pickUnderCursor) {
+        GuiDevToolsSession cur = GuiDevTools.FindOrCreate(live, false);
+        if (cur == null) { return; }
+        if (pickUnderCursor) {
+            Control hit = GuiDevTools.PickDeepest(live.rootControl, live.mouseX, live.mouseY, cur.drawer);
+            cur.selected = hit != null ? hit : live.rootControl;
+        }
+        GuiDevTools.RefreshSession(cur, live);
+        live.RequestRedraw();
+    }
+
+    public static bool IsOpen(App app) {
+        GuiDevToolsSession s = GuiDevTools.FindOrCreate(app, false);
+        return s != null && s.drawer != null && s.drawer.IsOpen();
+    }
+
+    public static void Toggle(App app) {
+        if (app == null) { return; }
+        if (GuiDevTools.IsOpen(app)) { GuiDevTools.Hide(app); }
+        else { GuiDevTools.Show(app); }
+    }
+
+    public static void Show(App app) {
+        if (app == null) { return; }
+        GuiDevTools.Enable(app);
+        GuiDevToolsSession s = GuiDevTools.FindOrCreate(app, true);
+        if (s == null) { return; }
+        GuiDevTools.EnsureDrawer(s, app);
+        GuiDevTools.RefreshSession(s, app);
+        s.drawer.Show(app);
+        app.RequestRedraw();
+    }
+
+    public static void Hide(App app) {
+        GuiDevToolsSession s = GuiDevTools.FindOrCreate(app, false);
+        if (s == null || s.drawer == null) { return; }
+        if (s.drawer.IsOpen()) { s.drawer.Hide(); }
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public static GuiDevToolsReport InspectAt(App app, int x, int y) {
+        if (app == null) { return new GuiDevToolsReport(); }
+        return GuiDevTools.InspectAt(app, app.rootControl, x, y);
+    }
+
+    public static GuiDevToolsReport InspectAt(App app, Control root, int x, int y) {
+        if (app == null) { return new GuiDevToolsReport(); }
+        Control target = GuiDevTools.PickDeepest(root, x, y, null);
+        return GuiDevTools.InspectControl(app, target != null ? target : root);
+    }
+
+    public static GuiDevToolsReport InspectControl(App app, Control c) {
+        GuiDevToolsReport r = new GuiDevToolsReport();
+        if (app != null) {
+            GuiFrameProfiler prof = app.FrameDiagnostics() as GuiFrameProfiler;
+            if (prof != null) {
+                r.FrameCount = prof.Frames;
+                r.PartialFrames = prof.PartialFrames;
+                r.SlowFrames = prof.SlowFrames;
+                r.LastRenderUs = prof.LastRenderUs;
+                r.LastPresentUs = prof.LastPresentUs;
+            }
+        }
+        if (c == null) { return r; }
+        r.Kind = c.Kind();
+        r.Name = c.name != null ? c.name : "";
+        r.ClassName = c.EffectiveClass() != null ? c.EffectiveClass() : "";
+        r.Path = GuiDevTools.BuildPath(c);
+        r.X = c.bx;
+        r.Y = c.by;
+        r.Width = c.bw;
+        r.Height = c.bh;
+        r.Visible = c.visible;
+        r.Disabled = c.IsDisabled();
+        r.ChildCount = c.ChildCount();
+        StyleBox box = app != null
+            ? Style.FullRef(app, c.StyleType(), r.ClassName, r.Name, Style.SNormal())
+            : null;
+        if (box != null) {
+            r.PadL = box.PadLOr(0);
+            r.PadT = box.PadTOr(0);
+            r.PadR = box.PadROr(0);
+            r.PadB = box.PadBOr(0);
+            r.MarL = box.marL != StyleBox.Unset() ? box.marL : 0;
+            r.MarT = box.marT != StyleBox.Unset() ? box.marT : 0;
+            r.MarR = box.marR != StyleBox.Unset() ? box.marR : 0;
+            r.MarB = box.marB != StyleBox.Unset() ? box.marB : 0;
+            r.BorderW = box.borderW > 0 ? box.borderW : 0;
+            r.Radius = box.radius > 0 ? box.radius : 0;
+            r.Bg = box.bg;
+            r.Fg = box.fg;
+            r.FontPx = box.fontPx;
+            r.Display = box.display;
+            r.ZIndex = box.zIndex;
+        }
+        if (app != null) {
+            r.MatchedRules = Style.ExplainNode(app, c, Style.SNormal());
+        }
+        return r;
+    }
+
+    public static List<string> DumpTree(Control root, int maxDepth = 16) {
+        List<string> lines = new List<string>();
+        GuiDevTools.DumpTreeRec(root, 0, maxDepth, lines);
+        return lines;
+    }
+
+    private static void DumpTreeRec(Control node, int depth, int maxDepth, List<string> lines) {
+        if (node == null || depth > maxDepth || lines.Count >= 120) { return; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < depth; i = i + 1) { sb.Append("  "); }
+        sb.Append(node.Kind());
+        if (node.name != null && node.name != "") { sb.Append("#"); sb.Append(node.name); }
+        string cls = node.EffectiveClass();
+        if (cls != null && cls != "") { sb.Append("."); sb.Append(cls); }
+        sb.Append(" [");
+        sb.Append(Convert.ToString(node.bx));
+        sb.Append(",");
+        sb.Append(Convert.ToString(node.by));
+        sb.Append(" ");
+        sb.Append(Convert.ToString(node.bw));
+        sb.Append("x");
+        sb.Append(Convert.ToString(node.bh));
+        sb.Append("]");
+        lines.Add(sb.ToString());
+        int n = node.ChildCount();
+        for (int k = 0; k < n; k = k + 1) {
+            GuiDevTools.DumpTreeRec(node.ChildAt(k), depth + 1, maxDepth, lines);
+        }
+    }
+
+    private static Control PickDeepest(Control node, int x, int y, Control ignore) {
+        if (node == null || node == ignore || !node.visible) { return null; }
+        bool inside = x >= node.bx && x < node.bx + node.bw && y >= node.by && y < node.by + node.bh;
+        Control best = inside ? node : null;
+        int n = node.ChildCount();
+        for (int i = n - 1; i >= 0; i = i - 1) {
+            Control child = node.ChildAt(i);
+            Control hit = GuiDevTools.PickDeepest(child, x, y, ignore);
+            if (hit != null) { return hit; }
+        }
+        return best;
+    }
+
+    private static string BuildPath(Control c) {
+        List<string> parts = new List<string>();
+        Control cur = c;
+        int guard = 0;
+        while (cur != null && guard < 32) {
+            string seg = cur.Kind();
+            if (cur.name != null && cur.name != "") { seg = seg + "#" + cur.name; }
+            parts.Add(seg);
+            cur = cur.parent;
+            guard = guard + 1;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = parts.Count - 1; i >= 0; i = i - 1) {
+            if (i < parts.Count - 1) { sb.Append(" > "); }
+            sb.Append(parts[i]);
+        }
+        return sb.ToString();
+    }
+
+    private static void EnsureDrawer(GuiDevToolsSession s, App app) {
+        if (s.drawer != null) { return; }
+        Drawer d = new Drawer("DevTools Inspector");
+        d.Placement("right");
+        d.Width(360);
+        d.Mask(false);
+
+        ScrollColumn body = new ScrollColumn();
+        body.Grow();
+        body.SetProp("style", "gap: var(--gap-medium); min-height: 0;");
+
+        Row actions = new Row();
+        actions.SetProp("style", "gap: var(--gap-small); align-items: center;");
+        Button pickBtn = new Button("检查指针控件");
+        pickBtn.AddClass("small");
+        Button refreshBtn = new Button("刷新");
+        refreshBtn.AddClass("small");
+        GuiDevToolsActionRelay pickR = new GuiDevToolsActionRelay();
+        pickR.host = app;
+        pickR.pickUnderCursor = true;
+        s.pickRelay = pickR;
+        pickBtn.Click += pickR.Invoke;
+
+        GuiDevToolsActionRelay refreshR = new GuiDevToolsActionRelay();
+        refreshR.host = app;
+        refreshR.pickUnderCursor = false;
+        s.refreshRelay = refreshR;
+        refreshBtn.Click += refreshR.Invoke;
+        actions.Add(pickBtn);
+        actions.Add(refreshBtn);
+        body.Add(actions);
+
+        Label statsLbl = new Label("Frames: 0");
+        statsLbl.AddClass("text-secondary");
+        Label summaryLbl = new Label("(未选中控件)");
+        Label rulesLbl = new Label("");
+        rulesLbl.AddClass("text-secondary");
+        Label treeLbl = new Label("");
+        treeLbl.AddClass("text-tertiary");
+
+        body.Add(statsLbl);
+        body.Add(summaryLbl);
+        body.Add(rulesLbl);
+        body.Add(treeLbl);
+        d.Content(body);
+
+        s.drawer = d;
+        s.statsLabel = statsLbl;
+        s.summaryLabel = summaryLbl;
+        s.rulesLabel = rulesLbl;
+        s.treeLabel = treeLbl;
+    }
+
+    private static void RefreshSession(GuiDevToolsSession s, App app) {
+        if (s == null || app == null) { return; }
+        Control target = s.selected;
+        if (target == null) { target = app.rootControl; }
+        GuiDevToolsReport r = GuiDevTools.InspectControl(app, target);
+        if (s.statsLabel != null) {
+            s.statsLabel.Text = "Frames: " + Convert.ToString(r.FrameCount)
+                + " | Partial: " + Convert.ToString(r.PartialFrames)
+                + " | Slow: " + Convert.ToString(r.SlowFrames)
+                + " | Last: " + Convert.ToString(r.LastRenderUs + r.LastPresentUs) + "us";
+        }
+        if (s.summaryLabel != null) {
+            s.summaryLabel.Text = r.Kind
+                + (r.Name != "" ? ("#" + r.Name) : "")
+                + (r.ClassName != "" ? ("." + r.ClassName) : "")
+                + "  [" + Convert.ToString(r.X) + "," + Convert.ToString(r.Y)
+                + " " + Convert.ToString(r.Width) + "x" + Convert.ToString(r.Height) + "]"
+                + "\n" + r.Path
+                + "\npad(" + Convert.ToString(r.PadT) + "," + Convert.ToString(r.PadR)
+                + "," + Convert.ToString(r.PadB) + "," + Convert.ToString(r.PadL)
+                + ") border=" + Convert.ToString(r.BorderW)
+                + " radius=" + Convert.ToString(r.Radius);
+        }
+        if (s.rulesLabel != null) {
+            StringBuilder rb = new StringBuilder();
+            rb.Append("Matched CSS (");
+            rb.Append(Convert.ToString(r.MatchedRules.Count));
+            rb.Append("):");
+            int lim = r.MatchedRules.Count < 14 ? r.MatchedRules.Count : 14;
+            for (int i = 0; i < lim; i = i + 1) {
+                rb.Append("\n  ");
+                rb.Append(r.MatchedRules[i]);
+            }
+            s.rulesLabel.Text = rb.ToString();
+        }
+        if (s.treeLabel != null) {
+            List<string> lines = GuiDevTools.DumpTree(app.rootControl, 8);
+            StringBuilder tb = new StringBuilder();
+            tb.Append("Control Tree (");
+            tb.Append(Convert.ToString(lines.Count));
+            tb.Append("):");
+            int tlim = lines.Count < 20 ? lines.Count : 20;
+            for (int i = 0; i < tlim; i = i + 1) {
+                tb.Append("\n");
+                tb.Append(lines[i]);
+            }
+            s.treeLabel.Text = tb.ToString();
+        }
+    }
+}
