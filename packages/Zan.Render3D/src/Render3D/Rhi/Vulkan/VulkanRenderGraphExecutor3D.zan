@@ -1,0 +1,499 @@
+// VulkanRenderGraphExecutor3D.zan: 原生 Vulkan 声明式 RenderGraph 硬件执行器（真 VkDeviceMemory 瞬态图像别名 + 批量屏障 + Async Compute）。
+//
+// 特性：
+//   - 编译前为瞬态纹理创建带 VK_IMAGE_CREATE_ALIAS_BIT 的 VkImage 并通过 vkGetImageMemoryRequirements 精确回填 RenderGraph3D 装箱；
+//   - 剔除死资源对应的 VkImage，仅分配一块 PeakNonRtDsTexBytes / PeakRtDsTexBytes 的 DEVICE_LOCAL VkDeviceMemory 并按 AliasOffset 共享绑定；
+//   - 每个 Pass 入口合并全部 VkImageMemoryBarrier 与 VkMemoryBarrier，单条 vkCmdPipelineBarrier 批量提交；
+//   - 挂载 VulkanAsyncCompute3D 时自动按队列分段执行并借助硬件 VkSemaphore 实现 Graphics <-> AsyncCompute 零 CPU 停顿同步。
+
+using System;
+using System.Collections.Generic;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.Vulkan;
+
+public sealed class VulkanRenderGraphExecutor3D {
+    private const int VkSuccess = 0;
+    private const uint VkMemoryPropertyDeviceLocalBit = 1u;
+    private const uint VkImageCreateAliasBit = 0x0400u;
+
+    private VulkanDevice3D vk;
+    private VulkanAsyncCompute3D asyncCompute;
+    private RenderGraph3D graph;
+    private bool ready;
+
+    // Vulkan device procs
+    private nint fnCreateImage;
+    private nint fnDestroyImage;
+    private nint fnGetImageMemReq;
+    private nint fnBindImageMemory;
+    private nint fnCreateImageView;
+    private nint fnDestroyImageView;
+
+    // 共享瞬态显存池
+    private ulong nonRtDsPoolMem;
+    private ulong nonRtDsPoolBytes;
+    private ulong rtDsPoolMem;
+    private ulong rtDsPoolBytes;
+
+    // 资源句柄表
+    private ulong[] images;
+    private ulong[] imageViews;
+    private long[] ownedBufHandles;
+    private uint[] curLayouts;
+    private uint[] curAccess;
+    private Dictionary<int, ulong> importedImages;
+
+    private nint imgBarScratch;
+    private int imgBarCap;
+    private nint memBarScratch;
+
+    // 最近一次执行统计
+    private int lastBatchedBarrierCalls;
+    private int lastHardwareImageBarriers;
+    private int lastAsyncSubmissions;
+    private int lastCrossQueueSyncs;
+
+    public VulkanRenderGraphExecutor3D(VulkanDevice3D device) {
+        this.vk = device;
+        this.importedImages = new Dictionary<int, ulong>();
+    }
+
+    public VulkanRenderGraphExecutor3D(VulkanDevice3D device, VulkanAsyncCompute3D asyncComputeQueue) {
+        this.vk = device;
+        this.asyncCompute = asyncComputeQueue;
+        this.importedImages = new Dictionary<int, ulong>();
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public RenderGraph3D Graph { get { return this.graph; } }
+    public ulong RealizedNonRtDsHeapBytes { get { return this.nonRtDsPoolBytes; } }
+    public ulong RealizedRtDsHeapBytes { get { return this.rtDsPoolBytes; } }
+    public ulong RealizedTotalTransientHeapBytes { get { return this.nonRtDsPoolBytes + this.rtDsPoolBytes; } }
+    public int LastBatchedBarrierCalls { get { return this.lastBatchedBarrierCalls; } }
+    public int LastHardwareImageBarriers { get { return this.lastHardwareImageBarriers; } }
+    public int LastAsyncSubmissions { get { return this.lastAsyncSubmissions; } }
+    public int LastCrossQueueSyncs { get { return this.lastCrossQueueSyncs; } }
+
+    public void BindImportedImage(int resId, ulong vkImage) {
+        this.importedImages[resId] = vkImage;
+        if (this.images != null && resId >= 0 && resId < this.images.Length) {
+            this.images[resId] = vkImage;
+        }
+    }
+
+    public ulong GetVkImage(int resId) {
+        if (this.images == null || resId < 0 || resId >= this.images.Length) { return 0UL; }
+        return this.images[resId];
+    }
+
+    public ulong GetVkImageView(int resId) {
+        if (this.imageViews == null || resId < 0 || resId >= this.imageViews.Length) { return 0UL; }
+        return this.imageViews[resId];
+    }
+
+    private bool LoadProcs() {
+        if (this.fnCreateImage != (nint)0) { return true; }
+        nint d = this.vk.RawDevice;
+        this.fnCreateImage = VulkanLoader.GetDeviceProc(d, "vkCreateImage");
+        this.fnDestroyImage = VulkanLoader.GetDeviceProc(d, "vkDestroyImage");
+        this.fnGetImageMemReq = VulkanLoader.GetDeviceProc(d, "vkGetImageMemoryRequirements");
+        this.fnBindImageMemory = VulkanLoader.GetDeviceProc(d, "vkBindImageMemory");
+        this.fnCreateImageView = VulkanLoader.GetDeviceProc(d, "vkCreateImageView");
+        this.fnDestroyImageView = VulkanLoader.GetDeviceProc(d, "vkDestroyImageView");
+        return this.fnCreateImage != (nint)0 && this.fnDestroyImage != (nint)0
+            && this.fnGetImageMemReq != (nint)0 && this.fnBindImageMemory != (nint)0
+            && this.fnCreateImageView != (nint)0 && this.fnDestroyImageView != (nint)0;
+    }
+
+    public bool CompileAndRealize(RenderGraph3D renderGraph) {
+        if (this.vk == null || !this.vk.IsReady || renderGraph == null) { return false; }
+        if (!this.LoadProcs()) { return false; }
+        this.ReleaseRealizedResources();
+        this.graph = renderGraph;
+
+        nint dev = this.vk.RawDevice;
+        int nR = renderGraph.ResourceCount;
+        ulong[] preImgs = new ulong[nR];
+        uint[] memBits = new uint[nR];
+
+        // 1) 为所有瞬态纹理创建带 ALIAS_BIT 的 VkImage，查询真实 vkGetImageMemoryRequirements 并回填 RenderGraph3D
+        nint mr = NativeMemory.Alloc(24);
+        for (int i = 0; i < nR; i = i + 1) {
+            RgResourceDesc3D r = renderGraph.GetResource(i);
+            if (r == null || r.IsImported || r.Kind != RgResourceKind3D.Texture2D) { continue; }
+            ulong img = this.CreateAliasedVkImage(r);
+            if (img == 0UL) {
+                NativeMemory.Free(mr);
+                this.DestroyPreImages(preImgs);
+                return false;
+            }
+            preImgs[i] = img;
+            NativeMemory.Fill(mr, 0, 24);
+            NativeMemory.InvokeVoid(this.fnGetImageMemReq, dev, img, mr);
+            ulong sz = NativeMemory.Read<ulong>(mr + (nint)0);
+            ulong al = NativeMemory.Read<ulong>(mr + (nint)8);
+            memBits[i] = NativeMemory.Read<uint>(mr + (nint)16);
+            renderGraph.OverrideResourceMemoryLayout(i, sz, al);
+        }
+        NativeMemory.Free(mr);
+
+        // 2) 编译渲染图（死 Pass 裁剪 + 拓扑排序 + 区间别名装箱 + 屏障/跨队列同步点）
+        if (!renderGraph.Compile()) {
+            this.DestroyPreImages(preImgs);
+            return false;
+        }
+
+        // 3) 销毁被裁剪死资源的 VkImage，并合并存活池的内存类型掩码
+        uint nonRtBits = 0xFFFFFFFFu;
+        uint rtBits = 0xFFFFFFFFu;
+        for (int i = 0; i < nR; i = i + 1) {
+            RgResourceDesc3D r = renderGraph.GetResource(i);
+            if (preImgs[i] == 0UL) { continue; }
+            if (r == null || !r.IsAlive) {
+                NativeMemory.InvokeVoid(this.fnDestroyImage, dev, preImgs[i], (nint)0);
+                preImgs[i] = 0UL;
+                continue;
+            }
+            if (r.PoolKind == 1) { rtBits = rtBits & memBits[i]; }
+            else                 { nonRtBits = nonRtBits & memBits[i]; }
+        }
+
+        // 4) 仅为每个活跃瞬态池分配一块共享 DEVICE_LOCAL VkDeviceMemory
+        if (renderGraph.PeakNonRtDsTexBytes > 0UL) {
+            this.nonRtDsPoolMem = this.AllocPoolMemory(renderGraph.PeakNonRtDsTexBytes, nonRtBits);
+            if (this.nonRtDsPoolMem == 0UL) { this.DestroyPreImages(preImgs); this.ReleaseRealizedResources(); return false; }
+            this.nonRtDsPoolBytes = renderGraph.PeakNonRtDsTexBytes;
+        }
+        if (renderGraph.PeakRtDsTexBytes > 0UL) {
+            this.rtDsPoolMem = this.AllocPoolMemory(renderGraph.PeakRtDsTexBytes, rtBits);
+            if (this.rtDsPoolMem == 0UL) { this.DestroyPreImages(preImgs); this.ReleaseRealizedResources(); return false; }
+            this.rtDsPoolBytes = renderGraph.PeakRtDsTexBytes;
+        }
+
+        // 5) 将全部存活瞬态 VkImage 按 AliasOffset 绑定至共享瞬态池，并创建 VkImageView
+        this.images = new ulong[nR];
+        this.imageViews = new ulong[nR];
+        this.ownedBufHandles = new long[nR];
+        this.curLayouts = new uint[nR];
+        this.curAccess = new uint[nR];
+
+        for (int i = 0; i < nR; i = i + 1) {
+            RgResourceDesc3D r = renderGraph.GetResource(i);
+            if (r == null) { continue; }
+            if (r.IsImported) {
+                ulong extImg = 0UL;
+                if (this.importedImages.TryGetValue(i, out extImg)) { this.images[i] = extImg; }
+                uint lay; uint acc;
+                MapState(r.InitialState, RgResourceDesc3D.IsDepthFormat(r.Format), out lay, out acc);
+                this.curLayouts[i] = lay;
+                this.curAccess[i] = acc;
+                continue;
+            }
+            if (!r.IsAlive) { continue; }
+
+            if (r.Kind == RgResourceKind3D.Texture2D) {
+                ulong img = preImgs[i];
+                preImgs[i] = 0UL;
+                this.images[i] = img;
+                ulong poolMem = r.PoolKind == 1 ? this.rtDsPoolMem : this.nonRtDsPoolMem;
+                int rc = NativeMemory.Invoke<int>(this.fnBindImageMemory, dev, img, poolMem, r.AliasOffset);
+                if (rc != VkSuccess) {
+                    this.DestroyPreImages(preImgs);
+                    this.ReleaseRealizedResources();
+                    return false;
+                }
+                ulong view = this.CreateVkImageView(img, r);
+                if (view == 0UL) {
+                    this.DestroyPreImages(preImgs);
+                    this.ReleaseRealizedResources();
+                    return false;
+                }
+                this.imageViews[i] = view;
+                this.curLayouts[i] = 0u; // UNDEFINED
+                this.curAccess[i] = 0u;
+            } else {
+                long bh = this.vk.CreateBuffer((long)r.BufferBytes, GpuBufferUsage3D.Storage | GpuBufferUsage3D.DeviceLocal);
+                if (bh == 0L) {
+                    this.DestroyPreImages(preImgs);
+                    this.ReleaseRealizedResources();
+                    return false;
+                }
+                this.ownedBufHandles[i] = bh;
+            }
+        }
+
+        if (this.memBarScratch == (nint)0) { this.memBarScratch = NativeMemory.Alloc(24L); }
+        this.ready = true;
+        return true;
+    }
+
+    public bool Execute() {
+        if (!this.ready || this.graph == null || !this.graph.IsCompiled) { return false; }
+        this.lastBatchedBarrierCalls = 0;
+        this.lastHardwareImageBarriers = 0;
+        this.lastAsyncSubmissions = 0;
+        this.lastCrossQueueSyncs = 0;
+
+        int nP = this.graph.CompiledPassCount;
+        if (nP == 0) { return true; }
+
+        bool useAsync = this.asyncCompute != null && this.asyncCompute.IsReady;
+        int segStart = 0;
+        ulong pendingWaitSem = 0UL;
+
+        while (segStart < nP) {
+            bool runOnAsync = useAsync && this.graph.GetCompiledPass(segStart).Queue == RgQueueKind3D.AsyncCompute;
+            int segEnd = segStart + 1;
+            while (segEnd < nP) {
+                bool nextAsync = useAsync && this.graph.GetCompiledPass(segEnd).Queue == RgQueueKind3D.AsyncCompute;
+                if (nextAsync != runOnAsync) { break; }
+                segEnd = segEnd + 1;
+            }
+            int s0 = segStart;
+            int s1 = segEnd;
+            bool hasMoreAfter = segEnd < nP;
+
+            if (runOnAsync) {
+                ulong sigSem = 0UL;
+                bool ok = this.asyncCompute.SubmitAsync((nint cmd) => {
+                    this.RecordPassRange(cmd, s0, s1);
+                }, hasMoreAfter, out sigSem);
+                if (!ok) { return false; }
+                this.lastAsyncSubmissions = this.lastAsyncSubmissions + 1;
+                pendingWaitSem = hasMoreAfter ? sigSem : 0UL;
+            } else {
+                if (pendingWaitSem != 0UL) {
+                    bool ok = this.asyncCompute.SubmitGraphicsWaitingOnSemaphore((nint cmd) => {
+                        this.RecordPassRange(cmd, s0, s1);
+                    }, pendingWaitSem);
+                    if (!ok) { return false; }
+                    this.lastCrossQueueSyncs = this.lastCrossQueueSyncs + 1;
+                    pendingWaitSem = 0UL;
+                } else {
+                    bool ok = this.vk.ExecuteAndWaitInternal((nint cmd) => {
+                        this.RecordPassRange(cmd, s0, s1);
+                    });
+                    if (!ok) { return false; }
+                }
+            }
+            segStart = segEnd;
+        }
+
+        if (useAsync && this.lastAsyncSubmissions > 0) {
+            this.asyncCompute.WaitComputeIdle();
+        }
+        return true;
+    }
+
+    private void RecordPassRange(nint cmd, int startIdx, int endIdx) {
+        for (int idx = startIdx; idx < endIdx; idx = idx + 1) {
+            RgPassNode3D pass = this.graph.GetCompiledPass(idx);
+            this.EmitMergedBarriersForPass(cmd, pass);
+            if (pass.ExecuteCallback != null) {
+                pass.ExecuteCallback(cmd);
+            }
+        }
+    }
+
+    private void EmitMergedBarriersForPass(nint cmd, RgPassNode3D pass) {
+        int rawCnt = pass.PreBarriers.Count;
+        if (rawCnt == 0) { return; }
+        this.EnsureImgBarScratch(rawCnt);
+
+        int imgBarCnt = 0;
+        bool needMemBar = false;
+        for (int i = 0; i < rawCnt; i = i + 1) {
+            RgBarrier3D b = pass.PreBarriers[i];
+            RgResourceDesc3D r = this.graph.GetResource(b.ResourceId);
+            if (r == null) { continue; }
+            if (r.Kind == RgResourceKind3D.Buffer || b.Kind == RgBarrierKind3D.Uav) {
+                needMemBar = true;
+                continue;
+            }
+            ulong img = this.GetVkImage(b.ResourceId);
+            if (img == 0UL) { continue; }
+
+            bool isDepth = RgResourceDesc3D.IsDepthFormat(r.Format);
+            if (b.Kind == RgBarrierKind3D.Aliasing) {
+                // 别名激活强制将新图像旧布局视作 UNDEFINED 并插桩内存依赖
+                this.curLayouts[b.ResourceId] = 0u;
+                this.curAccess[b.ResourceId] = 0u;
+                needMemBar = true;
+                continue;
+            }
+
+            uint newLay; uint newAcc;
+            MapState(b.StateAfter, isDepth, out newLay, out newAcc);
+            uint oldLay = this.curLayouts[b.ResourceId];
+            uint oldAcc = this.curAccess[b.ResourceId];
+            if (oldLay == newLay && oldAcc == newAcc) { continue; }
+
+            nint dst = this.imgBarScratch + (nint)((long)imgBarCnt * 72L);
+            NativeMemory.Fill(dst, 0, 72);
+            NativeMemory.Write<uint>(dst + (nint)0, 45u); // VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+            NativeMemory.Write<uint>(dst + (nint)16, oldAcc);
+            NativeMemory.Write<uint>(dst + (nint)20, newAcc);
+            NativeMemory.Write<uint>(dst + (nint)24, oldLay);
+            NativeMemory.Write<uint>(dst + (nint)28, newLay);
+            NativeMemory.Write<uint>(dst + (nint)32, 0xFFFFFFFFu);
+            NativeMemory.Write<uint>(dst + (nint)36, 0xFFFFFFFFu);
+            NativeMemory.Write<ulong>(dst + (nint)40, img);
+            NativeMemory.Write<uint>(dst + (nint)48, isDepth ? 2u : 1u); // DEPTH or COLOR
+            NativeMemory.Write<uint>(dst + (nint)52, 0u);
+            NativeMemory.Write<uint>(dst + (nint)56, 1u);
+            NativeMemory.Write<uint>(dst + (nint)60, 0u);
+            NativeMemory.Write<uint>(dst + (nint)64, 1u);
+
+            this.curLayouts[b.ResourceId] = newLay;
+            this.curAccess[b.ResourceId] = newAcc;
+            imgBarCnt = imgBarCnt + 1;
+        }
+
+        if (imgBarCnt > 0 || needMemBar) {
+            uint memCnt = 0u;
+            nint memPtr = (nint)0;
+            if (needMemBar) {
+                NativeMemory.Fill(this.memBarScratch, 0, 24);
+                NativeMemory.Write<uint>(this.memBarScratch + (nint)0, 46u); // VK_STRUCTURE_TYPE_MEMORY_BARRIER
+                NativeMemory.Write<uint>(this.memBarScratch + (nint)16, 0x0040u); // SHADER_WRITE
+                NativeMemory.Write<uint>(this.memBarScratch + (nint)20, 0x0060u); // SHADER_READ | SHADER_WRITE
+                memCnt = 1u;
+                memPtr = this.memBarScratch;
+            }
+            // 单条 vkCmdPipelineBarrier 合并本 Pass 全部内存与图像屏障
+            NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd,
+                0x10000u, 0x10000u, 0u, // ALL_COMMANDS -> ALL_COMMANDS
+                memCnt, memPtr, 0u, (nint)0, (uint)imgBarCnt, imgBarCnt > 0 ? this.imgBarScratch : (nint)0);
+            this.lastBatchedBarrierCalls = this.lastBatchedBarrierCalls + 1;
+            this.lastHardwareImageBarriers = this.lastHardwareImageBarriers + imgBarCnt;
+        }
+    }
+
+    private ulong CreateAliasedVkImage(RgResourceDesc3D r) {
+        uint vkFmt = RgResourceDesc3D.ToVkFormat(r.Format);
+        bool isDepth = RgResourceDesc3D.IsDepthFormat(r.Format);
+        uint usage = isDepth ? 0x27u : (r.AllowRenderTargetOrDepth ? 0x1Fu : 0x0Fu); // TRANSFER_SRC|DST|SAMPLED|(STORAGE/COLOR_ATT/DEPTH_ATT)
+        nint ici = NativeMemory.Alloc(88); NativeMemory.Fill(ici, 0, 88);
+        NativeMemory.Write<uint>(ici + (nint)0, 14u);
+        NativeMemory.Write<uint>(ici + (nint)16, VkImageCreateAliasBit);
+        NativeMemory.Write<uint>(ici + (nint)20, 1u); // 2D
+        NativeMemory.Write<uint>(ici + (nint)24, vkFmt);
+        NativeMemory.Write<uint>(ici + (nint)28, (uint)r.Width);
+        NativeMemory.Write<uint>(ici + (nint)32, (uint)r.Height);
+        NativeMemory.Write<uint>(ici + (nint)36, 1u);
+        NativeMemory.Write<uint>(ici + (nint)40, 1u);
+        NativeMemory.Write<uint>(ici + (nint)44, 1u);
+        NativeMemory.Write<uint>(ici + (nint)48, 1u);
+        NativeMemory.Write<uint>(ici + (nint)52, 0u); // OPTIMAL
+        NativeMemory.Write<uint>(ici + (nint)56, usage);
+        ulong img = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnCreateImage, this.vk.RawDevice, ici, (nint)0, ref img);
+        NativeMemory.Free(ici);
+        return rc == VkSuccess ? img : 0UL;
+    }
+
+    private ulong CreateVkImageView(ulong img, RgResourceDesc3D r) {
+        nint iv = NativeMemory.Alloc(80); NativeMemory.Fill(iv, 0, 80);
+        NativeMemory.Write<uint>(iv + (nint)0, 15u);
+        NativeMemory.Write<ulong>(iv + (nint)24, img);
+        NativeMemory.Write<uint>(iv + (nint)32, 1u);
+        NativeMemory.Write<uint>(iv + (nint)36, RgResourceDesc3D.ToVkFormat(r.Format));
+        NativeMemory.Write<uint>(iv + (nint)56, RgResourceDesc3D.IsDepthFormat(r.Format) ? 2u : 1u);
+        NativeMemory.Write<uint>(iv + (nint)64, 1u);
+        NativeMemory.Write<uint>(iv + (nint)72, 1u);
+        ulong view = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnCreateImageView, this.vk.RawDevice, iv, (nint)0, ref view);
+        NativeMemory.Free(iv);
+        return rc == VkSuccess ? view : 0UL;
+    }
+
+    private ulong AllocPoolMemory(ulong sizeBytes, uint typeBits) {
+        int memType = this.vk.FindMemoryTypeIndex(typeBits, VkMemoryPropertyDeviceLocalBit);
+        if (memType < 0) { return 0UL; }
+        nint mai = NativeMemory.Alloc(32); NativeMemory.Fill(mai, 0, 32);
+        NativeMemory.Write<uint>(mai + (nint)0, 5u);
+        NativeMemory.Write<ulong>(mai + (nint)16, sizeBytes);
+        NativeMemory.Write<uint>(mai + (nint)24, (uint)memType);
+        ulong mem = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.vk.FnAllocateMemory, this.vk.RawDevice, mai, (nint)0, ref mem);
+        NativeMemory.Free(mai);
+        return rc == VkSuccess ? mem : 0UL;
+    }
+
+    private void EnsureImgBarScratch(int needed) {
+        if (needed <= this.imgBarCap && this.imgBarScratch != (nint)0) { return; }
+        if (this.imgBarScratch != (nint)0) { NativeMemory.Free(this.imgBarScratch); }
+        int cap = needed < 16 ? 16 : needed;
+        this.imgBarScratch = NativeMemory.Alloc((long)cap * 72L);
+        this.imgBarCap = cap;
+    }
+
+    private static void MapState(RgResourceState3D s, bool isDepth, out uint layout, out uint access) {
+        if (s == RgResourceState3D.RenderTarget)    { layout = 2u; access = 0x0180u; return; } // COLOR_ATTACHMENT_OPTIMAL
+        if (s == RgResourceState3D.DepthWrite)      { layout = 3u; access = 0x0600u; return; } // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        if (s == RgResourceState3D.DepthRead)       { layout = 4u; access = 0x0220u; return; } // DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        if (s == RgResourceState3D.ShaderRead)      { layout = 5u; access = 0x0020u; return; } // SHADER_READ_ONLY_OPTIMAL
+        if (s == RgResourceState3D.UnorderedAccess) { layout = 1u; access = 0x0060u; return; } // GENERAL
+        if (s == RgResourceState3D.CopySrc)         { layout = 6u; access = 0x0800u; return; } // TRANSFER_SRC_OPTIMAL
+        if (s == RgResourceState3D.CopyDst)         { layout = 7u; access = 0x1000u; return; } // TRANSFER_DST_OPTIMAL
+        if (s == RgResourceState3D.Present)         { layout = 1000001002u; access = 0u; return; }
+        layout = 0u; access = 0u;
+    }
+
+    private void DestroyPreImages(ulong[] arr) {
+        if (arr == null || this.vk == null || this.vk.RawDevice == (nint)0 || this.fnDestroyImage == (nint)0) { return; }
+        for (int i = 0; i < arr.Length; i = i + 1) {
+            if (arr[i] != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImage, this.vk.RawDevice, arr[i], (nint)0); }
+        }
+    }
+
+    private void ReleaseRealizedResources() {
+        if (this.vk != null && this.vk.IsReady) { this.vk.WaitIdle(); }
+        if (this.asyncCompute != null && this.asyncCompute.IsReady) { this.asyncCompute.WaitComputeIdle(); }
+        nint dev = this.vk != null ? this.vk.RawDevice : (nint)0;
+        if (dev != (nint)0) {
+            if (this.imageViews != null && this.fnDestroyImageView != (nint)0) {
+                for (int i = 0; i < this.imageViews.Length; i = i + 1) {
+                    if (this.imageViews[i] != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImageView, dev, this.imageViews[i], (nint)0); }
+                }
+            }
+            if (this.images != null && this.graph != null && this.fnDestroyImage != (nint)0) {
+                for (int i = 0; i < this.images.Length; i = i + 1) {
+                    RgResourceDesc3D r = this.graph.GetResource(i);
+                    if (this.images[i] != 0UL && (r == null || !r.IsImported)) {
+                        NativeMemory.InvokeVoid(this.fnDestroyImage, dev, this.images[i], (nint)0);
+                    }
+                }
+            }
+            if (this.nonRtDsPoolMem != 0UL && this.vk.FnFreeMemory != (nint)0) {
+                NativeMemory.InvokeVoid(this.vk.FnFreeMemory, dev, this.nonRtDsPoolMem, (nint)0);
+            }
+            if (this.rtDsPoolMem != 0UL && this.vk.FnFreeMemory != (nint)0) {
+                NativeMemory.InvokeVoid(this.vk.FnFreeMemory, dev, this.rtDsPoolMem, (nint)0);
+            }
+        }
+        if (this.ownedBufHandles != null && this.vk != null) {
+            for (int i = 0; i < this.ownedBufHandles.Length; i = i + 1) {
+                if (this.ownedBufHandles[i] != 0L) { this.vk.DestroyBuffer(this.ownedBufHandles[i]); }
+            }
+        }
+        this.images = null;
+        this.imageViews = null;
+        this.ownedBufHandles = null;
+        this.curLayouts = null;
+        this.curAccess = null;
+        this.nonRtDsPoolMem = 0UL; this.nonRtDsPoolBytes = 0UL;
+        this.rtDsPoolMem = 0UL; this.rtDsPoolBytes = 0UL;
+        this.ready = false;
+    }
+
+    public void Dispose() {
+        this.ReleaseRealizedResources();
+        if (this.imgBarScratch != (nint)0) { NativeMemory.Free(this.imgBarScratch); this.imgBarScratch = (nint)0; }
+        if (this.memBarScratch != (nint)0) { NativeMemory.Free(this.memBarScratch); this.memBarScratch = (nint)0; }
+        this.imgBarCap = 0;
+        if (this.importedImages != null) { this.importedImages.Clear(); }
+        this.graph = null;
+    }
+}

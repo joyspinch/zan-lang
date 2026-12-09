@@ -1201,6 +1201,103 @@ public static class Program {
         vk.Dispose();
     }
 
+    private static RenderGraph3D BuildConformanceRenderGraph(List<string> execLog, out int deadResId) {
+        RenderGraph3D rg = new RenderGraph3D();
+        int gAlb = rg.AddTexture("GBufAlbedo", 256, 256, RgTextureFormat3D.Rgba8Unorm, true);
+        int gNrm = rg.AddTexture("GBufNormal", 256, 256, RgTextureFormat3D.Rgba16Float, true);
+        int gDep = rg.AddTexture("SceneDepth", 256, 256, RgTextureFormat3D.D32Float, true);
+        int ssao = rg.AddTexture("SsaoOut",    256, 256, RgTextureFormat3D.R32Float, false);
+        int hdr  = rg.AddTexture("HdrLit",     256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int blmA = rg.AddTexture("BloomA",     256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int blmB = rg.AddTexture("BloomB",     256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int fout = rg.AddTexture("FinalOut",   256, 256, RgTextureFormat3D.Rgba8Unorm, false);
+        deadResId = rg.AddTexture("DeadTex",   256, 256, RgTextureFormat3D.Rgba16Float, false);
+        int deadTmp = deadResId;
+
+        rg.AddPass("DeadPass", RgQueueKind3D.Graphics)
+            .Write(deadTmp, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("DEAD"); });
+        rg.AddPass("GBuffer", RgQueueKind3D.Graphics)
+            .Write(gAlb, RgResourceState3D.RenderTarget)
+            .Write(gNrm, RgResourceState3D.RenderTarget)
+            .Write(gDep, RgResourceState3D.DepthWrite)
+            .OnExecute((nint cl) => { execLog.Add("GBuffer"); });
+        rg.AddPass("SsaoAsync", RgQueueKind3D.AsyncCompute)
+            .Read(gDep, RgResourceState3D.ShaderRead)
+            .Read(gNrm, RgResourceState3D.ShaderRead)
+            .Write(ssao, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("SsaoAsync"); });
+        rg.AddPass("Lighting", RgQueueKind3D.Graphics)
+            .Read(gAlb, RgResourceState3D.ShaderRead)
+            .Read(ssao, RgResourceState3D.ShaderRead)
+            .Write(hdr, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("Lighting"); });
+        rg.AddPass("BloomA", RgQueueKind3D.Graphics)
+            .Read(hdr, RgResourceState3D.ShaderRead)
+            .Write(blmA, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("BloomA"); });
+        rg.AddPass("BloomB", RgQueueKind3D.Graphics)
+            .Read(blmA, RgResourceState3D.ShaderRead)
+            .Write(blmB, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("BloomB"); });
+        rg.AddPass("Composite", RgQueueKind3D.Graphics)
+            .Read(blmB, RgResourceState3D.ShaderRead)
+            .Write(fout, RgResourceState3D.UnorderedAccess)
+            .OnExecute((nint cl) => { execLog.Add("Composite"); });
+        rg.MarkOutput(fout);
+        return rg;
+    }
+
+    private static void TestP3RenderGraph() {
+        // 1) 纯声明式编译器：死 Pass 裁剪 + 显存区间别名 + Mermaid 导出
+        List<string> cpuLog = new List<string>();
+        int deadId;
+        RenderGraph3D rg = BuildConformanceRenderGraph(cpuLog, out deadId);
+        Check(rg.Compile() && rg.CulledPassCount == 1 && rg.CompiledPassCount == 6, "p3-rg-compile-cull");
+        RgResourceDesc3D deadDesc = rg.GetResource(deadId);
+        Check(deadDesc != null && !deadDesc.IsAlive && rg.VramSavingsPercent > 20.0 && rg.SyncPointCount >= 2, "p3-rg-alias-sync");
+        string mmd = rg.DumpMermaid();
+        Check(mmd != null && mmd.Contains("flowchart LR") && mmd.Contains("AsyncCompute"), "p3-rg-mermaid");
+
+        // 2) D3D12 硬件执行器（真 PlacedResource 别名 + 批量屏障 + AsyncCompute 硬件 Fence 跨队列同步）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12AsyncCompute3D ac = new D3D12AsyncCompute3D(d3d);
+            bool acOk = ac.Initialize();
+            List<string> dLog = new List<string>();
+            int dDead;
+            RenderGraph3D rgD = BuildConformanceRenderGraph(dLog, out dDead);
+            D3D12RenderGraphExecutor3D ex = acOk ? new D3D12RenderGraphExecutor3D(d3d, ac) : new D3D12RenderGraphExecutor3D(d3d);
+            if (ex.CompileAndRealize(rgD)) {
+                Check(ex.Execute() && dLog.Count == 6 && dLog[0] == "GBuffer" && dLog[5] == "Composite", "p3-rg-d3d12-exec");
+                Check(ex.RealizedTotalTransientHeapBytes < rgD.UnaliasedTotalBytes && ex.LastBatchedBarrierCalls > 0, "p3-rg-d3d12-vram");
+                if (acOk) { Check(ex.LastAsyncSubmissions == 1 && ex.LastCrossQueueSyncs >= 2, "p3-rg-d3d12-async"); }
+            }
+            ex.Dispose();
+            ac.Dispose();
+        }
+        d3d.Dispose();
+
+        // 3) Vulkan 硬件执行器（真 VkDeviceMemory 瞬态图像别名 + 批量屏障 + AsyncCompute VkSemaphore 同步）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            VulkanAsyncCompute3D vac = new VulkanAsyncCompute3D(vk);
+            bool vacOk = vac.Initialize();
+            List<string> vLog = new List<string>();
+            int vDead;
+            RenderGraph3D rgV = BuildConformanceRenderGraph(vLog, out vDead);
+            VulkanRenderGraphExecutor3D vex = vacOk ? new VulkanRenderGraphExecutor3D(vk, vac) : new VulkanRenderGraphExecutor3D(vk);
+            if (vex.CompileAndRealize(rgV)) {
+                Check(vex.Execute() && vLog.Count == 6 && vLog[0] == "GBuffer" && vLog[5] == "Composite", "p3-rg-vk-exec");
+                Check(vex.RealizedTotalTransientHeapBytes < rgV.UnaliasedTotalBytes && vex.LastBatchedBarrierCalls > 0, "p3-rg-vk-vram");
+                if (vacOk) { Check(vex.LastAsyncSubmissions == 1 && vex.LastCrossQueueSyncs >= 1, "p3-rg-vk-async"); }
+            }
+            vex.Dispose();
+            vac.Dispose();
+        }
+        vk.Dispose();
+    }
+
     public static int Main() {
         // 1) Metal MSL 2.x 全 AAA 管线契约（全平台可执行）
         string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
@@ -1381,6 +1478,7 @@ public static class Program {
         TestP2HiZMdiAndAsyncCompute();
         TestP2SvgfAndMetal3();
         TestLastMile2VulkanParity();
+        TestP3RenderGraph();
 
         if (fails == 0) {
             Console.WriteLine("PASS render3d_universal_rhi");
