@@ -4,7 +4,7 @@ using System.Text;
 using System.Threading;
 namespace System.Data.ZanDb;
 
-public class ZanDatabase : IDisposable {
+public partial class ZanDatabase : IDisposable {
     // 并发模型：rw 是协程闸（配 await），tlock 是线程读写锁（读共享/
     // 写排他、写优先）。集合与检索门面都在 tlock 下运行；Begin/Commit/
     // Rollback/InTransaction/GetRevision/CacheVersion/SetSyncEvery/Close
@@ -135,20 +135,54 @@ public class ZanDatabase : IDisposable {
         for (int i = 0; i < this.entries.Count; i = i + 1) {
             this.entries[i].collection.search.AuditSnapshots(problems);
         }
+        List<string> allVecNames = this.DiscoverDiskSidecarsLocked(".zvec");
+        HashSet<string> checkedVecs = new HashSet<string>();
         for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
+            string vname = this.vectorTables[i].name;
+            checkedVecs.Add(vname);
             VectorTable vt = this.vectorTables[i].table;
             if (!vt.IsOpen()) {
-                problems.Add("vector table " + this.vectorTables[i].name + " is not open: " + vt.GetError());
+                problems.Add("vector table " + vname + " is not open: " + vt.GetError());
             } else if (vt.TotalRows() < vt.Count()) {
-                problems.Add("vector table " + this.vectorTables[i].name + " count inconsistent");
+                problems.Add("vector table " + vname + " count inconsistent");
             }
         }
+        for (int i = 0; i < allVecNames.Count; i = i + 1) {
+            string vname = allVecNames[i];
+            if (checkedVecs.Contains(vname)) { continue; }
+            VectorTable vt = VectorTable.Open(this.kv.basePath, vname, new VectorIndexOptions(0, 0, true));
+            if (!vt.IsOpen()) {
+                problems.Add("vector table " + vname + " is not open: " + vt.GetError());
+            } else if (vt.TotalRows() < vt.Count()) {
+                problems.Add("vector table " + vname + " count inconsistent");
+            }
+            vt.Close();
+        }
+        List<string> allRecNames = this.DiscoverDiskSidecarsLocked(".ztab");
+        HashSet<string> checkedRecs = new HashSet<string>();
         for (int i = 0; i < this.recordTables.Count; i = i + 1) {
+            string rname = this.recordTables[i].name;
+            checkedRecs.Add(rname);
             RecordTable rt = this.recordTables[i].table;
             if (!rt.IsOpen()) {
-                problems.Add("record table " + this.recordTables[i].name + " is not open: " + rt.GetError());
+                problems.Add("record table " + rname + " is not open: " + rt.GetError());
             } else if (rt.TotalRows() < rt.Count()) {
-                problems.Add("record table " + this.recordTables[i].name + " count inconsistent");
+                problems.Add("record table " + rname + " count inconsistent");
+            }
+        }
+        for (int i = 0; i < allRecNames.Count; i = i + 1) {
+            string rname = allRecNames[i];
+            if (checkedRecs.Contains(rname)) { continue; }
+            try {
+                RecordTable rt = RecordTable.Open(this.kv.basePath, rname, null);
+                if (!rt.IsOpen()) {
+                    problems.Add("record table " + rname + " is not open: " + rt.GetError());
+                } else if (rt.TotalRows() < rt.Count()) {
+                    problems.Add("record table " + rname + " count inconsistent");
+                }
+                rt.Close();
+            } catch (Exception ex) {
+                problems.Add("record table " + rname + " open failed: " + ex.Message);
             }
         }
         return problems;
@@ -307,57 +341,62 @@ public class ZanDatabase : IDisposable {
         this.kv.BackupWithPersistence(target, persistence);
         long segmentBound = this.kv.man.NextSegId();
         ZanDatabase probe = null;
+        // 发现磁盘上所有伴生表（含本次进程尚未打开的冷表），彻底根除热备漏表盲区
+        List<string> backupVecNames = this.CollectAllSidecarNamesLocked(".zvec", true);
+        List<string> backupRecNames = this.CollectAllSidecarNamesLocked(".ztab", false);
         try {
 
-        // 刀14：备份伴生的 VectorTable 物理文件
-        for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
-            VectorTable vt = this.vectorTables[i].table;
-            vt.Flush();
-            string srcVec = vt.vecPath;
-            string dstVec = target + "." + this.vectorTables[i].name + ".zvec";
+        // 刀14：备份全部 VectorTable 物理文件（已打开先 Flush，冷表直接一致拷贝）
+        for (int i = 0; i < backupVecNames.Count; i = i + 1) {
+            string vname = backupVecNames[i];
+            VectorTable vt = this.FindOpenedVectorTableLocked(vname);
+            if (vt != null) { vt.Flush(); }
+            string srcVec = this.kv.basePath + "." + vname + ".zvec";
+            string dstVec = target + "." + vname + ".zvec";
             if (File.Exists(srcVec)) {
                 if (File.Exists(dstVec)) { File.Delete(dstVec); }
                 persistence.Copy(srcVec, dstVec);
             }
-            string srcHnsw = vt.hnswPath;
-            string dstHnsw = target + "." + this.vectorTables[i].name + ".zhnsw";
+            string srcHnsw = this.kv.basePath + "." + vname + ".zhnsw";
+            string dstHnsw = target + "." + vname + ".zhnsw";
             if (File.Exists(srcHnsw)) {
                 if (File.Exists(dstHnsw)) { File.Delete(dstHnsw); }
                 persistence.Copy(srcHnsw, dstHnsw);
             }
         }
 
-        // 备份伴生的 RecordTable 物理文件
-        for (int i = 0; i < this.recordTables.Count; i = i + 1) {
-            RecordTable rt = this.recordTables[i].table;
-            rt.Flush();
-            string srcTab = rt.tabPath;
-            string dstTab = target + "." + this.recordTables[i].name + ".ztab";
+        // 备份全部 RecordTable 物理文件（已打开先 Flush，冷表直接一致拷贝）
+        for (int i = 0; i < backupRecNames.Count; i = i + 1) {
+            string rname = backupRecNames[i];
+            RecordTable rt = this.FindOpenedRecordTableLocked(rname);
+            if (rt != null) { rt.Flush(); }
+            string srcTab = this.kv.basePath + "." + rname + ".ztab";
+            string dstTab = target + "." + rname + ".ztab";
             if (File.Exists(srcTab)) {
                 if (File.Exists(dstTab)) { File.Delete(dstTab); }
                 persistence.Copy(srcTab, dstTab);
             }
-            string srcBlob = rt.blobPath;
-            string dstBlob = target + "." + this.recordTables[i].name + ".zblob";
+            string srcBlob = this.kv.basePath + "." + rname + ".zblob";
+            string dstBlob = target + "." + rname + ".zblob";
             if (File.Exists(srcBlob)) {
                 if (File.Exists(dstBlob)) { File.Delete(dstBlob); }
                 persistence.Copy(srcBlob, dstBlob);
             }
-            string srcIdx = rt.idxPath;
-            string dstIdx = target + "." + this.recordTables[i].name + ".zidx";
+            string srcIdx = this.kv.basePath + "." + rname + ".zidx";
+            string dstIdx = target + "." + rname + ".zidx";
             if (File.Exists(srcIdx)) {
                 if (File.Exists(dstIdx)) { File.Delete(dstIdx); }
                 persistence.Copy(srcIdx, dstIdx);
             }
-            string srcWal = rt.walPath;
-            string dstWal = target + "." + this.recordTables[i].name + ".zwal";
+            string srcWal = this.kv.basePath + "." + rname + ".zwal";
+            string dstWal = target + "." + rname + ".zwal";
             if (File.Exists(srcWal)) {
                 if (File.Exists(dstWal)) { File.Delete(dstWal); }
                 persistence.Copy(srcWal, dstWal);
             }
         }
 
-        // 对导出的数据库做全库巡检审计（包含已注册集合的索引代审计、向量表与表格校验）
+        // 对导出的数据库做全库巡检审计（包含已注册集合的索引代审计、全部向量表与表格校验）
         persistence.SyncParents(ZanStore.DirOf(target) == "" ? "." : ZanStore.DirOf(target), "backup-sidecars");
         probe = ZanDatabase.Open(target, ZanStore.DUR_SYNC);
         if (!probe.IsOpen()) {
@@ -366,11 +405,14 @@ public class ZanDatabase : IDisposable {
         for (int i = 0; i < this.entries.Count; i = i + 1) {
             probe.GetCollection(this.entries[i].name);
         }
-        for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
-            probe.GetVectorTable(this.vectorTables[i].name, this.vectorTables[i].table.options);
+        for (int i = 0; i < backupVecNames.Count; i = i + 1) {
+            string vname = backupVecNames[i];
+            VectorTable openedVt = this.FindOpenedVectorTableLocked(vname);
+            VectorIndexOptions vopts = openedVt != null ? openedVt.options : new VectorIndexOptions(0, 0, true);
+            probe.GetVectorTable(vname, vopts);
         }
-        for (int i = 0; i < this.recordTables.Count; i = i + 1) {
-            probe.GetRecordTable(this.recordTables[i].name);
+        for (int i = 0; i < backupRecNames.Count; i = i + 1) {
+            probe.GetRecordTable(backupRecNames[i]);
         }
         List<string> problems = probe.IntegrityCheck();
         probe.Close();
@@ -392,13 +434,13 @@ public class ZanDatabase : IDisposable {
             throw new IOException("backup database integrity check failed: " + msg.ToString());
         }
         // Verification may create/checkpoint sidecar files; include those writes.
-        this.SyncTargetFiles(target, persistence);
+        this.SyncTargetFilesByNames(target, backupVecNames, backupRecNames, persistence);
         persistence.SyncParents(ZanStore.DirOf(target), "backup-verified");
         } catch (Exception ex) {
             if (probe != null) { probe.Close(); probe = null; }
             ZanStore.CleanTargetFiles(target, segmentBound);
-            this.CleanTargetVectorFiles(target);
-            this.CleanTargetRecordFiles(target);
+            ZanDatabase.CleanTargetVectorNames(target, backupVecNames);
+            ZanDatabase.CleanTargetRecordNames(target, backupRecNames);
             throw;
         } finally {
             if (probe != null) { probe.Close(); }

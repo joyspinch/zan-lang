@@ -1,0 +1,141 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.IO;
+using System.Json;
+
+// ZanDatabase 目录管理、托管仓储自动演进与冷表热备回归用例：
+// 1. db.GetRepository<T> 托管生命周期、Upsert、EnsureUniqueIndex、Any；
+// 2. 实体新增字段后重开自动 AddColumn 迁移（零 ID 漂移，保留旧数据）；
+// 3. 重开后未打开冷表（RecordTable/VectorTable）直接 List* / IntegrityCheck / Backup 完整覆盖；
+// 4. DropRecordTable / DropVectorTable / DropCollection 彻底清理。
+class UserV1 {
+    public int Id;
+    public string Email;
+    public string Name;
+}
+
+class UserV2 {
+    public int Id;
+    public string Email;
+    public string Name;
+    public int Score;
+    public string Bio;
+}
+
+class ZanDbCatalogAndRepoTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        Console.WriteLine((cond ? "ok " : "FAIL ") + Convert.ToString(checks) + " - " + what);
+    }
+
+    static void CleanAll(string basePath) {
+        ZanStore.CleanTargetFiles(basePath, 32);
+        string[] tables = new string[] { "users", "orders" };
+        string[] rtExts = new string[] { ".ztab", ".zblob", ".zidx", ".zwal" };
+        for (int i = 0; i < tables.Length; i = i + 1) {
+            for (int j = 0; j < rtExts.Length; j = j + 1) {
+                string p = basePath + "." + tables[i] + rtExts[j];
+                if (File.Exists(p)) { File.Delete(p); }
+            }
+        }
+        string[] vtExts = new string[] { ".zvec", ".zhnsw" };
+        for (int j = 0; j < vtExts.Length; j = j + 1) {
+            string p = basePath + ".vecs" + vtExts[j];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static void Main() {
+        Directory.CreateDirectory("_scratch");
+        string dbPath = "_scratch/zandb_catalog_repo.zdb";
+        string bkPath = "_scratch/zandb_catalog_repo_bk.zdb";
+        CleanAll(dbPath);
+        CleanAll(bkPath);
+
+        // 1. 托管仓储 + Upsert + 唯一索引 + 同步写入冷表与向量表与文档集合
+        ZanDatabase db = ZanDatabase.Open(dbPath, ZanStore.DUR_GROUP);
+        RecordRepository<UserV1> repo1 = db.GetRepository<UserV1>("users");
+        repo1.EnsureUniqueIndex("Email");
+        UserV1 u1 = new UserV1();
+        u1.Email = "a@test.com";
+        u1.Name = "Alice";
+        int id1 = repo1.Upsert(u1);
+        Ok(id1 == 1 && u1.Id == 1 && repo1.Any(), "managed repo Upsert inserts new entity");
+
+        u1.Name = "Alice-Updated";
+        int id1Again = repo1.Upsert(u1);
+        Ok(id1Again == 1 && repo1.FindById(1).Name == "Alice-Updated", "managed repo Upsert updates existing entity");
+
+        // 额外创建 orders 表、vecs 向量表、notes 集合
+        RecordSchema os = new RecordSchema();
+        os.AddInt32("amount");
+        RecordTable orders = db.GetRecordTable("orders", os);
+        RecordRow orow = orders.NewRow();
+        orow.SetInt32("amount", 500);
+        orders.Add(orow);
+
+        VectorTable vecs = db.GetVectorTable("vecs", 4, 0, false);
+        vecs.Add(new float[] { 1.0f, 0.0f, 0.0f, 0.0f });
+
+        Collection notes = db.GetCollection("notes");
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutStr("title", "hello");
+        notes.Insert(doc);
+
+        // 托管 repo1.Dispose 不应提前关闭 db 持有的 Table
+        repo1.Dispose();
+        Ok(db.GetRecordTable("users").IsOpen(), "managed repository Dispose keeps ZanDatabase table open");
+        db.Close();
+
+        // 2. 重开后不打开任何表，直接 List* / IntegrityCheck / Backup（验证冷表不漏备！）
+        ZanDatabase dbCold = ZanDatabase.Open(dbPath, ZanStore.DUR_GROUP);
+        List<string> rTables = dbCold.ListRecordTables();
+        List<string> vTables = dbCold.ListVectorTables();
+        List<string> cols = dbCold.ListCollections();
+        Ok(rTables.Count == 2 && rTables[0] == "orders" && rTables[1] == "users", "ListRecordTables finds unopened disk tables");
+        Ok(vTables.Count == 1 && vTables[0] == "vecs", "ListVectorTables finds unopened disk vector table");
+        Ok(cols.Count == 1 && cols[0] == "notes", "ListCollections finds persisted collection");
+
+        List<string> problems = dbCold.IntegrityCheck();
+        Ok(problems.Count == 0, "IntegrityCheck audits unopened sidecar tables cleanly");
+
+        dbCold.Backup(bkPath);
+        dbCold.Close();
+
+        // 验证备份库中冷表数据全部完好
+        ZanDatabase dbBk = ZanDatabase.Open(bkPath, ZanStore.DUR_GROUP);
+        Ok(dbBk.GetRecordTable("orders").Get(1).GetInt32("amount") == 500, "cold RecordTable 'orders' backed up completely");
+        Ok(dbBk.GetVectorTable("vecs", new VectorIndexOptions(0, 0, false)).Get(1)[0] > 0.99f, "cold VectorTable 'vecs' backed up completely");
+        Ok(dbBk.GetCollection("notes").FindById(1).Get("title").AsString("") == "hello", "Collection 'notes' backed up completely");
+        dbBk.Close();
+
+        // 3. 实体演化自动迁移：UserV1 -> UserV2（新增 Score 和 Bio）
+        ZanDatabase db2 = ZanDatabase.Open(dbPath, ZanStore.DUR_GROUP);
+        RecordRepository<UserV2> repo2 = db2.GetRepository<UserV2>("users", true);
+        UserV2 oldAlice = repo2.FindById(1);
+        Ok(oldAlice != null && oldAlice.Email == "a@test.com" && oldAlice.Name == "Alice-Updated"
+            && oldAlice.Score == 0 && oldAlice.Bio == "", "autoMigrate evolved users table preserving existing row");
+
+        UserV2 bob = new UserV2();
+        bob.Email = "b@test.com";
+        bob.Name = "Bob";
+        bob.Score = 99;
+        bob.Bio = "engineer-bio";
+        int bid = repo2.Insert(bob);
+        UserV2 gotBob = repo2.FindById(bid);
+        Ok(gotBob != null && gotBob.Score == 99 && gotBob.Bio == "engineer-bio", "new entity persists auto-migrated columns");
+
+        // 4. DropRecordTable / DropVectorTable / DropCollection
+        Ok(db2.DropRecordTable("orders") && db2.ListRecordTables().Count == 1, "DropRecordTable removes table and files");
+        Ok(db2.DropVectorTable("vecs") && db2.ListVectorTables().Count == 0, "DropVectorTable removes vector table and files");
+        Ok(db2.DropCollection("notes") && db2.ListCollections().Count == 0, "DropCollection removes collection keys");
+        db2.Close();
+
+        CleanAll(dbPath);
+        CleanAll(bkPath);
+        Console.WriteLine("ALL_PASS");
+    }
+}
