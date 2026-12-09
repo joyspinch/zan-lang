@@ -75,6 +75,9 @@ public partial class MirCodegen {
     private nint curLlvmFn;
     private nint[] curLocalPtrs;
     private nint[] curStackObjBufs;
+    private nint[] curStackArrBufs;
+    private long[] curStackArrLens;
+    private int[] curStackArrElemTids;
     private nint[] curBlockHandles;
     private Dictionary<nint, string> targetFeatFnAttrs;
     private string cachedBaseTargetFeatures;
@@ -119,6 +122,9 @@ public partial class MirCodegen {
         this.curLlvmFn = 0;
         this.curLocalPtrs = new nint[0];
         this.curStackObjBufs = new nint[0];
+        this.curStackArrBufs = new nint[0];
+        this.curStackArrLens = new long[0];
+        this.curStackArrElemTids = new int[0];
         this.curBlockHandles = new nint[0];
     }
 
@@ -1314,6 +1320,9 @@ public partial class MirCodegen {
         int localCount = fn.Locals.Count;
         this.curLocalPtrs = new nint[localCount];
         this.curStackObjBufs = new nint[localCount];
+        this.curStackArrBufs = new nint[localCount];
+        this.curStackArrLens = new long[localCount];
+        this.curStackArrElemTids = new int[localCount];
 
         int paramIdx = 0;
         for (int i = 0; i < localCount; i = i + 1) {
@@ -1354,16 +1363,31 @@ public partial class MirCodegen {
                 this.debugInfo.DeclareLocal(loc, loc.IsParam ? paramIdx : 0, slot, this.builder);
             }
 
-            // Pre-allocate stack buffer in entry block for stack-promoted NewObj class locals
+            // Pre-allocate stack buffer in entry block for stack-promoted NewObj / small fixed NewArray locals
             // so loops never grow the stack frame dynamically.
             if (loc.StackPromoted && !this.mapper.IsStructValueType(loc.TypeId)) {
                 SemaType objTi = this.mir.Types.GetType(loc.TypeId);
-                int payloadBytes = this.mapper.GetClassPayloadSize(loc.TypeId, objTi.SymId);
-                int totalBytes = 8 + payloadBytes;
-                nint bufTy = this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)totalBytes);
-                nint bufAlloca = this.builder.BuildAlloca(bufTy, "stackobj" + Convert.ToString(i));
-                this.builder.SetAlignment(bufAlloca, 8U);
-                this.curStackObjBufs[i] = bufAlloca;
+                if (objTi.Kind == TypeKind.Array) {
+                    int elemTid = 0;
+                    long arrCount = 0L;
+                    if (this.TryGetStackArrayInfo(fn, i, out elemTid, out arrCount)) {
+                        int elemSz = this.mapper.GetTypeSizeBytes(elemTid);
+                        int totalArrBytes = 32 + (int)arrCount * elemSz;
+                        nint bufTy = this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)totalArrBytes);
+                        nint bufAlloca = this.builder.BuildAlloca(bufTy, "stackarr" + Convert.ToString(i));
+                        this.builder.SetAlignment(bufAlloca, 16U);
+                        this.curStackArrBufs[i] = bufAlloca;
+                        this.curStackArrLens[i] = arrCount;
+                        this.curStackArrElemTids[i] = elemTid;
+                    }
+                } else {
+                    int payloadBytes = this.mapper.GetClassPayloadSize(loc.TypeId, objTi.SymId);
+                    int totalBytes = 8 + payloadBytes;
+                    nint bufTy = this.ctx.ArrayType(this.ctx.Int8Type(), (ulong)totalBytes);
+                    nint bufAlloca = this.builder.BuildAlloca(bufTy, "stackobj" + Convert.ToString(i));
+                    this.builder.SetAlignment(bufAlloca, 8U);
+                    this.curStackObjBufs[i] = bufAlloca;
+                }
             }
         }
 
@@ -1764,6 +1788,11 @@ public partial class MirCodegen {
             }
 
             case MirOp.StrConcat: {
+                if (inst.ArgLen > 0) {
+                    nint catN = this.EmitStrConcatN(inst.ArgStart, inst.ArgLen);
+                    this.StoreLocalRaw(inst.DstLocal, catN, this.mir.Types.TypeString);
+                    return;
+                }
                 if (inst.SrcC >= 0) {
                     nint cat3 = this.EmitStrConcat3(this.LoadLocal(inst.SrcA), this.LoadLocal(inst.SrcB), this.LoadLocal(inst.SrcC));
                     this.StoreLocalRaw(inst.DstLocal, cat3, this.mir.Types.TypeString);
@@ -2588,6 +2617,36 @@ public partial class MirCodegen {
         return this.builder.BuildSelect(negative, zero, length, "dim.safe");
     }
 
+    private bool TryGetStackArrayInfo(MirFunc fn, int localId, out int elemTid, out long count) {
+        elemTid = 0;
+        count = 0L;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op != MirOp.NewArray || inst.DstLocal != localId) { continue; }
+                if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0) { return false; }
+                int lenLoc = inst.SrcA;
+                long foundLen = -1L;
+                for (int bb = 0; bb < fn.Blocks.Count && foundLen < 0L; bb = bb + 1) {
+                    MirBlock blk2 = fn.Blocks[bb];
+                    for (int k = 0; k < blk2.Insts.Count; k = k + 1) {
+                        MirInst ci = blk2.Insts[k];
+                        if (ci.Op == MirOp.ConstInt && ci.DstLocal == lenLoc) {
+                            foundLen = ci.IntVal;
+                            break;
+                        }
+                    }
+                }
+                if (foundLen < 0L) { return false; }
+                elemTid = inst.FieldIdx > 0 ? inst.FieldIdx : this.mir.Types.TypeI32;
+                count = foundLen;
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void EmitNewArray(MirInst inst) {
         if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0) {
             this.EmitNewMultiDimArray(inst);
@@ -2595,6 +2654,51 @@ public partial class MirCodegen {
         }
         int elemTid = inst.FieldIdx > 0 ? inst.FieldIdx : this.mir.Types.TypeI32;
         int elemSize = this.mapper.GetTypeSizeBytes(elemTid);
+        if (inst.DstLocal >= 0 && inst.DstLocal < this.curStackArrBufs.Length && this.curStackArrBufs[inst.DstLocal] != 0) {
+            nint rawPtr = this.curStackArrBufs[inst.DstLocal];
+            long arrCount = this.curStackArrLens[inst.DstLocal];
+            nint i64Ty = this.ctx.Int64Type();
+            nint i8Ty = this.ctx.Int8Type();
+            // Canonical 32B header at arr - 32: rc=-1 (immortal sentinel), rcMagic, count, arrayMagic.
+            nint stRc = this.builder.BuildStore(this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFFUL, true), rawPtr);
+            this.builder.SetAlignment(stRc, 8U);
+            nint[] off8 = new nint[1];
+            off8[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+            nint stMagic = this.builder.BuildStore(
+                this.ctx.ConstInt(i64Ty, 0x005A414E41525243UL, false),
+                this.builder.BuildInBoundsGep2(i8Ty, rawPtr, off8, "sarr.rmp")
+            );
+            this.builder.SetAlignment(stMagic, 8U);
+            nint[] off16 = new nint[1];
+            off16[0] = this.ctx.ConstInt(i64Ty, 16UL, false);
+            nint stCnt = this.builder.BuildStore(
+                this.ctx.ConstInt(i64Ty, (ulong)arrCount, false),
+                this.builder.BuildInBoundsGep2(i8Ty, rawPtr, off16, "sarr.cp")
+            );
+            this.builder.SetAlignment(stCnt, 8U);
+            nint[] off24 = new nint[1];
+            off24[0] = this.ctx.ConstInt(i64Ty, 24UL, false);
+            nint stMeta = this.builder.BuildStore(
+                this.ctx.ConstInt(i64Ty, 0x5A414E4152524159UL, false),
+                this.builder.BuildInBoundsGep2(i8Ty, rawPtr, off24, "sarr.mp")
+            );
+            this.builder.SetAlignment(stMeta, 8U);
+
+            nint[] off32 = new nint[1];
+            off32[0] = this.ctx.ConstInt(i64Ty, 32UL, false);
+            nint arrPtr = this.builder.BuildInBoundsGep2(i8Ty, rawPtr, off32, "sarr.ptr");
+            long payloadBytes = arrCount * (long)elemSize;
+            if (payloadBytes > 0L) {
+                this.builder.BuildMemSet(
+                    arrPtr,
+                    this.ctx.ConstInt(i8Ty, 0UL, false),
+                    this.ctx.ConstInt(i64Ty, (ulong)payloadBytes, false),
+                    16U
+                );
+            }
+            this.StoreLocalRaw(inst.DstLocal, arrPtr, inst.TypeId);
+            return;
+        }
         int lenTid = this.curFunc.Locals[inst.SrcA].TypeId;
         nint lenVal = this.CoerceValue(this.LoadLocal(inst.SrcA), lenTid, this.mir.Types.TypeI64);
 

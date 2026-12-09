@@ -1,0 +1,373 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+/// <summary>
+/// Early MIR function inliner running before BoundsCheckOptPass, ArcOptPass,
+/// and EscapeAnalysisPass so inlined small helpers and [AlwaysInline] methods
+/// participate directly in bounds elimination, ARC pairing, and stack promotion.
+/// </summary>
+public class MirInlinePass {
+    private MirModule mod;
+    private bool[] inlineEligible;
+
+    private MirInlinePass(MirModule mod) {
+        this.mod = mod;
+        this.inlineEligible = new bool[mod.Funcs.Count];
+    }
+
+    public static MirOptStats Run(MirModule mod) {
+        if (mod == null || mod.Symbols == null || mod.Types == null || mod.Funcs.Count == 0) {
+            return MirOptStats.Zero();
+        }
+        MirInlinePass pass = new MirInlinePass(mod);
+        pass.Execute();
+        return MirOptStats.Zero();
+    }
+
+    private void Execute() {
+        for (int f = 0; f < this.mod.Funcs.Count; f = f + 1) {
+            this.inlineEligible[f] = this.CheckCalleeEligible(f);
+        }
+        for (int f = 0; f < this.mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            this.InlineIntoFunc(fn);
+        }
+    }
+
+    private bool CheckCalleeEligible(int fid) {
+        MirFunc fn = this.mod.Funcs[fid];
+        if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.IsClosure || fn.IsStaticInit || fn.IsEntry) {
+            return false;
+        }
+        if (fn.Blocks.Count == 0 || fn.EhFrameCount != 0 || fn.EhCleanups.Count != 0) {
+            return false;
+        }
+        if (this.mod.RuntimeSourceFlagsOf(fn) != 0) {
+            // Runtime C/interop helpers and runtime tables stay out of user/compiler inlining unless trivial? Skip all runtime-source funcs safely.
+            return false;
+        }
+        bool isAlways = false;
+        if (fn.SymId > 0) {
+            Symbol s = this.mod.Symbols.GetSymbol(fn.SymId);
+            if (!s.IsValid()) { return false; }
+            int badExtra = SymExtraFlags.NoInline() | SymExtraFlags.Cold() | SymExtraFlags.WeakExport() |
+                SymExtraFlags.DllImport() | SymExtraFlags.Export() | SymExtraFlags.IsIntrinsic() | SymExtraFlags.NoRuntime();
+            if ((s.ExtraFlags & badExtra) != 0) { return false; }
+            if ((s.Flags & (AstFlags.Extern() | AstFlags.Abstract())) != 0) { return false; }
+            isAlways = (s.ExtraFlags & SymExtraFlags.AlwaysInline()) != 0;
+        }
+        int maxBlocks = isAlways ? 12 : 4;
+        int maxInsts = isAlways ? 96 : 32;
+        if (fn.Blocks.Count > maxBlocks) { return false; }
+
+        for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            if (loc.DropFlag >= 0 || loc.IsWeak) { return false; }
+        }
+
+        int totalInsts = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind || !blk.HasTerminator) { return false; }
+            totalInsts = totalInsts + blk.Insts.Count;
+            if (totalInsts > maxInsts) { return false; }
+            MirTermKind tk = blk.Term.Kind;
+            if (tk != MirTermKind.Goto && tk != MirTermKind.Branch &&
+                tk != MirTermKind.Switch && tk != MirTermKind.Return) {
+                return false;
+            }
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.EhCleanup != 0) { return false; }
+                MirOp op = inst.Op;
+                if (op == MirOp.Await || op == MirOp.AsyncFrameAlloc || op == MirOp.AsyncSuspend ||
+                    op == MirOp.AsyncComplete || op == MirOp.AsyncWait || op == MirOp.AsyncPreemptPoll ||
+                    op == MirOp.BlockingStart || op == MirOp.BlockingStatus ||
+                    op == MirOp.LandingPad || op == MirOp.GetException ||
+                    op == MirOp.EhPop || op == MirOp.EhSetCurrent ||
+                    op == MirOp.MakeClosure || op == MirOp.Drop ||
+                    op == MirOp.WeakRetain || op == MirOp.WeakRelease || op == MirOp.WeakLoad) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private void InlineIntoFunc(MirFunc caller) {
+        int totalInsts = this.CountInsts(caller);
+        if (totalInsts >= 1800 || caller.Blocks.Count >= 240) { return; }
+
+        bool[] callerAddrTaken = null;
+        bool[] callerNonNull = null;
+        int inlinedCount = 0;
+
+        for (int b = 0; b < caller.Blocks.Count && inlinedCount < 24; b = b + 1) {
+            MirBlock blk = caller.Blocks[b];
+            if (blk.IsUnwind) { continue; }
+            for (int i = 0; i < blk.Insts.Count && inlinedCount < 24; i = i + 1) {
+                if (totalInsts >= 1800 || caller.Blocks.Count >= 240) { return; }
+                MirInst inst = blk.Insts[i];
+                if (inst.Op != MirOp.Call || inst.EhCleanup != 0) { continue; }
+                bool isDirect = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                int calleeFid = isDirect ? inst.SymId : this.mod.LookupFuncBySym(inst.SymId);
+                if (calleeFid < 0 || calleeFid >= this.inlineEligible.Length || calleeFid == caller.FuncId) {
+                    continue;
+                }
+                if (!this.inlineEligible[calleeFid]) { continue; }
+                MirFunc callee = this.mod.Funcs[calleeFid];
+                if (!this.IsCallsiteSafe(caller, inst, callee, ref callerAddrTaken, ref callerNonNull)) {
+                    continue;
+                }
+                int addedInsts = this.CountInsts(callee);
+                if (caller.Blocks.Count + callee.Blocks.Count + 1 > 240) { continue; }
+                if (totalInsts + addedInsts > 1800) { continue; }
+
+                this.SpliceCallee(caller, b, i, inst, callee);
+                inlinedCount = inlinedCount + 1;
+                totalInsts = totalInsts + addedInsts;
+                // Caller locals grew; recompute non-null/addrTaken lazily on next ref-call check.
+                callerNonNull = null;
+                callerAddrTaken = null;
+                break;
+            }
+        }
+    }
+
+    private bool IsCallsiteSafe(
+        MirFunc caller,
+        MirInst call,
+        MirFunc callee,
+        ref bool[] callerAddrTaken,
+        ref bool[] callerNonNull
+    ) {
+        int paramCount = 0;
+        for (int l = 0; l < callee.Locals.Count; l = l + 1) {
+            if (!callee.Locals[l].IsParam) { break; }
+            paramCount = paramCount + 1;
+        }
+        if (call.ArgLen != paramCount) { return false; }
+
+        if (call.DstLocal < 0 && callee.ReturnTypeId != this.mod.Types.TypeVoid) {
+            // Do not drop ARC ownership if a non-void ARC return was discarded at callsite.
+            if (this.LocalTypeNeedsArc(callee.ReturnTypeId)) { return false; }
+        }
+        if (call.DstLocal >= 0) {
+            if (callee.ReturnTypeId == this.mod.Types.TypeVoid) { return false; }
+            if (caller.Locals[call.DstLocal].TypeId != callee.ReturnTypeId) { return false; }
+        }
+
+        for (int p = 0; p < paramCount; p = p + 1) {
+            int al = caller.ArgPool[call.ArgStart + p];
+            if (al < 0 || al >= caller.Locals.Count) { return false; }
+            if (p == 0 && !callee.IsStatic && !callee.IsClosure) {
+                SemaType aTy = this.mod.Types.GetType(caller.Locals[al].TypeId);
+                SemaType pTy = this.mod.Types.GetType(callee.Locals[p].TypeId);
+                if (caller.Locals[al].TypeId != callee.Locals[p].TypeId) {
+                    bool aRef = aTy.Kind == TypeKind.Class || aTy.Kind == TypeKind.Interface || aTy.Kind == TypeKind.Object;
+                    bool pRef = pTy.Kind == TypeKind.Class || pTy.Kind == TypeKind.Interface || pTy.Kind == TypeKind.Object;
+                    if (!aRef || !pRef) { return false; }
+                }
+            } else if (caller.Locals[al].TypeId != callee.Locals[p].TypeId) {
+                return false;
+            }
+        }
+
+        // Preserve exact soft-fail / NullReferenceException contract on class/interface receivers.
+        if (!callee.IsStatic && !callee.IsClosure && callee.OwnerTypeSymId > 0 && paramCount > 0) {
+            Symbol owner = this.mod.Symbols.GetSymbol(callee.OwnerTypeSymId);
+            if (owner.IsValid() && (owner.Kind == SymbolKind.Class || owner.Kind == SymbolKind.Interface)) {
+                if (callerNonNull == null) {
+                    callerNonNull = this.ComputeCallerNonNull(caller, out callerAddrTaken);
+                }
+                int recvLocal = caller.ArgPool[call.ArgStart];
+                if (recvLocal < 0 || recvLocal >= callerNonNull.Length || !callerNonNull[recvLocal]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private bool LocalTypeNeedsArc(int tid) {
+        if (tid <= 0 || this.mod.Types == null) { return false; }
+        return this.mod.Types.NeedsArc(tid);
+    }
+
+    private bool[] ComputeCallerNonNull(MirFunc fn, out bool[] addrTaken) {
+        int n = fn.Locals.Count;
+        addrTaken = new bool[n];
+        int[] goodDefs = new int[n];
+        int[] totalDefs = new int[n];
+        int[] copySrc = new int[n];
+        for (int i = 0; i < n; i = i + 1) { copySrc[i] = -1; }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                MirOp op = inst.Op;
+                if (op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < n) {
+                    addrTaken[inst.SrcA] = true;
+                } else if (op == MirOp.CallIndirect && inst.ArgLen > 0) {
+                    for (int k = 0; k < inst.ArgLen; k = k + 1) {
+                        int a = fn.ArgPool[inst.ArgStart + k];
+                        if (a >= 0 && a < n) { addrTaken[a] = true; }
+                    }
+                } else if (op == MirOp.Call || op == MirOp.CallVirtual) {
+                    bool dfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                    int cf = op == MirOp.Call
+                        ? (dfid ? inst.SymId : this.mod.LookupFuncBySym(inst.SymId))
+                        : ((dfid && inst.FieldIdx >= 0) ? inst.FieldIdx : this.mod.LookupFuncBySym(inst.SymId));
+                    if (cf >= 0 && cf < this.mod.Funcs.Count) {
+                        MirFunc cfFn = this.mod.Funcs[cf];
+                        for (int k = 0; k < inst.ArgLen && k < cfFn.Locals.Count; k = k + 1) {
+                            if (!cfFn.Locals[k].IsParam) { break; }
+                            if (this.mod.Types.GetType(cfFn.Locals[k].TypeId).Kind == TypeKind.Ref) {
+                                int a = fn.ArgPool[inst.ArgStart + k];
+                                if (a >= 0 && a < n) { addrTaken[a] = true; }
+                            }
+                        }
+                    }
+                }
+                int d = inst.DstLocal;
+                if (d < 0 || d >= n) { continue; }
+                totalDefs[d] = totalDefs[d] + 1;
+                if (op == MirOp.NewObj || op == MirOp.NewArray || op == MirOp.ConstString ||
+                    op == MirOp.StrConcat || op == MirOp.MakeClosure) {
+                    goodDefs[d] = goodDefs[d] + 1;
+                } else if ((op == MirOp.Copy || op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n) {
+                    goodDefs[d] = goodDefs[d] + 1;
+                    copySrc[d] = (copySrc[d] == -1 || copySrc[d] == inst.SrcA) ? inst.SrcA : -2;
+                }
+            }
+        }
+
+        bool[] nonNull = new bool[n];
+        if (!fn.IsStatic && !fn.IsClosure && n > 0 && fn.Locals[0].IsParam && !addrTaken[0] && totalDefs[0] == 0) {
+            nonNull[0] = true;
+        }
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int l = 0; l < n; l = l + 1) {
+                if (nonNull[l] || addrTaken[l]) { continue; }
+                if (fn.Locals[l].IsParam) { continue; }
+                if (totalDefs[l] <= 0 || goodDefs[l] != totalDefs[l]) { continue; }
+                int cs = copySrc[l];
+                if (cs == -1 || (cs >= 0 && nonNull[cs])) {
+                    nonNull[l] = true;
+                    changed = true;
+                }
+            }
+        }
+        return nonNull;
+    }
+
+    private void SpliceCallee(MirFunc caller, int callBlkIdx, int callInstIdx, MirInst call, MirFunc callee) {
+        MirBlock origBlk = caller.Blocks[callBlkIdx];
+        int contBlkId = caller.AddBlock();
+        MirBlock contBlk = caller.Blocks[contBlkId];
+        for (int k = callInstIdx + 1; k < origBlk.Insts.Count; k = k + 1) {
+            contBlk.AddInst(origBlk.Insts[k]);
+        }
+        contBlk.SetTerm(origBlk.Term);
+        while (origBlk.Insts.Count > callInstIdx) {
+            origBlk.Insts.RemoveAt(origBlk.Insts.Count - 1);
+        }
+
+        int nCalleeLocals = callee.Locals.Count;
+        int[] localMap = new int[nCalleeLocals];
+        for (int l = 0; l < nCalleeLocals; l = l + 1) {
+            MirLocal cl = callee.Locals[l];
+            localMap[l] = caller.AddLocal(
+                cl.NameId, cl.TypeId, false, true, cl.IsRef, cl.IsMut, cl.NeedsArc, cl.Span
+            );
+        }
+
+        int nCalleeBlocks = callee.Blocks.Count;
+        int[] blockMap = new int[nCalleeBlocks];
+        for (int b = 0; b < nCalleeBlocks; b = b + 1) {
+            blockMap[b] = caller.AddBlock();
+        }
+
+        for (int p = 0; p < call.ArgLen; p = p + 1) {
+            int argLocal = caller.ArgPool[call.ArgStart + p];
+            origBlk.AddInst(MirInst.MakeCopy(localMap[p], callee.Locals[p].TypeId, argLocal, call.Span));
+        }
+        for (int l = 0; l < nCalleeLocals; l = l + 1) {
+            MirLocal cl = callee.Locals[l];
+            if (!cl.IsParam && cl.NeedsArc) {
+                origBlk.AddInst(MirInst.MakeConstNull(localMap[l], cl.TypeId, call.Span));
+            }
+        }
+        origBlk.SetTerm(MirTerm.MakeGoto(blockMap[0], call.Span));
+
+        for (int b = 0; b < nCalleeBlocks; b = b + 1) {
+            MirBlock srcBlk = callee.Blocks[b];
+            MirBlock dstBlk = caller.Blocks[blockMap[b]];
+            for (int i = 0; i < srcBlk.Insts.Count; i = i + 1) {
+                dstBlk.AddInst(this.CloneInst(caller, callee, srcBlk.Insts[i], localMap));
+            }
+            MirTerm st = srcBlk.Term;
+            if (st.Kind == MirTermKind.Goto) {
+                dstBlk.SetTerm(MirTerm.MakeGoto(blockMap[st.TargetA], st.Span));
+            } else if (st.Kind == MirTermKind.Branch) {
+                dstBlk.SetTerm(MirTerm.MakeBranch(
+                    localMap[st.CondLocal], blockMap[st.TargetA], blockMap[st.TargetB], st.Span
+                ));
+            } else if (st.Kind == MirTermKind.Switch) {
+                List<MirSwitchCase> cases = new List<MirSwitchCase>();
+                for (int c = 0; c < st.CaseLen; c = c + 1) {
+                    MirSwitchCase sc = callee.SwitchCases[st.CaseStart + c];
+                    cases.Add(new MirSwitchCase(sc.Value, blockMap[sc.TargetBlock]));
+                }
+                int csStart = caller.AppendSwitchCases(cases);
+                dstBlk.SetTerm(MirTerm.MakeSwitch(
+                    localMap[st.CondLocal], blockMap[st.TargetA], csStart, cases.Count, st.Span
+                ));
+            } else {
+                // MirTermKind.Return
+                if (call.DstLocal >= 0 && st.RetLocal >= 0) {
+                    dstBlk.AddInst(MirInst.MakeCopy(
+                        call.DstLocal, caller.Locals[call.DstLocal].TypeId, localMap[st.RetLocal], st.Span
+                    ));
+                }
+                dstBlk.SetTerm(MirTerm.MakeGoto(contBlkId, st.Span));
+            }
+        }
+    }
+
+    private MirInst CloneInst(MirFunc caller, MirFunc callee, MirInst src, int[] localMap) {
+        MirInst copy = src;
+        if (copy.DstLocal >= 0) { copy.DstLocal = localMap[copy.DstLocal]; }
+        if (copy.SrcA >= 0) { copy.SrcA = localMap[copy.SrcA]; }
+        if (copy.SrcB >= 0) { copy.SrcB = localMap[copy.SrcB]; }
+        if (copy.SrcC >= 0) { copy.SrcC = localMap[copy.SrcC]; }
+        if (copy.ArgLen > 0) {
+            List<int> remapped = new List<int>();
+            for (int k = 0; k < copy.ArgLen; k = k + 1) {
+                int al = callee.ArgPool[src.ArgStart + k];
+                remapped.Add(al >= 0 ? localMap[al] : al);
+            }
+            copy.ArgStart = caller.AppendArgs(remapped);
+        } else {
+            copy.ArgStart = 0;
+        }
+        return copy;
+    }
+
+    private int CountInsts(MirFunc fn) {
+        int total = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            total = total + fn.Blocks[b].Insts.Count;
+        }
+        return total;
+    }
+}

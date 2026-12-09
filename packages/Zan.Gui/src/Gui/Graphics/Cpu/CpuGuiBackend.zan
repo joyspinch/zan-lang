@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Interop;
 using Gui.Graphics.Font;
 
 namespace Gui.Engine.Core;
@@ -170,31 +171,43 @@ public class CpuGuiBackend : IGuiBackend {
 
     // ---- Low-level span & pixel helpers ----
 
+    [AlwaysInline]
     private static void FillRunConst(uint[] pixels, int offset, int count, uint color) {
         if (count >= 16) { GuiColorOps.FillPx(pixels, offset, count, color); return; }
-        for (int i = 0; i < count; i = i + 1) { pixels[offset + i] = color; }
+        if (count <= 0 || pixels == null || offset < 0 || offset + count > pixels.Length) { return; }
+        nint cur = (nint)pixels + (nint)offset * 4;
+        nint end = cur + (nint)count * 4;
+        int colI = (int)color;
+        while (cur < end) {
+            Marshal.WriteInt32(cur, colI);
+            cur = cur + 4;
+        }
     }
 
     private static void BlendRunConst(uint[] pixels, int offset, int count, uint src) {
         uint sa = (src >> 24) & 255U;
         if (sa == 0U || count <= 0) { return; }
         if (sa == 255U) { CpuGuiBackend.FillRunConst(pixels, offset, count, src); return; }
+        if (pixels == null || offset < 0 || offset + count > pixels.Length) { return; }
         uint sr = (src >> 16) & 255U;
         uint sg = (src >> 8) & 255U;
         uint sb = src & 255U;
+        nint cur = (nint)pixels + (nint)offset * 4;
+        nint end = cur + (nint)count * 4;
         // 常量色叠在大片同色底上（阴影内部、半透明面板压背景）是常态：记住上一个
         // 目标像素的结果，同值直接复用（逐位相同，只省重复运算）。
-        uint lastD = pixels[offset] ^ 1U;
-        uint lastOut = 0U;
-        for (int i = 0; i < count; i = i + 1) {
-            uint d = pixels[offset + i];
+        uint lastD = (uint)Marshal.ReadInt32(cur) ^ 1U;
+        int lastOut = 0;
+        while (cur < end) {
+            uint d = (uint)Marshal.ReadInt32(cur);
             if (d != lastD) {
                 lastD = d;
-                lastOut = (d >> 24) == 255U
+                lastOut = (int)((d >> 24) == 255U
                     ? GuiColorOps.BlendOverOpaqueFast(d, sr, sg, sb, sa)
-                    : GuiColorOps.BlendOver(d, src);
+                    : GuiColorOps.BlendOver(d, src));
             }
-            pixels[offset + i] = lastOut;
+            Marshal.WriteInt32(cur, lastOut);
+            cur = cur + 4;
         }
     }
 
@@ -235,6 +248,14 @@ public class CpuGuiBackend : IGuiBackend {
         uint sa = (color >> 24) & 255U;
         if (x1 <= x0 || y1 <= y0 || sa == 0U) { return; }
         s.MarkDirty(x0, y0, x1, y1);
+        if (sa == 255U) {
+            int rw = x1 - x0;
+            for (int py = y0; py < y1; py = py + 1) {
+                CpuGuiBackend.FillRunConst(s.Pixels, py * s.Stride + x0, rw, color);
+            }
+            CpuGuiBackend.RecordStat(0, (long)rw * (long)(y1 - y0));
+            return;
+        }
         long assignedPx = 0L;
         long blendedPx = 0L;
         for (int py = y0; py < y1; py = py + 1) {
@@ -280,11 +301,7 @@ public class CpuGuiBackend : IGuiBackend {
     }
 
     private static void CopyRows(uint[] src, int srcOff, int srcStride, uint[] dst, int dstOff, int dstStride, int w, int h) {
-        for (int j = 0; j < h; j = j + 1) {
-            int sRow = srcOff + j * srcStride;
-            int dRow = dstOff + j * dstStride;
-            GuiColorOps.CopyPx(src, sRow, dst, dRow, w);
-        }
+        GuiColorOps.CopyPx2D(src, srcOff, srcStride, dst, dstOff, dstStride, w, h);
     }
 
     // ---- Rectangles & Rounded Shapes ----
@@ -862,12 +879,39 @@ public class CpuGuiBackend : IGuiBackend {
             uint[] dst = surface.Pixels;
             int count = x1 - x0;
             int srcX = x0 - left;
-            for (int py = y0; py < y1; py = py + 1) {
-                int srcAt = (py - top) * (int)tw + srcX;
-                int dstAt = py * surface.Stride + x0;
-                for (int i = 0; i < count; i = i + 1) {
-                    uint pixel = src[srcAt + i];
-                    if (pixel != 0U) { dst[dstAt + i] = GuiColorOps.BlendOver(dst[dstAt + i], pixel); }
+            int twI = (int)tw;
+            if (src != null && dst != null && count > 0
+                && (long)(y1 - 1 - top) * (long)twI + (long)(srcX + count) <= (long)src.Length
+                && (long)(y1 - 1) * (long)surface.Stride + (long)x1 <= (long)dst.Length) {
+                nint srcBase = (nint)src;
+                nint dstBase = (nint)dst;
+                for (int py = y0; py < y1; py = py + 1) {
+                    nint sp = srcBase + ((nint)(py - top) * (nint)twI + (nint)srcX) * 4;
+                    nint dp = dstBase + ((nint)py * (nint)surface.Stride + (nint)x0) * 4;
+                    nint end = sp + (nint)count * 4;
+                    uint lastS = 0U;
+                    uint lastD = 0U;
+                    int lastOut = 0;
+                    bool haveLast = false;
+                    while (sp < end) {
+                        uint pixel = (uint)Marshal.ReadInt32(sp);
+                        if (pixel != 0U) {
+                            if ((pixel >> 24) == 255U) {
+                                Marshal.WriteInt32(dp, (int)pixel);
+                            } else {
+                                uint d = (uint)Marshal.ReadInt32(dp);
+                                if (!haveLast || pixel != lastS || d != lastD) {
+                                    lastS = pixel;
+                                    lastD = d;
+                                    lastOut = (int)GuiColorOps.BlendOver(d, pixel);
+                                    haveLast = true;
+                                }
+                                Marshal.WriteInt32(dp, lastOut);
+                            }
+                        }
+                        sp = sp + 4;
+                        dp = dp + 4;
+                    }
                 }
             }
             return;
@@ -2146,29 +2190,50 @@ public class CpuGuiBackend : IGuiBackend {
                 continue;
             }
             if (tile.Bpp == 1) {
-                // 热路径：数组与步长提到循环外（逐像素字段读取 + 函数调用曾占文字成本的大半），
+                // 热路径：提前做完边界校验后用原生指针遍历（省去每像素 3 次数组边界检查），
                 // 目标不透明时走精确 /255 快速混合；结果与 SetPixelAa→BlendOver 逐位一致。
                 uint[] dstPx = surface.Pixels;
                 byte[] covBuf = tile.Coverage;
                 int stride = surface.Stride;
                 int tw = tile.Width;
                 uint rgb = effectiveColor & 0x00FFFFFFU;
-                for (int py = py0; py < py1; py = py + 1) {
-                    int sRow = py * tw;
-                    int dRow = (oy + py) * stride + ox;
-                    for (int px = px0; px < px1; px = px + 1) {
-                        uint cov = (uint)(gammaLut[covBuf[sRow + px] & 255] & 255);
-                        if (cov == 0U) { continue; }
-                        uint pa = ca * cov;
-                        pa = (pa + 1U + (pa >>> 8)) >>> 8;
-                        if (pa == 0U) { continue; }
-                        int di = dRow + px;
-                        if (pa == 255U) { dstPx[di] = 0xFF000000U | rgb; continue; }
-                        uint dp = dstPx[di];
-                        if ((dp >>> 24) == 255U) {
-                            dstPx[di] = GuiColorOps.BlendOverOpaqueFast(dp, cr, cg, cb, pa);
-                        } else {
-                            dstPx[di] = GuiColorOps.BlendOver(dp, (pa << 24) | rgb);
+                int spanW = px1 - px0;
+                if (dstPx != null && covBuf != null && gammaLut != null && gammaLut.Length >= 256
+                    && (oy + py0) * stride + ox + px0 >= 0
+                    && (long)(oy + py1 - 1) * (long)stride + (long)(ox + px1) <= (long)dstPx.Length
+                    && py0 * tw + px0 >= 0
+                    && (long)(py1 - 1) * (long)tw + (long)px1 <= (long)covBuf.Length) {
+                    nint dstBase = (nint)dstPx;
+                    nint covBase = (nint)covBuf;
+                    nint lutPtr = (nint)gammaLut;
+                    uint fullOpaque = 0xFF000000U | rgb;
+                    for (int py = py0; py < py1; py = py + 1) {
+                        nint cp = covBase + (nint)(py * tw + px0);
+                        nint cEnd = cp + (nint)spanW;
+                        nint dp = dstBase + ((nint)(oy + py) * (nint)stride + (nint)(ox + px0)) * 4;
+                        while (cp < cEnd) {
+                            byte rawCov = Marshal.ReadByte(cp);
+                            if (rawCov != 0) {
+                                uint cov = (uint)Marshal.ReadByte(lutPtr, (int)rawCov);
+                                if (cov != 0U) {
+                                    uint pa = ca * cov;
+                                    pa = (pa + 1U + (pa >>> 8)) >>> 8;
+                                    if (pa != 0U) {
+                                        if (pa == 255U) {
+                                            Marshal.WriteInt32(dp, (int)fullOpaque);
+                                        } else {
+                                            uint d = (uint)Marshal.ReadInt32(dp);
+                                            if ((d >>> 24) == 255U) {
+                                                Marshal.WriteInt32(dp, (int)GuiColorOps.BlendOverOpaqueFast(d, cr, cg, cb, pa));
+                                            } else {
+                                                Marshal.WriteInt32(dp, (int)GuiColorOps.BlendOver(d, (pa << 24) | rgb));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            cp = cp + 1;
+                            dp = dp + 4;
                         }
                     }
                 }
@@ -2776,17 +2841,33 @@ public class CpuGuiBackend : IGuiBackend {
             if (dy0 + ch > dst.ClipY1) { ch = dst.ClipY1 - dy0; }
             if (cw <= 0 || ch <= 0) { return; }
             dst.MarkDirty(dx0, dy0, dx0 + cw, dy0 + ch);
-            for (int row = 0; row < ch; row = row + 1) {
-                int sOff = (sy0 + row) * src.Stride + sx0;
-                int dOff = (dy0 + row) * dst.Stride + dx0;
-                for (int col = 0; col < cw; col = col + 1) {
-                    uint sp = src.Pixels[sOff + col];
-                    uint sa = (sp >> 24) & 255U;
-                    if (sa == 0U) { continue; }
-                    if (op < 1000) { sa = (sa * (uint)op + 500U) / 1000U; }
-                    if (sa == 0U) { continue; }
-                    uint outCol = (sa << 24) | (sp & 0x00FFFFFFU);
-                    dst.Pixels[dOff + col] = sa == 255U ? outCol : GuiColorOps.BlendOver(dst.Pixels[dOff + col], outCol);
+            if (src.Pixels != null && dst.Pixels != null
+                && (long)(sy0 + ch - 1) * (long)src.Stride + (long)(sx0 + cw) <= (long)src.Pixels.Length
+                && (long)(dy0 + ch - 1) * (long)dst.Stride + (long)(dx0 + cw) <= (long)dst.Pixels.Length) {
+                nint srcBase = (nint)src.Pixels;
+                nint dstBase = (nint)dst.Pixels;
+                for (int row = 0; row < ch; row = row + 1) {
+                    nint sp = srcBase + ((nint)(sy0 + row) * (nint)src.Stride + (nint)sx0) * 4;
+                    nint dp = dstBase + ((nint)(dy0 + row) * (nint)dst.Stride + (nint)dx0) * 4;
+                    nint end = sp + (nint)cw * 4;
+                    while (sp < end) {
+                        uint sPx = (uint)Marshal.ReadInt32(sp);
+                        uint sa = (sPx >> 24) & 255U;
+                        if (sa != 0U) {
+                            if (op < 1000) { sa = (sa * (uint)op + 500U) / 1000U; }
+                            if (sa != 0U) {
+                                uint outCol = (sa << 24) | (sPx & 0x00FFFFFFU);
+                                if (sa == 255U) {
+                                    Marshal.WriteInt32(dp, (int)outCol);
+                                } else {
+                                    uint dPx = (uint)Marshal.ReadInt32(dp);
+                                    Marshal.WriteInt32(dp, (int)GuiColorOps.BlendOver(dPx, outCol));
+                                }
+                            }
+                        }
+                        sp = sp + 4;
+                        dp = dp + 4;
+                    }
                 }
             }
             return;

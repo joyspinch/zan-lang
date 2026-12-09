@@ -216,6 +216,15 @@ public class AsyncLowerPass {
         // 1. Split blocks so every MirOp.Await sits at the end of its own basic block.
         List<AsyncAwaitSite> sites = AsyncLowerPass.SplitAwaitBlocks(fn);
 
+        // Fast path: 0-await async Task/Task<T> methods with no loops or inner EH frames
+        // run their body directly in the launcher inside a minimal TryEnter wrapper,
+        // avoiding $resume creation and parameter spill/reload overhead.
+        if (sites.Count == 0 && deferredFuncId < 0 && origEhCount == 0 &&
+            (fn.EhCleanups == null || fn.EhCleanups.Count == 0) &&
+            AsyncLowerPass.TryLowerZeroAwaitFast(mod, fn)) {
+            return;
+        }
+
         // 2. Compute address-taken locals (e.g. `out`/`ref` arguments passed to awaited callees,
         //    or `NativeMemory.AddressOf`): these MUST live directly in the heap frame so their
         //    pointers stay valid across suspension boundaries!
@@ -1232,7 +1241,9 @@ public class AsyncLowerPass {
         copy.Flags = src.Flags;
         copy.EhCleanup = src.EhCleanup;
 
-        if (src.Op == MirOp.Call || src.Op == MirOp.CallVirtual || src.Op == MirOp.CallIndirect || src.Op == MirOp.MakeClosure || src.Op == MirOp.BlockingStart) {
+        if (src.Op == MirOp.Call || src.Op == MirOp.CallVirtual || src.Op == MirOp.CallIndirect ||
+            src.Op == MirOp.MakeClosure || src.Op == MirOp.BlockingStart ||
+            (src.Op == MirOp.StrConcat && src.ArgLen > 0)) {
             List<int> remappedArgs = new List<int>();
             for (int a = 0; a < src.ArgLen; a = a + 1) {
                 remappedArgs.Add(origFn.ArgPool[src.ArgStart + a] + 1);
@@ -1354,5 +1365,80 @@ public class AsyncLowerPass {
         // 4. Return the Task handle to caller.
         blk.Term = MirTerm.MakeReturn(frameLocal, sp);
         blk.HasTerminator = true;
+    }
+
+    private static bool TryLowerZeroAwaitFast(MirModule mod, MirFunc fn) {
+        if (fn.ReturnTypeId <= 0 || mod.Types == null) { return false; }
+        SemaType retTy = mod.Types.GetType(fn.ReturnTypeId);
+        if (retTy.Kind != TypeKind.Task || fn.Blocks.Count == 0) { return false; }
+        int elemRetTypeId = retTy.ElemTypeId > 0 ? retTy.ElemTypeId : mod.Types.TypeVoid;
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind || !blk.HasTerminator) { return false; }
+            MirTerm t = blk.Term;
+            if (t.Kind != MirTermKind.Goto && t.Kind != MirTermKind.Branch &&
+                t.Kind != MirTermKind.Switch && t.Kind != MirTermKind.Return && t.Kind != MirTermKind.Throw) {
+                return false;
+            }
+            if ((t.Kind == MirTermKind.Goto || t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) && t.TargetA == 0) {
+                return false;
+            }
+            if (t.Kind == MirTermKind.Branch && t.TargetB == 0) {
+                return false;
+            }
+            if (t.Kind == MirTermKind.Switch) {
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    if (fn.SwitchCases[t.CaseStart + c].TargetBlock == 0) { return false; }
+                }
+            }
+        }
+
+        SourceSpan sp = fn.Locals.Count > 0 ? fn.Locals[0].Span : SourceSpan.Invalid();
+        int frameLocal = fn.AddTemp(fn.ReturnTypeId, true, sp);
+        int faultExLocal = fn.AddTemp(mod.Types.TypeObject, false, sp);
+
+        MirBlock oldEntry = fn.Blocks[0];
+        int bodyStartBb = fn.AddBlock();
+        MirBlock bodyStart = fn.Blocks[bodyStartBb];
+        for (int i = 0; i < oldEntry.Insts.Count; i = i + 1) {
+            bodyStart.Insts.Add(oldEntry.Insts[i]);
+        }
+        bodyStart.Term = oldEntry.Term;
+        bodyStart.HasTerminator = oldEntry.HasTerminator;
+
+        int catchAllBb = fn.AddUnwindBlock();
+        MirBlock catchBlk = fn.Blocks[catchAllBb];
+        catchBlk.Insts.Add(MirInst.MakeLandingPad(sp));
+        catchBlk.Insts.Add(MirInst.MakeGetException(faultExLocal, mod.Types.TypeObject, sp));
+        catchBlk.Insts.Add(MirInst.MakeAsyncComplete(frameLocal, 2, faultExLocal, mod.Types.TypeObject, sp));
+        catchBlk.Term = MirTerm.MakeReturn(frameLocal, sp);
+        catchBlk.HasTerminator = true;
+
+        oldEntry.Insts.Clear();
+        oldEntry.Insts.Add(MirInst.MakeAsyncFrameAlloc(frameLocal, fn.ReturnTypeId, -1, (int)MinFrameSize, sp));
+        for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+            MirLocal pl = fn.Locals[i];
+            if (pl.IsParam && !pl.IsRef && pl.NeedsArc) {
+                oldEntry.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
+            }
+        }
+        oldEntry.Term = MirTerm.MakeTryEnter(bodyStartBb, catchAllBb, 0, sp);
+        oldEntry.HasTerminator = true;
+
+        for (int b = 1; b < fn.Blocks.Count; b = b + 1) {
+            if (b == catchAllBb) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind == MirTermKind.Return) {
+                MirTerm rt = blk.Term;
+                blk.Insts.Add(MirInst.MakeEhPop(0, rt.Span));
+                blk.Insts.Add(MirInst.MakeAsyncComplete(frameLocal, 1, rt.RetLocal, elemRetTypeId, rt.Span));
+                blk.Term = MirTerm.MakeReturn(frameLocal, rt.Span);
+            }
+        }
+
+        fn.EhFrameCount = 1;
+        fn.IsAsync = false;
+        return true;
     }
 }
