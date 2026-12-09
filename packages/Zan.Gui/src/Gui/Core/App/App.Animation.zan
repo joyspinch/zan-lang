@@ -1,45 +1,12 @@
 using System;
 using System.Collections.Generic;
 using Gui.Backend;
+using Gui.Core.App;
 namespace Gui;
 public partial class App {
-    List<AnimSlot> anims;
-    Dictionary<int, int> animKeyMap;
-    // 被 SweepIdleAnimSlots 回收的键：回收时值必为 0，再次取用时从 0 起步过渡，
-    // 而不是当作"首次出现"直接落在目标值（大页面 hover 突变）。
-    Dictionary<int, bool> animSweptKeys;
-    bool freezeAnimClock;
-    int animNextMs;
-    int animRequestCount;
-    private int paintAnimRequestCount;
-    bool animRectValid;
-    bool animRectAll;
-    int animRX;
-    int animRY;
-    int animRW;
-    int animRH;
-    bool animPrevValid;
-    int animPX;
-    int animPY;
-    int animPW;
-    int animPH;
     void InitAnimation() {
-        this.anims = new List<AnimSlot>();
-        this.animKeyMap = new Dictionary<int, int>();
-        this.animSweptKeys = null;
-        this.freezeAnimClock = false;
-        this.animNextMs = -1;
-        this.animRectValid = false;
-        this.animRectAll = false;
-        this.animRX = 0;
-        this.animRY = 0;
-        this.animRW = 0;
-        this.animRH = 0;
-        this.animPrevValid = false;
-        this.animPX = 0;
-        this.animPY = 0;
-        this.animPW = 0;
-        this.animPH = 0;
+        if (this.Anim == null) { this.Anim = new AnimTracker(this); }
+        else { this.Anim.Reset(); }
         this.displayAnimationPending = false;
     }
     public void SetMaxFps(double fps) {
@@ -73,9 +40,7 @@ public partial class App {
         this.RequestFullAnimationFrameAt(Window.GetTickMs() + minIntervalMs);
     }
     private void RequestFullAnimationFrameAt(int dueMs) {
-        animRequestCount = animRequestCount + 1;
-        if (animNextMs < 0 || dueMs < animNextMs) { animNextMs = dueMs; }
-        animRectAll = true;
+        this.Anim.RequestFullAt(dueMs);
     }
     void RequestAnimationFrameIn(int minIntervalMs, int x, int y, int w, int h) {
         if (minIntervalMs <= 0) {
@@ -85,238 +50,60 @@ public partial class App {
         this.RequestAnimationFrameAt(Window.GetTickMs() + minIntervalMs, x, y, w, h);
     }
     void RequestAnimationFrameAt(int dueMs, int x, int y, int w, int h, bool paintOnly = false) {
-        if (paintOnly) { paintAnimRequestCount = paintAnimRequestCount + 1; }
-        animRequestCount = animRequestCount + 1;
-        if (animNextMs < 0 || dueMs < animNextMs) { animNextMs = dueMs; }
-        if (canvas == null || w <= 0 || h <= 0) { animRectAll = true; return; }
-        int pad = this.Scale(6);
-        int x0 = x - pad;
-        int y0 = y - pad;
-        int x1 = x + w + pad;
-        int y1 = y + h + pad;
-        if (x1 <= 0 || y1 <= 0 || x0 >= canvas.Width() || y0 >= canvas.Height()) {
-            x0 = 0;
-            y0 = 0;
-            x1 = 1;
-            y1 = 1;
-        }
-        if (animRectValid) {
-            if (animRX < x0) { x0 = animRX; }
-            if (animRY < y0) { y0 = animRY; }
-            if (animRX + animRW > x1) { x1 = animRX + animRW; }
-            if (animRY + animRH > y1) { y1 = animRY + animRH; }
-        }
-        if (x0 < 0) { x0 = 0; }
-        if (y0 < 0) { y0 = 0; }
-        if (x1 > canvas.Width()) { x1 = canvas.Width(); }
-        if (y1 > canvas.Height()) { y1 = canvas.Height(); }
-        if (x1 - x0 <= 0 || y1 - y0 <= 0) { animRectAll = true; return; }
-        animRX = x0;
-        animRY = y0;
-        animRW = x1 - x0;
-        animRH = y1 - y0;
-        animRectValid = true;
+        int cw = canvas != null ? canvas.Width() : 0;
+        int ch = canvas != null ? canvas.Height() : 0;
+        this.Anim.RequestAt(dueMs, x, y, w, h, this.Scale(6), cw, ch, paintOnly);
     }
-    int AnimIndex(int key) {
-        if (animKeyMap != null) {
-            int found = 0;
-            if (animKeyMap.TryGetValue(key, out found)) { return found; }
-            return -1;
-        }
-        for (int i = 0; i < anims.Count; i = i + 1) {
-            if (anims[i].key == key) { return i; }
-        }
-        return -1;
-    }
-    void AnimAdd(int key, int val, int target, int durMs) {
-        if (anims.Count >= 128) { this.SweepIdleAnimSlots(); }
-        int idx = anims.Count;
-        anims.Add(new AnimSlot(key, val, target, val, nowMs, durMs));
-        if (animKeyMap != null) { animKeyMap[key] = idx; }
-    }
-    // 键曾被回收（回收时 cur == dst == 0）则消费该记录并返回 true。
-    private bool TakeSweptAnimKey(int key) {
-        if (animSweptKeys == null) { return false; }
-        bool seen = false;
-        if (!animSweptKeys.TryGetValue(key, out seen)) { return false; }
-        animSweptKeys.Remove(key);
-        return true;
-    }
-    private void RememberSweptAnimKey(int key) {
-        if (animSweptKeys == null) { animSweptKeys = new Dictionary<int, bool>(); }
-        // 只存键，上限防长运行无界增长；溢出时整体清空（最坏退化为旧行为：一次跳变）。
-        if (animSweptKeys.Count >= 4096) { animSweptKeys.Clear(); }
-        animSweptKeys[key] = true;
-    }
-    // 回收已收敛归零且超过 2s 未被访问的瞬态交互槽位，避免长运行窗口无界增长。
-    private void SweepIdleAnimSlots() {
-        int i = anims.Count - 1;
-        while (i >= 0) {
-            AnimSlot s = anims[i];
-            if (s.cur == 0 && s.dst == 0 && (nowMs - s.lastTouchMs) > 2000) {
-                int last = anims.Count - 1;
-                if (animKeyMap != null) { animKeyMap.Remove(s.key); }
-                this.RememberSweptAnimKey(s.key);
-                if (i != last) {
-                    AnimSlot moved = anims[last];
-                    anims[i] = moved;
-                    if (animKeyMap != null) { animKeyMap[moved.key] = i; }
-                }
-                anims.RemoveAt(last);
-            }
-            i = i - 1;
-        }
-    }
-    int StateGet(int key, int dflt) {
-        int idx = AnimIndex(key);
-        if (idx < 0) {
-            if (animSweptKeys != null && animSweptKeys.ContainsKey(key)) { return 0; }
-            return dflt;
-        }
-        anims[idx].lastTouchMs = nowMs;
-        return anims[idx].cur;
-    }
-    void StateSet(int key, int val) {
-        int idx = AnimIndex(key);
-        if (idx < 0) { this.TakeSweptAnimKey(key); AnimAdd(key, val, val, 1); return; }
-        AnimSlot a = anims[idx];
-        a.cur = val;
-        a.dst = val;
-        a.src = val;
-        a.lastTouchMs = nowMs;
-    }
+    int StateGet(int key, int dflt) { return this.Anim.StateGet(key, dflt, nowMs); }
+    void StateSet(int key, int val) { this.Anim.StateSet(key, val, nowMs); }
     int AnimToValue(int key, int target, int durMs) {
         bool active;
-        return this.AnimToCore(key, target, durMs, out active);
+        return this.Anim.AnimToCore(key, target, durMs, nowMs, out active);
     }
-    private int AnimToCore(int key, int target, int durMs, out bool active) {
-        int idx = AnimIndex(key);
-        if (idx < 0) {
-            if (target != 0 && durMs > 0 && this.TakeSweptAnimKey(key)) {
-                // 回收前静止在 0：从 0 起步，恢复被回收前应有的过渡。
-                AnimAdd(key, 0, target, durMs);
-                AnimSlot revived = anims[anims.Count - 1];
-                revived.startMs = nowMs;
-                int v = this.EvalAnimationSlot(revived);
-                active = revived.cur != revived.dst;
-                return v;
-            }
-            AnimAdd(key, target, target, durMs);
-            active = false;
-            return target;
-        }
-        AnimSlot a = anims[idx];
-        a.lastTouchMs = nowMs;
-        if (a.dst != target) {
-            a.src = a.cur;
-            a.dst = target;
-            a.startMs = nowMs;
-            a.dur = durMs;
-        }
-        int val = this.EvalAnimationSlot(a);
-        active = a.cur != a.dst;
-        return val;
-    }
-    private int EvalAnimationSlot(AnimSlot a) {
-        int from = a.src;
-        int tgt = a.dst;
-        if (from == tgt) { a.cur = tgt; return tgt; }
-        int dur = a.dur;
-        if (dur < 1) { dur = 1; }
-        int elapsed = nowMs - a.startMs;
-        if (elapsed < 0) { elapsed = 0; }
-        long pLong = (long)elapsed * 1000 / (long)dur;
-        int p = pLong > 1000 ? 1000 : (int)pLong;
-        int e = App.Ease(p);
-        int val = from + (int)(((long)tgt - (long)from) * (long)e / 1000);
-        a.cur = p >= 1000 ? tgt : val;
-        return a.cur;
-    }
-    bool AnimActive(int key) {
-        int idx = AnimIndex(key);
-        if (idx < 0) { return false; }
-        return anims[idx].cur != anims[idx].dst;
-    }
-    void AnimRestart(int key, int durMs) {
-        int idx = AnimIndex(key);
-        if (durMs < 1) { durMs = 1; }
-        if (idx < 0) {
-            this.AnimAdd(key, 0, 1000, durMs);
-            return;
-        }
-        AnimSlot a = this.anims[idx];
-        a.src = 0;
-        a.cur = 0;
-        a.dst = 1000;
-        a.startMs = this.nowMs;
-        a.dur = durMs;
-    }
+    bool AnimActive(int key) { return this.Anim.IsActive(key); }
+    void AnimRestart(int key, int durMs) { this.Anim.Restart(key, durMs, nowMs); }
     public int AnimTo(int key, int target, int durMs) {
         bool active;
-        int value = this.AnimToCore(key, target, durMs, out active);
-        if (active) {
-            needsRedraw = true;
-        }
+        int value = this.Anim.AnimToCore(key, target, durMs, nowMs, out active);
+        if (active) { needsRedraw = true; }
         return value;
     }
-    public int AnimToIn(int key, int target, int durMs,
-                 int x, int y, int w, int h) {
+    public int AnimToIn(int key, int target, int durMs, int x, int y, int w, int h) {
         bool active;
-        int value = this.AnimToCore(key, target, durMs, out active);
+        int value = this.Anim.AnimToCore(key, target, durMs, nowMs, out active);
         if (active) { this.RequestAnimationFrameIn(x, y, w, h); }
         return value;
     }
     public int AnimIntroValue(int key, int durMs) {
         bool active;
-        return this.AnimIntroCore(key, durMs, out active);
-    }
-    private int AnimIntroCore(int key, int durMs, out bool active) {
-        int idx = AnimIndex(key);
-        if (idx < 0) {
-            this.AnimAdd(key, 0, 1000, durMs);
-            active = true;
-            return 0;
-        }
-        AnimSlot a = anims[idx];
-        a.lastTouchMs = nowMs;
-        int val = this.EvalAnimationSlot(a);
-        active = a.cur != a.dst;
-        return val;
+        return this.Anim.AnimIntroCore(key, durMs, nowMs, out active);
     }
     public int AnimIntro(int key, int durMs) {
         bool active;
-        int value = this.AnimIntroCore(key, durMs, out active);
-        if (active) {
-            needsRedraw = true;
-        }
+        int value = this.Anim.AnimIntroCore(key, durMs, nowMs, out active);
+        if (active) { needsRedraw = true; }
         return value;
     }
     public int AnimIntroIn(int key, int durMs, int x, int y, int w, int h) {
         bool active;
-        int value = this.AnimIntroCore(key, durMs, out active);
+        int value = this.Anim.AnimIntroCore(key, durMs, nowMs, out active);
         if (active) { this.RequestAnimationFrameIn(x, y, w, h); }
         return value;
     }
-    static int Ease(int p) {
-        if (p <= 0) { return 0; }
-        if (p >= 1000) { return 1000; }
-        int t2 = p * p / 1000;
-        int t3 = t2 * p / 1000;
-        return 3 * t2 - 2 * t3;
-    }
+    static int Ease(int p) { return AnimTracker.Ease(p); }
     void FreezeAnimClock(int fixedMs) {
         Window.FreezeTick(fixedMs);
         nowMs = Window.GetTickMs();
-        freezeAnimClock = true;
+        this.Anim.freezeAnimClock = true;
         lastFrameMs = nowMs;
         lastPresentMs = nowMs;
-        animNextMs = -1;
+        this.Anim.animNextMs = -1;
         wakeNextMs = -1;
         wakeFrameNextMs = -1;
     }
     void UnfreezeAnimClock() {
         Window.UnfreezeTick();
-        freezeAnimClock = false;
+        this.Anim.freezeAnimClock = false;
         nowMs = Window.GetTickMs();
         lastFrameMs = nowMs;
     }
