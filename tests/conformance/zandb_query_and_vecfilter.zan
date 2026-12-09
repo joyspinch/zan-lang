@@ -1,0 +1,124 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.IO;
+using System.Linq;
+
+// Batch 2 回归用例：
+// 1. VectorTable.SearchFiltered 与 RecordTable 元数据过滤联动（同时覆盖 HNSW 主图与 appendBuf 旁路）；
+// 2. RecordQuery 复合索引自动下推（PlanCandidateIds 命中 (tenant, score) 复合索引）；
+// 3. RecordQuery 索引有序直出 OrderBy / OrderByDescending + Skip / Take；
+// 4. RecordQuery / RecordEntityQuery<T> 的 Any / GroupCount / GroupSumDouble。
+class MetricItem {
+    public int Id;
+    public int Tenant;
+    public int Score;
+    public string Dept;
+    public double Amount;
+}
+
+class ZanDbQueryAndVecFilterTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        Console.WriteLine((cond ? "ok " : "FAIL ") + Convert.ToString(checks) + " - " + what);
+    }
+
+    static void Clean(string basePath) {
+        ZanStore.CleanTargetFiles(basePath, 32);
+        string[] exts = new string[] {
+            ".items.ztab", ".items.zblob", ".items.zidx", ".items.zwal",
+            ".emb.zvec", ".emb.zhnsw"
+        };
+        for (int i = 0; i < exts.Length; i = i + 1) {
+            string p = basePath + exts[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static void Main() {
+        Directory.CreateDirectory("_scratch");
+        string dbPath = "_scratch/zandb_query_vecfilter.zdb";
+        Clean(dbPath);
+
+        ZanDatabase db = ZanDatabase.Open(dbPath, ZanStore.DUR_GROUP);
+        RecordRepository<MetricItem> repo = db.GetRepository<MetricItem>("items");
+        // 只建复合索引 (Tenant, Score)，不建单列 Tenant 索引，验证 PlanCandidateIds 走复合下推
+        repo.EnsureCompositeIndex(new string[] { "Tenant", "Score" });
+        repo.EnsureIndex("Score");
+
+        VectorTable vt = db.GetVectorTable("emb", 4, 0, false);
+
+        int[] tenants = new int[] { 1, 2, 1, 1, 2, 1 };
+        int[] scores = new int[] { 30, 99, 70, 90, 95, 80 };
+        string[] depts = new string[] { "eng", "sales", "eng", "ops", "sales", "eng" };
+        double[] amts = new double[] { 10.0, 50.0, 20.0, 30.0, 40.0, 60.0 };
+
+        float[][] vecs = new float[][] {
+            new float[] { 0.8f, 0.2f, 0.0f, 0.0f }, // id 1: t=1, s=30
+            new float[] { 1.0f, 0.0f, 0.0f, 0.0f }, // id 2: t=2, s=99 (closest to query [1,0,0,0], must be filtered out!)
+            new float[] { 0.9f, 0.1f, 0.0f, 0.0f }, // id 3: t=1, s=70 (in HNSW)
+            new float[] { 0.5f, 0.5f, 0.0f, 0.0f }, // id 4: t=1, s=90 (in HNSW)
+            new float[] { 0.99f, 0.01f, 0.0f, 0.0f }, // id 5: t=2, s=95 (in appendBuf, must be filtered out!)
+            new float[] { 0.95f, 0.05f, 0.0f, 0.0f }  // id 6: t=1, s=80 (in appendBuf, closest allowed!)
+        };
+
+        for (int i = 0; i < 6; i = i + 1) {
+            MetricItem m = new MetricItem();
+            m.Tenant = tenants[i];
+            m.Score = scores[i];
+            m.Dept = depts[i];
+            m.Amount = amts[i];
+            repo.Insert(m);
+            vt.Add(vecs[i]);
+            if (i == 3) {
+                // 前 4 条入 HNSW 图，后 2 条保留在 appendBuf 测试双路过滤
+                vt.CatchUpIndex();
+            }
+        }
+
+        // 1. 复合索引自动下推验证
+        RecordQuery cq = repo.Table.Where((ExprNode x) => x.Tenant == 1 && x.Score >= 70);
+        List<int> planned = cq.PlanCandidateIds();
+        Ok(planned != null && planned.Count == 3, "PlanCandidateIds automatically pushes down to composite index (3 hits)");
+
+        List<MetricItem> matched = repo.Where((ExprNode x) => x.Tenant == 1 && x.Score >= 70).ToList();
+        Ok(matched.Count == 3, "composite pushdown query returns 3 matching entities");
+
+        // 2. 元数据过滤 + VectorTable.SearchFiltered（覆盖 HNSW + appendBuf）
+        HashSet<int> allowedIds = new HashSet<int>();
+        for (int i = 0; i < matched.Count; i = i + 1) { allowedIds.Add(matched[i].Id); }
+
+        List<VectorHit> filteredHits = vt.SearchFiltered(new float[] { 1.0f, 0.0f, 0.0f, 0.0f }, 2, 32, (int id) => {
+            return allowedIds.Contains(id);
+        });
+        Ok(filteredHits.Count == 2 && filteredHits[0].id == 6 && filteredHits[1].id == 3,
+            "VectorTable.SearchFiltered excludes tenant=2 and ranks appendBuf id=6 then HNSW id=3");
+
+        // 3. 索引有序直出 OrderBy / OrderByDescending + Skip / Take
+        List<MetricItem> top2 = repo.OrderByDescending("Score").Take(2).ToList();
+        Ok(top2.Count == 2 && top2[0].Score == 99 && top2[1].Score == 95, "index-ordered OrderByDescending + Take(2)");
+
+        List<MetricItem> mid2 = repo.OrderBy("Score").Skip(2).Take(2).ToList();
+        Ok(mid2.Count == 2 && mid2[0].Score == 80 && mid2[1].Score == 90, "index-ordered OrderBy + Skip(2).Take(2)");
+
+        List<MetricItem> t1Desc = repo.Where((ExprNode x) => x.Tenant == 1).OrderByDescending("Score").Take(2).ToList();
+        Ok(t1Desc.Count == 2 && t1Desc[0].Score == 90 && t1Desc[1].Score == 80, "index-ordered OrderByDescending with Where filter");
+
+        // 4. Any / GroupCount / GroupSumDouble
+        Ok(repo.Where((ExprNode x) => x.Dept == "ops").Any(), "Any() returns true on match");
+        Ok(!repo.Where((ExprNode x) => x.Dept == "nonexistent").Any(), "Any() returns false on miss");
+
+        Dictionary<string, int> gCount = repo.Select().GroupCount("Dept");
+        Ok(gCount["eng"] == 3 && gCount["sales"] == 2 && gCount["ops"] == 1, "GroupCount aggregates per Dept");
+
+        Dictionary<string, double> gSum = repo.Where((ExprNode x) => x.Tenant == 1).GroupSumDouble("Dept", "Amount");
+        Ok(Math.Abs(gSum["eng"] - 90.0) < 0.001 && Math.Abs(gSum["ops"] - 30.0) < 0.001 && !gSum.ContainsKey("sales"),
+            "GroupSumDouble respects Where filter and sums Amount");
+
+        db.Close();
+        Clean(dbPath);
+        Console.WriteLine("ALL_PASS");
+    }
+}

@@ -76,6 +76,64 @@ public class RecordQuery {
         return list.Count > 0 ? list[0] : null;
     }
 
+    // 是否存在至少一条匹配记录（纯索引 0 I/O，否则首条命中即早停）
+    public bool Any() {
+        if (this.table == null || !this.table.IsOpen()) { return false; }
+        List<int> candidateIds = this.PlanCandidateIds();
+        if (candidateIds != null && !this.HasResidual(this.expr)) {
+            return candidateIds.Count > 0;
+        }
+        if (candidateIds != null) {
+            for (int i = 0; i < candidateIds.Count; i = i + 1) {
+                RecordRow r = this.table.Get(candidateIds[i]);
+                if (r != null && (this.expr == null || this.EvalNode(this.expr, r))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        bool found = false;
+        this.table.Scan((int _id, RecordRow r) => {
+            if (this.expr == null || this.EvalNode(this.expr, r)) {
+                found = true;
+                return false;
+            }
+            return true;
+        });
+        return found;
+    }
+
+    // 流式分组计数（GROUP BY COUNT）
+    public Dictionary<string, int> GroupCount(string groupCol) {
+        Dictionary<string, int> counts = new Dictionary<string, int>();
+        if (this.table == null || !this.table.IsOpen() || groupCol == null) { return counts; }
+        RecordColumn gcol = this.table.schema.FindColumn(groupCol);
+        if (gcol == null) { return counts; }
+        this.ExecuteMatchedRows((int _id, RecordRow r) => {
+            string key = this.GetColStr(r, gcol.name);
+            int cur = 0;
+            counts.TryGetValue(key, out cur);
+            counts[key] = cur + 1;
+        });
+        return counts;
+    }
+
+    // 流式分组求和（GROUP BY SUM）
+    public Dictionary<string, double> GroupSumDouble(string groupCol, string valCol) {
+        Dictionary<string, double> sums = new Dictionary<string, double>();
+        if (this.table == null || !this.table.IsOpen() || groupCol == null || valCol == null) { return sums; }
+        RecordColumn gcol = this.table.schema.FindColumn(groupCol);
+        RecordColumn vcol = this.table.schema.FindColumn(valCol);
+        if (gcol == null || vcol == null) { return sums; }
+        this.ExecuteMatchedRows((int _id, RecordRow r) => {
+            string key = this.GetColStr(r, gcol.name);
+            double cur = 0.0;
+            sums.TryGetValue(key, out cur);
+            sums[key] = cur + this.GetNum(r, vcol);
+        });
+        return sums;
+    }
+
     // 执行查询计划并物化结果（两段式延迟关联分页）
     public List<RecordRow> ToList() {
         List<RecordRow> results = new List<RecordRow>();
@@ -132,6 +190,54 @@ public class RecordQuery {
                 }
             }
             return results;
+        }
+
+        // 索引有序直出路径：当排序列建有单调有序二级索引时，按 SortedKeyTree 顺序切片并早停回表，
+        // 避免全表物化与内存 O(N log N) 排序
+        if (this.table.HasIndex(this.orderCol)) {
+            RecordColumn ordCol = this.table.schema != null ? this.table.schema.FindColumn(this.orderCol) : null;
+            if (ordCol != null && ordCol.dataType != RecordDataType.Float32) {
+                List<int> orderedIds = this.table.FindIdsByRange(this.orderCol, "", "");
+                if (this.orderDesc && orderedIds.Count > 1) {
+                    orderedIds = this.ReverseIds(orderedIds);
+                }
+                HashSet<int> candSet = null;
+                if (candidateIds != null) {
+                    candSet = new HashSet<int>();
+                    for (int i = 0; i < candidateIds.Count; i = i + 1) {
+                        candSet.Add(candidateIds[i]);
+                    }
+                }
+                int skipped = 0;
+                int wantSkip = this.skipN > 0 ? this.skipN : 0;
+                int wantTake = this.takeN;
+                for (int i = 0; i < orderedIds.Count; i = i + 1) {
+                    int id = orderedIds[i];
+                    if (candSet != null && !candSet.Contains(id)) { continue; }
+                    if (!hasResidual) {
+                        if (skipped < wantSkip) {
+                            skipped = skipped + 1;
+                            continue;
+                        }
+                        RecordRow r = this.table.Get(id);
+                        if (r != null) {
+                            results.Add(r);
+                            if (wantTake > 0 && results.Count >= wantTake) { break; }
+                        }
+                    } else {
+                        RecordRow r = this.table.Get(id);
+                        if (r != null && (this.expr == null || this.EvalNode(this.expr, r))) {
+                            if (skipped < wantSkip) {
+                                skipped = skipped + 1;
+                                continue;
+                            }
+                            results.Add(r);
+                            if (wantTake > 0 && results.Count >= wantTake) { break; }
+                        }
+                    }
+                }
+                return results;
+            }
         }
 
         // 指定非主键排序列路径（先物化候选行再执行排序切片）
@@ -547,7 +653,93 @@ public class RecordQuery {
 
     public List<int> PlanCandidateIds() {
         if (this.expr == null) { return null; }
-        return this.ExtractIndexIds(this.expr);
+        List<int> compIds = this.PlanCompositeIndexIds(this.expr);
+        List<int> singleIds = this.ExtractIndexIds(this.expr);
+        if (compIds != null && singleIds != null) {
+            return this.IntersectIds(compIds, singleIds);
+        }
+        return compIds != null ? compIds : singleIds;
+    }
+
+    private void CollectConjuncts(ExprNode n, Dictionary<string, string> eqMap,
+                                  Dictionary<string, string> loMap, Dictionary<string, string> hiMap) {
+        if (n == null || this.table == null || this.table.schema == null) { return; }
+        if (n.Kind == 4) {
+            this.CollectConjuncts(n.A, eqMap, loMap, hiMap);
+            return;
+        }
+        if (n.Kind != 2) { return; }
+        if (n.Name == "&&") {
+            this.CollectConjuncts(n.A, eqMap, loMap, hiMap);
+            this.CollectConjuncts(n.B, eqMap, loMap, hiMap);
+            return;
+        }
+        if (n.Name == "==") {
+            if (n.A != null && n.A.Kind == 0 && n.B != null && n.B.Kind == 1) {
+                RecordColumn c = this.table.schema.FindColumn(n.A.Name);
+                if (c != null) { eqMap[c.name] = this.ConstToString(n.B); }
+            } else if (n.B != null && n.B.Kind == 0 && n.A != null && n.A.Kind == 1) {
+                RecordColumn c = this.table.schema.FindColumn(n.B.Name);
+                if (c != null) { eqMap[c.name] = this.ConstToString(n.A); }
+            }
+        } else if (n.Name == ">=" || n.Name == ">" || n.Name == "<=" || n.Name == "<") {
+            if (n.A != null && n.A.Kind == 0 && n.B != null && n.B.Kind == 1) {
+                RecordColumn c = this.table.schema.FindColumn(n.A.Name);
+                if (c != null) {
+                    string val = this.ConstToString(n.B);
+                    if (n.Name == ">=" || n.Name == ">") { loMap[c.name] = val; }
+                    else { hiMap[c.name] = val; }
+                }
+            }
+        }
+    }
+
+    // 自动匹配复合索引：全部列等值走 FindIdsByCompositeIndex，前缀等值 + 尾列范围走 FindIdsByCompositeRange
+    private List<int> PlanCompositeIndexIds(ExprNode n) {
+        if (this.table == null || this.table.compositeIndexes == null || this.table.compositeIndexes.Count == 0) {
+            return null;
+        }
+        Dictionary<string, string> eqMap = new Dictionary<string, string>();
+        Dictionary<string, string> loMap = new Dictionary<string, string>();
+        Dictionary<string, string> hiMap = new Dictionary<string, string>();
+        this.CollectConjuncts(n, eqMap, loMap, hiMap);
+        if (eqMap.Count == 0) { return null; }
+
+        List<int> best = null;
+        List<string> compNames = this.table.compositeIndexes.Keys;
+        for (int i = 0; i < compNames.Count; i = i + 1) {
+            List<string> cols = this.table.compositeIndexes[compNames[i]];
+            int m = cols.Count;
+            if (m < 2) { continue; }
+            bool allPrefixEq = true;
+            for (int p = 0; p < m - 1; p = p + 1) {
+                if (!eqMap.ContainsKey(cols[p])) { allPrefixEq = false; break; }
+            }
+            if (!allPrefixEq) { continue; }
+
+            string lastCol = cols[m - 1];
+            string[] colArr = new string[m];
+            for (int p = 0; p < m; p = p + 1) { colArr[p] = cols[p]; }
+
+            List<int> hit = null;
+            if (eqMap.ContainsKey(lastCol)) {
+                string[] valArr = new string[m];
+                for (int p = 0; p < m; p = p + 1) { valArr[p] = eqMap[cols[p]]; }
+                hit = this.table.FindIdsByCompositeIndex(colArr, valArr);
+            } else {
+                string lo = "";
+                string hi = "";
+                loMap.TryGetValue(lastCol, out lo);
+                hiMap.TryGetValue(lastCol, out hi);
+                string[] prefixVals = new string[m - 1];
+                for (int p = 0; p < m - 1; p = p + 1) { prefixVals[p] = eqMap[cols[p]]; }
+                hit = this.table.FindIdsByCompositeRange(colArr, prefixVals, lo != null ? lo : "", hi != null ? hi : "");
+            }
+            if (hit != null) {
+                best = best == null ? hit : this.IntersectIds(best, hit);
+            }
+        }
+        return best;
     }
 
     public List<int> ExtractIndexIds(ExprNode n) {
