@@ -14,6 +14,6 @@
 在仓库根目录执行：
 
 ```powershell
-.\build\zanc.exe examples\desktop_companion\src\DesktopCompanion.zan --auto-stdlib --embed examples\desktop_companion\src\DesktopCompanion.html=src/DesktopCompanion.html --subsystem windows -o _scratch\desktop_companion.exe
+.\build\zanc.exe examples\desktop_companion\src\DesktopCompanion.zan examples\desktop_companion\src\CompanionAvatarSvg.zan --auto-stdlib --embed examples\desktop_companion\src\DesktopCompanion.html=src/DesktopCompanion.html --subsystem windows -o _scratch\desktop_companion.exe
 .\_scratch\desktop_companion.exe
 ```
