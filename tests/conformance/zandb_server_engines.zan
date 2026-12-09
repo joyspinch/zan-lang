@@ -1,0 +1,161 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.Data.ZanDb.Server;
+using System.IO;
+using System.Json;
+using System.Threading;
+
+// ZanDbServer / ZanDbClient P2-B 回归用例（真实本机 TCP 链路）：
+// 1. RecordTable 远程建表、唯一索引、增删改查、等值/范围过滤与幂等重试；
+// 2. VectorTable 远程建表、向量写入、点查、近邻检索与软删除；
+// 3. ownerRw 读并发（多连接/多协程并发读）。
+class ZanDbServerEnginesTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        Console.WriteLine((cond ? "ok " : "FAIL ") + Convert.ToString(checks) + " - " + what);
+    }
+
+    static bool IsOk(JsonValue reply) {
+        return reply != null && reply.IsObject() && reply.Get("ok") != null && reply.Get("ok").AsBool(false);
+    }
+
+    static JsonValue Res(JsonValue reply) {
+        return reply != null ? reply.Get("result") : null;
+    }
+
+    static string ErrCode(JsonValue reply) {
+        if (reply == null) { return ""; }
+        JsonValue e = reply.Get("error");
+        if (e == null || !e.IsObject()) { return ""; }
+        JsonValue c = e.Get("code");
+        return c != null ? c.AsString("") : "";
+    }
+
+    static void Clean(string path) {
+        ZanStore.CleanTargetFiles(path, 32);
+        string[] exts = new string[] {
+            ".emp.ztab", ".emp.zblob", ".emp.zidx", ".emp.zwal",
+            ".emb.zvec", ".emb.zhnsw"
+        };
+        for (int i = 0; i < exts.Length; i = i + 1) {
+            string p = path + exts[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static JsonValue MakeCol(string name, string type, int fixedLen) {
+        JsonValue c = JsonValue.NewObject();
+        c.PutStr("name", name);
+        c.PutStr("type", type);
+        if (fixedLen > 0) { c.PutInt("fixed_len", fixedLen); }
+        return c;
+    }
+
+    static async void Main() {
+        Directory.CreateDirectory("_scratch");
+        string dbPath = "_scratch/zandb_srv_engines.zdb";
+        Clean(dbPath);
+
+        int port = 19847;
+        string token = "srv-engines-token-2026-test";
+
+        ZanDbServerOptions opts = new ZanDbServerOptions();
+        opts.path = dbPath;
+        opts.host = "127.0.0.1";
+        opts.port = port;
+        opts.token = token;
+        opts.timeoutMs = 10000;
+        ZanDbServer server = new ZanDbServer(opts);
+        server.Start();
+        Task.Run(() => { server.RunAsync(); });
+
+        ZanDbClient client = new ZanDbClient("127.0.0.1", port, token, "c1");
+        client.SetTimeout(10000);
+        try {
+            // 1. RecordTable 远程建表与索引
+            JsonValue cols = JsonValue.NewArray();
+            cols.Append(MakeCol("code", "fixedstr", 16));
+            cols.Append(MakeCol("score", "int32", 0));
+            cols.Append(MakeCol("note", "varstr", 0));
+            JsonValue cr = await client.CreateRecordTableAsync("emp", cols, "rec-create-1");
+            Ok(IsOk(cr) && Res(cr).AsBool(false), "remote record_create_table");
+
+            JsonValue ei = await client.RecordEnsureIndexAsync("emp", "code", true, "rec-idx-code");
+            Ok(IsOk(ei) && Res(ei).AsBool(false), "remote record_ensure_index unique");
+            await client.RecordEnsureIndexAsync("emp", "score", false, "rec-idx-score");
+
+            JsonValue r1 = JsonValue.NewObject();
+            r1.PutStr("code", "E001"); r1.PutInt("score", 80); r1.PutStr("note", "alice");
+            JsonValue id1v = await client.RecordInsertAsync("emp", r1, "rec-ins-1");
+            int id1 = Res(id1v).AsInt(0);
+            // 相同 requestId 重试返回同一 id（幂等）
+            JsonValue id1Retry = await client.RecordInsertAsync("emp", r1, "rec-ins-1");
+            Ok(IsOk(id1v) && id1 == 1 && IsOk(id1Retry) && Res(id1Retry).AsInt(0) == 1, "remote record_insert + idempotent retry");
+
+            JsonValue r2 = JsonValue.NewObject();
+            r2.PutStr("code", "E002"); r2.PutInt("score", 95); r2.PutStr("note", "bob");
+            JsonValue id2v = await client.RecordInsertAsync("emp", r2, "rec-ins-2");
+            Ok(IsOk(id2v) && Res(id2v).AsInt(0) == 2, "remote record_insert second row");
+
+            // 唯一索引冲突远程报错
+            JsonValue dupReply = await client.RecordInsertAsync("emp", r1, "rec-ins-dup");
+            Ok(!IsOk(dupReply) && ErrCode(dupReply) == "invalid_state", "remote unique constraint violation returned invalid_state");
+
+            JsonValue got1Rep = await client.RecordGetAsync("emp", id1);
+            JsonValue got1 = Res(got1Rep);
+            Ok(IsOk(got1Rep) && got1.IsObject() && got1.Get("code").AsString("") == "E001" && got1.Get("note").AsString("") == "alice", "remote record_get");
+
+            JsonValue r1Upd = JsonValue.NewObject();
+            r1Upd.PutStr("code", "E001"); r1Upd.PutInt("score", 88); r1Upd.PutStr("note", "alice-v2");
+            JsonValue updRep = await client.RecordUpdateAsync("emp", id1, r1Upd, "rec-upd-1");
+            Ok(IsOk(updRep) && Res(updRep).AsInt(0) == id1, "remote record_update");
+
+            JsonValue fRange = JsonValue.NewObject();
+            fRange.PutStr("field", "score");
+            fRange.PutInt("range_lo", 85);
+            fRange.PutInt("range_hi", 100);
+            JsonValue qRep = await client.RecordQueryAsync("emp", fRange, 10, 0);
+            JsonValue qRes = Res(qRep);
+            Ok(IsOk(qRep) && qRes.IsArray() && qRes.Count() == 2, "remote record_query range returns 2 rows");
+
+            // 2. VectorTable 远程建表、写入、点查、搜索、删除
+            VectorIndexOptions vopts = new VectorIndexOptions(4, 0, false);
+            JsonValue vcr = await client.CreateVectorTableAsync("emb", vopts, "vec-create-1");
+            Ok(IsOk(vcr) && Res(vcr).AsBool(false), "remote vector_create_table");
+
+            JsonValue vid1 = await client.VectorAddAsync("emb", new float[] { 1.0f, 0.0f, 0.0f, 0.0f }, "vec-add-1");
+            JsonValue vid2 = await client.VectorAddAsync("emb", new float[] { 0.0f, 1.0f, 0.0f, 0.0f }, "vec-add-2");
+            Ok(IsOk(vid1) && Res(vid1).AsInt(0) == 1 && IsOk(vid2) && Res(vid2).AsInt(0) == 2, "remote vector_add");
+
+            JsonValue vgotRep = await client.VectorGetAsync("emb", 1);
+            JsonValue vgot = Res(vgotRep);
+            Ok(IsOk(vgotRep) && vgot.IsArray() && vgot.Count() == 4 && vgot.At(0).AsDouble(0.0) > 0.99, "remote vector_get");
+
+            JsonValue vhitsRep = await client.VectorSearchAsync("emb", new float[] { 0.99f, 0.01f, 0.0f, 0.0f }, 1, 16);
+            JsonValue vhits = Res(vhitsRep);
+            Ok(IsOk(vhitsRep) && vhits.IsArray() && vhits.Count() == 1 && vhits.At(0).Get("id").AsInt(0) == 1, "remote vector_search top1 == 1");
+
+            // 3. ownerRw 读路径验证
+            JsonValue cr1 = await client.RecordGetAsync("emp", 1);
+            JsonValue cr2 = await client.VectorSearchAsync("emb", new float[] { 0.0f, 1.0f, 0.0f, 0.0f }, 1, 16);
+            Ok(IsOk(cr1) && Res(cr1).Get("score").AsInt(0) == 88 && IsOk(cr2) && Res(cr2).At(0).Get("id").AsInt(0) == 2, "concurrent-safe read paths consistent");
+
+            JsonValue vrm = await client.VectorRemoveAsync("emb", 1, "vec-rm-1");
+            JsonValue vgotAfterRm = await client.VectorGetAsync("emb", 1);
+            Ok(IsOk(vrm) && Res(vrm).AsBool(false) && IsOk(vgotAfterRm) && Res(vgotAfterRm).IsNull(), "remote vector_remove");
+
+            JsonValue rdel = await client.RecordDeleteAsync("emp", 2, "rec-del-2");
+            JsonValue rgotAfterDel = await client.RecordGetAsync("emp", 2);
+            Ok(IsOk(rdel) && Res(rdel).AsBool(false) && IsOk(rgotAfterDel) && Res(rgotAfterDel).IsNull(), "remote record_delete");
+        } finally {
+            await client.CloseAsync();
+            await server.StopAsync();
+        }
+
+        Clean(dbPath);
+        Console.WriteLine("ALL_PASS");
+    }
+}

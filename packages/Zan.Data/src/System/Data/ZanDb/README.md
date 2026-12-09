@@ -318,11 +318,9 @@ db.Close();
   最大 payload 为 64 MiB。恢复先校验完整批次再整批应用，撕裂/CRC 错误尾部截掉；
   CRC 正确但事务结构非法则拒绝开库。支持旧 op1/op2 帧读取，后续写 op3/v1；
   新版本写过的库不能由旧版本打开（旧恢复器不识别新批次）。升级前应备份并统一持库版本。
-* **段**：不可变、按键有序、4KB 分块 + 稀疏偏移；点读二分定位块，
-  块内顺序扫。段内**新键值直接覆盖旧键值**（写入时合并），读侧不会
-  见到同段旧版本。
-* **清单**：双槽 `<path>.m0`/`.m1`（CRC 校验、交替写），记录段列表
-  与日志水位 `logStartSeq`——水位之前的日志帧已固化进段，恢复时跳过。
+* **段**：不可变、按键有序、4KB 分块 + 稀疏偏移 + 段尾 **Bloom Filter**（v2 格式，10 bit/key、7 次双哈希探针、独立 CRC32 校验；兼容读取 v1 旧段）；点读先经首键下界与 Bloom 过滤再二分定位块，块内顺序扫。段内**新键值直接覆盖旧键值**（写入时合并），读侧不会见到同段旧版本。
+* **清单**：双槽 `<path>.m0`/`.m1`（CRC 校验、交替写），记录段列表与日志水位 `logStartSeq`——水位之前的日志帧已固化进段，恢复时跳过。
+* **冷启动与内存**：`ZanStore` 不再维护全键常驻内存索引，开库仅加载各段头/稀疏索引/Bloom Filter（冷启动 $O(\text{段数})$，内存占用有界）；点查按段从新到旧经 Bloom 过滤 + 块缓存定位。
 * **稀疏密度**：每 16 条记录一个索引项（`SegmentWriter.SPARSE_EVERY`，
   约 430 B/块）。实测 64/128 档全表扫只快 5-15%，点读反而掉一半以上
   （块内线性走读平均半块，块大了直接多扫 3-7 倍字节）——16 是对
@@ -366,7 +364,7 @@ db.Close();
   - **表内事务（Begin / Commit / Rollback）**：事务中的行操作先暂存；`Rollback()` 丢弃待提交操作，已追加的未引用 blob 空间可能留待回收。`Commit()` 先检查 blob 文件同步，再写入并同步单个 `OP_BATCH` WAL 帧，随后应用到表槽位。它不提供跨 KV、RecordTable 和 VectorTable 的整库原子事务。
   - **I/O 失败契约**：WAL 追加、同步、重放和尾部修复逐项检查；显式写入与 `Flush()` 失败抛 `IOException`，首个错误保留在 `GetError()`，后续写入拒绝。检查点先完成表、blob、索引写入与同步，再重置 WAL。`Close()` 不抛 I/O 错误，保留首错并释放资源；调用者需检查 `GetError()`。失败提交可能已经写入 WAL，不能直接视作未提交，需重开核对。每次成功打开均确认文件同步及受支持的父目录屏障；调用者负责其创建的更上层目录链。
   - **伴生变长存储池（.zblob）**：32 字节头部（魔数 `ZBLB`、版本号 1、总字节数 `totalBytes`）。变长文本 `VarStr` 与大字节块 `Blob` 在主表中仅存 8 字节对齐指针 `[Offset: 4B, Len: 4B]`，数据连续追加至 `.zblob`。空值（len=0）存 `(0, 0)`，读取享受 **0 额外 I/O 优化**。
-  - **二级索引磁盘持久化（.zidx）与有序范围扫描（FindRange）**：32 字节头部（魔数 `ZIDX`、版本号 1、快照总行数 `totalRows`、活跃行数 `activeRows`）。二级索引内建字典序与数值单调归一化双重排序，支持 `FindRange(col, lo, hi)` 与 `FindIdsByRange` 毫秒级二分边界探针与范围遍历；`Flush()` 与 `Close()` 触发列级索引序列化落地；`Open()` 自愈装载免全表扫描。
+  - **二级索引磁盘持久化（.zidx v2）、B+Tree 有序键树与约束/复合索引**：二级索引有序键采用内存 B+Tree（`SortedKeyTree`）将高基数列增量维护收敛至 $O(\log K)$，支持 `FindRange`/`FindIdsByRange` 无锁升级并发范围扫描；支持单列/复合唯一索引（`EnsureUniqueIndex`/`EnsureUniqueCompositeIndex`，写前拦截重复键）与复合索引（`EnsureCompositeIndex`/`FindIdsByCompositeIndex`/`FindIdsByCompositeRange`）；支持在线尾部加列演进 `AddColumn`（零 ID 漂移、零 `.zblob` 搬迁、临时文件原子替换）。`.zidx` v2 持久化唯一与复合元数据并兼容 v1。
   - **编译期语法树下推求值器（RecordQuery）**：依托编译器 B-ID65 规范，支持 `table.Where((ExprNode x) => x.age >= 25 && x.dept == "tech").OrderByDescending("salary").Take(5)`，AST 静态下推至二级索引等值/范围探针并求交集；残余谓词在 `RecordRow` 二进制槽位上直接求值，**0% JsonValue 参与，0 运行时 SQL 文本解析，天然防 SQL 注入**。
   - **两段式延迟关联分页（Two-Phase Pagination）与纯索引 Count**：若过滤谓词纯命中二级索引且无残余条件，`Count()` 直接返回候选集数量，实现 **0 磁盘 I/O 极速计数**；默认排序下 `Skip/Take` 在 ID 序列层面先行切片，仅对切片后的最终 N 行执行物理 `Get(id)` 读盘，将深翻页物理磁盘读取量减少 99.9% 以上。
   - **自适应多表关联（Join / LeftJoin）**：提供强类型关联算子与 `RecordJoinResult` 结果对。若右表关联列为主键或二级索引，自动启用 **Index-Nested-Loop Join** 享受 2 µs 极速绝对物理点查；若无索引则自适应切换为 $O(M + N)$ 线性内存 **Hash Join** 探针，杜绝笛卡尔积暴力循环。
@@ -471,9 +469,7 @@ mergeK+1` 才生效（阈值太低会每次固化都归并、得不偿失），�
 
 ### 多进程访问与持库范围
 
-一个 `ZanDbServer` 进程持有数据库，多个客户端进程通过 `ZanDbClient` 或
-长度前缀 JSON 协议访问。服务默认监听 loopback，访问令牌由配置提供。请求在同一个
-owner gate 内执行，包含读取、检索、写入和维护；网络等待在 gate 外。
+一个 `ZanDbServer` 进程持有数据库，多个客户端进程通过 `ZanDbClient`（位于独立命名空间 `System.Data.ZanDb.Server`，按规则 18 与嵌入式引擎隔离）或长度前缀 JSON 协议访问。服务默认监听 loopback，访问令牌由配置提供，同时支持 `Collection`、`RecordTable`（`record_*`）与 `VectorTable`（`vector_*`）远程读写与检索。请求经 `RwLock` 读写分离（只读并发、写排他），网络等待在锁外。
 写 batch 仅允许 Insert/Upsert/Update/Delete，正文及请求 ID/fingerprint/结果
 同事务保存，相同 ID 的相同请求重试返回原结果，不同请求重用 ID 拒绝。
 请求 ID 记录当前没有自动保留期，应由使用方按数据量评估磁盘成本。
@@ -543,10 +539,7 @@ BM25 扫描参照预先分词并保存各文档词频，查询独立全扫计算
 重开检索各返回 10 个结果。检查点与重建当前会物化完整 JSON 状态，维护开销明显高于热查询；
 这些数字用于选择维护时机，尚未包含大库内存峰值和网络端吞吐。
 
-复现：`examples/db/zandb_search_bench.zan`、`zandb_vector_bench.zan`（建议
-`--publish`）、`zandb_persistence_bench.zan`（含初建检查点、重开加载和尾部重放）。
-产物应写入 `_scratch/`。向量基准的 `ZAN_VECTOR_BENCH_N/DIMS/QUERIES/METRIC/EF`
-环境变量选择规模和参数；持久化基准默认 2,000 × 64。
+复现：相关检索/向量/持久化基准脚本已移出主仓，可基于本节配置在 `_scratch/` 下独立复现（建议 `--publish`；默认 2,000 × 64）。
 
 ## 既有 CRUD 基准
 
@@ -642,10 +635,7 @@ BM25 扫描参照预先分词并保存各文档词频，查询独立全扫计算
 文档层合并后 **157 B/文档**（含二级索引与 JSON 编码）。作为对照，旧引擎
 CoW B+Tree + WAL 对同等负载体积大数倍（页开销 + 写放大碎片 + WAL 未回收）。
 
-复现：`examples/db/zandb_vs_sqlite.zan`（对拍）与
-`examples/db/zandb_bench.zan`（单引擎），
-`build/zanc <文件> --auto-stdlib -o bench.exe && ./bench.exe`
-（数字依赖机器）。
+复现：同机 CRUD 基准基于上述 20,000 文档负载与 Release 构建测得（数字依赖机器）。
 
 ## 测试
 

@@ -1,0 +1,344 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.Json;
+
+namespace System.Data.ZanDb.Server;
+
+// ZanDbServer 扩展分部：暴露 RecordTable 与 VectorTable 远程协议动作
+public partial class ZanDbServer {
+    private static string RequireTableName(JsonValue operation) {
+        string name = ZanDbProtocol.Name(operation, "table");
+        if (!RecordTable.IsValidTableName(name)) {
+            throw new ZanDbRequestException("invalid_request", "table must be 1..64 ASCII letters, digits, '_' or '-'.");
+        }
+        return name;
+    }
+
+    private static RecordSchema ParseRecordSchema(JsonValue columnsVal) {
+        if (columnsVal == null || !columnsVal.IsArray() || columnsVal.Count() == 0 || columnsVal.Count() > 256) {
+            throw new ZanDbRequestException("invalid_request", "columns must be a nonempty array of at most 256 definitions.");
+        }
+        RecordSchema schema = new RecordSchema();
+        for (int i = 0; i < columnsVal.Count(); i = i + 1) {
+            JsonValue item = columnsVal.At(i);
+            if (item == null || !item.IsObject()) {
+                throw new ZanDbRequestException("invalid_request", "column definition must be an object.");
+            }
+            string colName = ZanDbProtocol.Name(item, "name");
+            string typeName = ZanDbProtocol.RequireString(item, "type");
+            if (typeName == "int32") { schema.AddInt32(colName); }
+            else if (typeName == "int64") { schema.AddInt64(colName); }
+            else if (typeName == "float32") { schema.AddFloat32(colName); }
+            else if (typeName == "float64") { schema.AddFloat64(colName); }
+            else if (typeName == "bool") { schema.AddBool(colName); }
+            else if (typeName == "varstr") { schema.AddVarStr(colName); }
+            else if (typeName == "fixedstr") {
+                int flen = ZanDbProtocol.IntOption(item, "fixed_len", 0, 1, 16384);
+                if (flen <= 0) {
+                    throw new ZanDbRequestException("invalid_request", "fixedstr column requires positive fixed_len.");
+                }
+                schema.AddFixedStr(colName, flen);
+            } else {
+                throw new ZanDbRequestException("invalid_request", "unsupported column type: " + typeName);
+            }
+        }
+        return schema;
+    }
+
+    private static VectorIndexOptions ParseVectorTableOptions(JsonValue value) {
+        VectorIndexOptions opts = ZanDbServer.VectorOptions(value);
+        JsonValue q = value.Get("quantize");
+        if (q != null) {
+            if (!q.IsBool()) {
+                throw new ZanDbRequestException("invalid_request", "quantize must be a boolean.");
+            }
+            opts.quantize = q.AsBool(true);
+        }
+        return opts;
+    }
+
+    private void ValidateEngineAction(JsonValue operation, string action) {
+        ZanDbServer.RequireTableName(operation);
+        if (action == "record_create_table") {
+            ZanDbServer.ParseRecordSchema(ZanDbProtocol.Member(operation, "columns"));
+            return;
+        }
+        if (action == "record_insert" || action == "record_update") {
+            if (action == "record_update") { ZanDbProtocol.RowId(operation); }
+            if (!ZanDbProtocol.Member(operation, "row").IsObject()) {
+                throw new ZanDbRequestException("invalid_request", "row must be an object.");
+            }
+            return;
+        }
+        if (action == "record_get" || action == "record_delete" ||
+            action == "vector_get" || action == "vector_remove") {
+            ZanDbProtocol.RowId(operation);
+            return;
+        }
+        if (action == "record_ensure_index") {
+            ZanDbProtocol.Name(operation, "field");
+            JsonValue u = operation.Get("unique");
+            if (u != null && !u.IsBool()) {
+                throw new ZanDbRequestException("invalid_request", "unique must be a boolean.");
+            }
+            return;
+        }
+        if (action == "record_query") {
+            JsonValue filter = operation.Get("filter");
+            if (filter != null) {
+                if (!filter.IsObject()) {
+                    throw new ZanDbRequestException("invalid_request", "filter must be an object.");
+                }
+                ZanDbProtocol.Name(filter, "field");
+            }
+            ZanDbProtocol.IntOption(operation, "skip", 0, 0, 1000000);
+            ZanDbProtocol.IntOption(operation, "limit", 100, 1, ZanDbProtocol.MAX_RESULTS);
+            return;
+        }
+        if (action == "vector_create_table") {
+            ZanDbServer.ParseVectorTableOptions(ZanDbProtocol.Member(operation, "options"));
+            return;
+        }
+        if (action == "vector_add" || action == "vector_search") {
+            ZanDbServer.Vector(ZanDbProtocol.Member(operation, "vector"));
+            if (action == "vector_search") {
+                ZanDbProtocol.IntOption(operation, "k", 10, 1, ZanDbProtocol.MAX_RESULTS);
+                ZanDbProtocol.IntOption(operation, "ef", 64, 1, 100000);
+            }
+            return;
+        }
+    }
+
+    private RecordTable OpenExistingRecordTable(string table) {
+        RecordTable rt = this.db.GetRecordTable(table, null);
+        if (rt == null || !rt.IsOpen()) {
+            throw new ZanDbRequestException("not_found", "RecordTable does not exist or failed to open: " + table);
+        }
+        return rt;
+    }
+
+    private VectorTable OpenExistingVectorTable(string table) {
+        VectorTable vt = this.db.GetVectorTable(table, new VectorIndexOptions(0, 0, true));
+        if (vt == null || !vt.IsOpen()) {
+            throw new ZanDbRequestException("not_found", "VectorTable does not exist or failed to open: " + table);
+        }
+        return vt;
+    }
+
+    private static RecordRow JsonToRecordRow(RecordTable rt, JsonValue obj) {
+        RecordRow row = rt.NewRow();
+        RecordSchema schema = rt.Schema();
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            RecordColumn col = schema.columns[i];
+            JsonValue v = obj.Get(col.name);
+            if (v == null || v.IsNull()) { continue; }
+            if (col.dataType == RecordDataType.Int32) {
+                row.SetInt32(col.name, v.AsInt(0));
+            } else if (col.dataType == RecordDataType.Int64) {
+                row.SetInt64(col.name, v.AsLong(0L));
+            } else if (col.dataType == RecordDataType.Float32) {
+                row.SetFloat32(col.name, (float)v.AsDouble(0.0));
+            } else if (col.dataType == RecordDataType.Float64) {
+                row.SetFloat64(col.name, v.AsDouble(0.0));
+            } else if (col.dataType == RecordDataType.FixedStr) {
+                row.SetStr(col.name, v.AsString(""));
+            } else if (col.dataType == RecordDataType.Bool) {
+                row.SetBool(col.name, v.AsBool(false));
+            } else if (col.dataType == RecordDataType.VarStr) {
+                row.SetVarStr(col.name, v.AsString(""));
+            }
+        }
+        return row;
+    }
+
+    private static JsonValue RecordRowToJson(RecordRow row) {
+        if (row == null) { return JsonValue.NewNull(); }
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutInt("_id", row.id);
+        RecordSchema schema = row.schema;
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            RecordColumn col = schema.columns[i];
+            if (col.dataType == RecordDataType.Int32) {
+                obj.PutInt(col.name, row.GetInt32(col.name));
+            } else if (col.dataType == RecordDataType.Int64) {
+                obj.Put(col.name, JsonValue.NewNum(Convert.ToString(row.GetInt64(col.name))));
+            } else if (col.dataType == RecordDataType.Float32) {
+                obj.PutDouble(col.name, (double)row.GetFloat32(col.name));
+            } else if (col.dataType == RecordDataType.Float64) {
+                obj.PutDouble(col.name, row.GetFloat64(col.name));
+            } else if (col.dataType == RecordDataType.FixedStr) {
+                obj.PutStr(col.name, row.GetStr(col.name));
+            } else if (col.dataType == RecordDataType.Bool) {
+                obj.PutBool(col.name, row.GetBool(col.name));
+            } else if (col.dataType == RecordDataType.VarStr) {
+                obj.PutStr(col.name, row.GetVarStr(col.name));
+            }
+        }
+        return obj;
+    }
+
+    private static string JsonScalarToQueryStr(JsonValue v) {
+        if (v == null || v.IsNull()) { return ""; }
+        if (v.IsString()) { return v.AsString(""); }
+        if (v.IsInt()) { return Convert.ToString(v.AsLong(0L)); }
+        if (v.IsBool()) { return v.AsBool(false) ? "1" : "0"; }
+        if (v.IsNumber()) { return Convert.ToString(v.AsDouble(0.0)); }
+        return v.ToJson();
+    }
+
+    private JsonValue DispatchEngineAction(JsonValue operation, string action) {
+        string table = ZanDbServer.RequireTableName(operation);
+        if (action == "record_create_table") {
+            RecordSchema schema = ZanDbServer.ParseRecordSchema(ZanDbProtocol.Member(operation, "columns"));
+            RecordTable rt = this.db.GetRecordTable(table, schema);
+            if (rt == null || !rt.IsOpen()) {
+                throw new ZanDbRequestException("invalid_state", "Failed to open RecordTable: " + table);
+            }
+            return JsonValue.NewBool(true);
+        }
+        if (action == "record_insert") {
+            RecordTable rt = this.OpenExistingRecordTable(table);
+            RecordRow row = ZanDbServer.JsonToRecordRow(rt, ZanDbProtocol.Member(operation, "row"));
+            int id = rt.Add(row);
+            return JsonValue.NewInt(id);
+        }
+        if (action == "record_get") {
+            RecordTable rt = this.OpenExistingRecordTable(table);
+            RecordRow row = rt.Get(ZanDbProtocol.RowId(operation));
+            return ZanDbServer.RecordRowToJson(row);
+        }
+        if (action == "record_update") {
+            RecordTable rt = this.OpenExistingRecordTable(table);
+            int rowId = ZanDbProtocol.RowId(operation);
+            RecordRow row = ZanDbServer.JsonToRecordRow(rt, ZanDbProtocol.Member(operation, "row"));
+            if (!rt.Update(rowId, row)) {
+                throw new ZanDbRequestException("not_found", "Row does not exist.");
+            }
+            return JsonValue.NewInt(rowId);
+        }
+        if (action == "record_delete") {
+            RecordTable rt = this.OpenExistingRecordTable(table);
+            return JsonValue.NewBool(rt.Delete(ZanDbProtocol.RowId(operation)));
+        }
+        if (action == "record_ensure_index") {
+            RecordTable rt = this.OpenExistingRecordTable(table);
+            string field = ZanDbProtocol.Name(operation, "field");
+            JsonValue u = operation.Get("unique");
+            if (u != null && u.AsBool(false)) {
+                rt.EnsureUniqueIndex(field);
+            } else {
+                rt.EnsureIndex(field);
+            }
+            return JsonValue.NewBool(true);
+        }
+        if (action == "record_query") {
+            RecordTable rt = this.OpenExistingRecordTable(table);
+            int skip = ZanDbProtocol.IntOption(operation, "skip", 0, 0, 1000000);
+            int limit = ZanDbProtocol.IntOption(operation, "limit", 100, 1, ZanDbProtocol.MAX_RESULTS);
+            JsonValue filter = operation.Get("filter");
+            JsonValue outArr = JsonValue.NewArray();
+            if (filter != null) {
+                string field = ZanDbProtocol.Name(filter, "field");
+                JsonValue eqVal = filter.Get("eq");
+                JsonValue loVal = filter.Get("range_lo");
+                JsonValue hiVal = filter.Get("range_hi");
+                List<int> ids = null;
+                if (eqVal != null) {
+                    string eqStr = ZanDbServer.JsonScalarToQueryStr(eqVal);
+                    if (rt.HasIndex(field)) {
+                        ids = rt.FindIdsByIndex(field, eqStr);
+                    } else {
+                        ids = new List<int>();
+                        string targetKey = rt.NormalizeIndexKey(field, eqStr);
+                        rt.Scan((int _rid, RecordRow r) => {
+                            string rk = rt.ExtractColKey(r, field);
+                            if (rk == targetKey) { ids.Add(r.id); }
+                            return true;
+                        });
+                    }
+                } else {
+                    string loStr = loVal != null ? ZanDbServer.JsonScalarToQueryStr(loVal) : "";
+                    string hiStr = hiVal != null ? ZanDbServer.JsonScalarToQueryStr(hiVal) : "";
+                    if (rt.HasIndex(field)) {
+                        ids = rt.FindIdsByRange(field, loStr, hiStr);
+                    } else {
+                        ids = new List<int>();
+                        string loKey = loStr.Length > 0 ? rt.NormalizeIndexKey(field, loStr) : "";
+                        string hiKey = hiStr.Length > 0 ? rt.NormalizeIndexKey(field, hiStr) : "";
+                        rt.Scan((int _rid, RecordRow r) => {
+                            string rk = rt.ExtractColKey(r, field);
+                            if (loKey.Length > 0 && String.CompareOrdinal(rk, loKey) < 0) { return true; }
+                            if (hiKey.Length > 0 && String.CompareOrdinal(rk, hiKey) > 0) { return true; }
+                            ids.Add(r.id);
+                            return true;
+                        });
+                    }
+                }
+                int end = skip + limit;
+                if (end > ids.Count) { end = ids.Count; }
+                for (int i = skip; i < end; i = i + 1) {
+                    RecordRow r = rt.Get(ids[i]);
+                    if (r != null) { outArr.Append(ZanDbServer.RecordRowToJson(r)); }
+                }
+                return outArr;
+            }
+            int seen = 0;
+            int taken = 0;
+            rt.Scan((int _rid, RecordRow r) => {
+                if (seen < skip) {
+                    seen = seen + 1;
+                    return true;
+                }
+                if (taken >= limit) { return false; }
+                outArr.Append(ZanDbServer.RecordRowToJson(r));
+                taken = taken + 1;
+                return taken < limit;
+            });
+            return outArr;
+        }
+        if (action == "vector_create_table") {
+            VectorIndexOptions opts = ZanDbServer.ParseVectorTableOptions(ZanDbProtocol.Member(operation, "options"));
+            VectorTable vt = this.db.GetVectorTable(table, opts);
+            if (vt == null || !vt.IsOpen()) {
+                throw new ZanDbRequestException("invalid_state", "Failed to open VectorTable: " + table);
+            }
+            return JsonValue.NewBool(true);
+        }
+        if (action == "vector_add") {
+            VectorTable vt = this.OpenExistingVectorTable(table);
+            float[] vec = ZanDbServer.Vector(ZanDbProtocol.Member(operation, "vector"));
+            int id = vt.Add(vec);
+            return JsonValue.NewInt(id);
+        }
+        if (action == "vector_get") {
+            VectorTable vt = this.OpenExistingVectorTable(table);
+            float[] vec = vt.Get(ZanDbProtocol.RowId(operation));
+            if (vec == null) { return JsonValue.NewNull(); }
+            JsonValue arr = JsonValue.NewArray();
+            for (int i = 0; i < vec.Length; i = i + 1) {
+                arr.Append(JsonValue.NewDouble((double)vec[i]));
+            }
+            return arr;
+        }
+        if (action == "vector_remove") {
+            VectorTable vt = this.OpenExistingVectorTable(table);
+            vt.Remove(ZanDbProtocol.RowId(operation));
+            return JsonValue.NewBool(true);
+        }
+        // vector_search
+        VectorTable vtSearch = this.OpenExistingVectorTable(table);
+        float[] queryVec = ZanDbServer.Vector(ZanDbProtocol.Member(operation, "vector"));
+        int k = ZanDbProtocol.IntOption(operation, "k", 10, 1, ZanDbProtocol.MAX_RESULTS);
+        int ef = ZanDbProtocol.IntOption(operation, "ef", 64, 1, 100000);
+        List<VectorHit> hits = vtSearch.Search(queryVec, k, ef);
+        JsonValue hitArr = JsonValue.NewArray();
+        for (int i = 0; i < hits.Count; i = i + 1) {
+            JsonValue h = JsonValue.NewObject();
+            h.PutInt("id", hits[i].id);
+            h.PutDouble("distance", hits[i].distance);
+            hitArr.Append(h);
+        }
+        return hitArr;
+    }
+}

@@ -8,11 +8,11 @@ using System.Data.Search;
 using System.Data.ZanDb;
 namespace System.Data.ZanDb.Server;
 
-public class ZanDbServer {
+public partial class ZanDbServer {
     private const int MAX_IDEMPOTENCY_KEYS = 10000;
 
     private ZanDatabase db;
-    private object ownerGate;
+    private RwLock ownerRw;
     private object lifecycleGate;
     private TcpListener listener;
     private List<ZanDbServiceConnection> connections;
@@ -40,7 +40,7 @@ public class ZanDbServer {
             throw new ArgumentException("Configure a token of 16..512 UTF-8 bytes.");
         }
         if (options.timeoutMs <= 0 || options.maxConnections <= 0) { throw new ArgumentException("Timeout and connection limit must be positive."); }
-        this.ownerGate = new object();
+        this.ownerRw = new RwLock();
         this.lifecycleGate = new object();
         this.connections = new List<ZanDbServiceConnection>();
         this.tasks = new List<long>();
@@ -60,6 +60,8 @@ public class ZanDbServer {
         if (!this.db.IsOpen()) {
             string reason = this.db.GetError();
             this.db.Close();
+            this.ownerRw.Close();
+            this.ownerRw = null;
             this.closed = true;
             throw new IOException("Cannot open ZanDB owner: " + reason);
         }
@@ -158,7 +160,11 @@ public class ZanDbServer {
     }
 
     private long CurrentRevision() {
-        lock (this.ownerGate) { return this.closed ? 0 : this.db.GetRevision(); }
+        RwLock rw = this.ownerRw;
+        if (rw == null) { return 0; }
+        rw.EnterRead();
+        try { return this.closed ? 0 : this.db.GetRevision(); }
+        finally { rw.ExitRead(); }
     }
 
     private async void ConnectionLoop(ZanDbServiceConnection connection) {
@@ -245,11 +251,19 @@ public class ZanDbServer {
         }
         List<long> handles = this.DrainSnapshot();
         if (handles.Count > 0) { await Task.WhenAll(handles); }
-        lock (this.ownerGate) {
-            if (!this.closed) {
-                this.db.Close();
-                this.closed = true;
+        RwLock rw = this.ownerRw;
+        if (rw != null) {
+            rw.EnterWrite();
+            try {
+                if (!this.closed) {
+                    this.db.Close();
+                    this.closed = true;
+                }
+            } finally {
+                rw.ExitWrite();
             }
+            this.ownerRw = null;
+            rw.Close();
         }
     }
 
@@ -297,6 +311,10 @@ public class ZanDbServer {
             throw new ZanDbRequestException("invalid_batch", "Batch accepts CRUD writes only.");
         }
         if (action == "ping") { return; }
+        if (action.StartsWith("record_") || action.StartsWith("vector_")) {
+            this.ValidateEngineAction(operation, action);
+            return;
+        }
         if (action == "batch") {
             JsonValue operations = ZanDbProtocol.Member(operation, "operations");
             if (!operations.IsArray() || operations.Count() == 0 || operations.Count() > ZanDbProtocol.MAX_BATCH) {
@@ -380,6 +398,9 @@ public class ZanDbServer {
             JsonValue results = JsonValue.NewArray();
             for (int i = 0; i < operations.Count(); i = i + 1) { results.Append(this.Dispatch(operations.At(i))); }
             return results;
+        }
+        if (action.StartsWith("record_") || action.StartsWith("vector_")) {
+            return this.DispatchEngineAction(operation, action);
         }
         Collection collection = this.db.GetCollection(ZanDbProtocol.Name(operation, "collection"));
         if (action == "list_indexes") { return collection.ListSearchIndexes(); }
@@ -536,14 +557,37 @@ public class ZanDbServer {
         }
     }
 
+    private JsonValue ExecuteReadOwned(JsonValue request, string id) {
+        try {
+            if (this.closed) { return ZanDbProtocol.Error(id, 0, "service_stopped", "Service is closed."); }
+            JsonValue result = this.Dispatch(request);
+            JsonValue response = ZanDbProtocol.Response(id, this.db.GetRevision(), result);
+            ZanDbProtocol.Header(Encoding.GetByteCount(response.ToJson()));
+            return response;
+        } catch (ZanDbRequestException e) {
+            return ZanDbProtocol.Error(id, this.closed ? 0 : this.db.GetRevision(), e.code, e.Message);
+        } catch (ArgumentException e) {
+            return ZanDbProtocol.Error(id, this.closed ? 0 : this.db.GetRevision(), "invalid_request", e.Message);
+        } catch (InvalidOperationException e) {
+            return ZanDbProtocol.Error(id, this.closed ? 0 : this.db.GetRevision(), "invalid_state", e.Message);
+        } catch (IOException e) {
+            Console.WriteLine("ZanDB storage read failure: " + e.Message);
+            return ZanDbProtocol.Error(id, this.closed ? 0 : this.db.GetRevision(), "storage_failed", "Storage read failed.");
+        } catch (Exception e) {
+            Console.WriteLine("ZanDB read dispatch failure: " + e.Message);
+            return ZanDbProtocol.Error(id, this.closed ? 0 : this.db.GetRevision(), "internal_error", "Request failed.");
+        }
+    }
+
     public JsonValue Execute(JsonValue original) {
         string id = "";
+        string action = "";
         JsonValue request;
         try {
             if (original == null || !original.IsObject()) {
                 throw new ZanDbRequestException("invalid_request", "Request must be an object.");
             }
-            // 未持全局 ownerGate 前完成鉴权、规范化与参数校验，避免恶意/未认证请求阻塞已认证流量。
+            // 未持全局锁前完成鉴权、规范化与参数校验，避免恶意/未认证请求阻塞已认证流量。
             string rawId = ZanDbProtocol.RequireString(original, "id");
             if (!ZanDbProtocol.SafeId(rawId, ZanDbProtocol.MAX_ID)) {
                 throw new ZanDbRequestException("invalid_request", "Invalid request id.");
@@ -563,6 +607,7 @@ public class ZanDbServer {
                 throw new ZanDbRequestException("invalid_request", "Invalid client id.");
             }
             this.Validate(request, false);
+            action = ZanDbProtocol.RequireString(request, "action");
         } catch (ZanDbRequestException e) {
             return ZanDbProtocol.Error(id, this.CurrentRevision(), e.code, e.Message);
         } catch (ArgumentException e) {
@@ -570,6 +615,17 @@ public class ZanDbServer {
         } catch (Exception _e) {
             return ZanDbProtocol.Error(id, 0, "internal_error", "Request failed.");
         }
-        lock (this.ownerGate) { return this.ExecuteOwned(request, id); }
+        RwLock rw = this.ownerRw;
+        if (rw == null) {
+            return ZanDbProtocol.Error(id, 0, "service_stopped", "Service is closed.");
+        }
+        if (ZanDbProtocol.IsWrite(action)) {
+            rw.EnterWrite();
+            try { return this.ExecuteOwned(request, id); }
+            finally { rw.ExitWrite(); }
+        }
+        rw.EnterRead();
+        try { return this.ExecuteReadOwned(request, id); }
+        finally { rw.ExitRead(); }
     }
 }
