@@ -9,17 +9,17 @@
 | 序号 | 名称 | 标签 | 明暗 | 材质与交互基因 | 视觉定位与适用场景 |
 | --- | --- | --- | --- | --- | --- |
 | 0 | `porcelain` | 浅色 | 浅 | 静态不透明 + 令牌化轻影 | 现代清雅工作台，支持任意色系无缝换色 |
-| 1 | `graphite` | 石墨 | 暗 | 静态不透明 + 令牌化边缘 | 中性石墨工程暗色，IDE/色准敏感工具 |
-| 2 | `linen` | 纸墨 | 浅 | **零渐变 + 零投影 + 扁平按钮** | 平面纸墨编辑与长文阅读、知识库 |
-| 3 | `obsidian` | 极夜 | 暗 | 静态不透明 + 1px 半透明白光棱 | 精加工炭黑工程暗色（Linear/Vercel 质感） |
-| 4 | `frosted` | 琉璃 | 暗 | `--glass: 1; --gradient: 1` + 柔和冰白光棱 | 深海磨砂玻璃晶体（visionOS/macOS 质感） |
-| 5 | `liquid` | 液态 | 浅 | `--glass: 1; --gradient: 1` + 胶囊折射 + `spring-snappy` | 亮色液态玻璃（高可读日光流彩 + 焦散折光棱） |
-| 6 | `clay` | 柔陶 | 浅 | 暖陶底 + 轻柔双侧浮雕影 + 凹槽输入 | Dieter Rams 温润暖陶触感 |
-| 7 | `brutal` | 波普 | 浅 | `--brutal: 1` 硬边硬影 + `steps(1, end)` 硬切 | 新粗野主义直角粗框高撞色，潮牌/活动页 |
-| 8 | `cyber` | 霓虹 | 暗 | `--gradient: 1` + 2px 锐角 + 冷静战术灰蓝底 | 深空战术 HUD，青/品红精准信号灯 |
-| 9 | `luxe` | 暗金 | 暗 | `--gradient: 1` + 漆黑乌木底 + 细金首饰点缀 | 腕表级暗金轻奢金融/高端桌面 |
+| 1 | `obsidian` | 极夜 | 暗 | 静态不透明 + 1px 半透明白光棱 | 精加工炭黑工程暗色（Linear/Vercel 质感） |
+| 2 | `yueteng` | 月藤青瓷 | 浅 | 汝窑青瓷釉面 + 月影紫藤 + 水波纹(`--fx: 15`) | 东方青瓷冰润釉质，冷月清雅工作台 |
+| 3 | `xingwu` | 杏雾岩茶 | 浅 | 杏白茶雾 + 紫砂粗陶双侧浮雕 + 落杏花瓣(`--fx: 5`) | 东方暖陶手作触感，温润茶韵阅读与创作 |
+| 4 | `jilan` | 霁蓝浮塘 | 暗 | `--glass: 1; --gradient: 1` + 碧波焦散棱 + 萤火虫(`--fx: 14`) | 雨过霁蓝琉璃釉，深邃通透夜塘光影 |
+| 5 | `shanmo` | 宣纸松墨 | 浅 | 生宣微润方角 + 松烟浓墨 + 朱砂闲章点睛 + 水墨(`--fx: 4`) | 文房线装书卷气，长文编辑/知识库 |
+| 6 | `qijin` | 玄漆描金 | 暗 | 推光黑大漆 + 细描泥金发丝框 + 朱漆暗纹 + 黑金(`--fx: 10`) | 宋代大漆沉稳内敛的高端暗色桌面 |
+| 7 | `liquid` | 液态 | 浅 | `--glass: 1; --gradient: 1` + 胶囊折射 + `spring-snappy` | 亮色液态玻璃（高可读日光流彩 + 焦散折光棱） |
+| 8 | `frosted` | 琉璃 | 暗 | `--glass: 1; --gradient: 1` + 柔和冰白光棱 | 深海磨砂玻璃晶体（visionOS/macOS 质感） |
+| 9 | `brutal` | 波普 | 浅 | `--brutal: 1` 硬边硬影 + `steps(1, end)` 硬切 | 新粗野主义直角粗框高撞色，潮牌/活动页 |
 
-> **正交色系（`Theme.PaletteNames()`）与兼容别名**：`cobalt`（钴蓝）、`navy`（深蓝）、`sage`（森雾）、`amber`（暖棕）、`sakura`（樱粉）、`lavender`（香芋）、`starlight`（星梦）、`cyan`（霓虹青）可随时通过 `App.SetPalette(name)` / `App.SetAppearance(skin, palette, density)` 叠加到上述结构皮肤上（自动微调底板色温并由 `ColorMath.ContrastFg` 保护 `--text-inverse`）；`Skin.Load("navy"/"sage"/"sakura"/"lavender"/"starlight"/"aurora")` 保留向后兼容别名映射（`aurora` 映射至 `frosted` + `cyan`）。
+> **正交色系（`Theme.PaletteNames()`）与兼容别名**：`cobalt`（钴蓝）、`navy`（深蓝）、`sage`（森雾）、`amber`（暖棕）、`sakura`（樱粉）、`lavender`（香芋）、`starlight`（星梦）、`cyan`（霓虹青）可随时通过 `App.SetPalette(name)` / `App.SetAppearance(skin, palette, density)` 叠加到上述结构皮肤上（自动微调底板色温并由 `ColorMath.ContrastFg` 保护 `--text-inverse`）；`Skin.Load` 保留向后兼容别名映射（`graphite`→`obsidian`、`linen`/`clay`→`xingwu`、`cyber`→`jilan`、`luxe`→`qijin`、`navy`→`obsidian+navy`、`aurora`→`frosted+cyan` 等）。
 
 ## 2. 表面明度阶梯（Surface Luminance Ladder）
 
