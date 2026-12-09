@@ -1,0 +1,185 @@
+// D3D12AsyncCompute3D.zan: Direct3D 12 独立硬件 Async Compute 引擎队列与跨队列 GPU 时间线同步。
+//
+// 特性：
+//   - 创建独立 D3D12_COMMAND_LIST_TYPE_COMPUTE (2) 硬件计算队列，在 NVIDIA/AMD/Intel 硬件上与 DIRECT 图形队列并发重叠执行；
+//   - 三帧并发计算命令分配器环（3× CommandAllocator + 3× CommandList），提交零 CPU WaitIdle；
+//   - 提供零 CPU 停顿跨队列 GPU Fence 同步：
+//     * GraphicsWaitOnCompute(fenceVal): DIRECT 队列在 GPU 端直接等待 Async Compute 完成；
+//     * ComputeWaitOnGraphics(): Async Compute 队列在 GPU 端直接等待 DIRECT 队列完成（例如 G-Buffer / 深度完成后接 SSAO / 粒子 / Hi-Z）。
+
+using System;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.D3D12;
+
+public sealed class D3D12AsyncCompute3D {
+    private const uint CmdListTypeCompute = 2u;
+    private const int RingSlots = 3;
+
+    private D3D12Device3D d3d;
+    private bool ready;
+    private nint computeQueue;
+    private nint[] cmdAllocs;
+    private nint[] cmdLists;
+    private ulong[] slotFenceVals;
+    private int cursor;
+
+    private nint computeFence;
+    private ulong computeFenceVal;
+    private nint graphicsSyncFence;
+    private ulong graphicsSyncVal;
+    private nint fenceEvent;
+    private nint listScratch;
+
+    public D3D12AsyncCompute3D(D3D12Device3D device) {
+        this.d3d = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public ulong LastComputeFenceValue { get { return this.computeFenceVal; } }
+    internal nint RawComputeQueue { get { return this.computeQueue; } }
+
+    public bool Initialize() {
+        if (this.d3d == null || !this.d3d.IsReady) { return false; }
+        this.Dispose();
+
+        nint dev = this.d3d.RawDevice;
+        nint qd = NativeMemory.Alloc(16); NativeMemory.Fill(qd, 0, 16);
+        NativeMemory.Write<uint>(qd + (nint)0, CmdListTypeCompute);
+        nint q = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 8), dev, qd, D3D12Com.IidD3D12CommandQueue, ref q);
+        NativeMemory.Free(qd);
+        if (hr < 0 || q == (nint)0) { return false; }
+        this.computeQueue = q;
+
+        this.cmdAllocs = new nint[RingSlots];
+        this.cmdLists = new nint[RingSlots];
+        this.slotFenceVals = new ulong[RingSlots];
+        for (int i = 0; i < RingSlots; i = i + 1) {
+            nint ca = (nint)0;
+            hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 9), dev, CmdListTypeCompute, D3D12Com.IidD3D12CommandAllocator, ref ca);
+            if (hr < 0 || ca == (nint)0) { this.Dispose(); return false; }
+            this.cmdAllocs[i] = ca;
+
+            nint cl = (nint)0;
+            hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 12), dev, 0u, CmdListTypeCompute, ca, (nint)0, D3D12Com.IidD3D12GraphicsCommandList, ref cl);
+            if (hr < 0 || cl == (nint)0) { this.Dispose(); return false; }
+            NativeMemory.Invoke<int>(D3D12Com.VtblSlot(cl, 9), cl); // Close
+            this.cmdLists[i] = cl;
+        }
+
+        nint cf = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 36), dev, 0UL, 0u, D3D12Com.IidD3D12Fence, ref cf);
+        if (hr < 0 || cf == (nint)0) { this.Dispose(); return false; }
+        this.computeFence = cf;
+
+        nint gf = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 36), dev, 0UL, 0u, D3D12Com.IidD3D12Fence, ref gf);
+        if (hr < 0 || gf == (nint)0) { this.Dispose(); return false; }
+        this.graphicsSyncFence = gf;
+
+        this.fenceEvent = NativeMemory.Invoke<nint>(D3D12Com.FnCreateEventW, (nint)0, 0, 0, (nint)0);
+        if (this.fenceEvent == (nint)0) { this.Dispose(); return false; }
+        this.listScratch = NativeMemory.Alloc(16L);
+        this.computeFenceVal = 0UL;
+        this.graphicsSyncVal = 0UL;
+        this.cursor = 0;
+        this.ready = true;
+        return true;
+    }
+
+    // 在独立硬件 COMPUTE 队列上非阻塞提交计算命令列表（零 CPU 等待），返回该批次的 Fence 值。
+    public ulong SubmitAsync(Action<nint> recordCompute) {
+        if (!this.ready || recordCompute == null) { return 0UL; }
+        int slot = this.cursor;
+        this.cursor = (slot + 1) % RingSlots;
+        this.WaitForFence(this.slotFenceVals[slot]);
+
+        nint ca = this.cmdAllocs[slot];
+        nint cl = this.cmdLists[slot];
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(ca, 8), ca); // Reset
+        if (hr < 0) { return 0UL; }
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(cl, 10), cl, ca, (nint)0); // Reset
+        if (hr < 0) { return 0UL; }
+
+        recordCompute(cl);
+
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(cl, 9), cl); // Close
+        if (hr < 0) { return 0UL; }
+
+        NativeMemory.Write<nint>(this.listScratch, cl);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.computeQueue, 10), this.computeQueue, 1u, this.listScratch);
+        this.computeFenceVal = this.computeFenceVal + 1UL;
+        ulong target = this.computeFenceVal;
+        NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.computeQueue, 14), this.computeQueue, this.computeFence, target);
+        this.slotFenceVals[slot] = target;
+        return target;
+    }
+
+    // 在独立硬件 COMPUTE 队列上异步执行 Hi-Z 遮挡剔除与 MDI 间接命令压缩（零 CPU 等待）。
+    public ulong SubmitHiZMdiCullAsync(D3D12HiZMdiCuller3D culler, int totalInstances) {
+        if (!this.ready || culler == null || !culler.IsReady || totalInstances <= 0) { return 0UL; }
+        return this.SubmitAsync((nint cl) => {
+            culler.RecordCullAndCompactPass(cl, totalInstances);
+        });
+    }
+
+    // GPU-to-GPU 零 CPU 停顿同步：让主 DIRECT 图形队列在硬件端等待指定 Async Compute 批次完成。
+    public bool GraphicsWaitOnCompute(ulong computeFenceValue) {
+        if (!this.ready || computeFenceValue == 0UL || this.d3d.RawCommandQueue == (nint)0) { return false; }
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.d3d.RawCommandQueue, 15),
+            this.d3d.RawCommandQueue, this.computeFence, computeFenceValue);
+        return hr >= 0;
+    }
+
+    // GPU-to-GPU 零 CPU 停顿同步：在主 DIRECT 图形队列插桩 Signal，并让 Async Compute 队列在硬件端等待其完成。
+    public bool ComputeWaitOnGraphics() {
+        if (!this.ready || this.d3d.RawCommandQueue == (nint)0) { return false; }
+        this.graphicsSyncVal = this.graphicsSyncVal + 1UL;
+        ulong val = this.graphicsSyncVal;
+        int hr1 = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.d3d.RawCommandQueue, 14),
+            this.d3d.RawCommandQueue, this.graphicsSyncFence, val);
+        if (hr1 < 0) { return false; }
+        int hr2 = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.computeQueue, 15),
+            this.computeQueue, this.graphicsSyncFence, val);
+        return hr2 >= 0;
+    }
+
+    public void WaitForFence(ulong target) {
+        if (!this.ready || target == 0UL || this.computeFence == (nint)0) { return; }
+        ulong done = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.computeFence, 8), this.computeFence);
+        if (done < target) {
+            NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.computeFence, 9), this.computeFence, target, this.fenceEvent);
+            NativeMemory.Invoke<uint>(D3D12Com.FnWaitForSingleObject, this.fenceEvent, 0xFFFFFFFFu);
+        }
+    }
+
+    public void WaitComputeIdle() {
+        if (!this.ready || this.computeQueue == (nint)0 || this.computeFence == (nint)0) { return; }
+        this.computeFenceVal = this.computeFenceVal + 1UL;
+        ulong target = this.computeFenceVal;
+        NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.computeQueue, 14), this.computeQueue, this.computeFence, target);
+        this.WaitForFence(target);
+    }
+
+    public void Dispose() {
+        if (this.ready) { this.WaitComputeIdle(); }
+        if (this.cmdLists != null) {
+            for (int i = 0; i < this.cmdLists.Length; i = i + 1) { D3D12Com.Release(ref this.cmdLists[i]); }
+            this.cmdLists = null;
+        }
+        if (this.cmdAllocs != null) {
+            for (int i = 0; i < this.cmdAllocs.Length; i = i + 1) { D3D12Com.Release(ref this.cmdAllocs[i]); }
+            this.cmdAllocs = null;
+        }
+        if (this.fenceEvent != (nint)0 && D3D12Com.FnCloseHandle != (nint)0) {
+            NativeMemory.Invoke<int>(D3D12Com.FnCloseHandle, this.fenceEvent);
+            this.fenceEvent = (nint)0;
+        }
+        if (this.listScratch != (nint)0) { NativeMemory.Free(this.listScratch); this.listScratch = (nint)0; }
+        D3D12Com.Release(ref this.graphicsSyncFence);
+        D3D12Com.Release(ref this.computeFence);
+        D3D12Com.Release(ref this.computeQueue);
+        this.ready = false;
+    }
+}

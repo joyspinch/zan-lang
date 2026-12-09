@@ -74,6 +74,7 @@ public sealed class D3D12DeferredPipeline3D {
 
     private nint geomRootSig;
     private nint geomPso;
+    private nint mdiCmdSig;
     private nint lightRootSig;
     private nint lightPso;
 
@@ -282,6 +283,7 @@ public sealed class D3D12DeferredPipeline3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 30), cl, this.geomRootSig);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 38), cl, 0u, cbGpu);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 1u, instGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 34), cl, 2u, 0u, 0u); // uBaseInstance = 0
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 21), cl, 1u, vp);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 22), cl, 1u, sc);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 46), cl, 3u, rtvBaseArr, 1, dsvPtr);
@@ -338,6 +340,133 @@ public sealed class D3D12DeferredPipeline3D {
         return ok;
     }
 
+    // GPU-Driven 全自动 Hi-Z 遮挡剔除 + Multi-Draw-Indirect (MDI) 延迟渲染（单次 ExecuteIndirect 绘出至多 256 个异构网格/LOD 桶，并可选重建下帧 Hi-Z 金字塔）。
+    public bool RenderWithHiZMdi(long vbHandle, int vertexCount, long ibHandle, int indexCount,
+                                 D3D12DeferredScene3D scene, D3D12HiZMdiCuller3D culler,
+                                 int totalInstances, bool enableHiZ, bool rebuildHiZAfter, bool copyToReadback) {
+        if (!this.ready || scene == null || culler == null || !culler.IsReady
+            || totalInstances <= 0 || culler.ActiveBucketCount <= 0) {
+            return false;
+        }
+        if (this.mdiCmdSig == (nint)0) {
+            this.mdiCmdSig = culler.CreateMdiCommandSignature(this.geomRootSig, 2u);
+            if (this.mdiCmdSig == (nint)0) { return false; }
+        }
+        if (!this.UploadSceneCb(scene)) { return false; }
+        if (!culler.PrepareCullCb(scene.ViewProjColMajor, scene.CamPosX, scene.CamPosY, scene.CamPosZ,
+                                  totalInstances, enableHiZ, 0.0005f, scene.FlipYForVulkanViewProj)) {
+            return false;
+        }
+        if (rebuildHiZAfter) { culler.EnsureDepthSourceSrv(this.depthTex); }
+        if (copyToReadback && this.EnsureReadbackResource() == (nint)0) { return false; }
+
+        nint vbRes = this.d3d.GetResourcePtr(vbHandle);
+        nint ibRes = this.d3d.GetResourcePtr(ibHandle);
+        nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
+        nint instRes = culler.VisibleInstancesResource;
+        nint cmpRes = culler.CompactArgsResource;
+        nint actRes = culler.ActiveCountResource;
+        nint lgtRes = this.d3d.GetResourcePtr(this.lightsBuf);
+        if (vbRes == (nint)0 || ibRes == (nint)0 || cbRes == (nint)0 || instRes == (nint)0
+            || cmpRes == (nint)0 || actRes == (nint)0 || lgtRes == (nint)0) {
+            return false;
+        }
+
+        ulong vbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(vbRes, 11), vbRes);
+        ulong ibGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(ibRes, 11), ibRes);
+        ulong cbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(cbRes, 11), cbRes);
+        ulong instGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(instRes, 11), instRes);
+        ulong lgtGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(lgtRes, 11), lgtRes);
+
+        nint fs = this.frameScratch;
+        nint vbv = fs + (nint)256;
+        NativeMemory.Write<ulong>(vbv + (nint)0, vbGpu);
+        NativeMemory.Write<uint>(vbv + (nint)8, (uint)(vertexCount * VertexStrideBytes));
+        NativeMemory.Write<uint>(vbv + (nint)12, (uint)VertexStrideBytes);
+        nint ibv = fs + (nint)272;
+        NativeMemory.Write<ulong>(ibv + (nint)0, ibGpu);
+        NativeMemory.Write<uint>(ibv + (nint)8, (uint)(indexCount * 4));
+        NativeMemory.Write<uint>(ibv + (nint)12, 42u);
+
+        nint vp = fs + (nint)288;
+        nint sc = fs + (nint)312;
+        nint zeroClear = fs + (nint)328;
+        nint rtvBaseArr = fs + (nint)344;
+        nint dsvPtr = fs + (nint)352;
+        nint heapArr = fs + (nint)360;
+        nint dstLoc = fs + (nint)368;
+        nint srcLoc = fs + (nint)416;
+        nint bars = fs + (nint)464;
+
+        uint maxDraws = (uint)culler.ActiveBucketCount;
+        uint gx = (uint)((this.width + 15) / 16);
+        uint gy = (uint)((this.height + 15) / 16);
+        ulong gGbTable = this.heapGpuBase + 0UL * (ulong)this.heapInc;
+        ulong gOutUav  = this.heapGpuBase + 3UL * (ulong)this.heapInc;
+
+        return this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            culler.RecordCullAndCompactPass(cl, totalInstances);
+            D3D12Helper.WriteTransition(bars + (nint)0,  instRes, StateUnorderedAccess, StateNonPixelShaderResource);
+            D3D12Helper.WriteTransition(bars + (nint)32, cmpRes,  StateUnorderedAccess, StateIndirectArgument);
+            D3D12Helper.WriteTransition(bars + (nint)64, actRes,  StateUnorderedAccess, StateIndirectArgument);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 3u, bars);
+
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.geomPso);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 30), cl, this.geomRootSig);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 38), cl, 0u, cbGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 40), cl, 1u, instGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 21), cl, 1u, vp);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 22), cl, 1u, sc);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 46), cl, 3u, rtvBaseArr, 1, dsvPtr);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 48), cl, this.rtvCpuBase + 0UL * (ulong)this.rtvInc, zeroClear, 0u, (nint)0);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 48), cl, this.rtvCpuBase + 1UL * (ulong)this.rtvInc, zeroClear, 0u, (nint)0);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 48), cl, this.rtvCpuBase + 2UL * (ulong)this.rtvInc, zeroClear, 0u, (nint)0);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 47), cl, this.dsvCpuHandle, 1u, 1.0f, (byte)0, 0u, (nint)0);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 20), cl, 4u);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 44), cl, 0u, 1u, vbv);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 43), cl, ibv);
+
+            // 单次 GPU CountBuffer 驱动 Multi-Draw-Indirect（零空桶绘制）
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 59), cl, this.mdiCmdSig, maxDraws, cmpRes, 0UL, actRes, 0UL);
+
+            D3D12Helper.WriteTransition(bars + (nint)0,  instRes, StateNonPixelShaderResource, StateUnorderedAccess);
+            D3D12Helper.WriteTransition(bars + (nint)32, cmpRes,  StateIndirectArgument, StateUnorderedAccess);
+            D3D12Helper.WriteTransition(bars + (nint)64, actRes,  StateIndirectArgument, StateUnorderedAccess);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 3u, bars);
+
+            if (rebuildHiZAfter) {
+                culler.RecordHiZFromDepthResource(cl, this.depthTex, 0x10u);
+            }
+
+            D3D12Helper.WriteTransition(bars + (nint)0,  this.gbAlbedoTex, StateRenderTarget, StateNonPixelShaderResource);
+            D3D12Helper.WriteTransition(bars + (nint)32, this.gbNormalTex, StateRenderTarget, StateNonPixelShaderResource);
+            D3D12Helper.WriteTransition(bars + (nint)64, this.gbPosTex,    StateRenderTarget, StateNonPixelShaderResource);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 3u, bars);
+
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.lightPso);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.lightRootSig);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 1u, lgtGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gGbTable);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gOutUav);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gx, gy, 1u);
+
+            D3D12Helper.WriteTransition(bars + (nint)0,  this.gbAlbedoTex, StateNonPixelShaderResource, StateRenderTarget);
+            D3D12Helper.WriteTransition(bars + (nint)32, this.gbNormalTex, StateNonPixelShaderResource, StateRenderTarget);
+            D3D12Helper.WriteTransition(bars + (nint)64, this.gbPosTex,    StateNonPixelShaderResource, StateRenderTarget);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 3u, bars);
+
+            if (copyToReadback) {
+                D3D12Helper.WriteTransition(bars + (nint)0, this.litOutTex, StateUnorderedAccess, StateCopySource);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bars);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
+                D3D12Helper.WriteTransition(bars + (nint)0, this.litOutTex, StateCopySource, StateUnorderedAccess);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bars);
+            }
+        });
+    }
+
     public bool ReadbackRgba8(nint dstRgbaPtr) {
         if (!this.ready || dstRgbaPtr == (nint)0 || this.readbackBuf == 0L) { return false; }
         long tightRow = (long)this.width * 4L;
@@ -387,13 +516,14 @@ public sealed class D3D12DeferredPipeline3D {
              + "  float4 uAmbIblExpFlip;\n"
              + "  uint4  uDimsLights;\n"
              + "};\n"
+             + "cbuffer DrawBaseCB : register(b1) { uint uBaseInstance; };\n"
              + "struct InstanceData { column_major float4x4 world; float4 baseColor; };\n"
              + "StructuredBuffer<InstanceData> uInstances : register(t0);\n"
              + "struct VSIn { float3 pos:POSITION; float3 nrm:NORMAL; float2 uv:TEXCOORD0; float4 col:COLOR0; };\n"
              + "struct PSIn { float4 svPos:SV_POSITION; float3 wPos:TEXCOORD0; float3 wNrm:TEXCOORD1; float4 col:COLOR0; };\n"
              + "struct GBufferOut { float4 rt0:SV_TARGET0; float4 rt1:SV_TARGET1; float4 rt2:SV_TARGET2; };\n"
              + "PSIn GeomVS(VSIn v, uint iid : SV_InstanceID) {\n"
-             + "  InstanceData inst = uInstances[iid];\n"
+             + "  InstanceData inst = uInstances[iid + uBaseInstance];\n"
              + "  float4 wp = mul(inst.world, float4(v.pos, 1.0));\n"
              + "  float4 cp = mul(uViewProj, wp);\n"
              + "  if (uAmbIblExpFlip.w > 0.5) { cp.y = -cp.y; }\n"
@@ -518,12 +648,13 @@ public sealed class D3D12DeferredPipeline3D {
 
     private bool CreateRootSigsAndPsos() {
         nint dev = this.d3d.RawDevice;
-        // 1) Geometry RootSig: [0]=CBV b0, [1]=SRV t0 (Instances)
-        nint gRps = NativeMemory.Alloc(64); NativeMemory.Fill(gRps, 0, 64);
+        // 1) Geometry RootSig: [0]=CBV b0, [1]=SRV t0 (Instances), [2]=1 DWORD RootConstant b1 (uBaseInstance)
+        nint gRps = NativeMemory.Alloc(96); NativeMemory.Fill(gRps, 0, 96);
         NativeMemory.Write<uint>(gRps + (nint)0, 2u); NativeMemory.Write<uint>(gRps + (nint)8, 0u);
         NativeMemory.Write<uint>(gRps + (nint)32, 3u); NativeMemory.Write<uint>(gRps + (nint)40, 0u); NativeMemory.Write<uint>(gRps + (nint)56, 1u);
+        NativeMemory.Write<uint>(gRps + (nint)64, 1u); NativeMemory.Write<uint>(gRps + (nint)72, 1u); NativeMemory.Write<uint>(gRps + (nint)80, 1u); NativeMemory.Write<uint>(gRps + (nint)88, 1u);
         nint gRsd = NativeMemory.Alloc(40); NativeMemory.Fill(gRsd, 0, 40);
-        NativeMemory.Write<uint>(gRsd + (nint)0, 2u); NativeMemory.Write<nint>(gRsd + (nint)8, gRps); NativeMemory.Write<uint>(gRsd + (nint)32, 1u);
+        NativeMemory.Write<uint>(gRsd + (nint)0, 3u); NativeMemory.Write<nint>(gRsd + (nint)8, gRps); NativeMemory.Write<uint>(gRsd + (nint)32, 1u);
         nint blob = (nint)0; nint err = (nint)0;
         int hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, gRsd, 1u, ref blob, ref err);
         NativeMemory.Free(gRsd); NativeMemory.Free(gRps);
@@ -730,6 +861,7 @@ public sealed class D3D12DeferredPipeline3D {
         D3D12Com.Release(ref this.rtvHeap);
         D3D12Com.Release(ref this.lightPso);
         D3D12Com.Release(ref this.lightRootSig);
+        D3D12Com.Release(ref this.mdiCmdSig);
         D3D12Com.Release(ref this.geomPso);
         D3D12Com.Release(ref this.geomRootSig);
         this.ready = false;

@@ -996,6 +996,87 @@ public static class Program {
         vk.Dispose();
     }
 
+    private static void TestP2HiZMdiAndAsyncCompute() {
+        // 1) D3D12 Hi-Z Max-Z 遮挡剔除 + 4-Bucket MDI + 独立 Async Compute 队列（有硬件时实测）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12DeferredPipeline3D def = new D3D12DeferredPipeline3D(d3d);
+            D3D12HiZMdiCuller3D cul = new D3D12HiZMdiCuller3D(d3d);
+            if (def.Initialize(320, 180, 256) && cul.Initialize(320, 180, 256, 8)) {
+                nint cv; nint ci; AllocUnitCube(out cv, out ci);
+                long vb = d3d.CreateBuffer(24L * 48L, GpuBufferUsage3D.Upload);
+                long ib = d3d.CreateBuffer(36L * 4L, GpuBufferUsage3D.Upload);
+                d3d.UploadBuffer(vb, cv, 24L * 48L, 0L);
+                d3d.UploadBuffer(ib, ci, 36L * 4L, 0L);
+
+                nint bkts = NativeMemory.Alloc(4L * 32L);
+                for (int b = 0; b < 4; b = b + 1) {
+                    D3D12HiZMdiCuller3D.WriteBucket(bkts, b, 36u, 0u, 0, (uint)(b * 64), 64u);
+                }
+                Check(cul.UploadMeshBuckets(bkts, 4), "p2-hiz-buckets");
+
+                // 0: 前景大遮挡墙(bucket 0); 1..10: 墙前可见(bucket 1); 11..50: 墙后被遮挡(bucket 2); 51..60: 相机后(bucket 3)
+                int total = 61;
+                nint insts = NativeMemory.Alloc((long)total * 80L);
+                nint bnds = NativeMemory.Alloc((long)total * 32L);
+                UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(insts, 0, 0, 0, 0, 40, 24, 0.5f, 0.9f, 0.3f, 0.2f, 1.0f);
+                D3D12HiZMdiCuller3D.WriteInstanceBounds(bnds, 0, 0, 0, 0, 25.0f, 0, 0.0f, 500.0f);
+                for (int k = 0; k < 10; k = k + 1) {
+                    UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(insts, 1 + k, (float)(k - 5) * 0.4f, 0, 2.5f, 0.25f, 0.25f, 0.25f, 0.2f, 0.9f, 0.3f, 1.0f);
+                    D3D12HiZMdiCuller3D.WriteInstanceBounds(bnds, 1 + k, (float)(k - 5) * 0.4f, 0, 2.5f, 0.3f, 1, 0.0f, 500.0f);
+                }
+                for (int k = 0; k < 40; k = k + 1) {
+                    UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(insts, 11 + k, (float)((k % 8) - 4) * 0.3f, (float)((k / 8) - 2) * 0.3f, -10.0f, 0.3f, 0.3f, 0.3f, 0.2f, 0.4f, 0.95f, 1.0f);
+                    D3D12HiZMdiCuller3D.WriteInstanceBounds(bnds, 11 + k, (float)((k % 8) - 4) * 0.3f, (float)((k / 8) - 2) * 0.3f, -10.0f, 0.35f, 2, 0.0f, 500.0f);
+                }
+                for (int k = 0; k < 10; k = k + 1) {
+                    UniversalInstancedShadowRenderer3D.WriteInstanceTransformColor(insts, 51 + k, 0, 0, 40.0f, 0.5f, 0.5f, 0.5f, 1, 1, 0, 1);
+                    D3D12HiZMdiCuller3D.WriteInstanceBounds(bnds, 51 + k, 0, 0, 40.0f, 0.5f, 3, 0.0f, 500.0f);
+                }
+                Check(cul.UploadScene(insts, bnds, total), "p2-hiz-scene");
+
+                D3D12DeferredScene3D dsc = new D3D12DeferredScene3D();
+                dsc.ViewProjColMajor = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                    0, 0, 8, 0, 0, 0, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.2f, 100.0f, true);
+                dsc.CamPosX = 0; dsc.CamPosY = 0; dsc.CamPosZ = 8;
+                Check(def.RenderWithHiZMdi(vb, 24, ib, 36, dsc, cul, total, false, true, false) && cul.IsHiZValid, "p2-hiz-build");
+                Check(cul.ExecuteCullAndCompact(dsc.ViewProjColMajor, 0, 0, 8, total, true, 0.0005f, true, true), "p2-hiz-cull");
+                int dCnt; int vCnt;
+                Check(cul.ReadbackStats(out dCnt, out vCnt) && dCnt == 2 && vCnt == 11, "p2-hiz-occlusion-exact");
+
+                D3D12AsyncCompute3D ac = new D3D12AsyncCompute3D(d3d);
+                if (ac.Initialize()) {
+                    ulong fv = ac.SubmitHiZMdiCullAsync(cul, total);
+                    Check(fv > 0UL && ac.GraphicsWaitOnCompute(fv) && ac.ComputeWaitOnGraphics(), "p2-d3d12-async-compute");
+                    ac.WaitComputeIdle();
+                }
+                ac.Dispose();
+
+                NativeMemory.Free(bnds); NativeMemory.Free(insts); NativeMemory.Free(bkts);
+                d3d.DestroyBuffer(ib); d3d.DestroyBuffer(vb);
+                NativeMemory.Free(ci); NativeMemory.Free(cv);
+            }
+            cul.Dispose();
+            def.Dispose();
+        }
+        d3d.Dispose();
+
+        // 2) Vulkan 独立 Async Compute 队列 + 跨队列 VkSemaphore（有硬件时实测）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            VulkanAsyncCompute3D vac = new VulkanAsyncCompute3D(vk);
+            if (vac.Initialize()) {
+                ulong sem = 0UL;
+                bool s1 = vac.SubmitAsync((nint cmd) => { }, true, out sem);
+                bool s2 = vac.SubmitGraphicsWaitingOnSemaphore((nint cmd) => { }, sem);
+                vac.WaitComputeIdle();
+                Check(s1 && sem != 0UL && s2, "p2-vk-async-compute");
+            }
+            vac.Dispose();
+        }
+        vk.Dispose();
+    }
+
     public static int Main() {
         // 1) Metal MSL 2.x 全 AAA 管线契约（全平台可执行）
         string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
@@ -1173,6 +1254,7 @@ public static class Program {
         TestGltfAnimatorAndEmbeddedTexture();
         TestTripleRingVolumetricAndRayTracing();
         TestP1MemoryAndCompressedTextures();
+        TestP2HiZMdiAndAsyncCompute();
 
         if (fails == 0) {
             Console.WriteLine("PASS render3d_universal_rhi");

@@ -1,0 +1,221 @@
+// VulkanAsyncCompute3D.zan: Vulkan 独立硬件 Async Compute 队列 + 跨队列 VkSemaphore GPU 时间线同步。
+//
+// 特性：
+//   - 自动绑定 VulkanDevice3D 发现的独立 VK_QUEUE_COMPUTE_BIT（不含 GRAPHICS）硬件队列族（单队列族 GPU 安全回落主队列）；
+//   - 三帧并发独立 VkCommandPool + 3× VkCommandBuffer + 3× VkFence + 3× 跨队列 VkSemaphore；
+//   - SubmitAsync 非阻塞提交计算命令并可选置位 VkSemaphore；
+//   - SubmitGraphicsWaitingOnSemaphore 在图形队列上直接挂接 waitSemaphore（GPU 端硬件同步，零 CPU 停顿）。
+
+using System;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.Vulkan;
+
+public sealed class VulkanAsyncCompute3D {
+    private const int VkSuccess = 0;
+    private const int RingSlots = 3;
+
+    private VulkanDevice3D vk;
+    private bool ready;
+    private bool dedicatedHardwareQueue;
+    private uint familyIndex;
+    private nint asyncQueue;
+
+    private ulong cmdPool;
+    private nint[] cmdBufs;
+    private ulong[] fences;
+    private ulong[] semaphores;
+    private int cursor;
+
+    private nint fnCreateSemaphore;
+    private nint fnDestroySemaphore;
+    private nint scratch; // 256B 复用提交暂存区
+
+    public VulkanAsyncCompute3D(VulkanDevice3D device) {
+        this.vk = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public bool IsDedicatedHardwareQueue { get { return this.dedicatedHardwareQueue; } }
+    public uint QueueFamilyIndex { get { return this.familyIndex; } }
+
+    public bool Initialize() {
+        if (this.vk == null || !this.vk.IsReady) { return false; }
+        this.Dispose();
+
+        nint dev = this.vk.RawDevice;
+        this.fnCreateSemaphore = VulkanLoader.GetDeviceProc(dev, "vkCreateSemaphore");
+        this.fnDestroySemaphore = VulkanLoader.GetDeviceProc(dev, "vkDestroySemaphore");
+        if (this.fnCreateSemaphore == (nint)0 || this.fnDestroySemaphore == (nint)0) { return false; }
+
+        this.dedicatedHardwareQueue = this.vk.HasDedicatedAsyncComputeQueue;
+        this.familyIndex = this.vk.AsyncComputeFamilyIndex;
+        this.asyncQueue = this.vk.RawAsyncComputeQueue;
+        if (this.asyncQueue == (nint)0) { return false; }
+
+        nint cpci = NativeMemory.Alloc(24); NativeMemory.Fill(cpci, 0, 24);
+        NativeMemory.Write<uint>(cpci + (nint)0, 39u); // VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
+        NativeMemory.Write<uint>(cpci + (nint)16, 2u); // RESET_COMMAND_BUFFER_BIT
+        NativeMemory.Write<uint>(cpci + (nint)20, this.familyIndex);
+        ulong pool = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.vk.FnCreateCommandPool, dev, cpci, (nint)0, ref pool);
+        NativeMemory.Free(cpci);
+        if (rc != VkSuccess || pool == 0UL) { return false; }
+        this.cmdPool = pool;
+
+        nint cbai = NativeMemory.Alloc(32); NativeMemory.Fill(cbai, 0, 32);
+        NativeMemory.Write<uint>(cbai + (nint)0, 40u);
+        NativeMemory.Write<ulong>(cbai + (nint)16, this.cmdPool);
+        NativeMemory.Write<uint>(cbai + (nint)28, (uint)RingSlots);
+        nint rawCmds = NativeMemory.Alloc((long)RingSlots * 8L);
+        rc = NativeMemory.Invoke<int>(this.vk.FnAllocateCommandBuffers, dev, cbai, rawCmds);
+        NativeMemory.Free(cbai);
+        if (rc != VkSuccess) { NativeMemory.Free(rawCmds); this.Dispose(); return false; }
+        this.cmdBufs = new nint[RingSlots];
+        for (int i = 0; i < RingSlots; i = i + 1) {
+            this.cmdBufs[i] = NativeMemory.Read<nint>(rawCmds + (nint)(i * 8));
+        }
+        NativeMemory.Free(rawCmds);
+
+        this.fences = new ulong[RingSlots];
+        this.semaphores = new ulong[RingSlots];
+        nint fci = NativeMemory.Alloc(24); NativeMemory.Fill(fci, 0, 24);
+        NativeMemory.Write<uint>(fci + (nint)0, 8u);
+        NativeMemory.Write<uint>(fci + (nint)16, 1u); // SIGNALED
+        nint sci = NativeMemory.Alloc(24); NativeMemory.Fill(sci, 0, 24);
+        NativeMemory.Write<uint>(sci + (nint)0, 9u); // VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+        for (int i = 0; i < RingSlots; i = i + 1) {
+            ulong f = 0UL; ulong s = 0UL;
+            int r1 = NativeMemory.Invoke<int>(this.vk.FnCreateFence, dev, fci, (nint)0, ref f);
+            int r2 = NativeMemory.Invoke<int>(this.fnCreateSemaphore, dev, sci, (nint)0, ref s);
+            if (r1 != VkSuccess || f == 0UL || r2 != VkSuccess || s == 0UL) {
+                NativeMemory.Free(sci); NativeMemory.Free(fci); this.Dispose(); return false;
+            }
+            this.fences[i] = f;
+            this.semaphores[i] = s;
+        }
+        NativeMemory.Free(sci); NativeMemory.Free(fci);
+
+        this.scratch = NativeMemory.Alloc(256L);
+        NativeMemory.Fill(this.scratch, 0, 256L);
+        this.cursor = 0;
+        this.ready = true;
+        return true;
+    }
+
+    // 非阻塞向独立 Async Compute 队列提交计算命令；signalSemaphore=true 时通过 outSemaphore 输出供图形队列 GPU 端等待的信号量。
+    public bool SubmitAsync(Action<nint> recordCompute, bool signalSemaphore, out ulong outSemaphore) {
+        outSemaphore = 0UL;
+        if (!this.ready || recordCompute == null) { return false; }
+        int slot = this.cursor;
+        this.cursor = (slot + 1) % RingSlots;
+        nint dev = this.vk.RawDevice;
+        nint cmd = this.cmdBufs[slot];
+        ulong f = this.fences[slot];
+        ulong sem = this.semaphores[slot];
+
+        nint pF = this.scratch + (nint)0;
+        NativeMemory.Write<ulong>(pF, f);
+        NativeMemory.Invoke<int>(this.vk.FnWaitForFences, dev, 1u, pF, 1u, 0xFFFFFFFFFFFFFFFFUL);
+        NativeMemory.Invoke<int>(this.vk.FnResetFences, dev, 1u, pF);
+
+        NativeMemory.Invoke<int>(this.vk.FnResetCommandBuffer, cmd, 0u);
+        nint cbbi = this.scratch + (nint)16; NativeMemory.Fill(cbbi, 0, 32);
+        NativeMemory.Write<uint>(cbbi + (nint)0, 42u);
+        NativeMemory.Write<uint>(cbbi + (nint)16, 1u); // ONE_TIME_SUBMIT
+        if (NativeMemory.Invoke<int>(this.vk.FnBeginCommandBuffer, cmd, cbbi) != VkSuccess) { return false; }
+
+        recordCompute(cmd);
+
+        if (NativeMemory.Invoke<int>(this.vk.FnEndCommandBuffer, cmd) != VkSuccess) { return false; }
+
+        nint pCmd = this.scratch + (nint)48; NativeMemory.Write<nint>(pCmd, cmd);
+        nint pSig = this.scratch + (nint)56; NativeMemory.Write<ulong>(pSig, sem);
+        nint si = this.scratch + (nint)64; NativeMemory.Fill(si, 0, 72);
+        NativeMemory.Write<uint>(si + (nint)0, 4u); // SUBMIT_INFO
+        NativeMemory.Write<uint>(si + (nint)40, 1u);
+        NativeMemory.Write<nint>(si + (nint)48, pCmd);
+        if (signalSemaphore) {
+            NativeMemory.Write<uint>(si + (nint)56, 1u);
+            NativeMemory.Write<nint>(si + (nint)64, pSig);
+        }
+        int rc = NativeMemory.Invoke<int>(this.vk.FnQueueSubmit, this.asyncQueue, 1u, si, f);
+        if (rc != VkSuccess) { return false; }
+        if (signalSemaphore) { outSemaphore = sem; }
+        return true;
+    }
+
+    // 在主图形队列上提交命令并通过 VkSemaphore 在 GPU 端零 CPU 停顿等待 Async Compute 完成。
+    public bool SubmitGraphicsWaitingOnSemaphore(Action<nint> recordGraphics, ulong waitSemaphore) {
+        if (!this.ready || recordGraphics == null) { return false; }
+        nint dev = this.vk.RawDevice;
+        nint cmd = this.vk.RawCommandBuffer;
+        ulong f = this.vk.RawFence;
+
+        NativeMemory.Invoke<int>(this.vk.FnResetCommandBuffer, cmd, 0u);
+        nint cbbi = this.scratch + (nint)16; NativeMemory.Fill(cbbi, 0, 32);
+        NativeMemory.Write<uint>(cbbi + (nint)0, 42u);
+        NativeMemory.Write<uint>(cbbi + (nint)16, 1u);
+        if (NativeMemory.Invoke<int>(this.vk.FnBeginCommandBuffer, cmd, cbbi) != VkSuccess) { return false; }
+
+        recordGraphics(cmd);
+
+        if (NativeMemory.Invoke<int>(this.vk.FnEndCommandBuffer, cmd) != VkSuccess) { return false; }
+
+        nint pF = this.scratch + (nint)0; NativeMemory.Write<ulong>(pF, f);
+        NativeMemory.Invoke<int>(this.vk.FnResetFences, dev, 1u, pF);
+
+        nint pCmd = this.scratch + (nint)48; NativeMemory.Write<nint>(pCmd, cmd);
+        nint pWait = this.scratch + (nint)144; NativeMemory.Write<ulong>(pWait, waitSemaphore);
+        nint pStage = this.scratch + (nint)152; NativeMemory.Write<uint>(pStage, 0x00000884u); // VERTEX_INPUT | FRAGMENT | COMPUTE
+        nint si = this.scratch + (nint)64; NativeMemory.Fill(si, 0, 72);
+        NativeMemory.Write<uint>(si + (nint)0, 4u);
+        if (waitSemaphore != 0UL) {
+            NativeMemory.Write<uint>(si + (nint)16, 1u);
+            NativeMemory.Write<nint>(si + (nint)24, pWait);
+            NativeMemory.Write<nint>(si + (nint)32, pStage);
+        }
+        NativeMemory.Write<uint>(si + (nint)40, 1u);
+        NativeMemory.Write<nint>(si + (nint)48, pCmd);
+        int rc = NativeMemory.Invoke<int>(this.vk.FnQueueSubmit, this.vk.RawQueue, 1u, si, f);
+        if (rc != VkSuccess) { return false; }
+        NativeMemory.Invoke<int>(this.vk.FnWaitForFences, dev, 1u, pF, 1u, 0xFFFFFFFFFFFFFFFFUL);
+        return true;
+    }
+
+    public void WaitComputeIdle() {
+        if (!this.ready || this.asyncQueue == (nint)0) { return; }
+        NativeMemory.Invoke<int>(this.vk.FnQueueWaitIdle, this.asyncQueue);
+    }
+
+    public void Dispose() {
+        if (this.ready) { this.WaitComputeIdle(); }
+        nint dev = this.vk != null ? this.vk.RawDevice : (nint)0;
+        if (dev != (nint)0) {
+            if (this.semaphores != null && this.fnDestroySemaphore != (nint)0) {
+                for (int i = 0; i < this.semaphores.Length; i = i + 1) {
+                    if (this.semaphores[i] != 0UL) {
+                        NativeMemory.InvokeVoid(this.fnDestroySemaphore, dev, this.semaphores[i], (nint)0);
+                    }
+                }
+                this.semaphores = null;
+            }
+            if (this.fences != null && this.vk.FnDestroyFence != (nint)0) {
+                for (int i = 0; i < this.fences.Length; i = i + 1) {
+                    if (this.fences[i] != 0UL) {
+                        NativeMemory.InvokeVoid(this.vk.FnDestroyFence, dev, this.fences[i], (nint)0);
+                    }
+                }
+                this.fences = null;
+            }
+            if (this.cmdPool != 0UL && this.vk.FnDestroyCommandPool != (nint)0) {
+                NativeMemory.InvokeVoid(this.vk.FnDestroyCommandPool, dev, this.cmdPool, (nint)0);
+                this.cmdPool = 0UL;
+            }
+        }
+        if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
+        this.cmdBufs = null;
+        this.asyncQueue = (nint)0;
+        this.ready = false;
+    }
+}
