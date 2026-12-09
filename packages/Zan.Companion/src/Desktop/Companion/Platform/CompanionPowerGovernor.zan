@@ -1,0 +1,92 @@
+using System;
+
+using System.Windows;
+namespace Desktop.Companion.Platform;
+
+// 桌面陪伴自适应省电帧率调控器（24/7 商业驻留必备）：
+// 综合 OS 电源状态（插电/电池/低电/节电模式）+ 用户活跃态（Active/Idle/Afk）+ 全屏隐藏/最小化，
+// 自动调节目标 FPS 与帧间隔毫秒数，避免在笔记本上耗电或在游戏全屏时抢占 GPU。
+public class CompanionPowerGovernor {
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetSystemPowerStatus")]
+    private static extern int WinGetSystemPowerStatus(nint lpSystemPowerStatus);
+    #endif
+
+    public int AcActiveFps;
+    public int BatteryActiveFps;
+    public int BatterySaverFps;
+    public int IdleFps;
+    public int AfkFps;
+    public int HiddenFps;
+    public int LowBatteryThresholdPercent;
+
+    public CompanionPowerGovernor() {
+        this.AcActiveFps = 60;
+        this.BatteryActiveFps = 30;
+        this.BatterySaverFps = 20;
+        this.IdleFps = 15;
+        this.AfkFps = 8;
+        this.HiddenFps = 1;
+        this.LowBatteryThresholdPercent = 20;
+    }
+
+    // 读取真实 OS 电源状态（Windows 走 kernel32!GetSystemPowerStatus，其他平台返回默认交流电）。
+    public static SystemPowerInfo QuerySystemPower() {
+        SystemPowerInfo info = new SystemPowerInfo();
+        #if WINDOWS
+        // SYSTEM_POWER_STATUS = 12 字节：ACLine(0), BatteryFlag(1), LifePercent(2), SystemStatusFlag(3), LifeTime(4..7), FullLifeTime(8..11)
+        nint buf = NativeMemory.Alloc(12);
+        if (buf == 0) { return info; }
+        try {
+            Span<byte> b = new Span<byte>(buf, 12);
+            for (int i = 0; i < 12; i = i + 1) { b[i] = 0; }
+            int ok = WinGetSystemPowerStatus(buf);
+            if (ok != 0) {
+                int ac = (int)b[0];
+                int flag = (int)b[1];
+                int pct = (int)b[2];
+                int saver = (int)b[3];
+                info.OnAcPower = (ac != 0);
+                info.HasBattery = (flag != 128 && flag != 255);
+                info.BatteryPercent = (pct <= 100) ? pct : -1;
+                info.BatterySaverOn = (saver & 1) != 0;
+            }
+        } finally {
+            NativeMemory.Free(buf);
+        }
+        #endif
+        return info;
+    }
+
+    // 计算当前应采用的目标渲染帧率（FPS >= 1）。
+    public int RecommendFps(SystemPowerInfo power, int activityState, bool isOccludedOrHidden) {
+        if (isOccludedOrHidden) {
+            return this.HiddenFps > 0 ? this.HiddenFps : 1;
+        }
+        int cap = this.AcActiveFps;
+        if (power != null) {
+            bool lowBat = !power.OnAcPower && power.HasBattery
+                && power.BatteryPercent >= 0
+                && power.BatteryPercent <= this.LowBatteryThresholdPercent;
+            if (power.BatterySaverOn || lowBat) {
+                cap = this.BatterySaverFps;
+            } else if (!power.OnAcPower) {
+                cap = this.BatteryActiveFps;
+            }
+        }
+        int actFps = cap;
+        if (activityState == UserActivityState.Afk) {
+            actFps = this.AfkFps;
+        } else if (activityState == UserActivityState.Idle) {
+            actFps = this.IdleFps;
+        }
+        int chosen = actFps < cap ? actFps : cap;
+        return chosen > 0 ? chosen : 1;
+    }
+
+    public int RecommendFrameIntervalMs(SystemPowerInfo power, int activityState, bool isOccludedOrHidden) {
+        int fps = this.RecommendFps(power, activityState, isOccludedOrHidden);
+        int ms = 1000 / fps;
+        return ms > 1 ? ms : 1;
+    }
+}
