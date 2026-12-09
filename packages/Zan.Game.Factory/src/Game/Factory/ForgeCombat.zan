@@ -14,6 +14,8 @@ public class ForgeCombat {
     private DistanceField paths;
     private double[] pathCosts;
     private bool allowOffGrid;
+    private int[] shieldTowerCells;
+    private int shieldTowerCount;
 
     public static int FirstWaveTicks() { return 3500; }
     public static int BetweenWaveTicks() { return 1750; }
@@ -78,6 +80,14 @@ public class ForgeCombat {
         int side = ForgeCombat.UpgradedRange() * 2 / ForgeCombat.HashCellSize() + 3;
         candidates = new int[world.enemies.Length * side * side];
         allowOffGrid = true; querySequence = 0;
+        shieldTowerCells = new int[world.buildings.Length];
+        shieldTowerCount = 0;
+        for (int i = 0; i < world.buildings.Length; i = i + 1) {
+            if (world.buildings[i].kind == BlockKind.Shield) {
+                shieldTowerCells[shieldTowerCount] = i;
+                shieldTowerCount = shieldTowerCount + 1;
+            }
+        }
         world.enemyCount = 0;
         for (int i = 0; i < world.enemies.Length; i = i + 1) {
             if (world.enemies[i].active) { world.enemyCount = world.enemyCount + 1; }
@@ -250,7 +260,9 @@ public class ForgeCombat {
         int cell = SpawnCell(lane);
         e.generation = e.generation >= 2147483647 ? 1 : e.generation + 1;
         e.x = ForgeGrid.Center(cell % world.width); e.y = ForgeGrid.Center(cell / world.width);
-        e.maxHp = ForgeGrid.Max(1, def.hp * Strength() / 100); e.hp = e.maxHp; e.cooldown = 0;
+        long scaledHp = (long)def.hp * (long)Strength() / 100L;
+        if (scaledHp > 2000000000L) { scaledHp = 2000000000L; }
+        e.maxHp = ForgeGrid.Max(1, (int)scaledHp); e.hp = e.maxHp; e.cooldown = 0;
         world.enemyCount = world.enemyCount + 1;
         world.spawnCooldown = ForgeGrid.Max(1, ForgeCombat.WaveInterval(world, world.wave));
     }
@@ -299,8 +311,7 @@ public class ForgeCombat {
             world.enemyCount = ForgeGrid.Max(0, world.enemyCount - 1);
             world.SpawnEffect(2, e.x, e.y, 0, 0, 16, 10, 0xFFE8935A, 0);
         }
-        // 受损建筑动态寻路重算：建筑耐久变化使路径缓存失效。
-        world.pathsDirty = true;
+        // 建筑未毁时 EntryCost（仅按目录 maxHp）未变，无需标记全图 pathsDirty；摧毁时由 world.Remove 标记。
         if (b.hp <= 0) {
             world.SpawnEffect(2, ForgeGrid.Center(cell % world.width), ForgeGrid.Center(cell / world.width), 0, 0, 18, 10, 0xFFE8B06A, 0);
             for (int i = 0; i < 6; i = i + 1) {
@@ -746,13 +757,15 @@ public class ForgeCombat {
 
     private int ShieldMax(ForgeBuilding tower) { return world.catalog.blocks[(int)BlockKind.Shield].hp * 3; }
 
-    // 把伤害先记在覆盖目标的存活盾上；返回穿透后仍要落在建筑上的余量。
+    // 把伤害先记在覆盖目标的存活盾上（仅扫活跃护盾塔列表）；返回穿透后仍要落在建筑上的余量。
     private int Absorb(int cell, int damage) {
         int remaining = damage;
-        for (int i = 0; i < world.buildings.Length; i = i + 1) {
+        int shieldRadius = world.catalog.blocks[(int)BlockKind.Shield].powerRadius;
+        for (int s = 0; s < shieldTowerCount; s = s + 1) {
+            int i = shieldTowerCells[s];
             ForgeBuilding tower = world.buildings[i];
             if (tower.kind != BlockKind.Shield || tower.shield <= 0 || !Powered(tower)) { continue; }
-            if (!Covers(tower, i, cell, world.catalog.blocks[(int)BlockKind.Shield].powerRadius)) { continue; }
+            if (!Covers(tower, i, cell, shieldRadius)) { continue; }
             int soaked = ForgeGrid.Min(remaining, tower.shield);
             tower.shield = tower.shield - soaked;
             remaining = remaining - soaked;
@@ -764,11 +777,15 @@ public class ForgeCombat {
     }
 
     private void StepSupport() {
-        bool healed = false;
+        shieldTowerCount = 0;
         for (int i = 0; i < world.buildings.Length; i = i + 1) {
             ForgeBuilding tower = world.buildings[i];
             if (tower.kind != BlockKind.Repair && tower.kind != BlockKind.Overdrive && tower.kind != BlockKind.Shield) { continue; }
             if (tower.hp <= 0 || !Powered(tower)) { continue; }
+            if (tower.kind == BlockKind.Shield) {
+                shieldTowerCells[shieldTowerCount] = i;
+                shieldTowerCount = shieldTowerCount + 1;
+            }
             int radius = world.catalog.blocks[(int)tower.kind].powerRadius;
             if (tower.kind == BlockKind.Overdrive) {
                 // 增益写缓存：工厂读 (boostTick, boostPow)；重叠取最大，断供 3 tick 后失效。
@@ -804,7 +821,6 @@ public class ForgeCombat {
                         int maxHp = b.kind == BlockKind.Core ? world.coreMaxHp : world.catalog.blocks[(int)b.kind].hp;
                         if (b.hp < maxHp) {
                             b.hp = ForgeGrid.Min(maxHp, b.hp + heal);
-                            healed = true;
                         }
                     }
                 }
@@ -813,8 +829,6 @@ public class ForgeCombat {
                 if (tower.shield < maxShield) { tower.shield = ForgeGrid.Min(maxShield, tower.shield + 1); }
             }
         }
-        // EntryCost 计入建筑耐久：任何修复都会改路径账面，路由必须重算。
-        if (healed) { world.pathsDirty = true; }
     }
 
     public void Step() {
