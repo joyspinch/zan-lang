@@ -75,8 +75,8 @@ Control/PropSpec 基类，并行必冲突）。
   - 将 `App.Animation.zan` 的 18 个动画槽位、帧到期截止时间与动画脏区矩形状态抽离为独立组合服务 `Gui.Core.App.AnimTracker`（`App.Anim`），`App.Animation.zan` 从 323 行收敛至 ~110 行薄门面。
   - 将 `App.Chrome.zan` 的 43 个标题栏样式缓存、样式签名缓存、标题栏语言切换与按钮提示字段及绘制/逻辑抽离为独立组合服务 `Gui.Core.App.ChromeService`（`App.Chrome`），`App.Chrome.zan` 从 539 行收敛至 ~85 行薄门面。
   - 将 `App.Skinning.zan` 的 29 个皮肤/色板/密度/壁纸/主题菜单/CSS 批处理字段及逻辑抽离为独立组合服务 `Gui.Core.App.SkinService`（`App.Skin`），`App.Skinning.zan` 从 481 行收敛至 ~85 行薄门面。
-- **`Control` 布局引擎无状态拆解（`B-ID244 ④`）**：
-  - 将 `Control.LayoutGrid.zan`（142→21 行）、`Control.LayoutFlex.zan`（508→14 行）、`Control.LayoutFlow.zan`（349→22 行）及 `Control.LayoutPlan.zan` 轨道计算逻辑抽离为无状态布局引擎 `Gui.Core.Control.{GridLayoutEngine,FlexLayoutEngine,FlowLayoutEngine}`。
+- **`Control` 布局与渲染引擎无状态拆解（`B-ID244 ④`）**：
+  - 将 `Control.LayoutGrid.zan`（142→21 行）、`Control.LayoutFlex.zan`（508→14 行）、`Control.LayoutFlow.zan`（349→22 行）、`Control.Render.zan`（498→19 行）及 `Control.LayoutPlan.zan` 轨道计算逻辑抽离为无状态引擎 `Gui.Core.Control.{GridLayoutEngine,FlexLayoutEngine,FlowLayoutEngine,ControlRenderEngine}`。
   - 将每控件 6 个临时缓冲字段（`gridColBuf`/`gridRowBuf`/`gridAtBuf`/`gridSzBuf`/`flexSizeBuf`/`flexFloorBuf`，共 48 B/控件）及 `Control.emptyFlowStyle` 静态可变字段统一收口至 `GuiCoreState`。
 
 ## 后续遗留（对齐 `TASKS.md` B-ID244 / B-ID248）
