@@ -86,7 +86,7 @@ public sealed class D3D12SsrTaa3D {
 
     private long cbBuf;
     private long readbackBuf;
-    private nint frameScratch; // 512B: cb@0(256), bar@256(32), heapArr@288(8), dstLoc@304(48), srcLoc@352(48), srvDesc@400(40)
+    private nint frameScratch; // 640B: cb@0(256), bar@256(32), heapArr@288(8), dstLoc@304(48), srcLoc@352(48), srvDesc@400(40), bars@448(128=4*32)
 
     public D3D12SsrTaa3D(D3D12Device3D device) {
         this.d3d = device;
@@ -149,7 +149,7 @@ public sealed class D3D12SsrTaa3D {
         if (!this.CreateTexturesAndDescriptors()) { this.Dispose(); return false; }
 
         this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
-        this.frameScratch = NativeMemory.Alloc(512L);
+        this.frameScratch = NativeMemory.Alloc(640L);
         if (this.cbBuf == 0L || this.frameScratch == (nint)0) { this.Dispose(); return false; }
 
         this.lastOutTex = this.histATex;
@@ -244,6 +244,7 @@ public sealed class D3D12SsrTaa3D {
         nint heapArr = this.frameScratch + (nint)288; NativeMemory.Write<nint>(heapArr, this.srvUavHeap);
         nint dstLoc  = this.frameScratch + (nint)304;
         nint srcLoc  = this.frameScratch + (nint)352;
+        nint bars    = this.frameScratch + (nint)448;
         if (copyToReadback) {
             NativeMemory.Fill(dstLoc, 0, 48L);
             NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
@@ -261,12 +262,15 @@ public sealed class D3D12SsrTaa3D {
         bool doTaa = cfg.EnableTaa;
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
-            EmitTransition(cl, bar, srcColorRes, srcColorState, StateNonPixelShaderResource);
+            // 合批入口 2–4 条资源状态转换屏障
+            uint enterN = 0u;
+            D3D12Helper.WriteTransition(bars + (nint)((int)enterN * 32), srcColorRes, srcColorState, StateNonPixelShaderResource); enterN = enterN + 1u;
             if (doSsr) {
-                EmitTransition(cl, bar, g0Res, gbufState, StateNonPixelShaderResource);
-                EmitTransition(cl, bar, g1Res, gbufState, StateNonPixelShaderResource);
+                D3D12Helper.WriteTransition(bars + (nint)((int)enterN * 32), g0Res, gbufState, StateNonPixelShaderResource); enterN = enterN + 1u;
+                D3D12Helper.WriteTransition(bars + (nint)((int)enterN * 32), g1Res, gbufState, StateNonPixelShaderResource); enterN = enterN + 1u;
             }
-            EmitTransition(cl, bar, g2Res, gbufState, StateNonPixelShaderResource);
+            D3D12Helper.WriteTransition(bars + (nint)((int)enterN * 32), g2Res, gbufState, StateNonPixelShaderResource); enterN = enterN + 1u;
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, enterN, bars);
 
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
@@ -283,28 +287,37 @@ public sealed class D3D12SsrTaa3D {
             }
 
             if (doTaa) {
+                uint taaPreN = 0u;
                 if (doSsr) {
-                    EmitTransition(cl, bar, this.ssrOutTex, StateUnorderedAccess, StateNonPixelShaderResource);
+                    D3D12Helper.WriteTransition(bars + (nint)((int)taaPreN * 32), this.ssrOutTex, StateUnorderedAccess, StateNonPixelShaderResource); taaPreN = taaPreN + 1u;
                 }
-                EmitTransition(cl, bar, srcHistTex, StateUnorderedAccess, StateNonPixelShaderResource);
+                D3D12Helper.WriteTransition(bars + (nint)((int)taaPreN * 32), srcHistTex, StateUnorderedAccess, StateNonPixelShaderResource); taaPreN = taaPreN + 1u;
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, taaPreN, bars);
+
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoTaa);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, doSsr ? gSsrSrv : gSrcLit);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gSrcHistSrv);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 4u, gGb2);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 5u, gDstHistUav);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gx, gy, 1u);
-                EmitTransition(cl, bar, srcHistTex, StateNonPixelShaderResource, StateUnorderedAccess);
+
+                uint taaPostN = 0u;
+                D3D12Helper.WriteTransition(bars + (nint)((int)taaPostN * 32), srcHistTex, StateNonPixelShaderResource, StateUnorderedAccess); taaPostN = taaPostN + 1u;
                 if (doSsr) {
-                    EmitTransition(cl, bar, this.ssrOutTex, StateNonPixelShaderResource, StateUnorderedAccess);
+                    D3D12Helper.WriteTransition(bars + (nint)((int)taaPostN * 32), this.ssrOutTex, StateNonPixelShaderResource, StateUnorderedAccess); taaPostN = taaPostN + 1u;
                 }
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, taaPostN, bars);
             }
 
-            EmitTransition(cl, bar, g2Res, StateNonPixelShaderResource, gbufState);
+            // 合批出口 2–4 条归位屏障
+            uint exitN = 0u;
+            D3D12Helper.WriteTransition(bars + (nint)((int)exitN * 32), g2Res, StateNonPixelShaderResource, gbufState); exitN = exitN + 1u;
             if (doSsr) {
-                EmitTransition(cl, bar, g1Res, StateNonPixelShaderResource, gbufState);
-                EmitTransition(cl, bar, g0Res, StateNonPixelShaderResource, gbufState);
+                D3D12Helper.WriteTransition(bars + (nint)((int)exitN * 32), g1Res, StateNonPixelShaderResource, gbufState); exitN = exitN + 1u;
+                D3D12Helper.WriteTransition(bars + (nint)((int)exitN * 32), g0Res, StateNonPixelShaderResource, gbufState); exitN = exitN + 1u;
             }
-            EmitTransition(cl, bar, srcColorRes, StateNonPixelShaderResource, srcColorState);
+            D3D12Helper.WriteTransition(bars + (nint)((int)exitN * 32), srcColorRes, StateNonPixelShaderResource, srcColorState); exitN = exitN + 1u;
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, exitN, bars);
 
             if (copyToReadback) {
                 EmitTransition(cl, bar, finalOut, StateUnorderedAccess, StateCopySource);
@@ -469,26 +482,11 @@ public sealed class D3D12SsrTaa3D {
     }
 
     private nint CompileCsPso(string hlsl, string entry) {
-        nint dev = this.d3d.RawDevice;
-        nint pSrc = Marshal.StringToHGlobalUtf8(hlsl);
-        nint pEnt = Marshal.StringToHGlobalUtf8(entry);
-        nint pTgt = Marshal.StringToHGlobalUtf8("cs_5_0");
-        nint blob = (nint)0; nint err = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3D12Com.FnD3DCompile,
-            pSrc, (ulong)hlsl.Length, (nint)0, (nint)0, (nint)0, pEnt, pTgt, 0u, 0u, ref blob, ref err);
-        if (err != (nint)0) { D3D12Com.Release(ref err); }
-        Marshal.FreeHGlobal(pTgt); Marshal.FreeHGlobal(pEnt); Marshal.FreeHGlobal(pSrc);
-        if (hr < 0 || blob == (nint)0) { return (nint)0; }
-
-        nint desc = NativeMemory.Alloc(56); NativeMemory.Fill(desc, 0, 56);
-        NativeMemory.Write<nint>(desc + (nint)0, this.rootSig);
-        NativeMemory.Write<nint>(desc + (nint)8, NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(blob, 3), blob));
-        NativeMemory.Write<ulong>(desc + (nint)16, NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(blob, 4), blob));
-        nint pso = (nint)0;
-        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 11), dev, desc, D3D12Com.IidD3D12PipelineState, ref pso);
-        NativeMemory.Free(desc);
+        nint blob = D3D12Helper.CompileHlsl(hlsl, entry, "cs_5_0");
+        if (blob == (nint)0) { return (nint)0; }
+        nint pso = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, blob);
         D3D12Com.Release(ref blob);
-        return hr >= 0 ? pso : (nint)0;
+        return pso;
     }
 
     private bool CreateRootSigAndPsos() {

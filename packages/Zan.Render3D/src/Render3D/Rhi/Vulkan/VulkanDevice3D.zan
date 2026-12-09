@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using Render3D.Quality;
 using Render3D.Rhi;
@@ -120,9 +121,15 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private nint fnDestroyDescPool;
     private nint fnAllocDescSets;
     private nint fnUpdateDescSets;
+    private nint fnCreatePipelineCache;
+    private nint fnGetPipelineCacheData;
+    private nint fnDestroyPipelineCache;
+    private ulong pipelineCache;
+    private bool pipelineCacheLoadedFromDisk;
 
     private Dictionary<long, VkBufferEntry> buffers;
     private long nextBufHandle = 1L;
+    private bool batchRecording;
 
     public VulkanDevice3D() {
         this.caps = new GpuCapabilities3D();
@@ -133,6 +140,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     public GpuBackendKind3D BackendKind { get { return GpuBackendKind3D.Vulkan; } }
     public GpuCapabilities3D Capabilities { get { return this.caps; } }
     public bool IsReady { get { return this.ready; } }
+    public bool IsBatchRecording { get { return this.batchRecording; } }
     public bool SurfaceExtensionsEnabled { get { return this.surfaceExtensionsEnabled; } }
     public int FramesInFlightCapacity { get { return 3; } }
     public int CurrentRingSlot { get { return this.ringCursor; } }
@@ -153,6 +161,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     internal nint RawQueue { get { return this.queue; } }
     internal uint QueueFamilyIndex { get { return this.queueFamilyIndex; } }
     internal nint RawCommandBuffer { get { return this.commandBuffer; } }
+    internal ulong RawPipelineCache { get { return this.pipelineCache; } }
+    public bool PipelineCacheLoadedFromDisk { get { return this.pipelineCacheLoadedFromDisk; } }
     internal ulong RawFence { get { return this.fence; } }
     internal nint FnQueueSubmit { get { return this.fnQueueSubmit; } }
     internal nint FnWaitForFences { get { return this.fnWaitForFences; } }
@@ -184,7 +194,59 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         return this.FindMemoryType(typeBits, requiredFlags);
     }
 
+    // 开启单帧统一 CommandBuffer 录制：跨 Deferred/SSAO/SSR+TAA/PostProcess 合批为单次 QueueSubmit + 单次 Fence 等待。
+    public bool BeginFrameBatch() {
+        if (!this.ready || this.batchRecording) { return false; }
+        NativeMemory.Invoke<int>(this.fnResetCommandBuffer, this.commandBuffer, 0u);
+        nint cs = this.EnsureCmdScratch();
+        nint beginInfo = cs != (nint)0 ? cs : NativeMemory.Alloc(32);
+        NativeMemory.Fill(beginInfo, 0, 32);
+        NativeMemory.Write<uint>(beginInfo + (nint)0, 42u); // VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+        NativeMemory.Write<uint>(beginInfo + (nint)16, 1u); // ONE_TIME_SUBMIT
+        int rc = NativeMemory.Invoke<int>(this.fnBeginCommandBuffer, this.commandBuffer, beginInfo);
+        if (cs == (nint)0) { NativeMemory.Free(beginInfo); }
+        if (rc != VkSuccess) { return false; }
+        this.batchRecording = true;
+        return true;
+    }
+
+    // 结束单帧统一 CommandBuffer 录制并一次性 QueueSubmit + 单次 Fence 等待。
+    public bool EndFrameBatchAndWait() {
+        if (!this.ready || !this.batchRecording) { return false; }
+        this.batchRecording = false;
+        int rc = NativeMemory.Invoke<int>(this.fnEndCommandBuffer, this.commandBuffer);
+        if (rc != VkSuccess) { return false; }
+        ulong f = this.fence;
+        NativeMemory.Invoke<int>(this.fnResetFences, this.device, 1u, ref f);
+        nint cs = this.EnsureCmdScratch();
+        nint cbPtr = cs != (nint)0 ? (cs + (nint)32) : NativeMemory.Alloc(sizeof(nint));
+        NativeMemory.Write<nint>(cbPtr, this.commandBuffer);
+        nint submit = cs != (nint)0 ? (cs + (nint)40) : NativeMemory.Alloc(72);
+        NativeMemory.Fill(submit, 0, 72);
+        NativeMemory.Write<uint>(submit + (nint)0, 4u);
+        NativeMemory.Write<uint>(submit + (nint)40, 1u);
+        NativeMemory.Write<nint>(submit + (nint)48, cbPtr);
+        rc = NativeMemory.Invoke<int>(this.fnQueueSubmit, this.queue, 1u, submit, this.fence);
+        if (cs == (nint)0) { NativeMemory.Free(submit); NativeMemory.Free(cbPtr); }
+        if (rc != VkSuccess) { return false; }
+        rc = NativeMemory.Invoke<int>(this.fnWaitForFences, this.device, 1u, ref f, 1u, 10000000000UL);
+        return rc == VkSuccess;
+    }
+
+    public void AbortFrameBatch() {
+        if (!this.batchRecording) { return; }
+        this.batchRecording = false;
+        if (this.commandBuffer != (nint)0 && this.fnEndCommandBuffer != (nint)0) {
+            NativeMemory.Invoke<int>(this.fnEndCommandBuffer, this.commandBuffer);
+        }
+    }
+
     internal bool SubmitCommandInternal(Action record) {
+        if (this.batchRecording) {
+            if (!this.ready || record == null) { return false; }
+            record();
+            return true;
+        }
         return this.BeginAndSubmitCommand(record);
     }
 
@@ -198,19 +260,20 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         nint cmd = this.ringCmds[slot];
         ulong f = this.ringFences[slot];
 
-        nint pF = NativeMemory.Alloc(8);
+        nint cs = this.EnsureCmdScratch();
+        nint pF = cs != (nint)0 ? (cs + (nint)136) : NativeMemory.Alloc(8);
         NativeMemory.Write<ulong>(pF, f);
         NativeMemory.Invoke<int>(this.fnWaitForFences, this.device, 1u, pF, 1u, 0xFFFFFFFFFFFFFFFFUL);
         NativeMemory.Invoke<int>(this.fnResetFences, this.device, 1u, pF);
-        NativeMemory.Free(pF);
+        if (cs == (nint)0) { NativeMemory.Free(pF); }
 
         NativeMemory.Invoke<int>(this.fnResetCommandBuffer, cmd, 0u);
-        nint cbbi = NativeMemory.Alloc(32);
+        nint cbbi = cs != (nint)0 ? cs : NativeMemory.Alloc(32);
         NativeMemory.Fill(cbbi, 0, 32);
         NativeMemory.Write<uint>(cbbi + (nint)0, 42u); // COMMAND_BUFFER_BEGIN_INFO
         NativeMemory.Write<uint>(cbbi + (nint)16, 1u); // ONE_TIME_SUBMIT_BIT
         int rc = NativeMemory.Invoke<int>(this.fnBeginCommandBuffer, cmd, cbbi);
-        NativeMemory.Free(cbbi);
+        if (cs == (nint)0) { NativeMemory.Free(cbbi); }
         if (rc != VkSuccess) { return false; }
 
         record(cmd);
@@ -218,16 +281,15 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         rc = NativeMemory.Invoke<int>(this.fnEndCommandBuffer, cmd);
         if (rc != VkSuccess) { return false; }
 
-        nint pCmd = NativeMemory.Alloc(8);
+        nint pCmd = cs != (nint)0 ? (cs + (nint)32) : NativeMemory.Alloc(8);
         NativeMemory.Write<nint>(pCmd, cmd);
-        nint si = NativeMemory.Alloc(72);
+        nint si = cs != (nint)0 ? (cs + (nint)40) : NativeMemory.Alloc(72);
         NativeMemory.Fill(si, 0, 72);
         NativeMemory.Write<uint>(si + (nint)0, 4u); // SUBMIT_INFO
         NativeMemory.Write<uint>(si + (nint)40, 1u);
         NativeMemory.Write<nint>(si + (nint)48, pCmd);
         rc = NativeMemory.Invoke<int>(this.fnQueueSubmit, this.queue, 1u, si, f);
-        NativeMemory.Free(si);
-        NativeMemory.Free(pCmd);
+        if (cs == (nint)0) { NativeMemory.Free(si); NativeMemory.Free(pCmd); }
         return rc == VkSuccess;
     }
 
@@ -425,10 +487,99 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         if (!this.CreateLogicalDeviceAndQueue(enableSurface)) { this.Dispose(); return false; }
         if (!this.LoadDeviceProcs()) { this.Dispose(); return false; }
         if (!this.CreateCommandInfra()) { this.Dispose(); return false; }
+        this.InitPipelineCache();
 
         this.surfaceExtensionsEnabled = enableSurface;
         this.ready = true;
         return true;
+    }
+
+    private string GetPipelineCachePath() {
+        ulong h = 14695981039346656037UL;
+        string tag = (this.caps.VendorName != null ? this.caps.VendorName : "") + "|"
+                   + (this.caps.RendererName != null ? this.caps.RendererName : "") + "|"
+                   + this.caps.ApiMajorVersion.ToString() + "." + this.caps.ApiMinorVersion.ToString();
+        for (int i = 0; i < tag.Length; i = i + 1) {
+            h = (h ^ (ulong)tag[i]) * 1099511628211UL;
+        }
+        string hex = "0123456789abcdef";
+        string idStr = "";
+        for (int shift = 60; shift >= 0; shift = shift - 4) {
+            int nib = (int)((h >> shift) & 15UL);
+            idStr = idStr + hex.Substring(nib, 1);
+        }
+        return Path.Combine(Path.Combine(Path.GetTempPath(), "zan_render3d_vkpc"), "vkpc_" + idStr + ".bin");
+    }
+
+    private void InitPipelineCache() {
+        this.pipelineCache = 0UL;
+        this.pipelineCacheLoadedFromDisk = false;
+        if (this.device == (nint)0 || this.fnCreatePipelineCache == (nint)0) { return; }
+        byte[] initial = null;
+        try {
+            string path = this.GetPipelineCachePath();
+            if (File.Exists(path)) {
+                byte[] data = File.ReadAllBytes(path);
+                if (data != null && data.Length > 0 && data.Length < 67108864) { initial = data; }
+            }
+        } catch (Exception) {
+            initial = null;
+        }
+
+        nint initPtr = (nint)0;
+        if (initial != null) {
+            initPtr = NativeMemory.Alloc((long)initial.Length);
+            if (initPtr != (nint)0) {
+                for (int i = 0; i < initial.Length; i = i + 1) {
+                    NativeMemory.Write<byte>(initPtr + (nint)i, initial[i]);
+                }
+            }
+        }
+
+        nint pcci = NativeMemory.Alloc(40); NativeMemory.Fill(pcci, 0, 40);
+        NativeMemory.Write<uint>(pcci + (nint)0, 17u); // VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+        if (initPtr != (nint)0) {
+            NativeMemory.Write<ulong>(pcci + (nint)24, (ulong)initial.Length);
+            NativeMemory.Write<nint>(pcci + (nint)32, initPtr);
+        }
+        ulong pc = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnCreatePipelineCache, this.device, pcci, (nint)0, ref pc);
+        if (rc == VkSuccess && pc != 0UL && initPtr != (nint)0) {
+            this.pipelineCacheLoadedFromDisk = true;
+        } else if ((rc != VkSuccess || pc == 0UL) && initPtr != (nint)0) {
+            // 驱动升级导致旧缓存失效时自动退回空 PipelineCache
+            NativeMemory.Write<ulong>(pcci + (nint)24, 0UL);
+            NativeMemory.Write<nint>(pcci + (nint)32, (nint)0);
+            rc = NativeMemory.Invoke<int>(this.fnCreatePipelineCache, this.device, pcci, (nint)0, ref pc);
+        }
+        NativeMemory.Free(pcci);
+        if (initPtr != (nint)0) { NativeMemory.Free(initPtr); }
+        if (rc == VkSuccess && pc != 0UL) { this.pipelineCache = pc; }
+    }
+
+    // 将 Vulkan 驱动编译产物持久化到磁盘，供下次冷启动直接命中 VkPipelineCache。
+    public bool SavePipelineCache() {
+        if (this.device == (nint)0 || this.pipelineCache == 0UL || this.fnGetPipelineCacheData == (nint)0) { return false; }
+        ulong sz = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnGetPipelineCacheData, this.device, this.pipelineCache, ref sz, (nint)0);
+        if (rc != VkSuccess || sz == 0UL || sz >= 67108864UL) { return false; }
+        nint raw = NativeMemory.Alloc((long)sz);
+        if (raw == (nint)0) { return false; }
+        rc = NativeMemory.Invoke<int>(this.fnGetPipelineCacheData, this.device, this.pipelineCache, ref sz, raw);
+        if (rc != VkSuccess || sz == 0UL) { NativeMemory.Free(raw); return false; }
+        int n = (int)sz;
+        byte[] bytes = new byte[n];
+        for (int i = 0; i < n; i = i + 1) { bytes[i] = NativeMemory.Read<byte>(raw + (nint)i); }
+        NativeMemory.Free(raw);
+        try {
+            string path = this.GetPipelineCachePath();
+            string dir = Path.Combine(Path.GetTempPath(), "zan_render3d_vkpc");
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(path, bytes);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
     }
 
     private bool LoadInstanceProcs() {
@@ -746,6 +897,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.fnDestroyDescPool = VulkanLoader.GetDeviceProc(d, "vkDestroyDescriptorPool");
         this.fnAllocDescSets = VulkanLoader.GetDeviceProc(d, "vkAllocateDescriptorSets");
         this.fnUpdateDescSets = VulkanLoader.GetDeviceProc(d, "vkUpdateDescriptorSets");
+        this.fnCreatePipelineCache = VulkanLoader.GetDeviceProc(d, "vkCreatePipelineCache");
+        this.fnGetPipelineCacheData = VulkanLoader.GetDeviceProc(d, "vkGetPipelineCacheData");
+        this.fnDestroyPipelineCache = VulkanLoader.GetDeviceProc(d, "vkDestroyPipelineCache");
         return this.fnGetDeviceQueue != (nint)0 && this.fnCreateCommandPool != (nint)0
             && this.fnCreateBuffer != (nint)0 && this.fnAllocateMemory != (nint)0
             && this.fnQueueSubmit != (nint)0 && this.fnCreateFence != (nint)0;
@@ -1079,7 +1233,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
                 NativeMemory.Write<nint>(cpci + (nint)56, entryName);
                 NativeMemory.Write<ulong>(cpci + (nint)72, pipeLayout);
                 NativeMemory.Write<int>(cpci + (nint)88, -1);
-                rc = NativeMemory.Invoke<int>(this.fnCreateComputePipelines, this.device, 0UL, 1u, cpci, (nint)0, ref pipeline);
+                rc = NativeMemory.Invoke<int>(this.fnCreateComputePipelines, this.device, this.pipelineCache, 1u, cpci, (nint)0, ref pipeline);
                 NativeMemory.Free(cpci);
                 Marshal.FreeHGlobal(entryName);
 
@@ -1180,7 +1334,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     }
 
     public void Dispose() {
+        this.AbortFrameBatch();
         this.WaitIdle();
+        this.SavePipelineCache();
         if (this.buffers != null && this.device != (nint)0) {
             foreach (long k in this.buffers.Keys) {
                 VkBufferEntry e = this.buffers[k];
@@ -1210,6 +1366,10 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             }
             if (this.fence != 0UL && this.fnDestroyFence != (nint)0) {
                 NativeMemory.InvokeVoid(this.fnDestroyFence, this.device, this.fence, (nint)0);
+            }
+            if (this.pipelineCache != 0UL && this.fnDestroyPipelineCache != (nint)0) {
+                NativeMemory.InvokeVoid(this.fnDestroyPipelineCache, this.device, this.pipelineCache, (nint)0);
+                this.pipelineCache = 0UL;
             }
             if (this.commandPool != 0UL && this.fnDestroyCommandPool != (nint)0) {
                 NativeMemory.InvokeVoid(this.fnDestroyCommandPool, this.device, this.commandPool, (nint)0);
