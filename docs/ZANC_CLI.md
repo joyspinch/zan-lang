@@ -438,7 +438,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--driver-dir <d>` | 内建目录 | 覆盖内建原生驱动目录（测试门指向新编的 zan_gui） |
 | `--link-lib <name>` | — | 额外 `-l<name>`；名字只允许 `[A-Za-z0-9._+-]`，路径请用 `-L`/`--libpath` |
 | `--link-input <f>` | — | 额外链接对象/资源/库文件（可重复） |
-| `--embed <p[=n]>` | — | 把文件/目录烤进可执行资源（可重复）；运行期读取**内嵌优先**——烤进的副本是权威，`File.ReadAllText/ReadAllBytes/ReadBytes/GetSize/Exists` 命中内嵌直接返回，盘上同名文件不再覆盖它（发布后界面/资源不落盘、不被旁路文件替换）；资源在 exe 内**加密存放**（压缩后按内容派生密钥流整体 XOR，`strings` 扒不到明文，读取时内存解密、不落临时文件；防静态提取，不对抗逆向专家）；GUI 程序自带 `skins/` 暂存时，仅当目录内含 base.css（完整替身）才跳过 stdlib 皮肤基线自动内嵌，pack-only 暂存照常内嵌基线且暂存包赢重名 |
+| `--embed <p[=n]>` | — | 把文件/目录烤进可执行资源（可重复）；运行期读取**内嵌优先**——烤进的副本是权威，`File.ReadAllText/ReadAllBytes/ReadBytes/GetSize/Exists` 命中内嵌直接返回，盘上同名文件不再覆盖它（发布后界面/资源不落盘、不被旁路文件替换）；资源在 exe 内**加密存放**（压缩后按内容派生密钥流整体 XOR，`strings` 扒不到明文，读取时内存解密、不落临时文件；防静态提取，不对抗逆向专家）；传入 `--embed rodata:<p[=n]>`（或 `zan.pkg` `[embed]` 行附加 `rodata`、或编译期生成器写入 `<genOut>.rodata/**`）时则落为 8 字节对齐只读 `.rodata` 常量段（发布态不压缩不加密，`zan_embed_bytes` 零锁零拷贝直返）；GUI 程序自带 `skins/` 暂存时，仅当目录内含 base.css（完整替身）才跳过 stdlib 皮肤基线自动内嵌，pack-only 暂存照常内嵌基线且暂存包赢重名 |
 | `--icon <f>` | 默认图标 | Windows 可执行图标（ICO），有效的自定义图标优先。嵌入失败时告警，启用默认图标时回退到 `zan.ico`。`--emit-ipa` 也把它当 IPA 图标（缺省按 `assets/icon.png`、`assets/icon.ico`、`icon.png`、`icon.ico` 探测） |
 | `--no-icon` | — | 关闭编译器为 Windows 可执行文件嵌入的图标，优先于 `--icon` 和 `--default-icon` |
 | `--default-icon` | — | 在 `--publish` 中启用默认图标。普通构建默认启用。纯 Zan 编译器从 SDK 或源码树的 `zan.ico` 读取默认图标 |

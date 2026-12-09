@@ -9587,6 +9587,14 @@ add_test(NAME conformance_embed_compress COMMAND ${CMAKE_COMMAND}
   -P ${CMAKE_SOURCE_DIR}/tests/run_embed_compress.cmake)
 set_tests_properties(conformance_embed_compress PROPERTIES TIMEOUT 180)
 
+add_test(NAME conformance_embed_rodata COMMAND ${CMAKE_COMMAND}
+  -DZANC=${_zanc2_tool_compiler}
+  -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/embed_rodata.zan
+  -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_embed_rodata${_exe_ext}
+  -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
+  -P ${CMAKE_SOURCE_DIR}/tests/run_embed_rodata.cmake)
+set_tests_properties(conformance_embed_rodata PROPERTIES TIMEOUT 180)
+
 add_test(NAME conformance_embed_first_read_concurrent COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/embed_first_read_concurrent/Program.zan

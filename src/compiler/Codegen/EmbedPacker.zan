@@ -14,12 +14,14 @@ internal class EmbedAsset {
     public byte[] Data;
     public ulong Hash;
     public int OwnerIdx;
+    public bool ReadOnlyRaw;
 
-    public EmbedAsset(string name, byte[] data) {
+    public EmbedAsset(string name, byte[] data, bool readOnlyRaw) {
         this.Name = name != null ? name : "";
         this.Data = data != null ? data : new byte[0];
         this.Hash = 0UL;
         this.OwnerIdx = -1;
+        this.ReadOnlyRaw = readOnlyRaw;
     }
 }
 
@@ -103,7 +105,16 @@ public class EmbedPacker {
         nint tableGlob = 0;
         int count = assets.Count;
         ulong seed = 0UL;
-        bool useLazyPublish = publishMode && count > 0;
+        bool hasLazyAsset = false;
+        if (publishMode && count > 0) {
+            for (int i = 0; i < count; i = i + 1) {
+                if (!assets[i].ReadOnlyRaw) {
+                    hasLazyAsset = true;
+                    break;
+                }
+            }
+        }
+        bool useLazyPublish = publishMode && hasLazyAsset;
         if (count > 0) {
             EmbedPacker.AssignPayloadOwners(assets);
             if (useLazyPublish) {
@@ -119,14 +130,20 @@ public class EmbedPacker {
                     continue;
                 }
                 if (useLazyPublish) {
-                    bool compressed = false;
-                    byte[] payload = EmbedPacker.PreparePublishPayload(a.Name, a.Data, seed, out compressed);
-                    dataGlobs[i] = this.EmitRawBytesGlobal("zan_embed_data_" + Convert.ToString(i), payload);
-                    ulong flags = FlagEncrypted;
-                    if (compressed) { flags = flags | FlagCompressed; }
-                    lenWithFlags[i] = (ulong)payload.Length | flags;
+                    if (a.ReadOnlyRaw) {
+                        dataGlobs[i] = this.EmitRawBytesGlobal("zan_embed_rodata_" + Convert.ToString(i), a.Data, 8U, true);
+                        lenWithFlags[i] = (ulong)a.Data.Length;
+                    } else {
+                        bool compressed = false;
+                        byte[] payload = EmbedPacker.PreparePublishPayload(a.Name, a.Data, seed, out compressed);
+                        dataGlobs[i] = this.EmitRawBytesGlobal("zan_embed_data_" + Convert.ToString(i), payload, 1U, false);
+                        ulong flags = FlagEncrypted;
+                        if (compressed) { flags = flags | FlagCompressed; }
+                        lenWithFlags[i] = (ulong)payload.Length | flags;
+                    }
                 } else {
-                    dataGlobs[i] = this.EmitTaggedBytesGlobal("zan_embed_data_" + Convert.ToString(i), a.Data);
+                    string gPrefix = a.ReadOnlyRaw ? "zan_embed_rodata_" : "zan_embed_data_";
+                    dataGlobs[i] = this.EmitTaggedBytesGlobal(gPrefix + Convert.ToString(i), a.Data);
                     lenWithFlags[i] = (ulong)a.Data.Length;
                 }
             }
@@ -197,6 +214,12 @@ public class EmbedPacker {
             string raw = specs[i];
             if (raw == null || raw.Length == 0) { continue; }
 
+            bool isRoData = false;
+            if (raw.StartsWith("rodata:")) {
+                isRoData = true;
+                raw = raw.Substring(7, raw.Length - 7);
+            }
+
             string srcPath = raw;
             string alias = "";
             int eqIdx = EmbedPacker.LastIndexOfChar(raw, 61); // '='
@@ -211,6 +234,13 @@ public class EmbedPacker {
             }
 
             string filter = (filters != null && i < filters.Count && filters[i] != null) ? filters[i] : "";
+            if (filter == "rodata") {
+                isRoData = true;
+                filter = "";
+            } else if (filter.StartsWith("rodata;")) {
+                isRoData = true;
+                filter = filter.Substring(7, filter.Length - 7);
+            }
             HashSet<string> keepJsonKeys = EmbedPacker.ParseJsonKeysFilter(filter);
 
             if (Directory.Exists(srcPath)) {
@@ -230,7 +260,7 @@ public class EmbedPacker {
                     }
                     string entryName = baseAlias.Length > 0 ? (baseAlias + "/" + rel) : rel;
                     entryName = EmbedPacker.NormalizeAlias(entryName);
-                    this.AddAssetFile(fullFile, entryName, byName, assets, keepJsonKeys);
+                    this.AddAssetFile(fullFile, entryName, byName, assets, keepJsonKeys, isRoData);
                 }
                 continue;
             }
@@ -241,22 +271,22 @@ public class EmbedPacker {
             }
 
             string fileAlias = alias.Length > 0 ? EmbedPacker.NormalizeAlias(alias) : EmbedPacker.NormalizeAlias(Path.GetFileName(srcPath));
-            this.AddAssetFile(srcPath, fileAlias, byName, assets, keepJsonKeys);
+            this.AddAssetFile(srcPath, fileAlias, byName, assets, keepJsonKeys, isRoData);
         }
         return true;
     }
 
-    private void AddAssetFile(string filePath, string assetName, Dictionary<string, int> byName, List<EmbedAsset> assets, HashSet<string> keepJsonKeys) {
+    private void AddAssetFile(string filePath, string assetName, Dictionary<string, int> byName, List<EmbedAsset> assets, HashSet<string> keepJsonKeys, bool isRoData) {
         byte[] data = File.ReadAllBytes(filePath);
         if (keepJsonKeys != null && assetName != null && assetName.EndsWith(".json")) {
             data = EmbedPacker.FilterJsonObjectKeysBytes(data, keepJsonKeys);
         }
         int existingIdx = -1;
         if (byName.TryGetValue(assetName, out existingIdx)) {
-            assets[existingIdx] = new EmbedAsset(assetName, data);
+            assets[existingIdx] = new EmbedAsset(assetName, data, isRoData);
         } else {
             byName[assetName] = assets.Count;
-            assets.Add(new EmbedAsset(assetName, data));
+            assets.Add(new EmbedAsset(assetName, data, isRoData));
         }
     }
 
@@ -523,14 +553,17 @@ public class EmbedPacker {
         return glob;
     }
 
-    private nint EmitRawBytesGlobal(string globalName, byte[] data) {
+    private nint EmitRawBytesGlobal(string globalName, byte[] data, uint align, bool unnamedAddr) {
         nint cBytes = this.ctx.ConstBytes(data, false);
         nint arrTy = this.ctx.TypeOf(cBytes);
         nint glob = this.mod.AddGlobal(arrTy, globalName);
         this.mod.SetInitializer(glob, cBytes);
         this.mod.SetGlobalConstant(glob, true);
         this.mod.SetLinkage(glob, LlvmLinkage.Private);
-        this.mod.SetAlignment(glob, 1U);
+        if (unnamedAddr) {
+            this.mod.SetUnnamedAddr(glob, LlvmUnnamedAddr.Global);
+        }
+        this.mod.SetAlignment(glob, align);
         return glob;
     }
 
@@ -772,7 +805,9 @@ public class EmbedPacker {
 
         this.builder.PositionAtEnd(rawDecBb);
         this.builder.BuildStore(d2, dp0);
-        this.builder.BuildStore(slen0, lp);
+        nint stRawLen = this.builder.BuildStore(slen0, lp);
+        this.builder.SetAlignment(stRawLen, 8U);
+        this.builder.SetOrdering(stRawLen, LlvmAtomicOrdering.Release);
         this.builder.BuildStore(d2, dv);
         this.builder.BuildBr(retRawBb);
 
@@ -828,7 +863,9 @@ public class EmbedPacker {
 
         this.builder.PositionAtEnd(okBb);
         this.builder.BuildStore(outPtr, dp);
-        this.builder.BuildStore(rl64, lp);
+        nint stOkLen = this.builder.BuildStore(rl64, lp);
+        this.builder.SetAlignment(stOkLen, 8U);
+        this.builder.SetOrdering(stOkLen, LlvmAtomicOrdering.Release);
         nint unlockOk = this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 0UL, false), gate);
         this.builder.SetOrdering(unlockOk, LlvmAtomicOrdering.Release);
         this.builder.BuildRet(outPtr);
@@ -1062,6 +1099,19 @@ public class EmbedPacker {
 
         this.builder.PositionAtEnd(hitBb);
         if (unzipFn != 0) {
+            // Lock-free fast path: immutable .rodata blobs (and already-decoded lazy blobs)
+            // have FlagCompressed | FlagEncrypted == 0, so bypass the spinlock & decode path.
+            nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+            nint hitLfp = this.builder.BuildStructGep2(entryTy, ent, 2U, "hlfp");
+            nint hitLen = this.builder.BuildLoad2(i64Ty, hitLfp, "hlen");
+            this.builder.SetAlignment(hitLen, 8U);
+            this.builder.SetOrdering(hitLen, LlvmAtomicOrdering.Acquire);
+            nint lazyMask = this.ctx.ConstInt(i64Ty, FlagCompressed | FlagEncrypted, false);
+            nint lazyBits = this.builder.BuildAnd(hitLen, lazyMask, "lbits");
+            nint isDirect = this.builder.BuildICmp(LlvmIntPredicate.Eq, lazyBits, this.ctx.ConstInt(i64Ty, 0UL, false), "direct");
+            this.builder.BuildCondBr(isDirect, readyBb, slowBb);
+
+            this.builder.PositionAtEnd(slowBb);
             nint[] uArgs = new nint[1]; uArgs[0] = ent;
             nint decoded = this.builder.BuildCall2(unzipTy, unzipFn, uArgs, "dec");
             nint decNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, decoded, this.ctx.ConstPointerNull(ptrTy), "decnull");
@@ -1385,6 +1435,7 @@ public class EmbedPacker {
             assets[i].OwnerIdx = i;
             for (int j = 0; j < i; j = j + 1) {
                 if (assets[j].OwnerIdx == j &&
+                    assets[j].ReadOnlyRaw == assets[i].ReadOnlyRaw &&
                     assets[j].Hash == assets[i].Hash &&
                     EmbedPacker.BytesEqual(assets[j].Data, assets[i].Data)) {
                     assets[i].OwnerIdx = j;

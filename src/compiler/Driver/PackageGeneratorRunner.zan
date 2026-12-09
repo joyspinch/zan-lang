@@ -29,17 +29,39 @@ public class PackageGeneratorRunner {
         List<int> unitRoots,
         bool logVerbose
     ) {
-        if (generators == null || generators.Count == 0) { return true; }
+        List<string> tmpWorkDirs = new List<string>();
+        try {
+            return PackageGeneratorRunner.RunAll(
+                generators, arena, interner, sourceMap, diag, target, opts, parser, unitRoots, logVerbose,
+                null, null, tmpWorkDirs
+            );
+        } finally {
+            PackageGeneratorRunner.CleanupWorkDirs(tmpWorkDirs);
+        }
+    }
 
-        string stdlibDir = PackageDiscovery.FindStdlibDir();
-        string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
-            arena,
-            interner,
-            sourceMap,
-            unitRoots,
-            generators,
-            stdlibDir
-        );
+    /// <summary>
+    /// Runs all active package generators, collecting generated .zan units, structured
+    /// diagnostics sidecars (&lt;genOut&gt;.diag.jsonl), and precompiled zero-copy .rodata
+    /// blobs (&lt;genOut&gt;.rodata/**). Any staging directories that must stay alive until
+    /// codegen finishes are appended to <paramref name="retainedWorkDirs"/> for later cleanup.
+    /// </summary>
+    public static bool RunAll(
+        List<PackageGeneratorEntry> generators,
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        DiagEngine diag,
+        TargetSpec target,
+        CompileOptions opts,
+        Parser parser,
+        List<int> unitRoots,
+        bool logVerbose,
+        List<string> genEmbedSpecs,
+        List<string> genEmbedFilters,
+        List<string> retainedWorkDirs
+    ) {
+        if (generators == null || generators.Count == 0) { return true; }
 
         string anchor = (opts != null && opts.OutputPath != null && opts.OutputPath.Length > 0)
             ? opts.OutputPath
@@ -50,8 +72,21 @@ public class PackageGeneratorRunner {
             return false;
         }
 
+        string stdlibDir = PackageDiscovery.FindStdlibDir();
+        string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
+            arena,
+            interner,
+            sourceMap,
+            unitRoots,
+            generators,
+            stdlibDir,
+            opts,
+            workDir
+        );
+
         string metaPath = workDir + "/declarations.json";
         bool ok = true;
+        bool retainWorkDir = false;
         List<string> tempFiles = new List<string>();
         tempFiles.Add(metaPath);
 
@@ -66,7 +101,10 @@ public class PackageGeneratorRunner {
                 PackageGeneratorEntry entry = generators[gIdx];
                 string toolPath = PackageGeneratorRunner.ResolveGeneratorExecutable(entry.ToolName, entry.PackageDir);
                 string genOutPath = workDir + "/gen-" + Convert.ToString(gIdx) + ".zan";
+                string diagSidecarPath = genOutPath + ".diag.jsonl";
+                string rodataDir = genOutPath + ".rodata";
                 tempFiles.Add(genOutPath);
+                tempFiles.Add(diagSidecarPath);
 
                 if (logVerbose) {
                     Console.WriteLine("[pkg-gen] running " + entry.PackageName + " generator: " + toolPath);
@@ -88,14 +126,39 @@ public class PackageGeneratorRunner {
                     ok = false;
                     break;
                 }
+
+                // Ingest structured generator diagnostics (<genOut>.diag.jsonl) before checking rc
+                // so generators can report exact .html/.css/.zan file:line:col errors without D0011 noise.
+                int sidecarErrors = 0;
+                if (File.Exists(diagSidecarPath)) {
+                    sidecarErrors = PackageGeneratorRunner.ImportDiagnosticsJsonl(diagSidecarPath, sourceMap, diag);
+                    if (File.Exists(diagSidecarPath)) { File.Delete(diagSidecarPath); }
+                }
+
                 if (rc != 0) {
-                    diag.Error(
-                        "D0011",
-                        "generator '" + entry.ToolName + "' for package '" + entry.PackageName + "' failed (exit " + Convert.ToString(rc) + ")",
-                        SourceSpan.Invalid()
-                    );
+                    if (sidecarErrors == 0) {
+                        diag.Error(
+                            "D0011",
+                            "generator '" + entry.ToolName + "' for package '" + entry.PackageName + "' failed (exit " + Convert.ToString(rc) + ")",
+                            SourceSpan.Invalid()
+                        );
+                    }
                     ok = false;
                     break;
+                }
+                if (sidecarErrors > 0) {
+                    ok = false;
+                    break;
+                }
+
+                if (genEmbedSpecs != null && genEmbedFilters != null && Directory.Exists(rodataDir)) {
+                    int staged = PackageGeneratorRunner.StageRoDataDir(rodataDir, genEmbedSpecs, genEmbedFilters);
+                    if (staged > 0) {
+                        retainWorkDir = true;
+                        if (logVerbose) {
+                            Console.WriteLine("[pkg-gen] staged " + Convert.ToString(staged) + " .rodata blob(s) from " + entry.PackageName);
+                        }
+                    }
                 }
 
                 if (!File.Exists(genOutPath)) { continue; }
@@ -126,12 +189,25 @@ public class PackageGeneratorRunner {
                     File.Delete(tempFiles[i]);
                 }
             }
-            if (Directory.Exists(workDir)) {
-                Directory.Delete(workDir);
+            if (ok && retainWorkDir && retainedWorkDirs != null) {
+                retainedWorkDirs.Add(workDir);
+            } else if (Directory.Exists(workDir)) {
+                Directory.DeleteRecursive(workDir);
             }
         }
 
         return ok;
+    }
+
+    public static void CleanupWorkDirs(List<string> dirs) {
+        if (dirs == null) { return; }
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            string d = dirs[i];
+            if (d != null && d.Length > 0 && Directory.Exists(d)) {
+                Directory.DeleteRecursive(d);
+            }
+        }
+        dirs.Clear();
     }
 
     /// <summary>Exports parsed AST units into the Stage-0 declarations.json schema.</summary>
@@ -142,6 +218,25 @@ public class PackageGeneratorRunner {
         List<int> unitRoots,
         List<PackageGeneratorEntry> generators,
         string stdlibDir
+    ) {
+        return PackageGeneratorRunner.ExportDeclarationsJson(
+            arena, interner, sourceMap, unitRoots, generators, stdlibDir, null, ""
+        );
+    }
+
+    /// <summary>
+    /// Exports parsed AST units plus additive compilation context (entry_files, defines,
+    /// publish, embed_specs, work_dir) into declarations.json.
+    /// </summary>
+    public static string ExportDeclarationsJson(
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        List<PackageGeneratorEntry> generators,
+        string stdlibDir,
+        CompileOptions opts,
+        string workDir
     ) {
         StringBuilder sb = new StringBuilder();
         sb.Append("{\"version\":1,\"files\":[");
@@ -182,7 +277,38 @@ public class PackageGeneratorRunner {
             }
         }
 
-        sb.Append("],\"calls\":[]}");
+        sb.Append("],\"calls\":[]");
+        if (opts != null) {
+            sb.Append(",\"entry_files\":[");
+            if (opts.InputFiles != null) {
+                for (int i = 0; i < opts.InputFiles.Count; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    DiagnosticRenderer.AppendJsonStr(sb, opts.InputFiles[i]);
+                }
+            }
+            sb.Append("],\"defines\":[");
+            if (opts.Defines != null) {
+                for (int i = 0; i < opts.Defines.Count; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    DiagnosticRenderer.AppendJsonStr(sb, opts.Defines[i]);
+                }
+            }
+            sb.Append("],\"publish\":");
+            sb.Append(opts.Publish ? "true" : "false");
+            sb.Append(",\"embed_specs\":[");
+            if (opts.EmbedSpecs != null) {
+                for (int i = 0; i < opts.EmbedSpecs.Count; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    DiagnosticRenderer.AppendJsonStr(sb, opts.EmbedSpecs[i]);
+                }
+            }
+            sb.Append("]");
+        }
+        if (workDir != null && workDir.Length > 0) {
+            sb.Append(",\"work_dir\":");
+            DiagnosticRenderer.AppendJsonStr(sb, workDir);
+        }
+        sb.Append("}");
         return sb.ToString();
     }
 
@@ -912,6 +1038,189 @@ public class PackageGeneratorRunner {
             }
         }
         return "";
+    }
+
+    private static int StageRoDataDir(string rodataDir, List<string> specs, List<string> filters) {
+        string normRoot = rodataDir.Replace("\\", "/");
+        while (normRoot.Length > 1 && normRoot.EndsWith("/")) {
+            normRoot = normRoot.Substring(0, normRoot.Length - 1);
+        }
+        List<string> files = Directory.GetFiles(normRoot, "*", true);
+        int staged = 0;
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string full = files[i].Replace("\\", "/");
+            string rel = full;
+            if (full.StartsWith(normRoot + "/")) {
+                rel = full.Substring(normRoot.Length + 1, full.Length - normRoot.Length - 1);
+            }
+            if (rel.Length == 0) { continue; }
+            specs.Add(full + "=" + rel);
+            filters.Add("rodata");
+            staged = staged + 1;
+        }
+        return staged;
+    }
+
+    private static int ImportDiagnosticsJsonl(string diagPath, SourceMap sourceMap, DiagEngine diag) {
+        if (diag == null || !File.Exists(diagPath)) { return 0; }
+        string text = File.ReadAllText(diagPath);
+        if (text == null || text.Length == 0) { return 0; }
+        int errCount = 0;
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && (text[i] & 255) != 10) { continue; }
+            string line = text.Substring(start, i - start).Trim();
+            start = i + 1;
+            if (line.Length == 0) { continue; }
+
+            string sevStr = PackageGeneratorRunner.JsonGetString(line, "severity");
+            string code = PackageGeneratorRunner.JsonGetString(line, "code");
+            string msg = PackageGeneratorRunner.JsonGetString(line, "message");
+            string file = PackageGeneratorRunner.JsonGetString(line, "file");
+            string hint = PackageGeneratorRunner.JsonGetString(line, "hint");
+            int lineNo = PackageGeneratorRunner.JsonGetInt(line, "line", 1);
+            int colNo = PackageGeneratorRunner.JsonGetInt(line, "col", -1);
+            if (colNo < 0) { colNo = PackageGeneratorRunner.JsonGetInt(line, "column", 1); }
+            int spanLen = PackageGeneratorRunner.JsonGetInt(line, "length", 1);
+            if (code.Length == 0) { code = "G0001"; }
+            if (msg.Length == 0) { continue; }
+
+            DiagSeverity sev = DiagSeverity.Error;
+            string sevLow = sevStr.Trim().ToLower();
+            if (sevLow == "warning" || sevLow == "warn") {
+                sev = DiagSeverity.Warning;
+            } else if (sevLow == "note" || sevLow == "info") {
+                sev = DiagSeverity.Note;
+            } else {
+                errCount = errCount + 1;
+            }
+
+            SourceSpan span = PackageGeneratorRunner.MakeSourceSpan(sourceMap, file, lineNo, colNo, spanLen);
+            diag.Report(sev, code, msg, span, hint);
+        }
+        return errCount;
+    }
+
+    private static SourceSpan MakeSourceSpan(SourceMap sourceMap, string filePath, int lineNo, int colNo, int spanLen) {
+        if (sourceMap == null || filePath == null || filePath.Length == 0) {
+            return SourceSpan.Invalid();
+        }
+        int fileId = -1;
+        string norm = filePath.Replace("\\", "/");
+        int existing = sourceMap.FileCount();
+        for (int i = 0; i < existing; i = i + 1) {
+            SourceFile sf = sourceMap.GetFile(i);
+            if (sf == null) { continue; }
+            if (sf.Path == filePath || sf.DisplayPath == filePath || sf.Path.Replace("\\", "/") == norm) {
+                fileId = i;
+                break;
+            }
+        }
+        if (fileId < 0) {
+            string content = File.Exists(filePath) ? File.ReadAllText(filePath) : "";
+            fileId = sourceMap.AddFile(filePath, content);
+        }
+        SourceFile targetFile = sourceMap.GetFile(fileId);
+        if (targetFile == null) { return SourceSpan.Invalid(); }
+        int lineIdx = lineNo > 0 ? (lineNo - 1) : 0;
+        int lineCount = targetFile.LineCount();
+        if (lineCount == 0) { return new SourceSpan(fileId, 0, spanLen > 0 ? spanLen : 1); }
+        if (lineIdx >= lineCount) { lineIdx = lineCount - 1; }
+        int start = targetFile.LineStarts[lineIdx] + (colNo > 1 ? (colNo - 1) : 0);
+        if (start > targetFile.Text.Length) { start = targetFile.Text.Length; }
+        int len = spanLen > 0 ? spanLen : 1;
+        if (start + len > targetFile.Text.Length) {
+            len = targetFile.Text.Length - start;
+            if (len < 0) { len = 0; }
+        }
+        return new SourceSpan(fileId, start, len);
+    }
+
+    private static int JsonFindKeyValuePos(string json, string key) {
+        int n = json.Length;
+        int i = 0;
+        while (i < n) {
+            int c = json[i] & 255;
+            if (c == 34) {
+                string s = "";
+                int next = PackageGeneratorRunner.JsonReadString(json, i, out s);
+                if (next < 0) { return -1; }
+                int j = next;
+                while (j < n && ((json[j] & 255) == 32 || (json[j] & 255) == 9)) { j = j + 1; }
+                if (j < n && (json[j] & 255) == 58) { // ':'
+                    j = j + 1;
+                    while (j < n && ((json[j] & 255) == 32 || (json[j] & 255) == 9)) { j = j + 1; }
+                    if (s == key) { return j; }
+                    // Skip past string values so key matching does not trigger on string contents.
+                    if (j < n && (json[j] & 255) == 34) {
+                        string ignored = "";
+                        int valEnd = PackageGeneratorRunner.JsonReadString(json, j, out ignored);
+                        i = valEnd >= 0 ? valEnd : n;
+                        continue;
+                    }
+                    i = j;
+                    continue;
+                }
+                i = next;
+                continue;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    private static int JsonReadString(string json, int quotePos, out string val) {
+        StringBuilder sb = new StringBuilder();
+        int n = json.Length;
+        int i = quotePos + 1;
+        while (i < n) {
+            int c = json[i] & 255;
+            if (c == 34) {
+                val = sb.ToString();
+                return i + 1;
+            }
+            if (c == 92 && i + 1 < n) {
+                int esc = json[i + 1] & 255;
+                if (esc == 34) { sb.Append("\""); }
+                else if (esc == 92) { sb.Append("\\"); }
+                else if (esc == 47) { sb.Append("/"); }
+                else if (esc == 110) { sb.Append("\n"); }
+                else if (esc == 114) { sb.Append("\r"); }
+                else if (esc == 116) { sb.Append("\t"); }
+                else { sb.Append(json.Substring(i + 1, 1)); }
+                i = i + 2;
+                continue;
+            }
+            sb.Append(json.Substring(i, 1));
+            i = i + 1;
+        }
+        val = sb.ToString();
+        return -1;
+    }
+
+    private static string JsonGetString(string json, string key) {
+        int pos = PackageGeneratorRunner.JsonFindKeyValuePos(json, key);
+        if (pos < 0 || pos >= json.Length || (json[pos] & 255) != 34) { return ""; }
+        string val = "";
+        PackageGeneratorRunner.JsonReadString(json, pos, out val);
+        return val;
+    }
+
+    private static int JsonGetInt(string json, string key, int fallback) {
+        int pos = PackageGeneratorRunner.JsonFindKeyValuePos(json, key);
+        if (pos < 0 || pos >= json.Length) { return fallback; }
+        int sign = 1;
+        if ((json[pos] & 255) == 45) { sign = -1; pos = pos + 1; }
+        int start = pos;
+        int acc = 0;
+        while (pos < json.Length) {
+            int d = (json[pos] & 255) - 48;
+            if (d < 0 || d > 9) { break; }
+            acc = acc * 10 + d;
+            pos = pos + 1;
+        }
+        if (pos == start) { return fallback; }
+        return sign * acc;
     }
 
     private static bool HasNonWhitespace(string text) {

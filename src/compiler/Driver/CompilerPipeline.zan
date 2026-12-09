@@ -19,6 +19,7 @@ public class CompilerPipeline {
     private const string CacheSchemaVersion = "zanc2-0.1.0-cache-v1";
 
     public static CompileResult Run(CompileOptions opts) {
+        List<string> genWorkDirs = new List<string>();
         long totalStart = Stopwatch.GetTimestamp();
         PipelineMetrics metrics = new PipelineMetrics();
 
@@ -201,7 +202,7 @@ public class CompilerPipeline {
         // --gen-meta: the parsed declarations are the whole product (zan-mvc's metadata pass).
         if (opts.GenMetaPath.Length > 0) {
             string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
-                arena, interner, sourceMap, unitRoots, pkgGenerators, PackageDiscovery.FindStdlibDir()
+                arena, interner, sourceMap, unitRoots, pkgGenerators, PackageDiscovery.FindStdlibDir(), opts, ""
             );
             File.WriteAllText(opts.GenMetaPath, metaJson);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
@@ -212,6 +213,8 @@ public class CompilerPipeline {
             }
             return CompileResult.Ok("", "", "", MirOptStats.Zero(), diag.WarningCount(), metrics);
         }
+        List<string> genEmbedSpecs = new List<string>();
+        List<string> genEmbedFilters = new List<string>();
         if (pkgGenerators.Count > 0 && !opts.NoPkgGen) {
             PackageGeneratorRunner.RunAll(
                 pkgGenerators,
@@ -223,9 +226,13 @@ public class CompilerPipeline {
                 opts,
                 parser,
                 unitRoots,
-                logVerbose
+                logVerbose,
+                genEmbedSpecs,
+                genEmbedFilters,
+                genWorkDirs
             );
             if (diag.HasErrors()) {
+                PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
                 metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
                 metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
                 DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
@@ -239,6 +246,7 @@ public class CompilerPipeline {
         int errorsBeforeIter = diag.ErrorCount();
         IteratorDesugarer.DesugarAll(arena, interner, diag, unitRoots);
         if (diag.ErrorCount() > errorsBeforeIter) {
+            PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
             metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
             DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
@@ -294,6 +302,7 @@ public class CompilerPipeline {
                 unitRoots.Add(rtUnits[i]);
             }
             if (diag.HasErrors()) {
+                PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
                 metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
                 metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
                 DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
@@ -335,12 +344,14 @@ public class CompilerPipeline {
         }
 
         if (diag.HasErrors()) {
+            PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
             DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
         }
 
         if (opts.SemanticRefs) {
+            PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
             int srefRc = SemanticRefQuery.Run(opts, sourceMap, arena, interner, sema, unitRoots, diag, target, metrics);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
             if (srefRc != 0) {
@@ -350,12 +361,14 @@ public class CompilerPipeline {
         }
 
         if (opts.Summary) {
+            PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
             SurfaceSummaryEmitter.EmitSummary(arena, interner, sema, sourceMap, unitRoots, entryFiles.Count);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
             return CompileResult.Ok("", "", "", MirOptStats.Zero(), diag.WarningCount(), metrics);
         }
 
         if (opts.QuerySymbol != null && opts.QuerySymbol.Length > 0) {
+            PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
             bool matchedQuery = SurfaceSummaryEmitter.RunQuery(arena, interner, sema, sourceMap, unitRoots, entryFiles.Count, opts.QuerySymbol);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
             if (!matchedQuery) {
@@ -412,6 +425,7 @@ public class CompilerPipeline {
         }
         metrics.MirOptMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
         if (diag.HasErrors()) {
+            PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
             DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
             return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
@@ -433,6 +447,7 @@ public class CompilerPipeline {
 
         // Fast AI inner-loop exit (--check-only skips LLVM codegen and linking).
         if (opts.CheckOnly) {
+            PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
             metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
             if (opts.IsStructuredDiag() || diag.WarningCount() > 0) {
                 DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, true, target, metrics);
@@ -461,14 +476,24 @@ public class CompilerPipeline {
 
         // 6. Content-hash incremental object cache + in-process LLVM emission.
         phaseStart = Stopwatch.GetTimestamp();
-        // Explicit --embed specs first, then the live package [embed] resources.
+        // Explicit --embed specs first, then generator-emitted .rodata blobs, then live package [embed] resources.
         List<string> embedSpecs = new List<string>();
         List<string> embedFilters = new List<string>();
         if (opts.EmbedSpecs != null) {
             for (int ei = 0; ei < opts.EmbedSpecs.Count; ei = ei + 1) {
-                embedSpecs.Add(opts.EmbedSpecs[ei]);
-                embedFilters.Add("");
+                string rawSpec = opts.EmbedSpecs[ei];
+                if (rawSpec != null && rawSpec.StartsWith("rodata:")) {
+                    embedSpecs.Add(rawSpec.Substring(7, rawSpec.Length - 7));
+                    embedFilters.Add("rodata");
+                } else {
+                    embedSpecs.Add(rawSpec);
+                    embedFilters.Add("");
+                }
             }
+        }
+        for (int gei = 0; gei < genEmbedSpecs.Count; gei = gei + 1) {
+            embedSpecs.Add(genEmbedSpecs[gei]);
+            embedFilters.Add(genEmbedFilters[gei]);
         }
         if (!target.IsWasm) {
             if (emitKind != "obj" && emitKind != "lib" && emitKind != "ll" && emitKind != "bc") {
@@ -553,7 +578,12 @@ public class CompilerPipeline {
             }
 
             MirCodegen codegen = new MirCodegen();
-            bool cgOk = codegen.EmitObject(mir, cgOpts, diag);
+            bool cgOk = false;
+            try {
+                cgOk = codegen.EmitObject(mir, cgOpts, diag);
+            } finally {
+                PackageGeneratorRunner.CleanupWorkDirs(genWorkDirs);
+            }
             if (!cgOk || diag.HasErrors()) {
                 metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
                 metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
