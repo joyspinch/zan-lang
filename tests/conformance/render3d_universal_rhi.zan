@@ -934,6 +934,68 @@ public static class Program {
         mrD3d.Dispose();
     }
 
+    private static void TestP1MemoryAndCompressedTextures() {
+        // 1) 跨平台 GpuTextureData3D: RGBA8 全 Mip 金字塔 + BC7(4:1)/BC1(8:1) DX10 DDS 打包与解析
+        byte[] rgba16 = new byte[16 * 16 * 4];
+        for (int i = 0; i < rgba16.Length; i = i + 4) {
+            rgba16[i + 0] = (byte)200; rgba16[i + 1] = (byte)120; rgba16[i + 2] = (byte)60; rgba16[i + 3] = (byte)255;
+        }
+        GpuTextureData3D mipChain = GpuTextureData3D.GenerateRgba8MipChain(16, 16, rgba16);
+        Check(mipChain != null && mipChain.MipCount == 5 && mipChain.RawBytes.Length == 1364, "p1-rgba-mips");
+
+        byte[] bc7Raw = new byte[256]; // 16x16 BC7 = 4x4 blocks * 16B = 256B (4:1 vs 1024B RGBA8)
+        byte[] bc7Dds = GpuTextureData3D.BuildDds(GpuTextureFormat3D.Bc7Unorm, 16, 16, 1, bc7Raw);
+        GpuTextureData3D bc7Parsed = GpuTextureData3D.ParseDds(bc7Dds);
+        Check(bc7Parsed != null && bc7Parsed.Format == GpuTextureFormat3D.Bc7Unorm && bc7Parsed.RawBytes.Length == 256, "p1-dds-bc7");
+
+        byte[] bc1Raw = new byte[128]; // 16x16 BC1 = 4x4 blocks * 8B = 128B (8:1 vs 1024B RGBA8)
+        byte[] bc1Dds = GpuTextureData3D.BuildDds(GpuTextureFormat3D.Bc1Unorm, 16, 16, 1, bc1Raw);
+        GpuTextureData3D bc1Parsed = GpuTextureData3D.ParseDds(bc1Dds);
+        Check(bc1Parsed != null && bc1Parsed.Format == GpuTextureFormat3D.Bc1Unorm && bc1Parsed.RawBytes.Length == 128, "p1-dds-bc1");
+
+        // 2) D3D12 块池子分配器 + 瞬态纹理别名堆 + BC7/BC1/Mip 纹理池（有硬件时实测）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            long[] bufs = new long[32];
+            for (int i = 0; i < 32; i = i + 1) { bufs[i] = d3d.CreateBuffer(4096L, GpuBufferUsage3D.Upload); }
+            Check(d3d.Allocator != null && d3d.Allocator.PlacedAllocCount >= 32 && d3d.Allocator.HeapSlabCount == 1, "p1-d3d12-suballoc");
+            for (int i = 0; i < 32; i = i + 1) { d3d.DestroyBuffer(bufs[i]); }
+            Check(d3d.Allocator.ActiveSuballocBytes == 0UL, "p1-d3d12-suballoc-free");
+
+            D3D12TransientHeap3D th = new D3D12TransientHeap3D(d3d);
+            ulong qSz; ulong qAl;
+            if (th.QueryTex2DAllocationInfo(256, 256, 28u, 4u, out qSz, out qAl) && th.Initialize(qSz, false)) {
+                nint a1 = th.CreateAliasedTex2D(256, 256, 28u, 4u, 0x8u, 0UL);
+                nint a2 = th.CreateAliasedTex2D(256, 256, 28u, 4u, 0x8u, 0UL);
+                Check(a1 != (nint)0 && a2 != (nint)0 && th.AliasedResourceCount == 2, "p1-d3d12-transient-alias");
+            }
+            th.Dispose();
+
+            D3D12TexturePool3D tp = new D3D12TexturePool3D(d3d);
+            if (tp.Initialize(16)) {
+                long hR = tp.UploadRgba8WithMipmaps(16, 16, rgba16);
+                long h7 = tp.UploadDds(bc7Dds);
+                long h1 = tp.UploadDds(bc1Dds);
+                Check(hR > 0L && tp.GetMipCount(hR) == 5 && h7 > 0L && h1 > 0L, "p1-d3d12-texpool-bc");
+                tp.DestroyTexture(hR); tp.DestroyTexture(h7); tp.DestroyTexture(h1);
+                Check(tp.TotalVramBytes == 0L, "p1-d3d12-texpool-free");
+            }
+            tp.Dispose();
+        }
+        d3d.Dispose();
+
+        // 3) Vulkan VMA 风格块池子分配器（有硬件时实测）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            long[] vbufs = new long[32];
+            for (int i = 0; i < 32; i = i + 1) { vbufs[i] = vk.CreateBuffer(4096L, GpuBufferUsage3D.Upload); }
+            Check(vk.Allocator != null && vk.Allocator.SuballocCount >= 32 && vk.Allocator.SlabCount == 1, "p1-vk-suballoc");
+            for (int i = 0; i < 32; i = i + 1) { vk.DestroyBuffer(vbufs[i]); }
+            Check(vk.Allocator.ActiveSuballocBytes == 0UL, "p1-vk-suballoc-free");
+        }
+        vk.Dispose();
+    }
+
     public static int Main() {
         // 1) Metal MSL 2.x 全 AAA 管线契约（全平台可执行）
         string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
@@ -1110,6 +1172,7 @@ public static class Program {
         TestGltfGlbEndToEnd();
         TestGltfAnimatorAndEmbeddedTexture();
         TestTripleRingVolumetricAndRayTracing();
+        TestP1MemoryAndCompressedTextures();
 
         if (fails == 0) {
             Console.WriteLine("PASS render3d_universal_rhi");

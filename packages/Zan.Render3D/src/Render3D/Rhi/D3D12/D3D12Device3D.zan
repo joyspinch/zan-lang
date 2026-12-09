@@ -16,6 +16,9 @@ internal sealed class D3D12BufferEntry {
     public long Size;
     public int HeapType; // 1=DEFAULT, 2=UPLOAD, 3=READBACK
     public uint State;
+    public int SlabId;          // >0 表示来自 D3D12MemoryAllocator3D 块池的 PlacedResource
+    public ulong SlabOffset;
+    public ulong SlabAlignedSz;
 }
 
 public sealed class D3D12Device3D : IGpuComputeDevice3D {
@@ -42,6 +45,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
 
     private Dictionary<long, D3D12BufferEntry> buffers;
     private long nextBufHandle = 1L;
+    private D3D12MemoryAllocator3D allocator;
     // 复用的 96B 设备热路径暂存区（+0:16B readRange, +16:16B emptyWritten, +32:8B listArr, +40:32B barrier）
     private nint scratch;
     // 单帧统一 CommandList 录制模式：跨 Deferred/SSAO/SSR+TAA/PostProcess 合批为单次提交，消除帧内多次 WaitIdle 停顿。
@@ -59,6 +63,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
     public int AvailableAdapterCount { get { return this.availableAdapterCount; } }
     public bool IsSoftwareAdapter { get { return this.isSoftwareAdapter; } }
     public bool IsBatchRecording { get { return this.batchRecording; } }
+    public D3D12MemoryAllocator3D Allocator { get { return this.allocator; } }
 
     internal nint RawDevice { get { return this.device; } }
     internal nint RawCommandQueue { get { return this.cmdQueue; } }
@@ -286,6 +291,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         this.caps.SupportsExplicitCommandLists = true;
         this.caps.IsTileBasedGpu = false;
 
+        this.allocator = new D3D12MemoryAllocator3D(this.device);
         this.ready = true;
         return true;
     }
@@ -314,29 +320,39 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
             resFlags = 4u; // D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
         }
 
-        nint heapProps = NativeMemory.Alloc(24);
-        NativeMemory.Fill(heapProps, 0, 24);
-        NativeMemory.Write<uint>(heapProps + (nint)0, (uint)heapType);
-        NativeMemory.Write<uint>(heapProps + (nint)12, 1u);
-        NativeMemory.Write<uint>(heapProps + (nint)16, 1u);
-
-        nint resDesc = NativeMemory.Alloc(56);
-        NativeMemory.Fill(resDesc, 0, 56);
-        NativeMemory.Write<uint>(resDesc + (nint)0, 1u); // DIMENSION_BUFFER
-        NativeMemory.Write<ulong>(resDesc + (nint)16, (ulong)sizeBytes);
-        NativeMemory.Write<uint>(resDesc + (nint)24, 1u); // Height
-        NativeMemory.Write<ushort>(resDesc + (nint)28, (ushort)1); // DepthOrArraySize
-        NativeMemory.Write<ushort>(resDesc + (nint)30, (ushort)1); // MipLevels
-        NativeMemory.Write<uint>(resDesc + (nint)36, 1u); // SampleDesc.Count
-        NativeMemory.Write<uint>(resDesc + (nint)44, 1u); // TEXTURE_LAYOUT_ROW_MAJOR
-        NativeMemory.Write<uint>(resDesc + (nint)48, resFlags);
-
         nint res = (nint)0;
-        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.device, 27),
-            this.device, heapProps, 0u, resDesc, initState, (nint)0, D3D12Com.IidD3D12Resource, ref res);
-        NativeMemory.Free(resDesc);
-        NativeMemory.Free(heapProps);
-        if (hr < 0 || res == (nint)0) { return 0L; }
+        int slabId = 0;
+        ulong slabOff = 0UL;
+        ulong slabAligned = 0UL;
+        // 优先走 16 MiB 块池子分配（PlacedResource），大幅削减内核态 CreateCommittedResource 开销
+        if (this.allocator != null && (heapType == 1 || heapType == 2)) {
+            res = this.allocator.TryCreatePlacedBuffer(heapType, (ulong)sizeBytes, resFlags, initState,
+                                                       out slabId, out slabOff, out slabAligned);
+        }
+        if (res == (nint)0) {
+            nint heapProps = NativeMemory.Alloc(24);
+            NativeMemory.Fill(heapProps, 0, 24);
+            NativeMemory.Write<uint>(heapProps + (nint)0, (uint)heapType);
+            NativeMemory.Write<uint>(heapProps + (nint)12, 1u);
+            NativeMemory.Write<uint>(heapProps + (nint)16, 1u);
+
+            nint resDesc = NativeMemory.Alloc(56);
+            NativeMemory.Fill(resDesc, 0, 56);
+            NativeMemory.Write<uint>(resDesc + (nint)0, 1u); // DIMENSION_BUFFER
+            NativeMemory.Write<ulong>(resDesc + (nint)16, (ulong)sizeBytes);
+            NativeMemory.Write<uint>(resDesc + (nint)24, 1u); // Height
+            NativeMemory.Write<ushort>(resDesc + (nint)28, (ushort)1); // DepthOrArraySize
+            NativeMemory.Write<ushort>(resDesc + (nint)30, (ushort)1); // MipLevels
+            NativeMemory.Write<uint>(resDesc + (nint)36, 1u); // SampleDesc.Count
+            NativeMemory.Write<uint>(resDesc + (nint)44, 1u); // TEXTURE_LAYOUT_ROW_MAJOR
+            NativeMemory.Write<uint>(resDesc + (nint)48, resFlags);
+
+            int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.device, 27),
+                this.device, heapProps, 0u, resDesc, initState, (nint)0, D3D12Com.IidD3D12Resource, ref res);
+            NativeMemory.Free(resDesc);
+            NativeMemory.Free(heapProps);
+            if (hr < 0 || res == (nint)0) { return 0L; }
+        }
 
         D3D12BufferEntry e = new D3D12BufferEntry();
         e.Handle = this.nextBufHandle;
@@ -346,6 +362,9 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         e.Size = sizeBytes;
         e.HeapType = heapType;
         e.State = initState;
+        e.SlabId = slabId;
+        e.SlabOffset = slabOff;
+        e.SlabAlignedSz = slabAligned;
         if (heapType == 2) {
             if (this.scratch == (nint)0) {
                 this.scratch = NativeMemory.Alloc(96L);
@@ -465,6 +484,10 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
         nint res = e.Resource;
         D3D12Com.Release(ref res);
         e.Resource = (nint)0;
+        if (e.SlabId > 0 && this.allocator != null) {
+            this.allocator.FreePlacedRange(e.SlabId, e.SlabOffset, e.SlabAlignedSz);
+            e.SlabId = 0;
+        }
     }
 
     public void WaitIdle() {
@@ -497,6 +520,7 @@ public sealed class D3D12Device3D : IGpuComputeDevice3D {
             }
             this.buffers.Clear();
         }
+        if (this.allocator != null) { this.allocator.Dispose(); this.allocator = null; }
         if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
         if (this.fenceEvent != (nint)0 && D3D12Com.FnCloseHandle != (nint)0) {
             NativeMemory.Invoke<int>(D3D12Com.FnCloseHandle, this.fenceEvent);

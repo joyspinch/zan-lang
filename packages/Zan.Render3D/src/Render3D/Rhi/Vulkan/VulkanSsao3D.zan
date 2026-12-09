@@ -65,7 +65,7 @@ public sealed class VulkanSsao3D {
     private ulong aoTmpImg;  private ulong aoTmpMem;  private ulong aoTmpView;
     private ulong outImg;    private ulong outMem;    private ulong outView;
     private long readbackBuf;
-    private nint frameScratch; // 384B: pcSsao@0(48), pcBlurH@48(48), pcBlurV@96(48), pcApply@144(48), bar@192(72), dsArr@264(8), copyRegion@272(56)
+    private nint frameScratch; // 576B: pcSsao@0(48), pcBlurH@48(48), pcBlurV@96(48), pcApply@144(48), bar@192(72), dsArr@264(8), copyRegion@272(56), bars@336(216=3*72)
 
     // Descriptors & pipelines
     private ulong dsl2;
@@ -109,7 +109,7 @@ public sealed class VulkanSsao3D {
         if (!this.CreateSamplersAndImages()) { this.Dispose(); return false; }
         if (!this.CreateDescriptorsAndPipelines()) { this.Dispose(); return false; }
 
-        this.frameScratch = NativeMemory.Alloc(384L);
+        this.frameScratch = NativeMemory.Alloc(576L);
         if (this.frameScratch == (nint)0) { this.Dispose(); return false; }
 
         this.ready = true;
@@ -195,6 +195,7 @@ public sealed class VulkanSsao3D {
         nint bar = this.frameScratch + (nint)192;
         nint dsArr = this.frameScratch + (nint)264;
         nint copyRegion = this.frameScratch + (nint)272;
+        nint bars = this.frameScratch + (nint)336;
 
         bool doReadback = copyToReadback && !pipelined;
         ulong rbVk = doReadback ? this.EnsureReadbackVkBuffer() : 0UL;
@@ -214,10 +215,12 @@ public sealed class VulkanSsao3D {
         uint gFullY = (uint)((this.height + 7) / 8);
 
         Action<nint> record = (nint cmd) => {
+            // 入口 3 张内部图合批单次 vkCmdPipelineBarrier
             this.EmitImgBarrier(cmd, bar, srcColorImage, 6u, 5u, 0x0800u, 0x0020u, 0x1000u, 0x0800u);
-            this.EmitImgBarrier(cmd, bar, this.aoRawImg, 0u, 1u, 0u, 0x0040u, 0x0001u, 0x0800u);
-            this.EmitImgBarrier(cmd, bar, this.aoTmpImg, 0u, 1u, 0u, 0x0040u, 0x0001u, 0x0800u);
-            this.EmitImgBarrier(cmd, bar, this.outImg,   0u, 1u, 0u, 0x0040u, 0x0001u, 0x0800u);
+            WriteImgBarrier(bars + (nint)0,   this.aoRawImg, 0u, 1u, 0u, 0x0040u);
+            WriteImgBarrier(bars + (nint)72,  this.aoTmpImg, 0u, 1u, 0u, 0x0040u);
+            WriteImgBarrier(bars + (nint)144, this.outImg,   0u, 1u, 0u, 0x0040u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0001u, 0x0800u, 0u, 0u, (nint)0, 0u, (nint)0, 3u, bars);
 
             // Pass 1: 半分辨率 IGN 对称 8-tap SSAO (depth -> aoRaw)
             NativeMemory.Write<ulong>(dsArr, this.dsSsao);
@@ -234,9 +237,10 @@ public sealed class VulkanSsao3D {
             NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pl3, 0x20u, 0u, 48u, pcBlurH);
             NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gHalfX, gHalfY, 1u);
 
-            // Pass 2b: 垂直深度保边双边滤波 (aoTmp + depth -> aoRaw)
-            this.EmitImgBarrier(cmd, bar, this.aoTmpImg, 1u, 5u, 0x0040u, 0x0020u, 0x0800u, 0x0800u);
-            this.EmitImgBarrier(cmd, bar, this.aoRawImg, 5u, 1u, 0x0020u, 0x0040u, 0x0800u, 0x0800u);
+            // Pass 2b: 垂直深度保边双边滤波 (aoTmp + depth -> aoRaw) — 合批 2 条屏障
+            WriteImgBarrier(bars + (nint)0,  this.aoTmpImg, 1u, 5u, 0x0040u, 0x0020u);
+            WriteImgBarrier(bars + (nint)72, this.aoRawImg, 5u, 1u, 0x0020u, 0x0040u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0800u, 0x0800u, 0u, 0u, (nint)0, 0u, (nint)0, 2u, bars);
             NativeMemory.Write<ulong>(dsArr, this.dsBlurV);
             NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pl3, 0u, 1u, dsArr, 0u, (nint)0);
             NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pl3, 0x20u, 0u, 48u, pcBlurV);
@@ -250,8 +254,10 @@ public sealed class VulkanSsao3D {
             NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pl3, 0x20u, 0u, 48u, pcApply);
             NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gFullX, gFullY, 1u);
 
-            this.EmitImgBarrier(cmd, bar, this.outImg,   1u, 6u, 0x0040u, 0x0800u, 0x0800u, 0x1000u);
-            this.EmitImgBarrier(cmd, bar, srcColorImage, 5u, 6u, 0x0020u, 0x0800u, 0x0800u, 0x1000u);
+            // 出口 2 条归位屏障合批
+            WriteImgBarrier(bars + (nint)0,  this.outImg,   1u, 6u, 0x0040u, 0x0800u);
+            WriteImgBarrier(bars + (nint)72, srcColorImage, 5u, 6u, 0x0020u, 0x0800u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0800u, 0x1000u, 0u, 0u, (nint)0, 0u, (nint)0, 2u, bars);
 
             if (copyToReadback && !pipelined && rbVk != 0UL) {
                 NativeMemory.InvokeVoid(this.fnCmdCopyImageToBuffer, cmd, this.outImg, 6u, rbVk, 1u, copyRegion);
@@ -285,8 +291,7 @@ public sealed class VulkanSsao3D {
         return swapchain.PresentFromImage(this.outImg, this.width, this.height);
     }
 
-    private void EmitImgBarrier(nint cmd, nint bar, ulong img, uint oldLayout, uint newLayout,
-                                uint srcAccess, uint dstAccess, uint srcStage, uint dstStage) {
+    private static void WriteImgBarrier(nint bar, ulong img, uint oldLayout, uint newLayout, uint srcAccess, uint dstAccess) {
         NativeMemory.Fill(bar, 0, 72);
         NativeMemory.Write<uint>(bar + (nint)0, 45u);
         NativeMemory.Write<uint>(bar + (nint)16, srcAccess);
@@ -299,6 +304,11 @@ public sealed class VulkanSsao3D {
         NativeMemory.Write<uint>(bar + (nint)48, 1u);
         NativeMemory.Write<uint>(bar + (nint)56, 1u);
         NativeMemory.Write<uint>(bar + (nint)64, 1u);
+    }
+
+    private void EmitImgBarrier(nint cmd, nint bar, ulong img, uint oldLayout, uint newLayout,
+                                uint srcAccess, uint dstAccess, uint srcStage, uint dstStage) {
+        WriteImgBarrier(bar, img, oldLayout, newLayout, srcAccess, dstAccess);
         NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, srcStage, dstStage, 0u, 0u, (nint)0, 0u, (nint)0, 1u, bar);
     }
 

@@ -60,7 +60,7 @@ public sealed class VulkanPostProcess3D {
     private ulong bloomBImg; private ulong bloomBMem; private ulong bloomBView;
     private ulong outImg;    private ulong outMem;    private ulong outView;
     private long readbackBuf;
-    private nint frameScratch; // 320B: pcExtract@0(32), pcBlurH@32(32), pcBlurV@64(32), pcComp@96(32), bar@128(72), dsArr@200(8), copyRegion@208(56)
+    private nint frameScratch; // 512B: pcExtract@0(32), pcBlurH@32(32), pcBlurV@64(32), pcComp@96(32), bar@128(72), dsArr@200(8), copyRegion@208(56), bars@272(216=3*72)
 
     // Descriptors & pipelines
     private ulong dsl2;
@@ -102,7 +102,7 @@ public sealed class VulkanPostProcess3D {
         if (!this.CreateSamplerAndImages()) { this.Dispose(); return false; }
         if (!this.CreateDescriptorsAndPipelines()) { this.Dispose(); return false; }
 
-        this.frameScratch = NativeMemory.Alloc(320L);
+        this.frameScratch = NativeMemory.Alloc(512L);
         if (this.frameScratch == (nint)0) { this.Dispose(); return false; }
 
         this.ready = true;
@@ -178,6 +178,7 @@ public sealed class VulkanPostProcess3D {
         nint bar = this.frameScratch + (nint)128;
         nint dsArr = this.frameScratch + (nint)200;
         nint copyRegion = this.frameScratch + (nint)208;
+        nint bars = this.frameScratch + (nint)272;
 
         bool doReadback = copyToReadback && !pipelined;
         ulong rbVk = doReadback ? this.EnsureReadbackVkBuffer() : 0UL;
@@ -197,11 +198,12 @@ public sealed class VulkanPostProcess3D {
         uint gFullY = (uint)((this.height + 7) / 8);
 
         Action<nint> record = (nint cmd) => {
-            // 准备初始图像布局
+            // 准备初始图像布局（3 张输出图合批为单次 vkCmdPipelineBarrier）
             this.EmitImgBarrier(cmd, bar, srcColorImage, 6u, 5u, 0x0800u, 0x0020u, 0x1000u, 0x0800u);
-            this.EmitImgBarrier(cmd, bar, this.bloomAImg, 0u, 1u, 0u, 0x0040u, 0x0001u, 0x0800u);
-            this.EmitImgBarrier(cmd, bar, this.bloomBImg, 0u, 1u, 0u, 0x0040u, 0x0001u, 0x0800u);
-            this.EmitImgBarrier(cmd, bar, this.outImg,    0u, 1u, 0u, 0x0040u, 0x0001u, 0x0800u);
+            WriteImgBarrier(bars + (nint)0,   this.bloomAImg, 0u, 1u, 0u, 0x0040u);
+            WriteImgBarrier(bars + (nint)72,  this.bloomBImg, 0u, 1u, 0u, 0x0040u);
+            WriteImgBarrier(bars + (nint)144, this.outImg,    0u, 1u, 0u, 0x0040u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0001u, 0x0800u, 0u, 0u, (nint)0, 0u, (nint)0, 3u, bars);
 
             // Pass A: Bright Extract (src -> bloomA)
             NativeMemory.Write<ulong>(dsArr, this.dsExtract);
@@ -218,9 +220,10 @@ public sealed class VulkanPostProcess3D {
             NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pl2, 0x20u, 0u, 32u, pcBlurH);
             NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gHalfX, gHalfY, 1u);
 
-            // Pass B2: Blur Vertical (bloomB -> bloomA)
-            this.EmitImgBarrier(cmd, bar, this.bloomBImg, 1u, 5u, 0x0040u, 0x0020u, 0x0800u, 0x0800u);
-            this.EmitImgBarrier(cmd, bar, this.bloomAImg, 5u, 1u, 0x0020u, 0x0040u, 0x0800u, 0x0800u);
+            // Pass B2: Blur Vertical (bloomB -> bloomA) — 合批 2 条屏障
+            WriteImgBarrier(bars + (nint)0,  this.bloomBImg, 1u, 5u, 0x0040u, 0x0020u);
+            WriteImgBarrier(bars + (nint)72, this.bloomAImg, 5u, 1u, 0x0020u, 0x0040u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0800u, 0x0800u, 0u, 0u, (nint)0, 0u, (nint)0, 2u, bars);
             NativeMemory.Write<ulong>(dsArr, this.dsBlurV);
             NativeMemory.InvokeVoid(this.vk.FnCmdBindDescriptorSets, cmd, 1u, this.pl2, 0u, 1u, dsArr, 0u, (nint)0);
             NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pl2, 0x20u, 0u, 32u, pcBlurV);
@@ -234,9 +237,10 @@ public sealed class VulkanPostProcess3D {
             NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pl3, 0x20u, 0u, 32u, pcComp);
             NativeMemory.InvokeVoid(this.vk.FnCmdDispatch, cmd, gFullX, gFullY, 1u);
 
-            // 转回 TRANSFER_SRC_OPTIMAL 供零拷贝 Swapchain Blit 或 Readback
-            this.EmitImgBarrier(cmd, bar, this.outImg, 1u, 6u, 0x0040u, 0x0800u, 0x0800u, 0x1000u);
-            this.EmitImgBarrier(cmd, bar, srcColorImage, 5u, 6u, 0x0020u, 0x0800u, 0x0800u, 0x1000u);
+            // 转回 TRANSFER_SRC_OPTIMAL 供零拷贝 Swapchain Blit 或 Readback — 合批 2 条屏障
+            WriteImgBarrier(bars + (nint)0,  this.outImg,   1u, 6u, 0x0040u, 0x0800u);
+            WriteImgBarrier(bars + (nint)72, srcColorImage, 5u, 6u, 0x0020u, 0x0800u);
+            NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0800u, 0x1000u, 0u, 0u, (nint)0, 0u, (nint)0, 2u, bars);
 
             if (copyToReadback && !pipelined && rbVk != 0UL) {
                 NativeMemory.InvokeVoid(this.fnCmdCopyImageToBuffer, cmd, this.outImg, 6u, rbVk, 1u, copyRegion);
@@ -264,8 +268,7 @@ public sealed class VulkanPostProcess3D {
         return swapchain.PresentFromImage(this.outImg, this.width, this.height);
     }
 
-    private void EmitImgBarrier(nint cmd, nint bar, ulong img, uint oldLayout, uint newLayout,
-                                uint srcAccess, uint dstAccess, uint srcStage, uint dstStage) {
+    private static void WriteImgBarrier(nint bar, ulong img, uint oldLayout, uint newLayout, uint srcAccess, uint dstAccess) {
         NativeMemory.Fill(bar, 0, 72);
         NativeMemory.Write<uint>(bar + (nint)0, 45u);
         NativeMemory.Write<uint>(bar + (nint)16, srcAccess);
@@ -278,6 +281,11 @@ public sealed class VulkanPostProcess3D {
         NativeMemory.Write<uint>(bar + (nint)48, 1u);
         NativeMemory.Write<uint>(bar + (nint)56, 1u);
         NativeMemory.Write<uint>(bar + (nint)64, 1u);
+    }
+
+    private void EmitImgBarrier(nint cmd, nint bar, ulong img, uint oldLayout, uint newLayout,
+                                uint srcAccess, uint dstAccess, uint srcStage, uint dstStage) {
+        WriteImgBarrier(bar, img, oldLayout, newLayout, srcAccess, dstAccess);
         NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, srcStage, dstStage, 0u, 0u, (nint)0, 0u, (nint)0, 1u, bar);
     }
 

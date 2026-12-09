@@ -1,0 +1,229 @@
+// VulkanMemoryAllocator3D.zan: Vulkan VMA 风格 16 MiB 块池显存子分配器（零外部依赖）。
+//
+// 解决 Vulkan 硬件规范 maxMemoryAllocationCount=4096 硬上限与频繁 vkAllocateMemory 驱动开销：
+//   - 按 (memoryTypeIndex, hostVisible) 分池维护 16 MiB VkDeviceMemory 大块；
+//   - 对齐遵循 max(memRequirements.alignment, 256B)，First-Fit 合并空闲链表，零碎片泄漏；
+//   - HostVisible 块在创建时整块持久 vkMapMemory 一次，每个子分配缓冲直接获得 MappedBase + Offset 指针；
+//   - <= 4 MiB 缓冲全部走子分配，超大缓冲自动回落独立 vkAllocateMemory。
+
+using System;
+using System.Collections.Generic;
+
+namespace Render3D.Rhi.Vulkan;
+
+internal sealed class VkFreeSpan {
+    public ulong Offset;
+    public ulong Size;
+
+    public VkFreeSpan(ulong off, ulong sz) {
+        this.Offset = off;
+        this.Size = sz;
+    }
+}
+
+internal sealed class VkMemSlab {
+    public int SlabId;
+    public int MemoryTypeIndex;
+    public bool HostVisible;
+    public ulong Memory;
+    public nint MappedBase;
+    public ulong TotalBytes;
+    public ulong UsedBytes;
+    public List<VkFreeSpan> FreeSpans;
+
+    public VkMemSlab(int id, int memTypeIdx, bool hostVis, ulong mem, nint mappedBase, ulong totalBytes) {
+        this.SlabId = id;
+        this.MemoryTypeIndex = memTypeIdx;
+        this.HostVisible = hostVis;
+        this.Memory = mem;
+        this.MappedBase = mappedBase;
+        this.TotalBytes = totalBytes;
+        this.UsedBytes = 0UL;
+        this.FreeSpans = new List<VkFreeSpan>();
+        this.FreeSpans.Add(new VkFreeSpan(0UL, totalBytes));
+    }
+
+    public bool TryAlloc(ulong size, ulong alignment, out ulong outAlignedOffset, out ulong outSpanStart, out ulong outSpanSize) {
+        outAlignedOffset = 0UL; outSpanStart = 0UL; outSpanSize = 0UL;
+        ulong align = alignment > 256UL ? alignment : 256UL;
+        for (int i = 0; i < this.FreeSpans.Count; i = i + 1) {
+            VkFreeSpan sp = this.FreeSpans[i];
+            ulong alignedOff = (sp.Offset + align - 1UL) & ~(align - 1UL);
+            ulong pad = alignedOff - sp.Offset;
+            ulong totalNeed = pad + size;
+            if (sp.Size >= totalNeed) {
+                outAlignedOffset = alignedOff;
+                outSpanStart = alignedOff;
+                outSpanSize = size;
+                ulong endOff = alignedOff + size;
+                ulong spEnd = sp.Offset + sp.Size;
+                if (pad == 0UL && endOff == spEnd) {
+                    this.FreeSpans.RemoveAt(i);
+                } else if (pad == 0UL) {
+                    sp.Offset = endOff;
+                    sp.Size = spEnd - endOff;
+                } else if (endOff == spEnd) {
+                    sp.Size = pad;
+                } else {
+                    sp.Size = pad;
+                    this.FreeSpans.Insert(i + 1, new VkFreeSpan(endOff, spEnd - endOff));
+                }
+                this.UsedBytes = this.UsedBytes + size;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void Free(ulong offset, ulong size) {
+        if (size == 0UL) { return; }
+        if (this.UsedBytes >= size) { this.UsedBytes = this.UsedBytes - size; }
+        else { this.UsedBytes = 0UL; }
+
+        int insertIdx = this.FreeSpans.Count;
+        for (int i = 0; i < this.FreeSpans.Count; i = i + 1) {
+            if (offset < this.FreeSpans[i].Offset) { insertIdx = i; break; }
+        }
+        this.FreeSpans.Insert(insertIdx, new VkFreeSpan(offset, size));
+
+        if (insertIdx + 1 < this.FreeSpans.Count) {
+            VkFreeSpan cur = this.FreeSpans[insertIdx];
+            VkFreeSpan nxt = this.FreeSpans[insertIdx + 1];
+            if (cur.Offset + cur.Size == nxt.Offset) {
+                cur.Size = cur.Size + nxt.Size;
+                this.FreeSpans.RemoveAt(insertIdx + 1);
+            }
+        }
+        if (insertIdx > 0) {
+            VkFreeSpan prv = this.FreeSpans[insertIdx - 1];
+            VkFreeSpan cur = this.FreeSpans[insertIdx];
+            if (prv.Offset + prv.Size == cur.Offset) {
+                prv.Size = prv.Size + cur.Size;
+                this.FreeSpans.RemoveAt(insertIdx);
+            }
+        }
+    }
+}
+
+public sealed class VulkanMemoryAllocator3D {
+    private const int VkSuccess = 0;
+    public const ulong DefaultSlabBytes = 16777216UL; // 16 MiB per VkDeviceMemory slab
+    public const ulong MaxSuballocBytes = 4194304UL;  // <= 4 MiB buffers suballocated from slabs
+
+    private nint device;
+    private nint fnAllocateMemory;
+    private nint fnFreeMemory;
+    private nint fnMapMemory;
+    private nint fnUnmapMemory;
+
+    private List<VkMemSlab> slabs;
+    private int nextSlabId = 1;
+    private int suballocCount;
+    private ulong totalSlabBytes;
+    private ulong activeSuballocBytes;
+
+    internal VulkanMemoryAllocator3D(nint dev, nint fnAlloc, nint fnFree, nint fnMap, nint fnUnmap) {
+        this.device = dev;
+        this.fnAllocateMemory = fnAlloc;
+        this.fnFreeMemory = fnFree;
+        this.fnMapMemory = fnMap;
+        this.fnUnmapMemory = fnUnmap;
+        this.slabs = new List<VkMemSlab>();
+    }
+
+    public int SlabCount { get { return this.slabs != null ? this.slabs.Count : 0; } }
+    public int SuballocCount { get { return this.suballocCount; } }
+    public ulong TotalSlabBytes { get { return this.totalSlabBytes; } }
+    public ulong ActiveSuballocBytes { get { return this.activeSuballocBytes; } }
+
+    internal bool TryAlloc(int memTypeIndex, bool hostVisible, ulong size, ulong alignment,
+                           out int outSlabId, out ulong outMemory, out ulong outOffset, out ulong outAllocSize, out nint outMappedPtr) {
+        outSlabId = 0; outMemory = 0UL; outOffset = 0UL; outAllocSize = 0UL; outMappedPtr = (nint)0;
+        if (this.device == (nint)0 || this.fnAllocateMemory == (nint)0 || size == 0UL || size > MaxSuballocBytes) {
+            return false;
+        }
+        ulong alignedSz = (size + 255UL) & ~255UL;
+        VkMemSlab chosen = null;
+        ulong off = 0UL; ulong spStart = 0UL; ulong spSz = 0UL;
+        for (int i = 0; i < this.slabs.Count; i = i + 1) {
+            VkMemSlab s = this.slabs[i];
+            if (s.MemoryTypeIndex == memTypeIndex && s.HostVisible == hostVisible) {
+                if (s.TryAlloc(alignedSz, alignment, out off, out spStart, out spSz)) {
+                    chosen = s;
+                    break;
+                }
+            }
+        }
+        if (chosen == null) {
+            chosen = this.CreateNewSlab(memTypeIndex, hostVisible, DefaultSlabBytes);
+            if (chosen == null || !chosen.TryAlloc(alignedSz, alignment, out off, out spStart, out spSz)) {
+                return false;
+            }
+        }
+        outSlabId = chosen.SlabId;
+        outMemory = chosen.Memory;
+        outOffset = off;
+        outAllocSize = spSz;
+        outMappedPtr = chosen.MappedBase != (nint)0 ? (chosen.MappedBase + (nint)off) : (nint)0;
+        this.suballocCount = this.suballocCount + 1;
+        this.activeSuballocBytes = this.activeSuballocBytes + spSz;
+        return true;
+    }
+
+    internal void Free(int slabId, ulong offset, ulong allocSize) {
+        if (slabId <= 0 || allocSize == 0UL || this.slabs == null) { return; }
+        for (int i = 0; i < this.slabs.Count; i = i + 1) {
+            VkMemSlab s = this.slabs[i];
+            if (s.SlabId == slabId) {
+                s.Free(offset, allocSize);
+                if (this.activeSuballocBytes >= allocSize) { this.activeSuballocBytes = this.activeSuballocBytes - allocSize; }
+                else { this.activeSuballocBytes = 0UL; }
+                return;
+            }
+        }
+    }
+
+    private VkMemSlab CreateNewSlab(int memTypeIndex, bool hostVisible, ulong bytes) {
+        nint mai = NativeMemory.Alloc(32); NativeMemory.Fill(mai, 0, 32);
+        NativeMemory.Write<uint>(mai + (nint)0, 5u); // VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+        NativeMemory.Write<ulong>(mai + (nint)16, bytes);
+        NativeMemory.Write<uint>(mai + (nint)24, (uint)memTypeIndex);
+        ulong mem = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnAllocateMemory, this.device, mai, (nint)0, ref mem);
+        NativeMemory.Free(mai);
+        if (rc != VkSuccess || mem == 0UL) { return null; }
+
+        nint mappedBase = (nint)0;
+        if (hostVisible && this.fnMapMemory != (nint)0) {
+            int mrc = NativeMemory.Invoke<int>(this.fnMapMemory, this.device, mem, 0UL, bytes, 0u, ref mappedBase);
+            if (mrc != VkSuccess) { mappedBase = (nint)0; }
+        }
+
+        int id = this.nextSlabId;
+        this.nextSlabId = this.nextSlabId + 1;
+        VkMemSlab slab = new VkMemSlab(id, memTypeIndex, hostVisible, mem, mappedBase, bytes);
+        this.slabs.Add(slab);
+        this.totalSlabBytes = this.totalSlabBytes + bytes;
+        return slab;
+    }
+
+    internal void Dispose() {
+        if (this.slabs != null && this.device != (nint)0) {
+            for (int i = 0; i < this.slabs.Count; i = i + 1) {
+                VkMemSlab s = this.slabs[i];
+                if (s.MappedBase != (nint)0 && s.Memory != 0UL && this.fnUnmapMemory != (nint)0) {
+                    NativeMemory.InvokeVoid(this.fnUnmapMemory, this.device, s.Memory);
+                    s.MappedBase = (nint)0;
+                }
+                if (s.Memory != 0UL && this.fnFreeMemory != (nint)0) {
+                    NativeMemory.InvokeVoid(this.fnFreeMemory, this.device, s.Memory, (nint)0);
+                    s.Memory = 0UL;
+                }
+            }
+            this.slabs.Clear();
+        }
+        this.totalSlabBytes = 0UL;
+        this.activeSuballocBytes = 0UL;
+        this.device = (nint)0;
+    }
+}
