@@ -82,7 +82,10 @@ internal static class GameGpuResources {
         if (m == null) { return; }
         GlApi gl = GameGpuState.Gl;
         if (gl != null) {
-            if (m.Vao != 0u) { GlBridge.DeleteOne(gl.DeleteVertexArrays, m.Vao); }
+            if (m.Vao != 0u) {
+                if (GameGpuState.CurVao == m.Vao) { GameGpuState.CurVao = 0u; }
+                GlBridge.DeleteOne(gl.DeleteVertexArrays, m.Vao);
+            }
             if (m.Vbo != 0u) { GlBridge.DeleteOne(gl.DeleteBuffers, m.Vbo); }
             if (m.Ebo != 0u) { GlBridge.DeleteOne(gl.DeleteBuffers, m.Ebo); }
         }
@@ -235,6 +238,7 @@ internal static class GameGpuResources {
     private static void FreeMipScratch() {
         if (mipBufA != 0) { NativeMemory.Free(mipBufA); mipBufA = 0; mipCapA = 0; }
         if (mipBufB != 0) { NativeMemory.Free(mipBufB); mipBufB = 0; mipCapB = 0; }
+        if (rgb565Buf != 0) { NativeMemory.Free(rgb565Buf); rgb565Buf = 0; rgb565Cap = 0; }
     }
 
     public static void ForgetGpu() {
@@ -1015,7 +1019,7 @@ internal static class GameGpuResources {
             if (!fallbackWhite) { return 0u; }
             return WhiteTexLive();
         }
-        uint tex = Upload3DTexture(view);
+        uint tex = Upload3DTexture(view, fallbackWhite);
         if (tex == 0u) {
             if (!fallbackWhite) { return 0u; }
             return WhiteTexLive();
@@ -1089,39 +1093,95 @@ internal static class GameGpuResources {
         }
     }
 
-    // 建一张自有的 3D 纹理：第 0 级按驱动同样的格式上传（桌面 BGRA；ES 读成 RGBA 再交换红蓝），再按画质补 mip
-    static uint Upload3DTexture(BitmapView view) {
+    // 建一张自有的 3D 纹理：第 0 级按驱动同样的格式上传（桌面 BGRA；ES 读成 RGBA 再交换红蓝），再按画质补 mip。
+    // 移动端 GLES3 对不透明色彩纹理（alpha 全 255）自动压缩为原生 GL_RGB565（显存与贴图带宽减半）。
+    public static bool MobileRgb565Textures = true;
+    private static nint rgb565Buf;
+    private static int rgb565Cap;
+
+    static nint EnsureRgb565Buf(int bytes) {
+        if (rgb565Cap < bytes) {
+            if (rgb565Buf != 0) { NativeMemory.Free(rgb565Buf); }
+            rgb565Buf = NativeMemory.Alloc(bytes);
+            rgb565Cap = bytes;
+        }
+        return rgb565Buf;
+    }
+
+    static bool IsOpaqueBitmap(nint ptr, int w, int h, int stride) {
+        Span<uint> sp = new Span<uint>(ptr, stride * h);
+        for (int y = 0; y < h; y = y + 1) {
+            int ro = y * stride;
+            for (int x = 0; x < w; x = x + 1) {
+                if ((sp[ro + x] & 0xFF000000u) < 0xFA000000u) { return false; }
+            }
+        }
+        return true;
+    }
+
+    // 把 ARGB8888 打包为 RGB565（每行 4 字节对齐，适配默认 GL_UNPACK_ALIGNMENT=4）
+    static nint PackRgb565(nint srcPtr, int w, int h, int stride) {
+        int rowBytes = ((w * 2) + 3) & ~3;
+        nint dst = EnsureRgb565Buf(rowBytes * h);
+        Span<uint> sp = new Span<uint>(srcPtr, stride * h);
+        Span<byte> db = new Span<byte>(dst, rowBytes * h);
+        for (int y = 0; y < h; y = y + 1) {
+            int ro = y * stride;
+            int wo = y * rowBytes;
+            for (int x = 0; x < w; x = x + 1) {
+                uint p = sp[ro + x];
+                uint r = (p >> 16) & 255u;
+                uint g = (p >> 8) & 255u;
+                uint b = p & 255u;
+                uint v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+                int o = wo + x * 2;
+                db[o] = (byte)(v & 255u);
+                db[o + 1] = (byte)((v >> 8) & 255u);
+            }
+        }
+        return dst;
+    }
+
+    static uint Upload3DTexture(BitmapView view, bool allowRgb565) {
         GlApi gl = GameGpuState.Gl;
         if (gl == null || view.Pixels == 0 || view.Width <= 0 || view.Height <= 0) { return 0u; }
         uint tex = GlBridge.GenOne(gl.GenTextures);
         if (tex == 0u) { return 0u; }
         bool gles = GlBridge.IsGlesVersion(gl);
-        uint fmt = gles ? GlBridge.RGBA : BGRA;
         int w = view.Width; int h = view.Height;
-        nint uploadPtr = view.Pixels;
-        if (view.Stride != w) {
-            uploadPtr = EnsureMipBufA(w * h * 4);
-            Span<uint> d = new Span<uint>(uploadPtr, w * h);
-            Span<uint> sp = new Span<uint>(view.Pixels, view.Stride * h);
-            for (int y = 0; y < h; y = y + 1) { int ro = y * view.Stride; int wo = y * w; for (int x = 0; x < w; x = x + 1) { d[wo + x] = sp[ro + x]; } }
-        }
+        bool use565 = gles && allowRgb565 && MobileRgb565Textures && w >= 4 && h >= 4
+            && IsOpaqueBitmap(view.Pixels, w, h, view.Stride);
         gl.ActiveTexture(GlBridge.TEXTURE0);
         gl.BindTexture(GlBridge.TEXTURE_2D, tex);
         GameGpuState.CurTex[0] = tex;
-        if (gles) {
-            gl.TexParameteri(GlBridge.TEXTURE_2D, SWIZZLE_R, (int)SW_BLUE);
-            gl.TexParameteri(GlBridge.TEXTURE_2D, SWIZZLE_B, (int)SW_RED);
+        if (use565) {
+            nint p565 = PackRgb565(view.Pixels, w, h, view.Stride);
+            gl.TexImage2D(GlBridge.TEXTURE_2D, 0, (int)RGB565, w, h, 0, RGB, UNSIGNED_SHORT_5_6_5, p565);
+        } else {
+            uint fmt = gles ? GlBridge.RGBA : BGRA;
+            nint uploadPtr = view.Pixels;
+            if (view.Stride != w) {
+                uploadPtr = EnsureMipBufA(w * h * 4);
+                Span<uint> d = new Span<uint>(uploadPtr, w * h);
+                Span<uint> sp = new Span<uint>(view.Pixels, view.Stride * h);
+                for (int y = 0; y < h; y = y + 1) { int ro = y * view.Stride; int wo = y * w; for (int x = 0; x < w; x = x + 1) { d[wo + x] = sp[ro + x]; } }
+            }
+            if (gles) {
+                gl.TexParameteri(GlBridge.TEXTURE_2D, SWIZZLE_R, (int)SW_BLUE);
+                gl.TexParameteri(GlBridge.TEXTURE_2D, SWIZZLE_B, (int)SW_RED);
+            }
+            gl.TexImage2D(GlBridge.TEXTURE_2D, 0, (int)GlBridge.RGBA8, w, h, 0, fmt, GlBridge.UNSIGNED_BYTE, uploadPtr);
         }
-        gl.TexImage2D(GlBridge.TEXTURE_2D, 0, (int)GlBridge.RGBA8, w, h, 0, fmt, GlBridge.UNSIGNED_BYTE, uploadPtr);
         gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MIN_FILTER, (int)GlBridge.LINEAR);
         gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MAG_FILTER, (int)GlBridge.LINEAR);
         gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_S, Texture3DQuality > 0 ? (int)REPEAT : (int)CLAMP_EDGE);
         gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_T, Texture3DQuality > 0 ? (int)REPEAT : (int)CLAMP_EDGE);
-        Prepare3DTexture(tex, view);
+        Prepare3DTextureInternal(tex, view, use565);
         // Rebind the completed mip chain for sampling on GLES.
         if (gles) { BindTexUnit(gl, 0, 0u); }
         DiagTexCount = DiagTexCount + 1L;
-        DiagTexBytes = DiagTexBytes + (long)w * (long)h * 4L * 4L / 3L;
+        long bpp = use565 ? 2L : 4L;
+        DiagTexBytes = DiagTexBytes + (long)w * (long)h * bpp * 4L / 3L;
         return tex;
     }
 
@@ -1137,6 +1197,10 @@ internal static class GameGpuResources {
     private static Dictionary<uint, ulong> prepared3D;
 
     public static void Prepare3DTexture(uint tex, BitmapView view) {
+        Prepare3DTextureInternal(tex, view, false);
+    }
+
+    static void Prepare3DTextureInternal(uint tex, BitmapView view, bool use565) {
         if (Texture3DQuality <= 0 || view.Pixels == 0 || view.Width <= 0 || view.Height <= 0) { return; }
         if (prepared3D == null) { prepared3D = new Dictionary<uint, ulong>(); }
         ulong prevSer;
@@ -1157,7 +1221,11 @@ internal static class GameGpuResources {
         nint cur = EnsureMipBufA(nw * nh * 4);
         DownsampleMip(view.Pixels, w, h, view.Stride, cur, nw, nh);
         int level = 1;
-        gl.TexImage2D(GlBridge.TEXTURE_2D, level, (int)GlBridge.RGBA8, nw, nh, 0, fmt, GlBridge.UNSIGNED_BYTE, cur);
+        if (use565) {
+            gl.TexImage2D(GlBridge.TEXTURE_2D, level, (int)RGB565, nw, nh, 0, RGB, UNSIGNED_SHORT_5_6_5, PackRgb565(cur, nw, nh, nw));
+        } else {
+            gl.TexImage2D(GlBridge.TEXTURE_2D, level, (int)GlBridge.RGBA8, nw, nh, 0, fmt, GlBridge.UNSIGNED_BYTE, cur);
+        }
         w = nw; h = nh;
         bool useB = true;
         while (w > 1 || h > 1) {
@@ -1165,7 +1233,11 @@ internal static class GameGpuResources {
             nint dst = useB ? EnsureMipBufB(nw * nh * 4) : EnsureMipBufA(nw * nh * 4);
             DownsampleMip(cur, w, h, w, dst, nw, nh);
             level = level + 1;
-            gl.TexImage2D(GlBridge.TEXTURE_2D, level, (int)GlBridge.RGBA8, nw, nh, 0, fmt, GlBridge.UNSIGNED_BYTE, dst);
+            if (use565) {
+                gl.TexImage2D(GlBridge.TEXTURE_2D, level, (int)RGB565, nw, nh, 0, RGB, UNSIGNED_SHORT_5_6_5, PackRgb565(dst, nw, nh, nw));
+            } else {
+                gl.TexImage2D(GlBridge.TEXTURE_2D, level, (int)GlBridge.RGBA8, nw, nh, 0, fmt, GlBridge.UNSIGNED_BYTE, dst);
+            }
             cur = dst; w = nw; h = nh;
             useB = !useB;
         }
@@ -1188,11 +1260,20 @@ internal static class GameGpuResources {
     private const uint SWIZZLE_R = 0x8E42u; private const uint SWIZZLE_B = 0x8E44u;
     private const uint SW_RED = 0x1903u; private const uint SW_BLUE = 0x1905u;
     private const uint BGRA = 0x80E1u;
+    private const uint RGB = 0x1907u;
+    private const uint RGB565 = 0x8D62u;
+    private const uint UNSIGNED_SHORT_5_6_5 = 0x8363u;
     private const uint LINEAR_MIPMAP_NEAREST = 0x2701u;
     private const uint LINEAR_MIPMAP_LINEAR = 0x2703u;
     private const uint TEXTURE_MAX_LEVEL = 0x813Du;
     private const uint TEXTURE_MAX_ANISOTROPY = 0x84FEu;
     private static int anisoSupport = 0;
+
+    public static void BindVao(GlApi gl, uint vao) {
+        if (GameGpuState.CurVao == vao) { return; }
+        gl.BindVertexArray(vao);
+        GameGpuState.CurVao = vao;
+    }
 
     public static void BindTexUnit(GlApi gl, int unit, uint tex) {
         if (GameGpuState.CurTex[unit] == tex) { return; }
@@ -1306,6 +1387,7 @@ internal static class GameGpuResources {
                         DropMesh(m);
                     }
                     gl.BindVertexArray(0u);
+                    GameGpuState.CurVao = 0u;
                 }
             }
         }
@@ -1338,7 +1420,7 @@ internal static class GameGpuResources {
         }
     }
 
-    public const int InstanceRingCap = 65536;
+    public const int InstanceRingCap = 131072;
     public static int InstanceRingCursor;
 
     public static bool EnsureInstanceVbo(GlApi gl) {
@@ -1374,7 +1456,7 @@ internal static class GameGpuResources {
     public static bool MeshInstReady(GpuMesh mesh, GlApi gl, nint offsetBytes) {
         if (mesh.InstReady && mesh.LastInstOffset == offsetBytes) { return true; }
         if (!EnsureInstanceVbo(gl)) { return false; }
-        gl.BindVertexArray(mesh.Vao);
+        BindVao(gl, mesh.Vao);
         gl.BindBuffer(GlBridge.ARRAY_BUFFER, InstanceVbo);
         int stride = GameGpuState.InstanceFloats * 4;
         for (int i = 0; i < 4; i = i + 1) {

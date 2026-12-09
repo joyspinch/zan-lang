@@ -191,10 +191,8 @@ internal static class GameGpuState {
             || DissolveThresh > 0.0001f
             || ClipOn != 0
             || TriplanarOn > 0.5f
-            || HeightFogOn > 0.5f
             || HitFlashAmt > 0.0001f
             || (HoloOn > 0.5f && HoloStr > 0.0001f)
-            || (TopCoverOn > 0.5f && TopCoverAmt > 0.0001f)
             || DistFadeOn > 0.5f
             || (WorldGridOn > 0.5f && WorldGridStr > 0.0005f)
             || (CausticsOn > 0.5f && CausticsStr > 0.0005f)
@@ -232,7 +230,13 @@ internal static class GameGpuState {
     public static uint BatchProg;
     public static uint BatchTex;
     public static uint CurProg;
+    public static uint CurVao;
     public static long[] CurTex;
+    public static uint MatTexVersion;
+    public static ulong MatTexEpoch;
+    public static uint CachedNormalTex;
+    public static uint CachedOrmTex;
+    public static uint CachedEmissiveTex;
     public static int CurBlend = -1;
     public static int CurDepthWrite = -1;
     public static int CurCull = -1;
@@ -329,6 +333,7 @@ internal static class GameGpuState {
 
     public static void InvalidateGlCache() {
         CurProg = 0u;
+        CurVao = 0u;
         if (CurTex != null) {
             // Zero is an explicit unbind; after a GUI handoff the binding is unknown.
             for (int i = 0; i < CurTex.Length; i = i + 1) { CurTex[i] = -1L; }
@@ -401,6 +406,23 @@ internal static class GameGpuState {
         EnsureInit();
         if (count < 0 || count > MaxLights) { return 0; }
         if (count > 0 && (dirs == 0 || colors == 0)) { return 0; }
+        bool same = (LightCount == count);
+        if (same && count > 0) {
+            int nf = count * 3;
+            Span<float> sd = new Span<float>(dirs, nf);
+            Span<float> sc = new Span<float>(colors, nf);
+            Span<float> dd = new Span<float>(FloatBuf + OffLightDir, nf);
+            Span<float> dc = new Span<float>(FloatBuf + OffLightColor, nf);
+            for (int i = 0; i < nf; i = i + 1) {
+                if (dd[i] != sd[i] || dc[i] != sc[i]) { same = false; break; }
+            }
+        }
+        if (same && ambient != 0) {
+            Span<float> sa = new Span<float>(ambient, 3);
+            Span<float> da = new Span<float>(FloatBuf + OffAmbient, 3);
+            if (da[0] != sa[0] || da[1] != sa[1] || da[2] != sa[2]) { same = false; }
+        }
+        if (same) { return 1; }
         if (count > 0) {
             NativeMemory.Copy(FloatBuf + OffLightDir, dirs, count * 12);
             NativeMemory.Copy(FloatBuf + OffLightColor, colors, count * 12);
@@ -459,9 +481,20 @@ internal static class GameGpuState {
         EnsureInit();
         if (count < 0 || count > MaxHighPointLights) { return 0; }
         if (count > 0 && (posRange4 == 0 || colors3 == 0)) { return 0; }
+        if (count == 0 && PointCount == 0) { return 1; }
         int uniCount = count < MaxPointLights ? count : MaxPointLights;
-        NativeMemory.Fill(FloatBuf + OffPointPos, 0, MaxPointLights * 16);
-        NativeMemory.Fill(FloatBuf + OffPointColor, 0, MaxPointLights * 12);
+        if (count > 0 && count == PointCount && count <= MaxPointLights) {
+            bool same = true;
+            Span<float> sp = new Span<float>(posRange4, uniCount * 4);
+            Span<float> dp = new Span<float>(FloatBuf + OffPointPos, uniCount * 4);
+            for (int i = 0; i < uniCount * 4; i = i + 1) { if (dp[i] != sp[i]) { same = false; break; } }
+            if (same) {
+                Span<float> sc = new Span<float>(colors3, uniCount * 3);
+                Span<float> dc = new Span<float>(FloatBuf + OffPointColor, uniCount * 3);
+                for (int i = 0; i < uniCount * 3; i = i + 1) { if (dc[i] != sc[i]) { same = false; break; } }
+            }
+            if (same) { return 1; }
+        }
         if (uniCount > 0) {
             NativeMemory.Copy(FloatBuf + OffPointPos, posRange4, uniCount * 16);
             NativeMemory.Copy(FloatBuf + OffPointColor, colors3, uniCount * 12);
@@ -490,6 +523,18 @@ internal static class GameGpuState {
         EnsureInit();
         if (count < 0 || count > MaxLights) { return 0; }
         if (count > 0 && (posRange4 == 0 || dirInner4 == 0 || colorOuter4 == 0)) { return 0; }
+        if (count == 0 && SpotCount == 0) { return 1; }
+        if (count > 0 && count == SpotCount) {
+            int n4 = count * 4;
+            bool same = true;
+            Span<float> sp = new Span<float>(posRange4, n4); Span<float> dp = new Span<float>(FloatBuf + OffSpotPos, n4);
+            Span<float> sd = new Span<float>(dirInner4, n4); Span<float> dd = new Span<float>(FloatBuf + OffSpotDir, n4);
+            Span<float> sc = new Span<float>(colorOuter4, n4); Span<float> dc = new Span<float>(FloatBuf + OffSpotColor, n4);
+            for (int i = 0; i < n4; i = i + 1) {
+                if (dp[i] != sp[i] || dd[i] != sd[i] || dc[i] != sc[i]) { same = false; break; }
+            }
+            if (same) { return 1; }
+        }
         SpotCount = count;
         if (count > 0) {
             NativeMemory.Copy(FloatBuf + OffSpotPos, posRange4, count * 16);
@@ -502,25 +547,31 @@ internal static class GameGpuState {
 
     public static void SetPbrShading3D(int enabled, float exposure, int tonemap, float envIntensity) {
         EnsureInit();
-        PbrOn = enabled != 0 ? 1 : 0;
-        PbrExposure = exposure > 0.0f ? exposure : 1.0f;
-        PbrTonemap = tonemap != 0 ? 1.0f : 0.0f;
-        PbrEnv = envIntensity >= 0.0f ? envIntensity : 1.0f;
+        int on = enabled != 0 ? 1 : 0;
+        float exp = exposure > 0.0f ? exposure : 1.0f;
+        float tm = tonemap != 0 ? 1.0f : 0.0f;
+        float env = envIntensity >= 0.0f ? envIntensity : 1.0f;
+        if (PbrOn == on && PbrExposure == exp && PbrTonemap == tm && PbrEnv == env) { return; }
+        PbrOn = on; PbrExposure = exp; PbrTonemap = tm; PbrEnv = env;
         LightVersion = LightVersion + 1u;
     }
 
     // 物理着色的天空：顶色沿用半球环境光的天空色、地面色沿用地面反弹色，这里设地平线色。
     public static void SetSkyHorizon3D(float r, float g, float b) {
         EnsureInit();
+        if (SkyHorR == r && SkyHorG == g && SkyHorB == b) { return; }
         SkyHorR = r; SkyHorG = g; SkyHorB = b;
         LightVersion = LightVersion + 1u;
     }
 
     public static void SetHemiAmbient3D(int enabled, float sr, float sg, float sb, float gr, float gg, float gb) {
         EnsureInit();
-        HemiOn = enabled != 0 ? 1 : 0;
+        int on = enabled != 0 ? 1 : 0;
         Span<float> hs = new Span<float>(FloatBuf + OffHemiSky, 3);
         Span<float> hg = new Span<float>(FloatBuf + OffHemiGround, 3);
+        if (HemiOn == on && hs[0] == sr && hs[1] == sg && hs[2] == sb
+            && hg[0] == gr && hg[1] == gg && hg[2] == gb) { return; }
+        HemiOn = on;
         hs[0] = sr; hs[1] = sg; hs[2] = sb;
         hg[0] = gr; hg[1] = gg; hg[2] = gb;
         LightVersion = LightVersion + 1u;
@@ -734,7 +785,7 @@ internal static class GameGpuState {
             && TopCoverAmt == amount && TopCoverR == cr && TopCoverG == cg && TopCoverB == cb) { return; }
         TopCoverOn = p0; TopCoverThresh = threshold; TopCoverSharp = sharpness; TopCoverAmt = amount;
         TopCoverR = cr; TopCoverG = cg; TopCoverB = cb;
-        VfxVersion = VfxVersion + 1u;
+        LightVersion = LightVersion + 1u;
     }
 
     public static void SetWindSway3D(int enabled, float amplitude, float freq, float phase, float heightScale) {
