@@ -31,7 +31,6 @@
 
 ## 批次 4 · Layer 2 高并发运行时与零拷贝 I/O 底座
 
-- [ ] B-ID239 〔前置 B-ID231〕重构 M:N 协程调度器与跨平台异步 I/O 内核（Win/macOS/Linux 同步）：①②③④⑤已完成纯 Zan 核心（真无锁 Tokio 64 位 packed-head work-stealing deque、解除 16 核封顶至 256、消除后台池 1 ms 销毁震荡；6 级分层时间轮 64 槽位图 `O(1)` 插入/取消/下一超时 + `O(1)` 公共定时器 ID 哈希表 + S18 虚拟时钟钩子；Win64 IOCP 6 态原子状态机将 `WsaRecv`/`WinCancelIoEx` 移出 SRW 锁并防异步取消 `OVERLAPPED` UAF；POSIX `epoll`/`kqueue` 改无锁两级 256-slot 分块目录零 `realloc` 并删除 20 ms `fcntl` 全扫改精确 `RtoWaitMs`）；剩余：⑥ 协程任务树升级为 1-to-N 侵入式子链表（落地 S17 结构化并发）并补齐单线程确定性驱动（S18）。
 - [ ] B-ID241 〔前置 B-ID239、B-ID240〕统一零拷贝网络 I/O 底座与协议栈重写：在底层建唯一 `SlabBufferPool` + `IoPipe`（64 KB 零拷贝环形双端流）+ `Span<byte>` 借用切片（借 `~Copyable`/`ref struct` 保证生命周期安全）；拆除 `HttpServer` 连接路径全局 `lock (this)` 与 `Connection.Send` 每发起协程；基于 `IoPipe` 重写 HTTP/1.1、AMQP（`Zan.RabbitMQ`）、Kafka（`Zan.Kafka`）及 DB 传输编解码器，达成热路径 **0 临时 `byte[]`、0 `Substring`**，通过 B-ID230 HTTP 基准门禁。
 
 ---
