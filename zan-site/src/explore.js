@@ -51,16 +51,16 @@ function initAudiences() {
 
 function initDifferences() {
   const previews = {
-    'MARKUP → NATIVE CONTROLS': ['熟悉的标记，原生的窗口', '用 HTML / CSS 子集描述界面，生成原生控件树。'],
-    'BINDING IN THE COMPILER': ['让数据与界面连起来', '用简洁赋值表达双向绑定，由编译器检查支持的形式。'],
-    'SOURCE-AWARE COMPILATION': ['源码可查，依赖按需加载', '开发者和 AI 都能查实现，编译器按引用加载源码。'],
-    'PUBLISH WHAT YOU USE': ['用到的驱动，一起交付', '发布时收集应用需要的原生驱动与依赖。'],
-    'LANGUAGE AND DEBUG SERVICES': ['在编辑器中使用语言工具', '通过 LSP 和 DAP 接入代码补全、诊断及调试。'],
-    'CONTEXT THAT CAN BE QUERIED': ['让 AI 有据可查', '通过工具查询真实签名、源码索引与编译诊断。'],
+    'MARKUP → 138 NATIVE CONTROLS': ['写 HTML/CSS，直出原生硬件加速控件', '138 个原生控件 + D3D12/Vulkan/Metal 2D/3D，彻底告别打包 Chromium。'],
+    'COMPILER-LEVEL BINDING & ADT': ['双向 Binding<T> 与泛型 ADT 进编译器', '编译期静态检查的双向数据绑定与穷尽 switch 模式匹配，少写样板代码。'],
+    'ARC WITHOUT LIFETIME TAX': ['无 GC 停顿，也无生命周期标注税', 'MIR 层 ARC 优化 + 8B 对象页，调试退出自动打印完整孤儿引用环路径。'],
+    'EXACT NAMESPACE PRUNING': ['全源码透明，按 using 精确裁剪', 'using X; 绝不级联拉入 X.Y 子命名空间，88 包按需编译零膨胀。'],
+    'SELF-HOSTED FULL-STACK TOOLCHAIN': ['纯 Zan 自举，一条命令直出多端产物', '编译器/运行时/LSP/DAP 全纯 Zan 主干，内置 APK v2 / IPA / HAP 打包。'],
+    'EVIDENCE-FIRST AI WORKFLOW': ['源码、索引与诊断直连 AI 工具链', '拒绝盲猜：通过 zan-mcp 与 --api 查真实签名、读实现源码、跑编译验证。'],
   };
   $('#difference-cards').innerHTML = differences.map((item, index) => {
     const [title, description] = previews[item.label] || [item.title, item.description];
-    return `<article class="difference-card"><p class="eyebrow">0${index + 1} / ${item.label}</p><h3>${escape(title)}</h3><p>${escape(description)}</p><details class="detail-disclosure"><summary>了解能力与使用边界</summary><p>${escape(item.description)}</p><div class="difference-detail">${escape(item.detail)}</div>${downloadLink('获取 SDK 与相关包')}</details></article>`;
+    return `<article class="difference-card"><p class="eyebrow">0${index + 1} / ${item.label}</p><h3>${escape(title)}</h3><p>${escape(description)}</p><details class="detail-disclosure"><summary>展开技术实现与边界</summary><p>${escape(item.description)}</p><div class="difference-detail">${escape(item.detail)}</div>${downloadLink('获取 SDK 与相关包')}</details></article>`;
   }).join('');
 }
 
@@ -113,13 +113,13 @@ function initSetup() {
 
 function initPlatforms() {
   const boundaries = {
-    windows: 'ARM64 待实机验收；Win7 待全 SDK 验收。',
-    linux: 'ARM64 有 QEMU 探针记录，尚非 ARM 硬件 GUI 验收。',
-    macos: '完整 GUI 待真实 Mac 验收，签名、公证与 SDK 交付链待补齐。',
-    android: '已验证 x64 模拟器；ARM 手机待实测，正式发布需正式签名。',
-    ios: '已有 UIKit GUI 实现；设备验收、安装授权与正式签名仍需核对。',
-    openharmony: 'ARM 硬件待验收；HAP 需外部宿主工程。',
-    wasi: '当前单线程，网络能力不完整；正式发布需自行整合宿主。',
+    windows: '主力平台（D3D12 2D/3D 已落地）；ARM64 待实体机验收，老旧 CPU 用 --cpu-profile baseline。',
+    linux: '静态 musl ELF 服务端已验证；GUI 需 X11/XWayland，ARM64 实体机 GUI 待验收。',
+    macos: 'Cocoa/Metal 3/WKWebView 已实现；完整实机验收与 Apple 公证交付链持续完善。',
+    android: '纯 Zan 原生 APK v2 调试签名已落地；上架需正式签名密钥并按机型实测。',
+    ios: 'UIKit GUI 与 --emit-ipa 已实现；真机验收与 App Store 正式签名需单独准备。',
+    openharmony: '纯 Zan --emit-hap 一键打包与模拟器 GUI 已落地；ARM64 真机与上架签名需复验。',
+    wasi: '单线程模型，原生网络与 SharedTable 不完整；正式发布需整合宿主。',
   };
   const tabs = $('#platform-tabs');
   const panel = $('#platform-panel');
@@ -136,12 +136,12 @@ function initPlatforms() {
 
 function initEcosystem() {
   const uses = {
-    desktop: '搭建窗口、表格、图表和内嵌网页。',
-    server: '搭建网络服务；管理后台框架仍在迁移。',
-    data: '连接数据库，整理表格、文本与图像。',
-    game: '组织二维场景、玩法与素材。',
-    system: '处理文件、桌面集成、诊断与更新。',
-    integration: '对接业务平台，嵌入脚本与开发工具。',
+    desktop: '138 原生控件、HTML/CSS 界面、GPU 3D/CAD 与免 FFmpeg 音视频。',
+    server: '全栈协议、原生 Web、DAG 工作流与多人实时协同服务端。',
+    data: '多数据库/ORM/ZanDb、BM25 与零 GUI 无头 Excel/Word/PPT/多维表。',
+    game: '固定步长无头仿真核与 7 大可复用玩法组件包。',
+    system: '桌面集成、国密加密、目录监视、结构化日志与原子更新。',
+    integration: '大模型 RAG/Agent、8 大商业与安防 SDK、Lua 与测试基准工具。',
   };
   $('#ecosystem-map').innerHTML = ecosystemGroups.map((item) => `<article class="ecosystem-domain">${icon(item.icon)}<h3>${item.title}</h3><p>${uses[item.id] || item.description}</p><span class="domain-package-count">${item.packages.length} 个扩展包</span><button type="button" class="text-link domain-explore" data-explore-category="${item.id}" aria-controls="packages-grid" aria-label="探索${escape(item.title)}的 ${item.packages.length} 个包">探索 ${item.packages.length} 个包 ${icon('arrow')}</button><details class="detail-disclosure"><summary>查看${item.title}包与应用思路</summary><p>${item.description}</p><div class="domain-example"><strong>应用思路：</strong>${item.example}<small>项目方向示意，不代表已有成品或生产验证。</small></div><div class="domain-packages">${item.packages.map((name) => `<span>${name}</span>`).join('')}</div></details></article>`).join('');
   $('#stdlib-foundation').innerHTML = `<h3>System：所有应用的公共基础</h3><p>核心标准库随 SDK 提供，扩展能力按包引入。</p><details class="detail-disclosure"><summary>查看 ${standardLibrary.length} 项标准库基础能力</summary><p>包名与命名空间不同，部分扩展包也使用 System.* 命名空间。</p><div class="stdlib-list">${standardLibrary.map((item) => `<div><h4>${item.title}</h4><p>${item.description}</p></div>`).join('')}</div></details>`;

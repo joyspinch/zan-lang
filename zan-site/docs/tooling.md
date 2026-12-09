@@ -1,154 +1,95 @@
-# 工具链：编译、查询、调试与发布
+# 工具链：纯 Zan 自举编译、诊断、移动打包与发布
 
-核实日期：2026-11-11。本文描述当前维护仓库的工具行为，并使用 Windows SDK 路径举例；独立发行包可能有版本差异。先用 `zanc --version` 和 `zanc --help` 核对本机，不要把旧教程的默认值直接套到新工具上。
+核实日期：**2026-12-09**。Zan 工具链主干（`zanc`、`zan-lsp`、`zan-dap`、`zan-pm`、`zan-mcp`）已全面切换至纯 Zan 自举实现。本文以 Windows SDK 布局为例，独立发行包请先运行 `zanc --version` 与 `zanc --help` 核对本机版本。
 
-第一次运行程序请从[快速开始](quickstart.md)进入。本页解释如何给编译器正确输入、获取诊断，以及把编辑器工具接入实际开发循环。
+第一次运行程序请从[快速开始](quickstart.md)进入。
 
-## 工具各自负责什么
+## 一体化工具家族
 
 | 工具 | 职责 | SDK 常见位置 |
 | --- | --- | --- |
-| zanc | 解析、检查、原生代码生成与链接，也能查询 API 索引 | `toolchain/zanc.exe` |
-| zan-lsp | 向编辑器提供补全、定义、诊断等 LSP 能力 | `toolchain/zan-lsp.exe` |
-| zan-dap | 向编辑器提供断点、步进、变量等 DAP 能力 | `toolchain/zan-dap.exe` |
-| zan-mcp | 向 AI 客户端提供项目、API、文件和编译工具 | `tools/zan-mcp.exe` |
+| `zanc` | 解析、类型/ARC/零分配检查、MIR 优化、LLVM 原生代码生成、链接、离线 API 查询与移动打包（APK/IPA/HAP） | `toolchain/zanc.exe` |
+| `zan-lsp` | 增量同步、补全、悬停、签名、定义/引用、改名、格式化、内联提示与语义标记 | `toolchain/zan-lsp.exe` |
+| `zan-dap` | 原生调试协议适配器（断点、条件/日志断点、步进、调用栈、变量与求值） | `toolchain/zan-dap.exe` |
+| `zan-mcp` | 面向 AI 编程工具的本地 MCP 服务端（项目定位、API/源码查询、编译与 GUI 快照） | `tools/zan-mcp.exe` |
 
-SDK 工具位置与维护仓库的 `build/` 输出位置不同。不要把教程中的 `build/zanc` 原样当作安装后的路径。普通应用开发直接使用完整 SDK；编译语言工具本身是另一套维护工作。
+## 一条命令完成编译、裁剪与链接
 
-## 编译输入是文件集合
-
-`zanc` 一次完成源码编译和所需链接。位置参数可以是 `.zan` 文件，也可以是当前版本支持的源码目录。
-
-单文件命令，假设当前目录是应用项目、`build/` 已存在：
+`zanc` 将源码编译、按 `using` 精确拉入标准库/包、以及活跃原生驱动链接收拢到同一条命令里，支持传入单个 `.zan` 文件、多文件列表、源码目录或 `@响应文件`：
 
 ```powershell
-& "D:\Zan\toolchain\zanc.exe" .\src\main.zan --auto-stdlib -o .\build\app.exe
-if ($LASTEXITCODE -eq 0) { & .\build\app.exe }
+# 单文件
+& "D:\Zan\toolchain\zanc.exe" .\src\main.zan -o .\build\app.exe
+
+# 多文件项目：直接把目录交给编译器（递归按路径排序展开 *.zan，自动跳过 build/dist/node_modules 等）
+& "D:\Zan\toolchain\zanc.exe" .\src -o .\build\app.exe
+
+# 响应文件（大规模工程推荐）
+& "D:\Zan\toolchain\zanc.exe" '@build/sources.rsp' -o .\build\app.exe
 ```
 
-多文件应用显式枚举全部需要参与构建的源文件：
+`--auto-stdlib` 默认开启，负责发现标准库和扩展包命名空间；它**不会**替单入口文件自动拉取同目录的兄弟业务文件，因此多文件工程请传入目录（如 `.\src`）或完整源文件列表。Windows 上带窗口的 GUI 程序会自动推断 `windows` 子系统，不弹出多余黑框终端。
 
-```powershell
-$zanSources = @(Get-ChildItem .\src -Recurse -File -Filter *.zan |
-    Sort-Object FullName | Select-Object -ExpandProperty FullName)
-if ($zanSources.Count -eq 0) { throw "未找到项目源码" }
-& "D:\Zan\toolchain\zanc.exe" @zanSources --auto-stdlib -o .\build\app.exe
-```
+## 两套开箱即用的构建档位
 
-当前目录输入的等价简写为：
+`zanc` 的参数面围绕**调试档**与**发布档**收敛（细粒度覆写选项收归 `zanc --help-internal`）：
 
-```powershell
-& "D:\Zan\toolchain\zanc.exe" .\src --auto-stdlib -o .\build\app.exe
-```
+| 模式 | 优化与产物 | 内存与运行时诊断 |
+| --- | --- | --- |
+| 日常默认 | `-O2` | 运行时守卫开启 |
+| 调试档（`-g` / `--debug`） | 强制 `-O0` + DWARF 调试信息 | 默认开启 `--check-leaks`（含孤儿环路径报表）与 `--arc-guard` 悬垂检疫 |
+| 严格守卫（`--strict-runtime`） | 独立开关，可与任意档组合 | 任何运行时守卫违规立即以退出码 `70` 终止 |
+| 发布档（`--publish`） | `-Os` 分级 `minsize` + `unnamed_addr`/ICF + 闭世界裁剪 + strip（追求极限吞吐可显式加 `-O2`/`-O3`） | 保留轻量 over-release 防护网与运行时守卫，并按需装运活跃原生驱动 |
 
-目录输入会递归展开 `.zan`，按路径排序，并跳过隐藏目录以及 `build`、`publish`、`bin`、`obj`、`node_modules`、`_scratch`、`dist`、`vendor`、`.zan-packages` 等目录。精确输入集合应由项目构建脚本明确表达。
+不建议同时组合 `-g --publish`（`-g` 强制关闭优化，而 `--publish` 会剥离符号）。
 
-单独传入口文件不会自动加入其旁边的应用源码。`--auto-stdlib` 当前默认开启，负责发现标准库和包命名空间；它不承担项目兄弟文件收集。
-
-源文件很多时可以使用 `@响应文件`。响应文件支持一行一个或空白分隔的参数，带空格路径加引号，`#` 开头表示注释；不要把 shell 的转义规则直接当成响应文件规则。
-
-```powershell
-& "D:\Zan\toolchain\zanc.exe" '@build/sources.rsp' --auto-stdlib -o .\build\app.exe
-```
-
-这里的 `sources.rsp` 应由项目构建流程生成，内容是实际源文件路径。不要把别的项目入口一起收进去。
-
-## 经常需要查的 CLI 选项
+## 常用 CLI 选项速查
 
 | 选项 | 作用与边界 |
 | --- | --- |
-| `--api <symbol>` | 查询离线符号索引，无需编译 |
-| `--stdlib-path <dir>` | 指定标准库根目录；常规 SDK 会自动定位 |
-| `--no-stdlib` | 关闭自动标准库和包发现 |
-| `--no-packages` | 仅关闭包发现 |
-| `-o <file>` | 指定输出；库后缀可决定共享库或静态库类型 |
-| `--emit-lib` | 选择库输出，具体链接要求见互操作文档 |
-| `--target <name>` | 指定目标；有效名字以 `--list-targets` 为准 |
-| `--embed <path[=alias]>` | 将文件或目录嵌入产物供运行时读取 |
-| `-L<dir>` / `--libpath <dir>` | 追加原生库搜索目录 |
-| `--link-input <file>` | 追加对象、资源或库文件 |
-| `--time` | 输出各编译阶段耗时 |
+| `--api <symbol>` | 查询离线符号索引（签名与源码位置），无需编译 |
+| `--target <name>` / `--list-targets` | 指定或列出当前编译器支持的交叉目标 |
+| `--emit-apk <file>` | Android 一键编译打包；纯 Zan 主干内置 ECDSA P-256 APK v2 调试签名（无需强制装 JDK），正式签名可配 `ZAN_ANDROID_KEYSTORE` |
+| `--emit-ipa <file>` | iOS ARM64 IPA 封装（配合 `--ipa-bundle-id` / `--ipa-name`） |
+| `--emit-hap <file>` | 鸿蒙 OpenHarmony 纯 Zan 一键 HAP 打包（`libentry.so` NAPI 自注册 + HAP 壳，`ld.lld` 原生链接） |
+| `--emit-lib` | 生成共享库（`.dll`/`.so`/`.dylib`）或静态库 |
+| `--embed <path[=alias]>` | 将 HTML、皮肤、配置等文件/目录加密压缩嵌入产物，运行时零临时文件内存读取 |
+| `--cpu-profile baseline\|avx2` | 显式控制 x86-64 指令集基线（默认桌面 AVX2，兼容老旧 CPU 可选 `baseline`） |
+| `--link-mode shared\|static` | 控制原生驱动采用共享装运还是静态归档并入 |
+| `--emit-ir` / `--dump-ast` / `--time` | 导出自述目标特性的 LLVM IR、语法树或各阶段编译耗时 |
+| `--deny-warnings` | 将编译警告升级为错误 |
 
-包的安装、可发现位置与命名空间导入见[标准库与扩展库](libraries.md)。内部包市场 CLI 选项仍标为未稳定，不应把它们当成所有发行版本通用的安装协议。
+## 内存泄漏、孤儿环与服务端性能诊断
 
-## 普通构建、诊断构建和发布构建
+1. **孤儿引用环完整路径报表**：使用 `-g` 或 `--check-leaks` 运行程序，退出时会对残留 ARC 对象做试探删除，精确指出无法回收的孤儿环路，例如：
+   `cycle: Node@a.zan:5:35 .Next -> List<Node>@a.zan:3:57 [0] -> Node@a.zan:5:35`（支持 `.字段`、`[下标]`、Dict `(key)/(value)` 与 `closure@… .this` 捕获盒）。
+2. **ARC 逐事件追踪**：在 `--check-leaks` 产物上设置 `ZAN_ARC_TRACE=1`，可按时间序打印每笔 `alloc/retain/release` 事件。
+3. **Web 请求阶段级剖析（`RequestProfiler`）**：`Zan.Web` 服务可通过 `ZAN_REQUEST_PROFILE_CAPACITY` 或 `app.UseRequestProfiler(...)` 开启零侵入请求历史环，按阶段追踪接收、路由、业务动作、SQL、发送，以及可选的线程 CPU 周期、分配字节与挂起 `await` 耗时，并配套 `scripts/analyze_request_profile.ps1` 做离线归因分析。
+4. **Windows 进程级采样**：仓库提供 `scripts/profile_process.ps1`，支持对运行中服务做进程计数与 ETW CPU 栈采集。
 
-| 模式 | 优化与符号 | 诊断行为 |
-| --- | --- | --- |
-| 普通构建 | 默认 `-O2` | 默认运行时守卫开启 |
-| `-g`，未加 `--publish` | 强制 `-O0`，生成调试信息 | 默认开 `--check-leaks` 与 `--arc-guard` |
-| `--publish` | 默认 `-Os`，链接时剥离符号 | 泄漏报告与 ARC 检疫默认关；运行时守卫仍默认开 |
-
-显式 `-O` 可以覆盖发布默认优化档，但 `-g` 仍强制 `-O0`。不建议组合 `-g --publish`，发布链路仍会剥离符号。
-
-`--strict-runtime` 是独立开关：守卫失败直接退出，退出码为 70。`-g` 与 `--publish` 均不会自动开启它。默认软守卫可能报告错误后继续执行，所以退出码为零不能替代对运行时错误输出的检查。
-
-`--check-leaks` 在程序退出时报告尚未释放的 ARC 对象。`--arc-guard` 会隔离已释放的块，内存占用可能随分配增长，适合诊断运行。发布默认的 over-release 检查与完整 ARC 检疫并非同一种模式。
-
-诊断结果需要结合所有权和实际行为解释，详见[内存与资源](memory.md)。不应把“没有泄漏报告”扩大成所有外部句柄都正确关闭的结论。
-
-## 查询 API 与编译错误
+## 离线查询 API 与排查编译错误
 
 ```powershell
 & "D:\Zan\toolchain\zanc.exe" --api File.ReadAllText
 & "D:\Zan\toolchain\zanc.exe" --api WriteLine
 ```
 
-`--api` 检索知识库记录并输出名字、签名和源码位置。当前实现依次检查编译器目录附近的 `knowledge/symbols.json`，再检查工作目录的 `.zanmap/symbols.json` 与 `knowledge/symbols.json`。
+编译诊断附带文件、行、列及标准编号（如 `[E1234]` / `[W1234]`），可直接对照 `docs/DIAGNOSTIC_CODES.md` 排查：
 
-“索引不存在”与“查不到匹配项”是不同情况。前者需要修复 SDK 知识库安装；后者还可能由查询词、索引范围或版本差异引起。编译器内建的字符串、集合和控制台能力不一定有对应 `.zan` 文件，核对时不能只 grep `stdlib/`。
+1. 总是从首条错误修起，后续报错常为连锁反应。
+2. 找不到工程内自建类时，先检查是否把完整 `src/` 目录或全部 `.zan` 传入编译器。
+3. 找不到扩展包类型时，核对实际源码 `namespace` 声明（`using X;` 不会级联拉入 `X.Y`）。
+4. 每次修改后重新编译并实际运行，不要把旧产物残留输出当新结果。
 
-遇到编译失败，保存完整命令、工作目录、退出码和首条诊断。诊断通常有文件、行、列以及 `[E1234]` 或 `[W1234]` 编号；用编号查本版本的 `docs/DIAGNOSTIC_CODES.md`，再按具体消息查源码或最小示例。
+## LSP、DAP 与 MCP 编辑器生态
 
-1. 先修首条错误，再判断后续错误是否只是连锁结果。
-2. 缺类先核对源文件集合、命名空间和包可见性。
-3. 调用不匹配时核对真实返回类型、参数、可空性与异步声明。
-4. 涉及链接时查看原生库、目标架构和工具链输出。
-5. 重新编译后运行新产物，验证输出或交互，而不只看编译摘要。
-
-`--deny-warnings` 可以把编译警告升级为错误；`--warn-level none|default|error` 控制警告级别。不要通过关闭警告、运行时守卫或泄漏检查来证明问题已修复。
-
-## LSP：编辑器中的语言能力
-
-`zan-lsp` 使用带 `Content-Length` 消息头的 stdio LSP 协议。当前源码声明增量文档同步，并提供补全、悬停、签名帮助、定义、引用、改名、文档与工作区符号、折叠、格式化、导入整理、内联提示和语义标记。
-
-补全当前不声明 `completionItem/resolve` 支持。具体功能仍受编辑器客户端、工程索引和工具版本影响；“协议中声明支持”不等于每种语言形态都有完全相同的语义精度。改名前查看影响范围，改名后审查变更并编译。
-
-早期 `docs/TOOLING.md` 中关于全文同步、缺少语义标记或内联提示的叙述已经落后；本文这些能力以当前 `src/lsp/lsp_main.c` 为准。
-
-## DAP：调试原生程序
-
-`zan-dap` 使用带 `Content-Length` 消息头的 stdio DAP 协议，提供启动或附加、条件断点、命中次数、日志断点、步进、线程、调用栈、作用域、变量与表达式求值等接口。
-
-实际进程调试由 gdb 驱动，查找顺序是随包 `toolchain/debugger/bin/gdb.exe`、`ZAN_GDB` 环境变量、系统 gdb。编辑器还需要相应 DAP 客户端配置；仅放一个启动配置文件不等于已经安装调试适配器集成。
-
-先编译含调试信息的程序，再让调试器启动该输出路径。查看正确二进制、正确源码和正确工作目录，是排除“断点不命中”的第一步。
-
-## MCP：向 AI 暴露工具
-
-MCP 接入方法见[AI 协作开发](ai.md)。先调用 `zan_start_here` 查看工作区、工具目录与 `available`；工具可能缺少索引、编译器或执行权限，即使已列在目录中也应检查实际返回。
-
-`zan_compile` 适合完整的小型探针。当前 `zan_build_project` 默认寻找 `src/App.zan` 或 `src/main.zan`，但实现只把所选入口文件传给编译器；多文件项目应使用实际构建脚本，或通过可用的 `run_command` 执行明确枚举源码的命令。
-
-结构化返回的 `ok`、`exitCode`、`diagnostics` 与 `raw` 都要读。诊断解析可能没有覆盖链接器或环境错误，不能把空诊断数组当作成功。
-
-## 发布前验证目标与依赖
-
-`--list-targets` 列出的目标表示编译器认识这些目标；完整交付还取决于对应运行时、sysroot、原生驱动、打包工具与设备验证。详见[平台与发布](platforms.md)和[原生互操作](interop.md)。
-
-`--publish` 默认使用 `--link-mode shared` 装运原生驱动；只有存在相应静态库时，`--link-mode static` 才能把该驱动并入产物。资源可以通过 `--embed` 嵌入，但配置更新策略应考虑内嵌资源优先于同名磁盘文件的规则。
-
-x86-64 的 CPU 要求应主动核对。当前桌面默认使用 AVX2 等扩展；需兼容较老 CPU 时核对 `--cpu-profile baseline` 的支持范围，并对依赖的硬件 intrinsic 和外部库分别验证。
-
-Windows/Linux/macOS 的 x64/arm64 目标默认使用多 worker 协程调度器。当前 worker 配置依次取 `AsyncRuntime.SetWorkers`、`ZAN_CO_WORKERS`，默认取逻辑核数与 4 中的较小值；并发语义和共享数据约束见[异步与并发](async.md)。
+- **`zan-lsp`**：基于 stdio LSP 协议，支持增量同步、补全、悬停、签名帮助、跳转定义/引用、重命名、折叠、格式化、导入整理、内联提示与语义标记。
+- **`zan-dap`**：基于 stdio DAP 协议，由随包或系统 `gdb`（支持 `ZAN_GDB` 覆盖）驱动原生断点、条件/日志断点、步进、调用栈与表达式求值。
+- **`zan-mcp`**：为 ZCode、Cursor、Claude Code、VS Code 等 AI 编辑器提供项目定位、真实 API 查询、源码窗口读取、编译诊断与 GUI 快照工具，详见[AI 协作开发](ai.md)。
 
 ## 核实来源
 
-以下为维护仓库本地路径，不是二进制发行仓库的公开源码链接。
-
-- `docs/ZANC_CLI.md`、`src/compiler/main_options_parse.c`、`src/compiler/driver/main_options.c`：CLI 选项与模式。
-- `src/compiler/driver/main_driver.c`：`--api` 索引检索。
-- `docs/DIAGNOSTIC_CODES.md`：错误与警告编号。
-- `docs/TOOLING.md`、`src/lsp/lsp_main.c`：LSP、DAP 与调试器约定；LSP 能力以源码为准。
-- `tools/mcp_server/McpServer.zan`：工具注册、项目编译输入与结构化诊断。
-- `stdlib/System/Threading/AsyncRuntime.zan`、`src/runtime/io/rt_io_co_pool.c`：worker 配置。
+- `docs/ZANC_CLI.md`、`src/compiler/Driver/CompileOptions.zan`、`src/compiler/Driver/CompilerPipeline.zan`：纯 Zan 编译器 CLI、双档策略、移动打包与 `RequestProfiler`。
+- `src/compiler/Packaging/`（`ApkBuilder.zan`、`ApkSigner.zan`、`IpaBuilder.zan`、`HapBuilder.zan`）：纯 Zan APK v2 / IPA / HAP 打包实现。
+- `docs/DIAGNOSTIC_CODES.md`、`src/lsp/`、`src/dap/`、`tools/mcp_server/McpServer.zan`：诊断编号、LSP/DAP 与 MCP 工具。
+- `src/runtime/`、`stdlib/System/Threading/AsyncRuntime.zan`：协程 worker 配置与运行时守卫。

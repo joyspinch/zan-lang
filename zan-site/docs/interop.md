@@ -1,6 +1,6 @@
 # 原生互操作、ABI 与平台边界
 
-当前实现说明，按仓库源码与测试核实于 **2026-11-11**。已安装 SDK 可能与此仓库状态不同。本文介绍调用原生库与处理原生内存时的约束；具体目标环境见[平台支持](platforms.md)。
+当前实现说明，按仓库源码与测试核实于 **2026-12-09**。已安装 SDK 可能与此仓库状态不同。本文介绍调用原生库与处理原生内存时的约束；具体目标环境见[平台支持](platforms.md)。
 
 原生函数声明需要同时匹配符号名、参数宽度、返回值、调用约定、结构体布局和所有权。一个声明能够通过语法检查，不代表它一定匹配外部库的 ABI。
 
@@ -173,10 +173,10 @@ Windows x64 与 SysV 的间接参数规则也不同。编译器已有专门降�
 
 - `docs/SPEC.md`：§6.5、§7，地址、外部声明与 Marshal 语言表面。
 - `docs/ABI.md`：§1.1 的分层说明、§3.2、§6；目标设计中的对象头不能当成当前布局。
-- `src/compiler/irgen/irgen_type_map.c`：数值、`nint`、枚举与十进制的实际映射。
+- `src/compiler/Codegen/LlvmTypeMapper.zan`、`src/compiler/Codegen/MirCodegen.CAbi.zan`：数值、`nint`、枚举、十进制及 SysV/AAPCS64/Win64 C ABI 结构体传参映射。
 - `stdlib/System/Interop/NativeMemory.zan`、`Interop.zan`：原生内存与动态库接口。
 - `tests/conformance/ffi_widths.zan`、`ffi_nint_handle.zan`：地址与整数宽度。
 - `tests/conformance/explicit_layout.zan`、`marshal_struct_roundtrip.zan`：显式布局与按值往返。
 - `tests/conformance/lock_goto_unsafe_fixed.zan`、`dllimport_variadic.zan`：`unsafe`、`fixed` 和变参声明。
-- `src/common/zan_abi.h`、`docs/ABI.md` §3.6：委托记录与原生回调表示。
+- `src/common/`（冻结 C 归档：`src/common_c/zan_abi.h`）、`docs/ABI.md` §3.6：委托记录与原生回调表示。
 - `docs/STDLIB.md` §4.4：目标条件编译符号。

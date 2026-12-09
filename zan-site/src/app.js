@@ -51,11 +51,11 @@ const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${nam
 const escapeHtml = (value) => value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[char]));
 
 function highlightCode(source) {
-  const keywords = new Set(['using', 'class', 'struct', 'public', 'static', 'void', 'return', 'extern', 'new', 'weak', 'async', 'await']);
-  const types = new Set(['int', 'string', 'bool', 'float', 'double', 'long']);
-  const functions = new Set(['Console', 'WriteLine', 'Point', 'LengthSquared', 'DllImport', 'GetTickCount64', 'NativeClock', 'Program', 'Main']);
-  return source.split(/(\/\/[^\n]*|"(?:\\.|[^"\\])*"|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b)/g).map((token) => {
-    const kind = token.startsWith('//') ? 'comment' : token.startsWith('"') ? 'string' : /^\d/.test(token) ? 'number' : keywords.has(token) ? 'keyword' : types.has(token) ? 'type' : functions.has(token) ? 'function' : null;
+  const keywords = new Set(['using', 'namespace', 'class', 'struct', 'enum', 'record', 'interface', 'public', 'private', 'protected', 'internal', 'static', 'void', 'return', 'extern', 'new', 'weak', 'async', 'await', 'var', 'let', 'const', 'switch', 'when', 'case', 'break', 'if', 'else', 'for', 'foreach', 'in', 'try', 'catch', 'finally', 'throw', 'with', 'ref', 'out', 'readonly', 'override', 'virtual', 'null', 'true', 'false']);
+  const types = new Set(['int', 'string', 'bool', 'float', 'double', 'long', 'byte', 'sbyte', 'short', 'ushort', 'uint', 'ulong', 'char', 'decimal', 'nint', 'object', 'Binding', 'Task', 'Span', 'ReadOnlySpan', 'Control', 'HtmlHandlers', 'Shape', 'Result', 'Option', 'Point', 'Word', 'User', 'Input']);
+  const functions = new Set(['Console', 'WriteLine', 'Area', 'DllImport', 'StructLayout', 'FieldOffset', 'LayoutKind', 'GetTickCount64', 'NativeClock', 'NativeMemory', 'Alloc', 'Free', 'Html', 'Load', 'Add', 'Set', 'Get', 'Run', 'Yield', 'CubeAsync', 'SaveConfig', 'Program', 'Main']);
+  return source.split(/(\/\/[^\n]*|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|\b0x[0-9A-Fa-f]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b)/g).map((token) => {
+    const kind = token.startsWith('//') ? 'comment' : (token.startsWith('"') ? 'string' : /^0x|^\d/.test(token) ? 'number' : keywords.has(token) ? 'keyword' : types.has(token) ? 'type' : functions.has(token) ? 'function' : null);
     return kind ? `<span class="token-${kind}">${escapeHtml(token)}</span>` : escapeHtml(token);
   }).join('');
 }
@@ -80,7 +80,9 @@ function writeCode(example, animate = false) {
 }
 
 function initExamples() {
-  writeCode(examples.hello);
+  const firstTab = $('.code-tabs [data-example]');
+  const initialKey = firstTab?.dataset.example || Object.keys(examples)[0];
+  writeCode(examples[initialKey]);
   $$('.code-tabs [data-example]').forEach((tab) => {
     tab.addEventListener('click', () => {
       const changed = tab.getAttribute('aria-selected') !== 'true';
@@ -131,7 +133,7 @@ function initAi() {
 }
 
 const packageState = { filter: 'all', query: '', expanded: false };
-const featuredPackageNames = ['Zan.Gui', 'Zan.Net', 'Zan.DataFrame', 'Zan.Game', 'Zan.Security', 'Zan.Sdk.Wechat'];
+const featuredPackageNames = ['Zan.Gui', 'Zan.Render3D', 'Zan.Xlsx', 'Zan.Net', 'Zan.Data', 'Zan.Ai'];
 
 function renderPackages(filter = packageState.filter, query = packageState.query) {
   packageState.filter = filter;

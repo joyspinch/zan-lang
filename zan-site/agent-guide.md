@@ -2,7 +2,7 @@
 
 Zan is an independent language with C#-style syntax, LLVM AOT compilation, and ARC. It is not a .NET runtime and does not directly consume NuGet assemblies. This document describes a local SDK workflow; the showcase website does not compile code or connect to a user's MCP server.
 
-Reviewed against repository sources: **2026-11-11**. Installed SDKs may lag behind the repository. This page is also included in the generated full-text bundle.
+Reviewed against repository sources: **2026-12-09**. Installed SDKs may lag behind the repository. This page is also included in the generated full-text bundle.
 
 ## Read the language before generating code
 
@@ -18,16 +18,18 @@ These files provide retrievable context; publishing them does not automatically 
 
 | Topic | Zan behavior to account for |
 | --- | --- |
-| Runtime | Native AOT plus a Zan runtime, not CLR or JVM. Native libraries and system dependencies still vary by application. |
-| Memory | ARC releases objects when strong references reach zero. Strong cycles require ownership design or weak references. User destructors are rejected; resources use explicit Close/Dispose or supported using scopes. |
-| Strings | Immutable UTF-8; Length and indexing operate on bytes, not C# UTF-16 character positions. Use encoding APIs for code points. |
+| Runtime | Self-hosted pure-Zan compiler + LLVM AOT + minimal runtime, not CLR or JVM. Native libraries and system dependencies still vary by application. |
+| Memory | ARC releases objects when strong references reach zero; MIR optimization eliminates redundant retain/release, and `--check-leaks` prints full orphan cycle paths (fields, indices, closures). Strong cycles still require ownership design or `weak` references. User destructors are rejected; resources use explicit Close/Dispose or supported `using` scopes. |
+| Strings | Immutable UTF-8 (12-byte header); Length and indexing operate on bytes, not C# UTF-16 character positions. Use encoding APIs for code points. |
 | Collections | Assignment aliases the same array/list/dictionary storage. It does not provide copy-on-write isolation. |
-| Types | Classes and structs differ in identity and copy semantics. Do not infer all boxing, generic constraints or nullable behavior from C#. Read the current type reference. |
+| Types | Classes, structs, records, generics, **generic tagged-union ADTs** (`Option<T>` / `Result<T, E>`) with exhaustive `switch` patterns, and compiler-level `Binding<T>` sugar. Do not infer all boxing, generic constraints or nullable behavior from C#. Read the current type reference. |
+| Namespaces | Exact namespace pruning: `using X;` loads only files declaring `namespace X;` and never cascades into `X.Y` sub-namespaces. |
 | Async | Direct async calls and Task.Run/Task.Spawn have distinct result and scheduling contracts. Await is also supported in certain synchronous contexts; genuinely suspending I/O primitives have stricter requirements. |
 | I/O | An Async suffix is not evidence of nonblocking kernel I/O. Some file helpers yield and then invoke synchronous disk operations. |
-| Libraries | Compiler builtins, core standard library and extension packages are separate layers. A System.* namespace can come from a package. Do not invent a NuGet dependency or infer a namespace from a directory. |
-| GUI | HTML/CSS is a supported GUI markup subset projected into Zan controls. It is not a complete browser DOM/CSS engine. |
-| License | The root toolchain uses ZCSL with a runtime/output exception. Package metadata declares individual licenses; do not describe the whole language as MIT. |
+| Libraries | Compiler builtins, core standard library and 88 extension packages (GUI, 3D, headless Office/Collab, Net/Web, Data/ZanDb, AI, Games, commercial SDKs) are separate layers. A System.* namespace can come from a package. Do not invent a NuGet dependency or infer a namespace from a directory. |
+| GUI | `Zan.Gui` + `Zan.Gui.Markup` project declarative HTML/CSS (`@layer`, `light-dark()`, `env()`, `<include>`, `Nav`) into 138 native controls accelerated by D3D12/OpenGL/Vulkan/Metal — not a full browser DOM/JS engine. Use `Zan.Gui.WebView` / `Cef` / `Firefox` when full web browsing is needed. |
+| Mobile | Pure-Zan packaging supports `--emit-apk` (native ECDSA P-256 v2 debug signing), `--emit-ipa`, and `--emit-hap` (OpenHarmony). |
+| License | The root toolchain uses ZCSL with a runtime/output exception (developer outputs are completely free for commercial distribution). Package metadata declares individual licenses; do not describe the whole language as MIT. |
 
 ## Get the SDK and packages
 

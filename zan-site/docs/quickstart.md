@@ -1,6 +1,6 @@
 # 快速开始：安装 SDK，运行第一个 Zan 程序
 
-核实日期：2026-11-11。本文面向当前官方 Windows SDK 的目录布局与当前源码中的 CLI 行为；下载到的 SDK 可能早于本文，请先记录 `zanc --version`，再以该版本的帮助和随包文档核对功能。
+核实日期：**2026-12-09**。本文面向当前官方 Windows SDK 的目录布局与纯 Zan 主干工具链 CLI 行为；下载到的 SDK 可能早于本文，请先记录 `zanc --version`，再以该版本的帮助和随包文档核对功能。
 
 Zan 是使用 C# 风格语法、经 LLVM 提前编译为原生程序的独立语言，使用 ARC 管理对象生命周期。已有 C# 经验有助于阅读代码，但运行库、包、构建方式需要按 Zan 的实现学习。语言定位见[总览](overview.md)。
 
@@ -160,6 +160,6 @@ if ($LASTEXITCODE -eq 0) { & .\build\hello-debug.exe }
 以下为本次核对的维护仓库本地路径；SDK 中对应文件的布局可能不同。
 
 - `zan-site/agent-guide.md`、`zan-site/src/onboarding.js`：发行入口、目录布局和接入约定。
-- `docs/ZANC_CLI.md`、`src/compiler/main_options_parse.c`：输入集合、目录输入、构建与发布选项。
-- `templates/console/console/src/main.zan`、`src/compiler/builtin_api.c`：程序入口与控制台调用。
+- `docs/ZANC_CLI.md`、`src/compiler/Driver/CompileOptions.zan`：输入集合、目录输入、调试/发布双档与移动打包选项。
+- `templates/console/console/src/main.zan`、`src/compiler/Sema/TypeChecker.Builtins.zan`：程序入口与控制台内建调用。
 - `docs/STDLIB.md`、`packages/Zan.Net/src/System/Net/Http/Client/HttpClient.zan`：标准库、包与命名空间边界。

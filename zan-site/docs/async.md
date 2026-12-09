@@ -1,6 +1,6 @@
 # 异步、任务与并发
 
-当前实现说明，按仓库源码与测试核实于 **2026-11-11**。已安装 SDK 可能与此仓库状态不同。本文区分语言的异步调用、任务句柄、库级取消和线程同步；这些概念不能仅按 C# 中的同名类型推断。
+当前实现说明，按仓库源码与测试核实于 **2026-12-09**。已安装 SDK 可能与此仓库状态不同。本文区分语言的异步调用、任务句柄、库级取消和线程同步；这些概念不能仅按 C# 中的同名类型推断。
 
 ## async 与 await 的含义
 
@@ -171,9 +171,9 @@ ARC 保护对象持有关系，不为任意字段、集合和复合操作提供�
 
 - `tests/conformance/async_await.zan`：完整“直接等待结果”程序的依据。
 - `tests/conformance/async_task_result.zan`、`cs_b15_task.zan`、`task_run_action_handle.zan`：声明结果类型与两类任务形状。
-- `src/compiler/builtin_api.c`、`src/compiler/checker/checker_expr_adv.c`：任务内建与 `await` 类型检查。
+- `src/compiler/Sema/TypeChecker.Builtins.zan`、`src/compiler/Mir/AsyncLowerPass.zan`、`src/compiler/Codegen/AsyncCodegen.zan`：纯 Zan 编译器任务内建、状态机降级与 `await` 类型检查。
 - `docs/ASYNC_CPS_DESIGN.md`：Result slot、Exception propagation、Cancellation、Runtime and scheduler、Where await may appear。
-- `src/runtime/io/rt_io_co_pool.c`：`co_worker_count` 的优先级、默认上限与范围。
+- `src/runtime/`（冻结 C 参考：`src/runtime_c/io/rt_io_co_pool.c`）：`co_worker_count` 的优先级、默认上限与范围。
 - `docs/ZANC_CLI.md`：§4 运行期环境变量。
 - `stdlib/System/TaskJoin.zan`、`stdlib/System/Threading/Channel.zan`：汇合与通道接口。
 - `stdlib/System/Threading/CancellationToken.zan`、`CancellationTokenSource.zan`、`TaskCompletionSource.zan`：库级取消、结果和异常交接。

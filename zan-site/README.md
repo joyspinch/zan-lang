@@ -27,9 +27,21 @@ npm --prefix zan-site run build
 
 `check` 检查 JavaScript 语法，构建站点，再执行 `tests/site/docs.test.mjs`。检查覆盖：静态页面正文、Markdown 与全文一致性、内部链接与锚点（含动态包卡片及首页搜索栏目）、当前包清单与真实命名空间、文本转义，以及 GET/HEAD/404 和内容类型。文档里的完整 Zan 程序仍需要使用当前编译器验证；静态站点检查不替代语言运行测试。
 
-输出位于仓库 `build/zan-site/`。将该目录内容按现有发布流程上传静态托管即可；不需要 API 服务器或 SPA 路由回退。页面和资源使用相对路径，支持子路径部署。
+输出位于仓库 `build/zan-site/`。**务必部署构建后的 `build/zan-site/` 目录，绝不要直接上传或托管未构建的源码目录 `zan-site/`**（否则 `/assets/*`、`/src/package-catalog.js`、`/docs/*.html` 与 `/llms-full.txt` 会全部 404）。
 
-需要 canonical 与 sitemap 时，构建前配置真实部署根地址（示例域名需替换）：
+### Cloudflare Workers / Pages 部署（`https://www.zanlang.top/`）
+
+- **本地一键构建与部署（Workers Static Assets）**：
+  ```sh
+  npm --prefix zan-site run deploy
+  ```
+  `build:prod` 默认以 `SITE_URL=https://www.zanlang.top/` 生成 `sitemap.xml`、canonical、Open Graph 绝对 URL、UTF-8 `_headers`（保证 `.md` / `llms.txt` / `.json` 不乱码）与 `404.html`，再通过 `zan-site/wrangler.jsonc` 将 `../build/zan-site` 发布到 `zanlang` Worker。
+- **Cloudflare Pages / Workers Git 自动构建**：
+  - Root directory：仓库根目录 `.`（不要设为 `zan-site`，因为构建需要读取仓库根目录的 `packages/` 与 `assets/brand/`）
+  - Build command：`npm --prefix zan-site run build:prod`
+  - Deploy / Build output directory：`build/zan-site`
+
+需要覆盖 canonical 与 sitemap 根地址时，构建前设置 `SITE_URL`：
 
 ```powershell
 $env:SITE_URL = "https://example.com/zan/"

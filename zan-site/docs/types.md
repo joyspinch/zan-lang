@@ -1,8 +1,8 @@
 # 类型系统
 
-当前实现说明，按仓库源码与测试核实于 **2026-11-11**。已安装 SDK 可能与此仓库状态不同。本文描述语言层的类型与组合方式；集合 API 的完整清单见[标准库与包](libraries.md)。
+当前实现说明，按仓库源码与测试核实于 **2026-12-09**。已安装 SDK 可能与此仓库状态不同。本文描述语言层的类型与组合方式；集合与扩展库 API 见[标准库与包](libraries.md)。
 
-Zan 是静态类型语言。表达式在编译时具有类型，`var` 只推断局部声明的类型，不会启用动态分派或允许随意改变变量类型。
+Zan 是静态类型语言。表达式在编译时具有明确类型，`var` 只推断局部声明的类型，不会启用动态分派或允许随意改变变量类型。
 
 ## 基础类型与数值宽度
 
@@ -15,26 +15,22 @@ Zan 是静态类型语言。表达式在编译时具有类型，`var` 只推断�
 | `ulong` / `long` | 64 位无符号 / 有符号整数 |
 | `float` | 32 位 IEEE 754 二进制浮点 |
 | `double` | 64 位 IEEE 754 二进制浮点 |
-| `decimal` | 128 位十进制表示，96 位整数尾数与符号、精度信息 |
-| `char` | Unicode 码点，当前主编译器存储为 8 字节 |
-| `nint` | 原生地址和句柄使用的整数，当前主编译器降级为 64 位整数 |
+| `decimal` | 128 位十进制表示，96 位整数尾数与符号、精度信息，适合金融与精确账务 |
+| `char` | Unicode 码点，当前编译器存储为 8 字节 |
+| `nint` | 原生地址和句柄使用的整数，在 64 位目标上降级为 64 位整数 |
 | `void` | 没有返回值 |
 
 `int` 和 `long`、`float` 和 `double` 是不同类型。浮点字面量默认是 `double`，`f` 后缀产生 `float`；`m` 后缀产生 `decimal`。
 
-`decimal` 不是 `double` 的别名。当前实现有独立布局与算术运行时，标准库 `System.Decimal` 提供相应转换与数值操作。需要验证外部输入时，应核对 `Parse` 和 `TryParse` 各自的失败契约。
-
-`nint` 的用途不能代替 ABI 验证，尤其不能由名字推导它在所有目标上都等于 C 的指针宽度。原生函数的地址、长度和整数宽度见[原生互操作](interop.md)。
+`decimal` 不是 `double` 的别名。当前实现有独立布局与算术运行时，标准库 `System.Decimal` 提供相应转换与数值操作。
 
 ## 文本、对象与可空值
 
-`string` 是不可变 UTF-8 文本。`Length` 和下标按字节计算，`"中文".Length` 为 6。`char` 是码点类型；字节、码点、字素簇和显示宽度分别回答不同的问题。
+`string` 是不可变 UTF-8 文本，头部紧凑（12 字节串头 + 串页分配）。`Length` 和下标按字节计算，`"中文".Length` 为 6。`char` 是 Unicode 码点；字节、码点、字素簇和显示宽度分别回答不同的问题。
 
-引用类型本身允许 `null`。在引用类型上写 `?` 不代表存在另一套与 C# 可空引用分析完全相同的保证。使用可能为空的对象前，仍须检查其来源与生命周期。
+引用类型本身允许 `null`，同时编译器对可能为空的链式访问提供空安全检查与运行期空接收者守卫（`try` 内抛出 `NullReferenceException`）。使用可能为空的对象前，建议显式判空或使用 `?.` 和 `??`。
 
 值类型可写成 `T?`，例如 `int?`、`Point?`。常用操作包括 `HasValue`、`Value`、`GetValueOrDefault()` 与 `??`。先确认有值，再读取 `Value`。
-
-以下是方法体片段，对应可空值类型测试。
 
 ```zan-fragment
 int? missing = null;
@@ -45,15 +41,11 @@ if (present.HasValue) {
 }
 ```
 
-`object` 用于承载引用对象，也支持当前实现允许装箱的用户结构体。它不是可以无条件容纳所有基础数值的万能容器，详见本页“转换与装箱”。
-
 ## 结构体与类
 
-结构体具有值语义：赋值与普通参数传递复制结构体值。它可以位于局部存储中，也可以内嵌在对象、数组或集合元素中；“值类型”不等于“永远只在栈上”。
+结构体具有值语义：赋值与普通参数传递复制结构体值。它可以位于局部栈帧中，也可以内嵌在对象、数组或集合元素中；紧凑的无引用结构体完全免去堆分配与 ARC 计数。
 
-结构体可以包含引用字段。复制结构体会复制这些引用的持有关系，不会递归复制它们指向的对象。相关字段仍需要正确的 ARC 管理。
-
-以下是类型声明片段，可放在命名空间中。
+结构体也可以包含引用字段（如 `string` 或类引用），复制结构体会正确维护这些字段的 ARC 引用关系。
 
 ```zan-fragment
 struct Point {
@@ -66,40 +58,75 @@ class Counter {
 }
 ```
 
-类具有引用语义，支持一个基类和多个接口。`abstract`、`virtual`、`override`、`sealed` 用于表达继承和重写关系。构造器可使用 `: base(...)` 或 `: this(...)` 进行构造链调用。
+类具有引用语义，支持单继承和多个接口。`abstract`、`virtual`、`override`、`sealed` 用于表达继承和重写关系。构造器可使用 `: base(...)` 或 `: this(...)` 进行构造链调用。
 
-类型可以有字段、属性、方法、构造器和静态成员。未指定访问修饰符的成员默认公开，具体访问边界见[语言基础](language.md)。
+类型可以有字段、属性、索引器（`this[...]`）、方法、构造器和静态成员。未指定访问修饰符的成员默认公开，详见[语言基础](language.md)。
 
-属性支持访问器与自动属性，`init` 有针对性用例。索引器用 `this[...]` 声明。读取属性可能执行代码，不能将任意属性访问都视为无副作用的字段读取。
+## 枚举、带载荷代数数据类型（ADT）与记录
 
-## 枚举、记录与嵌套类型
+Zan 的 `enum` 同时支持**传统命名整数枚举**与**带载荷的标签联合体（Tagged Union / ADT）**，并原生支持泛型 ADT（如 `Option<T>`、`Result<T, E>`）与穷尽 `switch` 模式匹配及 `when` 守卫。
 
-枚举定义命名整数常量，允许显式值。它不提供带载荷的代数数据类型。当前主编译器将枚举映射为 64 位整数，因此原生接口不能默认它等同于 C 的 `int` 枚举。
+下面是与 `tests/conformance/adt_tagged_union_exhaustive.zan` 一致的声明与匹配片段：
 
-`record` 的位置参数形式已有实现，可产生字段访问、相等比较和字符串表示；`with` 表达式支持基于现有记录修改成员的写法。
+```zan-fragment
+enum Shape {
+    Circle(double radius),
+    Rect(double w, double h),
+    Point
+}
 
-下面是声明与表达式片段，来自记录类型测试的形状。
+enum Result<T, E> {
+    Ok(T value),
+    Err(E error)
+}
+
+static int AreaInt(Shape s) {
+    double a = s switch {
+        Shape.Circle(var r) when r > 10.0 => r * r * 3.0,
+        Shape.Circle(var r) => r * r * 3.14,
+        Shape.Rect(var w, var h) => w * h,
+        Shape.Point => 0.0
+    };
+    return (int)a;
+}
+```
+
+当 ADT 载荷包含 ARC 引用类型（如 `string`、类或嵌套集合）时，纯 Zan 编译器自动为每个变体生成对应的载荷析构逻辑，无需手动管理标签内存。对于无载荷的传统整数枚举，编译器按 64 位整数映射，跨 C ABI 时需显式核对宽度。
+
+`record` 的位置参数形式已有实现，可自动产生字段访问、值相等比较与字符串表示；`with` 表达式支持基于现有记录派生新值：
 
 ```zan-fragment
 record Point(int x, int y);
-```
 
-```zan-fragment
 Point first = new Point(1, 2);
 Point second = first with { x = 3 };
 ```
 
-记录相等与普通类的引用身份不是同一概念。引用字段的内部对象是否共享仍需按字段类型判断，不能把 `with` 当成任意对象图的深复制。
+## 编译器级双向数据绑定：`Binding<T>`
 
-嵌套类、结构体等类型形状已有测试，嵌套类型作为数组元素也有专门回归用例。跨文件访问时应使用可解析的限定名，并确认类型所属命名空间。
+为了让原生 GUI 控件和业务模型之间彻底告别繁琐的事件胶水与反射样板，Zan 在语言与编译器层面内建了 `Binding<T>` 绑定语法糖：
+
+```zan-fragment
+class User {
+    public string name;
+}
+
+class Input {
+    public Binding<string> data;
+}
+
+User u = new User();
+u.name = "alice";
+Input input = new Input();
+input.data = u.name;      // 编译器降级为双向访问器绑定
+input.data.Set("bob");    // 自动写回 u.name == "bob"
+```
+
+所有绑定类型均在编译期静态检查，零运行时反射开销，可直接与 `Zan.Gui` / `Zan.Gui.Markup` 的声明式 `data-bind` 配合工作。
 
 ## 接口
 
-接口声明调用契约，类和结构体可以实现接口，接口之间可以继承。通过接口变量调用方法时，由实际实现提供行为。
-
-默认接口方法已有实现：接口可以提供方法体，实现类型可继承它或提供自己的实现。这不意味着接口可以承担普通实例字段的存储职责。
-
-以下是接口声明片段，形状对应 `interface_default_methods.zan`。
+接口声明调用契约，类和结构体均可实现接口，接口之间支持继承。Zan 支持**默认接口方法**：接口可以提供默认方法体，实现类型可继承或按需重写。
 
 ```zan-fragment
 interface Named {
@@ -108,13 +135,11 @@ interface Named {
 }
 ```
 
-接口参数也可包含 `ref` 或 `out` 这类显式传递方式。设计接口时应将“是否找到”“返回对象是否为空”“调用方是否负责关闭”分别写清楚。
+接口参数也支持 `ref` 与 `out`。
 
 ## 泛型与约束
 
-泛型类型和泛型方法用类型参数表达可复用算法，类型实参可以是值类型或引用类型。泛型字段、结构体元素与泛型方法均有当前回归测试，不应沿用旧版本的通用禁用建议。
-
-以下是泛型声明片段，依据 `generic_new_constraint.zan` 中的工厂形式。
+泛型类型和泛型方法允许以类型参数表达可复用算法，实参可为值类型或引用类型，由编译器在 MIR/LLVM 阶段特化生成高效本地代码（无值类型装箱惩罚）。
 
 ```zan-fragment
 class Factory {
@@ -124,51 +149,30 @@ class Factory {
 }
 ```
 
-类型实参可显式写出，例如 `Factory.Produce<Counter>()`。部分调用可根据实参推断类型；当上下文不足或重载难以区分时，应明确写出类型实参。
-
-当前基类约束、接口约束及 `new()` 约束有检查与测试。`new()` 约束用于要求可以创建对应类型，不能把任意无约束 `T` 当成可实例化的具体类型。
-
-`where T : class` 与 `where T : struct` 的语法也会被解析，但当前检查器没有为这两个标志提供与命名约束同等的强制检查。不要用它们单独承担关键正确性保证。
-
-泛型接口和委托支持 `out` 协变与 `in` 逆变，已有接口转换和方法组适配测试。普通可变容器不能据此推断成任意协变容器。
-
-泛型的内部特化和表示属于编译器实现细节；公开接口应依赖类型规则，不依赖猜测的字段槽位或代码共享方式。
+- 基类约束、接口约束及 `new()` 约束均有编译期检查与回归测试。
+- 泛型接口与委托支持 `out` 协变与 `in` 逆变。
+- `where T : class` 与 `where T : struct` 语法会被解析，但不应单独依赖它们替代显式命名约束。
 
 ## 委托、lambda 与事件
 
-委托描述可调用对象的参数与返回类型。可使用具名委托，也可使用 `Action`、`Action<T...>`、`Func<T..., TResult>` 等常见形式。
-
-以下是声明与表达式片段，不包含入口。
+委托描述可调用对象的参数与返回类型，支持具名委托以及 `Action`、`Action<T...>`、`Func<T..., TResult>`。
 
 ```zan-fragment
 delegate int Comparison<T>(T left, T right);
-```
-
-```zan-fragment
 Func<int, int> twice = (int value) => value * 2;
 ```
 
-静态方法组、实例方法组、表达式 lambda、块体 lambda 和匿名 `delegate` 方法都有相应调用路径。返回值必须与目标委托签名兼容。
+静态方法组、实例方法组、表达式 lambda、块体 lambda 和匿名 `delegate` 均有完整路径。捕获局部变量的闭包共享捕获盒状态并由 ARC 管理；在 MIR/Codegen 阶段，小闭包支持内联优化（`ClosureInliner`）以减少间接调用和分配开销。事件订阅与防环实践见[内存与资源](memory.md)。
 
-捕获局部状态的闭包会保留它需要的数据。捕获同一个局部变量的闭包可以共享状态，不能把捕获默认理解为创建时的值快照。
+## 数组、集合与零拷贝视图
 
-事件与委托组合支持订阅回调。订阅关系可能延长订阅者寿命；适时解除订阅或使用弱关系，见[内存与资源](memory.md)。原生回调另有 ABI 限制，见[原生互操作](interop.md)。
+数组支持一维 `T[]`、交错数组 `T[][]` 和矩形多维数组 `T[,]`、`T[,,]`（支持 `GetLength(dimension)`）。`List<T>` 与 `Dictionary<K,V>` 为引用语义容器，变量赋值共享同一份底层存储。
 
-## 数组、集合与视图
-
-数组支持一维 `T[]`、交错数组 `T[][]` 和矩形多维数组 `T[,]`、`T[,,]`。矩形数组可使用 `GetLength(dimension)` 查询指定维度，`Length` 为元素总数。
-
-数组初始化可写 `new int[] { 1, 2, 3 }`。`List<T>` 用于可变长度序列，`Dictionary<K,V>` 用于键值映射；它们的变量赋值共享同一容器。
-
-`List<T>.Count` 与字典的 `Count` 是属性。标准库其他容器可能使用 `Count()` 方法，应核对真实签名。
-
-`Span<T>` 与 `ReadOnlySpan<T>` 是带地址和长度的视图。只读视图限制通过该视图写入，不代表底层缓冲区不会被其他别名修改，也不自动延长外部缓冲区寿命。
+`Span<T>` 与 `ReadOnlySpan<T>` 是带地址和长度的零拷贝视图，可在栈数组、托管缓冲与 `NativeMemory` 上统一高效切片，配合 MIR 层的 `BoundsCheckOptPass` / `StaticBoundsPass` 消除热循环中的冗余越界检查。
 
 ## 元组与解构
 
-元组用 `(T1, T2)` 等形式组合值，可作为局部类型或方法返回类型。元素可通过 `Item1`、`Item2` 等成员读取。
-
-以下是方法体片段，对应 `cs_b03_tuple.zan`。
+元组用 `(T1, T2)` 组合多个返回值，支持 `Item1`/`Item2` 读取、解构赋值与嵌套元组形状。元组中的 ARC 引用元素由编译器按形状生成对应析构项自动释放。
 
 ```zan-fragment
 var pair = (42, "answer");
@@ -177,35 +181,24 @@ Console.WriteLine(number);
 Console.WriteLine(text);
 ```
 
-类型声明中可附元素名，但通用文档示例使用 `ItemN` 或局部解构名最明确。当前嵌套解构仍有边界，不应由简单二元组测试推导任意嵌套模式都可用。
-
 ## 类型判断、转换与装箱
 
-`is` 进行类型测试，可同时绑定模式变量；`as` 尝试转换引用对象，失败返回 `null`。显式引用下转或结构体拆箱 `(T)value` 失败会抛 `InvalidCastException`，不再采用历史上的静默默认值行为。
+`is` 进行类型测试并可同时绑定模式变量；`as` 尝试引用转换，失败返回 `null`。显式引用下转或结构体拆箱 `(T)value` 失败会抛出 `InvalidCastException`。
 
-当前支持可装箱用户结构体向 `object` 的显式和隐式转换，以及结构体向所实现接口的转换。拆箱得到结构体值；普通整数等基础标量向 `object` 的转换仍会被检查器拒绝。
-
-数值转换与引用转换是不同机制。收窄整数可能丢失高位，浮点转整数可能丢失小数；需要溢出检查时还应核对当前 `checked` 语义。
-
-类型还可声明运算符和用户转换。它们应遵循清楚的参数、结果和副作用契约，不能仅凭运算符外观推断成本。
+支持用户结构体向 `object` 及所实现接口的装箱与拆箱；类型还可声明运算符重载（含用户 `++`/`--`）与自定义转换。
 
 ## 模式匹配与类型信息
 
-已核实的模式包括常量、`null`、`is not null`、类型与绑定变量，以及 `switch` 分支的 `when` 守卫。`switch` 表达式支持 `_` 兜底。
+已核实的模式包括常量、`null`、`is not null`、类型模式与绑定变量、**ADT 变体解构模式**、`when` 守卫以及 `switch` 表达式 `_` 兜底。
 
-值类型的类型模式可按静态类型匹配。模式能力应以实际语法和测试为界，不能从 C# 的完整模式列表反推关系模式、列表模式或递归属性模式都已实现。
-
-`typeof`、`nameof` 与库中的类型信息机制有专门测试。需要动态成员调用时，先核对反射 API 的支持面和发布配置，不把类型名字当成任意反射能力的保证。
+`typeof`、`nameof` 与运行期紧凑反射元表（`ReflectCodegen.Compact`）提供类型查询与元数据能力。
 
 ## 核实来源
 
-- `src/compiler/irgen/irgen_type_map.c`：`map_type`、`get_decimal_type` 的当前表示。
-- `stdlib/System/Decimal.zan`、`tests/conformance/decimal_arithmetic.zan`、`decimal_divide_wide.zan`：十进制类型。
-- `tests/conformance/nullable_value_types.zan`、`nullable_reference_types.zan`：可空值与引用。
-- `tests/conformance/property_accessors.zan`、`cs_b09_indexer.zan`、`cs_b18_init.zan`、`record_types.zan`、`record_with_expr.zan`、`nested_type_array.zan`：成员与复合类型。
-- `tests/conformance/interface_default_methods.zan`、`generic_constraints.zan`、`generic_new_constraint.zan`、`generic_method_where_constraint.zan`、`cs_b13_variance_upcast.zan`：接口与泛型。
-- `src/compiler/parser/parser_member.c`、`src/compiler/checker/checker_util.c`、`checker_call.c`：泛型约束解析与检查边界。
-- `tests/conformance/cs_b01_func_action.zan`、`closure_capture_by_ref.zan`、`event_delegate.zan`：委托与捕获。
-- `tests/conformance/cs_b08_arrays.zan`、`cs_b03_tuple.zan`、`span_intrinsic.zan`：数组、元组和视图。
-- `tests/conformance/as_semantics.zan`、`cast_invalid_catch.zan`、`struct_boxing_implicit.zan`，以及 `src/compiler/checker/checker_type.c`：转换与装箱。
-- `tests/conformance/pattern_value_types.zan`、`cs_b05_pattern_var.zan`、`typeof_nameof.zan`、`operator_overload.zan`：模式、类型信息和运算符。
+- `src/compiler/Codegen/LlvmTypeMapper.zan`、`src/compiler/Mir/MirLowerer.Adt.zan`：类型映射与 ADT 降级。
+- `tests/conformance/adt_tagged_union_exhaustive.zan`、`binding_sugar.zan`：泛型 ADT、穷尽 `switch` 与 `Binding<T>`。
+- `stdlib/System/Decimal.zan`、`tests/conformance/decimal_arithmetic.zan`、`nullable_value_types.zan`：十进制与可空类型。
+- `tests/conformance/record_types.zan`、`record_with_expr.zan`、`interface_default_methods.zan`：记录类型与默认接口方法。
+- `tests/conformance/generic_constraints.zan`、`generic_new_constraint.zan`、`cs_b13_variance_upcast.zan`：泛型与协变/逆变。
+- `tests/conformance/cs_b01_func_action.zan`、`closure_capture_by_ref.zan`、`cs_b03_tuple.zan`、`span_intrinsic.zan`：委托、元组与视图。
+- `tests/conformance/as_semantics.zan`、`cast_invalid_catch.zan`、`struct_boxing_implicit.zan`、`operator_overload.zan`：转换、装箱与运算符。

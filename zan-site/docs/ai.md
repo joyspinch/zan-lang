@@ -1,6 +1,6 @@
 # AI 协作开发：让当前 SDK 提供事实
 
-核实日期：2026-11-11。本文以当前网站入口、SDK 接入模板和 MCP 服务端源码为范围。不同发行版本、客户端权限和知识库安装状态会改变可用工具；每次接入都要重新确认本机环境。
+核实日期：**2026-12-09**。本文以当前网站入口、SDK 接入模板和 MCP 服务端源码为范围。不同发行版本、客户端权限和知识库安装状态会改变可用工具；每次接入都要重新确认本机环境。
 
 AI 可以帮助理解需求、查 API、编辑和验证 Zan 项目。可靠的依据来自当前版本的语言文档、真实签名、源码与运行结果，而不只是模型记忆中的相似语言。
 
@@ -152,5 +152,5 @@ if ($LASTEXITCODE -eq 0) { & .\build\app.exe }
 - `zan-site/agent-guide.md`、`zan-site/src/onboarding.js`：公开发行入口与客户端接入说明。
 - `tools/ai_pack/docs/AI_README.md`、`tools/ai_pack/docs/AI_ONBOARDING.md`：初始化、知识库与本地开发流程。
 - `tools/mcp_server/McpServer.zan`：真实工具名、参数、可选注册、入口编译和诊断返回。
-- `src/compiler/driver/main_driver.c`、`src/compiler/builtin_api.c`：API 查询与内建能力。
+- `src/compiler/Driver/ApiGraphEmitter.zan`、`src/compiler/Sema/TypeChecker.Builtins.zan`：API 查询、符号导出与内建能力。
 - `docs/ZANC_CLI.md`、`docs/DIAGNOSTIC_CODES.md`：源文件输入、CLI 与诊断查询。

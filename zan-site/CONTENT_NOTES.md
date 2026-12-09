@@ -69,3 +69,13 @@ OpenHarmony 的 `2b0b543d0` 只更新驱动构建与共享库链接，不能把�
 最终 `npm --prefix zan-site run check` 通过全部 8 项检查，覆盖 13 个文档页面、60 个包的动态链接及新增首页搜索锚点。站点范围 `git diff --check` 无空白错误，仅提示工作区换行格式转换。此次未修改 Zan 程序或编译器，未重复运行此前已验证的语言示例或 ctest。
 
 浏览器已取得桌面示例区、FAQ 展开、文档搜索，以及 390px 手机控件、320px 菜单和示例区截图；320px 和 1440px 下页面无横向溢出。手机菜单和 FAQ 通过页面点击事件验证；项目选择切换到 CSV 后需求文案正确更新，文档搜索 `JSONPath` 返回 2 篇。修正后卡片标题实际 margin 为 0，未选中命令标签为共享蓝灰文字，包搜索无结果状态正确返回零项。自动化的部分真实点击超时，Enter 触发没有取得可靠结果，截图也有间歇性超时；这些检查不构成完整鼠标／键盘端到端验收，旧浏览器系统选择器与强制颜色模式未做实机验证。未部署线上。
+
+
+## 2026-12-09：全量主干同步、语言痛点重构与 Cloudflare 部署修复
+
+2026-12-09：排查线上 `https://www.zanlang.top/` 发现实际托管的是未构建的源码目录 `zan-site/`（导致 `/assets/*`、`/src/package-catalog.js`、`/docs/*.html`、`/llms-full.txt`、`/sitemap.xml` 全部 404，以及 `/docs/*.md` 缺 UTF-8 编码头乱码）。
+
+本轮修复与更新内容：
+- **Cloudflare 部署链路**：新增 `zan-site/wrangler.jsonc`（指向 `../build/zan-site`，`not_found_handling: "404-page"`）；`scripts/build.mjs` 自动产出 `_headers`（为 `.md`/`.txt`/`.json`/`.xml` 显式声明 `charset=utf-8`）与风格一致的 `404.html`，清理陈旧 `build/zan-site/zan-site.zip`；`package.json` 新增默认注入 `SITE_URL=https://www.zanlang.top/` 的 `build:prod` 与 `deploy` 脚本。
+- **主干事实全量同步**：核对日期升至 `2026-12-09`；所有文档路径与内容同步至纯 Zan 自举主干（`src/compiler/`、`src/runtime/`、`src/drivers/`，`src/*_c/` 为冻结归档）；修正 `types.md` 关于 ADT 的过时结论（现支持带载荷泛型 ADT 与穷尽 `switch` 模式匹配及 `Binding<T>`）；更新鸿蒙 `--emit-hap`、Android 原生 ECDSA P-256 APK v2 签名、138 控件原生 GUI（D3D12 2D / 现代 CSS / `GuiDevTools`）、3D 光追与全管线优化、无头 Office 套件与协同、`--check-leaks` 孤儿环路径追踪及按 `using` 精确裁剪规则；为新增的 31 个包补齐中文标题、导览描述与场景分组（覆盖全部 88 个包）。
+- **官网定位升级**：首页重构为以核心痛点、主流语言对比矩阵、6 场景真代码示例与纯 Zan 2D/3D/自举架构为主线，同时保留零基础 AI 起手与 MCP 证据闭环。
