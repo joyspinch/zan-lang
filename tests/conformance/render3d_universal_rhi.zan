@@ -1452,6 +1452,79 @@ public static class Program {
         d3d.Dispose();
     }
 
+    private static void TestP3MeshletVectorAndHdr() {
+        // 1) 跨平台 Meshlet 切分 + 法线锥 + HLSL/Vulkan Mesh Shader 契约 + HDR10 ST.2084 PQ 编码（全平台可执行）
+        float[] spPos; uint[] spIdx;
+        MeshletBuilder3D.BuildUvSphereMesh(2.0f, 24, 48, out spPos, out spIdx);
+        MeshletData3D mdata = MeshletBuilder3D.Build(spPos, spIdx, 64, 124);
+        Check(mdata.MeshletCount >= 16 && mdata.UniqueVertexIndices.Length > 0 && mdata.LocalPrimitiveIndices.Length == spIdx.Length, "p3-meshlet-build");
+        Check(MeshletBuilder3D.BuildHlslMeshShaderContract().Contains("DispatchMesh")
+              && MeshletBuilder3D.BuildVulkanMeshShaderGlsl().Contains("GL_EXT_mesh_shader"), "p3-meshlet-contracts");
+
+        float pq100 = D3D12Swapchain3D.EncodeSt2084Pq(0.01f);
+        float pq1000 = D3D12Swapchain3D.EncodeSt2084Pq(0.10f);
+        Check(Math.Abs(pq100 - 0.5081f) < 0.005f && Math.Abs(pq1000 - 0.7518f) < 0.005f
+              && D3D12Swapchain3D.BuildHdr10PqOutputHlsl().Contains("LinearToSt2084Pq"), "p3-hdr10-pq-math");
+
+        // 2) D3D12 硬件实测：Meshlet GPU 视锥+法线锥裁剪 + 2D GPU Compute 16× SSAA 矢量光栅化 + VRR 探测
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            // 2a) GPU Meshlet 视锥 + 背面法线锥裁剪（前方 1 球 + 后方 1 球）
+            MeshletData3D twoSpheres = new MeshletData3D();
+            twoSpheres.Meshlets = new List<MeshletDesc3D>();
+            for (int s = 0; s < 2; s = s + 1) {
+                float oz = s == 0 ? -7.0f : 12.0f;
+                for (int i = 0; i < mdata.Meshlets.Count; i = i + 1) {
+                    MeshletDesc3D src = mdata.Meshlets[i];
+                    MeshletDesc3D dst = new MeshletDesc3D();
+                    dst.VertexOffset = src.VertexOffset; dst.TriangleOffset = src.TriangleOffset;
+                    dst.VertexCount = src.VertexCount; dst.TriangleCount = src.TriangleCount;
+                    dst.BoundCenterX = src.BoundCenterX; dst.BoundCenterY = src.BoundCenterY; dst.BoundCenterZ = src.BoundCenterZ + oz;
+                    dst.BoundRadius = src.BoundRadius;
+                    dst.ConeApexX = dst.BoundCenterX; dst.ConeApexY = dst.BoundCenterY; dst.ConeApexZ = dst.BoundCenterZ;
+                    dst.ConeCutoff = src.ConeCutoff;
+                    dst.ConeAxisX = src.ConeAxisX; dst.ConeAxisY = src.ConeAxisY; dst.ConeAxisZ = src.ConeAxisZ;
+                    twoSpheres.Meshlets.Add(dst);
+                }
+            }
+            D3D12MeshletCuller3D mc = new D3D12MeshletCuller3D(d3d);
+            if (mc.Initialize(twoSpheres.MeshletCount) && mc.UploadMeshlets(twoSpheres)) {
+                float[] vp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(
+                    0.0f, 0.0f, 5.0f,  0.0f, 0.0f, -7.0f,  1.0f, 16.0f / 9.0f, 0.5f, 100.0f, true);
+                Check(mc.DispatchCull(vp, 0.0f, 0.0f, 5.0f, true, true), "p3-meshlet-cull-dispatch");
+                Check(mc.LastFrustumCulled == mdata.MeshletCount && mc.LastConeCulled > 0
+                      && mc.LastVisibleMeshlets > 0 && mc.LastVisibleMeshlets < mdata.MeshletCount, "p3-meshlet-frustum-cone");
+            }
+            mc.Dispose();
+
+            // 2b) 2D GPU Compute 矢量路径光栅化（Even-Odd 镂空圆环 + 二次贝塞尔圆角矩形 + 16× SSAA 抗锯齿边）
+            D3D12VectorPath2D vec = new D3D12VectorPath2D(d3d);
+            if (vec.Initialize(256, 256, 32, 4096)) {
+                VectorPathScene2D vsc = new VectorPathScene2D();
+                vsc.BeginPath(0.95f, 0.15f, 0.12f, 1.0f, VectorPathScene2D.FillRuleEvenOdd);
+                vsc.AddCircleSubpath(80.0f, 80.0f, 52.0f, 36);
+                vsc.AddCircleSubpath(80.0f, 80.0f, 22.0f, 24);
+                vsc.EndPath();
+                vsc.AddRoundedRect(140.0f, 40.0f, 90.0f, 80.0f, 18.0f, 0.10f, 0.85f, 0.25f, 1.0f);
+                byte[] vpx = new byte[256 * 256 * 4];
+                Check(vec.Rasterize(vsc, 0.04f, 0.05f, 0.07f, 1.0f, true) && vec.ReadbackRgba8(vpx), "p3-vec2d-raster");
+                int hO = (80 * 256 + 80) * 4;
+                int rO = (80 * 256 + 116) * 4;
+                int gO = (80 * 256 + 185) * 4;
+                int aaCnt = 0;
+                for (int y = 26; y <= 134; y = y + 1) {
+                    for (int x = 26; x <= 134; x = x + 1) {
+                        int rv = (int)vpx[(y * 256 + x) * 4];
+                        if (rv > 30 && rv < 220) { aaCnt = aaCnt + 1; }
+                    }
+                }
+                Check(vpx[hO] < 25 && vpx[rO] > 220 && vpx[gO + 1] > 200 && aaCnt >= 200, "p3-vec2d-evenodd-aa");
+            }
+            vec.Dispose();
+        }
+        d3d.Dispose();
+    }
+
     public static int Main() {
         // 1) Metal MSL 2.x 全 AAA 管线契约（全平台可执行）
         string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
@@ -1635,6 +1708,7 @@ public static class Program {
         TestP3RenderGraph();
         TestP3AsyncCopyAndMipStreaming();
         TestP3Ddgi();
+        TestP3MeshletVectorAndHdr();
 
         if (fails == 0) {
             Console.WriteLine("PASS render3d_universal_rhi");

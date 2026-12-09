@@ -1,0 +1,568 @@
+// D3D12VectorPath2D.zan: 原生 Direct3D 12 2-Pass GPU Compute 矢量路径光栅化器（零 CPU 像素光栅化、16× SSAA 精确解析抗锯齿）。
+//
+// 面向现代 2D 矢量 UI / SVG / 地图 / HUD 引擎（Vello / Pathfinder 思路）：
+//   - VectorPathScene2D: 支持 MoveTo/LineTo/QuadTo/CubicTo/ClosePath、圆/圆角矩形/星形，
+//     支持 Non-Zero 非零绕数与 Even-Odd 奇偶镂空两种填充规则；
+//   - Pass 1 (CSBinPathsToTiles): 无原子竞争将所有矢量路径按包围盒分箱到 16×16 屏幕瓦片；
+//   - Pass 2 (CSRasterizeVectorTiles): 16×16 线程组每瓦片执行 4×4 RGSS（16× 超采样）精确绕数求值与多层 Alpha 合成。
+
+using System;
+using System.Collections.Generic;
+using Render3D.Rhi;
+
+namespace Render3D.Rhi.D3D12;
+
+public sealed class VectorPathScene2D {
+    public const int FillRuleNonZero = 0;
+    public const int FillRuleEvenOdd = 1;
+    public const int PathStrideBytes = 48; // float4 color + float4 bbox + uint4 meta
+    public const int SegStrideBytes = 16;  // float4 (x0, y0, x1, y1)
+
+    internal sealed class PathItem {
+        public float R; public float G; public float B; public float A;
+        public float MinX; public float MinY; public float MaxX; public float MaxY;
+        public uint SegStart;
+        public uint SegCount;
+        public uint FillRule;
+    }
+
+    private List<PathItem> paths;
+    private List<float> segs; // 4 floats per segment
+    private PathItem curPath;
+    private float curX; private float curY;
+    private float startX; private float startY;
+    private bool hasSubpath;
+
+    public VectorPathScene2D() {
+        this.paths = new List<PathItem>();
+        this.segs = new List<float>();
+    }
+
+    public int PathCount { get { return this.paths.Count; } }
+    public int SegmentCount { get { return this.segs.Count / 4; } }
+
+    public void Clear() {
+        this.paths.Clear();
+        this.segs.Clear();
+        this.curPath = null;
+        this.hasSubpath = false;
+    }
+
+    public void BeginPath(float r, float g, float b, float a, int fillRule) {
+        this.EndPath();
+        PathItem p = new PathItem();
+        p.R = r; p.G = g; p.B = b; p.A = a;
+        p.MinX = 1e30f; p.MinY = 1e30f; p.MaxX = -1e30f; p.MaxY = -1e30f;
+        p.SegStart = (uint)(this.segs.Count / 4);
+        p.SegCount = 0u;
+        p.FillRule = (uint)(fillRule == FillRuleEvenOdd ? FillRuleEvenOdd : FillRuleNonZero);
+        this.curPath = p;
+        this.hasSubpath = false;
+    }
+
+    public void MoveTo(float x, float y) {
+        if (this.curPath == null) { return; }
+        this.ClosePath();
+        this.curX = x; this.curY = y;
+        this.startX = x; this.startY = y;
+        this.hasSubpath = true;
+    }
+
+    public void LineTo(float x, float y) {
+        if (this.curPath == null) { return; }
+        if (!this.hasSubpath) { this.MoveTo(x, y); return; }
+        this.EmitSegment(this.curX, this.curY, x, y);
+        this.curX = x; this.curY = y;
+    }
+
+    public void QuadTo(float cx, float cy, float x, float y) {
+        if (this.curPath == null) { return; }
+        if (!this.hasSubpath) { this.MoveTo(x, y); return; }
+        float x0 = this.curX; float y0 = this.curY;
+        // 按弦高估算细分段数（确保曲线误差 < 0.25 px）
+        float mx = 0.25f * x0 + 0.5f * cx + 0.25f * x;
+        float my = 0.25f * y0 + 0.5f * cy + 0.25f * y;
+        float dx = mx - 0.5f * (x0 + x);
+        float dy = my - 0.5f * (y0 + y);
+        float dev = (float)Math.Sqrt((double)(dx * dx + dy * dy));
+        int steps = (int)Math.Ceiling(Math.Sqrt((double)(dev * 4.0f)));
+        if (steps < 4) { steps = 4; }
+        if (steps > 32) { steps = 32; }
+        for (int i = 1; i <= steps; i = i + 1) {
+            float t = (float)i / (float)steps;
+            float u = 1.0f - t;
+            float px = u * u * x0 + 2.0f * u * t * cx + t * t * x;
+            float py = u * u * y0 + 2.0f * u * t * cy + t * t * y;
+            this.EmitSegment(this.curX, this.curY, px, py);
+            this.curX = px; this.curY = py;
+        }
+    }
+
+    public void CubicTo(float c1x, float c1y, float c2x, float c2y, float x, float y) {
+        if (this.curPath == null) { return; }
+        if (!this.hasSubpath) { this.MoveTo(x, y); return; }
+        float x0 = this.curX; float y0 = this.curY;
+        float d1x = c1x - (x0 + (x - x0) / 3.0f); float d1y = c1y - (y0 + (y - y0) / 3.0f);
+        float d2x = c2x - (x0 + 2.0f * (x - x0) / 3.0f); float d2y = c2y - (y0 + 2.0f * (y - y0) / 3.0f);
+        float dev = (float)Math.Sqrt((double)(d1x * d1x + d1y * d1y + d2x * d2x + d2y * d2y));
+        int steps = (int)Math.Ceiling(Math.Sqrt((double)(dev * 4.0f)));
+        if (steps < 6) { steps = 6; }
+        if (steps > 48) { steps = 48; }
+        for (int i = 1; i <= steps; i = i + 1) {
+            float t = (float)i / (float)steps;
+            float u = 1.0f - t;
+            float u2 = u * u; float t2 = t * t;
+            float px = u2 * u * x0 + 3.0f * u2 * t * c1x + 3.0f * u * t2 * c2x + t2 * t * x;
+            float py = u2 * u * y0 + 3.0f * u2 * t * c1y + 3.0f * u * t2 * c2y + t2 * t * y;
+            this.EmitSegment(this.curX, this.curY, px, py);
+            this.curX = px; this.curY = py;
+        }
+    }
+
+    public void ClosePath() {
+        if (this.curPath == null || !this.hasSubpath) { return; }
+        if (Math.Abs(this.curX - this.startX) > 1e-4f || Math.Abs(this.curY - this.startY) > 1e-4f) {
+            this.EmitSegment(this.curX, this.curY, this.startX, this.startY);
+            this.curX = this.startX; this.curY = this.startY;
+        }
+        this.hasSubpath = false;
+    }
+
+    public void EndPath() {
+        if (this.curPath == null) { return; }
+        this.ClosePath();
+        if (this.curPath.SegCount > 0u) {
+            this.paths.Add(this.curPath);
+        }
+        this.curPath = null;
+    }
+
+    public void AddCircleSubpath(float cx, float cy, float radius, int segments) {
+        if (this.curPath == null || radius <= 0.0f) { return; }
+        int n = segments >= 8 ? segments : 32;
+        for (int i = 0; i < n; i = i + 1) {
+            float ang = (float)i * 6.28318530f / (float)n;
+            float px = cx + radius * (float)Math.Cos((double)ang);
+            float py = cy + radius * (float)Math.Sin((double)ang);
+            if (i == 0) { this.MoveTo(px, py); } else { this.LineTo(px, py); }
+        }
+        this.ClosePath();
+    }
+
+    public void AddRoundedRect(float x, float y, float w, float h, float radius,
+                               float r, float g, float b, float a) {
+        float cr = radius;
+        if (cr > w * 0.5f) { cr = w * 0.5f; }
+        if (cr > h * 0.5f) { cr = h * 0.5f; }
+        if (cr < 0.0f) { cr = 0.0f; }
+        this.BeginPath(r, g, b, a, FillRuleNonZero);
+        this.MoveTo(x + cr, y);
+        this.LineTo(x + w - cr, y);
+        if (cr > 0.0f) { this.QuadTo(x + w, y, x + w, y + cr); }
+        this.LineTo(x + w, y + h - cr);
+        if (cr > 0.0f) { this.QuadTo(x + w, y + h, x + w - cr, y + h); }
+        this.LineTo(x + cr, y + h);
+        if (cr > 0.0f) { this.QuadTo(x, y + h, x, y + h - cr); }
+        this.LineTo(x, y + cr);
+        if (cr > 0.0f) { this.QuadTo(x, y, x + cr, y); }
+        this.EndPath();
+    }
+
+    public void AddStar(float cx, float cy, float outerR, float innerR, int points,
+                        float r, float g, float b, float a, int fillRule) {
+        int n = points >= 3 ? points : 5;
+        this.BeginPath(r, g, b, a, fillRule);
+        for (int i = 0; i < n * 2; i = i + 1) {
+            float rad = (i & 1) == 0 ? outerR : innerR;
+            float ang = -1.5707963f + (float)i * 3.14159265f / (float)n;
+            float px = cx + rad * (float)Math.Cos((double)ang);
+            float py = cy + rad * (float)Math.Sin((double)ang);
+            if (i == 0) { this.MoveTo(px, py); } else { this.LineTo(px, py); }
+        }
+        this.EndPath();
+    }
+
+    private void EmitSegment(float x0, float y0, float x1, float y1) {
+        if (Math.Abs(y1 - y0) < 1e-6f) { return; } // 水平边不贡献绕数
+        this.segs.Add(x0); this.segs.Add(y0); this.segs.Add(x1); this.segs.Add(y1);
+        PathItem p = this.curPath;
+        if (p != null) {
+            if (x0 < p.MinX) { p.MinX = x0; } if (x0 > p.MaxX) { p.MaxX = x0; }
+            if (x1 < p.MinX) { p.MinX = x1; } if (x1 > p.MaxX) { p.MaxX = x1; }
+            if (y0 < p.MinY) { p.MinY = y0; } if (y0 > p.MaxY) { p.MaxY = y0; }
+            if (y1 < p.MinY) { p.MinY = y1; } if (y1 > p.MaxY) { p.MaxY = y1; }
+            p.SegCount = p.SegCount + 1u;
+        }
+    }
+
+    internal void PackToNative(nint pathDst, nint segDst) {
+        for (int i = 0; i < this.paths.Count; i = i + 1) {
+            PathItem p = this.paths[i];
+            nint d = pathDst + (nint)((long)i * (long)PathStrideBytes);
+            NativeMemory.Write<float>(d + (nint)0,  p.R);
+            NativeMemory.Write<float>(d + (nint)4,  p.G);
+            NativeMemory.Write<float>(d + (nint)8,  p.B);
+            NativeMemory.Write<float>(d + (nint)12, p.A);
+            NativeMemory.Write<float>(d + (nint)16, p.MinX);
+            NativeMemory.Write<float>(d + (nint)20, p.MinY);
+            NativeMemory.Write<float>(d + (nint)24, p.MaxX);
+            NativeMemory.Write<float>(d + (nint)28, p.MaxY);
+            NativeMemory.Write<uint>(d + (nint)32,  p.SegStart);
+            NativeMemory.Write<uint>(d + (nint)36,  p.SegCount);
+            NativeMemory.Write<uint>(d + (nint)40,  p.FillRule);
+            NativeMemory.Write<uint>(d + (nint)44,  0u);
+        }
+        int sc = this.segs.Count;
+        for (int i = 0; i < sc; i = i + 1) {
+            NativeMemory.At<float>(segDst, (long)i) = this.segs[i];
+        }
+    }
+}
+
+public sealed class D3D12VectorPath2D {
+    private const int TileSize = 16;
+    private const int MaxPathsPerTile = 64;
+    private const uint DxgiRgba8Unorm = 28u;
+    private const uint StateUnorderedAccess = 0x8u;
+    private const uint StateCopySource = 0x800u;
+
+    private D3D12Device3D d3d;
+    private int width; private int height;
+    private int tilesX; private int tilesY;
+    private int maxPaths; private int maxSegs;
+    private int readbackPitch;
+    private bool ready;
+
+    private nint rootSig;
+    private nint psoBin;
+    private nint psoRaster;
+
+    private nint outTex;
+    private nint descHeap;
+    private ulong heapCpuBase;
+    private ulong heapGpuBase;
+
+    private long cbBuf;
+    private long pathBuf;
+    private long segBuf;
+    private nint tileCountRes;
+    private nint tileListRes;
+    private long readbackBuf;
+    private nint scratch;
+
+    public D3D12VectorPath2D(D3D12Device3D device) {
+        this.d3d = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public int TilesX { get { return this.tilesX; } }
+    public int TilesY { get { return this.tilesY; } }
+    internal nint OutputResource { get { return this.outTex; } }
+
+    public bool Initialize(int targetWidth, int targetHeight, int capacityPaths, int capacitySegments) {
+        if (this.d3d == null || !this.d3d.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        if (D3D12Com.FnD3D12SerializeRootSignature == (nint)0 || D3D12Com.FnD3DCompile == (nint)0) { return false; }
+        this.Dispose();
+
+        this.width = targetWidth;
+        this.height = targetHeight;
+        this.tilesX = (targetWidth + TileSize - 1) / TileSize;
+        this.tilesY = (targetHeight + TileSize - 1) / TileSize;
+        this.maxPaths = capacityPaths >= 16 ? capacityPaths : 512;
+        this.maxSegs = capacitySegments >= 64 ? capacitySegments : 16384;
+        this.readbackPitch = ((this.width * 4 + 255) / 256) * 256;
+
+        if (!this.CreateRootSigAndPsos()) { this.Dispose(); return false; }
+
+        nint dev = this.d3d.RawDevice;
+        this.outTex = D3D12Helper.CreateTex2D(dev, this.width, this.height, DxgiRgba8Unorm, 4u, StateUnorderedAccess, 0.0f);
+        this.descHeap = D3D12Helper.CreateDescHeap(dev, 0u, 1u, 1u);
+        if (this.outTex == (nint)0 || this.descHeap == (nint)0) { this.Dispose(); return false; }
+        this.heapCpuBase = D3D12Helper.GetCpuDescHandle(this.descHeap);
+        this.heapGpuBase = D3D12Helper.GetGpuDescHandle(this.descHeap);
+        D3D12Helper.CreateTex2DUav(dev, this.outTex, DxgiRgba8Unorm, this.heapCpuBase);
+
+        int totalTiles = this.tilesX * this.tilesY;
+        this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.pathBuf = this.d3d.CreateBuffer((long)this.maxPaths * (long)VectorPathScene2D.PathStrideBytes, GpuBufferUsage3D.Upload);
+        this.segBuf = this.d3d.CreateBuffer((long)this.maxSegs * (long)VectorPathScene2D.SegStrideBytes, GpuBufferUsage3D.Upload);
+        this.tileCountRes = D3D12Helper.CreateUavBuffer(dev, (ulong)totalTiles * 4UL, StateUnorderedAccess);
+        this.tileListRes = D3D12Helper.CreateUavBuffer(dev, (ulong)totalTiles * (ulong)MaxPathsPerTile * 4UL, StateUnorderedAccess);
+        if (this.cbBuf == 0L || this.pathBuf == 0L || this.segBuf == 0L
+            || this.tileCountRes == (nint)0 || this.tileListRes == (nint)0) {
+            this.Dispose();
+            return false;
+        }
+
+        this.scratch = NativeMemory.Alloc(416L);
+        NativeMemory.Fill(this.scratch, 0, 416L);
+        this.ready = true;
+        return true;
+    }
+
+    public bool Rasterize(VectorPathScene2D scene, float bgR, float bgG, float bgB, float bgA, bool copyToReadback) {
+        if (!this.ready || scene == null) { return false; }
+        scene.EndPath();
+        int pCnt = scene.PathCount;
+        int sCnt = scene.SegmentCount;
+        if (pCnt > this.maxPaths || sCnt > this.maxSegs) { return false; }
+
+        if (pCnt > 0 && sCnt > 0) {
+            long pBytes = (long)pCnt * (long)VectorPathScene2D.PathStrideBytes;
+            long sBytes = (long)sCnt * (long)VectorPathScene2D.SegStrideBytes;
+            nint pTmp = NativeMemory.Alloc(pBytes);
+            nint sTmp = NativeMemory.Alloc(sBytes);
+            scene.PackToNative(pTmp, sTmp);
+            bool upOk = this.d3d.UploadBuffer(this.pathBuf, pTmp, pBytes, 0L)
+                     && this.d3d.UploadBuffer(this.segBuf, sTmp, sBytes, 0L);
+            NativeMemory.Free(sTmp); NativeMemory.Free(pTmp);
+            if (!upOk) { return false; }
+        }
+
+        if (copyToReadback && this.readbackBuf == 0L) {
+            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackPitch * (long)this.height, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return false; }
+        }
+
+        nint cb = this.scratch;
+        NativeMemory.Fill(cb, 0, 256);
+        NativeMemory.Write<float>(cb + (nint)0,  bgR);
+        NativeMemory.Write<float>(cb + (nint)4,  bgG);
+        NativeMemory.Write<float>(cb + (nint)8,  bgB);
+        NativeMemory.Write<float>(cb + (nint)12, bgA);
+        NativeMemory.Write<uint>(cb + (nint)16, (uint)this.width);
+        NativeMemory.Write<uint>(cb + (nint)20, (uint)this.height);
+        NativeMemory.Write<uint>(cb + (nint)24, (uint)this.tilesX);
+        NativeMemory.Write<uint>(cb + (nint)28, (uint)this.tilesY);
+        NativeMemory.Write<uint>(cb + (nint)32, (uint)pCnt);
+        NativeMemory.Write<uint>(cb + (nint)36, (uint)sCnt);
+        NativeMemory.Write<uint>(cb + (nint)40, (uint)MaxPathsPerTile);
+        if (!this.d3d.UploadBuffer(this.cbBuf, cb, 256L, 0L)) { return false; }
+
+        nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
+        nint pathRes = this.d3d.GetResourcePtr(this.pathBuf);
+        nint segRes = this.d3d.GetResourcePtr(this.segBuf);
+        nint rbRes = copyToReadback ? this.d3d.GetResourcePtr(this.readbackBuf) : (nint)0;
+
+        ulong cbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(cbRes, 11), cbRes);
+        ulong pGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(pathRes, 11), pathRes);
+        ulong sGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(segRes, 11), segRes);
+        ulong tcGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.tileCountRes, 11), this.tileCountRes);
+        ulong tlGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.tileListRes, 11), this.tileListRes);
+
+        nint heapArr = this.scratch + (nint)256;
+        NativeMemory.Write<nint>(heapArr, this.descHeap);
+        nint bars = this.scratch + (nint)264;
+
+        return this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 1u, pGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 2u, sGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 3u, tcGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 4u, tlGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 5u, this.heapGpuBase);
+
+            // Pass 1: Tile Binning (1 thread = 1 16x16 tile, zero atomics)
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBin);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, (uint)((this.tilesX + 7) / 8), (uint)((this.tilesY + 7) / 8), 1u);
+
+            D3D12Helper.WriteUavBarrier(bars + (nint)0,  this.tileCountRes);
+            D3D12Helper.WriteUavBarrier(bars + (nint)32, this.tileListRes);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bars);
+
+            // Pass 2: 16x SSAA Analytic Winding Rasterization (16x16 threads = 1 tile)
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoRaster);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, (uint)this.tilesX, (uint)this.tilesY, 1u);
+
+            if (copyToReadback && rbRes != (nint)0) {
+                D3D12Helper.WriteTransition(bars, this.outTex, StateUnorderedAccess, StateCopySource);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bars);
+                nint dstLoc = this.scratch + (nint)320;
+                nint srcLoc = this.scratch + (nint)368;
+                NativeMemory.Fill(dstLoc, 0, 48);
+                NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
+                NativeMemory.Write<uint>(dstLoc + (nint)8, 1u);
+                NativeMemory.Write<uint>(dstLoc + (nint)24, DxgiRgba8Unorm);
+                NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)this.width);
+                NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)this.height);
+                NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
+                NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)this.readbackPitch);
+                NativeMemory.Fill(srcLoc, 0, 48);
+                NativeMemory.Write<nint>(srcLoc + (nint)0, this.outTex);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
+                D3D12Helper.WriteTransition(bars, this.outTex, StateCopySource, StateUnorderedAccess);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bars);
+            }
+        });
+    }
+
+    public bool ReadbackRgba8(byte[] dstRgba) {
+        if (!this.ready || this.readbackBuf == 0L || dstRgba == null || dstRgba.Length < this.width * this.height * 4) {
+            return false;
+        }
+        long total = (long)this.readbackPitch * (long)this.height;
+        nint tmp = NativeMemory.Alloc(total);
+        if (tmp == (nint)0) { return false; }
+        bool ok = this.d3d.ReadbackBuffer(this.readbackBuf, tmp, total, 0L);
+        if (ok) {
+            int rowB = this.width * 4;
+            for (int y = 0; y < this.height; y = y + 1) {
+                nint sRow = tmp + (nint)((long)y * (long)this.readbackPitch);
+                int dOff = y * rowB;
+                for (int x = 0; x < rowB; x = x + 1) { dstRgba[dOff + x] = NativeMemory.Read<byte>(sRow + (nint)x); }
+            }
+        }
+        NativeMemory.Free(tmp);
+        return ok;
+    }
+
+    private bool CreateRootSigAndPsos() {
+        // 6 params (stride 32B): [0]=CBV b0, [1]=SRV t0 paths, [2]=SRV t1 segs, [3]=UAV u0 tileCounts, [4]=UAV u1 tileLists, [5]=Table UAV u2 outTex
+        nint r0 = NativeMemory.Alloc(20); NativeMemory.Fill(r0, 0, 20);
+        NativeMemory.Write<uint>(r0 + (nint)0, 1u); // UAV
+        NativeMemory.Write<uint>(r0 + (nint)4, 1u);
+        NativeMemory.Write<uint>(r0 + (nint)8, 2u); // u2
+
+        nint ps = NativeMemory.Alloc(6 * 32); NativeMemory.Fill(ps, 0, 6 * 32);
+        NativeMemory.Write<uint>(ps + (nint)0,   2u); NativeMemory.Write<uint>(ps + (nint)8,   0u);
+        NativeMemory.Write<uint>(ps + (nint)32,  3u); NativeMemory.Write<uint>(ps + (nint)40,  0u);
+        NativeMemory.Write<uint>(ps + (nint)64,  3u); NativeMemory.Write<uint>(ps + (nint)72,  1u);
+        NativeMemory.Write<uint>(ps + (nint)96,  4u); NativeMemory.Write<uint>(ps + (nint)104, 0u);
+        NativeMemory.Write<uint>(ps + (nint)128, 4u); NativeMemory.Write<uint>(ps + (nint)136, 1u);
+        NativeMemory.Write<uint>(ps + (nint)160, 0u); NativeMemory.Write<uint>(ps + (nint)168, 1u); NativeMemory.Write<nint>(ps + (nint)176, r0);
+
+        nint desc = NativeMemory.Alloc(40); NativeMemory.Fill(desc, 0, 40);
+        NativeMemory.Write<uint>(desc + (nint)0, 6u);
+        NativeMemory.Write<nint>(desc + (nint)8, ps);
+
+        nint blob = (nint)0; nint err = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, desc, 1u, ref blob, ref err);
+        NativeMemory.Free(desc); NativeMemory.Free(ps); NativeMemory.Free(r0);
+        if (err != (nint)0) { D3D12Com.Release(ref err); }
+        if (hr < 0 || blob == (nint)0) { return false; }
+
+        nint ptr = NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(blob, 3), blob);
+        ulong len = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(blob, 4), blob);
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.d3d.RawDevice, 16),
+            this.d3d.RawDevice, 0u, ptr, len, D3D12Com.IidD3D12RootSignature, ref this.rootSig);
+        D3D12Com.Release(ref blob);
+        if (hr < 0 || this.rootSig == (nint)0) { return false; }
+
+        string src = BuildVectorHlsl();
+        nint b1 = D3D12Helper.CompileHlsl(src, "CSBinPathsToTiles", "cs_5_0");
+        nint b2 = D3D12Helper.CompileHlsl(src, "CSRasterizeVectorTiles", "cs_5_0");
+        if (b1 == (nint)0 || b2 == (nint)0) {
+            D3D12Com.Release(ref b1); D3D12Com.Release(ref b2);
+            return false;
+        }
+        this.psoBin = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, b1);
+        this.psoRaster = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, b2);
+        D3D12Com.Release(ref b1); D3D12Com.Release(ref b2);
+        return this.psoBin != (nint)0 && this.psoRaster != (nint)0;
+    }
+
+    private static string BuildVectorHlsl() {
+        return "cbuffer VecCb : register(b0) {\n"
+            + "  float4 uBgColor;\n"
+            + "  uint4  uDims;\n"   // width, height, tilesX, tilesY
+            + "  uint4  uCounts;\n" // pathCount, segCount, maxPathsPerTile, 0
+            + "};\n"
+            + "struct PathRec { float4 color; float4 bbox; uint4 meta; };\n"
+            + "StructuredBuffer<PathRec> gPaths : register(t0);\n"
+            + "StructuredBuffer<float4>  gSegs  : register(t1);\n"
+            + "RWStructuredBuffer<uint>  gTileCounts : register(u0);\n"
+            + "RWStructuredBuffer<uint>  gTileLists  : register(u1);\n"
+            + "RWTexture2D<float4>       gOutTex     : register(u2);\n"
+            + "[numthreads(8, 8, 1)]\n"
+            + "void CSBinPathsToTiles(uint3 tid : SV_DispatchThreadID) {\n"
+            + "  if (tid.x >= uDims.z || tid.y >= uDims.w) return;\n"
+            + "  uint tileIdx = tid.y * uDims.z + tid.x;\n"
+            + "  float tx0 = (float)(tid.x * 16u); float ty0 = (float)(tid.y * 16u);\n"
+            + "  float tx1 = tx0 + 16.0; float ty1 = ty0 + 16.0;\n"
+            + "  uint baseOff = tileIdx * uCounts.z;\n"
+            + "  uint cnt = 0u;\n"
+            + "  for (uint i = 0u; i < uCounts.x; i++) {\n"
+            + "    float4 bb = gPaths[i].bbox;\n"
+            + "    if (bb.z >= tx0 && bb.x <= tx1 && bb.w >= ty0 && bb.y <= ty1) {\n"
+            + "      if (cnt < uCounts.z) { gTileLists[baseOff + cnt] = i; cnt++; }\n"
+            + "    }\n"
+            + "  }\n"
+            + "  gTileCounts[tileIdx] = cnt;\n"
+            + "}\n"
+            + "[numthreads(16, 16, 1)]\n"
+            + "void CSRasterizeVectorTiles(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {\n"
+            + "  uint px = gid.x * 16u + gtid.x;\n"
+            + "  uint py = gid.y * 16u + gtid.y;\n"
+            + "  if (px >= uDims.x || py >= uDims.y) return;\n"
+            + "  uint tileIdx = gid.y * uDims.z + gid.x;\n"
+            + "  uint pCnt = gTileCounts[tileIdx];\n"
+            + "  float4 col = uBgColor;\n"
+            + "  if (pCnt == 0u) { gOutTex[uint2(px, py)] = col; return; }\n"
+            + "  uint baseOff = tileIdx * uCounts.z;\n"
+            + "  static const float2 kSub[16] = {\n"
+            + "    float2(0.0625,0.1875), float2(0.3125,0.0625), float2(0.5625,0.1875), float2(0.8125,0.0625),\n"
+            + "    float2(0.1875,0.4375), float2(0.4375,0.3125), float2(0.6875,0.4375), float2(0.9375,0.3125),\n"
+            + "    float2(0.0625,0.6875), float2(0.3125,0.5625), float2(0.5625,0.6875), float2(0.8125,0.5625),\n"
+            + "    float2(0.1875,0.9375), float2(0.4375,0.8125), float2(0.6875,0.9375), float2(0.9375,0.8125)\n"
+            + "  };\n"
+            + "  float fx = (float)px; float fy = (float)py;\n"
+            + "  for (uint k = 0u; k < pCnt; k++) {\n"
+            + "    PathRec p = gPaths[gTileLists[baseOff + k]];\n"
+            + "    if (fx + 1.0 < p.bbox.x || fx > p.bbox.z || fy + 1.0 < p.bbox.y || fy > p.bbox.w) continue;\n"
+            + "    int wind[16];\n"
+            + "    [unroll] for (int s = 0; s < 16; s++) { wind[s] = 0; }\n"
+            + "    uint sEnd = p.meta.x + p.meta.y;\n"
+            + "    for (uint si = p.meta.x; si < sEnd; si++) {\n"
+            + "      float4 seg = gSegs[si];\n"
+            + "      float yMin = min(seg.y, seg.w); float yMax = max(seg.y, seg.w);\n"
+            + "      if (yMax <= fy || yMin >= fy + 1.0) continue;\n"
+            + "      if (max(seg.x, seg.z) < fx) continue;\n"
+            + "      int dir = (seg.w > seg.y) ? 1 : -1;\n"
+            + "      float invDy = 1.0 / (seg.w - seg.y);\n"
+            + "      [unroll] for (int s = 0; s < 16; s++) {\n"
+            + "        float sy = fy + kSub[s].y;\n"
+            + "        if (sy >= yMin && sy < yMax) {\n"
+            + "          float xInt = seg.x + (sy - seg.y) * invDy * (seg.z - seg.x);\n"
+            + "          if (xInt > fx + kSub[s].x) { wind[s] += dir; }\n"
+            + "        }\n"
+            + "      }\n"
+            + "    }\n"
+            + "    uint hits = 0u;\n"
+            + "    if (p.meta.z == 1u) {\n"
+            + "      [unroll] for (int s = 0; s < 16; s++) { if ((wind[s] & 1) != 0) hits++; }\n"
+            + "    } else {\n"
+            + "      [unroll] for (int s = 0; s < 16; s++) { if (wind[s] != 0) hits++; }\n"
+            + "    }\n"
+            + "    if (hits > 0u) {\n"
+            + "      float a = p.color.a * ((float)hits * 0.0625);\n"
+            + "      col.rgb = lerp(col.rgb, p.color.rgb, a);\n"
+            + "      col.a = a + col.a * (1.0 - a);\n"
+            + "    }\n"
+            + "  }\n"
+            + "  gOutTex[uint2(px, py)] = saturate(col);\n"
+            + "}\n";
+    }
+
+    public void Dispose() {
+        if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
+        D3D12Com.Release(ref this.psoRaster);
+        D3D12Com.Release(ref this.psoBin);
+        D3D12Com.Release(ref this.rootSig);
+        D3D12Com.Release(ref this.descHeap);
+        D3D12Com.Release(ref this.outTex);
+        D3D12Com.Release(ref this.tileListRes);
+        D3D12Com.Release(ref this.tileCountRes);
+        if (this.d3d != null) {
+            if (this.readbackBuf != 0L) { this.d3d.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.segBuf != 0L)      { this.d3d.DestroyBuffer(this.segBuf);      this.segBuf = 0L; }
+            if (this.pathBuf != 0L)     { this.d3d.DestroyBuffer(this.pathBuf);     this.pathBuf = 0L; }
+            if (this.cbBuf != 0L)       { this.d3d.DestroyBuffer(this.cbBuf);       this.cbBuf = 0L; }
+        }
+        if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
+        this.ready = false;
+    }
+}

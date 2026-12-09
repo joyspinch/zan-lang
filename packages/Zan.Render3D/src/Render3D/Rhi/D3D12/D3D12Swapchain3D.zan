@@ -12,7 +12,18 @@ using System.Runtime.InteropServices;
 namespace Render3D.Rhi.D3D12;
 
 public sealed class D3D12Swapchain3D {
+    public const int ColorModeSdr8 = 0;      // R8G8B8A8_UNORM + sRGB G22 P709
+    public const int ColorModeHdr10Pq = 1;   // R10G10B10A2_UNORM + HDR10 ST.2084 PQ P2020
+    public const int ColorModeHdr16ScRgb = 2;// R16G16B16A16_FLOAT + scRGB Linear P709
+
     private const uint DxgiFormatR8G8B8A8Unorm = 28u;
+    private const uint DxgiFormatR10G10B10A2Unorm = 24u;
+    private const uint DxgiFormatR16G16B16A16Float = 10u;
+    private const uint DxgiColorSpaceSdr709 = 0u;
+    private const uint DxgiColorSpaceScRgb10 = 1u;
+    private const uint DxgiColorSpaceHdr10Pq2020 = 12u;
+    private const uint DxgiSwapChainFlagAllowTearing = 0x800u;
+    private const uint DxgiPresentAllowTearing = 0x200u;
     private const uint DxgiUsageRenderTargetOutput = 0x20u;
     private const uint DxgiSwapEffectFlipDiscard = 4u;
     private const uint StatePresent = 0u;
@@ -28,20 +39,93 @@ public sealed class D3D12Swapchain3D {
     private int bufferCount;
     private int width;
     private int height;
+    private int colorMode;
+    private uint backBufferFormat;
+    private uint colorSpaceType;
+    private bool tearingSupported;
+    private bool allowTearingActive;
+    private bool hdrColorSpaceApplied;
     private bool ready;
     private nint barScratch; // 复用 64B Barrier 暂存区，消除每帧 Alloc/Free
 
     public D3D12Swapchain3D(D3D12Device3D device) {
         this.d3d = device;
+        this.backBufferFormat = DxgiFormatR8G8B8A8Unorm;
+        this.colorSpaceType = DxgiColorSpaceSdr709;
     }
 
     public bool IsReady { get { return this.ready; } }
     public int Width { get { return this.width; } }
     public int Height { get { return this.height; } }
     public int BufferCount { get { return this.bufferCount; } }
+    public int ColorMode { get { return this.colorMode; } }
+    public uint BackBufferDxgiFormat { get { return this.backBufferFormat; } }
+    public uint ColorSpaceType { get { return this.colorSpaceType; } }
+    public bool TearingSupported { get { return this.tearingSupported; } }
+    public bool VrrTearingActive { get { return this.allowTearingActive; } }
+    public bool IsHdrColorSpaceApplied { get { return this.hdrColorSpaceApplied; } }
 
-    // 绑定 Win32 HWND 并创建 FLIP_DISCARD 硬件交换链（默认双/三缓冲，buffers 钳位在 [2, 3]）。
+    // 静态查询宿主 DXGI 1.5 是否支持 VRR/G-Sync/FreeSync 无撕裂直呈（ALLOW_TEARING）。
+    public static bool ProbeVrrTearingSupport() {
+#if WINDOWS
+        if (!D3D12Com.Load() || D3D12Com.FnCreateDXGIFactory1 == (nint)0 || D3D12Com.IidDxgiFactory5 == (nint)0) {
+            return false;
+        }
+        nint fac5 = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.FnCreateDXGIFactory1, D3D12Com.IidDxgiFactory5, ref fac5);
+        if (hr < 0 || fac5 == (nint)0) { return false; }
+        nint valBuf = NativeMemory.Alloc(4);
+        NativeMemory.Write<uint>(valBuf, 0u);
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(fac5, 28), fac5, 0u, valBuf, 4u); // CheckFeatureSupport(ALLOW_TEARING=0)
+        uint supported = NativeMemory.Read<uint>(valBuf);
+        NativeMemory.Free(valBuf);
+        D3D12Com.Release(ref fac5);
+        return hr >= 0 && supported != 0u;
+#else
+        return false;
+#endif
+    }
+
+    // SMPTE ST.2084 PQ OETF（将归一化亮度 L ∈ [0, 1]，1.0 = 10,000 nits 编码为 10-bit HDR10 PQ 信号）。
+    public static float EncodeSt2084Pq(float linearNorm10000Nits) {
+        float y = linearNorm10000Nits;
+        if (y <= 0.0f) { return 0.0f; }
+        if (y > 1.0f) { y = 1.0f; }
+        double m1 = 0.1593017578125;
+        double m2 = 78.84375;
+        double c1 = 0.8359375;
+        double c2 = 18.8515625;
+        double c3 = 18.6875;
+        double ym1 = Math.Pow((double)y, m1);
+        double num = c1 + c2 * ym1;
+        double den = 1.0 + c3 * ym1;
+        return (float)Math.Pow(num / den, m2);
+    }
+
+    // Rec.709 线性 HDR -> Rec.2020 + ST.2084 PQ 10-bit 硬件输出着色器片段（可直接接入后处理/交换链 Blit）。
+    public static string BuildHdr10PqOutputHlsl() {
+        return "float3 Rec709ToRec2020(float3 c) {\n"
+            + "  static const float3x3 m = float3x3(\n"
+            + "    0.627404, 0.329283, 0.043313,\n"
+            + "    0.069097, 0.919540, 0.011362,\n"
+            + "    0.016391, 0.088013, 0.895595);\n"
+            + "  return mul(m, max(c, 0.0));\n"
+            + "}\n"
+            + "float3 LinearToSt2084Pq(float3 linearNits, float maxNits) {\n"
+            + "  float3 y = saturate((linearNits * maxNits) / 10000.0);\n"
+            + "  float3 ym1 = pow(y, 0.1593017578125);\n"
+            + "  return pow((0.8359375 + 18.8515625 * ym1) / (1.0 + 18.6875 * ym1), 78.84375);\n"
+            + "}\n";
+    }
+
+    // 绑定 Win32 HWND 并创建 FLIP_DISCARD 硬件交换链（默认 SDR 8-bit + 自动启用 VRR ALLOW_TEARING，buffers 钳位在 [2, 3]）。
     public bool InitializeWin32(nint windowHwnd, int targetWidth, int targetHeight, int buffers) {
+        return this.InitializeWin32Ex(windowHwnd, targetWidth, targetHeight, buffers, ColorModeSdr8, true);
+    }
+
+    // 扩展初始化：支持 10-bit HDR10 PQ (R10G10B10A2_UNORM + G2084 P2020) / 16-bit scRGB (R16G16B16A16_FLOAT) 与 VRR ALLOW_TEARING。
+    public bool InitializeWin32Ex(nint windowHwnd, int targetWidth, int targetHeight, int buffers,
+                                  int desiredColorMode, bool enableVrrTearing) {
 #if WINDOWS
         if (this.d3d == null || !this.d3d.IsReady || windowHwnd == (nint)0 || targetWidth <= 0 || targetHeight <= 0) {
             return false;
@@ -55,24 +139,53 @@ public sealed class D3D12Swapchain3D {
         this.width = targetWidth;
         this.height = targetHeight;
         this.bufferCount = buffers >= 3 ? 3 : 2;
+        this.colorMode = desiredColorMode;
+        if (desiredColorMode == ColorModeHdr10Pq) {
+            this.backBufferFormat = DxgiFormatR10G10B10A2Unorm;
+            this.colorSpaceType = DxgiColorSpaceHdr10Pq2020;
+        } else if (desiredColorMode == ColorModeHdr16ScRgb) {
+            this.backBufferFormat = DxgiFormatR16G16B16A16Float;
+            this.colorSpaceType = DxgiColorSpaceScRgb10;
+        } else {
+            this.colorMode = ColorModeSdr8;
+            this.backBufferFormat = DxgiFormatR8G8B8A8Unorm;
+            this.colorSpaceType = DxgiColorSpaceSdr709;
+        }
 
         nint fac = (nint)0;
         int hr = NativeMemory.Invoke<int>(D3D12Com.FnCreateDXGIFactory1, D3D12Com.IidDxgiFactory4, ref fac);
         if (hr < 0 || fac == (nint)0) { return false; }
         this.factory4 = fac;
 
+        // 探测 DXGI 1.5 VRR ALLOW_TEARING 能力
+        this.tearingSupported = false;
+        if (D3D12Com.IidDxgiFactory5 != (nint)0) {
+            nint fac5 = (nint)0;
+            if (NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.factory4, 0), this.factory4, D3D12Com.IidDxgiFactory5, ref fac5) >= 0 && fac5 != (nint)0) {
+                nint valBuf = NativeMemory.Alloc(4);
+                NativeMemory.Write<uint>(valBuf, 0u);
+                int th = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(fac5, 28), fac5, 0u, valBuf, 4u);
+                this.tearingSupported = (th >= 0 && NativeMemory.Read<uint>(valBuf) != 0u);
+                NativeMemory.Free(valBuf);
+                D3D12Com.Release(ref fac5);
+            }
+        }
+        this.allowTearingActive = enableVrrTearing && this.tearingSupported;
+        uint scFlags = this.allowTearingActive ? DxgiSwapChainFlagAllowTearing : 0u;
+
         // DXGI_SWAP_CHAIN_DESC1 (48B)
         nint desc = NativeMemory.Alloc(48);
         NativeMemory.Fill(desc, 0, 48);
         NativeMemory.Write<uint>(desc + (nint)0, (uint)this.width);
         NativeMemory.Write<uint>(desc + (nint)4, (uint)this.height);
-        NativeMemory.Write<uint>(desc + (nint)8, DxgiFormatR8G8B8A8Unorm);
+        NativeMemory.Write<uint>(desc + (nint)8, this.backBufferFormat);
         NativeMemory.Write<uint>(desc + (nint)16, 1u); // SampleDesc.Count = 1
         NativeMemory.Write<uint>(desc + (nint)24, DxgiUsageRenderTargetOutput);
         NativeMemory.Write<uint>(desc + (nint)28, (uint)this.bufferCount);
         NativeMemory.Write<uint>(desc + (nint)32, 0u); // DXGI_SCALING_STRETCH
         NativeMemory.Write<uint>(desc + (nint)36, DxgiSwapEffectFlipDiscard);
         NativeMemory.Write<uint>(desc + (nint)40, 0u); // DXGI_ALPHA_MODE_UNSPECIFIED
+        NativeMemory.Write<uint>(desc + (nint)44, scFlags);
 
         nint sc1 = (nint)0;
         hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.factory4, 15),
@@ -88,6 +201,17 @@ public sealed class D3D12Swapchain3D {
         D3D12Com.Release(ref sc1);
         if (hr < 0 || sc3 == (nint)0) { this.Dispose(); return false; }
         this.swapChain3 = sc3;
+
+        // 对 10-bit HDR10 PQ / 16-bit scRGB 自动配置 IDXGISwapChain3::SetColorSpace1（slot 37=Check, 38=Set）
+        this.hdrColorSpaceApplied = false;
+        if (this.colorMode != ColorModeSdr8) {
+            uint csSupport = 0u;
+            int csHr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 37), this.swapChain3, this.colorSpaceType, ref csSupport);
+            if (csHr >= 0 && (csSupport & 1u) != 0u) {
+                int setHr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 38), this.swapChain3, this.colorSpaceType);
+                this.hdrColorSpaceApplied = (setHr >= 0);
+            }
+        }
 
         if (!this.AcquireBackBuffers()) { this.Dispose(); return false; }
         this.barScratch = NativeMemory.Alloc(64L);
@@ -106,8 +230,9 @@ public sealed class D3D12Swapchain3D {
         this.d3d.WaitIdle();
         this.ReleaseBackBuffers();
 
+        uint scFlags = this.allowTearingActive ? DxgiSwapChainFlagAllowTearing : 0u;
         int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 13),
-            this.swapChain3, (uint)this.bufferCount, (uint)newWidth, (uint)newHeight, DxgiFormatR8G8B8A8Unorm, 0u);
+            this.swapChain3, (uint)this.bufferCount, (uint)newWidth, (uint)newHeight, this.backBufferFormat, scFlags);
         if (hr < 0) { this.ready = false; return false; }
 
         this.width = newWidth;
@@ -150,14 +275,15 @@ public sealed class D3D12Swapchain3D {
         if (this.barScratch == (nint)0) { NativeMemory.Free(bar); }
         if (!copyOk) { return false; }
 
-        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 8), this.swapChain3, vsync ? 1u : 0u, 0u);
+        uint presentFlags = (!vsync && this.allowTearingActive) ? DxgiPresentAllowTearing : 0u;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 8), this.swapChain3, vsync ? 1u : 0u, presentFlags);
         return hr >= 0;
 #else
         return false;
 #endif
     }
 
-    // 三帧并行零拷贝非阻塞窗口直呈（经 D3D12FrameRing3D 异步提交 CopyResource，消除每帧 WaitIdle）。
+    // 三帧并行零拷贝非阻塞窗口直呈（经 D3D12FrameRing3D 异步提交 CopyResource，消除每帧 WaitIdle，支持 VRR ALLOW_TEARING）。
     public bool PresentFromResourcePipelined(D3D12FrameRing3D ring, nint srcResource, uint srcCurrentState, bool vsync) {
 #if WINDOWS
         if (!this.ready || this.swapChain3 == (nint)0 || ring == null || !ring.IsReady || srcResource == (nint)0 || this.backBuffers == null) {
@@ -181,7 +307,8 @@ public sealed class D3D12Swapchain3D {
         if (this.barScratch == (nint)0) { NativeMemory.Free(bar); }
         if (!copyOk) { return false; }
 
-        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 8), this.swapChain3, vsync ? 1u : 0u, 0u);
+        uint presentFlags = (!vsync && this.allowTearingActive) ? DxgiPresentAllowTearing : 0u;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.swapChain3, 8), this.swapChain3, vsync ? 1u : 0u, presentFlags);
         return hr >= 0;
 #else
         return false;
