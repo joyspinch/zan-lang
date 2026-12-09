@@ -54,9 +54,12 @@ public sealed class D3D12Ddgi3D {
     private const int DistTileSize = 16; // 14x14 interior + 1px octahedral border
     private const uint DxgiRgba16Float = 10u;
     private const uint DxgiRgba8Unorm = 28u;
+    private const uint DxgiFormatR32G32B32Float = 6u;
+    private const uint DxgiFormatR32Uint = 42u;
     private const uint StateUnorderedAccess = 0x8u;
     private const uint StateNonPixelShaderResource = 0x40u;
     private const uint StateCopySource = 0x800u;
+    private const uint StateRaytracingAS = 0x400000u;
 
     private D3D12Device3D d3d;
     private int countX; private int countY; private int countZ;
@@ -69,12 +72,23 @@ public sealed class D3D12Ddgi3D {
     private int frameIndex;
     private int triangleCount;
     private bool ready;
+    private bool usingHardwareDxr;
+    private nint device5;
 
     private nint rootSig;
     private nint psoTrace;
     private nint psoIrr;
     private nint psoDist;
     private nint psoPreview;
+
+    // 硬件 DXR 1.1 BLAS/TLAS 加速结构（RT Core O(log N) 探针光线求交）
+    private long blasVertBuf;
+    private long blasIdxBuf;
+    private nint blasRes;
+    private nint tlasRes;
+    private nint scratchRes;
+    private long instDescBuf;
+    public string LastDxrDiag;
 
     // GPU 资源（双缓冲辐照度/切比雪夫距离图集，支持无缝递归多反弹）
     private nint irrTex0; private nint irrTex1;
@@ -99,9 +113,11 @@ public sealed class D3D12Ddgi3D {
 
     public D3D12Ddgi3D(D3D12Device3D device) {
         this.d3d = device;
+        this.LastDxrDiag = "";
     }
 
     public bool IsReady { get { return this.ready; } }
+    public bool UsingHardwareDxr11 { get { return this.usingHardwareDxr; } }
     public int ProbeCount { get { return this.probeCount; } }
     public int RaysPerProbe { get { return this.raysPerProbe; } }
     public int IrradianceAtlasWidth { get { return this.irrAtlasW; } }
@@ -115,6 +131,12 @@ public sealed class D3D12Ddgi3D {
 
     public bool Initialize(int probeCountX, int probeCountY, int probeCountZ, int raysPerProbeCount,
                            int previewWidth, int previewHeight) {
+        return this.Initialize(probeCountX, probeCountY, probeCountZ, raysPerProbeCount, previewWidth, previewHeight, true);
+    }
+
+    // 支持显式开关硬件 DXR 1.1 RT Core（allowHardwareDxr=true 时在 RTX/RDNA2+ 自动启用 BLAS/TLAS + SM 6.5 Inline RayQuery，非 DXR 硬件无缝回落 SM 5.0 Compute）。
+    public bool Initialize(int probeCountX, int probeCountY, int probeCountZ, int raysPerProbeCount,
+                           int previewWidth, int previewHeight, bool allowHardwareDxr) {
         if (this.d3d == null || !this.d3d.IsReady || probeCountX <= 0 || probeCountY <= 0 || probeCountZ <= 0) { return false; }
         if (D3D12Com.FnD3D12SerializeRootSignature == (nint)0 || D3D12Com.FnD3DCompile == (nint)0) { return false; }
         this.Dispose();
@@ -132,7 +154,15 @@ public sealed class D3D12Ddgi3D {
         this.previewH = previewHeight > 0 ? previewHeight : 180;
         this.readbackPitch = ((this.previewW * 4 + 255) / 256) * 256;
 
-        if (!this.CreateRootSigAndPsos()) { this.Dispose(); return false; }
+        if (allowHardwareDxr && D3D12RayTracing3D.ProbeRaytracingTier(this.d3d) >= D3D12RayTracing3D.Tier1_1 && D3D12Com.IidD3D12Device5 != (nint)0) {
+            nint rawDev = this.d3d.RawDevice;
+            nint d5 = (nint)0;
+            if (NativeMemory.Invoke<int>(D3D12Com.VtblSlot(rawDev, 0), rawDev, D3D12Com.IidD3D12Device5, ref d5) >= 0 && d5 != (nint)0) {
+                this.device5 = d5;
+            }
+        }
+
+        if (!this.CreateRootSigAndPsos(allowHardwareDxr)) { this.Dispose(); return false; }
         if (!this.CreateAtlasesAndHeap()) { this.Dispose(); return false; }
 
         this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
@@ -151,16 +181,136 @@ public sealed class D3D12Ddgi3D {
         this.frameIndex = 0;
     }
 
-    // 上传场景三角形（复用 D3D12RayTracing3D.WriteTriangle 64B/三角形布局，albedo.rgb > 1.0 可作为自发光面板）。
+    // 上传场景三角形（复用 D3D12RayTracing3D.WriteTriangle 64B/三角形布局；硬件 DXR 1.1 就绪时同步构建 GPU BLAS + TLAS）。
     public bool BuildScene(nint trianglesPtr, int triCount) {
         if (!this.ready || trianglesPtr == (nint)0 || triCount <= 0) { return false; }
+        this.ReleaseSceneResources();
         long bytes = (long)triCount * 64L;
-        if (this.triBuf != 0L) { this.d3d.WaitIdle(); this.d3d.DestroyBuffer(this.triBuf); this.triBuf = 0L; }
         this.triBuf = this.d3d.CreateBuffer(bytes, GpuBufferUsage3D.Upload);
-        if (this.triBuf == 0L) { return false; }
-        if (!this.d3d.UploadBuffer(this.triBuf, trianglesPtr, bytes, 0L)) { return false; }
+        if (this.triBuf == 0L || !this.d3d.UploadBuffer(this.triBuf, trianglesPtr, bytes, 0L)) {
+            this.ReleaseSceneResources();
+            return false;
+        }
         this.triangleCount = triCount;
-        return true;
+        if (!this.usingHardwareDxr || this.device5 == (nint)0) { return true; }
+
+        int vCount = triCount * 3;
+        long vBytes = (long)vCount * 12L;
+        long iBytes = (long)vCount * 4L;
+        nint vTmp = NativeMemory.Alloc(vBytes);
+        nint iTmp = NativeMemory.Alloc(iBytes);
+        for (int t = 0; t < triCount; t = t + 1) {
+            long sf = (long)t * 16L;
+            long df = (long)t * 9L;
+            NativeMemory.At<float>(vTmp, df + 0L) = NativeMemory.At<float>(trianglesPtr, sf + 0L);
+            NativeMemory.At<float>(vTmp, df + 1L) = NativeMemory.At<float>(trianglesPtr, sf + 1L);
+            NativeMemory.At<float>(vTmp, df + 2L) = NativeMemory.At<float>(trianglesPtr, sf + 2L);
+            NativeMemory.At<float>(vTmp, df + 3L) = NativeMemory.At<float>(trianglesPtr, sf + 4L);
+            NativeMemory.At<float>(vTmp, df + 4L) = NativeMemory.At<float>(trianglesPtr, sf + 5L);
+            NativeMemory.At<float>(vTmp, df + 5L) = NativeMemory.At<float>(trianglesPtr, sf + 6L);
+            NativeMemory.At<float>(vTmp, df + 6L) = NativeMemory.At<float>(trianglesPtr, sf + 8L);
+            NativeMemory.At<float>(vTmp, df + 7L) = NativeMemory.At<float>(trianglesPtr, sf + 9L);
+            NativeMemory.At<float>(vTmp, df + 8L) = NativeMemory.At<float>(trianglesPtr, sf + 10L);
+            NativeMemory.At<uint>(iTmp, (long)(t * 3 + 0)) = (uint)(t * 3 + 0);
+            NativeMemory.At<uint>(iTmp, (long)(t * 3 + 1)) = (uint)(t * 3 + 1);
+            NativeMemory.At<uint>(iTmp, (long)(t * 3 + 2)) = (uint)(t * 3 + 2);
+        }
+        this.blasVertBuf = this.d3d.CreateBuffer(vBytes, GpuBufferUsage3D.Upload);
+        this.blasIdxBuf  = this.d3d.CreateBuffer(iBytes, GpuBufferUsage3D.Upload);
+        bool upOk = this.blasVertBuf != 0L && this.blasIdxBuf != 0L
+            && this.d3d.UploadBuffer(this.blasVertBuf, vTmp, vBytes, 0L)
+            && this.d3d.UploadBuffer(this.blasIdxBuf, iTmp, iBytes, 0L);
+        NativeMemory.Free(iTmp); NativeMemory.Free(vTmp);
+        if (!upOk) { this.ReleaseSceneResources(); return false; }
+
+        nint vRes = this.d3d.GetResourcePtr(this.blasVertBuf);
+        nint iRes = this.d3d.GetResourcePtr(this.blasIdxBuf);
+        ulong vGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(vRes, 11), vRes);
+        ulong iGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(iRes, 11), iRes);
+
+        nint geom = NativeMemory.Alloc(56); NativeMemory.Fill(geom, 0, 56);
+        NativeMemory.Write<uint>(geom + (nint)0, 0u);  // TRIANGLES
+        NativeMemory.Write<uint>(geom + (nint)4, 1u);  // OPAQUE
+        NativeMemory.Write<uint>(geom + (nint)16, DxgiFormatR32Uint);
+        NativeMemory.Write<uint>(geom + (nint)20, DxgiFormatR32G32B32Float);
+        NativeMemory.Write<uint>(geom + (nint)24, (uint)vCount);
+        NativeMemory.Write<uint>(geom + (nint)28, (uint)vCount);
+        NativeMemory.Write<ulong>(geom + (nint)32, iGpu);
+        NativeMemory.Write<ulong>(geom + (nint)40, vGpu);
+        NativeMemory.Write<ulong>(geom + (nint)48, 12UL);
+
+        nint blasIn = NativeMemory.Alloc(24); NativeMemory.Fill(blasIn, 0, 24);
+        NativeMemory.Write<uint>(blasIn + (nint)0, 1u); // BOTTOM_LEVEL
+        NativeMemory.Write<uint>(blasIn + (nint)4, 4u); // PREFER_FAST_TRACE
+        NativeMemory.Write<uint>(blasIn + (nint)8, 1u);
+        NativeMemory.Write<nint>(blasIn + (nint)16, geom);
+
+        nint info = NativeMemory.Alloc(24); NativeMemory.Fill(info, 0, 24);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.device5, 63), this.device5, blasIn, info);
+        ulong blasSize = D3D12Helper.Align256(NativeMemory.Read<ulong>(info + (nint)0));
+        ulong blasScr  = D3D12Helper.Align256(NativeMemory.Read<ulong>(info + (nint)8));
+
+        nint tlasIn = NativeMemory.Alloc(24); NativeMemory.Fill(tlasIn, 0, 24);
+        NativeMemory.Write<uint>(tlasIn + (nint)0, 0u); // TOP_LEVEL
+        NativeMemory.Write<uint>(tlasIn + (nint)4, 4u); // PREFER_FAST_TRACE
+        NativeMemory.Write<uint>(tlasIn + (nint)8, 1u);
+        NativeMemory.Fill(info, 0, 24);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.device5, 63), this.device5, tlasIn, info);
+        ulong tlasSize = D3D12Helper.Align256(NativeMemory.Read<ulong>(info + (nint)0));
+        ulong tlasScr  = D3D12Helper.Align256(NativeMemory.Read<ulong>(info + (nint)8));
+        NativeMemory.Free(info);
+
+        ulong maxScr = blasScr > tlasScr ? blasScr : tlasScr;
+        nint rawDev = this.d3d.RawDevice;
+        this.blasRes = D3D12Helper.CreateUavBuffer(rawDev, blasSize, StateRaytracingAS);
+        this.tlasRes = D3D12Helper.CreateUavBuffer(rawDev, tlasSize, StateRaytracingAS);
+        this.scratchRes = D3D12Helper.CreateUavBuffer(rawDev, maxScr, StateUnorderedAccess);
+        this.instDescBuf = this.d3d.CreateBuffer(64L, GpuBufferUsage3D.Upload);
+        if (this.blasRes == (nint)0 || this.tlasRes == (nint)0 || this.scratchRes == (nint)0 || this.instDescBuf == 0L) {
+            NativeMemory.Free(tlasIn); NativeMemory.Free(blasIn); NativeMemory.Free(geom);
+            this.ReleaseSceneResources(); return false;
+        }
+
+        ulong blasGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.blasRes, 11), this.blasRes);
+        ulong tlasGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.tlasRes, 11), this.tlasRes);
+        ulong scrGpu  = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.scratchRes, 11), this.scratchRes);
+
+        nint inst = NativeMemory.Alloc(64); NativeMemory.Fill(inst, 0, 64);
+        NativeMemory.Write<float>(inst + (nint)0,  1.0f);
+        NativeMemory.Write<float>(inst + (nint)20, 1.0f);
+        NativeMemory.Write<float>(inst + (nint)40, 1.0f);
+        NativeMemory.Write<uint>(inst + (nint)48, 0xFF000000u);
+        NativeMemory.Write<ulong>(inst + (nint)56, blasGpu);
+        this.d3d.UploadBuffer(this.instDescBuf, inst, 64L, 0L);
+        NativeMemory.Free(inst);
+        nint instRes = this.d3d.GetResourcePtr(this.instDescBuf);
+        NativeMemory.Write<ulong>(tlasIn + (nint)16, NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(instRes, 11), instRes));
+
+        nint blasBuild = NativeMemory.Alloc(48); NativeMemory.Fill(blasBuild, 0, 48);
+        NativeMemory.Write<ulong>(blasBuild + (nint)0, blasGpu);
+        NativeMemory.Copy(blasBuild + (nint)8, blasIn, 24L);
+        NativeMemory.Write<ulong>(blasBuild + (nint)40, scrGpu);
+
+        nint tlasBuild = NativeMemory.Alloc(48); NativeMemory.Fill(tlasBuild, 0, 48);
+        NativeMemory.Write<ulong>(tlasBuild + (nint)0, tlasGpu);
+        NativeMemory.Copy(tlasBuild + (nint)8, tlasIn, 24L);
+        NativeMemory.Write<ulong>(tlasBuild + (nint)40, scrGpu);
+
+        nint bar = NativeMemory.Alloc(32);
+        bool buildOk = this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            nint cl4 = (nint)0;
+            if (NativeMemory.Invoke<int>(D3D12Com.VtblSlot(cl, 0), cl, D3D12Com.IidD3D12GraphicsCommandList4, ref cl4) < 0 || cl4 == (nint)0) { return; }
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl4, 72), cl4, blasBuild, 0u, (nint)0);
+            D3D12Helper.WriteUavBarrier(bar, this.blasRes);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl4, 72), cl4, tlasBuild, 0u, (nint)0);
+            D3D12Helper.WriteUavBarrier(bar, this.tlasRes);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
+            D3D12Com.Release(ref cl4);
+        });
+        NativeMemory.Free(bar); NativeMemory.Free(tlasBuild); NativeMemory.Free(blasBuild);
+        NativeMemory.Free(tlasIn); NativeMemory.Free(blasIn); NativeMemory.Free(geom);
+        return buildOk;
     }
 
     // 单次命令列表合批执行完整 4-Pass DDGI 更新（探针光追 -> 辐照度八面体融合 -> 切比雪夫距离融合 -> 实时 GI 渲染）。
@@ -220,6 +370,8 @@ public sealed class D3D12Ddgi3D {
         ulong cbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(cbRes, 11), cbRes);
         ulong triGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(triRes, 11), triRes);
         ulong hitGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.rayHitRes, 11), this.rayHitRes);
+        ulong tlasGpu = (this.usingHardwareDxr && this.tlasRes != (nint)0)
+            ? NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.tlasRes, 11), this.tlasRes) : triGpu;
         nint hitRes = this.rayHitRes;
         nint rbRes = (copyPreviewToReadback && renderPreview) ? this.d3d.GetResourcePtr(this.readbackBuf) : (nint)0;
 
@@ -242,6 +394,7 @@ public sealed class D3D12Ddgi3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 1u, triGpu);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 2u, hitGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 6u, tlasGpu);
 
             // Pass 1: Trace Probe Rays (samples prevIrrSrv & prevDistSrv for true multi-bounce GI)
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoTrace);
@@ -329,14 +482,31 @@ public sealed class D3D12Ddgi3D {
         return ok;
     }
 
+    public bool ReadbackPreviewRgba8Ptr(nint dstRgbaPtr) {
+        if (!this.ready || this.readbackBuf == 0L || dstRgbaPtr == (nint)0) { return false; }
+        long tightRow = (long)this.previewW * 4L;
+        if (this.readbackPitch == (int)tightRow) {
+            return this.d3d.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, tightRow * (long)this.previewH, 0L);
+        }
+        long total = (long)this.readbackPitch * (long)this.previewH;
+        nint tmp = NativeMemory.Alloc(total);
+        if (tmp == (nint)0) { return false; }
+        bool ok = this.d3d.ReadbackBuffer(this.readbackBuf, tmp, total, 0L);
+        if (ok) {
+            NativeMemory.Copy2D(dstRgbaPtr, (int)tightRow, tmp, this.readbackPitch, (int)tightRow, this.previewH);
+        }
+        NativeMemory.Free(tmp);
+        return ok;
+    }
+
     private static void WriteUavBar(nint dst, nint res) {
         NativeMemory.Fill(dst, 0, 32);
         NativeMemory.Write<uint>(dst + (nint)0, 2u);
         NativeMemory.Write<nint>(dst + (nint)8, res);
     }
 
-    private bool CreateRootSigAndPsos() {
-        // 6 params: 0=CBV(b0), 1=SRV(t0 tri), 2=UAV(u0 rayHits), 3=Table(t1 irr), 4=Table(t2 dist), 5=Table(u1 outTex) + 1 static linear sampler s0
+    private bool CreateRootSigAndPsos(bool allowHardwareDxr) {
+        // 7 params: 0=CBV(b0), 1=SRV(t0 tri), 2=UAV(u0 rayHits), 3=Table(t1 irr), 4=Table(t2 dist), 5=Table(u1 outTex), 6=SRV(t3 TLAS) + 1 static linear sampler s0
         nint r0 = NativeMemory.Alloc(20); NativeMemory.Fill(r0, 0, 20);
         NativeMemory.Write<uint>(r0 + (nint)0, 0u); NativeMemory.Write<uint>(r0 + (nint)4, 1u); NativeMemory.Write<uint>(r0 + (nint)8, 1u);
         nint r1 = NativeMemory.Alloc(20); NativeMemory.Fill(r1, 0, 20);
@@ -344,13 +514,14 @@ public sealed class D3D12Ddgi3D {
         nint r2 = NativeMemory.Alloc(20); NativeMemory.Fill(r2, 0, 20);
         NativeMemory.Write<uint>(r2 + (nint)0, 1u); NativeMemory.Write<uint>(r2 + (nint)4, 1u); NativeMemory.Write<uint>(r2 + (nint)8, 1u);
 
-        nint ps = NativeMemory.Alloc(6 * 32); NativeMemory.Fill(ps, 0, 6 * 32);
+        nint ps = NativeMemory.Alloc(7 * 32); NativeMemory.Fill(ps, 0, 7 * 32);
         NativeMemory.Write<uint>(ps + (nint)0,   2u); NativeMemory.Write<uint>(ps + (nint)8,   0u); // [0] CBV b0
         NativeMemory.Write<uint>(ps + (nint)32,  3u); NativeMemory.Write<uint>(ps + (nint)40,  0u); // [1] SRV t0
         NativeMemory.Write<uint>(ps + (nint)64,  4u); NativeMemory.Write<uint>(ps + (nint)72,  0u); // [2] UAV u0
         NativeMemory.Write<uint>(ps + (nint)96,  0u); NativeMemory.Write<uint>(ps + (nint)104, 1u); NativeMemory.Write<nint>(ps + (nint)112, r0); // [3] Table SRV t1
         NativeMemory.Write<uint>(ps + (nint)128, 0u); NativeMemory.Write<uint>(ps + (nint)136, 1u); NativeMemory.Write<nint>(ps + (nint)144, r1); // [4] Table SRV t2
         NativeMemory.Write<uint>(ps + (nint)160, 0u); NativeMemory.Write<uint>(ps + (nint)168, 1u); NativeMemory.Write<nint>(ps + (nint)176, r2); // [5] Table UAV u1
+        NativeMemory.Write<uint>(ps + (nint)192, 3u); NativeMemory.Write<uint>(ps + (nint)200, 3u); // [6] SRV t3 (TLAS)
 
         nint samp = NativeMemory.Alloc(52); NativeMemory.Fill(samp, 0, 52);
         NativeMemory.Write<uint>(samp + (nint)0, 0x15u); // MIN_MAG_MIP_LINEAR
@@ -361,7 +532,7 @@ public sealed class D3D12Ddgi3D {
         NativeMemory.Write<float>(samp + (nint)36, 3.4e38f);
 
         nint desc = NativeMemory.Alloc(40); NativeMemory.Fill(desc, 0, 40);
-        NativeMemory.Write<uint>(desc + (nint)0, 6u);
+        NativeMemory.Write<uint>(desc + (nint)0, 7u);
         NativeMemory.Write<nint>(desc + (nint)8, ps);
         NativeMemory.Write<uint>(desc + (nint)16, 1u);
         NativeMemory.Write<nint>(desc + (nint)24, samp);
@@ -380,12 +551,41 @@ public sealed class D3D12Ddgi3D {
         D3D12Com.Release(ref blob);
         if (hr < 0 || this.rootSig == (nint)0) { return false; }
 
-        string src = BuildDdgiHlsl();
-        this.psoTrace   = this.CompileComputePso(src, "CSDdgiTraceRays");
-        this.psoIrr     = this.CompileComputePso(src, "CSDdgiBlendIrradiance");
-        this.psoDist    = this.CompileComputePso(src, "CSDdgiBlendDistance");
-        this.psoPreview = this.CompileComputePso(src, "CSDdgiRenderPreview");
-        return this.psoTrace != (nint)0 && this.psoIrr != (nint)0 && this.psoDist != (nint)0 && this.psoPreview != (nint)0;
+        // Blend 阶段与几何加速无关，始终使用 SM 5.0 DXBC 磁盘缓存
+        string src50 = BuildDdgiHlsl(false);
+        this.psoIrr  = this.CompileComputePso(src50, "CSDdgiBlendIrradiance");
+        this.psoDist = this.CompileComputePso(src50, "CSDdgiBlendDistance");
+        if (this.psoIrr == (nint)0 || this.psoDist == (nint)0) { return false; }
+
+        // Trace / Preview 优先尝试 SM 6.5 DXIL 硬件 DXR 1.1 Inline RayQuery（O(log N) RT Core 加速）
+        this.usingHardwareDxr = false;
+        if (allowHardwareDxr && this.device5 != (nint)0) {
+            string src65 = BuildDdgiHlsl(true);
+            string d1; string d2;
+            nint bTrace = D3D12RayTracing3D.CompileDxcSm65Shared(src65, "CSDdgiTraceRays", out d1);
+            nint bPrev  = bTrace != (nint)0 ? D3D12RayTracing3D.CompileDxcSm65Shared(src65, "CSDdgiRenderPreview", out d2) : (nint)0;
+            if (bTrace != (nint)0 && bPrev != (nint)0) {
+                nint pT = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, bTrace);
+                nint pP = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, bPrev);
+                D3D12Com.Release(ref bPrev); D3D12Com.Release(ref bTrace);
+                if (pT != (nint)0 && pP != (nint)0) {
+                    this.psoTrace = pT;
+                    this.psoPreview = pP;
+                    this.usingHardwareDxr = true;
+                    return true;
+                }
+                D3D12Com.Release(ref pP); D3D12Com.Release(ref pT);
+                this.LastDxrDiag = "CreateComputePso(DDGI DXIL) failed";
+            } else {
+                this.LastDxrDiag = d1.Length > 0 ? d1 : "DXC DDGI preview compile failed";
+                D3D12Com.Release(ref bPrev); D3D12Com.Release(ref bTrace);
+            }
+        }
+
+        // 无缝回落 SM 5.0 Compute Möller-Trumbore 光线求交
+        this.psoTrace   = this.CompileComputePso(src50, "CSDdgiTraceRays");
+        this.psoPreview = this.CompileComputePso(src50, "CSDdgiRenderPreview");
+        return this.psoTrace != (nint)0 && this.psoPreview != (nint)0;
     }
 
     private nint CompileComputePso(string hlsl, string entry) {
@@ -463,9 +663,64 @@ public sealed class D3D12Ddgi3D {
         NativeMemory.Free(ud);
     }
 
-    // ---- HLSL SM 5.0 完整 DDGI 4-Pass 着色器 ----
+    // ---- HLSL 完整 DDGI 4-Pass 着色器（dxr11=true 生成 SM 6.5 硬件 RT Core RayQuery；false 生成 SM 5.0 Compute 回落）----
 
-    private static string BuildDdgiHlsl() {
+    private static string BuildDdgiHlsl(bool dxr11) {
+        string tlasDecl = dxr11 ? "RaytracingAccelerationStructure gTlas : register(t3);\n" : "";
+        string traceFns = dxr11
+            ? "bool TraceScene(float3 o, float3 d, float maxT, out float outT, out float3 outN, out float3 outAlb, out bool outBack) {\n"
+            + "  outT = maxT; outN = float3(0,1,0); outAlb = float3(0,0,0); outBack = false;\n"
+            + "  RayQuery<RAY_FLAG_FORCE_OPAQUE> rq;\n"
+            + "  RayDesc ray; ray.Origin = o; ray.Direction = d; ray.TMin = 0.002; ray.TMax = maxT;\n"
+            + "  rq.TraceRayInline(gTlas, RAY_FLAG_NONE, 0xFF, ray);\n"
+            + "  rq.Proceed();\n"
+            + "  if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {\n"
+            + "    outT = rq.CommittedRayT();\n"
+            + "    TriRec tr = gTris[rq.CommittedPrimitiveIndex()];\n"
+            + "    float3 gn = normalize(cross(tr.v1.xyz - tr.v0.xyz, tr.v2.xyz - tr.v0.xyz));\n"
+            + "    outBack = dot(gn, d) > 0.0;\n"
+            + "    outN = outBack ? -gn : gn; outAlb = tr.albedo.rgb; return true;\n"
+            + "  }\n"
+            + "  return false;\n"
+            + "}\n"
+            + "bool TraceShadow(float3 o, float3 d, float maxT) {\n"
+            + "  RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;\n"
+            + "  RayDesc ray; ray.Origin = o; ray.Direction = d; ray.TMin = 0.002; ray.TMax = maxT;\n"
+            + "  rq.TraceRayInline(gTlas, RAY_FLAG_NONE, 0xFF, ray);\n"
+            + "  rq.Proceed();\n"
+            + "  return rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;\n"
+            + "}\n"
+            : "bool TraceScene(float3 o, float3 d, float maxT, out float outT, out float3 outN, out float3 outAlb, out bool outBack) {\n"
+            + "  outT = maxT; outN = float3(0,1,0); outAlb = float3(0,0,0); outBack = false;\n"
+            + "  bool hit = false;\n"
+            + "  uint tc = uScenePreview.x;\n"
+            + "  for (uint i = 0u; i < tc; i++) {\n"
+            + "    TriRec tr = gTris[i];\n"
+            + "    float3 e1 = tr.v1.xyz - tr.v0.xyz;\n"
+            + "    float3 e2 = tr.v2.xyz - tr.v0.xyz;\n"
+            + "    float3 p = cross(d, e2);\n"
+            + "    float det = dot(e1, p);\n"
+            + "    if (abs(det) < 1e-6) continue;\n"
+            + "    float invDet = 1.0 / det;\n"
+            + "    float3 tv = o - tr.v0.xyz;\n"
+            + "    float u = dot(tv, p) * invDet;\n"
+            + "    if (u < 0.0 || u > 1.0) continue;\n"
+            + "    float3 q = cross(tv, e1);\n"
+            + "    float v = dot(d, q) * invDet;\n"
+            + "    if (v < 0.0 || u + v > 1.0) continue;\n"
+            + "    float t = dot(e2, q) * invDet;\n"
+            + "    if (t > 0.002 && t < outT) {\n"
+            + "      outT = t; float3 gn = normalize(cross(e1, e2));\n"
+            + "      outBack = dot(gn, d) > 0.0;\n"
+            + "      outN = outBack ? -gn : gn; outAlb = tr.albedo.rgb; hit = true;\n"
+            + "    }\n"
+            + "  }\n"
+            + "  return hit;\n"
+            + "}\n"
+            + "bool TraceShadow(float3 o, float3 d, float maxT) {\n"
+            + "  float t; float3 n; float3 a; bool b;\n"
+            + "  return TraceScene(o, d, maxT, t, n, a, b);\n"
+            + "}\n";
         return "cbuffer DdgiCb : register(b0) {\n"
             + "  float4 uOriginBias;    // xyz=origin, w=normalBias\n"
             + "  float4 uSpacingMaxD;   // xyz=spacing, w=maxRayDist\n"
@@ -484,6 +739,7 @@ public sealed class D3D12Ddgi3D {
             + "RWStructuredBuffer<RayHit> gHits : register(u0);\n"
             + "Texture2D<float4> gIrrIn  : register(t1);\n"
             + "Texture2D<float4> gDistIn : register(t2);\n"
+            + tlasDecl
             + "RWTexture2D<float4> gOutTex : register(u1);\n"
             + "SamplerState gLinSamp : register(s0);\n"
             + "float2 SignNotZero(float2 v) { return float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0); }\n"
@@ -548,37 +804,7 @@ public sealed class D3D12Ddgi3D {
             + "  }\n"
             + "  return (sumIrr / max(sumW, 1e-4)) * uLightColInd.w;\n"
             + "}\n"
-            + "bool TraceScene(float3 o, float3 d, float maxT, out float outT, out float3 outN, out float3 outAlb, out bool outBack) {\n"
-            + "  outT = maxT; outN = float3(0,1,0); outAlb = float3(0,0,0); outBack = false;\n"
-            + "  bool hit = false;\n"
-            + "  uint tc = uScenePreview.x;\n"
-            + "  for (uint i = 0u; i < tc; i++) {\n"
-            + "    TriRec tr = gTris[i];\n"
-            + "    float3 e1 = tr.v1.xyz - tr.v0.xyz;\n"
-            + "    float3 e2 = tr.v2.xyz - tr.v0.xyz;\n"
-            + "    float3 p = cross(d, e2);\n"
-            + "    float det = dot(e1, p);\n"
-            + "    if (abs(det) < 1e-6) continue;\n"
-            + "    float invDet = 1.0 / det;\n"
-            + "    float3 tv = o - tr.v0.xyz;\n"
-            + "    float u = dot(tv, p) * invDet;\n"
-            + "    if (u < 0.0 || u > 1.0) continue;\n"
-            + "    float3 q = cross(tv, e1);\n"
-            + "    float v = dot(d, q) * invDet;\n"
-            + "    if (v < 0.0 || u + v > 1.0) continue;\n"
-            + "    float t = dot(e2, q) * invDet;\n"
-            + "    if (t > 0.002 && t < outT) {\n"
-            + "      outT = t; float3 gn = normalize(cross(e1, e2));\n"
-            + "      outBack = dot(gn, d) > 0.0;\n"
-            + "      outN = outBack ? -gn : gn; outAlb = tr.albedo.rgb; hit = true;\n"
-            + "    }\n"
-            + "  }\n"
-            + "  return hit;\n"
-            + "}\n"
-            + "bool TraceShadow(float3 o, float3 d, float maxT) {\n"
-            + "  float t; float3 n; float3 a; bool b;\n"
-            + "  return TraceScene(o, d, maxT, t, n, a, b);\n"
-            + "}\n"
+            + traceFns
             + "[numthreads(64, 1, 1)]\n"
             + "void CSDdgiTraceRays(uint3 tid : SV_DispatchThreadID) {\n"
             + "  uint totalProbes = uGridRays.x * uGridRays.y * uGridRays.z;\n"
@@ -694,8 +920,23 @@ public sealed class D3D12Ddgi3D {
             + "}\n";
     }
 
+    private void ReleaseSceneResources() {
+        if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
+        D3D12Com.Release(ref this.tlasRes);
+        D3D12Com.Release(ref this.blasRes);
+        D3D12Com.Release(ref this.scratchRes);
+        if (this.d3d != null) {
+            if (this.instDescBuf != 0L) { this.d3d.DestroyBuffer(this.instDescBuf); this.instDescBuf = 0L; }
+            if (this.blasIdxBuf != 0L)  { this.d3d.DestroyBuffer(this.blasIdxBuf);  this.blasIdxBuf = 0L; }
+            if (this.blasVertBuf != 0L) { this.d3d.DestroyBuffer(this.blasVertBuf); this.blasVertBuf = 0L; }
+            if (this.triBuf != 0L)      { this.d3d.DestroyBuffer(this.triBuf);      this.triBuf = 0L; }
+        }
+        this.triangleCount = 0;
+    }
+
     public void Dispose() {
         if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
+        this.ReleaseSceneResources();
         D3D12Com.Release(ref this.psoPreview);
         D3D12Com.Release(ref this.psoDist);
         D3D12Com.Release(ref this.psoIrr);
@@ -708,13 +949,13 @@ public sealed class D3D12Ddgi3D {
         D3D12Com.Release(ref this.irrTex1);
         D3D12Com.Release(ref this.irrTex0);
         D3D12Com.Release(ref this.rayHitRes);
+        D3D12Com.Release(ref this.device5);
         if (this.d3d != null) {
             if (this.readbackBuf != 0L) { this.d3d.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
-            if (this.triBuf != 0L)      { this.d3d.DestroyBuffer(this.triBuf);      this.triBuf = 0L; }
             if (this.cbBuf != 0L)       { this.d3d.DestroyBuffer(this.cbBuf);       this.cbBuf = 0L; }
         }
         if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
-        this.triangleCount = 0;
+        this.usingHardwareDxr = false;
         this.frameIndex = 0;
         this.ready = false;
     }
