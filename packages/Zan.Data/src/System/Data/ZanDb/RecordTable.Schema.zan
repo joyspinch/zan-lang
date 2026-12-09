@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Json;
 using System.Text;
 using System.Threading;
 
@@ -378,6 +379,102 @@ public partial class RecordTable {
         } finally {
             this.tlock.ExitWrite();
         }
+    }
+
+    // 导出全部活跃行到 UTF-8 JSONL 文件（每行一个 JSON 对象，使用标准库 JsonValue 转义）
+    public int ExportJsonl(string filePath) {
+        if (filePath == null || filePath.Length == 0) {
+            throw new ArgumentException("filePath cannot be empty");
+        }
+        StringBuilder sb = new StringBuilder();
+        int exported = 0;
+        RecordSchema s = this.schema;
+        this.Scan((int id, RecordRow row) => {
+            JsonValue obj = JsonValue.NewObject();
+            obj.PutInt("_id", id);
+            for (int i = 0; i < s.columns.Count; i = i + 1) {
+                RecordColumn col = s.columns[i];
+                if (col.dataType == RecordDataType.Int32) {
+                    obj.PutInt(col.name, row.GetInt32(col.name));
+                } else if (col.dataType == RecordDataType.Int64) {
+                    obj.Put(col.name, JsonValue.NewNum(Convert.ToString(row.GetInt64(col.name))));
+                } else if (col.dataType == RecordDataType.Float32) {
+                    obj.PutDouble(col.name, (double)row.GetFloat32(col.name));
+                } else if (col.dataType == RecordDataType.Float64) {
+                    obj.PutDouble(col.name, row.GetFloat64(col.name));
+                } else if (col.dataType == RecordDataType.FixedStr) {
+                    obj.PutStr(col.name, row.GetStr(col.name));
+                } else if (col.dataType == RecordDataType.Bool) {
+                    obj.PutBool(col.name, row.GetBool(col.name));
+                } else if (col.dataType == RecordDataType.VarStr) {
+                    obj.PutStr(col.name, row.GetVarStr(col.name));
+                }
+            }
+            sb.Append(obj.ToJson());
+            sb.Append("\n");
+            exported = exported + 1;
+            return true;
+        });
+        File.WriteAllText(filePath, sb.ToString());
+        return exported;
+    }
+
+    // 从 UTF-8 JSONL 文件分批导入行（每批 1000 行走 AddBulk，严格执行唯一约束）
+    public int ImportJsonl(string filePath) {
+        if (filePath == null || filePath.Length == 0) {
+            throw new ArgumentException("filePath cannot be empty");
+        }
+        if (!File.Exists(filePath)) {
+            throw new IOException("JSONL file not found: " + filePath);
+        }
+        string content = File.ReadAllText(filePath);
+        if (content == null || content.Length == 0) { return 0; }
+        List<string> lines = content.Split("\n");
+        RecordSchema s = this.schema;
+        List<RecordRow> batch = new List<RecordRow>();
+        int imported = 0;
+        for (int li = 0; li < lines.Count; li = li + 1) {
+            string line = lines[li].Trim();
+            if (line.Length == 0) { continue; }
+            JsonValue obj = JsonValue.Parse(line);
+            if (obj == null || !obj.IsObject()) {
+                throw new ArgumentException("invalid JSONL object at line " + Convert.ToString(li + 1));
+            }
+            RecordRow row = this.NewRow();
+            for (int i = 0; i < s.columns.Count; i = i + 1) {
+                RecordColumn col = s.columns[i];
+                JsonValue v = obj.Get(col.name);
+                if (v == null || v.IsNull()) { continue; }
+                if (col.dataType == RecordDataType.Int32) {
+                    row.SetInt32(col.name, v.AsInt(0));
+                } else if (col.dataType == RecordDataType.Int64) {
+                    row.SetInt64(col.name, v.AsLong(0L));
+                } else if (col.dataType == RecordDataType.Float32) {
+                    row.SetFloat32(col.name, (float)v.AsDouble(0.0));
+                } else if (col.dataType == RecordDataType.Float64) {
+                    row.SetFloat64(col.name, v.AsDouble(0.0));
+                } else if (col.dataType == RecordDataType.FixedStr) {
+                    row.SetStr(col.name, v.AsString(""));
+                } else if (col.dataType == RecordDataType.Bool) {
+                    row.SetBool(col.name, v.AsBool(false));
+                } else if (col.dataType == RecordDataType.VarStr) {
+                    row.SetVarStr(col.name, v.AsString(""));
+                }
+            }
+            batch.Add(row);
+            if (batch.Count >= 1000) {
+                int fid = 0;
+                this.AddBulk(batch, out fid);
+                imported = imported + batch.Count;
+                batch.Clear();
+            }
+        }
+        if (batch.Count > 0) {
+            int fid = 0;
+            this.AddBulk(batch, out fid);
+            imported = imported + batch.Count;
+        }
+        return imported;
     }
 
     private static void AppendSchemaColumn(RecordSchema s, string name, int dt, int flen) {

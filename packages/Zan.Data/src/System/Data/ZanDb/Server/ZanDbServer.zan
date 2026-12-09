@@ -24,6 +24,7 @@ public partial class ZanDbServer {
     private int port;
     private int timeoutMs;
     private int maxConnections;
+    private int maxIdempotencyKeys;
     private bool started;
     private bool stopping;
     private bool accepting;
@@ -51,6 +52,7 @@ public partial class ZanDbServer {
         this.port = options.port;
         this.timeoutMs = options.timeoutMs;
         this.maxConnections = options.maxConnections;
+        this.maxIdempotencyKeys = options.maxIdempotencyKeys > 0 ? options.maxIdempotencyKeys : MAX_IDEMPOTENCY_KEYS;
         this.started = false;
         this.stopping = false;
         this.accepting = false;
@@ -64,6 +66,60 @@ public partial class ZanDbServer {
             this.ownerRw = null;
             this.closed = true;
             throw new IOException("Cannot open ZanDB owner: " + reason);
+        }
+        // 重启恢复既有持久化幂等键队列并裁剪超限旧键，防止 _service:req:* 跨重启无界膨胀
+        this.RestoreAndPruneIdempotencyKeysLocked();
+    }
+
+    private void RestoreAndPruneIdempotencyKeysLocked() {
+        string prefix = "_service:req:" + this.tokenScope + "/";
+        string endKey = "_service:req:" + this.tokenScope + "0"; // '/' (47) + 1 = '0' (48)
+        List<string> existing = new List<string>();
+        this.db.Kv().ScanBetween(prefix, endKey, delegate(string k, string _v) {
+            existing.Add(k);
+            return true;
+        });
+        int excess = existing.Count - this.maxIdempotencyKeys;
+        if (excess > 0) {
+            this.db.Kv().Begin();
+            for (int i = 0; i < excess; i = i + 1) {
+                this.db.Kv().Delete(existing[i]);
+            }
+            if (!this.db.Kv().Commit()) {
+                this.db.Kv().Rollback();
+            }
+        }
+        int start = excess > 0 ? excess : 0;
+        for (int i = start; i < existing.Count; i = i + 1) {
+            this.idempKeys.Enqueue(existing[i]);
+        }
+    }
+
+    // 手动裁剪持久化幂等键至不超过 maxKeep 条，返回实际删除条数
+    public int PruneIdempotencyKeys(int maxKeep) {
+        if (maxKeep < 0) { maxKeep = 0; }
+        RwLock rw = this.ownerRw;
+        if (rw == null) { return 0; }
+        rw.EnterWrite();
+        try {
+            if (this.closed) { return 0; }
+            int toDrop = this.idempKeys.Count() - maxKeep;
+            if (toDrop <= 0) { return 0; }
+            this.db.Kv().Begin();
+            int removed = 0;
+            for (int i = 0; i < toDrop; i = i + 1) {
+                string k = this.idempKeys.Dequeue();
+                if (k != null && this.db.Kv().Delete(k)) {
+                    removed = removed + 1;
+                }
+            }
+            if (!this.db.Kv().Commit()) {
+                this.db.Kv().Rollback();
+                return 0;
+            }
+            return removed;
+        } finally {
+            rw.ExitWrite();
         }
     }
 
@@ -524,9 +580,9 @@ public partial class ZanDbServer {
             record.PutStr("fingerprint", fingerprint);
             record.Put("response", response);
             this.db.Kv().Put(key, record.ToJson());
-            // 限制本次服务生命周期内的幂等键表规模，防止 _service:req:* 无界增长。
+            // 限制跨重启累计的幂等键表规模，防止 _service:req:* 无界增长。
             string evicted = null;
-            if (this.idempKeys.Count() >= MAX_IDEMPOTENCY_KEYS) {
+            if (this.idempKeys.Count() >= this.maxIdempotencyKeys) {
                 evicted = this.idempKeys.Dequeue();
                 if (evicted != null && evicted != key) {
                     this.db.Kv().Delete(evicted);

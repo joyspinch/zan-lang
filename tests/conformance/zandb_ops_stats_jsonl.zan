@@ -1,0 +1,166 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.Data.ZanDb.Server;
+using System.IO;
+using System.Json;
+
+// Batch 3 运维与可观测性回归用例：
+// 1. RecordTable.ExportJsonl / ImportJsonl（含引号/换行特殊字符转义往返）；
+// 2. ZanDatabase.Stats()（KV 段数/块缓存命中率 + RecordTable 墓碑率 + VectorTable 积压量 + 集合列表）；
+// 3. ZanDbServer 跨重启持久化幂等键恢复与自动/手动裁剪（防 _service:req:* 无界膨胀）。
+class ZanDbOpsStatsJsonlTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        Console.WriteLine((cond ? "ok " : "FAIL ") + Convert.ToString(checks) + " - " + what);
+    }
+
+    static void Clean(string basePath) {
+        ZanStore.CleanTargetFiles(basePath, 32);
+        string[] tables = new string[] { "src", "dst" };
+        string[] exts = new string[] { ".ztab", ".zblob", ".zidx", ".zwal" };
+        for (int i = 0; i < tables.Length; i = i + 1) {
+            for (int j = 0; j < exts.Length; j = j + 1) {
+                string p = basePath + "." + tables[i] + exts[j];
+                if (File.Exists(p)) { File.Delete(p); }
+            }
+        }
+        string[] vexts = new string[] { ".zvec", ".zhnsw" };
+        for (int j = 0; j < vexts.Length; j = j + 1) {
+            string p = basePath + ".emb" + vexts[j];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static JsonValue MakeInsertReq(string token, string reqId, string val) {
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutStr("v", val);
+        JsonValue req = JsonValue.NewObject();
+        req.PutInt("v", 1);
+        req.PutStr("id", reqId);
+        req.PutStr("token", token);
+        req.PutStr("client", "c1");
+        req.PutStr("action", "insert");
+        req.PutStr("collection", "docs");
+        req.Put("document", doc);
+        return req;
+    }
+
+    static async void Main() {
+        Directory.CreateDirectory("_scratch");
+        string dbPath = "_scratch/zandb_ops_b3.zdb";
+        string jsonlPath = "_scratch/zandb_ops_b3.jsonl";
+        string srvPath = "_scratch/zandb_ops_b3_srv.zdb";
+        Clean(dbPath);
+        Clean(srvPath);
+        if (File.Exists(jsonlPath)) { File.Delete(jsonlPath); }
+
+        // 1. JSONL 导出/导入 + Stats 统计
+        ZanDatabase db = ZanDatabase.Open(dbPath, ZanStore.DUR_GROUP);
+        RecordSchema s = new RecordSchema();
+        s.AddFixedStr("code", 16);
+        s.AddInt32("qty");
+        s.AddBool("active");
+        s.AddVarStr("note");
+
+        RecordTable src = db.GetRecordTable("src", s);
+        RecordRow r1 = src.NewRow();
+        r1.SetStr("code", "A1"); r1.SetInt32("qty", 10); r1.SetBool("active", true); r1.SetVarStr("note", "line1\n\"quoted\"");
+        src.Add(r1);
+        RecordRow r2 = src.NewRow();
+        r2.SetStr("code", "A2"); r2.SetInt32("qty", 20); r2.SetBool("active", false); r2.SetVarStr("note", "plain");
+        src.Add(r2);
+        RecordRow r3 = src.NewRow();
+        r3.SetStr("code", "A3"); r3.SetInt32("qty", 30); r3.SetBool("active", true); r3.SetVarStr("note", "deleted");
+        int id3 = src.Add(r3);
+        src.Delete(id3);
+
+        int expCount = src.ExportJsonl(jsonlPath);
+        Ok(expCount == 2, "ExportJsonl exported 2 active rows (skipped tombstone)");
+
+        RecordTable dst = db.GetRecordTable("dst", s);
+        int impCount = dst.ImportJsonl(jsonlPath);
+        Ok(impCount == 2 && dst.Count() == 2, "ImportJsonl imported 2 rows");
+        RecordRow imp1 = dst.Get(1);
+        Ok(imp1 != null && imp1.GetStr("code") == "A1" && imp1.GetInt32("qty") == 10
+            && imp1.GetBool("active") && imp1.GetVarStr("note") == "line1\n\"quoted\"",
+            "ImportJsonl round-trips newline & quote characters faithfully");
+
+        // 触发 KV 段固化与两次读盘以验证块缓存命中率统计
+        db.Kv().Put("stat_key", "stat_val");
+        db.Kv().FlushToSegment();
+        db.Kv().Get("stat_key");
+        db.Kv().Get("stat_key");
+
+        VectorTable emb = db.GetVectorTable("emb", 4, 0, true);
+        emb.Add(new float[] { 1.0f, 0.0f, 0.0f, 0.0f });
+
+        JsonValue stats = db.Stats();
+        JsonValue kvStat = stats.Get("kv");
+        Ok(stats.Get("open").AsBool(false) && kvStat.Get("segments").AsInt(0) >= 1
+            && kvStat.Get("cacheHits").AsLong(0L) >= 1L && kvStat.Get("cacheHitRate").AsDouble(0.0) > 0.0,
+            "Stats() reports segments and positive block cache hit rate");
+
+        JsonValue rtArr = stats.Get("recordTables");
+        bool srcStatOk = false;
+        for (int i = 0; i < rtArr.Count(); i = i + 1) {
+            JsonValue item = rtArr.At(i);
+            if (item.Get("name").AsString("") == "src") {
+                srcStatOk = item.Get("totalRows").AsInt(0) == 3
+                    && item.Get("activeRows").AsInt(0) == 2
+                    && item.Get("tombstones").AsInt(0) == 1
+                    && item.Get("tombstoneRatio").AsDouble(0.0) > 0.30;
+            }
+        }
+        Ok(srcStatOk, "Stats() reports RecordTable tombstone count and ratio");
+
+        JsonValue vtArr = stats.Get("vectorTables");
+        Ok(vtArr.Count() == 1 && vtArr.At(0).Get("pendingAppend").AsInt(0) == 1
+            && vtArr.At(0).Get("quantize").AsBool(false),
+            "Stats() reports VectorTable pendingAppend and quantize flag");
+        db.Close();
+
+        // 2. ZanDbServer 跨重启幂等键恢复与裁剪
+        string token = "ops-idemp-prune-token-2026";
+        ZanDbServerOptions o1 = new ZanDbServerOptions();
+        o1.path = srvPath;
+        o1.token = token;
+        o1.port = 19849;
+        o1.maxIdempotencyKeys = 5;
+        ZanDbServer s1 = new ZanDbServer(o1);
+        for (int i = 1; i <= 5; i = i + 1) {
+            JsonValue rep = s1.Execute(MakeInsertReq(token, "req-0" + Convert.ToString(i), "v" + Convert.ToString(i)));
+            if (!rep.Get("ok").AsBool(false)) { Ok(false, "insert failed"); }
+        }
+        await s1.StopAsync();
+
+        // 以 maxIdempotencyKeys=2 重启：应自动裁剪掉最老 3 条，仅留 2 条
+        ZanDbServerOptions o2 = new ZanDbServerOptions();
+        o2.path = srvPath;
+        o2.token = token;
+        o2.port = 19849;
+        o2.maxIdempotencyKeys = 2;
+        ZanDbServer s2 = new ZanDbServer(o2);
+        // 手动再裁剪到 1 条，应删除 1 条（说明重启后正好恢复并保留了 2 条）
+        int pruned = s2.PruneIdempotencyKeys(1);
+        Ok(pruned == 1, "server restart restored & pruned persisted idempotency keys to maxIdempotencyKeys=2, then manual prune removed 1");
+        await s2.StopAsync();
+
+        // 验证磁盘上 _service:req:* 确实只剩 1 条
+        ZanStore verifyStore = ZanStore.Open(srvPath, ZanStore.DUR_GROUP);
+        int remIdemp = 0;
+        verifyStore.ScanBetween("_service:req:", "_service:req;", delegate(string _k, string _v) {
+            remIdemp = remIdemp + 1;
+            return true;
+        });
+        verifyStore.Close();
+        Ok(remIdemp == 1, "persisted _service:req:* count on disk reduced to 1");
+
+        Clean(dbPath);
+        Clean(srvPath);
+        if (File.Exists(jsonlPath)) { File.Delete(jsonlPath); }
+        Console.WriteLine("ALL_PASS");
+    }
+}

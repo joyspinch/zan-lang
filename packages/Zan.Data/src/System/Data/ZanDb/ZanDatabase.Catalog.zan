@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Json;
 using System.Threading;
 
 namespace System.Data.ZanDb;
@@ -20,6 +21,98 @@ public partial class ZanDatabase {
         string resolved = (tableName != null && tableName.Length > 0) ? tableName : defaults.tableName;
         RecordTable rt = this.GetRecordTable(resolved, defaults.schema);
         return new RecordRepository<T>(rt, autoMigrate);
+    }
+
+    // 库级运行态诊断与容量统计（KV 段数/WAL/缓存命中率 + 各 RecordTable 墓碑率 + 各 VectorTable 积压量）
+    public JsonValue Stats() {
+        JsonValue root = JsonValue.NewObject();
+        if (this.tlock == null || this.kv == null) {
+            root.PutBool("open", false);
+            return root;
+        }
+        this.tlock.EnterRead();
+        try {
+            root.PutBool("open", this.IsOpen());
+
+            JsonValue kvStat = JsonValue.NewObject();
+            kvStat.PutInt("segments", this.kv.SegCount());
+            kvStat.Put( "logBytes", JsonValue.NewNum(Convert.ToString(this.kv.LogBytes())));
+            kvStat.Put("revision", JsonValue.NewNum(Convert.ToString(this.kv.GetRevision())));
+            kvStat.PutInt("memtableCount", this.kv.memtable != null ? this.kv.memtable.Count : 0);
+            if (this.kv.cache != null) {
+                kvStat.Put("cacheBytes", JsonValue.NewNum(Convert.ToString(this.kv.cache.bytes)));
+                kvStat.Put("cacheCap", JsonValue.NewNum(Convert.ToString(this.kv.cache.cap)));
+                kvStat.Put("cacheHits", JsonValue.NewNum(Convert.ToString(this.kv.cache.hits)));
+                kvStat.Put("cacheMisses", JsonValue.NewNum(Convert.ToString(this.kv.cache.misses)));
+                long totalReq = this.kv.cache.hits + this.kv.cache.misses;
+                double hitRate = totalReq > 0L ? (double)this.kv.cache.hits / (double)totalReq : 0.0;
+                kvStat.PutDouble("cacheHitRate", hitRate);
+            }
+            root.Put("kv", kvStat);
+
+            JsonValue rtArr = JsonValue.NewArray();
+            List<string> rNames = this.CollectAllSidecarNamesLocked(".ztab", false);
+            for (int i = 0; i < rNames.Count; i = i + 1) {
+                string rname = rNames[i];
+                RecordTable rt = this.FindOpenedRecordTableLocked(rname);
+                JsonValue item = JsonValue.NewObject();
+                item.PutStr("name", rname);
+                if (rt != null) {
+                    int total = rt.TotalRows();
+                    int active = rt.Count();
+                    int tombs = total > active ? total - active : 0;
+                    double tombRatio = total > 0 ? (double)tombs / (double)total : 0.0;
+                    item.PutBool("loaded", true);
+                    item.PutInt("totalRows", total);
+                    item.PutInt("activeRows", active);
+                    item.PutInt("tombstones", tombs);
+                    item.PutDouble("tombstoneRatio", tombRatio);
+                    item.PutInt("rowBytes", rt.schema != null ? rt.schema.rowBytes : 0);
+                    item.PutInt("indexCount", rt.indexes != null ? rt.indexes.Count : 0);
+                } else {
+                    item.PutBool("loaded", false);
+                }
+                rtArr.Append(item);
+            }
+            root.Put("recordTables", rtArr);
+
+            JsonValue vtArr = JsonValue.NewArray();
+            List<string> vNames = this.CollectAllSidecarNamesLocked(".zvec", true);
+            for (int i = 0; i < vNames.Count; i = i + 1) {
+                string vname = vNames[i];
+                VectorTable vt = this.FindOpenedVectorTableLocked(vname);
+                JsonValue item = JsonValue.NewObject();
+                item.PutStr("name", vname);
+                if (vt != null) {
+                    item.PutBool("loaded", true);
+                    item.PutInt("totalRows", vt.TotalRows());
+                    item.PutInt("activeRows", vt.Count());
+                    item.PutInt("indexedRows", vt.IndexedRows());
+                    item.PutInt("pendingAppend", vt.PendingAppendCount());
+                    item.PutInt("dimensions", vt.Dimensions());
+                    item.PutBool("quantize", vt.options != null && vt.options.quantize);
+                } else {
+                    item.PutBool("loaded", false);
+                }
+                vtArr.Append(item);
+            }
+            root.Put("vectorTables", vtArr);
+
+            JsonValue colArr = JsonValue.NewArray();
+            HashSet<string> colSet = new HashSet<string>();
+            for (int i = 0; i < this.entries.Count; i = i + 1) { colSet.Add(this.entries[i].name); }
+            this.ScanCollectionNamesWithPrefixLocked("c:", "c;", colSet);
+            this.ScanCollectionNamesWithPrefixLocked("m:", "m;", colSet);
+            List<string> colList = colSet.ToList();
+            colList.Sort();
+            for (int i = 0; i < colList.Count; i = i + 1) {
+                colArr.Append(JsonValue.NewStr(colList[i]));
+            }
+            root.Put("collections", colArr);
+            return root;
+        } finally {
+            this.tlock.ExitRead();
+        }
     }
 
     public List<string> ListRecordTables() {
