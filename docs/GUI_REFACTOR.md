@@ -74,6 +74,7 @@ Control/PropSpec 基类，并行必冲突）。
 - **`App` 巨石继续拆解（`B-ID244 ④`）**：
   - 将 `App.Animation.zan` 的 18 个动画槽位、帧到期截止时间与动画脏区矩形状态抽离为独立组合服务 `Gui.Core.App.AnimTracker`（`App.Anim`），`App.Animation.zan` 从 323 行收敛至 ~110 行薄门面。
   - 将 `App.Chrome.zan` 的 43 个标题栏样式缓存、样式签名缓存、标题栏语言切换与按钮提示字段及绘制/逻辑抽离为独立组合服务 `Gui.Core.App.ChromeService`（`App.Chrome`），`App.Chrome.zan` 从 539 行收敛至 ~85 行薄门面。
+  - 将 `App.Skinning.zan` 的 29 个皮肤/色板/密度/壁纸/主题菜单/CSS 批处理字段及逻辑抽离为独立组合服务 `Gui.Core.App.SkinService`（`App.Skin`），`App.Skinning.zan` 从 481 行收敛至 ~85 行薄门面。
 
 ## 后续遗留（对齐 `TASKS.md` B-ID244 / B-ID248）
 
