@@ -12,8 +12,10 @@
 | **表单与输入** | `inputs` | `Input`、`TextArea`、`InputNumber`、`InputOtp`、`Checkbox`、`CheckboxGroup`、`Radio`、`RadioGroup`、`Switch`、`Slider`、`Rate`、`SelectBox`（单选搜索 / 多选）、`Dropdown<T>`、`ColorPicker`、`DatePicker`、`Calendar`、`FormGroup` / `FormItem` 校验表单 |
 | **导航与菜单** | `navigation` | `Tabs` / `TabPane`、`Segmented`、`Breadcrumb`、`PageHeader`、`Steps`、`Pagination`、`ToolStrip`、`Ribbon`、`Menu`、`ContextMenu`、`Wizard` |
 | **数据展示** | `data` | `Table`、`ListView<T>`、`VirtualList`、`TreeView`（带搜索与复选框）、`Tag`、`DynamicTags`、`Avatar`、`Badge`、`Statistic`、`NumberAnimation`、`Countdown`、`Collapse` / `CollapseItem`、`Timeline`、`Carousel`、`Marquee`、`Transfer<T>`、`Image`（内嵌矢量 SVG） |
+| **高级表格** | `datatable` | `Zan.Gui.DataTable` (`DataTableControl`)：固定列、多列排序/筛选、斑马纹、行号、多选统计、条件格式数据条、Tag/Progress 富单元格、行内 Dropdown/Spinner 编辑与底部聚合汇总行 |
+| **数据图表** | `charts` | `Zan.Gui.Charts` (`ChartView` + `ChartTheme`)：折线面积图、分组柱状图、环形饼图、雷达图与仪表盘，支持 `default`/`macarons`/`dark`/跟随皮肤热切与动态数据刷新 |
 | **反馈与浮层** | `feedback` | `AlertBox`、`Message`（含 Undo 撤销动作）、`Progress`（线型流光 / 环形 / 仪表盘）、`Spin`、`Skeleton`、`Empty`、`Result`、`Popover`、`Tooltip`、`Modal`（确认 / 表单 / 多层栈）、四向 `Drawer`、`Prompt`、`ChildWindow` 独立子窗、纯 Zan `FilePicker` 与系统原生 `FileDialog` 双轨对比 |
-| **动效与高级组件** | `advanced` | `SpringAnim` 物理弹簧实验室（Snappy / Bouncy / Smooth / Gentle）、CSS `@keyframes`（spin / pulse / float / skeleton）与 `reducedMotion` 全局开关、`ChatView` 富文本对话流、`Upload` 文件上传队列 |
+| **动效与专业套件** | `advanced` | `SpringAnim` 物理弹簧实验室（Snappy / Bouncy / Smooth / Gentle）、CSS `@keyframes`（spin / pulse / float / skeleton）与 `reducedMotion` 全局开关、`QrCode` 矢量二维码（`Zan.Gui.Barcode`）、`ChatView` 富文本对话流、`Upload` 文件上传队列 |
 
 ## 编译与运行
 
