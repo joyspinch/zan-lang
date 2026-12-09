@@ -10,7 +10,6 @@ internal class XmlScan {
     // 命中 '<'、'&'、'\r' 或非法 C0 控制符返回 -1 - hitPos；到末尾未闭合返回 end。
     internal static int ScanAttr(nint addr, int pos, int end, int quote) {
         if (pos >= end) { return end; }
-        Span<byte> bytes = new Span<byte>(addr, end);
         if (end - pos >= 16) {
             Vector128 vq = Vector128.Create((byte)quote);
             Vector128 vlt = Vector128.Create((byte)60);
@@ -24,13 +23,13 @@ internal class XmlScan {
                 Vector128 matched = Vector128.Or(m1, m2);
                 if (matched.Low != 0L) {
                     int hit = pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
-                    int b = bytes[hit] & 255;
+                    int b = NativeMemory.AsRef<byte>(addr + (nint)hit) & 255;
                     if (b == 9 || b == 10) { pos = hit + 1; continue; }
                     return b == quote ? hit : -1 - hit;
                 }
                 if (matched.High != 0L) {
                     int hit = pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
-                    int b = bytes[hit] & 255;
+                    int b = NativeMemory.AsRef<byte>(addr + (nint)hit) & 255;
                     if (b == 9 || b == 10) { pos = hit + 1; continue; }
                     return b == quote ? hit : -1 - hit;
                 }
@@ -38,7 +37,7 @@ internal class XmlScan {
             }
         }
         while (pos < end) {
-            int b = bytes[pos] & 255;
+            int b = NativeMemory.AsRef<byte>(addr + (nint)pos) & 255;
             if (b == quote) { return pos; }
             if (b == 60 || b == 38 || b == 13 || (b < 32 && b != 9 && b != 10)) { return -1 - pos; }
             pos = pos + 1;
@@ -50,7 +49,6 @@ internal class XmlScan {
     // 命中 '&'、'\r' 或非法 C0 控制符返回 -1 - hitPos。
     internal static int ScanText(nint addr, int pos, int end) {
         if (pos >= end) { return end; }
-        Span<byte> bytes = new Span<byte>(addr, end);
         if (end - pos >= 16) {
             Vector128 vlt = Vector128.Create((byte)60);
             Vector128 vamp = Vector128.Create((byte)38);
@@ -63,13 +61,13 @@ internal class XmlScan {
                 Vector128 matched = Vector128.Or(m1, m2);
                 if (matched.Low != 0L) {
                     int hit = pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
-                    int b = bytes[hit] & 255;
+                    int b = NativeMemory.AsRef<byte>(addr + (nint)hit) & 255;
                     if (b == 9 || b == 10) { pos = hit + 1; continue; }
                     return b == 60 ? hit : -1 - hit;
                 }
                 if (matched.High != 0L) {
                     int hit = pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
-                    int b = bytes[hit] & 255;
+                    int b = NativeMemory.AsRef<byte>(addr + (nint)hit) & 255;
                     if (b == 9 || b == 10) { pos = hit + 1; continue; }
                     return b == 60 ? hit : -1 - hit;
                 }
@@ -77,12 +75,47 @@ internal class XmlScan {
             }
         }
         while (pos < end) {
-            int b = bytes[pos] & 255;
+            int b = NativeMemory.AsRef<byte>(addr + (nint)pos) & 255;
             if (b == 60) { return pos; }
             if (b == 38 || b == 13 || (b < 32 && b != 9 && b != 10)) { return -1 - pos; }
             pos = pos + 1;
         }
         return end;
+    }
+
+    // SIMD 检查原始 XML 字节中是否含有非法 C0 控制字符（返回首个非法位置，全部合法返回 -1）。
+    internal static int FindIllegalControlByte(nint addr, int len) {
+        if (len <= 0) { return -1; }
+        int i = 0;
+        if (len >= 16) {
+            Vector128 maskE0 = Vector128.Create((byte)0xE0);
+            Vector128 zero = Vector128.Zero;
+            while (len - i >= 16) {
+                Vector128 chunk = Vector128.Load(addr + (nint)i);
+                Vector128 matched = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
+                ulong lo = (ulong)matched.Low & 0x8080808080808080UL;
+                while (lo != 0UL) {
+                    int hit = i + (BitOperations.TrailingZeroCount(lo) >> 3);
+                    int c = NativeMemory.AsRef<byte>(addr + (nint)hit) & 255;
+                    if (c != 9 && c != 10 && c != 13) { return hit; }
+                    lo = lo & (lo - 1UL);
+                }
+                ulong hi = (ulong)matched.High & 0x8080808080808080UL;
+                while (hi != 0UL) {
+                    int hit = i + 8 + (BitOperations.TrailingZeroCount(hi) >> 3);
+                    int c = NativeMemory.AsRef<byte>(addr + (nint)hit) & 255;
+                    if (c != 9 && c != 10 && c != 13) { return hit; }
+                    hi = hi & (hi - 1UL);
+                }
+                i = i + 16;
+            }
+        }
+        while (i < len) {
+            int c = NativeMemory.AsRef<byte>(addr + (nint)i) & 255;
+            if (c < 32 && c != 9 && c != 10 && c != 13) { return i; }
+            i = i + 1;
+        }
+        return -1;
     }
 
     // 序列化快路径检查：所有字节均 >= 64（不含 <= 62 的 XML 转义字符与控制符）返回 false。
@@ -99,9 +132,8 @@ internal class XmlScan {
                 pos = pos + 16;
             }
         }
-        Span<byte> bytes = new Span<byte>(addr, len);
         while (pos < len) {
-            if ((bytes[pos] & 255) < 64) { return true; }
+            if ((NativeMemory.AsRef<byte>(addr + (nint)pos) & 255) < 64) { return true; }
             pos = pos + 1;
         }
         return false;

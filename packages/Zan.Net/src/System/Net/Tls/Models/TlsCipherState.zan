@@ -13,6 +13,14 @@ public class TlsCipherState {
     public byte[] seqBuf;
     public byte[] aadBuf;
     public byte[] decBuf;
+    private int iv0;
+    private int iv1;
+    private int iv2;
+    private int iv3;
+    private int iv4;
+    private int iv5;
+    private int iv6;
+    private int iv7;
     private static long MaxAeadSeq = 281474976710656L; // 2^48 安全上限，防 64 位序列号回绕导致 AEAD Nonce 复用
 
     public TlsCipherState(int version, byte[] key, byte[] iv) {
@@ -24,9 +32,40 @@ public class TlsCipherState {
         this.nonceBuf = new byte[12];
         this.seqBuf = new byte[8];
         this.aadBuf = new byte[13];
+        this.aadBuf[9] = 3;
+        this.aadBuf[10] = 3;
+        if (iv != null && iv.Length >= 4) {
+            this.nonceBuf[0] = (byte)(iv[0] & 255);
+            this.nonceBuf[1] = (byte)(iv[1] & 255);
+            this.nonceBuf[2] = (byte)(iv[2] & 255);
+            this.nonceBuf[3] = (byte)(iv[3] & 255);
+        }
+        if (iv != null && iv.Length >= 12) {
+            this.iv0 = iv[4] & 255;
+            this.iv1 = iv[5] & 255;
+            this.iv2 = iv[6] & 255;
+            this.iv3 = iv[7] & 255;
+            this.iv4 = iv[8] & 255;
+            this.iv5 = iv[9] & 255;
+            this.iv6 = iv[10] & 255;
+            this.iv7 = iv[11] & 255;
+        }
         this.decBuf = new byte[18432];
         long initRes = NativeMemory.AesGcmInit(this.gcmCtx, 512, key, 128);
         this.hasCtx = (initRes == 0);
+    }
+
+    private void WriteTls13Nonce() {
+        long s = this.seq;
+        byte[] nb = this.nonceBuf;
+        nb[4] = (byte)(this.iv0 ^ (int)((s >> 56) & 255L));
+        nb[5] = (byte)(this.iv1 ^ (int)((s >> 48) & 255L));
+        nb[6] = (byte)(this.iv2 ^ (int)((s >> 40) & 255L));
+        nb[7] = (byte)(this.iv3 ^ (int)((s >> 32) & 255L));
+        nb[8] = (byte)(this.iv4 ^ (int)((s >> 24) & 255L));
+        nb[9] = (byte)(this.iv5 ^ (int)((s >> 16) & 255L));
+        nb[10] = (byte)(this.iv6 ^ (int)((s >> 8) & 255L));
+        nb[11] = (byte)(this.iv7 ^ (int)(s & 255L));
     }
 
     public int Version() { return this.version; }
@@ -104,15 +143,12 @@ public class TlsCipherState {
         TlsRecord.WriteSeq64(this.seqBuf, 0, this.seq);
         NativeMemory.Copy(outPtr + 5, this.seqBuf, 8);
 
-        // 3. 12 字节 Nonce: 4 字节 implicit_iv || 8 字节 explicit_nonce
-        for (int i = 0; i < 4; i = i + 1) { this.nonceBuf[i] = (byte)(this.iv[i] & 255); }
-        for (int i = 0; i < 8; i = i + 1) { this.nonceBuf[4 + i] = (byte)(this.seqBuf[i] & 255); }
+        // 3. 12 字节 Nonce: nonceBuf[0..3] 已在构造时预装 iv[0..3]，只更新 explicit_nonce [4..11]
+        NativeMemory.Copy((nint)this.nonceBuf + 4, this.seqBuf, 8);
 
-        // 4. 13 字节 AAD
-        TlsRecord.WriteSeq64(this.aadBuf, 0, this.seq);
+        // 4. 13 字节 AAD (aadBuf[9..10] 已预装 0x0303)
+        NativeMemory.Copy(this.aadBuf, this.seqBuf, 8);
         this.aadBuf[8] = (byte)(contentType & 255);
-        this.aadBuf[9] = 3;
-        this.aadBuf[10] = 3;
         this.aadBuf[11] = (byte)((len >> 8) & 255);
         this.aadBuf[12] = (byte)(len & 255);
 
@@ -153,15 +189,12 @@ public class TlsCipherState {
         if (pLen < 24) { return -1; }
         int ctLen = pLen - 24;
 
-        // 1. 提取 8 字节 explicit_nonce 并构造 12 字节 Nonce
-        NativeMemory.Copy(this.nonceBuf, this.iv, 4);
+        // 1. 提取 8 字节 explicit_nonce (nonceBuf[0..3] 已预装 iv[0..3])
         NativeMemory.Copy((nint)this.nonceBuf + 4, (nint)payload + (nint)pOffset, 8);
 
-        // 2. 构造 13 字节 AAD
+        // 2. 构造 13 字节 AAD (aadBuf[9..10] 已预装 0x0303)
         TlsRecord.WriteSeq64(this.aadBuf, 0, this.seq);
         this.aadBuf[8] = (byte)(header[0] & 255);
-        this.aadBuf[9] = 3;
-        this.aadBuf[10] = 3;
         this.aadBuf[11] = (byte)((ctLen >> 8) & 255);
         this.aadBuf[12] = (byte)(ctLen & 255);
 
@@ -221,12 +254,8 @@ public class TlsCipherState {
         }
         outBuf[outOffset + 5 + len] = (byte)(contentType & 255);
 
-        // 3. 构造 12 字节 Nonce: 12 字节 IV ^ (64 位大端 seq 放在低 8 字节)
-        NativeMemory.Copy(this.nonceBuf, this.iv, 12);
-        TlsRecord.WriteSeq64(this.seqBuf, 0, this.seq);
-        for (int i = 0; i < 8; i = i + 1) {
-            this.nonceBuf[4 + i] = (byte)((this.nonceBuf[4 + i] & 255) ^ (this.seqBuf[i] & 255));
-        }
+        // 3. 构造 12 字节 Nonce (nonceBuf[0..3] 已预装 iv[0..3]，直接内联异或写入 [4..11])
+        this.WriteTls13Nonce();
 
         // 4. AAD 即 5 字节外部记录头
         nint tagPtr = ptPtr + (nint)innerLen;
@@ -267,12 +296,8 @@ public class TlsCipherState {
         if (pLen < 17) { return -1; }
         int ctLen = pLen - 16;
 
-        // 1. 构造 12 字节 Nonce
-        NativeMemory.Copy(this.nonceBuf, this.iv, 12);
-        TlsRecord.WriteSeq64(this.seqBuf, 0, this.seq);
-        for (int i = 0; i < 8; i = i + 1) {
-            this.nonceBuf[4 + i] = (byte)((this.nonceBuf[4 + i] & 255) ^ (this.seqBuf[i] & 255));
-        }
+        // 1. 构造 12 字节 Nonce (nonceBuf[0..3] 已预装 iv[0..3]，直接内联异或写入 [4..11])
+        this.WriteTls13Nonce();
 
         // 2. 提取 ct 与 tag 指针并一体化解密
         nint ctPtr = (nint)payload + (nint)pOffset;

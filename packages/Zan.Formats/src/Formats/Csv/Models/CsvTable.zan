@@ -1,40 +1,192 @@
 using System;
+using System.Collections.Generic;
 
 namespace Formats.Csv;
 
+// 扁平 Tape 驱动的 CSV 表模型：Parse 阶段零逐格 string / 逐行 List 分配；
+// Header()/Rows() 按需懒物化，高频路径请直接调用 Cell()/CellView()/HeaderCell()。
 public class CsvTable {
-    // 首记录（约定为表头）。
-    public List<string> header;
-    // 其余各记录；每条记录的字段数可能与表头不一致（宽松解析）。
-    public List<List<string>> rows;
+    internal string rawSrc;
+    internal nint rawPtr;
+    internal int[] cellOff;
+    internal int[] cellLen;
+    internal int[] rowStarts;
+    internal List<string> escStrings;
+    internal int cellCount;
+    internal int recordCount;
+    internal List<string> _header;
+    internal List<List<string>> _rows;
 
     public CsvTable() {
-        this.header = new List<string>();
-        this.rows = new List<List<string>>();
+        this.rawSrc = "";
+        this.rawPtr = (nint)0;
+        this.cellOff = null;
+        this.cellLen = null;
+        this.rowStarts = null;
+        this.escStrings = null;
+        this.cellCount = 0;
+        this.recordCount = 0;
+        this._header = null;
+        this._rows = null;
     }
 
-    // 表头记录（未解析出任何记录时为空列表）。
-    public List<string> Header() { return this.header; }
+    internal string CellAtTapeIndex(int idx) {
+        int len = this.cellLen[idx];
+        if (len == 0) { return ""; }
+        if (len < 0) { return this.escStrings[-1 - len]; }
+        return NativeMemory.GetString(this.rawPtr, this.cellOff[idx], len);
+    }
 
-    // 数据记录列表。
-    public List<List<string>> Rows() { return this.rows; }
+    internal StringView CellViewAtTapeIndex(int idx) {
+        int len = this.cellLen[idx];
+        if (len == 0) { return new StringView((nint)0, 0); }
+        if (len < 0) {
+            string s = this.escStrings[-1 - len];
+            return new StringView((nint)s, s.Length);
+        }
+        return new StringView(this.rawPtr + (nint)this.cellOff[idx], len);
+    }
+
+    // 表头字段数（未解析出记录返回 0）。
+    public int HeaderCount() {
+        if (this._header != null) { return this._header.Count; }
+        return this.recordCount > 0 ? (this.rowStarts[1] - this.rowStarts[0]) : 0;
+    }
 
     // 数据行数（不含表头）。
-    public int RowCount() { return this.rows.Count; }
+    public int RowCount() {
+        if (this._rows != null) { return this._rows.Count; }
+        return this.recordCount > 1 ? (this.recordCount - 1) : 0;
+    }
 
-    // 按表头名取整列；名字不存在时返回 null。
-    // 只在行数一致的规整表上有列语义。
+    // 指定数据行的字段数。
+    public int RowFieldCount(int row) {
+        if (this._rows != null) {
+            return (row >= 0 && row < this._rows.Count) ? this._rows[row].Count : 0;
+        }
+        if (row < 0 || row + 1 >= this.recordCount) { return 0; }
+        return this.rowStarts[row + 2] - this.rowStarts[row + 1];
+    }
+
+    // 取表头第 col 个字段（越界返回 ""）。
+    public string HeaderCell(int col) {
+        if (this._header != null) {
+            return (col >= 0 && col < this._header.Count) ? this._header[col] : "";
+        }
+        if (this.recordCount <= 0 || col < 0) { return ""; }
+        int start = this.rowStarts[0];
+        int end = this.rowStarts[1];
+        if (start + col >= end) { return ""; }
+        return this.CellAtTapeIndex(start + col);
+    }
+
+    // 零分配读取表头第 col 个字段的只读视图。
+    public StringView HeaderView(int col) {
+        if (this._header != null) {
+            if (col < 0 || col >= this._header.Count) { return new StringView((nint)0, 0); }
+            string s = this._header[col];
+            return new StringView((nint)s, s.Length);
+        }
+        if (this.recordCount <= 0 || col < 0) { return new StringView((nint)0, 0); }
+        int start = this.rowStarts[0];
+        int end = this.rowStarts[1];
+        if (start + col >= end) { return new StringView((nint)0, 0); }
+        return this.CellViewAtTapeIndex(start + col);
+    }
+
+    // 读取第 row 行第 col 列字段（越界返回 ""）。
+    public string Cell(int row, int col) {
+        if (this._rows != null) {
+            if (row < 0 || row >= this._rows.Count) { return ""; }
+            List<string> r = this._rows[row];
+            return (col >= 0 && col < r.Count) ? r[col] : "";
+        }
+        if (row < 0 || col < 0 || row + 1 >= this.recordCount) { return ""; }
+        int start = this.rowStarts[row + 1];
+        int end = this.rowStarts[row + 2];
+        if (start + col >= end) { return ""; }
+        return this.CellAtTapeIndex(start + col);
+    }
+
+    // 零分配读取第 row 行第 col 列字段的只读视图。
+    public StringView CellView(int row, int col) {
+        if (this._rows != null) {
+            if (row < 0 || row >= this._rows.Count) { return new StringView((nint)0, 0); }
+            List<string> r = this._rows[row];
+            if (col < 0 || col >= r.Count) { return new StringView((nint)0, 0); }
+            string s = r[col];
+            return new StringView((nint)s, s.Length);
+        }
+        if (row < 0 || col < 0 || row + 1 >= this.recordCount) { return new StringView((nint)0, 0); }
+        int start = this.rowStarts[row + 1];
+        int end = this.rowStarts[row + 2];
+        if (start + col >= end) { return new StringView((nint)0, 0); }
+        return this.CellViewAtTapeIndex(start + col);
+    }
+
+    // 表头记录（按需物化；未解析出任何记录时为空列表）。
+    public List<string> Header() {
+        if (this._header != null) { return this._header; }
+        if (this.recordCount <= 0) {
+            this._header = new List<string>();
+            return this._header;
+        }
+        int start = this.rowStarts[0];
+        int end = this.rowStarts[1];
+        List<string> hdr = new List<string>(end - start);
+        for (int i = start; i < end; i = i + 1) {
+            hdr.Add(this.CellAtTapeIndex(i));
+        }
+        this._header = hdr;
+        return hdr;
+    }
+
+    // 数据记录列表（按需物化；高频读取优先使用 RowCount/Cell/CellView）。
+    public List<List<string>> Rows() {
+        if (this._rows != null) { return this._rows; }
+        if (this.recordCount <= 1) {
+            this._rows = new List<List<string>>();
+            return this._rows;
+        }
+        int nr = this.recordCount - 1;
+        List<List<string>> outRows = new List<List<string>>(nr);
+        for (int r = 0; r < nr; r = r + 1) {
+            int start = this.rowStarts[r + 1];
+            int end = this.rowStarts[r + 2];
+            List<string> row = new List<string>(end - start);
+            for (int k = start; k < end; k = k + 1) {
+                row.Add(this.CellAtTapeIndex(k));
+            }
+            outRows.Add(row);
+        }
+        this._rows = outRows;
+        return outRows;
+    }
+
+    // 按表头名取整列；名字不存在时返回 null（直扫 Tape，不触发整表 Rows() 物化）。
     public List<string> Column(string name) {
+        if (name == null) { return null; }
         int at = -1;
-        for (int i = 0; i < this.header.Count; i = i + 1) {
-            if (this.header[i] == name) { at = i; break; }
+        int hc = this.HeaderCount();
+        for (int i = 0; i < hc; i = i + 1) {
+            if (this._header == null && this.recordCount > 0) {
+                int idx = this.rowStarts[0] + i;
+                int len = this.cellLen[idx];
+                if (len >= 0) {
+                    if (len == name.Length && (len == 0 || NativeMemory.Compare(this.rawPtr + (nint)this.cellOff[idx], (nint)name, len) == 0)) {
+                        at = i;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if (this.HeaderCell(i) == name) { at = i; break; }
         }
         if (at < 0) { return null; }
-        List<string> col = new List<string>();
-        for (int r = 0; r < this.rows.Count; r = r + 1) {
-            List<string> row = this.rows[r];
-            if (at < row.Count) { col.Add(row[at]); }
-            else { col.Add(""); }
+        int nr = this.RowCount();
+        List<string> col = new List<string>(nr);
+        for (int r = 0; r < nr; r = r + 1) {
+            col.Add(this.Cell(r, at));
         }
         return col;
     }

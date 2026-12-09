@@ -165,17 +165,23 @@ public class WsReader {
                 bool direct = this.len == 0 && source == null;
                 byte[] dst = direct ? this.buf : this.tmp;
                 int dstCap = direct ? this.cap : 65536;
-                if (source != null) {
-                    n = await source.RecvIntoAsync(this.tmp, 65536);
-                } else if (timeoutMs > 0) {
-                    n = await Socket.RecvToOv(handle, dst, dstCap, timeoutMs);
-                } else {
-                    await Socket.ReadReady(handle);
-                    lock (this.receiveSync) {
-                        if (this.stopped) { return 0; }
-                        n = Socket.Recv(handle, dst, dstCap);
+                    if (source != null) {
+                        n = await source.RecvIntoAsync(this.tmp, 65536);
+                    } else if (timeoutMs > 0) {
+                        n = await Socket.RecvToOv(handle, dst, dstCap, timeoutMs);
+                    } else {
+                        lock (this.receiveSync) {
+                            if (this.stopped) { return 0; }
+                            n = Socket.Recv(handle, dst, dstCap);
+                        }
+                        if (n == -1) {
+                            await Socket.ReadReady(handle);
+                            lock (this.receiveSync) {
+                                if (this.stopped) { return 0; }
+                                n = Socket.Recv(handle, dst, dstCap);
+                            }
+                        }
                     }
-                }
                 lock (this.receiveSync) {
                     if (this.stopped) { return 0; }
                     if (n > 0) {
@@ -241,6 +247,59 @@ public class WsReader {
         WsFrame frame = WsFrame.DecodeAt(this.buf, this.start, total);
         this.Consume(total);
         return frame;
+    }
+
+    // 单帧无分片快路径（FIN=1、RSV=0、Text/Binary）：就地 SIMD 去掩码并直切单条字符串，
+    // 免去 WsFrame、payload byte[]、ToStr 与 WsAssembler 二次拷贝（4 次堆分配 → 1 次）。
+    // 非单帧数据帧（控制帧/分片/掩码违例）返回 false，调用方退回 TakeFrame + WsAssembler。
+    public bool TryTakeFastMessage(int total, bool requireMasked, out int opcodeOut, out string textOut) {
+        opcodeOut = 0;
+        textOut = null;
+        if (total < 2) { return false; }
+        int s = this.start;
+        byte[] b = this.buf;
+        int b0 = b[s] & 255;
+        int b1 = b[s + 1] & 255;
+        if ((b0 & 128) == 0 || (b0 & 112) != 0) { return false; }
+        int op = b0 & 15;
+        if (op != WsOpcode.Text && op != WsOpcode.Binary) { return false; }
+        bool masked = (b1 & 128) != 0;
+        if (masked != requireMasked) { return false; }
+        int payloadLen = b1 & 127;
+        int off = s + 2;
+        if (payloadLen == 126) {
+            if (total < 4) { return false; }
+            payloadLen = ((b[s + 2] & 255) << 8) + (b[s + 3] & 255);
+            if (payloadLen < 126) { return false; }
+            off = s + 4;
+        } else if (payloadLen == 127) {
+            if (total < 10) { return false; }
+            if ((b[s + 2] & 255) != 0 || (b[s + 3] & 255) != 0
+                || (b[s + 4] & 255) != 0 || (b[s + 5] & 255) != 0
+                || (b[s + 6] & 128) != 0) {
+                return false;
+            }
+            payloadLen = ((b[s + 6] & 255) << 24) + ((b[s + 7] & 255) << 16)
+                + ((b[s + 8] & 255) << 8) + (b[s + 9] & 255);
+            if (payloadLen < 65536) { return false; }
+            off = s + 10;
+        }
+        int maskBytes = masked ? 4 : 0;
+        if (off + maskBytes + payloadLen != s + total) { return false; }
+        if (masked) {
+            long m0 = (long)(b[off] & 255);
+            long m1 = (long)(b[off + 1] & 255);
+            long m2 = (long)(b[off + 2] & 255);
+            long m3 = (long)(b[off + 3] & 255);
+            off = off + 4;
+            if (payloadLen > 0) {
+                WsFrame.XorMask(b, off, payloadLen, m0, m1, m2, m3);
+            }
+        }
+        opcodeOut = op;
+        textOut = payloadLen > 0 ? b.ToStr(off, payloadLen) : "";
+        this.Consume(total);
+        return true;
     }
 
     // 按字节下标扫描 CRLFCRLF（避免帧内 NUL 截断）。

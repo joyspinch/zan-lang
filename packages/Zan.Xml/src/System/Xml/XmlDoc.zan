@@ -78,18 +78,22 @@ public class XmlDoc {
         XmlScratch sc = XmlDoc.RentScratch();
         try {
             int n = xml.Length;
-            byte[] buf = new byte[n > 0 ? n : 1];
-            if (n > 0) { NativeMemory.PutString(buf, 0, xml, n); }
-            XmlDoc tmp = XmlDoc.ParseBorrowedInto(xml, (nint)buf, n, sc);
+            nint ptr = n > 0 ? (nint)xml : (nint)0;
+            XmlDoc tmp = XmlDoc.ParseBorrowedInto(xml, ptr, n, sc);
             XmlDoc perm = new XmlDoc();
             perm.src = xml;
-            perm.ownedBuf = buf;
-            perm.bufPtr = (nint)buf;
+            perm.ownedBuf = null;
+            perm.bufPtr = ptr;
             perm.len = n;
             perm.rootElement = tmp.rootElement;
             perm.firstDocChild = tmp.firstDocChild;
             perm.lastDocChild = tmp.lastDocChild;
-            perm.escPool = tmp.escPool;
+            if (tmp.escPool != null && tmp.escPool.Count > 0) {
+                perm.escPool = new List<string>(tmp.escPool.Count);
+                for (int ei = 0; ei < tmp.escPool.Count; ei = ei + 1) {
+                    perm.escPool.Add(tmp.escPool[ei]);
+                }
+            }
             perm.slotCount = tmp.slotCount;
             perm.attrCount = tmp.attrCount;
             perm.slots = new XmlTapeSlot[tmp.slotCount > 0 ? tmp.slotCount : 1];
@@ -776,5 +780,126 @@ public class XmlDoc {
             c = this.slots[c].NextSibling;
         }
         return -1;
+    }
+
+    internal string SlotNamePublic(int at) {
+        if (at < 0 || at >= this.slotCount || this.slots[at].NameOff < 0 || this.slots[at].NameLen <= 0) { return ""; }
+        return NativeMemory.GetString(this.bufPtr, this.slots[at].NameOff, this.slots[at].NameLen);
+    }
+
+    internal string SlotTextPublic(int at) {
+        return this.SlotText(at);
+    }
+
+    internal string AttrValAt(int attrIdx) {
+        int vo = this.attrs[attrIdx].ValOff;
+        int vl = this.attrs[attrIdx].ValLen;
+        if (vo < 0) {
+            return (this.escPool != null && vl >= 0 && vl < this.escPool.Count) ? this.escPool[vl] : "";
+        }
+        return vl <= 0 ? "" : NativeMemory.GetString(this.bufPtr, vo, vl);
+    }
+
+    internal string AttrOrLocal(int at, string name) {
+        if (at < 0 || at >= this.slotCount || name == null) { return null; }
+        string exact = this.Attr(at, name);
+        if (exact != null) { return exact; }
+        if (NativeMemory.Find((nint)name, 0, 58, name.Length) >= 0) { return null; }
+        int nl = name.Length;
+        nint nPtr = nl > 0 ? (nint)name : (nint)0;
+        int cur = this.slots[at].FirstAttr;
+        while (cur >= 0) {
+            int al = this.attrs[cur].NameLen;
+            if (al > nl) {
+                int start = al - nl;
+                int ao = this.attrs[cur].NameOff;
+                if ((NativeMemory.AsRef<byte>(this.bufPtr + (nint)(ao + start - 1)) & 255) == 58
+                    && (nl == 0 || NativeMemory.SequenceEqual(this.bufPtr + (nint)(ao + start), nPtr, nl))) {
+                    return this.AttrValAt(cur);
+                }
+            }
+            cur = this.attrs[cur].NextAttr;
+        }
+        return null;
+    }
+
+    internal int ElementOrLocal(int at, string name) {
+        if (at < 0 || at >= this.slotCount || name == null) { return -1; }
+        int exact = this.Element(at, name);
+        if (exact >= 0) { return exact; }
+        if (NativeMemory.Find((nint)name, 0, 58, name.Length) >= 0) { return -1; }
+        int nl = name.Length;
+        nint nPtr = nl > 0 ? (nint)name : (nint)0;
+        int c = this.slots[at].FirstChild;
+        while (c >= 0) {
+            if (this.slots[c].Kind == 0) {
+                int cl = this.slots[c].NameLen;
+                if (cl > nl) {
+                    int start = cl - nl;
+                    int co = this.slots[c].NameOff;
+                    if ((NativeMemory.AsRef<byte>(this.bufPtr + (nint)(co + start - 1)) & 255) == 58
+                        && (nl == 0 || NativeMemory.SequenceEqual(this.bufPtr + (nint)(co + start), nPtr, nl))) {
+                        return c;
+                    }
+                }
+            }
+            c = this.slots[c].NextSibling;
+        }
+        return -1;
+    }
+
+    internal string InnerTextDeep(int at, int maxDepth) {
+        if (at < 0 || at >= this.slotCount) { return ""; }
+        int k = this.slots[at].Kind;
+        if (k == 1 || k == 2) { return this.SlotText(at); }
+        int c = this.slots[at].FirstChild;
+        if (c < 0) { return ""; }
+        if (this.slots[at].ChildCount == 1 && (this.slots[c].Kind == 1 || this.slots[c].Kind == 2)) {
+            return this.SlotText(c);
+        }
+        StringBuilder sb = new StringBuilder();
+        this.AppendInnerTextDeep(at, sb, 0, maxDepth);
+        return sb.ToString();
+    }
+
+    private void AppendInnerTextDeep(int at, StringBuilder sb, int depth, int maxDepth) {
+        if (depth > maxDepth) {
+            throw new XmlException("xml nesting depth exceeds limit (" + Convert.ToString(maxDepth) + ")");
+        }
+        int k = this.slots[at].Kind;
+        if (k == 1 || k == 2) {
+            sb.Append(this.SlotText(at));
+            return;
+        }
+        int c = this.slots[at].FirstChild;
+        while (c >= 0) {
+            this.AppendInnerTextDeep(c, sb, depth + 1, maxDepth);
+            c = this.slots[c].NextSibling;
+        }
+    }
+
+    internal List<XmlAttribute> MaterializeAttrs(int at) {
+        if (at < 0 || at >= this.slotCount || this.slots[at].AttrCount <= 0) { return null; }
+        List<XmlAttribute> list = new List<XmlAttribute>(this.slots[at].AttrCount);
+        int cur = this.slots[at].FirstAttr;
+        while (cur >= 0) {
+            XmlAttribute a = new XmlAttribute();
+            a.name = NativeMemory.GetString(this.bufPtr, this.attrs[cur].NameOff, this.attrs[cur].NameLen);
+            a.value = this.AttrValAt(cur);
+            list.Add(a);
+            cur = this.attrs[cur].NextAttr;
+        }
+        return list;
+    }
+
+    internal List<XmlNode> MaterializeChildren(int at) {
+        if (at < 0 || at >= this.slotCount || this.slots[at].ChildCount <= 0) { return null; }
+        List<XmlNode> list = new List<XmlNode>(this.slots[at].ChildCount);
+        int c = this.slots[at].FirstChild;
+        while (c >= 0) {
+            list.Add(XmlNode.FromTapeSlot(this, c));
+            c = this.slots[c].NextSibling;
+        }
+        return list;
     }
 }

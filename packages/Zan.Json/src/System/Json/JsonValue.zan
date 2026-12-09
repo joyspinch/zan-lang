@@ -31,18 +31,71 @@ public partial class JsonValue {
     // kind 3 时的字符串值。
     public string strVal;
     // kind 4 时的数组元素。
-    public List<JsonValue> items;
+    public List<JsonValue> items {
+        get {
+            if (this.tapeDoc != null) { this.EnsureMaterialized(); }
+            return this._items;
+        }
+        set {
+            if (this.tapeDoc != null) { this.tapeDoc = null; this.tapeChildSlots = null; }
+            this._items = value;
+        }
+    }
+    internal List<JsonValue> _items;
     // kind 4 的数值直存形态（刀11），与 items 互斥：numArr != null
     // 即数值形态。读路径（Count/At/Clone/序列化）双形态透明；
     // 变异操作先经 MaterializeItems 降级，序列化输出与装箱形态
     // 逐字节等价（元素按 NewDouble 的 numD 分支渲染）。
-    public double[] numArr;
-    // kind 5 时的键列表。
-    public List<string> keys;
-    // kind 5 时与 keys 并置的值列表。
-    public List<JsonValue> vals;
+    public double[] numArr {
+        get {
+            if (this.tapeDoc != null) { this.EnsureMaterialized(); }
+            return this._numArr;
+        }
+        set {
+            if (this.tapeDoc != null) { this.tapeDoc = null; this.tapeChildSlots = null; this.tapeChildren = null; }
+            this._numArr = value;
+        }
+    }
+    internal double[] _numArr;
+    // kind 5 时的键列表（Tape 模式下按需懒物化）。
+    public List<string> keys {
+        get {
+            if (this.tapeDoc != null) { this.EnsureMaterialized(); }
+            return this._keys;
+        }
+        set {
+            if (this.tapeDoc != null) { this.tapeDoc = null; this.tapeChildSlots = null; }
+            this._keys = value;
+        }
+    }
+    internal List<string> _keys;
+    // kind 5 时与 keys 并置的值列表（Tape 模式下按需懒物化）。
+    public List<JsonValue> vals {
+        get {
+            if (this.tapeDoc != null) { this.EnsureMaterialized(); }
+            return this._vals;
+        }
+        set {
+            if (this.tapeDoc != null) { this.tapeDoc = null; this.tapeChildSlots = null; }
+            this._vals = value;
+        }
+    }
+    internal List<JsonValue> _vals;
     // 宽对象的键索引。解析时预建，手工构造和修改后按需构建。
-    public Dict<string, int> keyIndex;
+    public Dict<string, int> keyIndex {
+        get {
+            if (this.tapeDoc != null) { this.EnsureMaterialized(); }
+            return this._keyIndex;
+        }
+        set {
+            this._keyIndex = value;
+        }
+    }
+    internal Dict<string, int> _keyIndex;
+    internal JsonDoc tapeDoc;
+    internal int tapeSlot;
+    internal int[] tapeChildSlots;
+    internal JsonValue[] tapeChildren;
     // 是否为只读单例或受保护节点（禁止任何变异操作，防范单例投毒）。
     public bool isReadOnly;
 
@@ -159,6 +212,82 @@ public partial class JsonValue {
         if (this.IsReadOnly()) {
             throw new JsonException("Cannot mutate immutable or singleton JsonValue (kind=" + Convert.ToString(this.kind) + ")");
         }
+        if (this.tapeDoc != null) {
+            this.EnsureMaterialized();
+        }
+    }
+
+    internal void EnsureMaterialized() {
+        JsonDoc doc = this.tapeDoc;
+        if (doc == null) { return; }
+        int at = this.tapeSlot;
+        int[] cslots = this.tapeChildSlots;
+        JsonValue[] cached = this.tapeChildren;
+        this.tapeDoc = null;
+        this.tapeSlot = 0;
+        this.tapeChildSlots = null;
+        this.tapeChildren = null;
+        if (this.kind == 4) {
+            int n = doc.Count(at);
+            if (n >= 8 && cached == null) {
+                bool allDouble = true;
+                int cur = doc.FirstChild(at);
+                for (int i = 0; i < n; i = i + 1) {
+                    if (cur < 0 || !JsonValue.IsFloatingSlot(doc, cur)) {
+                        allDouble = false;
+                        break;
+                    }
+                    cur = doc.NextSibling(cur);
+                }
+                if (allDouble) {
+                    double[] arrData = new double[n];
+                    cur = doc.FirstChild(at);
+                    for (int i = 0; i < n; i = i + 1) {
+                        arrData[i] = doc.DoubleAt(cur, 0.0);
+                        cur = doc.NextSibling(cur);
+                    }
+                    this._numArr = arrData;
+                    return;
+                }
+            }
+            List<JsonValue> arr = new List<JsonValue>(n);
+            if (cached != null && cached.Length == n) {
+                for (int i = 0; i < n; i = i + 1) {
+                    JsonValue v = cached[i];
+                    if (v == null) { v = JsonValue.WrapTapeNode(doc, cslots[i]); }
+                    arr.Add(v);
+                }
+            } else {
+                int c = doc.FirstChild(at);
+                for (int i = 0; i < n && c >= 0; i = i + 1) {
+                    arr.Add(JsonValue.WrapTapeNode(doc, c));
+                    c = doc.NextSibling(c);
+                }
+            }
+            this._items = arr;
+            return;
+        }
+        if (this.kind == 5) {
+            int n = doc.Count(at);
+            List<string> ks = new List<string>(n);
+            List<JsonValue> vs = new List<JsonValue>(n);
+            Dict<string, int> ki = n >= 8 ? new Dict<string, int>() : null;
+            int p = doc.FirstProperty(at);
+            int seen = 0;
+            while (p >= 0 && seen < n) {
+                string keyName = doc.PropertyName(p);
+                ks.Add(keyName);
+                if (ki != null && !ki.ContainsKey(keyName)) { ki[keyName] = seen; }
+                JsonValue v = (cached != null && seen < cached.Length) ? cached[seen] : null;
+                if (v == null) { v = JsonValue.WrapTapeNode(doc, doc.PropertyValue(p)); }
+                vs.Add(v);
+                p = doc.NextProperty(p);
+                seen = seen + 1;
+            }
+            this._keys = ks;
+            this._vals = vs;
+            this._keyIndex = ki;
+        }
     }
 
     // 递归检测 target 节点是否已作为子孙节点出现在 root 树中（超深 > 512 按 fail-closed 拒绝，防止绕过环检测）。
@@ -166,6 +295,13 @@ public partial class JsonValue {
         if (root == null || target == null) { return false; }
         if (depth > 512) { return true; }
         if (root == target) { return true; }
+        if (root.tapeDoc != null) {
+            if (target.tapeDoc == root.tapeDoc && target.tapeSlot >= root.tapeSlot
+                && target.tapeSlot < root.tapeDoc.NextSibling(root.tapeSlot)) {
+                return true;
+            }
+            return false;
+        }
         if (root.kind == 4) {
             if (root.items != null) {
                 int n = root.items.Count;
@@ -208,11 +344,15 @@ public partial class JsonValue {
         this.numIsInt = false;
         this.numRaw = "";
         this.strVal = "";
-        this.items = null;
-        this.numArr = null;
-        this.keys = null;
-        this.vals = null;
-        this.keyIndex = null;
+        this._items = null;
+        this._numArr = null;
+        this._keys = null;
+        this._vals = null;
+        this._keyIndex = null;
+        this.tapeDoc = null;
+        this.tapeSlot = 0;
+        this.tapeChildSlots = null;
+        this.tapeChildren = null;
         this.isReadOnly = false;
     }
 
@@ -415,6 +555,9 @@ public partial class JsonValue {
 
     // 对象是否含该 key；不是对象时返回 false。
     public bool Has(string key) {
+        if (this.tapeDoc != null) {
+            return kind == 5 && key != null && this.tapeDoc.Get(this.tapeSlot, key) >= 0;
+        }
         return this.FindKey(key) >= 0;
     }
 
@@ -422,7 +565,32 @@ public partial class JsonValue {
     // 键数量 <= 8 时走连续内存线性扫描（零额外内存、缓存行友好）；
     // 键数量 > 8 时自动激活懒加载哈希索引，O(1) 访问。
     // 重复键统一首键胜（与线性扫描同语义）。
+    private JsonValue GetTapeVal(string key) {
+        if (kind != 5 || key == null) { return null; }
+        int n = this.tapeDoc.Count(this.tapeSlot);
+        int p = this.tapeDoc.FirstProperty(this.tapeSlot);
+        int idx = 0;
+        while (p >= 0 && idx < n) {
+            if (this.tapeDoc.PropertyNameEquals(p, key)) {
+                if (this.tapeChildren == null) { this.tapeChildren = new JsonValue[n]; }
+                JsonValue cached = this.tapeChildren[idx];
+                if (cached == null) {
+                    cached = JsonValue.WrapTapeNode(this.tapeDoc, this.tapeDoc.PropertyValue(p));
+                    this.tapeChildren[idx] = cached;
+                }
+                return cached;
+            }
+            p = this.tapeDoc.NextProperty(p);
+            idx = idx + 1;
+        }
+        return null;
+    }
+
     public JsonValue Get(string key) {
+        if (this.tapeDoc != null) {
+            JsonValue tv = this.GetTapeVal(key);
+            return tv;
+        }
         int index = this.FindKey(key);
         return index >= 0 ? vals[index] : null;
     }
@@ -703,6 +871,7 @@ public partial class JsonValue {
 
     // 元素数量（数组元素或对象条目数；其他情况为 0）。
     public int Count() {
+        if (this.tapeDoc != null) { return (kind == 4 || kind == 5) ? this.tapeDoc.Count(this.tapeSlot) : 0; }
         if (kind == 4) { return this.numArr != null ? this.numArr.Length : items.Count; }
         if (kind == 5) { return keys.Count; }
         return 0;
@@ -712,12 +881,37 @@ public partial class JsonValue {
     // 裸 items[i]：把 At 用在对象（items=null）上直接段崩 0xC0000005
     // 且无任何诊断（P2-17）。数值直存形态按需懒装箱。
     public JsonValue At(int i) {
+        if (this.tapeDoc != null) {
+            if (kind != 4) {
+                throw new JsonException("At(" + Convert.ToString(i) + ") on non-array value (kind=" + Convert.ToString(kind) + ")");
+            }
+            int n = this.tapeDoc.Count(this.tapeSlot);
+            if (i < 0 || i >= n) {
+                throw new JsonException("At(" + Convert.ToString(i) + ") out of range (count=" + Convert.ToString(n) + ")");
+            }
+            if (this.tapeChildSlots == null) {
+                int[] cs = new int[n];
+                int c = this.tapeDoc.FirstChild(this.tapeSlot);
+                for (int j = 0; j < n && c >= 0; j = j + 1) {
+                    cs[j] = c;
+                    c = this.tapeDoc.NextSibling(c);
+                }
+                this.tapeChildSlots = cs;
+                this.tapeChildren = new JsonValue[n];
+            }
+            JsonValue cached = this.tapeChildren[i];
+            if (cached == null) {
+                cached = JsonValue.WrapTapeNode(this.tapeDoc, this.tapeChildSlots[i]);
+                this.tapeChildren[i] = cached;
+            }
+            return cached;
+        }
         if (kind != 4 || (items == null && this.numArr == null)) {
             throw new JsonException("At(" + Convert.ToString(i) + ") on non-array value (kind=" + Convert.ToString(kind) + ")");
         }
-        int n = this.numArr != null ? this.numArr.Length : items.Count;
-        if (i < 0 || i >= n) {
-            throw new JsonException("At(" + Convert.ToString(i) + ") out of range (count=" + Convert.ToString(n) + ")");
+        int cnt = this.numArr != null ? this.numArr.Length : items.Count;
+        if (i < 0 || i >= cnt) {
+            throw new JsonException("At(" + Convert.ToString(i) + ") out of range (count=" + Convert.ToString(cnt) + ")");
         }
         if (this.numArr != null) { return JsonValue.NewDouble(this.numArr[i]); }
         return items[i];

@@ -27,6 +27,7 @@ public partial class JsonValue {
     // 层时抛出 JsonException——WriteTo 是递归的，无界深度的树
     // 会耗尽调用栈直接段错误（与 Parse 的 MaxDepth 对称）。
     private int EstimateJsonCapacityHint() {
+        if (this.tapeDoc != null) { this.EnsureMaterialized(); }
         if (this.kind == 4) {
             int n = this.numArr != null ? this.numArr.Length : (this.items != null ? this.items.Count : 0);
             long est = 32L + (long)n * 96L;
@@ -166,6 +167,7 @@ public partial class JsonValue {
     }
 
     private void WriteToByteBufBudget(JsonOutBuffer w, int depth) {
+        if (this.tapeDoc != null) { this.EnsureMaterialized(); }
         if (depth < 0 || depth > JsonValue.MaxDepth) {
             throw new JsonException("JSON nesting too deep to serialize");
         }
@@ -318,6 +320,7 @@ public partial class JsonValue {
     }
 
     private void WriteToBudget(StringBuilder sb, int depth, ref int budget) {
+        if (this.tapeDoc != null) { this.EnsureMaterialized(); }
         if (sb == null) {
             throw new JsonException("JsonValue.WriteToAt: StringBuilder cannot be null");
         }
@@ -474,6 +477,7 @@ public partial class JsonValue {
     }
 
     private void WritePrettyBudget(StringBuilder sb, int depth, ref int budget) {
+        if (this.tapeDoc != null) { this.EnsureMaterialized(); }
         if (sb == null) {
             throw new JsonException("JsonValue.WritePretty: StringBuilder cannot be null");
         }
@@ -1129,24 +1133,54 @@ public partial class JsonValue {
         return nullSing;
     }
 
-    // 将 JSON 文档解析为值树。基于 JsonDoc Tape 高速扫描索引一次性物化 DOM 树，
-    // 预知子容器容量且免除二次语法校验。格式错误时抛出 JsonException。
+    internal static JsonValue WrapTapeNode(JsonDoc doc, int at) {
+        if (doc == null || at < 0 || at >= doc.slotCount) { return JsonValue.NullVal; }
+        JsonSlot sl = doc.slots[at];
+        int k = (int)(sl.a & 255L);
+        if (k == 0) { return JsonValue.NullVal; }
+        if (k == 1) { return JsonValue.TrueVal; }
+        if (k == 6) { return JsonValue.FalseVal; }
+        if (k == 2) {
+            long iv = sl.b;
+            if (iv == 0L) { return JsonValue.ZeroVal; }
+            if (iv == 1L) { return JsonValue.OneVal; }
+            JsonValue nv = new JsonValue();
+            nv.kind = 2;
+            nv.numI = iv;
+            nv.numIsInt = true;
+            nv.numRaw = "";
+            return nv;
+        }
+        if (k == 7) {
+            JsonValue v = new JsonValue();
+            v.kind = 2;
+            v.numD = doc.DoubleAt(at, 0.0);
+            v.numIsInt = false;
+            int start = (int)(sl.a >> 8);
+            int slen = (int)sl.b;
+            v.numRaw = (start >= 0 && doc.src != null && start + slen <= doc.src.Length)
+                ? doc.src.Substring(start, slen) : doc.StrAt(at, "");
+            return v;
+        }
+        if (k == 3) {
+            return JsonValue.NewStr(doc.StrAt(at, ""));
+        }
+        if (k == 4 || k == 5) {
+            JsonValue cv = new JsonValue();
+            cv.kind = k;
+            cv.tapeDoc = doc;
+            cv.tapeSlot = at;
+            return cv;
+        }
+        return JsonValue.NullVal;
+    }
+
+    // 将 JSON 文档解析为惰性 Tape 驱动的值树（O(1) 根包装，按需读取与物化子树，保持全部 DOM 契约与无损精度）。
     public static JsonValue Parse(string src) {
         if (src == null) { throw new JsonException("JSON source cannot be null"); }
-        JsonScratch sc = JsonDoc.RentScratch();
-        try {
-            JsonDoc doc = JsonDoc.BorrowParse(src, sc, false);
-            try {
-                if (doc == null || doc.root < 0 || doc.root >= doc.slotCount) { return JsonValue.NullVal; }
-                return JsonValue.FromDocFast(doc, doc.slots, doc.pairs, doc.src, doc.buf,
-                    doc.root, doc.slotCount, sc.keyPool, sc.valPool,
-                    JsonValue.NullVal, JsonValue.TrueVal, JsonValue.FalseVal, JsonValue.ZeroVal, JsonValue.OneVal);
-            } finally {
-                JsonDoc.ReleaseBorrowed(doc);
-            }
-        } finally {
-            sc.leased = false;
-        }
+        JsonDoc doc = JsonDoc.Parse(src);
+        if (doc == null || doc.root < 0 || doc.root >= doc.slotCount) { return JsonValue.NullVal; }
+        return JsonValue.WrapTapeNode(doc, doc.root);
     }
 
     // 尽力而为的解析：输入格式错误时返回已解析的部分
