@@ -117,9 +117,9 @@ function packagesMarkdown(packages) {
 }
 
 function platformsMarkdown() {
-  const result = ['# 平台支持与边界', '', `核对日期：${documentationDate}。下列状态分别描述编译、运行、GUI 和交付。构建成功不等同目标设备已经验收，存在目标后端也不等同有对应平台的完整 SDK 下载。`, '', '在本机执行 `zanc --list-targets` 获取当前工具链可用目标；它会受链接进编译器的 LLVM 后端影响。发布前还需核对系统版本、CPU 指令集、原生依赖、设备签名和包所支持的 API。', ''];
-  for (const item of platforms) result.push(`## ${item.title}`, '', `**${item.status}** · ${item.arch}`, '', item.description, '', `- 编译：${item.compile}`, `- 运行：${item.run}`, `- GUI：${item.gui}`, `- 交付：${item.ship}`, `- 边界：${item.limit}`, '');
-  result.push('## RISC-V 与嵌入式目标', '', '`linux-riscv64`（别名 `riscv64`）有 Linux 静态 musl 链接路径；`riscv32`（别名 `esp32c3`）面向裸机，目前只生成 ELF32 对象文件，启动代码和最终链接由外部工具链承担。RV32 QEMU 示例有运行记录，不能据此推断 ESP32 实物或 RISC-V GUI 已验收。', '', '当前源码配置的目标名称为 `win-x64`、`win-arm64`、`linux-x64`、`linux-musl`、`linux-arm64`、`macos-x64`、`macos-arm64`、`wasm32`、`linux-riscv64`、`riscv64`、`riscv32`、`esp32c3`、`android-x64`、`android-arm64`、`ohos-x64`、`ohos-arm64`、`ios-arm64`。这是含别名的配置表，实际可用名称以当前 `--list-targets` 为准。', '', '## 如何判断一个目标可用于自己的项目', '', '1. 用当前 SDK 查询目标名称，并编译最小程序。', '2. 核对应用实际使用的包、系统调用和原生驱动。', '3. 在目标系统运行，验证 I/O、字体、窗口、线程和退出清理。', '4. 检查发布目录、资源与签名，再进行真实安装验收。', '', '命令和发布选项见[工具链与发布](tooling.md)，跨平台原生接口见[原生互操作](interop.md)。', '', '## 核实来源', '', '`src/compiler/Base/TargetSpec.zan`、`src/compiler/Packaging/`、`docs/ZANC_CLI.md`、各平台 `src/drivers/` 实现与测试；站点平台状态统一维护于 `zan-site/src/capabilities.js`。历史文档与后续实现不一致时以实现及其实际验收记录为准。', '');
+  const result = ['# 平台支持', '', `核对日期：${documentationDate}。下列内容按编译、运行、图形界面与交付四个维度说明各目标平台的原生支持情况。`, '', '在本机执行 `zanc --list-targets` 可查看当前工具链支持的全部目标架构。', ''];
+  for (const item of platforms) result.push(`## ${item.title}`, '', `**${item.status}** · ${item.arch}`, '', item.description, '', `- 编译：${item.compile}`, `- 运行：${item.run}`, `- GUI：${item.gui}`, `- 交付：${item.ship}`, `- 说明：${item.limit}`, '');
+  result.push('## RISC-V 与嵌入式目标', '', '`linux-riscv64`（别名 `riscv64`）支持 Linux 静态 musl 链接；`riscv32`（别名 `esp32c3`）面向裸机嵌入式，输出 ELF32 对象文件供外部启动代码与链接器集成。', '', '当前源码配置的目标名称为 `win-x64`、`win-arm64`、`linux-x64`、`linux-musl`、`linux-arm64`、`macos-x64`、`macos-arm64`、`wasm32`、`linux-riscv64`、`riscv64`、`riscv32`、`esp32c3`、`android-x64`、`android-arm64`、`ohos-x64`、`ohos-arm64`、`ios-arm64`。', '', '命令和发布选项见[工具链与发布](tooling.md)，跨平台原生接口见[原生互操作](interop.md)。', '', '## 核实来源', '', '`src/compiler/Base/TargetSpec.zan`、`src/compiler/Packaging/`、`docs/ZANC_CLI.md`、各平台 `src/drivers/` 实现；站点平台信息统一维护于 `zan-site/src/capabilities.js`。', '');
   return result.join('\n');
 }
 

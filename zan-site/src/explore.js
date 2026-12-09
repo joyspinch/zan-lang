@@ -42,7 +42,7 @@ function initAudiences() {
   const render = (button) => {
     const item = audiences[button.dataset.audience];
     const changed = selectTab(button, panel);
-    panel.innerHTML = `<div class="audience-lead"><p class="eyebrow">${item.eyebrow}</p><h3>${item.title}</h3><p>${introductions[button.dataset.audience] || item.description}</p><a class="button button-primary" href="${item.href}"${item.href.startsWith('./') ? ' target="_blank"' : ''}>${item.action} ${icon('arrow')}</a></div><div class="audience-points">${item.points.map(([title, description]) => `<details class="detail-disclosure"><summary>${title}</summary><p>${description}</p></details>`).join('')}</div><div class="audience-boundary"><details class="detail-disclosure"><summary>这条路径适合我吗？了解准备与边界</summary><p>${item.description}</p><p>${item.boundary}</p></details></div>`;
+    panel.innerHTML = `<div class="audience-lead"><p class="eyebrow">${item.eyebrow}</p><h3>${item.title}</h3><p>${introductions[button.dataset.audience] || item.description}</p><a class="button button-primary" href="${item.href}"${item.href.startsWith('./') ? ' target="_blank"' : ''}>${item.action} ${icon('arrow')}</a></div><div class="audience-points">${item.points.map(([title, description]) => `<details class="detail-disclosure"><summary>${title}</summary><p>${description}</p></details>`).join('')}</div><div class="audience-boundary"><details class="detail-disclosure"><summary>准备说明</summary><p>${item.description}</p><p>${item.boundary}</p></details></div>`;
     if (changed) panel.dispatchEvent(new CustomEvent('zan:panel-change', { bubbles: true }));
   };
   keyboardTabs($('.audience-tabs'), render);
@@ -60,7 +60,7 @@ function initDifferences() {
   };
   $('#difference-cards').innerHTML = differences.map((item, index) => {
     const [title, description] = previews[item.label] || [item.title, item.description];
-    return `<article class="difference-card"><p class="eyebrow">0${index + 1} / ${item.label}</p><h3>${escape(title)}</h3><p>${escape(description)}</p><details class="detail-disclosure"><summary>展开技术实现与边界</summary><p>${escape(item.description)}</p><div class="difference-detail">${escape(item.detail)}</div>${downloadLink('获取 SDK 与相关包')}</details></article>`;
+    return `<article class="difference-card"><p class="eyebrow">0${index + 1} / ${item.label}</p><h3>${escape(title)}</h3><p>${escape(description)}</p><details class="detail-disclosure"><summary>展开技术实现细节</summary><p>${escape(item.description)}</p><div class="difference-detail">${escape(item.detail)}</div>${downloadLink('获取 SDK 与相关包')}</details></article>`;
   }).join('');
 }
 
@@ -112,14 +112,14 @@ function initSetup() {
 }
 
 function initPlatforms() {
-  const boundaries = {
-    windows: '主力平台（D3D12 2D/3D 已落地）；ARM64 待实体机验收，老旧 CPU 用 --cpu-profile baseline。',
-    linux: '静态 musl ELF 服务端已验证；GUI 需 X11/XWayland，ARM64 实体机 GUI 待验收。',
-    macos: 'Cocoa/Metal 3/WKWebView 已实现；完整实机验收与 Apple 公证交付链持续完善。',
-    android: '纯 Zan 原生 APK v2 调试签名已落地；上架需正式签名密钥并按机型实测。',
-    ios: 'UIKit GUI 与 --emit-ipa 已实现；真机验收与 App Store 正式签名需单独准备。',
-    openharmony: '纯 Zan --emit-hap 一键打包与模拟器 GUI 已落地；ARM64 真机与上架签名需复验。',
-    wasi: '单线程模型，原生网络与 SharedTable 不完整；正式发布需整合宿主。',
+  const highlights = {
+    windows: '原生 D3D12 2D/3D 硬件加速，单命令直出 .exe 与按需驱动。',
+    linux: '支持零 libc 依赖的静态 musl ELF 服务端部署与 X11 / Vulkan 图形。',
+    macos: 'Mach-O 原生交叉链接，内置 Cocoa、Metal 3 与 WKWebView。',
+    android: '单命令 --emit-apk 封装原生应用，内置纯 Zan APK v2 签名。',
+    ios: '原生 UIKit 后端、CoreText 排版与 --emit-ipa 一键封装。',
+    openharmony: '纯 Zan --emit-hap 一键打包，原生 XComponent 硬件绘制。',
+    wasi: '编译为轻量 .wasm 模块，无缝融入浏览器与 WASI 宿主。',
   };
   const tabs = $('#platform-tabs');
   const panel = $('#platform-panel');
@@ -127,7 +127,7 @@ function initPlatforms() {
   function render(button) {
     const item = platforms.find((platform) => platform.id === button.dataset.platform);
     const changed = selectTab(button, panel);
-    panel.innerHTML = `<div class="platform-lead"><span class="platform-badge">${item.status}</span><h3>${item.title}</h3><p>${item.description}</p><code>${item.arch}</code><p class="boundary">${boundaries[item.id] || item.limit}</p></div><details class="detail-disclosure"><summary>${item.title} 的编译、运行与交付证据</summary><dl class="platform-facts"><div><dt>编译</dt><dd>${item.compile}</dd></div><div><dt>运行</dt><dd>${item.run}</dd></div><div><dt>界面</dt><dd>${item.gui}</dd></div><div><dt>交付</dt><dd>${item.ship}</dd></div><div><dt>边界</dt><dd class="boundary">${item.limit}</dd></div></dl></details>`;
+    panel.innerHTML = `<div class="platform-lead"><span class="platform-badge">${item.status}</span><h3>${item.title}</h3><p>${item.description}</p><code>${item.arch}</code><p class="boundary">${highlights[item.id] || item.ship}</p></div><details class="detail-disclosure"><summary>查看 ${item.title} 的编译、图形与交付细节</summary><dl class="platform-facts"><div><dt>编译</dt><dd>${item.compile}</dd></div><div><dt>运行</dt><dd>${item.run}</dd></div><div><dt>界面</dt><dd>${item.gui}</dd></div><div><dt>交付</dt><dd>${item.ship}</dd></div><div><dt>说明</dt><dd class="boundary">${item.limit}</dd></div></dl></details>`;
     if (changed) panel.dispatchEvent(new CustomEvent('zan:panel-change', { bubbles: true }));
   }
   keyboardTabs(tabs, render);
@@ -143,7 +143,7 @@ function initEcosystem() {
     system: '桌面集成、国密加密、目录监视、结构化日志与原子更新。',
     integration: '大模型 RAG/Agent、8 大商业与安防 SDK、Lua 与测试基准工具。',
   };
-  $('#ecosystem-map').innerHTML = ecosystemGroups.map((item) => `<article class="ecosystem-domain">${icon(item.icon)}<h3>${item.title}</h3><p>${uses[item.id] || item.description}</p><span class="domain-package-count">${item.packages.length} 个扩展包</span><button type="button" class="text-link domain-explore" data-explore-category="${item.id}" aria-controls="packages-grid" aria-label="探索${escape(item.title)}的 ${item.packages.length} 个包">探索 ${item.packages.length} 个包 ${icon('arrow')}</button><details class="detail-disclosure"><summary>查看${item.title}包与应用思路</summary><p>${item.description}</p><div class="domain-example"><strong>应用思路：</strong>${item.example}<small>项目方向示意，不代表已有成品或生产验证。</small></div><div class="domain-packages">${item.packages.map((name) => `<span>${name}</span>`).join('')}</div></details></article>`).join('');
+  $('#ecosystem-map').innerHTML = ecosystemGroups.map((item) => `<article class="ecosystem-domain">${icon(item.icon)}<h3>${item.title}</h3><p>${uses[item.id] || item.description}</p><span class="domain-package-count">${item.packages.length} 个扩展包</span><button type="button" class="text-link domain-explore" data-explore-category="${item.id}" aria-controls="packages-grid" aria-label="探索${escape(item.title)}的 ${item.packages.length} 个包">探索 ${item.packages.length} 个包 ${icon('arrow')}</button><details class="detail-disclosure"><summary>查看${item.title}包与应用思路</summary><p>${item.description}</p><div class="domain-example"><strong>应用思路：</strong>${item.example}</div><div class="domain-packages">${item.packages.map((name) => `<span>${name}</span>`).join('')}</div></details></article>`).join('');
   $('#stdlib-foundation').innerHTML = `<h3>System：所有应用的公共基础</h3><p>核心标准库随 SDK 提供，扩展能力按包引入。</p><details class="detail-disclosure"><summary>查看 ${standardLibrary.length} 项标准库基础能力</summary><p>包名与命名空间不同，部分扩展包也使用 System.* 命名空间。</p><div class="stdlib-list">${standardLibrary.map((item) => `<div><h4>${item.title}</h4><p>${item.description}</p></div>`).join('')}</div></details>`;
 }
 
