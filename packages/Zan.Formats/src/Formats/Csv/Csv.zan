@@ -1,6 +1,8 @@
 using System;
 using System.Text;
 using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.Intrinsics;
 
 namespace Formats.Csv;
 
@@ -32,7 +34,7 @@ public class Csv {
         t.rows.Add(rec);
     }
 
-    private static void FlushField(List<string> rec, StringBuilder sb, bool hasQuoted, string text, int start, int end) {
+    private static void FlushField(List<string> rec, StringBuilder sb, bool hasQuoted, string text, nint tPtr, int start, int end, string[] pool) {
         if (rec.Count >= Csv.MaxFieldsPerRecord) {
             throw new ArgumentException("CSV record has too many fields ("
                 + Convert.ToString(rec.Count + 1) + " > "
@@ -42,8 +44,54 @@ public class Csv {
             rec.Add(sb.ToString());
             sb.Clear();
         } else {
-            rec.Add(text.Substring(start, end - start));
+            int flen = end - start;
+            if (flen <= 0) {
+                rec.Add("");
+                return;
+            }
+            if (pool != null && flen <= 24) {
+                int first = text[start] & 255;
+                int last = text[end - 1] & 255;
+                int h = (flen * 33 + first * 17 + last) & 255;
+                string cached = pool[h];
+                if (cached != null && cached.Length == flen && (cached[0] & 255) == first
+                    && NativeMemory.Compare((nint)cached, tPtr + (nint)start, flen) == 0) {
+                    rec.Add(cached);
+                    return;
+                }
+                string fresh = text.Substring(start, flen);
+                pool[h] = fresh;
+                rec.Add(fresh);
+                return;
+            }
+            rec.Add(text.Substring(start, flen));
         }
+    }
+
+    private static int ScanUnquotedLong(nint tPtr, Span<byte> tbuf, int i, int n, int sep) {
+        Vector128 vSep = Vector128.Create((byte)sep);
+        Vector128 vQuote = Vector128.Create((byte)34);
+        Vector128 vLf = Vector128.Create((byte)10);
+        Vector128 vCr = Vector128.Create((byte)13);
+        while (n - i >= 16) {
+            Vector128 chunk = Vector128.Load(tPtr + (nint)i);
+            Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vSep), Vector128.Equals(chunk, vQuote));
+            Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vLf), Vector128.Equals(chunk, vCr));
+            Vector128 matched = Vector128.Or(m1, m2);
+            if (matched.Low != 0L) {
+                return i + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
+            }
+            if (matched.High != 0L) {
+                return i + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
+            }
+            i = i + 16;
+        }
+        while (i < n) {
+            int d = tbuf[i] & 255;
+            if (d == sep || d == 13 || d == 10 || d == 34) { break; }
+            i = i + 1;
+        }
+        return i;
     }
 
     // 解析整段 CSV 文本为表（空文本返回零行表）。
@@ -68,9 +116,17 @@ public class Csv {
             && (tbuf[2] & 255) == 191) {
             i = 3;  // UTF-8 BOM
         }
+        if (n > 4096) {
+            int estRows = n / 64;
+            if (estRows > 16) {
+                if (estRows > 65536) { estRows = 65536; }
+                t.rows.Reserve(estRows);
+            }
+        }
         List<string> rec = new List<string>();
         int colHint = 0;
         StringBuilder sb = null;
+        string[] strPool = new string[256];
         int fieldStart = i;
         bool hasQuoted = false;
         bool dirty = false;
@@ -114,7 +170,7 @@ public class Csv {
                 continue;
             }
             if (c == sep) {
-                Csv.FlushField(rec, sb, hasQuoted, text, fieldStart, i);
+                Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, i, strPool);
                 hasQuoted = false;
                 dirty = true;
                 i = i + 1;
@@ -122,7 +178,7 @@ public class Csv {
                 continue;
             }
             if (c == 13 || c == 10) {
-                Csv.FlushField(rec, sb, hasQuoted, text, fieldStart, i);
+                Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, i, strPool);
                 hasQuoted = false;
                 if (c == 13 && i + 1 < n && (tbuf[i + 1] & 255) == 10) {
                     i = i + 2;
@@ -138,10 +194,14 @@ public class Csv {
                 continue;
             }
             int begin = i;
-            while (i < n) {
+            int tailStop = n - i < 16 ? n : i + 12;
+            while (i < tailStop) {
                 int d = tbuf[i] & 255;
                 if (d == sep || d == 13 || d == 10 || d == 34) { break; }
                 i = i + 1;
+            }
+            if (i == tailStop && n - i >= 16) {
+                i = Csv.ScanUnquotedLong(tPtr, tbuf, i, n, sep);
             }
             if (hasQuoted) {
                 sb.Append(new StringView(tPtr + (nint)begin, i - begin));
@@ -149,7 +209,7 @@ public class Csv {
             dirty = true;
         }
         if (dirty) {
-            Csv.FlushField(rec, sb, hasQuoted, text, fieldStart, n);
+            Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, n, strPool);
             Csv.FinishRecord(t, rec);
         }
         return t;

@@ -3,6 +3,19 @@ using System.Text;
 
 namespace System.Json;
 
+internal class JsonOutBuffer {
+    public byte[] buf;
+    public int pos;
+    public int cap;
+    public int budget;
+    public JsonOutBuffer(int cap, int budget) {
+        this.buf = new byte[cap];
+        this.pos = 0;
+        this.cap = cap;
+        this.budget = budget;
+    }
+}
+
 // JsonValue.Convert.zan - JsonValue 紧凑/排版序列化 (ToJson/PrettyToJson)、标量类型转换与解析入口 (FromDoc/Parse)
 public partial class JsonValue {
     // ---- 带默认值的标量读取器 -----------------------------------------
@@ -13,11 +26,237 @@ public partial class JsonValue {
     // 是 Parse 对值模型的逆操作。嵌套超过 JsonValue.MaxDepth
     // 层时抛出 JsonException——WriteTo 是递归的，无界深度的树
     // 会耗尽调用栈直接段错误（与 Parse 的 MaxDepth 对称）。
+    private int EstimateJsonCapacityHint() {
+        if (this.kind == 4) {
+            int n = this.numArr != null ? this.numArr.Length : (this.items != null ? this.items.Count : 0);
+            long est = 32L + (long)n * 96L;
+            if (est > 262144L) { est = 262144L; }
+            return est < 256L ? 256 : (int)est;
+        }
+        if (this.kind == 5) {
+            int n = this.keys != null ? this.keys.Count : 0;
+            long est = 64L + (long)n * 96L;
+            if (this.vals != null) {
+                for (int i = 0; i < n && i < 16; i = i + 1) {
+                    JsonValue cv = this.vals[i];
+                    if (cv != null) {
+                        if (cv.kind == 4) {
+                            int cn = cv.numArr != null ? cv.numArr.Length : (cv.items != null ? cv.items.Count : 0);
+                            est = est + (long)cn * 96L;
+                        } else if (cv.kind == 5 && cv.keys != null) {
+                            est = est + (long)cv.keys.Count * 64L;
+                        }
+                    }
+                }
+            }
+            if (est > 262144L) { est = 262144L; }
+            return est < 256L ? 256 : (int)est;
+        }
+        return 32;
+    }
+
+    private static void FlushToByteBuf(JsonOutBuffer w, int needExtra) {
+        long target = (long)w.pos + (long)needExtra;
+        long nc = (long)w.cap;
+        while (nc < target) { nc = nc * 2L; }
+        byte[] grown = new byte[(int)nc];
+        if (w.pos > 0) { NativeMemory.Copy((nint)grown, (nint)w.buf, w.pos); }
+        w.buf = grown;
+        w.cap = (int)nc;
+    }
+
+    private static void WriteRawStr(JsonOutBuffer w, string s) {
+        if (s == null) { return; }
+        int len = s.Length;
+        if (len == 0) { return; }
+        if (w.pos + len > w.cap) { JsonValue.FlushToByteBuf(w, len); }
+        if (len <= 16) {
+            byte[] buf = w.buf;
+            int pos = w.pos;
+            for (int i = 0; i < len; i = i + 1) {
+                buf[pos + i] = (byte)(s[i] & 255);
+            }
+            w.pos = pos + len;
+            return;
+        }
+        NativeMemory.Copy((nint)w.buf + (nint)w.pos, (nint)s, len);
+        w.pos = w.pos + len;
+    }
+
+    private static void WriteByteVal(JsonOutBuffer w, byte b) {
+        if (w.pos + 1 > w.cap) { JsonValue.FlushToByteBuf(w, 1); }
+        w.buf[w.pos] = b;
+        w.pos = w.pos + 1;
+    }
+
+    private static void WriteJsonInt(JsonOutBuffer w, long v) {
+        if (w.pos + 24 > w.cap) { JsonValue.FlushToByteBuf(w, 24); }
+        byte[] buf = w.buf;
+        int pos = w.pos;
+        if (v == 0L) {
+            buf[pos] = 48;
+            w.pos = pos + 1;
+            return;
+        }
+        bool neg = v < 0L;
+        long n = neg ? v : -v;
+        long t = n;
+        int dlen = neg ? 1 : 0;
+        while (t < 0L) {
+            t = t / 10L;
+            dlen = dlen + 1;
+        }
+        if (neg) { buf[pos] = 45; }
+        int endPos = pos + dlen;
+        int cur = endPos;
+        while (n < 0L) {
+            long q = n / 10L;
+            int rem = (int)(q * 10L - n);
+            cur = cur - 1;
+            buf[cur] = (byte)(48 + rem);
+            n = q;
+        }
+        w.pos = endPos;
+    }
+
+    private static void WriteJsonStringEscaped(JsonOutBuffer w, string s) {
+        if (s == null || s.Length == 0) {
+            if (w.pos + 2 > w.cap) { JsonValue.FlushToByteBuf(w, 2); }
+            w.buf[w.pos] = 34;
+            w.buf[w.pos + 1] = 34;
+            w.pos = w.pos + 2;
+            return;
+        }
+        int len = s.Length;
+        if (len >= 16) {
+            if (!JsonScan.NeedsEscape(s)) {
+                if (w.pos + len + 2 > w.cap) { JsonValue.FlushToByteBuf(w, len + 2); }
+                w.buf[w.pos] = 34;
+                NativeMemory.Copy((nint)w.buf + (nint)(w.pos + 1), (nint)s, len);
+                w.buf[w.pos + 1 + len] = 34;
+                w.pos = w.pos + len + 2;
+                return;
+            }
+        } else {
+            if (w.pos + len + 2 > w.cap) { JsonValue.FlushToByteBuf(w, len + 2); }
+            byte[] buf = w.buf;
+            int pos = w.pos;
+            bool safe = true;
+            buf[pos] = 34;
+            for (int i = 0; i < len; i = i + 1) {
+                int c = s[i] & 255;
+                if (c < 32 || c == 34 || c == 92) { safe = false; break; }
+                buf[pos + 1 + i] = (byte)c;
+            }
+            if (safe) {
+                buf[pos + 1 + len] = 34;
+                w.pos = pos + len + 2;
+                return;
+            }
+        }
+        StringBuilder sb = new StringBuilder(len + 16);
+        Encoding.JsonEscapeTo(sb, s);
+        string esc = sb.ToString();
+        int elen = esc.Length;
+        if (w.pos + elen + 2 > w.cap) { JsonValue.FlushToByteBuf(w, elen + 2); }
+        w.buf[w.pos] = 34;
+        if (elen > 0) { NativeMemory.Copy((nint)w.buf + (nint)(w.pos + 1), (nint)esc, elen); }
+        w.buf[w.pos + 1 + elen] = 34;
+        w.pos = w.pos + elen + 2;
+    }
+
+    private void WriteToByteBufBudget(JsonOutBuffer w, int depth) {
+        if (depth < 0 || depth > JsonValue.MaxDepth) {
+            throw new JsonException("JSON nesting too deep to serialize");
+        }
+        w.budget = w.budget - 1;
+        if (w.budget < 0) {
+            throw new JsonException("JSON serialized node budget exceeded");
+        }
+        if (kind == 0) { JsonValue.WriteRawStr(w, "null"); return; }
+        if (kind == 1) {
+            JsonValue.WriteRawStr(w, boolVal ? "true" : "false");
+            return;
+        }
+        if (kind == 2) {
+            if (this.numRaw != null && this.numRaw.Length > 0) {
+                if (JsonValue.IsValidJsonNumber(this.numRaw)) {
+                    JsonValue.WriteRawStr(w, this.numRaw);
+                } else {
+                    JsonValue.WriteRawStr(w, "null");
+                }
+            } else if (this.numIsInt) {
+                JsonValue.WriteJsonInt(w, this.numI);
+            } else {
+                double d = this.numD;
+                if (d != d || d - d != 0) { JsonValue.WriteRawStr(w, "null"); }
+                else { JsonValue.WriteRawStr(w, Convert.ToString(d)); }
+            }
+            return;
+        }
+        if (kind == 3) {
+            JsonValue.WriteJsonStringEscaped(w, this.strVal);
+            return;
+        }
+        if (kind == 4) {
+            JsonValue.WriteByteVal(w, (byte)91);
+            if (this.numArr != null) {
+                w.budget = w.budget - this.numArr.Length;
+                if (w.budget < 0) { throw new JsonException("JSON serialized node budget exceeded"); }
+                for (int i = 0; i < this.numArr.Length; i = i + 1) {
+                    if (i > 0) { JsonValue.WriteByteVal(w, (byte)44); }
+                    double d = this.numArr[i];
+                    if (d != d || d - d != 0) { JsonValue.WriteRawStr(w, "null"); }
+                    else { JsonValue.WriteRawStr(w, Convert.ToString(d)); }
+                }
+                JsonValue.WriteByteVal(w, (byte)93);
+                return;
+            }
+            if (items != null) {
+                int cnt = items.Count;
+                for (int i = 0; i < cnt; i = i + 1) {
+                    if (i > 0) { JsonValue.WriteByteVal(w, (byte)44); }
+                    JsonValue elem = items[i];
+                    if (elem == null) {
+                        w.budget = w.budget - 1;
+                        if (w.budget < 0) { throw new JsonException("JSON serialized node budget exceeded"); }
+                        JsonValue.WriteRawStr(w, "null");
+                    } else {
+                        elem.WriteToByteBufBudget(w, depth + 1);
+                    }
+                }
+            }
+            JsonValue.WriteByteVal(w, (byte)93);
+            return;
+        }
+        if (kind == 5) {
+            JsonValue.WriteByteVal(w, (byte)123);
+            if (keys != null && vals != null) {
+                int cnt = keys.Count < vals.Count ? keys.Count : vals.Count;
+                for (int i = 0; i < cnt; i = i + 1) {
+                    if (i > 0) { JsonValue.WriteByteVal(w, (byte)44); }
+                    string k = keys[i] != null ? keys[i] : "";
+                    JsonValue.WriteJsonStringEscaped(w, k);
+                    JsonValue.WriteByteVal(w, (byte)58);
+                    JsonValue val = vals[i];
+                    if (val == null) {
+                        w.budget = w.budget - 1;
+                        if (w.budget < 0) { throw new JsonException("JSON serialized node budget exceeded"); }
+                        JsonValue.WriteRawStr(w, "null");
+                    } else {
+                        val.WriteToByteBufBudget(w, depth + 1);
+                    }
+                }
+            }
+            JsonValue.WriteByteVal(w, (byte)125);
+            return;
+        }
+    }
+
     public string ToJson() {
-        StringBuilder sb = new StringBuilder();
-        int budget = JsonValue.MaxExpandedNodes;
-        this.WriteToBudget(sb, 0, ref budget);
-        return sb.ToString();
+        JsonOutBuffer w = new JsonOutBuffer(this.EstimateJsonCapacityHint(), JsonValue.MaxExpandedNodes);
+        this.WriteToByteBufBudget(w, 0);
+        return w.pos == 0 ? "" : NativeMemory.GetString((nint)w.buf, 0, w.pos);
     }
 
     // RFC 8259 数字语法校验，防止手工构造非法 numRaw 导致 JSON 注入。
@@ -112,7 +351,14 @@ public partial class JsonValue {
         }
         if (kind == 3) {
             sb.Append('"');
-            if (strVal != null) { Encoding.JsonEscapeTo(sb, strVal); }
+            if (strVal != null && strVal.Length > 0) {
+                if (strVal.Length >= 16) {
+                    if (JsonScan.NeedsEscape(strVal)) { Encoding.JsonEscapeTo(sb, strVal); }
+                    else { sb.Append(strVal); }
+                } else {
+                    Encoding.JsonEscapeTo(sb, strVal);
+                }
+            }
             sb.Append('"');
             return;
         }
@@ -156,7 +402,10 @@ public partial class JsonValue {
                 for (int i = 0; i < cnt; i = i + 1) {
                     sb.Append(i > 0 ? ",\"" : "\"");
                     string k = keys[i] != null ? keys[i] : "";
-                    if (JsonValue.IsSafeAsciiKey(k)) {
+                    if (k.Length >= 16) {
+                        if (JsonScan.NeedsEscape(k)) { Encoding.JsonEscapeTo(sb, k); }
+                        else { sb.Append(k); }
+                    } else if (JsonValue.IsSafeAsciiKey(k)) {
                         sb.Append(k);
                     } else {
                         Encoding.JsonEscapeTo(sb, k);
@@ -665,6 +914,33 @@ public partial class JsonValue {
         return doc.src.Substring(keyStart, keyLen);
     }
 
+    // 短字符串值/浮点字面量复用缓存：跳过高频重复值（枚举标签、状态码、重复小数文本）的 Substring 分配。
+    private static string InternShortVal(JsonDoc doc, int at, string[] valPool) {
+        long sa = doc.slots[at].a;
+        int start = (int)(sa >> 8);
+        if (start < 0) {
+            return doc.StrAt(at, "");
+        }
+        int slen = (int)doc.slots[at].b;
+        if (slen <= 0) { return ""; }
+        byte[] buf = doc.buf;
+        if (valPool != null && slen <= 32 && buf != null && start <= buf.Length && slen <= buf.Length - start) {
+            int first = buf[start] & 255;
+            int mid = buf[start + (slen >> 1)] & 255;
+            int last = buf[start + slen - 1] & 255;
+            int h = (slen * 33 + first * 17 + mid * 7 + last) & 255;
+            string cached = valPool[h];
+            if (cached != null && cached.Length == slen &&
+                NativeMemory.Compare((nint)cached, (nint)buf + (nint)start, slen) == 0) {
+                return cached;
+            }
+            string s = doc.src.Substring(start, slen);
+            valPool[h] = s;
+            return s;
+        }
+        return doc.src.Substring(start, slen);
+    }
+
     private static bool IsFloatingSlot(JsonDoc doc, int at) {
         long header = doc.slots[at].a;
         if ((header & 255L) != 7L) { return false; }
@@ -689,27 +965,28 @@ public partial class JsonValue {
     // 从 JsonDoc 指定槽位快速物化为 JsonValue DOM 节点（预知容量、零重复语法校验）。
     public static JsonValue FromDoc(JsonDoc doc, int at) {
         if (doc == null || at < 0 || at >= doc.slotCount) { return JsonValue.NewNull(); }
-        return JsonValue.FromDoc(doc, at, JsonDoc.GetScratch().keyPool);
+        JsonScratch sc = JsonDoc.GetScratch();
+        return JsonValue.FromDoc(doc, at, sc.keyPool, sc.valPool);
     }
 
-    private static JsonValue FromDoc(JsonDoc doc, int at, string[] keyPool) {
+    private static JsonValue FromDoc(JsonDoc doc, int at, string[] keyPool, string[] valPool) {
         if (at < 0 || at >= doc.slotCount) { return JsonValue.NewNull(); }
-        int k = (int)(doc.slots[at].a & 255L);
+        JsonSlot sl = doc.slots[at];
+        long slotA = sl.a;
+        int k = (int)(slotA & 255L);
         if (k == 0) { return JsonValue.NewNull(); }
         if (k == 1 || k == 6) { return JsonValue.NewBool(k == 1); }
-        if (k == 2) { return JsonValue.NewInt(doc.slots[at].b); }
+        if (k == 2) { return JsonValue.NewInt(sl.b); }
         if (k == 7) {
             JsonValue v = JsonValue.NewDouble(doc.DoubleAt(at, 0.0));
-            v.numRaw = doc.StrAt(at, "");
+            v.numRaw = JsonValue.InternShortVal(doc, at, valPool);
             return v;
         }
-        if (k == 3) { return JsonValue.NewStr(doc.StrAt(at, "")); }
+        if (k == 3) { return JsonValue.NewStr(JsonValue.InternShortVal(doc, at, valPool)); }
         if (k == 4) {
-            int n = doc.Count(at);
+            int n = (int)(sl.b & 2147483647L);
             if (n == 0) { return JsonValue.NewArray(); }
-            int c = doc.FirstChild(at);
-            // Kind 7 stores both floating-point and long integer tokens.
-            // Only floating-point arrays can use the existing double storage.
+            int c = at + 1;
             if (n >= 8 && c >= 0) {
                 bool allDouble = true;
                 int cur = c;
@@ -718,14 +995,16 @@ public partial class JsonValue {
                         allDouble = false;
                         break;
                     }
-                    cur = doc.NextSibling(cur);
+                    int ck = (int)(doc.slots[cur].a & 255L);
+                    cur = (ck == 4 || ck == 5) ? cur + (int)(doc.slots[cur].b >> 31) : cur + 1;
                 }
                 if (allDouble) {
                     double[] arrData = new double[n];
                     cur = c;
                     for (int i = 0; i < n; i = i + 1) {
                         arrData[i] = doc.DoubleAt(cur, 0.0);
-                        cur = doc.NextSibling(cur);
+                        int ck = (int)(doc.slots[cur].a & 255L);
+                        cur = (ck == 4 || ck == 5) ? cur + (int)(doc.slots[cur].b >> 31) : cur + 1;
                     }
                     return JsonValue.FromOwnedDoubles(arrData);
                 }
@@ -733,24 +1012,25 @@ public partial class JsonValue {
             JsonValue arr = JsonValue.NewArray();
             arr.items.Reserve(n);
             for (int i = 0; i < n; i = i + 1) {
-                arr.items.Add(JsonValue.FromDoc(doc, c, keyPool));
-                c = doc.NextSibling(c);
+                arr.items.Add(JsonValue.FromDoc(doc, c, keyPool, valPool));
+                int ck = (int)(doc.slots[c].a & 255L);
+                c = (ck == 4 || ck == 5) ? c + (int)(doc.slots[c].b >> 31) : c + 1;
             }
             return arr;
         }
         if (k == 5) {
-            int n = doc.Count(at);
+            int n = (int)(sl.b & 2147483647L);
             JsonValue obj = JsonValue.NewObject();
             if (n == 0) { return obj; }
             obj.keys.Reserve(n);
             obj.vals.Reserve(n);
-            int p = (int)(doc.slots[at].a >> 8);
+            int p = (int)(slotA >> 8);
             int seen = 0;
             while (p >= 0 && seen < n) {
                 JsonPair pair = doc.pairs[p];
                 string key = JsonValue.InternKey(doc, pair.keyStart, pair.keyLen, keyPool);
                 obj.keys.Add(key);
-                obj.vals.Add(JsonValue.FromDoc(doc, pair.valueSlot, keyPool));
+                obj.vals.Add(JsonValue.FromDoc(doc, pair.valueSlot, keyPool, valPool));
                 p = pair.nextPair;
                 seen = seen + 1;
             }

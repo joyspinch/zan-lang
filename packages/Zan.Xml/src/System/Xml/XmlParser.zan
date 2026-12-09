@@ -14,6 +14,7 @@ public class XmlParser {
     public int len;
     StringBuilder scratch;
     string[] nameCache;
+    string[] valCache;
     // 读写对称的嵌套深度上限与节点总数上限，防止无界递归与扁平巨量节点耗尽内存。
     public static int MaxDepth = 512;
     public static int MaxNodes = 2000000;
@@ -124,15 +125,23 @@ public class XmlParser {
             pos = pos + 1;  // 消费引号
             int n = this.len;
             int start = this.pos;
-            int hit = NativeMemory.Find(this.basePtr, start, q, n - start);
-            if (hit < 0) {
-                this.pos = n;
-                Err("unterminated attribute value");
+            int fastEnd = XmlScan.ScanAttr(this.basePtr, start, n, q);
+            string aval;
+            if (fastEnd >= 0 && fastEnd < n) {
+                this.pos = fastEnd + 1;
+                aval = this.InternShortSlice(start, fastEnd - start);
+            } else {
+                int hit = NativeMemory.Find(this.basePtr, start, q, n - start);
+                if (hit < 0) {
+                    this.pos = n;
+                    Err("unterminated attribute value");
+                }
+                if (NativeMemory.Find(this.basePtr, start, 60, hit - start) >= 0) {
+                    Err("unescaped '<' in attribute value");
+                }
+                this.pos = hit + 1;  // 消费闭引号
+                aval = DecodeSlice(start, hit - start);
             }
-            if (NativeMemory.Find(this.basePtr, start, 60, hit - start) >= 0) {
-                Err("unescaped '<' in attribute value");
-            }
-            this.pos = hit + 1;  // 消费闭引号
             // XML WFC: Unique Att Spec — 重复属性名立即报错（>=16 属性切换 HashSet 避免 O(A²)）。
             if (elem.attrs != null) {
                 if (seenAttrs == null && elem.attrs.Count >= 16) {
@@ -155,7 +164,7 @@ public class XmlParser {
             }
             XmlAttribute a = new XmlAttribute();
             a.name = aname;
-            a.value = DecodeSlice(start, hit - start);
+            a.value = aval;
             if (elem.attrs == null) { elem.attrs = new List<XmlAttribute>(); }
             elem.attrs.Add(a);
         }
@@ -172,6 +181,13 @@ public class XmlParser {
             int c = buf[pos] & 255;
             if (c != 60) {  // '<'
                 int start = this.pos;
+                int fastEnd = XmlScan.ScanText(bp, start, n);
+                if (fastEnd >= 0) {
+                    this.pos = fastEnd;
+                    this.CountNode();
+                    elem.MergeText(this.InternShortSlice(start, fastEnd - start));
+                    continue;
+                }
                 int hit = NativeMemory.Find(bp, start, 60, n - start);
                 int end = hit < 0 ? n : hit;
                 this.pos = end;
@@ -399,6 +415,38 @@ public class XmlParser {
                 Err("illegal XML control character");
             }
         }
+    }
+
+    // 短文本/属性值直映缓存（128 槽，FNV-1a + NativeMemory.Compare），重复枚举属性值与小文本免重复分配。
+    private string InternShortSlice(int start, int slen) {
+        if (slen <= 0) { return ""; }
+        nint rp = this.basePtr + (nint)start;
+        if (slen <= 17 && (new Span<byte>(rp, 1)[0] & 255) == 10) {
+            Span<byte> wbuf = new Span<byte>(rp, slen);
+            bool allSp = true;
+            for (int k = 1; k < slen; k = k + 1) {
+                if ((wbuf[k] & 255) != 32) { allSp = false; break; }
+            }
+            if (allSp) { return XmlParser.IndentTextCache[slen - 1]; }
+        }
+        if (slen <= 24) {
+            if (this.valCache == null) { this.valCache = new string[128]; }
+            Span<byte> buf = new Span<byte>(rp, slen);
+            uint h = 2166136261U;
+            for (int i = 0; i < slen; i = i + 1) {
+                h = (h ^ (uint)(buf[i] & 255)) * 16777619U;
+            }
+            int slot = (int)(h & 127U);
+            string cached = this.valCache[slot];
+            if (cached != null && cached.Length == slen
+                && NativeMemory.Compare((nint)cached, rp, slen) == 0) {
+                return cached;
+            }
+            string fresh = NativeMemory.GetString(this.basePtr, start, slen);
+            this.valCache[slot] = fresh;
+            return fresh;
+        }
+        return NativeMemory.GetString(this.basePtr, start, slen);
     }
 
     // 直接对源切片 [start, start+slen) 做零中间串实体解码与 CR 归一，复用 scratch StringBuilder。
