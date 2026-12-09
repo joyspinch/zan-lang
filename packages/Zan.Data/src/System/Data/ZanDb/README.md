@@ -153,15 +153,15 @@ db.Close();
   的兼容成功不代表目录项已同步；NTFS 日志不能替代这项证据。以上顺序与进程
   中断回归不等于真实断电验收，设备缓存和文件系统恢复行为仍需另测。
 - `IntegrityCheck()`（`ZanDatabase` / `ZanStore`）：段逐块 CRC 全扫（独立句柄重开，
-  不经块缓存）、索引段号指向、WAL 帧、清单双槽冗余、已加载搜索索引的快照代审计
-  （头可解析、v2 声明批次数与 snap 行数一致）。只读不修复不截断，不触碰句柄错误态；
+  不经块缓存）、索引段号指向、WAL 帧（支持无 WAL 的只读库）、清单双槽冗余、已加载搜索索引的快照代审计
+  （头可解析、v2 声明批次数与 snap 行数一致），并自动扫描磁盘上全部伴生 `.ztab`/`.zvec` 冷表（只读句柄校验，不污染内存缓存）。只读不修复不截断，不触碰句柄错误态；
   返回问题清单，空 = 健康。撕裂尾与未落盘缓冲不算问题。
 - 检索索引损坏的应用级自愈：检查点损坏明确拒绝（不返回部分结果）后可
   `RebuildSearchIndexes()` 从文档正文重建。
 - `Backup(targetPath)` / `BackupAsync(targetPath)`（`ZanDatabase` / `ZanStore`）：
-  热备份/快照导出 API（对位 SQLite backup API）。锁内一致固化（Flush memtable →
+  热备份/快照导出 API（对位 SQLite backup API；只读句柄调用明确抛 `InvalidOperationException`）。锁内一致固化（Flush memtable →
   截取段清单快照 → 逐段拷贝并同步 → 同步目标目录链 → 双槽写入清单与 fsync），
-  伴生表文件复制后也逐一同步，独立句柄 `IntegrityCheck()` 校验并关闭后再次同步
+  自动发现磁盘上未打开的冷伴生表文件并随同活跃表逐一复制与同步，独立句柄 `IntegrityCheck()` 校验并关闭后再次同步
   相关文件和目录项。复制、同步或校验异常会关闭探针并清理生成的半成品，清理段号
   使用实际快照边界。目标目录自动创建；目标复制或同步失败保留源库可用性，但源库
   自身检查点或伴生表 Flush 失败仍遵循其 I/O 错误契约。覆盖已有目标不保留原备份，
@@ -365,10 +365,11 @@ db.Close();
   - **I/O 失败契约**：WAL 追加、同步、重放和尾部修复逐项检查；显式写入与 `Flush()` 失败抛 `IOException`，首个错误保留在 `GetError()`，后续写入拒绝。检查点先完成表、blob、索引写入与同步，再重置 WAL。`Close()` 不抛 I/O 错误，保留首错并释放资源；调用者需检查 `GetError()`。失败提交可能已经写入 WAL，不能直接视作未提交，需重开核对。每次成功打开均确认文件同步及受支持的父目录屏障；调用者负责其创建的更上层目录链。
   - **伴生变长存储池（.zblob）**：32 字节头部（魔数 `ZBLB`、版本号 1、总字节数 `totalBytes`）。变长文本 `VarStr` 与大字节块 `Blob` 在主表中仅存 8 字节对齐指针 `[Offset: 4B, Len: 4B]`，数据连续追加至 `.zblob`。空值（len=0）存 `(0, 0)`，读取享受 **0 额外 I/O 优化**。
   - **二级索引磁盘持久化（.zidx v2）、B+Tree 有序键树与约束/复合索引**：二级索引有序键采用内存 B+Tree（`SortedKeyTree`）将高基数列增量维护收敛至 $O(\log K)$，支持 `FindRange`/`FindIdsByRange` 无锁升级并发范围扫描；支持单列/复合唯一索引（`EnsureUniqueIndex`/`EnsureUniqueCompositeIndex`，写前拦截重复键）与复合索引（`EnsureCompositeIndex`/`FindIdsByCompositeIndex`/`FindIdsByCompositeRange`）；支持在线尾部加列演进 `AddColumn`（零 ID 漂移、零 `.zblob` 搬迁、临时文件原子替换）。`.zidx` v2 持久化唯一与复合元数据并兼容 v1。
-  - **编译期语法树下推求值器（RecordQuery）**：依托编译器 B-ID65 规范，支持 `table.Where((ExprNode x) => x.age >= 25 && x.dept == "tech").OrderByDescending("salary").Take(5)`，AST 静态下推至二级索引等值/范围探针并求交集；残余谓词在 `RecordRow` 二进制槽位上直接求值，**0% JsonValue 参与，0 运行时 SQL 文本解析，天然防 SQL 注入**。
-  - **两段式延迟关联分页（Two-Phase Pagination）与纯索引 Count**：若过滤谓词纯命中二级索引且无残余条件，`Count()` 直接返回候选集数量，实现 **0 磁盘 I/O 极速计数**；默认排序下 `Skip/Take` 在 ID 序列层面先行切片，仅对切片后的最终 N 行执行物理 `Get(id)` 读盘，将深翻页物理磁盘读取量减少 99.9% 以上。
+  - **编译期语法树下推求值器（RecordQuery）**：依托编译器 B-ID65 规范，支持 `table.Where((ExprNode x) => x.age >= 25 && x.dept == "tech").OrderByDescending("salary").Take(5)`，AST 静态下推至单列或**复合索引**（等值前缀 + 尾列范围，自动支持反写比较如 `70 <= x.Score`）探针并求交集；排序列命中二级索引时直接按 `SortedKeyTree` 有序输出并配合 `Skip/Take` 提前止步（免全表物化排序）；残余谓词在 `RecordRow` 二进制槽位上直接求值，**0% JsonValue 参与，0 运行时 SQL 文本解析，天然防 SQL 注入**。
+  - **两段式延迟关联分页（Two-Phase Pagination）、纯索引 Count 与早停 Any**：若过滤谓词纯命中二级索引且无残余条件，`Count()` 直接返回候选集数量，实现 **0 磁盘 I/O 极速计数**；`Any()` 命中首条即早停；默认排序或索引有序下 `Skip/Take` 在 ID 序列层面先行切片，仅对切片后的最终 N 行执行物理 `Get(id)` 读盘，将深翻页物理磁盘读取量减少 99.9% 以上。
   - **自适应多表关联（Join / LeftJoin）**：提供强类型关联算子与 `RecordJoinResult` 结果对。若右表关联列为主键或二级索引，自动启用 **Index-Nested-Loop Join** 享受 2 µs 极速绝对物理点查；若无索引则自适应切换为 $O(M + N)$ 线性内存 **Hash Join** 探针，杜绝笛卡尔积暴力循环。
-  - **流式标量聚合引擎（Sum / Avg / Min / Max）**：提供 `SumInt`、`SumLong`、`SumDouble`、`Avg`、`Min`、`Max` 聚合算子，直接基于候选 ID 流式累加并返回标量值，免除全量行反序列化与多余对象分配。
+  - **流式标量与分组聚合引擎**：提供 `SumInt`、`SumLong`、`SumDouble`、`Avg`、`Min`、`Max` 标量聚合与 `GroupCount`、`GroupSumDouble` 分组聚合算子，直接基于候选 ID 流式累加，免除全量行反序列化与多余对象分配。
+  - **JSONL 导入导出（ExportJsonl / ImportJsonl）**：单行一记录流式读写全部列类型（含 `Blob` 列的 Base64 编码往返），导入支持整批事务落盘。
   - **事务级条件批量变更（Update / Delete）**：支持 `table.Where(...).Update(updater)` 与 `table.Where(...).Delete()`，批量操作打包为一个 WAL 帧，遵循上述表内事务和 I/O 失败契约。
   - **独立表级并发控制**：每张表持有独立的 `RwLock tlock` 与 CRT `ioMtx`，对一张表的批量写入绝对不阻塞其他表与向量表的读写。
   - **软删除与零 ID 漂移**：行首 `flags = 0` 墓碑标记，物理槽位永不前移，外键关联 `id` 永久自洽，支持管理级 `Vacuum()` 物理空洞紧凑双重重整（同时回收 `.ztab` 与 `.zblob` 空间）。
@@ -391,16 +392,16 @@ db.Close();
    - 进程生命周期内对 `typeof(T)` 仅做一次元数据推导，构建 4/8 字节紧凑对齐的 `RecordSchema`；
    - 预先绑定并固化每个实体字段对应的物理字节偏移（`RecordColumn.offset`）与数据类型（`Int32/Int64/Float32/Float64/FixedStr/Bool/VarStr/Blob`）；
    - 实体序列化/反序列化（`ToRow`/`ToEntity`/`SyncToRow`）直接通过高速存取器（`SetInt32Fast`/`GetInt32Fast`/`SetStrFast` 等）直写物理字节数组，**0 次字符串哈希查找，0 次列名遍历查找**。
-2. **完整泛型仓储 CRUD 与主键回填**：
-   - `repo.Insert(entity)` / `repo.InsertBatch(list)`：单条与批量实体高速落盘，自动将底层自增主键物理 ID 回写至实体的 `Id` 属性；
+2. **完整泛型仓储 CRUD、自动演进与主键回填**：
+   - `db.GetRepository<T>(tableName, autoMigrate)`：直通 `ZanDatabase` 一站式获取强类型仓储，开启 `autoMigrate` 时通过 `SyncSchema()` 自动为新增实体字段执行在线 `AddColumn`；支持 `IDisposable` 区分托管与独立生命周期；
+   - `repo.Insert(entity)` / `repo.InsertBatch(list)` / `repo.Upsert(entity)`：单条、批量与幂等写入高速落盘，自动将底层自增主键物理 ID 回写至实体的 `Id` 属性；
    - `repo.FindById(id)` / `repo.Read(id)`：$O(1)$ 绝对寻址物理直读，反序列化为实体实例；
-   - `repo.Update(entity)` / `repo.DeleteById(id)`：按实体主键就地更新槽位或软删除墓碑标记，自动维护二级索引一致性。
+   - `repo.Update(entity)` / `repo.DeleteById(id)`：按实体主键就地更新槽位或软删除墓碑标记，自动维护二级索引一致性；支持 `EnsureUniqueIndex` / `EnsureCompositeIndex` / `Flush` / `Vacuum`。
 3. **编译期 AST 语法树下推（RecordEntityQuery<T>）**：
-   - 依托编译器 B-ID65 规范，`(ExprNode x) => x.Dept == "tech"` 在编译期直接降级为 `ExprNode` 语法树，由 `BindTreeCols` 映射为物理列名；
-   - **纯索引 Count 优化**：条件命中二级索引且无残余条件时直接返回 `candidateIds.Count`，**0 磁盘 I/O**；
-   - **两段式延迟关联分页（Two-Phase Pagination）**：`repo.Where(...).Skip(2).Take(3).ToList()` 在 ID 序列层面先行切片，仅对最终切片后的目标行执行物理读盘，消除大表深翻页内存暴涨。
-4. **流式标量聚合与事务级批量变更**：
-   - `SumInt`、`SumLong`、`SumDouble`、`Avg`、`Min`、`Max`：支持 Lambda 表达式（如 `(ExprNode x) => x.Salary`）或列名，直接在物理槽位上流式累加，**0 实体装箱**；
+   - 依托编译器 B-ID65 规范，`(ExprNode x) => x.Dept == "tech"` 在编译期直接降级为 `ExprNode` 语法树，由 `BindTreeCols` 映射为物理列名，自动命中单列或复合索引；
+   - **纯索引 Count / 早停 Any / 索引有序分页**：条件命中二级索引且无残余条件时 `Count()` **0 磁盘 I/O**、`Any()` 首条即停；`OrderBy`/`OrderByDescending` 命中索引时流式切片免全表排序；`Skip/Take` 在 ID 层先行切片消除深翻页内存暴涨。
+4. **流式标量/分组聚合与事务级批量变更**：
+   - `SumInt`、`SumLong`、`SumDouble`、`Avg`、`Min`、`Max` 以及 `GroupCount`、`GroupSumDouble`：支持 Lambda 表达式或列名，直接在物理槽位上流式累加，**0 实体装箱**；
    - `Update(updater)` / `Delete()`：支持条件批量突变，打包为单个 WAL 帧提交；I/O 失败可能留下已提交帧，需重开后核对结果，实际断电行为仍需专项验收。
 
 ### 多引擎解耦与企业级高并发列式向量表（VectorTable）
@@ -415,7 +416,7 @@ db.Close();
   - 点查寻址耗时 **0 纳秒**（无键二分查找、无 VarInt 循环、无 JSON 装箱），单次系统调用 `PageFile.ReadRaw` 直读。
 - **【刀15 新增】企业级非阻塞并发架构**：
   - **极速写盘与短临界区（AppendBuffer）**：`Add` 与 `AddBulk` 仅持微秒~毫秒级排他写锁，完成 `.zvec` 顺序写盘与增量缓冲追加后立即释放写锁，彻底根除前台界面与并发查询被建图阻塞数十秒的假死现象；
-  - **无感并发读与 100% Read-Your-Writes**：`Search` 采用双路 Top-K 堆融合架构，并发无锁遍历不可变 HNSW 索引图快照，并旁路纳秒级线性扫描 `appendBuf` 增量队列，刚写入未建大图的数据立即可查零等待；
+  - **无感并发读与 100% Read-Your-Writes**：`Search` 与带谓词过滤的 `SearchFiltered(query, k, efSearch, VectorFilter)` 采用双路 Top-K 堆融合架构，并发无锁遍历不可变 HNSW 索引图快照，并旁路纳秒级线性扫描 `appendBuf` 增量队列，刚写入未建大图的数据立即可查零等待；
   - **零 ID 漂移契约（Tombstones）**：`Remove` 采用位图墓碑标记，物理槽位永不前移错位，业务主文档关联的 `docId` 绝对稳定不变；
   - **收口与自愈**：`Flush`、`Checkpoint`、`Backup` 及 `Close` 自动触发 `CatchUpIndex` 增量归口入图并同步固化 `.zhnsw` 快照，异常重启自愈加载。
 - **实测性能**（多员工并发实测，4 读者 + 1 后台大批量写者并发）：
@@ -425,8 +426,8 @@ db.Close();
     - `AddBulk` 纯二进制列存写入达 **67,340 rows/s**；
     - `Get(id)` 绝对寻址点查 **7 µs/row**；
     - `Search` Top-20（SQ8 ADC 粗召回 + .zvec 重打分）平均耗时 **0.70 ms**。
-- **生命周期集成**：
-  - 纳管于 `ZanDatabase.GetVectorTable`，与整库读写锁、`Flush`、`Checkpoint`、`Close`、`IntegrityCheck` 及 `Backup` 统一联动。
+- **生命周期、目录管理与运维诊断**：
+  - 纳管于 `ZanDatabase.GetVectorTable`，与整库读写锁、`Flush`、`Checkpoint`、`Close`、`IntegrityCheck` 及 `Backup` 统一联动；同时提供 `ListRecordTables` / `ListVectorTables` / `ListCollections` 目录发现与 `DropRecordTable` / `DropVectorTable` / `DropCollection` 完整文件族删除，以及 `db.Stats()` 运行期指标（段数、缓存命中率、表/向量规模、磁盘字节数）。
   - 支持 `Remove` 软删除与管理级 `Vacuum` 物理紧凑重整，消灭物理空洞。
 
 ### 持久化档位（`ZanDatabase.Open(path, durability)`）
@@ -469,20 +470,22 @@ mergeK+1` 才生效（阈值太低会每次固化都归并、得不偿失），�
 
 ### 多进程访问与持库范围
 
-一个 `ZanDbServer` 进程持有数据库，多个客户端进程通过 `ZanDbClient`（位于独立命名空间 `System.Data.ZanDb.Server`，按规则 18 与嵌入式引擎隔离）或长度前缀 JSON 协议访问。服务默认监听 loopback，访问令牌由配置提供，同时支持 `Collection`、`RecordTable`（`record_*`）与 `VectorTable`（`vector_*`）远程读写与检索。请求经 `RwLock` 读写分离（只读并发、写排他），网络等待在锁外。
+一个 `ZanDbServer` 进程持有数据库，多个客户端进程通过 `ZanDbClient`（位于独立命名空间 `System.Data.ZanDb.Server`，按规则 18 与嵌入式引擎隔离）或长度前缀 JSON 协议访问。服务默认监听 loopback，访问令牌由配置提供，同时支持 `Collection`、`RecordTable`（`record_*`，含 `blob` Base64 列）、`VectorTable`（`vector_*`，含 `vector_search` 的 `allowed_ids` 过滤）以及 `stats` / `list_tables` 远程运维动作。请求经 `RwLock` 读写分离（只读并发、写排他），网络等待在锁外。
 写 batch 仅允许 Insert/Upsert/Update/Delete，正文及请求 ID/fingerprint/结果
 同事务保存，相同 ID 的相同请求重试返回原结果，不同请求重用 ID 拒绝。
-请求 ID 记录当前没有自动保留期，应由使用方按数据量评估磁盘成本。
+持久化幂等键（`_service:req:*`）按 `ZanDbServerOptions.maxIdempotencyKeys`（默认 10,000）自动有界裁剪并在重启时恢复续裁，也可调用 `PruneIdempotencyKeys(maxKeep)` 手动回收。
 
 检索维护先分批构建并原子发布新代，成功后再保存去重结果；中途失败可以安全重试，
 它不属于 CRUD batch 的原子范围。服务不会让另一请求看到正在构建的代。
 配置、完整客户端例子和真实进程测试见 [服务使用说明](../../../../../../examples/db/zandb_service_README.md)。
 
-数据库文件继续只允许一个持有者。`Open` 先取得 `<path>.lock` 稳定锁，
-然后打开 WAL 并取得兼容旧版本的 WAL 锁，最后加载清单、段和恢复日志。
-第二个持有者立即拒绝；进程退出由 OS 释放锁，留下 `.lock` 文件不代表仍被锁住。
+数据库写句柄继续只允许一个持有者。`Open` 先取得 `<path>.lock` 稳定锁，
+然后打开 WAL 并取得高位偏移兼容锁（Windows 强制锁锚定在 `0x7FFF0000`，不阻断数据区读取），最后加载清单、段和恢复日志。
+第二个写持有者立即拒绝；进程退出由 OS 释放锁，留下 `.lock` 文件不代表仍被锁住。
 不要删除仍在使用中的锁文件。路径应使用同一规范绝对路径；`Path.Normalize`
 只归一化分隔符，不统一硬链接、符号链接或文件别名，这些别名不在持库保证范围内。
+
+**只读模式（`OpenReadOnly`）**：`ZanDatabase.OpenReadOnly` / `ZanStore.OpenReadOnly` / `RecordTable.OpenReadOnly` / `VectorTable.OpenReadOnly` 支持无锁并发读取（可与单写进程共存、不创建锁文件、不截断修复日志，过期 `.zidx` 在内存中按需重建不落盘），所有写/维护/备份 API 均明确抛 `InvalidOperationException` 拦截。
 
 直接嵌入时调用者必须串行管理事务、Collection 缓存和索引维护。`AsyncRwLock`
 是显式协调工具，直接 CRUD 方法不会自动持有它；不能仅因对象含有锁就并发调用。
@@ -666,6 +669,14 @@ CoW B+Tree + WAL 对同等负载体积大数倍（页开销 + 写放大碎片 + 
 | `zandb_fuzz`         | 300 步随机操作对拍内存参照模型（固定种子 LCG），跨持久化档重开 |
 | `zandb_lock`         | 单写锁：第二打开者被拒、关闭后可重开                        |
 | `zandb_vectable`     | 刀14 专用列式向量表引擎：.zvec 物理列存、绝对物理偏移 O(1) 直读、AddBulk 67k rows/s、全精度/SQ8 两段式检索、软删除与 Vacuum 整理、ZanDatabase 统一门面生命周期与热备份 |
+| `zandb_sorted_index_and_vectable` | `SortedKeyTree` 内存 B+Tree 乱序双索引验证、`VectorTable` 写入校验与防御拷贝回归 |
+| `zandb_bloom`        | 段 v2 Bloom Filter 过滤、无全键内存索引冷启动与增量归并一致性 |
+| `zandb_recordtable_evolution` | 唯一/复合索引（`.zidx` v2）、范围查询与在线尾部加列 `AddColumn` |
+| `zandb_server_engines` | `ZanDbServer` 读写分离与 `record_*`（含 Blob）/ `vector_*`（含 `allowed_ids`）/ `stats` / `list_tables` 远程协议回归 |
+| `zandb_catalog_and_repo` | `ZanDatabase` 目录列举/删表、冷表备份与自检、`GetRepository<T>` 自动演进与 `Upsert` |
+| `zandb_query_and_vecfilter` | `RecordQuery` 复合索引下推（含反写比较）、索引有序分页、`Any`/`GroupCount`/`GroupSumDouble` 与 `VectorTable.SearchFiltered` |
+| `zandb_ops_stats_jsonl` | `Stats()` 缓存命中率与磁盘统计、`ExportJsonl`/`ImportJsonl`（含 Blob Base64）与服务幂等键跨重启裁剪 |
+| `zandb_readonly`     | `ZanDatabase`/`ZanStore`/`RecordTable`/`VectorTable` 只读并发（与活跃写者共存）、过期 `.zidx` 内存自建、只读自检与写/备份拒斥 |
 | `tcp_listener_cancel` | 监听器取消：空闲 accept 停止、描述符保留与复用竞态、停止后不隐式重开、显式重启 |
 | `timer_stop_drain`   | 定时器排空：冷停/重复停、周期回调、回调内自停与重启、`StopAsync` 排空后无泄漏退出 |
 | `arr_lit_rc`         | （编译器）数组字面量元素 ARC retain——本引擎开发中发现的编译器缺陷 |

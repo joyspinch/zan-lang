@@ -29,6 +29,7 @@ public class VectorTable : IDisposable {
     public List<int> appendIds;
     public Dict<int, bool> tombstones;
     public string lastError;
+    public bool readOnly;
 
     public VectorTable() {
         this.basePath = "";
@@ -42,9 +43,12 @@ public class VectorTable : IDisposable {
         this.appendIds = new List<int>();
         this.tombstones = new Dict<int, bool>();
         this.lastError = "";
+        this.readOnly = false;
         this.tlock = new RwLock();
         this.ioMtx = Mutex.Create();
     }
+
+    public bool IsReadOnly() { return this.readOnly; }
 
     // 打开或创建专用向量表：
     // basePath 为主库路径（如 "app.zdb"），伴生文件为 "app.zdb.<name>.zvec" 与 ".zhnsw"。
@@ -194,6 +198,114 @@ public class VectorTable : IDisposable {
         return vt;
     }
 
+    // 只读打开已有向量表（不创建文件、不回写头部、不落盘快照，允许与写进程并发只读检索）
+    public static VectorTable OpenReadOnly(string basePath, string name, VectorIndexOptions options = null) {
+        VectorTable vt = new VectorTable();
+        vt.readOnly = true;
+        if (basePath == null || basePath.Length == 0) {
+            vt.lastError = "invalid vector table base path";
+            vt.Close();
+            return vt;
+        }
+        if (!RecordTable.IsValidTableName(name)) {
+            vt.lastError = "invalid vector table name";
+            vt.Close();
+            return vt;
+        }
+        vt.basePath = basePath;
+        vt.name = name;
+        vt.vecPath = basePath + "." + name + ".zvec";
+        vt.hnswPath = basePath + "." + name + ".zhnsw";
+        vt.options = options != null ? options.Clone() : new VectorIndexOptions();
+
+        if (!File.Exists(vt.vecPath)) {
+            vt.lastError = "zvec file not found: " + vt.vecPath;
+            vt.Close();
+            return vt;
+        }
+        vt.file = PageFile.OpenReadOnly(vt.vecPath);
+        if (!vt.file.IsOpen()) {
+            vt.lastError = "cannot open read-only zvec file: " + vt.file.GetError();
+            vt.Close();
+            return vt;
+        }
+        ByteBuffer h = ByteBuffer.Alloc(HEADER_SIZE);
+        string magic = "";
+        int ver = 0;
+        int dims = 0;
+        int metric = 0;
+        long total = 0L;
+        long active = 0L;
+        bool hdrOk = false;
+        try {
+            if (vt.file.ReadAt(0, h, HEADER_SIZE) == HEADER_SIZE) {
+                h.SeekRead(0);
+                magic = h.Str(0, 4);
+                h.SeekRead(4);
+                ver = (int)h.ReadU32();
+                dims = (int)h.ReadU32();
+                metric = (int)h.ReadU32();
+                total = h.ReadU64();
+                active = h.ReadU64();
+                hdrOk = true;
+            }
+        } finally {
+            h.Free();
+        }
+        if (!hdrOk || magic != MAGIC_VEC || ver != VERSION
+            || dims <= 0 || dims > 65536 || metric < 0 || metric > 1
+            || total < 0L || total > 2147483646L || active < 0L || active > total) {
+            vt.lastError = "invalid or corrupt zvec header";
+            vt.Close();
+            return vt;
+        }
+        if (vt.options.dimensions <= 0) {
+            vt.options.dimensions = dims;
+            vt.options.metric = metric;
+        } else if (vt.options.dimensions != dims) {
+            vt.lastError = "dimensions mismatch: header=" + Convert.ToString(dims) + " opts=" + Convert.ToString(vt.options.dimensions);
+            vt.Close();
+            return vt;
+        }
+        vt.totalRows = (int)total;
+        vt.activeRows = (int)active;
+        vt.options.Validate();
+        vt.index = new VectorIndex(vt.options);
+
+        bool indexLoaded = false;
+        if (File.Exists(vt.hnswPath)) {
+            indexLoaded = vt.LoadHnswSnapshotLocked();
+        }
+        if (indexLoaded) {
+            if (vt.indexedRows < vt.index.nodes.Count) {
+                vt.indexedRows = vt.index.nodes.Count;
+            }
+            for (int si = 0; si < vt.index.nodes.Count; si = si + 1) {
+                int nid = vt.index.nodes[si].id;
+                if (nid > vt.indexedRows) { vt.indexedRows = nid; }
+            }
+            if (vt.indexedRows > vt.totalRows) { vt.indexedRows = vt.totalRows; }
+            for (int id = 1; id <= vt.indexedRows; id = id + 1) {
+                if (!vt.index.idSlots.ContainsKey(id)) {
+                    vt.tombstones[id] = true;
+                }
+            }
+            if (vt.totalRows > vt.indexedRows) {
+                for (int id = vt.indexedRows + 1; id <= vt.totalRows; id = id + 1) {
+                    float[] v = vt.GetLocked(id);
+                    if (v != null) {
+                        vt.appendBuf.Add(v);
+                        vt.appendIds.Add(id);
+                    }
+                }
+            }
+            vt.activeRows = vt.totalRows - vt.tombstones.Count;
+        } else if (vt.totalRows > 0) {
+            vt.RebuildIndexLocked();
+        }
+        return vt;
+    }
+
     private static ByteBuffer BuildVecHeader(int dims, int metric, long total, long active) {
         ByteBuffer h = ByteBuffer.Alloc(HEADER_SIZE);
         h.WriteU8(90); h.WriteU8(86); h.WriteU8(69); h.WriteU8(67); // "ZVEC"
@@ -207,6 +319,9 @@ public class VectorTable : IDisposable {
 
     // 写入头部元数据（持写锁或初始化时调用）；写盘失败记录首错并抛 IOException，不推进内存计数
     public void WriteHeaderLocked(long total, long active) {
+        if (this.readOnly) {
+            throw new InvalidOperationException("VectorTable " + this.name + " is opened read-only");
+        }
         if (this.file == null || !this.file.IsOpen() || this.options == null) {
             if (this.lastError == "") { this.lastError = "zvec file is not open"; }
             throw new IOException("VectorTable " + this.name + ": " + this.lastError);
@@ -276,6 +391,7 @@ public class VectorTable : IDisposable {
     }
 
     public int Add(float[] vector) {
+        if (this.readOnly) { throw new InvalidOperationException("VectorTable " + this.name + " is opened read-only"); }
         this.tlock.EnterWrite();
         try {
             if (!this.IsOpen()) { throw new InvalidOperationException("VectorTable is not open: " + this.GetError()); }
@@ -317,6 +433,7 @@ public class VectorTable : IDisposable {
     }
 
     public void AddBulk(List<float[]> vectors, out int firstId, bool indexNow) {
+        if (this.readOnly) { throw new InvalidOperationException("VectorTable " + this.name + " is opened read-only"); }
         this.tlock.EnterWrite();
         try {
             firstId = 0;
@@ -439,6 +556,7 @@ public class VectorTable : IDisposable {
 
     // 软删除向量（标记墓碑，从索引图和统计中剔除，ID 物理槽位永不前移错位）
     public void Remove(int id) {
+        if (this.readOnly) { throw new InvalidOperationException("VectorTable " + this.name + " is opened read-only"); }
         this.tlock.EnterWrite();
         try {
             if (!this.IsOpen() || id < 1 || id > this.totalRows) { return; }
@@ -455,6 +573,7 @@ public class VectorTable : IDisposable {
     }
 
     public void Vacuum() {
+        if (this.readOnly) { throw new InvalidOperationException("VectorTable " + this.name + " is opened read-only"); }
         this.tlock.EnterWrite();
         try {
             if (!this.IsOpen()) { return; }
@@ -697,6 +816,7 @@ public class VectorTable : IDisposable {
 
     // 持久化刷盘：同步 .zvec 数据文件并固化 .zhnsw 快照
     public void Flush() {
+        if (this.readOnly) { throw new InvalidOperationException("VectorTable " + this.name + " is opened read-only"); }
         this.tlock.EnterWrite();
         try {
             this.FlushLocked();
@@ -783,7 +903,7 @@ public class VectorTable : IDisposable {
 
     // 加载 .zhnsw 快照
     public bool LoadHnswSnapshotLocked() {
-        PageFile snapFile = PageFile.OpenExisting(this.hnswPath);
+        PageFile snapFile = PageFile.OpenReadOnly(this.hnswPath);
         if (!snapFile.IsOpen()) { return false; }
         try {
             ByteBuffer h = ByteBuffer.Alloc(HEADER_SIZE);
@@ -886,7 +1006,9 @@ public class VectorTable : IDisposable {
         this.appendBuf.Clear();
         this.appendIds.Clear();
         this.activeRows = this.totalRows - this.tombstones.Count;
-        this.WriteHeaderLocked((long)this.totalRows, (long)this.activeRows);
+        if (!this.readOnly) {
+            this.WriteHeaderLocked((long)this.totalRows, (long)this.activeRows);
+        }
     }
 
     public void Close() {
@@ -894,7 +1016,7 @@ public class VectorTable : IDisposable {
             this.tlock.EnterWrite();
             try {
                 if (this.file != null && this.file.IsOpen()) {
-                    if (this.index != null && this.lastError == "") {
+                    if (!this.readOnly && this.index != null && this.lastError == "") {
                         try {
                             this.FlushLocked();
                         } catch (Exception ex) {

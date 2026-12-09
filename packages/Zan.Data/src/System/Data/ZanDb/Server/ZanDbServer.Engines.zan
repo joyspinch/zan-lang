@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Data.Search;
 using System.Data.ZanDb;
 using System.Json;
+using System.Security.Cryptography;
 
 namespace System.Data.ZanDb.Server;
 
@@ -33,6 +35,7 @@ public partial class ZanDbServer {
             else if (typeName == "float64") { schema.AddFloat64(colName); }
             else if (typeName == "bool") { schema.AddBool(colName); }
             else if (typeName == "varstr") { schema.AddVarStr(colName); }
+            else if (typeName == "blob") { schema.AddBlob(colName); }
             else if (typeName == "fixedstr") {
                 int flen = ZanDbProtocol.IntOption(item, "fixed_len", 0, 1, 16384);
                 if (flen <= 0) {
@@ -105,6 +108,18 @@ public partial class ZanDbServer {
             if (action == "vector_search") {
                 ZanDbProtocol.IntOption(operation, "k", 10, 1, ZanDbProtocol.MAX_RESULTS);
                 ZanDbProtocol.IntOption(operation, "ef", 64, 1, 100000);
+                JsonValue allowedVal = operation.Get("allowed_ids");
+                if (allowedVal != null && !allowedVal.IsNull()) {
+                    if (!allowedVal.IsArray() || allowedVal.Count() > 100000) {
+                        throw new ZanDbRequestException("invalid_request", "allowed_ids must be an array of at most 100000 positive integers.");
+                    }
+                    for (int i = 0; i < allowedVal.Count(); i = i + 1) {
+                        JsonValue elem = allowedVal.At(i);
+                        if (elem == null || !elem.IsInt() || elem.AsLong(0L) <= 0L || elem.AsLong(0L) > 2147483646L) {
+                            throw new ZanDbRequestException("invalid_request", "allowed_ids elements must be positive 32-bit integers.");
+                        }
+                    }
+                }
             }
             return;
         }
@@ -147,6 +162,9 @@ public partial class ZanDbServer {
                 row.SetBool(col.name, v.AsBool(false));
             } else if (col.dataType == RecordDataType.VarStr) {
                 row.SetVarStr(col.name, v.AsString(""));
+            } else if (col.dataType == RecordDataType.Blob) {
+                string b64 = v.AsString("");
+                row.SetBlob(col.name, b64.Length > 0 ? Base64.Decode(b64) : new byte[0]);
             }
         }
         return row;
@@ -173,6 +191,9 @@ public partial class ZanDbServer {
                 obj.PutBool(col.name, row.GetBool(col.name));
             } else if (col.dataType == RecordDataType.VarStr) {
                 obj.PutStr(col.name, row.GetVarStr(col.name));
+            } else if (col.dataType == RecordDataType.Blob) {
+                byte[] blob = row.GetBlob(col.name);
+                obj.PutStr(col.name, blob != null && blob.Length > 0 ? Base64.Encode(blob) : "");
             }
         }
         return obj;
@@ -331,7 +352,17 @@ public partial class ZanDbServer {
         float[] queryVec = ZanDbServer.Vector(ZanDbProtocol.Member(operation, "vector"));
         int k = ZanDbProtocol.IntOption(operation, "k", 10, 1, ZanDbProtocol.MAX_RESULTS);
         int ef = ZanDbProtocol.IntOption(operation, "ef", 64, 1, 100000);
-        List<VectorHit> hits = vtSearch.Search(queryVec, k, ef);
+        JsonValue allowedVal = operation.Get("allowed_ids");
+        List<VectorHit> hits;
+        if (allowedVal != null && !allowedVal.IsNull()) {
+            HashSet<int> allowed = new HashSet<int>();
+            for (int i = 0; i < allowedVal.Count(); i = i + 1) {
+                allowed.Add(allowedVal.At(i).AsInt(0));
+            }
+            hits = vtSearch.SearchFiltered(queryVec, k, ef, (int id) => { return allowed.Contains(id); });
+        } else {
+            hits = vtSearch.Search(queryVec, k, ef);
+        }
         JsonValue hitArr = JsonValue.NewArray();
         for (int i = 0; i < hits.Count; i = i + 1) {
             JsonValue h = JsonValue.NewObject();

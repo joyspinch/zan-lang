@@ -19,7 +19,10 @@ class ZanDbReadOnlyTest {
 
     static void Clean(string basePath) {
         ZanStore.CleanTargetFiles(basePath, 32);
-        string[] exts = new string[] { ".items.ztab", ".items.zblob", ".items.zidx", ".items.zwal" };
+        string[] exts = new string[] {
+            ".items.ztab", ".items.zblob", ".items.zidx", ".items.zwal",
+            ".emb.zvec", ".emb.zhnsw"
+        };
         for (int i = 0; i < exts.Length; i = i + 1) {
             string p = basePath + exts[i];
             if (File.Exists(p)) { File.Delete(p); }
@@ -56,6 +59,17 @@ class ZanDbReadOnlyTest {
         rr.SetVarStr("bio", "blob-payload");
         wt.Add(rr);
         wt.Flush();
+        // 再写入一条不 Flush 的行，使磁盘 .zidx 处于陈旧状态，验证只读模式内存中自动重建索引
+        RecordRow rr2 = wt.NewRow();
+        rr2.SetStr("code", "R2");
+        rr2.SetInt32("val", 99);
+        rr2.SetVarStr("bio", "unflushed-payload");
+        wt.Add(rr2);
+
+        VectorTable wv = writer.GetVectorTable("emb", 4, 0, false);
+        wv.Add(new float[] { 1.0f, 0.0f, 0.0f, 0.0f });
+        wv.Add(new float[] { 0.0f, 1.0f, 0.0f, 0.0f });
+        wv.Flush();
 
         // 2. 写句柄仍持锁时：第二写句柄被拒，但只读句柄并发打开成功
         ZanDatabase secondWriter = ZanDatabase.Open(dbPath, ZanStore.DUR_SYNC);
@@ -74,22 +88,38 @@ class ZanDbReadOnlyTest {
         RecordRow gotRow = rot.Get(1);
         Ok(gotRow != null && gotRow.GetStr("code") == "R1" && gotRow.GetInt32("val") == 42 && gotRow.GetVarStr("bio") == "blob-payload",
             "read-only reads RecordTable row and VarStr blob");
-        Ok(rot.FindIdsByIndex("code", "R1").Count == 1, "read-only uses loaded secondary index");
-        Ok(ro.ListRecordTables().Count == 1 && ro.Stats().Get("open").AsBool(false), "read-only supports ListRecordTables and Stats");
+        Ok(rot.FindIdsByIndex("code", "R1").Count == 1 && rot.FindIdsByIndex("code", "R2").Count == 1,
+            "read-only rebuilds stale .zidx in memory without writing disk");
+        VectorTable rov = ro.GetVectorTable("emb");
+        List<VectorHit> vhits = rov.Search(new float[] { 0.99f, 0.01f, 0.0f, 0.0f }, 1, 16);
+        Ok(rov.IsOpen() && rov.IsReadOnly() && rov.Count() == 2 && vhits.Count == 1 && vhits[0].id == 1,
+            "read-only VectorTable opened and searches correctly");
+        Ok(ro.ListRecordTables().Count == 1 && ro.ListVectorTables().Count == 1 && ro.Stats().Get("open").AsBool(false),
+            "read-only supports ListRecordTables, ListVectorTables and Stats");
+        Ok(ro.IntegrityCheck().Count == 0, "read-only IntegrityCheck passes across KV/RecordTable/VectorTable");
 
-        // 4. 所有写路径均被拒绝且不毒化只读句柄
+        // 4. 所有写/备份路径均被拒绝且不毒化只读句柄
         bool kvPutBlocked = false;
         try { ro.Kv().Put("bad", "x"); } catch (InvalidOperationException _e) { kvPutBlocked = true; }
         bool dbBeginBlocked = false;
         try { ro.Begin(); } catch (InvalidOperationException _e) { dbBeginBlocked = true; }
         bool dbDropBlocked = false;
         try { ro.DropRecordTable("items"); } catch (InvalidOperationException _e) { dbDropBlocked = true; }
+        bool dbBackupBlocked = false;
+        try { ro.Backup("_scratch/zandb_readonly_bak.zdb"); } catch (InvalidOperationException _e) { dbBackupBlocked = true; }
         bool rtAddBlocked = false;
         try { rot.Add(rot.NewRow()); } catch (InvalidOperationException _e) { rtAddBlocked = true; }
         bool rtFlushBlocked = false;
         try { rot.Flush(); } catch (InvalidOperationException _e) { rtFlushBlocked = true; }
-        Ok(kvPutBlocked && dbBeginBlocked && dbDropBlocked && rtAddBlocked && rtFlushBlocked,
-            "all write/flush/drop operations rejected with InvalidOperationException");
+        bool vtAddBlocked = false;
+        try { rov.Add(new float[] { 1.0f, 0.0f, 0.0f, 0.0f }); } catch (InvalidOperationException _e) { vtAddBlocked = true; }
+        bool vtRmBlocked = false;
+        try { rov.Remove(1); } catch (InvalidOperationException _e) { vtRmBlocked = true; }
+        bool vtFlushBlocked = false;
+        try { rov.Flush(); } catch (InvalidOperationException _e) { vtFlushBlocked = true; }
+        Ok(kvPutBlocked && dbBeginBlocked && dbDropBlocked && dbBackupBlocked
+            && rtAddBlocked && rtFlushBlocked && vtAddBlocked && vtRmBlocked && vtFlushBlocked,
+            "all write/flush/drop/backup operations rejected with InvalidOperationException");
         Ok(ro.IsOpen() && ro.Kv().Get("seg_k") == "seg_v", "read-only handle remains healthy after rejected writes");
         ro.Close();
 
