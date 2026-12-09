@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Gui;
+using Gui.Core.Styling.Models;
 namespace Gui;
 public partial class StyleSheet {
     JsonValue rules;
@@ -8,6 +9,10 @@ public partial class StyleSheet {
     string state;
     List<StyleRuleEntry> ruleEntries;
     int indexedCount;
+    int indexedLayerCount;
+    List<string> layerOrder;
+    List<StyleLayerRule> layeredRules;
+    int anonLayerCount;
     Dict<string, List<int>> byType;
     Dict<string, List<int>> byId;
     Dict<string, List<int>> byClass;
@@ -30,6 +35,8 @@ public partial class StyleSheet {
         this.vars = JsonValue.NewObject();
         this.state = "";
         this.indexedCount = 0 - 1;
+        this.indexedLayerCount = 0 - 1;
+        this.anonLayerCount = 0;
         this.atRulesDropped = 0;
         this.atRuleKinds = new Dict<string, int>();
         this.atGuardsSkipped = 0;
@@ -79,7 +86,39 @@ public partial class StyleSheet {
         return null;
     }
     static StyleSheet FromCss(string src) { return Css.Parse(src); }
+    int EnsureLayer(string name) {
+        if (name == null || name == "") { return 0 - 1; }
+        if (this.layerOrder == null) { this.layerOrder = new List<string>(); }
+        for (int i = 0; i < this.layerOrder.Count; i = i + 1) {
+            if (this.layerOrder[i] == name) { return i; }
+        }
+        int idx = this.layerOrder.Count;
+        this.layerOrder.Add(name);
+        return idx;
+    }
+    string AllocAnonLayerName(string outerLayer) {
+        int id = this.anonLayerCount;
+        this.anonLayerCount = id + 1;
+        string tag = "@anon-" + Convert.ToString(id);
+        return (outerLayer == null || outerLayer == "") ? tag : (outerLayer + "." + tag);
+    }
+    bool HasLayers() {
+        return this.layerOrder != null && this.layerOrder.Count > 0;
+    }
+    string LayerNameAt(int idx) {
+        if (this.layerOrder == null || idx < 0 || idx >= this.layerOrder.Count) { return ""; }
+        return this.layerOrder[idx];
+    }
+    void AddLayeredRule(string sel, JsonValue block, int layerIndex) {
+        if (sel == null || sel == "" || block == null) { return; }
+        if (this.layeredRules == null) { this.layeredRules = new List<StyleLayerRule>(); }
+        this.layeredRules.Add(new StyleLayerRule(sel, block, layerIndex));
+        this.indexedLayerCount = 0 - 1;
+    }
     void AddMediaRule(string sel, JsonValue block, MediaCond cond) {
+        this.AddMediaRuleLayered(sel, block, cond, 0 - 1);
+    }
+    void AddMediaRuleLayered(string sel, JsonValue block, MediaCond cond, int layerIndex) {
         if (sel == null || sel == "") { return; }
         Selector p = Selector.Parse(sel);
         if (p == null) { return; }
@@ -87,7 +126,7 @@ public partial class StyleSheet {
         if (this.mediaEntries == null) { this.mediaEntries = new List<StyleMediaEntry>(); }
         JsonValue imp = block == null ? null : block.Get("__zan_important");
         if (imp != null && imp.IsObject() && imp.Count() > 0) { this.hasMediaImportant = true; }
-        this.mediaEntries.Add(new StyleMediaEntry(p, block, imp, cond));
+        this.mediaEntries.Add(new StyleMediaEntry(p, block, imp, cond, layerIndex));
         this.mediaCount = this.mediaCount + 1;
     }
     bool HasMedia() { return this.mediaEntries != null && this.mediaEntries.Count > 0; }
@@ -95,22 +134,51 @@ public partial class StyleSheet {
                     string id, string part, int stateBits, StyleNode node,
                     bool importantPass) {
         if (b == null || this.mediaEntries == null) { return; }
-        for (int i = 0; i < this.mediaEntries.Count; i = i + 1) {
+        int mCount = this.mediaEntries.Count;
+        if (!this.HasLayers() || mCount <= 1) {
+            for (int i = 0; i < mCount; i = i + 1) {
+                StyleMediaEntry entry = this.mediaEntries[i];
+                if (entry == null || entry.condition == null || entry.selector == null) { continue; }
+                if (!entry.condition.True(b)) { continue; }
+                if (!entry.selector.MatchNodeCtx(type, want, cls, id, part, stateBits, node)) {
+                    continue;
+                }
+                if (importantPass) {
+                    if (entry.compiledImportant != null) {
+                        StyleSheet.ApplyCompiledList(b, entry.compiledImportant);
+                    }
+                } else {
+                    if (entry.compiledNormal != null) {
+                        StyleSheet.ApplyCompiledList(b, entry.compiledNormal);
+                    }
+                }
+            }
+            return;
+        }
+        List<int> order = new List<int>();
+        List<long> keys = new List<long>();
+        for (int i = 0; i < mCount; i = i + 1) {
             StyleMediaEntry entry = this.mediaEntries[i];
             if (entry == null || entry.condition == null || entry.selector == null) { continue; }
             if (!entry.condition.True(b)) { continue; }
-            if (!entry.selector.MatchNodeCtx(type, want, cls, id, part,
-                                                stateBits, node)) {
+            if (!entry.selector.MatchNodeCtx(type, want, cls, id, part, stateBits, node)) {
                 continue;
             }
+            if (importantPass && entry.compiledImportant == null) { continue; }
+            if (!importantPass && entry.compiledNormal == null) { continue; }
+            int rank = entry.layerIndex >= 0 ? entry.layerIndex : 1000000;
+            int effRank = importantPass ? (1000000 - rank) : rank;
+            long key = (long)effRank * 1000000000L + (long)entry.selector.Specificity();
+            order.Add(i);
+            keys.Add(key);
+        }
+        StyleSheet.StableSortInts(order, keys);
+        for (int k = 0; k < order.Count; k = k + 1) {
+            StyleMediaEntry entry = this.mediaEntries[order[k]];
             if (importantPass) {
-                if (entry.compiledImportant != null) {
-                    StyleSheet.ApplyCompiledList(b, entry.compiledImportant);
-                }
+                StyleSheet.ApplyCompiledList(b, entry.compiledImportant);
             } else {
-                if (entry.compiledNormal != null) {
-                    StyleSheet.ApplyCompiledList(b, entry.compiledNormal);
-                }
+                StyleSheet.ApplyCompiledList(b, entry.compiledNormal);
             }
         }
     }
@@ -128,6 +196,27 @@ public partial class StyleSheet {
     }
     void MergeSheet(StyleSheet other) {
         if (other == null) { return; }
+        List<int> layerMap = null;
+        if (other.layerOrder != null && other.layerOrder.Count > 0) {
+            layerMap = new List<int>();
+            for (int li = 0; li < other.layerOrder.Count; li = li + 1) {
+                string lname = other.layerOrder[li];
+                if (lname.StartsWith("@anon-") || lname.IndexOf(".@anon-") >= 0) {
+                    lname = this.AllocAnonLayerName("");
+                }
+                layerMap.Add(this.EnsureLayer(lname));
+            }
+        }
+        if (other.layeredRules != null && other.layeredRules.Count > 0) {
+            if (this.layeredRules == null) { this.layeredRules = new List<StyleLayerRule>(); }
+            for (int lr = 0; lr < other.layeredRules.Count; lr = lr + 1) {
+                StyleLayerRule r = other.layeredRules[lr];
+                if (r == null) { continue; }
+                int mapped = (layerMap != null && r.layerIndex >= 0 && r.layerIndex < layerMap.Count)
+                    ? layerMap[r.layerIndex] : r.layerIndex;
+                this.layeredRules.Add(new StyleLayerRule(r.selector, r.block.Clone(), mapped));
+            }
+        }
         if (other.rules != null) {
             for (int i = 0; i < other.rules.Count(); i = i + 1) {
                 Css.MergeInto(this, other.rules.KeyAt(i), other.rules.ValAt(i));
@@ -146,7 +235,9 @@ public partial class StyleSheet {
             if (this.mediaEntries == null) { this.mediaEntries = new List<StyleMediaEntry>(); }
             for (int m = 0; m < other.mediaEntries.Count; m = m + 1) {
                 StyleMediaEntry me = other.mediaEntries[m];
-                this.mediaEntries.Add(new StyleMediaEntry(me.selector, me.block, me.important, me.condition));
+                int mappedM = (layerMap != null && me.layerIndex >= 0 && me.layerIndex < layerMap.Count)
+                    ? layerMap[me.layerIndex] : me.layerIndex;
+                this.mediaEntries.Add(new StyleMediaEntry(me.selector, me.block, me.important, me.condition, mappedM));
             }
             this.mediaCount = this.mediaCount + other.mediaCount;
             if (other.relational) { this.relational = true; }
@@ -161,6 +252,7 @@ public partial class StyleSheet {
             }
         }
         this.indexedCount = 0 - 1;
+        this.indexedLayerCount = 0 - 1;
     }
     static StyleSheet FromJson(string src) {
         StyleSheet s = new StyleSheet();
@@ -169,7 +261,11 @@ public partial class StyleSheet {
         if (v != null && v.IsObject()) { s.rules = v; }
         return s;
     }
-    bool IsEmpty() { return rules == null || rules.Count() == 0; }
+    bool IsEmpty() {
+        bool noPlain = rules == null || rules.Count() == 0;
+        bool noLayered = layeredRules == null || layeredRules.Count == 0;
+        return noPlain && noLayered;
+    }
     string Var(string name) {
         if (vars == null || name == null || name == "") { return ""; }
         JsonValue v = vars.Get(name);
@@ -432,20 +528,20 @@ public partial class StyleSheet {
         }
         return false;
     }
-    static void StableSortRules(List<StyleRuleEntry> entries, List<int> specs) {
-        if (entries == null || specs == null) { return; }
+    static void StableSortRules(List<StyleRuleEntry> entries, List<long> keys) {
+        if (entries == null || keys == null) { return; }
         int n = entries.Count;
-        if (n <= 1 || specs.Count < n) { return; }
+        if (n <= 1 || keys.Count < n) { return; }
         bool sorted = true;
         for (int i = 1; i < n; i = i + 1) {
-            if (specs[i - 1] > specs[i]) { sorted = false; break; }
+            if (keys[i - 1] > keys[i]) { sorted = false; break; }
         }
         if (sorted) { return; }
         List<StyleRuleEntry> tmpE = new List<StyleRuleEntry>();
-        List<int> tmpS = new List<int>();
+        List<long> tmpK = new List<long>();
         for (int i = 0; i < n; i = i + 1) {
             tmpE.Add(entries[i]);
-            tmpS.Add(specs[i]);
+            tmpK.Add(keys[i]);
         }
         int width = 1;
         while (width < n) {
@@ -459,67 +555,109 @@ public partial class StyleSheet {
                 int j = mid;
                 int k = left;
                 while (i < mid && j < right) {
-                    if (specs[i] <= specs[j]) {
+                    if (keys[i] <= keys[j]) {
                         tmpE[k] = entries[i];
-                        tmpS[k] = specs[i];
+                        tmpK[k] = keys[i];
                         i = i + 1;
                     } else {
                         tmpE[k] = entries[j];
-                        tmpS[k] = specs[j];
+                        tmpK[k] = keys[j];
                         j = j + 1;
                     }
                     k = k + 1;
                 }
                 while (i < mid) {
                     tmpE[k] = entries[i];
-                    tmpS[k] = specs[i];
+                    tmpK[k] = keys[i];
                     i = i + 1;
                     k = k + 1;
                 }
                 while (j < right) {
                     tmpE[k] = entries[j];
-                    tmpS[k] = specs[j];
+                    tmpK[k] = keys[j];
                     j = j + 1;
                     k = k + 1;
                 }
                 for (int m = left; m < right; m = m + 1) {
                     entries[m] = tmpE[m];
-                    specs[m] = tmpS[m];
+                    keys[m] = tmpK[m];
                 }
                 left = right;
             }
             width = width + width;
         }
     }
+    static void StableSortInts(List<int> items, List<long> keys) {
+        if (items == null || keys == null) { return; }
+        int n = items.Count;
+        if (n <= 1 || keys.Count < n) { return; }
+        bool sorted = true;
+        for (int i = 1; i < n; i = i + 1) {
+            if (keys[i - 1] > keys[i]) { sorted = false; break; }
+        }
+        if (sorted) { return; }
+        for (int i = 1; i < n; i = i + 1) {
+            int curItem = items[i];
+            long curKey = keys[i];
+            int j = i - 1;
+            while (j >= 0 && keys[j] > curKey) {
+                items[j + 1] = items[j];
+                keys[j + 1] = keys[j];
+                j = j - 1;
+            }
+            items[j + 1] = curItem;
+            keys[j + 1] = curKey;
+        }
+    }
     void Index() {
-        if (rules == null) { return; }
-        if (indexedCount == rules.Count()) { return; }
+        int plainTotal = rules == null ? 0 : rules.Count();
+        int layerTotal = layeredRules == null ? 0 : layeredRules.Count;
+        if (indexedCount == plainTotal && indexedLayerCount == layerTotal) { return; }
         ruleEntries = new List<StyleRuleEntry>();
-        List<int> selSpecs = new List<int>();
+        List<long> sortKeys = new List<long>();
         this.relational = false;
-        int total = rules.Count();
-        for (int i = 0; i < total; i = i + 1) {
+        for (int lr = 0; lr < layerTotal; lr = lr + 1) {
+            StyleLayerRule item = layeredRules[lr];
+            if (item == null || item.selector == null) { continue; }
+            Selector lp = Selector.Parse(item.selector);
+            if (lp == null) { continue; }
+            if (lp.Relational()) { this.relational = true; }
+            JsonValue lblk = item.block;
+            JsonValue limp = lblk == null ? null : lblk.Get("__zan_important");
+            int lrank = item.layerIndex >= 0 ? item.layerIndex : 1000000;
+            ruleEntries.Add(new StyleRuleEntry(item.selector, lp, lblk, limp, item.layerIndex));
+            sortKeys.Add((long)lrank * 1000000000L + (long)lp.Specificity());
+        }
+        for (int i = 0; i < plainTotal; i = i + 1) {
             string sel = rules.KeyAt(i);
             Selector p = Selector.Parse(sel);
             if (p == null) { continue; }
             if (p.Relational()) { this.relational = true; }
             JsonValue blk = this.rules.ValAt(i);
             JsonValue imp = blk == null ? null : blk.Get("__zan_important");
-            ruleEntries.Add(new StyleRuleEntry(sel, p, blk, imp));
-            selSpecs.Add(p.Specificity());
+            ruleEntries.Add(new StyleRuleEntry(sel, p, blk, imp, 0 - 1));
+            sortKeys.Add(1000000L * 1000000000L + (long)p.Specificity());
         }
-        StyleSheet.StableSortRules(ruleEntries, selSpecs);
+        StyleSheet.StableSortRules(ruleEntries, sortKeys);
         this.byType = new Dict<string, List<int>>();
         this.byId = new Dict<string, List<int>>();
         this.byClass = new Dict<string, List<int>>();
         this.anyFallback = new List<int>();
         this.hasImportant = false;
         this.importantRules = new List<int>();
+        List<long> impKeys = null;
+        bool hasLayers = layerTotal > 0;
         for (int k = 0; k < ruleEntries.Count; k = k + 1) {
             StyleRuleEntry re = ruleEntries[k];
             if (re.important != null && re.important.IsObject() && re.important.Count() > 0) {
                 this.hasImportant = true;
                 this.importantRules.Add(k);
+                if (hasLayers) {
+                    if (impKeys == null) { impKeys = new List<long>(); }
+                    int rank = re.layerIndex >= 0 ? re.layerIndex : 1000000;
+                    int revRank = 1000000 - rank;
+                    impKeys.Add((long)revRank * 1000000000L + (long)re.selector.Specificity());
+                }
             }
             Selector s = re.selector;
             if (s.type != "") {
@@ -548,7 +686,11 @@ public partial class StyleSheet {
                 this.anyFallback.Add(k);
             }
         }
-        indexedCount = total;
+        if (hasLayers && impKeys != null && this.importantRules.Count > 1) {
+            StyleSheet.StableSortInts(this.importantRules, impKeys);
+        }
+        indexedCount = plainTotal;
+        indexedLayerCount = layerTotal;
     }
     static void ApplyBlock(StyleNode c, JsonValue block) {
         if (c == null || block == null) { return; }
