@@ -25,12 +25,14 @@ public class AudioBus {
     public int fadeElapsedMs;
     public double fadeStartGain;
     public double fadeTargetGain;
+    public double crossFadeTargetGain;
     public int fadePhase;  // 0=None, 1=FadeOut, 2=FadeIn
 
     // 音效冷却防爆音记录：剩余冷却（Update 推进）与上次放行的单调时刻。
     Dictionary<string, int> sfxCooldowns;
     Dictionary<string, long> sfxPlayedAt;
     Dictionary<string, int> sfxCooldownFull;
+    List<string> activeCooldownKeys;
 
     public AudioBus() {
         this.masterVolume = 1.0;
@@ -45,10 +47,12 @@ public class AudioBus {
 
         this.currentBgmVoice = null;
         this.pendingBgmClip = null;
+        this.crossFadeTargetGain = 1.0;
         this.fadePhase = 0;
         this.sfxCooldowns = new Dictionary<string, int>();
         this.sfxPlayedAt = new Dictionary<string, long>();
         this.sfxCooldownFull = new Dictionary<string, int>();
+        this.activeCooldownKeys = new List<string>();
     }
 
     // --- 音量与静音控制 ---
@@ -155,7 +159,9 @@ public class AudioBus {
 
     // 触发 BGM 平滑淡出。
     public void FadeOutBgm(int durationMs) {
+        this.pendingBgmClip = null;
         if (durationMs <= 0) {
+            this.fadePhase = 0;
             this.SetBgmVolume(0.0);
             return;
         }
@@ -168,10 +174,38 @@ public class AudioBus {
 
     // 平滑淡出当前音乐并淡入新音乐。
     public void CrossFadeBgm(AudioClip nextClip, int fadeOutMs, int fadeInMs, double targetVolume) {
+        double clamped = targetVolume < 0.0 ? 0.0 : (targetVolume > 1.0 ? 1.0 : targetVolume);
+        if (fadeOutMs <= 0) {
+            this.StopBgm();
+            this.pendingBgmClip = null;
+            this.fadeTargetGain = clamped;
+            this.crossFadeTargetGain = clamped;
+            if (fadeInMs <= 0) {
+                this.fadePhase = 0;
+                this.bgmVolume = clamped;
+                if (nextClip != null) {
+                    this.currentBgmVoice = nextClip.PlayLooping(this.EffectiveGain(AudioChannel.Bgm, this.bgmVolume));
+                }
+            } else {
+                this.fadePhase = 2;
+                this.fadeInDurationMs = fadeInMs;
+                this.fadeElapsedMs = 0;
+                this.fadeStartGain = 0.0;
+                this.bgmVolume = 0.0;
+                if (nextClip != null) {
+                    this.currentBgmVoice = nextClip.PlayLooping(0.0);
+                }
+            }
+            return;
+        }
         this.pendingBgmClip = nextClip;
-        this.fadeInDurationMs = fadeInMs;
-        this.fadeTargetGain = targetVolume;
-        this.FadeOutBgm(fadeOutMs);
+        this.fadeInDurationMs = fadeInMs > 0 ? fadeInMs : 1;
+        this.crossFadeTargetGain = clamped;
+        this.fadePhase = 1;
+        this.fadeOutDurationMs = fadeOutMs;
+        this.fadeElapsedMs = 0;
+        this.fadeStartGain = this.bgmVolume;
+        this.fadeTargetGain = 0.0;
     }
 
     public bool IsBgmFading() {
@@ -185,7 +219,7 @@ public class AudioBus {
     // 真实单调钟已过 cooldownMs——宿主忘了每帧调 Update 时音效也不会
     // "只响一次就永远静音"。
     public bool CanPlaySfx(string sfxKey, int cooldownMs) {
-        if (this.sfxMuted || this.masterMuted) {
+        if (sfxKey == null || sfxKey == "" || this.sfxMuted || this.masterMuted) {
             return false;
         }
         long now = Environment.TickCount64;
@@ -198,6 +232,8 @@ public class AudioBus {
                     return false;
                 }
             }
+        } else if (cooldownMs > 0) {
+            this.activeCooldownKeys.Add(sfxKey);
         }
         this.sfxCooldowns[sfxKey] = cooldownMs;
         this.sfxPlayedAt[sfxKey] = now;
@@ -235,6 +271,7 @@ public class AudioBus {
                     this.fadePhase = 2;
                     this.fadeElapsedMs = 0;
                     this.fadeStartGain = 0.0;
+                    this.fadeTargetGain = this.crossFadeTargetGain;
                     this.bgmVolume = 0.0;
                     this.currentBgmVoice = this.pendingBgmClip.PlayLooping(0.0);
                     this.pendingBgmClip = null;
@@ -260,17 +297,30 @@ public class AudioBus {
             }
         }
 
-        // 2. 推进音效冷却计时
-        List<string> keys = this.sfxCooldowns.Keys;
-        int count = keys.Count;
-        for (int i = 0; i < count; i++) {
-            string k = keys[i];
-            int rem = this.sfxCooldowns[k];
-            if (rem > 0) {
+        // 2. 推进音效冷却计时（零 Keys 分配 + 到期清理，防字典无限膨胀）
+        int i = this.activeCooldownKeys.Count - 1;
+        while (i >= 0) {
+            string k = this.activeCooldownKeys[i];
+            int rem = 0;
+            if (this.sfxCooldowns.TryGetValue(k, out rem) && rem > 0) {
                 rem -= deltaMs;
-                if (rem < 0) rem = 0;
-                this.sfxCooldowns[k] = rem;
+                if (rem <= 0) {
+                    this.sfxCooldowns.Remove(k);
+                    this.sfxPlayedAt.Remove(k);
+                    this.sfxCooldownFull.Remove(k);
+                    int last = this.activeCooldownKeys.Count - 1;
+                    if (i != last) { this.activeCooldownKeys[i] = this.activeCooldownKeys[last]; }
+                    this.activeCooldownKeys.RemoveAt(last);
+                } else {
+                    this.sfxCooldowns[k] = rem;
+                }
+            } else {
+                this.sfxCooldowns.Remove(k);
+                int last = this.activeCooldownKeys.Count - 1;
+                if (i != last) { this.activeCooldownKeys[i] = this.activeCooldownKeys[last]; }
+                this.activeCooldownKeys.RemoveAt(last);
             }
+            i = i - 1;
         }
     }
 

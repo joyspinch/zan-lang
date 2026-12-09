@@ -8,7 +8,9 @@ namespace Game.Net;
 // - 按渲染延迟（默认 100ms）在相邻快照之间平滑插值位置/速度与最短弧 Yaw 朝向
 // - 网络抖动超尾时按速度有界外推（默认上限 150ms），避免实体瞬移或卡顿
 public class SnapshotInterpolator {
-    private List<WorldSnapshot> buffer;
+    private WorldSnapshot[] ring;
+    private int head;
+    private int count;
     private int interpDelayMs;
     private int maxExtrapolateMs;
     private int maxBuffered;
@@ -16,10 +18,12 @@ public class SnapshotInterpolator {
     private int lastAckInputSeq;
 
     public SnapshotInterpolator(int interpDelayMs, int maxExtrapolateMs) {
-        this.buffer = new List<WorldSnapshot>();
+        this.maxBuffered = 32;
+        this.ring = new WorldSnapshot[this.maxBuffered];
+        this.head = 0;
+        this.count = 0;
         this.interpDelayMs = interpDelayMs >= 0 ? interpDelayMs : 100;
         this.maxExtrapolateMs = maxExtrapolateMs >= 0 ? maxExtrapolateMs : 150;
-        this.maxBuffered = 32;
         this.latestServerTick = -1;
         this.lastAckInputSeq = 0;
     }
@@ -27,9 +31,13 @@ public class SnapshotInterpolator {
     public int InterpDelayMs { get { return this.interpDelayMs; } }
     public int LatestServerTick { get { return this.latestServerTick; } }
     public int LastAckInputSeq { get { return this.lastAckInputSeq; } }
-    public int BufferedCount { get { return this.buffer.Count; } }
+    public int BufferedCount { get { return this.count; } }
 
-    // 推入权威快照（自动丢弃乱序旧 tick 并维持时间升序缓冲）。
+    private WorldSnapshot At(int idx) {
+        return this.ring[(this.head + idx) % this.maxBuffered];
+    }
+
+    // 推入权威快照（自动丢弃乱序旧 tick 并维持时间升序环形缓冲）。
     public bool PushSnapshot(WorldSnapshot snap) {
         if (snap == null) { return false; }
         if (snap.ServerTick <= this.latestServerTick) { return false; }
@@ -37,9 +45,12 @@ public class SnapshotInterpolator {
         if (snap.LastAckInputSeq > this.lastAckInputSeq) {
             this.lastAckInputSeq = snap.LastAckInputSeq;
         }
-        this.buffer.Add(snap);
-        while (this.buffer.Count > this.maxBuffered) {
-            this.buffer.RemoveAt(0);
+        if (this.count < this.maxBuffered) {
+            this.ring[(this.head + this.count) % this.maxBuffered] = snap;
+            this.count = this.count + 1;
+        } else {
+            this.ring[this.head] = snap;
+            this.head = (this.head + 1) % this.maxBuffered;
         }
         return true;
     }
@@ -47,12 +58,12 @@ public class SnapshotInterpolator {
     // 在客户端当前逻辑时钟 renderTimeMs 处采样插值后的实体集合。
     public List<EntityNetState> Sample(int renderTimeMs) {
         List<EntityNetState> result = new List<EntityNetState>();
-        int n = this.buffer.Count;
+        int n = this.count;
         if (n == 0) { return result; }
         int targetMs = renderTimeMs - this.interpDelayMs;
 
         // 渲染时间早于最旧快照：直接返回最旧快照副本
-        WorldSnapshot first = this.buffer[0];
+        WorldSnapshot first = this.At(0);
         if (n == 1 || targetMs <= first.ServerTimeMs) {
             if (n == 1 && targetMs > first.ServerTimeMs) {
                 return this.Extrapolate(first, targetMs - first.ServerTimeMs);
@@ -64,7 +75,7 @@ public class SnapshotInterpolator {
         }
 
         // 渲染时间晚于最新快照：速度有界外推（Dead Reckoning）
-        WorldSnapshot last = this.buffer[n - 1];
+        WorldSnapshot last = this.At(n - 1);
         if (targetMs >= last.ServerTimeMs) {
             return this.Extrapolate(last, targetMs - last.ServerTimeMs);
         }
@@ -73,8 +84,8 @@ public class SnapshotInterpolator {
         WorldSnapshot s0 = first;
         WorldSnapshot s1 = last;
         for (int i = 0; i < n - 1; i = i + 1) {
-            WorldSnapshot a = this.buffer[i];
-            WorldSnapshot b = this.buffer[i + 1];
+            WorldSnapshot a = this.At(i);
+            WorldSnapshot b = this.At(i + 1);
             if (a.ServerTimeMs <= targetMs && targetMs <= b.ServerTimeMs) {
                 s0 = a;
                 s1 = b;
@@ -126,13 +137,15 @@ public class SnapshotInterpolator {
         return result;
     }
 
-    // 最短弧角度插值（弧度制，处理 -PI..+PI 跨越）
+    // 最短弧角度插值（弧度制，O(1) 折叠处理 -PI..+PI 跨越并防非有限输入）
     public static float LerpAngle(float a, float b, float t) {
-        float pi = 3.14159265f;
-        float twoPi = 6.28318530f;
-        float diff = b - a;
-        while (diff > pi) { diff = diff - twoPi; }
-        while (diff < 0.0f - pi) { diff = diff + twoPi; }
-        return a + diff * t;
+        if (!float.IsFinite(a) || !float.IsFinite(b) || !float.IsFinite(t)) {
+            return float.IsFinite(a) ? a : 0.0f;
+        }
+        double pi = 3.141592653589793;
+        double twoPi = 6.283185307179586;
+        double diff = (double)b - (double)a;
+        diff = diff - Math.Floor((diff + pi) / twoPi) * twoPi;
+        return (float)((double)a + diff * (double)t);
     }
 }

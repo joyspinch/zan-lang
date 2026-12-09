@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 
 namespace Game.Server.Cluster;
 
-// 集群 Actor 位置服务（维护全局 ActorId -> NodeId 映射）。
+// 集群 Actor 位置服务（维护全局 ActorId -> NodeId 映射，O(1) 哈希索引）。
 public class LocationService {
     private LocationRecord[] records;
+    private Dictionary<long, int> idToIndex;
     private int capacity;
     private int count;
 
@@ -12,6 +14,7 @@ public class LocationService {
         int cap = initialCapacity > 16 ? initialCapacity : 128;
         this.capacity = cap;
         this.records = new LocationRecord[cap];
+        this.idToIndex = new Dictionary<long, int>();
         this.count = 0;
     }
 
@@ -28,10 +31,10 @@ public class LocationService {
             return false;
         }
 
-        for (int i = 0; i < this.count; i = i + 1) {
-            LocationRecord r = this.records[i];
+        int idx = -1;
+        if (this.idToIndex.TryGetValue(actorId, out idx) && idx >= 0 && idx < this.count) {
+            LocationRecord r = this.records[idx];
             if (r != null && r.actorId == actorId) {
-                // 如果已有记录，按版本号单调递增覆盖
                 if (version >= r.version) {
                     r.nodeId = nodeId;
                     r.version = version;
@@ -44,15 +47,18 @@ public class LocationService {
 
         this.EnsureCapacity();
         LocationRecord nr = new LocationRecord(actorId, nodeId, version, nowMs);
-        this.records[this.count] = nr;
-        this.count = this.count + 1;
+        int slot = this.count;
+        this.records[slot] = nr;
+        this.idToIndex[actorId] = slot;
+        this.count = slot + 1;
         return true;
     }
 
     // 查询 Actor 所在节点 ID（未找到则返回 -1）
     public int GetNode(long actorId) {
-        for (int i = 0; i < this.count; i = i + 1) {
-            LocationRecord r = this.records[i];
+        int idx = -1;
+        if (this.idToIndex.TryGetValue(actorId, out idx) && idx >= 0 && idx < this.count) {
+            LocationRecord r = this.records[idx];
             if (r != null && r.actorId == actorId) {
                 return r.nodeId;
             }
@@ -62,8 +68,9 @@ public class LocationService {
 
     // 原子跨节点迁移
     public bool Migrate(long actorId, int fromNodeId, int toNodeId, int newVersion, long nowMs) {
-        for (int i = 0; i < this.count; i = i + 1) {
-            LocationRecord r = this.records[i];
+        int idx = -1;
+        if (this.idToIndex.TryGetValue(actorId, out idx) && idx >= 0 && idx < this.count) {
+            LocationRecord r = this.records[idx];
             if (r != null && r.actorId == actorId) {
                 if (r.nodeId == fromNodeId && newVersion > r.version) {
                     r.nodeId = toNodeId;
@@ -79,13 +86,22 @@ public class LocationService {
 
     // 注销 Actor 位置
     public bool Unregister(long actorId, int nodeId) {
-        for (int i = 0; i < this.count; i = i + 1) {
-            LocationRecord r = this.records[i];
+        int idx = -1;
+        if (this.idToIndex.TryGetValue(actorId, out idx) && idx >= 0 && idx < this.count) {
+            LocationRecord r = this.records[idx];
             if (r != null && r.actorId == actorId) {
                 if (nodeId < 0 || r.nodeId == nodeId) {
-                    this.records[i] = this.records[this.count - 1];
-                    this.records[this.count - 1] = null;
-                    this.count = this.count - 1;
+                    this.idToIndex.Remove(actorId);
+                    int last = this.count - 1;
+                    if (idx != last) {
+                        LocationRecord moved = this.records[last];
+                        this.records[idx] = moved;
+                        if (moved != null) {
+                            this.idToIndex[moved.actorId] = idx;
+                        }
+                    }
+                    this.records[last] = null;
+                    this.count = last;
                     return true;
                 }
                 return false;
@@ -97,6 +113,9 @@ public class LocationService {
     private void EnsureCapacity() {
         if (this.count < this.capacity) {
             return;
+        }
+        if (this.capacity > 1073741823) {
+            throw new InvalidOperationException("LocationService capacity overflow");
         }
         int newCap = this.capacity * 2;
         LocationRecord[] newArr = new LocationRecord[newCap];

@@ -1,13 +1,15 @@
 using System;
+using System.Collections.Generic;
 
 namespace Game.Server.Storage;
 
-// 状态三级放置：内存权威模式下的防抖与合并异步回写队列。
+// 状态三级放置：内存权威模式下的防抖与合并异步回写队列（O(1) 脏项合并）。
 public class WriteBackQueue {
     public long debounceMs;
     public long maxDelayMs;
 
     private WriteBackItem[] items;
+    private Dictionary<long, int> idToIndex;
     private int capacity;
     private int count;
 
@@ -18,6 +20,7 @@ public class WriteBackQueue {
         int cap = initialCapacity > 16 ? initialCapacity : 128;
         this.capacity = cap;
         this.items = new WriteBackItem[cap];
+        this.idToIndex = new Dictionary<long, int>();
         this.count = 0;
     }
 
@@ -36,9 +39,10 @@ public class WriteBackQueue {
 
         int len = payload != null ? payload.Length : 0;
 
-        // 1. 原位合并
-        for (int i = 0; i < this.count; i = i + 1) {
-            WriteBackItem item = this.items[i];
+        // 1. O(1) 原位合并
+        int idx = -1;
+        if (this.idToIndex.TryGetValue(entityId, out idx) && idx >= 0 && idx < this.count) {
+            WriteBackItem item = this.items[idx];
             if (item != null && item.entityId == entityId) {
                 item.Update(dirtyMask, payload, len, nowMs);
                 return true;
@@ -48,8 +52,10 @@ public class WriteBackQueue {
         // 2. 新增条目
         this.EnsureCapacity();
         WriteBackItem newItem = new WriteBackItem(entityId, dirtyMask, payload, len, nowMs);
-        this.items[this.count] = newItem;
-        this.count = this.count + 1;
+        int slot = this.count;
+        this.items[slot] = newItem;
+        this.idToIndex[entityId] = slot;
+        this.count = slot + 1;
         return true;
     }
 
@@ -89,10 +95,18 @@ public class WriteBackQueue {
                     readyList[writeIdx] = it;
                     writeIdx = writeIdx + 1;
 
-                    // 从队列中移除已提取项（尾部交换）
-                    this.items[i] = this.items[this.count - 1];
-                    this.items[this.count - 1] = null;
-                    this.count = this.count - 1;
+                    // 从队列中移除已提取项（尾部交换 + 维护 O(1) 索引）
+                    this.idToIndex.Remove(it.entityId);
+                    int last = this.count - 1;
+                    if (i != last) {
+                        WriteBackItem moved = this.items[last];
+                        this.items[i] = moved;
+                        if (moved != null) {
+                            this.idToIndex[moved.entityId] = i;
+                        }
+                    }
+                    this.items[last] = null;
+                    this.count = last;
                     continue; // 重新检查当前交换过来的项
                 }
             }
@@ -112,6 +126,7 @@ public class WriteBackQueue {
             result[i] = this.items[i];
             this.items[i] = null;
         }
+        this.idToIndex.Clear();
         this.count = 0;
         return result;
     }
@@ -119,6 +134,9 @@ public class WriteBackQueue {
     private void EnsureCapacity() {
         if (this.count < this.capacity) {
             return;
+        }
+        if (this.capacity > 1073741823) {
+            throw new InvalidOperationException("WriteBackQueue capacity overflow");
         }
         int newCap = this.capacity * 2;
         WriteBackItem[] newArr = new WriteBackItem[newCap];

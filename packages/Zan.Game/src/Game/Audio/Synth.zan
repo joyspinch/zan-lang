@@ -9,9 +9,12 @@ public class Synth {
         if (options == null) { return AudioBuffer.Empty(44100, 1); }
         int sr = options.sampleRate > 0 ? options.sampleRate : 44100;
         int ch = options.channels > 0 ? options.channels : 1;
-        int frames = (int)(options.durationSeconds * (double)sr);
-        if (frames < 0) { frames = 0; }
-        AudioBuffer buf = new AudioBuffer(sr, ch, frames);
+        double dur = (double.IsFinite(options.durationSeconds) && options.durationSeconds > 0.0)
+            ? options.durationSeconds : 0.0;
+        long framesL = (long)(dur * (double)sr);
+        if (framesL < 0L) { framesL = 0L; }
+        if (framesL > 268435455L / (long)ch) { framesL = 268435455L / (long)ch; }
+        int frames = (int)framesL;
 
         Oscillator osc = new Oscillator(options.waveform, options.startHz, sr, options.seed);
         AdsrEnvelope env = options.envelope;
@@ -19,16 +22,25 @@ public class Synth {
         env.sampleRate = sr;
         env.Trigger();
 
+        double rel = (double.IsFinite(env.releaseSeconds) && env.releaseSeconds > 0.0)
+            ? env.releaseSeconds : 0.0;
+        long relL = (long)(rel * (double)sr);
+        if (relL < 0L) { relL = 0L; }
+        if (relL > (268435455L / (long)ch) - framesL) { relL = (268435455L / (long)ch) - framesL; }
+        int releaseFrames = (int)relL;
+
+        AudioBuffer buf = new AudioBuffer(sr, ch, frames + releaseFrames);
+
         BiquadFilter filter = options.filter;
         if (filter != null) {
             filter.Reset();
         }
 
-        // 频率滑移：每样本按进度插值（线性，dB 域不做——线性频率
-        // 滑移听感更自然，且实现简单）。
-        double startHz = options.startHz;
-        double endHz = options.endHz;
+        // 频率滑移：每样本按进度插值（线性）。
+        double startHz = double.IsFinite(options.startHz) ? options.startHz : 0.0;
+        double endHz = double.IsFinite(options.endHz) ? options.endHz : 0.0;
         bool sweep = startHz != endHz;
+        bool isNoise = options.waveform == Waveform.Noise;
 
         for (int f = 0; f < frames; f = f + 1) {
             if (sweep && frames > 1) {
@@ -37,32 +49,30 @@ public class Synth {
                 osc.SetFrequency(hz, sr);
             }
             double e = env.Next();
+            double baseSample = isNoise ? 0.0 : (osc.Next() * e * options.gain);
             for (int c = 0; c < ch; c = c + 1) {
-                // 单声道源：每声道各取一个样本（噪声波形因此左右不相关，
-                // 立体声宽度更大；正弦则相同）。
-                double v = osc.Next() * e * options.gain;
+                double v = isNoise ? (osc.Next() * e * options.gain) : baseSample;
                 if (filter != null) {
                     v = filter.Process(c, v);
                 }
                 buf.SetFrame(f, c, v);
             }
         }
-        // 释放段：包络从当前电平滑到 0。
-        int releaseFrames = (int)(env.releaseSeconds * (double)sr);
+        // 释放段：写入同一 AudioBuffer 尾部，零二次扩容拷贝。
         if (releaseFrames > 0) {
-            AudioBuffer tail = new AudioBuffer(sr, ch, releaseFrames);
             env.Release();
             for (int f = 0; f < releaseFrames; f = f + 1) {
                 double e = env.Next();
+                double baseSample = isNoise ? 0.0 : (osc.Next() * e * options.gain);
+                int outFrame = frames + f;
                 for (int c = 0; c < ch; c = c + 1) {
-                    double v = osc.Next() * e * options.gain;
+                    double v = isNoise ? (osc.Next() * e * options.gain) : baseSample;
                     if (filter != null) {
                         v = filter.Process(c, v);
                     }
-                    tail.SetFrame(f, c, v);
+                    buf.SetFrame(outFrame, c, v);
                 }
             }
-            buf.Append(tail);
         }
         return buf;
     }
