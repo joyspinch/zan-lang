@@ -217,6 +217,7 @@ public class CpuGuiBackend : IGuiBackend {
         s.Pixels[idx] = GuiColorOps.BlendOver(s.Pixels[idx], color);
     }
 
+    [AlwaysInline]
     private static void SetPixelAa(GuiSurface s, int x, int y, uint color, int coverage) {
         if (s.IsClippedOut(x, y) || coverage <= 0) { return; }
         int cov = coverage > 255 ? 255 : coverage;
@@ -226,6 +227,7 @@ public class CpuGuiBackend : IGuiBackend {
         s.Pixels[idx] = GuiColorOps.BlendOver(s.Pixels[idx], (a << 24) | (color & 0x00FFFFFFU));
     }
 
+    [AlwaysInline]
     private static void InitialFillPixel(GuiSurface s, int x, int y, uint color, int coverage) {
         if (s.IsClippedOut(x, y) || coverage <= 0) { return; }
         int cov = coverage > 255 ? 255 : coverage;
@@ -394,6 +396,9 @@ public class CpuGuiBackend : IGuiBackend {
         double rin = (double)r - 0.5;
         double rin2 = rin > 0.0 ? rin * rin : -1.0;
         uint rgb = color & 0x00FFFFFFU;
+        bool opaqueSrc = sa == 255U;
+        uint[] dstPx = s.Pixels;
+        int stride = s.Stride;
 
         for (int ci = 0; ci < 4; ci = ci + 1) {
             if ((mask & bits[ci]) == 0) { this.ShapeFillRect(s, zx[ci], zy[ci], r, r, color, initial); continue; }
@@ -402,34 +407,48 @@ public class CpuGuiBackend : IGuiBackend {
             int cx1 = GuiColorOps.ClampInt(zx[ci] + r, s.ClipX0, s.ClipX1);
             int cy1 = GuiColorOps.ClampInt(zy[ci] + r, s.ClipY0, s.ClipY1);
             if (cx1 <= cx0 || cy1 <= cy0) { continue; }
+            if (cx0 < 0 || cy0 < 0 || (long)(cy1 - 1) * (long)stride + (long)cx1 > (long)dstPx.Length) { continue; }
             double ccx = ccxArr[ci];
             double ccy = ccyArr[ci];
             for (int py = cy0; py < cy1; py = py + 1) {
                 double ddy = (double)py + 0.5 - ccy;
                 double ddy2 = ddy * ddy;
                 if (ddy2 >= rout2) { continue; }
-                int row = py * s.Stride;
+                int row = py * stride;
                 for (int px = cx0; px < cx1; px = px + 1) {
                     double ddx = (double)px + 0.5 - ccx;
                     double d2 = ddx * ddx + ddy2;
                     if (d2 >= rout2) { continue; }
                     if (d2 <= rin2) {
-                        if (initial) { CpuGuiBackend.InitialFillPixel(s, px, py, color, 255); }
-                        else { s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], color); }
+                        int idx = row + px;
+                        if (opaqueSrc || (initial && ((dstPx[idx] >> 24) & 255U) == 0U)) {
+                            dstPx[idx] = color;
+                        } else {
+                            dstPx[idx] = GuiColorOps.BlendOver(dstPx[idx], color);
+                        }
                         continue;
                     }
                     double cov = (double)r - Math.Sqrt(d2) + 0.5;
                     if (cov >= 1.0) {
-                        if (initial) { CpuGuiBackend.InitialFillPixel(s, px, py, color, 255); }
-                        else { s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], color); }
+                        int idx = row + px;
+                        if (opaqueSrc || (initial && ((dstPx[idx] >> 24) & 255U) == 0U)) {
+                            dstPx[idx] = color;
+                        } else {
+                            dstPx[idx] = GuiColorOps.BlendOver(dstPx[idx], color);
+                        }
                     } else if (cov > 0.0) {
                         int covI = (int)(cov * 255.0);
                         if (covI > 0) {
-                            if (initial) { CpuGuiBackend.InitialFillPixel(s, px, py, color, covI); }
-                            else {
-                                uint prod = sa * (uint)covI;
-                                uint a = (prod + 1U + (prod >>> 8)) >>> 8;
-                                if (a > 0U) { s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], (a << 24) | rgb); }
+                            uint prod = sa * (uint)covI;
+                            uint a = (prod + 1U + (prod >>> 8)) >>> 8;
+                            if (a > 0U) {
+                                int idx = row + px;
+                                uint ca = (a << 24) | rgb;
+                                if (a == 255U || (initial && ((dstPx[idx] >> 24) & 255U) == 0U)) {
+                                    dstPx[idx] = ca;
+                                } else {
+                                    dstPx[idx] = GuiColorOps.BlendOver(dstPx[idx], ca);
+                                }
                             }
                         }
                     }
@@ -831,6 +850,7 @@ public class CpuGuiBackend : IGuiBackend {
         return v;
     }
 
+    [AlwaysInline]
     private static uint ShadowColorOf(double v, uint sa, uint rgb) {
         int covI = (int)(v * 255.0 + 0.5);
         if (covI <= 0) { return 0U; }
@@ -1680,6 +1700,7 @@ public class CpuGuiBackend : IGuiBackend {
         return (4294967296L + (long)win - 1L) / (long)win;
     }
 
+    [AlwaysInline]
     private static uint BlurPack(int sa, int sr, int sg, int sb, int halfWin, long m) {
         uint a = (uint)(((long)(sa + halfWin) * m) >>> 32);
         uint rr = (uint)(((long)(sr + halfWin) * m) >>> 32);
@@ -1704,22 +1725,29 @@ public class CpuGuiBackend : IGuiBackend {
     }
 
     private static void BoxBlurHorizontalRows(uint[] src, uint[] dst, int rw, int r, int jStart, int jEnd) {
+        if (src == null || dst == null || rw <= 0 || jStart < 0 || jEnd <= jStart) { return; }
+        if ((long)jEnd * (long)rw > (long)src.Length || (long)jEnd * (long)rw > (long)dst.Length) { return; }
         int win = 2 * r + 1;
         int halfWin = win >> 1;
         long m = CpuGuiBackend.BlurReciprocal(win);
+        nint srcBase = (nint)src;
+        nint dstBase = (nint)dst;
         for (int j = jStart; j < jEnd; j = j + 1) {
-            int rowOff = j * rw;
+            nint srcRow = srcBase + (nint)(j * rw) * 4;
+            nint dstRow = dstBase + (nint)(j * rw) * 4;
             int sa = 0; int sr = 0; int sg = 0; int sb = 0;
             for (int k = -r; k <= r; k = k + 1) {
-                uint px = src[rowOff + GuiColorOps.ClampInt(k, 0, rw - 1)];
+                int ck = k < 0 ? 0 : (k >= rw ? rw - 1 : k);
+                uint px = (uint)Marshal.ReadInt32(srcRow, ck * 4);
                 sa = sa + (int)((px >> 24) & 255U); sr = sr + (int)((px >> 16) & 255U);
                 sg = sg + (int)((px >> 8) & 255U);  sb = sb + (int)(px & 255U);
             }
             for (int i = 0; i < rw; i = i + 1) {
-                dst[rowOff + i] = CpuGuiBackend.BlurPack(sa, sr, sg, sb, halfWin, m);
+                Marshal.WriteInt32(dstRow, i * 4, (int)CpuGuiBackend.BlurPack(sa, sr, sg, sb, halfWin, m));
                 int addIdx = i + r + 1 < rw ? i + r + 1 : rw - 1;
                 int subIdx = i - r > 0 ? i - r : 0;
-                uint pa = src[rowOff + addIdx]; uint ps = src[rowOff + subIdx];
+                uint pa = (uint)Marshal.ReadInt32(srcRow, addIdx * 4);
+                uint ps = (uint)Marshal.ReadInt32(srcRow, subIdx * 4);
                 sa = sa + (int)((pa >> 24) & 255U) - (int)((ps >> 24) & 255U);
                 sr = sr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U);
                 sg = sg + (int)((pa >> 8) & 255U)  - (int)((ps >> 8) & 255U);
@@ -1751,35 +1779,56 @@ public class CpuGuiBackend : IGuiBackend {
         uint[] src, uint[] dst, int rw, int rh, int r, int[] colA, int[] colR, int[] colG, int[] colB,
         int iStart, int iEnd
     ) {
+        if (src == null || dst == null || colA == null || colR == null || colG == null || colB == null) { return; }
+        if (rw <= 0 || rh <= 0 || iStart < 0 || iEnd <= iStart || iEnd > rw) { return; }
+        if ((long)rh * (long)rw > (long)src.Length || (long)rh * (long)rw > (long)dst.Length) { return; }
+        if (iEnd > colA.Length || iEnd > colR.Length || iEnd > colG.Length || iEnd > colB.Length) { return; }
         int win = 2 * r + 1;
         int halfWin = win >> 1;
         long m = CpuGuiBackend.BlurReciprocal(win);
         int mult0 = r + 1;
+        nint srcBase = (nint)src;
+        nint dstBase = (nint)dst;
+        nint caPtr = (nint)colA;
+        nint crPtr = (nint)colR;
+        nint cgPtr = (nint)colG;
+        nint cbPtr = (nint)colB;
         for (int i = iStart; i < iEnd; i = i + 1) {
-            uint px = src[i];
-            colA[i] = (int)((px >> 24) & 255U) * mult0; colR[i] = (int)((px >> 16) & 255U) * mult0;
-            colG[i] = (int)((px >> 8) & 255U) * mult0;  colB[i] = (int)(px & 255U) * mult0;
+            uint px = (uint)Marshal.ReadInt32(srcBase, i * 4);
+            int io = i * 4;
+            Marshal.WriteInt32(caPtr, io, (int)((px >> 24) & 255U) * mult0);
+            Marshal.WriteInt32(crPtr, io, (int)((px >> 16) & 255U) * mult0);
+            Marshal.WriteInt32(cgPtr, io, (int)((px >> 8) & 255U) * mult0);
+            Marshal.WriteInt32(cbPtr, io, (int)(px & 255U) * mult0);
         }
         for (int k = 1; k <= r; k = k + 1) {
-            int rowOff = (k < rh ? k : rh - 1) * rw;
+            nint rowPtr = srcBase + (nint)((k < rh ? k : rh - 1) * rw) * 4;
             for (int i = iStart; i < iEnd; i = i + 1) {
-                uint px = src[rowOff + i];
-                colA[i] = colA[i] + (int)((px >> 24) & 255U); colR[i] = colR[i] + (int)((px >> 16) & 255U);
-                colG[i] = colG[i] + (int)((px >> 8) & 255U);  colB[i] = colB[i] + (int)(px & 255U);
+                uint px = (uint)Marshal.ReadInt32(rowPtr, i * 4);
+                int io = i * 4;
+                Marshal.WriteInt32(caPtr, io, Marshal.ReadInt32(caPtr, io) + (int)((px >> 24) & 255U));
+                Marshal.WriteInt32(crPtr, io, Marshal.ReadInt32(crPtr, io) + (int)((px >> 16) & 255U));
+                Marshal.WriteInt32(cgPtr, io, Marshal.ReadInt32(cgPtr, io) + (int)((px >> 8) & 255U));
+                Marshal.WriteInt32(cbPtr, io, Marshal.ReadInt32(cbPtr, io) + (int)(px & 255U));
             }
         }
         for (int j = 0; j < rh; j = j + 1) {
-            int dstOff = j * rw;
-            int addOff = (j + r + 1 < rh ? j + r + 1 : rh - 1) * rw;
-            int subOff = (j - r > 0 ? j - r : 0) * rw;
+            nint dstPtr = dstBase + (nint)(j * rw) * 4;
+            nint addPtr = srcBase + (nint)((j + r + 1 < rh ? j + r + 1 : rh - 1) * rw) * 4;
+            nint subPtr = srcBase + (nint)((j - r > 0 ? j - r : 0) * rw) * 4;
             for (int i = iStart; i < iEnd; i = i + 1) {
-                int ca = colA[i]; int cr = colR[i]; int cg = colG[i]; int cb = colB[i];
-                dst[dstOff + i] = CpuGuiBackend.BlurPack(ca, cr, cg, cb, halfWin, m);
-                uint pa = src[addOff + i]; uint ps = src[subOff + i];
-                colA[i] = ca + (int)((pa >> 24) & 255U) - (int)((ps >> 24) & 255U);
-                colR[i] = cr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U);
-                colG[i] = cg + (int)((pa >> 8) & 255U)  - (int)((ps >> 8) & 255U);
-                colB[i] = cb + (int)(pa & 255U)         - (int)(ps & 255U);
+                int io = i * 4;
+                int ca = Marshal.ReadInt32(caPtr, io);
+                int cr = Marshal.ReadInt32(crPtr, io);
+                int cg = Marshal.ReadInt32(cgPtr, io);
+                int cb = Marshal.ReadInt32(cbPtr, io);
+                Marshal.WriteInt32(dstPtr, io, (int)CpuGuiBackend.BlurPack(ca, cr, cg, cb, halfWin, m));
+                uint pa = (uint)Marshal.ReadInt32(addPtr, io);
+                uint ps = (uint)Marshal.ReadInt32(subPtr, io);
+                Marshal.WriteInt32(caPtr, io, ca + (int)((pa >> 24) & 255U) - (int)((ps >> 24) & 255U));
+                Marshal.WriteInt32(crPtr, io, cr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U));
+                Marshal.WriteInt32(cgPtr, io, cg + (int)((pa >> 8) & 255U)  - (int)((ps >> 8) & 255U));
+                Marshal.WriteInt32(cbPtr, io, cb + (int)(pa & 255U)         - (int)(ps & 255U));
             }
         }
     }

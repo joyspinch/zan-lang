@@ -14,6 +14,7 @@ internal struct BoundsGuardFact {
     public int UpperArrLocal;   // >= 0 if guard proves IdxLocal < arr.Length
     public long UpperConstLen;  // >= 0 if guard proves IdxLocal < UpperConstLen
     public bool ProvesNonNeg;   // true if guard proves IdxLocal >= 0
+    public int UpperBoundVar;   // >= 0 if guard proves IdxLocal < UpperBoundVar
 
     public BoundsGuardFact(int branchBlock, int guardedBlock, int idxLocal, int upperArrLocal, long upperConstLen, bool provesNonNeg) {
         this.BranchBlock = branchBlock;
@@ -22,6 +23,13 @@ internal struct BoundsGuardFact {
         this.UpperArrLocal = upperArrLocal;
         this.UpperConstLen = upperConstLen;
         this.ProvesNonNeg = provesNonNeg;
+        this.UpperBoundVar = -1;
+    }
+
+    public static BoundsGuardFact MakeBoundVar(int branchBlock, int guardedBlock, int idxLocal, int boundVar) {
+        BoundsGuardFact f = new BoundsGuardFact(branchBlock, guardedBlock, idxLocal, -1, -1L, false);
+        f.UpperBoundVar = boundVar;
+        return f;
     }
 }
 
@@ -53,13 +61,17 @@ public class BoundsCheckOptPass {
         int nLocals = fn.Locals.Count;
         bool[] reachable = MirCfgUtil.ComputeReachability(fn);
 
-        // Count total bounds checks first; fast-exit when function has none.
+        // Count total bounds checks (both hard MirOp.BoundsCheck and SoftBoundsCheck); fast-exit when function has none.
         int emitted = 0;
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b]) { continue; }
             MirBlock blk = fn.Blocks[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                if (blk.Insts[i].Op == MirOp.BoundsCheck) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.BoundsCheck ||
+                    ((inst.Flags & MirInstFlags.SoftBoundsCheck()) != 0 &&
+                     (inst.Flags & (MirInstFlags.MultiDimArray() | MirInstFlags.ArrayLength())) == 0 &&
+                     (inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr))) {
                     emitted = emitted + 1;
                 }
             }
@@ -71,8 +83,19 @@ public class BoundsCheckOptPass {
         List<List<int>> preds = BoundsCheckOptPass.BuildPreds(fn, reachable);
         int[] idom = BoundsCheckOptPass.ComputeIdom(nBlocks, reachable, preds);
 
-        // Pre-compute definition counts and SSA-like facts.
+        // Pre-compute definition counts, address-taken locals, and SSA-like facts.
         int[] defs = MirCfgUtil.CountDefs(fn);
+        bool[] addrTaken = new bool[nLocals];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    addrTaken[inst.SrcA] = true;
+                }
+            }
+        }
         bool[] hasConstInt = new bool[nLocals];
         long[] constIntVal = new long[nLocals];
         long[] newArrLen = new long[nLocals];
@@ -92,6 +115,9 @@ public class BoundsCheckOptPass {
         // Extract dominating branch guards from every reachable conditional branch block.
         List<BoundsGuardFact> guards = BoundsCheckOptPass.CollectBranchGuards(
             fn, reachable, preds, defs, hasConstInt, constIntVal, arrLenOf
+        );
+        List<BoundsGuardFact> limitLeqGuards = BoundsCheckOptPass.CollectLimitLeqGuards(
+            fn, reachable, preds, defs, addrTaken, arrLenOf
         );
 
         // Collect all BoundsCheck sites per block for dominated duplicate check elimination.
@@ -164,10 +190,9 @@ public class BoundsCheckOptPass {
                         }
                     }
 
-                    // 4. Loop induction-variable + dominating branch guards (`idx >= 0 && idx < arr.Length`).
-                    // Entering `idx < arr.Length` with `idx >= 0` also proves `arr != null` because
-                    // null.Length evaluates to 0, making `idx >= 0 && idx < 0` unsatisfiable.
-                    if (!proven && !redefinedInBlock[arr] && !redefinedInBlock[idx]) {
+                    // 4. Loop induction-variable + dominating branch guards (`idx >= 0 && idx < arr.Length`,
+                    // or `idx < limit` where `limit <= arr.Length` is dominated/checked).
+                    if (!proven && !redefinedInBlock[arr] && !redefinedInBlock[idx] && defs[arr] <= 1 && !addrTaken[arr]) {
                         bool lowerOk = alwaysNonNeg[idx] || (hasConstInt[idx] && constIntVal[idx] >= 0L);
                         bool upperOk = false;
 
@@ -179,12 +204,19 @@ public class BoundsCheckOptPass {
                                 lowerOk = true;
                             }
                             if (gf.UpperArrLocal == arr) {
-                                // Ensure arr is loop/region-invariant (single definition or parameter).
-                                if (defs[arr] <= 1) {
-                                    upperOk = true;
-                                }
+                                upperOk = true;
                             } else if (gf.UpperConstLen >= 0L && newArrLen[arr] >= 0L && gf.UpperConstLen <= newArrLen[arr]) {
                                 upperOk = true;
+                            } else if (gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals &&
+                                       defs[gf.UpperBoundVar] <= 1 && !addrTaken[gf.UpperBoundVar]) {
+                                for (int lg = 0; lg < limitLeqGuards.Count; lg = lg + 1) {
+                                    BoundsGuardFact lf = limitLeqGuards[lg];
+                                    if (lf.IdxLocal == gf.UpperBoundVar && lf.UpperArrLocal == arr &&
+                                        BoundsCheckOptPass.Dominates(idom, lf.GuardedBlock, b, nBlocks)) {
+                                        upperOk = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
 
@@ -505,17 +537,21 @@ public class BoundsCheckOptPass {
             bool trueUnique = trueBB >= 0 && trueBB < nBlocks && preds[trueBB].Count == 1;
             bool falseUnique = falseBB >= 0 && falseBB < nBlocks && preds[falseBB].Count == 1;
 
-            // Pattern A: `idx < arr.Length` (or `arr.Length > idx`) on true branch.
+            // Pattern A: `idx < arr.Length` (or `arr.Length > idx` / `idx < limit`) on true branch.
             if (trueUnique) {
                 if (cmp.TokenOp == TokenKind.Less) {
                     if (localArrLenOf[rhs] >= 0) {
                         facts.Add(new BoundsGuardFact(b, trueBB, lhs, localArrLenOf[rhs], -1L, false));
                     } else if (hasConstInt[rhs] && constIntVal[rhs] >= 0L) {
                         facts.Add(new BoundsGuardFact(b, trueBB, lhs, -1, constIntVal[rhs], false));
+                    } else if (defs[rhs] <= 1) {
+                        facts.Add(BoundsGuardFact.MakeBoundVar(b, trueBB, lhs, rhs));
                     }
                 } else if (cmp.TokenOp == TokenKind.Greater) {
                     if (localArrLenOf[lhs] >= 0) {
                         facts.Add(new BoundsGuardFact(b, trueBB, rhs, localArrLenOf[lhs], -1L, false));
+                    } else if (defs[lhs] <= 1) {
+                        facts.Add(BoundsGuardFact.MakeBoundVar(b, trueBB, rhs, lhs));
                     }
                     if (hasConstInt[rhs] && constIntVal[rhs] >= -1L) {
                         facts.Add(new BoundsGuardFact(b, trueBB, lhs, -1, -1L, true));
@@ -531,12 +567,88 @@ public class BoundsCheckOptPass {
                 }
             }
 
-            // Pattern B: `if (idx >= arr.Length) return;` -> false branch proves `idx < arr.Length`!
+            // Pattern B: `if (idx >= arr.Length) return;` -> false branch proves `idx < arr.Length` (or `idx < limit`)!
             if (falseUnique) {
-                if (cmp.TokenOp == TokenKind.GreaterEq && localArrLenOf[rhs] >= 0) {
-                    facts.Add(new BoundsGuardFact(b, falseBB, lhs, localArrLenOf[rhs], -1L, false));
+                if (cmp.TokenOp == TokenKind.GreaterEq) {
+                    if (localArrLenOf[rhs] >= 0) {
+                        facts.Add(new BoundsGuardFact(b, falseBB, lhs, localArrLenOf[rhs], -1L, false));
+                    } else if (defs[rhs] <= 1) {
+                        facts.Add(BoundsGuardFact.MakeBoundVar(b, falseBB, lhs, rhs));
+                    }
                 } else if (cmp.TokenOp == TokenKind.Less && hasConstInt[rhs] && constIntVal[rhs] <= 0L) {
                     facts.Add(new BoundsGuardFact(b, falseBB, lhs, -1, -1L, true));
+                } else if (cmp.TokenOp == TokenKind.LessEq && defs[lhs] <= 1) {
+                    facts.Add(BoundsGuardFact.MakeBoundVar(b, falseBB, rhs, lhs));
+                }
+            }
+        }
+        return facts;
+    }
+
+    private static List<BoundsGuardFact> CollectLimitLeqGuards(
+        MirFunc fn,
+        bool[] reachable,
+        List<List<int>> preds,
+        int[] defs,
+        bool[] addrTaken,
+        int[] arrLenOf
+    ) {
+        List<BoundsGuardFact> facts = new List<BoundsGuardFact>();
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind != MirTermKind.Branch) { continue; }
+            int cond = blk.Term.CondLocal;
+            if (cond < 0 || cond >= nLocals) { continue; }
+
+            int[] localArrLenOf = new int[nLocals];
+            for (int l = 0; l < nLocals; l = l + 1) { localArrLenOf[l] = arrLenOf[l]; }
+            int cmpIdx = -1;
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.GetField && (inst.Flags & MirInstFlags.ArrayLength()) != 0 &&
+                    inst.DstLocal >= 0 && inst.DstLocal < nLocals &&
+                    inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    localArrLenOf[inst.DstLocal] = inst.SrcA;
+                } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Cast) &&
+                           inst.DstLocal >= 0 && inst.DstLocal < nLocals &&
+                           inst.SrcA >= 0 && inst.SrcA < nLocals && localArrLenOf[inst.SrcA] >= 0) {
+                    localArrLenOf[inst.DstLocal] = localArrLenOf[inst.SrcA];
+                }
+                if (inst.Op == MirOp.Cmp && inst.DstLocal == cond) {
+                    cmpIdx = i;
+                }
+            }
+            if (cmpIdx < 0) { continue; }
+
+            MirInst cmp = blk.Insts[cmpIdx];
+            int lhs = cmp.SrcA;
+            int rhs = cmp.SrcB;
+            if (lhs < 0 || lhs >= nLocals || rhs < 0 || rhs >= nLocals) { continue; }
+
+            int trueBB = blk.Term.TargetA;
+            int falseBB = blk.Term.TargetB;
+            bool trueUnique = trueBB >= 0 && trueBB < nBlocks && preds[trueBB].Count == 1;
+            bool falseUnique = falseBB >= 0 && falseBB < nBlocks && preds[falseBB].Count == 1;
+
+            if (trueUnique) {
+                if ((cmp.TokenOp == TokenKind.Less || cmp.TokenOp == TokenKind.LessEq) &&
+                    localArrLenOf[rhs] >= 0 && defs[lhs] <= 1 && !addrTaken[lhs]) {
+                    facts.Add(new BoundsGuardFact(b, trueBB, lhs, localArrLenOf[rhs], -1L, false));
+                } else if ((cmp.TokenOp == TokenKind.Greater || cmp.TokenOp == TokenKind.GreaterEq) &&
+                           localArrLenOf[lhs] >= 0 && defs[rhs] <= 1 && !addrTaken[rhs]) {
+                    facts.Add(new BoundsGuardFact(b, trueBB, rhs, localArrLenOf[lhs], -1L, false));
+                }
+            }
+            if (falseUnique) {
+                if (cmp.TokenOp == TokenKind.Greater &&
+                    localArrLenOf[rhs] >= 0 && defs[lhs] <= 1 && !addrTaken[lhs]) {
+                    facts.Add(new BoundsGuardFact(b, falseBB, lhs, localArrLenOf[rhs], -1L, false));
+                } else if (cmp.TokenOp == TokenKind.Less &&
+                           localArrLenOf[lhs] >= 0 && defs[rhs] <= 1 && !addrTaken[rhs]) {
+                    facts.Add(new BoundsGuardFact(b, falseBB, rhs, localArrLenOf[lhs], -1L, false));
                 }
             }
         }
