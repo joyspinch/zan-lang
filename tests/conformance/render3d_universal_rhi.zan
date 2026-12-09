@@ -1382,6 +1382,76 @@ public static class Program {
         vk.Dispose();
     }
 
+    private static void AddDdgiQuad(nint tris, ref int idx,
+        float x0, float y0, float z0, float x1, float y1, float z1,
+        float x2, float y2, float z2, float x3, float y3, float z3,
+        float r, float g, float b) {
+        D3D12RayTracing3D.WriteTriangle(tris, idx, x0, y0, z0, x1, y1, z1, x2, y2, z2, r, g, b, 0.0f);
+        idx = idx + 1;
+        D3D12RayTracing3D.WriteTriangle(tris, idx, x0, y0, z0, x2, y2, z2, x3, y3, z3, r, g, b, 0.0f);
+        idx = idx + 1;
+    }
+
+    private static void TestP3Ddgi() {
+        // 1) Vulkan/D3D12 跨后端八面体编解码、切比雪夫防漏光与 GL_EXT_ray_query 着色器契约（全平台可执行）
+        float ox = 0.0f; float oy = 0.0f;
+        float dx = 0.0f; float dy = 0.0f; float dz = 0.0f;
+        VulkanDdgiContract3D.OctEncode(0.57735f, -0.57735f, -0.57735f, out ox, out oy);
+        VulkanDdgiContract3D.OctDecode(ox, oy, out dx, out dy, out dz);
+        float dotErr = Math.Abs(dx * 0.57735f + dy * (-0.57735f) + dz * (-0.57735f) - 1.0f);
+        Check(dotErr < 1e-4f, "p3-ddgi-oct-roundtrip");
+        Check(VulkanDdgiContract3D.ChebyshevVisibility(1.0f, 1.5f, 2.3f) >= 0.99f
+              && VulkanDdgiContract3D.ChebyshevVisibility(3.5f, 1.5f, 2.3f) <= 0.20f, "p3-ddgi-chebyshev");
+        string vkTrace = VulkanDdgiContract3D.BuildTraceRaysGlsl();
+        string vkIrr = VulkanDdgiContract3D.BuildBlendIrradianceGlsl();
+        string vkSamp = VulkanDdgiContract3D.BuildSampleDdgiGlsl();
+        Check(vkTrace.Contains("GL_EXT_ray_query") && vkIrr.Contains("WrapOctBorder") && vkSamp.Contains("DdgiChebyshevVisibility"), "p3-ddgi-vk-glsl");
+
+        // 2) D3D12 硬件 4-Pass DDGI Cornell Box 多反弹色溢实测（有硬件时）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12Ddgi3D ddgi = new D3D12Ddgi3D(d3d);
+            if (ddgi.Initialize(6, 5, 6, 64, 160, 90)) {
+                nint tris = NativeMemory.Alloc(12L * 64L);
+                NativeMemory.Fill(tris, 0, 12L * 64L);
+                int tc = 0;
+                AddDdgiQuad(tris, ref tc, -2.0f, 0.0f, -2.0f,  -2.0f, 0.0f, 2.0f,  2.0f, 0.0f, 2.0f,  2.0f, 0.0f, -2.0f,  0.86f, 0.86f, 0.86f);
+                AddDdgiQuad(tris, ref tc, -2.0f, 0.0f, -2.0f,  -2.0f, 3.0f, -2.0f, -2.0f, 3.0f, 2.0f, -2.0f, 0.0f,  2.0f,  0.96f, 0.05f, 0.04f);
+                AddDdgiQuad(tris, ref tc,  2.0f, 0.0f, -2.0f,   2.0f, 0.0f,  2.0f,  2.0f, 3.0f, 2.0f,  2.0f, 3.0f, -2.0f,  0.05f, 0.94f, 0.08f);
+                AddDdgiQuad(tris, ref tc, -2.0f, 0.0f, -2.0f,   2.0f, 0.0f, -2.0f,  2.0f, 3.0f,-2.0f, -2.0f, 3.0f, -2.0f,  0.86f, 0.86f, 0.86f);
+                AddDdgiQuad(tris, ref tc, -0.95f,2.98f,-0.95f,  0.95f,2.98f,-0.95f, 0.95f,2.98f,0.95f,-0.95f,2.98f, 0.95f,  2.8f,  2.8f,  2.8f);
+                Check(ddgi.BuildScene(tris, tc), "p3-ddgi-scene");
+                NativeMemory.Free(tris);
+
+                D3D12DdgiConfig3D cfg = new D3D12DdgiConfig3D();
+                cfg.OriginX = -1.75f; cfg.OriginY = 0.25f; cfg.OriginZ = -1.75f;
+                cfg.SpacingX = 0.70f; cfg.SpacingY = 0.62f; cfg.SpacingZ = 0.70f;
+                cfg.Hysteresis = 0.75f; cfg.NormalBias = 0.14f; cfg.IndirectIntensity = 1.2f;
+                cfg.LightDirX = 0.0f; cfg.LightDirY = 0.78f; cfg.LightDirZ = 0.62f;
+                cfg.LightR = 1.6f; cfg.LightG = 1.6f; cfg.LightB = 1.6f;
+                cfg.SkyR = 0.02f; cfg.SkyG = 0.02f; cfg.SkyB = 0.02f;
+                cfg.CamPosX = 0.0f; cfg.CamPosY = 1.45f; cfg.CamPosZ = 4.2f;
+                cfg.CamTargetX = 0.0f; cfg.CamTargetY = 1.35f; cfg.CamTargetZ = 0.0f;
+                cfg.FovYRad = 0.78f; cfg.Exposure = 0.65f; cfg.IndirectOnly = true;
+
+                for (int f = 0; f < 14; f = f + 1) {
+                    bool last = (f == 13);
+                    Check(ddgi.UpdateAndRender(cfg, last, last), "p3-ddgi-step");
+                }
+                byte[] rgba = new byte[160 * 90 * 4];
+                Check(ddgi.ReadbackPreviewRgba8(rgba), "p3-ddgi-readback");
+                int lR = 0; int lG = 0; int rR = 0; int rG = 0; int nL = 0; int nR = 0;
+                for (int y = 26; y < 46; y = y + 1) {
+                    for (int x = 48; x < 59; x = x + 1) { int o = (y * 160 + x) * 4; lR = lR + (int)rgba[o]; lG = lG + (int)rgba[o + 1]; nL = nL + 1; }
+                    for (int x = 101; x < 112; x = x + 1) { int o = (y * 160 + x) * 4; rR = rR + (int)rgba[o]; rG = rG + (int)rgba[o + 1]; nR = nR + 1; }
+                }
+                Check(nL > 0 && nR > 0 && (lR / nL) > (lG / nL) + 8 && (rG / nR) > (rR / nR) + 8, "p3-ddgi-cornell-bleed");
+            }
+            ddgi.Dispose();
+        }
+        d3d.Dispose();
+    }
+
     public static int Main() {
         // 1) Metal MSL 2.x 全 AAA 管线契约（全平台可执行）
         string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
@@ -1564,6 +1634,7 @@ public static class Program {
         TestLastMile2VulkanParity();
         TestP3RenderGraph();
         TestP3AsyncCopyAndMipStreaming();
+        TestP3Ddgi();
 
         if (fails == 0) {
             Console.WriteLine("PASS render3d_universal_rhi");
