@@ -28,9 +28,8 @@ public class Http2ClientConnection : IDisposable {
     private bool settingsReceived;
     private int peerMaxStreams = 16;
     private int bufferedResponseBytes;
-    private AsyncGate wireGate;
+    private Queue<AsyncGate> wireWaiters;
     private bool wireBusy;
-    private int wireWaiters;
     private int activeOps;
     private bool transportReleased;
     private bool transportClosed;
@@ -78,9 +77,8 @@ public class Http2ClientConnection : IDisposable {
         this.inboundHpack = new HpackContext(Http2Settings.DEFAULT_HEADER_TABLE_SIZE);
         this.outboundHpack = new HpackContext(0);
         this.headerBlock = new Http2HeaderBlock(65536);
-        this.wireGate = new AsyncGate();
+        this.wireWaiters = new Queue<AsyncGate>();
         this.wireBusy = false;
-        this.wireWaiters = 0;
         this.activeStreams = new List<Http2Stream>();
         this.readPayloadBuf = new byte[16384];
         this.readPlainAhead = new byte[32768];
@@ -386,49 +384,51 @@ public class Http2ClientConnection : IDisposable {
         return null;
     }
 
-    private bool TryEnterWireGate() {
+    private bool TryEnterWireGateFast() {
         lock (this.activeStreams) {
-            if (!this.wireBusy) {
+            if (!this.connected) { return false; }
+            if (!this.wireBusy && this.wireWaiters.Count() == 0) {
                 this.wireBusy = true;
                 return true;
             }
-            this.wireWaiters = this.wireWaiters + 1;
         }
         return false;
     }
 
-    private async bool WaitWireGateSlowAsync() {
-        while (true) {
-            AsyncGate g = this.wireGate;
-            if (g == null || !await g.Wait()) {
-                lock (this.activeStreams) {
-                    if (this.wireWaiters > 0) { this.wireWaiters = this.wireWaiters - 1; }
-                }
-                return false;
+    private async bool EnterWireGateSlowAsync() {
+        AsyncGate waiter = null;
+        lock (this.activeStreams) {
+            if (!this.connected) { return false; }
+            if (!this.wireBusy && this.wireWaiters.Count() == 0) {
+                this.wireBusy = true;
+                return true;
             }
-            lock (this.activeStreams) {
-                if (!this.connected || this.wireGate == null) {
-                    if (this.wireWaiters > 0) { this.wireWaiters = this.wireWaiters - 1; }
-                    return false;
-                }
-                if (!this.wireBusy) {
-                    this.wireBusy = true;
-                    if (this.wireWaiters > 0) { this.wireWaiters = this.wireWaiters - 1; }
-                    return true;
-                }
-            }
+            waiter = new AsyncGate();
+            this.wireWaiters.Enqueue(waiter);
         }
+        bool woke = false;
+        try {
+            woke = await waiter.Wait();
+        } finally {
+            waiter.Close();
+        }
+        if (!woke || !this.connected) {
+            if (woke) { this.ReleaseWireGate(); }
+            return false;
+        }
+        return true;
     }
 
     private void ReleaseWireGate() {
-        bool needWake = false;
-        AsyncGate g = null;
+        AsyncGate next = null;
         lock (this.activeStreams) {
-            this.wireBusy = false;
-            needWake = this.wireWaiters > 0;
-            g = this.wireGate;
+            if (this.wireWaiters.Count() > 0) {
+                next = this.wireWaiters.Dequeue();
+            } else {
+                this.wireBusy = false;
+            }
         }
-        if (needWake && g != null) { g.Signal(); }
+        if (next != null) { next.Signal(); }
     }
 
     // 在当前单条 HTTP/2 多路复用连接上发起异步请求并等待本流完成。
@@ -443,8 +443,8 @@ public class Http2ClientConnection : IDisposable {
         }
         if (!this.BeginTransportOp()) { return null; }
         try {
-        if (!this.TryEnterWireGate()) {
-            if (!await this.WaitWireGateSlowAsync()) { return null; }
+        if (!this.TryEnterWireGateFast()) {
+            if (!await this.EnterWireGateSlowAsync()) { return null; }
         }
         Http2Stream stream = null;
         int sid = 0;
@@ -675,8 +675,8 @@ public class Http2ClientConnection : IDisposable {
     private async int SendRawAsync(byte[] buf, int len) {
         if (!this.BeginTransportOp()) { throw new IOException("HTTP2 connection closed"); }
         try {
-            if (!this.TryEnterWireGate()) {
-                if (!await this.WaitWireGateSlowAsync()) { throw new IOException("HTTP2 connection closed"); }
+            if (!this.TryEnterWireGateFast()) {
+                if (!await this.EnterWireGateSlowAsync()) { throw new IOException("HTTP2 connection closed"); }
             }
             try { return await this.SendUnlockedAsync(buf, len); }
             finally { this.ReleaseWireGate(); }
@@ -778,9 +778,18 @@ public class Http2ClientConnection : IDisposable {
     public void Close() {
         this.connected = false;
         if (this.sock >= 0) { Socket.ShutdownBoth(this.sock); }
+        List<AsyncGate> pendingWire = null;
         lock (this.activeStreams) {
             for (int i = 0; i < this.activeStreams.Count; i = i + 1) { this.activeStreams[i].Reset(Http2Error.CONNECT_ERROR); }
             this.NotifyWindowWaitersLocked();
+            this.wireBusy = false;
+            if (this.wireWaiters.Count() > 0) {
+                pendingWire = new List<AsyncGate>();
+                while (this.wireWaiters.Count() > 0) { pendingWire.Add(this.wireWaiters.Dequeue()); }
+            }
+        }
+        if (pendingWire != null) {
+            for (int i = 0; i < pendingWire.Count; i = i + 1) { pendingWire[i].Signal(); }
         }
     }
 
@@ -821,11 +830,6 @@ public class Http2ClientConnection : IDisposable {
         if (this.tls != null) { this.tls.Close(); this.tls = null; }
         if (this.tlsCtx != null) { this.tlsCtx.Free(); this.tlsCtx = null; }
         if (this.sock >= 0) { Socket.Close(this.sock); this.sock = -1; }
-        if (this.wireGate != null) {
-            AsyncGate g = this.wireGate;
-            this.wireGate = null;
-            g.Close();
-        }
     }
 
     // 发送 WINDOW_UPDATE 帧更新指定流（或连接级 streamId=0）的接收窗口配额

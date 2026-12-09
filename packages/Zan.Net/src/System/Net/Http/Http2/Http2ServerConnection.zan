@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net.Http;
 using System.Net.Http.Hpack;
 using System.Threading;
@@ -14,10 +15,10 @@ public class Http2ServerConnection : IDisposable {
     private HttpRequestHandler handler;
     private HpackContext inboundHpack;
     private HpackContext outboundHpack;
-    private AsyncGate sendGate;
+    private Queue<AsyncGate> sendWaiters;
     private bool sendBusy;
-    private int sendWaiters;
     private bool connected;
+    private bool disposed;
     private List<Http2ServerStream> pendingStreams;
     private List<Gate> windowWaiters;
     private int lastStreamId;
@@ -49,9 +50,8 @@ public class Http2ServerConnection : IDisposable {
         this.inboundHpack = new HpackContext(4096);
         // No dynamic output references: peer table reductions cannot invalidate queued frames.
         this.outboundHpack = new HpackContext(0);
-        this.sendGate = new AsyncGate();
+        this.sendWaiters = new Queue<AsyncGate>();
         this.sendBusy = false;
-        this.sendWaiters = 0;
         this.pendingStreams = new List<Http2ServerStream>();
         this.connected = true;
         this.readPayloadBuf = new byte[16384];
@@ -157,7 +157,7 @@ public class Http2ServerConnection : IDisposable {
         this.connected = false;
         lock (this.pendingStreams) { this.NotifyWindowWaitersLocked(); }
         byte[] packet = Http2Frame.BuildGoAway(this.lastStreamId, error);
-        await this.SendRawAsync(packet, packet.Length);
+        await this.SendGoAwayAsync(packet);
     }
     // 同步处理无阻塞帧（HEADERS/WINDOW_UPDATE/RST_STREAM/PRIORITY/GOAWAY/绝大多数 DATA）。
     // 返回 0=已同步完成；1=需异步回写控制帧（SETTINGS ACK/PING ACK/批量 WINDOW_UPDATE）；负值=-Http2Error 需 FailAsync。
@@ -456,47 +456,49 @@ public class Http2ServerConnection : IDisposable {
             }
         }
     }
-    private bool TryEnterSendGate() {
+    private bool TryEnterSendGateFast(bool allowClosing = false) {
         lock (this.pendingStreams) {
-            if (!this.sendBusy) {
+            if (this.disposed || (!allowClosing && !this.connected)) { return false; }
+            if (!this.sendBusy && this.sendWaiters.Count() == 0) {
                 this.sendBusy = true;
                 return true;
             }
-            this.sendWaiters = this.sendWaiters + 1;
         }
         return false;
     }
-    private async bool WaitSendGateSlowAsync() {
-        while (true) {
-            AsyncGate g = this.sendGate;
-            if (g == null || !await g.Wait()) {
-                lock (this.pendingStreams) {
-                    if (this.sendWaiters > 0) { this.sendWaiters = this.sendWaiters - 1; }
-                }
-                return false;
+    private async bool EnterSendGateSlowAsync(bool allowClosing = false) {
+        AsyncGate waiter = null;
+        lock (this.pendingStreams) {
+            if (this.disposed || (!allowClosing && !this.connected)) { return false; }
+            if (!this.sendBusy && this.sendWaiters.Count() == 0) {
+                this.sendBusy = true;
+                return true;
             }
-            lock (this.pendingStreams) {
-                if (!this.connected || this.sendGate == null) {
-                    if (this.sendWaiters > 0) { this.sendWaiters = this.sendWaiters - 1; }
-                    return false;
-                }
-                if (!this.sendBusy) {
-                    this.sendBusy = true;
-                    if (this.sendWaiters > 0) { this.sendWaiters = this.sendWaiters - 1; }
-                    return true;
-                }
-            }
+            waiter = new AsyncGate();
+            this.sendWaiters.Enqueue(waiter);
         }
+        bool woke = false;
+        try {
+            woke = await waiter.Wait();
+        } finally {
+            waiter.Close();
+        }
+        if (!woke || this.disposed || (!allowClosing && !this.connected)) {
+            if (woke) { this.ReleaseSendGate(); }
+            return false;
+        }
+        return true;
     }
     private void ReleaseSendGate() {
-        bool needWake = false;
-        AsyncGate g = null;
+        AsyncGate next = null;
         lock (this.pendingStreams) {
-            this.sendBusy = false;
-            needWake = this.sendWaiters > 0;
-            g = this.sendGate;
+            if (this.sendWaiters.Count() > 0) {
+                next = this.sendWaiters.Dequeue();
+            } else {
+                this.sendBusy = false;
+            }
         }
-        if (needWake && g != null) { g.Signal(); }
+        if (next != null) { next.Signal(); }
     }
     private async bool SendResponseAsync(Http2ServerStream stream, HttpResponse response) {
         int length = response.BodyLength();
@@ -505,9 +507,8 @@ public class Http2ServerConnection : IDisposable {
         byte[] body = null;
         if (!noBody) { body = response.bodyBytes != null && response.bodyBytesLen > 0 ? response.bodyBytes : response.body.ToBytes(); }
         int sent = 0;
-        // 无竞争时同步获取发送锁，避免每请求分配 AsyncGate.Wait 协程帧与 waiter 堆块。
-        if (!this.TryEnterSendGate()) {
-            if (!await this.WaitSendGateSlowAsync()) { return false; }
+        if (!this.TryEnterSendGateFast()) {
+            if (!await this.EnterSendGateSlowAsync()) { return false; }
         }
         try {
             if (!this.connected || stream.reset) { return false; }
@@ -575,8 +576,8 @@ public class Http2ServerConnection : IDisposable {
         try {
             while (sent < length && this.connected && !stream.reset) {
                 int chunk = 0;
-                if (!this.TryEnterSendGate()) {
-                    if (!await this.WaitSendGateSlowAsync()) { return false; }
+                if (!this.TryEnterSendGateFast()) {
+                    if (!await this.EnterSendGateSlowAsync()) { return false; }
                 }
                 try {
                     if (!this.connected || stream.reset) { return false; }
@@ -689,8 +690,15 @@ public class Http2ServerConnection : IDisposable {
         await this.SendUnlockedLenAsync(packet, packet.Length);
     }
     private async Task SendRawAsync(byte[] packet, int length) {
-        if (!this.TryEnterSendGate()) {
-            if (!await this.WaitSendGateSlowAsync()) { throw new IOException("HTTP2 connection closed"); }
+        if (!this.TryEnterSendGateFast()) {
+            if (!await this.EnterSendGateSlowAsync()) { throw new IOException("HTTP2 connection closed"); }
+        }
+        try { await this.SendUnlockedAsync(packet); }
+        finally { this.ReleaseSendGate(); }
+    }
+    private async Task SendGoAwayAsync(byte[] packet) {
+        if (!this.TryEnterSendGateFast(true)) {
+            if (!await this.EnterSendGateSlowAsync(true)) { return; }
         }
         try { await this.SendUnlockedAsync(packet); }
         finally { this.ReleaseSendGate(); }
@@ -714,17 +722,21 @@ public class Http2ServerConnection : IDisposable {
     }
     public void Dispose() {
         this.connected = false;
+        this.disposed = true;
+        List<AsyncGate> pendingWaiters = null;
         lock (this.pendingStreams) {
             for (int i = 0; i < this.pendingStreams.Count; i = i + 1) { this.pendingStreams[i].reset = true; this.pendingStreams[i].Dispose(); }
             this.pendingStreams.Clear();
             this.bufferedBytes = 0;
             this.NotifyWindowWaitersLocked();
             this.sendBusy = false;
+            if (this.sendWaiters.Count() > 0) {
+                pendingWaiters = new List<AsyncGate>();
+                while (this.sendWaiters.Count() > 0) { pendingWaiters.Add(this.sendWaiters.Dequeue()); }
+            }
         }
-        AsyncGate gate = this.sendGate;
-        if (gate != null) {
-            this.sendGate = null;
-            gate.Close();
+        if (pendingWaiters != null) {
+            for (int i = 0; i < pendingWaiters.Count; i = i + 1) { pendingWaiters[i].Signal(); }
         }
     }
 }
