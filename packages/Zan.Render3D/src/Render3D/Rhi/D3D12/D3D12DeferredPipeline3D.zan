@@ -97,6 +97,10 @@ public sealed class D3D12DeferredPipeline3D {
     private long instanceBuf;
     private long lightsBuf;
     private long readbackBuf;
+    // 复用 640B 帧暂存区（+0:256B CB, +256:16B vbv, +272:16B ibv, +288:24B vp, +312:16B sc,
+    // +328:16B zeroClear, +344:8B rtv, +352:8B dsv, +360:8B heap, +368:48B dstLoc, +416:48B srcLoc, +464:96B bars）
+    private nint frameScratch;
+    public D3D12GpuProfiler3D Profiler;
 
     public D3D12DeferredPipeline3D(D3D12Device3D device) {
         this.d3d = device;
@@ -142,13 +146,42 @@ public sealed class D3D12DeferredPipeline3D {
         this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
         this.instanceBuf = this.d3d.CreateBuffer((long)this.maxInstCap * (long)InstanceStrideBytes, GpuBufferUsage3D.Upload);
         this.lightsBuf = this.d3d.CreateBuffer((long)MaxPointLights * (long)PointLightStrideBytes, GpuBufferUsage3D.Upload);
-        this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
-        if (this.cbBuf == 0L || this.instanceBuf == 0L || this.lightsBuf == 0L || this.readbackBuf == 0L) {
+        if (this.cbBuf == 0L || this.instanceBuf == 0L || this.lightsBuf == 0L) {
             this.Dispose();
             return false;
         }
+        this.readbackBuf = 0L;
+        this.frameScratch = NativeMemory.Alloc(640L);
+        if (this.frameScratch == (nint)0) { this.Dispose(); return false; }
+        NativeMemory.Fill(this.frameScratch, 0, 640L);
+        nint fs = this.frameScratch;
+        NativeMemory.At<float>(fs + (nint)288, 2L) = (float)this.width; NativeMemory.At<float>(fs + (nint)288, 3L) = (float)this.height;
+        NativeMemory.At<float>(fs + (nint)288, 5L) = 1.0f;
+        NativeMemory.Write<int>(fs + (nint)320, this.width); NativeMemory.Write<int>(fs + (nint)324, this.height);
+        NativeMemory.Write<ulong>(fs + (nint)344, this.rtvCpuBase);
+        NativeMemory.Write<ulong>(fs + (nint)352, this.dsvCpuHandle);
+        NativeMemory.Write<nint>(fs + (nint)360, this.srvUavHeap);
+        NativeMemory.Write<uint>(fs + (nint)376, 1u);
+        NativeMemory.Write<uint>(fs + (nint)392, DxgiFormatR8G8B8A8Unorm);
+        NativeMemory.Write<uint>(fs + (nint)396, (uint)this.width);
+        NativeMemory.Write<uint>(fs + (nint)400, (uint)this.height);
+        NativeMemory.Write<uint>(fs + (nint)404, 1u);
+        NativeMemory.Write<uint>(fs + (nint)408, (uint)this.readbackRowPitch);
+        NativeMemory.Write<nint>(fs + (nint)416, this.litOutTex);
         this.ready = true;
         return true;
+    }
+
+    private nint EnsureReadbackResource() {
+        if (this.readbackBuf == 0L) {
+            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return (nint)0; }
+        }
+        nint rbRes = this.d3d.GetResourcePtr(this.readbackBuf);
+        if (rbRes != (nint)0 && this.frameScratch != (nint)0) {
+            NativeMemory.Write<nint>(this.frameScratch + (nint)368, rbRes);
+        }
+        return rbRes;
     }
 
     public bool UploadInstances(nint instances80B, int count) {
@@ -192,10 +225,10 @@ public sealed class D3D12DeferredPipeline3D {
         nint indRes = useIndirect ? culler.IndirectArgsResource : (nint)0;
         nint cmdSig = useIndirect ? culler.DrawIndexedCommandSignature : (nint)0;
         nint lgtRes = this.d3d.GetResourcePtr(this.lightsBuf);
-        nint rbRes = this.d3d.GetResourcePtr(this.readbackBuf);
-        if (vbRes == (nint)0 || ibRes == (nint)0 || cbRes == (nint)0 || instRes == (nint)0 || lgtRes == (nint)0 || rbRes == (nint)0) {
+        if (vbRes == (nint)0 || ibRes == (nint)0 || cbRes == (nint)0 || instRes == (nint)0 || lgtRes == (nint)0) {
             return false;
         }
+        if (copyToReadback && this.EnsureReadbackResource() == (nint)0) { return false; }
         if (useIndirect && (indRes == (nint)0 || cmdSig == (nint)0)) { return false; }
         if (!this.UploadSceneCb(scene)) { return false; }
         if (useIndirect && !culler.PrepareCullForCommandList(cullVp, instanceCount, indexCount)) { return false; }
@@ -206,39 +239,25 @@ public sealed class D3D12DeferredPipeline3D {
         ulong instGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(instRes, 11), instRes);
         ulong lgtGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(lgtRes, 11), lgtRes);
 
-        nint vbv = NativeMemory.Alloc(16);
+        nint fs = this.frameScratch;
+        nint vbv = fs + (nint)256;
         NativeMemory.Write<ulong>(vbv + (nint)0, vbGpu);
         NativeMemory.Write<uint>(vbv + (nint)8, (uint)(vertexCount * VertexStrideBytes));
         NativeMemory.Write<uint>(vbv + (nint)12, (uint)VertexStrideBytes);
-        nint ibv = NativeMemory.Alloc(16);
+        nint ibv = fs + (nint)272;
         NativeMemory.Write<ulong>(ibv + (nint)0, ibGpu);
         NativeMemory.Write<uint>(ibv + (nint)8, (uint)(indexCount * 4));
         NativeMemory.Write<uint>(ibv + (nint)12, 42u);
 
-        nint vp = NativeMemory.Alloc(24);
-        NativeMemory.At<float>(vp, 0L) = 0.0f; NativeMemory.At<float>(vp, 1L) = 0.0f;
-        NativeMemory.At<float>(vp, 2L) = (float)this.width; NativeMemory.At<float>(vp, 3L) = (float)this.height;
-        NativeMemory.At<float>(vp, 4L) = 0.0f; NativeMemory.At<float>(vp, 5L) = 1.0f;
-        nint sc = NativeMemory.Alloc(16);
-        NativeMemory.Write<int>(sc + (nint)0, 0); NativeMemory.Write<int>(sc + (nint)4, 0);
-        NativeMemory.Write<int>(sc + (nint)8, this.width); NativeMemory.Write<int>(sc + (nint)12, this.height);
-
-        nint zeroClear = NativeMemory.Alloc(16); NativeMemory.Fill(zeroClear, 0, 16);
-        nint rtvBaseArr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(rtvBaseArr, this.rtvCpuBase);
-        nint dsvPtr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(dsvPtr, this.dsvCpuHandle);
-        nint heapArr = NativeMemory.Alloc(8); NativeMemory.Write<nint>(heapArr, this.srvUavHeap);
-
-        nint dstLoc = NativeMemory.Alloc(48); NativeMemory.Fill(dstLoc, 0, 48);
-        NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
-        NativeMemory.Write<uint>(dstLoc + (nint)8, 1u);
-        NativeMemory.Write<uint>(dstLoc + (nint)24, DxgiFormatR8G8B8A8Unorm);
-        NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)this.width);
-        NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)this.height);
-        NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
-        NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)this.readbackRowPitch);
-        nint srcLoc = NativeMemory.Alloc(48); NativeMemory.Fill(srcLoc, 0, 48);
-        NativeMemory.Write<nint>(srcLoc + (nint)0, this.litOutTex);
-        nint bars = NativeMemory.Alloc(96);
+        nint vp = fs + (nint)288;
+        nint sc = fs + (nint)312;
+        nint zeroClear = fs + (nint)328;
+        nint rtvBaseArr = fs + (nint)344;
+        nint dsvPtr = fs + (nint)352;
+        nint heapArr = fs + (nint)360;
+        nint dstLoc = fs + (nint)368;
+        nint srcLoc = fs + (nint)416;
+        nint bars = fs + (nint)464;
 
         uint uIdx = (uint)indexCount;
         uint uInst = (uint)instanceCount;
@@ -246,16 +265,19 @@ public sealed class D3D12DeferredPipeline3D {
         uint gy = (uint)((this.height + 15) / 16);
         ulong gGbTable = this.heapGpuBase + 0UL * (ulong)this.heapInc;
         ulong gOutUav  = this.heapGpuBase + 3UL * (ulong)this.heapInc;
+        D3D12GpuProfiler3D prof = this.Profiler != null && this.Profiler.IsReady ? this.Profiler : null;
+        if (prof != null) { prof.BeginFrame(); }
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             if (useIndirect) {
                 culler.RecordCullPass(cl, bars, instanceCount);
-                WriteTransition(bars + (nint)0,  instRes, StateUnorderedAccess, StateNonPixelShaderResource);
-                WriteTransition(bars + (nint)32, indRes,  StateUnorderedAccess, StateIndirectArgument);
+                D3D12Helper.WriteTransition(bars + (nint)0,  instRes, StateUnorderedAccess, StateNonPixelShaderResource);
+                D3D12Helper.WriteTransition(bars + (nint)32, indRes,  StateUnorderedAccess, StateIndirectArgument);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bars);
             }
 
             // Pass 1: 3-MRT G-Buffer Geometry Pass
+            int pGb = prof != null ? prof.BeginPass(cl, "DeferredGBuffer") : -1;
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.geomPso);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 30), cl, this.geomRootSig);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 38), cl, 0u, cbGpu);
@@ -272,20 +294,22 @@ public sealed class D3D12DeferredPipeline3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 43), cl, ibv);
             if (useIndirect) {
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 59), cl, cmdSig, 1u, indRes, 0UL, (nint)0, 0UL);
-                WriteTransition(bars + (nint)0,  instRes, StateNonPixelShaderResource, StateUnorderedAccess);
-                WriteTransition(bars + (nint)32, indRes,  StateIndirectArgument, StateUnorderedAccess);
+                D3D12Helper.WriteTransition(bars + (nint)0,  instRes, StateNonPixelShaderResource, StateUnorderedAccess);
+                D3D12Helper.WriteTransition(bars + (nint)32, indRes,  StateIndirectArgument, StateUnorderedAccess);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bars);
             } else {
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 13), cl, uIdx, uInst, 0u, 0, 0u);
             }
+            if (prof != null) { prof.EndPass(cl, pGb); }
 
             // 3-MRT 屏障：RENDER_TARGET -> NON_PIXEL_SHADER_RESOURCE
-            WriteTransition(bars + (nint)0,  this.gbAlbedoTex, StateRenderTarget, StateNonPixelShaderResource);
-            WriteTransition(bars + (nint)32, this.gbNormalTex, StateRenderTarget, StateNonPixelShaderResource);
-            WriteTransition(bars + (nint)64, this.gbPosTex,    StateRenderTarget, StateNonPixelShaderResource);
+            D3D12Helper.WriteTransition(bars + (nint)0,  this.gbAlbedoTex, StateRenderTarget, StateNonPixelShaderResource);
+            D3D12Helper.WriteTransition(bars + (nint)32, this.gbNormalTex, StateRenderTarget, StateNonPixelShaderResource);
+            D3D12Helper.WriteTransition(bars + (nint)64, this.gbPosTex,    StateRenderTarget, StateNonPixelShaderResource);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 3u, bars);
 
             // Pass 2: 16×16 共享内存分块 1,024 动态点光源 + 程序天空 IBL Compute
+            int pLt = prof != null ? prof.BeginPass(cl, "TiledLights1024") : -1;
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.lightPso);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.lightRootSig);
@@ -294,25 +318,23 @@ public sealed class D3D12DeferredPipeline3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gGbTable); // t1..t3 G-Buffer SRVs
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gOutUav);  // u0 Lit Output UAV
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gx, gy, 1u);
+            if (prof != null) { prof.EndPass(cl, pLt); prof.ResolveQueries(cl); }
 
             // 3-MRT 归位 RENDER_TARGET
-            WriteTransition(bars + (nint)0,  this.gbAlbedoTex, StateNonPixelShaderResource, StateRenderTarget);
-            WriteTransition(bars + (nint)32, this.gbNormalTex, StateNonPixelShaderResource, StateRenderTarget);
-            WriteTransition(bars + (nint)64, this.gbPosTex,    StateNonPixelShaderResource, StateRenderTarget);
+            D3D12Helper.WriteTransition(bars + (nint)0,  this.gbAlbedoTex, StateNonPixelShaderResource, StateRenderTarget);
+            D3D12Helper.WriteTransition(bars + (nint)32, this.gbNormalTex, StateNonPixelShaderResource, StateRenderTarget);
+            D3D12Helper.WriteTransition(bars + (nint)64, this.gbPosTex,    StateNonPixelShaderResource, StateRenderTarget);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 3u, bars);
 
             if (copyToReadback) {
-                WriteTransition(bars + (nint)0, this.litOutTex, StateUnorderedAccess, StateCopySource);
+                D3D12Helper.WriteTransition(bars + (nint)0, this.litOutTex, StateUnorderedAccess, StateCopySource);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bars);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
-                WriteTransition(bars + (nint)0, this.litOutTex, StateCopySource, StateUnorderedAccess);
+                D3D12Helper.WriteTransition(bars + (nint)0, this.litOutTex, StateCopySource, StateUnorderedAccess);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bars);
             }
         });
-
-        NativeMemory.Free(bars); NativeMemory.Free(srcLoc); NativeMemory.Free(dstLoc);
-        NativeMemory.Free(heapArr); NativeMemory.Free(dsvPtr); NativeMemory.Free(rtvBaseArr); NativeMemory.Free(zeroClear);
-        NativeMemory.Free(sc); NativeMemory.Free(vp); NativeMemory.Free(ibv); NativeMemory.Free(vbv);
+        if (ok && prof != null) { prof.ReadbackResults(); }
         return ok;
     }
 
@@ -340,7 +362,7 @@ public sealed class D3D12DeferredPipeline3D {
         int lCnt = s.PointLightCount;
         if (lCnt < 0) { lCnt = 0; }
         if (lCnt > MaxPointLights) { lCnt = MaxPointLights; }
-        nint p = NativeMemory.Alloc(256); NativeMemory.Fill(p, 0, 256);
+        nint p = this.frameScratch; NativeMemory.Fill(p, 0, 256);
         for (int k = 0; k < 16; k = k + 1) { NativeMemory.At<float>(p, (long)k) = s.ViewProjColMajor[k]; }
         NativeMemory.At<float>(p, 16L) = s.LightDirX; NativeMemory.At<float>(p, 17L) = s.LightDirY;
         NativeMemory.At<float>(p, 18L) = s.LightDirZ; NativeMemory.At<float>(p, 19L) = s.SunIntensity;
@@ -353,18 +375,7 @@ public sealed class D3D12DeferredPipeline3D {
         NativeMemory.Write<uint>(p + (nint)128, (uint)this.width);
         NativeMemory.Write<uint>(p + (nint)132, (uint)this.height);
         NativeMemory.Write<uint>(p + (nint)136, (uint)lCnt);
-        bool ok = this.d3d.UploadBuffer(this.cbBuf, p, 256L, 0L);
-        NativeMemory.Free(p);
-        return ok;
-    }
-
-    private static void WriteTransition(nint bar, nint res, uint before, uint after) {
-        NativeMemory.Fill(bar, 0, 32);
-        NativeMemory.Write<uint>(bar + (nint)0, 0u);
-        NativeMemory.Write<nint>(bar + (nint)8, res);
-        NativeMemory.Write<uint>(bar + (nint)16, 0xFFFFFFFFu);
-        NativeMemory.Write<uint>(bar + (nint)20, before);
-        NativeMemory.Write<uint>(bar + (nint)24, after);
+        return this.d3d.UploadBuffer(this.cbBuf, p, 256L, 0L);
     }
 
     private static string BuildDeferredHlsl() {
@@ -709,6 +720,7 @@ public sealed class D3D12DeferredPipeline3D {
     }
 
     public void Dispose() {
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         if (this.d3d != null && this.d3d.IsReady) {
             this.d3d.WaitIdle();
             if (this.readbackBuf != 0L) { this.d3d.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }

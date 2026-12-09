@@ -324,7 +324,9 @@ internal class GuiGlGlyphAtlas {
 public class GuiGlContext : IDisposable {
     public const int SyncTileSize = 64;
     public const int MaxBitmapCacheEntries = 2048;
-    public const long DefaultBitmapCacheBudgetBytes = 256L * 1024L * 1024L;
+    // 默认 2D 位图显存预算收紧至 96 MiB（移动/GLES 自动 48 MiB），仍支持 ZAN_GUI_BITMAP_MB 覆盖
+    public const long DefaultBitmapCacheBudgetBytes = 96L * 1024L * 1024L;
+    public const long MobileBitmapCacheBudgetBytes = 48L * 1024L * 1024L;
     public const int MaxSnapshotSlots = 64;
 
     private bool initialized;
@@ -511,6 +513,9 @@ public class GuiGlContext : IDisposable {
             }
         }
         this.isGles = this.device.IsGles();
+        if (this.isGles && this.bitmapCacheBudget == DefaultBitmapCacheBudgetBytes) {
+            this.bitmapCacheBudget = MobileBitmapCacheBudgetBytes;
+        }
         InitAtlases();
         this.initialized = true;
         this.epoch = this.epoch + 1UL;
@@ -969,6 +974,52 @@ public class GuiGlContext : IDisposable {
             this.yuvWidths[i] = 0;
             this.yuvHeights[i] = 0;
             this.yuvFormats[i] = 0;
+        }
+    }
+
+    // 按目标字节上限收缩 LRU 位图纹理缓存（后台/最小化或低内存压力时主动释放冷显存）。
+    public void TrimBitmapCache(long targetBytes) {
+        long limit = targetBytes > 0L ? targetBytes : 0L;
+        if (this.bitmapCacheBytes <= limit) { return; }
+        if (this.IsReady && !this.MakeCurrent()) { return; }
+        while (this.bitmapCacheBytes > limit && this.bitmapCache.Count > 0) {
+            ulong oldestKey = 0UL;
+            ulong oldestTick = 0xFFFFFFFFFFFFFFFFUL;
+            bool found = false;
+            foreach (ulong key in this.bitmapCache.Keys) {
+                GuiGlBitmapCacheEntry entry = this.bitmapCache[key];
+                if (!found || entry.LastUseTick < oldestTick) {
+                    oldestTick = entry.LastUseTick;
+                    oldestKey = key;
+                    found = true;
+                }
+            }
+            if (!found) { break; }
+            EvictBitmapTexture(oldestKey);
+        }
+    }
+
+    // 空闲/后台内存与显存瘦身：LRU 纹理收紧至预算 25%、释放临时回读大数组与过期 CPU 影子缓冲。
+    public void TrimIdleMemory() {
+        long target = this.bitmapCacheBudget / 4L;
+        this.TrimBitmapCache(target);
+        if (this.IsReady && this.MakeCurrent()) {
+            if (this.transientBitmapTex != 0U) {
+                this.device.DestroyTexture(this.transientBitmapTex);
+                this.transientBitmapTex = 0U;
+            }
+        }
+        if (this.readbackScratch != null && this.readbackScratch.Length > 0) {
+            this.readbackScratch = new uint[0];
+        }
+        if (this.targets != null) {
+            foreach (int sid in this.targets.Keys) {
+                GuiGlSurfaceTarget t = this.targets[sid];
+                if (t != null && t.ShadowPixels != null && (!t.ShadowValid || t.GpuAhead)) {
+                    t.ShadowPixels = null;
+                    t.ShadowValid = false;
+                }
+            }
         }
     }
 

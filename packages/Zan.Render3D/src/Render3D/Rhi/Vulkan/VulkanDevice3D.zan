@@ -21,6 +21,7 @@ internal sealed class VkBufferEntry {
     public long Handle;
     public ulong Buffer;
     public ulong Memory;
+    public nint MappedPtr; // HOST_VISIBLE + HOST_COHERENT 持久映射指针（零每帧 vkMap/vkUnmap）
     public long Size;
     public bool HostVisible;
 }
@@ -55,6 +56,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private ulong[] ringFences;
     private int ringCursor;
     private nint memPropsBuf; // 520B VkPhysicalDeviceMemoryProperties
+    // 复用 144B 命令提交暂存区（+0:32B beginInfo, +32:8B cbPtr, +40:72B submit, +112:24B copyRegion）
+    private nint cmdScratch;
 
     // Instance / Device function pointers
     private nint fnDestroyInstance;
@@ -893,8 +896,14 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.nextBufHandle = this.nextBufHandle + 1L;
         e.Buffer = buf;
         e.Memory = mem;
+        e.MappedPtr = (nint)0;
         e.Size = sizeBytes;
         e.HostVisible = wantHost;
+        if (wantHost && this.fnMapMemory != (nint)0) {
+            nint mapped = (nint)0;
+            int mrc = NativeMemory.Invoke<int>(this.fnMapMemory, this.device, mem, 0UL, (ulong)sizeBytes, 0u, ref mapped);
+            if (mrc == VkSuccess && mapped != (nint)0) { e.MappedPtr = mapped; }
+        }
         this.buffers[e.Handle] = e;
         return e.Handle;
     }
@@ -904,6 +913,10 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         VkBufferEntry e;
         if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.HostVisible) { return false; }
         if (dstOffset < 0L || dstOffset + sizeBytes > e.Size) { return false; }
+        if (e.MappedPtr != (nint)0) {
+            NativeMemory.Copy(e.MappedPtr + (nint)dstOffset, srcPtr, sizeBytes);
+            return true;
+        }
         nint mapped = (nint)0;
         int rc = NativeMemory.Invoke<int>(this.fnMapMemory, this.device, e.Memory, (ulong)dstOffset, (ulong)sizeBytes, 0u, ref mapped);
         if (rc != VkSuccess || mapped == (nint)0) { return false; }
@@ -917,6 +930,10 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         VkBufferEntry e;
         if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.HostVisible) { return false; }
         if (srcOffset < 0L || srcOffset + sizeBytes > e.Size) { return false; }
+        if (e.MappedPtr != (nint)0) {
+            NativeMemory.Copy(dstPtr, e.MappedPtr + (nint)srcOffset, sizeBytes);
+            return true;
+        }
         nint mapped = (nint)0;
         int rc = NativeMemory.Invoke<int>(this.fnMapMemory, this.device, e.Memory, (ulong)srcOffset, (ulong)sizeBytes, 0u, ref mapped);
         if (rc != VkSuccess || mapped == (nint)0) { return false; }
@@ -925,14 +942,23 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         return true;
     }
 
+    private nint EnsureCmdScratch() {
+        if (this.cmdScratch == (nint)0) {
+            this.cmdScratch = NativeMemory.Alloc(144L);
+            if (this.cmdScratch != (nint)0) { NativeMemory.Fill(this.cmdScratch, 0, 144L); }
+        }
+        return this.cmdScratch;
+    }
+
     private bool BeginAndSubmitCommand(Action record) {
         NativeMemory.Invoke<int>(this.fnResetCommandBuffer, this.commandBuffer, 0u);
-        nint beginInfo = NativeMemory.Alloc(32);
+        nint cs = this.EnsureCmdScratch();
+        nint beginInfo = cs != (nint)0 ? cs : NativeMemory.Alloc(32);
         NativeMemory.Fill(beginInfo, 0, 32);
         NativeMemory.Write<uint>(beginInfo + (nint)0, 42u); // VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
         NativeMemory.Write<uint>(beginInfo + (nint)16, 1u); // ONE_TIME_SUBMIT
         int rc = NativeMemory.Invoke<int>(this.fnBeginCommandBuffer, this.commandBuffer, beginInfo);
-        NativeMemory.Free(beginInfo);
+        if (cs == (nint)0) { NativeMemory.Free(beginInfo); }
         if (rc != VkSuccess) { return false; }
 
         record();
@@ -943,16 +969,15 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         ulong f = this.fence;
         NativeMemory.Invoke<int>(this.fnResetFences, this.device, 1u, ref f);
 
-        nint cbPtr = NativeMemory.Alloc(sizeof(nint));
+        nint cbPtr = cs != (nint)0 ? (cs + (nint)32) : NativeMemory.Alloc(sizeof(nint));
         NativeMemory.Write<nint>(cbPtr, this.commandBuffer);
-        nint submit = NativeMemory.Alloc(72);
+        nint submit = cs != (nint)0 ? (cs + (nint)40) : NativeMemory.Alloc(72);
         NativeMemory.Fill(submit, 0, 72);
         NativeMemory.Write<uint>(submit + (nint)0, 4u); // VK_STRUCTURE_TYPE_SUBMIT_INFO
         NativeMemory.Write<uint>(submit + (nint)40, 1u);
         NativeMemory.Write<nint>(submit + (nint)48, cbPtr);
         rc = NativeMemory.Invoke<int>(this.fnQueueSubmit, this.queue, 1u, submit, this.fence);
-        NativeMemory.Free(submit);
-        NativeMemory.Free(cbPtr);
+        if (cs == (nint)0) { NativeMemory.Free(submit); NativeMemory.Free(cbPtr); }
         if (rc != VkSuccess) { return false; }
 
         rc = NativeMemory.Invoke<int>(this.fnWaitForFences, this.device, 1u, ref f, 1u, 10000000000UL);
@@ -967,7 +992,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             || src == null || dst == null) {
             return false;
         }
-        nint region = NativeMemory.Alloc(24);
+        nint cs = this.EnsureCmdScratch();
+        nint region = cs != (nint)0 ? (cs + (nint)112) : NativeMemory.Alloc(24);
         NativeMemory.Write<ulong>(region + (nint)0, (ulong)srcOffset);
         NativeMemory.Write<ulong>(region + (nint)8, (ulong)dstOffset);
         NativeMemory.Write<ulong>(region + (nint)16, (ulong)sizeBytes);
@@ -976,7 +1002,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         bool ok = this.BeginAndSubmitCommand(() => {
             NativeMemory.InvokeVoid(this.fnCmdCopyBuffer, this.commandBuffer, sb, db, 1u, region);
         });
-        NativeMemory.Free(region);
+        if (cs == (nint)0) { NativeMemory.Free(region); }
         return ok;
     }
 
@@ -1134,6 +1160,10 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null) { return; }
         this.buffers.Remove(bufferHandle);
         if (this.device != (nint)0) {
+            if (e.MappedPtr != (nint)0 && e.Memory != 0UL && this.fnUnmapMemory != (nint)0) {
+                NativeMemory.InvokeVoid(this.fnUnmapMemory, this.device, e.Memory);
+                e.MappedPtr = (nint)0;
+            }
             if (e.Buffer != 0UL && this.fnDestroyBuffer != (nint)0) {
                 NativeMemory.InvokeVoid(this.fnDestroyBuffer, this.device, e.Buffer, (nint)0);
             }
@@ -1155,6 +1185,10 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             foreach (long k in this.buffers.Keys) {
                 VkBufferEntry e = this.buffers[k];
                 if (e != null) {
+                    if (e.MappedPtr != (nint)0 && e.Memory != 0UL && this.fnUnmapMemory != (nint)0) {
+                        NativeMemory.InvokeVoid(this.fnUnmapMemory, this.device, e.Memory);
+                        e.MappedPtr = (nint)0;
+                    }
                     if (e.Buffer != 0UL && this.fnDestroyBuffer != (nint)0) {
                         NativeMemory.InvokeVoid(this.fnDestroyBuffer, this.device, e.Buffer, (nint)0);
                     }
@@ -1188,6 +1222,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             NativeMemory.InvokeVoid(this.fnDestroyInstance, this.instance, (nint)0);
         }
         if (this.memPropsBuf != (nint)0) { NativeMemory.Free(this.memPropsBuf); this.memPropsBuf = (nint)0; }
+        if (this.cmdScratch != (nint)0) { NativeMemory.Free(this.cmdScratch); this.cmdScratch = (nint)0; }
         this.fence = 0UL;
         this.commandPool = 0UL;
         this.commandBuffer = (nint)0;
