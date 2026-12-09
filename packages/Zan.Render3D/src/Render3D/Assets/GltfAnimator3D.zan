@@ -16,12 +16,16 @@ public sealed class GltfAnimator3D {
     private GltfScene3D scene;
     private float[] poseTA; private float[] poseRA; private float[] poseSA;
     private float[] poseTB; private float[] poseRB; private float[] poseSB;
+    private float[] sampleScratch;
+    private float[] boneTmp;
 
     public GltfAnimator3D(GltfScene3D targetScene) {
         this.scene = targetScene;
         int n = targetScene != null && targetScene.Nodes != null ? targetScene.Nodes.Count : 0;
         this.poseTA = new float[n * 3]; this.poseRA = new float[n * 4]; this.poseSA = new float[n * 3];
         this.poseTB = new float[n * 3]; this.poseRB = new float[n * 4]; this.poseSB = new float[n * 3];
+        this.sampleScratch = new float[4];
+        this.boneTmp = new float[16];
         this.ResetPoseBuffer(this.poseTA, this.poseRA, this.poseSA);
         this.ResetPoseBuffer(this.poseTB, this.poseRB, this.poseSB);
     }
@@ -64,7 +68,8 @@ public sealed class GltfAnimator3D {
         for (int ci = 0; ci < anim.Channels.Count; ci = ci + 1) {
             GltfAnimationChannel3D ch = anim.Channels[ci];
             if (ch == null || ch.TargetNodeIndex < 0 || ch.TargetNodeIndex >= nodeCount || ch.Times == null || ch.Times.Length == 0) { continue; }
-            float[] sampled = SampleChannel(ch, t);
+            float[] sampled = this.sampleScratch;
+            SampleChannelInto(ch, t, sampled);
             int ni = ch.TargetNodeIndex;
             if (ch.TargetPath == GltfAnimationChannel3D.PathTranslation) {
                 dstT[ni * 3 + 0] = sampled[0]; dstT[ni * 3 + 1] = sampled[1]; dstT[ni * 3 + 2] = sampled[2];
@@ -79,8 +84,15 @@ public sealed class GltfAnimator3D {
 
     // 采样单条动画通道：完整支持 STEP / LINEAR (SLERP) / CUBICSPLINE (Hermite)。
     public static float[] SampleChannel(GltfAnimationChannel3D ch, float timeSec) {
+        float[] res = new float[ch.ComponentStride];
+        SampleChannelInto(ch, timeSec, res);
+        return res;
+    }
+
+    // 零分配通道采样：将结果写入调用方提供的 res[0..stride-1]。
+    public static void SampleChannelInto(GltfAnimationChannel3D ch, float timeSec, float[] res) {
         int stride = ch.ComponentStride;
-        float[] res = new float[stride];
+        if (res == null || res.Length < stride) { return; }
         int kCount = ch.Times.Length;
         bool cubic = ch.Interpolation == GltfAnimationChannel3D.InterpCubicSpline;
         int elemSpan = cubic ? (stride * 3) : stride;
@@ -90,13 +102,13 @@ public sealed class GltfAnimator3D {
             int off = valOffset;
             for (int c = 0; c < stride; c = c + 1) { res[c] = (off + c < ch.Values.Length) ? ch.Values[off + c] : 0.0f; }
             if (stride == 4) { NormalizeQuat(res); }
-            return res;
+            return;
         }
         if (timeSec >= ch.Times[kCount - 1]) {
             int off = (kCount - 1) * elemSpan + valOffset;
             for (int c = 0; c < stride; c = c + 1) { res[c] = (off + c < ch.Values.Length) ? ch.Values[off + c] : 0.0f; }
             if (stride == 4) { NormalizeQuat(res); }
-            return res;
+            return;
         }
 
         // 二分定位关键帧区间 [k0, k1]
@@ -116,7 +128,7 @@ public sealed class GltfAnimator3D {
             int off = k0 * elemSpan + valOffset;
             for (int c = 0; c < stride; c = c + 1) { res[c] = ch.Values[off + c]; }
             if (stride == 4) { NormalizeQuat(res); }
-            return res;
+            return;
         }
 
         if (cubic) {
@@ -136,7 +148,7 @@ public sealed class GltfAnimator3D {
                 res[c] = h00 * v0 + h10 * dt * b0 + h01 * v1 + h11 * dt * a1;
             }
             if (stride == 4) { NormalizeQuat(res); }
-            return res;
+            return;
         }
 
         // LINEAR
@@ -144,12 +156,11 @@ public sealed class GltfAnimator3D {
         if (stride == 4) {
             SlerpQuat(ch.Values[o0], ch.Values[o0 + 1], ch.Values[o0 + 2], ch.Values[o0 + 3],
                       ch.Values[o1], ch.Values[o1 + 1], ch.Values[o1 + 2], ch.Values[o1 + 3], s, res);
-            return res;
+            return;
         }
         for (int c = 0; c < stride; c = c + 1) {
             res[c] = ch.Values[o0 + c] + (ch.Values[o1 + c] - ch.Values[o0 + c]) * s;
         }
-        return res;
     }
 
     public static void NormalizeQuat(float[] q) {
@@ -187,7 +198,12 @@ public sealed class GltfAnimator3D {
         if (this.scene == null || this.scene.Nodes == null) { return; }
         int n = this.scene.Nodes.Count;
         for (int i = 0; i < n; i = i + 1) {
-            this.scene.Nodes[i].LocalMatrixColMajor = GltfLoader3D.BuildTrsColMajor(
+            GltfNode3D node = this.scene.Nodes[i];
+            if (node.LocalMatrixColMajor == null || node.LocalMatrixColMajor.Length < 16) {
+                node.LocalMatrixColMajor = new float[16];
+            }
+            GltfLoader3D.BuildTrsColMajorInto(
+                node.LocalMatrixColMajor,
                 t[i * 3 + 0], t[i * 3 + 1], t[i * 3 + 2],
                 r[i * 4 + 0], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3],
                 s[i * 3 + 0], s[i * 3 + 1], s[i * 3 + 2]);
@@ -211,7 +227,7 @@ public sealed class GltfAnimator3D {
         if (w >= 1.0f - 1e-6f) { this.CommitPoseToScene(this.poseTB, this.poseRB, this.poseSB); return; }
 
         int n = this.scene.Nodes.Count;
-        float[] qTmp = new float[4];
+        float[] qTmp = this.sampleScratch;
         for (int i = 0; i < n; i = i + 1) {
             int o3 = i * 3; int o4 = i * 4;
             for (int c = 0; c < 3; c = c + 1) {
@@ -236,7 +252,7 @@ public sealed class GltfAnimator3D {
         this.SampleClipInto(layerClip, layerTime, layerLoop, this.poseTB, this.poseRB, this.poseSB);
 
         int n = this.scene.Nodes.Count;
-        float[] qTmp = new float[4];
+        float[] qTmp = this.sampleScratch;
         for (int i = 0; i < n && i < nodeMask.Length; i = i + 1) {
             if (!nodeMask[i]) { continue; }
             int o3 = i * 3; int o4 = i * 4;
@@ -260,7 +276,8 @@ public sealed class GltfAnimator3D {
         int jCount = skin.JointCount;
         if (jCount > UniversalSkinnedRenderer3D.MaxBones) { jCount = UniversalSkinnedRenderer3D.MaxBones; }
         for (int j = 0; j < jCount; j = j + 1) {
-            renderer.SetBoneMatrix(j, skin.ComputeBoneMatrixColMajor(this.scene, j));
+            skin.ComputeBoneMatrixInto(this.scene, j, this.boneTmp);
+            renderer.SetBoneMatrix(j, this.boneTmp);
         }
         return renderer.UploadBones();
     }

@@ -174,38 +174,56 @@ public sealed class GltfNode3D {
     public static float[] IdentityMat4() {
         return new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
     }
+
+    public static void WriteIdentityMat4(float[] dst) {
+        if (dst == null || dst.Length < 16) { return; }
+        for (int i = 0; i < 16; i = i + 1) { dst[i] = 0.0f; }
+        dst[0] = 1.0f; dst[5] = 1.0f; dst[10] = 1.0f; dst[15] = 1.0f;
+    }
 }
 
 public sealed class GltfSkin3D {
     public string Name;
     public int[] JointNodeIndices;
     public float[] InverseBindMatrices; // 16 * JointCount col-major floats
+    private float[] ibmScratch;
 
     public GltfSkin3D() {
         this.Name = "";
         this.JointNodeIndices = new int[0];
         this.InverseBindMatrices = new float[0];
+        this.ibmScratch = new float[16];
     }
 
     public int JointCount { get { return this.JointNodeIndices != null ? this.JointNodeIndices.Length : 0; } }
 
-    // 计算第 jointIndex 根骨骼的最终蒙皮矩阵：WorldMatrix(jointNode) * InverseBindMatrix(jointIndex)（列主序 16 float）。
-    public float[] ComputeBoneMatrixColMajor(GltfScene3D scene, int jointIndex) {
+    // 零分配计算第 jointIndex 根骨骼的最终蒙皮矩阵并原位写入 dst[0..15]。
+    public void ComputeBoneMatrixInto(GltfScene3D scene, int jointIndex, float[] dst) {
+        if (dst == null || dst.Length < 16) { return; }
         if (scene == null || this.JointNodeIndices == null || jointIndex < 0 || jointIndex >= this.JointNodeIndices.Length) {
-            return GltfNode3D.IdentityMat4();
+            GltfNode3D.WriteIdentityMat4(dst);
+            return;
         }
         int nodeIdx = this.JointNodeIndices[jointIndex];
-        float[] world = (nodeIdx >= 0 && nodeIdx < scene.Nodes.Count)
-            ? scene.Nodes[nodeIdx].WorldMatrixColMajor : GltfNode3D.IdentityMat4();
-        if (this.InverseBindMatrices == null || this.InverseBindMatrices.Length < (jointIndex + 1) * 16) {
-            float[] copy = new float[16];
-            for (int i = 0; i < 16; i = i + 1) { copy[i] = world[i]; }
-            return copy;
+        if (nodeIdx >= 0 && nodeIdx < scene.Nodes.Count && scene.Nodes[nodeIdx].WorldMatrixColMajor != null) {
+            float[] world = scene.Nodes[nodeIdx].WorldMatrixColMajor;
+            if (this.InverseBindMatrices == null || this.InverseBindMatrices.Length < (jointIndex + 1) * 16) {
+                for (int i = 0; i < 16; i = i + 1) { dst[i] = world[i]; }
+                return;
+            }
+            int baseOff = jointIndex * 16;
+            for (int i = 0; i < 16; i = i + 1) { this.ibmScratch[i] = this.InverseBindMatrices[baseOff + i]; }
+            GltfLoader3D.MatMulColMajorInto(world, this.ibmScratch, dst);
+            return;
         }
-        float[] ibm = new float[16];
-        int baseOff = jointIndex * 16;
-        for (int i = 0; i < 16; i = i + 1) { ibm[i] = this.InverseBindMatrices[baseOff + i]; }
-        return GltfLoader3D.MatMulColMajor(world, ibm);
+        GltfNode3D.WriteIdentityMat4(dst);
+    }
+
+    // 计算第 jointIndex 根骨骼的最终蒙皮矩阵：WorldMatrix(jointNode) * InverseBindMatrix(jointIndex)（列主序 16 float）。
+    public float[] ComputeBoneMatrixColMajor(GltfScene3D scene, int jointIndex) {
+        float[] res = new float[16];
+        this.ComputeBoneMatrixInto(scene, jointIndex, res);
+        return res;
     }
 }
 
@@ -218,6 +236,7 @@ public sealed class GltfScene3D {
     public List<GltfTexture3D> Textures;
     public List<GltfAnimation3D> Animations;
     public List<int> RootNodeIndices;
+    private float[] rootIdentity;
 
     public GltfScene3D() {
         this.Materials = new List<GltfMaterial3D>();
@@ -228,6 +247,7 @@ public sealed class GltfScene3D {
         this.Textures = new List<GltfTexture3D>();
         this.Animations = new List<GltfAnimation3D>();
         this.RootNodeIndices = new List<int>();
+        this.rootIdentity = GltfNode3D.IdentityMat4();
     }
 
     public GltfImage3D ResolveTextureImage(int textureIndex) {
@@ -237,11 +257,11 @@ public sealed class GltfScene3D {
         return this.Images[imgIdx];
     }
 
-    // 递归更新所有节点的 WorldMatrixColMajor（修改任意节点 LocalMatrixColMajor 后可调用刷新骨骼与层级变换）。
+    // 递归原位更新所有节点的 WorldMatrixColMajor（零帧内数组分配）。
     public void UpdateWorldTransforms() {
         for (int i = 0; i < this.Nodes.Count; i = i + 1) {
             if (this.Nodes[i].ParentIndex < 0) {
-                this.PropagateNode(i, GltfNode3D.IdentityMat4());
+                this.PropagateNode(i, this.rootIdentity);
             }
         }
     }
@@ -249,7 +269,10 @@ public sealed class GltfScene3D {
     private void PropagateNode(int idx, float[] parentWorld) {
         if (idx < 0 || idx >= this.Nodes.Count) { return; }
         GltfNode3D n = this.Nodes[idx];
-        n.WorldMatrixColMajor = GltfLoader3D.MatMulColMajor(parentWorld, n.LocalMatrixColMajor);
+        if (n.WorldMatrixColMajor == null || n.WorldMatrixColMajor.Length < 16) {
+            n.WorldMatrixColMajor = new float[16];
+        }
+        GltfLoader3D.MatMulColMajorInto(parentWorld, n.LocalMatrixColMajor, n.WorldMatrixColMajor);
         for (int i = 0; i < n.Children.Count; i = i + 1) {
             this.PropagateNode(n.Children[i], n.WorldMatrixColMajor);
         }
@@ -747,10 +770,13 @@ public static class GltfLoader3D {
     private static void ComputeSmoothNormals(nint v48, nint v96, int vCount, nint iPtr, int iCount) {
         float[] acc = new float[vCount * 3];
         for (int t = 0; t + 2 < iCount; t = t + 3) {
-            int i0 = (int)NativeMemory.At<uint>(iPtr, (long)t);
-            int i1 = (int)NativeMemory.At<uint>(iPtr, (long)(t + 1));
-            int i2 = (int)NativeMemory.At<uint>(iPtr, (long)(t + 2));
-            if (i0 >= vCount || i1 >= vCount || i2 >= vCount) { continue; }
+            uint u0 = NativeMemory.At<uint>(iPtr, (long)t);
+            uint u1 = NativeMemory.At<uint>(iPtr, (long)(t + 1));
+            uint u2 = NativeMemory.At<uint>(iPtr, (long)(t + 2));
+            if (u0 >= (uint)vCount || u1 >= (uint)vCount || u2 >= (uint)vCount) { continue; }
+            int i0 = (int)u0;
+            int i1 = (int)u1;
+            int i2 = (int)u2;
             float x0 = NativeMemory.At<float>(v48, (long)i0 * 12L); float y0 = NativeMemory.At<float>(v48, (long)i0 * 12L + 1L); float z0 = NativeMemory.At<float>(v48, (long)i0 * 12L + 2L);
             float e1x = NativeMemory.At<float>(v48, (long)i1 * 12L) - x0; float e1y = NativeMemory.At<float>(v48, (long)i1 * 12L + 1L) - y0; float e1z = NativeMemory.At<float>(v48, (long)i1 * 12L + 2L) - z0;
             float e2x = NativeMemory.At<float>(v48, (long)i2 * 12L) - x0; float e2y = NativeMemory.At<float>(v48, (long)i2 * 12L + 1L) - y0; float e2z = NativeMemory.At<float>(v48, (long)i2 * 12L + 2L) - z0;
@@ -866,7 +892,7 @@ public static class GltfLoader3D {
                 GltfBufferViewInfo bv = bvs[bvIdx];
                 int start = binOff + bv.ByteOffset;
                 int len = bv.ByteLength;
-                if (start >= 0 && len > 0 && start + len <= bin.Length) {
+                if (start >= 0 && len > 0 && (long)start + (long)len <= (long)bin.Length) {
                     byte[] raw = new byte[len];
                     for (int k = 0; k < len; k = k + 1) { raw[k] = bin[start + k]; }
                     img.EncodedBytes = raw;
@@ -1285,30 +1311,42 @@ public static class GltfLoader3D {
         return arr;
     }
 
-    public static float[] BuildTrsColMajor(float tx, float ty, float tz,
-                                           float qx, float qy, float qz, float qw,
-                                           float sx, float sy, float sz) {
+    public static void BuildTrsColMajorInto(float[] dst, float tx, float ty, float tz,
+                                            float qx, float qy, float qz, float qw,
+                                            float sx, float sy, float sz) {
+        if (dst == null || dst.Length < 16) { return; }
         float x2 = qx + qx; float y2 = qy + qy; float z2 = qz + qz;
         float xx = qx * x2; float xy = qx * y2; float xz = qx * z2;
         float yy = qy * y2; float yz = qy * z2; float zz = qz * z2;
         float wx = qw * x2; float wy = qw * y2; float wz = qw * z2;
-        return new float[] {
-            (1.0f - (yy + zz)) * sx, (xy + wz) * sx,          (xz - wy) * sx,          0.0f,
-            (xy - wz) * sy,          (1.0f - (xx + zz)) * sy, (yz + wx) * sy,          0.0f,
-            (xz + wy) * sz,          (yz - wx) * sz,          (1.0f - (xx + yy)) * sz, 0.0f,
-            tx,                      ty,                      tz,                      1.0f
-        };
+        dst[0] = (1.0f - (yy + zz)) * sx; dst[1] = (xy + wz) * sx;          dst[2] = (xz - wy) * sx;          dst[3] = 0.0f;
+        dst[4] = (xy - wz) * sy;          dst[5] = (1.0f - (xx + zz)) * sy; dst[6] = (yz + wx) * sy;          dst[7] = 0.0f;
+        dst[8] = (xz + wy) * sz;          dst[9] = (yz - wx) * sz;          dst[10] = (1.0f - (xx + yy)) * sz; dst[11] = 0.0f;
+        dst[12] = tx;                     dst[13] = ty;                     dst[14] = tz;                      dst[15] = 1.0f;
     }
 
-    public static float[] MatMulColMajor(float[] a, float[] b) {
-        float[] r = new float[16];
+    public static float[] BuildTrsColMajor(float tx, float ty, float tz,
+                                           float qx, float qy, float qz, float qw,
+                                           float sx, float sy, float sz) {
+        float[] dst = new float[16];
+        BuildTrsColMajorInto(dst, tx, ty, tz, qx, qy, qz, qw, sx, sy, sz);
+        return dst;
+    }
+
+    public static void MatMulColMajorInto(float[] a, float[] b, float[] dst) {
+        if (a == null || b == null || dst == null || dst.Length < 16) { return; }
         for (int col = 0; col < 4; col = col + 1) {
             for (int row = 0; row < 4; row = row + 1) {
                 float s = 0.0f;
                 for (int k = 0; k < 4; k = k + 1) { s = s + a[k * 4 + row] * b[col * 4 + k]; }
-                r[col * 4 + row] = s;
+                dst[col * 4 + row] = s;
             }
         }
+    }
+
+    public static float[] MatMulColMajor(float[] a, float[] b) {
+        float[] r = new float[16];
+        MatMulColMajorInto(a, b, r);
         return r;
     }
 

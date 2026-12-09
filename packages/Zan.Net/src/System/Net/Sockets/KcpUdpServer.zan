@@ -81,10 +81,17 @@ public class KcpUdpServer : IDisposable {
 
     public List<int> PeerIds() {
         List<int> ids = new List<int>();
-        for (int i = 0; i < this.clients.Count; i = i + 1) {
-            ids.Add(this.clients[i].PeerId);
-        }
+        this.PeerIdsInto(ids);
         return ids;
+    }
+
+    // 零分配填充在线 peerId 列表。
+    public void PeerIdsInto(List<int> outIds) {
+        if (outIds == null) { return; }
+        outIds.Clear();
+        for (int i = 0; i < this.clients.Count; i = i + 1) {
+            outIds.Add(this.clients[i].PeerId);
+        }
     }
 
     // 非阻塞驱动：接收到达的所有 UDP 报文 -> 路由/建连 -> 解包入队 -> 推进 KCP 定时重传 -> 超时清理。
@@ -109,18 +116,26 @@ public class KcpUdpServer : IDisposable {
                     for (int r = 0; r < 64; r = r + 1) {
                         byte[] msg = existing.Session.Recv();
                         if (msg == null) { break; }
-                        this.incoming.Enqueue(new KcpPacket(existing.PeerId, existing.Conv, existing.RemoteIp, existing.RemotePort, msg));
+                        if (this.incoming.Count() < 4096) {
+                            this.incoming.Enqueue(new KcpPacket(existing.PeerId, existing.Conv, existing.RemoteIp, existing.RemotePort, msg));
+                        }
                     }
                     continue;
                 }
                 KcpClientConn conn = this.FindOrAccept(conv, ip, port, nowMs);
                 if (conn == null) { continue; }
-                if (conn.Session.Input(this.recvBuf, n) != 0) { continue; }
+                if (conn.Session.Input(this.recvBuf, n) != 0) {
+                    // 建连首包未通过完整会话校验：撤销刚登记的客户端避免耗尽 maxClients
+                    this.RemoveClientAt(this.clients.Count - 1);
+                    continue;
+                }
                 conn.LastActiveMs = nowMs;
                 for (int r = 0; r < 64; r = r + 1) {
                     byte[] msg = conn.Session.Recv();
                     if (msg == null) { break; }
-                    this.incoming.Enqueue(new KcpPacket(conn.PeerId, conn.Conv, conn.RemoteIp, conn.RemotePort, msg));
+                    if (this.incoming.Count() < 4096) {
+                        this.incoming.Enqueue(new KcpPacket(conn.PeerId, conn.Conv, conn.RemoteIp, conn.RemotePort, msg));
+                    }
                 }
             }
         }
@@ -182,10 +197,12 @@ public class KcpUdpServer : IDisposable {
 
         UdpClient sockRef = this.udp;
         KcpClientConn conn = new KcpClientConn(peerId, conv, ip, port, null, nowMs);
-        KcpClientConn connRef = conn;
-        KcpSession session = new KcpSession(conv, (byte[] data, int len) => {
-            if (sockRef == null || connRef == null || !connRef.Connected) { return -1; }
-            return sockRef.SendBytesTo(data, len, connRef.RemoteIp, connRef.RemotePort);
+        // 仅捕获轻量端点盒子，彻底消除 KcpClientConn -> KcpSession -> output -> KcpClientConn ARC 循环引用
+        KcpClientEndpoint epRef = conn.Endpoint;
+        KcpSession session = new KcpSession(conv, null);
+        session.SetDirectOutput((byte[] data, int len) => {
+            if (sockRef == null || epRef == null || !epRef.Connected) { return -1; }
+            return sockRef.SendBytesTo(data, len, epRef.Ip, epRef.Port);
         });
         session.SetNoDelay(this.nodelay, this.intervalMs, this.fastResend, this.nocwnd);
         conn.Session = session;
@@ -199,6 +216,7 @@ public class KcpUdpServer : IDisposable {
     private void RemoveClientAt(int idx) {
         KcpClientConn c = this.clients[idx];
         c.Connected = false;
+        c.Endpoint.Connected = false;
         if (c.Session != null) { c.Session.SetOutput(null); }
         this.byPeerId.Remove(c.PeerId);
         this.byConv.Remove(c.Conv);
@@ -210,6 +228,7 @@ public class KcpUdpServer : IDisposable {
         for (int i = this.clients.Count - 1; i >= 0; i = i - 1) {
             KcpClientConn c = this.clients[i];
             c.Connected = false;
+            c.Endpoint.Connected = false;
             if (c.Session != null) { c.Session.SetOutput(null); }
         }
         this.clients.Clear();

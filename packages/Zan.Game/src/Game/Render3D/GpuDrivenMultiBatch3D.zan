@@ -23,6 +23,9 @@ public sealed class GpuDrivenMultiBatch3D {
     private List<Mesh3D> meshes;
     private int[] meshCounts;
     private int[] meshFallbackIds;
+    private int[] cpuBucketOffsets;
+    private int[] cpuSortedIndices;
+    private int lastSurfaceId;
 
     private nint stagingRecords96;
     private nint stagingSlotsU32;
@@ -62,6 +65,7 @@ public sealed class GpuDrivenMultiBatch3D {
         this.planesScratch = NativeMemory.Alloc(96);
         this.matScratch = new Mat4();
         this.frustumScratch = new Frustum();
+        this.lastSurfaceId = -1;
         this.BatchMaterial = Material.Default;
     }
 
@@ -194,8 +198,9 @@ public sealed class GpuDrivenMultiBatch3D {
         if (tmpVert != (nint)0) { NativeMemory.Free(tmpVert); }
         if (tmpIdx16 != (nint)0) { NativeMemory.Free(tmpIdx16); }
 
+        this.lastSurfaceId = canvas.SurfaceId();
         bool okGpu = GameGpuMdi.UploadAll(
-            canvas.SurfaceId(),
+            this.lastSurfaceId,
             megaVerts, totalVerts,
             megaIdxU32, totalIndices,
             this.stagingRecords96, this.stagingSlotsU32, this.instanceCount,
@@ -215,10 +220,28 @@ public sealed class GpuDrivenMultiBatch3D {
             if (this.stagingRecords96 != (nint)0) { NativeMemory.Free(this.stagingRecords96); this.stagingRecords96 = (nint)0; }
             if (this.stagingSlotsU32 != (nint)0) { NativeMemory.Free(this.stagingSlotsU32); this.stagingSlotsU32 = (nint)0; }
         } else {
-            // 无 Compute 平台回退：为每个网格创建普通 GPU 网格句柄
+            // 无 Compute 平台回退：为每个网格创建普通 GPU 网格句柄，并按 meshSlot 做 CSR 前缀分桶以消除 O(M*N) 扫描
             this.meshFallbackIds = new int[mc];
             for (int m = 0; m < mc; m = m + 1) {
                 this.meshFallbackIds[m] = canvas.MeshUpload(this.meshes[m]);
+            }
+            this.cpuBucketOffsets = new int[mc + 1];
+            int[] cursor = new int[mc];
+            int run = 0;
+            for (int m = 0; m < mc; m = m + 1) {
+                this.cpuBucketOffsets[m] = run;
+                cursor[m] = run;
+                run = run + this.meshCounts[m];
+            }
+            this.cpuBucketOffsets[mc] = run;
+            this.cpuSortedIndices = new int[this.instanceCount];
+            for (int i = 0; i < this.instanceCount; i = i + 1) {
+                int slot = (int)NativeMemory.At<uint>(this.stagingSlotsU32, (long)i);
+                if (slot >= 0 && slot < mc) {
+                    int pos = cursor[slot];
+                    this.cpuSortedIndices[pos] = i;
+                    cursor[slot] = pos + 1;
+                }
             }
         }
         return true;
@@ -290,9 +313,12 @@ public sealed class GpuDrivenMultiBatch3D {
         for (int m = 0; m < this.uploadedMeshCount; m = m + 1) {
             int mid = this.meshFallbackIds[m];
             if (mid <= 0) { continue; }
+            int bStart = this.cpuBucketOffsets[m];
+            int bEnd = this.cpuBucketOffsets[m + 1];
+            if (bStart >= bEnd) { continue; }
             int chunk = 0;
-            for (int i = 0; i < this.uploadedInstanceCount; i = i + 1) {
-                if ((int)NativeMemory.At<uint>(this.stagingSlotsU32, (long)i) != m) { continue; }
+            for (int k = bStart; k < bEnd; k = k + 1) {
+                int i = this.cpuSortedIndices[k];
                 nint rec = this.stagingRecords96 + (nint)((long)i * (long)GameGpuMdi.RecordStrideBytes);
                 float cx = NativeMemory.At<float>(rec + (nint)80, 0L);
                 float cy = NativeMemory.At<float>(rec + (nint)84, 0L);
@@ -327,11 +353,12 @@ public sealed class GpuDrivenMultiBatch3D {
     }
 
     public void Dispose(Canvas canvas) {
-        int sid = canvas != null ? canvas.SurfaceId() : -1;
+        int sid = canvas != null ? canvas.SurfaceId() : (this.lastSurfaceId >= 0 ? this.lastSurfaceId : GameGpuState.FrameSurface);
         GameGpuMdi.Destroy(sid,
             ref this.megaVao, ref this.megaVbo, ref this.megaEbo,
             ref this.allSsbo, ref this.slotsSsbo, ref this.visibleVbo, ref this.indirectBuf,
             ref this.gpuEpoch);
+        this.lastSurfaceId = -1;
         if (this.meshFallbackIds != null && canvas != null) {
             for (int i = 0; i < this.meshFallbackIds.Length; i = i + 1) {
                 if (this.meshFallbackIds[i] > 0) { canvas.MeshDelete(this.meshFallbackIds[i]); }

@@ -78,28 +78,60 @@ public class FrameAnalyzer {
         if (frames == null || frames.Count == 0) {
             throw new ProfilerException(ProfError.EmptySample, "no frames to analyze");
         }
-        // 所有出现过的分段名（保持首次出现顺序）。
+        // 单次扫掠所有帧累计每条作用域耗时与次数，将 O(U * F * S) 降为 O(F * S)。
+        Dictionary<string, List<double>> valuesByName = new Dictionary<string, List<double>>();
+        Dictionary<string, double> totalsByName = new Dictionary<string, double>();
+        Dictionary<string, int> callsByName = new Dictionary<string, int>();
         List<string> names = new List<string>();
+        double frameTotal = 0.0;
+
         for (int i = 0; i < frames.Count; i = i + 1) {
             FrameSample f = frames[i];
-            for (int j = 0; j < f.ScopeCount(); j = j + 1) {
-                string nm = f.ScopeAt(j).name;
-                if (!names.Contains(nm)) { names.Add(nm); }
+            frameTotal = frameTotal + f.totalMs;
+            int sc = f.ScopeCount();
+            for (int j = 0; j < sc; j = j + 1) {
+                ScopeSample s = f.ScopeAt(j);
+                string nm = s.name;
+                List<double> vals;
+                if (!valuesByName.TryGetValue(nm, out vals)) {
+                    vals = new List<double>();
+                    valuesByName[nm] = vals;
+                    totalsByName[nm] = 0.0;
+                    callsByName[nm] = 0;
+                    names.Add(nm);
+                }
+                vals.Add(s.ms);
+                totalsByName[nm] = totalsByName[nm] + s.ms;
+                callsByName[nm] = callsByName[nm] + s.calls;
             }
         }
 
-        double frameTotal = 0.0;
-        for (int i = 0; i < frames.Count; i = i + 1) { frameTotal = frameTotal + frames[i].totalMs; }
-
         List<Hotspot> list = new List<Hotspot>();
         for (int i = 0; i < names.Count; i = i + 1) {
-            list.Add(BuildHotspot(names[i], frames, frameTotal));
+            string nm = names[i];
+            List<double> vals = valuesByName[nm];
+            double total = totalsByName[nm];
+            int calls = callsByName[nm];
+            List<double> sorted = ProfSort.SortDoubles(vals);
+            Hotspot h = new Hotspot();
+            h.name = nm;
+            h.framesPresent = vals.Count;
+            h.callsTotal = calls;
+            h.totalMs = total;
+            if (vals.Count > 0) {
+                h.meanMs = total / (double)vals.Count;
+                h.medianMs = Percentile(sorted, 0.50);
+                h.p95Ms = Percentile(sorted, 0.95);
+                h.maxMs = sorted[vals.Count - 1];
+            }
+            if (frameTotal > 0.0) { h.share = total / frameTotal; }
+            list.Add(h);
         }
-        list = SortHotspots(list);
+        SortHotspotsInPlace(list);
         if (topN > 0 && list.Count > topN) {
-            List<Hotspot> trimmed = new List<Hotspot>();
-            for (int i = 0; i < topN; i = i + 1) { trimmed.Add(list[i]); }
-            return trimmed;
+            while (list.Count > topN) {
+                list.RemoveAt(list.Count - 1);
+            }
         }
         return list;
     }
@@ -162,51 +194,17 @@ public class FrameAnalyzer {
         return untracked / total;
     }
 
-    // 汇总一个分段的热点数据。
-    private static Hotspot BuildHotspot(string name, List<FrameSample> frames, double frameTotal) {
-        List<double> values = new List<double>();
-        int calls = 0;
-        double total = 0.0;
-        for (int i = 0; i < frames.Count; i = i + 1) {
-            FrameSample f = frames[i];
-            for (int j = 0; j < f.ScopeCount(); j = j + 1) {
-                ScopeSample s = f.ScopeAt(j);
-                if (s.name != name) { continue; }
-                values.Add(s.ms);
-                total = total + s.ms;
-                calls = calls + s.calls;
+    // 热点原位插入/归并排序：累计耗时降序，相同的按名字升序，消除旧 RemoveAt O(U^2) 开销。
+    private static void SortHotspotsInPlace(List<Hotspot> list) {
+        for (int i = 1; i < list.Count; i = i + 1) {
+            Hotspot key = list[i];
+            int j = i - 1;
+            while (j >= 0 && HotspotBetter(key, list[j])) {
+                list[j + 1] = list[j];
+                j = j - 1;
             }
+            list[j + 1] = key;
         }
-        List<double> sorted = ProfSort.SortDoubles(values);
-        Hotspot h = new Hotspot();
-        h.name = name;
-        h.framesPresent = values.Count;
-        h.callsTotal = calls;
-        h.totalMs = total;
-        if (values.Count > 0) {
-            h.meanMs = total / (double)values.Count;
-            h.medianMs = Percentile(sorted, 0.50);
-            h.p95Ms = Percentile(sorted, 0.95);
-            h.maxMs = sorted[values.Count - 1];
-        }
-        if (frameTotal > 0.0) { h.share = total / frameTotal; }
-        return h;
-    }
-
-    // 热点排序：累计耗时降序，相同的按名字升序（输出必须确定）。
-    private static List<Hotspot> SortHotspots(List<Hotspot> input) {
-        List<Hotspot> pool = new List<Hotspot>();
-        for (int i = 0; i < input.Count; i = i + 1) { pool.Add(input[i]); }
-        List<Hotspot> outp = new List<Hotspot>();
-        while (pool.Count > 0) {
-            int best = 0;
-            for (int i = 1; i < pool.Count; i = i + 1) {
-                if (HotspotBetter(pool[i], pool[best])) { best = i; }
-            }
-            outp.Add(pool[best]);
-            pool.RemoveAt(best);
-        }
-        return outp;
     }
 
     // 谁该排在前面。

@@ -23,6 +23,8 @@ public class RollbackUdpBridge {
     private int localPlayerId;
     private int checksumMatches;
     private int checksumMismatches;
+    private byte[] txBuf;
+    private byte[] rxBuf;
 
     public RollbackUdpBridge(RollbackSession session, KcpSession transport, int localPlayer) {
         this.rollback = session;
@@ -30,6 +32,8 @@ public class RollbackUdpBridge {
         this.localPlayerId = localPlayer;
         this.checksumMatches = 0;
         this.checksumMismatches = 0;
+        this.txBuf = new byte[PACKET_SIZE];
+        this.rxBuf = new byte[PACKET_SIZE];
     }
 
     public int ChecksumMatches { get { return this.checksumMatches; } }
@@ -37,33 +41,41 @@ public class RollbackUdpBridge {
 
     public bool SendLocalInput(int frameIndex, int inputMask) {
         if (this.kcp == null) { return false; }
-        byte[] buf = new byte[PACKET_SIZE];
+        byte[] buf = this.txBuf;
         buf[0] = (byte)MSG_INPUT;
         WriteI32(buf, 1, frameIndex);
         WriteI32(buf, 5, this.localPlayerId);
         WriteI32(buf, 9, inputMask);
         WriteI32(buf, 13, 0);
-        return this.kcp.Send(buf) == 0;
+        return this.kcp.Send(buf, 0, PACKET_SIZE) == 0;
     }
 
     public bool SendFrameChecksum(int frameIndex, int checksum) {
         if (this.kcp == null) { return false; }
-        byte[] buf = new byte[PACKET_SIZE];
+        byte[] buf = this.txBuf;
         buf[0] = (byte)MSG_CHECKSUM;
         WriteI32(buf, 1, frameIndex);
         WriteI32(buf, 5, this.localPlayerId);
         WriteI32(buf, 9, 0);
         WriteI32(buf, 13, checksum);
-        return this.kcp.Send(buf) == 0;
+        return this.kcp.Send(buf, 0, PACKET_SIZE) == 0;
     }
 
     // 抽取远端输入与校验和；若有误预测则立即回滚重放。返回本轮提交的远端输入数。
     public int PumpIncoming() {
         if (this.kcp == null || this.rollback == null) { return 0; }
         int submitted = 0;
-        byte[] pkt = this.kcp.Recv();
-        while (pkt != null) {
-            if (pkt.Length >= PACKET_SIZE) {
+        while (true) {
+            int n = this.kcp.RecvInto(this.rxBuf);
+            if (n == 0) { break; }
+            byte[] pkt = this.rxBuf;
+            int pktLen = n;
+            if (n < 0) {
+                pkt = this.kcp.Recv();
+                if (pkt == null) { break; }
+                pktLen = pkt.Length;
+            }
+            if (pktLen >= PACKET_SIZE) {
                 int kind = pkt[0] & 255;
                 int frame = ReadI32(pkt, 1);
                 int pid = ReadI32(pkt, 5);
@@ -84,7 +96,6 @@ public class RollbackUdpBridge {
                     }
                 }
             }
-            pkt = this.kcp.Recv();
         }
         if (this.rollback.NeedsResimulation()) {
             this.rollback.Resimulate();

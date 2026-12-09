@@ -62,7 +62,9 @@ public class KcpSession {
     private List<int> ackSn;
     private List<int> ackTs;
     private byte[] outBuf;
+    private List<KcpSegment> segPool;
     private KcpOutputFn output;
+    private KcpOutputFn directOutput;
 
     public KcpSession(int conv, KcpOutputFn outputFn) {
         this.conv = conv;
@@ -86,13 +88,25 @@ public class KcpSession {
         this.ackSn = new List<int>();
         this.ackTs = new List<int>();
         this.outBuf = new byte[(this.mtu + OVERHEAD) * 3];
+        this.segPool = new List<KcpSegment>();
+        this.directOutput = null;
     }
 
     public int Conv { get { return this.conv; } }
     public int TotalRetransmits { get { return this.xmit; } }
     public int RttMs { get { return this.rxSrtt; } }
+    public int Mtu { get { return this.mtu; } }
 
-    public void SetOutput(KcpOutputFn outputFn) { this.output = outputFn; }
+    public void SetOutput(KcpOutputFn outputFn) {
+        this.output = outputFn;
+        this.directOutput = null;
+    }
+
+    // 供直接同步消费 outBuf 切片（如 UdpClient.SendBytesTo）的零分配输出通道。
+    internal void SetDirectOutput(KcpOutputFn directFn) {
+        this.directOutput = directFn;
+        this.output = directFn;
+    }
 
     // 快速模式推荐配置：SetNoDelay(1, 10, 2, 1)
     public void SetNoDelay(int nodelayVal, int intervalMs, int resend, int nc) {
@@ -119,7 +133,10 @@ public class KcpSession {
         if (newMtu < 50 || newMtu < OVERHEAD + 16 || newMtu > 65535) { return false; }
         this.mtu = newMtu;
         this.mss = newMtu - OVERHEAD;
-        this.outBuf = new byte[(this.mtu + OVERHEAD) * 3];
+        int need = (this.mtu + OVERHEAD) * 3;
+        if (need > this.outBuf.Length) {
+            this.outBuf = new byte[need];
+        }
         return true;
     }
 
@@ -182,18 +199,20 @@ public class KcpSession {
         return foundEnd ? total : -1;
     }
 
-    // 发送一条可靠消息（超过 MSS 自动分片，最多 255 片）。成功返回 0，失败返回负数。
+    // 发送一条可靠消息（超过 MSS 自动分片，最多 254 片）。成功返回 0，失败返回负数。
     public int Send(byte[] data, int offset, int len) {
-        if (data == null || len <= 0 || offset < 0 || offset + len > data.Length) {
+        if (data == null || len <= 0 || offset < 0 || offset > data.Length - len) {
             return -1;
         }
+        if (this.mss <= 0 || len > 254 * this.mss) { return -2; }
+        if (this.sndQueue.Count() > 16384) { return -3; }
         int count = len <= this.mss ? 1 : (len + this.mss - 1) / this.mss;
         if (count >= 255) { return -2; }
         int pos = offset;
         int remain = len;
         for (int i = 0; i < count; i = i + 1) {
             int size = remain > this.mss ? this.mss : remain;
-            KcpSegment seg = new KcpSegment(size);
+            KcpSegment seg = this.RentSegment(size);
             if (size > 0) {
                 NativeMemory.Copy((nint)seg.data, (nint)data + (nint)pos, size);
             }
@@ -210,23 +229,46 @@ public class KcpSession {
         return this.Send(data, 0, data.Length);
     }
 
-    // 接收一条完整重组后的可靠消息；无完整消息返回 null。
-    public byte[] Recv() {
-        int peek = this.PeekSize();
-        if (peek < 0) { return null; }
-        bool recover = this.RcvQueueCount() >= this.rcvWnd;
-        byte[] result = new byte[peek];
+    private KcpSegment RentSegment(int size) {
+        int n = this.segPool.Count;
+        if (n > 0) {
+            KcpSegment seg = this.segPool[n - 1];
+            this.segPool.RemoveAt(n - 1);
+            seg.EnsureCapacity(size);
+            return seg;
+        }
+        return new KcpSegment(size);
+    }
+
+    private void RecycleSegment(KcpSegment seg) {
+        if (seg != null && this.segPool.Count < 128) {
+            this.segPool.Add(seg);
+        }
+    }
+
+    private void DrainRcvQueueInto(byte[] dst) {
         int pos = 0;
         while (this.rcvHead < this.rcvQueue.Count) {
             KcpSegment seg = this.rcvQueue[this.rcvHead];
             this.rcvQueue[this.rcvHead] = null;
             this.rcvHead = this.rcvHead + 1;
             if (seg.len > 0) {
-                NativeMemory.Copy((nint)result + (nint)pos, (nint)seg.data, seg.len);
+                NativeMemory.Copy((nint)dst + (nint)pos, (nint)seg.data, seg.len);
             }
             pos = pos + seg.len;
-            if (seg.frg == 0) { break; }
+            int frg = seg.frg;
+            this.RecycleSegment(seg);
+            if (frg == 0) { break; }
         }
+    }
+
+    // 接收一条完整重组后的可靠消息；无完整消息返回 null。
+    public byte[] Recv() {
+        int peek = this.PeekSize();
+        if (peek < 0) { return null; }
+        bool recover = this.RcvQueueCount() >= this.rcvWnd;
+        byte[] result = new byte[peek];
+        this.DrainRcvQueueInto(result);
         this.CompactRcvQueue();
         this.MoveRcvBufToQueue();
         if (this.RcvQueueCount() < this.rcvWnd && recover) {
@@ -235,9 +277,42 @@ public class KcpSession {
         return result;
     }
 
+    // 零分配接收一条完整消息到调用方缓冲区，返回写入字节数；无消息返回 0，dst 不足返回所需负字节数（-peek）。
+    public int RecvInto(byte[] dst) {
+        int peek = this.PeekSize();
+        if (peek < 0) { return 0; }
+        if (dst == null || dst.Length < peek) { return peek > 0 ? -peek : -1; }
+        bool recover = this.RcvQueueCount() >= this.rcvWnd;
+        this.DrainRcvQueueInto(dst);
+        this.CompactRcvQueue();
+        this.MoveRcvBufToQueue();
+        if (this.RcvQueueCount() < this.rcvWnd && recover) {
+            this.probe = this.probe | ASK_TELL;
+        }
+        return peek;
+    }
+
     // 喂入从底层 UDP 收到的原始数据报。成功返回 0，格式或 conv 不符返回负数。
     public int Input(byte[] packet, int len) {
         if (packet == null || len < OVERHEAD || len > packet.Length) { return -1; }
+        // 先校验全包全部切片头与 conv，防止合包后半段非法前就污染会话状态
+        int scan = 0;
+        while (len - scan >= OVERHEAD) {
+            int chkConv = ReadU32LE(packet, scan);
+            if (chkConv != this.conv) { return -2; }
+            int chkCmd = packet[scan + 4] & 255;
+            int chkFrg = packet[scan + 5] & 255;
+            int chkSegLen = ReadU32LE(packet, scan + 20);
+            scan = scan + OVERHEAD;
+            if (chkSegLen < 0 || len - scan < chkSegLen) { return -3; }
+            if (chkCmd != CMD_PUSH && chkCmd != CMD_ACK && chkCmd != CMD_WASK && chkCmd != CMD_WINS) {
+                return -4;
+            }
+            if (chkCmd == CMD_PUSH && chkFrg >= this.rcvWnd) { return -5; }
+            scan = scan + chkSegLen;
+        }
+        if (scan != len) { return -3; }
+
         int prevUna = this.sndUna;
         int maxAck = 0;
         bool flag = false;
@@ -245,7 +320,6 @@ public class KcpSession {
 
         while (len - pos >= OVERHEAD) {
             int pConv = ReadU32LE(packet, pos);
-            if (pConv != this.conv) { return -2; }
             int cmd = packet[pos + 4] & 255;
             int frg = packet[pos + 5] & 255;
             int wnd = ReadU16LE(packet, pos + 6);
@@ -254,11 +328,6 @@ public class KcpSession {
             int una = ReadU32LE(packet, pos + 16);
             int segLen = ReadU32LE(packet, pos + 20);
             pos = pos + OVERHEAD;
-
-            if (segLen < 0 || len - pos < segLen) { return -3; }
-            if (cmd != CMD_PUSH && cmd != CMD_ACK && cmd != CMD_WASK && cmd != CMD_WINS) {
-                return -4;
-            }
 
             this.rmtWnd = wnd;
             this.ParseUna(una);
@@ -277,14 +346,13 @@ public class KcpSession {
                     maxAck = sn;
                 }
             } else if (cmd == CMD_PUSH) {
-                if (frg >= this.rcvWnd) { return -5; }
                 if (TimeDiff(sn, this.rcvNxt + this.rcvWnd) < 0) {
                     if (this.ackSn.Count < 4096) {
                         this.ackSn.Add(sn);
                         this.ackTs.Add(ts);
                     }
                     if (TimeDiff(sn, this.rcvNxt) >= 0) {
-                        KcpSegment seg = new KcpSegment(segLen);
+                        KcpSegment seg = this.RentSegment(segLen);
                         seg.conv = pConv;
                         seg.cmd = cmd;
                         seg.frg = frg;
@@ -316,9 +384,13 @@ public class KcpSession {
                     this.incr = this.incr + m;
                 } else {
                     if (this.incr < m) { this.incr = m; }
-                    this.incr = this.incr + (m * m) / this.incr + (m / 16);
-                    if ((this.cwnd + 1) * m <= this.incr) {
-                        this.cwnd = (this.incr + m - 1) / (m > 0 ? m : 1);
+                    long mL = (long)m;
+                    long incrL = (long)this.incr;
+                    long delta = (mL * mL) / incrL + (mL / 16L);
+                    long nextIncr = incrL + delta;
+                    this.incr = nextIncr > 2147483647L ? 2147483647 : (int)nextIncr;
+                    if (((long)this.cwnd + 1L) * mL <= (long)this.incr) {
+                        this.cwnd = (int)(((long)this.incr + mL - 1L) / (mL > 0L ? mL : 1L));
                     }
                 }
                 if (this.cwnd > this.rmtWnd) {
@@ -457,9 +529,16 @@ public class KcpSession {
                 seg.wnd = wndUnused;
                 seg.una = this.rcvNxt;
                 int need = OVERHEAD + seg.len;
-                if (bufPos + need > this.mtu) {
+                if (bufPos > 0 && bufPos + need > this.mtu) {
                     this.EmitOutput(bufPos);
                     bufPos = 0;
+                }
+                if (bufPos + need > this.outBuf.Length) {
+                    byte[] grown = new byte[bufPos + need];
+                    if (bufPos > 0) {
+                        NativeMemory.Copy((nint)grown, (nint)this.outBuf, bufPos);
+                    }
+                    this.outBuf = grown;
                 }
                 bufPos = this.EncodeHeader(bufPos, seg.cmd, seg.frg, seg.wnd, seg.ts, seg.sn, seg.una, seg.len);
                 if (seg.len > 0) {
@@ -493,7 +572,12 @@ public class KcpSession {
     }
 
     private void EmitOutput(int len) {
-        if (len <= 0 || this.output == null) { return; }
+        if (len <= 0) { return; }
+        if (this.directOutput != null) {
+            this.directOutput(this.outBuf, len);
+            return;
+        }
+        if (this.output == null) { return; }
         byte[] pkt = new byte[len];
         NativeMemory.Copy((nint)pkt, (nint)this.outBuf, len);
         this.output(pkt, len);
@@ -550,9 +634,32 @@ public class KcpSession {
             KcpSegment seg = this.sndBuf[i];
             if (sn == seg.sn) {
                 this.sndBuf.RemoveAt(i);
+                this.RecycleSegment(seg);
                 return;
             }
             if (TimeDiff(sn, seg.sn) < 0) { return; }
+        }
+    }
+
+    private void DropSndBufPrefix(int drop) {
+        int count = this.sndBuf.Count;
+        if (drop <= 0) { return; }
+        if (drop >= count) {
+            for (int i = 0; i < count; i = i + 1) {
+                this.RecycleSegment(this.sndBuf[i]);
+            }
+            this.sndBuf.Clear();
+            return;
+        }
+        for (int i = 0; i < drop; i = i + 1) {
+            this.RecycleSegment(this.sndBuf[i]);
+        }
+        int remain = count - drop;
+        for (int i = 0; i < remain; i = i + 1) {
+            this.sndBuf[i] = this.sndBuf[i + drop];
+        }
+        for (int i = count - 1; i >= remain; i = i - 1) {
+            this.sndBuf.RemoveAt(i);
         }
     }
 
@@ -577,7 +684,7 @@ public class KcpSession {
         while (drop < this.sndBuf.Count && TimeDiff(una, this.sndBuf[drop].sn) > 0) {
             drop = drop + 1;
         }
-        KcpSession.DropPrefix(this.sndBuf, drop);
+        this.DropSndBufPrefix(drop);
     }
 
     private void ParseFastAck(int sn) {
