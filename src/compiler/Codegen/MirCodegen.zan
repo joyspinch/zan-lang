@@ -76,6 +76,8 @@ public partial class MirCodegen {
     private nint[] curLocalPtrs;
     private nint[] curStackObjBufs;
     private nint[] curBlockHandles;
+    private Dictionary<nint, string> targetFeatFnAttrs;
+    private string cachedBaseTargetFeatures;
     private bool isWindowsTarget;
 
     public MirCodegen() {
@@ -103,6 +105,8 @@ public partial class MirCodegen {
         this.genericStaticOrderType = new List<int>();
         this.structArrRelFns = new Dictionary<int, nint>();
         this.nestedArrRelFns = new Dictionary<int, nint>();
+        this.targetFeatFnAttrs = new Dictionary<nint, string>();
+        this.cachedBaseTargetFeatures = "";
         this.dtorTableGlobal = 0;
         this.dtorTableCount = 0;
         this.genDtorTableGlobal = 0;
@@ -130,6 +134,8 @@ public partial class MirCodegen {
         this.ResetEmuTls();
         this.structArrRelFns.Clear();
         this.nestedArrRelFns.Clear();
+        this.targetFeatFnAttrs.Clear();
+        this.cachedBaseTargetFeatures = "";
         this.dtorTableGlobal = 0;
         this.dtorTableCount = 0;
         this.genDtorTableGlobal = 0;
@@ -438,6 +444,58 @@ public partial class MirCodegen {
         return feat;
     }
 
+    private string BuildFuncTargetFeatures(string baseFeat, string spec) {
+        if (spec == null || spec.Length == 0) {
+            return baseFeat != null ? baseFeat : "";
+        }
+        string triple = this.ResolveTargetTriple().ToLower();
+        bool isX64 = (this.mir != null && this.mir.Target != null && this.mir.Target.Arch == TargetArch.X64) ||
+            triple.Contains("x86_64") || triple.Contains("amd64");
+        bool isArm64 = (this.mir != null && this.mir.Target != null && this.mir.Target.Arch == TargetArch.Arm64) ||
+            triple.Contains("aarch64") || triple.Contains("arm64");
+        List<string> extra = new List<string>();
+        int start = 0;
+        for (int i = 0; i <= spec.Length; i = i + 1) {
+            if (i < spec.Length && spec[i] != ',') { continue; }
+            string tok = spec.Substring(start, i - start).Trim().ToLower();
+            start = i + 1;
+            if (tok.Length == 0) { continue; }
+            if (tok[0] == '+' || tok[0] == '-') {
+                extra.Add(tok);
+            } else if (isX64) {
+                if (tok == "pclmul") {
+                    extra.Add("+pclmul");
+                    extra.Add("+sse4.1");
+                    extra.Add("+ssse3");
+                } else if (tok == "avx2") {
+                    extra.Add("+avx2");
+                    extra.Add("+avx");
+                    extra.Add("+fma");
+                } else {
+                    extra.Add("+" + tok);
+                }
+            } else if (isArm64) {
+                if (tok == "aes" || tok == "pmull" || tok == "crypto") {
+                    extra.Add("+aes");
+                    extra.Add("+neon");
+                } else if (tok == "pclmul") {
+                    // X86 pclmul token ignored on ARM64 if cross-shared attribute
+                } else {
+                    extra.Add("+" + tok);
+                }
+            } else {
+                extra.Add("+" + tok);
+            }
+        }
+        string suffix = "";
+        for (int j = 0; j < extra.Count; j = j + 1) {
+            suffix = suffix.Length > 0 ? (suffix + "," + extra[j]) : extra[j];
+        }
+        if (suffix.Length == 0) { return baseFeat != null ? baseFeat : ""; }
+        if (baseFeat != null && baseFeat.Length > 0) { return baseFeat + "," + suffix; }
+        return suffix;
+    }
+
     private bool ApplyAndValidateCpuProfile(string cpu, string features) {
         string prof = this.opts.CpuProfile != null ? this.opts.CpuProfile : "";
         if (prof.Length == 0) {
@@ -450,11 +508,13 @@ public partial class MirCodegen {
         nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
         while (f != 0) {
             if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0) {
+                string fnOverride = "";
+                bool hasFnFeat = this.targetFeatFnAttrs.TryGetValue(f, out fnOverride) && fnOverride.Length > 0;
                 if (LlvmLib.FnCreateStringAttribute != 0 && LlvmLib.FnAddAttributeAtIndex != 0) {
                     this.AddFnStringAttr(f, "target-cpu", cpu);
-                    this.AddFnStringAttr(f, "target-features", features);
+                    this.AddFnStringAttr(f, "target-features", hasFnFeat ? fnOverride : features);
                 }
-                if (prof == "baseline" && LlvmLib.FnGetFirstBasicBlock != 0 && LlvmLib.FnGetNextBasicBlock != 0 &&
+                if (!hasFnFeat && prof == "baseline" && LlvmLib.FnGetFirstBasicBlock != 0 && LlvmLib.FnGetNextBasicBlock != 0 &&
                     LlvmLib.FnGetFirstInstruction != 0 && LlvmLib.FnGetNextInstruction != 0 &&
                     LlvmLib.FnGetCalledValue != 0 && LlvmLib.FnGetValueName2 != 0) {
                     nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, f);
@@ -919,7 +979,25 @@ public partial class MirCodegen {
                     this.mod.SetUnnamedAddr(fnVal, LlvmUnnamedAddr.Global);
                 }
                 if ((xf & SymExtraFlags.NoInline()) != 0) { this.mod.AddFunctionAttr(fnVal, "noinline"); }
+                if ((xf & SymExtraFlags.AlwaysInline()) != 0 && (xf & SymExtraFlags.NoInline()) == 0) {
+                    this.mod.AddFunctionAttr(fnVal, "alwaysinline");
+                }
                 if (isCold) { this.mod.AddFunctionAttr(fnVal, "cold"); }
+                if (fn.SymId > 0 && this.mir.Symbols != null) {
+                    string rawFnFeat = this.mir.Symbols.GetTargetFeature(fn.SymId);
+                    if (rawFnFeat != null && rawFnFeat.Length > 0) {
+                        if (this.cachedBaseTargetFeatures.Length == 0) {
+                            this.cachedBaseTargetFeatures = this.ResolveTargetFeatures();
+                        }
+                        string fullFnFeat = this.BuildFuncTargetFeatures(this.cachedBaseTargetFeatures, rawFnFeat);
+                        if (fullFnFeat.Length > 0 && LlvmLib.FnCreateStringAttribute != 0 && LlvmLib.FnAddAttributeAtIndex != 0) {
+                            this.mod.AddFunctionAttr(fnVal, "noinline");
+                            this.AddFnStringAttr(fnVal, "target-cpu", this.ResolveTargetCpu());
+                            this.AddFnStringAttr(fnVal, "target-features", fullFnFeat);
+                            this.targetFeatFnAttrs[fnVal] = fullFnFeat;
+                        }
+                    }
+                }
             }
 
             FuncDeclInfo fdi = new FuncDeclInfo(f, fn.SymId, mangled, fnVal, declFnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern);
@@ -957,7 +1035,14 @@ public partial class MirCodegen {
                     int d = inst.DstLocal;
                     if (d < 0 || d >= n) { continue; }
                     defs[d] = defs[d] + 1;
-                    vals[d] = inst.Op == MirOp.ConstInt ? inst.IntVal : long.MinValue;
+                    if (inst.Op == MirOp.ConstInt) {
+                        vals[d] = inst.IntVal;
+                    } else if ((inst.Op == MirOp.Cast || inst.Op == MirOp.Copy) &&
+                               inst.SrcA >= 0 && inst.SrcA < n && defs[inst.SrcA] == 1) {
+                        vals[d] = vals[inst.SrcA];
+                    } else {
+                        vals[d] = long.MinValue;
+                    }
                 }
                 int tr = blk.Term.RetLocal;
                 if (blk.Term.Kind == MirTermKind.Invoke && tr >= 0 && tr < n) { defs[tr] = defs[tr] + 2; }
@@ -2971,7 +3056,8 @@ public partial class MirCodegen {
             }
             nint outVal = 0;
             int outTid = effRetTid;
-            this.intrinsics.ArgConsts = IntrinsicCatalog.IsAtomicOrVolatile(kind) ? this.ConstArgsOf(argStart, argLen) : null;
+            this.intrinsics.ArgConsts = (IntrinsicCatalog.IsAtomicOrVolatile(kind) || IntrinsicCatalog.IsAes(kind))
+                ? this.ConstArgsOf(argStart, argLen) : null;
             if (this.intrinsics.TryEmit(kind, argVals, argTids, effRetTid, out outVal, out outTid)) {
                 if (outVal != 0 && dstLocal >= 0 && outTid != this.mir.Types.TypeVoid) {
                     int dstTid = this.curFunc.Locals[dstLocal].TypeId;

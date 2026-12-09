@@ -966,23 +966,111 @@ public partial class JsonValue {
     public static JsonValue FromDoc(JsonDoc doc, int at) {
         if (doc == null || at < 0 || at >= doc.slotCount) { return JsonValue.NewNull(); }
         JsonScratch sc = JsonDoc.GetScratch();
-        return JsonValue.FromDoc(doc, at, sc.keyPool, sc.valPool);
+        JsonSlot[] slots = doc.slots;
+        JsonPair[] pairs = doc.pairs;
+        string src = doc.src;
+        byte[] buf = doc.buf;
+        return JsonValue.FromDocFast(doc, slots, pairs, src, buf, at, doc.slotCount,
+            sc.keyPool, sc.valPool,
+            JsonValue.NullVal, JsonValue.TrueVal, JsonValue.FalseVal, JsonValue.ZeroVal, JsonValue.OneVal);
     }
 
-    private static JsonValue FromDoc(JsonDoc doc, int at, string[] keyPool, string[] valPool) {
-        if (at < 0 || at >= doc.slotCount) { return JsonValue.NewNull(); }
-        JsonSlot sl = doc.slots[at];
+    private static string InternKeyFast(JsonDoc doc, int keyStart, int keyLen, string src, byte[] buf, string[] pool) {
+        if (keyStart < 0) {
+            if (doc.escPool == null || keyLen < 0 || keyLen >= doc.escPool.Count) { return ""; }
+            return doc.escPool[keyLen];
+        }
+        if (keyLen <= 0 || src == null || keyStart > src.Length || keyLen > src.Length - keyStart) {
+            return "";
+        }
+        if (pool != null && buf != null && keyStart <= buf.Length && keyLen <= buf.Length - keyStart) {
+            int first = buf[keyStart] & 255;
+            int last = buf[keyStart + keyLen - 1] & 255;
+            int h = (keyLen * 33 + first * 17 + last) & 255;
+            string cached = pool[h];
+            if (cached != null && cached.Length == keyLen &&
+                NativeMemory.Compare((nint)cached, (nint)buf + (nint)keyStart, keyLen) == 0) {
+                return cached;
+            }
+            string s = src.Substring(keyStart, keyLen);
+            pool[h] = s;
+            return s;
+        }
+        return src.Substring(keyStart, keyLen);
+    }
+
+    private static string InternShortValFast(JsonDoc doc, JsonSlot sl, int at, string src, byte[] buf, string[] valPool) {
+        int start = (int)(sl.a >> 8);
+        if (start < 0) {
+            return doc.StrAt(at, "");
+        }
+        int slen = (int)sl.b;
+        if (slen <= 0) { return ""; }
+        if (valPool != null && slen <= 32 && buf != null && start <= buf.Length && slen <= buf.Length - start) {
+            int first = buf[start] & 255;
+            int mid = buf[start + (slen >> 1)] & 255;
+            int last = buf[start + slen - 1] & 255;
+            int h = (slen * 33 + first * 17 + mid * 7 + last) & 255;
+            string cached = valPool[h];
+            if (cached != null && cached.Length == slen &&
+                NativeMemory.Compare((nint)cached, (nint)buf + (nint)start, slen) == 0) {
+                return cached;
+            }
+            string s = src.Substring(start, slen);
+            valPool[h] = s;
+            return s;
+        }
+        return src.Substring(start, slen);
+    }
+
+    private static JsonValue FromDocFast(
+        JsonDoc doc,
+        JsonSlot[] slots,
+        JsonPair[] pairs,
+        string src,
+        byte[] buf,
+        int at,
+        int slotCount,
+        string[] keyPool,
+        string[] valPool,
+        JsonValue nullSing,
+        JsonValue trueSing,
+        JsonValue falseSing,
+        JsonValue zeroSing,
+        JsonValue oneSing
+    ) {
+        if (at < 0 || at >= slotCount) { return nullSing; }
+        JsonSlot sl = slots[at];
         long slotA = sl.a;
         int k = (int)(slotA & 255L);
-        if (k == 0) { return JsonValue.NewNull(); }
-        if (k == 1 || k == 6) { return JsonValue.NewBool(k == 1); }
-        if (k == 2) { return JsonValue.NewInt(sl.b); }
+        if (k == 0) { return nullSing; }
+        if (k == 1) { return trueSing; }
+        if (k == 6) { return falseSing; }
+        if (k == 2) {
+            long iv = sl.b;
+            if (iv == 0L) { return zeroSing; }
+            if (iv == 1L) { return oneSing; }
+            JsonValue nv = new JsonValue();
+            nv.kind = 2;
+            nv.numI = iv;
+            nv.numIsInt = true;
+            nv.numRaw = "";
+            return nv;
+        }
         if (k == 7) {
-            JsonValue v = JsonValue.NewDouble(doc.DoubleAt(at, 0.0));
-            v.numRaw = JsonValue.InternShortVal(doc, at, valPool);
+            JsonValue v = new JsonValue();
+            v.kind = 2;
+            v.numD = doc.DoubleAt(at, 0.0);
+            v.numIsInt = false;
+            v.numRaw = JsonValue.InternShortValFast(doc, sl, at, src, buf, valPool);
             return v;
         }
-        if (k == 3) { return JsonValue.NewStr(JsonValue.InternShortVal(doc, at, valPool)); }
+        if (k == 3) {
+            JsonValue sv = new JsonValue();
+            sv.kind = 3;
+            sv.strVal = JsonValue.InternShortValFast(doc, sl, at, src, buf, valPool);
+            return sv;
+        }
         if (k == 4) {
             int n = (int)(sl.b & 2147483647L);
             if (n == 0) { return JsonValue.NewArray(); }
@@ -991,29 +1079,30 @@ public partial class JsonValue {
                 bool allDouble = true;
                 int cur = c;
                 for (int i = 0; i < n; i = i + 1) {
-                    if (cur < 0 || cur >= doc.slotCount || !JsonValue.IsFloatingSlot(doc, cur)) {
+                    if (cur < 0 || cur >= slotCount || !JsonValue.IsFloatingSlot(doc, cur)) {
                         allDouble = false;
                         break;
                     }
-                    int ck = (int)(doc.slots[cur].a & 255L);
-                    cur = (ck == 4 || ck == 5) ? cur + (int)(doc.slots[cur].b >> 31) : cur + 1;
+                    int ck = (int)(slots[cur].a & 255L);
+                    cur = (ck == 4 || ck == 5) ? cur + (int)(slots[cur].b >> 31) : cur + 1;
                 }
                 if (allDouble) {
                     double[] arrData = new double[n];
                     cur = c;
                     for (int i = 0; i < n; i = i + 1) {
                         arrData[i] = doc.DoubleAt(cur, 0.0);
-                        int ck = (int)(doc.slots[cur].a & 255L);
-                        cur = (ck == 4 || ck == 5) ? cur + (int)(doc.slots[cur].b >> 31) : cur + 1;
+                        int ck = (int)(slots[cur].a & 255L);
+                        cur = (ck == 4 || ck == 5) ? cur + (int)(slots[cur].b >> 31) : cur + 1;
                     }
                     return JsonValue.FromOwnedDoubles(arrData);
                 }
             }
             JsonValue arr = JsonValue.NewArrayWithCap(n);
             for (int i = 0; i < n; i = i + 1) {
-                arr.items.Add(JsonValue.FromDoc(doc, c, keyPool, valPool));
-                int ck = (int)(doc.slots[c].a & 255L);
-                c = (ck == 4 || ck == 5) ? c + (int)(doc.slots[c].b >> 31) : c + 1;
+                arr.items.Add(JsonValue.FromDocFast(doc, slots, pairs, src, buf, c, slotCount,
+                    keyPool, valPool, nullSing, trueSing, falseSing, zeroSing, oneSing));
+                int ck = (int)(slots[c].a & 255L);
+                c = (ck == 4 || ck == 5) ? c + (int)(slots[c].b >> 31) : c + 1;
             }
             return arr;
         }
@@ -1024,10 +1113,11 @@ public partial class JsonValue {
             int p = (int)(slotA >> 8);
             int seen = 0;
             while (p >= 0 && seen < n) {
-                JsonPair pair = doc.pairs[p];
-                string key = JsonValue.InternKey(doc, pair.keyStart, pair.keyLen, keyPool);
+                JsonPair pair = pairs[p];
+                string key = JsonValue.InternKeyFast(doc, pair.keyStart, pair.keyLen, src, buf, keyPool);
                 obj.keys.Add(key);
-                obj.vals.Add(JsonValue.FromDoc(doc, pair.valueSlot, keyPool, valPool));
+                obj.vals.Add(JsonValue.FromDocFast(doc, slots, pairs, src, buf, pair.valueSlot, slotCount,
+                    keyPool, valPool, nullSing, trueSing, falseSing, zeroSing, oneSing));
                 p = pair.nextPair;
                 seen = seen + 1;
             }
@@ -1036,14 +1126,27 @@ public partial class JsonValue {
             }
             return obj;
         }
-        return JsonValue.NewNull();
+        return nullSing;
     }
 
     // 将 JSON 文档解析为值树。基于 JsonDoc Tape 高速扫描索引一次性物化 DOM 树，
     // 预知子容器容量且免除二次语法校验。格式错误时抛出 JsonException。
     public static JsonValue Parse(string src) {
         if (src == null) { throw new JsonException("JSON source cannot be null"); }
-        return JsonDoc.ParseScoped<JsonValue>(src, (doc) => JsonValue.FromDoc(doc));
+        JsonScratch sc = JsonDoc.RentScratch();
+        try {
+            JsonDoc doc = JsonDoc.BorrowParse(src, sc, false);
+            try {
+                if (doc == null || doc.root < 0 || doc.root >= doc.slotCount) { return JsonValue.NullVal; }
+                return JsonValue.FromDocFast(doc, doc.slots, doc.pairs, doc.src, doc.buf,
+                    doc.root, doc.slotCount, sc.keyPool, sc.valPool,
+                    JsonValue.NullVal, JsonValue.TrueVal, JsonValue.FalseVal, JsonValue.ZeroVal, JsonValue.OneVal);
+            } finally {
+                JsonDoc.ReleaseBorrowed(doc);
+            }
+        } finally {
+            sc.leased = false;
+        }
     }
 
     // 尽力而为的解析：输入格式错误时返回已解析的部分

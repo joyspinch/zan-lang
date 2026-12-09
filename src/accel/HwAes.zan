@@ -9,6 +9,13 @@
 // dispatch once the new pure-Zan compiler backend exposes LLVM target intrinsics.
 
 using System;
+using System.Numerics;
+using System.Runtime.Intrinsics;
+#if X86_64
+using System.Runtime.Intrinsics.X86;
+#elif ARM64
+using System.Runtime.Intrinsics.Arm;
+#endif
 
 namespace Zan.Accel;
 
@@ -44,6 +51,325 @@ struct AesPlanes64 {
 }
 
 public static class HwAes {
+    const int GATE_AES = 4;
+
+    [DllImport("crt", EntryPoint = "zan_hw_get_gate")]
+    static extern int HwGetGate(int slot);
+
+    [DllImport("crt", EntryPoint = "zan_hw_set_gate")]
+    static extern void HwSetGate(int slot, int val);
+
+    [DllImport("crt", EntryPoint = "zan_hw_has_aesni")]
+    static extern int HwHasAesni();
+
+    [DllImport("crt", EntryPoint = "zan_hw_arm_aes")]
+    static extern int HwArmAes();
+
+    [NoAlloc]
+    static bool UseHwAes() {
+        int g = HwGetGate(GATE_AES);
+        if (g == 1) return true;
+        if (g == -1) return false;
+        return InitHwAesGate();
+    }
+
+    [NoAlloc]
+    static bool InitHwAesGate() {
+#if X86_64
+        if (HwHasAesni() == 0) {
+            HwSetGate(GATE_AES, -1);
+            return false;
+        }
+#elif ARM64
+        if (HwArmAes() == 0) {
+            HwSetGate(GATE_AES, -1);
+            return false;
+        }
+#else
+        HwSetGate(GATE_AES, -1);
+        return false;
+#endif
+        AesBlock16 ptBuf = new AesBlock16();
+        AesBlock16 keyBuf = new AesBlock16();
+        AesBlock16 outBuf = new AesBlock16();
+        AesRk15 rkBuf = new AesRk15();
+        nint pt = NativeMemory.AddressOf(ref ptBuf);
+        nint key = NativeMemory.AddressOf(ref keyBuf);
+        nint outP = NativeMemory.AddressOf(ref outBuf);
+        nint rkb = NativeMemory.AddressOf(ref rkBuf);
+        for (int i = 0; i < 16; i++) {
+            NativeMemory.AsRef<byte>(pt + (nint)i) = (byte)(i * 17);
+            NativeMemory.AsRef<byte>(key + (nint)i) = (byte)i;
+        }
+        int nr = ExpandKeyCore(key, 128, rkb);
+        HwEncryptBlockRk(rkb, nr, pt, outP);
+        ulong got0 = Load64Be(outP);
+        ulong got1 = Load64Be(outP + (nint)8);
+        bool ok = got0 == 0x69C4E0D86A7B0430UL && got1 == 0xD8CDB78070B4C55AUL;
+        HwSetGate(GATE_AES, ok ? 1 : -1);
+        return ok;
+    }
+
+    [TargetFeature("aes")]
+    [NoAlloc]
+    static Vector128 HwEnc1Vec(Vector128 b, nint rkb, int nr) {
+#if X86_64
+        b = Vector128.Xor(b, Vector128.Load(rkb));
+        for (int r = 1; r < nr; r++) {
+            b = System.Runtime.Intrinsics.X86.Aes.Encrypt(b, Vector128.Load(rkb + (nint)((long)r * 16L)));
+        }
+        return System.Runtime.Intrinsics.X86.Aes.EncryptLast(b, Vector128.Load(rkb + (nint)((long)nr * 16L)));
+#elif ARM64
+        for (int r = 0; r < nr - 1; r++) {
+            b = System.Runtime.Intrinsics.Arm.Aes.MixColumns(
+                    System.Runtime.Intrinsics.Arm.Aes.Encrypt(b, Vector128.Load(rkb + (nint)((long)r * 16L))));
+        }
+        b = System.Runtime.Intrinsics.Arm.Aes.Encrypt(b, Vector128.Load(rkb + (nint)((long)(nr - 1) * 16L)));
+        return Vector128.Xor(b, Vector128.Load(rkb + (nint)((long)nr * 16L)));
+#else
+        return b;
+#endif
+    }
+
+    [TargetFeature("aes")]
+    [NoAlloc]
+    static void HwEncryptBlockRk(nint rkb, int nr, nint in16, nint out16) {
+        Vector128 st = Vector128.Load(in16);
+        Vector128 ct = HwEnc1Vec(st, rkb, nr);
+        Vector128.Store(out16, ct);
+    }
+
+    [TargetFeature("aes")]
+    [NoAlloc]
+    static void HwDecryptBlockRk(nint decRkb, int nr, nint in16, nint out16) {
+#if X86_64
+        Vector128 b = Vector128.Xor(Vector128.Load(in16), Vector128.Load(decRkb));
+        for (int r = 1; r < nr; r++) {
+            b = System.Runtime.Intrinsics.X86.Aes.Decrypt(b, Vector128.Load(decRkb + (nint)((long)r * 16L)));
+        }
+        b = System.Runtime.Intrinsics.X86.Aes.DecryptLast(b, Vector128.Load(decRkb + (nint)((long)nr * 16L)));
+        Vector128.Store(out16, b);
+#elif ARM64
+        Vector128 b = Vector128.Load(in16);
+        for (int r = 0; r < nr - 1; r++) {
+            b = System.Runtime.Intrinsics.Arm.Aes.InverseMixColumns(
+                    System.Runtime.Intrinsics.Arm.Aes.Decrypt(b, Vector128.Load(decRkb + (nint)((long)r * 16L))));
+        }
+        b = System.Runtime.Intrinsics.Arm.Aes.Decrypt(b, Vector128.Load(decRkb + (nint)((long)(nr - 1) * 16L)));
+        Vector128.Store(out16, Vector128.Xor(b, Vector128.Load(decRkb + (nint)((long)nr * 16L))));
+#endif
+    }
+
+    [TargetFeature("aes")]
+    [NoAlloc]
+    static void HwDecrypt4BlocksInPlace(nint decRkb, int nr, nint buf64) {
+        Vector128 b0 = Vector128.Load(buf64);
+        Vector128 b1 = Vector128.Load(buf64 + (nint)16);
+        Vector128 b2 = Vector128.Load(buf64 + (nint)32);
+        Vector128 b3 = Vector128.Load(buf64 + (nint)48);
+#if X86_64
+        Vector128 k0 = Vector128.Load(decRkb);
+        b0 = Vector128.Xor(b0, k0); b1 = Vector128.Xor(b1, k0);
+        b2 = Vector128.Xor(b2, k0); b3 = Vector128.Xor(b3, k0);
+        for (int r = 1; r < nr; r++) {
+            Vector128 rk = Vector128.Load(decRkb + (nint)((long)r * 16L));
+            b0 = System.Runtime.Intrinsics.X86.Aes.Decrypt(b0, rk);
+            b1 = System.Runtime.Intrinsics.X86.Aes.Decrypt(b1, rk);
+            b2 = System.Runtime.Intrinsics.X86.Aes.Decrypt(b2, rk);
+            b3 = System.Runtime.Intrinsics.X86.Aes.Decrypt(b3, rk);
+        }
+        Vector128 kl = Vector128.Load(decRkb + (nint)((long)nr * 16L));
+        b0 = System.Runtime.Intrinsics.X86.Aes.DecryptLast(b0, kl);
+        b1 = System.Runtime.Intrinsics.X86.Aes.DecryptLast(b1, kl);
+        b2 = System.Runtime.Intrinsics.X86.Aes.DecryptLast(b2, kl);
+        b3 = System.Runtime.Intrinsics.X86.Aes.DecryptLast(b3, kl);
+#elif ARM64
+        for (int r = 0; r < nr - 1; r++) {
+            Vector128 rk = Vector128.Load(decRkb + (nint)((long)r * 16L));
+            b0 = System.Runtime.Intrinsics.Arm.Aes.InverseMixColumns(System.Runtime.Intrinsics.Arm.Aes.Decrypt(b0, rk));
+            b1 = System.Runtime.Intrinsics.Arm.Aes.InverseMixColumns(System.Runtime.Intrinsics.Arm.Aes.Decrypt(b1, rk));
+            b2 = System.Runtime.Intrinsics.Arm.Aes.InverseMixColumns(System.Runtime.Intrinsics.Arm.Aes.Decrypt(b2, rk));
+            b3 = System.Runtime.Intrinsics.Arm.Aes.InverseMixColumns(System.Runtime.Intrinsics.Arm.Aes.Decrypt(b3, rk));
+        }
+        Vector128 kp = Vector128.Load(decRkb + (nint)((long)(nr - 1) * 16L));
+        Vector128 kl = Vector128.Load(decRkb + (nint)((long)nr * 16L));
+        b0 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Decrypt(b0, kp), kl);
+        b1 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Decrypt(b1, kp), kl);
+        b2 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Decrypt(b2, kp), kl);
+        b3 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Decrypt(b3, kp), kl);
+#endif
+        Vector128.Store(buf64, b0);
+        Vector128.Store(buf64 + (nint)16, b1);
+        Vector128.Store(buf64 + (nint)32, b2);
+        Vector128.Store(buf64 + (nint)48, b3);
+    }
+
+    [TargetFeature("aes")]
+    [NoAlloc]
+    static void HwAesGcmE0Ks48Impl(nint rkb, int nr, nint j0, nint ks4Buf64) {
+        ulong ivLo = NativeMemory.ReadUnaligned<ulong>(j0);
+        ulong ivW2 = (ulong)NativeMemory.ReadUnaligned<uint>(j0 + (nint)8);
+        uint ctr32 = Load32Be(j0 + (nint)12);
+        Vector128 b0 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32) << 32)));
+        Vector128 b1 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 1U) << 32)));
+        Vector128 b2 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 2U) << 32)));
+        Vector128 b3 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 3U) << 32)));
+#if X86_64
+        Vector128 k0 = Vector128.Load(rkb);
+        b0 = Vector128.Xor(b0, k0); b1 = Vector128.Xor(b1, k0);
+        b2 = Vector128.Xor(b2, k0); b3 = Vector128.Xor(b3, k0);
+        for (int r = 1; r < nr; r++) {
+            Vector128 rk = Vector128.Load(rkb + (nint)((long)r * 16L));
+            b0 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b0, rk);
+            b1 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b1, rk);
+            b2 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b2, rk);
+            b3 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b3, rk);
+        }
+        Vector128 kl = Vector128.Load(rkb + (nint)((long)nr * 16L));
+        b0 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b0, kl);
+        b1 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b1, kl);
+        b2 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b2, kl);
+        b3 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b3, kl);
+#elif ARM64
+        for (int r = 0; r < nr - 1; r++) {
+            Vector128 rk = Vector128.Load(rkb + (nint)((long)r * 16L));
+            b0 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b0, rk));
+            b1 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b1, rk));
+            b2 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b2, rk));
+            b3 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b3, rk));
+        }
+        Vector128 kp = Vector128.Load(rkb + (nint)((long)(nr - 1) * 16L));
+        Vector128 kl = Vector128.Load(rkb + (nint)((long)nr * 16L));
+        b0 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b0, kp), kl);
+        b1 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b1, kp), kl);
+        b2 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b2, kp), kl);
+        b3 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b3, kp), kl);
+#endif
+        Vector128.Store(ks4Buf64, b0);
+        Vector128.Store(ks4Buf64 + (nint)16, b1);
+        Vector128.Store(ks4Buf64 + (nint)32, b2);
+        Vector128.Store(ks4Buf64 + (nint)48, b3);
+    }
+
+    [TargetFeature("aes")]
+    [NoAlloc]
+    static void HwAesGctr32Core(nint rkb, int nr, ulong ivLo, ulong ivW2, uint ctr32, nint inPtr, long len, nint outPtr) {
+        long off = 0L;
+        while (off + 128L <= len) {
+            Vector128 b0 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32) << 32)));
+            Vector128 b1 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 1U) << 32)));
+            Vector128 b2 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 2U) << 32)));
+            Vector128 b3 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 3U) << 32)));
+            Vector128 b4 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 4U) << 32)));
+            Vector128 b5 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 5U) << 32)));
+            Vector128 b6 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 6U) << 32)));
+            Vector128 b7 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 7U) << 32)));
+            ctr32 = ctr32 + 8U;
+#if X86_64
+            Vector128 k0 = Vector128.Load(rkb);
+            b0 = Vector128.Xor(b0, k0); b1 = Vector128.Xor(b1, k0);
+            b2 = Vector128.Xor(b2, k0); b3 = Vector128.Xor(b3, k0);
+            b4 = Vector128.Xor(b4, k0); b5 = Vector128.Xor(b5, k0);
+            b6 = Vector128.Xor(b6, k0); b7 = Vector128.Xor(b7, k0);
+            for (int r = 1; r < nr; r++) {
+                Vector128 rk = Vector128.Load(rkb + (nint)((long)r * 16L));
+                b0 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b0, rk);
+                b1 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b1, rk);
+                b2 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b2, rk);
+                b3 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b3, rk);
+                b4 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b4, rk);
+                b5 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b5, rk);
+                b6 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b6, rk);
+                b7 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b7, rk);
+            }
+            Vector128 kl = Vector128.Load(rkb + (nint)((long)nr * 16L));
+            b0 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b0, kl);
+            b1 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b1, kl);
+            b2 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b2, kl);
+            b3 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b3, kl);
+            b4 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b4, kl);
+            b5 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b5, kl);
+            b6 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b6, kl);
+            b7 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b7, kl);
+#elif ARM64
+            for (int r = 0; r < nr - 1; r++) {
+                Vector128 rk = Vector128.Load(rkb + (nint)((long)r * 16L));
+                b0 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b0, rk));
+                b1 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b1, rk));
+                b2 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b2, rk));
+                b3 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b3, rk));
+                b4 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b4, rk));
+                b5 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b5, rk));
+                b6 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b6, rk));
+                b7 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b7, rk));
+            }
+            Vector128 kp = Vector128.Load(rkb + (nint)((long)(nr - 1) * 16L));
+            Vector128 kl = Vector128.Load(rkb + (nint)((long)nr * 16L));
+            b0 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b0, kp), kl);
+            b1 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b1, kp), kl);
+            b2 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b2, kp), kl);
+            b3 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b3, kp), kl);
+            b4 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b4, kp), kl);
+            b5 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b5, kp), kl);
+            b6 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b6, kp), kl);
+            b7 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b7, kp), kl);
+#endif
+            nint pin = inPtr + (nint)off;
+            nint pout = outPtr + (nint)off;
+            Vector128.Store(pout, Vector128.Xor(b0, Vector128.Load(pin)));
+            Vector128.Store(pout + (nint)16, Vector128.Xor(b1, Vector128.Load(pin + (nint)16)));
+            Vector128.Store(pout + (nint)32, Vector128.Xor(b2, Vector128.Load(pin + (nint)32)));
+            Vector128.Store(pout + (nint)48, Vector128.Xor(b3, Vector128.Load(pin + (nint)48)));
+            Vector128.Store(pout + (nint)64, Vector128.Xor(b4, Vector128.Load(pin + (nint)64)));
+            Vector128.Store(pout + (nint)80, Vector128.Xor(b5, Vector128.Load(pin + (nint)80)));
+            Vector128.Store(pout + (nint)96, Vector128.Xor(b6, Vector128.Load(pin + (nint)96)));
+            Vector128.Store(pout + (nint)112, Vector128.Xor(b7, Vector128.Load(pin + (nint)112)));
+            off += 128L;
+        }
+        while (off + 16L <= len) {
+            Vector128 bv = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32) << 32)));
+            ctr32 = ctr32 + 1U;
+            Vector128 ks = HwEnc1Vec(bv, rkb, nr);
+            Vector128.Store(outPtr + (nint)off, Vector128.Xor(ks, Vector128.Load(inPtr + (nint)off)));
+            off += 16L;
+        }
+        if (off < len) {
+            Vector128 bv = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32) << 32)));
+            Vector128 ks = HwEnc1Vec(bv, rkb, nr);
+            AesBlock16 ksBuf = new AesBlock16();
+            nint ksP = NativeMemory.AddressOf(ref ksBuf);
+            Vector128.Store(ksP, ks);
+            XorTailBytes(outPtr + (nint)off, inPtr + (nint)off, ksP, len - off);
+        }
+    }
+
+    [TargetFeature("aes")]
+    [NoAlloc]
+    static void HwAesCtr128Core(nint rkb, int nr, nint inPtr, long len, nint counter16, nint outPtr) {
+        ulong hi = Load64Be(counter16);
+        ulong lo = Load64Be(counter16 + (nint)8);
+        long off = 0L;
+        while (off + 16L <= len) {
+            Vector128 bv = Vector128.Create((long)BitOperations.ByteSwap(hi), (long)BitOperations.ByteSwap(lo));
+            lo = lo + 1UL;
+            if (lo == 0UL) { hi = hi + 1UL; }
+            Vector128 ks = HwEnc1Vec(bv, rkb, nr);
+            Vector128.Store(outPtr + (nint)off, Vector128.Xor(ks, Vector128.Load(inPtr + (nint)off)));
+            off += 16L;
+        }
+        if (off < len) {
+            Vector128 bv = Vector128.Create((long)BitOperations.ByteSwap(hi), (long)BitOperations.ByteSwap(lo));
+            lo = lo + 1UL;
+            if (lo == 0UL) { hi = hi + 1UL; }
+            Vector128 ks = HwEnc1Vec(bv, rkb, nr);
+            AesBlock16 ksBuf = new AesBlock16();
+            nint ksP = NativeMemory.AddressOf(ref ksBuf);
+            Vector128.Store(ksP, ks);
+            XorTailBytes(outPtr + (nint)off, inPtr + (nint)off, ksP, len - off);
+        }
+        Store64Be(counter16, hi);
+        Store64Be(counter16 + (nint)8, lo);
+    }
     const ulong ALL_ONES = 0xFFFFFFFFFFFFFFFFUL;
 
     // ---- Low-level memory and bit helpers ----
@@ -56,14 +382,21 @@ public static class HwAes {
 
     [NoAlloc]
     static uint BSwap32(uint v) {
+#if !WASM32
+        return BitOperations.ByteSwap(v);
+#else
         return ((v & 0xFFU) << 24)
              | ((v & 0xFF00U) << 8)
              | ((v >> 8) & 0xFF00U)
              | (v >> 24);
+#endif
     }
 
     [NoAlloc]
     static ulong BSwap64(ulong v) {
+#if !WASM32
+        return BitOperations.ByteSwap(v);
+#else
         return ((v & 0x00000000000000FFUL) << 56)
              | ((v & 0x000000000000FF00UL) << 40)
              | ((v & 0x0000000000FF0000UL) << 24)
@@ -72,6 +405,7 @@ public static class HwAes {
              | ((v & 0x0000FF0000000000UL) >> 24)
              | ((v & 0x00FF000000000000UL) >> 40)
              | ((v & 0xFF00000000000000UL) >> 56);
+#endif
     }
 
     [NoAlloc]
@@ -579,6 +913,10 @@ public static class HwAes {
 
     [NoAlloc]
     static void EncryptBlockRk(nint rkb, int nr, nint in16, nint out16) {
+        if (UseHwAes()) {
+            HwEncryptBlockRk(rkb, nr, in16, out16);
+            return;
+        }
         AesBlock16 stBuf = new AesBlock16();
         nint st = NativeMemory.AddressOf(ref stBuf);
         Xor16(st, in16, rkb);
@@ -595,6 +933,10 @@ public static class HwAes {
 
     [NoAlloc]
     static void DecryptBlockRk(nint decRkb, int nr, nint in16, nint out16) {
+        if (UseHwAes()) {
+            HwDecryptBlockRk(decRkb, nr, in16, out16);
+            return;
+        }
         AesBlock16 stBuf = new AesBlock16();
         nint st = NativeMemory.AddressOf(ref stBuf);
         Xor16(st, in16, decRkb);
@@ -784,6 +1126,10 @@ public static class HwAes {
 
     [NoAlloc]
     static void Decrypt4BlocksInPlace(nint decRkb, int nr, nint buf64) {
+        if (UseHwAes()) {
+            HwDecrypt4BlocksInPlace(decRkb, nr, buf64);
+            return;
+        }
         AesPlanes64 p = new AesPlanes64();
         Pack64ToPlanes(buf64, ref p);
         XorRoundKeyBroadcast64(ref p, decRkb);
@@ -852,6 +1198,10 @@ public static class HwAes {
 
     [NoAlloc]
     static void AesCtrRkCore(nint rkb, int nr, nint inPtr, long len, nint counter16, nint outPtr) {
+        if (UseHwAes()) {
+            HwAesCtr128Core(rkb, nr, inPtr, len, counter16, outPtr);
+            return;
+        }
         ulong hi = Load64Be(counter16);
         ulong lo = Load64Be(counter16 + (nint)8);
 
@@ -936,6 +1286,10 @@ public static class HwAes {
         if (rkb == (nint)0 || j0 == (nint)0 || ks4Buf64 == (nint)0) {
             return;
         }
+        if (IsLe() && UseHwAes()) {
+            HwAesGcmE0Ks48Impl(rkb, nr, j0, ks4Buf64);
+            return;
+        }
         uint ivW0 = Load32Be(j0);
         uint ivW1 = Load32Be(j0 + (nint)4);
         uint ivW2 = Load32Be(j0 + (nint)8);
@@ -957,6 +1311,27 @@ public static class HwAes {
         }
         if (inLen <= 0L || inPtr == (nint)0 || outPtr == (nint)0) {
             EncryptBlockRk(rkb, nr, j0, ej0);
+            return;
+        }
+        if (IsLe() && UseHwAes()) {
+            AesBlock64 hwKs4 = new AesBlock64();
+            nint hwKs4P = NativeMemory.AddressOf(ref hwKs4);
+            HwAesGcmE0Ks48Impl(rkb, nr, j0, hwKs4P);
+            Copy16(ej0, hwKs4P);
+            if (inLen <= 48L) {
+                XorTailBytes(outPtr, inPtr, hwKs4P + (nint)16, inLen);
+                return;
+            }
+            for (long w = 0L; w < 6L; w++) {
+                nint wOff = (nint)(w * 8L);
+                ulong pv = NativeMemory.ReadUnaligned<ulong>(inPtr + wOff);
+                ulong kv = NativeMemory.ReadUnaligned<ulong>(hwKs4P + (nint)16 + wOff);
+                NativeMemory.WriteUnaligned<ulong>(outPtr + wOff, pv ^ kv);
+            }
+            ulong hwIvLo = NativeMemory.ReadUnaligned<ulong>(j0);
+            ulong hwIvW2 = (ulong)NativeMemory.ReadUnaligned<uint>(j0 + (nint)8);
+            uint hwCtr32 = Load32Be(j0 + (nint)12) + 4U;
+            HwAesGctr32Core(rkb, nr, hwIvLo, hwIvW2, hwCtr32, inPtr + (nint)48, inLen - 48L, outPtr + (nint)48);
             return;
         }
         uint ivW0 = Load32Be(j0);
@@ -1044,6 +1419,13 @@ public static class HwAes {
     [Export("zan_aes_gctr_j0_from")]
     public static void AesGctrJ0From(nint rkb, int nr, nint j0, uint addCtr, nint inPtr, long inLen, nint outPtr) {
         if (rkb == (nint)0 || j0 == (nint)0 || inLen <= 0L || inPtr == (nint)0 || outPtr == (nint)0) {
+            return;
+        }
+        if (IsLe() && UseHwAes()) {
+            ulong hwIvLo = NativeMemory.ReadUnaligned<ulong>(j0);
+            ulong hwIvW2 = (ulong)NativeMemory.ReadUnaligned<uint>(j0 + (nint)8);
+            uint hwCtr32 = Load32Be(j0 + (nint)12) + addCtr;
+            HwAesGctr32Core(rkb, nr, hwIvLo, hwIvW2, hwCtr32, inPtr, inLen, outPtr);
             return;
         }
         uint ivW0 = Load32Be(j0);

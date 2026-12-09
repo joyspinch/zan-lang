@@ -495,6 +495,29 @@ public class Http2ServerConnection : IDisposable {
         }
         return false;
     }
+    private bool TryEnterSendGateAndReserveFast(Http2ServerStream stream, int count, out bool reserved) {
+        reserved = false;
+        lock (this.pendingStreams) {
+            if (this.disposed || !this.connected) { return false; }
+            if (!this.sendBusy && this.sendWaiters.Count() == 0) {
+                this.sendBusy = true;
+                if (count <= this.outboundConnWindow && count <= stream.outboundStreamWindow) {
+                    this.outboundConnWindow = this.outboundConnWindow - count;
+                    stream.outboundStreamWindow = stream.outboundStreamWindow - count;
+                    reserved = true;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    private void RefundWindow(Http2ServerStream stream, int count) {
+        if (count <= 0) { return; }
+        lock (this.pendingStreams) {
+            this.outboundConnWindow = this.outboundConnWindow + count;
+            stream.outboundStreamWindow = stream.outboundStreamWindow + count;
+        }
+    }
     private async bool EnterSendGateSlowAsync(bool allowClosing = false) {
         AsyncGate waiter = null;
         lock (this.pendingStreams) {
@@ -536,11 +559,22 @@ public class Http2ServerConnection : IDisposable {
         byte[] body = null;
         if (!noBody) { body = response.bodyBytes != null && response.bodyBytesLen > 0 ? response.bodyBytes : response.body.ToBytes(); }
         int sent = 0;
-        if (!this.TryEnterSendGateFast()) {
-            if (!await this.EnterSendGateSlowAsync()) { return false; }
+        bool tryPreReserve = !noBody && length <= 16384;
+        bool preReserved = false;
+        if (tryPreReserve) {
+            if (!this.TryEnterSendGateAndReserveFast(stream, length, out preReserved)) {
+                if (!await this.EnterSendGateSlowAsync()) { return false; }
+            }
+        } else {
+            if (!this.TryEnterSendGateFast()) {
+                if (!await this.EnterSendGateSlowAsync()) { return false; }
+            }
         }
         try {
-            if (!this.connected || stream.reset) { return false; }
+            if (!this.connected || stream.reset) {
+                if (preReserved) { this.RefundWindow(stream, length); preReserved = false; }
+                return false;
+            }
             List<HpackHeader> headers = this.respHeadersScratch;
             headers.Clear();
             if (response.statusCode == 200) {
@@ -581,7 +615,8 @@ public class Http2ServerConnection : IDisposable {
             // 小应答（单个 HEADERS 帧 + 单个 DATA 帧、窗口够）合成一次写：原先 HEADERS
             // 与 DATA 各一次发送、各一条 TLS 记录、各过一次 sendGate，单连接多流时
             // 发送次数翻倍。窗口不够或需要 CONTINUATION 时退回逐帧路径。
-            if (!noBody && encLen <= 16384 && length <= 16384 && this.ReserveWindow(stream, length)) {
+            if (!noBody && encLen <= 16384 && length <= 16384 && (preReserved || this.ReserveWindow(stream, length))) {
+                preReserved = false;
                 int totalLen = 18 + encLen + length;
                 byte[] both = totalLen <= this.sendScratchBuf.Length ? this.sendScratchBuf : new byte[totalLen];
                 this.PutFrame(both, 0, Http2FrameType.HEADERS, Http2Flags.END_HEADERS, stream.streamId, encoded, 0, encLen);
@@ -595,6 +630,10 @@ public class Http2ServerConnection : IDisposable {
                 }
                 return true;
             }
+            if (preReserved) {
+                this.RefundWindow(stream, length);
+                preReserved = false;
+            }
             int offset = 0;
             bool first = true;
             while (offset < encLen || first) {
@@ -607,7 +646,10 @@ public class Http2ServerConnection : IDisposable {
                 offset = offset + size;
                 first = false;
             }
-        } finally { this.ReleaseSendGate(); }
+        } finally {
+            if (preReserved) { this.RefundWindow(stream, length); }
+            this.ReleaseSendGate();
+        }
         if (noBody) { return true; }
         long deadline = Stopwatch.GetMilliseconds() + this.timeoutMs;
         Gate windowWait = null;

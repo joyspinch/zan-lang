@@ -34,11 +34,23 @@ public class Csv {
         t.rows.Add(rec);
     }
 
+    [Cold]
+    private static void ThrowTooManyFields(int count) {
+        throw new ArgumentException("CSV record has too many fields ("
+            + Convert.ToString(count) + " > "
+            + Convert.ToString(Csv.MaxFieldsPerRecord) + ")");
+    }
+
+    [Cold]
+    private static void ThrowTooManyRecords(int count) {
+        throw new ArgumentException("CSV input has too many records ("
+            + Convert.ToString(count) + " > "
+            + Convert.ToString(Csv.MaxRecords) + ")");
+    }
+
     private static void FlushField(List<string> rec, StringBuilder sb, bool hasQuoted, string text, nint tPtr, int start, int end, string[] pool) {
         if (rec.Count >= Csv.MaxFieldsPerRecord) {
-            throw new ArgumentException("CSV record has too many fields ("
-                + Convert.ToString(rec.Count + 1) + " > "
-                + Convert.ToString(Csv.MaxFieldsPerRecord) + ")");
+            Csv.ThrowTooManyFields(rec.Count + 1);
         }
         if (hasQuoted) {
             rec.Add(sb.ToString());
@@ -68,30 +80,12 @@ public class Csv {
         }
     }
 
-    private static int ScanUnquotedLong(nint tPtr, int i, int n, int sep) {
-        Vector128 vSep = Vector128.Create((byte)sep);
-        Vector128 vQuote = Vector128.Create((byte)34);
-        Vector128 vLf = Vector128.Create((byte)10);
-        Vector128 vCr = Vector128.Create((byte)13);
-        while (n - i >= 16) {
-            Vector128 chunk = Vector128.Load(tPtr + (nint)i);
-            Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vSep), Vector128.Equals(chunk, vQuote));
-            Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vLf), Vector128.Equals(chunk, vCr));
-            Vector128 matched = Vector128.Or(m1, m2);
-            if (matched.Low != 0L) {
-                return i + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
-            }
-            if (matched.High != 0L) {
-                return i + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
-            }
-            i = i + 16;
+    private static void FlushUnquotedFast(List<string> rec, nint tPtr, int start, int end, int maxFields) {
+        if (rec.Count >= maxFields) {
+            Csv.ThrowTooManyFields(rec.Count + 1);
         }
-        while (i < n) {
-            int d = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
-            if (d == sep || d == 13 || d == 10 || d == 34) { break; }
-            i = i + 1;
-        }
-        return i;
+        int flen = end - start;
+        rec.Add(flen > 0 ? NativeMemory.GetString(tPtr, start, flen) : "");
     }
 
     // 解析整段 CSV 文本为表（空文本返回零行表）。
@@ -122,14 +116,123 @@ public class Csv {
                 t.rows.Reserve(estRows);
             }
         }
-        List<string> rec = new List<string>();
-        int colHint = 0;
+        int maxFields = Csv.MaxFieldsPerRecord;
+        int maxRecords = Csv.MaxRecords;
+        List<string> rec = new List<string>(8);
+        int colHint = 8;
         StringBuilder sb = null;
-        string[] strPool = new string[256];
         int fieldStart = i;
         bool hasQuoted = false;
         bool dirty = false;
+        bool haveHeader = false;
+        Vector128 vSep = Vector128.Create((byte)sep);
+        Vector128 vQuote = Vector128.Create((byte)34);
+        Vector128 vLf = Vector128.Create((byte)10);
+        Vector128 vCr = Vector128.Create((byte)13);
+
         while (i < n) {
+            if (!hasQuoted && n - i >= 16) {
+                Vector128 chunk = Vector128.Load(tPtr + (nint)i);
+                Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vSep), Vector128.Equals(chunk, vQuote));
+                Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vLf), Vector128.Equals(chunk, vCr));
+                Vector128 matched = Vector128.Or(m1, m2);
+                ulong loMask = (ulong)matched.Low & 0x8080808080808080UL;
+                ulong hiMask = (ulong)matched.High & 0x8080808080808080UL;
+                if (loMask == 0UL && hiMask == 0UL) {
+                    dirty = true;
+                    i = i + 16;
+                    continue;
+                }
+                bool chunkDone = false;
+                bool fallthroughQuote = false;
+                while (loMask != 0UL) {
+                    int bIdx = BitOperations.TrailingZeroCount(loMask) >> 3;
+                    int hit = i + bIdx;
+                    int delim = NativeMemory.AsRef<byte>(tPtr + (nint)hit) & 255;
+                    if (delim == sep) {
+                        if (rec.Count >= maxFields) { Csv.ThrowTooManyFields(rec.Count + 1); }
+                        int flen = hit - fieldStart;
+                        rec.Add(flen > 0 ? NativeMemory.GetString(tPtr, fieldStart, flen) : "");
+                        dirty = true;
+                        fieldStart = hit + 1;
+                        loMask = loMask & (loMask - 1UL);
+                    } else if (delim == 13 || delim == 10) {
+                        if (rec.Count >= maxFields) { Csv.ThrowTooManyFields(rec.Count + 1); }
+                        int flen = hit - fieldStart;
+                        rec.Add(flen > 0 ? NativeMemory.GetString(tPtr, fieldStart, flen) : "");
+                        int next = (delim == 13 && hit + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(hit + 1)) & 255) == 10)
+                            ? (hit + 2) : (hit + 1);
+                        fieldStart = next;
+                        i = next;
+                        if (rec.Count > colHint) { colHint = rec.Count; }
+                        if (rec.Count > maxFields) { Csv.ThrowTooManyFields(rec.Count); }
+                        if (!haveHeader) {
+                            t.header = rec;
+                            haveHeader = true;
+                        } else {
+                            if (t.rows.Count >= maxRecords) { Csv.ThrowTooManyRecords(t.rows.Count + 1); }
+                            t.rows.Add(rec);
+                        }
+                        rec = new List<string>(colHint);
+                        dirty = false;
+                        chunkDone = true;
+                        break;
+                    } else {
+                        i = hit;
+                        dirty = true;
+                        fallthroughQuote = true;
+                        break;
+                    }
+                }
+                if (chunkDone) { continue; }
+                if (!fallthroughQuote) {
+                    while (hiMask != 0UL) {
+                        int bIdx = BitOperations.TrailingZeroCount(hiMask) >> 3;
+                        int hit = i + 8 + bIdx;
+                        int delim = NativeMemory.AsRef<byte>(tPtr + (nint)hit) & 255;
+                        if (delim == sep) {
+                            if (rec.Count >= maxFields) { Csv.ThrowTooManyFields(rec.Count + 1); }
+                            int flen = hit - fieldStart;
+                            rec.Add(flen > 0 ? NativeMemory.GetString(tPtr, fieldStart, flen) : "");
+                            dirty = true;
+                            fieldStart = hit + 1;
+                            hiMask = hiMask & (hiMask - 1UL);
+                        } else if (delim == 13 || delim == 10) {
+                            if (rec.Count >= maxFields) { Csv.ThrowTooManyFields(rec.Count + 1); }
+                            int flen = hit - fieldStart;
+                            rec.Add(flen > 0 ? NativeMemory.GetString(tPtr, fieldStart, flen) : "");
+                            int next = (delim == 13 && hit + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(hit + 1)) & 255) == 10)
+                                ? (hit + 2) : (hit + 1);
+                            fieldStart = next;
+                            i = next;
+                            if (rec.Count > colHint) { colHint = rec.Count; }
+                            if (rec.Count > maxFields) { Csv.ThrowTooManyFields(rec.Count); }
+                            if (!haveHeader) {
+                                t.header = rec;
+                                haveHeader = true;
+                            } else {
+                                if (t.rows.Count >= maxRecords) { Csv.ThrowTooManyRecords(t.rows.Count + 1); }
+                                t.rows.Add(rec);
+                            }
+                            rec = new List<string>(colHint);
+                            dirty = false;
+                            chunkDone = true;
+                            break;
+                        } else {
+                            i = hit;
+                            dirty = true;
+                            fallthroughQuote = true;
+                            break;
+                        }
+                    }
+                    if (!chunkDone && !fallthroughQuote) {
+                        dirty = true;
+                        i = i + 16;
+                    }
+                    if (!fallthroughQuote) { continue; }
+                }
+            }
+
             int c = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
             if (c == 34) {  // '"'
                 if (!hasQuoted) {
@@ -169,7 +272,7 @@ public class Csv {
                 continue;
             }
             if (c == sep) {
-                Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, i, strPool);
+                Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, i, null);
                 hasQuoted = false;
                 dirty = true;
                 i = i + 1;
@@ -177,7 +280,7 @@ public class Csv {
                 continue;
             }
             if (c == 13 || c == 10) {
-                Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, i, strPool);
+                Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, i, null);
                 hasQuoted = false;
                 if (c == 13 && i + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(i + 1)) & 255) == 10) {
                     i = i + 2;
@@ -186,26 +289,29 @@ public class Csv {
                 }
                 fieldStart = i;
                 if (rec.Count > colHint) { colHint = rec.Count; }
-                Csv.FinishRecord(t, rec);
-                rec = colHint > 0 ? new List<string>(colHint) : new List<string>();
+                if (rec.Count > maxFields) { Csv.ThrowTooManyFields(rec.Count); }
+                if (!haveHeader) {
+                    t.header = rec;
+                    haveHeader = true;
+                } else {
+                    if (t.rows.Count >= maxRecords) { Csv.ThrowTooManyRecords(t.rows.Count + 1); }
+                    t.rows.Add(rec);
+                }
+                rec = new List<string>(colHint);
                 dirty = false;
                 continue;
             }
             int begin = i;
-            int tailStop = n - i < 16 ? n : i + 12;
-            while (i < tailStop) {
+            while (i < n) {
                 int d = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
                 if (d == sep || d == 13 || d == 10 || d == 34) { break; }
                 i = i + 1;
-            }
-            if (i == tailStop && n - i >= 16) {
-                i = Csv.ScanUnquotedLong(tPtr, i, n, sep);
             }
             if (hasQuoted) {
                 sb.Append(new StringView(tPtr + (nint)begin, i - begin));
                 dirty = true;
             } else if (i < n && (NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255) == sep) {
-                Csv.FlushField(rec, sb, false, text, tPtr, fieldStart, i, strPool);
+                Csv.FlushUnquotedFast(rec, tPtr, fieldStart, i, maxFields);
                 dirty = true;
                 i = i + 1;
                 fieldStart = i;
@@ -214,7 +320,7 @@ public class Csv {
             }
         }
         if (dirty) {
-            Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, n, strPool);
+            Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, n, null);
             Csv.FinishRecord(t, rec);
         }
         return t;

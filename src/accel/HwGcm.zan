@@ -5,6 +5,13 @@
 // branches, constant-time tag verification, exact zan_gcm_ctx_t (416B, v2) ABI.
 
 using System;
+using System.Numerics;
+using System.Runtime.Intrinsics;
+#if X86_64
+using System.Runtime.Intrinsics.X86;
+#elif ARM64
+using System.Runtime.Intrinsics.Arm;
+#endif
 
 namespace Zan.Accel;
 
@@ -65,6 +72,333 @@ public static class HwGcm {
     [DllImport("crt", EntryPoint = "zan_aes_gcm_fused_e0_ctr")]
     static extern void AesGcmFusedE0Ctr(nint rkb, int nr, nint j0, nint inPtr, long inLen, nint outPtr, nint ej0);
 
+    const int GATE_AES = 4;
+    const int GATE_GHASH = 5;
+
+    [DllImport("crt", EntryPoint = "zan_hw_get_gate")]
+    static extern int HwGetGate(int slot);
+
+    [DllImport("crt", EntryPoint = "zan_hw_set_gate")]
+    static extern void HwSetGate(int slot, int val);
+
+    [DllImport("crt", EntryPoint = "zan_hw_has_aesni")]
+    static extern int HwHasAesni();
+
+    [DllImport("crt", EntryPoint = "zan_hw_has_pclmul")]
+    static extern int HwHasPclmul();
+
+    [DllImport("crt", EntryPoint = "zan_hw_arm_aes")]
+    static extern int HwArmAes();
+
+    [DllImport("crt", EntryPoint = "zan_hw_arm_pmull")]
+    static extern int HwArmPmull();
+
+    [NoAlloc]
+    static bool UseHwGhash() {
+        int g = HwGetGate(GATE_GHASH);
+        if (g == 1) return true;
+        if (g == -1) return false;
+        return InitHwGhashGate();
+    }
+
+    [NoAlloc]
+    static bool InitHwGhashGate() {
+#if X86_64
+        if (HwHasPclmul() == 0) {
+            HwSetGate(GATE_GHASH, -1);
+            return false;
+        }
+#elif ARM64
+        if (HwArmPmull() == 0) {
+            HwSetGate(GATE_GHASH, -1);
+            return false;
+        }
+#else
+        HwSetGate(GATE_GHASH, -1);
+        return false;
+#endif
+        ulong hHi = 0x031425364758697aUL;
+        ulong hLo = 0x8b9cadbecfe0f102UL;
+        ulong x1Hi = 0x0724415e7b98b5d2UL;
+        ulong x1Lo = 0xef0c294663809dbaUL;
+        ulong yHi = 0UL;
+        ulong yLo = 0UL;
+        GhashStepHw(ref yHi, ref yLo, x1Hi, x1Lo, hHi, hLo);
+        GhashStepHw(ref yHi, ref yLo, 0UL, 0x80UL, hHi, hLo);
+        bool ok = yHi == 0x57e7fc2f3ae6d86aUL && yLo == 0x991976646a707ee2UL;
+        HwSetGate(GATE_GHASH, ok ? 1 : -1);
+        return ok;
+    }
+
+    [NoAlloc]
+    static bool UseHwGcm() {
+        if (!IsLe() || !UseHwGhash()) return false;
+#if X86_64
+        if (HwHasAesni() == 0) return false;
+#elif ARM64
+        if (HwArmAes() == 0) return false;
+#else
+        return false;
+#endif
+        return HwGetGate(GATE_AES) == 1 || true;
+    }
+
+    [TargetFeature("aes,pclmul")]
+    [NoAlloc]
+    static void GhashMulKaratsubaAcc(Vector128 a, Vector128 b, ref Vector128 m0Acc, ref Vector128 m3Acc, ref Vector128 mpAcc) {
+#if X86_64
+        Vector128 p0 = System.Runtime.Intrinsics.X86.Pclmulqdq.CarrylessMultiply(a, b, (byte)0x00);
+        Vector128 p3 = System.Runtime.Intrinsics.X86.Pclmulqdq.CarrylessMultiply(a, b, (byte)0x11);
+        Vector128 ax = Vector128.Xor(a, Vector128.Create(a.High, 0L));
+        Vector128 bx = Vector128.Xor(b, Vector128.Create(b.High, 0L));
+        Vector128 pp = System.Runtime.Intrinsics.X86.Pclmulqdq.CarrylessMultiply(ax, bx, (byte)0x00);
+#elif ARM64
+        ulong al = (ulong)a.Low;
+        ulong ah = (ulong)a.High;
+        ulong bl = (ulong)b.Low;
+        ulong bh = (ulong)b.High;
+        Vector128 p0 = System.Runtime.Intrinsics.Arm.Aes.PolynomialMultiplyWideningLower(al, bl);
+        Vector128 p3 = System.Runtime.Intrinsics.Arm.Aes.PolynomialMultiplyWideningLower(ah, bh);
+        Vector128 pp = System.Runtime.Intrinsics.Arm.Aes.PolynomialMultiplyWideningLower(al ^ ah, bl ^ bh);
+#else
+        Vector128 p0 = Vector128.Zero;
+        Vector128 p3 = Vector128.Zero;
+        Vector128 pp = Vector128.Zero;
+#endif
+        m0Acc = Vector128.Xor(m0Acc, p0);
+        m3Acc = Vector128.Xor(m3Acc, p3);
+        mpAcc = Vector128.Xor(mpAcc, pp);
+    }
+
+    [TargetFeature("aes,pclmul")]
+    [NoAlloc]
+    static void GhashReduceAcc(Vector128 m0, Vector128 m3, Vector128 mp, ref ulong outHi, ref ulong outLo) {
+        ulong m0Lo = (ulong)m0.Low;
+        ulong m0Hi = (ulong)m0.High;
+        ulong m3Lo = (ulong)m3.Low;
+        ulong m3Hi = (ulong)m3.High;
+        ulong midLo = (ulong)mp.Low ^ m0Lo ^ m3Lo;
+        ulong midHi = (ulong)mp.High ^ m0Hi ^ m3Hi;
+        GhashReduce4(m0Lo, m0Hi ^ midLo, m3Lo ^ midHi, m3Hi, ref outHi, ref outLo);
+    }
+
+    [TargetFeature("aes,pclmul")]
+    [NoAlloc]
+    static void GhashStepHw(ref ulong yHi, ref ulong yLo, ulong xHi, ulong xLo, ulong hHi, ulong hLo) {
+        Vector128 a = Vector128.Create((long)(yLo ^ xLo), (long)(yHi ^ xHi));
+        Vector128 b = Vector128.Create((long)hLo, (long)hHi);
+#if X86_64
+        Vector128 m0 = System.Runtime.Intrinsics.X86.Pclmulqdq.CarrylessMultiply(a, b, (byte)0x00);
+        Vector128 m3 = System.Runtime.Intrinsics.X86.Pclmulqdq.CarrylessMultiply(a, b, (byte)0x11);
+        Vector128 ax = Vector128.Xor(a, Vector128.Create(a.High, 0L));
+        Vector128 bx = Vector128.Xor(b, Vector128.Create(b.High, 0L));
+        Vector128 mp = System.Runtime.Intrinsics.X86.Pclmulqdq.CarrylessMultiply(ax, bx, (byte)0x00);
+#elif ARM64
+        ulong al = (ulong)a.Low;
+        ulong ah = (ulong)a.High;
+        Vector128 m0 = System.Runtime.Intrinsics.Arm.Aes.PolynomialMultiplyWideningLower(al, hLo);
+        Vector128 m3 = System.Runtime.Intrinsics.Arm.Aes.PolynomialMultiplyWideningLower(ah, hHi);
+        Vector128 mp = System.Runtime.Intrinsics.Arm.Aes.PolynomialMultiplyWideningLower(al ^ ah, hLo ^ hHi);
+#else
+        Vector128 m0 = Vector128.Zero;
+        Vector128 m3 = Vector128.Zero;
+        Vector128 mp = Vector128.Zero;
+#endif
+        GhashReduceAcc(m0, m3, mp, ref yHi, ref yLo);
+    }
+
+    [TargetFeature("aes,pclmul")]
+    [NoAlloc]
+    static void GhashUpdateHw(nint hPowers, nint data, long len, ref ulong yHi, ref ulong yLo) {
+        if (len <= 0L) return;
+        ulong h1Hi = Load64Be(hPowers);
+        ulong h1Lo = Load64Be(hPowers + (nint)8);
+        Vector128 hv1 = Vector128.Create((long)h1Lo, (long)h1Hi);
+
+        long off = 0L;
+        if (len >= 128L) {
+            Vector128 hv2 = Vector128.Create((long)Load64Be(hPowers + (nint)24), (long)Load64Be(hPowers + (nint)16));
+            Vector128 hv3 = Vector128.Create((long)Load64Be(hPowers + (nint)40), (long)Load64Be(hPowers + (nint)32));
+            Vector128 hv4 = Vector128.Create((long)Load64Be(hPowers + (nint)56), (long)Load64Be(hPowers + (nint)48));
+            Vector128 hv5 = Vector128.Create((long)Load64Be(hPowers + (nint)72), (long)Load64Be(hPowers + (nint)64));
+            Vector128 hv6 = Vector128.Create((long)Load64Be(hPowers + (nint)88), (long)Load64Be(hPowers + (nint)80));
+            Vector128 hv7 = Vector128.Create((long)Load64Be(hPowers + (nint)104), (long)Load64Be(hPowers + (nint)96));
+            Vector128 hv8 = Vector128.Create((long)Load64Be(hPowers + (nint)120), (long)Load64Be(hPowers + (nint)112));
+            while (off + 128L <= len) {
+                nint p = data + (nint)off;
+                Vector128 m0 = Vector128.Zero;
+                Vector128 m3 = Vector128.Zero;
+                Vector128 mp = Vector128.Zero;
+                Vector128 x0 = Vector128.Create((long)(yLo ^ Load64Be(p + (nint)8)), (long)(yHi ^ Load64Be(p)));
+                GhashMulKaratsubaAcc(x0, hv8, ref m0, ref m3, ref mp);
+                GhashMulKaratsubaAcc(Vector128.Create((long)Load64Be(p + (nint)24), (long)Load64Be(p + (nint)16)), hv7, ref m0, ref m3, ref mp);
+                GhashMulKaratsubaAcc(Vector128.Create((long)Load64Be(p + (nint)40), (long)Load64Be(p + (nint)32)), hv6, ref m0, ref m3, ref mp);
+                GhashMulKaratsubaAcc(Vector128.Create((long)Load64Be(p + (nint)56), (long)Load64Be(p + (nint)48)), hv5, ref m0, ref m3, ref mp);
+                GhashMulKaratsubaAcc(Vector128.Create((long)Load64Be(p + (nint)72), (long)Load64Be(p + (nint)64)), hv4, ref m0, ref m3, ref mp);
+                GhashMulKaratsubaAcc(Vector128.Create((long)Load64Be(p + (nint)88), (long)Load64Be(p + (nint)80)), hv3, ref m0, ref m3, ref mp);
+                GhashMulKaratsubaAcc(Vector128.Create((long)Load64Be(p + (nint)104), (long)Load64Be(p + (nint)96)), hv2, ref m0, ref m3, ref mp);
+                GhashMulKaratsubaAcc(Vector128.Create((long)Load64Be(p + (nint)120), (long)Load64Be(p + (nint)112)), hv1, ref m0, ref m3, ref mp);
+                GhashReduceAcc(m0, m3, mp, ref yHi, ref yLo);
+                off += 128L;
+            }
+        }
+        while (off + 16L <= len) {
+            nint p = data + (nint)off;
+            GhashStepHw(ref yHi, ref yLo, Load64Be(p), Load64Be(p + (nint)8), h1Hi, h1Lo);
+            off += 16L;
+        }
+        if (off < len) {
+            GcmBlock16 padBuf = new GcmBlock16();
+            nint pad = NativeMemory.AddressOf(ref padBuf);
+            ZeroBytes(pad, 16L);
+            CopyBytes(pad, data + (nint)off, len - off);
+            GhashStepHw(ref yHi, ref yLo, Load64Be(pad), Load64Be(pad + (nint)8), h1Hi, h1Lo);
+        }
+    }
+
+    [TargetFeature("aes,pclmul")]
+    [NoAlloc]
+    static void GcmFusedEncryptHw(nint rkb, int nr, nint hPowers, nint j0, nint inPtr, long inLen, nint outPtr, nint ej0,
+                                  ref ulong yHi, ref ulong yLo) {
+        ulong ivLo = NativeMemory.ReadUnaligned<ulong>(j0);
+        ulong ivW2 = (ulong)NativeMemory.ReadUnaligned<uint>(j0 + (nint)8);
+        uint ctr32 = Load32Be(j0 + (nint)12);
+
+        // Encrypt J0 for tag blinding
+        Vector128 bEj0 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32) << 32)));
+        ctr32 = ctr32 + 1U;
+#if X86_64
+        Vector128 e0 = Vector128.Xor(bEj0, Vector128.Load(rkb));
+        for (int r = 1; r < nr; r++) {
+            e0 = System.Runtime.Intrinsics.X86.Aes.Encrypt(e0, Vector128.Load(rkb + (nint)((long)r * 16L)));
+        }
+        e0 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(e0, Vector128.Load(rkb + (nint)((long)nr * 16L)));
+#elif ARM64
+        Vector128 e0 = bEj0;
+        for (int r = 0; r < nr - 1; r++) {
+            e0 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(
+                    System.Runtime.Intrinsics.Arm.Aes.Encrypt(e0, Vector128.Load(rkb + (nint)((long)r * 16L))));
+        }
+        e0 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(e0, Vector128.Load(rkb + (nint)((long)(nr - 1) * 16L))),
+                         Vector128.Load(rkb + (nint)((long)nr * 16L)));
+#else
+        Vector128 e0 = bEj0;
+#endif
+        Vector128.Store(ej0, e0);
+
+        Vector128 hv1 = Vector128.Create((long)Load64Be(hPowers + (nint)8), (long)Load64Be(hPowers));
+        Vector128 hv2 = Vector128.Create((long)Load64Be(hPowers + (nint)24), (long)Load64Be(hPowers + (nint)16));
+        Vector128 hv3 = Vector128.Create((long)Load64Be(hPowers + (nint)40), (long)Load64Be(hPowers + (nint)32));
+        Vector128 hv4 = Vector128.Create((long)Load64Be(hPowers + (nint)56), (long)Load64Be(hPowers + (nint)48));
+        Vector128 hv5 = Vector128.Create((long)Load64Be(hPowers + (nint)72), (long)Load64Be(hPowers + (nint)64));
+        Vector128 hv6 = Vector128.Create((long)Load64Be(hPowers + (nint)88), (long)Load64Be(hPowers + (nint)80));
+        Vector128 hv7 = Vector128.Create((long)Load64Be(hPowers + (nint)104), (long)Load64Be(hPowers + (nint)96));
+        Vector128 hv8 = Vector128.Create((long)Load64Be(hPowers + (nint)120), (long)Load64Be(hPowers + (nint)112));
+
+        long off = 0L;
+        while (off + 128L <= inLen) {
+            Vector128 b0 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32) << 32)));
+            Vector128 b1 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 1U) << 32)));
+            Vector128 b2 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 2U) << 32)));
+            Vector128 b3 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 3U) << 32)));
+            Vector128 b4 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 4U) << 32)));
+            Vector128 b5 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 5U) << 32)));
+            Vector128 b6 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 6U) << 32)));
+            Vector128 b7 = Vector128.Create((long)ivLo, (long)(ivW2 | ((ulong)BitOperations.ByteSwap(ctr32 + 7U) << 32)));
+            ctr32 = ctr32 + 8U;
+#if X86_64
+            Vector128 k0 = Vector128.Load(rkb);
+            b0 = Vector128.Xor(b0, k0); b1 = Vector128.Xor(b1, k0);
+            b2 = Vector128.Xor(b2, k0); b3 = Vector128.Xor(b3, k0);
+            b4 = Vector128.Xor(b4, k0); b5 = Vector128.Xor(b5, k0);
+            b6 = Vector128.Xor(b6, k0); b7 = Vector128.Xor(b7, k0);
+            for (int r = 1; r < nr; r++) {
+                Vector128 rk = Vector128.Load(rkb + (nint)((long)r * 16L));
+                b0 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b0, rk);
+                b1 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b1, rk);
+                b2 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b2, rk);
+                b3 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b3, rk);
+                b4 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b4, rk);
+                b5 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b5, rk);
+                b6 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b6, rk);
+                b7 = System.Runtime.Intrinsics.X86.Aes.Encrypt(b7, rk);
+            }
+            Vector128 kl = Vector128.Load(rkb + (nint)((long)nr * 16L));
+            b0 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b0, kl);
+            b1 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b1, kl);
+            b2 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b2, kl);
+            b3 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b3, kl);
+            b4 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b4, kl);
+            b5 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b5, kl);
+            b6 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b6, kl);
+            b7 = System.Runtime.Intrinsics.X86.Aes.EncryptLast(b7, kl);
+#elif ARM64
+            for (int r = 0; r < nr - 1; r++) {
+                Vector128 rk = Vector128.Load(rkb + (nint)((long)r * 16L));
+                b0 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b0, rk));
+                b1 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b1, rk));
+                b2 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b2, rk));
+                b3 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b3, rk));
+                b4 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b4, rk));
+                b5 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b5, rk));
+                b6 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b6, rk));
+                b7 = System.Runtime.Intrinsics.Arm.Aes.MixColumns(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b7, rk));
+            }
+            Vector128 kp = Vector128.Load(rkb + (nint)((long)(nr - 1) * 16L));
+            Vector128 kl = Vector128.Load(rkb + (nint)((long)nr * 16L));
+            b0 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b0, kp), kl);
+            b1 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b1, kp), kl);
+            b2 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b2, kp), kl);
+            b3 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b3, kp), kl);
+            b4 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b4, kp), kl);
+            b5 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b5, kp), kl);
+            b6 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b6, kp), kl);
+            b7 = Vector128.Xor(System.Runtime.Intrinsics.Arm.Aes.Encrypt(b7, kp), kl);
+#endif
+            nint pin = inPtr + (nint)off;
+            nint pout = outPtr + (nint)off;
+            Vector128 c0 = Vector128.Xor(b0, Vector128.Load(pin));
+            Vector128 c1 = Vector128.Xor(b1, Vector128.Load(pin + (nint)16));
+            Vector128 c2 = Vector128.Xor(b2, Vector128.Load(pin + (nint)32));
+            Vector128 c3 = Vector128.Xor(b3, Vector128.Load(pin + (nint)48));
+            Vector128 c4 = Vector128.Xor(b4, Vector128.Load(pin + (nint)64));
+            Vector128 c5 = Vector128.Xor(b5, Vector128.Load(pin + (nint)80));
+            Vector128 c6 = Vector128.Xor(b6, Vector128.Load(pin + (nint)96));
+            Vector128 c7 = Vector128.Xor(b7, Vector128.Load(pin + (nint)112));
+
+            Vector128.Store(pout, c0);
+            Vector128.Store(pout + (nint)16, c1);
+            Vector128.Store(pout + (nint)32, c2);
+            Vector128.Store(pout + (nint)48, c3);
+            Vector128.Store(pout + (nint)64, c4);
+            Vector128.Store(pout + (nint)80, c5);
+            Vector128.Store(pout + (nint)96, c6);
+            Vector128.Store(pout + (nint)112, c7);
+
+            Vector128 m0 = Vector128.Zero;
+            Vector128 m3 = Vector128.Zero;
+            Vector128 mp = Vector128.Zero;
+            Vector128 g0 = Vector128.Create((long)(yLo ^ BitOperations.ByteSwap((ulong)c0.High)),
+                                          (long)(yHi ^ BitOperations.ByteSwap((ulong)c0.Low)));
+            GhashMulKaratsubaAcc(g0, hv8, ref m0, ref m3, ref mp);
+            GhashMulKaratsubaAcc(Vector128.Create((long)BitOperations.ByteSwap((ulong)c1.High), (long)BitOperations.ByteSwap((ulong)c1.Low)), hv7, ref m0, ref m3, ref mp);
+            GhashMulKaratsubaAcc(Vector128.Create((long)BitOperations.ByteSwap((ulong)c2.High), (long)BitOperations.ByteSwap((ulong)c2.Low)), hv6, ref m0, ref m3, ref mp);
+            GhashMulKaratsubaAcc(Vector128.Create((long)BitOperations.ByteSwap((ulong)c3.High), (long)BitOperations.ByteSwap((ulong)c3.Low)), hv5, ref m0, ref m3, ref mp);
+            GhashMulKaratsubaAcc(Vector128.Create((long)BitOperations.ByteSwap((ulong)c4.High), (long)BitOperations.ByteSwap((ulong)c4.Low)), hv4, ref m0, ref m3, ref mp);
+            GhashMulKaratsubaAcc(Vector128.Create((long)BitOperations.ByteSwap((ulong)c5.High), (long)BitOperations.ByteSwap((ulong)c5.Low)), hv3, ref m0, ref m3, ref mp);
+            GhashMulKaratsubaAcc(Vector128.Create((long)BitOperations.ByteSwap((ulong)c6.High), (long)BitOperations.ByteSwap((ulong)c6.Low)), hv2, ref m0, ref m3, ref mp);
+            GhashMulKaratsubaAcc(Vector128.Create((long)BitOperations.ByteSwap((ulong)c7.High), (long)BitOperations.ByteSwap((ulong)c7.Low)), hv1, ref m0, ref m3, ref mp);
+            GhashReduceAcc(m0, m3, mp, ref yHi, ref yLo);
+
+            off += 128L;
+        }
+        if (off < inLen) {
+            uint addCtr = (uint)(off >> 4) + 1U;
+            AesGctrJ0From(rkb, nr, j0, addCtr, inPtr + (nint)off, inLen - off, outPtr + (nint)off);
+            GhashUpdateHw(hPowers, outPtr + (nint)off, inLen - off, ref yHi, ref yLo);
+        }
+    }
+
     [DllImport("crt", EntryPoint = "zan_aes_gctr_j0_from")]
     static extern void AesGctrJ0From(nint rkb, int nr, nint j0, uint addCtr, nint inPtr, long inLen, nint outPtr);
 
@@ -78,14 +412,21 @@ public static class HwGcm {
 
     [NoAlloc]
     static uint BSwap32(uint v) {
+#if !WASM32
+        return BitOperations.ByteSwap(v);
+#else
         return ((v & 0xFFU) << 24)
              | ((v & 0xFF00U) << 8)
              | ((v >> 8) & 0xFF00U)
              | (v >> 24);
+#endif
     }
 
     [NoAlloc]
     static ulong BSwap64(ulong v) {
+#if !WASM32
+        return BitOperations.ByteSwap(v);
+#else
         return ((v & 0x00000000000000FFUL) << 56)
              | ((v & 0x000000000000FF00UL) << 40)
              | ((v & 0x0000000000FF0000UL) << 24)
@@ -94,6 +435,7 @@ public static class HwGcm {
              | ((v & 0x0000FF0000000000UL) >> 24)
              | ((v & 0x00FF000000000000UL) >> 40)
              | ((v & 0xFF00000000000000UL) >> 56);
+#endif
     }
 
     [NoAlloc]
@@ -231,6 +573,10 @@ public static class HwGcm {
 
     [NoAlloc]
     static void GhashStep(ref ulong yHi, ref ulong yLo, ulong xHi, ulong xLo, ulong hHi, ulong hLo) {
+        if (UseHwGhash()) {
+            GhashStepHw(ref yHi, ref yLo, xHi, xLo, hHi, hLo);
+            return;
+        }
         ulong w0 = 0UL; ulong w1 = 0UL; ulong w2 = 0UL; ulong w3 = 0UL;
         BMul128Xor(yHi ^ xHi, yLo ^ xLo, hHi, hLo, ref w0, ref w1, ref w2, ref w3);
         GhashReduce4(w0, w1, w2, w3, ref yHi, ref yLo);
@@ -254,6 +600,10 @@ public static class HwGcm {
     [NoAlloc]
     static void GhashUpdateWithPowers(nint hPowers, nint data, long len, ref ulong yHi, ref ulong yLo) {
         if (len <= 0L) {
+            return;
+        }
+        if (UseHwGhash()) {
+            GhashUpdateHw(hPowers, data, len, ref yHi, ref yLo);
             return;
         }
         ulong h1Hi = Load64Be(hPowers);
@@ -397,6 +747,41 @@ public static class HwGcm {
         ulong yHi = Load64Be(y16);
         ulong yLo = Load64Be(y16 + (nint)8);
 
+        if (UseHwGhash()) {
+            if (len < 128L) {
+                long offHw = 0L;
+                while (offHw + 16L <= len) {
+                    nint pHw = data + (nint)offHw;
+                    GhashStepHw(ref yHi, ref yLo, Load64Be(pHw), Load64Be(pHw + (nint)8), h1Hi, h1Lo);
+                    offHw += 16L;
+                }
+                if (offHw < len) {
+                    GcmBlock16 padHwBuf = new GcmBlock16();
+                    nint padHw = NativeMemory.AddressOf(ref padHwBuf);
+                    ZeroBytes(padHw, 16L);
+                    CopyBytes(padHw, data + (nint)offHw, len - offHw);
+                    GhashStepHw(ref yHi, ref yLo, Load64Be(padHw), Load64Be(padHw + (nint)8), h1Hi, h1Lo);
+                }
+            } else {
+                GcmCtx416 hpCtx = new GcmCtx416();
+                nint hpPtr = NativeMemory.AddressOf(ref hpCtx);
+                Store64Be(hpPtr, h1Hi);
+                Store64Be(hpPtr + (nint)8, h1Lo);
+                ulong cHi = h1Hi;
+                ulong cLo = h1Lo;
+                for (int pIdx = 1; pIdx < 8; pIdx++) {
+                    GhashStepHw(ref cHi, ref cLo, 0UL, 0UL, h1Hi, h1Lo);
+                    nint dst = hpPtr + (nint)((long)pIdx * 16L);
+                    Store64Be(dst, cHi);
+                    Store64Be(dst + (nint)8, cLo);
+                }
+                GhashUpdateHw(hpPtr, data, len, ref yHi, ref yLo);
+            }
+            Store64Be(y16, yHi);
+            Store64Be(y16 + (nint)8, yLo);
+            return 0L;
+        }
+
         long off = 0L;
         if (len >= 64L) {
             ulong h2Hi = 0UL; ulong h2Lo = 0UL;
@@ -532,11 +917,6 @@ public static class HwGcm {
         nint j0 = NativeMemory.AddressOf(ref j0Buf);
         nint ej0 = NativeMemory.AddressOf(ref ej0Buf);
         ComputeJ0(hPowers, iv, ivLen, j0);
-        if (inLen > 0L) {
-            AesGcmFusedE0Ctr(rkb, nr, j0, inPtr, inLen, outPtr, ej0);
-        } else {
-            AesEcbBlockRk(rkb, nr, j0, ej0);
-        }
 
         ulong yHi = 0UL;
         ulong yLo = 0UL;
@@ -544,8 +924,15 @@ public static class HwGcm {
             GhashUpdateWithPowers(hPowers, aad, aadLen, ref yHi, ref yLo);
         }
 
-        if (inLen > 0L) {
-            GhashUpdateWithPowers(hPowers, outPtr, inLen, ref yHi, ref yLo);
+        if (inLen >= 128L && UseHwGcm()) {
+            GcmFusedEncryptHw(rkb, nr, hPowers, j0, inPtr, inLen, outPtr, ej0, ref yHi, ref yLo);
+        } else {
+            if (inLen > 0L) {
+                AesGcmFusedE0Ctr(rkb, nr, j0, inPtr, inLen, outPtr, ej0);
+                GhashUpdateWithPowers(hPowers, outPtr, inLen, ref yHi, ref yLo);
+            } else {
+                AesEcbBlockRk(rkb, nr, j0, ej0);
+            }
         }
 
         ulong aadBits = (ulong)aadLen * 8UL;
