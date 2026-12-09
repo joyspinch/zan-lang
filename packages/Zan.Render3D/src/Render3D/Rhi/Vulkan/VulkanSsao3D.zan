@@ -65,6 +65,7 @@ public sealed class VulkanSsao3D {
     private ulong aoTmpImg;  private ulong aoTmpMem;  private ulong aoTmpView;
     private ulong outImg;    private ulong outMem;    private ulong outView;
     private long readbackBuf;
+    private nint frameScratch; // 384B: pcSsao@0(48), pcBlurH@48(48), pcBlurV@96(48), pcApply@144(48), bar@192(72), dsArr@264(8), copyRegion@272(56)
 
     // Descriptors & pipelines
     private ulong dsl2;
@@ -108,12 +109,20 @@ public sealed class VulkanSsao3D {
         if (!this.CreateSamplersAndImages()) { this.Dispose(); return false; }
         if (!this.CreateDescriptorsAndPipelines()) { this.Dispose(); return false; }
 
-        long rbBytes = (long)this.width * (long)this.height * 4L;
-        this.readbackBuf = this.vk.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
-        if (this.readbackBuf == 0L) { this.Dispose(); return false; }
+        this.frameScratch = NativeMemory.Alloc(384L);
+        if (this.frameScratch == (nint)0) { this.Dispose(); return false; }
 
         this.ready = true;
         return true;
+    }
+
+    private ulong EnsureReadbackVkBuffer() {
+        if (this.readbackBuf == 0L) {
+            long rbBytes = (long)this.width * (long)this.height * 4L;
+            this.readbackBuf = this.vk.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return 0UL; }
+        }
+        return this.vk.GetVkBufferHandle(this.readbackBuf);
     }
 
     public bool ExecuteOnRasterPipeline(VulkanRasterPipeline3D pipeline, VulkanSsaoConfig3D cfg,
@@ -133,7 +142,7 @@ public sealed class VulkanSsao3D {
         if (!this.ready || srcColorImage == 0UL || srcColorView == 0UL || srcDepthView == 0UL || cfg == null) { return false; }
         this.BindInputsIfNeeded(srcColorView, srcDepthView);
 
-        nint pcSsao = NativeMemory.Alloc(48);
+        nint pcSsao = this.frameScratch;
         NativeMemory.At<float>(pcSsao, 0L) = (float)this.halfW;
         NativeMemory.At<float>(pcSsao, 1L) = (float)this.halfH;
         NativeMemory.At<float>(pcSsao, 2L) = 1.0f / (float)this.halfW;
@@ -147,7 +156,7 @@ public sealed class VulkanSsao3D {
         NativeMemory.At<float>(pcSsao, 10L) = 0.0f;
         NativeMemory.At<float>(pcSsao, 11L) = 0.0f;
 
-        nint pcBlurH = NativeMemory.Alloc(48);
+        nint pcBlurH = this.frameScratch + (nint)48;
         NativeMemory.At<float>(pcBlurH, 0L) = (float)this.halfW;
         NativeMemory.At<float>(pcBlurH, 1L) = (float)this.halfH;
         NativeMemory.At<float>(pcBlurH, 2L) = 1.0f / (float)this.halfW;
@@ -161,7 +170,7 @@ public sealed class VulkanSsao3D {
         NativeMemory.At<float>(pcBlurH, 10L) = 0.0f;
         NativeMemory.At<float>(pcBlurH, 11L) = 0.0f;
 
-        nint pcBlurV = NativeMemory.Alloc(48);
+        nint pcBlurV = this.frameScratch + (nint)96;
         NativeMemory.At<float>(pcBlurV, 0L) = (float)this.halfW;
         NativeMemory.At<float>(pcBlurV, 1L) = (float)this.halfH;
         NativeMemory.At<float>(pcBlurV, 2L) = 1.0f / (float)this.halfW;
@@ -175,29 +184,34 @@ public sealed class VulkanSsao3D {
         NativeMemory.At<float>(pcBlurV, 10L) = 0.0f;
         NativeMemory.At<float>(pcBlurV, 11L) = 0.0f;
 
-        nint pcApply = NativeMemory.Alloc(48);
-        NativeMemory.Fill(pcApply, 0, 48);
+        nint pcApply = this.frameScratch + (nint)144;
+        NativeMemory.Fill(pcApply, 0, 48L);
         NativeMemory.At<float>(pcApply, 0L) = (float)this.width;
         NativeMemory.At<float>(pcApply, 1L) = (float)this.height;
         NativeMemory.At<float>(pcApply, 2L) = 1.0f / (float)this.width;
         NativeMemory.At<float>(pcApply, 3L) = 1.0f / (float)this.height;
         NativeMemory.At<float>(pcApply, 4L) = cfg.Strength;
 
-        nint bar = NativeMemory.Alloc(72);
-        nint dsArr = NativeMemory.Alloc(8);
-        nint copyRegion = NativeMemory.Alloc(56);
-        NativeMemory.Fill(copyRegion, 0, 56);
-        NativeMemory.Write<uint>(copyRegion + (nint)16, 1u);
-        NativeMemory.Write<uint>(copyRegion + (nint)28, 1u);
-        NativeMemory.Write<uint>(copyRegion + (nint)44, (uint)this.width);
-        NativeMemory.Write<uint>(copyRegion + (nint)48, (uint)this.height);
-        NativeMemory.Write<uint>(copyRegion + (nint)52, 1u);
+        nint bar = this.frameScratch + (nint)192;
+        nint dsArr = this.frameScratch + (nint)264;
+        nint copyRegion = this.frameScratch + (nint)272;
+
+        bool doReadback = copyToReadback && !pipelined;
+        ulong rbVk = doReadback ? this.EnsureReadbackVkBuffer() : 0UL;
+        if (doReadback) {
+            if (rbVk == 0UL) { return false; }
+            NativeMemory.Fill(copyRegion, 0, 56L);
+            NativeMemory.Write<uint>(copyRegion + (nint)16, 1u);
+            NativeMemory.Write<uint>(copyRegion + (nint)28, 1u);
+            NativeMemory.Write<uint>(copyRegion + (nint)44, (uint)this.width);
+            NativeMemory.Write<uint>(copyRegion + (nint)48, (uint)this.height);
+            NativeMemory.Write<uint>(copyRegion + (nint)52, 1u);
+        }
 
         uint gHalfX = (uint)((this.halfW + 7) / 8);
         uint gHalfY = (uint)((this.halfH + 7) / 8);
         uint gFullX = (uint)((this.width + 7) / 8);
         uint gFullY = (uint)((this.height + 7) / 8);
-        ulong rbVk = this.vk.GetVkBufferHandle(this.readbackBuf);
 
         Action<nint> record = (nint cmd) => {
             this.EmitImgBarrier(cmd, bar, srcColorImage, 6u, 5u, 0x0800u, 0x0020u, 0x1000u, 0x0800u);
@@ -252,10 +266,6 @@ public sealed class VulkanSsao3D {
             ok = this.vk.SubmitCommandInternal(() => { record(this.vk.RawCommandBuffer); });
         }
 
-        NativeMemory.Free(copyRegion);
-        NativeMemory.Free(dsArr);
-        NativeMemory.Free(bar);
-        NativeMemory.Free(pcApply); NativeMemory.Free(pcBlurV); NativeMemory.Free(pcBlurH); NativeMemory.Free(pcSsao);
         return ok;
     }
 
@@ -598,6 +608,7 @@ public sealed class VulkanSsao3D {
             this.lastColorView = 0UL;
             this.lastDepthView = 0UL;
         }
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         this.ready = false;
     }
 }

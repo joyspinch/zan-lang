@@ -71,6 +71,7 @@ public sealed class VulkanSsrTaa3D {
     private ulong lastOutImg;
     private ulong lastOutView;
     private long readbackBuf;
+    private nint frameScratch; // 320B: bar@0(72), dsArr@72(8), copyRegion@80(56), uboTmp@144(112)
 
     // Ring UBOs & Descriptors
     private long[] ssrUboBufs;
@@ -161,14 +162,22 @@ public sealed class VulkanSsrTaa3D {
         if (!this.CreateSamplersAndImages()) { this.Dispose(); return false; }
         if (!this.CreateDescriptorsAndPipelines()) { this.Dispose(); return false; }
 
-        long rbBytes = (long)this.width * (long)this.height * 4L;
-        this.readbackBuf = this.vk.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
-        if (this.readbackBuf == 0L) { this.Dispose(); return false; }
+        this.frameScratch = NativeMemory.Alloc(320L);
+        if (this.frameScratch == (nint)0) { this.Dispose(); return false; }
 
         this.lastOutImg = this.histAImg;
         this.lastOutView = this.histAView;
         this.ready = true;
         return true;
+    }
+
+    private ulong EnsureReadbackVkBuffer() {
+        if (this.readbackBuf == 0L) {
+            long rbBytes = (long)this.width * (long)this.height * 4L;
+            this.readbackBuf = this.vk.CreateBuffer(rbBytes, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return 0UL; }
+        }
+        return this.vk.GetVkBufferHandle(this.readbackBuf);
     }
 
     // 零拷贝直接对 VulkanDeferredPipeline3D 输出执行 SSR + TAA。
@@ -215,20 +224,25 @@ public sealed class VulkanSsrTaa3D {
         ulong finalView = cfg.EnableTaa ? currHistView : this.ssrView;
         ulong ssrDs = this.ssrDescSets[slot];
         ulong taaDs = writeToA ? this.taaDescSetsA[slot] : this.taaDescSetsB[slot];
-        ulong rbVk = this.vk.GetVkBufferHandle(this.readbackBuf);
+        bool doReadback = copyToReadback && !pipelined;
+        ulong rbVk = doReadback ? this.EnsureReadbackVkBuffer() : 0UL;
+        if (doReadback && rbVk == 0UL) { return false; }
         uint gx = (uint)((this.width + 7) / 8);
         uint gy = (uint)((this.height + 7) / 8);
         bool doSsr = cfg.EnableSsr;
         bool doTaa = cfg.EnableTaa;
 
-        nint bar = NativeMemory.Alloc(72);
-        nint dsArr = NativeMemory.Alloc(8);
-        nint copyRegion = NativeMemory.Alloc(56); NativeMemory.Fill(copyRegion, 0, 56);
-        NativeMemory.Write<uint>(copyRegion + (nint)16, 1u);
-        NativeMemory.Write<uint>(copyRegion + (nint)28, 1u);
-        NativeMemory.Write<uint>(copyRegion + (nint)44, (uint)this.width);
-        NativeMemory.Write<uint>(copyRegion + (nint)48, (uint)this.height);
-        NativeMemory.Write<uint>(copyRegion + (nint)52, 1u);
+        nint bar = this.frameScratch;
+        nint dsArr = this.frameScratch + (nint)72;
+        nint copyRegion = this.frameScratch + (nint)80;
+        if (doReadback) {
+            NativeMemory.Fill(copyRegion, 0, 56L);
+            NativeMemory.Write<uint>(copyRegion + (nint)16, 1u);
+            NativeMemory.Write<uint>(copyRegion + (nint)28, 1u);
+            NativeMemory.Write<uint>(copyRegion + (nint)44, (uint)this.width);
+            NativeMemory.Write<uint>(copyRegion + (nint)48, (uint)this.height);
+            NativeMemory.Write<uint>(copyRegion + (nint)52, 1u);
+        }
 
         Action<nint> record = (nint cmd) => {
             // 输入图像从 TRANSFER_SRC_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
@@ -278,7 +292,6 @@ public sealed class VulkanSsrTaa3D {
             ok = this.vk.SubmitCommandInternal(() => { record(this.vk.RawCommandBuffer); });
         }
 
-        NativeMemory.Free(copyRegion); NativeMemory.Free(dsArr); NativeMemory.Free(bar);
         if (ok) {
             this.lastOutImg = finalImg;
             this.lastOutView = finalView;
@@ -308,7 +321,7 @@ public sealed class VulkanSsrTaa3D {
     }
 
     private bool UploadSsrUbo(int slot, float[] vp, float camX, float camY, float camZ, VulkanSsrTaaConfig3D cfg) {
-        nint p = NativeMemory.Alloc(112);
+        nint p = this.frameScratch + (nint)144;
         for (int k = 0; k < 16; k = k + 1) { NativeMemory.At<float>(p, (long)k) = vp[k]; }
         NativeMemory.At<float>(p, 16L) = (float)this.width;
         NativeMemory.At<float>(p, 17L) = (float)this.height;
@@ -323,13 +336,11 @@ public sealed class VulkanSsrTaa3D {
         NativeMemory.At<float>(p, 25L) = cfg.SsrThickness;
         NativeMemory.At<float>(p, 26L) = cfg.SsrStrength;
         NativeMemory.At<float>(p, 27L) = cfg.SsrMaxRoughness;
-        bool ok = this.vk.UploadBuffer(this.ssrUboBufs[slot], p, 112L, 0L);
-        NativeMemory.Free(p);
-        return ok;
+        return this.vk.UploadBuffer(this.ssrUboBufs[slot], p, 112L, 0L);
     }
 
     private bool UploadTaaUbo(int slot, float[] prevVp, VulkanSsrTaaConfig3D cfg, bool resetHistory) {
-        nint p = NativeMemory.Alloc(96);
+        nint p = this.frameScratch + (nint)144;
         for (int k = 0; k < 16; k = k + 1) { NativeMemory.At<float>(p, (long)k) = prevVp[k]; }
         NativeMemory.At<float>(p, 16L) = (float)this.width;
         NativeMemory.At<float>(p, 17L) = (float)this.height;
@@ -339,9 +350,7 @@ public sealed class VulkanSsrTaa3D {
         NativeMemory.At<float>(p, 21L) = cfg.TaaClampExpand;
         NativeMemory.At<float>(p, 22L) = resetHistory ? 1.0f : 0.0f;
         NativeMemory.At<float>(p, 23L) = 0.0f;
-        bool ok = this.vk.UploadBuffer(this.taaUboBufs[slot], p, 96L, 0L);
-        NativeMemory.Free(p);
-        return ok;
+        return this.vk.UploadBuffer(this.taaUboBufs[slot], p, 96L, 0L);
     }
 
     private void BindSsrInputsIfNeeded(ulong srcView, ulong g0, ulong g1, ulong g2) {
@@ -702,6 +711,7 @@ public sealed class VulkanSsrTaa3D {
             this.DestroyImgTriple(dev, ref this.histAImg, ref this.histAMem, ref this.histAView);
             this.DestroyImgTriple(dev, ref this.ssrImg, ref this.ssrMem, ref this.ssrView);
         }
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         this.lastSsrSrcView = 0UL; this.lastG0View = 0UL; this.lastG1View = 0UL; this.lastG2View = 0UL; this.lastTaaCurrView = 0UL;
         this.lastOutImg = 0UL; this.lastOutView = 0UL;
         this.historyValid = false;

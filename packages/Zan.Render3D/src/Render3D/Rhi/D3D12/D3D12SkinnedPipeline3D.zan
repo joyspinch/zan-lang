@@ -84,6 +84,7 @@ public sealed class D3D12SkinnedPipeline3D {
     private long bonesBuf;
     private long readbackBuf;
     private nint cpuBonePalette;
+    private nint frameScratch; // 576B: cb@0(256), bar@256(32), heapArr@288(8), rtvArr@296(8), dsvPtr@304(8), vbv@312(16), ibv@328(16), clearCol@344(16), vp@360(24), sc@384(16), dstLoc@400(48), srcLoc@448(48)
 
     public D3D12SkinnedPipeline3D(D3D12Device3D device) {
         this.d3d = device;
@@ -132,9 +133,9 @@ public sealed class D3D12SkinnedPipeline3D {
 
         this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
         this.bonesBuf = this.d3d.CreateBuffer((long)MaxBones * (long)BoneMatrixStrideBytes, GpuBufferUsage3D.Upload);
-        this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
         this.cpuBonePalette = NativeMemory.Alloc((long)MaxBones * (long)BoneMatrixStrideBytes);
-        if (this.cbBuf == 0L || this.bonesBuf == 0L || this.readbackBuf == 0L || this.cpuBonePalette == (nint)0) {
+        this.frameScratch = NativeMemory.Alloc(576L);
+        if (this.cbBuf == 0L || this.bonesBuf == 0L || this.cpuBonePalette == (nint)0 || this.frameScratch == (nint)0) {
             this.Dispose(); return false;
         }
 
@@ -261,6 +262,14 @@ public sealed class D3D12SkinnedPipeline3D {
         return true;
     }
 
+    private nint EnsureReadbackResource() {
+        if (this.readbackBuf == 0L) {
+            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return (nint)0; }
+        }
+        return this.d3d.GetResourcePtr(this.readbackBuf);
+    }
+
     public bool RenderSkinned(long vertexBuf, int vertexCount, long indexBuf, int indexCount,
                               D3D12SkinnedMaterial3D mat, float clearR, float clearG, float clearB,
                               bool copyToReadback) {
@@ -269,10 +278,12 @@ public sealed class D3D12SkinnedPipeline3D {
         nint ibRes = this.d3d.GetResourcePtr(indexBuf);
         nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
         nint bnRes = this.d3d.GetResourcePtr(this.bonesBuf);
-        nint rbRes = this.d3d.GetResourcePtr(this.readbackBuf);
-        if (vbRes == (nint)0 || ibRes == (nint)0 || cbRes == (nint)0 || bnRes == (nint)0 || rbRes == (nint)0) { return false; }
+        if (vbRes == (nint)0 || ibRes == (nint)0 || cbRes == (nint)0 || bnRes == (nint)0) { return false; }
+        nint rbRes = copyToReadback ? this.EnsureReadbackResource() : (nint)0;
+        if (copyToReadback && rbRes == (nint)0) { return false; }
 
-        nint cbData = NativeMemory.Alloc(256); NativeMemory.Fill(cbData, 0, 256);
+        nint cbData = this.frameScratch;
+        NativeMemory.Fill(cbData, 0, 256L);
         for (int k = 0; k < 16; k = k + 1) {
             NativeMemory.At<float>(cbData, (long)k) = mat.ViewProjColMajor[k];
             NativeMemory.At<float>(cbData, 16L + (long)k) = mat.ModelColMajor[k];
@@ -289,50 +300,51 @@ public sealed class D3D12SkinnedPipeline3D {
         NativeMemory.At<float>(cbData, 47L) = mat.UseNormalTexture ? 1.0f : 0.0f;
         NativeMemory.At<float>(cbData, 48L) = mat.Exposure;
         NativeMemory.At<float>(cbData, 49L) = mat.FlipYForVulkanViewProj ? 1.0f : 0.0f;
-        bool upOk = this.d3d.UploadBuffer(this.cbBuf, cbData, 256L, 0L);
-        NativeMemory.Free(cbData);
-        if (!upOk) { return false; }
+        if (!this.d3d.UploadBuffer(this.cbBuf, cbData, 256L, 0L)) { return false; }
 
         ulong vbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(vbRes, 11), vbRes);
         ulong ibGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(ibRes, 11), ibRes);
         ulong cbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(cbRes, 11), cbRes);
         ulong bnGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(bnRes, 11), bnRes);
 
-        nint vbv = NativeMemory.Alloc(16);
+        nint bar      = this.frameScratch + (nint)256;
+        nint heapArr  = this.frameScratch + (nint)288; NativeMemory.Write<nint>(heapArr, this.srvHeap);
+        nint rtvArr   = this.frameScratch + (nint)296; NativeMemory.Write<ulong>(rtvArr, this.rtvCpuHandle);
+        nint dsvPtr   = this.frameScratch + (nint)304; NativeMemory.Write<ulong>(dsvPtr, this.dsvCpuHandle);
+        nint vbv      = this.frameScratch + (nint)312;
         NativeMemory.Write<ulong>(vbv + (nint)0, vbGpu);
         NativeMemory.Write<uint>(vbv + (nint)8, (uint)(vertexCount * VertexStrideBytes));
         NativeMemory.Write<uint>(vbv + (nint)12, (uint)VertexStrideBytes);
-        nint ibv = NativeMemory.Alloc(16);
+        nint ibv      = this.frameScratch + (nint)328;
         NativeMemory.Write<ulong>(ibv + (nint)0, ibGpu);
         NativeMemory.Write<uint>(ibv + (nint)8, (uint)(indexCount * 4));
         NativeMemory.Write<uint>(ibv + (nint)12, 42u);
 
-        nint clearCol = NativeMemory.Alloc(16);
+        nint clearCol = this.frameScratch + (nint)344;
         NativeMemory.At<float>(clearCol, 0L) = clearR; NativeMemory.At<float>(clearCol, 1L) = clearG;
         NativeMemory.At<float>(clearCol, 2L) = clearB; NativeMemory.At<float>(clearCol, 3L) = 1.0f;
-        nint vp = NativeMemory.Alloc(24);
+        nint vp       = this.frameScratch + (nint)360;
         NativeMemory.At<float>(vp, 0L) = 0.0f; NativeMemory.At<float>(vp, 1L) = 0.0f;
         NativeMemory.At<float>(vp, 2L) = (float)this.width; NativeMemory.At<float>(vp, 3L) = (float)this.height;
         NativeMemory.At<float>(vp, 4L) = 0.0f; NativeMemory.At<float>(vp, 5L) = 1.0f;
-        nint sc = NativeMemory.Alloc(16);
+        nint sc       = this.frameScratch + (nint)384;
         NativeMemory.Write<int>(sc + (nint)0, 0); NativeMemory.Write<int>(sc + (nint)4, 0);
         NativeMemory.Write<int>(sc + (nint)8, this.width); NativeMemory.Write<int>(sc + (nint)12, this.height);
 
-        nint rtvArr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(rtvArr, this.rtvCpuHandle);
-        nint dsvPtr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(dsvPtr, this.dsvCpuHandle);
-        nint heapArr = NativeMemory.Alloc(8); NativeMemory.Write<nint>(heapArr, this.srvHeap);
-
-        nint dstLoc = NativeMemory.Alloc(48); NativeMemory.Fill(dstLoc, 0, 48);
-        NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
-        NativeMemory.Write<uint>(dstLoc + (nint)8, 1u);
-        NativeMemory.Write<uint>(dstLoc + (nint)24, DxgiFormatR8G8B8A8Unorm);
-        NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)this.width);
-        NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)this.height);
-        NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
-        NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)this.readbackRowPitch);
-        nint srcLoc = NativeMemory.Alloc(48); NativeMemory.Fill(srcLoc, 0, 48);
-        NativeMemory.Write<nint>(srcLoc + (nint)0, this.colorTex);
-        nint bar = NativeMemory.Alloc(32);
+        nint dstLoc   = this.frameScratch + (nint)400;
+        nint srcLoc   = this.frameScratch + (nint)448;
+        if (copyToReadback) {
+            NativeMemory.Fill(dstLoc, 0, 48L);
+            NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
+            NativeMemory.Write<uint>(dstLoc + (nint)8, 1u);
+            NativeMemory.Write<uint>(dstLoc + (nint)24, DxgiFormatR8G8B8A8Unorm);
+            NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)this.width);
+            NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)this.height);
+            NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
+            NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)this.readbackRowPitch);
+            NativeMemory.Fill(srcLoc, 0, 48L);
+            NativeMemory.Write<nint>(srcLoc + (nint)0, this.colorTex);
+        }
 
         uint uIdx = (uint)indexCount;
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
@@ -359,10 +371,6 @@ public sealed class D3D12SkinnedPipeline3D {
             }
         });
 
-        NativeMemory.Free(bar); NativeMemory.Free(srcLoc); NativeMemory.Free(dstLoc);
-        NativeMemory.Free(heapArr); NativeMemory.Free(dsvPtr); NativeMemory.Free(rtvArr);
-        NativeMemory.Free(sc); NativeMemory.Free(vp); NativeMemory.Free(clearCol);
-        NativeMemory.Free(ibv); NativeMemory.Free(vbv);
         return ok;
     }
 
@@ -387,12 +395,7 @@ public sealed class D3D12SkinnedPipeline3D {
     }
 
     private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
-        NativeMemory.Fill(bar, 0, 32);
-        NativeMemory.Write<uint>(bar + (nint)0, 0u);
-        NativeMemory.Write<nint>(bar + (nint)8, res);
-        NativeMemory.Write<uint>(bar + (nint)16, 0xFFFFFFFFu);
-        NativeMemory.Write<uint>(bar + (nint)20, before);
-        NativeMemory.Write<uint>(bar + (nint)24, after);
+        D3D12Helper.WriteTransition(bar, res, before, after);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
     }
 
@@ -692,6 +695,7 @@ public sealed class D3D12SkinnedPipeline3D {
             if (this.bonesBuf != 0L) { this.d3d.DestroyBuffer(this.bonesBuf); this.bonesBuf = 0L; }
             if (this.cbBuf != 0L) { this.d3d.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
         }
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         if (this.cpuBonePalette != (nint)0) { NativeMemory.Free(this.cpuBonePalette); this.cpuBonePalette = (nint)0; }
         D3D12Com.Release(ref this.normalTex);
         D3D12Com.Release(ref this.albedoTex);

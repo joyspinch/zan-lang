@@ -65,6 +65,7 @@ public sealed class D3D12PostProcess3D {
     private nint lastBoundSrc;
     private long cbBuf;
     private long readbackBuf;
+    private nint frameScratch; // 512B: cb@0(256), bar@256(32), heapArr@288(8), dstLoc@304(48), srcLoc@352(48), srvDesc@400(40)
 
     public D3D12PostProcess3D(D3D12Device3D device) {
         this.d3d = device;
@@ -90,11 +91,19 @@ public sealed class D3D12PostProcess3D {
         if (!this.CreateTexturesAndDescriptors()) { this.Dispose(); return false; }
 
         this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
-        this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
-        if (this.cbBuf == 0L || this.readbackBuf == 0L) { this.Dispose(); return false; }
+        this.frameScratch = NativeMemory.Alloc(512L);
+        if (this.cbBuf == 0L || this.frameScratch == (nint)0) { this.Dispose(); return false; }
 
         this.ready = true;
         return true;
+    }
+
+    private nint EnsureReadbackResource() {
+        if (this.readbackBuf == 0L) {
+            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return (nint)0; }
+        }
+        return this.d3d.GetResourcePtr(this.readbackBuf);
     }
 
     // 便捷对 D3D12RasterPipeline3D 颜色输出直接执行零拷贝后处理。
@@ -161,7 +170,8 @@ public sealed class D3D12PostProcess3D {
             this.lastBoundSrc = srcColorRes;
         }
 
-        nint cb = NativeMemory.Alloc(256); NativeMemory.Fill(cb, 0, 256);
+        nint cb = this.frameScratch;
+        NativeMemory.Fill(cb, 0, 256L);
         NativeMemory.At<float>(cb, 0L) = (float)this.width;
         NativeMemory.At<float>(cb, 1L) = (float)this.height;
         NativeMemory.At<float>(cb, 2L) = (float)this.halfW;
@@ -174,26 +184,30 @@ public sealed class D3D12PostProcess3D {
         NativeMemory.At<float>(cb, 9L) = cfg.EnableBloom ? 1.0f : 0.0f;
         NativeMemory.At<float>(cb, 10L) = cfg.EnableFxaa ? 1.0f : 0.0f;
         NativeMemory.At<float>(cb, 11L) = cfg.EnableAces ? 1.0f : 0.0f;
-        bool upCb = this.d3d.UploadBuffer(this.cbBuf, cb, 256L, 0L);
-        NativeMemory.Free(cb);
-        if (!upCb) { return false; }
+        if (!this.d3d.UploadBuffer(this.cbBuf, cb, 256L, 0L)) { return false; }
 
         nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
-        nint rbRes = this.d3d.GetResourcePtr(this.readbackBuf);
+        if (cbRes == (nint)0) { return false; }
+        nint rbRes = copyToReadback ? this.EnsureReadbackResource() : (nint)0;
+        if (copyToReadback && rbRes == (nint)0) { return false; }
         ulong cbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(cbRes, 11), cbRes);
 
-        nint heapArr = NativeMemory.Alloc(8); NativeMemory.Write<nint>(heapArr, this.srvUavHeap);
-        nint dstLoc = NativeMemory.Alloc(48); NativeMemory.Fill(dstLoc, 0, 48);
-        NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
-        NativeMemory.Write<uint>(dstLoc + (nint)8, 1u);
-        NativeMemory.Write<uint>(dstLoc + (nint)24, DxgiFormatR8G8B8A8Unorm);
-        NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)this.width);
-        NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)this.height);
-        NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
-        NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)this.readbackRowPitch);
-        nint srcLoc = NativeMemory.Alloc(48); NativeMemory.Fill(srcLoc, 0, 48);
-        NativeMemory.Write<nint>(srcLoc + (nint)0, this.outTex);
-        nint bar = NativeMemory.Alloc(32);
+        nint bar     = this.frameScratch + (nint)256;
+        nint heapArr = this.frameScratch + (nint)288; NativeMemory.Write<nint>(heapArr, this.srvUavHeap);
+        nint dstLoc  = this.frameScratch + (nint)304;
+        nint srcLoc  = this.frameScratch + (nint)352;
+        if (copyToReadback) {
+            NativeMemory.Fill(dstLoc, 0, 48L);
+            NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
+            NativeMemory.Write<uint>(dstLoc + (nint)8, 1u);
+            NativeMemory.Write<uint>(dstLoc + (nint)24, DxgiFormatR8G8B8A8Unorm);
+            NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)this.width);
+            NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)this.height);
+            NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
+            NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)this.readbackRowPitch);
+            NativeMemory.Fill(srcLoc, 0, 48L);
+            NativeMemory.Write<nint>(srcLoc + (nint)0, this.outTex);
+        }
 
         uint gxHalf = (uint)((this.halfW + 15) / 16);
         uint gyHalf = (uint)((this.halfH + 15) / 16);
@@ -206,6 +220,7 @@ public sealed class D3D12PostProcess3D {
         ulong gPongSrv = this.heapGpuBase + 3UL * (ulong)this.heapInc;
         ulong gPongUav = this.heapGpuBase + 4UL * (ulong)this.heapInc;
         ulong gOutUav  = this.heapGpuBase + 5UL * (ulong)this.heapInc;
+        bool doBloom = cfg.EnableBloom;
 
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
             if (srcCurrentState != StateNonPixelShaderResource) {
@@ -215,39 +230,44 @@ public sealed class D3D12PostProcess3D {
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
 
-            // Pass 1: BrightPass (src -> bloomPing UAV)
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBright);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gSrcSrv);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gSrcSrv);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gPingUav);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxHalf, gyHalf, 1u);
+            if (doBloom) {
+                // Pass 1: BrightPass (src -> bloomPing UAV)
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBright);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gSrcSrv);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gSrcSrv);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gPingUav);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxHalf, gyHalf, 1u);
 
-            // Pass 2: BlurH (bloomPing SRV -> bloomPong UAV)
-            EmitTransition(cl, bar, this.bloomPingTex, StateUnorderedAccess, StateNonPixelShaderResource);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBlurH);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gPingSrv);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gPongUav);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxHalf, gyHalf, 1u);
+                // Pass 2: BlurH (bloomPing SRV -> bloomPong UAV)
+                EmitTransition(cl, bar, this.bloomPingTex, StateUnorderedAccess, StateNonPixelShaderResource);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBlurH);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gPingSrv);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gPongUav);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxHalf, gyHalf, 1u);
 
-            // Pass 3: BlurV (bloomPong SRV -> bloomPing UAV)
-            EmitTransition(cl, bar, this.bloomPongTex, StateUnorderedAccess, StateNonPixelShaderResource);
-            EmitTransition(cl, bar, this.bloomPingTex, StateNonPixelShaderResource, StateUnorderedAccess);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBlurV);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gPongSrv);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gPingUav);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxHalf, gyHalf, 1u);
+                // Pass 3: BlurV (bloomPong SRV -> bloomPing UAV)
+                EmitTransition(cl, bar, this.bloomPongTex, StateUnorderedAccess, StateNonPixelShaderResource);
+                EmitTransition(cl, bar, this.bloomPingTex, StateNonPixelShaderResource, StateUnorderedAccess);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBlurV);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gPongSrv);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gPingUav);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxHalf, gyHalf, 1u);
+
+                EmitTransition(cl, bar, this.bloomPingTex, StateUnorderedAccess, StateNonPixelShaderResource);
+            }
 
             // Pass 4: Composite + FXAA + ACES + Vignette (src + bloomPing -> outTex UAV)
-            EmitTransition(cl, bar, this.bloomPingTex, StateUnorderedAccess, StateNonPixelShaderResource);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoComposite);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gSrcSrv);
-            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gPingSrv);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, doBloom ? gPingSrv : gSrcSrv);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gOutUav);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, gxFull, gyFull, 1u);
 
             // 归位中间与源纹理状态
-            EmitTransition(cl, bar, this.bloomPingTex, StateNonPixelShaderResource, StateUnorderedAccess);
-            EmitTransition(cl, bar, this.bloomPongTex, StateNonPixelShaderResource, StateUnorderedAccess);
+            if (doBloom) {
+                EmitTransition(cl, bar, this.bloomPingTex, StateNonPixelShaderResource, StateUnorderedAccess);
+                EmitTransition(cl, bar, this.bloomPongTex, StateNonPixelShaderResource, StateUnorderedAccess);
+            }
             if (srcCurrentState != StateNonPixelShaderResource) {
                 EmitTransition(cl, bar, srcColorRes, StateNonPixelShaderResource, srcCurrentState);
             }
@@ -259,7 +279,6 @@ public sealed class D3D12PostProcess3D {
             }
         });
 
-        NativeMemory.Free(bar); NativeMemory.Free(srcLoc); NativeMemory.Free(dstLoc); NativeMemory.Free(heapArr);
         return ok;
     }
 
@@ -285,22 +304,17 @@ public sealed class D3D12PostProcess3D {
 
     private void BindSrcSrv(nint res) {
         nint dev = this.d3d.RawDevice;
-        nint srvDesc = NativeMemory.Alloc(40); NativeMemory.Fill(srvDesc, 0, 40);
+        nint srvDesc = this.frameScratch + (nint)400;
+        NativeMemory.Fill(srvDesc, 0, 40L);
         NativeMemory.Write<uint>(srvDesc + (nint)0, DxgiFormatR8G8B8A8Unorm);
         NativeMemory.Write<uint>(srvDesc + (nint)4, 4u);
         NativeMemory.Write<uint>(srvDesc + (nint)8, 0x1688u);
         NativeMemory.Write<uint>(srvDesc + (nint)20, 1u);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, res, srvDesc, this.heapCpuBase);
-        NativeMemory.Free(srvDesc);
     }
 
     private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
-        NativeMemory.Fill(bar, 0, 32);
-        NativeMemory.Write<uint>(bar + (nint)0, 0u);
-        NativeMemory.Write<nint>(bar + (nint)8, res);
-        NativeMemory.Write<uint>(bar + (nint)16, 0xFFFFFFFFu);
-        NativeMemory.Write<uint>(bar + (nint)20, before);
-        NativeMemory.Write<uint>(bar + (nint)24, after);
+        D3D12Helper.WriteTransition(bar, res, before, after);
         NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
     }
 
@@ -524,6 +538,7 @@ public sealed class D3D12PostProcess3D {
             if (this.readbackBuf != 0L) { this.d3d.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
             if (this.cbBuf != 0L) { this.d3d.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
         }
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         D3D12Com.Release(ref this.outTex);
         D3D12Com.Release(ref this.bloomPongTex);
         D3D12Com.Release(ref this.bloomPingTex);

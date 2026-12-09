@@ -98,6 +98,7 @@ public sealed class VulkanSkinnedPipeline3D {
     private long[] uboBufs;
     private long bonesSsbo;
     private long readbackBuf;
+    private nint frameScratch; // 512B: clears@0(32), rpbi@32(64), vp@96(24), sc@120(16), dsArr@136(8), vbArr@144(8), vbOff@152(8), copyRegion@160(56), uboTmp@224(208)
     private ulong descSetLayout;
     private ulong descPool;
     private ulong[] descSets;
@@ -157,11 +158,19 @@ public sealed class VulkanSkinnedPipeline3D {
         if (!this.CreateBuffersAndDescriptors()) { this.Dispose(); return false; }
         if (!this.CreatePipeline()) { this.Dispose(); return false; }
 
-        this.readbackBuf = this.vk.CreateBuffer((long)this.width * (long)this.height * 4L, GpuBufferUsage3D.Readback);
-        if (this.readbackBuf == 0L) { this.Dispose(); return false; }
+        this.frameScratch = NativeMemory.Alloc(512L);
+        if (this.frameScratch == (nint)0) { this.Dispose(); return false; }
 
         this.ready = true;
         return true;
+    }
+
+    private ulong EnsureReadbackVkBuffer() {
+        if (this.readbackBuf == 0L) {
+            this.readbackBuf = this.vk.CreateBuffer((long)this.width * (long)this.height * 4L, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return 0UL; }
+        }
+        return this.vk.GetVkBufferHandle(this.readbackBuf);
     }
 
     public bool UploadBones(nint srcPtr, int boneCount) {
@@ -209,7 +218,7 @@ public sealed class VulkanSkinnedPipeline3D {
         if (!this.UploadFrameUbo(slot, mat)) { return false; }
         ulong dset = this.descSets[slot];
 
-        nint clears = NativeMemory.Alloc(32);
+        nint clears = this.frameScratch;
         NativeMemory.Write<float>(clears + (nint)0, clearR);
         NativeMemory.Write<float>(clears + (nint)4, clearG);
         NativeMemory.Write<float>(clears + (nint)8, clearB);
@@ -217,7 +226,8 @@ public sealed class VulkanSkinnedPipeline3D {
         NativeMemory.Write<float>(clears + (nint)16, 1.0f);
         NativeMemory.Write<uint>(clears + (nint)20, 0u);
 
-        nint rpbi = NativeMemory.Alloc(64); NativeMemory.Fill(rpbi, 0, 64);
+        nint rpbi = this.frameScratch + (nint)32;
+        NativeMemory.Fill(rpbi, 0, 64L);
         NativeMemory.Write<uint>(rpbi + (nint)0, 43u);
         NativeMemory.Write<ulong>(rpbi + (nint)16, this.renderPass);
         NativeMemory.Write<ulong>(rpbi + (nint)24, this.framebuffer);
@@ -226,25 +236,30 @@ public sealed class VulkanSkinnedPipeline3D {
         NativeMemory.Write<uint>(rpbi + (nint)48, 2u);
         NativeMemory.Write<nint>(rpbi + (nint)56, clears);
 
-        nint vp = NativeMemory.Alloc(24);
+        nint vp = this.frameScratch + (nint)96;
         NativeMemory.Write<float>(vp + (nint)0, 0.0f); NativeMemory.Write<float>(vp + (nint)4, 0.0f);
         NativeMemory.Write<float>(vp + (nint)8, (float)this.width); NativeMemory.Write<float>(vp + (nint)12, (float)this.height);
         NativeMemory.Write<float>(vp + (nint)16, 0.0f); NativeMemory.Write<float>(vp + (nint)20, 1.0f);
-        nint sc = NativeMemory.Alloc(16);
+        nint sc = this.frameScratch + (nint)120;
         NativeMemory.Write<int>(sc + (nint)0, 0); NativeMemory.Write<int>(sc + (nint)4, 0);
         NativeMemory.Write<uint>(sc + (nint)8, (uint)this.width); NativeMemory.Write<uint>(sc + (nint)12, (uint)this.height);
 
-        nint dsArr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(dsArr, dset);
-        nint vbArr = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(vbArr, vbuf);
-        nint vbOff = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(vbOff, 0UL);
-        nint copyRegion = NativeMemory.Alloc(56); NativeMemory.Fill(copyRegion, 0, 56);
-        NativeMemory.Write<uint>(copyRegion + (nint)16, 1u);
-        NativeMemory.Write<uint>(copyRegion + (nint)28, 1u);
-        NativeMemory.Write<uint>(copyRegion + (nint)44, (uint)this.width);
-        NativeMemory.Write<uint>(copyRegion + (nint)48, (uint)this.height);
-        NativeMemory.Write<uint>(copyRegion + (nint)52, 1u);
+        nint dsArr = this.frameScratch + (nint)136; NativeMemory.Write<ulong>(dsArr, dset);
+        nint vbArr = this.frameScratch + (nint)144; NativeMemory.Write<ulong>(vbArr, vbuf);
+        nint vbOff = this.frameScratch + (nint)152; NativeMemory.Write<ulong>(vbOff, 0UL);
+        nint copyRegion = this.frameScratch + (nint)160;
 
-        ulong rbVk = this.vk.GetVkBufferHandle(this.readbackBuf);
+        bool doReadback = copyToReadback && !pipelined;
+        ulong rbVk = doReadback ? this.EnsureReadbackVkBuffer() : 0UL;
+        if (doReadback) {
+            if (rbVk == 0UL) { return false; }
+            NativeMemory.Fill(copyRegion, 0, 56L);
+            NativeMemory.Write<uint>(copyRegion + (nint)16, 1u);
+            NativeMemory.Write<uint>(copyRegion + (nint)28, 1u);
+            NativeMemory.Write<uint>(copyRegion + (nint)44, (uint)this.width);
+            NativeMemory.Write<uint>(copyRegion + (nint)48, (uint)this.height);
+            NativeMemory.Write<uint>(copyRegion + (nint)52, 1u);
+        }
         uint uIdx = (uint)indexCount;
 
         Action<nint> record = (nint cmd) => {
@@ -271,9 +286,6 @@ public sealed class VulkanSkinnedPipeline3D {
             ok = this.vk.SubmitCommandInternal(() => { record(this.vk.RawCommandBuffer); });
         }
 
-        NativeMemory.Free(copyRegion); NativeMemory.Free(vbOff); NativeMemory.Free(vbArr);
-        NativeMemory.Free(dsArr); NativeMemory.Free(sc); NativeMemory.Free(vp);
-        NativeMemory.Free(rpbi); NativeMemory.Free(clears);
         return ok;
     }
 
@@ -298,7 +310,7 @@ public sealed class VulkanSkinnedPipeline3D {
     }
 
     private bool UploadFrameUbo(int slot, VulkanSkinnedMaterial3D m) {
-        nint p = NativeMemory.Alloc(208);
+        nint p = this.frameScratch + (nint)224;
         for (int k = 0; k < 16; k = k + 1) {
             NativeMemory.At<float>(p, (long)k) = m.ViewProjColMajor[k];
             NativeMemory.At<float>(p, 16L + (long)k) = m.ModelColMajor[k];
@@ -315,9 +327,7 @@ public sealed class VulkanSkinnedPipeline3D {
         NativeMemory.At<float>(p, 47L) = m.UseNormalTexture ? 1.0f : 0.0f;
         NativeMemory.At<float>(p, 48L) = m.SkyTintR;  NativeMemory.At<float>(p, 49L) = m.SkyTintG;
         NativeMemory.At<float>(p, 50L) = m.SkyTintB;  NativeMemory.At<float>(p, 51L) = m.Exposure;
-        bool ok = this.vk.UploadBuffer(this.uboBufs[slot], p, 208L, 0L);
-        NativeMemory.Free(p);
-        return ok;
+        return this.vk.UploadBuffer(this.uboBufs[slot], p, 208L, 0L);
     }
 
     private bool LoadProcs() {
@@ -735,6 +745,7 @@ public sealed class VulkanSkinnedPipeline3D {
             this.DestroyImgTriple(dev, ref this.depthImg, ref this.depthMem, ref this.depthView);
             this.DestroyImgTriple(dev, ref this.colorImg, ref this.colorMem, ref this.colorView);
         }
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
         this.ready = false;
     }
 }
