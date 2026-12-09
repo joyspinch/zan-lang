@@ -1,0 +1,274 @@
+using System;
+using System.IO;
+using System.Json;
+using System.Threading;
+using Gui;
+using Gui.Markup;
+using Gui.Theme;
+using Gui.Widget;
+using Desktop.Companion;
+using Desktop.Companion.Appearance;
+using Desktop.Companion.Gameplay;
+using Desktop.Companion.Storage;
+using Desktop.Companion.Wellness;
+
+/* 按需弹出的独立伴侣控制面板（ChildWindow）：
+ * 平时关闭不占桌面；右键/双击桌宠或点击悬停「面板」按钮时弹出，所有操作实时同步到桌面的 Mochi。 */
+public class CompanionPanelWindow : ChildWindow {
+    static CompanionPanelWindow live;
+    CompanionState state;
+    Action onStateChanged;
+    Action onDockHome;
+    JsonValue model;
+    Control ui;
+    string activeTab = "overview";
+    bool ioBusy = false;
+
+    override string Title() { return "Zan 大肥鹅 · 伴侣控制面板"; }
+    override int Width() { return 840; }
+    override int Height() { return 560; }
+    override bool ShowTheme() { return true; }
+    override bool ShowMaximize() { return false; }
+    override int IdBase() { return 930000; }
+
+    public static void ToggleOrOpen(App ownerApp, CompanionState state, Action onChanged, Action onDockHome) {
+        if (CompanionPanelWindow.live != null && CompanionPanelWindow.live.IsOpen()) {
+            CompanionPanelWindow.live.SyncView();
+            CompanionPanelWindow.live.RequestRedraw();
+            return;
+        }
+        CompanionPanelWindow w = new CompanionPanelWindow();
+        w.state = state;
+        w.onStateChanged = onChanged;
+        w.onDockHome = onDockHome;
+        w.model = JsonValue.NewObject();
+        w.SyncModelOnly();
+        w.RegisterHandlers();
+        w.OpenHost(ownerApp);
+        if (!w.IsOpen() || w.Host() == null) { return; }
+        string html = CompanionPanelWindow.LoadHtml();
+        w.ui = Html.Load(w.Host(), html, null, "");
+        w.ui.Grow();
+        w.SetView(w.ui, w.model);
+        w.SwitchTab("overview");
+        w.SyncView();
+        CompanionPanelWindow.live = w;
+    }
+
+    public static void RefreshIfOpen() {
+        if (CompanionPanelWindow.live != null && CompanionPanelWindow.live.IsOpen()) {
+            CompanionPanelWindow.live.SyncView();
+        }
+    }
+
+    static string LoadHtml() {
+        string s = Skin.EmbedRead("src/CompanionPanel.html");
+        if (s != null && s.Length > 0) { return s; }
+        string p1 = "examples/desktop_companion/src/CompanionPanel.html";
+        if (File.Exists(p1)) { return File.ReadAllText(p1); }
+        string p2 = Environment.ExeDir() + "/src/CompanionPanel.html";
+        if (File.Exists(p2)) { return File.ReadAllText(p2); }
+        throw new Exception("CompanionPanel.html not found");
+    }
+
+    void RegisterHandlers() {
+        this.HandleArg("OnTab", (string tab) => { this.SwitchTab(tab); });
+        this.Handle("OnDockHome", () => { if (this.onDockHome != null) { this.onDockHome(); } });
+        this.Handle("OnAdvanceHour", () => { this.state.AdvanceHour(); this.NotifyAll(); });
+        this.Handle("OnFeed", () => { this.state.Feed(); this.NotifyAll(); });
+        this.Handle("OnPlay", () => { this.state.Play(); this.NotifyAll(); });
+        this.Handle("OnRest", () => { this.state.Rest(); this.NotifyAll(); });
+        this.Handle("OnClean", () => { this.state.Clean(); this.NotifyAll(); });
+        this.HandleArg("OnSetWeather", (string k) => { this.state.SetWeather(k); this.NotifyAll(); });
+        this.Handle("OnDrinkWater", () => { this.state.DrinkWater(); this.NotifyAll(); });
+
+        this.HandleArg("OnCosmetic", (string id) => { this.state.ToggleCosmetic(id); this.NotifyAll(); });
+        this.HandleArg("OnPreset", (string p) => { this.state.ApplyPresetTheme(p); this.NotifyAll(); });
+
+        this.HandleArg("OnClaimQuest", (string qid) => { this.state.ClaimQuest(qid); this.NotifyAll(); });
+        this.Handle("OnClaimAllBonus", () => { this.state.ClaimAllBonus(); this.NotifyAll(); });
+        this.HandleArg("OnBuyShop", (string id) => { this.state.BuyShopItem(id); this.NotifyAll(); });
+
+        this.Handle("OnPomoStart", () => { this.state.Pomodoro.StartWork(); this.state.PushEvent("wellness", "开启 25 分钟番茄专注"); this.NotifyAll(); });
+        this.Handle("OnPomoPause", () => {
+            if (this.state.Pomodoro.Phase == PomodoroPhase.Stopped) { return; }
+            if (this.state.Pomodoro.Paused) { this.state.Pomodoro.Resume(); } else { this.state.Pomodoro.Pause(); }
+            this.NotifyAll();
+        });
+        this.Handle("OnPomoComplete", () => { this.state.CompletePomodoroCycle(); this.NotifyAll(); });
+        this.Handle("OnSaveAsync", () => { this.SaveAsync(); });
+        this.Handle("OnLoadAsync", () => { this.LoadAsync(); });
+    }
+
+    void NotifyAll() {
+        this.SyncView();
+        if (this.onStateChanged != null) { this.onStateChanged(); }
+    }
+
+    void SwitchTab(string tab) {
+        this.activeTab = tab;
+        this.SetVis("PaneOverview", tab == "overview");
+        this.SetVis("PaneWardrobe", tab == "wardrobe");
+        this.SetVis("PaneGameplay", tab == "gameplay");
+        this.SetVis("PaneWellness", tab == "wellness");
+        this.SetStr("tabOverviewCls", tab == "overview" ? "small secondary primary" : "small text");
+        this.SetStr("tabWardrobeCls", tab == "wardrobe" ? "small secondary primary" : "small text");
+        this.SetStr("tabGameplayCls", tab == "gameplay" ? "small secondary primary" : "small text");
+        this.SetStr("tabWellnessCls", tab == "wellness" ? "small secondary primary" : "small text");
+        this.SyncPreviewImg();
+        this.RequestRedraw();
+    }
+
+    void SaveAsync() {
+        if (this.ioBusy || this.Host() == null) { return; }
+        this.ioBusy = true;
+        this.state.StorageFeedback = "正在后台原子写入档案...";
+        this.SyncView();
+
+        CompanionProfile snap = new CompanionProfile();
+        snap.TotalCompanionSeconds = (long)this.state.TotalSec;
+        snap.LastSavedUnixSec = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+        snap.Extras["coins"] = Convert.ToString(this.state.Wardrobe.Coins);
+        snap.Extras["bondLevel"] = Convert.ToString(this.state.Bond.Level);
+        snap.Extras["outfit"] = this.state.OutfitTheme;
+        string path = this.state.ProfilePath();
+        App hostApp = this.Host();
+
+        Task.Run(() => {
+            bool saved = CompanionStateStore.SaveAtomic(path, snap);
+            hostApp.Post(() => {
+                this.ioBusy = false;
+                this.state.StorageFeedback = saved ? "原子存档成功（含 FNV-1a 校验）" : "原子存档失败";
+                this.state.PushEvent("storage", saved ? "原子存档完成" : "原子存档失败");
+                this.NotifyAll();
+            });
+        });
+    }
+
+    void LoadAsync() {
+        if (this.ioBusy || this.Host() == null) { return; }
+        this.ioBusy = true;
+        this.state.StorageFeedback = "正在后台校验回读...";
+        this.SyncView();
+
+        string path = this.state.ProfilePath();
+        App hostApp = this.Host();
+        Task.Run(() => {
+            bool recovered = false;
+            CompanionProfile loaded = CompanionStateStore.LoadWithRecovery(path, out recovered);
+            hostApp.Post(() => {
+                this.ioBusy = false;
+                if (loaded == null) {
+                    this.state.StorageFeedback = "尚未存档，请先点击「异步原子存档」";
+                } else {
+                    string outfit = loaded.Extras.ContainsKey("outfit") ? loaded.Extras["outfit"] : "default";
+                    this.state.StorageFeedback = "校验通过（" + (recovered ? ".bak 自愈" : "主文件完整") + "）· 主题=" + outfit;
+                    this.state.PushEvent("storage", "回读校验通过");
+                }
+                this.NotifyAll();
+            });
+        });
+    }
+
+    public void SyncView() {
+        this.SyncModelOnly();
+        this.SyncPreviewImg();
+        this.RequestRedraw();
+    }
+
+    void SyncPreviewImg() {
+        if (this.ui == null) { return; }
+        Image prev = (Image)this.ui.FindByName("PanelPreviewImg");
+        if (prev != null) { prev.SetSrc(this.state.ActiveSpritePath()); }
+    }
+
+    void SyncModelOnly() {
+        CompanionState s = this.state;
+        CompanionMoodState ms = s.Needs.EvaluateMoodState();
+        this.SetStr("moodLabel", CompanionState.MoodName(ms));
+        this.SetStr("topBondSummary", "羁绊 Lv." + Convert.ToString(s.Bond.Level) + " (" + Convert.ToString(s.Bond.CurrentXp) + "/" + Convert.ToString(s.Bond.XpPerLevel) + " XP)");
+        this.SetStr("topCoinSummary", "金币 " + Convert.ToString(s.Wardrobe.Coins));
+        this.SetStr("topPomoSummary", "专注 " + Convert.ToString(s.Pomodoro.CompletedWorkCycles) + " 轮");
+
+        this.SetStr("tabOverviewCls", this.activeTab == "overview" ? "small secondary primary" : "small text");
+        this.SetStr("tabWardrobeCls", this.activeTab == "wardrobe" ? "small secondary primary" : "small text");
+        this.SetStr("tabGameplayCls", this.activeTab == "gameplay" ? "small secondary primary" : "small text");
+        this.SetStr("tabWellnessCls", this.activeTab == "wellness" ? "small secondary primary" : "small text");
+
+        this.SetStr("outfitSummary", s.OutfitSummaryText());
+        WeatherOutfitAdvice adv = s.WeatherAdapter.Advise(s.Weather, s.TemperatureC);
+        this.SetStr("weatherAdviceShort", adv.OutfitTag + " / " + adv.MoodTag);
+        this.SetStr("weatherDetail", "推荐：" + adv.OutfitTag + (adv.CarryUmbrella ? " · 需带伞" : " · 无需雨具") + " · 语态：" + adv.MoodTag);
+        this.SetStr("weatherSunnyCls", s.Weather == DesktopWeatherKind.Sunny ? "small secondary" : "small ghost");
+        this.SetStr("weatherRainyCls", s.Weather == DesktopWeatherKind.Rainy ? "small secondary" : "small ghost");
+        this.SetStr("weatherSnowyCls", s.Weather == DesktopWeatherKind.Snowy ? "small secondary" : "small ghost");
+        this.SetStr("weatherWindyCls", s.Weather == DesktopWeatherKind.Windy ? "small secondary" : "small ghost");
+
+        this.SetInt("hungerPct", (int)s.Needs.Hunger);
+        this.SetInt("energyPct", (int)s.Needs.Energy);
+        this.SetInt("moodPct", (int)s.Needs.Mood);
+        this.SetInt("hygienePct", (int)s.Needs.Hygiene);
+        this.SetInt("hydrationPct", (int)(s.Hydration.ProgressRatio() * 100.0));
+        this.SetStr("hydrationHint", Convert.ToString(s.Hydration.ConsumedTodayMl) + " / " + Convert.ToString(s.Hydration.DailyGoalMl) + " ml");
+
+        this.SetStr("wardrobeCoinsText", "金币：" + Convert.ToString(s.Wardrobe.Coins));
+        this.SetStr("item0Desc", s.FormatCosmeticDesc("hat_beret"));
+        this.SetStr("item1Desc", s.FormatCosmeticDesc("hat_rain"));
+        this.SetStr("item2Desc", s.FormatCosmeticDesc("glasses_round"));
+        this.SetStr("item3Desc", s.FormatCosmeticDesc("scarf_star"));
+        this.SetStr("item4Desc", s.FormatCosmeticDesc("badge_focus"));
+        string ser = s.Wardrobe.SerializeEquipped();
+        this.SetStr("wardrobeSerialized", "编码：" + (ser.Length > 0 ? ser : "(default)"));
+        this.SetStr("wardrobeFeedback", s.WardrobeFeedback);
+
+        int xpPct = (s.Bond.CurrentXp * 100) / s.Bond.XpPerLevel;
+        this.SetStr("bondHeadline", "羁绊 Lv." + Convert.ToString(s.Bond.Level) + " · 今日 " + Convert.ToString(s.Bond.TodayXpEarned) + "/" + Convert.ToString(s.Bond.DailyXpCap) + " XP");
+        string m1 = s.Bond.IsMilestoneUnlocked("挥手动画") ? "✓ 挥手动画" : "🔒 Lv.2 挥手动画";
+        string m2 = s.Bond.IsMilestoneUnlocked("星光围巾折扣") ? "✓ 围巾折扣" : "🔒 Lv.3 围巾折扣";
+        this.SetStr("bondMilestones", m1 + " · " + m2);
+        this.SetInt("bondXpPct", xpPct);
+
+        this.SetStr("quest0Text", "喂食陪伴 (" + Convert.ToString(s.FeedQuestProgress) + "/2) · +25 金币" + (s.FeedQuestClaimed ? " [已领]" : ""));
+        this.SetStr("quest1Text", "健康饮水 (" + Convert.ToString(s.DrinkQuestProgress) + "/2) · +20 金币" + (s.DrinkQuestClaimed ? " [已领]" : ""));
+        this.SetStr("quest2Text", "完成番茄钟 (" + Convert.ToString(s.FocusQuestProgress) + "/1) · +40 金币" + (s.FocusQuestClaimed ? " [已领]" : ""));
+        this.SetStr("questFeedback", s.QuestFeedback);
+
+        this.SetStr("shopCoinsText", "余额：" + Convert.ToString(s.Wardrobe.Coins));
+        this.SetStr("shop0Text", "黄油牛角包 · " + Convert.ToString(s.Shop.GetEffectivePrice("snack_fish")) + " 金币 · 已购 " + Convert.ToString(s.Shop.GetOwnedCount("snack_fish")));
+        this.SetStr("shop1Text", "逗宠激光笔（9折）· " + Convert.ToString(s.Shop.GetEffectivePrice("toy_laser")) + " 金币 · 已购 " + Convert.ToString(s.Shop.GetOwnedCount("toy_laser")));
+        this.SetStr("shop2Text", "VIP 小皇冠（需 Lv.2）· " + Convert.ToString(s.Shop.GetEffectivePrice("crown_vip")) + " 金币 · 已购 " + Convert.ToString(s.Shop.GetOwnedCount("crown_vip")));
+        this.SetStr("shopFeedback", s.ShopFeedback);
+
+        string ph = "待机";
+        if (s.Pomodoro.Phase == PomodoroPhase.Focus) { ph = s.Pomodoro.Paused ? "暂停" : "专注中"; }
+        else if (s.Pomodoro.Phase == PomodoroPhase.ShortBreak) { ph = "短休"; }
+        else if (s.Pomodoro.Phase == PomodoroPhase.LongBreak) { ph = "长休"; }
+        int rem = (int)s.Pomodoro.RemainingSec;
+        if (rem < 0) { rem = 0; }
+        this.SetStr("pomoTimerText", ph + "  " + DateTime.Pad2(rem / 60) + ":" + DateTime.Pad2(rem % 60));
+        this.SetStr("pomoStatsText", "已完成 " + Convert.ToString(s.Pomodoro.CompletedWorkCycles) + " 轮 · 连击 " + Convert.ToString(s.Pomodoro.FocusStreak));
+        PowerPacingMode mode = s.Pacer.ResolveMode(false, true, false, 0);
+        this.SetStr("pacerInfo", "帧率调度：" + Convert.ToString(s.Pacer.TargetFps(mode)) + " fps");
+        this.SetStr("platformDetail", "平台=" + s.Platform.OsName() + " · 快捷键=" + s.Platform.FormatShortcut("K"));
+        this.SetStr("storageFeedback", s.StorageFeedback);
+
+        this.SetStr("logCountText", Convert.ToString(s.EventLog.Count()) + "/" + Convert.ToString(s.EventLog.Capacity));
+        for (int i = 0; i < 7; i = i + 1) {
+            this.SetStr("log" + Convert.ToString(i), i < s.RecentLogs.Count ? s.RecentLogs[i] : "");
+        }
+    }
+
+    void SetVis(string id, bool v) {
+        if (this.ui == null) { return; }
+        Control c = this.ui.FindByName(id);
+        if (c != null) { c.visible = v; }
+    }
+
+    void SetStr(string key, string val) {
+        this.model.Set(key, JsonValue.NewStr(val != null ? val : ""));
+    }
+
+    void SetInt(string key, int val) {
+        this.model.Set(key, JsonValue.NewInt(val));
+    }
+}

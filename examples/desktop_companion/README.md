@@ -1,19 +1,17 @@
-# DesktopCompanion — Zan.Companion 全量 GUI 桌面示例
+# DesktopCompanion — Zan 吉祥物「大肥鹅」透明无边框置顶桌宠（23 帧多态动画）
 
-基于 `Zan.Gui`（声明式 HTML/CSS 纯 Flex 流式布局，零自绘）与 `Zan.Companion` 全部 6 个子命名空间构建的桌面伴侣工作台示例：
-
-- **`Desktop.Companion`**：`CompanionAdaptiveFramePacer`（省电与活跃帧率档位调度）
-- **`Desktop.Companion.Appearance`**：`CompanionWardrobeManager`（槽位穿戴/解锁/套装/序列化）、`CompanionDialogueEngine`（条件台词气泡）、`CompanionWeatherMoodAdapter`（天气穿搭与语态建议）
-- **`Desktop.Companion.Gameplay`**：`CompanionNeedsSimulator`（四维养成与情绪状态）、`CompanionAffectionBondTree`（羁绊等级与里程碑解锁）、`CompanionDailyQuestBoard`（每日任务与全勤奖励）、`CompanionPetShopCatalog`（折扣/库存/好感门槛原子购买）
-- **`Desktop.Companion.Wellness`**：`CompanionPomodoroSession`（番茄专注连击结算）、`CompanionHydrationTracker`（饮水目标进度）
-- **`Desktop.Companion.Storage`**：`CompanionRingEventLog`（O(1) 环形审计日志）、`CompanionStateStore`（后台 `Task.Run` + `app.Post` 异步 FNV-1a 原子存档与 `.bak` 自愈）
-- **`Desktop.Companion.Platform`**：`CompanionPlatformRegistry`（跨平台 OS 能力与快捷键适配）
+真正的桌面宠物示例：启动即以**逐像素透明无边框置顶窗体**落脚在系统任务栏上方，拥有 **23 帧透明 PNG 精灵动画**：
+- **4 帧双向摇摆鹅步**（`goose_walk_r1..r4` / `goose_walk_l1..l4`）沿任务栏自主巡逻；
+- **4 帧灵动待机微表情**（站立 / 自然眨眼 / 歪头挥翅 / 张嘴嘎嘎）；
+- **2 帧拍翅开心、2 帧鼓腮嚼牛角包、2 帧吹泡呼吸打盹、泡泡理毛清洁、拎起悬空扑腾**；
+- **3 套实时换装**（焦糖贝雷帽+圆框镜 / 小黄雨衣+雨伞 / 星光围巾+专注徽章）；
+- **悬停防抖停步**：鼠标靠近立即原地停步，底栏带 2 秒缓冲方便轻松点击；右键/双击或点「面板」弹出独立 `ChildWindow` 控制全部 6 个 `Zan.Companion` 子命名空间。
 
 ## 编译与运行
 
-在仓库根目录执行：
+在仓库根目录执行一键脚本（自动内嵌 2 份 HTML 与全部 23 张透明 PNG 精灵）：
 
 ```powershell
-.\build\zanc.exe examples\desktop_companion\src\DesktopCompanion.zan examples\desktop_companion\src\CompanionAvatarSvg.zan --auto-stdlib --embed examples\desktop_companion\src\DesktopCompanion.html=src/DesktopCompanion.html --subsystem windows -o _scratch\desktop_companion.exe
-.\_scratch\desktop_companion.exe
+pwsh -NoProfile -File examples/desktop_companion/build.ps1 -Out _scratch/zan_goose_pet_v3.exe
+.\_scratch\zan_goose_pet_v3.exe
 ```
