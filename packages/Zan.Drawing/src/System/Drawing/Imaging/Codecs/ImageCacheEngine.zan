@@ -329,12 +329,32 @@ public static class ImageCacheEngine {
         }
     }
 
-    public static nint GetMax(string key, int maxDim) {
-        if (key == null || key.Length == 0) {
+    // 仅查已注册的 "mem:" 缓存，不触发任何磁盘或光栅解码器。
+    public static nint GetMem(string key) {
+        if (key == null || key.Length == 0 || !ImageCacheEngine.IsMemKey(key)) {
             return 0;
         }
         ulong hash = ImageCacheEngine.HashKey(key);
+        ImageCacheEngine.AcquireStateLock();
+        ImageCacheEngine.EnsureCacheInitialized();
+        int memSlot = ImageCacheEngine.memCache.FindSlot(key, hash);
+        nint memBmp = 0;
+        if (memSlot >= 0) {
+            ImageCacheEngine.memCache.Ticks[memSlot] = ImageCacheEngine.NextTick();
+            memBmp = ImageCacheEngine.memCache.BitmapPtr(memSlot);
+        }
+        ImageCacheEngine.ReleaseStateLock();
+        return memBmp;
+    }
 
+    public static int WidthMem(string key) {
+        nint bmp = ImageCacheEngine.GetMem(key);
+        if (bmp == 0) { return 0; }
+        return Marshal.ReadInt32(bmp, sizeof(nint));
+    }
+
+    private static nint TryLookupCachedOrMiss(string key, ulong hash, out bool hitOrBad) {
+        hitOrBad = false;
         ImageCacheEngine.AcquireStateLock();
         ImageCacheEngine.EnsureCacheInitialized();
         if (ImageCacheEngine.IsMemKey(key)) {
@@ -345,37 +365,33 @@ public static class ImageCacheEngine {
                 memBmp = ImageCacheEngine.memCache.BitmapPtr(memSlot);
             }
             ImageCacheEngine.ReleaseStateLock();
+            hitOrBad = true;
             return memBmp;
         }
-
         int hitSlot = ImageCacheEngine.fileCache.FindSlot(key, hash);
         if (hitSlot >= 0) {
             ImageCacheEngine.fileCache.Ticks[hitSlot] = ImageCacheEngine.NextTick();
             nint hitBmp = ImageCacheEngine.fileCache.BitmapPtr(hitSlot);
             ImageCacheEngine.ReleaseStateLock();
+            hitOrBad = true;
             return hitBmp;
         }
         if (ImageCacheEngine.IsBadPathLocked(key, hash)) {
             ImageCacheEngine.ReleaseStateLock();
+            hitOrBad = true;
             return 0;
         }
         ImageCacheEngine.ReleaseStateLock();
+        return 0;
+    }
 
-        byte[] fileBytes = ImageCacheEngine.ReadFileBounded(key, ImageCacheEngine.MaxFileBytes);
-        if (fileBytes == null) {
-            ImageCacheEngine.AcquireStateLock();
-            ImageCacheEngine.MarkBadPathLocked(key, hash);
-            ImageCacheEngine.ReleaseStateLock();
-            return 0;
-        }
-        DecodedImage decoded = ImageDecoder.Decode(fileBytes);
+    private static nint CommitDecodedFile(string key, ulong hash, DecodedImage decoded, int maxDim) {
         if (decoded == null || !decoded.IsValid()) {
             ImageCacheEngine.AcquireStateLock();
             ImageCacheEngine.MarkBadPathLocked(key, hash);
             ImageCacheEngine.ReleaseStateLock();
             return 0;
         }
-
         int w = 0;
         int h = 0;
         nint pix = ImageCacheEngine.DecodedToNativeArgb(decoded, out w, out h);
@@ -420,6 +436,54 @@ public static class ImageCacheEngine {
         nint resultBmp = ImageCacheEngine.fileCache.BitmapPtr(slot);
         ImageCacheEngine.ReleaseStateLock();
         return resultBmp;
+    }
+
+    // 轻量文件加载：仅支持 mem: 缓存与 PNG/JPEG/ICO，避免零图片 GUI 拉入 WebP/GIF/BMP/TGA。
+    public static nint GetBasic(string key) {
+        if (key == null || key.Length == 0) { return 0; }
+        ulong hash = ImageCacheEngine.HashKey(key);
+        bool done = false;
+        nint cached = ImageCacheEngine.TryLookupCachedOrMiss(key, hash, out done);
+        if (done) { return cached; }
+        byte[] fileBytes = ImageCacheEngine.ReadFileBounded(key, ImageCacheEngine.MaxFileBytes);
+        if (fileBytes == null) {
+            ImageCacheEngine.AcquireStateLock();
+            ImageCacheEngine.MarkBadPathLocked(key, hash);
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+        return ImageCacheEngine.CommitDecodedFile(key, hash, ImageDecoder.DecodeBasic(fileBytes), 0);
+    }
+
+    public static int WidthBasic(string key) {
+        nint bmp = ImageCacheEngine.GetBasic(key);
+        if (bmp == 0) { return 0; }
+        return Marshal.ReadInt32(bmp, sizeof(nint));
+    }
+
+    public static int HeightBasic(string key) {
+        nint bmp = ImageCacheEngine.GetBasic(key);
+        if (bmp == 0) { return 0; }
+        return Marshal.ReadInt32(bmp, sizeof(nint) + 4);
+    }
+
+    public static nint GetMax(string key, int maxDim) {
+        if (key == null || key.Length == 0) {
+            return 0;
+        }
+        ulong hash = ImageCacheEngine.HashKey(key);
+        bool done = false;
+        nint cached = ImageCacheEngine.TryLookupCachedOrMiss(key, hash, out done);
+        if (done) { return cached; }
+
+        byte[] fileBytes = ImageCacheEngine.ReadFileBounded(key, ImageCacheEngine.MaxFileBytes);
+        if (fileBytes == null) {
+            ImageCacheEngine.AcquireStateLock();
+            ImageCacheEngine.MarkBadPathLocked(key, hash);
+            ImageCacheEngine.ReleaseStateLock();
+            return 0;
+        }
+        return ImageCacheEngine.CommitDecodedFile(key, hash, ImageDecoder.Decode(fileBytes), maxDim);
     }
 
     public static nint Get(string key) {
