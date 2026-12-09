@@ -3901,13 +3901,13 @@ add_test(NAME policy_server_mvc_ai_endpoint
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_endpoint_allowlist.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_server_mvc_ai_endpoint${_exe_ext}
     -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/Zan/Web/Framework/Ai/AiEndpointPolicy.zan"
+    "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/Zan/Web/Ai/AiEndpointPolicy.zan"
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(policy_server_mvc_ai_endpoint PROPERTIES TIMEOUT 120)
 
 # Read-only action intent must select and release exactly one replica lease,
 # while a plain GET or [Tx] remains on the primary. Compile with the MVC package.
-file(GLOB_RECURSE _mvc_readonly_sources
+file(GLOB_RECURSE _mvc_readonly_sources CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/*.zan)
 add_test(NAME server_mvc_readonly_action_lease
   COMMAND ${CMAKE_COMMAND}
@@ -5371,7 +5371,7 @@ foreach(_src ${_conf_srcs})
       "${CMAKE_SOURCE_DIR}/tests/conformance/web_app_dispatch_identity/site.zan;${CMAKE_SOURCE_DIR}/tests/conformance/web_app_dispatch_identity/api.zan;${CMAKE_SOURCE_DIR}/tests/conformance/web_app_dispatch_identity/before.zan;--auto-stdlib")
   elseif(_name STREQUAL "server_mvc_timezone")
     set(_extra_args
-      "${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/Zan/Web/Framework/Fmt.zan")
+      "${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/Zan/Web/Fmt.zan")
   elseif(_name STREQUAL "security_cryptography_suite")
     file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/System/Security/Cryptography/*.zan")
     set(_extra_args "${_sec_crypto_srcs};--auto-stdlib")

@@ -22,14 +22,14 @@ if(NOT _rc EQUAL 0 OR NOT _err MATCHES "status=installed package=Zan.Mvc scope=p
   message(FATAL_ERROR "src-layout MVC install failed (${_rc}): ${_out}${_err}")
 endif()
 set(_installed "${WORK}/project/.zan-packages/Zan.Mvc")
-foreach(_path zan.pkg src/Zan/Web/Framework/Ai/AiEndpointPolicy.zan
+foreach(_path zan.pkg src/Zan/Web/Ai/AiEndpointPolicy.zan
               views/Account/layout.html wwwroot/css/app.css)
   if(NOT EXISTS "${_installed}/${_path}")
     message(FATAL_ERROR "MVC install lost ${_path}")
   endif()
 endforeach()
-file(SHA256 "${SRC}/src/Zan/Web/Framework/Ai/AiEndpointPolicy.zan" _source_hash)
-file(SHA256 "${_installed}/src/Zan/Web/Framework/Ai/AiEndpointPolicy.zan" _installed_hash)
+file(SHA256 "${SRC}/src/Zan/Web/Ai/AiEndpointPolicy.zan" _source_hash)
+file(SHA256 "${_installed}/src/Zan/Web/Ai/AiEndpointPolicy.zan" _installed_hash)
 if(NOT _source_hash STREQUAL _installed_hash)
   message(FATAL_ERROR "installed MVC source differs from source package")
 endif()
@@ -125,7 +125,7 @@ endif()
 # deduplicate it instead of registering the type twice.
 execute_process(
   COMMAND "${ZANC}" "${WORK}/project/src/main.zan"
-          "${_installed}/src/Zan/Web/Framework/Ai/AiEndpointPolicy.zan"
+          "${_installed}/src/Zan/Web/Ai/AiEndpointPolicy.zan"
           --auto-stdlib ${_stdlib_args} -o "${WORK}/project/installed.exe"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 if(NOT _rc EQUAL 0)
