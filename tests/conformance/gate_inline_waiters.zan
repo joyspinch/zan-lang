@@ -1,0 +1,109 @@
+// B-ID240: Exercises Gate / AsyncGate inline intrusive waiter pool (<= 8 concurrent
+// waiters zero-alloc) AND overflow (> 8 concurrent waiters) + clean pool recycling.
+using System;
+using System.Threading;
+
+class Counter {
+    public int Done = 0;
+}
+
+class Program {
+    static async void WaitGate(Gate g, Counter c) {
+        bool ok = await g.Wait();
+        if (ok) {
+            lock (c) { c.Done = c.Done + 1; }
+        }
+    }
+
+    static async void WaitAsyncGate(AsyncGate g, Counter c) {
+        bool ok = await g.Wait();
+        if (ok) {
+            lock (c) { c.Done = c.Done + 1; }
+        }
+    }
+
+    static async void SignalSoon(Gate g) {
+        await Task.Delay(1);
+        g.Signal();
+    }
+
+    static async void SignalAsyncSoon(AsyncGate g) {
+        await Task.Delay(1);
+        g.Signal();
+    }
+
+    static async void Run() {
+        // 1. Sequential reuse across 64 waits on the inline pool (no heap allocs).
+        Gate seq = new Gate();
+        int seqOk = 0;
+        for (int i = 0; i < 64; i = i + 1) {
+            Task.Spawn(Program.SignalSoon(seq));
+            if (await seq.Wait()) { seqOk = seqOk + 1; }
+        }
+        seq.Close();
+
+        // 2. AsyncGate sequential reuse across 32 waits.
+        AsyncGate aseq = new AsyncGate();
+        int aseqOk = 0;
+        for (int i = 0; i < 32; i = i + 1) {
+            Task.Spawn(Program.SignalAsyncSoon(aseq));
+            if (await aseq.Wait()) { aseqOk = aseqOk + 1; }
+        }
+        aseq.Close();
+
+        // 3. 16 concurrent waiters (> GATE_POOL_N=8: 8 inline + 8 overflow), then SignalAll,
+        //    followed by another inline wave to verify clean recycling.
+        Gate burst = new Gate();
+        Counter c = new Counter();
+        for (int i = 0; i < 16; i = i + 1) {
+            Task.Spawn(Program.WaitGate(burst, c));
+        }
+        await Task.Delay(15);
+        burst.SignalAll();
+        for (int tries = 0; tries < 200; tries = tries + 1) {
+            int d = 0;
+            lock (c) { d = c.Done; }
+            if (d >= 16) { break; }
+            await Task.Delay(5);
+        }
+        // Second wave of 4 waiters reuses recycled inline slots.
+        for (int i = 0; i < 4; i = i + 1) {
+            Task.Spawn(Program.WaitGate(burst, c));
+        }
+        await Task.Delay(10);
+        burst.SignalAll();
+        for (int tries = 0; tries < 200; tries = tries + 1) {
+            int d = 0;
+            lock (c) { d = c.Done; }
+            if (d >= 20) { break; }
+            await Task.Delay(5);
+        }
+        burst.Close();
+
+        // 4. AsyncGate concurrent burst of 12 waiters + SignalAll.
+        AsyncGate aburst = new AsyncGate();
+        Counter ac = new Counter();
+        for (int i = 0; i < 12; i = i + 1) {
+            Task.Spawn(Program.WaitAsyncGate(aburst, ac));
+        }
+        await Task.Delay(15);
+        aburst.SignalAll();
+        for (int tries = 0; tries < 200; tries = tries + 1) {
+            int d = 0;
+            lock (ac) { d = ac.Done; }
+            if (d >= 12) { break; }
+            await Task.Delay(5);
+        }
+        aburst.Close();
+
+        Console.WriteLine(
+            Convert.ToString(seqOk) + "," +
+            Convert.ToString(aseqOk) + "," +
+            Convert.ToString(c.Done) + "," +
+            Convert.ToString(ac.Done));
+    }
+
+    static void Main() {
+        await Program.Run();
+    }
+}

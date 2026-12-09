@@ -2772,6 +2772,15 @@ add_test(NAME diag_await_in_lambda
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_await_in_lambda PROPERTIES TIMEOUT 60)
 
+add_test(NAME diag_await_in_lock
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/await_in_lock.zan
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_await_in_lock${_exe_ext}
+    "-DEXPECT_REGEX=\\[S0131\\] cannot 'await' inside the body of a 'lock' statement; use AsyncLock instead"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_await_in_lock PROPERTIES TIMEOUT 60)
+
 # `await` 能不能放在非 async 方法里，判据是"**这个 await 目标需不需要真挂起**"，
 # 不是"外层方法是不是 async"。能同步降级的几类（普通值原样求值、async 调用
 # 走根驱动、Task.Delay 同步休眠、Task.JoinWait 事件汇合）语义都正确，不该报错
