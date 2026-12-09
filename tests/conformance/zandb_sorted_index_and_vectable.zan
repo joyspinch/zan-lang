@@ -1,0 +1,170 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.IO;
+
+// ZanDB P0 回归用例：
+// 1. RecordTable 有序索引 B+Tree（SortedKeyTree）高基数乱序增删、范围查询、合并收缩与持久化重开；
+// 2. VectorTable 写前校验（NaN/余弦零向量拦截不污染 .zvec）、appendBuf 防御拷贝、查询校验；
+// 3. ZanDatabase Begin/Commit/Rollback 协同行为。
+class ZanDbSortedIndexAndVecTableTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        if (cond) {
+            Console.WriteLine("ok " + Convert.ToString(checks) + " - " + what);
+        } else {
+            Console.WriteLine("FAIL " + Convert.ToString(checks) + " - " + what);
+        }
+    }
+
+    static void CleanDb(string basePath) {
+        ZanStore.CleanTargetFiles(basePath, 64);
+        string[] exts = new string[] {
+            ".orders.ztab", ".orders.zblob", ".orders.zidx", ".orders.zwal",
+            ".vecs.zvec", ".vecs.zhnsw",
+            ".t1.ztab", ".t1.zblob", ".t1.zidx", ".t1.zwal"
+        };
+        for (int i = 0; i < exts.Length; i = i + 1) {
+            string p = basePath + exts[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static void Main() {
+        Directory.CreateDirectory("_scratch");
+        string basePath = "_scratch/test_zandb_p0_hardening.zdb";
+        CleanDb(basePath);
+
+        // 1. RecordTable SortedKeyTree 高基数乱序插入、范围查询、大规模删除与重开
+        RecordSchema schema = new RecordSchema();
+        schema.AddInt32("ts");
+        schema.AddFixedStr("code", 16);
+        RecordTable rt = RecordTable.Open(basePath, "orders", schema);
+        rt.EnsureIndex("ts");
+        rt.EnsureIndex("code");
+
+        int n = 4000;
+        rt.BeginTransaction();
+        for (int i = 0; i < n; i = i + 1) {
+            int val = (i * 1999 + 137) % n;
+            RecordRow row = rt.NewRow();
+            row.SetInt32("ts", val);
+            row.SetStr("code", "K" + Convert.ToString(val).PadLeft(5, "0"));
+            rt.Add(row);
+        }
+        rt.Commit();
+
+        List<int> r1 = rt.FindIdsByRange("ts", "1000", "1099");
+        Ok(r1.Count == 100, "int range [1000,1099] returns 100 ids");
+
+        List<int> r2 = rt.FindIdsByRange("code", "K02500", "K02549");
+        Ok(r2.Count == 50, "str range [K02500,K02549] returns 50 ids");
+
+        List<string> allKeys = rt.GetSortedIndexKeys("ts");
+        bool ordered = allKeys.Count == n;
+        for (int i = 1; i < allKeys.Count && ordered; i = i + 1) {
+            if (String.CompareOrdinal(allKeys[i - 1], allKeys[i]) >= 0) {
+                ordered = false;
+            }
+        }
+        Ok(ordered, "all 4000 keys strictly ordered in SortedKeyTree");
+
+        // 删除 3500 行触发叶节点与内部节点合并收缩
+        rt.BeginTransaction();
+        for (int id = 1; id <= 3500; id = id + 1) {
+            rt.Delete(id);
+        }
+        rt.Commit();
+
+        List<string> remKeys = rt.GetSortedIndexKeys("ts");
+        bool remOrdered = remKeys.Count == 500;
+        for (int i = 1; i < remKeys.Count && remOrdered; i = i + 1) {
+            if (String.CompareOrdinal(remKeys[i - 1], remKeys[i]) >= 0) {
+                remOrdered = false;
+            }
+        }
+        Ok(remOrdered, "remaining 500 keys strictly ordered after heavy delete");
+        Ok(rt.FindIdsByRange("ts", "", "").Count == 500, "unbounded range matches 500 remaining rows");
+
+        rt.Flush();
+        rt.Close();
+
+        RecordTable rt2 = RecordTable.Open(basePath, "orders");
+        Ok(rt2.IsOpen(), "reopen RecordTable after SortedKeyTree checkpoint");
+        Ok(rt2.GetSortedIndexKeys("ts").Count == 500, "reopened SortedKeyTree has 500 keys");
+        Ok(rt2.FindIdsByRange("ts", "", "").Count == 500, "reopened unbounded range has 500 ids");
+        rt2.Close();
+
+        // 2. VectorTable 写前校验与防御拷贝
+        VectorIndexOptions vopts = new VectorIndexOptions(4, 0, false);
+        VectorTable vt = VectorTable.Open(basePath, "vecs", vopts);
+        Ok(vt.IsOpen(), "VectorTable open ok");
+
+        bool rejectedZero = false;
+        try {
+            vt.Add(new float[] { 0.0f, 0.0f, 0.0f, 0.0f });
+        } catch (ArgumentException _e) {
+            rejectedZero = true;
+        }
+        Ok(rejectedZero && vt.TotalRows() == 0, "VectorTable.Add rejects cosine zero vector before disk write");
+
+        bool rejectedNan = false;
+        float nanVal = 0.0f / 0.0f;
+        List<float[]> badBatch = new List<float[]>();
+        badBatch.Add(new float[] { 1.0f, 0.0f, 0.0f, 0.0f });
+        badBatch.Add(new float[] { nanVal, 1.0f, 0.0f, 0.0f });
+        try {
+            int firstId = 0;
+            vt.AddBulk(badBatch, out firstId);
+        } catch (ArgumentException _e) {
+            rejectedNan = true;
+        }
+        Ok(rejectedNan && vt.TotalRows() == 0, "VectorTable.AddBulk rejects NaN without partial write");
+
+        float[] src = new float[] { 1.0f, 0.0f, 0.0f, 0.0f };
+        int vid = vt.Add(src);
+        src[0] = 0.0f;
+        src[1] = 1.0f;
+        float[] got = vt.Get(vid);
+        Ok(got != null && got[0] > 0.99f && got[1] < 0.01f, "VectorTable.Add defensively copies caller array");
+
+        List<VectorHit> hits = vt.Search(new float[] { 1.0f, 0.0f, 0.0f, 0.0f }, 1, 16);
+        Ok(hits.Count == 1 && hits[0].id == vid && hits[0].distance < 0.001, "Search reads immutable appendBuf copy");
+
+        bool rejectedQuery = false;
+        try {
+            vt.Search(new float[] { 0.0f, 0.0f, 0.0f, 0.0f }, 1, 16);
+        } catch (ArgumentException _e) {
+            rejectedQuery = true;
+        }
+        Ok(rejectedQuery, "VectorTable.Search rejects zero cosine query");
+        vt.Close();
+
+        // 3. ZanDatabase Begin/Commit/Rollback 协同
+        ZanDatabase db = ZanDatabase.Open(basePath);
+        RecordSchema s1 = new RecordSchema();
+        s1.AddInt32("v");
+        RecordTable t1 = db.GetRecordTable("t1", s1);
+        db.Begin();
+        db.Kv().Put("k1", "v1");
+        RecordRow rr = t1.NewRow();
+        rr.SetInt32("v", 42);
+        t1.Add(rr);
+        db.Rollback();
+        Ok(db.Kv().Get("k1") == "" && t1.Count() == 0, "db.Rollback reverts both KV and RecordTable");
+
+        db.Begin();
+        db.Kv().Put("k1", "v1");
+        RecordRow rr2 = t1.NewRow();
+        rr2.SetInt32("v", 99);
+        t1.Add(rr2);
+        bool okCommit = db.Commit();
+        Ok(okCommit && db.Kv().Get("k1") == "v1" && t1.Count() == 1, "db.Commit persists both KV and RecordTable");
+        db.Close();
+
+        CleanDb(basePath);
+        Console.WriteLine("ALL_PASS");
+    }
+}

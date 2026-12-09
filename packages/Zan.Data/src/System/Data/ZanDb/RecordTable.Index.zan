@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading;
-using System.Data.ZanDb.Storage;
 
 namespace System.Data.ZanDb;
 
@@ -19,7 +18,6 @@ public partial class RecordTable {
             Dictionary<string, List<int>> idx = new Dictionary<string, List<int>>();
             this.indexes[colName] = idx;
             List<string> sortedKeys = new List<string>();
-            this.indexKeysSorted[colName] = sortedKeys;
 
             // 批量顺序分块扫描所有活跃行填充索引（64 KiB 块读消除逐行 OS syscall，收集后一次性 O(K log K) 排序）
             int rbytes = this.schema.rowBytes;
@@ -76,6 +74,7 @@ public partial class RecordTable {
             if (sortedKeys.Count > 1) {
                 RecordTable.SortKeysOrdinal(sortedKeys, 0, sortedKeys.Count - 1);
             }
+            this.indexKeyTrees[colName] = SortedKeyTree.FromSorted(sortedKeys);
             this.SaveIndexesLocked();
         } finally {
             this.tlock.ExitWrite();
@@ -96,9 +95,9 @@ public partial class RecordTable {
                     if (!idx.TryGetValue(key, out bucket)) {
                         bucket = new List<int>();
                         idx[key] = bucket;
-                        List<string> sk = null;
-                        if (this.indexKeysSorted.TryGetValue(colName, out sk)) {
-                            RecordTable.InsertSortedKey(sk, key);
+                        SortedKeyTree tree = null;
+                        if (this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                            tree.Insert(key);
                         }
                         bucket.Add(r.id);
                     } else {
@@ -162,9 +161,9 @@ public partial class RecordTable {
                     }
                     if (list.Count == 0) {
                         idx.Remove(key);
-                        List<string> sk = null;
-                        if (this.indexKeysSorted != null && this.indexKeysSorted.TryGetValue(colName, out sk)) {
-                            RecordTable.RemoveSortedKey(sk, key);
+                        SortedKeyTree tree = null;
+                        if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                            tree.Remove(key);
                         }
                     }
                 }
@@ -404,6 +403,26 @@ public partial class RecordTable {
         return res;
     }
 
+    // 返回指定索引列的当前有序键快照（供诊断与测试核验，避免暴露可变内部结构）
+    public List<string> GetSortedIndexKeys(string colName) {
+        this.tlock.EnterRead();
+        try {
+            List<string> res = new List<string>();
+            string resolved = this.ResolveIndexKey(colName);
+            if (resolved == null || this.indexKeyTrees == null) {
+                return res;
+            }
+            SortedKeyTree tree = null;
+            if (this.indexKeyTrees.TryGetValue(resolved, out tree)) {
+                res.Reserve(tree.Count());
+                tree.CollectAll(res);
+            }
+            return res;
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
     // 范围索引匹配 ID 列表（支持 <, <=, >, >=, BETWEEN）
     public List<int> FindIdsByRange(string colName, string lo, string hi) {
         this.tlock.EnterRead();
@@ -417,51 +436,21 @@ public partial class RecordTable {
             string loKey = this.NormalizeIndexKey(colName, lo);
             string hiKey = this.NormalizeIndexKey(colName, hi);
 
-            if (!this.indexKeysSorted.ContainsKey(colName)) {
+            SortedKeyTree tree = null;
+            if (this.indexKeyTrees == null || !this.indexKeyTrees.TryGetValue(colName, out tree)) {
                 return res;
             }
-            List<string> keys = this.indexKeysSorted[colName];
             Dictionary<string, List<int>> map = this.indexes[colName];
 
-            int startIdx = 0;
-            int endIdx = keys.Count - 1;
+            bool hasLo = lo != null && lo.Length > 0;
+            bool hasHi = hi != null && hi.Length > 0;
+            List<string> matchedKeys = new List<string>();
+            tree.CollectRange(loKey, hasLo, hiKey, hasHi, matchedKeys);
 
-            if (lo != null && lo.Length > 0) {
-                int loPos = 0;
-                int hiPos = keys.Count - 1;
-                startIdx = keys.Count;
-                while (loPos <= hiPos) {
-                    int mid = loPos + ((hiPos - loPos) >> 1);
-                    int cmp = String.CompareOrdinal(keys[mid], loKey);
-                    if (cmp >= 0) {
-                        startIdx = mid;
-                        hiPos = mid - 1;
-                    } else {
-                        loPos = mid + 1;
-                    }
-                }
-            }
-
-            if (hi != null && hi.Length > 0) {
-                int loPos = 0;
-                int hiPos = keys.Count - 1;
-                endIdx = 0 - 1;
-                while (loPos <= hiPos) {
-                    int mid = loPos + ((hiPos - loPos) >> 1);
-                    int cmp = String.CompareOrdinal(keys[mid], hiKey);
-                    if (cmp <= 0) {
-                        endIdx = mid;
-                        loPos = mid + 1;
-                    } else {
-                        hiPos = mid - 1;
-                    }
-                }
-            }
-
-            for (int k = startIdx; k <= endIdx; k = k + 1) {
-                string key = keys[k];
-                if (map.ContainsKey(key)) {
-                    List<int> ids = map[key];
+            for (int k = 0; k < matchedKeys.Count; k = k + 1) {
+                string key = matchedKeys[k];
+                List<int> ids = null;
+                if (map.TryGetValue(key, out ids)) {
                     for (int i = 0; i < ids.Count; i = i + 1) {
                         int id = ids[i];
                         if (!this.tombstones.ContainsKey(id)) {
@@ -515,9 +504,14 @@ public partial class RecordTable {
                     b.WriteU8(nlen);
                     if (nlen > 0) { b.WriteRaw(colName, nlen); }
 
-                    // 优先按已有序键表持久化，加载时即可保持有序
+                    // 优先按有序键树中序持久化，加载时即可保持有序
                     List<string> keys = null;
-                    if (this.indexKeysSorted == null || !this.indexKeysSorted.TryGetValue(colName, out keys)) {
+                    SortedKeyTree tree = null;
+                    if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                        keys = new List<string>();
+                        keys.Reserve(tree.Count());
+                        tree.CollectAll(keys);
+                    } else {
                         keys = map.Keys;
                     }
                     int kCount = keys.Count;
@@ -597,7 +591,7 @@ public partial class RecordTable {
             int idxColCount = (int)idxColCountL;
 
             Dictionary<string, Dictionary<string, List<int>>> newIndexes = new Dictionary<string, Dictionary<string, List<int>>>();
-            Dictionary<string, List<string>> newSorted = new Dictionary<string, List<string>>();
+            Dictionary<string, SortedKeyTree> newTrees = new Dictionary<string, SortedKeyTree>();
             for (int c = 0; c < idxColCount; c = c + 1) {
                 if (!b.CanRead(1)) { return false; }
                 int nlen = b.ReadU8();
@@ -639,10 +633,10 @@ public partial class RecordTable {
                     RecordTable.SortKeysOrdinal(sortedKeys, 0, sortedKeys.Count - 1);
                 }
                 newIndexes[colName] = map;
-                newSorted[colName] = sortedKeys;
+                newTrees[colName] = SortedKeyTree.FromSorted(sortedKeys);
             }
             this.indexes = newIndexes;
-            this.indexKeysSorted = newSorted;
+            this.indexKeyTrees = newTrees;
             return true;
         } finally {
             if (pf != null) { pf.Close(); }

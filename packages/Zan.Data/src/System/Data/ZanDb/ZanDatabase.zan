@@ -155,7 +155,10 @@ public class ZanDatabase : IDisposable {
         } finally { this.tlock.ExitRead(); }
     }
 
-    // 将后续写入批量合并为一次原子提交（协调底座 KV 与所有已挂载 RecordTable）。
+    // 开启批处理事务：底座 KV（含 Collection）单引擎原子提交；
+    // 已挂载的 RecordTable 会同步开启各自表内事务并在 Commit/Rollback 时协同收口，
+    // 但不提供跨 KV / 多张 RecordTable / VectorTable 的两阶段整库原子提交（详见 README）。
+    // 需要跨表强一致性的业务应使用单表事务或应用层幂等补偿。
     public void Begin() {
         if (this.kv == null) { return; }
         this.kv.Begin();
@@ -166,6 +169,8 @@ public class ZanDatabase : IDisposable {
 
     // 外层非空提交推进修订号；嵌套 true 仅表示仍暂存。
     // 可比较 GetRevision/CacheVersion 的前后值决定是否通知外部缓存。
+    // 注意：先提交 KV，再逐表提交 RecordTable；若中途某张 RecordTable 提交失败，
+    // 其余未提交的 RecordTable 会回滚并向上抛出异常（已提交的 KV 与前序表不回滚）。
     public bool Commit() {
         if (this.kv == null) { return false; }
         bool ok = this.kv.Commit();
@@ -175,8 +180,17 @@ public class ZanDatabase : IDisposable {
             }
             return false;
         }
-        for (int i = 0; i < this.recordTables.Count; i = i + 1) {
-            this.recordTables[i].table.Commit();
+        int committedTables = 0;
+        try {
+            for (int i = 0; i < this.recordTables.Count; i = i + 1) {
+                this.recordTables[i].table.Commit();
+                committedTables = i + 1;
+            }
+        } catch (Exception ex) {
+            for (int j = committedTables; j < this.recordTables.Count; j = j + 1) {
+                this.recordTables[j].table.Rollback();
+            }
+            throw ex;
         }
         return true;
     }

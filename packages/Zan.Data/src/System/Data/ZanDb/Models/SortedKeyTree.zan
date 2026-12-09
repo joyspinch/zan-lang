@@ -1,0 +1,353 @@
+using System;
+using System.Collections.Generic;
+
+namespace System.Data.ZanDb;
+
+// RecordTable 有序索引键内存 B+Tree：
+// 替代扁平 List<string> 的 O(K) 插入/删除，将高基数列增量维护收敛至 O(log K)，
+// 范围查询在读锁下无写放大、零锁升级并发执行。
+public class SortedKeyTree {
+    private static int LEAF_MAX = 64;
+    private static int LEAF_MERGE = 32;
+    private static int LEAF_BULK = 48;
+    private static int INTERNAL_MAX = 64;
+    private static int INTERNAL_MERGE = 32;
+    private static int INTERNAL_BULK = 48;
+
+    private SortedKeyNode root;
+    private int count;
+
+    public SortedKeyTree() {
+        this.root = new SortedKeyNode(true);
+        this.count = 0;
+    }
+
+    public int Count() {
+        return this.count;
+    }
+
+    // 从已按 Ordinal 排好序的键列表 O(K) 批量建树（自动跳过相邻重复键）
+    public static SortedKeyTree FromSorted(List<string> sortedKeys) {
+        SortedKeyTree tree = new SortedKeyTree();
+        if (sortedKeys == null || sortedKeys.Count == 0) {
+            return tree;
+        }
+        List<SortedKeyNode> level = new List<SortedKeyNode>();
+        List<string> levelMin = new List<string>();
+        SortedKeyNode curLeaf = null;
+        string prev = null;
+        int total = 0;
+        for (int i = 0; i < sortedKeys.Count; i = i + 1) {
+            string k = sortedKeys[i];
+            if (k == null) { continue; }
+            if (prev != null && String.CompareOrdinal(prev, k) == 0) { continue; }
+            prev = k;
+            if (curLeaf == null || curLeaf.keys.Count >= SortedKeyTree.LEAF_BULK) {
+                curLeaf = new SortedKeyNode(true);
+                level.Add(curLeaf);
+                levelMin.Add(k);
+            }
+            curLeaf.keys.Add(k);
+            total = total + 1;
+        }
+        if (level.Count == 0) {
+            return tree;
+        }
+        while (level.Count > 1) {
+            List<SortedKeyNode> nextLevel = new List<SortedKeyNode>();
+            List<string> nextMin = new List<string>();
+            int n = level.Count;
+            int pos = 0;
+            while (pos < n) {
+                int take = SortedKeyTree.INTERNAL_BULK;
+                if (pos + take > n) { take = n - pos; }
+                // 避免尾部孤单单子节点
+                if (n - (pos + take) == 1 && take > 2) {
+                    take = take - 1;
+                }
+                SortedKeyNode parent = new SortedKeyNode(false);
+                nextLevel.Add(parent);
+                nextMin.Add(levelMin[pos]);
+                for (int j = 0; j < take; j = j + 1) {
+                    if (j > 0) {
+                        parent.keys.Add(levelMin[pos + j]);
+                    }
+                    parent.children.Add(level[pos + j]);
+                }
+                pos = pos + take;
+            }
+            level = nextLevel;
+            levelMin = nextMin;
+        }
+        tree.root = level[0];
+        tree.count = total;
+        return tree;
+    }
+
+    public bool Contains(string key) {
+        if (key == null || this.count == 0) { return false; }
+        SortedKeyNode node = this.root;
+        while (!node.isLeaf) {
+            int ci = SortedKeyTree.UpperBound(node.keys, key);
+            node = node.children[ci];
+        }
+        return SortedKeyTree.FindExact(node.keys, key) >= 0;
+    }
+
+    public bool Insert(string key) {
+        if (key == null) { return false; }
+        string splitKey = null;
+        SortedKeyNode splitRight = null;
+        if (!this.InsertNode(this.root, key, out splitKey, out splitRight)) {
+            return false;
+        }
+        if (splitRight != null) {
+            SortedKeyNode nr = new SortedKeyNode(false);
+            nr.keys.Add(splitKey);
+            nr.children.Add(this.root);
+            nr.children.Add(splitRight);
+            this.root = nr;
+        }
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool Remove(string key) {
+        if (key == null || this.count == 0) { return false; }
+        if (!this.RemoveNode(this.root, key)) {
+            return false;
+        }
+        this.count = this.count - 1;
+        if (!this.root.isLeaf) {
+            if (this.root.children.Count == 1) {
+                this.root = this.root.children[0];
+            } else if (this.root.children.Count == 0) {
+                this.root = new SortedKeyNode(true);
+            }
+        }
+        return true;
+    }
+
+    public void CollectAll(List<string> outKeys) {
+        if (outKeys == null || this.count == 0) { return; }
+        this.CollectAllNode(this.root, outKeys);
+    }
+
+    public void CollectRange(string lo, bool hasLo, string hi, bool hasHi, List<string> outKeys) {
+        if (outKeys == null || this.count == 0) { return; }
+        if (hasLo && hasHi && String.CompareOrdinal(lo, hi) > 0) { return; }
+        this.CollectRangeNode(this.root, lo, hasLo, hi, hasHi, outKeys);
+    }
+
+    private bool InsertNode(SortedKeyNode node, string key, out string splitKey, out SortedKeyNode splitRight) {
+        splitKey = null;
+        splitRight = null;
+        if (node.isLeaf) {
+            int lo = 0;
+            int hi = node.keys.Count - 1;
+            while (lo <= hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                int cmp = String.CompareOrdinal(node.keys[mid], key);
+                if (cmp == 0) { return false; }
+                if (cmp < 0) { lo = mid + 1; }
+                else { hi = mid - 1; }
+            }
+            if (lo >= node.keys.Count) {
+                node.keys.Add(key);
+            } else {
+                node.keys.Insert(lo, key);
+            }
+            if (node.keys.Count > SortedKeyTree.LEAF_MAX) {
+                int mid = node.keys.Count >> 1;
+                SortedKeyNode right = new SortedKeyNode(true);
+                for (int i = mid; i < node.keys.Count; i = i + 1) {
+                    right.keys.Add(node.keys[i]);
+                }
+                for (int i = node.keys.Count - 1; i >= mid; i = i - 1) {
+                    node.keys.RemoveAt(i);
+                }
+                splitKey = right.keys[0];
+                splitRight = right;
+            }
+            return true;
+        }
+
+        int ci = SortedKeyTree.UpperBound(node.keys, key);
+        string childSplitKey = null;
+        SortedKeyNode childSplitRight = null;
+        if (!this.InsertNode(node.children[ci], key, out childSplitKey, out childSplitRight)) {
+            return false;
+        }
+        if (childSplitRight != null) {
+            if (ci >= node.keys.Count) {
+                node.keys.Add(childSplitKey);
+            } else {
+                node.keys.Insert(ci, childSplitKey);
+            }
+            if (ci + 1 >= node.children.Count) {
+                node.children.Add(childSplitRight);
+            } else {
+                node.children.Insert(ci + 1, childSplitRight);
+            }
+            if (node.children.Count > SortedKeyTree.INTERNAL_MAX) {
+                int mid = node.keys.Count >> 1;
+                splitKey = node.keys[mid];
+                SortedKeyNode right = new SortedKeyNode(false);
+                for (int i = mid + 1; i < node.keys.Count; i = i + 1) {
+                    right.keys.Add(node.keys[i]);
+                }
+                for (int i = mid + 1; i < node.children.Count; i = i + 1) {
+                    right.children.Add(node.children[i]);
+                }
+                for (int i = node.keys.Count - 1; i >= mid; i = i - 1) {
+                    node.keys.RemoveAt(i);
+                }
+                for (int i = node.children.Count - 1; i >= mid + 1; i = i - 1) {
+                    node.children.RemoveAt(i);
+                }
+                splitRight = right;
+            }
+        }
+        return true;
+    }
+
+    private bool RemoveNode(SortedKeyNode node, string key) {
+        if (node.isLeaf) {
+            int idx = SortedKeyTree.FindExact(node.keys, key);
+            if (idx < 0) { return false; }
+            node.keys.RemoveAt(idx);
+            return true;
+        }
+        int ci = SortedKeyTree.UpperBound(node.keys, key);
+        SortedKeyNode child = node.children[ci];
+        if (!this.RemoveNode(child, key)) {
+            return false;
+        }
+        if (child.isLeaf) {
+            if (child.keys.Count == 0) {
+                node.children.RemoveAt(ci);
+                if (node.keys.Count > 0) {
+                    node.keys.RemoveAt(ci == 0 ? 0 : ci - 1);
+                }
+            } else if (ci + 1 < node.children.Count && child.keys.Count + node.children[ci + 1].keys.Count <= SortedKeyTree.LEAF_MERGE) {
+                SortedKeyNode right = node.children[ci + 1];
+                for (int i = 0; i < right.keys.Count; i = i + 1) {
+                    child.keys.Add(right.keys[i]);
+                }
+                node.children.RemoveAt(ci + 1);
+                node.keys.RemoveAt(ci);
+            } else if (ci > 0 && node.children[ci - 1].keys.Count + child.keys.Count <= SortedKeyTree.LEAF_MERGE) {
+                SortedKeyNode left = node.children[ci - 1];
+                for (int i = 0; i < child.keys.Count; i = i + 1) {
+                    left.keys.Add(child.keys[i]);
+                }
+                node.children.RemoveAt(ci);
+                node.keys.RemoveAt(ci - 1);
+            }
+        } else {
+            if (child.children.Count == 0) {
+                node.children.RemoveAt(ci);
+                if (node.keys.Count > 0) {
+                    node.keys.RemoveAt(ci == 0 ? 0 : ci - 1);
+                }
+            } else if (ci + 1 < node.children.Count && child.children.Count + node.children[ci + 1].children.Count <= SortedKeyTree.INTERNAL_MERGE) {
+                SortedKeyNode right = node.children[ci + 1];
+                child.keys.Add(node.keys[ci]);
+                for (int i = 0; i < right.keys.Count; i = i + 1) {
+                    child.keys.Add(right.keys[i]);
+                }
+                for (int i = 0; i < right.children.Count; i = i + 1) {
+                    child.children.Add(right.children[i]);
+                }
+                node.children.RemoveAt(ci + 1);
+                node.keys.RemoveAt(ci);
+            } else if (ci > 0 && node.children[ci - 1].children.Count + child.children.Count <= SortedKeyTree.INTERNAL_MERGE) {
+                SortedKeyNode left = node.children[ci - 1];
+                left.keys.Add(node.keys[ci - 1]);
+                for (int i = 0; i < child.keys.Count; i = i + 1) {
+                    left.keys.Add(child.keys[i]);
+                }
+                for (int i = 0; i < child.children.Count; i = i + 1) {
+                    left.children.Add(child.children[i]);
+                }
+                node.children.RemoveAt(ci);
+                node.keys.RemoveAt(ci - 1);
+            }
+        }
+        return true;
+    }
+
+    private void CollectAllNode(SortedKeyNode node, List<string> outKeys) {
+        if (node.isLeaf) {
+            for (int i = 0; i < node.keys.Count; i = i + 1) {
+                outKeys.Add(node.keys[i]);
+            }
+            return;
+        }
+        for (int i = 0; i < node.children.Count; i = i + 1) {
+            this.CollectAllNode(node.children[i], outKeys);
+        }
+    }
+
+    private void CollectRangeNode(SortedKeyNode node, string lo, bool hasLo, string hi, bool hasHi, List<string> outKeys) {
+        if (node.isLeaf) {
+            int pos = hasLo ? SortedKeyTree.LowerBound(node.keys, lo) : 0;
+            for (int i = pos; i < node.keys.Count; i = i + 1) {
+                string k = node.keys[i];
+                if (hasHi && String.CompareOrdinal(k, hi) > 0) { break; }
+                outKeys.Add(k);
+            }
+            return;
+        }
+        int start = hasLo ? SortedKeyTree.UpperBound(node.keys, lo) : 0;
+        for (int i = start; i < node.children.Count; i = i + 1) {
+            if (i > start && hasHi && String.CompareOrdinal(node.keys[i - 1], hi) > 0) {
+                break;
+            }
+            this.CollectRangeNode(node.children[i], lo, hasLo, hi, hasHi, outKeys);
+        }
+    }
+
+    private static int FindExact(List<string> list, string key) {
+        int lo = 0;
+        int hi = list.Count - 1;
+        while (lo <= hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            int cmp = String.CompareOrdinal(list[mid], key);
+            if (cmp == 0) { return mid; }
+            if (cmp < 0) { lo = mid + 1; }
+            else { hi = mid - 1; }
+        }
+        return -1;
+    }
+
+    // 首个 >= key 的位置
+    private static int LowerBound(List<string> list, string key) {
+        int lo = 0;
+        int hi = list.Count;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            if (String.CompareOrdinal(list[mid], key) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    // 首个 > key 的位置（内部节点按 all(c_i) < keys[i] <= all(c_{i+1}) 路由）
+    private static int UpperBound(List<string> list, string key) {
+        int lo = 0;
+        int hi = list.Count;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            if (String.CompareOrdinal(list[mid], key) <= 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+}

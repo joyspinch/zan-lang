@@ -134,13 +134,20 @@ public class VectorTable : IDisposable {
                 vt.Close();
                 return vt;
             }
+            vt.options.Validate();
             vt.file = PageFile.Open(vt.vecPath);
             if (!vt.file.IsOpen()) {
                 vt.lastError = "cannot create zvec file: " + vt.file.GetError();
                 vt.Close();
                 return vt;
             }
-            vt.WriteHeaderLocked(0, 0);
+            try {
+                vt.WriteHeaderLocked(0, 0);
+            } catch (IOException ex) {
+                if (vt.lastError == "") { vt.lastError = ex.Message; }
+                vt.Close();
+                return vt;
+            }
         }
 
         vt.options.Validate();
@@ -198,22 +205,38 @@ public class VectorTable : IDisposable {
         return h;
     }
 
-    // 写入头部元数据（持写锁或初始化时调用）
+    // 写入头部元数据（持写锁或初始化时调用）；写盘失败记录首错并抛 IOException，不推进内存计数
     public void WriteHeaderLocked(long total, long active) {
-        if (this.file == null || !this.file.IsOpen() || this.options == null) { return; }
-        this.totalRows = (int)total;
-        this.activeRows = (int)active;
+        if (this.file == null || !this.file.IsOpen() || this.options == null) {
+            if (this.lastError == "") { this.lastError = "zvec file is not open"; }
+            throw new IOException("VectorTable " + this.name + ": " + this.lastError);
+        }
         ByteBuffer h = VectorTable.BuildVecHeader(this.options.dimensions, this.options.metric, total, active);
+        int written = 0;
         try {
             Mutex.Lock(this.ioMtx);
             try {
-                this.file.WriteAt(0, h.Raw(), HEADER_SIZE);
+                written = this.file.WriteAt(0, h.Raw(), HEADER_SIZE);
             } finally {
                 Mutex.Unlock(this.ioMtx);
             }
         } finally {
             h.Free();
         }
+        if (written != HEADER_SIZE) {
+            if (this.lastError == "") {
+                this.lastError = "failed to write zvec header: " + this.file.GetError();
+            }
+            throw new IOException("VectorTable " + this.name + ": " + this.lastError);
+        }
+        this.totalRows = (int)total;
+        this.activeRows = (int)active;
+    }
+
+    private static float[] CloneVector(float[] src) {
+        float[] copy = new float[src.Length];
+        NativeMemory.Copy((nint)copy, (nint)src, src.Length * 4);
+        return copy;
     }
 
     public bool IsOpen() {
@@ -259,26 +282,32 @@ public class VectorTable : IDisposable {
             if (vector == null || vector.Length != this.options.dimensions) {
                 throw new ArgumentException("vector dimension mismatch: expected " + Convert.ToString(this.options.dimensions));
             }
+            // 落盘前与 VectorIndex 同口径校验有限值与余弦零向量，避免脏向量延迟至 Flush/Close 才爆
+            this.index.ValidateVector(vector);
             if (this.totalRows >= 2147483646) {
                 throw new InvalidOperationException("VectorTable row capacity exhausted");
             }
             int id = this.totalRows + 1;
             int bytesPerVec = this.options.dimensions * 4;
+            float[] owned = VectorTable.CloneVector(vector);
             long offset = (long)HEADER_SIZE + (long)(id - 1) * (long)bytesPerVec;
             int written = 0;
             Mutex.Lock(this.ioMtx);
             try {
-                written = this.file.WriteAt(offset, (nint)vector, bytesPerVec);
+                written = this.file.WriteAt(offset, (nint)owned, bytesPerVec);
             } finally {
                 Mutex.Unlock(this.ioMtx);
             }
             if (written != bytesPerVec) {
-                throw new IOException("failed to write vector row: " + this.file.GetError());
+                if (this.lastError == "") {
+                    this.lastError = "failed to write vector row: " + this.file.GetError();
+                }
+                throw new IOException("VectorTable " + this.name + ": " + this.lastError);
             }
-            this.appendBuf.Add(vector);
-            this.appendIds.Add(id);
             int newActive = id - this.tombstones.Count;
             this.WriteHeaderLocked((long)id, (long)newActive);
+            this.appendBuf.Add(owned);
+            this.appendIds.Add(id);
             return id;
         } finally { this.tlock.ExitWrite(); }
     }
@@ -298,12 +327,16 @@ public class VectorTable : IDisposable {
             if ((long)this.totalRows + (long)n > 2147483646L) {
                 throw new InvalidOperationException("VectorTable row capacity exhausted");
             }
-            // 先全量预校验，确保出错时不产生半写入与 appendBuf 状态漂移
+            // 先全量预校验（维度 + 有限值 + 余弦零向量）并拷贝快照，确保出错时不半写、调用方复用数组不污染 appendBuf
+            List<float[]> ownedBatch = new List<float[]>();
+            ownedBatch.Reserve(n);
             for (int i = 0; i < n; i = i + 1) {
                 float[] v = vectors[i];
                 if (v == null || v.Length != dims) {
                     throw new ArgumentException("vector at " + Convert.ToString(i) + " dimension mismatch");
                 }
+                this.index.ValidateVector(v);
+                ownedBatch.Add(VectorTable.CloneVector(v));
             }
             firstId = this.totalRows + 1;
 
@@ -313,22 +346,25 @@ public class VectorTable : IDisposable {
             Mutex.Lock(this.ioMtx);
             try {
                 for (int i = 0; i < n; i = i + 1) {
-                    float[] v = vectors[i];
+                    float[] v = ownedBatch[i];
                     long off = startOffset + (long)i * (long)bytesPerVec;
                     if (this.file.WriteAt(off, (nint)v, bytesPerVec) != bytesPerVec) {
-                        throw new IOException("failed to write bulk vector row at " + Convert.ToString(i) + ": " + this.file.GetError());
+                        if (this.lastError == "") {
+                            this.lastError = "failed to write bulk vector row at " + Convert.ToString(i) + ": " + this.file.GetError();
+                        }
+                        throw new IOException("VectorTable " + this.name + ": " + this.lastError);
                     }
                 }
             } finally {
                 Mutex.Unlock(this.ioMtx);
             }
-            for (int i = 0; i < n; i = i + 1) {
-                this.appendBuf.Add(vectors[i]);
-                this.appendIds.Add(firstId + i);
-            }
             int newTotal = firstId + n - 1;
             int newActive = newTotal - this.tombstones.Count;
             this.WriteHeaderLocked((long)newTotal, (long)newActive);
+            for (int i = 0; i < n; i = i + 1) {
+                this.appendBuf.Add(ownedBatch[i]);
+                this.appendIds.Add(firstId + i);
+            }
             if (indexNow) {
                 this.CatchUpIndexLocked();
             }
@@ -539,6 +575,7 @@ public class VectorTable : IDisposable {
             if (query == null || query.Length != this.options.dimensions) {
                 throw new ArgumentException("query vector dimension mismatch");
             }
+            this.index.ValidateVector(query);
 
             int dims = this.options.dimensions;
             int metric = this.options.metric;
@@ -664,11 +701,18 @@ public class VectorTable : IDisposable {
     public void FlushLocked() {
         if (!this.IsOpen()) { return; }
         this.CatchUpIndexLocked();
+        bool synced = false;
         Mutex.Lock(this.ioMtx);
         try {
-            this.file.Sync();
+            synced = this.file.Sync();
         } finally {
             Mutex.Unlock(this.ioMtx);
+        }
+        if (!synced) {
+            if (this.lastError == "") {
+                this.lastError = "failed to sync zvec file: " + this.file.GetError();
+            }
+            throw new IOException("VectorTable " + this.name + ": " + this.lastError);
         }
         this.SaveHnswSnapshotLocked();
     }
@@ -845,7 +889,13 @@ public class VectorTable : IDisposable {
             this.tlock.EnterWrite();
             try {
                 if (this.file != null && this.file.IsOpen()) {
-                    if (this.index != null) { this.FlushLocked(); }
+                    if (this.index != null && this.lastError == "") {
+                        try {
+                            this.FlushLocked();
+                        } catch (Exception ex) {
+                            if (this.lastError == "") { this.lastError = ex.Message; }
+                        }
+                    }
                     this.file.Close();
                 }
             } finally {
