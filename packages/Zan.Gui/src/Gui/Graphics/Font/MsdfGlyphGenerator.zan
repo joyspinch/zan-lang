@@ -8,6 +8,8 @@
 
 using System;
 using System.Collections.Generic;
+using Gui.Engine.Core;
+using Gui.Engine.Font;
 
 namespace Gui.Graphics.Font;
 
@@ -372,13 +374,145 @@ public static class MsdfGlyphGenerator {
         return top + (bot - top) * ty;
     }
 
+    // 生成 BGRA8 字节序 MSDF 纹理（与 GL/D3D12/Metal 的 GpuFormat.Color 通道对齐）。
+    public static byte[] GenerateBgra8(MsdfShape shape, int width, int height,
+                                       double pixelRange, double scale, double translateX, double translateY) {
+        byte[] rgba = GenerateRgba8(shape, width, height, pixelRange, scale, translateX, translateY);
+        if (rgba == null) { return null; }
+        for (int i = 0; i < rgba.Length; i = i + 4) {
+            byte r = rgba[i + 0];
+            rgba[i + 0] = rgba[i + 2];
+            rgba[i + 2] = r;
+        }
+        return rgba;
+    }
+
+    // 直接将 MsdfShape 封装为可上传至 GPU 线性 MSDF 图集的 GuiGlyphTile（FlagMsdf）。
+    public static GuiGlyphTile CreateGlyphTile(uint id, uint rev, MsdfShape shape,
+                                               int tileW, int tileH, int left, int top, int advance,
+                                               double pxRange, double scale, double translateX, double translateY) {
+        byte[] bgra = GenerateBgra8(shape, tileW, tileH, pxRange, scale, translateX, translateY);
+        if (bgra == null) { return null; }
+        GuiGlyphTile tile = new GuiGlyphTile(id, rev, tileW, tileH, left, top, advance, 4, GuiGlyphTile.FlagMsdf, bgra);
+        tile.MsdfPxRange = (float)pxRange;
+        return tile;
+    }
+
+    // 从真实 TrueType / OpenType 字体字形轮廓直接构建 MSDF 矢量形状（自动归一化外轮廓绕向并完成尖角多通道着色）。
+    public static MsdfShape FromTrueTypeOutline(GlyphOutline outline, out double minX, out double minY, out double maxX, out double maxY) {
+        minX = 0.0; minY = 0.0; maxX = 0.0; maxY = 0.0;
+        if (outline == null || !outline.HasBounds || outline.Commands == null || outline.Commands.Count == 0) {
+            return null;
+        }
+        minX = outline.MinX;
+        minY = -outline.MaxY;
+        maxX = outline.MaxX;
+        maxY = -outline.MinY;
+
+        MsdfShape shape = new MsdfShape();
+        MsdfContour cur = null;
+        double cx = 0.0; double cy = 0.0;
+        double sx = 0.0; double sy = 0.0;
+        double totalSignedArea2 = 0.0;
+
+        List<OutlineCommand> cmds = outline.Commands;
+        for (int i = 0; i < cmds.Count; i = i + 1) {
+            OutlineCommand cmd = cmds[i];
+            double tx = cmd.X;
+            double ty = -cmd.Y; // TrueType Y-up -> Screen Y-down
+            if (cmd.Kind == OutlineCommand.MoveTo) {
+                if (cur != null && cur.Edges.Count > 0) {
+                    if (Math.Abs(cx - sx) > 1e-6 || Math.Abs(cy - sy) > 1e-6) {
+                        cur.AddLine(cx, cy, sx, sy);
+                        totalSignedArea2 = totalSignedArea2 + (cx * sy - sx * cy);
+                    }
+                }
+                cur = shape.AddContour();
+                cx = tx; cy = ty; sx = tx; sy = ty;
+            } else if (cmd.Kind == OutlineCommand.LineTo) {
+                if (cur == null) { cur = shape.AddContour(); sx = tx; sy = ty; }
+                if (Math.Abs(tx - cx) > 1e-6 || Math.Abs(ty - cy) > 1e-6) {
+                    cur.AddLine(cx, cy, tx, ty);
+                    totalSignedArea2 = totalSignedArea2 + (cx * ty - tx * cy);
+                    cx = tx; cy = ty;
+                }
+            } else if (cmd.Kind == OutlineCommand.QuadTo) {
+                if (cur == null) { cur = shape.AddContour(); sx = tx; sy = ty; }
+                double qx = cmd.Cx;
+                double qy = -cmd.Cy;
+                if (Math.Abs(tx - cx) > 1e-6 || Math.Abs(ty - cy) > 1e-6 || Math.Abs(qx - cx) > 1e-6 || Math.Abs(qy - cy) > 1e-6) {
+                    cur.AddQuad(cx, cy, qx, qy, tx, ty);
+                    totalSignedArea2 = totalSignedArea2 + (cx * qy - qx * cy) + (qx * ty - tx * qy);
+                    cx = tx; cy = ty;
+                }
+            }
+        }
+        if (cur != null && cur.Edges.Count > 0) {
+            if (Math.Abs(cx - sx) > 1e-6 || Math.Abs(cy - sy) > 1e-6) {
+                cur.AddLine(cx, cy, sx, sy);
+                totalSignedArea2 = totalSignedArea2 + (cx * sy - sx * cy);
+            }
+        }
+        // 确保外轮廓在屏幕坐标系中为正面积（CCW -> SignedDistance 内部为正），兼容 TrueType (CW) 与 CFF (CCW)
+        if (totalSignedArea2 < 0.0) {
+            for (int ci = 0; ci < shape.Contours.Count; ci = ci + 1) {
+                List<MsdfEdge> es = shape.Contours[ci].Edges;
+                int n = es.Count;
+                List<MsdfEdge> rev = new List<MsdfEdge>();
+                for (int ei = n - 1; ei >= 0; ei = ei - 1) {
+                    MsdfEdge e = es[ei];
+                    if (e.IsQuadratic) { rev.Add(MsdfEdge.Quad(e.X1, e.Y1, e.CX, e.CY, e.X0, e.Y0)); }
+                    else { rev.Add(MsdfEdge.Line(e.X1, e.Y1, e.X0, e.Y0)); }
+                }
+                shape.Contours[ci].Edges = rev;
+            }
+        }
+        shape.ColorEdgesSimple(3.0);
+        return shape;
+    }
+
+    // 一步从真实 TrueTypeFont 生成可直接送入 GPU 渲染的 MSDF GuiGlyphTile（任意缩放不糊角）。
+    public static GuiGlyphTile BuildTileFromTrueType(TrueTypeFont font, int glyphId, uint tileId, int tileSizePx, double pxRange) {
+        if (font == null || tileSizePx < 8 || pxRange <= 0.0) { return null; }
+        GlyphOutline outline = font.ExtractGlyphOutline(glyphId);
+        double minX; double minY; double maxX; double maxY;
+        MsdfShape shape = FromTrueTypeOutline(outline, out minX, out minY, out maxX, out maxY);
+        if (shape == null || shape.Contours.Count == 0) { return null; }
+        double spanX = maxX - minX;
+        double spanY = maxY - minY;
+        double maxSpan = spanX > spanY ? spanX : spanY;
+        if (maxSpan <= 1e-6) { return null; }
+        double pad = pxRange;
+        double inner = (double)tileSizePx - 2.0 * pad;
+        if (inner < 4.0) { inner = 4.0; }
+        double scale = inner / maxSpan;
+        double tx = -minX + ((double)tileSizePx / scale - spanX) * 0.5;
+        double ty = -minY + ((double)tileSizePx / scale - spanY) * 0.5;
+        int advRaw = 0; int lsbRaw = 0;
+        font.GetHorizontalMetrics(glyphId, out advRaw, out lsbRaw);
+        int advPx = (int)Math.Floor((double)advRaw * scale + 0.5);
+        return CreateGlyphTile(tileId, 1U, shape, tileSizePx, tileSizePx, 0, tileSizePx, advPx, pxRange, scale, tx, ty);
+    }
+
     // 供 GLSL / HLSL / MSL 共用的 MSDF 抗锯齿解码片元函数（屏幕像素导数自适应抗锯齿）。
     public static string MsdfShaderSnippet() {
         return "float zmsdf_median(float r, float g, float b) { return max(min(r, g), min(max(r, g), b)); }\n"
              + "float zmsdf_coverage(float3 msdfRgb, float2 uv, float2 texSize, float pxRange) {\n"
              + "    float sd = zmsdf_median(msdfRgb.r, msdfRgb.g, msdfRgb.b) - 0.5;\n"
-             + "    float2 unitRange = float2(pxRange, pxRange) / texSize;\n"
+             + "    float2 unitRange = float2(pxRange, pxRange) / max(texSize, float2(1.0, 1.0));\n"
              + "    float2 screenTexSize = float2(1.0, 1.0) / max(fwidth(uv), float2(1e-6, 1e-6));\n"
+             + "    float screenPxRange = max(0.5 * dot(unitRange, screenTexSize), 1.0);\n"
+             + "    return clamp(sd * screenPxRange + 0.5, 0.0, 1.0);\n"
+             + "}\n";
+    }
+
+    // GLSL 330 / ES 300 专用 MSDF 抗锯齿解码片元函数。
+    public static string GlslFunction() {
+        return "float zmsdf_median(float r, float g, float b) { return max(min(r, g), min(max(r, g), b)); }\n"
+             + "float zmsdf_coverage(vec3 msdfRgb, vec2 uv, vec2 texSize, float pxRange) {\n"
+             + "    float sd = zmsdf_median(msdfRgb.r, msdfRgb.g, msdfRgb.b) - 0.5;\n"
+             + "    vec2 unitRange = vec2(pxRange) / max(texSize, vec2(1.0));\n"
+             + "    vec2 screenTexSize = vec2(1.0) / max(fwidth(uv), vec2(1e-6));\n"
              + "    float screenPxRange = max(0.5 * dot(unitRange, screenTexSize), 1.0);\n"
              + "    return clamp(sd * screenPxRange + 0.5, 0.0, 1.0);\n"
              + "}\n";

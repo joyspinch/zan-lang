@@ -368,6 +368,7 @@ public class GuiGlContext : IDisposable {
     private int yuvCursor;
     private GuiGlGlyphAtlas atlas1;
     private GuiGlGlyphAtlas atlas4;
+    private GuiGlGlyphAtlas atlasMsdf;
     private ulong snapshotGen;
     private ulong bitmapTick;
     private long bitmapCacheBytes;
@@ -423,6 +424,7 @@ public class GuiGlContext : IDisposable {
         this.yuvCursor = 0;
         this.atlas1 = new GuiGlGlyphAtlas(false);
         this.atlas4 = new GuiGlGlyphAtlas(true);
+        this.atlasMsdf = new GuiGlGlyphAtlas(true);
         this.snapshotGen = 1UL;
         this.bitmapTick = 0UL;
         this.bitmapCacheBytes = 0L;
@@ -484,6 +486,22 @@ public class GuiGlContext : IDisposable {
         get { return this.atlas4.PackingEpoch; }
     }
 
+    internal uint AtlasMsdfTexture {
+        get { return this.atlasMsdf.TextureId; }
+    }
+
+    public bool IsAtlasMsdfAllocated {
+        get { return this.atlasMsdf.TextureId != 0U; }
+    }
+
+    internal int AtlasMsdfSize {
+        get { return this.atlasMsdf.Size; }
+    }
+
+    internal ulong AtlasMsdfEpoch {
+        get { return this.atlasMsdf.PackingEpoch; }
+    }
+
     private static long ResolveBitmapBudget() {
         string envMb = Interop.EnvVar("ZAN_GUI_BITMAP_MB");
         if (envMb != null && envMb.Length > 0) {
@@ -542,6 +560,8 @@ public class GuiGlContext : IDisposable {
         // 彩色/LCD 4 通道字形图集（1024×1024 RGBA = 4 MiB VRAM）延迟到首次上传 RGBA 字形时按需创建。
         this.atlas4.TextureId = 0U;
         this.atlas4.ResetPacking();
+        this.atlasMsdf.TextureId = 0U;
+        this.atlasMsdf.ResetPacking();
     }
 
     private bool EnsureAtlas4() {
@@ -552,6 +572,18 @@ public class GuiGlContext : IDisposable {
         if (id == 0U) { return false; }
         this.atlas4.TextureId = id;
         this.atlas4.ResetPacking();
+        return true;
+    }
+
+    private bool EnsureAtlasMsdf() {
+        if (this.atlasMsdf.TextureId != 0U) { return true; }
+        if (!this.IsReady) { return false; }
+        // MSDF 依赖硬件双线性插值重建任意缩放平滑矢量边，必须使用 GpuFilter.Linear。
+        uint id = this.device.CreateTexture(this.atlasMsdf.Size, this.atlasMsdf.Size, GpuFormat.Color,
+                                            GpuFilter.Linear, GpuFilter.Linear);
+        if (id == 0U) { return false; }
+        this.atlasMsdf.TextureId = id;
+        this.atlasMsdf.ResetPacking();
         return true;
     }
 
@@ -1096,17 +1128,18 @@ public class GuiGlContext : IDisposable {
         if (!this.IsReady || tile == null || !tile.IsValid()) {
             return false;
         }
-        bool useRgbaAtlas = tile.IsRgba || tile.Bpp == 4;
-        GuiGlGlyphAtlas atlas = useRgbaAtlas ? this.atlas4 : this.atlas1;
+        bool isMsdf = tile.IsMsdf;
+        bool useRgbaAtlas = !isMsdf && (tile.IsRgba || tile.Bpp == 4);
+        GuiGlGlyphAtlas atlas = isMsdf ? this.atlasMsdf : (useRgbaAtlas ? this.atlas4 : this.atlas1);
         if (tile.Id != 0U && tile.GpuAtlasEpoch == atlas.PackingEpoch) {
             return false;
         }
-        int maxTile = useRgbaAtlas ? GuiGlGlyphAtlas.RgbaDim : GuiGlGlyphAtlas.Dim;
+        int maxTile = (isMsdf || useRgbaAtlas) ? GuiGlGlyphAtlas.RgbaDim : GuiGlGlyphAtlas.Dim;
         if (tile.Width > maxTile - 2 || tile.Height > maxTile - 2) {
             return false;
         }
         if (atlas.TextureId == 0U) { return false; }
-        int atlasKind = tile.IsRgba ? 9 : (tile.Bpp == 4 ? 6 : 5);
+        int atlasKind = isMsdf ? GuiGlBatcher.KindTextMsdf : (tile.IsRgba ? 9 : (tile.Bpp == 4 ? 6 : 5));
         ulong key = ((ulong)tile.Id << 32) | (ulong)tile.Rev;
         GuiGlGlyphSlot existing = null;
         if (tile.Id != 0U && atlas.Slots.TryGetValue(key, out existing) && existing != null) {
@@ -1129,8 +1162,9 @@ public class GuiGlContext : IDisposable {
         out float v1,
         out int kind
     ) {
-        bool useRgbaAtlas = tile != null && (tile.IsRgba || tile.Bpp == 4);
-        GuiGlGlyphAtlas atlas = useRgbaAtlas ? this.atlas4 : this.atlas1;
+        bool isMsdf = tile != null && tile.IsMsdf;
+        bool useRgbaAtlas = tile != null && !isMsdf && (tile.IsRgba || tile.Bpp == 4);
+        GuiGlGlyphAtlas atlas = isMsdf ? this.atlasMsdf : (useRgbaAtlas ? this.atlas4 : this.atlas1);
         if (this.IsReady && tile != null && tile.Id != 0U && atlas.TextureId != 0U && tile.GpuAtlasEpoch == atlas.PackingEpoch) {
             u0 = tile.GpuU0;
             v0 = tile.GpuV0;
@@ -1147,16 +1181,18 @@ public class GuiGlContext : IDisposable {
         if (!this.IsReady || tile == null || !tile.IsValid()) {
             return false;
         }
-        int maxTile = useRgbaAtlas ? GuiGlGlyphAtlas.RgbaDim : GuiGlGlyphAtlas.Dim;
+        int maxTile = (isMsdf || useRgbaAtlas) ? GuiGlGlyphAtlas.RgbaDim : GuiGlGlyphAtlas.Dim;
         if (tile.Width > maxTile - 2 || tile.Height > maxTile - 2) {
             return false;
         }
-        if (useRgbaAtlas && atlas.TextureId == 0U) {
+        if (isMsdf && atlas.TextureId == 0U) {
+            if (!EnsureAtlasMsdf()) { return false; }
+        } else if (useRgbaAtlas && atlas.TextureId == 0U) {
             if (!EnsureAtlas4()) { return false; }
         }
         if (atlas.TextureId == 0U) { return false; }
 
-        int atlasKind = tile.IsRgba ? 9 : (tile.Bpp == 4 ? 6 : 5);
+        int atlasKind = isMsdf ? GuiGlBatcher.KindTextMsdf : (tile.IsRgba ? 9 : (tile.Bpp == 4 ? 6 : 5));
         ulong key = ((ulong)tile.Id << 32) | (ulong)tile.Rev;
         GuiGlGlyphSlot slot = null;
         GuiGlGlyphSlot existing = null;
@@ -1198,10 +1234,18 @@ public class GuiGlContext : IDisposable {
         }
 
         float inv = atlas.InvSize;
-        u0 = (float)slot.X * inv;
-        v0 = (float)slot.Y * inv;
-        u1 = (float)(slot.X + slot.Width) * inv;
-        v1 = (float)(slot.Y + slot.Height) * inv;
+        if (isMsdf && slot.Width >= 2 && slot.Height >= 2) {
+            // 线性采样半像素内缩，确保双线性插值绝不越界串扰相邻字形槽。
+            u0 = ((float)slot.X + 0.5f) * inv;
+            v0 = ((float)slot.Y + 0.5f) * inv;
+            u1 = ((float)(slot.X + slot.Width) - 0.5f) * inv;
+            v1 = ((float)(slot.Y + slot.Height) - 0.5f) * inv;
+        } else {
+            u0 = (float)slot.X * inv;
+            v0 = (float)slot.Y * inv;
+            u1 = (float)(slot.X + slot.Width) * inv;
+            v1 = (float)(slot.Y + slot.Height) * inv;
+        }
         kind = slot.AtlasKind;
         if (tile.Id != 0U) {
             tile.GpuAtlasEpoch = atlas.PackingEpoch;
@@ -1589,6 +1633,10 @@ public class GuiGlContext : IDisposable {
             if (this.atlas4.TextureId != 0U) {
                 this.device.DestroyTexture(this.atlas4.TextureId);
                 this.atlas4.TextureId = 0U;
+            }
+            if (this.atlasMsdf.TextureId != 0U) {
+                this.device.DestroyTexture(this.atlasMsdf.TextureId);
+                this.atlasMsdf.TextureId = 0U;
             }
             if (this.device is GlGpuDevice) { GuiGlShaders.ClearCache(true); }
             this.device.Dispose();
