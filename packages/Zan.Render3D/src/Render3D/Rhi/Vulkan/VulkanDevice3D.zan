@@ -34,6 +34,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private const int VkSuccess = 0;
     private const uint VkQueueGraphicsBit = 1u;
     private const uint VkQueueComputeBit = 2u;
+    private const uint VkQueueTransferBit = 4u;
     private const uint VkMemoryPropertyDeviceLocalBit = 1u;
     private const uint VkMemoryPropertyHostVisibleBit = 2u;
     private const uint VkMemoryPropertyHostCoherentBit = 4u;
@@ -141,6 +142,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private bool hasDedicatedAsyncCompute;
     private uint asyncComputeFamilyIndex;
     private nint asyncComputeQueue;
+    private bool hasDedicatedTransfer;
+    private uint transferFamilyIndex;
+    private nint transferQueue;
 
     public VulkanDevice3D() {
         this.caps = new GpuCapabilities3D();
@@ -156,6 +160,10 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     public bool HasDedicatedAsyncComputeQueue { get { return this.hasDedicatedAsyncCompute; } }
     internal uint AsyncComputeFamilyIndex { get { return this.asyncComputeFamilyIndex; } }
     internal nint RawAsyncComputeQueue { get { return this.asyncComputeQueue != (nint)0 ? this.asyncComputeQueue : this.queue; } }
+    public bool HasDedicatedTransferQueue { get { return this.hasDedicatedTransfer; } }
+    internal uint TransferFamilyIndex { get { return this.transferFamilyIndex; } }
+    internal nint RawTransferQueue { get { return this.transferQueue != (nint)0 ? this.transferQueue : this.queue; } }
+    internal nint FnCmdCopyBuffer { get { return this.fnCmdCopyBuffer; } }
     internal nint FnCreateCommandPool { get { return this.fnCreateCommandPool; } }
     internal nint FnDestroyCommandPool { get { return this.fnDestroyCommandPool; } }
     internal nint FnAllocateCommandBuffers { get { return this.fnAllocateCommandBuffers; } }
@@ -678,6 +686,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         uint bestQueueIdx = 0u;
         bool bestHasAsync = false;
         uint bestAsyncIdx = 0u;
+        bool bestHasTransfer = false;
+        uint bestTransferIdx = 0u;
 
         for (int i = 0; i < (int)devCount; i = i + 1) {
             if (forcedIndex >= 0 && i != forcedIndex) { continue; }
@@ -692,6 +702,7 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             NativeMemory.InvokeVoid(this.fnGetPhysQueueProps, pd, ref qCount, qProps);
             int foundQ = -1;
             int foundAsync = -1;
+            int foundTransfer = -1;
             for (int q = 0; q < (int)qCount; q = q + 1) {
                 uint qFlags = NativeMemory.Read<uint>(qProps + (nint)((long)q * 24L));
                 if (foundQ < 0 && (qFlags & (VkQueueGraphicsBit | VkQueueComputeBit)) == (VkQueueGraphicsBit | VkQueueComputeBit)) {
@@ -699,6 +710,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
                 }
                 if (foundAsync < 0 && (qFlags & VkQueueComputeBit) != 0u && (qFlags & VkQueueGraphicsBit) == 0u) {
                     foundAsync = q;
+                }
+                if (foundTransfer < 0 && (qFlags & VkQueueTransferBit) != 0u && (qFlags & (VkQueueGraphicsBit | VkQueueComputeBit)) == 0u) {
+                    foundTransfer = q;
                 }
             }
             if (foundQ < 0) {
@@ -718,6 +732,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
                 bestQueueIdx = (uint)foundQ;
                 bestHasAsync = (foundAsync >= 0 && foundAsync != foundQ);
                 bestAsyncIdx = bestHasAsync ? (uint)foundAsync : (uint)foundQ;
+                bestHasTransfer = (foundTransfer >= 0 && foundTransfer != foundQ && foundTransfer != foundAsync);
+                bestTransferIdx = bestHasTransfer ? (uint)foundTransfer : (uint)foundQ;
             }
         }
         NativeMemory.Free(devs);
@@ -731,6 +747,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.queueFamilyIndex = bestQueueIdx;
         this.hasDedicatedAsyncCompute = bestHasAsync;
         this.asyncComputeFamilyIndex = bestAsyncIdx;
+        this.hasDedicatedTransfer = bestHasTransfer;
+        this.transferFamilyIndex = bestTransferIdx;
 
         // 填充真实硬件 GpuCapabilities3D 与精确限制（跨 NVIDIA/AMD/Intel/Apple/Adreno/Mali/CPU）
         NativeMemory.Fill(props, 0, 1024);
@@ -869,20 +887,31 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     }
 
     private bool CreateLogicalDeviceAndQueue(bool enableSwapchain) {
-        uint qInfoCount = this.hasDedicatedAsyncCompute ? 2u : 1u;
+        uint qInfoCount = 1u + (this.hasDedicatedAsyncCompute ? 1u : 0u) + (this.hasDedicatedTransfer ? 1u : 0u);
         nint prio = NativeMemory.Alloc(4);
         NativeMemory.Write<float>(prio, 1.0f);
         nint qci = NativeMemory.Alloc((long)qInfoCount * 40L);
         NativeMemory.Fill(qci, 0, (long)qInfoCount * 40L);
+        uint qSlot = 0u;
         NativeMemory.Write<uint>(qci + (nint)0, 2u); // VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
         NativeMemory.Write<uint>(qci + (nint)20, this.queueFamilyIndex);
         NativeMemory.Write<uint>(qci + (nint)24, 1u);
         NativeMemory.Write<nint>(qci + (nint)32, prio);
+        qSlot = qSlot + 1u;
         if (this.hasDedicatedAsyncCompute) {
-            NativeMemory.Write<uint>(qci + (nint)40, 2u);
-            NativeMemory.Write<uint>(qci + (nint)60, this.asyncComputeFamilyIndex);
-            NativeMemory.Write<uint>(qci + (nint)64, 1u);
-            NativeMemory.Write<nint>(qci + (nint)72, prio);
+            long off = (long)qSlot * 40L;
+            NativeMemory.Write<uint>(qci + (nint)(off + 0L), 2u);
+            NativeMemory.Write<uint>(qci + (nint)(off + 20L), this.asyncComputeFamilyIndex);
+            NativeMemory.Write<uint>(qci + (nint)(off + 24L), 1u);
+            NativeMemory.Write<nint>(qci + (nint)(off + 32L), prio);
+            qSlot = qSlot + 1u;
+        }
+        if (this.hasDedicatedTransfer) {
+            long off = (long)qSlot * 40L;
+            NativeMemory.Write<uint>(qci + (nint)(off + 0L), 2u);
+            NativeMemory.Write<uint>(qci + (nint)(off + 20L), this.transferFamilyIndex);
+            NativeMemory.Write<uint>(qci + (nint)(off + 24L), 1u);
+            NativeMemory.Write<nint>(qci + (nint)(off + 32L), prio);
         }
 
         nint dci = NativeMemory.Alloc(72);
@@ -990,6 +1019,13 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             this.asyncComputeQueue = aq;
         } else {
             this.asyncComputeQueue = (nint)0;
+        }
+        if (this.hasDedicatedTransfer) {
+            nint tq = (nint)0;
+            NativeMemory.InvokeVoid(this.fnGetDeviceQueue, this.device, this.transferFamilyIndex, 0u, ref tq);
+            this.transferQueue = tq;
+        } else {
+            this.transferQueue = (nint)0;
         }
 
         nint cpci = NativeMemory.Alloc(24);
@@ -1494,6 +1530,8 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         this.queue = (nint)0;
         this.asyncComputeQueue = (nint)0;
         this.hasDedicatedAsyncCompute = false;
+        this.transferQueue = (nint)0;
+        this.hasDedicatedTransfer = false;
         this.device = (nint)0;
         this.physicalDevice = (nint)0;
         this.instance = (nint)0;

@@ -1298,6 +1298,90 @@ public static class Program {
         vk.Dispose();
     }
 
+    private static void TestP3AsyncCopyAndMipStreaming() {
+        // 1) MipmapStreamer3D 预算管控 + 屏幕占比 Mip 计算 + LRU 驱逐（全平台确定性）
+        int mips = GpuTextureData3D.ComputeMaxMipCount(512, 512);
+        GpuTextureData3D td = new GpuTextureData3D();
+        td.Width = 512; td.Height = 512; td.MipCount = mips; td.Format = GpuTextureFormat3D.Bc7Unorm;
+        int total = 0; int mw = 512; int mh = 512;
+        for (int m = 0; m < mips; m = m + 1) {
+            int rb; int rc; int bs;
+            GpuTextureData3D.ComputeMipLayout(GpuTextureFormat3D.Bc7Unorm, mw, mh, out rb, out rc, out bs);
+            GpuTextureMip3D mi = new GpuTextureMip3D();
+            mi.Width = mw; mi.Height = mh; mi.RowBytes = rb; mi.RowCount = rc; mi.ByteSize = bs; mi.DataOffset = total;
+            td.Mips.Add(mi); total = total + bs;
+            mw = mw > 1 ? (mw >> 1) : 1; mh = mh > 1 ? (mh >> 1) : 1;
+        }
+        td.RawBytes = new byte[total];
+
+        MipmapStreamer3D st = new MipmapStreamer3D(900L * 1024L); // 900 KiB 预算（仅够 ~2.5 张满清 512 BC7）
+        for (int i = 0; i < 6; i = i + 1) { st.RegisterTexture("T" + i.ToString(), td, 64); }
+        Check(st.TextureCount == 6 && st.VramSavingsPercent > 95.0, "p3-mip-tail-init");
+        int dNear = MipmapStreamer3D.ComputeDesiredMip(2.0f, 1.5f, 1080.0f, 1.047f, 512, mips);
+        int dFar  = MipmapStreamer3D.ComputeDesiredMip(0.5f, 200.0f, 1080.0f, 1.047f, 512, mips);
+        Check(dNear == 0 && dFar >= 3, "p3-mip-desired");
+
+        for (long f = 1L; f <= 8L; f = f + 1L) {
+            st.RequestMip(0, 0, f); st.RequestMip(1, 0, f);
+            st.Tick(f, 4, 2L * 1024L * 1024L, null, null);
+        }
+        StreamedTextureEntry3D se0 = st.GetEntry(0);
+        Check(se0 != null && se0.ResidentTopMip == 0 && st.TotalResidentBytes <= st.VramBudgetBytes, "p3-mip-promote");
+        for (long f = 9L; f <= 20L; f = f + 1L) {
+            st.RequestMip(2, 0, f); st.RequestMip(3, 0, f);
+            st.Tick(f, 4, 2L * 1024L * 1024L, null, null);
+        }
+        StreamedTextureEntry3D se2 = st.GetEntry(2);
+        Check(se2 != null && se2.ResidentTopMip == 0 && st.TotalDemotions > 0L && st.TotalResidentBytes <= st.VramBudgetBytes, "p3-mip-lru-evict");
+
+        // 2) D3D12 独立硬件 DMA COPY 队列实测（有硬件时）
+        D3D12Device3D d3d = new D3D12Device3D();
+        if (d3d.Initialize()) {
+            D3D12AsyncCopyQueue3D dc = new D3D12AsyncCopyQueue3D(d3d);
+            if (dc.Initialize(3L * 256L * 1024L)) {
+                long dst = d3d.CreateBuffer(4096L, GpuBufferUsage3D.Storage);
+                long rb = d3d.CreateBuffer(4096L, GpuBufferUsage3D.Readback);
+                nint src = NativeMemory.Alloc(4096L);
+                for (int i = 0; i < 1024; i = i + 1) { NativeMemory.At<uint>(src, (long)i) = 0x5A000000u ^ (uint)i; }
+                ulong fv = dc.UploadBufferAsync(dst, 0L, src, 4096L);
+                Check(fv > 0UL && dc.GraphicsWaitOnCopy(fv), "p3-d3d12-dma-submit");
+                dc.WaitForCopy(fv);
+                d3d.CopyBuffer(dst, 0L, rb, 0L, 16L);
+                nint outP = NativeMemory.Alloc(16L);
+                d3d.ReadbackBuffer(rb, outP, 16L, 0L);
+                Check(NativeMemory.At<uint>(outP, 0L) == 0x5A000000u && NativeMemory.At<uint>(outP, 3L) == 0x5A000003u, "p3-d3d12-dma-exact");
+                NativeMemory.Free(outP); NativeMemory.Free(src);
+                d3d.DestroyBuffer(rb); d3d.DestroyBuffer(dst);
+            }
+            dc.Dispose();
+        }
+        d3d.Dispose();
+
+        // 3) Vulkan 独立硬件 DMA TRANSFER 队列实测（有硬件时）
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (vk.Initialize()) {
+            VulkanAsyncCopyQueue3D vc = new VulkanAsyncCopyQueue3D(vk);
+            if (vc.Initialize(3L * 256L * 1024L)) {
+                long dst = vk.CreateBuffer(4096L, GpuBufferUsage3D.Storage | GpuBufferUsage3D.DeviceLocal);
+                long rb = vk.CreateBuffer(4096L, GpuBufferUsage3D.Readback);
+                nint src = NativeMemory.Alloc(4096L);
+                for (int i = 0; i < 1024; i = i + 1) { NativeMemory.At<uint>(src, (long)i) = 0x7B000000u ^ (uint)i; }
+                ulong sem;
+                bool ok = vc.UploadBufferAsync(dst, 0L, src, 4096L, true, out sem);
+                Check(ok && vc.SubmitGraphicsWaitingOnCopy((nint cmd) => { }, sem), "p3-vk-dma-submit");
+                vc.WaitIdle();
+                vk.CopyBuffer(dst, 0L, rb, 0L, 16L);
+                nint outP = NativeMemory.Alloc(16L);
+                vk.ReadbackBuffer(rb, outP, 16L, 0L);
+                Check(NativeMemory.At<uint>(outP, 0L) == 0x7B000000u && NativeMemory.At<uint>(outP, 3L) == 0x7B000003u, "p3-vk-dma-exact");
+                NativeMemory.Free(outP); NativeMemory.Free(src);
+                vk.DestroyBuffer(rb); vk.DestroyBuffer(dst);
+            }
+            vc.Dispose();
+        }
+        vk.Dispose();
+    }
+
     public static int Main() {
         // 1) Metal MSL 2.x 全 AAA 管线契约（全平台可执行）
         string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
@@ -1479,6 +1563,7 @@ public static class Program {
         TestP2SvgfAndMetal3();
         TestLastMile2VulkanParity();
         TestP3RenderGraph();
+        TestP3AsyncCopyAndMipStreaming();
 
         if (fails == 0) {
             Console.WriteLine("PASS render3d_universal_rhi");

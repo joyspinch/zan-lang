@@ -1,0 +1,248 @@
+// MipmapStreamer3D.zan: 跨后端虚拟纹理 / Mipmap 异步流式加载调度器（VRAM 预算管控 + 屏幕占比优先级 + LRU 降级驱逐）。
+//
+// 核心机制（对标 UE5 Texture Streaming / Frostbite Virtual Mip Streamer）：
+//   1. 常驻尾 Mip（Mip Tail，如 <= 64×64）毫秒级就绪，保证零贴图黑块；高分辨率顶部 Mip（Mip 0..k）按相机屏幕占比按需流式提升；
+//   2. 每帧严格受限于 VRAM 总预算（VramBudgetBytes）与每帧 DMA 带宽上限（MaxUploadBytesPerFrame），杜绝切图/跑图帧率毛刺；
+//   3. 预算吃紧时自动按 LRU + 距离优先级降级远处纹理的顶部 Mip 释放显存；
+//   4. 完全解耦底层拷贝引擎：可直连 D3D12AsyncCopyQueue3D / VulkanAsyncCopyQueue3D 实现真硬件 DMA 异步流式上传。
+
+using System;
+using System.Collections.Generic;
+
+namespace Render3D.Rhi;
+
+public sealed class StreamedTextureEntry3D {
+    public int TextureId;
+    public string Name;
+    public GpuTextureData3D SourceData;
+    public int FullMipCount;
+    public int TailMipStart;        // 常驻低清尾 Mip 起始级（绝不被驱逐）
+    public int ResidentTopMip;      // 当前 GPU 已就绪的最高清晰度 Mip（0 = 全清）
+    public int DesiredTopMip;       // 本帧相机期望的最高清晰度 Mip
+    public long ResidentBytes;      // 当前驻留显存字节数
+    public long LastUsedFrame;      // 最近被场景引用的帧号（用于 LRU 驱逐）
+
+    // 在途异步 DMA 上传状态
+    public bool HasPendingUpload;
+    public int PendingTargetMip;
+    public ulong PendingFenceValue;
+    public long PendingAddedBytes;
+}
+
+public sealed class MipmapStreamer3D {
+    private long vramBudgetBytes;
+    private long totalResidentBytes;
+    private long totalFullUnstreamedBytes;
+    private List<StreamedTextureEntry3D> entries;
+
+    private long totalPromotions;
+    private long totalDemotions;
+    private long totalStreamedBytes;
+
+    public MipmapStreamer3D(long vramBudgetBytes) {
+        this.vramBudgetBytes = vramBudgetBytes > 0L ? vramBudgetBytes : (256L * 1024L * 1024L);
+        this.entries = new List<StreamedTextureEntry3D>();
+    }
+
+    public long VramBudgetBytes {
+        get { return this.vramBudgetBytes; }
+        set { if (value > 0L) { this.vramBudgetBytes = value; } }
+    }
+    public int TextureCount { get { return this.entries.Count; } }
+    public long TotalResidentBytes { get { return this.totalResidentBytes; } }
+    public long TotalFullUnstreamedBytes { get { return this.totalFullUnstreamedBytes; } }
+    public long TotalPromotions { get { return this.totalPromotions; } }
+    public long TotalDemotions { get { return this.totalDemotions; } }
+    public long TotalStreamedBytes { get { return this.totalStreamedBytes; } }
+
+    public double VramSavingsPercent {
+        get {
+            if (this.totalFullUnstreamedBytes <= 0L || this.totalResidentBytes >= this.totalFullUnstreamedBytes) { return 0.0; }
+            return (double)(this.totalFullUnstreamedBytes - this.totalResidentBytes) * 100.0 / (double)this.totalFullUnstreamedBytes;
+        }
+    }
+
+    public StreamedTextureEntry3D GetEntry(int texId) {
+        if (texId < 0 || texId >= this.entries.Count) { return null; }
+        return this.entries[texId];
+    }
+
+    // 注册一张多级 Mip 纹理；仅初始常驻尾 Mip（尺寸 <= tailMaxDim，如 64px），其余顶部 Mip 按需异步流式提升。
+    public int RegisterTexture(string name, GpuTextureData3D fullData, int tailMaxDim) {
+        if (fullData == null || fullData.Mips == null || fullData.MipCount <= 0) { return -1; }
+        int maxTail = tailMaxDim > 0 ? tailMaxDim : 64;
+        int tailStart = fullData.MipCount - 1;
+        for (int m = 0; m < fullData.MipCount; m = m + 1) {
+            GpuTextureMip3D mi = fullData.Mips[m];
+            if (mi.Width <= maxTail && mi.Height <= maxTail) {
+                tailStart = m;
+                break;
+            }
+        }
+
+        long fullBytes = 0L;
+        long tailBytes = 0L;
+        for (int m = 0; m < fullData.MipCount; m = m + 1) {
+            long bs = (long)fullData.Mips[m].ByteSize;
+            fullBytes = fullBytes + bs;
+            if (m >= tailStart) { tailBytes = tailBytes + bs; }
+        }
+
+        StreamedTextureEntry3D e = new StreamedTextureEntry3D();
+        e.TextureId = this.entries.Count;
+        e.Name = name != null ? name : ("StreamTex" + e.TextureId.ToString());
+        e.SourceData = fullData;
+        e.FullMipCount = fullData.MipCount;
+        e.TailMipStart = tailStart;
+        e.ResidentTopMip = tailStart;
+        e.DesiredTopMip = tailStart;
+        e.ResidentBytes = tailBytes;
+        e.LastUsedFrame = 0L;
+
+        this.entries.Add(e);
+        this.totalFullUnstreamedBytes = this.totalFullUnstreamedBytes + fullBytes;
+        this.totalResidentBytes = this.totalResidentBytes + tailBytes;
+        return e.TextureId;
+    }
+
+    // 根据物体世界包围半径、到相机距离、屏幕高度与 FOV 计算该纹理所需的精确目标 Mip 级。
+    public static int ComputeDesiredMip(float worldRadius, float distToCamera, float screenHeightPx,
+                                        float fovYRad, int baseTexDim, int maxMipCount) {
+        if (maxMipCount <= 1 || baseTexDim <= 1) { return 0; }
+        float safeDist = distToCamera > 0.05f ? distToCamera : 0.05f;
+        float tanHalf = (float)Math.Tan((double)(fovYRad * 0.5f));
+        if (tanHalf < 0.01f) { tanHalf = 0.01f; }
+        float screenSpanPx = (worldRadius / (safeDist * tanHalf)) * screenHeightPx;
+        if (screenSpanPx <= 1.0f) { return maxMipCount - 1; }
+        double ratio = (double)baseTexDim / (double)screenSpanPx;
+        if (ratio <= 1.0) { return 0; }
+        int mip = (int)Math.Floor(Math.Log(ratio) / Math.Log(2.0));
+        if (mip < 0) { mip = 0; }
+        if (mip >= maxMipCount) { mip = maxMipCount - 1; }
+        return mip;
+    }
+
+    // 场景每帧向流式调度器汇报某纹理的期望 Mip 与最新使用帧号。
+    public void RequestMip(int texId, int desiredTopMip, long currentFrame) {
+        StreamedTextureEntry3D e = this.GetEntry(texId);
+        if (e == null) { return; }
+        int clamped = desiredTopMip < 0 ? 0 : (desiredTopMip > e.TailMipStart ? e.TailMipStart : desiredTopMip);
+        e.DesiredTopMip = clamped;
+        e.LastUsedFrame = currentFrame;
+    }
+
+    // 每帧执行流式调度三阶段：完成在途 DMA -> 预算超限时 LRU 降级驱逐 -> 按优先级发起限流异步 DMA 提升。
+    // 返回本帧实际发起的异步 Mip 上传次数。
+    public int Tick(long currentFrame, int maxUploadsPerFrame, long maxUploadBytesPerFrame,
+                    Func<StreamedTextureEntry3D, int, ulong> submitMipUpload,
+                    Func<ulong, bool> pollFenceComplete) {
+        int n = this.entries.Count;
+        if (n == 0) { return 0; }
+
+        // 1) 轮询并完结已完成的在途 DMA 上传（无锁就绪切换 MinLOD）
+        for (int i = 0; i < n; i = i + 1) {
+            StreamedTextureEntry3D e = this.entries[i];
+            if (!e.HasPendingUpload) { continue; }
+            bool done = pollFenceComplete == null || pollFenceComplete(e.PendingFenceValue);
+            if (done) {
+                e.HasPendingUpload = false;
+                if (e.PendingTargetMip < e.ResidentTopMip) {
+                    e.ResidentTopMip = e.PendingTargetMip;
+                    e.ResidentBytes = e.ResidentBytes + e.PendingAddedBytes;
+                    this.totalResidentBytes = this.totalResidentBytes + e.PendingAddedBytes;
+                    this.totalPromotions = this.totalPromotions + 1L;
+                }
+                e.PendingAddedBytes = 0L;
+                e.PendingFenceValue = 0UL;
+            }
+        }
+
+        // 2) 若需要新上传或超预算，先按 LRU 降级远处/久未使用的顶部 Mip 腾出预算空间
+        this.EvictToBudget(0L);
+
+        // 3) 收集待提升纹理并按 (清晰度缺口 DESC, 最近使用帧 DESC) 排序
+        List<StreamedTextureEntry3D> promoteList = new List<StreamedTextureEntry3D>();
+        for (int i = 0; i < n; i = i + 1) {
+            StreamedTextureEntry3D e = this.entries[i];
+            if (!e.HasPendingUpload && e.DesiredTopMip < e.ResidentTopMip) {
+                promoteList.Add(e);
+            }
+        }
+        for (int i = 0; i < promoteList.Count; i = i + 1) {
+            for (int j = i + 1; j < promoteList.Count; j = j + 1) {
+                int gapI = promoteList[i].ResidentTopMip - promoteList[i].DesiredTopMip;
+                int gapJ = promoteList[j].ResidentTopMip - promoteList[j].DesiredTopMip;
+                bool swap = gapJ > gapI || (gapJ == gapI && promoteList[j].LastUsedFrame > promoteList[i].LastUsedFrame);
+                if (swap) {
+                    StreamedTextureEntry3D tmp = promoteList[i]; promoteList[i] = promoteList[j]; promoteList[j] = tmp;
+                }
+            }
+        }
+
+        int uploadsIssued = 0;
+        long bytesIssued = 0L;
+        int maxUps = maxUploadsPerFrame > 0 ? maxUploadsPerFrame : 4;
+        long maxBytes = maxUploadBytesPerFrame > 0L ? maxUploadBytesPerFrame : (4L * 1024L * 1024L);
+
+        for (int i = 0; i < promoteList.Count && uploadsIssued < maxUps; i = i + 1) {
+            StreamedTextureEntry3D e = promoteList[i];
+            int nextMip = e.ResidentTopMip - 1; // 逐级平滑流式提升（先出次清再出最高清，杜绝单帧卡顿）
+            if (nextMip < 0) { continue; }
+            long mipBytes = (long)e.SourceData.Mips[nextMip].ByteSize;
+            if (uploadsIssued > 0 && bytesIssued + mipBytes > maxBytes) { continue; }
+
+            // 若加上本级会超出预算，尝试 LRU 驱逐更冷门纹理腾出空间
+            if (this.totalResidentBytes + mipBytes > this.vramBudgetBytes) {
+                this.EvictToBudgetExcluding(mipBytes, e.TextureId, e.LastUsedFrame);
+                if (this.totalResidentBytes + mipBytes > this.vramBudgetBytes) { continue; }
+            }
+
+            ulong fv = submitMipUpload != null ? submitMipUpload(e, nextMip) : 1UL;
+            if (fv == 0UL) { continue; }
+            e.HasPendingUpload = true;
+            e.PendingTargetMip = nextMip;
+            e.PendingFenceValue = fv;
+            e.PendingAddedBytes = mipBytes;
+            uploadsIssued = uploadsIssued + 1;
+            bytesIssued = bytesIssued + mipBytes;
+            this.totalStreamedBytes = this.totalStreamedBytes + mipBytes;
+        }
+        return uploadsIssued;
+    }
+
+    private void EvictToBudget(long reserveBytes) {
+        this.EvictToBudgetExcluding(reserveBytes, -1, 0x7FFFFFFFFFFFFFFFL);
+    }
+
+    private void EvictToBudgetExcluding(long reserveBytes, int protectTexId, long protectFrame) {
+        while (this.totalResidentBytes + reserveBytes > this.vramBudgetBytes) {
+            int victimIdx = -1;
+            long oldestFrame = 0x7FFFFFFFFFFFFFFFL;
+            int biggestOverRes = -9999;
+
+            for (int i = 0; i < this.entries.Count; i = i + 1) {
+                StreamedTextureEntry3D e = this.entries[i];
+                if (e.TextureId == protectTexId || e.HasPendingUpload || e.ResidentTopMip >= e.TailMipStart) { continue; }
+                // 优先驱逐比期望更清晰（可无损降级）或更旧帧的纹理
+                int overRes = e.DesiredTopMip - e.ResidentTopMip;
+                if (overRes <= 0 && e.LastUsedFrame >= protectFrame) { continue; }
+                bool better = victimIdx < 0
+                    || (overRes > 0 && biggestOverRes <= 0)
+                    || ((overRes > 0) == (biggestOverRes > 0) && e.LastUsedFrame < oldestFrame);
+                if (better) {
+                    victimIdx = i;
+                    oldestFrame = e.LastUsedFrame;
+                    biggestOverRes = overRes;
+                }
+            }
+            if (victimIdx < 0) { break; }
+
+            StreamedTextureEntry3D v = this.entries[victimIdx];
+            long freed = (long)v.SourceData.Mips[v.ResidentTopMip].ByteSize;
+            v.ResidentTopMip = v.ResidentTopMip + 1;
+            v.ResidentBytes = v.ResidentBytes - freed;
+            this.totalResidentBytes = this.totalResidentBytes - freed;
+            this.totalDemotions = this.totalDemotions + 1L;
+        }
+    }
+}
