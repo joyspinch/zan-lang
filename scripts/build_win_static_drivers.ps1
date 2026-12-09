@@ -1,6 +1,12 @@
 # Builds the native static driver archives used by Windows x64 single-file
 # publishes. GUI/image/audio/video/game are pure Zan; only SQLite is built
 # from the pinned amalgamation used by .github/workflows/drivers.yml.
+# -Profile lean (default): omits unused FTS5/RTREE/deprecated/load_extension and compiles with -Os.
+# -Profile full: enables FTS5 + RTREE + JSON1 at -O2.
+param(
+    [ValidateSet("lean", "full")]
+    [string]$Profile = "lean"
+)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -89,9 +95,15 @@ try {
 }
 
 try {
-    & clang --target=x86_64-w64-windows-gnu -O2 -DNDEBUG `
-        -ffunction-sections -fdata-sections `
-        -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_RTREE `
+    $sqliteFlags = if ($Profile -eq "full") {
+        @("-O2", "-DNDEBUG", "-ffunction-sections", "-fdata-sections",
+          "-DSQLITE_ENABLE_FTS5", "-DSQLITE_ENABLE_JSON1", "-DSQLITE_ENABLE_RTREE")
+    } else {
+        @("-Os", "-DNDEBUG", "-ffunction-sections", "-fdata-sections",
+          "-DSQLITE_ENABLE_JSON1", "-DSQLITE_OMIT_DEPRECATED",
+          "-DSQLITE_OMIT_PROGRESS_CALLBACK", "-DSQLITE_OMIT_LOAD_EXTENSION")
+    }
+    & clang --target=x86_64-w64-windows-gnu @sqliteFlags `
         -c (Join-Path $sqliteSourceDir "sqlite3.c") -o $sqliteObj
     if ($LASTEXITCODE -ne 0) {
         Fail "SQLITE_COMPILE_FAILED" "clang returned $LASTEXITCODE"
@@ -112,4 +124,4 @@ try {
     Fail "SQLITE_LIB_FAILED" $_.Exception.Message
 }
 
-Write-Output ("WIN_STATIC_DRIVERS_OK sqlite=" + $sqliteArchive)
+Write-Output ("WIN_STATIC_DRIVERS_OK profile=" + $Profile + " sqlite=" + $sqliteArchive)
