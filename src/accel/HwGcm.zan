@@ -59,6 +59,15 @@ public static class HwGcm {
     [DllImport("crt", EntryPoint = "zan_aes_gctr_j0_rk")]
     static extern void AesGctrJ0Rk(nint rkb, int nr, nint j0, nint inPtr, long inLen, nint outPtr);
 
+    [DllImport("crt", EntryPoint = "zan_aes_gcm_e0_ks48")]
+    static extern void AesGcmE0Ks48(nint rkb, int nr, nint j0, nint ks4Buf64);
+
+    [DllImport("crt", EntryPoint = "zan_aes_gcm_fused_e0_ctr")]
+    static extern void AesGcmFusedE0Ctr(nint rkb, int nr, nint j0, nint inPtr, long inLen, nint outPtr, nint ej0);
+
+    [DllImport("crt", EntryPoint = "zan_aes_gctr_j0_from")]
+    static extern void AesGctrJ0From(nint rkb, int nr, nint j0, uint addCtr, nint inPtr, long inLen, nint outPtr);
+
     // ---- Low-level load/store helpers ----
 
     [NoAlloc]
@@ -523,7 +532,11 @@ public static class HwGcm {
         nint j0 = NativeMemory.AddressOf(ref j0Buf);
         nint ej0 = NativeMemory.AddressOf(ref ej0Buf);
         ComputeJ0(hPowers, iv, ivLen, j0);
-        AesEcbBlockRk(rkb, nr, j0, ej0);
+        if (inLen > 0L) {
+            AesGcmFusedE0Ctr(rkb, nr, j0, inPtr, inLen, outPtr, ej0);
+        } else {
+            AesEcbBlockRk(rkb, nr, j0, ej0);
+        }
 
         ulong yHi = 0UL;
         ulong yLo = 0UL;
@@ -532,7 +545,6 @@ public static class HwGcm {
         }
 
         if (inLen > 0L) {
-            GcmCtrCryptFromJ0(rkb, nr, j0, inPtr, inLen, outPtr);
             GhashUpdateWithPowers(hPowers, outPtr, inLen, ref yHi, ref yLo);
         }
 
@@ -579,11 +591,15 @@ public static class HwGcm {
         nint hPowers = ctxBuf + (nint)OFF_H_POWERS;
 
         GcmBlock16 j0Buf = new GcmBlock16();
-        GcmBlock16 ej0Buf = new GcmBlock16();
+        GcmBlock64 ks4Buf = new GcmBlock64();
         nint j0 = NativeMemory.AddressOf(ref j0Buf);
-        nint ej0 = NativeMemory.AddressOf(ref ej0Buf);
+        nint ks4 = NativeMemory.AddressOf(ref ks4Buf);
         ComputeJ0(hPowers, iv, ivLen, j0);
-        AesEcbBlockRk(rkb, nr, j0, ej0);
+        if (inLen > 0L) {
+            AesGcmE0Ks48(rkb, nr, j0, ks4);
+        } else {
+            AesEcbBlockRk(rkb, nr, j0, ks4);
+        }
 
         // Authenticate AAD + ciphertext BEFORE releasing any plaintext
         ulong yHi = 0UL;
@@ -602,17 +618,36 @@ public static class HwGcm {
         GhashStep(ref yHi, ref yLo, aadBits, inBits, h1Hi, h1Lo);
 
         // Constant-time 16-byte tag verification
-        ulong expectedHi = yHi ^ Load64Be(ej0);
-        ulong expectedLo = yLo ^ Load64Be(ej0 + (nint)8);
+        ulong expectedHi = yHi ^ Load64Be(ks4);
+        ulong expectedLo = yLo ^ Load64Be(ks4 + (nint)8);
         ulong providedHi = Load64Be(tag16);
         ulong providedLo = Load64Be(tag16 + (nint)8);
         ulong diff = (expectedHi ^ providedHi) | (expectedLo ^ providedLo);
         if (diff != 0UL) {
+            ZeroBytes(ks4, 64L);
             return -2L;
         }
 
         if (inLen > 0L) {
-            GcmCtrCryptFromJ0(rkb, nr, j0, inPtr, inLen, outPtr);
+            long firstLen = inLen <= 48L ? inLen : 48L;
+            nint ksPtr = ks4 + (nint)16;
+            long j = 0L;
+            while (j + 8L <= firstLen) {
+                ulong pv = NativeMemory.ReadUnaligned<ulong>(inPtr + (nint)j);
+                ulong kv = NativeMemory.ReadUnaligned<ulong>(ksPtr + (nint)j);
+                NativeMemory.WriteUnaligned<ulong>(outPtr + (nint)j, pv ^ kv);
+                j += 8L;
+            }
+            while (j < firstLen) {
+                byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)j);
+                byte kv = NativeMemory.AsRef<byte>(ksPtr + (nint)j);
+                NativeMemory.AsRef<byte>(outPtr + (nint)j) = (byte)(pv ^ kv);
+                j += 1L;
+            }
+            if (inLen > 48L) {
+                AesGctrJ0From(rkb, nr, j0, 4U, inPtr + (nint)48, inLen - 48L, outPtr + (nint)48);
+            }
+            ZeroBytes(ks4, 64L);
         }
         return inLen;
     }

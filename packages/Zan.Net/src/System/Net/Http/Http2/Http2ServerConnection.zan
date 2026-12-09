@@ -35,6 +35,12 @@ public class Http2ServerConnection : IDisposable {
     private byte[] sendScratchBuf;
     private byte[] hpackScratchBuf;
     private List<HpackHeader> respHeadersScratch;
+    private HpackHeader respStatus200H;
+    private HpackHeader respStatusOtherH;
+    private HpackHeader respTypeH;
+    private HpackHeader respLenH;
+    private StringBuilder rawHeadersSb;
+    private static string[] SmallLenStrs;
     public int maxHeaderBytes = 65536;
     public int maxRequestBytes = 8388608;
     public int maxConcurrentStreams = 16;
@@ -58,6 +64,21 @@ public class Http2ServerConnection : IDisposable {
         this.sendScratchBuf = new byte[32768];
         this.hpackScratchBuf = new byte[4096];
         this.respHeadersScratch = new List<HpackHeader>();
+        this.respStatus200H = new HpackHeader(":status", "200");
+        this.respStatusOtherH = new HpackHeader(":status", "500");
+        this.respTypeH = new HpackHeader("content-type", "");
+        this.respLenH = new HpackHeader("content-length", "0");
+        this.rawHeadersSb = new StringBuilder(256);
+    }
+
+    private static string LenToStr(int len) {
+        string[] tbl = Http2ServerConnection.SmallLenStrs;
+        if (tbl == null) {
+            tbl = new string[65];
+            for (int i = 0; i <= 64; i = i + 1) { tbl[i] = Convert.ToString(i); }
+            Http2ServerConnection.SmallLenStrs = tbl;
+        }
+        return (len >= 0 && len <= 64) ? tbl[len] : Convert.ToString(len);
     }
     public void SetSyncSender(Http1SendViewSyncFn sendSync) {
         this.sendSyncFn = sendSync;
@@ -112,14 +133,16 @@ public class Http2ServerConnection : IDisposable {
                     int n = await Http2ServerConnection.ReadExactAsync(this.framer, hdr, 9);
                     if (n != 9) { break; }
                 }
-                long nowMs = Stopwatch.GetMilliseconds();
                 if (watch != null) {
                     HttpDeadline.Touch(watch, this.timeoutMs);
-                } else if (this.timeoutMs > 0 && (nowMs - lastActivityMs) > (long)this.timeoutMs) {
-                    await this.FailAsync(11);
-                    break;
+                } else if (this.timeoutMs > 0) {
+                    long nowMs = Stopwatch.GetMilliseconds();
+                    if ((nowMs - lastActivityMs) > (long)this.timeoutMs) {
+                        await this.FailAsync(11);
+                        break;
+                    }
+                    lastActivityMs = nowMs;
                 }
-                lastActivityMs = nowMs;
                 if (!Http2Frame.DecodeHeaderInto(hdr, 0, frame) || frame.length > 16384) {
                     await this.FailAsync(Http2Error.FRAME_SIZE_ERROR); break;
                 }
@@ -387,7 +410,13 @@ public class Http2ServerConnection : IDisposable {
         HttpRequest req = new HttpRequest();
         req.version = "HTTP/2.0";
         req.keepAlive = true;
-        StringBuilder raw = new StringBuilder();
+        StringBuilder raw = this.rawHeadersSb;
+        if (raw == null) {
+            raw = new StringBuilder(256);
+            this.rawHeadersSb = raw;
+        } else {
+            raw.Clear();
+        }
         for (int i = 0; i < headers.Count; i = i + 1) {
             HpackHeader h = headers[i];
             if (h.name == ":method") { req.method = h.value; }
@@ -514,9 +543,18 @@ public class Http2ServerConnection : IDisposable {
             if (!this.connected || stream.reset) { return false; }
             List<HpackHeader> headers = this.respHeadersScratch;
             headers.Clear();
-            headers.Add(new HpackHeader(":status", response.statusCode == 200 ? "200" : Convert.ToString(response.statusCode)));
-            if (response.contentType != null && response.contentType.Length > 0) { headers.Add(new HpackHeader("content-type", response.contentType)); }
-            headers.Add(new HpackHeader("content-length", Convert.ToString(length)));
+            if (response.statusCode == 200) {
+                headers.Add(this.respStatus200H);
+            } else {
+                this.respStatusOtherH.value = Convert.ToString(response.statusCode);
+                headers.Add(this.respStatusOtherH);
+            }
+            if (response.contentType != null && response.contentType.Length > 0) {
+                this.respTypeH.value = response.contentType;
+                headers.Add(this.respTypeH);
+            }
+            this.respLenH.value = Http2ServerConnection.LenToStr(length);
+            headers.Add(this.respLenH);
             bool hasCustomHeaders = response.headers != null && response.headers.Count > 0;
             if (hasCustomHeaders) {
                 for (int i = 0; i < response.headers.Count; i = i + 1) {

@@ -20,6 +20,7 @@ internal class WsClientSession {
     private Queue<AsyncGate> sendWaiters;
     private byte[] maskPool;
     private int maskPos;
+    private byte[] sendScratch;
     private int lastOpcode;
     private int lastLen;
 
@@ -73,20 +74,28 @@ internal class WsClientSession {
         }
     }
 
-    private byte[] EncodeMaskedFromPool(WsFrame frame) {
+    private byte[] EncodeRawMaskedFromPool(int opcode, string payload, byte[] payloadBytes,
+                                           int payloadOff, int payloadLen, out int outLen) {
         if (this.maskPool == null) {
             this.maskPool = new byte[256];
             this.maskPos = 256;
         }
         if (this.maskPos + 4 > 256) {
             if (RandomNumberGenerator.Fill(this.maskPool, 256) < 256) {
-                return frame.EncodeMasked();
+                WsFrame fb = payloadBytes != null
+                    ? WsFrame.RawBytes(opcode, payloadBytes, payloadOff, payloadLen)
+                    : WsFrame.RawFrame(opcode, payload, payloadLen);
+                outLen = WsFrame.HeaderLen(payloadLen) + 4 + payloadLen;
+                return fb.EncodeMasked();
             }
             this.maskPos = 0;
         }
         int off = this.maskPos;
         this.maskPos = off + 4;
-        return frame.EncodeMaskedWithKey(this.maskPool, off);
+        byte[] res = WsFrame.EncodeMaskedInto(opcode, payload, payloadBytes, payloadOff,
+            payloadLen, this.maskPool, off, this.sendScratch, out outLen);
+        this.sendScratch = res;
+        return res;
     }
 
     private bool ValidSend(int opcode, int len) {
@@ -96,7 +105,7 @@ internal class WsClientSession {
             && (opcode < 8 || len <= 125);
     }
 
-    private async bool Send(WsFrame frame) {
+    private async bool SendRawMasked(int opcode, string payload, byte[] payloadBytes, int payloadOff, int len) {
         bool acquired = await this.AcquireSend();
         if (!acquired) { return false; }
         WsReader owner = null;
@@ -110,13 +119,32 @@ internal class WsClientSession {
                 tcp = this.conn;
                 tls = this.stream;
             }
-            byte[] encoded = this.EncodeMaskedFromPool(frame);
-            int total = WsFrame.HeaderLen(frame.payloadLen) + 4 + frame.payloadLen;
+            int total = 0;
+            byte[] encoded = this.EncodeRawMaskedFromPool(opcode, payload, payloadBytes, payloadOff, len, out total);
             int sent = 0;
             if (tls != null) {
-                sent = await tls.SendBytesAsync(encoded, 0, total);
+                long sr = tls.TrySendViewSyncRaw(new StringView((nint)encoded, total));
+                if (sr == (long)total) { return true; }
+                int off = 0;
+                if (sr > 0L) { off = (int)sr; }
+                else if (sr <= -2L) {
+                    int enc = (int)((-sr) - 2L);
+                    if (enc == total) {
+                        int flushed = await tls.SendBytesAsync(encoded, 0, 0);
+                        if (flushed >= 0) { return true; }
+                    }
+                    off = enc;
+                }
+                if (sr == -1L) { this.CloseNow(); return false; }
+                int remSent = await tls.SendBytesAsync(encoded, off, total - off);
+                sent = off + (remSent > 0 ? remSent : 0);
             } else if (tcp != null) {
-                sent = await tcp.SendBytesAsync(encoded, total);
+                int sync = tcp.TrySendBytesSync(encoded, 0, total);
+                if (sync == total) { return true; }
+                if (sync < -1) { this.CloseNow(); return false; }
+                int off = sync > 0 ? sync : 0;
+                int remSent = await tcp.SendBytesAsync(encoded, off, total - off);
+                sent = off + (remSent > 0 ? remSent : 0);
             }
             if (sent != total) { this.CloseNow(); return false; }
             return true;
@@ -134,13 +162,13 @@ internal class WsClientSession {
 
     public async bool SendFrame(int opcode, string payload, int len) {
         if (payload == null || !this.ValidSend(opcode, len)) { return false; }
-        return await this.Send(WsFrame.RawFrame(opcode, payload, len));
+        return await this.SendRawMasked(opcode, payload, null, 0, len);
     }
 
     public async bool SendFrameBytes(int opcode, byte[] payload, int offset, int len) {
         if (payload == null || !this.ValidSend(opcode, len) || offset < 0
             || offset > payload.Length || len > payload.Length - offset) { return false; }
-        return await this.Send(WsFrame.RawBytes(opcode, payload, offset, len));
+        return await this.SendRawMasked(opcode, null, payload, offset, len);
     }
 
     // A single receive owns reader/assembler until delivery or idle timeout.

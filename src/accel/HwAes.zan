@@ -914,15 +914,142 @@ public static class HwAes {
         Store64Be(counter16 + (nint)8, lo);
     }
 
-    [Export("zan_aes_gctr_j0_rk")]
-    public static void AesGctrJ0Rk(nint rkb, int nr, nint j0, nint inPtr, long inLen, nint outPtr) {
+    [NoAlloc]
+    static void XorTailBytes(nint outPtr, nint inPtr, nint ksPtr, long len) {
+        long j = 0L;
+        while (j + 8L <= len) {
+            ulong pv = NativeMemory.ReadUnaligned<ulong>(inPtr + (nint)j);
+            ulong kv = NativeMemory.ReadUnaligned<ulong>(ksPtr + (nint)j);
+            NativeMemory.WriteUnaligned<ulong>(outPtr + (nint)j, pv ^ kv);
+            j += 8L;
+        }
+        while (j < len) {
+            byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)j);
+            byte kv = NativeMemory.AsRef<byte>(ksPtr + (nint)j);
+            NativeMemory.AsRef<byte>(outPtr + (nint)j) = (byte)(pv ^ kv);
+            j += 1L;
+        }
+    }
+
+    [Export("zan_aes_gcm_e0_ks48")]
+    public static void AesGcmE0Ks48(nint rkb, int nr, nint j0, nint ks4Buf64) {
+        if (rkb == (nint)0 || j0 == (nint)0 || ks4Buf64 == (nint)0) {
+            return;
+        }
+        uint ivW0 = Load32Be(j0);
+        uint ivW1 = Load32Be(j0 + (nint)4);
+        uint ivW2 = Load32Be(j0 + (nint)8);
+        uint ctr = Load32Be(j0 + (nint)12);
+        for (int b = 0; b < 4; b++) {
+            nint slot = ks4Buf64 + (nint)((long)b * 16L);
+            Store32Be(slot, ivW0);
+            Store32Be(slot + (nint)4, ivW1);
+            Store32Be(slot + (nint)8, ivW2);
+            Store32Be(slot + (nint)12, ctr + (uint)b);
+        }
+        Encrypt4BlocksInPlace(rkb, nr, ks4Buf64);
+    }
+
+    [Export("zan_aes_gcm_fused_e0_ctr")]
+    public static void AesGcmFusedE0Ctr(nint rkb, int nr, nint j0, nint inPtr, long inLen, nint outPtr, nint ej0) {
+        if (rkb == (nint)0 || j0 == (nint)0 || ej0 == (nint)0) {
+            return;
+        }
+        if (inLen <= 0L || inPtr == (nint)0 || outPtr == (nint)0) {
+            EncryptBlockRk(rkb, nr, j0, ej0);
+            return;
+        }
+        uint ivW0 = Load32Be(j0);
+        uint ivW1 = Load32Be(j0 + (nint)4);
+        uint ivW2 = Load32Be(j0 + (nint)8);
+        uint ctr32 = Load32Be(j0 + (nint)12);
+
+        AesBlock64 ks4Buf = new AesBlock64();
+        nint ks4 = NativeMemory.AddressOf(ref ks4Buf);
+        for (int b = 0; b < 4; b++) {
+            nint slot = ks4 + (nint)((long)b * 16L);
+            Store32Be(slot, ivW0);
+            Store32Be(slot + (nint)4, ivW1);
+            Store32Be(slot + (nint)8, ivW2);
+            Store32Be(slot + (nint)12, ctr32 + (uint)b);
+        }
+
+        if (inLen <= 48L) {
+            Encrypt4BlocksInPlace(rkb, nr, ks4);
+            Copy16(ej0, ks4);
+            XorTailBytes(outPtr, inPtr, ks4 + (nint)16, inLen);
+            return;
+        }
+
+        AesRkPlanes15 rkPBuf = new AesRkPlanes15();
+        nint rkP = NativeMemory.AddressOf(ref rkPBuf);
+        PrecomputeRkPlanes(rkb, nr, rkP);
+        Encrypt4BlocksWithPlanes(rkP, nr, ks4);
+        Copy16(ej0, ks4);
+        for (long w = 0L; w < 6L; w++) {
+            nint wOff = (nint)(w * 8L);
+            ulong pv = NativeMemory.ReadUnaligned<ulong>(inPtr + wOff);
+            ulong kv = NativeMemory.ReadUnaligned<ulong>(ks4 + (nint)16 + wOff);
+            NativeMemory.WriteUnaligned<ulong>(outPtr + wOff, pv ^ kv);
+        }
+
+        long off = 48L;
+        ctr32 = ctr32 + 4U;
+        while (off + 64L <= inLen) {
+            for (int b = 0; b < 4; b++) {
+                nint slot = ks4 + (nint)((long)b * 16L);
+                Store32Be(slot, ivW0);
+                Store32Be(slot + (nint)4, ivW1);
+                Store32Be(slot + (nint)8, ivW2);
+                Store32Be(slot + (nint)12, ctr32);
+                ctr32 = ctr32 + 1U;
+            }
+            Encrypt4BlocksWithPlanes(rkP, nr, ks4);
+            for (long w = 0L; w < 8L; w++) {
+                nint wOff = (nint)(w * 8L);
+                ulong pv = NativeMemory.ReadUnaligned<ulong>(inPtr + (nint)off + wOff);
+                ulong kv = NativeMemory.ReadUnaligned<ulong>(ks4 + wOff);
+                NativeMemory.WriteUnaligned<ulong>(outPtr + (nint)off + wOff, pv ^ kv);
+            }
+            off += 64L;
+        }
+
+        long rem = inLen - off;
+        if (rem > 16L) {
+            for (int b = 0; b < 4; b++) {
+                nint slot = ks4 + (nint)((long)b * 16L);
+                Store32Be(slot, ivW0);
+                Store32Be(slot + (nint)4, ivW1);
+                Store32Be(slot + (nint)8, ivW2);
+                Store32Be(slot + (nint)12, ctr32 + (uint)b);
+            }
+            Encrypt4BlocksWithPlanes(rkP, nr, ks4);
+            XorTailBytes(outPtr + (nint)off, inPtr + (nint)off, ks4, rem);
+            return;
+        }
+        if (rem > 0L) {
+            AesBlock16 ctrBuf = new AesBlock16();
+            AesBlock16 ks1Buf = new AesBlock16();
+            nint ctr = NativeMemory.AddressOf(ref ctrBuf);
+            nint ks1 = NativeMemory.AddressOf(ref ks1Buf);
+            Store32Be(ctr, ivW0);
+            Store32Be(ctr + (nint)4, ivW1);
+            Store32Be(ctr + (nint)8, ivW2);
+            Store32Be(ctr + (nint)12, ctr32);
+            EncryptBlockRk(rkb, nr, ctr, ks1);
+            XorTailBytes(outPtr + (nint)off, inPtr + (nint)off, ks1, rem);
+        }
+    }
+
+    [Export("zan_aes_gctr_j0_from")]
+    public static void AesGctrJ0From(nint rkb, int nr, nint j0, uint addCtr, nint inPtr, long inLen, nint outPtr) {
         if (rkb == (nint)0 || j0 == (nint)0 || inLen <= 0L || inPtr == (nint)0 || outPtr == (nint)0) {
             return;
         }
         uint ivW0 = Load32Be(j0);
         uint ivW1 = Load32Be(j0 + (nint)4);
         uint ivW2 = Load32Be(j0 + (nint)8);
-        uint ctr32 = Load32Be(j0 + (nint)12) + 1U;
+        uint ctr32 = Load32Be(j0 + (nint)12) + addCtr;
 
         AesBlock64 ks4Buf = new AesBlock64();
         nint ks4 = NativeMemory.AddressOf(ref ks4Buf);
@@ -932,7 +1059,7 @@ public static class HwAes {
         nint ks1 = NativeMemory.AddressOf(ref ks1Buf);
 
         long off = 0L;
-        if (inLen >= 64L) {
+        if (inLen > 16L) {
             AesRkPlanes15 rkPBuf = new AesRkPlanes15();
             nint rkP = NativeMemory.AddressOf(ref rkPBuf);
             PrecomputeRkPlanes(rkb, nr, rkP);
@@ -954,6 +1081,19 @@ public static class HwAes {
                 }
                 off += 64L;
             }
+            long rem = inLen - off;
+            if (rem > 16L) {
+                for (int b = 0; b < 4; b++) {
+                    nint slot = ks4 + (nint)((long)b * 16L);
+                    Store32Be(slot, ivW0);
+                    Store32Be(slot + (nint)4, ivW1);
+                    Store32Be(slot + (nint)8, ivW2);
+                    Store32Be(slot + (nint)12, ctr32 + (uint)b);
+                }
+                Encrypt4BlocksWithPlanes(rkP, nr, ks4);
+                XorTailBytes(outPtr + (nint)off, inPtr + (nint)off, ks4, rem);
+                return;
+            }
         }
 
         Store32Be(ctr, ivW0);
@@ -964,17 +1104,15 @@ public static class HwAes {
             ctr32 = ctr32 + 1U;
             EncryptBlockRk(rkb, nr, ctr, ks1);
             long avail = inLen - off;
-            if (avail >= 16L) {
-                Xor16(outPtr + (nint)off, inPtr + (nint)off, ks1);
-            } else {
-                for (long j = 0L; j < avail; j++) {
-                    byte pv = NativeMemory.AsRef<byte>(inPtr + (nint)(off + j));
-                    byte kv = NativeMemory.AsRef<byte>(ks1 + (nint)j);
-                    NativeMemory.AsRef<byte>(outPtr + (nint)(off + j)) = (byte)(pv ^ kv);
-                }
-            }
+            long step = avail >= 16L ? 16L : avail;
+            XorTailBytes(outPtr + (nint)off, inPtr + (nint)off, ks1, step);
             off += 16L;
         }
+    }
+
+    [Export("zan_aes_gctr_j0_rk")]
+    public static void AesGctrJ0Rk(nint rkb, int nr, nint j0, nint inPtr, long inLen, nint outPtr) {
+        AesGctrJ0From(rkb, nr, j0, 1U, inPtr, inLen, outPtr);
     }
 
     // ---- Internal cross-TU exports (used by rt_hw_gcm.zan and C tests) ----

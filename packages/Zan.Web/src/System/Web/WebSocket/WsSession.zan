@@ -137,32 +137,65 @@ public class WsSession : IDisposable {
         return null;
     }
 
-    public async bool SendText(string message) {
-        if (!this.open || this.writer == null || message == null || message.Length > HttpLimits.MaxWsFrameBytes) {
-            return false;
-        }
-        WsFrame frame = WsFrame.TextFrame(message);
-        byte[] encoded = frame.Encode();
-        this.writer.Append(encoded,
-            WsFrame.HeaderLen(message.Length) + message.Length);
-        bool ok = await this.FlushOut();
-        if (ok && this.ctx != null) {
-            this.ctx.RecordFrame(message.Length);
-        }
-        return ok;
-    }
-
-    public async bool SendBinary(string data, int len) {
+    private async bool FlushUnmaskedFrame(int opcode, string data, int len) {
         if (!this.open || this.writer == null || data == null || len < 0
             || len > HttpLimits.MaxWsFrameBytes || len > data.Length) { return false; }
-        WsFrame frame = WsFrame.BinaryFrame(data, len);
-        byte[] encoded = frame.Encode();
-        this.writer.Append(encoded, WsFrame.HeaderLen(len) + len);
-        bool ok = await this.FlushOut();
+        this.writer.AppendUnmaskedFrame(opcode, data, len);
+        bool ok = false;
+        if (this.client != null) {
+            int sync = this.writer.TryFlushSync(this.client);
+            if (sync >= 0) {
+                this.Touch();
+                ok = true;
+            } else if (sync <= -2) {
+                this.open = false;
+                return false;
+            } else {
+                ok = await this.FlushOut();
+            }
+        } else if (this.tls != null) {
+            int want = this.writer.len;
+            long sr = this.tls.TrySendViewSyncRaw(new StringView((nint)this.writer.buf, want));
+            if (sr == (long)want) {
+                this.writer.len = 0;
+                this.Touch();
+                ok = true;
+            } else if (sr == -1L) {
+                this.open = false;
+                return false;
+            } else {
+                int sent = sr <= -2L ? (int)((-sr) - 2L) : (sr > 0L ? (int)sr : 0);
+                if (sent > 0 && sent <= want) {
+                    int rem = want - sent;
+                    if (rem > 0) { NativeMemory.Copy((nint)this.writer.buf, (nint)this.writer.buf + (nint)sent, rem); }
+                    this.writer.len = rem;
+                }
+                if (this.writer.len == 0) {
+                    int flushed = await this.tls.SendBytesAsync(this.writer.buf, 0, 0);
+                    if (flushed < 0) { this.open = false; return false; }
+                    this.Touch();
+                    ok = true;
+                } else {
+                    ok = await this.FlushOut();
+                }
+            }
+        } else {
+            this.open = false;
+            return false;
+        }
         if (ok && this.ctx != null) {
             this.ctx.RecordFrame(len);
         }
         return ok;
+    }
+
+    public async bool SendText(string message) {
+        if (message == null) { return false; }
+        return await this.FlushUnmaskedFrame(WsOpcode.Text, message, message.Length);
+    }
+
+    public async bool SendBinary(string data, int len) {
+        return await this.FlushUnmaskedFrame(WsOpcode.Binary, data, len);
     }
 
     public async bool Ping() {
