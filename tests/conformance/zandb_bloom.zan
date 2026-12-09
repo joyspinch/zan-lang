@@ -1,0 +1,142 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.IO;
+
+// 段级 Bloom Filter（v2 段格式）与无全键内存索引 ZanStore 回归用例：
+// 1. 0 假阴性（put 与 tombstone 均必命中 Bloom）；
+// 2. 低假阳性率（10 bit/key 实测 < 3%）；
+// 3. Bloom 区单字节损坏在 Open 期由独立 CRC32 检出拒开；
+// 4. 多段重叠更新/删除/重开/增量归并/全量归并/巡检全链路一致。
+class ZanDbBloomTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        Console.WriteLine((cond ? "ok " : "FAIL ") + Convert.ToString(checks) + " - " + what);
+    }
+
+    static void FlipByte(string path, long offset) {
+        PageFile pf = PageFile.Open(path);
+        if (!pf.IsOpen()) { throw new IOException("flip open failed: " + pf.GetError()); }
+        ByteBuffer rd = ByteBuffer.Alloc(1);
+        ByteBuffer wr = ByteBuffer.Alloc(1);
+        pf.ReadAt(offset, rd, 1);
+        rd.SeekRead(0);
+        wr.WriteU8((rd.ReadU8() ^ 255) & 255);
+        wr.SeekRead(0);
+        pf.WriteAt(offset, wr.Raw(), 1);
+        pf.Sync();
+        pf.Close();
+        rd.Free();
+        wr.Free();
+    }
+
+    static void Main() {
+        Directory.CreateDirectory("_scratch");
+        string segPath = "_scratch/zandb_bloom_seg.s0";
+        if (File.Exists(segPath)) { File.Delete(segPath); }
+
+        // 1. 构建 1000 键 v2 段（含墓碑），校验 0 假阴性与低假阳性
+        SegmentWriter w = SegmentWriter.Create(segPath);
+        for (int i = 0; i < 1000; i = i + 1) {
+            string k = "key_" + Convert.ToString(i).PadLeft(5, "0");
+            if (i % 10 == 0) {
+                w.Add(k, "", 2);
+            } else {
+                w.Add(k, "val_" + Convert.ToString(i), 1);
+            }
+        }
+        Ok(w.Finish(), "segment v2 writer finish");
+
+        SegmentFile seg = SegmentFile.Open(segPath);
+        Ok(seg.GetError() == "" && seg.bloom != null && seg.bloom.ByteLength() >= 1000, "segment v2 bloom loaded");
+
+        bool zeroFn = true;
+        for (int i = 0; i < 1000; i = i + 1) {
+            string k = "key_" + Convert.ToString(i).PadLeft(5, "0");
+            if (!seg.MightContain(k)) { zeroFn = false; break; }
+            string v = "";
+            int hit = seg.Lookup(k, out v);
+            int expect = (i % 10 == 0) ? 2 : 1;
+            if (hit != expect) { zeroFn = false; break; }
+        }
+        Ok(zeroFn, "zero false negatives for puts and tombstones");
+
+        int fp = 0;
+        for (int i = 0; i < 2000; i = i + 1) {
+            string miss = "key_" + Convert.ToString(10000 + i).PadLeft(5, "0");
+            if (seg.bloom.MightContain(miss)) { fp = fp + 1; }
+        }
+        Ok(fp < 60, "bloom false positive rate < 3% on 2000 misses");
+        seg.Close();
+
+        // 2. Bloom 载荷翻字节：独立 CRC32 在 Open 时即拒开
+        PageFile pf = PageFile.OpenExisting(segPath);
+        long fsize = pf.Size();
+        pf.Close();
+        FlipByte(segPath, fsize - 28L);
+        SegmentFile bad = SegmentFile.Open(segPath);
+        Ok(bad.GetError().Contains("bloom"), "corrupt bloom rejected by CRC on Open");
+        bad.Close();
+        if (File.Exists(segPath)) { File.Delete(segPath); }
+
+        // 3. 无全键内存索引 ZanStore：多段更新/墓碑/重开/增量归并/全量归并/巡检
+        string dbPath = "_scratch/zandb_bloom_store.zdb";
+        ZanStore.CleanTargetFiles(dbPath, 32);
+
+        ZanStore s = ZanStore.Open(dbPath, ZanStore.DUR_GROUP);
+        Ok(s.IsOpen(), "store open");
+        for (int round = 0; round < 4; round = round + 1) {
+            s.Begin();
+            for (int i = 0; i < 100; i = i + 1) {
+                string k = "k" + Convert.ToString(i).PadLeft(4, "0");
+                s.Put(k, "r" + Convert.ToString(round) + "_" + Convert.ToString(i));
+            }
+            if (round == 2) {
+                for (int i = 0; i < 30; i = i + 1) {
+                    s.Delete("k" + Convert.ToString(i).PadLeft(4, "0"));
+                }
+            }
+            if (round == 3) {
+                // 重新写入前 10 个已删键，删除 50..59
+                for (int i = 0; i < 10; i = i + 1) {
+                    s.Put("k" + Convert.ToString(i).PadLeft(4, "0"), "reborn_" + Convert.ToString(i));
+                }
+                for (int i = 50; i < 60; i = i + 1) {
+                    s.Delete("k" + Convert.ToString(i).PadLeft(4, "0"));
+                }
+            }
+            s.Commit();
+            s.FlushToSegment();
+        }
+        Ok(s.SegCount() == 4, "4 segments flushed");
+        // 存活键：0..99 全部在 round 3 写过，但 50..59 被删 -> 90 个
+        Ok(s.Count() == 90, "live count == 90 across 4 segments");
+        s.Close();
+
+        // 重开（O(segs) 懒开，不扫段数据块）
+        ZanStore s2 = ZanStore.Open(dbPath, ZanStore.DUR_GROUP);
+        Ok(s2.IsOpen() && s2.SegCount() == 4, "reopen 4 segments ok");
+        Ok(s2.Count() == 90, "reopened count == 90");
+        Ok(s2.Get("k0005") == "reborn_5", "reborn key reads latest value");
+        Ok(s2.Get("k0055") == "" && !s2.Contains("k0055"), "deleted key in newest seg shadows older segs");
+        Ok(s2.Get("k0099") == "r3_99", "latest segment value wins");
+        Ok(s2.Get("nonexistent_key") == "" && !s2.Contains("nonexistent_key"), "absent key rejected");
+
+        // 增量归并最老 2 段：新段(s2/s3)中的更新与墓碑仍占优
+        int merged = s2.MergeSomeSegments(2);
+        Ok(merged == 2 && s2.SegCount() == 3, "incremental merge 2 -> 3 segs");
+        Ok(s2.Count() == 90 && s2.Get("k0005") == "reborn_5" && !s2.Contains("k0055"), "state consistent after incremental merge");
+
+        // 全量归并收敛为 1 段并巡检
+        s2.MergeSegments();
+        Ok(s2.SegCount() == 1 && s2.Count() == 90, "full merge -> 1 seg with 90 keys");
+        List<string> problems = s2.IntegrityCheck();
+        Ok(problems.Count == 0, "integrity check clean after bloom v2 full merge");
+        s2.Close();
+
+        ZanStore.CleanTargetFiles(dbPath, 32);
+        Console.WriteLine("ALL_PASS");
+    }
+}

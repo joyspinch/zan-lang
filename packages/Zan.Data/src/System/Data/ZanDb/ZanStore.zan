@@ -28,7 +28,6 @@ public partial class ZanStore {
 
     public LogFile log;
     public Dictionary<string, string> memtable;
-    public Dictionary<string, long> index;
     public List<SegRef> segs;
     public Manifest man;
     public string basePath;
@@ -45,7 +44,9 @@ public partial class ZanStore {
     public long logStartSeq;
     public long nextSegId;
     public long flushThreshold;
-    public long recoverSeg;
+    public int cachedCount;
+    public long cachedCountSeq;
+    public int cachedCountSegs;
     public int txDepth;
     public static int BATCH_VERSION = 1;
     public static int BATCH_HEADER_LEN = 17;
@@ -64,7 +65,6 @@ public partial class ZanStore {
 
     public ZanStore() {
         this.memtable = new Dictionary<string, string>();
-        this.index = new Dictionary<string, long>();
         this.segs = new List<SegRef>();
         this.txPut = new Dictionary<string, string>();
         this.txDel = new Dictionary<string, string>();
@@ -82,7 +82,9 @@ public partial class ZanStore {
         this.logStartSeq = 0;
         this.nextSegId = 0;
         this.flushThreshold = ZanStore.DEFAULT_FLUSH_THRESHOLD;
-        this.recoverSeg = 0;
+        this.cachedCount = 0;
+        this.cachedCountSeq = -1L;
+        this.cachedCountSegs = -1;
         this.txDepth = 0;
         this.autoMergeAt = 0;
         this.autoMergeK = 0;
@@ -161,12 +163,6 @@ public partial class ZanStore {
                         s.Fail("segment " + Convert.ToString(ids[i]) + ": " + sf.GetError());
                         return s;
                     }
-                    s.recoverSeg = ids[i];
-                    int scanned = sf.Scan("", s.RecoverRecord);
-                    if (sf.GetError() != "" || (long)scanned != sf.Count()) {
-                        s.Fail("segment recovery failed: " + sf.GetError());
-                        return s;
-                    }
                 }
             }
             if (s.log.Replay(s.ApplyFrame) < 0 || s.lastError != "") {
@@ -179,16 +175,6 @@ public partial class ZanStore {
             s.Fail("store recovery failed: " + ex.Message);
         }
         return s;
-    }
-
-    // 恢复扫描回调：后段覆盖前段，墓碑摘除索引。
-    public bool RecoverRecord(string key, string val, int op) {
-        if (op == 2) {
-            this.index.Remove(key);
-            return true;
-        }
-        this.index[key] = this.recoverSeg;
-        return true;
     }
 
     public static bool SkipWalString(ByteBuffer b) {
@@ -254,7 +240,6 @@ public partial class ZanStore {
             this.memtable[key] = val;
         } else {
             this.memtable.Remove(key);
-            this.index.Remove(key);
             this.tombstones[key] = 0;
         }
     }
@@ -271,11 +256,14 @@ public partial class ZanStore {
 
     public int Count() {
         if (!this.IsOpen()) { return 0; }
-        int n = this.index.Count;
-        List<string> mk = this.memtable.Keys;
-        for (int i = 0; i < mk.Count; i = i + 1) {
-            if (!this.index.ContainsKey(mk[i])) { n = n + 1; }
+        if (this.segs.Count == 0) { return this.memtable.Count; }
+        if (this.cachedCountSeq == this.seq && this.cachedCountSegs == this.segs.Count) {
+            return this.cachedCount;
         }
+        int n = this.CountRange("", "");
+        this.cachedCount = n;
+        this.cachedCountSeq = this.seq;
+        this.cachedCountSegs = this.segs.Count;
         return n;
     }
 
@@ -309,17 +297,16 @@ public partial class ZanStore {
             string tv = "";
             if (this.txPut.TryGetValue(key, out tv)) { return tv; }
         }
+        if (this.tombstones.ContainsKey(key)) { return ""; }
         string mv = "";
         if (this.memtable.TryGetValue(key, out mv)) { return mv; }
-        long segId = 0;
-        if (this.index.TryGetValue(key, out segId)) {
-            SegRef r = this.FindSeg(segId);
-            if (r != null) {
-                string sv = "";
-                int hit = r.seg.Lookup(key, out sv, this.cache, segId);
-                if (r.seg.GetError() != "") { this.Fail(r.seg.GetError()); return ""; }
-                if (hit == 1) { return sv; }
-            }
+        for (int i = this.segs.Count - 1; i >= 0; i = i - 1) {
+            SegRef r = this.segs[i];
+            string sv = "";
+            int hit = r.seg.Lookup(key, out sv, this.cache, r.id);
+            if (r.seg.GetError() != "") { this.Fail(r.seg.GetError()); return ""; }
+            if (hit == 1) { return sv; }
+            if (hit == 2) { return ""; }
         }
         return "";
     }
@@ -330,8 +317,17 @@ public partial class ZanStore {
             if (this.txDel.ContainsKey(key)) { return false; }
             if (this.txPut.ContainsKey(key)) { return true; }
         }
+        if (this.tombstones.ContainsKey(key)) { return false; }
         if (this.memtable.ContainsKey(key)) { return true; }
-        return this.index.ContainsKey(key);
+        for (int i = this.segs.Count - 1; i >= 0; i = i - 1) {
+            SegRef r = this.segs[i];
+            string unused = "";
+            int hit = r.seg.Lookup(key, out unused, this.cache, r.id);
+            if (r.seg.GetError() != "") { this.Fail(r.seg.GetError()); return false; }
+            if (hit == 1) { return true; }
+            if (hit == 2) { return false; }
+        }
+        return false;
     }
 
     public void Put(string key, string val) {
@@ -545,10 +541,6 @@ public partial class ZanStore {
             }
             published = true;
             if (!this.log.Reset()) { this.Fail(this.log.GetError()); return; }
-            for (int i = 0; i < keys.Count; i = i + 1) {
-                if (this.tombstones.ContainsKey(keys[i])) { this.index.Remove(keys[i]); }
-                else { this.index[keys[i]] = segId; }
-            }
             this.memtable.Clear();
             this.tombstones.Clear();
             this.segs.Add(new SegRef(seg, segId));
@@ -557,6 +549,7 @@ public partial class ZanStore {
             this.logStartSeq = this.seq;
             this.commitsSinceSync = 0;
             this.bytesSinceSync = 0;
+            this.cachedCountSegs = -1;
             if (this.autoMergeAt > 0 && this.segs.Count >= this.autoMergeAt) {
                 this.MergeSomeSegments(this.autoMergeK);
             }
@@ -615,10 +608,6 @@ public partial class ZanStore {
             }
             published = true;
             if (!this.log.Reset()) { this.Fail(this.log.GetError()); return false; }
-            for (int i = 0; i < keys.Count; i = i + 1) {
-                if (this.txDel.ContainsKey(keys[i])) { this.index.Remove(keys[i]); }
-                else { this.index[keys[i]] = segId; }
-            }
             this.segs.Add(new SegRef(seg, segId));
             adopted = true;
             this.nextSegId = segId + 1;
@@ -627,6 +616,7 @@ public partial class ZanStore {
             this.logStartSeq = newSeq;
             this.commitsSinceSync = 0;
             this.bytesSinceSync = 0;
+            this.cachedCountSegs = -1;
             this.txDel.Clear();
             this.txPut.Clear();
             if (this.autoMergeAt > 0 && this.segs.Count >= this.autoMergeAt) {

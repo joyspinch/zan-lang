@@ -5,7 +5,8 @@ namespace System.Data.ZanDb;
 public class SegmentWriter {
     // 段文件魔数（头尾各一次）。
     public static string MAGIC = "ZSEG";
-    public static int VERSION = 1;
+    // v1：无 Bloom Filter；v2：段尾附带独立 CRC32 校验的 Bloom Filter。
+    public static int VERSION = 2;
     // 每 N 条记录落一个稀疏索引项（第 0 条必落）。
     public static int SPARSE_EVERY = 16;
     // 记录缓冲达到该字节数就刷盘。
@@ -16,12 +17,14 @@ public class SegmentWriter {
     public long fileLen;
     public long recCount;
     public List<SegmentSparseWriteEntry> sparseEntries;
+    public List<long> bloomHashes;
     public bool failed;
     public string lastError;
 
     public SegmentWriter() {
         this.buf = ByteBuffer.Alloc(SegmentWriter.WRITE_BUF);
         this.sparseEntries = new List<SegmentSparseWriteEntry>();
+        this.bloomHashes = new List<long>();
         this.fileLen = 0;
         this.recCount = 0;
         this.failed = false;
@@ -71,6 +74,8 @@ public class SegmentWriter {
         if (this.recCount % SegmentWriter.SPARSE_EVERY == 0) {
             this.sparseEntries.Add(new SegmentSparseWriteEntry(this.fileLen + this.buf.Length(), key));
         }
+        // op=1 与 op=2（墓碑）都入 Bloom，确保新段墓碑不被跳过而误穿透旧段
+        this.bloomHashes.Add(SegmentBloom.Hash64(key));
         this.buf.WriteU8(op);
         this.buf.WriteString(key);
         if (op == 1) { this.buf.WriteString(val); }
@@ -138,11 +143,28 @@ public class SegmentWriter {
         this.FlushBuf();
         if (this.failed) { return false; }
 
-        ByteBuffer foot = ByteBuffer.Alloc(12);
+        long bloomStart = this.fileLen;
+        SegmentBloom bloom = SegmentBloom.BuildFromHashes(this.bloomHashes);
+        ByteBuffer bloomBuf = bloom.Encode();
         try {
+            int blen = bloomBuf.Length();
+            if (this.file.WriteAt(this.fileLen, bloomBuf.Raw(), blen) != blen) {
+                this.failed = true;
+                this.lastError = "segment bloom write failed";
+            } else {
+                this.fileLen = this.fileLen + (long)blen;
+            }
+        } finally {
+            bloomBuf.Free();
+        }
+        if (this.failed) { return false; }
+
+        ByteBuffer foot = ByteBuffer.Alloc(20);
+        try {
+            foot.WriteU64(bloomStart);
             foot.WriteU64(indexStart);
             foot.WriteRaw(SegmentWriter.MAGIC, 4);
-            if (this.file.WriteAt(this.fileLen, foot.Raw(), 12) != 12) {
+            if (this.file.WriteAt(this.fileLen, foot.Raw(), 20) != 20) {
                 this.failed = true;
                 this.lastError = "segment footer write failed";
             }
@@ -150,7 +172,7 @@ public class SegmentWriter {
             foot.Free();
         }
         if (this.failed) { return false; }
-        this.fileLen = this.fileLen + 12;
+        this.fileLen = this.fileLen + 20;
 
         if (!this.WriteHeader(this.recCount)) {
             this.failed = true;

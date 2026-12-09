@@ -10,6 +10,7 @@ public class SegmentFile {
     public PageFile file;
     public string path;
     public List<SegmentIndexEntry> entries;
+    public SegmentBloom bloom;
     public long indexStart;
     public long recordCount;
     public string lastError;
@@ -20,6 +21,7 @@ public class SegmentFile {
         this.recordCount = 0;
         this.lastError = "";
         this.entries = new List<SegmentIndexEntry>();
+        this.bloom = null;
     }
 
     // 打开并校验一个已完成的段：读尾部定位索引区，
@@ -34,23 +36,13 @@ public class SegmentFile {
         ByteBuffer head = null;
         ByteBuffer idx = null;
         ByteBuffer cnt = null;
+        ByteBuffer bloomBuf = null;
         try {
             sf.file = PageFile.OpenExisting(segPath);
             if (!sf.file.IsOpen()) { sf.lastError = sf.file.GetError(); return sf; }
             long size = sf.file.Size();
             if (size < 0) { sf.lastError = sf.file.GetError(); return sf; }
             if (size < 32) { sf.lastError = "segment too short"; return sf; }
-            tail = ByteBuffer.Alloc(12);
-            if (sf.file.ReadAt(size - 12, tail, 12) != 12) {
-                sf.lastError = "segment footer short read";
-                return sf;
-            }
-            tail.SeekRead(0);
-            long indexOff = tail.ReadU64();
-            if (tail.Str(8, 4) != SegmentFile.MAGIC || indexOff < 16 || indexOff > size - 16) {
-                sf.lastError = "segment footer corrupt";
-                return sf;
-            }
             head = ByteBuffer.Alloc(16);
             if (sf.file.ReadAt(0, head, 16) != 16) {
                 sf.lastError = "segment header short read";
@@ -59,15 +51,50 @@ public class SegmentFile {
             head.SeekRead(4);
             long ver = head.ReadU32();
             long count = head.ReadU64();
-            if (head.Str(0, 4) != SegmentFile.MAGIC || ver != SegmentWriter.VERSION
+            if (head.Str(0, 4) != SegmentFile.MAGIC || (ver != 1L && ver != 2L)
                     || count < 0 || count > 2147483647) {
                 sf.lastError = "segment header corrupt";
                 return sf;
             }
+            long indexOff = 0L;
+            long indexEnd = 0L;
+            long bloomOff = 0L;
+            long bloomEnd = 0L;
+            if (ver == 1L) {
+                tail = ByteBuffer.Alloc(12);
+                if (sf.file.ReadAt(size - 12, tail, 12) != 12) {
+                    sf.lastError = "segment footer short read";
+                    return sf;
+                }
+                tail.SeekRead(0);
+                indexOff = tail.ReadU64();
+                if (tail.Str(8, 4) != SegmentFile.MAGIC || indexOff < 16 || indexOff > size - 16) {
+                    sf.lastError = "segment footer corrupt";
+                    return sf;
+                }
+                indexEnd = size - 12;
+            } else {
+                if (size < 49) { sf.lastError = "segment v2 too short"; return sf; }
+                tail = ByteBuffer.Alloc(20);
+                if (sf.file.ReadAt(size - 20, tail, 20) != 20) {
+                    sf.lastError = "segment footer short read";
+                    return sf;
+                }
+                tail.SeekRead(0);
+                bloomOff = tail.ReadU64();
+                indexOff = tail.ReadU64();
+                bloomEnd = size - 20;
+                if (tail.Str(16, 4) != SegmentFile.MAGIC || indexOff < 16 || bloomOff < indexOff + 4
+                        || bloomOff > bloomEnd - 9) {
+                    sf.lastError = "segment footer corrupt";
+                    return sf;
+                }
+                indexEnd = bloomOff;
+            }
             sf.recordCount = count;
             sf.indexStart = indexOff;
-            long indexBytes = size - 16 - indexOff;
-            if (indexBytes > 2147483647) { sf.lastError = "segment index exceeds bounds"; return sf; }
+            long indexBytes = indexEnd - 4 - indexOff;
+            if (indexBytes < 0L || indexBytes > 2147483647L) { sf.lastError = "segment index exceeds bounds"; return sf; }
             int idxLen = (int)indexBytes;
             cnt = ByteBuffer.Alloc(4);
             if (sf.file.ReadAt(indexOff, cnt, 4) != 4) {
@@ -81,7 +108,7 @@ public class SegmentFile {
                 return sf;
             }
             idx = ByteBuffer.Alloc(idxLen);
-            if (sf.file.ReadAt(indexOff + 4, idx, idxLen) != idxLen) {
+            if (idxLen > 0 && sf.file.ReadAt(indexOff + 4, idx, idxLen) != idxLen) {
                 sf.lastError = "segment index short read";
                 return sf;
             }
@@ -112,6 +139,26 @@ public class SegmentFile {
             }
             if (idx.Remaining() != 0 || (n == 0 && indexOff != 16)) {
                 sf.lastError = "segment index trailing data";
+                return sf;
+            }
+            if (ver == 2L) {
+                long bloomBytes = bloomEnd - bloomOff;
+                if (bloomBytes < 9L || bloomBytes > (long)(SegmentBloom.MAX_BYTES + 9)) {
+                    sf.lastError = "segment bloom size invalid";
+                    return sf;
+                }
+                int blen = (int)bloomBytes;
+                bloomBuf = ByteBuffer.Alloc(blen);
+                if (sf.file.ReadAt(bloomOff, bloomBuf, blen) != blen) {
+                    sf.lastError = "segment bloom short read";
+                    return sf;
+                }
+                SegmentBloom parsedBloom = SegmentBloom.Decode(bloomBuf);
+                if (parsedBloom == null) {
+                    sf.lastError = "segment bloom corrupt";
+                    return sf;
+                }
+                sf.bloom = parsedBloom;
             }
         } catch (Exception ex) {
             // Open 的错误值契约：格式/读取异常留诊断，不泄漏内部句柄。
@@ -121,6 +168,7 @@ public class SegmentFile {
             if (head != null) { head.Free(); }
             if (idx != null) { idx.Free(); }
             if (cnt != null) { cnt.Free(); }
+            if (bloomBuf != null) { bloomBuf.Free(); }
             if (sf.lastError != "") { sf.Close(); }
         }
         return sf;
@@ -520,12 +568,20 @@ public class SegmentFile {
         return 0;
     }
 
+    // 快速过滤：空段、小于首键或 Bloom Filter 未命中时直接免磁盘/缓存访问
+    public bool MightContain(string key) {
+        if (key == null || this.entries.Count == 0) { return false; }
+        if (String.CompareOrdinal(key, this.entries[0].key) < 0) { return false; }
+        if (this.bloom != null && !this.bloom.MightContain(key)) { return false; }
+        return true;
+    }
+
     // 点查：0=不存在，1=命中（val 为值），
     // 2=墓碑（键在本段被删，查找到此为止）。块腐坏按不存在
     // 处理并留错误痕迹。
     public int Lookup(string key, out string val) {
         val = "";
-        if (key == null) { return 0; }
+        if (!this.MightContain(key)) { return 0; }
         int bi = this.BlockFor(key);
         ByteBuffer b = this.LoadBlock(bi);
         if (b == null) { return 0; }
@@ -540,9 +596,9 @@ public class SegmentFile {
     // 块并入库。val 是字符串拷贝，pin 释放后仍然有效。
     // segNo 是本段的全局段号，用于跨段区分缓存键。
     public int Lookup(string key, out string val, BlockCache cache, long segNo) {
-        if (key == null) { val = ""; return 0; }
-        if (cache == null) { return this.Lookup(key, out val); }
         val = "";
+        if (!this.MightContain(key)) { return 0; }
+        if (cache == null) { return this.Lookup(key, out val); }
         int bi = this.BlockFor(key);
         long ck = segNo * 4294967296 + bi;
         CachePin pin = cache.Acquire(ck);

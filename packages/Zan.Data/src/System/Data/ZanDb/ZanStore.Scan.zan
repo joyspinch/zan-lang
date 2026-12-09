@@ -14,15 +14,27 @@ public static bool IdInList(List<long> ids, long id) {
     return false;
 }
 
+// 检查 key 是否被更年轻的未归并段（[fromSegIdx, segs.Count)）覆盖或删除；
+// 借助段级 Bloom Filter 绝大多数键可在纳秒级免 IO 否决。
+private bool IsKeyShadowedByNewerSegs(string key, int fromSegIdx) {
+    for (int j = this.segs.Count - 1; j >= fromSegIdx; j = j - 1) {
+        SegRef r = this.segs[j];
+        string unused = "";
+        int hit = r.seg.Lookup(key, out unused, this.cache, r.id);
+        if (r.seg.GetError() != "") {
+            this.Fail(r.seg.GetError());
+            return true;
+        }
+        if (hit == 1 || hit == 2) { return true; }
+    }
+    return false;
+}
+
 // <see cref="MergeSegments"/> 的增量形式：把最老的
 // maxMerge（≥2）个段归并为一个新段，其余较新段原样保留——
-// 写阻塞时长被归并集规模封顶，反复调用最终收敛为单段。索引
-// 原地改指：只有键索引仍指向归并集的键才重指/摘除；指向未
-// 归并新段的键保持原指（更新版本继续赢），且这样的键**不写
-// 入新段**——重开恢复按清单序「后扫覆盖前扫」时才不会让旧
-// 版本压住未归并段的新版本。归并集内同键由游标新→旧序去重，
-// 未固化墓碑压键与崩溃窗口语义同全量归并。返回实际归并的
-// 段数（0 = 无事可做：段不足 2 或在事务中）。
+// 写阻塞时长被归并集规模封顶，反复调用最终收敛为单段。
+// 被更年轻未归并段覆盖/删除的键通过 Bloom Filter 校验跳过，不写入新段；
+// 全量归并（k == segs.Count）零额外查询、内存峰值仅 O(归并段游标 + Bloom 哈希)。
 public int MergeSomeSegments(int maxMerge) {
     if (!this.WriteReady() || maxMerge < 2 || this.segs.Count < 2 || this.txDepth > 0) { return 0; }
     if (!this.log.Sync()) { this.Fail(this.log.GetError()); return 0; }
@@ -31,16 +43,7 @@ public int MergeSomeSegments(int maxMerge) {
     if (newId == 9223372036854775807) { this.Fail("store segment id exhausted"); return 0; }
     string segPath = ZanStore.SegPath(this.basePath, newId);
     File.Delete(segPath);
-    List<long> chosenIds = new List<long>();
-    for (int i = 0; i < k; i = i + 1) { chosenIds.Add(this.segs[i].id); }
-    // 完全独立地构建索引：写段、读段、清单保存失败时在线索引不变。
-    Dictionary<string, long> mergedIndex = new Dictionary<string, long>();
-    List<string> liveKeys = this.index.Keys;
-    for (int i = 0; i < liveKeys.Count; i = i + 1) {
-        long id = 0;
-        this.index.TryGetValue(liveKeys[i], out id);
-        if (!ZanStore.IdInList(chosenIds, id)) { mergedIndex.Add(liveKeys[i], id); }
-    }
+    bool hasNewerSegs = k < this.segs.Count;
     SegmentWriter wtr = null;
     SegmentFile seg = null;
     List<SegCursor> cursors = new List<SegCursor>();
@@ -70,12 +73,12 @@ public int MergeSomeSegments(int maxMerge) {
                 if (!c.Valid() || c.Key() != minKey) { continue; }
                 if (!decided) {
                     decided = true;
-                    long curSeg = 0;
-                    bool mine = this.index.TryGetValue(minKey, out curSeg)
-                    && ZanStore.IdInList(chosenIds, curSeg);
-                    if (c.Op() == 1 && mine && !this.tombstones.ContainsKey(minKey)) {
-                        wtr.Add(minKey, c.Val(), 1);
-                        mergedIndex.Add(minKey, newId);
+                    if (c.Op() == 1 && !this.tombstones.ContainsKey(minKey)) {
+                        if (!hasNewerSegs || !this.IsKeyShadowedByNewerSegs(minKey, k)) {
+                            wtr.Add(minKey, c.Val(), 1);
+                        } else if (!this.IsOpen()) {
+                            return 0;
+                        }
                     }
                 }
                 c.Next();
@@ -111,9 +114,9 @@ public int MergeSomeSegments(int maxMerge) {
         // 归并不固化 memtable，恢复水位必须保持原值。
         if (!this.PublishBoth(this.man.LogStartSeq(), newId + 1, ids)) { return 0; }
         List<SegRef> old = this.segs;
-        this.index = mergedIndex;
         this.segs = remaining;
         this.nextSegId = newId + 1;
+        this.cachedCountSegs = -1;
         adopted = true;
         // 两个有效 fallback 槽都不再引用旧段后才允许删除。
         for (int i = 0; i < k; i = i + 1) {
@@ -584,14 +587,10 @@ public List<string> IntegrityCheck() {
         }
         sf.Close();
     }
-    // 索引：每个键的段号必须在清单段列表内。
-    List<string> keys = this.index.Keys;
-    for (int i = 0; i < keys.Count; i = i + 1) {
-        long seg = 0;
-        this.index.TryGetValue(keys[i], out seg);
-        if (!ids.Contains(seg)) {
-            problems.Add("index key " + keys[i] + " points to missing segment "
-            + Convert.ToString(seg));
+    // 校验在线段列表与清单一致（无全键内存索引）
+    for (int i = 0; i < this.segs.Count; i = i + 1) {
+        if (!ids.Contains(this.segs[i].id)) {
+            problems.Add("loaded segment " + Convert.ToString(this.segs[i].id) + " missing from manifest");
         }
     }
     // 日志帧（撕裂尾不算损坏）；Verify 只读不碰句柄错误态。

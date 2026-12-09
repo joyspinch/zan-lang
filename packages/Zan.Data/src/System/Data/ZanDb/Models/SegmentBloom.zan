@@ -1,0 +1,132 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace System.Data.ZanDb;
+
+// 段级紧凑 Bloom Filter（每键 10 bit、7 次双哈希探针，误判率约 0.8%）：
+// 持久化于 v2 段文件尾部（独立 CRC32 校验），使 ZanStore 点查在无全键内存索引时
+// 能以纳秒级过滤绝大多数未命中段，并将冷启动降至 O(段数)。
+public class SegmentBloom {
+    public static int BITS_PER_KEY = 10;
+    public static int HASH_COUNT = 7;
+    public static int MIN_BYTES = 8;
+    public static int MAX_BYTES = 16777216;
+
+    internal byte[] bits;
+    internal int bitCount;
+    internal int hashCount;
+
+    public SegmentBloom(byte[] bits, int hashCount) {
+        this.bits = bits;
+        this.bitCount = bits != null ? bits.Length * 8 : 0;
+        this.hashCount = hashCount;
+    }
+
+    public int ByteLength() {
+        return this.bits != null ? this.bits.Length : 0;
+    }
+
+    public int HashCount() {
+        return this.hashCount;
+    }
+
+    // 零分配双 32 位哈希打包为 64 位：高 32 位为 FNV-1a 混淆值，低 32 位为奇数步长
+    public static long Hash64(string key) {
+        if (key == null) { return 1L; }
+        long h1 = 2166136261L;
+        long h2 = 5381L;
+        int len = key.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            long b = (long)(key[i] & 255);
+            h1 = ((h1 ^ b) * 16777619L) & 4294967295L;
+            h2 = (((h2 << 5) + h2) ^ b) & 4294967295L;
+        }
+        h1 = ((h1 ^ (h1 >> 16)) * 2246822519L) & 4294967295L;
+        h1 = (h1 ^ (h1 >> 13)) & 4294967295L;
+        h2 = ((h2 ^ (h2 >> 16)) * 3266489917L) & 4294967295L;
+        h2 = ((h2 ^ (h2 >> 13)) & 4294967295L) | 1L;
+        return (h1 << 32) | h2;
+    }
+
+    public static SegmentBloom BuildFromHashes(List<long> hashes) {
+        if (hashes == null || hashes.Count == 0) {
+            return new SegmentBloom(new byte[0], SegmentBloom.HASH_COUNT);
+        }
+        long wantBits = (long)hashes.Count * (long)SegmentBloom.BITS_PER_KEY;
+        long byteLenL = (wantBits + 7L) / 8L;
+        if (byteLenL < (long)SegmentBloom.MIN_BYTES) { byteLenL = (long)SegmentBloom.MIN_BYTES; }
+        if (byteLenL > (long)SegmentBloom.MAX_BYTES) { byteLenL = (long)SegmentBloom.MAX_BYTES; }
+        int byteLen = (int)byteLenL;
+        byte[] bits = new byte[byteLen];
+        int totalBits = byteLen * 8;
+        int k = SegmentBloom.HASH_COUNT;
+        for (int i = 0; i < hashes.Count; i = i + 1) {
+            long packed = hashes[i];
+            long h1 = (packed >> 32) & 4294967295L;
+            long h2 = packed & 4294967295L;
+            for (int p = 0; p < k; p = p + 1) {
+                long bitIdx = ((h1 + (long)p * h2) & 4294967295L) % (long)totalBits;
+                int bi = (int)(bitIdx >> 3);
+                int mask = 1 << (int)(bitIdx & 7L);
+                bits[bi] = (byte)((bits[bi] & 255) | mask);
+            }
+        }
+        return new SegmentBloom(bits, k);
+    }
+
+    public bool MightContain(string key) {
+        if (this.bits == null || this.bitCount == 0) { return false; }
+        long packed = SegmentBloom.Hash64(key);
+        long h1 = (packed >> 32) & 4294967295L;
+        long h2 = packed & 4294967295L;
+        int totalBits = this.bitCount;
+        int k = this.hashCount;
+        for (int p = 0; p < k; p = p + 1) {
+            long bitIdx = ((h1 + (long)p * h2) & 4294967295L) % (long)totalBits;
+            int bi = (int)(bitIdx >> 3);
+            int mask = 1 << (int)(bitIdx & 7L);
+            if (((this.bits[bi] & 255) & mask) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 序列化：[byteLen:u32][hashCount:u8][bits:byteLen][crc32:u32]
+    public ByteBuffer Encode() {
+        int blen = this.bits != null ? this.bits.Length : 0;
+        ByteBuffer b = ByteBuffer.Alloc(9 + blen);
+        b.WriteU32((long)blen);
+        b.WriteU8(this.hashCount);
+        if (blen > 0) {
+            b.EnsureRoom(blen);
+            NativeMemory.Copy(b.Raw() + (nint)b.Length(), (nint)this.bits, blen);
+            b.length = b.length + blen;
+        }
+        long crc = NativeMemory.Crc32(b.Raw(), 5 + blen);
+        b.WriteU32(crc);
+        return b;
+    }
+
+    public static SegmentBloom Decode(ByteBuffer b) {
+        if (b == null || b.Length() < 9) { return null; }
+        b.SeekRead(0);
+        long blenL = b.ReadU32();
+        int k = b.ReadU8();
+        if (blenL < 0L || blenL > (long)SegmentBloom.MAX_BYTES || k < 1 || k > 32) {
+            return null;
+        }
+        int blen = (int)blenL;
+        if (b.Length() != 9 + blen) { return null; }
+        long expectedCrc = NativeMemory.Crc32(b.Raw(), 5 + blen);
+        b.SeekRead(5 + blen);
+        long storedCrc = b.ReadU32();
+        if (expectedCrc != storedCrc) { return null; }
+        byte[] bits = new byte[blen];
+        if (blen > 0) {
+            NativeMemory.Copy((nint)bits, b.Raw() + (nint)5, blen);
+        }
+        return new SegmentBloom(bits, k);
+    }
+}
