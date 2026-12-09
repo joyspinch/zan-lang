@@ -72,9 +72,11 @@ Optional services are installed by the application before `Run` or `App.Show`:
 
 ```zan
 using Gui.Theme;
+using Gui.Diagnostics;
 App app = form.GetApp();
-ThemeSettings.Enable(app);                // caption button and retained settings drawer
-Gui.Backend.UiDriver.Enable(app);          // ZAN_UI_SCRIPT, started after Show settles client metrics
+ThemeSettings.Enable(app);                   // caption button and retained settings drawer
+GuiDevTools.Enable(app);                     // F12 live inspector drawer (box model, CSS cascade trace, frame stats)
+Gui.Backend.UiDriver.Enable(app);            // ZAN_UI_SCRIPT, started after Show settles client metrics
 GuiFrameProfiler.EnableFromEnvironment(app); // ZAN_FRAME_PROF=1 frame log
 ```
 

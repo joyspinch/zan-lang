@@ -17,7 +17,7 @@
   @import 指不到磁盘文件)。`@supports (prop: value)` 是静态可判定的——条件
   成立把内层规则照常解析,判假只跳过这一块并按条件原文报出;取值不在引擎
   取值表就判假(`@supports (display: grid)` 为假),这是刻意的兜底保护。
-  `@layer` 没有层叠优先级模型,按文档顺序摊平。`@keyframes` 原生解析生效
+  `@layer` 现已完整实现 CSS Cascade 5 级联层优先级（支持 `@layer a, b;` 声明序、`@layer a { ... }` 命名块、嵌套层与匿名层、跨表 `MergeSheet` 合层、`@layer` 内 `:root` 自定义属性采集，以及 `!important` 层序反转；未分层规则在常规声明中高于一切分层规则）。`@keyframes` 原生解析生效
   (支持百分比、`from`/`to`、`var(...)` 变量与多停止点插值);仅 `@font-face`
   仍整块跳过并计数。
 - **选择器是复合块链**:type/`.class`/`#id`/`::part` 可用后代(空格)、`>`、`+`、
@@ -39,12 +39,13 @@
   按未缩放前的当前值)、`ex`/`ch`(近似半字宽/半字高)、`vw`/`vh`/`vmin`/
   `vmax`(设计视口)、`pt`/`pc`/`in`/`cm`/`mm`/`q`(96dpi 换算)、`ms`/`s`/
   `deg`/`turn`;`calc/min/max/clamp` 可嵌套(calc 里 `%` 按视口宽
-  近似)。长度不再需要写裸数字,`padding: 12px 1.5em` 这类网页写法直接抄。
+  近似);原生环境变量 `env(safe-area-inset-top/bottom/left/right, fallback)` 与
+  `env(keyboard-inset-height, fallback)` 直接读取平台安全区与软键盘高度(支持嵌入 `calc/max/min/clamp`)。长度不再需要写裸数字,`padding: 12px 1.5em` 这类网页写法直接抄。
 - **现代颜色函数**:`rgb(0 128 255)`/`rgb(0 128 255 / 50%)`(空格语法 + 斜杠
   alpha,逗号旧语法也认)、hue 单位 `0.5turn`/`200grad`/`3.14rad`、
   `hwb(h w% b%)`、`oklab/oklch`(Tailwind 调色板的缺省写法)、
   `lab/lch`、`color-mix(in srgb, a, b)`(混合空间按 sRGB 近似,百分比
-  缺省 50%)。**`currentColor` 生效**:`border-color: currentColor` 记账后
+  缺省 50%)、`light-dark(lightColor, darkColor)`(随当前明暗主题自动求值,可用于所有颜色/渐变/边框/阴影属性)。**`currentColor` 生效**:`border-color: currentColor` 记账后
   在级联完成时替换成最终前景色(嵌在 `border: 1px solid currentcolor`
   shorthand 里也认;写 `color: currentColor` 等于保持主题前景)。
 - **`var(--x, fallback)` 支持回退值**,未定义或空值时用回退;定义了就永远

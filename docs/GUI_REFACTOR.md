@@ -64,9 +64,15 @@ Control/PropSpec 基类，并行必冲突）。
   `Post` 也分配；`EventTable` 每类型首次按名查找构建一次。
 - `Control.Events()` 列出可见事件及其 `[Event(Alias = ...)]` 别名。
 
-## 已知既有问题（非本改造引入）
+## 2026-12 现代化改造与历史遗迹清理记录
 
-- `conformance_gui_switch` 引用已不存在的 `Switch.TrackRadius` 等。
-- `conformance_gui_props_contract` 报 `Chart: no rows in BuiltinPropRows`。
-- 一批 GUI 用例引用已删除的 API（`Label.Of`/`Column.Create`/`Menu.ClickTree`/`Rate.baseId` 等），
-  类型检查即失败，与本改造无关。
+- **CSS 现代级联与标准原语**：落地 CSS Cascade 5 真 `@layer`（声明序、命名/嵌套/匿名层、跨表 `MergeSheet` 合层、`!important` 层序反转）、`light-dark()` 与 `env(safe-area-inset-*/keyboard-inset-height)`。
+- **皮肤历史债清理**：`Style.AppendSkinTokenVars` 透传 `--field-*`，用令牌与 `@layer` 彻底清除了 10 套皮肤 38 处 `input:not(.input-number-input):not(.input-number)`、2 处 `colorpicker-channel` 补丁及 `base.css` 14 联 `:not()` 规则。
+- **过时垫片与命名空间收口**：删除 `Form.Docs.zan` 兼容垫片（调用方统一切换 `HtmlDocs`），清理唯一残留复数命名空间 `Gui.Widgets`（`ChromeLanguageRelay` 归入 `Gui.Widget`）。
+- **独立服务化开发审查与现代路由/异步原语**：新增 `Gui.Diagnostics.GuiDevTools`（F12 标准 Drawer 审查浮层 + `StyleSheet.ExplainMatch` 级联追踪）、`Gui.Forms.UiBackgroundScope`（`Form.RunBackground` 生命周期绑定后台任务）以及 `Gui.Navigation.NavSlot` / `Nav.BeforeLeave` / `Nav.SetLoader`。
+
+## 后续遗留（对齐 `TASKS.md` B-ID244 / B-ID248）
+
+- 合并 `src/Gui/Widget/` 与 `src/Gui/Widgets/` 目录并推进 Stage 3 分包。
+- 完成 `App`（6.4K LOC）与 `Control`（6.6K LOC）剩余巨石拆解与 `Control.Kind()` 编译期静态化。
+- 随 UI AOT 与三旗增量（`B-ID244`）落地，退役 `ShowWith`/`ShowStaticWith`、`SetLocalAnimation` 等过渡入口及 `StyleBox.display = 0` legacy 布局分支。
