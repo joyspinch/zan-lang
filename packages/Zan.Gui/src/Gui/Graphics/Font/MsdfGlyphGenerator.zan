@@ -1,0 +1,386 @@
+// MsdfGlyphGenerator.zan: 纯 Zan 零依赖 2D 多通道有向距离场（MSDF, Chlumský 算法）矢量字形生成器与采样器。
+//
+// 特性：
+//   - 支持 TrueType / OpenType 矢量轮廓（直线段 + 二次 Bézier 曲线，解析三次方程求精确最近点）；
+//   - Chlumský 尖角多通道着色（Yellow=RG / Cyan=GB / Magenta=RB），经 median(r, g, b) 精确重建 90° 与锐角拐点，
+//     无论 12px 还是 400px 放大均边缘锐利、零圆角塌陷、零重新栅格化；
+//   - 直接输出 RGBA8 纹理字节流（适配 IGpuDevice.UploadTexture）及 GLSL/HLSL/MSL 通用片元解码函数。
+
+using System;
+using System.Collections.Generic;
+
+namespace Gui.Graphics.Font;
+
+public sealed class MsdfEdge {
+    public const int ChannelR = 1;
+    public const int ChannelG = 2;
+    public const int ChannelB = 4;
+    public const int ColorYellow  = 3; // R | G
+    public const int ColorMagenta = 5; // R | B
+    public const int ColorCyan    = 6; // G | B
+    public const int ColorWhite   = 7; // R | G | B
+
+    public bool IsQuadratic;
+    public double X0; public double Y0;
+    public double CX; public double CY; // 仅二次 Bézier 有效
+    public double X1; public double Y1;
+    public int ChannelMask;
+
+    public static MsdfEdge Line(double x0, double y0, double x1, double y1) {
+        MsdfEdge e = new MsdfEdge();
+        e.IsQuadratic = false;
+        e.X0 = x0; e.Y0 = y0;
+        e.CX = (x0 + x1) * 0.5; e.CY = (y0 + y1) * 0.5;
+        e.X1 = x1; e.Y1 = y1;
+        e.ChannelMask = ColorWhite;
+        return e;
+    }
+
+    public static MsdfEdge Quad(double x0, double y0, double cx, double cy, double x1, double y1) {
+        MsdfEdge e = new MsdfEdge();
+        e.IsQuadratic = true;
+        e.X0 = x0; e.Y0 = y0;
+        e.CX = cx; e.CY = cy;
+        e.X1 = x1; e.Y1 = y1;
+        e.ChannelMask = ColorWhite;
+        return e;
+    }
+
+    public void StartDirection(out double dx, out double dy) {
+        dx = this.IsQuadratic ? (this.CX - this.X0) : (this.X1 - this.X0);
+        dy = this.IsQuadratic ? (this.CY - this.Y0) : (this.Y1 - this.Y0);
+        if (dx * dx + dy * dy < 1e-12) { dx = this.X1 - this.X0; dy = this.Y1 - this.Y0; }
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        if (len > 1e-12) { dx = dx / len; dy = dy / len; }
+    }
+
+    public void EndDirection(out double dx, out double dy) {
+        dx = this.IsQuadratic ? (this.X1 - this.CX) : (this.X1 - this.X0);
+        dy = this.IsQuadratic ? (this.Y1 - this.CY) : (this.Y1 - this.Y0);
+        if (dx * dx + dy * dy < 1e-12) { dx = this.X1 - this.X0; dy = this.Y1 - this.Y0; }
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        if (len > 1e-12) { dx = dx / len; dy = dy / len; }
+    }
+
+    public void Eval(double t, out double px, out double py, out double tx, out double ty) {
+        if (!this.IsQuadratic) {
+            px = this.X0 + (this.X1 - this.X0) * t;
+            py = this.Y0 + (this.Y1 - this.Y0) * t;
+            tx = this.X1 - this.X0;
+            ty = this.Y1 - this.Y0;
+            return;
+        }
+        double it = 1.0 - t;
+        px = it * it * this.X0 + 2.0 * it * t * this.CX + t * t * this.X1;
+        py = it * it * this.Y0 + 2.0 * it * t * this.CY + t * t * this.Y1;
+        tx = 2.0 * it * (this.CX - this.X0) + 2.0 * t * (this.X1 - this.CX);
+        ty = 2.0 * it * (this.CY - this.Y0) + 2.0 * t * (this.Y1 - this.CY);
+    }
+
+    // 计算点 (px, py) 到本边的精确有向距离、正交度（用于同距离决胜）与伪距离（尖角延长线保持锐利）。
+    public void SignedDistance(double px, double py, out double signedDist, out double ortho, out double pseudoDist) {
+        if (!this.IsQuadratic) {
+            double ax = px - this.X0; double ay = py - this.Y0;
+            double bx = this.X1 - this.X0; double by = this.Y1 - this.Y0;
+            double bLen2 = bx * bx + by * by;
+            double t = bLen2 > 1e-12 ? ((ax * bx + ay * by) / bLen2) : 0.0;
+            double tc = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+            double ex = this.X0 + bx * tc - px;
+            double ey = this.Y0 + by * tc - py;
+            double dist = Math.Sqrt(ex * ex + ey * ey);
+            double cross = bx * ay - by * ax;
+            double sign = cross >= 0.0 ? 1.0 : -1.0;
+            signedDist = sign * dist;
+            double bLen = Math.Sqrt(bLen2);
+            ortho = (bLen > 1e-12 && dist > 1e-12) ? Math.Abs((bx * (-ey) + by * ex) / (bLen * dist)) : 0.0;
+            // 伪距离：点到延长直线的有向垂直距离（t 超出 [0,1] 时保持角点边界线性不发圆）
+            pseudoDist = bLen > 1e-12 ? (cross / bLen) : signedDist;
+            return;
+        }
+
+        // 二次 Bézier: B(t) - P = p0 + 2*p1*t + p2*t^2，求导得三次方程 a*t^3 + b*t^2 + c*t + d = 0
+        double qx = this.X0 - px; double qy = this.Y0 - py;
+        double p1x = this.CX - this.X0; double p1y = this.CY - this.Y0;
+        double p2x = this.X1 - 2.0 * this.CX + this.X0; double p2y = this.Y1 - 2.0 * this.CY + this.Y0;
+
+        double a = p2x * p2x + p2y * p2y;
+        double b = 3.0 * (p1x * p2x + p1y * p2y);
+        double c = 2.0 * (p1x * p1x + p1y * p1y) + (qx * p2x + qy * p2y);
+        double d = qx * p1x + qy * p1y;
+
+        double[] roots = new double[3];
+        int nRoots = SolveCubic(a, b, c, d, roots);
+
+        // 候选参数包含端点 0, 1 与所有落入 (0,1) 的实根
+        double bestDist = 1e30;
+        double bestSign = 1.0;
+        double bestT = 0.0;
+        double bestOrtho = 0.0;
+
+        for (int k = 0; k < nRoots + 2; k = k + 1) {
+            double t = k == 0 ? 0.0 : (k == 1 ? 1.0 : roots[k - 2]);
+            if (t < 0.0 || t > 1.0) { continue; }
+            double bx; double by; double tx; double ty;
+            this.Eval(t, out bx, out by, out tx, out ty);
+            double dx = px - bx; double dy = py - by;
+            double dist = Math.Sqrt(dx * dx + dy * dy);
+            double tLen = Math.Sqrt(tx * tx + ty * ty);
+            double cross = tx * dy - ty * dx;
+            double sgn = cross >= 0.0 ? 1.0 : -1.0;
+            double ort = (tLen > 1e-12 && dist > 1e-12) ? Math.Abs(cross / (tLen * dist)) : 0.0;
+            if (dist < bestDist - 1e-9 || (Math.Abs(dist - bestDist) <= 1e-9 && ort > bestOrtho)) {
+                bestDist = dist;
+                bestSign = sgn;
+                bestT = t;
+                bestOrtho = ort;
+            }
+        }
+        signedDist = bestSign * bestDist;
+        ortho = bestOrtho;
+        // 端点处按切线延长计算伪距离
+        if (bestT <= 1e-6 || bestT >= 1.0 - 1e-6) {
+            double bx; double by; double tx; double ty;
+            this.Eval(bestT <= 0.5 ? 0.0 : 1.0, out bx, out by, out tx, out ty);
+            double tLen = Math.Sqrt(tx * tx + ty * ty);
+            double dx = px - bx; double dy = py - by;
+            double proj = tLen > 1e-12 ? ((dx * tx + dy * ty) / tLen) : 0.0;
+            bool outside = (bestT <= 0.5 && proj < 0.0) || (bestT > 0.5 && proj > 0.0);
+            pseudoDist = (outside && tLen > 1e-12) ? ((tx * dy - ty * dx) / tLen) : signedDist;
+        } else {
+            pseudoDist = signedDist;
+        }
+    }
+
+    private static int SolveCubic(double a, double b, double c, double d, double[] outRoots) {
+        if (Math.Abs(a) < 1e-12) {
+            if (Math.Abs(b) < 1e-12) {
+                if (Math.Abs(c) < 1e-12) { return 0; }
+                outRoots[0] = -d / c;
+                return 1;
+            }
+            double disc = c * c - 4.0 * b * d;
+            if (disc < 0.0) { return 0; }
+            double sq = Math.Sqrt(disc);
+            outRoots[0] = (-c + sq) / (2.0 * b);
+            outRoots[1] = (-c - sq) / (2.0 * b);
+            return 2;
+        }
+        double bn = b / a; double cn = c / a; double dn = d / a;
+        double q = (bn * bn - 3.0 * cn) / 9.0;
+        double r = (2.0 * bn * bn * bn - 9.0 * bn * cn + 27.0 * dn) / 54.0;
+        double q3 = q * q * q;
+        double r2 = r * r;
+        if (r2 < q3) {
+            double arg = r / Math.Sqrt(q3);
+            if (arg < -1.0) { arg = -1.0; }
+            if (arg > 1.0) { arg = 1.0; }
+            double t = Math.Acos(arg);
+            double m = -2.0 * Math.Sqrt(q);
+            outRoots[0] = m * Math.Cos(t / 3.0) - bn / 3.0;
+            outRoots[1] = m * Math.Cos((t + 6.283185307179586) / 3.0) - bn / 3.0;
+            outRoots[2] = m * Math.Cos((t - 6.283185307179586) / 3.0) - bn / 3.0;
+            return 3;
+        }
+        double sgnR = r >= 0.0 ? 1.0 : -1.0;
+        double bigA = -sgnR * Math.Pow(Math.Abs(r) + Math.Sqrt(r2 - q3), 1.0 / 3.0);
+        double bigB = Math.Abs(bigA) > 1e-12 ? (q / bigA) : 0.0;
+        outRoots[0] = (bigA + bigB) - bn / 3.0;
+        return 1;
+    }
+}
+
+public sealed class MsdfContour {
+    public List<MsdfEdge> Edges;
+
+    public MsdfContour() {
+        this.Edges = new List<MsdfEdge>();
+    }
+
+    public void AddLine(double x0, double y0, double x1, double y1) {
+        this.Edges.Add(MsdfEdge.Line(x0, y0, x1, y1));
+    }
+
+    public void AddQuad(double x0, double y0, double cx, double cy, double x1, double y1) {
+        this.Edges.Add(MsdfEdge.Quad(x0, y0, cx, cy, x1, y1));
+    }
+}
+
+public sealed class MsdfShape {
+    public List<MsdfContour> Contours;
+
+    public MsdfShape() {
+        this.Contours = new List<MsdfContour>();
+    }
+
+    public MsdfContour AddContour() {
+        MsdfContour c = new MsdfContour();
+        this.Contours.Add(c);
+        return c;
+    }
+
+    // Chlumský 尖角多通道着色：在夹角超过阈值（默认 3 rad ≈ 172°，或 90° 等所有尖角）的顶点切换 RGB 双通道掩码。
+    public void ColorEdgesSimple(double angleThresholdRad) {
+        double crossThresh = Math.Sin(angleThresholdRad);
+        int[] palette = new int[] { MsdfEdge.ColorMagenta, MsdfEdge.ColorCyan, MsdfEdge.ColorYellow };
+        for (int ci = 0; ci < this.Contours.Count; ci = ci + 1) {
+            List<MsdfEdge> es = this.Contours[ci].Edges;
+            int n = es.Count;
+            if (n == 0) { continue; }
+            if (n == 1) { es[0].ChannelMask = MsdfEdge.ColorWhite; continue; }
+
+            List<int> corners = new List<int>();
+            for (int i = 0; i < n; i = i + 1) {
+                MsdfEdge prev = es[(i + n - 1) % n];
+                MsdfEdge cur = es[i];
+                double px; double py; double cx; double cy;
+                prev.EndDirection(out px, out py);
+                cur.StartDirection(out cx, out cy);
+                double dot = px * cx + py * cy;
+                double cross = Math.Abs(px * cy - py * cx);
+                if (dot <= 0.0 || cross > crossThresh) {
+                    corners.Add(i);
+                }
+            }
+            if (corners.Count == 0) {
+                for (int i = 0; i < n; i = i + 1) { es[i].ChannelMask = MsdfEdge.ColorWhite; }
+            } else if (corners.Count == 1) {
+                int c0 = corners[0];
+                for (int i = 0; i < n; i = i + 1) {
+                    es[(c0 + i) % n].ChannelMask = palette[i % 3];
+                }
+            } else {
+                int colIdx = 0;
+                int cCount = corners.Count;
+                for (int k = 0; k < cCount; k = k + 1) {
+                    int start = corners[k];
+                    int end = corners[(k + 1) % cCount];
+                    int col = palette[colIdx % 3];
+                    if (k == cCount - 1 && col == palette[0]) { col = palette[1]; }
+                    int cur = start;
+                    int guard = 0;
+                    while (cur != end && guard < n) {
+                        es[cur].ChannelMask = col;
+                        cur = (cur + 1) % n;
+                        guard = guard + 1;
+                    }
+                    colIdx = colIdx + 1;
+                }
+            }
+        }
+    }
+}
+
+public static class MsdfGlyphGenerator {
+    public static double Median3(double a, double b, double c) {
+        double lo = a < b ? a : b;
+        double hi = a > b ? a : b;
+        if (c < lo) { return lo; }
+        if (c > hi) { return hi; }
+        return c;
+    }
+
+    // 生成分辨率无关 MSDF RGBA8 纹理（width * height * 4 字节，RGB 存三通道有向距离，A=255）。
+    public static byte[] GenerateRgba8(MsdfShape shape, int width, int height,
+                                       double pixelRange, double scale, double translateX, double translateY) {
+        if (shape == null || width <= 0 || height <= 0 || pixelRange <= 0.0 || scale <= 0.0) { return null; }
+        byte[] outBytes = new byte[width * height * 4];
+        double rangeInShape = pixelRange / scale;
+
+        for (int y = 0; y < height; y = y + 1) {
+            double py = ((double)y + 0.5) / scale - translateY;
+            for (int x = 0; x < width; x = x + 1) {
+                double px = ((double)x + 0.5) / scale - translateX;
+
+                double minR = 1e30; double ortR = 0.0; double psdR = -1e30;
+                double minG = 1e30; double ortG = 0.0; double psdG = -1e30;
+                double minB = 1e30; double ortB = 0.0; double psdB = -1e30;
+
+                for (int ci = 0; ci < shape.Contours.Count; ci = ci + 1) {
+                    List<MsdfEdge> es = shape.Contours[ci].Edges;
+                    for (int ei = 0; ei < es.Count; ei = ei + 1) {
+                        MsdfEdge e = es[ei];
+                        double sd; double ort; double psd;
+                        e.SignedDistance(px, py, out sd, out ort, out psd);
+                        double absD = Math.Abs(sd);
+                        if ((e.ChannelMask & MsdfEdge.ChannelR) != 0) {
+                            if (absD < minR - 1e-9 || (Math.Abs(absD - minR) <= 1e-9 && ort > ortR)) {
+                                minR = absD; ortR = ort; psdR = psd;
+                            }
+                        }
+                        if ((e.ChannelMask & MsdfEdge.ChannelG) != 0) {
+                            if (absD < minG - 1e-9 || (Math.Abs(absD - minG) <= 1e-9 && ort > ortG)) {
+                                minG = absD; ortG = ort; psdG = psd;
+                            }
+                        }
+                        if ((e.ChannelMask & MsdfEdge.ChannelB) != 0) {
+                            if (absD < minB - 1e-9 || (Math.Abs(absD - minB) <= 1e-9 && ort > ortB)) {
+                                minB = absD; ortB = ort; psdB = psd;
+                            }
+                        }
+                    }
+                }
+
+                int dst = (y * width + x) * 4;
+                outBytes[dst + 0] = EncodeDistByte(psdR, rangeInShape);
+                outBytes[dst + 1] = EncodeDistByte(psdG, rangeInShape);
+                outBytes[dst + 2] = EncodeDistByte(psdB, rangeInShape);
+                outBytes[dst + 3] = (byte)255;
+            }
+        }
+        return outBytes;
+    }
+
+    private static byte EncodeDistByte(double dist, double range) {
+        double v = dist / range + 0.5;
+        if (v < 0.0) { v = 0.0; }
+        if (v > 1.0) { v = 1.0; }
+        return (byte)(int)Math.Floor(v * 255.0 + 0.5);
+    }
+
+    // 与 GPU 片元着色器逐式等价的 MSDF 双线性 + median(r,g,b) 覆盖率重建（任意倍率缩放不糊角）。
+    public static double SampleCoverage(byte[] msdfRgba, int width, int height, double u, double v, double screenPxRange) {
+        if (msdfRgba == null || width <= 0 || height <= 0) { return 0.0; }
+        double fx = u * (double)width - 0.5;
+        double fy = v * (double)height - 0.5;
+        int x0 = (int)Math.Floor(fx);
+        int y0 = (int)Math.Floor(fy);
+        double tx = fx - (double)x0;
+        double ty = fy - (double)y0;
+        int x1 = x0 + 1; int y1 = y0 + 1;
+        if (x0 < 0) { x0 = 0; } if (x0 >= width) { x0 = width - 1; }
+        if (x1 < 0) { x1 = 0; } if (x1 >= width) { x1 = width - 1; }
+        if (y0 < 0) { y0 = 0; } if (y0 >= height) { y0 = height - 1; }
+        if (y1 < 0) { y1 = 0; } if (y1 >= height) { y1 = height - 1; }
+
+        double r = BilinearChannel(msdfRgba, width, x0, y0, x1, y1, tx, ty, 0);
+        double g = BilinearChannel(msdfRgba, width, x0, y0, x1, y1, tx, ty, 1);
+        double b = BilinearChannel(msdfRgba, width, x0, y0, x1, y1, tx, ty, 2);
+        double sd = Median3(r, g, b) - 0.5;
+        double cov = sd * screenPxRange + 0.5;
+        if (cov < 0.0) { return 0.0; }
+        if (cov > 1.0) { return 1.0; }
+        return cov;
+    }
+
+    private static double BilinearChannel(byte[] buf, int w, int x0, int y0, int x1, int y1, double tx, double ty, int ch) {
+        double c00 = (double)buf[(y0 * w + x0) * 4 + ch] / 255.0;
+        double c10 = (double)buf[(y0 * w + x1) * 4 + ch] / 255.0;
+        double c01 = (double)buf[(y1 * w + x0) * 4 + ch] / 255.0;
+        double c11 = (double)buf[(y1 * w + x1) * 4 + ch] / 255.0;
+        double top = c00 + (c10 - c00) * tx;
+        double bot = c01 + (c11 - c01) * tx;
+        return top + (bot - top) * ty;
+    }
+
+    // 供 GLSL / HLSL / MSL 共用的 MSDF 抗锯齿解码片元函数（屏幕像素导数自适应抗锯齿）。
+    public static string MsdfShaderSnippet() {
+        return "float zmsdf_median(float r, float g, float b) { return max(min(r, g), min(max(r, g), b)); }\n"
+             + "float zmsdf_coverage(float3 msdfRgb, float2 uv, float2 texSize, float pxRange) {\n"
+             + "    float sd = zmsdf_median(msdfRgb.r, msdfRgb.g, msdfRgb.b) - 0.5;\n"
+             + "    float2 unitRange = float2(pxRange, pxRange) / texSize;\n"
+             + "    float2 screenTexSize = float2(1.0, 1.0) / max(fwidth(uv), float2(1e-6, 1e-6));\n"
+             + "    float screenPxRange = max(0.5 * dot(unitRange, screenTexSize), 1.0);\n"
+             + "    return clamp(sd * screenPxRange + 0.5, 0.0, 1.0);\n"
+             + "}\n";
+    }
+}
