@@ -70,7 +70,10 @@ Control/PropSpec 基类，并行必冲突）。
 - **皮肤历史债清理**：`Style.AppendSkinTokenVars` 透传 `--field-*`，用令牌与 `@layer` 彻底清除了 10 套皮肤 38 处 `input:not(.input-number-input):not(.input-number)`、2 处 `colorpicker-channel` 补丁及 `base.css` 14 联 `:not()` 规则。
 - **过时垫片与命名空间收口**：删除 `Form.Docs.zan` 兼容垫片（调用方统一切换 `HtmlDocs`），清理唯一残留复数命名空间 `Gui.Widgets`（`ChromeLanguageRelay` 归入 `Gui.Widget`）。
 - **独立服务化开发审查与现代路由/异步原语**：新增 `Gui.Diagnostics.GuiDevTools`（F12 标准 Drawer 审查浮层 + `StyleSheet.ExplainMatch` 级联追踪）、`Gui.Forms.UiBackgroundScope`（`Form.RunBackground` 生命周期绑定后台任务）以及 `Gui.Navigation.NavSlot` / `Nav.BeforeLeave` / `Nav.SetLoader`。
-- **`App` 巨石继续拆解（`B-ID244 ④`）**：将 `App.Animation.zan` 的 18 个动画槽位、帧到期截止时间与动画脏区矩形状态抽离为独立组合服务 `Gui.Core.App.AnimTracker`（`App.Anim`），`App.Animation.zan` 从 323 行收敛至 ~110 行薄门面。
+- **`Control.Kind()` 编译期静态化第一批（`B-ID244 ③`）**：为全仓不冲突的 138 个 `Control` 具体子类补齐 `public override string Kind()`（覆盖 173 / 182，余下 7 个并发在飞控件与 `Control.Props.zan` 基类切底待收尾）。
+- **`App` 巨石继续拆解（`B-ID244 ④`）**：
+  - 将 `App.Animation.zan` 的 18 个动画槽位、帧到期截止时间与动画脏区矩形状态抽离为独立组合服务 `Gui.Core.App.AnimTracker`（`App.Anim`），`App.Animation.zan` 从 323 行收敛至 ~110 行薄门面。
+  - 将 `App.Chrome.zan` 的 43 个标题栏样式缓存、样式签名缓存、标题栏语言切换与按钮提示字段及绘制/逻辑抽离为独立组合服务 `Gui.Core.App.ChromeService`（`App.Chrome`），`App.Chrome.zan` 从 539 行收敛至 ~85 行薄门面。
 
 ## 后续遗留（对齐 `TASKS.md` B-ID244 / B-ID248）
 
