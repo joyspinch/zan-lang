@@ -1,0 +1,377 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using Gui;
+using Gui.Core.Styling.Models;
+namespace Gui.Core.Styling.StyleSheet;
+
+// ZCSS v1 预编译二进制样式表编解码器（B-ID248 ②③，按 Rule 18 独立命名空间避免巨石 partial class）：
+// - 编译期（zan-gui-aot）：复用纯 Zan Css.Parse + StyleSheet.Index()，把排序后的
+//   StyleRuleEntry / CompiledDecl / byType / byId / byClass / anyFallback / importantRules
+//   压成紧凑小端二进制段直接落入 .rodata；
+// - 运行期：直接从 zan_embed_bytes 返回的 8 字节对齐只读内存指针零解析加载，
+//   跳过词法切分、CssDeclNode 树构建、颜色/枚举求值、规则排序与分桶。
+public class StyleSheetBinary {
+    private const int ZcssMagic = 0x5353435A; // "ZCSS" LE
+    private const int ZcssVersion = 1;
+
+    public static extern nint zan_embed_bytes(string name, byte[] outLen);
+
+    private static void BinPutI32(List<byte> buf, int v) {
+        buf.Add((byte)(v & 255));
+        buf.Add((byte)((v >> 8) & 255));
+        buf.Add((byte)((v >> 16) & 255));
+        buf.Add((byte)((v >> 24) & 255));
+    }
+
+    private static int BinIntern(List<string> table, Dict<string, int> map, string s) {
+        string key = s != null ? s : "";
+        int idx = 0;
+        if (map.TryGetValue(key, out idx)) { return idx; }
+        idx = table.Count;
+        table.Add(key);
+        map.Add(key, idx);
+        return idx;
+    }
+
+    private static bool SelectorIsSimple(Selector s) {
+        if (s == null) { return false; }
+        if (s.up != null || s.combo != 0) { return false; }
+        if (s.clsContains != "" || s.structCode != 0 || s.never) { return false; }
+        if (s.attrs != null && s.attrs.Count > 0) { return false; }
+        if (s.nots != null && s.nots.Count > 0) { return false; }
+        if (s.ises != null && s.ises.Count > 0) { return false; }
+        if (s.wheres != null && s.wheres.Count > 0) { return false; }
+        if (s.hasList != null && s.hasList.Count > 0) { return false; }
+        return true;
+    }
+
+    private static void BinPutCompiledList(List<byte> buf, List<CompiledDecl> decls,
+                                           List<string> strTab, Dict<string, int> strMap) {
+        int n = decls == null ? 0 : decls.Count;
+        StyleSheetBinary.BinPutI32(buf, n);
+        for (int i = 0; i < n; i = i + 1) {
+            CompiledDecl d = decls[i];
+            StyleSheetBinary.BinPutI32(buf, StyleSheetBinary.BinIntern(strTab, strMap, d.key));
+            StyleSheetBinary.BinPutI32(buf, StyleSheetBinary.BinIntern(strTab, strMap, d.val));
+            StyleSheetBinary.BinPutI32(buf, (int)d.propId);
+            StyleSheetBinary.BinPutI32(buf, d.intVal);
+            StyleSheetBinary.BinPutI32(buf, d.auxVal);
+            int flags = (d.prescaled ? 1 : 0) | (d.isPureCurrentColor ? 2 : 0) | ((d.ccBits & 65535) << 8);
+            StyleSheetBinary.BinPutI32(buf, flags);
+        }
+    }
+
+    private static void BinPutBucketDict(List<byte> buf, Dict<string, List<int>> dict,
+                                         List<string> strTab, Dict<string, int> strMap) {
+        if (dict == null || dict.Count == 0) {
+            StyleSheetBinary.BinPutI32(buf, 0);
+            return;
+        }
+        List<string> keys = dict.Keys;
+        StyleSheetBinary.BinPutI32(buf, keys.Count);
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            string k = keys[i];
+            StyleSheetBinary.BinPutI32(buf, StyleSheetBinary.BinIntern(strTab, strMap, k));
+            List<int> list = null;
+            dict.TryGetValue(k, out list);
+            int cnt = list == null ? 0 : list.Count;
+            StyleSheetBinary.BinPutI32(buf, cnt);
+            for (int j = 0; j < cnt; j = j + 1) {
+                StyleSheetBinary.BinPutI32(buf, list[j]);
+            }
+        }
+    }
+
+    private static void BinPutIntList(List<byte> buf, List<int> list) {
+        int cnt = list == null ? 0 : list.Count;
+        StyleSheetBinary.BinPutI32(buf, cnt);
+        for (int i = 0; i < cnt; i = i + 1) {
+            StyleSheetBinary.BinPutI32(buf, list[i]);
+        }
+    }
+
+    public static byte[] Encode(Gui.StyleSheet sheet) {
+        if (sheet == null) { return new byte[0]; }
+        sheet.Index();
+        List<string> strTab = new List<string>();
+        Dict<string, int> strMap = new Dict<string, int>();
+        List<byte> body = new List<byte>();
+
+        int sheetFlags = (sheet.relational ? 1 : 0)
+            | (sheet.hasImportant ? 2 : 0)
+            | (sheet.hasBeforePart ? 4 : 0)
+            | (sheet.hasAfterPart ? 8 : 0);
+        StyleSheetBinary.BinPutI32(body, sheetFlags);
+
+        int varCnt = sheet.vars == null ? 0 : sheet.vars.Count();
+        StyleSheetBinary.BinPutI32(body, varCnt);
+        for (int vi = 0; vi < varCnt; vi = vi + 1) {
+            StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, sheet.vars.KeyAt(vi)));
+            CssDeclNode vv = sheet.vars.ValAt(vi);
+            StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, vv != null ? vv.AsString("") : ""));
+        }
+
+        int ruleCnt = sheet.ruleEntries == null ? 0 : sheet.ruleEntries.Count;
+        StyleSheetBinary.BinPutI32(body, ruleCnt);
+        for (int ri = 0; ri < ruleCnt; ri = ri + 1) {
+            StyleRuleEntry re = sheet.ruleEntries[ri];
+            Selector s = re.selector;
+            bool simple = StyleSheetBinary.SelectorIsSimple(s);
+            StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, re.text));
+            StyleSheetBinary.BinPutI32(body, re.layerIndex);
+            StyleSheetBinary.BinPutI32(body, simple ? 1 : 0);
+            if (simple) {
+                StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, s.type));
+                StyleSheetBinary.BinPutI32(body, s.universal ? 1 : 0);
+                StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, s.id));
+                StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, s.part));
+                StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, s.classes));
+                StyleSheetBinary.BinPutI32(body, s.reqMask);
+                StyleSheetBinary.BinPutI32(body, s.forbidMask);
+                int cc = s.classList == null ? 0 : s.classList.Count;
+                StyleSheetBinary.BinPutI32(body, cc);
+                for (int ci = 0; ci < cc; ci = ci + 1) {
+                    StyleSheetBinary.BinPutI32(body, StyleSheetBinary.BinIntern(strTab, strMap, s.classList[ci]));
+                }
+            }
+            StyleSheetBinary.BinPutCompiledList(body, re.compiledNormal, strTab, strMap);
+            StyleSheetBinary.BinPutCompiledList(body, re.compiledImportant, strTab, strMap);
+        }
+
+        StyleSheetBinary.BinPutBucketDict(body, sheet.byType, strTab, strMap);
+        StyleSheetBinary.BinPutBucketDict(body, sheet.byId, strTab, strMap);
+        StyleSheetBinary.BinPutBucketDict(body, sheet.byClass, strTab, strMap);
+        StyleSheetBinary.BinPutIntList(body, sheet.anyFallback);
+        StyleSheetBinary.BinPutIntList(body, sheet.importantRules);
+
+        List<byte> outBuf = new List<byte>();
+        StyleSheetBinary.BinPutI32(outBuf, StyleSheetBinary.ZcssMagic);
+        StyleSheetBinary.BinPutI32(outBuf, StyleSheetBinary.ZcssVersion);
+        StyleSheetBinary.BinPutI32(outBuf, strTab.Count);
+        StyleSheetBinary.BinPutI32(outBuf, body.Count);
+        for (int si = 0; si < strTab.Count; si = si + 1) {
+            byte[] sb = strTab[si].ToBytes();
+            StyleSheetBinary.BinPutI32(outBuf, sb.Length);
+            for (int bi = 0; bi < sb.Length; bi = bi + 1) {
+                outBuf.Add(sb[bi]);
+            }
+        }
+        for (int bi = 0; bi < body.Count; bi = bi + 1) {
+            outBuf.Add(body[bi]);
+        }
+        byte[] result = new byte[outBuf.Count];
+        for (int i = 0; i < outBuf.Count; i = i + 1) {
+            result[i] = outBuf[i];
+        }
+        return result;
+    }
+
+    private static int ReadLeI32(nint ptr, ref int off, int totalLen) {
+        if (off + 4 > totalLen) { off = totalLen; return 0; }
+        int b0 = Marshal.ReadByte(ptr, off) & 255;
+        int b1 = Marshal.ReadByte(ptr, off + 1) & 255;
+        int b2 = Marshal.ReadByte(ptr, off + 2) & 255;
+        int b3 = Marshal.ReadByte(ptr, off + 3) & 255;
+        off = off + 4;
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    private static string ReadStrAt(nint ptr, ref int off, int totalLen) {
+        int byteLen = StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen);
+        if (byteLen <= 0 || off + byteLen > totalLen) {
+            if (byteLen > 0) { off = totalLen; }
+            return "";
+        }
+        byte[] tmp = new byte[byteLen];
+        for (int i = 0; i < byteLen; i = i + 1) {
+            tmp[i] = Marshal.ReadByte(ptr, off + i);
+        }
+        off = off + byteLen;
+        return Encoding.UTF8.GetString(tmp);
+    }
+
+    private static string StrAt(List<string> strTab, int id) {
+        if (id < 0 || id >= strTab.Count) { return ""; }
+        return strTab[id];
+    }
+
+    private static List<CompiledDecl> ReadCompiledList(nint ptr, ref int off, int totalLen, List<string> strTab) {
+        int n = StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen);
+        if (n <= 0) { return null; }
+        List<CompiledDecl> list = new List<CompiledDecl>();
+        for (int i = 0; i < n; i = i + 1) {
+            CompiledDecl d = new CompiledDecl();
+            d.key = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen));
+            d.val = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen));
+            d.propId = (CompiledPropId)StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen);
+            d.intVal = StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen);
+            d.auxVal = StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen);
+            int flags = StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen);
+            d.prescaled = (flags & 1) != 0;
+            d.isPureCurrentColor = (flags & 2) != 0;
+            d.ccBits = (flags >> 8) & 65535;
+            list.Add(d);
+        }
+        return list;
+    }
+
+    private static void ReadBucketDictInto(nint ptr, ref int off, int totalLen, List<string> strTab,
+                                           Dict<string, List<int>> dst, int baseRuleIdx) {
+        int keyCnt = StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen);
+        for (int i = 0; i < keyCnt; i = i + 1) {
+            string k = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen));
+            int cnt = StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen);
+            List<int> bucket = null;
+            if (!dst.TryGetValue(k, out bucket) || bucket == null) {
+                bucket = new List<int>();
+                dst.Add(k, bucket);
+            }
+            for (int j = 0; j < cnt; j = j + 1) {
+                bucket.Add(baseRuleIdx + StyleSheetBinary.ReadLeI32(ptr, ref off, totalLen));
+            }
+        }
+    }
+
+    private static Selector BuildSimpleSelector(string type, bool universal, string id, string part,
+                                                string classes, int reqMask, int forbidMask,
+                                                List<string> classList) {
+        Selector s = new Selector();
+        s.type = type;
+        s.universal = universal;
+        s.classes = classes;
+        s.classList = classList;
+        s.id = id;
+        s.part = part;
+        s.state = "";
+        s.clsContains = "";
+        s.attrs = new List<AttrCond>();
+        s.reqMask = reqMask;
+        s.forbidMask = forbidMask;
+        s.nots = new List<Selector>();
+        s.ises = new List<Selector>();
+        s.wheres = new List<Selector>();
+        s.hasList = new List<HasCond>();
+        s.up = null;
+        s.combo = 0;
+        s.structCode = 0;
+        s.anbA = 0;
+        s.anbB = 0;
+        s.never = false;
+        s.why = "";
+        return s;
+    }
+
+    public static Gui.StyleSheet LoadPrecompiled(nint ptr, int len) {
+        Gui.StyleSheet sheet = new Gui.StyleSheet();
+        if (!StyleSheetBinary.MergePrecompiledInto(sheet, ptr, len)) { return null; }
+        return sheet;
+    }
+
+    public static Gui.StyleSheet LoadPrecompiledEmbedded(string mountName) {
+        if (mountName == null || mountName == "") { return null; }
+        byte[] lenBuf = new byte[4];
+        nint ptr = StyleSheetBinary.zan_embed_bytes(mountName, lenBuf);
+        if (ptr == 0) { return null; }
+        int len = (lenBuf[0] & 255) | ((lenBuf[1] & 255) << 8)
+            | ((lenBuf[2] & 255) << 16) | ((lenBuf[3] & 255) << 24);
+        if (len < 16) { return null; }
+        return StyleSheetBinary.LoadPrecompiled(ptr, len);
+    }
+
+    public static bool MergePrecompiledEmbedded(Gui.StyleSheet target, string mountName) {
+        if (target == null || mountName == null || mountName == "") { return false; }
+        byte[] lenBuf = new byte[4];
+        nint ptr = StyleSheetBinary.zan_embed_bytes(mountName, lenBuf);
+        if (ptr == 0) { return false; }
+        int len = (lenBuf[0] & 255) | ((lenBuf[1] & 255) << 8)
+            | ((lenBuf[2] & 255) << 16) | ((lenBuf[3] & 255) << 24);
+        if (len < 16) { return false; }
+        return StyleSheetBinary.MergePrecompiledInto(target, ptr, len);
+    }
+
+    public static bool MergePrecompiledInto(Gui.StyleSheet target, nint ptr, int len) {
+        if (target == null || ptr == 0 || len < 16) { return false; }
+        int off = 0;
+        int magic = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        int ver = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        if (magic != StyleSheetBinary.ZcssMagic || ver != StyleSheetBinary.ZcssVersion) { return false; }
+        int strCount = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        int bodyLen = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        if (strCount < 0 || bodyLen < 0) { return false; }
+
+        List<string> strTab = new List<string>();
+        for (int si = 0; si < strCount; si = si + 1) {
+            strTab.Add(StyleSheetBinary.ReadStrAt(ptr, ref off, len));
+        }
+
+        target.Index();
+        if (target.ruleEntries == null) { target.ruleEntries = new List<StyleRuleEntry>(); }
+        if (target.byType == null) { target.byType = new Dict<string, List<int>>(); }
+        if (target.byId == null) { target.byId = new Dict<string, List<int>>(); }
+        if (target.byClass == null) { target.byClass = new Dict<string, List<int>>(); }
+        if (target.anyFallback == null) { target.anyFallback = new List<int>(); }
+        if (target.importantRules == null) { target.importantRules = new List<int>(); }
+        int baseRuleIdx = target.ruleEntries.Count;
+
+        int sheetFlags = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        if ((sheetFlags & 1) != 0) { target.relational = true; }
+        if ((sheetFlags & 2) != 0) { target.hasImportant = true; }
+        if ((sheetFlags & 4) != 0) { target.hasBeforePart = true; }
+        if ((sheetFlags & 8) != 0) { target.hasAfterPart = true; }
+
+        int varCnt = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        for (int vi = 0; vi < varCnt; vi = vi + 1) {
+            string vk = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+            string vv = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+            if (target.vars != null && vk != "") {
+                target.vars.Set(vk, CssDeclNode.NewStr(vv));
+            }
+        }
+
+        int ruleCnt = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        for (int ri = 0; ri < ruleCnt; ri = ri + 1) {
+            string selText = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+            int layerIdx = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+            int isSimple = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+            Selector sel = null;
+            if (isSimple != 0) {
+                string sType = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+                bool sUniv = StyleSheetBinary.ReadLeI32(ptr, ref off, len) != 0;
+                string sId = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+                string sPart = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+                string sClasses = StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+                int reqMask = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+                int forbidMask = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+                int cc = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+                List<string> cList = new List<string>();
+                for (int ci = 0; ci < cc; ci = ci + 1) {
+                    cList.Add(StyleSheetBinary.StrAt(strTab, StyleSheetBinary.ReadLeI32(ptr, ref off, len)));
+                }
+                sel = StyleSheetBinary.BuildSimpleSelector(sType, sUniv, sId, sPart, sClasses, reqMask, forbidMask, cList);
+            } else {
+                sel = Selector.Parse(selText);
+            }
+            List<CompiledDecl> normalDecls = StyleSheetBinary.ReadCompiledList(ptr, ref off, len, strTab);
+            List<CompiledDecl> impDecls = StyleSheetBinary.ReadCompiledList(ptr, ref off, len, strTab);
+            StyleRuleEntry entry = new StyleRuleEntry(selText, sel, null, null, layerIdx);
+            entry.compiledNormal = normalDecls;
+            entry.compiledImportant = impDecls;
+            target.ruleEntries.Add(entry);
+        }
+
+        StyleSheetBinary.ReadBucketDictInto(ptr, ref off, len, strTab, target.byType, baseRuleIdx);
+        StyleSheetBinary.ReadBucketDictInto(ptr, ref off, len, strTab, target.byId, baseRuleIdx);
+        StyleSheetBinary.ReadBucketDictInto(ptr, ref off, len, strTab, target.byClass, baseRuleIdx);
+        int anyCnt = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        for (int ai = 0; ai < anyCnt; ai = ai + 1) {
+            target.anyFallback.Add(baseRuleIdx + StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+        }
+        int impCnt = StyleSheetBinary.ReadLeI32(ptr, ref off, len);
+        for (int ii = 0; ii < impCnt; ii = ii + 1) {
+            target.importantRules.Add(baseRuleIdx + StyleSheetBinary.ReadLeI32(ptr, ref off, len));
+        }
+        return true;
+    }
+}

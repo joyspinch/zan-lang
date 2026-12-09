@@ -3892,6 +3892,19 @@ if(_zanc2_tool_target_deps)
   add_dependencies(zan_mvc_tool ${_zanc2_tool_target_deps})
 endif()
 
+set(_gui_aot_tool ${CMAKE_BINARY_DIR}/zan-gui-aot${_exe_ext})
+file(GLOB _gui_aot_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/packages/Zan.Gui.Markup/tools/*.zan)
+add_custom_command(OUTPUT ${_gui_aot_tool}
+  COMMAND "${_zanc2_tool_compiler}" ${_gui_aot_tools} --auto-stdlib --package-project "${CMAKE_SOURCE_DIR}"
+    ${_zanc2_tool_rt_flags} --no-pkg-gen -D ZAN_GUI_CPU_ONLY -D ZAN_GUI_LEAN -O2 -o ${_gui_aot_tool}
+  DEPENDS ${_zanc2_tool_rt_deps} ${_gui_aot_tools} ${_stdlib_stamp}
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  VERBATIM)
+add_custom_target(zan_gui_aot_tool ALL DEPENDS ${_gui_aot_tool})
+if(_zanc2_tool_target_deps)
+  add_dependencies(zan_gui_aot_tool ${_zanc2_tool_target_deps})
+endif()
+
 # AI outbound targets are an exact allowlist, not an arbitrary URL setting.
 # Keep this policy test independent of GUI availability and real providers.
 add_test(NAME policy_server_mvc_ai_endpoint
@@ -9594,6 +9607,15 @@ add_test(NAME conformance_embed_rodata COMMAND ${CMAKE_COMMAND}
   -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
   -P ${CMAKE_SOURCE_DIR}/tests/run_embed_rodata.cmake)
 set_tests_properties(conformance_embed_rodata PROPERTIES TIMEOUT 180)
+
+add_test(NAME gui_aot_view_contract COMMAND ${CMAKE_COMMAND}
+  -DZANC=${_zanc2_tool_compiler}
+  -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/gui_aot_view/AotDemoForm.zan
+  -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/gui_aot_view_contract${_exe_ext}
+  -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
+  -DREPO_ROOT=${CMAKE_SOURCE_DIR}
+  -P ${CMAKE_SOURCE_DIR}/tests/run_gui_aot_view.cmake)
+set_tests_properties(gui_aot_view_contract PROPERTIES TIMEOUT 180)
 
 add_test(NAME conformance_embed_first_read_concurrent COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler}
