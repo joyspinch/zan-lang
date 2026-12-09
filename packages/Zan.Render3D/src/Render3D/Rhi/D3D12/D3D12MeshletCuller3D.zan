@@ -23,14 +23,17 @@ public sealed class D3D12MeshletCuller3D {
 
     private nint rootSig;
     private nint psoCull;
+    private nint cmdSig;
 
     private long cbBuf;          // 256B Upload (6 frustum planes + camPos + meshletCount + enableConeCull)
     private long meshletBuf;     // 64B * maxMeshlets Upload
     private nint visIndicesRes;  // 4B * maxMeshlets DEFAULT+UAV
+    private nint indirectArgsRes;// 20B * maxMeshlets DEFAULT+UAV (D3D12_DRAW_INDEXED_ARGUMENTS)
     private nint counterRes;     // 16B DEFAULT+UAV ([0]=visibleMeshlets, [1]=visibleTriangles, [2]=frustumCulled, [3]=coneCulled)
     private long zeroResetBuf;   // 16B Upload (all zeros)
     private long counterRbBuf;   // 16B Readback
     private nint scratch;        // 320B
+    public D3D12GpuProfiler3D Profiler;
 
     private int lastVisibleMeshlets;
     private int lastVisibleTriangles;
@@ -49,7 +52,9 @@ public sealed class D3D12MeshletCuller3D {
     public int LastVisibleTriangles { get { return this.lastVisibleTriangles; } }
     public int LastFrustumCulled { get { return this.lastFrustumCulled; } }
     public int LastConeCulled { get { return this.lastConeCulled; } }
+    public bool HasIndirectCommandSignature { get { return this.cmdSig != (nint)0; } }
     internal nint VisibleIndicesResource { get { return this.visIndicesRes; } }
+    internal nint IndirectArgsResource { get { return this.indirectArgsRes; } }
     internal nint CounterResource { get { return this.counterRes; } }
 
     // 探测硬件 D3D12_FEATURE_D3D12_OPTIONS7 (32) MeshShaderTier
@@ -76,14 +81,16 @@ public sealed class D3D12MeshletCuller3D {
         this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
         this.meshletBuf = this.d3d.CreateBuffer((long)this.maxMeshlets * (long)MeshletDesc3D.GpuStrideBytes, GpuBufferUsage3D.Upload);
         this.visIndicesRes = D3D12Helper.CreateUavBuffer(this.d3d.RawDevice, (ulong)this.maxMeshlets * 4UL, StateUnorderedAccess);
+        this.indirectArgsRes = D3D12Helper.CreateUavBuffer(this.d3d.RawDevice, (ulong)this.maxMeshlets * 20UL, StateUnorderedAccess);
         this.counterRes = D3D12Helper.CreateUavBuffer(this.d3d.RawDevice, 16UL, StateUnorderedAccess);
         this.zeroResetBuf = this.d3d.CreateBuffer(16L, GpuBufferUsage3D.Upload);
         this.counterRbBuf = this.d3d.CreateBuffer(16L, GpuBufferUsage3D.Readback);
-        if (this.cbBuf == 0L || this.meshletBuf == 0L || this.visIndicesRes == (nint)0
+        if (this.cbBuf == 0L || this.meshletBuf == 0L || this.visIndicesRes == (nint)0 || this.indirectArgsRes == (nint)0
             || this.counterRes == (nint)0 || this.zeroResetBuf == 0L || this.counterRbBuf == 0L) {
             this.Dispose();
             return false;
         }
+        this.CreateIndirectCommandSignature();
 
         this.scratch = NativeMemory.Alloc(320L);
         NativeMemory.Fill(this.scratch, 0, 320L);
@@ -136,10 +143,14 @@ public sealed class D3D12MeshletCuller3D {
         ulong mGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(mRes, 11), mRes);
         ulong visGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.visIndicesRes, 11), this.visIndicesRes);
         ulong cntGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.counterRes, 11), this.counterRes);
+        ulong indGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.indirectArgsRes, 11), this.indirectArgsRes);
         nint bar = this.scratch + (nint)256;
         uint groups = (uint)((this.meshletCount + 63) / 64);
 
+        D3D12GpuProfiler3D prof = this.Profiler != null && this.Profiler.IsReady ? this.Profiler : null;
+        if (prof != null) { prof.BeginFrame(); }
         bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            int pCull = prof != null ? prof.BeginPass(cl, "MeshletCull") : -1;
             // 清零原子计数器
             D3D12Helper.WriteTransition(bar, this.counterRes, StateUnorderedAccess, StateCopyDest);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
@@ -147,13 +158,14 @@ public sealed class D3D12MeshletCuller3D {
             D3D12Helper.WriteTransition(bar, this.counterRes, StateCopyDest, StateUnorderedAccess);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
 
-            // 执行 GPU 视锥 + 背面法线锥集群裁剪
+            // 执行 GPU 视锥 + 背面法线锥集群裁剪并同步产出 20B DrawIndexedInstanced 间接绘制参数
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoCull);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 39), cl, 1u, mGpu);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 2u, visGpu);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 3u, cntGpu);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 41), cl, 4u, indGpu);
             NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, groups, 1u, 1u);
 
             if (readbackStats) {
@@ -163,7 +175,9 @@ public sealed class D3D12MeshletCuller3D {
                 D3D12Helper.WriteTransition(bar, this.counterRes, StateCopySource, StateUnorderedAccess);
                 NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
             }
+            if (prof != null) { prof.EndPass(cl, pCull); prof.ResolveQueries(cl); }
         });
+        if (ok && prof != null) { prof.ReadbackResults(); }
 
         if (ok && readbackStats) {
             nint outP = this.scratch + (nint)288;
@@ -186,16 +200,49 @@ public sealed class D3D12MeshletCuller3D {
         NativeMemory.Write<float>(dst + (nint)12, d * inv);
     }
 
+    // 将 GPU 裁剪产出的 DrawIndexedInstanced 间接参数直接录进外部图形命令列表（零 CPU 回读 GPU-Driven MDI）。
+    public bool RecordExecuteIndirect(nint graphicsCmdList) {
+        if (!this.ready || graphicsCmdList == (nint)0 || this.cmdSig == (nint)0 || this.meshletCount <= 0) { return false; }
+        nint bars = NativeMemory.Alloc(64);
+        D3D12Helper.WriteTransition(bars + (nint)0,  this.indirectArgsRes, StateUnorderedAccess, 0x200u); // INDIRECT_ARGUMENT
+        D3D12Helper.WriteTransition(bars + (nint)32, this.counterRes,      StateUnorderedAccess, 0x200u);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(graphicsCmdList, 26), graphicsCmdList, 2u, bars);
+        // ID3D12GraphicsCommandList::ExecuteIndirect (vtbl slot 59)
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(graphicsCmdList, 59), graphicsCmdList,
+            this.cmdSig, (uint)this.meshletCount, this.indirectArgsRes, 0UL, this.counterRes, 0UL);
+        D3D12Helper.WriteTransition(bars + (nint)0,  this.indirectArgsRes, 0x200u, StateUnorderedAccess);
+        D3D12Helper.WriteTransition(bars + (nint)32, this.counterRes,      0x200u, StateUnorderedAccess);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(graphicsCmdList, 26), graphicsCmdList, 2u, bars);
+        NativeMemory.Free(bars);
+        return true;
+    }
+
+    private void CreateIndirectCommandSignature() {
+        if (D3D12Com.IidD3D12CommandSignature == (nint)0) { return; }
+        nint arg = NativeMemory.Alloc(16); NativeMemory.Fill(arg, 0, 16);
+        NativeMemory.Write<uint>(arg + (nint)0, 1u); // D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+        nint csd = NativeMemory.Alloc(24); NativeMemory.Fill(csd, 0, 24);
+        NativeMemory.Write<uint>(csd + (nint)0, 20u); // sizeof(D3D12_DRAW_INDEXED_ARGUMENTS)
+        NativeMemory.Write<uint>(csd + (nint)4, 1u);
+        NativeMemory.Write<nint>(csd + (nint)8, arg);
+        nint sig = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.d3d.RawDevice, 41),
+            this.d3d.RawDevice, csd, (nint)0, D3D12Com.IidD3D12CommandSignature, ref sig);
+        NativeMemory.Free(csd); NativeMemory.Free(arg);
+        if (hr >= 0) { this.cmdSig = sig; }
+    }
+
     private bool CreateRootSigAndPso() {
-        // 4 root params (stride 32B): [0]=CBV b0, [1]=SRV t0, [2]=UAV u0 (visIds), [3]=UAV u1 (counters)
-        nint ps = NativeMemory.Alloc(4 * 32); NativeMemory.Fill(ps, 0, 4 * 32);
-        NativeMemory.Write<uint>(ps + (nint)0,  2u); NativeMemory.Write<uint>(ps + (nint)8,   0u);
-        NativeMemory.Write<uint>(ps + (nint)32, 3u); NativeMemory.Write<uint>(ps + (nint)40,  0u);
-        NativeMemory.Write<uint>(ps + (nint)64, 4u); NativeMemory.Write<uint>(ps + (nint)72,  0u);
-        NativeMemory.Write<uint>(ps + (nint)96, 4u); NativeMemory.Write<uint>(ps + (nint)104, 1u);
+        // 5 root params (stride 32B): [0]=CBV b0, [1]=SRV t0, [2]=UAV u0 (visIds), [3]=UAV u1 (counters), [4]=UAV u2 (indirectArgs)
+        nint ps = NativeMemory.Alloc(5 * 32); NativeMemory.Fill(ps, 0, 5 * 32);
+        NativeMemory.Write<uint>(ps + (nint)0,   2u); NativeMemory.Write<uint>(ps + (nint)8,   0u);
+        NativeMemory.Write<uint>(ps + (nint)32,  3u); NativeMemory.Write<uint>(ps + (nint)40,  0u);
+        NativeMemory.Write<uint>(ps + (nint)64,  4u); NativeMemory.Write<uint>(ps + (nint)72,  0u);
+        NativeMemory.Write<uint>(ps + (nint)96,  4u); NativeMemory.Write<uint>(ps + (nint)104, 1u);
+        NativeMemory.Write<uint>(ps + (nint)128, 4u); NativeMemory.Write<uint>(ps + (nint)136, 2u);
 
         nint desc = NativeMemory.Alloc(40); NativeMemory.Fill(desc, 0, 40);
-        NativeMemory.Write<uint>(desc + (nint)0, 4u);
+        NativeMemory.Write<uint>(desc + (nint)0, 5u);
         NativeMemory.Write<nint>(desc + (nint)8, ps);
 
         nint blob = (nint)0; nint err = (nint)0;
@@ -230,9 +277,11 @@ public sealed class D3D12MeshletCuller3D {
             + "  float4 coneApexCut;\n" // apex.xyz, cutoff
             + "  float4 coneAxisF;\n"   // axis.xyz, flags
             + "};\n"
+            + "struct DrawIndexedArgs { uint idxCnt; uint instCnt; uint startIdx; int baseVtx; uint startInst; };\n"
             + "StructuredBuffer<MeshletDesc> gMeshlets : register(t0);\n"
             + "RWStructuredBuffer<uint> gVisibleIds : register(u0);\n"
             + "RWStructuredBuffer<uint> gCounters : register(u1);\n"
+            + "RWStructuredBuffer<DrawIndexedArgs> gIndirect : register(u2);\n"
             + "[numthreads(64, 1, 1)]\n"
             + "void CSMeshletCull(uint3 tid : SV_DispatchThreadID) {\n"
             + "  uint idx = tid.x;\n"
@@ -259,14 +308,18 @@ public sealed class D3D12MeshletCuller3D {
             + "  InterlockedAdd(gCounters[0], 1u, slot);\n"
             + "  InterlockedAdd(gCounters[1], m.offsets.w);\n"
             + "  gVisibleIds[slot] = idx;\n"
+            + "  DrawIndexedArgs da; da.idxCnt = m.offsets.w * 3u; da.instCnt = 1u; da.startIdx = m.offsets.y * 3u; da.baseVtx = 0; da.startInst = idx;\n"
+            + "  gIndirect[slot] = da;\n"
             + "}\n";
     }
 
     public void Dispose() {
         if (this.d3d != null && this.d3d.IsReady) { this.d3d.WaitIdle(); }
+        D3D12Com.Release(ref this.cmdSig);
         D3D12Com.Release(ref this.psoCull);
         D3D12Com.Release(ref this.rootSig);
         D3D12Com.Release(ref this.counterRes);
+        D3D12Com.Release(ref this.indirectArgsRes);
         D3D12Com.Release(ref this.visIndicesRes);
         if (this.d3d != null) {
             if (this.counterRbBuf != 0L) { this.d3d.DestroyBuffer(this.counterRbBuf); this.counterRbBuf = 0L; }

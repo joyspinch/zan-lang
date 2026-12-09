@@ -142,6 +142,7 @@ public sealed class UniversalMasterRenderer3D {
     private D3D12VectorPath2D d3dVector2D;
     private D3D12AsyncCopyQueue3D d3dAsyncCopy;
     private VulkanAsyncCopyQueue3D vkAsyncCopy;
+    private VulkanMeshletCuller3D vkMeshletCuller;
     private bool enableRtDenoiser = true;
     private D3D12SvgfConfig3D rtDenoiserConfig;
 
@@ -220,10 +221,22 @@ public sealed class UniversalMasterRenderer3D {
     public bool RayTracingDenoiserReady { get { return this.d3dSvgf != null && this.d3dSvgf.IsReady; } }
     public bool DdgiReady { get { return this.d3dDdgi != null && this.d3dDdgi.IsReady; } }
     public bool DdgiHardwareDxr11 { get { return this.d3dDdgi != null && this.d3dDdgi.UsingHardwareDxr11; } }
-    public bool MeshletCullerReady { get { return this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady; } }
+    public bool MeshletCullerReady { get { return (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) || (this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady); } }
     public int HardwareMeshShaderTier { get { return this.d3dDev != null && this.d3dDev.IsReady ? D3D12MeshletCuller3D.ProbeMeshShaderTier(this.d3dDev) : 0; } }
-    public int LastVisibleMeshlets { get { return this.d3dMeshletCuller != null ? this.d3dMeshletCuller.LastVisibleMeshlets : 0; } }
-    public int LastVisibleMeshletTriangles { get { return this.d3dMeshletCuller != null ? this.d3dMeshletCuller.LastVisibleTriangles : 0; } }
+    public int LastVisibleMeshlets {
+        get {
+            if (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) { return this.d3dMeshletCuller.LastVisibleMeshlets; }
+            if (this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) { return this.vkMeshletCuller.LastVisibleMeshlets; }
+            return 0;
+        }
+    }
+    public int LastVisibleMeshletTriangles {
+        get {
+            if (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) { return this.d3dMeshletCuller.LastVisibleTriangles; }
+            if (this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) { return this.vkMeshletCuller.LastVisibleTriangles; }
+            return 0;
+        }
+    }
     public bool VectorPath2DReady { get { return this.d3dVector2D != null && this.d3dVector2D.IsReady; } }
     public bool AsyncCopyQueueReady { get { return (this.d3dAsyncCopy != null && this.d3dAsyncCopy.IsReady) || (this.vkAsyncCopy != null && this.vkAsyncCopy.IsReady); } }
     public bool SwapchainVrrActive {
@@ -1109,6 +1122,7 @@ public sealed class UniversalMasterRenderer3D {
         if (!g.Initialize(probeX, probeY, probeZ, raysPerProbe, this.width, this.height, allowHardwareDxr)) {
             g.Dispose(); return false;
         }
+        g.Profiler = this.d3dProfiler;
         this.d3dDdgi = g;
         return true;
     }
@@ -1128,32 +1142,54 @@ public sealed class UniversalMasterRenderer3D {
         return true;
     }
 
-    // 按需启用 GPU Meshlet 视锥+背面法线锥集群裁剪器。
+    // 按需启用 GPU Meshlet 视锥+背面法线锥集群裁剪器（支持 D3D12 与 Vulkan 双后端 1:1 齐平）。
     public bool EnableMeshletCuller(int maxMeshlets) {
-        if (!this.ready || this.activeBackend != GpuBackendKind3D.Direct3D12 || this.d3dDev == null) { return false; }
-        if (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) { return true; }
-        D3D12MeshletCuller3D mc = new D3D12MeshletCuller3D(this.d3dDev);
-        if (!mc.Initialize(maxMeshlets)) { mc.Dispose(); return false; }
-        this.d3dMeshletCuller = mc;
-        return true;
+        if (!this.ready) { return false; }
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
+            if (this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) { return true; }
+            D3D12MeshletCuller3D mc = new D3D12MeshletCuller3D(this.d3dDev);
+            if (!mc.Initialize(maxMeshlets)) { mc.Dispose(); return false; }
+            mc.Profiler = this.d3dProfiler;
+            this.d3dMeshletCuller = mc;
+            return true;
+        }
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null) {
+            if (this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) { return true; }
+            VulkanMeshletCuller3D mc = new VulkanMeshletCuller3D(this.vkDev);
+            if (!mc.Initialize(maxMeshlets)) { mc.Dispose(); return false; }
+            this.vkMeshletCuller = mc;
+            return true;
+        }
+        return false;
     }
 
     public bool UploadMeshlets(MeshletData3D data) {
-        if (this.d3dMeshletCuller == null || !this.d3dMeshletCuller.IsReady) { return false; }
-        return this.d3dMeshletCuller.UploadMeshlets(data);
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) {
+            return this.d3dMeshletCuller.UploadMeshlets(data);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) {
+            return this.vkMeshletCuller.UploadMeshlets(data);
+        }
+        return false;
     }
 
     public bool CullMeshlets(float[] viewProjColMajor, float camX, float camY, float camZ, bool enableConeCull, bool readbackStats) {
-        if (this.d3dMeshletCuller == null || !this.d3dMeshletCuller.IsReady) { return false; }
-        return this.d3dMeshletCuller.DispatchCull(viewProjColMajor, camX, camY, camZ, enableConeCull, readbackStats);
+        if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dMeshletCuller != null && this.d3dMeshletCuller.IsReady) {
+            return this.d3dMeshletCuller.DispatchCull(viewProjColMajor, camX, camY, camZ, enableConeCull, readbackStats);
+        }
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkMeshletCuller != null && this.vkMeshletCuller.IsReady) {
+            return this.vkMeshletCuller.DispatchCull(viewProjColMajor, camX, camY, camZ, enableConeCull, readbackStats);
+        }
+        return false;
     }
 
-    // 按需启用 2D GPU Compute 16× SSAA 矢量路径光栅化器（支持直接 Present / ReadbackNativeBitmapPtr）。
+    // 按需启用 2D GPU Compute 16× SSAA 矢量路径光栅化器（支持直接 Present / ReadbackNativeBitmapPtr 与 GPU 时间戳剖析）。
     public bool EnableVectorPath2D(int capacityPaths, int capacitySegments) {
         if (!this.ready || this.activeBackend != GpuBackendKind3D.Direct3D12 || this.d3dDev == null) { return false; }
         if (this.d3dVector2D != null && this.d3dVector2D.IsReady) { return true; }
         D3D12VectorPath2D vp = new D3D12VectorPath2D(this.d3dDev);
         if (!vp.Initialize(this.width, this.height, capacityPaths, capacitySegments)) { vp.Dispose(); return false; }
+        vp.Profiler = this.d3dProfiler;
         this.d3dVector2D = vp;
         return true;
     }
@@ -1220,7 +1256,7 @@ public sealed class UniversalMasterRenderer3D {
         return true;
     }
 
-    // 将已有渲染器动态绑定至 10-bit HDR10 PQ / 16-bit scRGB + VRR ALLOW_TEARING 窗口交换链。
+    // 将已有渲染器动态绑定至 10-bit HDR10 PQ / 16-bit scRGB + VRR 窗口交换链（D3D12 & Vulkan 双后端）。
     public bool AttachWindowHdrVrr(nint nativeWindowHandle, int d3dColorMode, bool allowVrr) {
         if (!this.ready || nativeWindowHandle == (nint)0) { return false; }
         if (this.activeBackend == GpuBackendKind3D.Direct3D12 && this.d3dDev != null) {
@@ -1230,6 +1266,24 @@ public sealed class UniversalMasterRenderer3D {
                 sw.Dispose(); return false;
             }
             this.d3dSwap = sw; this.boundWindowHandle = nativeWindowHandle; this.windowAttached = true;
+            return true;
+        }
+        if (this.activeBackend == GpuBackendKind3D.Vulkan && this.vkDev != null && this.vkDev.SurfaceExtensionsEnabled) {
+            nint hinst = (nint)0;
+#if WINDOWS
+            nint k32 = Interop.Load("kernel32.dll");
+            if (k32 != (nint)0) {
+                nint fnMod = Interop.Symbol(k32, "GetModuleHandleA");
+                if (fnMod != (nint)0) { hinst = NativeMemory.Invoke<nint>(fnMod, (nint)0); }
+            }
+#endif
+            if (this.vkSwap != null) { this.vkSwap.Dispose(); this.vkSwap = null; }
+            VulkanSwapchain3D sw = new VulkanSwapchain3D(this.vkDev);
+            bool reqHdr = d3dColorMode != D3D12Swapchain3D.ColorModeSdr8;
+            if (!sw.InitializeWin32Ex(hinst, nativeWindowHandle, this.width, this.height, !allowVrr, reqHdr)) {
+                sw.Dispose(); return false;
+            }
+            this.vkSwap = sw; this.boundWindowHandle = nativeWindowHandle; this.windowAttached = true;
             return true;
         }
         return false;
@@ -1340,6 +1394,7 @@ public sealed class UniversalMasterRenderer3D {
         this.deferredInstancesSynced = false;
         if (this.nativeBitmapHdr != (nint)0) { NativeMemory.Free(this.nativeBitmapHdr); this.nativeBitmapHdr = (nint)0; }
         if (this.nativeArgbBuf != (nint)0) { NativeMemory.Free(this.nativeArgbBuf); this.nativeArgbBuf = (nint)0; this.nativeArgbCap = 0L; }
+        if (this.vkMeshletCuller != null) { this.vkMeshletCuller.Dispose(); this.vkMeshletCuller = null; }
         if (this.vkAsyncCopy != null) { this.vkAsyncCopy.Dispose(); this.vkAsyncCopy = null; }
         if (this.vkSwap != null) { this.vkSwap.Dispose(); this.vkSwap = null; }
         if (this.vkPost != null) { this.vkPost.Dispose(); this.vkPost = null; }
