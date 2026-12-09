@@ -1,0 +1,103 @@
+using System;
+using System.Collections.Generic;
+using System.Data.Orm;
+using System.Data;
+using System.Diagnostics;
+using System.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Web;
+using Zan.Web.Model;
+using Zan.Web.Security;
+
+namespace Zan.Web.Core;
+
+/* AI 预付算力余额拦截扩展点：调用上游大模型前执行，返回非空错误文案表示余额不足或策略拦截。 */
+public async delegate string AiBillingPreCheckFn(IDbConnection db, int tenantId, string modelCode, bool isPerRequest);
+
+/* AI 算力消费结算扩展点：调用上游大模型成功后执行，按响应 usage JSON 或字符估算扣减算力并写入账本。 */
+public async delegate void AiBillingSettleFn(IDbConnection db, int tenantId, string endpoint, string modelCode, string rawResponseJson, int promptChars, int completionChars, bool isPerRequest);
+
+/* 操作审计扩展点：操作日志入库前执行。返回 false 可拦截默认入库（例如改由异步总线投递）。 */
+public async delegate bool AuditHookFn(IDbConnection db, SysOperationLog entry);
+
+/* 资源数据域解析扩展点：在基础 sys_user_scope 解析完成后执行，可用于按当前租户/公司动态收窄或计算 RowScope。 */
+public async delegate void GrantResolveFn(IDbConnection db, int userId, string key, DataScope dept, RowScope scope);
+
+/* 登录成功事件扩展点：令牌签发前/后通知扩展模块（如更新活跃状态、租户会话等）。 */
+public async delegate void LoginEventFn(IDbConnection db, SysUser user);
+
+/* 登录校验扩展点：密码核验通过、签发令牌前执行。返回 "" 表示放行，非空文本表示拒绝登录。 */
+public async delegate string LoginGuardFn(IDbConnection db, SysUser user);
+
+/* 登录页视图扩展点：允许业务应用向登录模板 ViewData 注入第三方登录入口（如飞书扫码链接等）。 */
+public async delegate void LoginViewHookFn(IDbConnection db, TenantScope scope, ViewData viewData, string companyParam);
+
+/* 自定义主体登出扩展点：在 /api/shell/logout 时触发，用于吊销非 SysUser 主体（如 shop:<id>）的令牌版本。 */
+public async delegate void LogoutHookFn(IDbConnection db, string uid);
+
+/* 菜单扩展点：菜单树收集完成、排序输出前执行，可用于动态过滤、改写或追加菜单项。 */
+public async delegate void MenuHookFn(IDbConnection db, string uid, string activePath, List<MenuNode> nodes);
+
+/* 权限索引与基础授权同步完成后的扩展点：此时 Perm.Screens() 已就绪，可为租户幂等补齐默认角色与授权。 */
+public async delegate void PermissionsReadyHookFn(IDbConnection db);
+
+/* 注册页跳转扩展点：允许业务应用在多租户/自助入驻场景下重定向 /register（如跳转到 /onboarding）。 */
+public async delegate string RegisterRedirectHookFn(IDbConnection db, TenantScope scope, string companyParam, string inviteCode);
+
+/* 版本化数据库迁移执行委托（在 Schema 的 sys_lock 分布式租约内执行）。 */
+public async delegate bool SchemaMigrationFn(IDbConnection db);
+
+/* 数据范围扩展点：在基础组织架构范围（DataScope）解析完成后执行，可用于附加租户/业务标签或收窄可见范围。 */
+public async delegate void ScopeResolveFn(IDbConnection db, SysUser user, DataScope scope);
+
+/* 系统设置摘要卡片扩展点：向系统设置页摘要条注入扩展状态项。 */
+public async delegate void SettingsSummaryHookFn(IDbConnection db, int tenantId, JsonWriter writer);
+
+/* 系统设置分组动作扩展点：向系统设置分组头部注入扩展操作按钮。 */
+public async delegate void SettingsTabActionsHookFn(IDbConnection db, int tenantId, string groupName, JsonWriter writer);
+
+/* 系统设置校验扩展点：允许业务应用校验扩展设置项；返回非空文本表示校验失败原因。 */
+public async delegate string SettingsValidateHookFn(SysSiteSetting setting, string rawValue);
+
+/* 前端壳元数据扩展点：向 /api/shell/meta 追加应用级配置（如 siteTitle、contextSwitcher、blockingCodes、taskStream、headerBadges 等 Raw JSON 值）。 */
+public async delegate void ShellMetaHookFn(HttpContext ctx, IDbConnection db, Dictionary<string, string> extraRawJson);
+
+/* 前端壳元数据流式扩展点：允许应用使用 JsonWriter 向 /api/shell/meta 写入协议扩展字段。 */
+public async delegate void ShellMetaWriterHookFn(IDbConnection db, string uid, TenantScope scope, JsonWriter writer);
+
+/* 前端壳用户信息扩展点：为 /api/shell/me 提供自定义主体（或追加扩展字段）的 Raw JSON 字段；返回 true 表示已完整接管用户资料输出。 */
+public async delegate bool ShellUserHookFn(HttpContext ctx, IDbConnection db, string uid, Dictionary<string, string> userRawJson);
+
+/* 管理台外壳部件渲染委托：按当前请求租约、登录账号与布局 ViewData 动态产出 HTML 片段。 */
+public async delegate string ShellWidgetFn(IDbConnection db, string uid, ViewData d);
+
+/* 对象存储多租户摘要与连通探测扩展点：liveCheck=false 返回摘要文本，liveCheck=true 返回 "OK:<drv>|<summary>" 或 "ERR:<reason>"。 */
+public async delegate string StorageProbeHookFn(IDbConnection db, int tenantId, bool liveCheck);
+
+/* 存储与外部网关就绪探测扩展点：在系统设置检测动作中附加业务级就绪摘要。 */
+public async delegate string StorageTestHookFn(IDbConnection db);
+
+/* 仪表盘摘要扩展点：向 /api/admin/summary 与后台仪表盘注入业务自定义 KPI 指标。 */
+public async delegate void SummaryHookFn(IDbConnection db, DataScope scope, Dictionary<string, string> metrics);
+
+/* 多租户守卫扩展点：在 TenantScope 解析完成后校验模块开通、套餐、启停与跨租户访问，返回 false 即拦截请求。 */
+public async delegate bool TenantGuardFn(IDbConnection db, HttpContext ctx, string uid, TenantScope scope);
+
+/* 多租户菜单扩展点：带 TenantScope 上下文的菜单裁剪/改写钩子（例如平台模式 vs 租户套餐模块裁剪）。 */
+public async delegate void TenantMenuHookFn(IDbConnection db, string uid, string activePath, TenantScope scope, List<MenuNode> nodes);
+
+/* 租户配额校验扩展点：新建受配额约束资源（如 "users"）前触发，返回非空错误文案表示超出上限并拒绝。 */
+public async delegate string TenantQuotaHookFn(IDbConnection db, int tenantId, string resource);
+
+/* 多租户解析扩展点：在请求租约借出后、控制器动作运行前解析当前请求的 TenantScope（域名 -> tenantId、令牌 cid/acid）。 */
+public async delegate TenantScope TenantResolveFn(IDbConnection db, HttpContext ctx, string uid, Dictionary<string, string> claims);
+
+/* 通用壳视角切换器扩展点：按当前用户权限返回顶栏视角切换协议 JSON（空串表示无切换权或不展示）。 */
+public async delegate string TenantSwitcherHookFn(IDbConnection db, string uid, TenantScope scope);
+
+/* 登录令牌声明扩展点：密码校验通过、签发加密 Cookie/Bearer 令牌前执行，可注入 tenantId / acid 等签名声明。 */
+public async delegate void TokenClaimsFn(IDbConnection db, SysUser user, Dictionary<string, string> claims);
+
+/* 自定义主体令牌版本号校验扩展点：用于非 SysUser 主体（如店铺/租户会话令牌）的版本号校验；返回 < 0 时回退默认 AuthUser 校验。 */
+public async delegate int TokenVersionHookFn(string uid);
