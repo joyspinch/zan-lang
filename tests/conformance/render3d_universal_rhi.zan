@@ -1116,6 +1116,91 @@ public static class Program {
         d3d.Dispose();
     }
 
+    private static void TestLastMile2VulkanParity() {
+        VulkanDevice3D vk = new VulkanDevice3D();
+        if (!vk.Initialize()) { vk.Dispose(); return; }
+
+        // 1) VulkanTexturePool3D: RGBA8 全 Mipmap + BC7(4:1)/BC1(8:1) DDS + 16x 各向异性采样器
+        VulkanTexturePool3D pool = new VulkanTexturePool3D(vk);
+        if (pool.Initialize(16, 16.0f)) {
+            byte[] rgba = new byte[16 * 16 * 4];
+            for (int i = 0; i < rgba.Length; i = i + 4) { rgba[i] = 200; rgba[i + 1] = 120; rgba[i + 2] = 60; rgba[i + 3] = 255; }
+            long hR = pool.UploadRgba8WithMipmaps(16, 16, rgba);
+            Check(hR > 0L && pool.GetMipCount(hR) == 5 && pool.AnisotropicSampler != 0UL, "lm2-vk-texpool-rgba");
+            if (vk.SupportsTextureCompressionBc) {
+                byte[] bc7Dds = GpuTextureData3D.BuildDds(GpuTextureFormat3D.Bc7Unorm, 16, 16, 1, new byte[256]);
+                byte[] bc1Dds = GpuTextureData3D.BuildDds(GpuTextureFormat3D.Bc1Unorm, 16, 16, 1, new byte[128]);
+                long h7 = pool.UploadDds(bc7Dds);
+                long h1 = pool.UploadDds(bc1Dds);
+                Check(h7 > 0L && h1 > 0L && pool.GetVramBytes(h7) == 256L && pool.GetVramBytes(h1) == 128L, "lm2-vk-texpool-bc");
+                pool.DestroyTexture(h7);
+                pool.DestroyTexture(h1);
+            }
+            pool.DestroyTexture(hR);
+            Check(pool.TotalVramBytes == 0L, "lm2-vk-texpool-free");
+        }
+        pool.Dispose();
+
+        // 2) VulkanHiZMdiCuller3D: 纯 SPIR-V 1.0 非 2 的幂 Hi-Z 金字塔 + Frustum/Hi-Z 遮挡剔除 + MDI 桶压缩
+        VulkanHiZMdiCuller3D culler = new VulkanHiZMdiCuller3D(vk);
+        if (culler.Initialize(120, 68, 256, 8)) {
+            nint bkts = NativeMemory.Alloc(4L * (long)VulkanHiZMdiCuller3D.BucketStrideBytes);
+            nint insts = NativeMemory.Alloc(30L * (long)VulkanHiZMdiCuller3D.InstanceStrideBytes);
+            nint bnds = NativeMemory.Alloc(30L * (long)VulkanHiZMdiCuller3D.BoundsStrideBytes);
+            NativeMemory.Fill(insts, 0, 30L * (long)VulkanHiZMdiCuller3D.InstanceStrideBytes);
+            VulkanHiZMdiCuller3D.WriteBucket(bkts, 0, 36u, 0u, 0, 0u, 5u);
+            VulkanHiZMdiCuller3D.WriteBucket(bkts, 1, 36u, 0u, 0, 5u, 15u);
+            VulkanHiZMdiCuller3D.WriteBucket(bkts, 2, 36u, 0u, 0, 20u, 10u);
+            for (int i = 0; i < 5; i = i + 1) { VulkanHiZMdiCuller3D.WriteInstanceBounds(bnds, i, 0.0f, 0.0f, -5.0f, 0.3f, 0, 0.0f, 200.0f); }
+            for (int i = 5; i < 20; i = i + 1) { VulkanHiZMdiCuller3D.WriteInstanceBounds(bnds, i, 0.0f, 0.0f, -20.0f, 0.3f, 1, 0.0f, 200.0f); }
+            for (int i = 20; i < 30; i = i + 1) { VulkanHiZMdiCuller3D.WriteInstanceBounds(bnds, i, 500.0f, 0.0f, -10.0f, 0.3f, 2, 0.0f, 200.0f); }
+            Check(culler.UploadMeshBuckets(bkts, 3) && culler.UploadScene(insts, bnds, 30), "lm2-vk-hiz-upload");
+            NativeMemory.Free(bnds); NativeMemory.Free(insts); NativeMemory.Free(bkts);
+
+            float[] vp = UniversalLighting3D.BuildPerspectiveLookAtColMajor(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 60.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.5f, 200.0f, false);
+            float zWall = (vp[10] * (-10.0f) + vp[14]) / (vp[11] * (-10.0f) + vp[15]);
+            float[] depth = new float[120 * 68];
+            for (int i = 0; i < depth.Length; i = i + 1) { depth[i] = zWall; }
+            Check(culler.BuildHiZFromHostDepth(depth) && culler.HiZMipCount == 7, "lm2-vk-hiz-build");
+
+            int dNo; int vNo;
+            Check(culler.ExecuteCullAndCompact(vp, 0.0f, 0.0f, 0.0f, 30, false, 0.0005f, false, true) && culler.ReadbackStats(out dNo, out vNo), "lm2-vk-hiz-frustum");
+            int dYes; int vYes;
+            Check(culler.ExecuteCullAndCompact(vp, 0.0f, 0.0f, 0.0f, 30, true, 0.0005f, false, true) && culler.ReadbackStats(out dYes, out vYes), "lm2-vk-hiz-occ");
+            Check(vNo == 20 && dNo == 2 && vYes == 5 && dYes == 1, "lm2-vk-hiz-counts");
+        }
+        culler.Dispose();
+
+        // 3) VulkanSvgfDenoiser3D: 纯 SPIR-V 1.0 时空方差引导降噪 + 锐边保持
+        VulkanSvgfDenoiser3D svgf = new VulkanSvgfDenoiser3D(vk);
+        if (svgf.Initialize(64, 64)) {
+            byte[] noisy = new byte[64 * 64 * 4];
+            byte[] clean = new byte[64 * 64 * 4];
+            VulkanSvgfConfig3D cfg = new VulkanSvgfConfig3D();
+            for (int f = 0; f < 6; f = f + 1) {
+                for (int y = 0; y < 64; y = y + 1) {
+                    for (int x = 0; x < 64; x = x + 1) {
+                        int i = y * 64 + x;
+                        int baseV = x < 32 ? 64 : 210;
+                        int n = (((i * 37 + f * 101) & 63) - 32);
+                        int v = baseV + n;
+                        if (v < 0) { v = 0; } if (v > 255) { v = 255; }
+                        int o = i * 4;
+                        noisy[o] = (byte)v; noisy[o + 1] = (byte)v; noisy[o + 2] = (byte)v; noisy[o + 3] = 255;
+                    }
+                }
+                cfg.ResetHistory = (f == 0);
+                Check(svgf.DenoiseHostRgba8(noisy, cfg, f == 5), "lm2-vk-svgf-frame");
+            }
+            Check(svgf.ReadbackRgba8(clean) && svgf.AccumulatedFrames == 6, "lm2-vk-svgf-rb");
+            int lVal = (int)clean[(32 * 64 + 16) * 4];
+            int rVal = (int)clean[(32 * 64 + 48) * 4];
+            Check(lVal >= 52 && lVal <= 76 && rVal >= 198 && rVal <= 222, "lm2-vk-svgf-clean-edge");
+        }
+        svgf.Dispose();
+        vk.Dispose();
+    }
+
     public static int Main() {
         // 1) Metal MSL 2.x 全 AAA 管线契约（全平台可执行）
         string m1 = MetalRasterPipeline3D.BuildPbrMslSource();
@@ -1295,6 +1380,7 @@ public static class Program {
         TestP1MemoryAndCompressedTextures();
         TestP2HiZMdiAndAsyncCompute();
         TestP2SvgfAndMetal3();
+        TestLastMile2VulkanParity();
 
         if (fails == 0) {
             Console.WriteLine("PASS render3d_universal_rhi");

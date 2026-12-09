@@ -83,6 +83,10 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     private bool supportsFloat16Mrt;
     private bool supportsDepth32Sampled;
     private bool supportsDeferredMrt;
+    private bool supportsSamplerAnisotropy;
+    private bool supportsTextureCompressionBc;
+    private bool supportsMultiDrawIndirect;
+    private float maxSamplerAnisotropy;
     private nint fnDestroyDevice;
     private nint fnGetDeviceQueue;
     private nint fnQueueSubmit;
@@ -171,6 +175,9 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
     public bool SupportsFloat16Mrt { get { return this.supportsFloat16Mrt; } }
     public bool SupportsDepth32Sampled { get { return this.supportsDepth32Sampled; } }
     public bool SupportsDeferredMrt { get { return this.supportsDeferredMrt; } }
+    public bool SupportsSamplerAnisotropy { get { return this.supportsSamplerAnisotropy; } }
+    public bool SupportsTextureCompressionBc { get { return this.supportsTextureCompressionBc; } }
+    public float MaxSamplerAnisotropy { get { return this.maxSamplerAnisotropy; } }
 
     internal nint RawInstance { get { return this.instance; } }
     internal nint RawPhysicalDevice { get { return this.physicalDevice; } }
@@ -736,21 +743,30 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
         uint maxColorAtts = NativeMemory.Read<uint>(props + (nint)500);
         uint maxCompShared = NativeMemory.Read<uint>(props + (nint)512);
         uint maxCompInvoc = NativeMemory.Read<uint>(props + (nint)528);
+        float maxAniso = NativeMemory.Read<float>(props + (nint)568);
 
         this.physicalDeviceType = dType;
         this.maxImageDim2D = maxTex2D > 0u ? (int)maxTex2D : 4096;
         this.maxFragColorAttachments = maxColorAtts > 0u ? (int)maxColorAtts : 4;
         this.maxComputeSharedMemBytes = maxCompShared > 0u ? (int)maxCompShared : 16384;
         this.maxComputeWorkGroupInvocations = maxCompInvoc > 0u ? (int)maxCompInvoc : 128;
+        this.maxSamplerAnisotropy = (maxAniso >= 1.0f && maxAniso <= 64.0f) ? maxAniso : 1.0f;
 
         this.ProbeOptimalFormats(bestDev);
 
         bool mdiSupported = false;
+        bool anisoSupported = false;
+        bool bcSupported = false;
         if (this.fnGetPhysFeatures != (nint)0) {
             NativeMemory.Fill(feats, 0, 256);
             NativeMemory.InvokeVoid(this.fnGetPhysFeatures, bestDev, feats);
             mdiSupported = NativeMemory.Read<uint>(feats + (nint)36) != 0u;
+            anisoSupported = NativeMemory.Read<uint>(feats + (nint)76) != 0u;
+            bcSupported = NativeMemory.Read<uint>(feats + (nint)88) != 0u;
         }
+        this.supportsMultiDrawIndirect = mdiSupported;
+        this.supportsSamplerAnisotropy = anisoSupported;
+        this.supportsTextureCompressionBc = bcSupported;
 
         if (this.memPropsBuf == (nint)0) { this.memPropsBuf = NativeMemory.Alloc(520); }
         NativeMemory.Fill(this.memPropsBuf, 0, 520);
@@ -891,8 +907,16 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
             NativeMemory.Write<nint>(dci + (nint)56, extArr);
         }
 
+        nint enabledFeats = NativeMemory.Alloc(256);
+        NativeMemory.Fill(enabledFeats, 0, 256);
+        if (this.supportsMultiDrawIndirect) { NativeMemory.Write<uint>(enabledFeats + (nint)36, 1u); }
+        if (this.supportsSamplerAnisotropy) { NativeMemory.Write<uint>(enabledFeats + (nint)76, 1u); }
+        if (this.supportsTextureCompressionBc) { NativeMemory.Write<uint>(enabledFeats + (nint)88, 1u); }
+        NativeMemory.Write<nint>(dci + (nint)64, enabledFeats);
+
         nint dev = (nint)0;
         int rc = NativeMemory.Invoke<int>(this.fnCreateDevice, this.physicalDevice, dci, (nint)0, ref dev);
+        NativeMemory.Free(enabledFeats);
         if (extArr != (nint)0) { NativeMemory.Free(extArr); }
         if (extPortSub != (nint)0) { Marshal.FreeHGlobal(extPortSub); }
         if (extSwap != (nint)0) { Marshal.FreeHGlobal(extSwap); }
@@ -1207,6 +1231,12 @@ public sealed class VulkanDevice3D : IGpuComputeDevice3D {
 
         rc = NativeMemory.Invoke<int>(this.fnWaitForFences, this.device, 1u, ref f, 1u, 10000000000UL);
         return rc == VkSuccess;
+    }
+
+    internal bool ExecuteAndWaitInternal(Action<nint> record) {
+        if (!this.ready || record == null) { return false; }
+        nint cmd = this.commandBuffer;
+        return this.BeginAndSubmitCommand(() => { record(cmd); });
     }
 
     public bool CopyBuffer(long srcBuffer, long srcOffset, long dstBuffer, long dstOffset, long sizeBytes) {
