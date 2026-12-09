@@ -20,7 +20,9 @@ public class PhysicsWorld {
     private List<Contact> contacts;
     private Dictionary<long, int> contactIndex;
     private List<Aabb> aabbs;
-    private List<int> order;
+    private List<int> dynamicOrder;
+    private List<int> staticOrder;
+    private bool staticOrderDirty;
     private int stepCounter;
 
     public PhysicsWorld() {
@@ -38,7 +40,9 @@ public class PhysicsWorld {
         this.contacts = new List<Contact>();
         this.contactIndex = new Dictionary<long, int>();
         this.aabbs = new List<Aabb>();
-        this.order = new List<int>();
+        this.dynamicOrder = new List<int>();
+        this.staticOrder = new List<int>();
+        this.staticOrderDirty = false;
         this.stepCounter = 0;
     }
 
@@ -48,7 +52,13 @@ public class PhysicsWorld {
         this.nextBodyId = this.nextBodyId + 1;
         this.bodies.Add(body);
         this.aabbs.Add(body.ComputeAabb());
-        this.order.Add(this.bodies.Count - 1);
+        int idx = this.bodies.Count - 1;
+        if (body.isStatic) {
+            this.staticOrder.Add(idx);
+            this.staticOrderDirty = true;
+        } else {
+            this.dynamicOrder.Add(idx);
+        }
         return body;
     }
 
@@ -65,15 +75,8 @@ public class PhysicsWorld {
         this.bodies.RemoveAt(index);
         this.aabbs.RemoveAt(index);
         // order 里存的是刚体下标，删掉一个之后后面的都要前移。
-        for (int i = 0; i < this.order.Count; i = i + 1) {
-            int slot = this.order[i];
-            if (slot == index) {
-                this.order.RemoveAt(i);
-                i = i - 1;
-            } else if (slot > index) {
-                this.order[i] = slot - 1;
-            }
-        }
+        PhysicsWorld.RemoveIndexFromOrder(this.dynamicOrder, index);
+        PhysicsWorld.RemoveIndexFromOrder(this.staticOrder, index);
         // 关节与接触。
         for (int i = this.joints.Count - 1; i >= 0; i = i - 1) {
             Joint joint = this.joints[i];
@@ -193,69 +196,134 @@ public class PhysicsWorld {
 
     // 清空外力。
     private void ClearForces() {
-        for (int i = 0; i < this.bodies.Count; i = i + 1) {
-            RigidBody body = this.bodies[i];
+        for (int i = 0; i < this.dynamicOrder.Count; i = i + 1) {
+            RigidBody body = this.bodies[this.dynamicOrder[i]];
             body.force = new Vec2(0.0, 0.0);
             body.torque = 0.0;
         }
     }
 
-    // 宽相 + 窄相：更新接触流形。
+    // 同步动/静态分区，防止 AddBody 之后动态修改 isStatic。
+    private void SyncBodyPartitions() {
+        for (int i = this.dynamicOrder.Count - 1; i >= 0; i = i - 1) {
+            int idx = this.dynamicOrder[i];
+            if (this.bodies[idx].isStatic) {
+                this.dynamicOrder.RemoveAt(i);
+                this.staticOrder.Add(idx);
+                this.staticOrderDirty = true;
+            }
+        }
+        for (int i = this.staticOrder.Count - 1; i >= 0; i = i - 1) {
+            int idx = this.staticOrder[i];
+            if (!this.bodies[idx].isStatic) {
+                this.staticOrder.RemoveAt(i);
+                this.dynamicOrder.Add(idx);
+                this.staticOrderDirty = true;
+            }
+        }
+    }
+
+    private void TestBroadphasePair(int ia, int ib) {
+        RigidBody bodyA = this.bodies[ia];
+        RigidBody bodyB = this.bodies[ib];
+        // 规范化对序：统一按 id 从小到大排，避免帧间 SAP 顺序翻转导致丢热启动冲量或产生重复接触。
+        if (bodyA.id > bodyB.id) {
+            RigidBody swap = bodyA;
+            bodyA = bodyB;
+            bodyB = swap;
+        }
+        Manifold manifold = Collision.Collide(
+            bodyA.shape, bodyA.position, bodyA.angle,
+            bodyB.shape, bodyB.position, bodyB.angle,
+            this.speculativeMargin
+        );
+        if (manifold.pointCount == 0) { return; }
+        Contact contact = this.FindOrCreateContact(bodyA, bodyB);
+        Manifold previous = contact.manifold;
+        contact.manifold = manifold;
+        contact.UpdateMaterial();
+        contact.AdoptImpulses(previous);
+        contact.stamp = this.stepCounter;
+    }
+
+    // 宽相 + 窄相：动静分离扫掠（彻底跳过 O(S^2) 静态对检查），仅动态体或脏静态体排序。
     private void UpdateContacts() {
         this.stepCounter = this.stepCounter + 1;
-        for (int i = 0; i < this.bodies.Count; i = i + 1) {
-            this.aabbs[i] = this.bodies[i].ComputeAabb();
+        this.SyncBodyPartitions();
+        int dynCount = this.dynamicOrder.Count;
+        for (int i = 0; i < dynCount; i = i + 1) {
+            int idx = this.dynamicOrder[i];
+            this.aabbs[idx] = this.bodies[idx].ComputeAabb();
         }
-        this.SortOrder();
+        int statCount = this.staticOrder.Count;
+        for (int i = 0; i < statCount; i = i + 1) {
+            int idx = this.staticOrder[i];
+            Aabb nextBox = this.bodies[idx].ComputeAabb();
+            Aabb prevBox = this.aabbs[idx];
+            if (nextBox.minX != prevBox.minX || nextBox.minY != prevBox.minY ||
+                nextBox.maxX != prevBox.maxX || nextBox.maxY != prevBox.maxY) {
+                this.aabbs[idx] = nextBox;
+                this.staticOrderDirty = true;
+            }
+        }
+        this.SortOrderList(this.dynamicOrder);
+        if (this.staticOrderDirty) {
+            this.SortOrderList(this.staticOrder);
+            this.staticOrderDirty = false;
+        }
         for (int i = 0; i < this.contacts.Count; i = i + 1) {
             this.contacts[i].stamp = 0;
         }
-        for (int i = 0; i < this.order.Count; i = i + 1) {
-            int ia = this.order[i];
-            for (int j = i + 1; j < this.order.Count; j = j + 1) {
-                int ib = this.order[j];
-                // order 按 minX 排序：一旦后来的盒子起点越过了当前盒子的
-                // 右边界，后面所有盒子也不可能相交。
-                if (this.aabbs[ib].minX > this.aabbs[ia].maxX) { break; }
-                if (!this.aabbs[ia].Overlaps(this.aabbs[ib])) { continue; }
-                RigidBody bodyA = this.bodies[ia];
-                RigidBody bodyB = this.bodies[ib];
-                if (bodyA.isStatic && bodyB.isStatic) { continue; }
-                // 规范化对序：统一按 id 从小到大排，避免帧间 SAP 顺序翻转导致丢热启动冲量或产生重复接触。
-                if (bodyA.id > bodyB.id) {
-                    RigidBody swap = bodyA;
-                    bodyA = bodyB;
-                    bodyB = swap;
-                }
-                Manifold manifold = Collision.Collide(
-                    bodyA.shape, bodyA.position, bodyA.angle,
-                    bodyB.shape, bodyB.position, bodyB.angle,
-                    this.speculativeMargin
-                );
-                if (manifold.pointCount == 0) { continue; }
-                Contact contact = this.FindOrCreateContact(bodyA, bodyB);
-                Manifold previous = contact.manifold;
-                contact.manifold = manifold;
-                contact.UpdateMaterial();
-                contact.AdoptImpulses(previous);
-                contact.stamp = this.stepCounter;
+        for (int i = 0; i < dynCount; i = i + 1) {
+            int ia = this.dynamicOrder[i];
+            Aabb aabbA = this.aabbs[ia];
+            for (int j = i + 1; j < dynCount; j = j + 1) {
+                int ib = this.dynamicOrder[j];
+                Aabb aabbB = this.aabbs[ib];
+                // dynamicOrder 按 minX 排序：起点越过右边界即可提前中断。
+                if (aabbB.minX > aabbA.maxX) { break; }
+                if (!aabbA.Overlaps(aabbB)) { continue; }
+                this.TestBroadphasePair(ia, ib);
+            }
+        }
+        for (int i = 0; i < dynCount; i = i + 1) {
+            int ia = this.dynamicOrder[i];
+            Aabb aabbA = this.aabbs[ia];
+            for (int j = 0; j < statCount; j = j + 1) {
+                int ib = this.staticOrder[j];
+                Aabb aabbB = this.aabbs[ib];
+                if (aabbB.minX > aabbA.maxX) { break; }
+                if (!aabbA.Overlaps(aabbB)) { continue; }
+                this.TestBroadphasePair(ia, ib);
             }
         }
         this.PruneStaleContacts();
     }
 
+    private static void RemoveIndexFromOrder(List<int> list, int removedIndex) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            int slot = list[i];
+            if (slot == removedIndex) {
+                list.RemoveAt(i);
+                i = i - 1;
+            } else if (slot > removedIndex) {
+                list[i] = slot - 1;
+            }
+        }
+    }
+
     // 按 minX 给刚体排序（插入排序：上一帧的顺序几乎就是排好的，
     // 每帧只有小幅移动，接近 O(n)）。
-    private void SortOrder() {
-        for (int i = 1; i < this.order.Count; i = i + 1) {
-            int index = this.order[i];
+    private void SortOrderList(List<int> list) {
+        for (int i = 1; i < list.Count; i = i + 1) {
+            int index = list[i];
             double key = this.aabbs[index].minX;
             int j = i - 1;
-            while (j >= 0 && this.aabbs[this.order[j]].minX > key) {
-                this.order[j + 1] = this.order[j];
+            while (j >= 0 && this.aabbs[list[j]].minX > key) {
+                list[j + 1] = list[j];
                 j = j - 1;
             }
-            this.order[j + 1] = index;
+            list[j + 1] = index;
         }
     }
 
