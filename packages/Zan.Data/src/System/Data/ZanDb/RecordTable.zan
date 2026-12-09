@@ -15,6 +15,7 @@ public partial class RecordTable {
     public static string MAGIC_IDX = "ZIDX";
     public static string MAGIC_WAL = "ZWAL";
     public static int VERSION = 1;
+    public static int IDX_VERSION = 2;
     public static int HEADER_SIZE = 64;
     public static int BLOB_HEADER_SIZE = 32;
     public static int IDX_HEADER_SIZE = 32;
@@ -74,6 +75,10 @@ public partial class RecordTable {
     public Dictionary<string, Dictionary<string, List<int>>> indexes;
     // 内存有序键树：colName -> SortedKeyTree（O(log K) 增量增删 + 读锁无锁升级范围遍历）
     public Dictionary<string, SortedKeyTree> indexKeyTrees;
+    // 唯一索引标记：indexName -> true
+    public Dictionary<string, bool> uniqueIndexes;
+    // 复合索引列清单：indexName（"col1+col2"） -> List<colName>
+    public Dictionary<string, List<string>> compositeIndexes;
 
     public RecordTable() {
         this.name = "";
@@ -101,6 +106,8 @@ public partial class RecordTable {
         this.tombstones = new Dictionary<int, bool>();
         this.indexes = new Dictionary<string, Dictionary<string, List<int>>>();
         this.indexKeyTrees = new Dictionary<string, SortedKeyTree>();
+        this.uniqueIndexes = new Dictionary<string, bool>();
+        this.compositeIndexes = new Dictionary<string, List<string>>();
     }
 
     public bool IsOpen() {
@@ -700,6 +707,8 @@ public partial class RecordTable {
             }
 
             int n = this.txOps.Count;
+            // 事务提交前按最终态校验唯一约束，避免事务内产生重复唯一键
+            this.ValidateUniqueForTxLocked();
             int rbytes = this.schema.rowBytes;
             long frameCap = 17L + (long)n * (5L + (long)rbytes);
             if (frameCap > (long)WAL_MAX_FRAME) {
@@ -908,6 +917,9 @@ public partial class RecordTable {
             row.table = this;
             row.data[0] = 1; // 活跃标志
 
+            // 唯一索引约束写前校验（阻断在 .zblob / WAL / .ztab 写入之前）
+            this.ValidateUniqueForRowLocked(row, 0);
+
             // 刷盘变长大字段
             this.FlushRowBlobsLocked(row);
 
@@ -965,6 +977,8 @@ public partial class RecordTable {
             if (!this.inTx && frameCap > (long)WAL_MAX_FRAME) {
                 throw new InvalidOperationException("AddBulk WAL frame exceeds maximum size");
             }
+            // 唯一索引写前校验（含批内重复检测），违规不产生半写
+            this.ValidateUniqueForBatchLocked(rows);
             firstId = this.totalRows + 1;
 
             // 1. 先写大字段 blob 存储（自管理原子锁，避免与后续表文件锁重入）
@@ -1075,6 +1089,9 @@ public partial class RecordTable {
             row.isActive = true;
             row.table = this;
             row.data[0] = 1;
+
+            // 唯一索引写前校验（排除本行 id）
+            this.ValidateUniqueForRowLocked(row, id);
 
             this.FlushRowBlobsLocked(row);
 

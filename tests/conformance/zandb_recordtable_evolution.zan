@@ -1,0 +1,195 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.IO;
+
+// RecordTable P2 业务能力演进回归用例：
+// 1. 唯一索引（EnsureUniqueIndex）：建索引查重、Add/AddBulk/Update 写前拦截、Delete 后复用、重开与 Vacuum 保留；
+// 2. 复合索引（EnsureCompositeIndex / EnsureUniqueCompositeIndex）：多列等值、前缀+尾列范围、更新删除同步、重开保留；
+// 3. 在线加列（AddColumn）：零 ID 漂移、保留墓碑与 .zblob 数据、旧行新列零值、新行读写新列、重开自动加载新 Schema。
+class ZanDbRecordTableEvolutionTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        Console.WriteLine((cond ? "ok " : "FAIL ") + Convert.ToString(checks) + " - " + what);
+    }
+
+    static void Clean(string basePath) {
+        string[] exts = new string[] {
+            ".users.ztab", ".users.zblob", ".users.zidx", ".users.zwal"
+        };
+        for (int i = 0; i < exts.Length; i = i + 1) {
+            string p = basePath + exts[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static void Main() {
+        Directory.CreateDirectory("_scratch");
+        string basePath = "_scratch/zandb_rt_p2.zdb";
+        Clean(basePath);
+
+        RecordSchema s = new RecordSchema();
+        s.AddFixedStr("email", 32);
+        s.AddInt32("tenant");
+        s.AddInt64("created");
+        s.AddVarStr("bio");
+
+        RecordTable rt = RecordTable.Open(basePath, "users", s);
+        Ok(rt.IsOpen(), "open users table");
+
+        // 1. 唯一索引 + 复合索引创建与约束验证
+        rt.EnsureUniqueIndex("email");
+        rt.EnsureCompositeIndex(new string[] { "tenant", "created" });
+        Ok(rt.IsUniqueIndex("email"), "email marked as unique index");
+
+        RecordRow r1 = rt.NewRow();
+        r1.SetStr("email", "alice@example.com");
+        r1.SetInt32("tenant", 1);
+        r1.SetInt64("created", 1000L);
+        r1.SetVarStr("bio", "alice-bio-blob");
+        int id1 = rt.Add(r1);
+
+        RecordRow r2 = rt.NewRow();
+        r2.SetStr("email", "bob@example.com");
+        r2.SetInt32("tenant", 1);
+        r2.SetInt64("created", 2000L);
+        r2.SetVarStr("bio", "bob-bio-blob");
+        int id2 = rt.Add(r2);
+
+        RecordRow r3 = rt.NewRow();
+        r3.SetStr("email", "carol@example.com");
+        r3.SetInt32("tenant", 1);
+        r3.SetInt64("created", 3000L);
+        r3.SetVarStr("bio", "carol-bio-blob");
+        int id3 = rt.Add(r3);
+
+        RecordRow r4 = rt.NewRow();
+        r4.SetStr("email", "dave@example.com");
+        r4.SetInt32("tenant", 2);
+        r4.SetInt64("created", 1500L);
+        r4.SetVarStr("bio", "dave-bio-blob");
+        int id4 = rt.Add(r4);
+
+        // Add 重复唯一键拦截
+        bool dupAdd = false;
+        try {
+            RecordRow dup = rt.NewRow();
+            dup.SetStr("email", "alice@example.com");
+            dup.SetInt32("tenant", 3);
+            dup.SetInt64("created", 5000L);
+            rt.Add(dup);
+        } catch (InvalidOperationException _e) {
+            dupAdd = true;
+        }
+        Ok(dupAdd && rt.Count() == 4, "duplicate Add rejected without mutating count");
+
+        // AddBulk 批内重复拦截
+        bool dupBulk = false;
+        try {
+            List<RecordRow> batch = new List<RecordRow>();
+            RecordRow b1 = rt.NewRow(); b1.SetStr("email", "x@example.com"); b1.SetInt32("tenant", 9); b1.SetInt64("created", 10L);
+            RecordRow b2 = rt.NewRow(); b2.SetStr("email", "x@example.com"); b2.SetInt32("tenant", 9); b2.SetInt64("created", 20L);
+            batch.Add(b1); batch.Add(b2);
+            int fid = 0;
+            rt.AddBulk(batch, out fid);
+        } catch (InvalidOperationException _e) {
+            dupBulk = true;
+        }
+        Ok(dupBulk && rt.Count() == 4, "AddBulk intra-batch duplicate rejected");
+
+        // Update 冲突拦截 & 自更新允许
+        bool dupUpdate = false;
+        try {
+            RecordRow uBad = rt.NewRow();
+            uBad.SetStr("email", "alice@example.com");
+            uBad.SetInt32("tenant", 1);
+            uBad.SetInt64("created", 2000L);
+            rt.Update(id2, uBad);
+        } catch (InvalidOperationException _e) {
+            dupUpdate = true;
+        }
+        Ok(dupUpdate, "Update conflicting unique key rejected");
+
+        RecordRow uSelf = rt.NewRow();
+        uSelf.SetStr("email", "bob@example.com");
+        uSelf.SetInt32("tenant", 1);
+        uSelf.SetInt64("created", 2500L);
+        uSelf.SetVarStr("bio", "bob-updated");
+        Ok(rt.Update(id2, uSelf), "Update keeping own unique key succeeds");
+
+        // 2. 复合索引等值 + 范围查询
+        List<int> eqHit = rt.FindIdsByCompositeIndex(new string[] { "tenant", "created" }, new string[] { "1", "2500" });
+        Ok(eqHit.Count == 1 && eqHit[0] == id2, "composite exact lookup hits updated bob");
+
+        List<int> rangeHit = rt.FindIdsByCompositeRange(new string[] { "tenant", "created" }, new string[] { "1" }, "1000", "2600");
+        Ok(rangeHit.Count == 2 && rangeHit[0] == id1 && rangeHit[1] == id2, "composite bounded range returns alice, bob in order");
+
+        List<int> unboundedHit = rt.FindIdsByCompositeRange(new string[] { "tenant", "created" }, new string[] { "1" }, "", "");
+        Ok(unboundedHit.Count == 3, "composite prefix unbounded range isolates tenant=1 (3 rows, excludes tenant=2)");
+
+        // 删除 id2 制造墓碑，验证唯一键可复用
+        Ok(rt.Delete(id2), "delete bob creates tombstone at id2");
+        RecordRow r5 = rt.NewRow();
+        r5.SetStr("email", "bob@example.com");
+        r5.SetInt32("tenant", 2);
+        r5.SetInt64("created", 4000L);
+        r5.SetVarStr("bio", "bob-reborn");
+        int id5 = rt.Add(r5);
+        Ok(id5 == 5 && rt.Count() == 4, "deleted unique key can be reused");
+
+        // 3. 在线 Schema 演进：AddColumn（含墓碑 id2 与已有 .zblob）
+        rt.AddColumn("score", RecordDataType.Int32);
+        rt.AddColumn("tag", RecordDataType.VarStr);
+        Ok(rt.Schema().columns.Count == 6, "AddColumn grew schema to 6 columns");
+        Ok(rt.Get(id2) == null, "AddColumn preserved tombstone at id2 (zero ID drift)");
+
+        RecordRow oldAlice = rt.Get(id1);
+        Ok(oldAlice != null && oldAlice.GetStr("email") == "alice@example.com"
+            && oldAlice.GetVarStr("bio") == "alice-bio-blob"
+            && oldAlice.GetInt32("score") == 0
+            && oldAlice.GetVarStr("tag") == "", "old row retains blob & gets zero defaults for new columns");
+
+        RecordRow r6 = rt.NewRow();
+        r6.SetStr("email", "eve@example.com");
+        r6.SetInt32("tenant", 1);
+        r6.SetInt64("created", 3500L);
+        r6.SetVarStr("bio", "eve-bio");
+        r6.SetInt32("score", 98);
+        r6.SetVarStr("tag", "vip-member");
+        int id6 = rt.Add(r6);
+        RecordRow gotEve = rt.Get(id6);
+        Ok(gotEve != null && gotEve.GetInt32("score") == 98 && gotEve.GetVarStr("tag") == "vip-member", "new row persists new columns");
+
+        rt.Flush();
+        rt.Close();
+
+        // 4. 重开验证新 Schema、唯一约束、复合索引全部持久化恢复
+        RecordTable rt2 = RecordTable.Open(basePath, "users");
+        Ok(rt2.IsOpen() && rt2.Schema().columns.Count == 6, "reopen loads evolved 6-column schema");
+        Ok(rt2.IsUniqueIndex("email"), "reopen preserves unique index flag");
+        bool dupAfterReopen = false;
+        try {
+            RecordRow d = rt2.NewRow();
+            d.SetStr("email", "eve@example.com");
+            d.SetInt32("tenant", 1);
+            d.SetInt64("created", 9999L);
+            rt2.Add(d);
+        } catch (InvalidOperationException _e) {
+            dupAfterReopen = true;
+        }
+        Ok(dupAfterReopen, "unique constraint enforced after reopen");
+
+        List<int> compAfterReopen = rt2.FindIdsByCompositeRange(new string[] { "tenant", "created" }, new string[] { "1" }, "1000", "4000");
+        Ok(compAfterReopen.Count == 3, "composite index range works after reopen (alice, carol, eve)");
+
+        // Vacuum 后唯一与复合索引保留
+        rt2.Vacuum();
+        Ok(rt2.IsUniqueIndex("email") && rt2.FindIdsByCompositeRange(new string[] { "tenant", "created" }, new string[] { "1" }, "", "").Count == 3, "Vacuum preserves unique and composite indexes");
+        rt2.Close();
+
+        Clean(basePath);
+        Console.WriteLine("ALL_PASS");
+    }
+}

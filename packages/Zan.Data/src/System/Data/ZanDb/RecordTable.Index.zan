@@ -125,6 +125,47 @@ public partial class RecordTable {
                 }
             }
         }
+        // 同步维护复合索引
+        if (this.compositeIndexes != null && this.compositeIndexes.Count > 0) {
+            List<string> compNames = this.compositeIndexes.Keys;
+            for (int c = 0; c < compNames.Count; c = c + 1) {
+                string idxName = compNames[c];
+                Dictionary<string, List<int>> idx = null;
+                if (!this.indexes.TryGetValue(idxName, out idx)) { continue; }
+                string key = this.ExtractCompositeKeyLocked(r, this.compositeIndexes[idxName]);
+                List<int> bucket = null;
+                if (!idx.TryGetValue(key, out bucket)) {
+                    bucket = new List<int>();
+                    idx[key] = bucket;
+                    SortedKeyTree tree = null;
+                    if (this.indexKeyTrees.TryGetValue(idxName, out tree)) {
+                        tree.Insert(key);
+                    }
+                    bucket.Add(r.id);
+                } else {
+                    int bcnt = bucket.Count;
+                    if (bcnt == 0 || bucket[bcnt - 1] < r.id) {
+                        bucket.Add(r.id);
+                    } else if (bucket[bcnt - 1] != r.id) {
+                        int lo = 0;
+                        int hi = bcnt - 1;
+                        int ins = bcnt;
+                        bool exists = false;
+                        while (lo <= hi) {
+                            int mid = lo + ((hi - lo) >> 1);
+                            int v = bucket[mid];
+                            if (v == r.id) { exists = true; break; }
+                            if (v < r.id) { lo = mid + 1; }
+                            else { ins = mid; hi = mid - 1; }
+                        }
+                        if (!exists) {
+                            if (ins >= bcnt) { bucket.Add(r.id); }
+                            else { bucket.Insert(ins, r.id); }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     public void UnindexRowLocked(RecordRow r) {
@@ -163,6 +204,43 @@ public partial class RecordTable {
                         idx.Remove(key);
                         SortedKeyTree tree = null;
                         if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                            tree.Remove(key);
+                        }
+                    }
+                }
+            }
+        }
+        // 同步从复合索引摘除
+        if (this.compositeIndexes != null && this.compositeIndexes.Count > 0) {
+            List<string> compNames = this.compositeIndexes.Keys;
+            for (int c = 0; c < compNames.Count; c = c + 1) {
+                string idxName = compNames[c];
+                Dictionary<string, List<int>> idx = null;
+                if (!this.indexes.TryGetValue(idxName, out idx)) { continue; }
+                string key = this.ExtractCompositeKeyLocked(r, this.compositeIndexes[idxName]);
+                List<int> list = null;
+                if (idx.TryGetValue(key, out list)) {
+                    int lo = 0;
+                    int hi = list.Count - 1;
+                    int found = -1;
+                    while (lo <= hi) {
+                        int mid = lo + ((hi - lo) >> 1);
+                        int v = list[mid];
+                        if (v == r.id) { found = mid; break; }
+                        if (v < r.id) { lo = mid + 1; }
+                        else { hi = mid - 1; }
+                    }
+                    if (found >= 0) {
+                        list.RemoveAt(found);
+                    } else {
+                        for (int j = 0; j < list.Count; j = j + 1) {
+                            if (list[j] == r.id) { list.RemoveAt(j); break; }
+                        }
+                    }
+                    if (list.Count == 0) {
+                        idx.Remove(key);
+                        SortedKeyTree tree = null;
+                        if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(idxName, out tree)) {
                             tree.Remove(key);
                         }
                     }
@@ -487,14 +565,27 @@ public partial class RecordTable {
         PageFile pf = null;
         try {
             b.WriteRaw(MAGIC_IDX, 4);
-            b.WriteU32((long)VERSION);
+            b.WriteU32((long)IDX_VERSION);
             b.WriteU32((long)this.indexes.Count);
             b.WriteU64((long)this.totalRows);
             b.WriteU64((long)this.activeRows);
             b.WriteU32(0L); // reserved
 
+            // 收集全部待持久化索引名（单列按 schema 顺序，随后复合索引）
+            List<string> saveNames = new List<string>();
             for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-                string colName = this.schema.columns[i].name;
+                string cn = this.schema.columns[i].name;
+                if (this.indexes.ContainsKey(cn)) { saveNames.Add(cn); }
+            }
+            if (this.compositeIndexes != null && this.compositeIndexes.Count > 0) {
+                List<string> cNames = this.compositeIndexes.Keys;
+                for (int i = 0; i < cNames.Count; i = i + 1) {
+                    if (this.indexes.ContainsKey(cNames[i])) { saveNames.Add(cNames[i]); }
+                }
+            }
+
+            for (int i = 0; i < saveNames.Count; i = i + 1) {
+                string colName = saveNames[i];
                 Dictionary<string, List<int>> map = null;
                 if (this.indexes.TryGetValue(colName, out map)) {
                     int nlen = colName != null ? colName.Length : 0;
@@ -503,6 +594,22 @@ public partial class RecordTable {
                     }
                     b.WriteU8(nlen);
                     if (nlen > 0) { b.WriteRaw(colName, nlen); }
+
+                    // v2 索引元数据标志：bit0=unique, bit1=composite
+                    bool isUnique = this.uniqueIndexes != null && this.uniqueIndexes.ContainsKey(colName);
+                    List<string> compParts = null;
+                    bool isComp = this.compositeIndexes != null && this.compositeIndexes.TryGetValue(colName, out compParts);
+                    int flags = (isUnique ? 1 : 0) | (isComp ? 2 : 0);
+                    b.WriteU8(flags);
+                    if (isComp) {
+                        b.WriteU8(compParts.Count);
+                        for (int p = 0; p < compParts.Count; p = p + 1) {
+                            string pn = compParts[p];
+                            int plen = pn != null ? pn.Length : 0;
+                            b.WriteU8(plen);
+                            if (plen > 0) { b.WriteRaw(pn, plen); }
+                        }
+                    }
 
                     // 优先按有序键树中序持久化，加载时即可保持有序
                     List<string> keys = null;
@@ -584,7 +691,7 @@ public partial class RecordTable {
             long aRows = b.ReadU64();
             b.ReadU32(); // reserved
 
-            if (magic != MAGIC_IDX || ver != VERSION || idxColCountL < 0L || idxColCountL > 4096L
+            if (magic != MAGIC_IDX || (ver != VERSION && ver != IDX_VERSION) || idxColCountL < 0L || idxColCountL > 4096L
                 || tRows != (long)this.totalRows || aRows != (long)this.activeRows) {
                 return false;
             }
@@ -592,12 +699,37 @@ public partial class RecordTable {
 
             Dictionary<string, Dictionary<string, List<int>>> newIndexes = new Dictionary<string, Dictionary<string, List<int>>>();
             Dictionary<string, SortedKeyTree> newTrees = new Dictionary<string, SortedKeyTree>();
+            Dictionary<string, bool> newUnique = new Dictionary<string, bool>();
+            Dictionary<string, List<string>> newComposite = new Dictionary<string, List<string>>();
             for (int c = 0; c < idxColCount; c = c + 1) {
                 if (!b.CanRead(1)) { return false; }
                 int nlen = b.ReadU8();
-                if (!b.CanRead(nlen + 4)) { return false; }
+                if (!b.CanRead(nlen + (ver == IDX_VERSION ? 5 : 4))) { return false; }
                 string colName = nlen > 0 ? NativeMemory.GetString(b.data, b.rpos, nlen) : "";
                 b.SeekRead(b.rpos + nlen);
+
+                if (ver == IDX_VERSION) {
+                    int flags = b.ReadU8();
+                    if ((flags & 1) != 0) {
+                        newUnique[colName] = true;
+                    }
+                    if ((flags & 2) != 0) {
+                        if (!b.CanRead(1)) { return false; }
+                        int partCount = b.ReadU8();
+                        if (partCount < 2 || partCount > 32) { return false; }
+                        List<string> parts = new List<string>();
+                        for (int p = 0; p < partCount; p = p + 1) {
+                            if (!b.CanRead(1)) { return false; }
+                            int plen = b.ReadU8();
+                            if (!b.CanRead(plen)) { return false; }
+                            string pn = plen > 0 ? NativeMemory.GetString(b.data, b.rpos, plen) : "";
+                            b.SeekRead(b.rpos + plen);
+                            parts.Add(pn);
+                        }
+                        newComposite[colName] = parts;
+                    }
+                    if (!b.CanRead(4)) { return false; }
+                }
 
                 Dictionary<string, List<int>> map = new Dictionary<string, List<int>>();
                 List<string> sortedKeys = new List<string>();
@@ -637,6 +769,8 @@ public partial class RecordTable {
             }
             this.indexes = newIndexes;
             this.indexKeyTrees = newTrees;
+            this.uniqueIndexes = newUnique;
+            this.compositeIndexes = newComposite;
             return true;
         } finally {
             if (pf != null) { pf.Close(); }
@@ -744,9 +878,20 @@ public partial class RecordTable {
                         }
                     }
                 }
-                // 为新紧凑表重建原有二级索引
+                // 为新紧凑表重建原有二级索引（保留唯一约束与复合索引定义）
                 for (int i = 0; i < oldIndexCols.Count; i = i + 1) {
-                    tmp.EnsureIndex(oldIndexCols[i]);
+                    string idxName = oldIndexCols[i];
+                    bool isUnique = this.uniqueIndexes != null && this.uniqueIndexes.ContainsKey(idxName);
+                    List<string> compParts = null;
+                    if (this.compositeIndexes != null && this.compositeIndexes.TryGetValue(idxName, out compParts)) {
+                        string[] colArr = new string[compParts.Count];
+                        for (int p = 0; p < compParts.Count; p = p + 1) { colArr[p] = compParts[p]; }
+                        if (isUnique) { tmp.EnsureUniqueCompositeIndex(colArr); }
+                        else { tmp.EnsureCompositeIndex(colArr); }
+                    } else {
+                        if (isUnique) { tmp.EnsureUniqueIndex(idxName); }
+                        else { tmp.EnsureIndex(idxName); }
+                    }
                 }
                 tmp.Flush();
                 newTotalRows = tmp.TotalRows();
