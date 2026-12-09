@@ -857,16 +857,147 @@ public class SelectQuery<T> {
         return select;
     }
 
-    List<T> FilterRows(DbResult rows, bool applyHaving, int skip, int take) {
-        List<T> list = new List<T>();
-        if (rows == null || take == 0) { return list; }
+    List<T> ReadFromReader(IDataReader r, bool client, int skip, int take) {
+        if (r == null || take == 0) { return new List<T>(); }
+        TypeInfo ti = (this.meta.Type.Name.Length > 0) ? this.meta.Type : typeof(T);
+        List<Col> cols = this.meta.Cols;
+        int colN = cols.Count;
+        int totalCols = r.GetFieldCount();
+        int[] colIdxs = new int[colN];
+        int[] fidxs = new int[colN];
+        int[] kinds = new int[colN];
+        string[] fnames = new string[colN];
+        for (int i = 0; i < colN; i = i + 1) {
+            Col c = cols[i];
+            int cidx = (i < totalCols && r.GetName(i) == c.Col) ? i : r.GetOrdinal(c.Col);
+            if (cidx < 0) { cidx = i; }
+            if (cidx >= totalCols) { cidx = -1; }
+            colIdxs[i] = cidx;
+            fidxs[i] = c.FieldIdx >= 0 ? c.FieldIdx : ti.FindField(c.Field);
+            int k = c.Kind;
+            if (k == 0 && c.I64) { k = 4; }
+            kinds[i] = k;
+            fnames[i] = c.Field;
+        }
+        int initCap = take > 0 ? (take < 1024 ? take : 1024) : 16;
+        List<T> list = new List<T>(initCap);
         int remaining = skip > 0 ? skip : 0;
+        while (r.Read()) {
+            if (take >= 0 && list.Count >= take) { break; }
+            object obj = ti.CreateInstance();
+            for (int i = 0; i < colN; i = i + 1) {
+                int cidx = colIdxs[i];
+                if (cidx < 0) { continue; }
+                int fidx = fidxs[i];
+                int k = kinds[i];
+                if (fidx >= 0) {
+                    if (k == 3) {
+                        if (r.IsDBNull(cidx)) { obj.SetFieldObjectAt(fidx, null); }
+                        else { obj.SetFieldStringAt(fidx, r.GetString(cidx)); }
+                    } else if (k == 1) {
+                        obj.SetFieldDoubleAt(fidx, r.GetDouble(cidx));
+                    } else if (k == 2) {
+                        obj.SetFieldBoolAt(fidx, r.GetBoolean(cidx));
+                    } else if (k == 4) {
+                        obj.SetFieldLongAt(fidx, r.GetInt64(cidx));
+                    } else {
+                        obj.SetFieldIntAt(fidx, r.GetInt32(cidx));
+                    }
+                } else {
+                    string fn = fnames[i];
+                    if (k == 3) {
+                        if (r.IsDBNull(cidx)) { obj.SetFieldObject(fn, null); }
+                        else { obj.SetFieldString(fn, r.GetString(cidx)); }
+                    } else if (k == 1) {
+                        obj.SetFieldDouble(fn, r.GetDouble(cidx));
+                    } else if (k == 2) {
+                        obj.SetFieldBool(fn, r.GetBoolean(cidx));
+                    } else if (k == 4) {
+                        obj.SetFieldLong(fn, r.GetInt64(cidx));
+                    } else {
+                        obj.SetFieldInt(fn, r.GetInt32(cidx));
+                    }
+                }
+            }
+            T item = (T)obj;
+            if (client) {
+                if (!this.MatchPredicates(item)) { continue; }
+                if (this.havingPredicate != null && !this.havingPredicate(item)) { continue; }
+                if (remaining > 0) { remaining = remaining - 1; continue; }
+            }
+            list.Add(item);
+        }
+        return list;
+    }
+
+    List<T> FilterRows(DbResult rows, bool applyHaving, int skip, int take) {
+        if (rows == null || take == 0) { return new List<T>(); }
         int count = rows.RowCount();
-        List<int> columns = ResolveColIndices(rows, this.meta);
+        if (count <= 0) { return new List<T>(); }
+        TypeInfo ti = (this.meta.Type.Name.Length > 0) ? this.meta.Type : typeof(T);
+        List<Col> cols = this.meta.Cols;
+        int colN = cols.Count;
+        int totalCols = rows.ColumnCount();
+        int[] colIdxs = new int[colN];
+        int[] fidxs = new int[colN];
+        int[] kinds = new int[colN];
+        string[] fnames = new string[colN];
+        for (int j = 0; j < colN; j = j + 1) {
+            Col c = cols[j];
+            int cidx = rows.GetColumnIndex(c.Col);
+            if (cidx < 0) { cidx = j; }
+            if (cidx >= totalCols) { cidx = -1; }
+            colIdxs[j] = cidx;
+            fidxs[j] = c.FieldIdx >= 0 ? c.FieldIdx : ti.FindField(c.Field);
+            int k = c.Kind;
+            if (k == 0 && c.I64) { k = 4; }
+            kinds[j] = k;
+            fnames[j] = c.Field;
+        }
+        bool hasPred = this.predicate != null || (this.predicates != null && this.predicates.Count > 0);
+        bool hasHaving = applyHaving && this.havingPredicate != null;
+        int remaining = skip > 0 ? skip : 0;
+        int cap = take > 0 ? (take < count ? take : count) : count;
+        List<T> list = new List<T>(cap);
         for (int i = 0; i < count && (take < 0 || list.Count < take); i = i + 1) {
-            T item = MapRow(rows, i, this.meta, columns);
-            if (!this.MatchPredicates(item)) { continue; }
-            if (applyHaving && this.havingPredicate != null && !this.havingPredicate(item)) { continue; }
+            object obj = ti.CreateInstance();
+            for (int j = 0; j < colN; j = j + 1) {
+                int cidx = colIdxs[j];
+                if (cidx < 0) { continue; }
+                int fidx = fidxs[j];
+                int k = kinds[j];
+                if (fidx >= 0) {
+                    if (k == 3) {
+                        if (rows.IsNull(i, cidx)) { obj.SetFieldObjectAt(fidx, null); }
+                        else { obj.SetFieldStringAt(fidx, rows.GetString(i, cidx)); }
+                    } else if (k == 1) {
+                        obj.SetFieldDoubleAt(fidx, rows.GetDouble(i, cidx));
+                    } else if (k == 2) {
+                        obj.SetFieldBoolAt(fidx, rows.GetBool(i, cidx));
+                    } else if (k == 4) {
+                        obj.SetFieldLongAt(fidx, rows.GetLong(i, cidx));
+                    } else {
+                        obj.SetFieldIntAt(fidx, rows.GetInt(i, cidx));
+                    }
+                } else {
+                    string fn = fnames[j];
+                    if (k == 3) {
+                        if (rows.IsNull(i, cidx)) { obj.SetFieldObject(fn, null); }
+                        else { obj.SetFieldString(fn, rows.GetString(i, cidx)); }
+                    } else if (k == 1) {
+                        obj.SetFieldDouble(fn, rows.GetDouble(i, cidx));
+                    } else if (k == 2) {
+                        obj.SetFieldBool(fn, rows.GetBool(i, cidx));
+                    } else if (k == 4) {
+                        obj.SetFieldLong(fn, rows.GetLong(i, cidx));
+                    } else {
+                        obj.SetFieldInt(fn, rows.GetInt(i, cidx));
+                    }
+                }
+            }
+            T item = (T)obj;
+            if (hasPred && !this.MatchPredicates(item)) { continue; }
+            if (hasHaving && !this.havingPredicate(item)) { continue; }
             if (remaining > 0) { remaining = remaining - 1; }
             else { list.Add(item); }
         }
@@ -877,8 +1008,19 @@ public class SelectQuery<T> {
         if (this.inner.limN == 0) { return new List<T>(); }
         bool client = this.HasClientFilter();
         Select select = client ? this.Unpaged() : this.inner;
-        List<T> items = this.FilterRows(select.Rows(), true,
-            client ? this.inner.offN : 0, client ? this.inner.limN : -1);
+        int skip = client ? this.inner.offN : 0;
+        int take = client ? this.inner.limN : -1;
+        List<T> items;
+        IDataReader reader = select.OpenReader();
+        if (reader != null) {
+            try {
+                items = this.ReadFromReader(reader, client, skip, take);
+            } finally {
+                reader.Close();
+            }
+        } else {
+            items = this.FilterRows(select.Rows(), true, skip, take);
+        }
         if (this.includeFields.Count > 0 && items.Count > 0) {
             this.PopulateNavigationsBatch(items);
         }

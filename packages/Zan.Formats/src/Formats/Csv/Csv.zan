@@ -50,8 +50,8 @@ public class Csv {
                 return;
             }
             if (pool != null && flen <= 24) {
-                int first = text[start] & 255;
-                int last = text[end - 1] & 255;
+                int first = NativeMemory.AsRef<byte>(tPtr + (nint)start) & 255;
+                int last = NativeMemory.AsRef<byte>(tPtr + (nint)(end - 1)) & 255;
                 int h = (flen * 33 + first * 17 + last) & 255;
                 string cached = pool[h];
                 if (cached != null && cached.Length == flen && (cached[0] & 255) == first
@@ -59,16 +59,16 @@ public class Csv {
                     rec.Add(cached);
                     return;
                 }
-                string fresh = text.Substring(start, flen);
+                string fresh = NativeMemory.GetString(tPtr, start, flen);
                 pool[h] = fresh;
                 rec.Add(fresh);
                 return;
             }
-            rec.Add(text.Substring(start, flen));
+            rec.Add(NativeMemory.GetString(tPtr, start, flen));
         }
     }
 
-    private static int ScanUnquotedLong(nint tPtr, Span<byte> tbuf, int i, int n, int sep) {
+    private static int ScanUnquotedLong(nint tPtr, int i, int n, int sep) {
         Vector128 vSep = Vector128.Create((byte)sep);
         Vector128 vQuote = Vector128.Create((byte)34);
         Vector128 vLf = Vector128.Create((byte)10);
@@ -87,7 +87,7 @@ public class Csv {
             i = i + 16;
         }
         while (i < n) {
-            int d = tbuf[i] & 255;
+            int d = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
             if (d == sep || d == 13 || d == 10 || d == 34) { break; }
             i = i + 1;
         }
@@ -110,10 +110,9 @@ public class Csv {
         }
         int n = text.Length;
         nint tPtr = (nint)text;
-        Span<byte> tbuf = new Span<byte>(tPtr, n);
         int i = 0;
-        if (n >= 3 && (tbuf[0] & 255) == 239 && (tbuf[1] & 255) == 187
-            && (tbuf[2] & 255) == 191) {
+        if (n >= 3 && (NativeMemory.AsRef<byte>(tPtr) & 255) == 239 && (NativeMemory.AsRef<byte>(tPtr + (nint)1) & 255) == 187
+            && (NativeMemory.AsRef<byte>(tPtr + (nint)2) & 255) == 191) {
             i = 3;  // UTF-8 BOM
         }
         if (n > 4096) {
@@ -131,7 +130,7 @@ public class Csv {
         bool hasQuoted = false;
         bool dirty = false;
         while (i < n) {
-            int c = tbuf[i] & 255;
+            int c = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
             if (c == 34) {  // '"'
                 if (!hasQuoted) {
                     hasQuoted = true;
@@ -146,9 +145,9 @@ public class Csv {
                     dirty = true;
                     i = i + 1;
                     while (i < n) {
-                        int q = tbuf[i] & 255;
+                        int q = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
                         if (q == 34) {
-                            if (i + 1 < n && (tbuf[i + 1] & 255) == 34) {
+                            if (i + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(i + 1)) & 255) == 34) {
                                 sb.Append("\"");
                                 i = i + 2;
                             } else {
@@ -180,7 +179,7 @@ public class Csv {
             if (c == 13 || c == 10) {
                 Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, i, strPool);
                 hasQuoted = false;
-                if (c == 13 && i + 1 < n && (tbuf[i + 1] & 255) == 10) {
+                if (c == 13 && i + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(i + 1)) & 255) == 10) {
                     i = i + 2;
                 } else {
                     i = i + 1;
@@ -188,25 +187,31 @@ public class Csv {
                 fieldStart = i;
                 if (rec.Count > colHint) { colHint = rec.Count; }
                 Csv.FinishRecord(t, rec);
-                rec = new List<string>();
-                if (colHint > 0) { rec.Reserve(colHint); }
+                rec = colHint > 0 ? new List<string>(colHint) : new List<string>();
                 dirty = false;
                 continue;
             }
             int begin = i;
             int tailStop = n - i < 16 ? n : i + 12;
             while (i < tailStop) {
-                int d = tbuf[i] & 255;
+                int d = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
                 if (d == sep || d == 13 || d == 10 || d == 34) { break; }
                 i = i + 1;
             }
             if (i == tailStop && n - i >= 16) {
-                i = Csv.ScanUnquotedLong(tPtr, tbuf, i, n, sep);
+                i = Csv.ScanUnquotedLong(tPtr, i, n, sep);
             }
             if (hasQuoted) {
                 sb.Append(new StringView(tPtr + (nint)begin, i - begin));
+                dirty = true;
+            } else if (i < n && (NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255) == sep) {
+                Csv.FlushField(rec, sb, false, text, tPtr, fieldStart, i, strPool);
+                dirty = true;
+                i = i + 1;
+                fieldStart = i;
+            } else {
+                dirty = true;
             }
-            dirty = true;
         }
         if (dirty) {
             Csv.FlushField(rec, sb, hasQuoted, text, tPtr, fieldStart, n, strPool);
@@ -276,11 +281,10 @@ public class Csv {
         if (field == null || field.Length == 0) { return; }
         int flen = field.Length;
         nint fPtr = (nint)field;
-        Span<byte> fbuf = new Span<byte>(fPtr, flen);
         bool needQuote = false;
         if (sepChar >= 0) {
             for (int i = 0; i < flen; i = i + 1) {
-                int c = fbuf[i] & 255;
+                int c = NativeMemory.AsRef<byte>(fPtr + (nint)i) & 255;
                 if (c == sepChar || c == 34 || c == 10 || c == 13) {
                     needQuote = true;
                     break;

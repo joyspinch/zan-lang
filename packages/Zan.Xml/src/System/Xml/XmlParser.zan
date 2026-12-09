@@ -176,9 +176,8 @@ public class XmlParser {
     private void ReadChildren(XmlNode elem, int depth) {
         nint bp = this.basePtr;
         int n = this.len;
-        Span<byte> buf = new Span<byte>(bp, n);
         while (pos < n) {
-            int c = buf[pos] & 255;
+            int c = NativeMemory.AsRef<byte>(bp + (nint)pos) & 255;
             if (c != 60) {  // '<'
                 int start = this.pos;
                 int fastEnd = XmlScan.ScanText(bp, start, n);
@@ -195,31 +194,24 @@ public class XmlParser {
                 elem.MergeText(DecodeSlice(start, end - start));
                 continue;
             }
-            int next = (pos + 1 < n) ? (buf[pos + 1] & 255) : -1;
+            int next = (pos + 1 < n) ? (NativeMemory.AsRef<byte>(bp + (nint)(pos + 1)) & 255) : -1;
             if (next == 47) {  // '</'
                 pos = pos + 2;
-                // 快路径：直接按字节匹配 elem.name，零结束标签名字符串分配。
+                // 快路径：直接按 SIMD Compare 匹配 elem.name，零结束标签名字符串分配。
                 string expect = elem.name;
                 int elen = expect.Length;
-                if (pos + elen < n) {
-                    Span<byte> eb = new Span<byte>((nint)expect, elen);
-                    bool ok = true;
-                    for (int k = 0; k < elen; k = k + 1) {
-                        if (buf[pos + k] != eb[k]) { ok = false; break; }
+                if (pos + elen < n && NativeMemory.Compare(bp + (nint)pos, (nint)expect, elen) == 0) {
+                    int after = NativeMemory.AsRef<byte>(bp + (nint)(pos + elen)) & 255;
+                    if (after == 62) {
+                        pos = pos + elen + 1;
+                        return;
                     }
-                    if (ok) {
-                        int after = buf[pos + elen] & 255;
-                        if (after == 62) {
-                            pos = pos + elen + 1;
-                            return;
-                        }
-                        if (after == 32 || after == 9 || after == 10 || after == 13) {
-                            pos = pos + elen;
-                            SkipWs();
-                            if (CurB() != 62) { Err("expected '>' after closing tag name"); }
-                            pos = pos + 1;
-                            return;
-                        }
+                    if (after == 32 || after == 9 || after == 10 || after == 13) {
+                        pos = pos + elen;
+                        SkipWs();
+                        if (CurB() != 62) { Err("expected '>' after closing tag name"); }
+                        pos = pos + 1;
+                        return;
                     }
                 }
                 string closeName = ReadName();
@@ -335,21 +327,21 @@ public class XmlParser {
         return null;
     }
 
-    // 读取 XML 名字（ASCII 字母/数字/_ - . : 及 UTF-8 多字节；Span+128 位掩码零 ARC 判定）。
+    // 读取 XML 名字（ASCII 字母/数字/_ - . : 及 UTF-8 多字节；无边界校验直读 + 128 位掩码零 ARC 判定）。
     string ReadName() {
         int n = this.len;
         int p = this.pos;
         int start = p;
-        Span<byte> buf = new Span<byte>(this.basePtr, n);
+        nint bp = this.basePtr;
         if (p < n) {
-            int c0 = buf[p] & 255;
+            int c0 = NativeMemory.AsRef<byte>(bp + (nint)p) & 255;
             if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95 || c0 == 58 || c0 >= 128) {
                 p = p + 1;
             }
         }
         if (p > start) {
             while (p < n) {
-                int c = buf[p] & 255;
+                int c = NativeMemory.AsRef<byte>(bp + (nint)p) & 255;
                 if (c < 64) {
                     if ((0x07FF600000000000L & (1L << c)) == 0L) { break; }
                 } else if (c < 128) {
@@ -361,28 +353,25 @@ public class XmlParser {
         this.pos = p;
         int nlen = p - start;
         if (nlen == 0) { Err("expected a name"); }
-        // 短标签/属性名直映缓存（64 槽，FNV-1a 32 + 逐字节验证），高频重复标签名零堆分配。
+        // 短标签/属性名直映缓存（64 槽，FNV-1a 32 + SIMD Compare 验证），高频重复标签名零堆分配。
         if (nlen <= 32) {
             if (this.nameCache == null) { this.nameCache = new string[64]; }
             uint h = 2166136261U;
+            nint sp = bp + (nint)start;
             for (int i = 0; i < nlen; i = i + 1) {
-                h = (h ^ (uint)(buf[start + i] & 255)) * 16777619U;
+                h = (h ^ (uint)(NativeMemory.AsRef<byte>(sp + (nint)i) & 255)) * 16777619U;
             }
             int slot = (int)(h & 63U);
             string cached = this.nameCache[slot];
-            if (cached != null && cached.Length == nlen) {
-                Span<byte> cb = new Span<byte>((nint)cached, nlen);
-                bool eq = true;
-                for (int i = 0; i < nlen; i = i + 1) {
-                    if (buf[start + i] != cb[i]) { eq = false; break; }
-                }
-                if (eq) { return cached; }
+            if (cached != null && cached.Length == nlen
+                && NativeMemory.Compare(sp, (nint)cached, nlen) == 0) {
+                return cached;
             }
-            string fresh = NativeMemory.GetString(this.basePtr, start, nlen);
+            string fresh = NativeMemory.GetString(bp, start, nlen);
             this.nameCache[slot] = fresh;
             return fresh;
         }
-        return NativeMemory.GetString(this.basePtr, start, nlen);
+        return NativeMemory.GetString(bp, start, nlen);
     }
 
     // 预缓存常见纯空白缩进文本（"\n" + 0..16 空格），美化 XML 解析零堆分配。
@@ -421,20 +410,18 @@ public class XmlParser {
     private string InternShortSlice(int start, int slen) {
         if (slen <= 0) { return ""; }
         nint rp = this.basePtr + (nint)start;
-        if (slen <= 17 && (new Span<byte>(rp, 1)[0] & 255) == 10) {
-            Span<byte> wbuf = new Span<byte>(rp, slen);
+        if (slen <= 17 && (NativeMemory.AsRef<byte>(rp) & 255) == 10) {
             bool allSp = true;
             for (int k = 1; k < slen; k = k + 1) {
-                if ((wbuf[k] & 255) != 32) { allSp = false; break; }
+                if ((NativeMemory.AsRef<byte>(rp + (nint)k) & 255) != 32) { allSp = false; break; }
             }
             if (allSp) { return XmlParser.IndentTextCache[slen - 1]; }
         }
         if (slen <= 24) {
             if (this.valCache == null) { this.valCache = new string[128]; }
-            Span<byte> buf = new Span<byte>(rp, slen);
             uint h = 2166136261U;
             for (int i = 0; i < slen; i = i + 1) {
-                h = (h ^ (uint)(buf[i] & 255)) * 16777619U;
+                h = (h ^ (uint)(NativeMemory.AsRef<byte>(rp + (nint)i) & 255)) * 16777619U;
             }
             int slot = (int)(h & 127U);
             string cached = this.valCache[slot];
@@ -454,15 +441,12 @@ public class XmlParser {
         if (slen <= 0) { return ""; }
         nint rp = this.basePtr + (nint)start;
         // 快路径：常见标签间 "\n   " 缩进空白直接返回只读缓存串，零堆分配。
-        if (slen <= 17) {
-            Span<byte> wbuf = new Span<byte>(rp, slen);
-            if ((wbuf[0] & 255) == 10) {
-                bool allSp = true;
-                for (int k = 1; k < slen; k = k + 1) {
-                    if ((wbuf[k] & 255) != 32) { allSp = false; break; }
-                }
-                if (allSp) { return XmlParser.IndentTextCache[slen - 1]; }
+        if (slen <= 17 && (NativeMemory.AsRef<byte>(rp) & 255) == 10) {
+            bool allSp = true;
+            for (int k = 1; k < slen; k = k + 1) {
+                if ((NativeMemory.AsRef<byte>(rp + (nint)k) & 255) != 32) { allSp = false; break; }
             }
+            if (allSp) { return XmlParser.IndentTextCache[slen - 1]; }
         }
         CheckRawXmlBytes(rp, slen);
         int scan = NativeMemory.IndexOfAny(rp, slen, (byte)38, (byte)13);
