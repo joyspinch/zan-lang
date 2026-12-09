@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using Zan.Compiler.Base;
 using Zan.Compiler.Llvm;
 using Zan.Compiler.Packaging;
@@ -209,11 +210,13 @@ public class EmbedPacker {
                 return false;
             }
 
+            string filter = (filters != null && i < filters.Count && filters[i] != null) ? filters[i] : "";
+            HashSet<string> keepJsonKeys = EmbedPacker.ParseJsonKeysFilter(filter);
+
             if (Directory.Exists(srcPath)) {
                 string normRoot = EmbedPacker.TrimTrailingSlash(srcPath.Replace("\\", "/"));
                 string baseAlias = alias.Length > 0 ? EmbedPacker.NormalizeAlias(alias) : EmbedPacker.NormalizeAlias(Path.GetFileName(normRoot));
-                string filter = (filters != null && i < filters.Count && filters[i] != null) ? filters[i] : "";
-                List<string> keepDirs = filter.Length > 0 ? filter.Split(",") : null;
+                List<string> keepDirs = (keepJsonKeys == null && filter.Length > 0) ? filter.Split(",") : null;
                 List<string> files = Directory.GetFiles(normRoot, "*", true);
                 for (int k = 0; k < files.Count; k = k + 1) {
                     string fullFile = files[k].Replace("\\", "/");
@@ -227,7 +230,7 @@ public class EmbedPacker {
                     }
                     string entryName = baseAlias.Length > 0 ? (baseAlias + "/" + rel) : rel;
                     entryName = EmbedPacker.NormalizeAlias(entryName);
-                    this.AddAssetFile(fullFile, entryName, byName, assets);
+                    this.AddAssetFile(fullFile, entryName, byName, assets, keepJsonKeys);
                 }
                 continue;
             }
@@ -238,13 +241,16 @@ public class EmbedPacker {
             }
 
             string fileAlias = alias.Length > 0 ? EmbedPacker.NormalizeAlias(alias) : EmbedPacker.NormalizeAlias(Path.GetFileName(srcPath));
-            this.AddAssetFile(srcPath, fileAlias, byName, assets);
+            this.AddAssetFile(srcPath, fileAlias, byName, assets, keepJsonKeys);
         }
         return true;
     }
 
-    private void AddAssetFile(string filePath, string assetName, Dictionary<string, int> byName, List<EmbedAsset> assets) {
+    private void AddAssetFile(string filePath, string assetName, Dictionary<string, int> byName, List<EmbedAsset> assets, HashSet<string> keepJsonKeys) {
         byte[] data = File.ReadAllBytes(filePath);
+        if (keepJsonKeys != null && assetName != null && assetName.EndsWith(".json")) {
+            data = EmbedPacker.FilterJsonObjectKeysBytes(data, keepJsonKeys);
+        }
         int existingIdx = -1;
         if (byName.TryGetValue(assetName, out existingIdx)) {
             assets[existingIdx] = new EmbedAsset(assetName, data);
@@ -252,6 +258,230 @@ public class EmbedPacker {
             byName[assetName] = assets.Count;
             assets.Add(new EmbedAsset(assetName, data));
         }
+    }
+
+    private static HashSet<string> ParseJsonKeysFilter(string filter) {
+        if (filter == null || !filter.StartsWith("jsonkeys:")) { return null; }
+        HashSet<string> set = new HashSet<string>();
+        string body = filter.Substring(9, filter.Length - 9);
+        if (body.Length > 0) {
+            List<string> parts = body.Split(",");
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                string v = parts[i].Trim();
+                if (v.Length > 0 && v != "-") { set.Add(v); }
+            }
+        }
+        return set;
+    }
+
+    private static int SkipJsonWs(byte[] raw, int pos) {
+        int n = raw.Length;
+        while (pos < n) {
+            int c = raw[pos] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13) { pos = pos + 1; } else { break; }
+        }
+        return pos;
+    }
+
+    private static int ScanJsonStringEnd(byte[] raw, int quotePos) {
+        int n = raw.Length;
+        int i = quotePos + 1;
+        while (i < n) {
+            int c = raw[i] & 255;
+            if (c == 92) { i = i + 2; continue; } // backslash escape
+            if (c == 34) { return i + 1; }        // closing '"'
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    private static int ScanJsonValueEnd(byte[] raw, int pos) {
+        int n = raw.Length;
+        if (pos >= n) { return -1; }
+        int c = raw[pos] & 255;
+        if (c == 34) { return EmbedPacker.ScanJsonStringEnd(raw, pos); }
+        if (c == 123 || c == 91) {
+            int depth = 0;
+            int i = pos;
+            while (i < n) {
+                int b = raw[i] & 255;
+                if (b == 34) {
+                    int endS = EmbedPacker.ScanJsonStringEnd(raw, i);
+                    if (endS < 0) { return -1; }
+                    i = endS;
+                    continue;
+                }
+                if (b == 123 || b == 91) { depth = depth + 1; }
+                else if (b == 125 || b == 93) {
+                    depth = depth - 1;
+                    if (depth == 0) { return i + 1; }
+                }
+                i = i + 1;
+            }
+            return -1;
+        }
+        int j = pos;
+        while (j < n) {
+            int b = raw[j] & 255;
+            if (b == 44 || b == 125 || b == 93 || b == 32 || b == 9 || b == 10 || b == 13) { break; }
+            j = j + 1;
+        }
+        return j > pos ? j : -1;
+    }
+
+    /// <summary>
+    /// Filters a top-level JSON object to only entries whose key is in <paramref name="keepKeys"/>.
+    /// Returns the original bytes untouched if the input is not a valid top-level JSON object.
+    /// </summary>
+    internal static byte[] FilterJsonObjectKeysBytes(byte[] raw, HashSet<string> keepKeys) {
+        if (raw == null || raw.Length == 0 || keepKeys == null) { return raw; }
+        int n = raw.Length;
+        int pos = EmbedPacker.SkipJsonWs(raw, 0);
+        if (pos >= n || (raw[pos] & 255) != 123) { return raw; } // '{'
+        pos = EmbedPacker.SkipJsonWs(raw, pos + 1);
+
+        byte[] outBuf = new byte[n + 2];
+        int outLen = 0;
+        outBuf[outLen] = (byte)123;
+        outLen = outLen + 1;
+        bool wroteAny = false;
+
+        if (pos < n && (raw[pos] & 255) == 125) {
+            outBuf[outLen] = (byte)125;
+            outLen = outLen + 1;
+            byte[] emptyObj = new byte[outLen];
+            for (int k = 0; k < outLen; k = k + 1) { emptyObj[k] = outBuf[k]; }
+            return emptyObj;
+        }
+
+        while (pos < n) {
+            pos = EmbedPacker.SkipJsonWs(raw, pos);
+            if (pos >= n || (raw[pos] & 255) != 34) { return raw; }
+            int keyStart = pos;
+            int keyEnd = EmbedPacker.ScanJsonStringEnd(raw, keyStart);
+            if (keyEnd < 0) { return raw; }
+            int colonPos = EmbedPacker.SkipJsonWs(raw, keyEnd);
+            if (colonPos >= n || (raw[colonPos] & 255) != 58) { return raw; } // ':'
+            int valStart = EmbedPacker.SkipJsonWs(raw, colonPos + 1);
+            int valEnd = EmbedPacker.ScanJsonValueEnd(raw, valStart);
+            if (valEnd < 0) { return raw; }
+
+            int keyInnerLen = (keyEnd - 1) - (keyStart + 1);
+            string keyText = Encoding.GetString(raw, keyStart + 1, keyInnerLen);
+            if (keepKeys.Contains(keyText)) {
+                if (wroteAny) {
+                    outBuf[outLen] = (byte)44; // ','
+                    outLen = outLen + 1;
+                }
+                for (int p = keyStart; p < keyEnd; p = p + 1) { outBuf[outLen] = raw[p]; outLen = outLen + 1; }
+                outBuf[outLen] = (byte)58; // ':'
+                outLen = outLen + 1;
+                for (int p = valStart; p < valEnd; p = p + 1) { outBuf[outLen] = raw[p]; outLen = outLen + 1; }
+                wroteAny = true;
+            }
+
+            pos = EmbedPacker.SkipJsonWs(raw, valEnd);
+            if (pos >= n) { return raw; }
+            int sep = raw[pos] & 255;
+            if (sep == 44) {
+                pos = pos + 1;
+                continue;
+            }
+            if (sep == 125) {
+                outBuf[outLen] = (byte)125; // '}'
+                outLen = outLen + 1;
+                byte[] res = new byte[outLen];
+                for (int k = 0; k < outLen; k = k + 1) { res[k] = outBuf[k]; }
+                return res;
+            }
+            return raw;
+        }
+        return raw;
+    }
+
+    /// <summary>
+    /// Lossless CSS size reduction for publish payloads: strips block comments outside quotes,
+    /// trims leading/trailing horizontal whitespace per line, and drops blank lines.
+    /// </summary>
+    internal static byte[] MinifyCssBytes(byte[] raw) {
+        if (raw == null || raw.Length == 0) { return raw; }
+        int n = raw.Length;
+        byte[] outBuf = new byte[n];
+        int outLen = 0;
+        int quote = 0;
+        bool atLineStart = true;
+        int trailingSpaces = 0;
+
+        int i = 0;
+        while (i < n) {
+            int c = raw[i] & 255;
+            if (quote != 0) {
+                if (c == 92 && i + 1 < n) {
+                    outBuf[outLen] = raw[i];
+                    outBuf[outLen + 1] = raw[i + 1];
+                    outLen = outLen + 2;
+                    atLineStart = false;
+                    trailingSpaces = 0;
+                    i = i + 2;
+                    continue;
+                }
+                if (c == quote) { quote = 0; }
+                outBuf[outLen] = (byte)c;
+                outLen = outLen + 1;
+                atLineStart = false;
+                trailingSpaces = 0;
+                i = i + 1;
+                continue;
+            }
+            if (c == 47 && i + 1 < n && (raw[i + 1] & 255) == 42) {
+                int end = i + 2;
+                while (end + 1 < n && !((raw[end] & 255) == 42 && (raw[end + 1] & 255) == 47)) {
+                    end = end + 1;
+                }
+                i = (end + 1 < n) ? (end + 2) : n;
+                if (!atLineStart && trailingSpaces == 0 && i < n) {
+                    int next = raw[i] & 255;
+                    if (next != 32 && next != 9 && next != 10 && next != 13 && next != 59 && next != 125 && next != 41) {
+                        outBuf[outLen] = (byte)32;
+                        outLen = outLen + 1;
+                        trailingSpaces = 1;
+                    }
+                }
+                continue;
+            }
+            if (c == 13) { i = i + 1; continue; }
+            if (c == 10) {
+                outLen = outLen - trailingSpaces;
+                trailingSpaces = 0;
+                if (!atLineStart) {
+                    outBuf[outLen] = (byte)10;
+                    outLen = outLen + 1;
+                    atLineStart = true;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (c == 32 || c == 9) {
+                if (!atLineStart) {
+                    outBuf[outLen] = (byte)32;
+                    outLen = outLen + 1;
+                    trailingSpaces = trailingSpaces + 1;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (c == 34 || c == 39) { quote = c; }
+            outBuf[outLen] = (byte)c;
+            outLen = outLen + 1;
+            atLineStart = false;
+            trailingSpaces = 0;
+            i = i + 1;
+        }
+        outLen = outLen - trailingSpaces;
+        if (outLen > 0 && (outBuf[outLen - 1] & 255) == 10) { outLen = outLen - 1; }
+        byte[] res = new byte[outLen];
+        for (int k = 0; k < outLen; k = k + 1) { res[k] = outBuf[k]; }
+        return res;
     }
 
     private nint EmitTaggedBytesGlobal(string globalName, byte[] data) {
@@ -1207,6 +1437,9 @@ public class EmbedPacker {
 
     private static byte[] PreparePublishPayload(string name, byte[] raw, ulong seed, out bool compressed) {
         compressed = false;
+        if (name != null && name.EndsWith(".css") && raw != null && raw.Length >= CompressMinBytes) {
+            raw = EmbedPacker.MinifyCssBytes(raw);
+        }
         int rawLen = raw != null ? raw.Length : 0;
         byte[] src = raw;
         if (rawLen >= CompressMinBytes) {
