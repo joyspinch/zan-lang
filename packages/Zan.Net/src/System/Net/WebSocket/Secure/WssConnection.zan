@@ -12,12 +12,44 @@ public class WssConnection : IDisposable {
     public bool connected;
     // 协程安全发送锁：禁止跨 await 持有 OS Mutex，防止 M:N 调度切换线程导致死锁。
     private AsyncRwLock sendLock;
+    private byte[] sendScratch;
 
     public WssConnection(nint sock, TlsStream stream) {
         this.sock = sock;
         this.stream = stream;
         this.connected = true;
         this.sendLock = new AsyncRwLock();
+        this.sendScratch = new byte[4096];
+    }
+
+    private byte[] EnsureSendScratch(int need) {
+        if (this.sendScratch == null || this.sendScratch.Length < need) {
+            int cap = this.sendScratch != null && this.sendScratch.Length > 0 ? this.sendScratch.Length : 4096;
+            while (cap < need) { cap = cap * 2; }
+            this.sendScratch = new byte[cap];
+        }
+        return this.sendScratch;
+    }
+
+    private static int WriteServerFrameHeader(byte[] buf, int opcode, int len) {
+        buf[0] = (byte)(128 + opcode);
+        if (len > 65535) {
+            buf[1] = 127;
+            buf[2] = 0; buf[3] = 0; buf[4] = 0; buf[5] = 0;
+            buf[6] = (byte)((len >> 24) & 255);
+            buf[7] = (byte)((len >> 16) & 255);
+            buf[8] = (byte)((len >> 8) & 255);
+            buf[9] = (byte)(len & 255);
+            return 10;
+        }
+        if (len > 125) {
+            buf[1] = 126;
+            buf[2] = (byte)((len >> 8) & 255);
+            buf[3] = (byte)(len & 255);
+            return 4;
+        }
+        buf[1] = (byte)len;
+        return 2;
     }
 
     internal async int SendEncodedAsync(byte[] encoded, int frameLen) {
@@ -27,39 +59,63 @@ public class WssConnection : IDisposable {
         await lk.EnterWrite();
         try {
             if (this.stream == null) { return -1; }
-            return await this.stream.SendAsync(encoded, frameLen);
+            return await this.SendEncodedLockedAsync(encoded, frameLen);
         } finally {
             lk.ExitWrite();
         }
     }
 
-    private async int SendRawFrameAsync(int opcode, byte[] data, int len) {
-        WsFrame frame = WsFrame.RawFrame(opcode, data, len);
-        byte[] encoded = frame.Encode();
-        int frameLen = WsFrame.HeaderLen(len) + len;
-        return await this.SendEncodedAsync(encoded, frameLen);
+    private async int SendEncodedLockedAsync(byte[] encoded, int frameLen) {
+        long sr = this.stream.TrySendViewSyncRaw(new StringView((nint)encoded, frameLen));
+        if (sr == (long)frameLen) { return frameLen; }
+        if (sr == -1L) { return -1; }
+        int offset = sr <= -2L ? (int)((-sr) - 2L) : (sr > 0L ? (int)sr : 0);
+        if (offset == frameLen) {
+            int flushed = await this.stream.SendBytesAsync(encoded, 0, 0);
+            return flushed < 0 ? -1 : frameLen;
+        }
+        int rem = frameLen - offset;
+        int sent = await this.stream.SendBytesAsync(encoded, offset, rem);
+        return sent < 0 ? -1 : frameLen;
     }
 
-    // 异步发送文本帧（RFC 6455 Opcode 1）
+    private async int SendRawFramePtrAsync(int opcode, nint dataPtr, int len) {
+        if (len < 0) { return -1; }
+        AsyncRwLock lk = this.sendLock;
+        if (lk == null) { return -1; }
+        await lk.EnterWrite();
+        try {
+            if (this.stream == null) { return -1; }
+            int hlen = WsFrame.HeaderLen(len);
+            int total = hlen + len;
+            byte[] buf = this.EnsureSendScratch(total);
+            int off = WssConnection.WriteServerFrameHeader(buf, opcode, len);
+            if (len > 0 && dataPtr != (nint)0) {
+                NativeMemory.Copy((nint)buf + (nint)off, dataPtr, len);
+            }
+            return await this.SendEncodedLockedAsync(buf, total);
+        } finally {
+            lk.ExitWrite();
+        }
+    }
+
+    // 异步发送文本帧（RFC 6455 Opcode 1）：零 text.ToBytes() / 零 WsFrame 中间分配
     public async int SendAsync(string text) {
         if (!this.connected || text == null) { return -1; }
-        byte[] payload = text.ToBytes();
-        return await this.SendRawFrameAsync(WsOpcode.Text, payload, payload.Length);
+        return await this.SendRawFramePtrAsync(WsOpcode.Text, (nint)text, text.Length);
     }
 
     // 异步发送二进制帧（RFC 6455 Opcode 2）
     public async int SendBytesAsync(byte[] data, int len) {
-        if (!this.connected || data == null || len <= 0) { return -1; }
-        return await this.SendRawFrameAsync(WsOpcode.Binary, data, len);
+        if (!this.connected || data == null || len <= 0 || len > data.Length) { return -1; }
+        return await this.SendRawFramePtrAsync(WsOpcode.Binary, (nint)data, len);
     }
 
     // 发送 Ping 探活帧（RFC 6455 Opcode 9）
     public async void PingAsync() {
         if (!this.connected) { return; }
-        WsFrame ping = WsFrame.RawFrame(WsOpcode.Ping, new byte[0], 0);
-        byte[] encoded = ping.Encode();
         try {
-            int _r = await this.SendEncodedAsync(encoded, 2);
+            int _r = await this.SendRawFramePtrAsync(WsOpcode.Ping, (nint)0, 0);
         } catch (Exception ex) {
             this.connected = false;
         }
@@ -70,10 +126,8 @@ public class WssConnection : IDisposable {
     public async void CloseAsync() {
         if (!this.connected) { return; }
         this.connected = false;
-        WsFrame close = WsFrame.CloseFrame();
-        byte[] encoded = close.Encode();
         try {
-            int _r = await this.SendEncodedAsync(encoded, 2);
+            int _r = await this.SendRawFramePtrAsync(WsOpcode.Close, (nint)0, 0);
         } catch (Exception ex) {
         } finally {
             nint s = this.sock;

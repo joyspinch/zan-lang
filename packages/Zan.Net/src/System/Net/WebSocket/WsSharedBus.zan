@@ -13,6 +13,8 @@ public class WsSharedBus : IDisposable {
     private bool running;
     private int pid;
     private long busNonce;
+    private Gate pollGate;
+    private Gate doneGate;
     private static long nonceCounter = 0;
 
     public WsSharedBus(string name, int ringCapacity) {
@@ -23,6 +25,8 @@ public class WsSharedBus : IDisposable {
         this.pid = ProcessHost.Pid();
         nonceCounter = nonceCounter + 1;
         this.busNonce = nonceCounter;
+        this.pollGate = null;
+        this.doneGate = null;
         this.InitTable();
     }
 
@@ -108,48 +112,83 @@ public class WsSharedBus : IDisposable {
         if (this.running || !this.IsAvailable() || consumer == null) { return; }
         this.running = true;
         this.lastReadSeq = this.busTable.GetInt("bus_meta", "seq");
+        if (this.pollGate != null) { this.pollGate.Close(); }
+        if (this.doneGate != null) { this.doneGate.Close(); }
+        this.pollGate = new Gate();
+        this.doneGate = new Gate();
         this.PollLoop(consumer);
     }
 
     private async void PollLoop(IWsSharedBusConsumer consumer) {
-        while (this.running) {
-            long head = this.busTable.GetInt("bus_meta", "seq");
-            if (head > this.lastReadSeq) {
-                long start = this.lastReadSeq + 1;
-                if (head - start >= (long)this.ringCapacity) {
-                    start = head - (long)this.ringCapacity + 1;
-                }
-                while (start <= head) {
-                    int slot = (int)(start % (long)this.ringCapacity);
-                    string key = "slot_" + Convert.ToString(slot);
-                    long slotSeq = this.busTable.GetInt(key, "seq");
-                    if (slotSeq == start) {
-                        int srcPid = (int)this.busTable.GetInt(key, "srcPid");
-                        long srcBus = this.busTable.GetInt(key, "srcBus");
-                        // 自过滤按 (pid, 实例 nonce) 判定：同进程多 worker 各持
-                        // 独立实例必须互相收到消息，只按 pid 会把同进程节点全滤掉。
-                        if (srcPid != this.pid || srcBus != this.busNonce) {
-                            int targetType = (int)this.busTable.GetInt(key, "targetType");
-                            string channel = this.busTable.GetString(key, "channel");
-                            int targetId = (int)this.busTable.GetInt(key, "targetId");
-                            string payload = this.busTable.GetString(key, "payload");
-                            int payloadLen = (int)this.busTable.GetInt(key, "payloadLen");
-                            consumer.OnSharedBusMessage(targetType, channel, targetId, payload, payloadLen);
-                        }
+        try {
+            while (this.running && this.busTable != null) {
+                long head = this.busTable.GetInt("bus_meta", "seq");
+                if (head > this.lastReadSeq) {
+                    long start = this.lastReadSeq + 1;
+                    if (head - start >= (long)this.ringCapacity) {
+                        start = head - (long)this.ringCapacity + 1;
                     }
-                    start = start + 1;
+                    while (start <= head) {
+                        int slot = (int)(start % (long)this.ringCapacity);
+                        string key = "slot_" + Convert.ToString(slot);
+                        long slotSeq = this.busTable.GetInt(key, "seq");
+                        if (slotSeq == start) {
+                            int srcPid = (int)this.busTable.GetInt(key, "srcPid");
+                            long srcBus = this.busTable.GetInt(key, "srcBus");
+                            // 自过滤按 (pid, 实例 nonce) 判定：同进程多 worker 各持
+                            // 独立实例必须互相收到消息，只按 pid 会把同进程节点全滤掉。
+                            if (srcPid != this.pid || srcBus != this.busNonce) {
+                                int targetType = (int)this.busTable.GetInt(key, "targetType");
+                                string channel = this.busTable.GetString(key, "channel");
+                                int targetId = (int)this.busTable.GetInt(key, "targetId");
+                                string payload = this.busTable.GetString(key, "payload");
+                                int payloadLen = (int)this.busTable.GetInt(key, "payloadLen");
+                                consumer.OnSharedBusMessage(targetType, channel, targetId, payload, payloadLen);
+                            }
+                        }
+                        start = start + 1;
+                    }
+                    this.lastReadSeq = head;
                 }
-                this.lastReadSeq = head;
+                if (!this.running) { break; }
+                Gate g = this.pollGate;
+                if (g == null) { break; }
+                bool _w = await g.Wait(10);
             }
-            await Task.Delay(10);
+        } finally {
+            this.running = false;
+            Gate dg = this.doneGate;
+            if (dg != null) { dg.SignalAll(); }
         }
     }
 
     public void Stop() {
         this.running = false;
+        Gate pg = this.pollGate;
+        if (pg != null) { pg.SignalAll(); }
+    }
+
+    public async void StopAsync() {
+        this.Stop();
+        Gate dg = this.doneGate;
+        if (dg != null) {
+            bool _w = await dg.Wait();
+        }
+        this.CloseGates();
+    }
+
+    private void CloseGates() {
+        Gate pg = this.pollGate;
+        this.pollGate = null;
+        if (pg != null) { pg.Close(); }
+        Gate dg = this.doneGate;
+        this.doneGate = null;
+        if (dg != null) { dg.Close(); }
     }
 
     public void Dispose() {
         this.Stop();
+        this.CloseGates();
+        this.busTable = null;
     }
 }

@@ -115,19 +115,15 @@ public class Http2ClientConnection : IDisposable {
         Socket.SetNoDelay(s);
         conn.connected = true;
 
-        // 1. 发送 24 字节客户端连接序言（RFC 7540 §3.5）
-        byte[] prefaceBytes = Http2Frame.PREFACE.ToBytes();
+        // 1+2. 合并发送 24 字节连接序言 + 15 字节初始 SETTINGS 帧（一次写入，免 PREFACE.ToBytes 与两次发送切换）
+        byte[] initBuf = new byte[39];
+        NativeMemory.Copy((nint)initBuf, (nint)Http2Frame.PREFACE, 24);
+        Http2Frame.WriteHeader(initBuf, 24, 6, Http2FrameType.SETTINGS, 0, 0);
+        initBuf[34] = 2; // SETTINGS_ENABLE_PUSH = 0
         HttpDeadlineToken watch = HttpDeadline.Arm(s, 30000, 0);
         conn.connWatch = watch;
         try {
-        int _sp = await conn.SendRawAsync(prefaceBytes, 24);
-
-        // 2. 发送初始 SETTINGS 帧（RFC 7540 §6.5）
-        byte[] initSettings = new byte[15];
-        byte[] settingsHeader = Http2Frame.EncodeHeader(6, Http2FrameType.SETTINGS, 0, 0);
-        NativeMemory.Copy((nint)initSettings, (nint)settingsHeader, 9);
-        initSettings[10] = 2; // SETTINGS_ENABLE_PUSH = 0
-        int _ss = await conn.SendRawAsync(initSettings, initSettings.Length);
+        int _ss = await conn.SendRawAsync(initBuf, 39);
         HttpDeadline.Touch(watch, 600000);
         } catch (Exception ex) {
             // Connection boundary: a partial preface cannot be retried.
@@ -185,19 +181,15 @@ public class Http2ClientConnection : IDisposable {
         conn.tlsCtx = ctx;
         conn.connected = true;
 
-        // 1. 发送 24 字节客户端连接序言（RFC 7540 §3.5）
-        byte[] prefaceBytes = Http2Frame.PREFACE.ToBytes();
+        // 1+2. 合并发送 24 字节连接序言 + 15 字节初始 SETTINGS 帧（一次写入，免 PREFACE.ToBytes 与两次发送切换）
+        byte[] initBuf = new byte[39];
+        NativeMemory.Copy((nint)initBuf, (nint)Http2Frame.PREFACE, 24);
+        Http2Frame.WriteHeader(initBuf, 24, 6, Http2FrameType.SETTINGS, 0, 0);
+        initBuf[34] = 2; // SETTINGS_ENABLE_PUSH = 0
         HttpDeadlineToken watch = HttpDeadline.Arm(s, 30000, 0);
         conn.connWatch = watch;
         try {
-        int _sp = await conn.SendRawAsync(prefaceBytes, 24);
-
-        // 2. 发送初始 SETTINGS 帧（RFC 7540 §6.5）
-        byte[] initSettings = new byte[15];
-        byte[] settingsHeader = Http2Frame.EncodeHeader(6, Http2FrameType.SETTINGS, 0, 0);
-        NativeMemory.Copy((nint)initSettings, (nint)settingsHeader, 9);
-        initSettings[10] = 2; // SETTINGS_ENABLE_PUSH = 0
-        int _ss = await conn.SendRawAsync(initSettings, initSettings.Length);
+        int _ss = await conn.SendRawAsync(initBuf, 39);
         HttpDeadline.Touch(watch, 600000);
         } catch (Exception ex) {
             // Connection boundary: a partial preface cannot be retried.
@@ -216,6 +208,24 @@ public class Http2ClientConnection : IDisposable {
             Http2Frame frame = new Http2Frame();
             byte[] payload = this.readPayloadBuf;
             while (this.connected) {
+                if (this.tls != null && (this.readPlainLen - this.readPlainHead) >= 9) {
+                    int hPos = this.readPlainHead;
+                    if (!Http2Frame.DecodeHeaderInto(this.readPlainAhead, hPos, frame) || frame.length > 16384) { break; }
+                    if (!this.settingsReceived && (frame.type != Http2FrameType.SETTINGS || (frame.flags & Http2Flags.ACK) != 0)) { break; }
+                    int needBytes = 9 + frame.length;
+                    if ((this.readPlainLen - hPos) >= needBytes) {
+                        if (frame.length > 0) {
+                            NativeMemory.Copy((nint)payload, (nint)this.readPlainAhead + (nint)(hPos + 9), frame.length);
+                        }
+                        this.readPlainHead = hPos + needBytes;
+                        if (this.readPlainHead == this.readPlainLen) { this.readPlainHead = 0; this.readPlainLen = 0; }
+                        int fastActionDirect = this.TryDispatchFrameFast(frame, payload);
+                        if (fastActionDirect == 1) {
+                            await this.DispatchSlowFollowupAsync(frame, payload);
+                        }
+                        continue;
+                    }
+                }
                 if (!this.TryReadExactSync(hdr, 9)) {
                     int got = await this.ReadExactAsync(hdr, 9);
                     if (got != 9) { break; }
@@ -533,7 +543,7 @@ public class Http2ClientConnection : IDisposable {
         } finally { this.ReleaseWireGate(); }
         try {
             if (bodyLength > 0) {
-                byte[] bodyBytes = body.ToBytes();
+                nint bodyPtr = (nint)body;
                 int offset = 0;
                 Gate windowWait = null;
                 try {
@@ -562,8 +572,24 @@ public class Http2ClientConnection : IDisposable {
                             continue;
                         }
                         if (Stopwatch.GetMilliseconds() >= deadline) { this.Close(); return null; }
-                        byte[] packet = this.Packet(Http2FrameType.DATA, offset + size == bodyLength ? Http2Flags.END_STREAM : 0, sid, bodyBytes, offset, size);
-                        await this.SendRawAsync(packet, packet.Length);
+                        int dFlags = offset + size == bodyLength ? Http2Flags.END_STREAM : 0;
+                        if (!this.BeginTransportOp()) { throw new IOException("HTTP2 connection closed"); }
+                        try {
+                            if (!this.TryEnterWireGateFast()) {
+                                if (!await this.EnterWireGateSlowAsync()) { throw new IOException("HTTP2 connection closed"); }
+                            }
+                            try {
+                                int pktLen = 9 + size;
+                                if (pktLen <= this.sendScratchBuf.Length) {
+                                    Http2Frame.WriteHeader(this.sendScratchBuf, 0, size, Http2FrameType.DATA, dFlags, sid);
+                                    NativeMemory.Copy((nint)this.sendScratchBuf + 9, bodyPtr + (nint)offset, size);
+                                    int _sent = await this.SendUnlockedAsync(this.sendScratchBuf, pktLen);
+                                } else {
+                                    byte[] packet = this.PacketPtr(Http2FrameType.DATA, dFlags, sid, bodyPtr + (nint)offset, size);
+                                    int _sent = await this.SendUnlockedAsync(packet, packet.Length);
+                                }
+                            } finally { this.ReleaseWireGate(); }
+                        } finally { this.EndTransportOp(); }
                         offset = offset + size;
                     }
                 } finally {
@@ -621,11 +647,14 @@ public class Http2ClientConnection : IDisposable {
             this.EndTransportOp();
         }
     }
-    private byte[] Packet(int type, int flags, int id, byte[] data, int offset, int count) {
+    private byte[] PacketPtr(int type, int flags, int id, nint dataPtr, int count) {
         byte[] packet = new byte[9 + count];
         Http2Frame.WriteHeader(packet, 0, count, type, flags, id);
-        if (count > 0) { NativeMemory.Copy((nint)packet + 9, (nint)data + offset, count); }
+        if (count > 0 && dataPtr != (nint)0) { NativeMemory.Copy((nint)packet + 9, dataPtr, count); }
         return packet;
+    }
+    private byte[] Packet(int type, int flags, int id, byte[] data, int offset, int count) {
+        return this.PacketPtr(type, flags, id, data != null ? (nint)data + (nint)offset : (nint)0, count);
     }
 
     private async int SendUnlockedFromSyncResultAsync(byte[] buf, int len, long r) {
