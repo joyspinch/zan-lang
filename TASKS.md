@@ -14,7 +14,7 @@
 
 ## 批次 2 · Layer 0 唯一宪法地基（根修·解锁全仓，最优先）
 
-- [ ] B-ID232 〔根修·解锁 B-ID238/244/247〕包依赖图、命名空间归位与编译器脱钩：①（已完成：全仓 67 个 `zan.pkg` 显式 `[dependencies]` + `pre-commit` 强校验 + 跨平台 `GlobalStore` + `PackageDependencySolver` 回溯求解器）剩余将 `zan-pm` 拷树升级为内容寻址全局存储；② 彻底合并消除 `System.IO`/`System.Text`/`System.Diagnostics` 跨 `stdlib/` 与 `packages/` 同名撕裂，纠正 `Zan.Mvc`（`Zan.Web`）与 `Zan.Web`（`System.Web`）命名空间倒挂及 3 处 `Window` 同名碰撞，强制 `包名 = 根目录 = 命名空间前缀`；③ 清除自举编译器内所有业务框架特权钩子（`PropSpec`/`DocWireRelay`/`[Table]`/`*Controller`/`*Dao`/`this.<Name> -> <Name>Dao`/`Gui.Binding`/`zan.pkg catalog`），改由通用语言特性承接。
+- [ ] B-ID232 〔根修·解锁 B-ID238/244/247〕包依赖图、命名空间归位与编译器脱钩：① ✅ 已完成（全仓 67 个 `zan.pkg` 显式 `[dependencies]` + `pre-commit` 强校验 + 跨平台内容寻址全局存储 `src/pm/ContentStore.zan` + `PackageDependencySolver` 回溯求解器）；② 彻底合并消除 `System.IO`/`System.Text`/`System.Diagnostics` 跨 `stdlib/` 与 `packages/` 同名撕裂，纠正 `Zan.Mvc`（`Zan.Web`）与 `Zan.Web`（`System.Web`）命名空间倒挂及 3 处 `Window` 同名碰撞，强制 `包名 = 根目录 = 命名空间前缀`；③ 清除自举编译器内剩余业务框架特权钩子（`[Table]`/`*Controller`/`*Dao`/`this.<Name> -> <Name>Dao`/`Gui.Binding` 已清零；`PropSpec` 已迁为通用 `[ReflectClosedDispatch]` + `[ReflectMethodName]` 属性；剩余 `DesignScanDirs`/`MarkupChecker`/`ControlCatalogSynth`/`CatalogPullIn` 待随存量 GUI 切齐 `zan-gui-aot` 后退场）。
 
 ---
 

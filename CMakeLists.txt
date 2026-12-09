@@ -9616,6 +9616,14 @@ add_test(NAME conformance_reflect_create_instance_pruning COMMAND ${CMAKE_COMMAN
   -P ${CMAKE_SOURCE_DIR}/tests/run_reflect_create_instance_pruning.cmake)
 set_tests_properties(conformance_reflect_create_instance_pruning PROPERTIES TIMEOUT 180)
 
+add_test(NAME conformance_reflect_closed_dispatch_attr COMMAND ${CMAKE_COMMAND}
+  -DZANC=${_zanc2_tool_compiler}
+  -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/reflect_closed_dispatch_attr.zan
+  -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_reflect_closed_dispatch_attr${_exe_ext}
+  -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
+  -P ${CMAKE_SOURCE_DIR}/tests/run_reflect_closed_dispatch_attr.cmake)
+set_tests_properties(conformance_reflect_closed_dispatch_attr PROPERTIES TIMEOUT 180)
+
 add_test(NAME gui_aot_view_contract COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/gui_aot_view/AotDemoForm.zan
