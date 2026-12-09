@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Json;
+using System.Net.External;
 using System.Net.Http;
 using System.Net.Http.Client;
 using System.Text;
@@ -829,30 +830,29 @@ public class OfficeWebhookRunner : IWorkflowNodeRunner {
 
         // 无外网桩时采用轻量验证/发送，默认安全返回诊断，避免在同步 UI 线程阻塞。
         try {
-            bool tls = false;
-            string rest = url;
-            if (rest.StartsWith("https://")) { tls = true; rest = rest.Substring(8); }
-            else if (rest.StartsWith("http://")) { tls = false; rest = rest.Substring(7); }
-            else { return WorkflowNodeResult.Fail("仅支持 http:// 或 https://"); }
-            int slash = rest.IndexOf("/");
-            string hostPort = slash >= 0 ? rest.Substring(0, slash) : rest;
-            string reqPath = slash >= 0 ? rest.Substring(slash) : "/";
-            string host = hostPort;
-            int port = tls ? 443 : 80;
-            int colon = hostPort.IndexOf(":");
-            if (colon >= 0) {
-                host = hostPort.Substring(0, colon);
-                int parsed = 0;
-                if (int.TryParse(hostPort.Substring(colon + 1), out parsed) && parsed > 0 && parsed <= 65535) {
-                    port = parsed;
+            ExternalTarget? targetOpt = ExternalTarget.Parse(url);
+            if (targetOpt == null) { return WorkflowNodeResult.Fail("仅支持合法的 http:// 或 https:// 地址"); }
+            ExternalTarget target = (ExternalTarget)targetOpt;
+            ExternalCallPolicy policy = ExternalCallPolicy.Default().TotalTimeout(5000);
+            if (!ExternalTargetPolicy.IsClientAllowed(target.Host(), target.Port(), target.IsTls(),
+                policy.AllowsLoopback(), policy.AllowsHttp(), policy.LocalHttpOnly())) {
+                return WorkflowNodeResult.Fail("Webhook 目标地址被安全策略拒绝（禁止内网/环回/明文 HTTP）");
+            }
+            string reqPath = target.Path();
+            if (target.Query().Length > 0) { reqPath = reqPath + "?" + target.Query(); }
+            int code = 0;
+            using (HttpClient cli = target.IsTls()
+                ? HttpClient.CreateHttps(target.Host(), target.Port())
+                : new HttpClient(target.Host(), target.Port())) {
+                cli.SetCallPolicy(policy);
+                cli.SetHeader("Content-Type", "application/json");
+                HttpResponse? respOpt = await cli.SendAsync(method, reqPath, payload);
+                if (respOpt != null) {
+                    using (HttpResponse resp = (HttpResponse)respOpt) {
+                        code = resp.statusCode;
+                    }
                 }
             }
-            HttpClient cli = tls ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
-            cli.SetTimeout(5000);
-            cli.SetHeader("Content-Type", "application/json");
-            HttpResponse resp = await cli.SendAsync(method, reqPath, payload);
-            int code = resp != null ? resp.statusCode : 0;
-            cli.Close();
             string status = "HTTP " + Convert.ToString(code);
             if (code >= 200 && code < 300) {
                 return WorkflowNodeResult.Success(status)

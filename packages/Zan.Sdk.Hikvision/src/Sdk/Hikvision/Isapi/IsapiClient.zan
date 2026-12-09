@@ -5,14 +5,15 @@ using System.Text;
 using System.Net.Http;
 using System.Net.Http.Client;
 using System.Net.External;
+using Sdk.Core.Http;
 using Sdk.Hikvision;
 
 namespace Sdk.Hikvision.Isapi;
 
-// 海康设备原生 ISAPI 协议客户端（HTTP/HTTPS + 自动 Digest 认证，零原生库依赖）。
+// 海康设备原生 ISAPI 协议客户端（HTTP/HTTPS + 连接池复用 + 自动 Digest 认证，零原生库依赖）。
 // 覆盖：设备管理与通道、抓图与码流、PTZ 云台/预置点/巡航、录像检索与下载、
 // 报警触发与告警流、门禁/考勤/人员/卡片/人脸/远程开门、通用 XML/JSON 透传。
-public class IsapiClient {
+public class IsapiClient : IDisposable {
     string host;
     int port;
     string username;
@@ -22,6 +23,7 @@ public class IsapiClient {
     int timeoutMs;
     ExternalCallPolicy callPolicy;
     IsapiDigestAuth digest;
+    SdkHttpPool httpPool;
 
     public IsapiClient(string host, int port, string username, string password) {
         if (host == null || host.Length == 0 || !HikvisionUtil.IsSafeToken(host)) {
@@ -39,10 +41,16 @@ public class IsapiClient {
         this.timeoutMs = 15000;
         this.callPolicy = null;
         this.digest = null;
+        this.httpPool = new SdkHttpPool();
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
     }
 
     public IsapiClient UseTls(bool enable) {
         this.useTls = enable;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -57,11 +65,13 @@ public class IsapiClient {
             throw new HikvisionException("client.paramError", "timeoutMs 必须 > 0", "");
         }
         this.timeoutMs = ms;
+        this.httpPool.Invalidate();
         return this;
     }
 
     public IsapiClient WithCallPolicy(ExternalCallPolicy policy) {
         this.callPolicy = policy;
+        this.httpPool.Invalidate();
         return this;
     }
 
@@ -637,13 +647,15 @@ public class IsapiClient {
     private async IsapiResponse SendBinaryOnceAsync(string method, string path, byte[] bodyBytes,
             string contentType, string authHeader) {
         try {
-            using (HttpClient http = this.NewHttp()) {
+            using (SdkHttpLease lease = this.AcquireHttpLease()) {
+                HttpClient http = lease.Client;
                 if (contentType != null && contentType.Length > 0) {
                     http.SetHeader("Content-Type", contentType);
                 }
                 if (authHeader != null && authHeader.Length > 0) {
                     http.SetHeader("Authorization", authHeader);
                 }
+                IsapiResponse result;
                 using (HttpResponse resp = await http.SendBytesAsync(method, path, bodyBytes, bodyBytes.Length)) {
                     if (resp.statusCode == 401) {
                         string wwwAuth = resp.GetHeader("WWW-Authenticate");
@@ -661,8 +673,10 @@ public class IsapiClient {
                             textBody = ownedBody.ToStr(0, bodyLen);
                         }
                     }
-                    return new IsapiResponse(resp.statusCode, resp.contentType, textBody, ownedBody, bodyLen);
+                    result = new IsapiResponse(resp.statusCode, resp.contentType, textBody, ownedBody, bodyLen);
                 }
+                lease.MarkHealthy();
+                return result;
             }
         } catch (HikvisionException e) {
             throw e;
@@ -706,13 +720,15 @@ public class IsapiClient {
     private async IsapiResponse SendOnceAsync(string method, string path, string body,
             string contentType, string authHeader, bool binaryMode) {
         try {
-            using (HttpClient http = this.NewHttp()) {
+            using (SdkHttpLease lease = this.AcquireHttpLease()) {
+                HttpClient http = lease.Client;
                 if (contentType != null && contentType.Length > 0) {
                     http.SetHeader("Content-Type", contentType);
                 }
                 if (authHeader != null && authHeader.Length > 0) {
                     http.SetHeader("Authorization", authHeader);
                 }
+                IsapiResponse result;
                 using (HttpResponse resp = binaryMode
                     ? await http.SendBytesAsync(method, path, body)
                     : await http.SendAsync(method, path, body)) {
@@ -730,8 +746,10 @@ public class IsapiClient {
                         rawBytes = new byte[rawLen];
                         NativeMemory.Copy((nint)rawBytes, (nint)resp.bodyBytes, rawLen);
                     }
-                    return new IsapiResponse(resp.statusCode, resp.contentType, resp.body, rawBytes, rawLen);
+                    result = new IsapiResponse(resp.statusCode, resp.contentType, resp.body, rawBytes, rawLen);
                 }
+                lease.MarkHealthy();
+                return result;
             }
         } catch (HikvisionException e) {
             throw e;
@@ -741,10 +759,7 @@ public class IsapiClient {
         }
     }
 
-    private HttpClient NewHttp() {
-        HttpClient http = new HttpClient(this.host, this.port);
-        if (this.useTls) { http.UseTls(); }
-        http.SetTimeout(this.timeoutMs);
+    private SdkHttpLease AcquireHttpLease() {
         ExternalCallPolicy policy = this.callPolicy;
         if (policy == null) {
             policy = ExternalCallPolicy.Default().TotalTimeout(this.timeoutMs);
@@ -754,8 +769,7 @@ public class IsapiClient {
                 policy.AllowLoopback().AllowPrivate();
             }
         }
-        http.SetCallPolicy(policy);
-        return http;
+        return this.httpPool.Acquire(this.host, this.port, this.useTls, this.timeoutMs, policy);
     }
 
     private static string ChildText(XmlNode parent, string tag) {
