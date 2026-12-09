@@ -16,12 +16,14 @@ public partial class ZanDatabase : IDisposable {
     public List<VectorTableEntry> vectorTables;
     public List<RecordTableEntry> recordTables;
     public string lastError;
+    public bool readOnly;
 
     public ZanDatabase() {
         this.entries = new List<CollectionEntry>();
         this.vectorTables = new List<VectorTableEntry>();
         this.recordTables = new List<RecordTableEntry>();
         this.lastError = "";
+        this.readOnly = false;
     }
 
     // 以默认参数打开（不存在则创建）：分组提交档、
@@ -43,6 +45,19 @@ public partial class ZanDatabase : IDisposable {
         d.tlock = new RwLock();
         return d;
     }
+
+    // 只读打开已有数据库（不抢占 .lock 排他锁，允许与主写进程并发做查询、巡检与 Stats 诊断）
+    public static ZanDatabase OpenReadOnly(string path) {
+        ZanDatabase d = new ZanDatabase();
+        d.readOnly = true;
+        d.kv = ZanStore.OpenReadOnly(path);
+        if (!d.kv.IsOpen()) { d.lastError = d.kv.GetError(); }
+        d.rw = new AsyncRwLock();
+        d.tlock = new RwLock();
+        return d;
+    }
+
+    public bool IsReadOnly() { return this.readOnly; }
 
     // 打开是否成功（失败原因见 <see cref="GetError"/>）。
     public bool IsOpen() { return this.lastError == "" && this.kv != null && this.kv.IsOpen(); }
@@ -113,7 +128,9 @@ public partial class ZanDatabase : IDisposable {
             if (this.recordTables[i].name == name) { return this.recordTables[i].table; }
         }
         string basePath = this.kv != null ? this.kv.basePath : "";
-        RecordTable rt = RecordTable.Open(basePath, name, schema);
+        RecordTable rt = this.readOnly
+            ? RecordTable.OpenReadOnly(basePath, name)
+            : RecordTable.Open(basePath, name, schema);
         this.recordTables.Add(new RecordTableEntry(name, rt));
         return rt;
     }
@@ -194,6 +211,7 @@ public partial class ZanDatabase : IDisposable {
     // 但不提供跨 KV / 多张 RecordTable / VectorTable 的两阶段整库原子提交（详见 README）。
     // 需要跨表强一致性的业务应使用单表事务或应用层幂等补偿。
     public void Begin() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.kv == null) { return; }
         this.kv.Begin();
         for (int i = 0; i < this.recordTables.Count; i = i + 1) {
@@ -206,6 +224,7 @@ public partial class ZanDatabase : IDisposable {
     // 注意：先提交 KV，再逐表提交 RecordTable；若中途某张 RecordTable 提交失败，
     // 其余未提交的 RecordTable 会回滚并向上抛出异常（已提交的 KV 与前序表不回滚）。
     public bool Commit() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.kv == null) { return false; }
         bool ok = this.kv.Commit();
         if (!ok) {
@@ -243,6 +262,7 @@ public partial class ZanDatabase : IDisposable {
 
     // 将迄今写入的内容强制落盘到稳定存储。
     public void Checkpoint() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.tlock == null || this.kv == null) { return; }
         this.tlock.EnterWrite();
         try {
@@ -260,6 +280,7 @@ public partial class ZanDatabase : IDisposable {
     // （不归并）：归并/维护与「稳态查询」前置步骤——memtable
     // 空了聚合与计数才走块级内核，否则退化为归并扫描。见
     public void Flush() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.tlock == null || this.kv == null) { return; }
         this.tlock.EnterWrite();
         try {
@@ -276,6 +297,7 @@ public partial class ZanDatabase : IDisposable {
     // 把全部已固化段归并为一个段：掉落被新版压住的
     // 旧版本与已无意义的墓碑，回收存储空间。见
     public void MergeSegments() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.tlock == null || this.kv == null) { return; }
         this.tlock.EnterWrite();
         try {
@@ -295,6 +317,7 @@ public partial class ZanDatabase : IDisposable {
     // 写阻塞被归并集规模封顶，反复调用收敛为单段。返回实际归并
     // 的段数（0 = 段不足 2 或在事务中）。见
     public int MergeSomeSegments(int maxMerge) {
+        if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.tlock == null || this.kv == null) { return 0; }
         this.tlock.EnterWrite();
         try { return this.kv.MergeSomeSegments(maxMerge); }

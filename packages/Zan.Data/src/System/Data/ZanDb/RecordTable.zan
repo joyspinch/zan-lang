@@ -45,6 +45,7 @@ public partial class RecordTable {
     public long walValidSize;
     public long lastTxSeq;
     public bool inTx;
+    public bool readOnly;
     public List<RecordTxOp> txOps;
     public RwLock tlock;
     public nint ioMtx;
@@ -65,6 +66,7 @@ public partial class RecordTable {
     }
 
     private void RequireWritable() {
+        if (this.readOnly) { throw new InvalidOperationException("RecordTable " + this.name + " is opened read-only"); }
         if (this.lastError != "") { throw new IOException("RecordTable " + this.name + ": " + this.lastError); }
         this.RequireIo(this.file != null && this.file.IsOpen(), "table file is closed", this.file);
     }
@@ -99,6 +101,7 @@ public partial class RecordTable {
         this.walValidSize = 32L;
         this.lastTxSeq = 0L;
         this.inTx = false;
+        this.readOnly = false;
         this.txOps = new List<RecordTxOp>();
         this.tlock = new RwLock();
         this.ioMtx = Mutex.Create();
@@ -113,6 +116,8 @@ public partial class RecordTable {
     public bool IsOpen() {
         return this.file != null && this.file.IsOpen() && this.lastError == "";
     }
+
+    public bool IsReadOnly() { return this.readOnly; }
 
     public string GetError() { return this.lastError; }
     public int Count() { return this.activeRows; }
@@ -158,6 +163,142 @@ public partial class RecordTable {
     // 打开或创建表（schema 为 null 时从已有 .ztab 元数据自动反序列化）
     public static RecordTable Open(string basePath, string name, RecordSchema schema = null) {
         return RecordTable.OpenWithPersistenceIo(basePath, name, schema, null);
+    }
+
+    // 只读打开已有表（不创建、不写 .zwal、不修改文件，允许与写进程并发查看）
+    public static RecordTable OpenReadOnly(string basePath, string name) {
+        if (basePath == null || basePath.Length == 0) {
+            throw new ArgumentException("basePath cannot be null or empty");
+        }
+        if (!RecordTable.IsValidTableName(name)) {
+            throw new ArgumentException("invalid tableName '" + name + "'");
+        }
+        RecordTable rt = new RecordTable();
+        rt.readOnly = true;
+        rt.name = name;
+        rt.tableName = name;
+        rt.basePath = basePath;
+        rt.tabPath = basePath + "." + name + ".ztab";
+        rt.blobPath = basePath + "." + name + ".zblob";
+        rt.idxPath = basePath + "." + name + ".zidx";
+        rt.walPath = basePath + "." + name + ".zwal";
+        try {
+            if (!File.Exists(rt.tabPath)) {
+                rt.lastError = "ztab file not found: " + rt.tabPath;
+                return rt;
+            }
+            rt.file = PageFile.OpenReadOnly(rt.tabPath);
+            if (!rt.file.IsOpen()) {
+                rt.lastError = "cannot open read-only ztab: " + rt.file.GetError();
+                return rt;
+            }
+            if (!rt.LoadExistingHeaderAndSchemaLocked()) {
+                return rt;
+            }
+            if (File.Exists(rt.blobPath)) {
+                rt.blobFile = PageFile.OpenReadOnly(rt.blobPath);
+                if (rt.blobFile != null && rt.blobFile.IsOpen()) {
+                    rt.blobTotalBytes = (long)rt.blobFile.Size();
+                }
+            }
+            rt.LoadIndexesLocked();
+            return rt;
+        } finally {
+            if (rt.lastError != "") { rt.Close(); }
+        }
+    }
+
+    private bool LoadExistingHeaderAndSchemaLocked() {
+        long fsize = this.file.Size();
+        if (fsize < (long)HEADER_SIZE) {
+            this.lastError = "truncated ztab header: file size smaller than header";
+            this.file.Close();
+            return false;
+        }
+        ByteBuffer h = ByteBuffer.Alloc(HEADER_SIZE);
+        string magic = "";
+        int ver = 0;
+        int rowBytes = 0;
+        int colCount = 0;
+        long total = 0L;
+        long active = 0L;
+        long schemaOffset = 0L;
+        long schemaBytes = 0L;
+        long dOffset = 0L;
+        try {
+            if (this.file.ReadAt(0, h, HEADER_SIZE) != HEADER_SIZE) {
+                this.lastError = "truncated ztab header";
+                this.file.Close();
+                return false;
+            }
+            h.SeekRead(0);
+            magic = h.Str(0, 4);
+            h.SeekRead(4);
+            ver = (int)h.ReadU32();
+            rowBytes = (int)h.ReadU32();
+            colCount = (int)h.ReadU32();
+            total = h.ReadU64();
+            active = h.ReadU64();
+            schemaOffset = h.ReadU64();
+            schemaBytes = h.ReadU64();
+            dOffset = h.ReadU64();
+        } finally {
+            h.Free();
+        }
+        if (magic != MAGIC_TAB || ver != VERSION) {
+            this.lastError = "invalid ztab magic or version";
+            this.file.Close();
+            return false;
+        }
+        if (rowBytes < 4 || rowBytes > 1048576 || (rowBytes % 4) != 0 ||
+            colCount < 0 || colCount > 4096 ||
+            schemaOffset < (long)HEADER_SIZE || schemaBytes <= 0L || schemaBytes > 4194304L ||
+            dOffset < schemaOffset + schemaBytes ||
+            total < 0L || total > 2147483647L || active < 0L || active > total) {
+            this.lastError = "corrupted ztab header bounds";
+            this.file.Close();
+            return false;
+        }
+        if (fsize < dOffset + total * (long)rowBytes) {
+            this.lastError = "truncated ztab data: file size smaller than header records";
+            this.file.Close();
+            return false;
+        }
+        ByteBuffer sb = ByteBuffer.Alloc((int)schemaBytes);
+        try {
+            if (this.file.ReadAt(schemaOffset, sb, (int)schemaBytes) != (int)schemaBytes) {
+                this.lastError = "truncated ztab schema";
+                this.file.Close();
+                return false;
+            }
+            sb.SeekRead(0);
+            this.schema = RecordSchema.Deserialize(sb);
+        } finally {
+            sb.Free();
+        }
+        if (this.schema == null || this.schema.rowBytes != rowBytes || this.schema.columns.Count != colCount) {
+            this.lastError = "corrupted ztab schema";
+            this.file.Close();
+            return false;
+        }
+        this.totalRows = (int)total;
+        this.activeRows = (int)active;
+        this.dataOffset = dOffset;
+        if (this.totalRows > this.activeRows) {
+            ByteBuffer flagBuf = ByteBuffer.Alloc(1);
+            try {
+                for (int id = 1; id <= this.totalRows; id = id + 1) {
+                    long off = this.dataOffset + (long)(id - 1) * (long)this.schema.rowBytes;
+                    if (this.file.ReadAt(off, flagBuf, 1) == 1) {
+                        flagBuf.SeekRead(0);
+                        if (flagBuf.ReadU8() == 0) { this.tombstones[id] = true; }
+                    }
+                }
+            } finally {
+                flagBuf.Free();
+            }
+        }
+        return true;
     }
 
     internal static RecordTable OpenWithPersistenceIo(string basePath, string name, RecordSchema schema,

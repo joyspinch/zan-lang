@@ -47,6 +47,31 @@ public class LogFile {
         return lf;
     }
 
+    // 只读打开已有 WAL（不加锁、不创建、不截断修复）
+    public static LogFile OpenReadOnly(string filePath) {
+        LogFile lf = new LogFile();
+        if (filePath == null || filePath.Length == 0) {
+            lf.lastError = "log path is empty";
+            lf.Close(false);
+            return lf;
+        }
+        lf.path = filePath;
+        lf.file = PageFile.OpenReadOnly(filePath);
+        if (!lf.file.IsOpen()) {
+            lf.lastError = lf.file.GetError();
+            lf.Close(false);
+            return lf;
+        }
+        long size = lf.file.Size();
+        if (size < 0) {
+            lf.lastError = lf.file.GetError();
+            lf.Close(false);
+            return lf;
+        }
+        lf.logicalEnd = size;
+        return lf;
+    }
+
     public bool IsOpen() {
         return this.lastError == "" && this.file != null && this.file.IsOpen()
         && this.pending != null;
@@ -171,6 +196,46 @@ public class LogFile {
                     this.lastError = "log tail repair failed: " + this.file.GetError();
                     return -1;
                 }
+            }
+            this.logicalEnd = off;
+            return off;
+        } finally {
+            h.Free();
+            body.Free();
+        }
+    }
+
+    // 只读重放 WAL：逐帧校验 CRC 并回放，遇到撕裂尾直接停住，绝不截断或写盘。
+    public long ReplayReadOnly(LogFrameVisitor visit) {
+        if (!this.Ready() || visit == null) { return -1; }
+        long size = this.file.Size();
+        if (size < 0) { this.lastError = this.file.GetError(); return -1; }
+        long off = 0;
+        ByteBuffer h = ByteBuffer.Alloc(LogFile.HEADER_LEN);
+        ByteBuffer body = ByteBuffer.Alloc(256);
+        try {
+            while (size - off >= LogFile.HEADER_LEN) {
+                int got = this.file.ReadAt(off, h, LogFile.HEADER_LEN);
+                if (got != LogFile.HEADER_LEN) { this.lastError = this.file.GetError(); return -1; }
+                h.SeekRead(0);
+                long plen = h.ReadU32();
+                long crc = h.ReadU32();
+                if (plen == 0 || plen > LogFile.MAX_FRAME || plen > size - off - LogFile.HEADER_LEN) { break; }
+                got = this.file.ReadAt(off + LogFile.HEADER_LEN, body, (int)plen);
+                if (got != (int)plen) { this.lastError = this.file.GetError(); return -1; }
+                if (body.Crc32(got) != crc) {
+                    if (off + LogFile.HEADER_LEN + plen < size) {
+                        this.lastError = "log frame CRC corrupt before tail";
+                        return -1;
+                    }
+                    break;
+                }
+                body.SeekRead(0);
+                if (!visit(body)) {
+                    this.lastError = "invalid log frame payload";
+                    return -1;
+                }
+                off = off + LogFile.HEADER_LEN + plen;
             }
             this.logicalEnd = off;
             return off;

@@ -41,6 +41,7 @@ public partial class ZanStore {
     public long cacheEpoch;
     public long lockHandle;
     public bool closed;
+    public bool readOnly;
     public long logStartSeq;
     public long nextSegId;
     public long flushThreshold;
@@ -79,6 +80,7 @@ public partial class ZanStore {
         this.cacheEpoch = 0;
         this.lockHandle = 0;
         this.closed = false;
+        this.readOnly = false;
         this.logStartSeq = 0;
         this.nextSegId = 0;
         this.flushThreshold = ZanStore.DEFAULT_FLUSH_THRESHOLD;
@@ -177,6 +179,52 @@ public partial class ZanStore {
         return s;
     }
 
+    // 只读打开已有存储（不获取 .lock 与 WAL 排他锁，允许与持写进程并发只读查看，不修复不写盘）
+    public static ZanStore OpenReadOnly(string path) {
+        ZanStore s = new ZanStore();
+        s.readOnly = true;
+        if (path == null || path.Length == 0) { s.Fail("store path is empty"); return s; }
+        s.basePath = Path.Normalize(path);
+        if (s.basePath == "") { s.Fail("store path is empty"); return s; }
+        try {
+            s.man = Manifest.Load(s.basePath);
+            if (s.man.GetError() != "") { s.Fail(s.man.GetError()); return s; }
+            bool hasWal = File.Exists(s.basePath);
+            if (!s.man.Exists() && !hasWal) {
+                s.Fail("store does not exist: " + s.basePath);
+                return s;
+            }
+            if (s.man.Exists()) {
+                s.logStartSeq = s.man.LogStartSeq();
+                s.seq = s.logStartSeq;
+                s.nextSegId = s.man.NextSegId();
+                List<long> ids = s.man.SegIds();
+                for (int i = 0; i < ids.Count; i = i + 1) {
+                    SegmentFile sf = SegmentFile.Open(ZanStore.SegPath(s.basePath, ids[i]));
+                    s.segs.Add(new SegRef(sf, ids[i]));
+                    if (sf.GetError() != "") {
+                        s.Fail("segment " + Convert.ToString(ids[i]) + ": " + sf.GetError());
+                        return s;
+                    }
+                }
+            }
+            if (hasWal) {
+                s.log = LogFile.OpenReadOnly(s.basePath);
+                if (!s.log.IsOpen()) { s.Fail(s.log.GetError()); return s; }
+                if (s.log.ReplayReadOnly(s.ApplyFrame) < 0 || s.lastError != "") {
+                    s.Fail(s.lastError != "" ? s.lastError : s.log.GetError());
+                    return s;
+                }
+            }
+            s.cacheEpoch = s.seq;
+        } catch (Exception ex) {
+            s.Fail("read-only store open failed: " + ex.Message);
+        }
+        return s;
+    }
+
+    public bool IsReadOnly() { return this.readOnly; }
+
     public static bool SkipWalString(ByteBuffer b) {
         int at = b.ReadPos();
         int next = at;
@@ -245,7 +293,9 @@ public partial class ZanStore {
     }
 
     public bool IsOpen() {
-        return !this.closed && this.lastError == "" && this.log != null && this.log.IsOpen();
+        if (this.closed || this.lastError != "") { return false; }
+        if (this.readOnly) { return true; }
+        return this.log != null && this.log.IsOpen();
     }
 
     public string GetError() { return this.lastError; }
@@ -331,6 +381,7 @@ public partial class ZanStore {
     }
 
     public void Put(string key, string val) {
+        if (this.readOnly) { throw new InvalidOperationException("ZanStore is opened read-only"); }
         if (key == null) { throw new ArgumentNullException("key"); }
         if (val == null) { val = ""; }
         if (!this.WriteReady()) { throw new IOException(this.GetError()); }
@@ -342,6 +393,7 @@ public partial class ZanStore {
     }
 
     public bool Delete(string key) {
+        if (this.readOnly) { throw new InvalidOperationException("ZanStore is opened read-only"); }
         if (key == null || !this.WriteReady() || !this.Contains(key)) { return false; }
         bool automatic = this.txDepth == 0;
         if (automatic) { this.Begin(); }
@@ -351,11 +403,13 @@ public partial class ZanStore {
     }
 
     public void Begin() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanStore is opened read-only"); }
         if (!this.WriteReady()) { throw new IOException(this.GetError()); }
         this.txDepth = this.txDepth + 1;
     }
 
     public bool Commit() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanStore is opened read-only"); }
         if (!this.WriteReady()) { return false; }
         if (this.txDepth == 0) { return true; }
         this.txDepth = this.txDepth - 1;
@@ -495,6 +549,7 @@ public partial class ZanStore {
 
     // 固化 memtable 与未固化墓碑为新段，发布双槽清单后截断 WAL。
     public void FlushToSegment() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanStore is opened read-only"); }
         if (!this.WriteReady() || this.txDepth > 0) { return; }
         long logBytes = this.log.Size();
         if (logBytes < 0) { this.Fail(this.log.GetError()); return; }
@@ -564,6 +619,7 @@ public partial class ZanStore {
 
     // 批量直写段提交：先固化已有 memtable，再将覆盖层直接写段发布。
     public bool CommitBulk() {
+        if (this.readOnly) { throw new InvalidOperationException("ZanStore is opened read-only"); }
         if (!this.WriteReady()) { return false; }
         if (this.txDepth == 0) { return true; }
         this.txDepth = this.txDepth - 1;

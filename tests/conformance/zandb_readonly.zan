@@ -1,0 +1,104 @@
+using System;
+using System.Collections.Generic;
+using System.Data.ZanDb;
+using System.IO;
+using System.Json;
+
+// 只读打开模式（OpenReadOnly）回归用例：
+// 1. 主写句柄持 .lock 在线期间，第二个写句柄被拒，但 OpenReadOnly 可并发打开；
+// 2. 只读句柄可读取已固化段、未固化 WAL 尾帧、Collection 文档、RecordTable 行与 .zblob 及索引查询、Stats/List；
+// 3. 一切写/删/刷盘/Drop 操作均抛 InvalidOperationException，且不毒化只读句柄状态；
+// 4. 只读句柄关闭后主写句柄仍正常读写。
+class ZanDbReadOnlyTest {
+    static int checks = 0;
+
+    static void Ok(bool cond, string what) {
+        checks = checks + 1;
+        Console.WriteLine((cond ? "ok " : "FAIL ") + Convert.ToString(checks) + " - " + what);
+    }
+
+    static void Clean(string basePath) {
+        ZanStore.CleanTargetFiles(basePath, 32);
+        string[] exts = new string[] { ".items.ztab", ".items.zblob", ".items.zidx", ".items.zwal" };
+        for (int i = 0; i < exts.Length; i = i + 1) {
+            string p = basePath + exts[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static void Main() {
+        Directory.CreateDirectory("_scratch");
+        string dbPath = "_scratch/zandb_readonly_test.zdb";
+        Clean(dbPath);
+
+        // 1. 主写句柄写入段数据 + 未固化 WAL 数据 + Collection + RecordTable（含 .zblob 与索引）
+        ZanDatabase writer = ZanDatabase.Open(dbPath, ZanStore.DUR_SYNC);
+        Ok(writer.IsOpen() && !writer.IsReadOnly(), "writer open rw");
+
+        writer.Kv().Put("seg_k", "seg_v");
+        writer.Kv().FlushToSegment();
+        writer.Kv().Put("wal_k", "wal_v");
+
+        Collection col = writer.GetCollection("docs");
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutStr("title", "hello-ro");
+        int docId = col.Insert(doc);
+
+        RecordSchema s = new RecordSchema();
+        s.AddFixedStr("code", 16);
+        s.AddInt32("val");
+        s.AddVarStr("bio");
+        RecordTable wt = writer.GetRecordTable("items", s);
+        wt.EnsureIndex("code");
+        RecordRow rr = wt.NewRow();
+        rr.SetStr("code", "R1");
+        rr.SetInt32("val", 42);
+        rr.SetVarStr("bio", "blob-payload");
+        wt.Add(rr);
+        wt.Flush();
+
+        // 2. 写句柄仍持锁时：第二写句柄被拒，但只读句柄并发打开成功
+        ZanDatabase secondWriter = ZanDatabase.Open(dbPath, ZanStore.DUR_SYNC);
+        Ok(!secondWriter.IsOpen(), "second rw writer still rejected by .lock");
+        secondWriter.Close();
+
+        ZanDatabase ro = ZanDatabase.OpenReadOnly(dbPath);
+        Ok(ro.IsOpen() && ro.IsReadOnly(), "OpenReadOnly succeeds while writer holds .lock");
+
+        // 3. 并发只读检查：段键、WAL 键、集合文档、RecordTable 行/blob/索引、目录与统计
+        Ok(ro.Kv().Get("seg_k") == "seg_v" && ro.Kv().Get("wal_k") == "wal_v", "read-only reads both segment and WAL keys");
+        Ok(ro.GetCollection("docs").FindById(docId).Get("title").AsString("") == "hello-ro", "read-only reads Collection doc");
+
+        RecordTable rot = ro.GetRecordTable("items");
+        Ok(rot.IsOpen() && rot.IsReadOnly(), "read-only RecordTable opened");
+        RecordRow gotRow = rot.Get(1);
+        Ok(gotRow != null && gotRow.GetStr("code") == "R1" && gotRow.GetInt32("val") == 42 && gotRow.GetVarStr("bio") == "blob-payload",
+            "read-only reads RecordTable row and VarStr blob");
+        Ok(rot.FindIdsByIndex("code", "R1").Count == 1, "read-only uses loaded secondary index");
+        Ok(ro.ListRecordTables().Count == 1 && ro.Stats().Get("open").AsBool(false), "read-only supports ListRecordTables and Stats");
+
+        // 4. 所有写路径均被拒绝且不毒化只读句柄
+        bool kvPutBlocked = false;
+        try { ro.Kv().Put("bad", "x"); } catch (InvalidOperationException _e) { kvPutBlocked = true; }
+        bool dbBeginBlocked = false;
+        try { ro.Begin(); } catch (InvalidOperationException _e) { dbBeginBlocked = true; }
+        bool dbDropBlocked = false;
+        try { ro.DropRecordTable("items"); } catch (InvalidOperationException _e) { dbDropBlocked = true; }
+        bool rtAddBlocked = false;
+        try { rot.Add(rot.NewRow()); } catch (InvalidOperationException _e) { rtAddBlocked = true; }
+        bool rtFlushBlocked = false;
+        try { rot.Flush(); } catch (InvalidOperationException _e) { rtFlushBlocked = true; }
+        Ok(kvPutBlocked && dbBeginBlocked && dbDropBlocked && rtAddBlocked && rtFlushBlocked,
+            "all write/flush/drop operations rejected with InvalidOperationException");
+        Ok(ro.IsOpen() && ro.Kv().Get("seg_k") == "seg_v", "read-only handle remains healthy after rejected writes");
+        ro.Close();
+
+        // 5. 关闭只读句柄后，主写句柄继续正常写入
+        writer.Kv().Put("after_ro", "ok");
+        Ok(writer.Kv().Get("after_ro") == "ok", "writer continues normally after read-only close");
+        writer.Close();
+
+        Clean(dbPath);
+        Console.WriteLine("ALL_PASS");
+    }
+}
