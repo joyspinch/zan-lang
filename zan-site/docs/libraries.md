@@ -25,7 +25,7 @@
 | `Zan.Net` | `System.Net.Http.Client`、`System.Net.Mqtt` 等 | HTTP/1.1+2、TLS、WS、SSE、MQTT、SIP、CoAP、Modbus |
 | `Zan.Web` | `System.Web` | 原生 Web 内核、路由、控制器、GEO 与 `RequestProfiler` |
 | `Zan.Data` | `System.Data.*`、`System.Data.Search` | SQLite/MySQL/PG/MSSQL/Redis、ORM、ZanDb 与 BM25 检索 |
-| `Zan.Json` / `Zan.Xml` / `Zan.Formats` | `System.Json`、`Zan.Xml`、`Formats.Csv` | JSON Schema/Path/Patch、零 DOM 磁带 XML、CSV/YAML/TOML/Protobuf |
+| `Zan.Json` / `Zan.Xml` / `Zan.Formats` | `System.Json`、`Zan.Xml`、`Zan.Formats.Csv` | JSON Schema/Path/Patch、零 DOM 磁带 XML、CSV/YAML/TOML/Protobuf |
 | `Zan.Ai` | `Ai`、`Ai.Rag` | 模型客户端、流式工具调用、向量与 RAG 检索 |
 | `Zan.Game` + 玩法包 | `Game.*` | 固定步长帧循环、ARPG/卡牌/棋盘/撤离射击/塔防/工厂/放置 |
 

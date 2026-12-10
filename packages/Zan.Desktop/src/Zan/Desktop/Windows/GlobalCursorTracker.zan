@@ -1,0 +1,122 @@
+using System;
+
+namespace Zan.Desktop.Windows;
+
+// 桌宠全局光标追踪与“摸头手势（Headpat）”识别器：
+// Windows 下通过只读 Win32 user32!GetCursorPos 跨多屏采集真实鼠标位置（即使桌宠窗口处于 WS_EX_TRANSPARENT 鼠标穿透状态也能实时眼神跟随与检测抚摸！），
+// 并提供水平往返抚摸（左右反转计次）手势触发与屏幕四角热区识别。
+public class GlobalCursorTracker {
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "GetCursorPos")]
+    private static extern int WinGetCursorPos(nint lpPoint);
+    #endif
+
+    public int MinStrokePx;
+    public int RequiredReversals;
+    public long GestureWindowMs;
+    public long TriggerCooldownMs;
+
+    private bool hasPrev;
+    private int prevX;
+    private int lastDir; // -1=left, 0=none, 1=right
+    private int reversalCount;
+    private long windowStartMs;
+    private long cooldownUntilMs;
+
+    public GlobalCursorTracker() {
+        this.MinStrokePx = 10;
+        this.RequiredReversals = 3;
+        this.GestureWindowMs = 1000;
+        this.TriggerCooldownMs = 1500;
+        this.hasPrev = false;
+        this.prevX = 0;
+        this.lastDir = 0;
+        this.reversalCount = 0;
+        this.windowStartMs = 0;
+        this.cooldownUntilMs = 0;
+    }
+
+    // 采集当前 OS 全局桌面光标位置（Windows 走 user32!GetCursorPos）。
+    public static CursorPoint QueryCursorPos() {
+        #if WINDOWS
+        nint buf = NativeMemory.Alloc(8);
+        if (buf == 0) { return new CursorPoint(0, 0); }
+        try {
+            int ok = WinGetCursorPos(buf);
+            if (ok != 0) {
+                Span<int> pt = new Span<int>(buf, 2);
+                return new CursorPoint(pt[0], pt[1]);
+            }
+        } finally {
+            NativeMemory.Free(buf);
+        }
+        #endif
+        return new CursorPoint(0, 0);
+    }
+
+    public void ResetGesture() {
+        this.hasPrev = false;
+        this.lastDir = 0;
+        this.reversalCount = 0;
+        this.windowStartMs = 0;
+    }
+
+    // 喂入一次光标采样并检测宠物头顶区域内的往返“摸头/揉搓”手势；触发瞬间返回 true 并进入冷却。
+    public bool FeedHeadpatSample(int cursorX, int cursorY, long nowMs,
+                                  int zoneLeft, int zoneTop, int zoneRight, int zoneBottom) {
+        if (nowMs < this.cooldownUntilMs) { return false; }
+        bool inside = cursorX >= zoneLeft && cursorX <= zoneRight
+            && cursorY >= zoneTop && cursorY <= zoneBottom;
+        if (!inside) {
+            this.ResetGesture();
+            return false;
+        }
+        if (!this.hasPrev) {
+            this.hasPrev = true;
+            this.prevX = cursorX;
+            this.lastDir = 0;
+            this.reversalCount = 0;
+            this.windowStartMs = nowMs;
+            return false;
+        }
+        if (nowMs - this.windowStartMs > this.GestureWindowMs) {
+            this.reversalCount = 0;
+            this.lastDir = 0;
+            this.windowStartMs = nowMs;
+        }
+
+        int dx = cursorX - this.prevX;
+        int absDx = dx < 0 ? -dx : dx;
+        if (absDx < this.MinStrokePx) { return false; }
+
+        int dir = dx > 0 ? 1 : -1;
+        this.prevX = cursorX;
+        if (this.lastDir != 0 && dir != this.lastDir) {
+            this.reversalCount = this.reversalCount + 1;
+        }
+        this.lastDir = dir;
+
+        if (this.reversalCount >= this.RequiredReversals) {
+            this.ResetGesture();
+            this.cooldownUntilMs = nowMs + this.TriggerCooldownMs;
+            return true;
+        }
+        return false;
+    }
+
+    // 检测光标是否落入显示器四角热区（用于角落呼出/一键隐藏等快捷交互）。
+    public static int DetectHotCorner(int cursorX, int cursorY,
+                                      int screenLeft, int screenTop, int screenRight, int screenBottom,
+                                      int cornerSizePx) {
+        int cs = cornerSizePx > 0 ? cornerSizePx : 16;
+        bool nearL = cursorX >= screenLeft && cursorX < screenLeft + cs;
+        bool nearR = cursorX <= screenRight && cursorX > screenRight - cs;
+        bool nearT = cursorY >= screenTop && cursorY < screenTop + cs;
+        bool nearB = cursorY <= screenBottom && cursorY > screenBottom - cs;
+        if (nearL && nearT) { return HotCornerKind.TopLeft; }
+        if (nearR && nearT) { return HotCornerKind.TopRight; }
+        if (nearL && nearB) { return HotCornerKind.BottomLeft; }
+        if (nearR && nearB) { return HotCornerKind.BottomRight; }
+        return HotCornerKind.None;
+    }
+}

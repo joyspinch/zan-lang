@@ -1,0 +1,250 @@
+using System;
+
+namespace Zan.Desktop.Media.AudioEngine;
+
+// Vorbis I Residue types 0, 1, and 2 configuration & decoder.
+internal class VorbisResidue {
+    public int ResidueType;
+    public int Begin;
+    public int End;
+    public int PartitionSize;
+    public int Classifications;
+    public int Classbook;
+    public int[] Cascade;
+    public int[] Books; // [Classifications * 8], -1 = unused
+
+    public static VorbisResidue Parse(VorbisBitReader reader, int codebookCount) {
+        VorbisResidue r = new VorbisResidue();
+        r.ResidueType = (int)reader.ReadBitsStrict(16);
+        if (r.ResidueType < 0 || r.ResidueType > 2) {
+            throw new FormatException("Unsupported Vorbis residue type.");
+        }
+        r.Begin = (int)reader.ReadBitsStrict(24);
+        r.End = (int)reader.ReadBitsStrict(24);
+        r.PartitionSize = (int)reader.ReadBitsStrict(24) + 1;
+        r.Classifications = (int)reader.ReadBitsStrict(6) + 1;
+        r.Classbook = (int)reader.ReadBitsStrict(8);
+        if (r.Classbook >= codebookCount) {
+            throw new FormatException("Vorbis residue classbook index out of range.");
+        }
+
+        r.Cascade = new int[r.Classifications];
+        for (int i = 0; i < r.Classifications; i++) {
+            int lowBits = (int)reader.ReadBitsStrict(3);
+            int bitFlag = (int)reader.ReadBitsStrict(1);
+            int highBits = bitFlag != 0 ? (int)reader.ReadBitsStrict(5) : 0;
+            r.Cascade[i] = (highBits << 3) | lowBits;
+        }
+
+        r.Books = new int[r.Classifications * 8];
+        for (int i = 0; i < r.Classifications; i++) {
+            int mask = r.Cascade[i];
+            for (int j = 0; j < 8; j++) {
+                if ((mask & (1 << j)) != 0) {
+                    int b = (int)reader.ReadBitsStrict(8);
+                    if (b >= codebookCount) {
+                        throw new FormatException("Vorbis residue stage book index out of range.");
+                    }
+                    r.Books[i * 8 + j] = b;
+                } else {
+                    r.Books[i * 8 + j] = -1;
+                }
+            }
+        }
+        return r;
+    }
+
+    public void Decode(
+        VorbisBitReader reader,
+        VorbisCodebook[] codebooks,
+        float[][] channelBuffers,
+        int[] chIndices,
+        bool[] doNotDecode,
+        int chCount,
+        int n2,
+        float[] flatScratch,
+        int[] classScratch) {
+        if (chCount <= 0) {
+            return;
+        }
+        bool anyActive = false;
+        for (int c = 0; c < chCount; c++) {
+            if (!doNotDecode[c]) {
+                anyActive = true;
+                break;
+            }
+        }
+        if (!anyActive) {
+            return;
+        }
+
+        if (this.ResidueType == 2) {
+            int flatLen = n2 * chCount;
+            NativeMemory.Fill((nint)flatScratch, 0, flatLen * 4);
+            this.DecodeType01Single(reader, codebooks, flatScratch, flatLen, classScratch, false);
+            for (int i = 0; i < n2; i++) {
+                int baseIdx = i * chCount;
+                for (int c = 0; c < chCount; c++) {
+                    if (!doNotDecode[c]) {
+                        channelBuffers[chIndices[c]][i] = flatScratch[baseIdx + c];
+                    }
+                }
+            }
+            return;
+        }
+
+        int actualSize = n2;
+        int limitBegin = this.Begin < actualSize ? this.Begin : actualSize;
+        int limitEnd = this.End < actualSize ? this.End : actualSize;
+        int nToRead = limitEnd - limitBegin;
+        if (nToRead <= 0) {
+            return;
+        }
+        int partSize = this.PartitionSize;
+        int partVals = nToRead / partSize;
+        if (partVals <= 0) {
+            return;
+        }
+
+        VorbisCodebook classbook = codebooks[this.Classbook];
+        int classwords = classbook.Dimensions;
+        if (classwords <= 0) {
+            return;
+        }
+        int classCount = this.Classifications;
+        bool isType0 = this.ResidueType == 0;
+
+        for (int pass = 0; pass < 8; pass++) {
+            int pCount = 0;
+            while (pCount < partVals) {
+                if (pass == 0) {
+                    for (int j = 0; j < chCount; j++) {
+                        if (doNotDecode[j]) {
+                            continue;
+                        }
+                        int temp = classbook.DecodeSymbol(reader);
+                        if (temp < 0 || reader.Eop) {
+                            return;
+                        }
+                        int rowBase = j * partVals;
+                        for (int i = classwords - 1; i >= 0; i--) {
+                            if (pCount + i < partVals) {
+                                classScratch[rowBase + pCount + i] = temp % classCount;
+                            }
+                            temp = temp / classCount;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < classwords && pCount < partVals; i++) {
+                    for (int j = 0; j < chCount; j++) {
+                        if (doNotDecode[j]) {
+                            continue;
+                        }
+                        int vqClass = classScratch[j * partVals + pCount];
+                        int bookIdx = this.Books[vqClass * 8 + pass];
+                        if (bookIdx < 0) {
+                            continue;
+                        }
+                        VorbisCodebook vqBook = codebooks[bookIdx];
+                        int offset = limitBegin + pCount * partSize;
+                        float[] dst = channelBuffers[chIndices[j]];
+                        if (!this.DecodePartition(reader, vqBook, dst, offset, partSize, actualSize, isType0)) {
+                            return;
+                        }
+                    }
+                    pCount = pCount + 1;
+                }
+            }
+        }
+    }
+
+    void DecodeType01Single(
+        VorbisBitReader reader,
+        VorbisCodebook[] codebooks,
+        float[] dst,
+        int actualSize,
+        int[] classScratch,
+        bool isType0) {
+        int limitBegin = this.Begin < actualSize ? this.Begin : actualSize;
+        int limitEnd = this.End < actualSize ? this.End : actualSize;
+        int nToRead = limitEnd - limitBegin;
+        if (nToRead <= 0) {
+            return;
+        }
+        int partSize = this.PartitionSize;
+        int partVals = nToRead / partSize;
+        if (partVals <= 0) {
+            return;
+        }
+
+        VorbisCodebook classbook = codebooks[this.Classbook];
+        int classwords = classbook.Dimensions;
+        if (classwords <= 0) {
+            return;
+        }
+        int classCount = this.Classifications;
+
+        for (int pass = 0; pass < 8; pass++) {
+            int pCount = 0;
+            while (pCount < partVals) {
+                if (pass == 0) {
+                    int temp = classbook.DecodeSymbol(reader);
+                    if (temp < 0 || reader.Eop) {
+                        return;
+                    }
+                    for (int i = classwords - 1; i >= 0; i--) {
+                        if (pCount + i < partVals) {
+                            classScratch[pCount + i] = temp % classCount;
+                        }
+                        temp = temp / classCount;
+                    }
+                }
+
+                for (int i = 0; i < classwords && pCount < partVals; i++) {
+                    int vqClass = classScratch[pCount];
+                    int bookIdx = this.Books[vqClass * 8 + pass];
+                    if (bookIdx >= 0) {
+                        VorbisCodebook vqBook = codebooks[bookIdx];
+                        int offset = limitBegin + pCount * partSize;
+                        if (!this.DecodePartition(reader, vqBook, dst, offset, partSize, actualSize, isType0)) {
+                            return;
+                        }
+                    }
+                    pCount = pCount + 1;
+                }
+            }
+        }
+    }
+
+    bool DecodePartition(
+        VorbisBitReader reader,
+        VorbisCodebook vqBook,
+        float[] dst,
+        int offset,
+        int partSize,
+        int limit,
+        bool isType0) {
+        int dim = vqBook.Dimensions;
+        if (dim <= 0) {
+            return false;
+        }
+        if (isType0) {
+            int step = partSize / dim;
+            for (int k = 0; k < step; k++) {
+                if (!vqBook.DecodeVqAddStrided(reader, dst, offset + k, step, limit)) {
+                    return false;
+                }
+            }
+        } else {
+            int k = 0;
+            while (k < partSize) {
+                if (!vqBook.DecodeVqAddSeq(reader, dst, offset + k, limit)) {
+                    return false;
+                }
+                k = k + dim;
+            }
+        }
+        return true;
+    }
+}

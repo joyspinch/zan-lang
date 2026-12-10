@@ -1,0 +1,265 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace Zan.Desktop.Windows.Clipboard.Native;
+
+// macOS 通用粘贴板（NSPasteboard generalPasteboard）的纯 Zan 原生入口：经 ObjC 运行时直接调用，
+// 零外部进程、不依赖窗口或 run loop（控制台程序可用）。System.Windows.Clipboard 与 Gui 的 MacClipboard
+// 共用本类；放在 Zan.Desktop 的独立小命名空间里，非 GUI 包不碰 Gui.*，Gui 也只按精确 using 引入这一块。
+public static class MacPasteboard {
+    private static bool loaded = false;
+    private static nint fnObjcGetClass = (nint)0;
+    private static nint fnSelRegisterName = (nint)0;
+    private static nint fnObjcMsgSend = (nint)0;
+    private static nint fnPoolPush = (nint)0;
+    private static nint fnPoolPop = (nint)0;
+    private static nint typeString = (nint)0;
+    private static nint typeFileUrl = (nint)0;
+    private static nint keyFileUrlsOnly = (nint)0;
+    private static object pbLock = new object();
+
+    // UTI 常量（NSPasteboardTypeString / NSPasteboardTypeFileURL 的值）。
+    public const string UtiText = "public.utf8-plain-text";
+    public const string UtiFileUrl = "public.file-url";
+
+    private static nint GlobalNsString(nint lib, string symbol, string fallback) {
+        nint v = lib != (nint)0 ? Interop.Symbol(lib, symbol) : (nint)0;
+        nint s = v != (nint)0 ? Marshal.ReadIntPtr(v, 0) : (nint)0;
+        if (s == (nint)0 && fallback != null) {
+            s = MacPasteboard.NsString(fallback);
+            if (s != (nint)0) { s = MacPasteboard.Send(s, "retain"); }
+        }
+        return s;
+    }
+
+    // 运行时与 AppKit 是否可用（决定调用方是否需要兜底）。
+    public static bool Available() {
+        lock (MacPasteboard.pbLock) {
+            return MacPasteboard.EnsureLoaded();
+        }
+    }
+
+    private static bool EnsureLoaded() {
+        if (MacPasteboard.loaded) { return MacPasteboard.fnObjcMsgSend != (nint)0 && MacPasteboard.typeString != (nint)0; }
+        MacPasteboard.loaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint appKit = Interop.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
+        if (objc == (nint)0 || appKit == (nint)0) { return false; }
+        MacPasteboard.fnObjcGetClass = Interop.Symbol(objc, "objc_getClass");
+        MacPasteboard.fnSelRegisterName = Interop.Symbol(objc, "sel_registerName");
+        MacPasteboard.fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        MacPasteboard.fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        nint send = Interop.Symbol(objc, "objc_msgSend");
+        if (MacPasteboard.fnObjcGetClass == (nint)0 || MacPasteboard.fnSelRegisterName == (nint)0 || send == (nint)0) { return false; }
+        MacPasteboard.fnObjcMsgSend = send;
+        MacPasteboard.typeString = MacPasteboard.GlobalNsString(appKit, "NSPasteboardTypeString", MacPasteboard.UtiText);
+        MacPasteboard.typeFileUrl = MacPasteboard.GlobalNsString(appKit, "NSPasteboardTypeFileURL", MacPasteboard.UtiFileUrl);
+        MacPasteboard.keyFileUrlsOnly = MacPasteboard.GlobalNsString(appKit, "NSPasteboardURLReadingFileURLsOnlyKey", null);
+        return MacPasteboard.typeString != (nint)0;
+    }
+
+    private static nint Cls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnObjcGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint Sel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnSelRegisterName, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint Send(nint obj, string sel) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnObjcMsgSend, obj, MacPasteboard.Sel(sel));
+    }
+
+    private static nint Send1(nint obj, string sel, nint a) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnObjcMsgSend, obj, MacPasteboard.Sel(sel), a);
+    }
+
+    private static nint Send2(nint obj, string sel, nint a, nint b) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnObjcMsgSend, obj, MacPasteboard.Sel(sel), a, b);
+    }
+
+    private static bool SendBool(nint obj, string sel) {
+        if (obj == (nint)0) { return false; }
+        return (NativeMemory.InvokeWithCC<int>("c", MacPasteboard.fnObjcMsgSend, obj, MacPasteboard.Sel(sel)) & 255) != 0;
+    }
+
+    private static long SendLong(nint obj, string sel) {
+        if (obj == (nint)0) { return 0L; }
+        return NativeMemory.InvokeWithCC<long>("c", MacPasteboard.fnObjcMsgSend, obj, MacPasteboard.Sel(sel));
+    }
+
+    private static nint NsString(string text) {
+        nint cls = MacPasteboard.Cls("NSString");
+        if (cls == (nint)0) { return (nint)0; }
+        nint utf8 = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        if (utf8 == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnObjcMsgSend, cls, MacPasteboard.Sel("stringWithUTF8String:"), utf8);
+        } finally {
+            Marshal.FreeHGlobal(utf8);
+        }
+    }
+
+    private static string ReadNsString(nint ns) {
+        if (ns == (nint)0) { return ""; }
+        nint c = MacPasteboard.Send(ns, "UTF8String");
+        if (c == (nint)0) { return ""; }
+        string s = Marshal.PtrToStringUtf8(c);
+        return s != null ? s : "";
+    }
+
+    private static nint Pool() {
+        return MacPasteboard.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnPoolPush) : (nint)0;
+    }
+
+    private static void Drain(nint pool) {
+        if (pool != (nint)0 && MacPasteboard.fnPoolPop != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacPasteboard.fnPoolPop, pool);
+        }
+    }
+
+    private static nint General() {
+        return MacPasteboard.Send(MacPasteboard.Cls("NSPasteboard"), "generalPasteboard");
+    }
+
+    public static string GetText() {
+        lock (MacPasteboard.pbLock) {
+            if (!MacPasteboard.EnsureLoaded()) { return ""; }
+            nint pool = MacPasteboard.Pool();
+            try {
+                return MacPasteboard.ReadNsString(MacPasteboard.Send1(MacPasteboard.General(), "stringForType:", MacPasteboard.typeString));
+            } finally {
+                MacPasteboard.Drain(pool);
+            }
+        }
+    }
+
+    public static bool SetText(string text) {
+        lock (MacPasteboard.pbLock) {
+            if (!MacPasteboard.EnsureLoaded()) { return false; }
+            nint pool = MacPasteboard.Pool();
+            try {
+                nint pb = MacPasteboard.General();
+                nint ns = MacPasteboard.NsString(text != null ? text : "");
+                if (pb == (nint)0 || ns == (nint)0) { return false; }
+                MacPasteboard.SendLong(pb, "clearContents");
+                int ok = NativeMemory.InvokeWithCC<int>("c", MacPasteboard.fnObjcMsgSend, pb, MacPasteboard.Sel("setString:forType:"), ns, MacPasteboard.typeString);
+                return (ok & 255) != 0;
+            } finally {
+                MacPasteboard.Drain(pool);
+            }
+        }
+    }
+
+    public static bool Clear() {
+        lock (MacPasteboard.pbLock) {
+            if (!MacPasteboard.EnsureLoaded()) { return false; }
+            nint pool = MacPasteboard.Pool();
+            try {
+                nint pb = MacPasteboard.General();
+                if (pb == (nint)0) { return false; }
+                MacPasteboard.SendLong(pb, "clearContents");
+                return true;
+            } finally {
+                MacPasteboard.Drain(pool);
+            }
+        }
+    }
+
+    // 粘贴板上现有类型（UTI 字符串，如 public.utf8-plain-text、public.file-url）。
+    public static List<string> Types() {
+        List<string> list = new List<string>();
+        lock (MacPasteboard.pbLock) {
+            if (!MacPasteboard.EnsureLoaded()) { return list; }
+            nint pool = MacPasteboard.Pool();
+            try {
+                nint types = MacPasteboard.Send(MacPasteboard.General(), "types");
+                long n = MacPasteboard.SendLong(types, "count");
+                for (long i = 0L; i < n; i = i + 1L) {
+                    nint t = NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnObjcMsgSend, types, MacPasteboard.Sel("objectAtIndex:"), i);
+                    string s = MacPasteboard.ReadNsString(t);
+                    if (s.Length > 0) { list.Add(s); }
+                }
+            } finally {
+                MacPasteboard.Drain(pool);
+            }
+        }
+        return list;
+    }
+
+    // 读文件 URL 列表（readObjectsForClasses:@[NSURL] options:@{FileURLsOnly: YES}），返回本地路径。
+    public static List<string> GetFiles() {
+        List<string> list = new List<string>();
+        lock (MacPasteboard.pbLock) {
+            if (!MacPasteboard.EnsureLoaded()) { return list; }
+            nint pool = MacPasteboard.Pool();
+            try {
+                nint urlCls = MacPasteboard.Cls("NSURL");
+                nint classes = MacPasteboard.Send1(MacPasteboard.Cls("NSArray"), "arrayWithObject:", urlCls);
+                nint options = (nint)0;
+                if (MacPasteboard.keyFileUrlsOnly != (nint)0) {
+                    nint yes = NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnObjcMsgSend, MacPasteboard.Cls("NSNumber"),
+                        MacPasteboard.Sel("numberWithBool:"), 1);
+                    options = MacPasteboard.Send2(MacPasteboard.Cls("NSDictionary"), "dictionaryWithObject:forKey:", yes, MacPasteboard.keyFileUrlsOnly);
+                }
+                nint urls = MacPasteboard.Send2(MacPasteboard.General(), "readObjectsForClasses:options:", classes, options);
+                long n = MacPasteboard.SendLong(urls, "count");
+                for (long i = 0L; i < n; i = i + 1L) {
+                    nint url = NativeMemory.InvokeWithCC<nint>("c", MacPasteboard.fnObjcMsgSend, urls, MacPasteboard.Sel("objectAtIndex:"), i);
+                    if (!MacPasteboard.SendBool(url, "isFileURL")) { continue; }
+                    string path = MacPasteboard.ReadNsString(MacPasteboard.Send(url, "path"));
+                    if (path.Length > 0) { list.Add(path); }
+                }
+            } finally {
+                MacPasteboard.Drain(pool);
+            }
+        }
+        return list;
+    }
+
+    // 写文件列表（NSURL fileURLWithPath: + writeObjects:）；空列表只清空。
+    public static bool SetFiles(List<string> paths) {
+        if (paths == null) { return false; }
+        lock (MacPasteboard.pbLock) {
+            if (!MacPasteboard.EnsureLoaded()) { return false; }
+            nint pool = MacPasteboard.Pool();
+            try {
+                nint pb = MacPasteboard.General();
+                nint urls = MacPasteboard.Send(MacPasteboard.Cls("NSMutableArray"), "array");
+                nint urlCls = MacPasteboard.Cls("NSURL");
+                if (pb == (nint)0 || urls == (nint)0 || urlCls == (nint)0) { return false; }
+                for (int i = 0; i < paths.Count; i = i + 1) {
+                    string p = paths[i];
+                    if (p == null || p.Length == 0) { return false; }
+                    nint url = MacPasteboard.Send1(urlCls, "fileURLWithPath:", MacPasteboard.NsString(p));
+                    if (url == (nint)0) { return false; }
+                    MacPasteboard.Send1(urls, "addObject:", url);
+                }
+                MacPasteboard.SendLong(pb, "clearContents");
+                if (paths.Count == 0) { return true; }
+                int ok = NativeMemory.InvokeWithCC<int>("c", MacPasteboard.fnObjcMsgSend, pb, MacPasteboard.Sel("writeObjects:"), urls);
+                return (ok & 255) != 0;
+            } finally {
+                MacPasteboard.Drain(pool);
+            }
+        }
+    }
+}
+#endif

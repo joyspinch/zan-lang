@@ -1,0 +1,220 @@
+#if OHOS
+using System;
+
+namespace Zan.Desktop.Media.AudioEngine;
+
+// OpenHarmony OHAudio 后端（libohaudio.so 动态绑定）：OH_AudioStreamBuilder 生成渲染器，
+// s16le 写数据回调在系统音频线程上只碰原子量与预分配缓冲。优先低延迟（FAST）模式，
+// 生成失败回退 NORMAL。回调注册优先 API 12 的 SetRendererWriteDataCallback（普通参数），
+// 老系统回退 API 10 的 SetRendererCallback（结构体按值传参，仅 arm64 按 AAPCS64 间接传址）。
+public partial class AudioDevice {
+    const int OhStreamTypeRenderer = 1;          // AUDIOSTREAM_TYPE_RENDERER
+    const int OhSampleS16Le = 1;                 // AUDIOSTREAM_SAMPLE_S16LE
+    const int OhLatencyNormal = 0;               // AUDIOSTREAM_LATENCY_MODE_NORMAL
+    const int OhLatencyFast = 1;                 // AUDIOSTREAM_LATENCY_MODE_FAST
+    const int OhUsageMusic = 1;                  // AUDIOSTREAM_USAGE_MUSIC
+    const int OhCallbacksSize = 32;              // OH_AudioRenderer_Callbacks: 4 function pointers
+
+    nint ohAudioLib;
+    nint fnOhBuilderCreate;
+    nint fnOhBuilderDestroy;
+    nint fnOhBuilderSetSamplingRate;
+    nint fnOhBuilderSetChannelCount;
+    nint fnOhBuilderSetSampleFormat;
+    nint fnOhBuilderSetLatencyMode;
+    nint fnOhBuilderSetRendererInfo;
+    nint fnOhBuilderSetWriteDataCallback;
+    nint fnOhBuilderSetRendererCallback;
+    nint fnOhBuilderGenerateRenderer;
+    nint fnOhRendererStart;
+    nint fnOhRendererStop;
+    nint fnOhRendererRelease;
+    nint ohRenderer;
+
+    // Serves both OH_AudioRenderer_Callbacks.OnWriteData (API 10, int32 result ignored) and
+    // OH_AudioRenderer_OnWriteDataCallback (API 12, 0 = AUDIO_DATA_CALLBACK_RESULT_VALID).
+    [UnmanagedCallersOnly]
+    static int OhosWriteDataCallback(nint renderer, nint userData, nint buffer, int length) {
+        if (buffer == (nint)0 || length <= 0) {
+            return 0;
+        }
+        AudioDevice dev = AudioDevice.CallbackDevice(userData);
+        if (dev == null) {
+            NativeMemory.Fill(buffer, 0, length);
+            return 0;
+        }
+        int frameBytes = dev.config.Channels * 2;
+        int frames = length / frameBytes;
+        dev.RenderToNative(buffer, frames, true);
+        int tail = length - frames * frameBytes;
+        if (tail > 0) {
+            NativeMemory.Fill(buffer + (nint)(frames * frameBytes), 0, tail);
+        }
+        return 0;
+    }
+
+    nint OhosSym(string name) {
+        return Interop.Symbol(this.ohAudioLib, name);
+    }
+
+    bool OpenOhos() {
+        nint lib = Interop.Load("libohaudio.so");
+        if (lib == (nint)0) {
+            this.lastError = "OHAudio: libohaudio.so not found.";
+            return false;
+        }
+        this.ohAudioLib = lib;
+        this.fnOhBuilderCreate = this.OhosSym("OH_AudioStreamBuilder_Create");
+        this.fnOhBuilderDestroy = this.OhosSym("OH_AudioStreamBuilder_Destroy");
+        this.fnOhBuilderSetSamplingRate = this.OhosSym("OH_AudioStreamBuilder_SetSamplingRate");
+        this.fnOhBuilderSetChannelCount = this.OhosSym("OH_AudioStreamBuilder_SetChannelCount");
+        this.fnOhBuilderSetSampleFormat = this.OhosSym("OH_AudioStreamBuilder_SetSampleFormat");
+        this.fnOhBuilderSetLatencyMode = this.OhosSym("OH_AudioStreamBuilder_SetLatencyMode");
+        this.fnOhBuilderSetRendererInfo = this.OhosSym("OH_AudioStreamBuilder_SetRendererInfo");
+        this.fnOhBuilderSetWriteDataCallback = this.OhosSym("OH_AudioStreamBuilder_SetRendererWriteDataCallback");
+        this.fnOhBuilderSetRendererCallback = this.OhosSym("OH_AudioStreamBuilder_SetRendererCallback");
+        this.fnOhBuilderGenerateRenderer = this.OhosSym("OH_AudioStreamBuilder_GenerateRenderer");
+        this.fnOhRendererStart = this.OhosSym("OH_AudioRenderer_Start");
+        this.fnOhRendererStop = this.OhosSym("OH_AudioRenderer_Stop");
+        this.fnOhRendererRelease = this.OhosSym("OH_AudioRenderer_Release");
+
+        bool canRegister = this.fnOhBuilderSetWriteDataCallback != (nint)0;
+#if ARM64
+        canRegister = canRegister || this.fnOhBuilderSetRendererCallback != (nint)0;
+#endif
+        if (this.fnOhBuilderCreate == (nint)0 || this.fnOhBuilderDestroy == (nint)0
+            || this.fnOhBuilderSetSamplingRate == (nint)0 || this.fnOhBuilderSetChannelCount == (nint)0
+            || this.fnOhBuilderSetSampleFormat == (nint)0 || this.fnOhBuilderGenerateRenderer == (nint)0
+            || this.fnOhRendererStart == (nint)0 || this.fnOhRendererRelease == (nint)0 || !canRegister) {
+            this.lastError = "OHAudio: required symbols not found in libohaudio.so.";
+            this.CloseOhos();
+            return false;
+        }
+
+        int slotIdx = AudioDevice.RegisterCallbackDevice(this);
+        if (slotIdx < 0) {
+            this.lastError = "OHAudio: maximum concurrent AudioDevice instances exceeded.";
+            this.CloseOhos();
+            return false;
+        }
+        this.callbackSlotIndex = slotIdx;
+
+        nint renderer = this.GenerateOhosRenderer(AudioDevice.OhLatencyFast);
+        if (renderer == (nint)0) {
+            renderer = this.GenerateOhosRenderer(AudioDevice.OhLatencyNormal);
+        }
+        if (renderer == (nint)0) {
+            if (this.lastError.Length == 0) {
+                this.lastError = "OHAudio: OH_AudioStreamBuilder_GenerateRenderer failed.";
+            }
+            this.CloseOhos();
+            return false;
+        }
+        this.ohRenderer = renderer;
+        this.lastError = "";
+        this.isOpen = true;
+        return true;
+    }
+
+    nint GenerateOhosRenderer(int latencyMode) {
+        nint builderBox = NativeMemory.Alloc(8);
+        nint rendererBox = NativeMemory.Alloc(8);
+        if (builderBox == (nint)0 || rendererBox == (nint)0) {
+            if (builderBox != (nint)0) { NativeMemory.Free(builderBox); }
+            if (rendererBox != (nint)0) { NativeMemory.Free(rendererBox); }
+            this.lastError = "OHAudio: out of memory allocating builder storage.";
+            return (nint)0;
+        }
+        Marshal.WriteIntPtr(builderBox, 0, (nint)0);
+        Marshal.WriteIntPtr(rendererBox, 0, (nint)0);
+
+        int res = NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderCreate, builderBox, AudioDevice.OhStreamTypeRenderer);
+        nint b = Marshal.ReadIntPtr(builderBox, 0);
+        NativeMemory.Free(builderBox);
+        if (res != 0 || b == (nint)0) {
+            NativeMemory.Free(rendererBox);
+            this.lastError = "OHAudio: OH_AudioStreamBuilder_Create failed.";
+            return (nint)0;
+        }
+
+        NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderSetSamplingRate, b, this.config.SampleRate);
+        NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderSetChannelCount, b, this.config.Channels);
+        NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderSetSampleFormat, b, AudioDevice.OhSampleS16Le);
+        if (this.fnOhBuilderSetLatencyMode != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderSetLatencyMode, b, latencyMode);
+        }
+        if (this.fnOhBuilderSetRendererInfo != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderSetRendererInfo, b, AudioDevice.OhUsageMusic);
+        }
+
+        nint userData = (nint)(this.callbackSlotIndex + 1);
+        nint cb = NativeMemory.FunctionPointer(AudioDevice.OhosWriteDataCallback);
+        int cbRes = -1;
+        if (this.fnOhBuilderSetWriteDataCallback != (nint)0) {
+            cbRes = NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderSetWriteDataCallback, b, cb, userData);
+        }
+#if ARM64
+        if (cbRes != 0 && this.fnOhBuilderSetRendererCallback != (nint)0) {
+            // AAPCS64: a by-value aggregate larger than 16 bytes is passed as a pointer to a
+            // caller-owned copy, so handing the callee our own block is the exact C ABI.
+            nint cbs = NativeMemory.Alloc(AudioDevice.OhCallbacksSize);
+            if (cbs != (nint)0) {
+                NativeMemory.Fill(cbs, 0, AudioDevice.OhCallbacksSize);
+                Marshal.WriteIntPtr(cbs, 0, cb);
+                cbRes = NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderSetRendererCallback, b, cbs, userData);
+                NativeMemory.Free(cbs);
+            }
+        }
+#endif
+        if (cbRes != 0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderDestroy, b);
+            NativeMemory.Free(rendererBox);
+            this.lastError = "OHAudio: registering the renderer write-data callback failed.";
+            return (nint)0;
+        }
+
+        res = NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderGenerateRenderer, b, rendererBox);
+        nint r = Marshal.ReadIntPtr(rendererBox, 0);
+        NativeMemory.Free(rendererBox);
+        NativeMemory.InvokeWithCC<int>("c", this.fnOhBuilderDestroy, b);
+        if (res != 0 || r == (nint)0) {
+            this.lastError = "OHAudio: OH_AudioStreamBuilder_GenerateRenderer failed.";
+            return (nint)0;
+        }
+        return r;
+    }
+
+    bool StartOhos() {
+        Atomic.Store(ref this.runningFlag, 1, MemoryOrder.Release);
+        int res = NativeMemory.InvokeWithCC<int>("c", this.fnOhRendererStart, this.ohRenderer);
+        if (res != 0) {
+            Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+            this.lastError = "OHAudio: OH_AudioRenderer_Start failed.";
+            return false;
+        }
+        return true;
+    }
+
+    void StopOhos() {
+        Atomic.Store(ref this.runningFlag, 0, MemoryOrder.Release);
+        if (this.ohRenderer != (nint)0 && this.fnOhRendererStop != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnOhRendererStop, this.ohRenderer);
+        }
+    }
+
+    void CloseOhos() {
+        if (this.ohRenderer != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", this.fnOhRendererRelease, this.ohRenderer);
+            this.ohRenderer = (nint)0;
+        }
+        if (this.callbackSlotIndex >= 0) {
+            AudioDevice.UnregisterCallbackDevice(this.callbackSlotIndex);
+            this.callbackSlotIndex = -1;
+        }
+        if (this.ohAudioLib != (nint)0) {
+            Interop.Unload(this.ohAudioLib);
+            this.ohAudioLib = (nint)0;
+        }
+    }
+}
+#endif

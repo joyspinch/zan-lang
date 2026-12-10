@@ -1,0 +1,399 @@
+#if !WINDOWS
+using System;
+using System.Diagnostics;
+using Zan.Diagnostics;
+using System.IO;
+using Zan.Desktop.Input;
+
+namespace Zan.Desktop.Automation;
+
+// AutomationWindow.Posix.zan - 非 Windows 平台（Linux X11/XWayland 与 macOS）窗口管理后端
+// 通过 xdotool 与 osascript 实现真实跨平台控制；在无工具或 Wayland 隔离环境时显式抛出 PlatformNotSupportedException。
+public partial class AutomationWindow {
+
+    // 探测当前平台可用的窗口管理工具链后端。
+    // 缺失或处于不可穿透沙箱环境时抛出带指引的 PlatformNotSupportedException，绝不静默假装成功。
+    private static int PosixBackend() {
+        #if MACOS
+        if (InputTool.Have("osascript")) {
+            return 3; // MacOs
+        }
+        throw new PlatformNotSupportedException(
+            "Window automation on macOS requires /usr/bin/osascript with Accessibility permissions.");
+        #else
+        // Linux 环境
+        if (ProcessHost.Env("DISPLAY").Length > 0 && InputTool.Have("xdotool")) {
+            return 1; // Xdotool
+        }
+        if (ProcessHost.Env("WAYLAND_DISPLAY").Length > 0 && ProcessHost.Env("DISPLAY").Length == 0) {
+            throw new PlatformNotSupportedException(
+                "Wayland compositor isolates window surfaces by security policy; window automation requires X11/XWayland with xdotool.");
+        }
+        throw new PlatformNotSupportedException(
+            "Window automation on Linux requires xdotool (install via: sudo apt-get install xdotool).");
+        #endif
+    }
+
+    private static string GuardXdotoolPattern(string s) {
+        if (s.Length > 0 && (s[0] & 255) == 45) { return "\\" + s; }
+        return s;
+    }
+
+    public static nint PosixFindWindow(string cls, string title, int pid, int tid) {
+        string safeCls = cls == null ? "" : cls;
+        string safeTitle = title == null ? "" : title;
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) { // Linux xdotool
+            List<string> args = new List<string>();
+            args.Add("search");
+            args.Add("--onlyvisible");
+            if (safeCls != "") { args.Add("--class"); args.Add(AutomationWindow.GuardXdotoolPattern(safeCls)); }
+            if (pid > 0) { args.Add("--pid"); args.Add(Convert.ToString(pid)); }
+            if (safeTitle != "") { args.Add("--name"); args.Add(AutomationWindow.GuardXdotoolPattern(safeTitle)); }
+            ProcessResult r = Process.CaptureSafe("xdotool", args);
+            if (r.lines != null && r.lines.Count > 0) {
+                for (int i = 0; i < r.lines.Count; i = i + 1) {
+                    string line = r.lines[i].Trim();
+                    long id = AutomationWindow.PosixParseLong(line);
+                    if (id > 0) {
+                        return (nint)id;
+                    }
+                }
+            }
+            return (nint)0;
+        } else if (backend == 3) { // macOS osascript（通过 argv 传参，零脚本插值）
+            string script = safeTitle != ""
+                ? "on run {needle}\n"
+                  + "tell application \"System Events\"\n"
+                  + "set procList to every process whose visible is true\n"
+                  + "repeat with p in procList\n"
+                  + "    try\n"
+                  + "        set wList to every window of p\n"
+                  + "        repeat with w in wList\n"
+                  + "            if name of w contains needle then return id of w\n"
+                  + "        end repeat\n"
+                  + "    end try\n"
+                  + "end repeat\n"
+                  + "return 0\n"
+                  + "end tell\n"
+                  + "end run"
+                : "tell application \"System Events\"\n"
+                  + "set procList to every process whose visible is true\n"
+                  + "repeat with p in procList\n"
+                  + "    try\n"
+                  + "        set wList to every window of p\n"
+                  + "        repeat with w in wList\n"
+                  + "            return id of w\n"
+                  + "        end repeat\n"
+                  + "    end try\n"
+                  + "end repeat\n"
+                  + "return 0\n"
+                  + "end tell";
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add(script);
+            if (safeTitle != "") {
+                args.Add("--");
+                args.Add(safeTitle);
+            }
+            ProcessResult r = Process.CaptureSafe("/usr/bin/osascript", args);
+            if (r.lines != null && r.lines.Count > 0) {
+                string line = r.lines[0].Trim();
+                long id = AutomationWindow.PosixParseLong(line);
+                if (id > 0) {
+                    return (nint)id;
+                }
+            }
+            return (nint)0;
+        }
+        return (nint)0;
+    }
+
+    public static string PosixGetText(nint hwnd) {
+        if (hwnd <= 0) { return ""; }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> args = new List<string>();
+            args.Add("getwindowname");
+            args.Add(Convert.ToString((long)hwnd));
+            ProcessResult r = Process.CaptureSafe("xdotool", args);
+            if (r.lines != null && r.lines.Count > 0) {
+                return r.lines[0].Trim();
+            }
+            return "";
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\" to get name of (first window whose id is " + Convert.ToString((long)hwnd) + ")");
+            ProcessResult r = Process.CaptureSafe("/usr/bin/osascript", args);
+            if (r.lines != null && r.lines.Count > 0) {
+                return r.lines[0].Trim();
+            }
+            return "";
+        }
+        return "";
+    }
+
+    public static bool PosixSetText(nint hwnd, string text) {
+        if (hwnd <= 0) { return false; }
+        AutomationWindow.PosixBackend();
+        // X11 / Wayland / macOS 不支持跨进程直接修改其他程序窗口标题（属于目标应用私有属性）
+        throw new PlatformNotSupportedException(
+            "SetText (WM_SETTEXT) on foreign windows is not supported by POSIX window protocols.");
+    }
+
+    public static bool PosixIsWindow(nint hwnd) {
+        if (hwnd <= 0) { return false; }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> args = new List<string>();
+            args.Add("getwindowname");
+            args.Add(Convert.ToString((long)hwnd));
+            return Process.CaptureSafe("xdotool", args).exitCode == 0;
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\" to exists (first window whose id is " + Convert.ToString((long)hwnd) + ")");
+            ProcessResult r = Process.CaptureSafe("/usr/bin/osascript", args);
+            if (r.lines != null && r.lines.Count > 0) {
+                return r.lines[0].Trim() == "true";
+            }
+            return false;
+        }
+        return false;
+    }
+
+    public static WindowRect PosixGetRect(nint hwnd) {
+        if (hwnd <= 0) { return new WindowRect(0, 0, 0, 0); }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> args = new List<string>();
+            args.Add("getwindowgeometry");
+            args.Add("--shell");
+            args.Add(Convert.ToString((long)hwnd));
+            ProcessResult r = Process.CaptureSafe("xdotool", args);
+            int x = 0;
+            int y = 0;
+            int w = 0;
+            int h = 0;
+            if (r.lines != null) {
+                for (int i = 0; i < r.lines.Count; i = i + 1) {
+                    string line = r.lines[i].Trim();
+                    if (line.StartsWith("X=")) {
+                        x = AutomationWindow.PosixParseInt(line.Substring(2, line.Length - 2));
+                    } else if (line.StartsWith("Y=")) {
+                        y = AutomationWindow.PosixParseInt(line.Substring(2, line.Length - 2));
+                    } else if (line.StartsWith("WIDTH=")) {
+                        w = AutomationWindow.PosixParseInt(line.Substring(6, line.Length - 6));
+                    } else if (line.StartsWith("HEIGHT=")) {
+                        h = AutomationWindow.PosixParseInt(line.Substring(7, line.Length - 7));
+                    }
+                }
+            }
+            return new WindowRect(x, y, w, h);
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\"\n"
+                + "set w to (first window whose id is " + Convert.ToString((long)hwnd) + ")\n"
+                + "set p to position of w\n"
+                + "set s to size of w\n"
+                + "return (item 1 of p as text) & \",\" & (item 2 of p as text) & \",\" & (item 1 of s as text) & \",\" & (item 2 of s as text)\n"
+                + "end tell");
+            ProcessResult r = Process.CaptureSafe("/usr/bin/osascript", args);
+            if (r.lines != null && r.lines.Count > 0) {
+                List<string> parts = r.lines[0].Trim().Split(",");
+                if (parts.Count == 4) {
+                    return new WindowRect(
+                        AutomationWindow.PosixParseInt(parts[0].Trim()),
+                        AutomationWindow.PosixParseInt(parts[1].Trim()),
+                        AutomationWindow.PosixParseInt(parts[2].Trim()),
+                        AutomationWindow.PosixParseInt(parts[3].Trim()));
+                }
+            }
+        }
+        return new WindowRect(0, 0, 0, 0);
+    }
+
+    public static bool PosixMove(nint hwnd, int x, int y, int w, int h) {
+        if (hwnd <= 0) { return false; }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> margs = new List<string>();
+            margs.Add("windowmove");
+            margs.Add("--");
+            margs.Add(Convert.ToString((long)hwnd));
+            margs.Add(Convert.ToString(x));
+            margs.Add(Convert.ToString(y));
+            bool ok1 = Process.CaptureSafe("xdotool", margs).exitCode == 0;
+            if (w > 0 && h > 0) {
+                List<string> sargs = new List<string>();
+                sargs.Add("windowsize");
+                sargs.Add(Convert.ToString((long)hwnd));
+                sargs.Add(Convert.ToString(w));
+                sargs.Add(Convert.ToString(h));
+                bool ok2 = Process.CaptureSafe("xdotool", sargs).exitCode == 0;
+                return ok1 && ok2;
+            }
+            return ok1;
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\" to set position of (first window whose id is "
+                + Convert.ToString((long)hwnd) + ") to {" + Convert.ToString(x) + ", " + Convert.ToString(y) + "}");
+            bool ok1 = Process.CaptureSafe("/usr/bin/osascript", args).exitCode == 0;
+            if (w > 0 && h > 0) {
+                List<string> sargs = new List<string>();
+                sargs.Add("-e");
+                sargs.Add("tell application \"System Events\" to set size of (first window whose id is "
+                    + Convert.ToString((long)hwnd) + ") to {" + Convert.ToString(w) + ", " + Convert.ToString(h) + "}");
+                bool ok2 = Process.CaptureSafe("/usr/bin/osascript", sargs).exitCode == 0;
+                return ok1 && ok2;
+            }
+            return ok1;
+        }
+        return false;
+    }
+
+    public static bool PosixResize(nint hwnd, int w, int h) {
+        if (hwnd <= 0 || w <= 0 || h <= 0) { return false; }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> sargs = new List<string>();
+            sargs.Add("windowsize");
+            sargs.Add(Convert.ToString((long)hwnd));
+            sargs.Add(Convert.ToString(w));
+            sargs.Add(Convert.ToString(h));
+            return Process.CaptureSafe("xdotool", sargs).exitCode == 0;
+        } else if (backend == 3) {
+            List<string> sargs = new List<string>();
+            sargs.Add("-e");
+            sargs.Add("tell application \"System Events\" to set size of (first window whose id is "
+                + Convert.ToString((long)hwnd) + ") to {" + Convert.ToString(w) + ", " + Convert.ToString(h) + "}");
+            return Process.CaptureSafe("/usr/bin/osascript", sargs).exitCode == 0;
+        }
+        return false;
+    }
+
+    public static bool PosixSetForeground(nint hwnd) {
+        if (hwnd <= 0) { return false; }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> args = new List<string>();
+            args.Add("windowactivate");
+            args.Add(Convert.ToString((long)hwnd));
+            return Process.CaptureSafe("xdotool", args).exitCode == 0;
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\" to set frontmost of (first process whose windows contains (first window whose id is "
+                + Convert.ToString((long)hwnd) + ")) to true");
+            return Process.CaptureSafe("/usr/bin/osascript", args).exitCode == 0;
+        }
+        return false;
+    }
+
+    public static bool PosixClose(nint hwnd) {
+        if (hwnd <= 0) { return false; }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> args = new List<string>();
+            args.Add("windowclose");
+            args.Add(Convert.ToString((long)hwnd));
+            return Process.CaptureSafe("xdotool", args).exitCode == 0;
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\" to click (button 1 of (first window whose id is "
+                + Convert.ToString((long)hwnd) + "))");
+            return Process.CaptureSafe("/usr/bin/osascript", args).exitCode == 0;
+        }
+        return false;
+    }
+
+    public static bool PosixMinimize(nint hwnd) {
+        if (hwnd <= 0) { return false; }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> args = new List<string>();
+            args.Add("windowminimize");
+            args.Add(Convert.ToString((long)hwnd));
+            return Process.CaptureSafe("xdotool", args).exitCode == 0;
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\" to set miniaturized of (first window whose id is "
+                + Convert.ToString((long)hwnd) + ") to true");
+            return Process.CaptureSafe("/usr/bin/osascript", args).exitCode == 0;
+        }
+        return false;
+    }
+
+    public static nint PosixGetForeground() {
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> args = new List<string>();
+            args.Add("getactivewindow");
+            ProcessResult r = Process.CaptureSafe("xdotool", args);
+            if (r.Ok() && r.lines.Count > 0) {
+                return (nint)AutomationWindow.PosixParseInt(r.lines[0].Trim());
+            }
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\" to get id of window 1 of (first process whose frontmost is true)");
+            ProcessResult r = Process.CaptureSafe("/usr/bin/osascript", args);
+            if (r.Ok() && r.lines.Count > 0) {
+                return (nint)AutomationWindow.PosixParseInt(r.lines[0].Trim());
+            }
+        }
+        return (nint)0;
+    }
+
+    public static int PosixGetPid(nint hwnd) {
+        if (hwnd <= 0) { return 0; }
+        int backend = AutomationWindow.PosixBackend();
+        if (backend == 1) {
+            List<string> args = new List<string>();
+            args.Add("getwindowpid");
+            args.Add(Convert.ToString((long)hwnd));
+            ProcessResult r = Process.CaptureSafe("xdotool", args);
+            if (r.Ok() && r.lines.Count > 0) {
+                return AutomationWindow.PosixParseInt(r.lines[0].Trim());
+            }
+        } else if (backend == 3) {
+            List<string> args = new List<string>();
+            args.Add("-e");
+            args.Add("tell application \"System Events\" to get unix id of (first process whose id of window 1 is " + Convert.ToString((long)hwnd) + ")");
+            ProcessResult r = Process.CaptureSafe("/usr/bin/osascript", args);
+            if (r.Ok() && r.lines.Count > 0) {
+                return AutomationWindow.PosixParseInt(r.lines[0].Trim());
+            }
+        }
+        return 0;
+    }
+
+    private static int PosixParseInt(string s) {
+        if (s == null || s == "") { return 0; }
+        try {
+            return Convert.ToInt32(s);
+        } catch (Exception _ex) {
+            return 0;
+        }
+    }
+
+    private static long PosixParseLong(string s) {
+        if (s == null || s == "") { return 0; }
+        try {
+            return Convert.ToInt64(s);
+        } catch (Exception _ex) {
+            return 0;
+        }
+    }
+
+    public static void PosixThrowWin32Only(string api) {
+        throw new PlatformNotSupportedException(
+            api + " is a Win32-specific window/message API; foreign window message queues do not exist in POSIX window protocols.");
+    }
+}
+#endif

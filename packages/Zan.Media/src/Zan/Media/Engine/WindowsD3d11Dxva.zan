@@ -1,0 +1,311 @@
+#if WINDOWS
+using System;
+using System.Threading;
+
+namespace Zan.Media.Engine;
+
+// 进程共享 D3D11 DXVA 硬解管理器（0 KB 外部依赖，动态加载系统 d3d11.dll + mfplat.dll）：
+// - 创建带 D3D11_CREATE_DEVICE_VIDEO_SUPPORT 的共享 ID3D11Device 与 IMFDXGIDeviceManager，并开启 ID3D10Multithread；
+// - 为 WindowsMfH264Decoder（MFT_MESSAGE_SET_D3D_MANAGER）与 WindowsMfDecoder（MF_SOURCE_READER_D3D_MANAGER）提供真 GPU 硬解；
+// - 提供零每帧分配的 IMFDXGIBuffer → Staging Texture → 紧凑 NV12 回读路径，并在无硬件显卡/VM 环境自动平滑回退 CPU 解码。
+internal static class WindowsD3d11Dxva {
+    private const uint DriverTypeHardware = 1U;
+    private const uint CreateDeviceFlags = 0x820U; // D3D11_CREATE_DEVICE_BGRA_SUPPORT (0x20) | VIDEO_SUPPORT (0x800)
+    private const uint D3d11SdkVersion = 7U;
+    private const uint MsgSetD3dManager = 0x00000002U;
+    private const uint DxgiFormatNv12 = 103U;
+    private const uint UsageStaging = 3U;
+    private const uint CpuAccessRead = 0x20000U;
+    private const uint MapRead = 1U;
+
+    private static int sInitLock = 0;
+    private static int sCtxLock = 0;
+    private static bool sInitTried = false;
+    private static bool sAvailable = false;
+
+    private static nint sModD3d11 = (nint)0;
+    private static nint sModMfPlat = (nint)0;
+    private static nint sFnD3d11CreateDevice = (nint)0;
+    private static nint sFnMfCreateDxgiMgr = (nint)0;
+
+    private static nint sDevice = (nint)0;
+    private static nint sContext = (nint)0;
+    private static nint sManager = (nint)0;
+    private static uint sResetToken = 0U;
+
+    private static nint sGuidTable = (nint)0;
+    private const int GuidId3d10Multithread = 0;
+    private const int GuidId3d11Texture2D = 1;
+    private const int GuidImfDxgiBuffer = 2;
+    private const int GuidMfSaD3d11Aware = 3;
+    private const int GuidSourceReaderD3dMgr = 4;
+    private const int GuidCount = 5;
+
+    private static nint sDescScratch = (nint)0;
+    private static nint sStageDescScratch = (nint)0;
+    private static nint sMapScratch = (nint)0;
+
+    public static bool IsAvailable {
+        get { return EnsureInitialized(); }
+    }
+
+    private static void AcquireLock(ref int flag) {
+        while (true) {
+            if (Atomic.Load(ref flag, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref flag, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    private static void ReleaseLock(ref int flag) {
+        Atomic.Store(ref flag, 0, MemoryOrder.Release);
+    }
+
+    private static nint VtblFn(nint obj, int slot) {
+        return Marshal.ReadIntPtr(Marshal.ReadIntPtr(obj, 0), slot * 8);
+    }
+
+    public static void ComRelease(nint obj) {
+        if (obj != (nint)0) { NativeMemory.Invoke<uint>(VtblFn(obj, 2), obj); }
+    }
+
+    private static nint GuidPtr(int idx) { return sGuidTable + (nint)(idx * 16); }
+
+    private static void WriteGuid(int idx, uint d1, ushort d2, ushort d3,
+        byte b0, byte b1, byte b2, byte b3, byte b4, byte b5, byte b6, byte b7) {
+        nint p = GuidPtr(idx);
+        Marshal.WriteInt32(p, 0, (int)d1);
+        Marshal.WriteInt16(p, 4, (short)d2);
+        Marshal.WriteInt16(p, 6, (short)d3);
+        Marshal.WriteByte(p, 8, b0);
+        Marshal.WriteByte(p, 9, b1);
+        Marshal.WriteByte(p, 10, b2);
+        Marshal.WriteByte(p, 11, b3);
+        Marshal.WriteByte(p, 12, b4);
+        Marshal.WriteByte(p, 13, b5);
+        Marshal.WriteByte(p, 14, b6);
+        Marshal.WriteByte(p, 15, b7);
+    }
+
+    private static void InitTables() {
+        sGuidTable = NativeMemory.Alloc(GuidCount * 16);
+        if (sGuidTable == (nint)0) { return; }
+        NativeMemory.Fill(sGuidTable, 0, GuidCount * 16);
+        // 全部 GUID 核对自 Windows SDK 10.0.26100.0 (d3d10.h / d3d11.h / mfobjects.h / mftransform.h / mfreadwrite.h)
+        WriteGuid(GuidId3d10Multithread, 0x9b7e4e00U, 0x342c, 0x4106, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0);
+        WriteGuid(GuidId3d11Texture2D, 0x6f15aaf2U, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c);
+        WriteGuid(GuidImfDxgiBuffer, 0xe7174cfaU, 0x1c9e, 0x48b1, 0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58);
+        WriteGuid(GuidMfSaD3d11Aware, 0x206b4fc8U, 0xfcf9, 0x4c51, 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0);
+        WriteGuid(GuidSourceReaderD3dMgr, 0xec822da2U, 0xe1e9, 0x4b29, 0xa0, 0xd8, 0x56, 0x3c, 0x71, 0x9f, 0x52, 0x69);
+        sDescScratch = NativeMemory.Alloc(48);
+        sStageDescScratch = NativeMemory.Alloc(48);
+        sMapScratch = NativeMemory.Alloc(24);
+    }
+
+    public static bool EnsureInitialized() {
+        AcquireLock(ref sInitLock);
+        try {
+            if (sInitTried) { return sAvailable; }
+            sInitTried = true;
+            sModD3d11 = Interop.Load("d3d11.dll");
+            sModMfPlat = Interop.Load("mfplat.dll");
+            if (sModD3d11 == (nint)0 || sModMfPlat == (nint)0) { return false; }
+            sFnD3d11CreateDevice = Interop.Symbol(sModD3d11, "D3D11CreateDevice");
+            sFnMfCreateDxgiMgr = Interop.Symbol(sModMfPlat, "MFCreateDXGIDeviceManager");
+            if (sFnD3d11CreateDevice == (nint)0 || sFnMfCreateDxgiMgr == (nint)0) { return false; }
+
+            InitTables();
+            if (sGuidTable == (nint)0 || sDescScratch == (nint)0 || sStageDescScratch == (nint)0 || sMapScratch == (nint)0) {
+                return false;
+            }
+
+            nint flBuf = NativeMemory.Alloc(16);
+            if (flBuf == (nint)0) { return false; }
+            Marshal.WriteInt32(flBuf, 0, 0xB100); // D3D_FEATURE_LEVEL_11_1
+            Marshal.WriteInt32(flBuf, 4, 0xB000); // D3D_FEATURE_LEVEL_11_0
+            Marshal.WriteInt32(flBuf, 8, 0xA100); // D3D_FEATURE_LEVEL_10_1
+            Marshal.WriteInt32(flBuf, 12, 0xA000); // D3D_FEATURE_LEVEL_10_0
+
+            nint dev = (nint)0;
+            uint outFl = 0U;
+            nint ctx = (nint)0;
+            int hr = NativeMemory.Invoke<int>(sFnD3d11CreateDevice,
+                (nint)0, DriverTypeHardware, (nint)0, CreateDeviceFlags,
+                flBuf, 4U, D3d11SdkVersion, ref dev, ref outFl, ref ctx);
+            if (hr < 0 || dev == (nint)0 || ctx == (nint)0) {
+                // 部分驱动不接受 11_1 列表首项，重试从 11_0 开始
+                hr = NativeMemory.Invoke<int>(sFnD3d11CreateDevice,
+                    (nint)0, DriverTypeHardware, (nint)0, CreateDeviceFlags,
+                    flBuf + (nint)4, 3U, D3d11SdkVersion, ref dev, ref outFl, ref ctx);
+            }
+            NativeMemory.Free(flBuf);
+            if (hr < 0 || dev == (nint)0 || ctx == (nint)0) {
+                ComRelease(ctx);
+                ComRelease(dev);
+                return false;
+            }
+
+            // 开启 D3D11 多线程保护，确保多路并发硬解与主线程零冲突
+            nint mt = (nint)0;
+            if (NativeMemory.Invoke<int>(VtblFn(dev, 0), dev, GuidPtr(GuidId3d10Multithread), ref mt) >= 0 && mt != (nint)0) {
+                // ID3D10Multithread::SetMultithreadProtected = slot 5
+                NativeMemory.Invoke<int>(VtblFn(mt, 5), mt, 1);
+                ComRelease(mt);
+            }
+
+            uint token = 0U;
+            nint mgr = (nint)0;
+            hr = NativeMemory.Invoke<int>(sFnMfCreateDxgiMgr, ref token, ref mgr);
+            if (hr < 0 || mgr == (nint)0) {
+                ComRelease(ctx);
+                ComRelease(dev);
+                return false;
+            }
+            // IMFDXGIDeviceManager::ResetDevice = slot 7
+            hr = NativeMemory.Invoke<int>(VtblFn(mgr, 7), mgr, dev, token);
+            if (hr < 0) {
+                ComRelease(mgr);
+                ComRelease(ctx);
+                ComRelease(dev);
+                return false;
+            }
+
+            sDevice = dev;
+            sContext = ctx;
+            sManager = mgr;
+            sResetToken = token;
+            sAvailable = true;
+            return true;
+        } finally {
+            ReleaseLock(ref sInitLock);
+        }
+    }
+
+    public static bool AttachToMft(nint mft) {
+        if (mft == (nint)0 || !EnsureInitialized()) { return false; }
+        nint attrs = (nint)0;
+        // IMFTransform::GetAttributes = slot 8
+        if (NativeMemory.Invoke<int>(VtblFn(mft, 8), mft, ref attrs) < 0 || attrs == (nint)0) {
+            return false;
+        }
+        uint aware = 0U;
+        // IMFAttributes::GetUINT32 = slot 7
+        int hr = NativeMemory.Invoke<int>(VtblFn(attrs, 7), attrs, GuidPtr(GuidMfSaD3d11Aware), ref aware);
+        ComRelease(attrs);
+        if (hr < 0 || aware == 0U) { return false; }
+        // IMFTransform::ProcessMessage = slot 23
+        int msgHr = NativeMemory.Invoke<int>(VtblFn(mft, 23), mft, MsgSetD3dManager, sManager);
+        return msgHr >= 0;
+    }
+
+    public static bool AttachToSourceReaderAttrs(nint attrs) {
+        if (attrs == (nint)0 || !EnsureInitialized()) { return false; }
+        // IMFAttributes::SetUnknown = slot 27
+        int hr = NativeMemory.Invoke<int>(VtblFn(attrs, 27), attrs, GuidPtr(GuidSourceReaderD3dMgr), sManager);
+        return hr >= 0;
+    }
+
+    // 若 IMFMediaBuffer 背后是 GPU 显存上的 IMFDXGIBuffer（NV12 ID3D11Texture2D），
+    // 通过复用的 Staging Texture 高速拷入紧凑 NV12 平面缓冲；否则返回 false 交由常规 2D/内存路径处理。
+    public static bool TryCopyDxgiBufferToNv12(
+        nint buf,
+        int visW,
+        int visH,
+        nint dstNv12,
+        ref nint stagingTex,
+        ref int stagingW,
+        ref int stagingH
+    ) {
+        if (!sAvailable || buf == (nint)0 || dstNv12 == (nint)0 || visW <= 0 || visH <= 0) { return false; }
+        nint dxgiBuf = (nint)0;
+        if (NativeMemory.Invoke<int>(VtblFn(buf, 0), buf, GuidPtr(GuidImfDxgiBuffer), ref dxgiBuf) < 0 || dxgiBuf == (nint)0) {
+            return false;
+        }
+        nint srcTex = (nint)0;
+        try {
+            // IMFDXGIBuffer::GetResource = slot 3
+            if (NativeMemory.Invoke<int>(VtblFn(dxgiBuf, 3), dxgiBuf, GuidPtr(GuidId3d11Texture2D), ref srcTex) < 0
+                || srcTex == (nint)0) {
+                return false;
+            }
+            uint subIdx = 0U;
+            // IMFDXGIBuffer::GetSubresourceIndex = slot 4
+            if (NativeMemory.Invoke<int>(VtblFn(dxgiBuf, 4), dxgiBuf, ref subIdx) < 0) {
+                return false;
+            }
+
+            AcquireLock(ref sCtxLock);
+            try {
+                // ID3D11Texture2D::GetDesc = slot 10
+                NativeMemory.InvokeVoid(VtblFn(srcTex, 10), srcTex, sDescScratch);
+                int texW = Marshal.ReadInt32(sDescScratch, 0);
+                int texH = Marshal.ReadInt32(sDescScratch, 4);
+                uint fmt = (uint)Marshal.ReadInt32(sDescScratch, 16);
+                if (fmt != DxgiFormatNv12 || texW < visW || texH < visH) {
+                    return false;
+                }
+
+                if (stagingTex == (nint)0 || stagingW != texW || stagingH != texH) {
+                    ComRelease(stagingTex);
+                    stagingTex = (nint)0;
+                    stagingW = 0;
+                    stagingH = 0;
+                    NativeMemory.Fill(sStageDescScratch, 0, 44);
+                    Marshal.WriteInt32(sStageDescScratch, 0, texW);
+                    Marshal.WriteInt32(sStageDescScratch, 4, texH);
+                    Marshal.WriteInt32(sStageDescScratch, 8, 1);  // MipLevels
+                    Marshal.WriteInt32(sStageDescScratch, 12, 1); // ArraySize
+                    Marshal.WriteInt32(sStageDescScratch, 16, (int)DxgiFormatNv12);
+                    Marshal.WriteInt32(sStageDescScratch, 20, 1); // SampleDesc.Count
+                    Marshal.WriteInt32(sStageDescScratch, 24, 0); // SampleDesc.Quality
+                    Marshal.WriteInt32(sStageDescScratch, 28, (int)UsageStaging);
+                    Marshal.WriteInt32(sStageDescScratch, 32, 0); // BindFlags
+                    Marshal.WriteInt32(sStageDescScratch, 36, (int)CpuAccessRead);
+                    Marshal.WriteInt32(sStageDescScratch, 40, 0); // MiscFlags
+                    nint newStage = (nint)0;
+                    // ID3D11Device::CreateTexture2D = slot 5
+                    if (NativeMemory.Invoke<int>(VtblFn(sDevice, 5), sDevice, sStageDescScratch, (nint)0, ref newStage) < 0
+                        || newStage == (nint)0) {
+                        return false;
+                    }
+                    stagingTex = newStage;
+                    stagingW = texW;
+                    stagingH = texH;
+                }
+
+                // ID3D11DeviceContext::CopySubresourceRegion = slot 46
+                NativeMemory.InvokeVoid(VtblFn(sContext, 46), sContext,
+                    stagingTex, 0U, 0U, 0U, 0U, srcTex, subIdx, (nint)0);
+
+                NativeMemory.Fill(sMapScratch, 0, 16);
+                // ID3D11DeviceContext::Map = slot 14
+                if (NativeMemory.Invoke<int>(VtblFn(sContext, 14), sContext, stagingTex, 0U, MapRead, 0U, sMapScratch) < 0) {
+                    return false;
+                }
+                try {
+                    nint pData = Marshal.ReadIntPtr(sMapScratch, 0);
+                    int pitch = Marshal.ReadInt32(sMapScratch, 8);
+                    if (pData == (nint)0 || pitch < visW) { return false; }
+                    int cw = (visW + 1) / 2;
+                    int ch = (visH + 1) / 2;
+                    int uvRowBytes = cw * 2;
+                    nint dstUv = dstNv12 + (nint)(visW * visH);
+                    NativeMemory.Copy2D(dstNv12, visW, pData, pitch, visW, visH);
+                    NativeMemory.Copy2D(dstUv, uvRowBytes, pData + (nint)(pitch * texH), pitch, uvRowBytes, ch);
+                    return true;
+                } finally {
+                    // ID3D11DeviceContext::Unmap = slot 15
+                    NativeMemory.InvokeVoid(VtblFn(sContext, 15), sContext, stagingTex, 0U);
+                }
+            } finally {
+                ReleaseLock(ref sCtxLock);
+            }
+        } finally {
+            ComRelease(srcTex);
+            ComRelease(dxgiBuf);
+        }
+    }
+}
+#endif

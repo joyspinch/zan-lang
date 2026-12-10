@@ -5,14 +5,14 @@ library. Namespaces are unchanged, so existing programs compile as-is once
 the package is visible to zanc (project `packages/`, `.zan-packages/`, or a
 toolchain-relative `packages/` store).
 
-- `System.Windows` — clipboard (text + CF_HDROP file lists), tray icon,
+- `Zan.Desktop.Windows` — clipboard (text + CF_HDROP file lists), tray icon,
   screen enumeration, native message box.
-- `System.Input` — global mouse/keyboard state, low-level hooks, hotkeys,
+- `Zan.Desktop.Input` — global mouse/keyboard state, low-level hooks, hotkeys,
   background input service.
-- `System.Media` — audio device playback; `System.Audio` (a namespace-`System`
+- `Zan.Desktop.Media` — audio device playback; `System.Audio` (a namespace-`System`
   compat entry) delegates to it.
-- `System.Automation` — UI automation over windows and elements.
-- `System.Management` — CPU/memory/storage/display/device/power/registry/
+- `Zan.Desktop.Automation` — UI automation over windows and elements.
+- `Zan.Desktop.Management` — CPU/memory/storage/display/device/power/registry/
   system info and task scheduling (raw OS APIs, not WMI). Windows is the
   primary target; Linux and macOS cover the query-shaped classes (Cpu,
   Memory, SystemInfo, Storage, Display, Power, TaskScheduler — macOS reads

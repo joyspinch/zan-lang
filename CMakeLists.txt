@@ -5462,16 +5462,16 @@ foreach(_src ${_conf_srcs})
     set(_extra_args
       "${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/Zan/Mvc/Fmt.zan")
   elseif(_name STREQUAL "security_cryptography_suite")
-    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/System/Security/Cryptography/*.zan")
+    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/Zan/Security/Cryptography/*.zan")
     set(_extra_args "${_sec_crypto_srcs};--auto-stdlib")
   elseif(_name STREQUAL "web3_foundation_suite")
     file(GLOB_RECURSE _web3_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Web3/src/*.zan")
-    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/System/Security/Cryptography/*.zan")
+    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/Zan/Security/Cryptography/*.zan")
     set(_extra_args "${_web3_srcs};${_sec_crypto_srcs};--auto-stdlib")
   elseif(_name STREQUAL "crypto_sm4_kat")
     # B-ID85 钉子：GB/T 32907 KAT 压两轨——EncryptBlock 走纯 Zan 恒定时间
     # S 盒，EncryptCbc 走运行时原生路径；Zan.Security 源显式参编。
-    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/System/Security/Cryptography/*.zan")
+    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/Zan/Security/Cryptography/*.zan")
     set(_extra_args "${_sec_crypto_srcs};--auto-stdlib")
   elseif(_name STREQUAL "ns_conflict_generic_arity")
     # The case needs a same-simple-name delegate in a second namespace so

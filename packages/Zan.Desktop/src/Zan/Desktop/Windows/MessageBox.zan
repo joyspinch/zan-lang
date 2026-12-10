@@ -1,0 +1,180 @@
+using System;
+using System.Diagnostics;
+using Zan.Diagnostics;
+using System.IO;
+
+namespace Zan.Desktop.Windows;
+
+// 桌面提示框。Windows 用 MessageBoxA；Linux 用 zenity 或 kdialog；
+// 位置说明：本类曾放在 `stdlib/System/` 根目录，于是 `using System;` 会连带把
+// 它的 `System.Diagnostics` / `System.IO` 依赖闭包（IO → DirectoryWatcher →
+// Threading）拉进**每一个**程序——实测一个 hello world 从 45 个文件 / 400KB
+// 涨到 80 个文件 / 564KB，并且因为置位了 `uses_sync_runtime` 而让交叉编译的
+// 共享库用例失败。对话框是桌面能力，跟 `Screen` / `TrayIcon` 同属
+// `System.Windows`，需要它的程序自己写 `using System.Windows;`。
+// macOS 用 osascript 的 display dialog。返回值沿用 Win32 的
+// IDOK=1 / IDCANCEL=2 / IDYES=6 / IDNO=7，因此三个平台的判断代码一致。
+// 提示文本与标题都通过临时文件/参数文件传给后端，不拼进 shell 命令，
+// 因此内容里的引号和 `$(...)` 不会被解释。
+public class MessageBox {
+    #if WINDOWS
+    [DllImport("user32")]
+    private static extern int MessageBoxA(nint hwnd, string text, string caption, int flags);
+    #endif
+
+    // IDOK。
+    public static int Ok() { return 1; }
+    // IDCANCEL。
+    public static int Cancel() { return 2; }
+    // IDYES。
+    public static int Yes() { return 6; }
+    // IDNO。
+    public static int No() { return 7; }
+
+    // 只有"确定"的提示框；始终返回 IDOK。
+    public static int Show(string text, string caption) {
+        string safeText = text == null ? "" : text;
+        string safeCaption = caption == null ? "" : caption;
+        #if WINDOWS
+        return MessageBoxA(0, safeText, safeCaption, 0);
+        #else
+        MessageBox.Posix(safeText, safeCaption, 0);
+        return MessageBox.Ok();
+        #endif
+    }
+
+    // 是/否提示框；返回 IDYES 或 IDNO。
+    public static int ShowYesNo(string text, string caption) {
+        string safeText = text == null ? "" : text;
+        string safeCaption = caption == null ? "" : caption;
+        #if WINDOWS
+        return MessageBoxA(0, safeText, safeCaption, 4);
+        #else
+        return MessageBox.Posix(safeText, safeCaption, 1)
+            ? MessageBox.Yes() : MessageBox.No();
+        #endif
+    }
+
+    // 确定/取消提示框；返回 IDOK 或 IDCANCEL。
+    public static int ShowOkCancel(string text, string caption) {
+        string safeText = text == null ? "" : text;
+        string safeCaption = caption == null ? "" : caption;
+        #if WINDOWS
+        return MessageBoxA(0, safeText, safeCaption, 1);
+        #else
+        return MessageBox.Posix(safeText, safeCaption, 2)
+            ? MessageBox.Ok() : MessageBox.Cancel();
+        #endif
+    }
+
+    #if !WINDOWS
+    // kind: 0 = 只有确定，1 = 是/否，2 = 确定/取消。
+    // 返回用户是否选择了肯定按钮。
+    private static bool Posix(string text, string caption, int kind) {
+        #if MACOS
+        string buttons = "buttons {\"OK\"} default button 1";
+        if (kind == 1) {
+            buttons = "buttons {\"No\", \"Yes\"} default button 2";
+        } else if (kind == 2) {
+            buttons = "buttons {\"Cancel\", \"OK\"} default button 2";
+        }
+        string script = "display dialog \"" + MessageBox.OsaQuote(text)
+            + "\" with title \"" + MessageBox.OsaQuote(caption) + "\" "
+            + buttons;
+        // osascript 在用户选否/取消时以非零退出（user canceled）
+        return MessageBox.RunOsa(script) && kind != 0;
+        #else
+        if (MessageBox.Have("zenity")) {
+            List<string> args = new List<string>();
+            if (kind == 1) {
+                args.Add("--question");
+            } else if (kind == 2) {
+                args.Add("--question");
+                args.Add("--ok-label=OK");
+                args.Add("--cancel-label=Cancel");
+            } else {
+                args.Add("--info");
+            }
+            args.Add("--title=" + caption);
+            args.Add("--text=" + text);
+            int rc = Process.CaptureSafe("zenity", args).exitCode;
+            return rc == 0;
+        } else if (MessageBox.Have("kdialog")) {
+            List<string> args = new List<string>();
+            args.Add("--title");
+            args.Add(caption);
+            if (kind == 1) {
+                args.Add("--yesno");
+            } else if (kind == 2) {
+                args.Add("--warningcontinuecancel");
+            } else {
+                args.Add("--msgbox");
+            }
+            args.Add(text);
+            int rc = Process.CaptureSafe("kdialog", args).exitCode;
+            return rc == 0;
+        } else {
+            throw new PlatformNotSupportedException(
+                "MessageBox needs a desktop dialog tool: install zenity or kdialog");
+        }
+        #endif
+    }
+
+    // PATH 里是否存在名为 `tool` 的命令。
+    private static bool Have(string tool) {
+        if (tool == null || tool.Length == 0) { return false; }
+        List<string> args = new List<string>();
+        args.Add("-c");
+        args.Add("command -v \"$1\" >/dev/null 2>&1");
+        args.Add("sh");
+        args.Add(tool);
+        return Process.CaptureSafe("/bin/sh", args).exitCode == 0;
+    }
+
+    // AppleScript 字符串字面量转义（反斜杠、双引号、换行与回车）。
+    private static string OsaQuote(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        int n = s.Length;
+        bool need = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 92 || c == 34 || c == 10 || c == 13) { need = true; break; }
+        }
+        if (!need) { return s; }
+        StringBuilder sb = new StringBuilder();
+        int segStart = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 92 || c == 34 || c == 10 || c == 13) {
+                if (i > segStart) { sb.Append(s.Substring(segStart, i - segStart)); }
+                if (c == 92) { sb.Append("\\\\"); }
+                else if (c == 34) { sb.Append("\\\""); }
+                else if (c == 10) { sb.Append("\\n"); }
+                else { sb.Append("\\r"); }
+                segStart = i + 1;
+            }
+        }
+        if (n > segStart) { sb.Append(s.Substring(segStart, n - segStart)); }
+        return sb.ToString();
+    }
+
+    // 把脚本写入临时 .applescript 后用 osascript 执行；
+    // 退出码非 0（用户取消/选否）返回 false。
+    private static bool RunOsa(string script) {
+        string tmp = Path.GetTempPath() + "zan_msg_osa_"
+            + Convert.ToString(ProcessHost.Pid()) + "_"
+            + Guid.New() + ".applescript";
+        int exitCode = -1;
+        try {
+            File.WriteAllText(tmp, script);
+            List<string> args = new List<string>();
+            args.Add(tmp);
+            ProcessResult res = Process.CaptureSafe("osascript", args);
+            exitCode = res.exitCode;
+        } finally {
+            if (File.Exists(tmp)) { File.Delete(tmp); }
+        }
+        return exitCode == 0;
+    }
+    #endif
+}

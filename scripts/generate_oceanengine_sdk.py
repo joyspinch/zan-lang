@@ -662,7 +662,7 @@ def generate_spi(spi_contracts: list[tuple[dict, list[str]]]) -> list[pathlib.Pa
         "",
         "using System;",
         "using System.Json;",
-        "using System.Security.Cryptography;",
+        "using Zan.Security.Cryptography;",
         "using System.Text;",
         "",
         "namespace Zan.Sdk.OceanEngine.Spi;",

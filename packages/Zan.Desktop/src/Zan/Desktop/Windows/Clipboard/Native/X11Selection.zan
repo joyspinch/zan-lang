@@ -1,0 +1,205 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Desktop.Windows.Clipboard.Native;
+
+// X11 剪贴板选区（CLIPBOARD / PRIMARY）协议的纯函数部分：请求目标协商、STRING(Latin-1)/UTF8_STRING
+// 编解码、INCR 分块计划。故意不加 `#if LINUX`：不碰任何 X11 符号，任意宿主可编译与单测
+// （tests/gui/x11_selection_test.zan）。真正的 Xlib 调用在 X11ClipboardSession（控制台）与 Gui 的 LinuxPlatform.Clipboard（窗口进程）。
+public static class X11Selection {
+    // 对 SelectionRequest.target 的答复种类。
+    public const int ReplyRefuse = 0;   // property = None
+    public const int ReplyTargets = 1;  // ATOM 数组
+    public const int ReplyUtf8 = 2;     // UTF8_STRING 字节
+    public const int ReplyLatin1 = 3;   // STRING：ISO-8859-1 字节
+    public const long AtomXaString = 31L; // 预定义 XA_STRING
+    public const long AtomXaAtom = 4L;    // 预定义 XA_ATOM
+    public const long AtomPrimary = 1L;   // 预定义 XA_PRIMARY
+
+    // INCR 单块上限：XChangeProperty 一次请求必须小于服务器最大请求长度。
+    public const int MinChunkBytes = 1024;
+    public const int MaxChunkBytes = 262144;
+
+    // 目标协商：TARGETS 回清单；UTF8_STRING 与 TEXT 回 UTF-8；STRING 回 Latin-1；其余拒绝。
+    public static int ClassifyTarget(long target, long atomTargets, long atomUtf8, long atomText) {
+        if (target == 0L) { return X11Selection.ReplyRefuse; }
+        if (target == atomTargets) { return X11Selection.ReplyTargets; }
+        if (target == atomUtf8 || (atomText != 0L && target == atomText)) { return X11Selection.ReplyUtf8; }
+        if (target == X11Selection.AtomXaString) { return X11Selection.ReplyLatin1; }
+        return X11Selection.ReplyRefuse;
+    }
+
+    // TARGETS 清单（按偏好序）。
+    public static long[] OfferedTargets(long atomTargets, long atomUtf8, long atomText) {
+        if (atomText != 0L) {
+            return new long[] { atomTargets, atomUtf8, atomText, X11Selection.AtomXaString };
+        }
+        return new long[] { atomTargets, atomUtf8, X11Selection.AtomXaString };
+    }
+
+    // 老客户端没给 property（None）时按 ICCCM 用 target 原子充当 property。
+    public static long ReplyProperty(long property, long target) {
+        return property != 0L ? property : target;
+    }
+
+    // 读取方：从对方 TARGETS 答复里挑要转换的目标；UTF8_STRING 优先，其次 STRING，都没有返回 0。
+    public static long PickReadTarget(long[] offered, int count, long atomUtf8) {
+        bool hasLatin1 = false;
+        if (offered == null) { return 0L; }
+        int n = count < offered.Length ? count : offered.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            if (offered[i] == atomUtf8 && atomUtf8 != 0L) { return atomUtf8; }
+            if (offered[i] == X11Selection.AtomXaString) { hasLatin1 = true; }
+        }
+        return hasLatin1 ? X11Selection.AtomXaString : 0L;
+    }
+
+    // UTF-8 文本 → STRING 目标要求的 ISO-8859-1；超出 Latin-1 的码点替换为 '?'。
+    public static byte[] Utf8ToLatin1(string text) {
+        if (text == null || text.Length == 0) { return new byte[0]; }
+        List<int> cps = new List<int>();
+        int i = 0;
+        while (i < text.Length) {
+            long dec = Encoding.DecodeCodePointFast(text, i);
+            int used = (int)(dec >> 32);
+            if (used <= 0) { break; }
+            cps.Add((int)(dec & 0xFFFFFFFFL));
+            i = i + used;
+        }
+        byte[] outBytes = new byte[cps.Count];
+        for (int k = 0; k < cps.Count; k = k + 1) {
+            int cp = cps[k];
+            outBytes[k] = cp >= 0 && cp <= 255 ? (byte)cp : (byte)63;
+        }
+        return outBytes;
+    }
+
+    // ISO-8859-1 字节 → UTF-8 字符串。
+    public static string Latin1ToUtf8(byte[] data, int len) {
+        if (data == null || len <= 0) { return ""; }
+        int n = len < data.Length ? len : data.Length;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i = i + 1) {
+            sb.Append(Encoding.Utf8FromCodePoint(data[i] & 255));
+        }
+        return sb.ToString();
+    }
+
+    // 按答复种类编码要写进 property 的字节。
+    public static byte[] EncodeText(string text, int reply) {
+        if (reply == X11Selection.ReplyLatin1) { return X11Selection.Utf8ToLatin1(text); }
+        return Encoding.GetBytes(text != null ? text : "");
+    }
+
+    // 按收到的 property 类型解码：STRING 走 Latin-1，其余（UTF8_STRING/TEXT/text/plain;charset=utf-8）按 UTF-8。
+    public static string DecodeText(byte[] data, int len, long actualType) {
+        if (actualType == X11Selection.AtomXaString) { return X11Selection.Latin1ToUtf8(data, len); }
+        if (data == null || len <= 0) { return ""; }
+        return Encoding.GetString(data, 0, len < data.Length ? len : data.Length);
+    }
+
+    // 由服务器最大请求长度（XExtendedMaxRequestSize 优先，否则 XMaxRequestSize；单位 4 字节）
+    // 推出单次 XChangeProperty 可写字节数：留 256 字节请求头余量，再夹到 [1 KiB, 256 KiB]。
+    public static int ChunkBytes(long maxRequestUnits) {
+        long bytes = maxRequestUnits * 4L - 256L;
+        if (bytes < (long)X11Selection.MinChunkBytes) { return X11Selection.MinChunkBytes; }
+        if (bytes > (long)X11Selection.MaxChunkBytes) { return X11Selection.MaxChunkBytes; }
+        return (int)bytes;
+    }
+
+    public static bool NeedsIncr(int totalBytes, int chunkBytes) {
+        return chunkBytes > 0 && totalBytes > chunkBytes;
+    }
+
+    // INCR 发送方下一块的长度：offset 已发出字节；返回 0 表示该发结束用的零长度块。
+    public static int NextChunkLength(int totalBytes, int offset, int chunkBytes) {
+        if (chunkBytes <= 0 || offset >= totalBytes) { return 0; }
+        int left = totalBytes - offset;
+        return left < chunkBytes ? left : chunkBytes;
+    }
+
+    // XGetWindowProperty（delete=True）读回结果的判定，INCR 接收的状态机靠它区分“陈旧通知”与真失败：
+    // property 已不存在（type == None）是排队里残留的旧 PropertyNotify，应继续等而不是放弃。
+    public const int TakeAbsent = -2;
+    public const int TakeFailed = -1;
+    public const int TakeIncrHeader = 0;
+    public const int TakeData = 1;
+
+    public static int TakeVerdict(int rc, long type, long bytesAfter, long incrAtom) {
+        if (rc != 0) { return X11Selection.TakeFailed; }
+        if (type == 0L) { return X11Selection.TakeAbsent; }
+        if (bytesAfter != 0L) { return X11Selection.TakeFailed; }
+        if (incrAtom != 0L && type == incrAtom) { return X11Selection.TakeIncrHeader; }
+        return X11Selection.TakeData;
+    }
+
+    // SelectionNotify 是否回答的是本次请求：选区与目标都要对上，超时后迟到的旧回复不能冒充下一次读取。
+    public static bool NotifyMatches(long evSelection, long evTarget, long selection, long target) {
+        return evSelection == selection && evTarget == target;
+    }
+
+    // 选区持有者只应答自己仍持有的选区（CLIPBOARD 被别人接管后仍可能持有 PRIMARY）。
+    public static bool ServesSelection(long selection, long clipboardAtom, bool ownClipboard, bool ownPrimary) {
+        if (selection == X11Selection.AtomPrimary) { return ownPrimary; }
+        return clipboardAtom != 0L && selection == clipboardAtom && ownClipboard;
+    }
+
+    // 后台泵退出条件：两个选区都已失去且没有 INCR 传输在途。
+    public static bool PumpShouldExit(bool ownClipboard, bool ownPrimary, int activeTransfers) {
+        return !ownClipboard && !ownPrimary && activeTransfers <= 0;
+    }
+
+    // 同一请求方窗口上还有别的 INCR 传输在途时，不能撤掉它的 PropertyChangeMask。
+    public static bool HasTransferTo(List<X11IncrTransfer> transfers, long requestor) {
+        if (transfers == null) { return false; }
+        for (int i = 0; i < transfers.Count; i = i + 1) {
+            if (transfers[i].Requestor == requestor) { return true; }
+        }
+        return false;
+    }
+
+    // INCR 全程 PropertyNotify(Deleted) 轮数：数据块数 + 最后的零长度块。
+    public static int IncrRounds(int totalBytes, int chunkBytes) {
+        if (chunkBytes <= 0) { return 0; }
+        int blocks = (totalBytes + chunkBytes - 1) / chunkBytes;
+        return blocks + 1;
+    }
+}
+
+// INCR 发送中的一路传输（请求方窗口 + property），由 PropertyNotify(Deleted) 推进。
+public class X11IncrTransfer {
+    public long Requestor;
+    public long Property;
+    public long Type;
+    public byte[] Data;
+    public int Offset;
+    public int Chunk;
+    public bool Done;
+    public long StartedMs;   // 最近一次活动（开始或续写一块）的时刻；陈旧判定从这里算
+
+    public X11IncrTransfer(long requestor, long property, long type, byte[] data, int chunk, long startedMs) {
+        this.Requestor = requestor;
+        this.Property = property;
+        this.Type = type;
+        this.Data = data != null ? data : new byte[0];
+        this.Offset = 0;
+        this.Chunk = chunk;
+        this.Done = false;
+        this.StartedMs = startedMs;
+    }
+
+    // 续写一块即刷新活动时刻：大数据慢速接收方不会因“从开始算”的超时被中途丢弃。
+    public void Touch(long nowMs) { this.StartedMs = nowMs; }
+
+    public bool IsStale(long nowMs, long staleMs) { return nowMs - this.StartedMs > staleMs; }
+
+    // 取下一块的起点与长度并推进；长度 0 即结束块，之后 Done = true。
+    public int TakeNext(out int start) {
+        start = this.Offset;
+        int n = X11Selection.NextChunkLength(this.Data.Length, this.Offset, this.Chunk);
+        this.Offset = this.Offset + n;
+        if (n == 0) { this.Done = true; }
+        return n;
+    }
+}

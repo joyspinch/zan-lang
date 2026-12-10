@@ -1,0 +1,480 @@
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.Intrinsics;
+
+namespace Zan.Formats.Csv;
+
+// RFC 4180 CSV 字节级解析与写出（保留 UTF-8 多字节、自动剥除开头 UTF-8 BOM、允许字段内宽松引号 ab"cd）。
+// 支持自定义分隔符（ParseSep/SerializeSep）与 CRLF/LF/CR 记录分隔；写出与解析严格互逆且不对 = + - @ 做公式中和（由调用方按场景处理）。
+public class Csv {
+    // 单条记录字段数上限（防畸形输入撑爆内存，公开可调）。
+    public static int MaxFieldsPerRecord = 1000000;
+
+    // 单次解析总记录数上限（不含表头，公开可调）。
+    public static int MaxRecords = 1000000;
+
+    private static void GrowCells(ref int[] offs, ref int[] lens, int minCap) {
+        int cur = offs.Length;
+        int next = cur > 0 ? cur * 2 : 128;
+        while (next < minCap) { next = next * 2; }
+        int[] nOffs = new int[next];
+        int[] nLens = new int[next];
+        if (cur > 0) {
+            NativeMemory.Copy((nint)nOffs, (nint)offs, (long)cur * 4L);
+            NativeMemory.Copy((nint)nLens, (nint)lens, (long)cur * 4L);
+        }
+        offs = nOffs;
+        lens = nLens;
+    }
+
+    private static void GrowRows(ref int[] rowStarts, int minCap) {
+        int cur = rowStarts.Length;
+        int next = cur > 0 ? cur * 2 : 64;
+        while (next < minCap) { next = next * 2; }
+        int[] nRows = new int[next];
+        if (cur > 0) {
+            NativeMemory.Copy((nint)nRows, (nint)rowStarts, (long)cur * 4L);
+        }
+        rowStarts = nRows;
+    }
+
+    [Cold]
+    private static void ThrowTooManyFields(int count) {
+        throw new ArgumentException("CSV record has too many fields ("
+            + Convert.ToString(count) + " > "
+            + Convert.ToString(Csv.MaxFieldsPerRecord) + ")");
+    }
+
+    [Cold]
+    private static void ThrowTooManyRecords(int count) {
+        throw new ArgumentException("CSV input has too many records ("
+            + Convert.ToString(count) + " > "
+            + Convert.ToString(Csv.MaxRecords) + ")");
+    }
+
+    // 解析整段 CSV 文本为表（空文本返回零行表）。
+    public static CsvTable Parse(string text) {
+        return Csv.ParseSep(text, ",");
+    }
+
+    // 使用单字符自定义分隔符解析（空或引号/换行回退为逗号）。
+    public static CsvTable ParseSep(string text, string separator) {
+        CsvTable t = new CsvTable();
+        if (text == null || text.Length == 0) { return t; }
+        int sep = 44;
+        if (separator != null && separator.Length > 0) {
+            sep = separator[0] & 255;
+            if (sep == 34 || sep == 13 || sep == 10) { sep = 44; }
+        }
+        int n = text.Length;
+        nint tPtr = (nint)text;
+        int i = 0;
+        if (n >= 3 && (NativeMemory.AsRef<byte>(tPtr) & 255) == 239 && (NativeMemory.AsRef<byte>(tPtr + (nint)1) & 255) == 187
+            && (NativeMemory.AsRef<byte>(tPtr + (nint)2) & 255) == 191) {
+            i = 3;  // UTF-8 BOM
+        }
+        int cellCap = n > 2048 ? ((n / 8) + 32) : 128;
+        if (cellCap > 2097152) { cellCap = 2097152; }
+        int rowCap = n > 2048 ? ((n / 48) + 16) : 64;
+        if (rowCap > 262144) { rowCap = 262144; }
+        int[] cellOff = new int[cellCap];
+        int[] cellLen = new int[cellCap];
+        int[] rowStarts = new int[rowCap];
+        int cellCount = 0;
+        int recCount = 0;
+        rowStarts[0] = 0;
+        int curRecStart = 0;
+        int maxFields = Csv.MaxFieldsPerRecord;
+        int maxRecords = Csv.MaxRecords;
+        List<string> escStrings = null;
+        StringBuilder sb = null;
+        int fieldStart = i;
+        bool hasQuoted = false;
+        bool dirty = false;
+        Vector128 vSep = Vector128.Create((byte)sep);
+        Vector128 vQuote = Vector128.Create((byte)34);
+        Vector128 vLf = Vector128.Create((byte)10);
+        Vector128 vCr = Vector128.Create((byte)13);
+
+        while (i < n) {
+            if (!hasQuoted && n - i >= 16) {
+                Vector128 chunk = Vector128.Load(tPtr + (nint)i);
+                Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vSep), Vector128.Equals(chunk, vQuote));
+                Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vLf), Vector128.Equals(chunk, vCr));
+                Vector128 matched = Vector128.Or(m1, m2);
+                ulong loMask = (ulong)matched.Low & 0x8080808080808080UL;
+                ulong hiMask = (ulong)matched.High & 0x8080808080808080UL;
+                if (loMask == 0UL && hiMask == 0UL) {
+                    dirty = true;
+                    i = i + 16;
+                    continue;
+                }
+                bool chunkDone = false;
+                bool fallthroughQuote = false;
+                while (loMask != 0UL) {
+                    int bIdx = BitOperations.TrailingZeroCount(loMask) >> 3;
+                    int hit = i + bIdx;
+                    int delim = NativeMemory.AsRef<byte>(tPtr + (nint)hit) & 255;
+                    if (delim == sep) {
+                        int curRecLen = cellCount - curRecStart;
+                        if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1); }
+                        if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
+                        cellOff[cellCount] = fieldStart;
+                        cellLen[cellCount] = hit - fieldStart;
+                        cellCount = cellCount + 1;
+                        dirty = true;
+                        fieldStart = hit + 1;
+                        loMask = loMask & (loMask - 1UL);
+                    } else if (delim == 13 || delim == 10) {
+                        int curRecLen = cellCount - curRecStart;
+                        if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1); }
+                        if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
+                        cellOff[cellCount] = fieldStart;
+                        cellLen[cellCount] = hit - fieldStart;
+                        cellCount = cellCount + 1;
+                        int next = (delim == 13 && hit + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(hit + 1)) & 255) == 10)
+                            ? (hit + 2) : (hit + 1);
+                        fieldStart = next;
+                        i = next;
+                        if (recCount >= 1 && (recCount - 1) >= maxRecords) { Csv.ThrowTooManyRecords(recCount); }
+                        recCount = recCount + 1;
+                        if (recCount >= rowCap) { Csv.GrowRows(ref rowStarts, recCount + 1); rowCap = rowStarts.Length; }
+                        rowStarts[recCount] = cellCount;
+                        curRecStart = cellCount;
+                        dirty = false;
+                        chunkDone = true;
+                        break;
+                    } else {
+                        i = hit;
+                        dirty = true;
+                        fallthroughQuote = true;
+                        break;
+                    }
+                }
+                if (chunkDone) { continue; }
+                if (!fallthroughQuote) {
+                    while (hiMask != 0UL) {
+                        int bIdx = BitOperations.TrailingZeroCount(hiMask) >> 3;
+                        int hit = i + 8 + bIdx;
+                        int delim = NativeMemory.AsRef<byte>(tPtr + (nint)hit) & 255;
+                        if (delim == sep) {
+                            int curRecLen = cellCount - curRecStart;
+                            if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1); }
+                            if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
+                            cellOff[cellCount] = fieldStart;
+                            cellLen[cellCount] = hit - fieldStart;
+                            cellCount = cellCount + 1;
+                            dirty = true;
+                            fieldStart = hit + 1;
+                            hiMask = hiMask & (hiMask - 1UL);
+                        } else if (delim == 13 || delim == 10) {
+                            int curRecLen = cellCount - curRecStart;
+                            if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1); }
+                            if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
+                            cellOff[cellCount] = fieldStart;
+                            cellLen[cellCount] = hit - fieldStart;
+                            cellCount = cellCount + 1;
+                            int next = (delim == 13 && hit + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(hit + 1)) & 255) == 10)
+                                ? (hit + 2) : (hit + 1);
+                            fieldStart = next;
+                            i = next;
+                            if (recCount >= 1 && (recCount - 1) >= maxRecords) { Csv.ThrowTooManyRecords(recCount); }
+                            recCount = recCount + 1;
+                            if (recCount >= rowCap) { Csv.GrowRows(ref rowStarts, recCount + 1); rowCap = rowStarts.Length; }
+                            rowStarts[recCount] = cellCount;
+                            curRecStart = cellCount;
+                            dirty = false;
+                            chunkDone = true;
+                            break;
+                        } else {
+                            i = hit;
+                            dirty = true;
+                            fallthroughQuote = true;
+                            break;
+                        }
+                    }
+                    if (!chunkDone && !fallthroughQuote) {
+                        dirty = true;
+                        i = i + 16;
+                    }
+                    if (!fallthroughQuote) { continue; }
+                }
+            }
+
+            int c = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
+            if (c == 34) {  // '"'
+                if (!hasQuoted) {
+                    hasQuoted = true;
+                    if (sb == null) { sb = new StringBuilder(); }
+                    else { sb.Clear(); }
+                    if (i > fieldStart) {
+                        sb.Append(new StringView(tPtr + (nint)fieldStart, i - fieldStart));
+                    }
+                }
+                if (sb.Length == 0) {
+                    dirty = true;
+                    i = i + 1;
+                    while (i < n) {
+                        int q = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
+                        if (q == 34) {
+                            if (i + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(i + 1)) & 255) == 34) {
+                                sb.Append("\"");
+                                i = i + 2;
+                            } else {
+                                i = i + 1;
+                                break;
+                            }
+                        } else {
+                            int start = i;
+                            int hit = NativeMemory.Find(tPtr, start, 34, n - start);
+                            i = hit < 0 ? n : hit;
+                            sb.Append(new StringView(tPtr + (nint)start, i - start));
+                        }
+                    }
+                } else {
+                    sb.Append("\"");
+                    i = i + 1;
+                    dirty = true;
+                }
+                continue;
+            }
+            if (c == sep) {
+                int curRecLen = cellCount - curRecStart;
+                if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1); }
+                if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
+                if (hasQuoted) {
+                    if (escStrings == null) { escStrings = new List<string>(); }
+                    cellOff[cellCount] = 0;
+                    cellLen[cellCount] = -1 - escStrings.Count;
+                    escStrings.Add(sb.ToString());
+                } else {
+                    cellOff[cellCount] = fieldStart;
+                    cellLen[cellCount] = i - fieldStart;
+                }
+                cellCount = cellCount + 1;
+                hasQuoted = false;
+                dirty = true;
+                i = i + 1;
+                fieldStart = i;
+                continue;
+            }
+            if (c == 13 || c == 10) {
+                int curRecLen = cellCount - curRecStart;
+                if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1); }
+                if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
+                if (hasQuoted) {
+                    if (escStrings == null) { escStrings = new List<string>(); }
+                    cellOff[cellCount] = 0;
+                    cellLen[cellCount] = -1 - escStrings.Count;
+                    escStrings.Add(sb.ToString());
+                } else {
+                    cellOff[cellCount] = fieldStart;
+                    cellLen[cellCount] = i - fieldStart;
+                }
+                cellCount = cellCount + 1;
+                hasQuoted = false;
+                if (c == 13 && i + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(i + 1)) & 255) == 10) {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                fieldStart = i;
+                if (recCount >= 1 && (recCount - 1) >= maxRecords) { Csv.ThrowTooManyRecords(recCount); }
+                recCount = recCount + 1;
+                if (recCount >= rowCap) { Csv.GrowRows(ref rowStarts, recCount + 1); rowCap = rowStarts.Length; }
+                rowStarts[recCount] = cellCount;
+                curRecStart = cellCount;
+                dirty = false;
+                continue;
+            }
+            int begin = i;
+            while (i < n) {
+                int d = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
+                if (d == sep || d == 13 || d == 10 || d == 34) { break; }
+                i = i + 1;
+            }
+            if (hasQuoted) {
+                sb.Append(new StringView(tPtr + (nint)begin, i - begin));
+                dirty = true;
+            } else if (i < n && (NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255) == sep) {
+                int curRecLen = cellCount - curRecStart;
+                if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1); }
+                if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
+                cellOff[cellCount] = fieldStart;
+                cellLen[cellCount] = i - fieldStart;
+                cellCount = cellCount + 1;
+                dirty = true;
+                i = i + 1;
+                fieldStart = i;
+            } else {
+                dirty = true;
+            }
+        }
+        if (dirty) {
+            int curRecLen = cellCount - curRecStart;
+            if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1); }
+            if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
+            if (hasQuoted) {
+                if (escStrings == null) { escStrings = new List<string>(); }
+                cellOff[cellCount] = 0;
+                cellLen[cellCount] = -1 - escStrings.Count;
+                escStrings.Add(sb.ToString());
+            } else {
+                cellOff[cellCount] = fieldStart;
+                cellLen[cellCount] = n - fieldStart;
+            }
+            cellCount = cellCount + 1;
+            if (recCount >= 1 && (recCount - 1) >= maxRecords) { Csv.ThrowTooManyRecords(recCount); }
+            recCount = recCount + 1;
+            if (recCount >= rowCap) { Csv.GrowRows(ref rowStarts, recCount + 1); rowCap = rowStarts.Length; }
+            rowStarts[recCount] = cellCount;
+        }
+        t.rawSrc = text;
+        t.rawPtr = tPtr;
+        t.cellOff = cellOff;
+        t.cellLen = cellLen;
+        t.rowStarts = rowStarts;
+        t.escStrings = escStrings;
+        t.cellCount = cellCount;
+        t.recordCount = recCount;
+        return t;
+    }
+
+    // 解析单行记录（返回首条记录；空行或 null 返回空列表）。
+    public static List<string> ParseRow(string line) {
+        if (line == null) { return new List<string>(); }
+        CsvTable t = Csv.Parse(line);
+        if (t.HeaderCount() > 0) { return t.Header(); }
+        if (t.RowCount() > 0) { return t.Rows()[0]; }
+        return new List<string>();
+    }
+
+    // 写出单个字段（含逗号、引号或换行时加引号并翻倍内部引号）。
+    public static string Escape(string field) {
+        return Csv.EscapeSep(field, ",");
+    }
+
+    // 同 Escape，使用自定义分隔符判断是否加引号（多字符分隔符按子串匹配）。
+    public static string EscapeSep(string field, string separator) {
+        if (field == null) { return ""; }
+        int flen = field.Length;
+        int sepChar = (separator != null && separator.Length == 1) ? (separator[0] & 255) : -1;
+        bool needQuote = false;
+        if (sepChar >= 0) {
+            for (int i = 0; i < flen; i = i + 1) {
+                int c = field[i] & 255;
+                if (c == sepChar || c == 34 || c == 10 || c == 13) {
+                    needQuote = true;
+                    break;
+                }
+            }
+        } else {
+            if (separator != null && field.IndexOf(separator, 0) >= 0) { needQuote = true; }
+            else if (field.IndexOf("\"", 0) >= 0 || field.IndexOf("\n", 0) >= 0 || field.IndexOf("\r", 0) >= 0) { needQuote = true; }
+        }
+        if (!needQuote) { return field; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("\"");
+        int last = 0;
+        nint fp = (nint)field;
+        while (last < flen) {
+            int hit = NativeMemory.Find(fp, last, 34, flen - last);
+            if (hit < 0) {
+                sb.Append(new StringView(fp + (nint)last, flen - last));
+                break;
+            }
+            if (hit > last) { sb.Append(new StringView(fp + (nint)last, hit - last)); }
+            sb.Append("\"\"");
+            last = hit + 1;
+        }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+
+    // 把一条记录写为一行（逗号分隔，不含行尾换行符）。
+    public static string RowToText(List<string> fields) {
+        return Csv.RowToTextSep(fields, ",");
+    }
+
+    // 直接将转义后字段追加到目标 StringBuilder（无须引号时零临时分配）。
+    private static void AppendEscapedSep(StringBuilder sb, string field, string separator, int sepChar) {
+        if (field == null || field.Length == 0) { return; }
+        int flen = field.Length;
+        nint fPtr = (nint)field;
+        bool needQuote = false;
+        if (sepChar >= 0) {
+            for (int i = 0; i < flen; i = i + 1) {
+                int c = NativeMemory.AsRef<byte>(fPtr + (nint)i) & 255;
+                if (c == sepChar || c == 34 || c == 10 || c == 13) {
+                    needQuote = true;
+                    break;
+                }
+            }
+        } else {
+            if (separator != null && field.IndexOf(separator, 0) >= 0) { needQuote = true; }
+            else if (field.IndexOf("\"", 0) >= 0 || field.IndexOf("\n", 0) >= 0 || field.IndexOf("\r", 0) >= 0) { needQuote = true; }
+        }
+        if (!needQuote) {
+            sb.Append(field);
+            return;
+        }
+        sb.Append("\"");
+        int last = 0;
+        while (last < flen) {
+            int hit = NativeMemory.Find(fPtr, last, 34, flen - last);
+            if (hit < 0) {
+                sb.Append(new StringView(fPtr + (nint)last, flen - last));
+                break;
+            }
+            if (hit > last) { sb.Append(new StringView(fPtr + (nint)last, hit - last)); }
+            sb.Append("\"\"");
+            last = hit + 1;
+        }
+        sb.Append("\"");
+    }
+
+    // 把一条记录写为一行（自定义分隔符，不含行尾换行符）。
+    public static string RowToTextSep(List<string> fields, string separator) {
+        if (fields == null) { return ""; }
+        string sep = separator != null ? separator : ",";
+        int sepChar = sep.Length == 1 ? (sep[0] & 255) : -1;
+        StringBuilder sb = new StringBuilder();
+        int n = fields.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            if (i > 0) { sb.Append(sep); }
+            Csv.AppendEscapedSep(sb, fields[i], sep, sepChar);
+        }
+        return sb.ToString();
+    }
+
+    // 把行列表序列化为 CSV 文本（逗号分隔），每条记录
+    // 以 '\n' 结尾。
+    public static string Serialize(List<List<string>> rows) {
+        return Csv.SerializeSep(rows, ",");
+    }
+
+    // 把行列表序列化为 CSV 文本（自定义分隔符），每条
+    // 记录以 '\n' 结尾（共享单 StringBuilder 零逐行临时串）。
+    public static string SerializeSep(List<List<string>> rows, string separator) {
+        if (rows == null) { return ""; }
+        int nr = rows.Count;
+        string sep = separator != null ? separator : ",";
+        int sepChar = sep.Length == 1 ? (sep[0] & 255) : -1;
+        int initCap = nr > 2000000 ? 96000000 : (nr * 48 + 32);
+        StringBuilder sb = new StringBuilder(initCap);
+        for (int r = 0; r < nr; r = r + 1) {
+            List<string> fields = rows[r];
+            if (fields != null) {
+                int nf = fields.Count;
+                for (int i = 0; i < nf; i = i + 1) {
+                    if (i > 0) { sb.Append(sep); }
+                    Csv.AppendEscapedSep(sb, fields[i], sep, sepChar);
+                }
+            }
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+}

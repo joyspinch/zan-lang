@@ -1,0 +1,447 @@
+using System;
+
+namespace Zan.Desktop.Media.AudioEngine;
+
+// Vorbis I canonical Huffman + Vector Quantization (VQ) codebook.
+internal class VorbisCodebook {
+    const int FastBits = 10;
+    const int FastSize = 1024;
+
+    public int Dimensions;
+    public int Entries;
+    public int LookupType;
+
+    // Fast 10-bit lookup table indexed by LSB-first peeked bits.
+    byte[] fastLen;
+    int[] fastVal; // For scalar: original entry index. For VQ: compact used-entry index.
+
+    // Full binary tree fallback for codes > 10 bits or near end-of-packet.
+    int[] treeLeft;
+    int[] treeRight;
+    int[] treeVal;
+    int treeNodeCount;
+    bool hasAnyEntry;
+
+    // Pre-expanded VQ float vectors indexed by compactUsedIdx * Dimensions.
+    float[] vqValues;
+
+    public static int Ilog(int v) {
+        int ret = 0;
+        int x = v;
+        while (x > 0) {
+            ret = ret + 1;
+            x = x >> 1;
+        }
+        return ret;
+    }
+
+    static float Float32Unpack(uint raw) {
+        uint mantissa = raw & 0x1FFFFFU;
+        uint sign = raw & 0x80000000U;
+        int exponent = (int)((raw & 0x7FE00000U) >>> 21);
+        // 2^(exponent - 788) represented directly as normal IEEE-754 double (biased exp in [235, 1258]).
+        long expBits = (long)(1023 + exponent - 788) << 52;
+        double scale = NativeMemory.AsF64(expBits);
+        double val = (double)mantissa * scale;
+        if (sign != 0U) {
+            val = -val;
+        }
+        return (float)val;
+    }
+
+    static bool PowExceeds(long baseVal, int exp, long limit) {
+        long acc = 1L;
+        for (int i = 0; i < exp; i++) {
+            if (baseVal > 0L && acc > limit / baseVal) {
+                return true;
+            }
+            acc = acc * baseVal;
+        }
+        return acc > limit;
+    }
+
+    static int Lookup1Values(int entries, int dimensions) {
+        if (entries <= 0 || dimensions <= 0) {
+            return 0;
+        }
+        if (dimensions == 1) {
+            return entries;
+        }
+        int r = (int)Math.Floor(Math.Exp(Math.Log((double)entries) / (double)dimensions));
+        if (r < 0) {
+            r = 0;
+        }
+        while (!VorbisCodebook.PowExceeds((long)(r + 1), dimensions, (long)entries)) {
+            r = r + 1;
+        }
+        while (r > 0 && VorbisCodebook.PowExceeds((long)r, dimensions, (long)entries)) {
+            r = r - 1;
+        }
+        return r;
+    }
+
+    static uint BitReverse(uint code, int len) {
+        uint rev = 0U;
+        uint c = code;
+        for (int i = 0; i < len; i++) {
+            rev = (rev << 1) | (c & 1U);
+            c = c >> 1;
+        }
+        return rev;
+    }
+
+    void EnsureTreeCapacity(int needed) {
+        if (needed <= this.treeLeft.Length) {
+            return;
+        }
+        int newCap = this.treeLeft.Length * 2;
+        while (newCap < needed) {
+            newCap = newCap * 2;
+        }
+        int[] nl = new int[newCap];
+        int[] nr = new int[newCap];
+        int[] nv = new int[newCap];
+        for (int i = 0; i < this.treeNodeCount; i++) {
+            nl[i] = this.treeLeft[i];
+            nr[i] = this.treeRight[i];
+            nv[i] = this.treeVal[i];
+        }
+        this.treeLeft = nl;
+        this.treeRight = nr;
+        this.treeVal = nv;
+    }
+
+    int AllocTreeNode() {
+        this.EnsureTreeCapacity(this.treeNodeCount + 1);
+        int idx = this.treeNodeCount;
+        this.treeLeft[idx] = -1;
+        this.treeRight[idx] = -1;
+        this.treeVal[idx] = -1;
+        this.treeNodeCount = idx + 1;
+        return idx;
+    }
+
+    void InsertCodeword(uint revCode, int len, int symbolVal) {
+        // Insert into binary tree (LSB of revCode = first bit read from bitstream).
+        int node = 0;
+        for (int b = 0; b < len; b++) {
+            uint bit = (revCode >> b) & 1U;
+            if (bit == 0U) {
+                int next = this.treeLeft[node];
+                if (next < 0) {
+                    next = this.AllocTreeNode();
+                    this.treeLeft[node] = next;
+                }
+                node = next;
+            } else {
+                int next = this.treeRight[node];
+                if (next < 0) {
+                    next = this.AllocTreeNode();
+                    this.treeRight[node] = next;
+                }
+                node = next;
+            }
+        }
+        this.treeVal[node] = symbolVal;
+
+        // Populate 10-bit fast lookup table for short codes.
+        if (len <= VorbisCodebook.FastBits) {
+            int step = 1 << len;
+            int baseIdx = (int)revCode;
+            for (int idx = baseIdx; idx < VorbisCodebook.FastSize; idx = idx + step) {
+                this.fastLen[idx] = (byte)len;
+                this.fastVal[idx] = symbolVal;
+            }
+        }
+    }
+
+    public static VorbisCodebook Parse(VorbisBitReader reader) {
+        uint sync = reader.ReadBitsStrict(24);
+        if (sync != 0x564342U) {
+            throw new FormatException("Invalid Vorbis codebook sync pattern (expected 'BCV').");
+        }
+        int dim = (int)reader.ReadBitsStrict(16);
+        int entries = (int)reader.ReadBitsStrict(24);
+        if (entries < 0 || entries > 1048576) {
+            throw new FormatException("Vorbis codebook entry count out of supported range.");
+        }
+
+        byte[] lengths = new byte[entries];
+        int ordered = (int)reader.ReadBitsStrict(1);
+        if (ordered == 0) {
+            int sparse = (int)reader.ReadBitsStrict(1);
+            for (int i = 0; i < entries; i++) {
+                if (sparse != 0) {
+                    int flag = (int)reader.ReadBitsStrict(1);
+                    if (flag != 0) {
+                        lengths[i] = (byte)(reader.ReadBitsStrict(5) + 1U);
+                    } else {
+                        lengths[i] = (byte)0;
+                    }
+                } else {
+                    lengths[i] = (byte)(reader.ReadBitsStrict(5) + 1U);
+                }
+            }
+        } else {
+            int curEntry = 0;
+            int curLen = (int)reader.ReadBitsStrict(5) + 1;
+            while (curEntry < entries) {
+                int bits = VorbisCodebook.Ilog(entries - curEntry);
+                int number = (int)reader.ReadBitsStrict(bits);
+                if (curLen > 32 || curEntry + number > entries) {
+                    throw new FormatException("Invalid ordered codebook length run in Vorbis setup.");
+                }
+                for (int k = 0; k < number; k++) {
+                    lengths[curEntry + k] = (byte)curLen;
+                }
+                curEntry = curEntry + number;
+                curLen = curLen + 1;
+            }
+        }
+
+        int lookupType = (int)reader.ReadBitsStrict(4);
+        if (lookupType > 2) {
+            throw new FormatException("Unsupported Vorbis codebook lookup type.");
+        }
+
+        float minVal = 0.0f;
+        float deltaVal = 0.0f;
+        bool sequenceP = false;
+        int lookupValues = 0;
+        uint[] multiplicands = null;
+
+        if (lookupType == 1 || lookupType == 2) {
+            minVal = VorbisCodebook.Float32Unpack(reader.ReadBitsStrict(32));
+            deltaVal = VorbisCodebook.Float32Unpack(reader.ReadBitsStrict(32));
+            int valueBits = (int)reader.ReadBitsStrict(4) + 1;
+            sequenceP = reader.ReadBitsStrict(1) != 0U;
+            if (lookupType == 1) {
+                lookupValues = VorbisCodebook.Lookup1Values(entries, dim);
+            } else {
+                long lv64 = (long)entries * (long)dim;
+                if (lv64 > 16777216L) {
+                    throw new FormatException("Vorbis VQ lookup table exceeds supported size.");
+                }
+                lookupValues = (int)lv64;
+            }
+            multiplicands = new uint[lookupValues];
+            for (int i = 0; i < lookupValues; i++) {
+                multiplicands[i] = reader.ReadBitsStrict(valueBits);
+            }
+        }
+
+        VorbisCodebook cb = new VorbisCodebook();
+        cb.Dimensions = dim;
+        cb.Entries = entries;
+        cb.LookupType = lookupType;
+        cb.BuildHuffmanAndVq(lengths, minVal, deltaVal, sequenceP, lookupValues, multiplicands);
+        return cb;
+    }
+
+    void BuildHuffmanAndVq(
+        byte[] lengths,
+        float minVal,
+        float deltaVal,
+        bool sequenceP,
+        int lookupValues,
+        uint[] multiplicands) {
+        int entries = this.Entries;
+        int usedCount = 0;
+        for (int i = 0; i < entries; i++) {
+            if (lengths[i] > (byte)0) {
+                usedCount = usedCount + 1;
+            }
+        }
+
+        this.fastLen = new byte[VorbisCodebook.FastSize];
+        this.fastVal = new int[VorbisCodebook.FastSize];
+        int initTreeCap = usedCount * 2 + 4;
+        if (initTreeCap < 16) {
+            initTreeCap = 16;
+        }
+        this.treeLeft = new int[initTreeCap];
+        this.treeRight = new int[initTreeCap];
+        this.treeVal = new int[initTreeCap];
+        this.treeNodeCount = 0;
+        this.AllocTreeNode(); // Root node 0.
+        this.hasAnyEntry = usedCount > 0;
+
+        if (usedCount == 0) {
+            return;
+        }
+
+        bool isVq = this.LookupType == 1 || this.LookupType == 2;
+        int dim = this.Dimensions;
+        if (isVq) {
+            long totalVq = (long)usedCount * (long)dim;
+            if (totalVq > 33554432L) {
+                throw new FormatException("Vorbis expanded VQ table exceeds memory limit.");
+            }
+            this.vqValues = new float[(int)totalVq];
+        }
+
+        uint[] marker = new uint[33];
+        int compactIdx = 0;
+
+        for (int i = 0; i < entries; i++) {
+            int len = (int)lengths[i];
+            if (len == 0) {
+                continue;
+            }
+            if (len > 32) {
+                throw new FormatException("Vorbis Huffman code length exceeds 32 bits.");
+            }
+
+            uint entryCode = marker[len];
+            if (len < 32 && (entryCode >> len) != 0U) {
+                throw new FormatException("Overspecified Vorbis Huffman tree.");
+            }
+
+            // Propagate marker downward for shorter lengths.
+            for (int l = len; l > 0; l--) {
+                if ((marker[l] & 1U) != 0U) {
+                    if (l == 1) {
+                        marker[1] = marker[1] + 1U;
+                    } else {
+                        marker[l] = marker[l - 1] << 1;
+                    }
+                    break;
+                }
+                marker[l] = marker[l] + 1U;
+            }
+
+            // Propagate marker upward for longer lengths.
+            uint prevCode = entryCode;
+            for (int l = len + 1; l <= 32; l++) {
+                if ((marker[l] >> 1) == prevCode) {
+                    prevCode = marker[l];
+                    marker[l] = marker[l - 1] << 1;
+                } else {
+                    break;
+                }
+            }
+
+            uint revCode = VorbisCodebook.BitReverse(entryCode, len);
+            int symVal = isVq ? compactIdx : i;
+            this.InsertCodeword(revCode, len, symVal);
+
+            if (isVq) {
+                int vqBase = compactIdx * dim;
+                float last = 0.0f;
+                if (this.LookupType == 1) {
+                    int indexDiv = 1;
+                    for (int d = 0; d < dim; d++) {
+                        int multOff = (i / indexDiv) % lookupValues;
+                        float val = (float)multiplicands[multOff] * deltaVal + minVal + last;
+                        if (sequenceP) {
+                            last = val;
+                        }
+                        this.vqValues[vqBase + d] = val;
+                        if (d + 1 < dim) {
+                            indexDiv = indexDiv * lookupValues;
+                        }
+                    }
+                } else {
+                    int multOff = i * dim;
+                    for (int d = 0; d < dim; d++) {
+                        float val = (float)multiplicands[multOff + d] * deltaVal + minVal + last;
+                        if (sequenceP) {
+                            last = val;
+                        }
+                        this.vqValues[vqBase + d] = val;
+                    }
+                }
+                compactIdx = compactIdx + 1;
+            }
+        }
+    }
+
+    // Decodes a single symbol from the bitstream. Returns -1 on EOP or invalid code.
+    public int DecodeSymbol(VorbisBitReader reader) {
+        if (!this.hasAnyEntry || reader.Eop) {
+            return -1;
+        }
+        int rem = reader.RemainingBits;
+        if (rem <= 0) {
+            reader.ReadBits(1); // Set EOP flag.
+            return -1;
+        }
+
+        if (rem >= VorbisCodebook.FastBits) {
+            int peek = reader.PeekBits(VorbisCodebook.FastBits);
+            int len = (int)this.fastLen[peek];
+            if (len > 0) {
+                reader.SkipBits(len);
+                return this.fastVal[peek];
+            }
+        }
+
+        // Fallback to bit-by-bit tree walk for long codes (>10 bits) or near EOP.
+        int node = 0;
+        while (node >= 0) {
+            int val = this.treeVal[node];
+            if (val >= 0) {
+                return val;
+            }
+            uint bit = reader.ReadBits(1);
+            if (reader.Eop) {
+                return -1;
+            }
+            node = bit == 0U ? this.treeLeft[node] : this.treeRight[node];
+        }
+        return -1;
+    }
+
+    // Decodes a VQ vector and adds its components sequentially into dst[offset..offset+dim-1].
+    public bool DecodeVqAddSeq(VorbisBitReader reader, float[] dst, int offset, int limit) {
+        int compactIdx = this.DecodeSymbol(reader);
+        if (compactIdx < 0) {
+            return false;
+        }
+        int dim = this.Dimensions;
+        int vqBase = compactIdx * dim;
+        float[] vq = this.vqValues;
+        for (int d = 0; d < dim; d++) {
+            int pos = offset + d;
+            if (pos < limit) {
+                dst[pos] = dst[pos] + vq[vqBase + d];
+            }
+        }
+        return true;
+    }
+
+    // Decodes a VQ vector and adds its components strided into dst[offset + d * stride].
+    public bool DecodeVqAddStrided(VorbisBitReader reader, float[] dst, int offset, int stride, int limit) {
+        int compactIdx = this.DecodeSymbol(reader);
+        if (compactIdx < 0) {
+            return false;
+        }
+        int dim = this.Dimensions;
+        int vqBase = compactIdx * dim;
+        float[] vq = this.vqValues;
+        for (int d = 0; d < dim; d++) {
+            int pos = offset + d * stride;
+            if (pos < limit) {
+                dst[pos] = dst[pos] + vq[vqBase + d];
+            }
+        }
+        return true;
+    }
+
+    // Decodes a VQ vector directly into dst[offset..offset+dim-1] (used by Floor 0).
+    public bool DecodeVqCopy(VorbisBitReader reader, float[] dst, int offset, int maxCount) {
+        int compactIdx = this.DecodeSymbol(reader);
+        if (compactIdx < 0) {
+            return false;
+        }
+        int dim = this.Dimensions;
+        int vqBase = compactIdx * dim;
+        float[] vq = this.vqValues;
+        for (int d = 0; d < dim; d++) {
+            if (offset + d < maxCount) {
+                dst[offset + d] = vq[vqBase + d];
+            }
+        }
+        return true;
+    }
+}
