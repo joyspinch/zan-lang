@@ -68,6 +68,12 @@ foreach(example IN LISTS examples)
   if(EXISTS "${example_dir}/README.md")
     continue()
   endif()
+  # Multi-file examples keep one README at their project root (examples/<name>/),
+  # not next to every source under src/.
+  string(REGEX MATCH "^examples/[^/]+" example_root "${rel}")
+  if(example_root AND EXISTS "${ROOT}/${example_root}/README.md")
+    continue()
+  endif()
   file(READ "${example}" example_text)
   string(REGEX MATCH "^[ \t]*///|^[ \t]*//" has_comment "${example_text}")
   if(NOT has_comment)

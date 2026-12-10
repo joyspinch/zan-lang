@@ -3762,7 +3762,7 @@ endfunction()
 
 # 用例不走通用 glob 的名字（各自有专属 harness）。这份名单是 glob 跳过逻辑
 # 与"基准文件存在性"守卫的共同真相源：少一处同步，守卫就会误报或漏报。
-set(_conf_skip_cases arc_net_publish embed_compress publish_design_embed shard_deep_refl shard_struct_field
+set(_conf_skip_cases arc_net_publish embed_compress embed_rodata publish_design_embed shard_deep_refl shard_struct_field
   # B-ID98 OOM 注入直钉：必须带 ZAN_OOM_INJECT_SITE 环境变量才有意义，
   # 走 run_oom_case.cmake 单独注册（无注入裸跑会让 monitor fatal 用例
   # 正常结束而 golden 期待的是 fatal 空输出）。

@@ -13,7 +13,7 @@
 # Skipped wholesale (not draw paths / not colors):
 #   Backend/**                          Win32 interop (WS_*/GENERIC_*/DWM flags)
 #   Component/WebView/WebView2.zan      child-window style flag combination
-#   Theme.zan, Style.zan, Style.Defaults.zan, StyleBox.zan, Fx.zan   the style layer itself
+#   Theme.zan, Style.zan, Style.Defaults.zan, StyleBox.zan (+ .Paint), Fx.zan   the style layer itself
 #   EditorPalette.zan, ChartSkin.zan    named palette definitions (colors by trade)
 #
 # Inputs: ROOT (repository root).
@@ -28,12 +28,27 @@ set(_budget
   "packages/Zan.Gui/src/Zan/Gui/Graphics/Canvas.Text.zan=2"              # RGB 24-bit channel mask (0x00FFFFFF)
   "packages/Zan.Gui/src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.zan=15"       # RGB 24-bit channel mask (0x00FFFFFF)
   "packages/Zan.Gui/src/Zan/Gui/Graphics/Cpu/GuiColorOps.zan=2"          # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/TextLayouter.zan=1"        # Unicode max codepoint sentinel (0x10FFFF)
-  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/TrueTypeFont.zan=19"       # SFNT table tags & 31-bit offset limits
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/TextLayouter.zan=2"        # Unicode max codepoint sentinel (0x10FFFF), twice
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/TrueTypeFont.zan=31"       # SFNT table tags & 31-bit offset limits
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/ColorBitmapGlyphs.zan=6"   # sbix/CBDT table tags, graphic-type tags, size limits
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/FontFileReader.zan=12"     # SFNT/TTC table tags
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/GlyphCache.zan=1"          # glyph-key bitfield mask
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/GposKerning.zan=1"         # OpenType 'kern' feature tag
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/GsubShaper.zan=12"         # OpenType GSUB feature tags
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/MorxShaper.zan=1"          # AAT morx subtable flag/offset bitfields
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/ScriptRunShaper.zan=27"    # OpenType per-script feature tag lists
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/WinDirectWrite.zan=2"      # DirectWrite COM IID words
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/D3D12/D3d12Api.zan=14"          # DXGI/D3D12 COM IID words
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlBackend.zan=1"          # byte-to-RGBA splat multiplier (0x01010101)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/GuiRuntime.zan=2"               # streaming texture serial high-bit range
+  "packages/Zan.Gui/src/Zan/Gui/Core/Styling/StyleSheet/StyleSheetBinary.zan=1"  # "ZCSS" binary magic
+  "packages/Zan.Gui/src/Zan/Gui/Dialogs/WinFileDialog.zan=2"             # SIGDN_FILESYSPATH / HRESULT_FROM_WIN32(ERROR_CANCELLED)
+  "packages/Zan.Gui.Cad/src/Zan/Gui/Cad/Gpu/CadSoftEngine.zan=2"        # selection highlight, mirrors the tint baked into CadShaders (CPU/GPU parity)
+  "packages/Zan.Gui.Workflow/src/Zan/Gui/Workflow/WorkflowPort.zan=19"  # port data-type / node-category semantic palette (overridable via Register*Color)
   "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlBatcher.zan=1"          # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlBindings.zan=3"         # OpenGL enum/bitmask constants
-  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlContext.zan=2"          # OpenGL bitmask/framebuffer constants
-  "packages/Zan.Gui/src/Zan/Gui/Graphics/MacCoreText.zan=1"              # CoreFoundation kCFStringEncodingUTF8 (0x08000100)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlBindings.zan=8"         # OpenGL enum/bitmask constants
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlContext.zan=3"          # OpenGL bitmask/framebuffer constants, streaming serial bit
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/MacCoreText.zan=3"              # kCFStringEncodingUTF8 (0x08000100), glyph tile id range
   "packages/Zan.Gui/src/Zan/Gui/Graphics/Text/RichTextParser.zan=6"      # inline rich-text #R/#Y/#B/#G/#H/#L shortcut tags
   "packages/Zan.Gui.Cef/src/Zan/Gui/Cef/CefPlatform.zan=2"               # Win32 WS_* window style flags
   "packages/Zan.Gui.Charts/src/Zan/Gui/Charts/ChartColor.zan=1"          # RGB 24-bit channel mask (0x00FFFFFF)
@@ -62,6 +77,7 @@ foreach(_f ${_sources})
      OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/Style/Style.zan"
      OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/Style/Style.Defaults.zan"
      OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/StyleBox/StyleBox.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/StyleBox/StyleBox.Paint.zan"
      OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Graphics/Fx.zan")
     continue()
   endif()
