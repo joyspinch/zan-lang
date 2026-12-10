@@ -1,0 +1,152 @@
+using System;
+using Zan.Net.Sockets;
+
+namespace Zan.Net.Sip;
+
+// RTP 数据包（RFC 3550）——VoIP 语音流实时传输容器。
+public class RtpPacket {
+    public int version;
+    public bool marker;
+    public int payloadType;
+    public int sequenceNumber;
+    public long timestamp;
+    public long ssrc;
+    public byte[] payload;
+
+    public RtpPacket() {
+        this.version = 2;
+        this.marker = false;
+        this.payloadType = 0; // PCMU
+        this.sequenceNumber = 0;
+        this.timestamp = 0;
+        this.ssrc = 12345678;
+        this.payload = null;
+    }
+
+    // 快速创建 RTP 音频包。
+    public static RtpPacket Create(int pt, int seq, long ts, long ssrcVal, byte[] data) {
+        RtpPacket p = new RtpPacket();
+        p.payloadType = pt;
+        p.sequenceNumber = seq & 65535;
+        p.timestamp = ts & 4294967295;
+        p.ssrc = ssrcVal & 4294967295;
+        p.payload = data;
+        return p;
+    }
+
+    public int GetVersion() { return this.version; }
+    public bool GetMarker() { return this.marker; }
+    public void SetMarker(bool m) { this.marker = m; }
+    public int GetPayloadType() { return this.payloadType; }
+    public void SetPayloadType(int pt) { this.payloadType = pt; }
+    public int GetSequenceNumber() { return this.sequenceNumber; }
+    public void SetSequenceNumber(int seq) { this.sequenceNumber = seq & 65535; }
+    public long GetTimestamp() { return this.timestamp; }
+    public void SetTimestamp(long ts) { this.timestamp = ts & 4294967295; }
+    public long GetSsrc() { return this.ssrc; }
+    public void SetSsrc(long s) { this.ssrc = s & 4294967295; }
+    public byte[] GetPayload() { return this.payload; }
+    public void SetPayload(byte[] data) { this.payload = data; }
+
+    // 编码为大端序字节数组（RFC 3550 固定头部 12 字节 + payload）。
+    public byte[] Encode() {
+        int payloadLen = this.payload != null ? this.payload.Length : 0;
+        byte[] buf = new byte[12 + payloadLen];
+
+        // Byte 0: V=2, P=0, X=0, CC=0 -> 0x80
+        buf[0] = 128;
+
+        // Byte 1: M (1 bit) | PT (7 bits)
+        int b1 = (this.payloadType & 127);
+        if (this.marker) {
+            b1 = b1 | 128;
+        }
+        buf[1] = (byte)b1;
+
+        // Byte 2..3: Sequence number (16-bit)
+        buf[2] = (byte)((this.sequenceNumber >> 8) & 255);
+        buf[3] = (byte)(this.sequenceNumber & 255);
+
+        // Byte 4..7: Timestamp (32-bit)
+        buf[4] = (byte)((this.timestamp >> 24) & 255);
+        buf[5] = (byte)((this.timestamp >> 16) & 255);
+        buf[6] = (byte)((this.timestamp >> 8) & 255);
+        buf[7] = (byte)(this.timestamp & 255);
+
+        // Byte 8..11: SSRC (32-bit)
+        buf[8] = (byte)((this.ssrc >> 24) & 255);
+        buf[9] = (byte)((this.ssrc >> 16) & 255);
+        buf[10] = (byte)((this.ssrc >> 8) & 255);
+        buf[11] = (byte)(this.ssrc & 255);
+
+        // Payload
+        if (payloadLen > 0) {
+            NativeMemory.Copy((nint)buf + (nint)12, (nint)this.payload, payloadLen);
+        }
+
+        return buf;
+    }
+
+    // 从缓冲区解码 RTP 包（RFC 3550 规范）。
+    public static RtpPacket Decode(byte[] buf, int offset, int length) {
+        if (buf == null || offset < 0 || length < 12 || offset + length > buf.Length) { return null; }
+        int b0 = buf[offset] & 255;
+        int version = (b0 >> 6) & 3;
+        if (version != 2) { return null; } // 仅支持 RTP v2
+
+        int cc = b0 & 15; // CSRC count (4-bit)
+        int headerLen = 12 + cc * 4;
+        if (headerLen > length) { return null; } // 头部长度越界
+
+        // RFC 3550 §5.3.1: X bit (0x10) indicates a variable-length header extension.
+        bool hasExt = (b0 & 16) != 0;
+        if (hasExt) {
+            if (headerLen + 4 > length) { return null; }
+            int extWords = ((buf[offset + headerLen + 2] & 255) << 8)
+                         | (buf[offset + headerLen + 3] & 255);
+            int extBytes = 4 + extWords * 4;
+            if (extBytes > length - headerLen) { return null; }
+            headerLen = headerLen + extBytes;
+        }
+
+        bool hasPadding = (b0 & 32) != 0;
+        int padLen = 0;
+        if (hasPadding) {
+            if (length <= headerLen) { return null; }
+            padLen = buf[offset + length - 1] & 255;
+            if (headerLen + padLen > length) { return null; }
+        }
+
+        int b1 = buf[offset + 1] & 255;
+        bool marker = (b1 & 128) != 0;
+        int pt = b1 & 127;
+
+        int seq = ((buf[offset + 2] & 255) << 8) | (buf[offset + 3] & 255);
+
+        long ts = (((long)(buf[offset + 4] & 255)) << 24)
+                | (((long)(buf[offset + 5] & 255)) << 16)
+                | (((long)(buf[offset + 6] & 255)) << 8)
+                | ((long)(buf[offset + 7] & 255));
+
+        long ssrc = (((long)(buf[offset + 8] & 255)) << 24)
+                  | (((long)(buf[offset + 9] & 255)) << 16)
+                  | (((long)(buf[offset + 10] & 255)) << 8)
+                  | ((long)(buf[offset + 11] & 255));
+
+        int payloadLen = length - headerLen - padLen;
+        byte[] payloadData = new byte[payloadLen];
+        if (payloadLen > 0) {
+            NativeMemory.Copy((nint)payloadData, (nint)buf + offset + headerLen, payloadLen);
+        }
+
+        RtpPacket p = new RtpPacket();
+        p.version = version;
+        p.marker = marker;
+        p.payloadType = pt;
+        p.sequenceNumber = seq;
+        p.timestamp = ts;
+        p.ssrc = ssrc;
+        p.payload = payloadData;
+        return p;
+    }
+}

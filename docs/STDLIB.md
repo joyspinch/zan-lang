@@ -401,13 +401,13 @@ When compiling **without** `--auto-stdlib` (no `File` class in the compile
 unit), the compiler's builtin `File.*` lowering is used instead, which aborts
 the process with `cannot read file` / `cannot write file` on failure.
 
-### 3.5 System.Net.Http
+### 3.5 Zan.Net.Http
 
 ```csharp
-// HttpClient: using System.Net.Http.Client;
-// HttpResponse: using System.Net.Http;
+// HttpClient: using Zan.Net.Http.Client;
+// HttpResponse: using Zan.Net.Http;
 
-class HttpClient {                       // packages/Zan.Net/src/System/Net/Http/Client/HttpClient.zan
+class HttpClient {                       // packages/Zan.Net/src/Zan/Net/Http/Client/HttpClient.zan
     HttpClient(string host, int port);   // host:port base; no base-URL form
 
     // configuration (fluent, return this)
@@ -433,7 +433,7 @@ class HttpClient {                       // packages/Zan.Net/src/System/Net/Http
 }
 
 class HttpResponse {                     // builder + parser, no public properties
-    // state lives in plain fields (readable within the System.Net.Http
+    // state lives in plain fields (readable within the Zan.Net.Http
     // namespace): statusCode, statusText, body, bodyBytes, bodyBytesLen,
     // contentType, headers, keepAlive
 
@@ -457,7 +457,7 @@ class HttpResponse {                     // builder + parser, no public properti
 
 `HttpResponse` has **no public properties** — `StatusCode`, `StatusText`,
 `Body`, `Headers`, `IsSuccess` etc. do not exist as accessors. Its state is
-held in plain fields (visible inside the `System.Net.Http` namespace, so
+held in plain fields (visible inside the `Zan.Net.Http` namespace, so
 `HttpClient` reads `resp.body` directly) and is normally populated through
 the static factories, or from a raw wire response via `HttpResponse.Parse`.
 The verb helpers `GetAsync`/`PostAsync`/`PutAsync`/`DeleteAsync` return the
@@ -496,7 +496,7 @@ whatever parsed so far) for authored/tool-emitted documents. The typed
 accessors (`Str`/`Int`/`Bool`/`Double`, `As*`) still return the caller's
 explicit default when a key is absent or of the wrong kind.
 
-**Streaming forwarder (System.Net.Http.Proxy).** `HttpClient` returns a fully
+**Streaming forwarder (Zan.Net.Http.Proxy).** `HttpClient` returns a fully
 parsed `HttpResponse`, so a forwarder built on it buffers the whole upstream
 response: the downstream client sees nothing until the upstream is done, which
 makes streaming chat (SSE / chunked token streams) look frozen and leaves
@@ -504,7 +504,7 @@ CONNECT / Upgrade unusable. `HttpForwarder` is the streaming path — it moves
 bytes with socket primitives only, never materialising a response:
 
 ```csharp
-namespace System.Net.Http.Proxy;
+namespace Zan.Net.Http.Proxy;
 
 class HttpForwarder {
     HttpForwarder(string listenHost, int listenPort, string upstream);

@@ -1,0 +1,297 @@
+using System;
+using System.Collections.Generic;
+using Zan.Net.Sockets;
+using Zan.Net.Tls;
+using System.Threading;
+
+namespace Zan.Net.WebSocket;
+
+// Client-only frame/session state. Handshakes remain in the TCP/TLS facades.
+internal class WsClientSession {
+    private object sync;
+    private TcpClient conn;
+    private TlsStream stream;
+    private TlsContext context;
+    private WsReader reader;
+    private WsAssembler assembler;
+    private bool connected;
+    private bool sendBusy;
+    private bool receiveBusy;
+    private Queue<AsyncGate> sendWaiters;
+    private byte[] maskPool;
+    private int maskPos;
+    private byte[] sendScratch;
+    private int lastOpcode;
+    private int lastLen;
+
+    public WsClientSession() {
+        this.sync = new object();
+        this.assembler = new WsAssembler(16777216);
+        this.sendWaiters = new Queue<AsyncGate>();
+        this.maskPos = 256;
+    }
+
+    // Transfer transport ownership only after a successful HTTP upgrade. The
+    // same reader retains any frame bytes coalesced with the response headers.
+    public void Open(TcpClient conn, TlsStream stream, TlsContext context, WsReader reader) {
+        this.conn = conn;
+        this.stream = stream;
+        this.context = context;
+        this.reader = reader;
+        this.connected = true;
+    }
+
+    public bool IsConnected() {
+        lock (this.sync) { return this.connected; }
+    }
+    public int LastOpcode() { return this.lastOpcode; }
+    public int LastLength() { return this.lastLen; }
+
+    private async bool AcquireSend() {
+        AsyncGate waiter = null;
+        lock (this.sync) {
+            if (!this.connected) { return false; }
+            if (!this.sendBusy) {
+                this.sendBusy = true;
+                return true;
+            }
+            waiter = new AsyncGate();
+            this.sendWaiters.Enqueue(waiter);
+        }
+        await waiter.Wait();
+        waiter.Close();
+        return this.IsConnected();
+    }
+
+    private void ReleaseSend() {
+        lock (this.sync) {
+            if (this.sendWaiters.Count() > 0) {
+                AsyncGate waiter = this.sendWaiters.Dequeue();
+                waiter.Signal();
+            } else {
+                this.sendBusy = false;
+            }
+        }
+    }
+
+    private byte[] EncodeRawMaskedFromPool(int opcode, string payload, byte[] payloadBytes,
+                                           int payloadOff, int payloadLen, out int outLen) {
+        if (this.maskPool == null) {
+            this.maskPool = new byte[256];
+            this.maskPos = 256;
+        }
+        if (this.maskPos + 4 > 256) {
+            if (RandomNumberGenerator.Fill(this.maskPool, 256) < 256) {
+                WsFrame fb = payloadBytes != null
+                    ? WsFrame.RawBytes(opcode, payloadBytes, payloadOff, payloadLen)
+                    : WsFrame.RawFrame(opcode, payload, payloadLen);
+                outLen = WsFrame.HeaderLen(payloadLen) + 4 + payloadLen;
+                return fb.EncodeMasked();
+            }
+            this.maskPos = 0;
+        }
+        int off = this.maskPos;
+        this.maskPos = off + 4;
+        byte[] res = WsFrame.EncodeMaskedInto(opcode, payload, payloadBytes, payloadOff,
+            payloadLen, this.maskPool, off, this.sendScratch, out outLen);
+        this.sendScratch = res;
+        return res;
+    }
+
+    private bool ValidSend(int opcode, int len) {
+        return this.IsConnected() && len >= 0 && len <= 16777216
+            && (opcode == WsOpcode.Text || opcode == WsOpcode.Binary
+                || opcode == WsOpcode.Close || opcode == WsOpcode.Ping || opcode == WsOpcode.Pong)
+            && (opcode < 8 || len <= 125);
+    }
+
+    private async bool SendRawMasked(int opcode, string payload, byte[] payloadBytes, int payloadOff, int len) {
+        bool acquired = await this.AcquireSend();
+        if (!acquired) { return false; }
+        WsReader owner = null;
+        try {
+            TcpClient tcp = null;
+            TlsStream tls = null;
+            lock (this.sync) {
+                if (!this.connected || this.reader == null) { return false; }
+                if (!this.reader.AcquireSend()) { return false; }
+                owner = this.reader;
+                tcp = this.conn;
+                tls = this.stream;
+            }
+            int total = 0;
+            byte[] encoded = this.EncodeRawMaskedFromPool(opcode, payload, payloadBytes, payloadOff, len, out total);
+            int sent = 0;
+            if (tls != null) {
+                long sr = tls.TrySendViewSyncRaw(new StringView((nint)encoded, total));
+                if (sr == (long)total) { return true; }
+                int off = 0;
+                if (sr > 0L) { off = (int)sr; }
+                else if (sr <= -2L) {
+                    int enc = (int)((-sr) - 2L);
+                    if (enc == total) {
+                        int flushed = await tls.SendBytesAsync(encoded, 0, 0);
+                        if (flushed >= 0) { return true; }
+                    }
+                    off = enc;
+                }
+                if (sr == -1L) { this.CloseNow(); return false; }
+                int remSent = await tls.SendBytesAsync(encoded, off, total - off);
+                sent = off + (remSent > 0 ? remSent : 0);
+            } else if (tcp != null) {
+                int sync = tcp.TrySendBytesSync(encoded, 0, total);
+                if (sync == total) { return true; }
+                if (sync < -1) { this.CloseNow(); return false; }
+                int off = sync > 0 ? sync : 0;
+                int remSent = await tcp.SendBytesAsync(encoded, off, total - off);
+                sent = off + (remSent > 0 ? remSent : 0);
+            }
+            if (sent != total) { this.CloseNow(); return false; }
+            return true;
+        } catch (Exception e) {
+            this.CloseNow();
+            return false;
+        } finally {
+            try {
+                if (owner != null) { owner.ReleaseSend(); }
+            } finally {
+                this.ReleaseSend();
+            }
+        }
+    }
+
+    public async bool SendFrame(int opcode, string payload, int len) {
+        if (payload == null || !this.ValidSend(opcode, len)) { return false; }
+        return await this.SendRawMasked(opcode, payload, null, 0, len);
+    }
+
+    public async bool SendFrameBytes(int opcode, byte[] payload, int offset, int len) {
+        if (payload == null || !this.ValidSend(opcode, len) || offset < 0
+            || offset > payload.Length || len > payload.Length - offset) { return false; }
+        return await this.SendRawMasked(opcode, null, payload, offset, len);
+    }
+
+    // A single receive owns reader/assembler until delivery or idle timeout.
+    // Text and binary APIs share control handling and fragmented message state.
+    private async bool Receive(WsReader input, int timeoutMs) {
+        while (this.IsConnected()) {
+            int total = input.FrameSize();
+            while (total < 0) {
+                if (total == -2 || total == -3) { this.CloseNow(); return false; }
+                int n = await input.FillMore(timeoutMs);
+                if (!this.IsConnected()) { return false; }
+                if (n == 0) { this.CloseNow(); return false; }
+                if (n < 0) { return false; }
+                total = input.FrameSize();
+            }
+            WsFrame frame = input.TakeFrame(total);
+            if (!WsFrame.ValidInbound(frame, false)) { this.CloseNow(); return false; }
+            if (frame.opcode == WsOpcode.Close) {
+                if (!WsHandshake.IsValidClosePayload(frame.payload, frame.payloadLen)) {
+                    byte[] badClose = WsFrame.CloseFrameWithCode(1002).Encode();
+                    await this.SendFrameBytes(WsOpcode.Close, badClose, 2, 2);
+                    this.CloseNow();
+                    return false;
+                }
+                int replyLen = frame.payloadLen >= 2 ? 2 : 0;
+                await this.SendFrame(WsOpcode.Close, frame.payload, replyLen);
+                this.CloseNow();
+                return false;
+            }
+            if (frame.opcode == WsOpcode.Ping) {
+                await this.SendFrame(WsOpcode.Pong, frame.payload, frame.payloadLen);
+                continue;
+            }
+            if (frame.opcode == WsOpcode.Pong) { continue; }
+            int feed = this.assembler.Feed(frame);
+            if (feed < 0) { this.CloseNow(); return false; }
+            if (feed == 0) { continue; }
+            if (!this.assembler.ValidComplete()) { this.CloseNow(); return false; }
+            this.lastOpcode = this.assembler.MessageOpcode();
+            this.lastLen = this.assembler.MessageLen();
+            return true;
+        }
+        return false;
+    }
+
+    private WsReader AcquireReceive() {
+        lock (this.sync) {
+            if (!this.connected || this.receiveBusy) { return null; }
+            this.receiveBusy = true;
+            return this.reader;
+        }
+    }
+
+    private void ReleaseReceive() {
+        lock (this.sync) { this.receiveBusy = false; }
+    }
+
+    public async string RecvText(int timeoutMs) {
+        WsReader input = this.AcquireReceive();
+        if (input == null) { return ""; }
+        try {
+            bool ready = await this.Receive(input, timeoutMs);
+            return ready ? this.assembler.Complete() : "";
+        } catch (Exception e) {
+            this.CloseNow();
+            return "";
+        } finally {
+            this.ReleaseReceive();
+        }
+    }
+
+    public async byte[] RecvBinary(int timeoutMs) {
+        WsReader input = this.AcquireReceive();
+        if (input == null) { return null; }
+        try {
+            bool ready = await this.Receive(input, timeoutMs);
+            if (!ready) { return null; }
+            return this.assembler.CompleteBytes();
+        } catch (Exception e) {
+            this.CloseNow();
+            return null;
+        } finally {
+            this.ReleaseReceive();
+        }
+    }
+
+    public void CloseNow() {
+        WsReader input = null;
+        TcpClient conn = null;
+        TlsStream stream = null;
+        TlsContext context = null;
+        Queue<AsyncGate> waiters = null;
+        lock (this.sync) {
+            this.connected = false;
+            input = this.reader;
+            conn = this.conn;
+            stream = this.stream;
+            context = this.context;
+            this.reader = null;
+            this.conn = null;
+            this.stream = null;
+            this.context = null;
+            this.sendBusy = false;
+            waiters = this.sendWaiters;
+            this.sendWaiters = new Queue<AsyncGate>();
+        }
+        // Stop admission before shutdown; the active FillMore retains ownership
+        // until its await completes. Closing outside sync avoids lock inversion
+        // with reader completion and TLS/send wakeups.
+        try {
+            if (input != null) { input.CloseTransport(conn, stream, context); }
+            else {
+                if (stream != null) { stream.Close(); }
+                if (conn != null) { conn.Close(); }
+                if (context != null) { context.Free(); }
+            }
+        } finally {
+            while (waiters.Count() > 0) { waiters.Dequeue().Signal(); }
+        }
+    }
+
+    public async void Close() {
+        if (this.IsConnected()) { await this.SendFrame(WsOpcode.Close, "", 0); }
+        this.CloseNow();
+    }
+}

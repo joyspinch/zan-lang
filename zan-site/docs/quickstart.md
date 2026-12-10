@@ -123,7 +123,7 @@ if ($LASTEXITCODE -eq 0) { & .\build\hello-debug.exe }
 
 标准库随 SDK 以源码提供；扩展能力由独立包提供。`using` 导入命名空间，不负责下载或安装包，包名也不必等于命名空间。
 
-例如 HTTP 客户端来自 `Zan.Net`，其 `HttpClient` 声明在 `System.Net.Http.Client`；GUI 核心来自 `Zan.Gui`，常用命名空间是 `Gui`。选择包、确认已安装、核对声明和调用签名，是四件需要分别确认的事。
+例如 HTTP 客户端来自 `Zan.Net`，其 `HttpClient` 声明在 `Zan.Net.Http.Client`；GUI 核心来自 `Zan.Gui`，常用命名空间是 `Gui`。选择包、确认已安装、核对声明和调用签名，是四件需要分别确认的事。
 
 先看[标准库与扩展库](libraries.md)按场景选择，再查[完整包目录](packages.md)。从一个文件工具、一个可交互窗口或一个本地服务开始，每次只增加可运行、可验收的行为。
 
@@ -162,4 +162,4 @@ if ($LASTEXITCODE -eq 0) { & .\build\hello-debug.exe }
 - `zan-site/agent-guide.md`、`zan-site/src/onboarding.js`：发行入口、目录布局和接入约定。
 - `docs/ZANC_CLI.md`、`src/compiler/Driver/CompileOptions.zan`：输入集合、目录输入、调试/发布双档与移动打包选项。
 - `templates/console/console/src/main.zan`、`src/compiler/Sema/TypeChecker.Builtins.zan`：程序入口与控制台内建调用。
-- `docs/STDLIB.md`、`packages/Zan.Net/src/System/Net/Http/Client/HttpClient.zan`：标准库、包与命名空间边界。
+- `docs/STDLIB.md`、`packages/Zan.Net/src/Zan/Net/Http/Client/HttpClient.zan`：标准库、包与命名空间边界。

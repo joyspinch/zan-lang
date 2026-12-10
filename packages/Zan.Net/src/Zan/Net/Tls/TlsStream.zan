@@ -1,0 +1,884 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using Zan.Security.Cryptography;
+
+namespace Zan.Net.Tls;
+
+// 纯 Zan 原生 TLS 上下文。
+// 记录与握手无 OpenSSL 依赖；Windows 客户端系统信任经 Crypt32 SSL 链策略验证。
+public class TlsStream : IDisposable {
+    [DllImport("crt", EntryPoint = "zan_monotonic_us")]
+    private static extern long MonotonicUs();
+
+    public TlsEngine engine;
+    // 握手引擎的只读视图：协商出的版本、校验结果、对端证书链、ALPN 等
+    // 握手结果都挂在引擎上（保留公开字段兼容 tls_mtls.zan，待其迁往 Engine 后收紧）。
+    public TlsEngine Engine { get { return this.engine; } }
+    private nint sock;
+    private bool open;
+    private HttpDeadlineToken watch;
+    private byte[] scratch;
+    private static int SCRATCH = 65536;
+
+    private byte[] pendingOut;
+    private int pendingLen;
+    private object ioSync;
+    private bool flushBusy;
+    private byte[] flushBuffer;
+    private Queue<AsyncGate> flushWaiters;
+    private bool nonBlocking;
+    private static string lastError = "";
+
+    private static int Norm(int v) {
+        if (v > 2147483647) { return v - 4294967296; }
+        return v;
+    }
+
+    public static string LastError() {
+        return TlsStream.lastError;
+    }
+
+    public static void SetLastError(string error) {
+        TlsStream.lastError = error;
+    }
+
+    public static bool ValidReceiveRange(int bufferLength, int offset, int max) {
+        return bufferLength >= 0 && offset >= 0 && max >= 0
+            && offset <= bufferLength && max <= bufferLength - offset;
+    }
+
+    public TlsStream() {
+        this.engine = null;
+        this.sock = -1;
+        this.open = false;
+        this.watch = null;
+        this.scratch = null;
+        this.pendingOut = null;
+        this.pendingLen = 0;
+        this.ioSync = new object();
+        this.flushBusy = false;
+        this.flushWaiters = new Queue<AsyncGate>();
+        this.nonBlocking = false;
+    }
+
+    private static TlsStream SetupClient(TlsContext ctx, nint sock, string host) {
+        if (ctx == null) { TlsStream.SetLastError("TLS 上下文缺失"); return null; }
+        #if !WINDOWS
+        if (ctx.verify && ctx.certPolicy == null
+            && (ctx.trustedCerts == null || ctx.trustedCerts.Count == 0)) {
+            TlsStream.SetLastError("TLS 系统信任根不可用；需显式 AddTrustedCert 配置 CA");
+            return null;
+        }
+        #endif
+        TlsStream s = new TlsStream();
+        s.engine = TlsEngine.CreateClient(host, !ctx.verify, ctx.disableTls13, ctx.pins, ctx.pinRequired, ctx.certPolicy, ctx.trustedCerts);
+        if (ctx.cachedCert != null) {
+            s.engine.SetCredentials(ctx.cachedCert, ctx.cachedKey, ctx.cachedEcKey);
+            s.engine.SetCertChain(ctx.cachedChain);
+        }
+        if (ctx.alpnProtocols != null && ctx.alpnProtocols.Count > 0) {
+            s.engine.SetAlpnProtocols(ctx.alpnProtocols);
+        }
+        s.sock = sock;
+        s.scratch = new byte[SCRATCH + 1];
+        s.open = true;
+        return s;
+    }
+
+    private static TlsStream SetupServer(TlsContext ctx, nint sock) {
+        if (ctx == null) { TlsStream.SetLastError("TLS 上下文缺失"); return null; }
+        bool hasCert = ctx.cachedCert != null || (ctx.certFile != null && ctx.certFile.Length > 0 && File.Exists(ctx.certFile));
+        bool hasKey = (ctx.cachedKey != null || ctx.cachedEcKey != null) || (ctx.keyFile != null && ctx.keyFile.Length > 0 && File.Exists(ctx.keyFile));
+        if (!hasCert || !hasKey) {
+            TlsStream.SetLastError("TLS 服务端证书或私钥未加载");
+            return null;
+        }
+        TlsStream s = new TlsStream();
+        s.engine = new TlsEngine("", !ctx.verify, ctx.disableTls13, ctx.pins, ctx.pinRequired, ctx.certPolicy, ctx.trustedCerts, true, ctx.certFile, ctx.keyFile);
+        s.engine.SetCredentials(ctx.cachedCert, ctx.cachedKey, ctx.cachedEcKey);
+        s.engine.SetCertChain(ctx.cachedChain);
+        if (ctx.requireClientCert) {
+            s.engine.SetRequireClientCert(true, ctx.clientTrustedCerts);
+        }
+        if (ctx.alpnProtocols != null && ctx.alpnProtocols.Count > 0) {
+            s.engine.SetAlpnProtocols(ctx.alpnProtocols);
+        }
+        s.sock = sock;
+        s.scratch = new byte[SCRATCH + 1];
+        s.open = true;
+        return s;
+    }
+
+    // 服务器端：接受客户端连接并执行 TLS 握手。
+    public static async TlsStream AcceptAsync(TlsContext ctx, nint sock) {
+        return await TlsStream.AcceptAsync(ctx, sock, 30000);
+    }
+
+    public static async TlsStream AcceptAsync(TlsContext ctx, nint sock, int timeoutMs) {
+        TlsStream s = SetupServer(ctx, sock);
+        if (s == null) { return null; }
+        int ok = await s.HandshakeAsync(timeoutMs);
+        if (ok != 1) {
+            s.Close();
+            return null;
+        }
+        return s;
+    }
+
+    // 客户端：连接对端服务器并执行 TLS 握手。
+    public static async TlsStream ConnectAsync(TlsContext ctx, nint sock, string host) {
+        return await TlsStream.ConnectAsync(ctx, sock, host, 30000);
+    }
+
+    public static async TlsStream ConnectAsync(TlsContext ctx, nint sock, string host, int timeoutMs) {
+        TlsStream.SetLastError("");
+        TlsStream s = SetupClient(ctx, sock, host);
+        if (s == null) {
+            if (TlsStream.LastError() == "") { TlsStream.SetLastError("TLS 引擎初始化失败"); }
+            return null;
+        }
+
+        s.engine.StartHandshake();
+        int ok = await s.HandshakeAsync(timeoutMs);
+        if (ok != 1) {
+            if (TlsStream.LastError() == "") {
+                TlsStream.SetLastError(s.engine.LastError());
+            }
+            s.Close();
+            return null;
+        }
+        return s;
+    }
+
+    // 分步握手（传输封装协议，如 MS-TDS）
+
+    public static TlsStream ConnectStepped(TlsContext ctx, nint sock, string host) {
+        TlsStream.SetLastError("");
+        TlsStream s = TlsStream.SetupStepped(SetupClient(ctx, sock, host));
+        if (s == null) {
+            if (TlsStream.LastError() == "") { TlsStream.SetLastError("TLS 引擎初始化失败"); }
+            return null;
+        }
+        s.engine.StartHandshake();
+        return s;
+    }
+
+    public static TlsStream AcceptStepped(TlsContext ctx, nint sock) {
+        TlsStream.SetLastError("");
+        TlsStream s = TlsStream.SetupStepped(SetupServer(ctx, sock));
+        if (s == null) {
+            if (TlsStream.LastError() == "") { TlsStream.SetLastError("TLS 引擎初始化失败"); }
+            return null;
+        }
+        return s;
+    }
+
+    private static TlsStream SetupStepped(TlsStream s) {
+        if (s == null) { return null; }
+        s.pendingOut = new byte[SCRATCH * 2 + 1];
+        s.pendingLen = 0;
+        return s;
+    }
+
+    public int HandshakePump() {
+        if (!this.open || this.engine == null) { return -1; }
+        int r = this.engine.Step();
+        byte[] pending = this.engine.DrainNetwork();
+        if (pending != null && pending.Length > 0) {
+            if (!this.EnsurePending(pending.Length)) {
+                this.open = false;
+                return -1;
+            }
+            NativeMemory.Copy((nint)this.pendingOut + (nint)this.pendingLen, pending, pending.Length);
+            this.pendingLen = this.pendingLen + pending.Length;
+        }
+        if (r == 1) { return 1; }
+        if (r < 0) { return -1; }
+        return 0;
+    }
+
+    public string HandshakeDrain() {
+        if (this.pendingOut == null || this.pendingLen <= 0) { return ""; }
+        string out1 = this.pendingOut.ToStr(0, this.pendingLen);
+        this.pendingLen = 0;
+        return out1;
+    }
+
+    public void HandshakeFeed(string data) {
+        if (data == null || data.Length == 0 || !this.open || this.engine == null) { return; }
+        byte[] b = new byte[data.Length];
+        NativeMemory.Copy(b, data, data.Length);
+        this.engine.FeedNetwork(b, 0, b.Length);
+    }
+
+    private bool EnsurePending(int extra) {
+        if (extra <= 0) { return true; }
+        if (extra > 1073741824 || this.pendingLen > 1073741824 - extra) { return false; }
+        int need = this.pendingLen + extra;
+        if (this.pendingOut == null) {
+            this.pendingOut = new byte[need + 256];
+            this.pendingLen = 0;
+            return true;
+        }
+        if (need <= this.pendingOut.Length) { return true; }
+        int size = this.pendingOut.Length;
+        if (size < 256) { size = 256; }
+        while (size < need && size < 1073741824) {
+            if (size > 536870912) { size = 1073741824; break; }
+            size = size * 2;
+        }
+        if (size < need) { size = need + 256; }
+        byte[] nb = new byte[size + 1];
+        if (this.pendingLen > 0) {
+            NativeMemory.Copy(nb, this.pendingOut, this.pendingLen);
+        }
+        this.pendingOut = nb;
+        return true;
+    }
+
+    // 获取当前连接对端证书的描述文本（形如 issuer=... subject=...）。
+    public string PeerCertificateText() {
+        if (this.engine == null) { return ""; }
+        return this.engine.PeerCertificateText();
+    }
+
+    private static string SpkiPinOf(TlsStream stream) {
+        if (stream == null || stream.engine == null) { return ""; }
+        X509Certificate cert = stream.engine.PeerCertificate();
+        if (cert == null) { return ""; }
+        return cert.SpkiSha256Pin();
+    }
+
+    private void ReleaseFlush() {
+        lock (this.ioSync) {
+            if (this.flushWaiters.Count() > 0) {
+                AsyncGate waiter = this.flushWaiters.Dequeue();
+                waiter.Signal();
+            } else {
+                this.flushBusy = false;
+            }
+        }
+    }
+
+    private async int FlushOutAsync() {
+        AsyncGate waiter = null;
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null) { return -1; }
+            if (!this.flushBusy) {
+                this.flushBusy = true;
+            } else {
+                waiter = new AsyncGate();
+                this.flushWaiters.Enqueue(waiter);
+            }
+        }
+        if (waiter != null) {
+            await waiter.Wait();
+            waiter.Close();
+        }
+        try {
+            while (true) {
+                int toSend = 0;
+                byte[] output = null;
+                lock (this.ioSync) {
+                    if (!this.open || this.engine == null) { return -1; }
+                    toSend = this.engine.OutNetLength();
+                    if (toSend == 0) { return 0; }
+                    // Receive may append control output while this send yields.
+                    // The socket owns this snapshot until the awaited write returns.
+                    if (this.flushBuffer == null || this.flushBuffer.Length < toSend) {
+                        this.flushBuffer = new byte[toSend];
+                    }
+                    output = this.flushBuffer;
+                    NativeMemory.Copy((nint)output,
+                        (nint)this.engine.OutNetBuffer() + (nint)this.engine.OutNetHead(), toSend);
+                    this.engine.DropOutNet(toSend);
+                }
+                int sentTotal = 0;
+                while (sentTotal < toSend) {
+                    int n = Norm((int)Socket.ReactorSendPtr(this.sock,
+                        (nint)output + (nint)sentTotal, (long)(toSend - sentTotal), 0));
+                    if (n > 0) {
+                        sentTotal = sentTotal + n;
+                    } else if (n == -1) {
+                        await Socket.WriteReady(this.sock);
+                    } else {
+                        this.Close();
+                        return -1;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            this.Close();
+            return -1;
+        } finally {
+            this.ReleaseFlush();
+        }
+        return -1;
+    }
+
+    private async int PumpInAsync() {
+        int n = await Socket.RecvOv(this.sock, this.scratch, SCRATCH);
+        if (n < 0) { n = 0; }
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null || n < 0) { return -1; }
+            if (n == 0) { return 0; }
+            this.engine.FeedNetwork(this.scratch, 0, n);
+            return n;
+        }
+    }
+
+    public async int HandshakeAsync(int timeoutMs) {
+        if (timeoutMs > 0) {
+            this.watch = HttpDeadline.Arm(this.sock, timeoutMs);
+        }
+        long deadlineUs = 0;
+        if (timeoutMs > 0) { deadlineUs = MonotonicUs() + (long)timeoutMs * 1000; }
+
+        while (true) {
+            int flushed = await this.FlushOutAsync();
+            if (flushed < 0) { return this.EndHandshakeWatch(-1); }
+
+            int r = this.engine.Step();
+            flushed = await this.FlushOutAsync();
+            if (flushed < 0) { return this.EndHandshakeWatch(-1); }
+
+            if (r == 1) { return this.EndHandshakeWatch(1); }
+            if (r < 0) {
+                TlsStream.SetLastError(this.engine.LastError());
+                return this.EndHandshakeWatch(-1);
+            }
+            if (timeoutMs > 0 && MonotonicUs() >= deadlineUs) {
+                TlsStream.SetLastError("TLS 握手超时");
+                return this.EndHandshakeWatch(-2);
+            }
+
+            int n = await this.PumpInAsync();
+            if (n <= 0) {
+                if (n == 0 && TlsStream.LastError() == "") { TlsStream.SetLastError("对端在握手期间关闭了连接"); }
+                return this.EndHandshakeWatch(-1);
+            }
+        }
+        return -1;
+    }
+
+    private int EndHandshakeWatch(int result) {
+        HttpDeadline.Disarm(this.watch);
+        this.watch = null;
+        return result;
+    }
+
+    // 获取握手完成后的应用层协商协议（ALPN，如 "h2" 或 "http/1.1"；未协商返回空串）
+    public string NegotiatedAlpn() {
+        if (this.engine == null) { return ""; }
+        return this.engine.GetNegotiatedAlpn();
+    }
+
+    // 接收解密后的应用字节（最多 max）。正常关闭或出错时返回空串。
+    public async string RecvAsync(int max) {
+        return await this.RecvAppDataAsync(max);
+    }
+
+    // 带总时限的接收：整个读取过程共享一个绝对截止时间（不按块续期）。
+    // 上游永久挂起时截止时间一到，HttpDeadline 清扫器会挂断套接字，
+    // 阻塞中的读被唤醒成 0 字节，读取循环自然结束并返回空串——
+    // 调用方不会因对端沉默而永远等下去。
+    // timeoutMs <= 0 表示不设时限，等价于无超时重载。
+    public async string RecvAsync(int max, int timeoutMs) {
+        if (timeoutMs <= 0) { return await this.RecvAsync(max); }
+        if (!this.open || this.engine == null || max <= 0) { return ""; }
+        // 武装令牌复用 this.watch：Close() 里的 Disarm 因此仍能兜住
+        // 读协程被异常展开、来不及走 finally 的情况。
+        this.watch = HttpDeadline.Arm(this.sock, timeoutMs);
+        try {
+            return await this.RecvAppDataAsync(max);
+        } finally {
+            HttpDeadline.Disarm(this.watch);
+            this.watch = null;
+        }
+    }
+
+    // 读取解密后的应用字节直到有数据或连接结束。
+    // 有无超时两个重载共用这一份循环，避免两条路径在语义上分叉。
+    private async string RecvAppDataAsync(int max) {
+        if (!this.open || this.engine == null || max <= 0) { return ""; }
+        int want = max;
+        if (want > SCRATCH) { want = SCRATCH; }
+
+        while (true) {
+            bool needFlush = false;
+            lock (this.ioSync) {
+                if (!this.open || this.engine == null) { return ""; }
+                int step = this.engine.Step();
+                if (step < 0) { return ""; }
+
+                int avail = this.engine.AvailableAppData();
+                if (avail > 0) {
+                    int toRead = avail > want ? want : avail;
+                    byte[] b = new byte[toRead];
+                    int read = this.engine.RecvAppData(b, 0, toRead);
+                    if (read > 0) {
+                        return b.ToStr(0, read);
+                    }
+                }
+
+                if (this.engine.IsClosed()) { return ""; }
+                needFlush = this.engine.OutNetLength() > 0;
+            }
+
+            if (needFlush) {
+                int flushed = await this.FlushOutAsync();
+                if (flushed < 0) { return ""; }
+            }
+
+            int got = await this.PumpInAsync();
+            if (got <= 0) { return ""; }
+        }
+        return "";
+    }
+
+    // 接收解密后的字节到调用方裸指针（零中转拷贝）。正常关闭返回 0，出错返回 -1。
+    public async int RecvPtrAsync(nint dstPtr, int max) {
+        if (!this.open || this.engine == null || dstPtr == (nint)0 || max < 0) { return -1; }
+        if (max == 0) { return 0; }
+        bool needFlush = false;
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null) { return -1; }
+            int step = this.engine.Step();
+            if (step < 0) { return -1; }
+
+            int avail = this.engine.AvailableAppData();
+            if (avail > 0) {
+                int toRead = avail > max ? max : avail;
+                int read = this.engine.RecvAppDataPtr(dstPtr, toRead);
+                if (read > 0) {
+                    return read;
+                }
+            }
+
+            if (this.engine.IsClosed()) { return 0; }
+            needFlush = this.engine.OutNetLength() > 0;
+        }
+        while (true) {
+            if (needFlush) {
+                int flushed = await this.FlushOutAsync();
+                if (flushed < 0) { return -1; }
+            }
+
+            int got = await Socket.RecvOv(this.sock, this.scratch, SCRATCH);
+            if (got == 0) { return 0; }
+            if (got < 0) { return -1; }
+
+            lock (this.ioSync) {
+                if (!this.open || this.engine == null) { return -1; }
+                this.engine.FeedNetwork(this.scratch, 0, got);
+                int step = this.engine.Step();
+                if (step < 0) { return -1; }
+
+                int avail = this.engine.AvailableAppData();
+                if (avail > 0) {
+                    int toRead = avail > max ? max : avail;
+                    int read = this.engine.RecvAppDataPtr(dstPtr, toRead);
+                    if (read > 0) {
+                        return read;
+                    }
+                }
+
+                if (this.engine.IsClosed()) { return 0; }
+                needFlush = this.engine.OutNetLength() > 0;
+            }
+        }
+        return -1;
+    }
+
+    // 接收解密后的字节到调用方提供的缓冲区。正常关闭返回 0，出错返回 -1。
+    public async int RecvIntoAsync(string buf, int max) {
+        if (!this.open || this.engine == null || buf == null || max < 0 || max > buf.Length) { return -1; }
+        if (max == 0) { return 0; }
+        while (true) {
+            bool needFlush = false;
+            lock (this.ioSync) {
+                if (!this.open || this.engine == null) { return -1; }
+                int step = this.engine.Step();
+                if (step < 0) { return -1; }
+
+                int avail = this.engine.AvailableAppData();
+                if (avail > 0) {
+                    int toRead = avail > max ? max : avail;
+                    int read = this.engine.RecvAppData(buf, 0, toRead);
+                    if (read > 0) {
+                        return read;
+                    }
+                }
+
+                if (this.engine.IsClosed()) { return 0; }
+                needFlush = this.engine.OutNetLength() > 0;
+            }
+
+            if (needFlush) {
+                int flushed = await this.FlushOutAsync();
+                if (flushed < 0) { return -1; }
+            }
+
+            int got = await this.PumpInAsync();
+            if (got == 0) { return 0; }
+            if (got < 0) { return -1; }
+        }
+        return -1;
+    }
+
+    // 接收解密后的字节到调用方提供的字节数组。正常关闭返回 0，出错返回 -1。
+    public async int RecvBytesAsync(byte[] buf, int offset, int max) {
+        if (!this.open || this.engine == null || buf == null) { return -1; }
+        if (!TlsStream.ValidReceiveRange(buf.Length, offset, max)) { return -1; }
+        if (max == 0) { return 0; }
+        while (true) {
+            bool needFlush = false;
+            lock (this.ioSync) {
+                if (!this.open || this.engine == null) { return -1; }
+                int step = this.engine.Step();
+                if (step < 0) { return -1; }
+
+                int avail = this.engine.AvailableAppData();
+                if (avail > 0) {
+                    int toRead = avail > max ? max : avail;
+                    int read = this.engine.RecvAppData(buf, offset, toRead);
+                    if (read > 0) {
+                        return read;
+                    }
+                }
+
+                if (this.engine.IsClosed()) { return 0; }
+                needFlush = this.engine.OutNetLength() > 0;
+            }
+
+            if (needFlush) {
+                int flushed = await this.FlushOutAsync();
+                if (flushed < 0) { return -1; }
+            }
+
+            int got = await this.PumpInAsync();
+            if (got == 0) { return 0; }
+            if (got < 0) { return -1; }
+        }
+        return -1;
+    }
+
+    // 加密并发送 len 字节字符串数据。零中间分配直达底层网络缓冲。成功返回明文字节数，失败返回 -1。
+    public async int SendAsync(string data, int len) {
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null) { return -1; }
+            int r = this.engine.SendAppData(data, 0, len);
+            if (r < 0) { return -1; }
+        }
+        int flushed = await this.FlushOutAsync();
+        if (flushed < 0) { return -1; }
+        return len;
+    }
+
+    // 加密并发送字节数组前 len 字节。零中间分配直达底层网络缓冲。成功返回明文字节数，失败返回 -1。
+    public async int SendAsync(byte[] data, int len) {
+        return await this.SendBytesAsync(data, 0, len);
+    }
+
+    // 加密并发送字节数组前 len 字节。零中间分配直达底层网络缓冲。成功返回明文字节数，失败返回 -1。
+    public async int SendBytesAsync(byte[] data, int len) {
+        return await this.SendBytesAsync(data, 0, len);
+    }
+
+    // 加密并发送字节数组切片。零中间分配直达底层网络缓冲。成功返回明文字节数，失败返回 -1。
+    public async int SendBytesAsync(byte[] data, int offset, int len) {
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null) { return -1; }
+            int r = this.engine.SendAppData(data, offset, len);
+            if (r < 0) { return -1; }
+        }
+        int flushed = await this.FlushOutAsync();
+        if (flushed < 0) { return -1; }
+        return len;
+    }
+
+    // 加密并发送完整字节数组。
+    public async int SendBytesAsync(byte[] data) {
+        if (data == null) { return -1; }
+        return await this.SendBytesAsync(data, 0, data.Length);
+    }
+
+    // 同步非阻塞读取解密后的字节至调用方指针（零协程分配、零中转拷贝）。
+    // 返回值：>0 实际读到字节数；0 对端正常关闭；-1 暂无可读密文（EAGAIN）或需异步刷出；-2 出错。
+    public int TryRecvPtrSync(nint dstPtr, int max) {
+        if (!this.open || this.engine == null || dstPtr == (nint)0 || max <= 0) {
+            return -2;
+        }
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null) {
+                return -2;
+            }
+            int step = this.engine.Step();
+            if (step < 0) {
+                return -2;
+            }
+            int avail = this.engine.AvailableAppData();
+            if (avail > 0) {
+                return this.engine.RecvAppDataPtr(dstPtr, max);
+            }
+            if (this.engine.IsClosed()) {
+                return 0;
+            }
+            if (this.engine.OutNetLength() > 0) {
+                return -1;
+            }
+            if (this.sock < 0) {
+                return -2;
+            }
+            if (!this.nonBlocking) {
+                Socket.SetNonBlocking(this.sock);
+                this.nonBlocking = true;
+            }
+            int iter = 0;
+            while (iter < 4) {
+                long raw = Socket.ReactorRecvPtr(this.sock, (nint)this.scratch, (long)SCRATCH, 0);
+                if (raw > 0) {
+                    this.engine.FeedNetwork(this.scratch, 0, (int)raw);
+                    step = this.engine.Step();
+                    if (step < 0) {
+                        return -2;
+                    }
+                    avail = this.engine.AvailableAppData();
+                    if (avail > 0) {
+                        return this.engine.RecvAppDataPtr(dstPtr, max);
+                    }
+                    if (this.engine.IsClosed()) {
+                        return 0;
+                    }
+                    if (this.engine.OutNetLength() > 0) {
+                        return -1;
+                    }
+                    iter = iter + 1;
+                } else if (raw == -1) {
+                    return -1;
+                } else if (raw == 0) {
+                    return 0;
+                } else {
+                    return -2;
+                }
+            }
+            return -1;
+        }
+    }
+
+    // 同步非阻塞加密并直发 StringView（零协程分配、零 flushBuffer 拷贝）。
+    // 返回值：>=0 全部发送完成的明文字节数；-1 出错；<= -2 表示遇到 EAGAIN 或并发 flush 争用，
+    // 已加密入 outNet 的明文字节数为 (-ret - 2)，调用方需转入 SendViewAsync(view.Slice(sent, ...))。
+    public long TrySendViewSyncRaw(StringView view) {
+        if (!this.open || this.engine == null) {
+            return -1L;
+        }
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null) {
+                return -1L;
+            }
+            if (this.flushBusy || this.sock < 0) {
+                return -2L;
+            }
+            if (!this.nonBlocking) {
+                Socket.SetNonBlocking(this.sock);
+                this.nonBlocking = true;
+            }
+            while (this.engine.OutNetLength() > 0) {
+                int remPre = this.engine.OutNetLength();
+                long rawPre = Socket.ReactorSendPtr(this.sock,
+                    (nint)this.engine.OutNetBuffer() + (nint)this.engine.OutNetHead(), (long)remPre, 0);
+                if (rawPre > 0) {
+                    this.engine.DropOutNet((int)rawPre);
+                } else if (rawPre == -1) {
+                    return -2L;
+                } else {
+                    return -1L;
+                }
+            }
+            if (view.ptr == (nint)0 || view.length <= 0) {
+                return 0L;
+            }
+            int totalPlain = 0;
+            while (totalPlain < view.length) {
+                int chunk = view.length - totalPlain;
+                if (chunk > 16384) { chunk = 16384; }
+                int r = this.engine.SendAppData(view.ptr + (nint)totalPlain, chunk);
+                if (r < 0) {
+                    return -1L;
+                }
+                totalPlain = totalPlain + chunk;
+                while (this.engine.OutNetLength() > 0) {
+                    int remNet = this.engine.OutNetLength();
+                    long raw = Socket.ReactorSendPtr(this.sock,
+                        (nint)this.engine.OutNetBuffer() + (nint)this.engine.OutNetHead(), (long)remNet, 0);
+                    if (raw > 0) {
+                        this.engine.DropOutNet((int)raw);
+                    } else if (raw == -1) {
+                        return -2L - (long)totalPlain;
+                    } else {
+                        return -1L;
+                    }
+                }
+            }
+            return (long)totalPlain;
+        }
+    }
+
+    // 加密并发送裸指针内存切片。零中间分配、单异步帧直达底层网络发送。成功返回明文字节数，失败返回 -1。
+    public async int SendPtrAsync(nint ptr, int len) {
+        if (len < 0) { return -1; }
+        AsyncGate waiter = null;
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null) { return -1; }
+            if (len > 0 && ptr != (nint)0) {
+                int r = this.engine.SendAppData(ptr, len);
+                if (r < 0) { return -1; }
+            } else if (this.engine.OutNetLength() <= 0) {
+                return 0;
+            }
+            if (!this.flushBusy) {
+                this.flushBusy = true;
+            } else {
+                waiter = new AsyncGate();
+                this.flushWaiters.Enqueue(waiter);
+            }
+        }
+        if (waiter != null) {
+            await waiter.Wait();
+            waiter.Close();
+        }
+        try {
+            while (true) {
+                int toSend = 0;
+                byte[] output = null;
+                lock (this.ioSync) {
+                    if (!this.open || this.engine == null) { return -1; }
+                    toSend = this.engine.OutNetLength();
+                    if (toSend == 0) { return len; }
+                    if (this.flushBuffer == null || this.flushBuffer.Length < toSend) {
+                        this.flushBuffer = new byte[toSend];
+                    }
+                    output = this.flushBuffer;
+                    NativeMemory.Copy((nint)output,
+                        (nint)this.engine.OutNetBuffer() + (nint)this.engine.OutNetHead(), toSend);
+                    this.engine.DropOutNet(toSend);
+                }
+                int sentTotal = 0;
+                while (sentTotal < toSend) {
+                    int n = Norm((int)Socket.ReactorSendPtr(this.sock,
+                        (nint)output + (nint)sentTotal, (long)(toSend - sentTotal), 0));
+                    if (n > 0) {
+                        sentTotal = sentTotal + n;
+                    } else if (n == -1) {
+                        await Socket.WriteReady(this.sock);
+                    } else {
+                        this.Close();
+                        return -1;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            this.Close();
+            return -1;
+        } finally {
+            this.ReleaseFlush();
+        }
+        return -1;
+    }
+
+    // 加密并发送 StringView 视图。零中间分配、单异步帧直达底层网络发送。成功返回明文字节数，失败返回 -1。
+    public async int SendViewAsync(StringView view) {
+        nint ptr = view.ptr;
+        int len = view.length;
+        if (len < 0) { return -1; }
+        AsyncGate waiter = null;
+        lock (this.ioSync) {
+            if (!this.open || this.engine == null) { return -1; }
+            if (len > 0 && ptr != (nint)0) {
+                int r = this.engine.SendAppData(ptr, len);
+                if (r < 0) { return -1; }
+            } else if (this.engine.OutNetLength() <= 0) {
+                return 0;
+            }
+            if (!this.flushBusy) {
+                this.flushBusy = true;
+            } else {
+                waiter = new AsyncGate();
+                this.flushWaiters.Enqueue(waiter);
+            }
+        }
+        if (waiter != null) {
+            await waiter.Wait();
+            waiter.Close();
+        }
+        try {
+            while (true) {
+                int toSend = 0;
+                byte[] output = null;
+                lock (this.ioSync) {
+                    if (!this.open || this.engine == null) { return -1; }
+                    toSend = this.engine.OutNetLength();
+                    if (toSend == 0) { return len; }
+                    if (this.flushBuffer == null || this.flushBuffer.Length < toSend) {
+                        this.flushBuffer = new byte[toSend];
+                    }
+                    output = this.flushBuffer;
+                    NativeMemory.Copy((nint)output,
+                        (nint)this.engine.OutNetBuffer() + (nint)this.engine.OutNetHead(), toSend);
+                    this.engine.DropOutNet(toSend);
+                }
+                int sentTotal = 0;
+                while (sentTotal < toSend) {
+                    int n = Norm((int)Socket.ReactorSendPtr(this.sock,
+                        (nint)output + (nint)sentTotal, (long)(toSend - sentTotal), 0));
+                    if (n > 0) {
+                        sentTotal = sentTotal + n;
+                    } else if (n == -1) {
+                        await Socket.WriteReady(this.sock);
+                    } else {
+                        this.Close();
+                        return -1;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            this.Close();
+            return -1;
+        } finally {
+            this.ReleaseFlush();
+        }
+        return -1;
+    }
+
+    // 发送整个字符串（其 .Length 个字节）。
+    public async int SendStringAsync(string data) {
+        return await SendAsync(data, data.Length);
+    }
+
+    // 连接状态探活：底层套接字打开且 TLS 引擎处于正常握手或已建立会话状态
+    public bool IsConnected() {
+        return this.open && this.engine != null && !this.engine.IsClosed();
+    }
+
+    // 关闭 TLS 连接。
+    public void Close() {
+        HttpDeadline.Disarm(this.watch);
+        this.watch = null;
+        lock (this.ioSync) {
+            this.open = false;
+            this.engine = null;
+            while (this.flushWaiters.Count() > 0) {
+                AsyncGate waiter = this.flushWaiters.Dequeue();
+                waiter.Signal();
+            }
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}

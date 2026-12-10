@@ -1,0 +1,225 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Zan.Net.Mqtt;
+
+// MQTT 预写日志（Base64 编码主题/载荷以规避分隔符与换行注入，支持 Checkpoint 压缩）。
+public class MqttWal {
+    public string filePath;
+    public int uncheckpointedCount;
+    public int checkpointInterval;
+    public string lastError;
+    private object walLock;
+
+    public MqttWal(string filePath) {
+        this.filePath = filePath;
+        this.uncheckpointedCount = 0;
+        this.checkpointInterval = 1000;
+        this.lastError = "";
+        this.walLock = new object();
+    }
+
+    public void SetCheckpointInterval(int interval) {
+        if (interval > 0) {
+            this.checkpointInterval = interval;
+        }
+    }
+
+    public void Append(string line) {
+        lock (this.walLock) {
+            try {
+                File.AppendAllText(this.filePath, line);
+                this.uncheckpointedCount = this.uncheckpointedCount + 1;
+            } catch (Exception ex) {
+                // 不向上阻断通信，保留最近磁盘错误供诊断
+                this.lastError = ex.Message;
+            }
+        }
+    }
+
+    private static void AppendRetainLine(StringBuilder sb, string topic, int qos, string payload) {
+        sb.Append("RS|");
+        sb.Append(Convert.ToBase64String(topic.ToBytes()));
+        sb.Append("|");
+        sb.Append(Convert.ToString(qos));
+        sb.Append("|");
+        sb.Append(Convert.ToBase64String(payload.ToBytes()));
+        sb.Append("\n");
+    }
+
+    private static void AppendInflightLine(StringBuilder sb, string clientId, int packetId, int qos, string topic, string payload) {
+        sb.Append("QA|");
+        sb.Append(Convert.ToBase64String(clientId.ToBytes()));
+        sb.Append("|");
+        sb.Append(Convert.ToString(packetId));
+        sb.Append("|");
+        sb.Append(Convert.ToString(qos));
+        sb.Append("|");
+        sb.Append(Convert.ToBase64String(topic.ToBytes()));
+        sb.Append("|");
+        sb.Append(Convert.ToBase64String(payload.ToBytes()));
+        sb.Append("\n");
+    }
+
+    public void LogRetainSet(string topic, int qos, string payload) {
+        if (topic == null) { return; }
+        StringBuilder sb = new StringBuilder();
+        MqttWal.AppendRetainLine(sb, topic, qos, payload == null ? "" : payload);
+        this.Append(sb.ToString());
+    }
+
+    public void LogRetainDelete(string topic) {
+        if (topic == null) { return; }
+        this.Append("RD|" + Convert.ToBase64String(topic.ToBytes()) + "\n");
+    }
+
+    public void LogInflightAdd(string clientId, int packetId, int qos, string topic, string payload) {
+        if (clientId == null || topic == null) { return; }
+        StringBuilder sb = new StringBuilder();
+        MqttWal.AppendInflightLine(sb, clientId, packetId, qos, topic, payload == null ? "" : payload);
+        this.Append(sb.ToString());
+    }
+
+    public void LogInflightAck(string clientId, int packetId) {
+        if (clientId == null) { return; }
+        this.Append("QK|" + Convert.ToBase64String(clientId.ToBytes()) + "|" + Convert.ToString(packetId) + "\n");
+    }
+
+    public bool Recover(List<MqttRetainedMessage> outRetained, List<MqttInflightMessage> outInflight) {
+        if (outRetained == null || outInflight == null) { return false; }
+        lock (this.walLock) {
+            if (!File.Exists(this.filePath)) {
+                return true;
+            }
+            try {
+                Dictionary<string, int> retainedIdx = new Dictionary<string, int>();
+                for (int r = 0; r < outRetained.Count; r = r + 1) {
+                    retainedIdx[outRetained[r].topic] = r;
+                }
+                List<string> lines = File.ReadAllLines(this.filePath);
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    string line = lines[i];
+                    if (line.Length < 3) { continue; }
+                    List<string> parts = MqttWal.SplitPipe(line);
+                    if (parts.Count < 2) { continue; }
+                    string op = parts[0];
+                    if (op == "RS" && parts.Count >= 4) {
+                        string topic = MqttWal.DecodeString(parts[1]);
+                        int qos = MqttWal.ParseInt(parts[2]);
+                        string payload = MqttWal.DecodeString(parts[3]);
+                        int idx = 0;
+                        if (retainedIdx.TryGetValue(topic, out idx)) {
+                            outRetained[idx].payload = payload;
+                            outRetained[idx].payloadLen = payload.Length;
+                            outRetained[idx].qos = qos;
+                        } else {
+                            retainedIdx[topic] = outRetained.Count;
+                            outRetained.Add(new MqttRetainedMessage(topic, payload, payload.Length, qos));
+                        }
+                    } else if (op == "RD" && parts.Count >= 2) {
+                        string topic = MqttWal.DecodeString(parts[1]);
+                        int idx = 0;
+                        if (retainedIdx.TryGetValue(topic, out idx)) {
+                            int last = outRetained.Count - 1;
+                            if (idx != last) {
+                                MqttRetainedMessage tail = outRetained[last];
+                                outRetained[idx] = tail;
+                                retainedIdx[tail.topic] = idx;
+                            }
+                            outRetained.RemoveAt(last);
+                            retainedIdx.Remove(topic);
+                        }
+                    } else if (op == "QA" && parts.Count >= 6) {
+                        string clientId = MqttWal.DecodeString(parts[1]);
+                        int packetId = MqttWal.ParseInt(parts[2]);
+                        int qos = MqttWal.ParseInt(parts[3]);
+                        string topic = MqttWal.DecodeString(parts[4]);
+                        string payload = MqttWal.DecodeString(parts[5]);
+                        outInflight.Add(new MqttInflightMessage(clientId, packetId, qos, topic, payload, payload.Length));
+                    } else if (op == "QK" && parts.Count >= 3) {
+                        string clientId = MqttWal.DecodeString(parts[1]);
+                        int packetId = MqttWal.ParseInt(parts[2]);
+                        for (int k = outInflight.Count - 1; k >= 0; k = k - 1) {
+                            if (outInflight[k].clientId == clientId && outInflight[k].packetId == packetId) {
+                                outInflight.RemoveAt(k);
+                                break;
+                            }
+                        }
+                    }
+                }
+                return true;
+            } catch (Exception ex) {
+                this.lastError = ex.Message;
+                return false;
+            }
+        }
+    }
+
+    public void Checkpoint(List<MqttRetainedMessage> retained, List<MqttInflightMessage> inflight) {
+        if (retained == null || inflight == null) { return; }
+        lock (this.walLock) {
+            string tmpPath = this.filePath + ".checkpoint.tmp";
+            try {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < retained.Count; i = i + 1) {
+                    MqttRetainedMessage r = retained[i];
+                    MqttWal.AppendRetainLine(sb, r.topic, r.qos, r.payload);
+                }
+                for (int j = 0; j < inflight.Count; j = j + 1) {
+                    MqttInflightMessage m = inflight[j];
+                    MqttWal.AppendInflightLine(sb, m.clientId, m.packetId, m.qos, m.topic, m.payload);
+                }
+                File.WriteAllText(tmpPath, sb.ToString());
+                if (File.Exists(this.filePath)) {
+                    File.Delete(this.filePath);
+                }
+                File.Move(tmpPath, this.filePath);
+                this.uncheckpointedCount = 0;
+            } catch (Exception ex) {
+                this.lastError = "compaction failed: " + ex.Message;
+                try { File.Delete(tmpPath); } catch (Exception _e) {}
+            }
+        }
+    }
+
+    public void Flush() {
+    }
+
+    public static List<string> SplitPipe(string s) {
+        List<string> parts = new List<string>();
+        if (s == null) { return parts; }
+        int start = 0;
+        int len = s.Length;
+        for (int i = 0; i < len; i = i + 1) {
+            if ((s[i] & 255) == 124) {
+                parts.Add(s.Substring(start, i - start));
+                start = i + 1;
+            }
+        }
+        if (start <= len) {
+            parts.Add(s.Substring(start, len - start));
+        }
+        return parts;
+    }
+
+    public static string DecodeString(string b64) {
+        if (b64 == null || b64.Length == 0) { return ""; }
+        byte[] b = Convert.FromBase64String(b64);
+        if (b == null || b.Length == 0) { return ""; }
+        return b.ToStr(0, b.Length);
+    }
+
+    public static int ParseInt(string s) {
+        if (s == null || s.Length == 0) { return 0; }
+        int val = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c >= 48 && c <= 57) {
+                val = val * 10 + (c - 48);
+            }
+        }
+        return val;
+    }
+}

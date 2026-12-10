@@ -1,0 +1,681 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.IO.Compression;
+using Zan.IO.Compression.BZip2;
+using System.Threading;
+using Zan.Net.Sockets;
+using Zan.Net.Http.Client;
+using Zan.Net.External;
+using Zan.Security.Cryptography;
+
+namespace Zan.Net.Http.Download;
+
+// 下载任务的阶段码。
+// <see cref="Gui.Component.Downloader.DownloadDialog"/> 把它翻成一行
+// 提示文字，无界面的调用方用它判断结局。
+public class DownloadJob {
+    // 正在跑的任务（同一时刻只驱动一个：更新器天然是串行的）。
+    private static DownloadJob sCur;
+    // 交给 worker 但还没被领走的任务，以及保护它和共享状态的锁。
+    private static Queue<DownloadJob> sPend = new Queue<DownloadJob>();
+    private static nint sLock = Mutex.Create();
+    // 取消标志。原子而非受锁，因为 HttpClient 的探针每 64 KB 问一次。
+    private static AtomicInt sCancel = new AtomicInt(0);
+
+    private List<DownloadItem> items;
+    // 实例级独立取消标志（支持多任务独立取消，消除全局锁死）
+    public AtomicInt cancelGate;
+    // 每个 worker 请求绑定的外部调用预算；null = 使用下载默认预算。
+    private ExternalCallPolicy callPolicy;
+    // 开跑前补齐条目的回调，null = 条目已经齐了。
+    private DownloadPrepareFn prepare;
+    // ---- 共享状态（worker 写，读者在锁下取快照）----
+    private int stage;
+    private int index;
+    private string current;
+    private string error;
+    // 最近一次传输失败的阶段诊断，由 FetchAsync 从 HttpClient 转存。
+    private string downloadError;
+    // SetFail 把 stage 改成 Failed 前保存的阶段，供调用方判断失败类型。
+    private int failedStage;
+    private bool running;
+    // 惰性事件驱动完成等待队列（受 DownloadJob.sLock 保护，仅在 Wait/WaitAsync 慢路径分配）。
+    private List<Semaphore> syncWaiters;
+    private List<Gate> asyncWaiters;
+    // ---- 只有读者动的字段（由 Poll 从进度文件刷新）----
+    private long got;
+    private long total;
+
+    public DownloadJob() {
+        this.items = new List<DownloadItem>();
+        this.callPolicy = null;
+        this.prepare = null;
+        this.stage = DownloadStage.Idle;
+        this.index = 0;
+        this.current = "";
+        this.error = "";
+        this.downloadError = "";
+        this.failedStage = DownloadStage.Idle;
+        this.running = false;
+        this.syncWaiters = null;
+        this.asyncWaiters = null;
+        this.got = 0;
+        this.total = 0;
+        this.cancelGate = new AtomicInt(0);
+    }
+
+    // 锁住进程级共享状态。
+    private static void Lock() {
+        Mutex.Lock(DownloadJob.sLock);
+    }
+
+    // 解锁进程级共享状态（与 Lock 配对）。
+    private static void Unlock() {
+        Mutex.Unlock(DownloadJob.sLock);
+    }
+
+    // 加入一个待下载条目（<c>Start()</c> 之前）。
+    public DownloadJob Add(DownloadItem it) {
+        if (it != null) { this.items.Add(it); }
+        return this;
+    }
+
+    // 设置每次下载请求的外部调用预算；可链式调用。任务开始时会
+    // 快照该策略，因此开跑后修改调用方持有的策略不会改变在途任务。
+    public DownloadJob SetCallPolicy(ExternalCallPolicy policy) {
+        this.callPolicy = policy;
+        return this;
+    }
+
+    // 把「有哪些文件要下」的决定推迟到工作线程上：<c>Start()</c>
+    // 之后、第一个条目开跑之前调用 <paramref name="fn"/>，它在里面
+    // <c>Add</c>（可以先联网问）。设了它，<c>Start()</c> 就允许条目为空。
+    public DownloadJob SetPrepare(DownloadPrepareFn fn) {
+        this.prepare = fn;
+        return this;
+    }
+
+    // 条目数。
+    public int Count() {
+        return this.items.Count;
+    }
+
+    // 第 i 个条目；越界返回 null。
+    public DownloadItem ItemAt(int i) {
+        if (i < 0 || i >= this.items.Count) { return null; }
+        return this.items[i];
+    }
+
+    // 在工作线程上开始处理。返回 false = 线程起不来（此时任务
+    // 状态为失败，原因见 <see cref="Error"/>）。
+    public bool Start() {
+        if (this.items.Count == 0 && this.prepare == null) {
+            this.SetFail("没有要下载的文件");
+            return false;
+        }
+        // 任务入队前固定一份策略快照；每个条目随后都把这份有限预算
+        // 绑定到自己的 HttpClient，避免 worker 期间调用方改写策略。
+        ExternalCallPolicy snap = DownloadJob.SnapshotPolicy(this.callPolicy);
+        // 原子检查单任务占槽与入队，消除 sCur.Running() 到 sCur = this 之间的 TOCTOU 竞态。
+        DownloadJob.Lock();
+        try {
+            if (DownloadJob.sCur != null && DownloadJob.sCur.running) {
+                this.failedStage = this.stage;
+                this.stage = DownloadStage.Failed;
+                this.error = "已有下载任务在运行";
+                return false;
+            }
+            this.callPolicy = snap;
+            if (this.cancelGate != null) { this.cancelGate.Store(0); }
+            if (DownloadJob.sCancel != null) { DownloadJob.sCancel.Store(0); }
+            this.failedStage = DownloadStage.Idle;
+            this.downloadError = "";
+            this.stage = DownloadStage.Idle;
+            this.index = 0;
+            this.current = "";
+            if (this.items.Count > 0) {
+                this.stage = DownloadStage.Download;
+                this.current = this.items[0].name;
+            }
+            this.error = "";
+            this.running = true;
+            DownloadJob.sCur = this;
+            DownloadJob.sPend.Enqueue(this);
+        } finally {
+            DownloadJob.Unlock();
+        }
+        if (!Thread.Start(DownloadJob.Worker)) {
+            DownloadJob _drop = DownloadJob.Take();
+            DownloadJob.Lock();
+            this.running = false;
+            if (DownloadJob.sCur == this) { DownloadJob.sCur = null; }
+            this.failedStage = this.stage;
+            this.stage = DownloadStage.Failed;
+            this.error = "无法启动下载线程";
+            this.NotifyDoneLocked();
+            DownloadJob.Unlock();
+            return false;
+        }
+        return true;
+    }
+
+    // 请求取消：下载在下一块正文的边界退出，已下载的部分留着
+    // 续传。不强杀线程，因此调用后任务还会“运行”一小会儿。
+    public void Cancel() {
+        if (this.cancelGate != null) {
+            this.cancelGate.Store(1);
+        }
+        if (DownloadJob.sCancel != null) {
+            DownloadJob.sCancel.Store(1);
+        }
+    }
+
+    // 实例级检查是否已请求取消
+    public bool IsCancelRequested() {
+        if (this.cancelGate == null) { return false; }
+        return this.cancelGate.Load() != 0;
+    }
+
+    // HttpClient 的取消探针（装到客户端上的那个静态委托）。
+    public static bool CancelRequested() {
+        if (DownloadJob.sCancel == null) { return false; }
+        return DownloadJob.sCancel.Load() != 0;
+    }
+
+    // worker 线程入口：领一个任务并驱动到底。
+    private static void Worker() {
+        DownloadJob job = DownloadJob.Take();
+        if (job == null) { return; }
+        DownloadJob.Drive(job);
+    }
+
+    // 领走一个排队的任务（别的 worker 已经领走时返回 null）。
+    private static DownloadJob Take() {
+        DownloadJob.Lock();
+        DownloadJob job = null;
+        if (DownloadJob.sPend.Count() > 0) {
+            job = DownloadJob.sPend.Dequeue();
+        }
+        DownloadJob.Unlock();
+        return job;
+    }
+
+    // 整个任务在工作线程上的主体。每个条目：下载 → 校验 →
+    // 解压安装。任何一步失败就带着原因收工，后面的条目不再处理。
+    private static void Drive(DownloadJob job) {
+        Socket.Initialize();
+        if (job.prepare != null) {
+            bool ready = false;
+            try {
+                ready = job.prepare(job);
+            } catch (Exception ex) {
+                job.SetFail("准备下载失败：" + ex.Message);
+                job.Finish();
+                return;
+            }
+            if (!ready) {
+                if (job.Stage() != DownloadStage.Failed) {
+                    job.SetFail("准备下载失败");
+                }
+                job.Finish();
+                return;
+            }
+            if (job.items.Count == 0) {
+                // 准备阶段发现无事可做（例如已经装好了）：算成功。
+                job.SetStage(DownloadStage.Done);
+                job.Finish();
+                return;
+            }
+        }
+        for (int i = 0; i < job.items.Count; i = i + 1) {
+            if (DownloadJob.CancelRequested()) {
+                job.SetStage(DownloadStage.Cancelled);
+                job.SetError("下载已取消");
+                job.Finish();
+                return;
+            }
+            DownloadItem it = job.items[i];
+            job.Begin(i, it);
+            long n = 0 - 1;
+            // 传输里任何一处抛出（DNS、TLS、断开的套接字）都必须变成一条
+            // 可读的错误：不接住的话 worker 静静死掉，界面会一直等下去。
+            try {
+                n = await job.FetchAsync(it);
+            } catch (Exception ex) {
+                string detail = job.downloadError;
+                if (detail == "") { detail = ex.Message; }
+                job.SetFail("下载 " + it.name + " 失败：" + detail);
+                job.Finish();
+                return;
+            }
+            if (n == 0 - 2) {
+                job.SetStage(DownloadStage.Cancelled);
+                job.SetError("下载已取消");
+                job.Finish();
+                return;
+            }
+            if (n <= 0) {
+                string detail2 = job.downloadError;
+                if (detail2 == "") { detail2 = "未知下载阶段"; }
+                job.SetFail("下载 " + it.name + " 失败（传输返回 "
+                    + Convert.ToString(n) + "，下载阶段：" + detail2 + "）");
+                job.Finish();
+                return;
+            }
+            if (it.sha1 != "") {
+                job.SetStage(DownloadStage.Verify);
+                if (!Sha1.VerifyFile(it.localPath, it.sha1)) {
+                    // 半截或损坏的文件留着只会让下一次续传接到坏字节上。
+                    File.Delete(it.localPath);
+                    job.SetFail(it.name + " 校验失败（SHA-1 不符）");
+                    job.Finish();
+                    return;
+                }
+            }
+            if (it.extractTo != "" || it.installer != null) {
+                job.SetStage(DownloadStage.Extract);
+                if (!DownloadJob.Install(it)) {
+                    job.SetFail("解压安装 " + it.name + " 失败");
+                    job.Finish();
+                    return;
+                }
+            }
+            // 条目彻底做完了，伴生进度文件没用了：留着就是在用户的目标
+            // 目录里堆垃圾（取消/失败时要留着，续传还得靠它报进度）。
+            File.Delete(it.ProgressFile());
+        }
+        job.SetStage(DownloadStage.Done);
+        job.Finish();
+    }
+
+    // 下载默认预算：总超时 120s，响应/流上限各 256 MiB。
+    private static ExternalCallPolicy DefaultCallPolicy() {
+        return ExternalCallPolicy.Default()
+            .TotalTimeout(120000)
+            .ResponseLimit(256 * 1024 * 1024)
+            .StreamLimit(256 * 1024 * 1024);
+    }
+
+    // 把调用方给定的策略复制成独立快照（未给时用 DefaultCallPolicy），
+    // 开跑后修改原策略不影响在途任务。
+    private static ExternalCallPolicy SnapshotPolicy(ExternalCallPolicy source) {
+        if (source == null) { return DownloadJob.DefaultCallPolicy(); }
+        int retryAttempts = source.RetryAttempts();
+        int retryBackoff = source.RetryBackoffMs();
+        ExternalCallPolicy p = ExternalCallPolicy.Default()
+            .ConnectTimeout(source.ConnectTimeoutMs())
+            .WriteTimeout(source.WriteTimeoutMs())
+            .ReadTimeout(source.ReadTimeoutMs())
+            .IdleTimeout(source.IdleTimeoutMs())
+            .TotalTimeout(source.TotalTimeoutMs())
+            .RequestLimit(source.MaxRequestBytes())
+            .ResponseLimit(source.MaxResponseBytes())
+            .ErrorLimit(source.MaxErrorBytes())
+            .StreamLimit(source.MaxStreamBytes())
+            .Redirects(source.MaxRedirects())
+            .RetryAttempts(retryAttempts)
+            .RetryBackoff(retryBackoff);
+        if (retryAttempts > 0
+            && source.CanRetry("GET", false, 0)) {
+            p.RetryNetwork(true);
+        }
+        if (source.IsIdempotent()) {
+            p.Idempotent(source.IdempotencyKey());
+        }
+        if (source.AllowsHttp() && source.LocalHttpOnly()) {
+            p.AllowLocalHttp();
+        } else if (source.AllowsLoopback()) {
+            p.AllowLoopback();
+        }
+        return p;
+    }
+
+    // 一个条目的传输，断点续传由 HttpClient 负责。
+    private async long FetchAsync(DownloadItem it) {
+        ExternalTarget target = ExternalTarget.Parse(it.targetUrl);
+        ExternalCallPolicy policy = DownloadJob.SnapshotPolicy(this.callPolicy);
+        if (target == null || !ExternalTargetPolicy.IsAllowedTarget(
+                target, policy.AllowsLoopback(), policy.AllowsHttp())
+            || (policy.LocalHttpOnly() && !target.IsTls()
+                && (!target.IsLiteral() || !target.IsLoopback()))) {
+            this.downloadError = "external target is not allowed";
+            return 0 - 1;
+        }
+        Directory.CreateDirectoryRecursive(DownloadJob.ParentDir(it.localPath));
+        HttpClient cli;
+        if (it.tls) { cli = HttpClient.CreateHttps(it.host, it.port); }
+        else { cli = new HttpClient(it.host, it.port); }
+        cli.SetCallPolicy(policy);
+        cli.SetCancelProbe(DownloadJob.CancelRequested);
+        this.downloadError = "";
+        try {
+            long n = await cli.DownloadBinaryToFileAsync(it.path, it.localPath,
+                it.ProgressFile());
+            if (n <= 0) { this.downloadError = cli.LastDownloadError(); }
+            return n;
+        } catch (Exception ex) {
+            this.downloadError = cli.LastDownloadError();
+            if (this.downloadError == "") { this.downloadError = ex.Message; }
+            throw ex;
+        } finally {
+            cli.Dispose();
+        }
+    }
+
+    private static bool EndsWithAsciiIgnoreCase(string s, string lowerSuffix) {
+        if (s == null || s.Length < lowerSuffix.Length) { return false; }
+        int off = s.Length - lowerSuffix.Length;
+        for (int i = 0; i < lowerSuffix.Length; i = i + 1) {
+            int c = s[off + i] & 255;
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            if (c != (lowerSuffix[i] & 255)) { return false; }
+        }
+        return true;
+    }
+
+    // 把下载好的文件安装到 <c>extractTo</c>：归档按扩展名解开，
+    // 其余扩展名直接复制过去。
+    private static bool Install(DownloadItem it) {
+        if (it.installer != null) { return it.installer(it); }
+        string dst = it.extractTo;
+        Directory.CreateDirectoryRecursive(dst);
+        if (DownloadJob.EndsWithAsciiIgnoreCase(it.localPath, ".tar.bz2")
+            || DownloadJob.EndsWithAsciiIgnoreCase(it.localPath, ".tbz2")) {
+            string tar = it.localPath + ".tar";
+            if (!BZip2.DecompressFile(it.localPath, tar)) {
+                File.Delete(tar);
+                return false;
+            }
+            int n = Tar.ExtractFile(tar, dst);
+            File.Delete(tar);
+            return n > 0;
+        }
+        if (DownloadJob.EndsWithAsciiIgnoreCase(it.localPath, ".tar")) {
+            return Tar.ExtractFile(it.localPath, dst) > 0;
+        }
+        if (DownloadJob.EndsWithAsciiIgnoreCase(it.localPath, ".zip")) {
+            return Zip.ExtractToDirectory(it.localPath, dst) > 0;
+        }
+        File.Copy(it.localPath, dst + "/" + DownloadItem.LastSegment(it.localPath));
+        return true;
+    }
+
+    // ---- 状态：worker 写 ------------------------------------------------
+
+    // 开始处理第 i 个条目（阶段置为 Download，记录条目名）。
+    private void Begin(int i, DownloadItem it) {
+        DownloadJob.Lock();
+        this.index = i;
+        this.current = it.name;
+        this.stage = DownloadStage.Download;
+        DownloadJob.Unlock();
+    }
+
+    // 在锁下改写当前阶段。
+    private void SetStage(int s) {
+        DownloadJob.Lock();
+        this.stage = s;
+        DownloadJob.Unlock();
+    }
+
+    // 以失败收工：保存当前阶段到 failedStage，记录原因。
+    private void SetFail(string msg) {
+        DownloadJob.Lock();
+        this.failedStage = this.stage;
+        this.stage = DownloadStage.Failed;
+        this.error = msg;
+        DownloadJob.Unlock();
+    }
+
+    // 在锁下更新错误文本（不改变阶段，用于取消等非失败终态）。
+    private void SetError(string msg) {
+        DownloadJob.Lock();
+        this.error = msg;
+        DownloadJob.Unlock();
+    }
+
+    // 锁内唤醒所有同步/异步完成等待者，并清空队列避免常驻引用。
+    private void NotifyDoneLocked() {
+        if (this.syncWaiters != null) {
+            for (int i = 0; i < this.syncWaiters.Count; i = i + 1) {
+                this.syncWaiters[i].Release();
+            }
+            this.syncWaiters.Clear();
+            this.syncWaiters = null;
+        }
+        if (this.asyncWaiters != null) {
+            for (int i = 0; i < this.asyncWaiters.Count; i = i + 1) {
+                this.asyncWaiters[i].Signal();
+            }
+            this.asyncWaiters.Clear();
+            this.asyncWaiters = null;
+        }
+    }
+
+    // 收工：清除 running 标志并唤醒全部等待方。
+    private void Finish() {
+        DownloadJob.Lock();
+        this.running = false;
+        this.NotifyDoneLocked();
+        DownloadJob.Unlock();
+    }
+
+    // ---- 状态：读者读 --------------------------------------------------
+
+    // 任务是否还在跑（worker 线程尚未收工）。
+    public bool Running() {
+        DownloadJob.Lock();
+        bool v = this.running;
+        DownloadJob.Unlock();
+        return v;
+    }
+
+    // 同步等待任务收工（信号量事件驱动阻塞，无轮询延迟）。
+    public void Wait() {
+        while (true) {
+            Semaphore waiter = null;
+            DownloadJob.Lock();
+            try {
+                if (!this.running) { return; }
+                waiter = new Semaphore(0, 1);
+                if (this.syncWaiters == null) {
+                    this.syncWaiters = new List<Semaphore>();
+                }
+                this.syncWaiters.Add(waiter);
+            } finally {
+                DownloadJob.Unlock();
+            }
+            try {
+                waiter.WaitOne();
+            } finally {
+                DownloadJob.Lock();
+                try {
+                    if (this.syncWaiters != null) {
+                        for (int i = this.syncWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (this.syncWaiters[i] == waiter) {
+                                this.syncWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (this.syncWaiters.Count == 0) {
+                            this.syncWaiters = null;
+                        }
+                    }
+                } finally {
+                    DownloadJob.Unlock();
+                }
+                waiter.Dispose();
+            }
+        }
+    }
+
+    // 异步等待任务收工（Gate 事件驱动挂起，无 Task.Delay 轮询），返回任务最终是否成功。
+    public async bool WaitAsync() {
+        while (true) {
+            Gate waiter = null;
+            DownloadJob.Lock();
+            try {
+                if (!this.running) { break; }
+                waiter = new Gate();
+                if (this.asyncWaiters == null) {
+                    this.asyncWaiters = new List<Gate>();
+                }
+                this.asyncWaiters.Add(waiter);
+            } finally {
+                DownloadJob.Unlock();
+            }
+            try {
+                await waiter.Wait();
+            } finally {
+                DownloadJob.Lock();
+                try {
+                    if (this.asyncWaiters != null) {
+                        for (int i = this.asyncWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (this.asyncWaiters[i] == waiter) {
+                                this.asyncWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                        if (this.asyncWaiters.Count == 0) {
+                            this.asyncWaiters = null;
+                        }
+                    }
+                } finally {
+                    DownloadJob.Unlock();
+                }
+                waiter.Close();
+            }
+        }
+        return this.Succeeded();
+    }
+
+    // 当前阶段（见 <see cref="DownloadStage"/>）。
+    public int Stage() {
+        DownloadJob.Lock();
+        int v = this.stage;
+        DownloadJob.Unlock();
+        return v;
+    }
+
+    // 失败前所处的阶段；非 Failed 状态时通常为 Idle。
+    public int FailedStage() {
+        DownloadJob.Lock();
+        int v = this.failedStage;
+        DownloadJob.Unlock();
+        return v;
+    }
+
+    // 失败原因，未失败时 ""。
+    public string Error() {
+        DownloadJob.Lock();
+        string v = this.error;
+        DownloadJob.Unlock();
+        return v;
+    }
+
+    // 正在处理的条目名（界面上的“下载文件”那一行）。
+    public string Current() {
+        DownloadJob.Lock();
+        string v = this.current;
+        DownloadJob.Unlock();
+        return v;
+    }
+
+    // 正在处理的条目序号（0 起）。
+    public int Index() {
+        DownloadJob.Lock();
+        int v = this.index;
+        DownloadJob.Unlock();
+        return v;
+    }
+
+    // 已完成的条目数：跑完时就是全部。
+    public int DoneCount() {
+        int st = this.Stage();
+        if (st == DownloadStage.Done) { return this.items.Count; }
+        return this.Index();
+    }
+
+    // 成功收工。
+    public bool Succeeded() {
+        return this.Stage() == DownloadStage.Done;
+    }
+
+    // 从当前条目的伴生进度文件刷新字节进度。读者（界面每帧、
+    // 或命令行的轮询循环）调用；worker 正阻塞在传输里，读文件的活只能
+    // 由读者做。
+    public void Poll() {
+        DownloadItem it = this.ItemAt(this.Index());
+        if (it == null) { return; }
+        string p = it.ProgressFile();
+        if (!File.Exists(p)) { return; }
+        string text = File.ReadAllText(p).Trim();
+        int slash = text.IndexOf("/");
+        if (slash <= 0) { return; }
+        this.got = Convert.ToInt64(text.Substring(0, slash));
+        this.total = Convert.ToInt64(text.Substring(slash + 1,
+            text.Length - slash - 1));
+        if (this.total <= 0 && it.size > 0) { this.total = it.size; }
+    }
+
+    // 当前条目已收到的字节数（<see cref="Poll"/> 后有效）。
+    public long Got() { return this.got; }
+
+    // 当前条目的总字节数，未知时 0。
+    public long Total() { return this.total; }
+
+    // 当前条目的百分比（总量未知时按 0 报）。
+    public int ItemPercent() {
+        int st = this.Stage();
+        if (st == DownloadStage.Done) { return 100; }
+        if (this.total <= 0) { return 0; }
+        long pct = this.got * 100 / this.total;
+        if (pct > 100) { pct = 100; }
+        if (pct < 0) { pct = 0; }
+        return (int)pct;
+    }
+
+    // 整个任务的百分比：已完成的条目算满，当前条目按其自身
+    // 百分比折算。条目大小差得多时这只是个估算，但和界面上
+    // “n/m 个文件”对得上，比按字节算更不容易让人误解。
+    public int TotalPercent() {
+        int n = this.items.Count;
+        if (n <= 0) { return 0; }
+        if (this.Stage() == DownloadStage.Done) { return 100; }
+        int done = this.Index();
+        int pct = (done * 100 + this.ItemPercent()) / n;
+        if (pct > 100) { pct = 100; }
+        return pct;
+    }
+
+    // 把字节数写成人看的样子（"162.8 MB"）。
+    public static string Human(long bytes) {
+        if (bytes < 0) { return "-"; }
+        if (bytes < 1024) { return Convert.ToString(bytes) + " B"; }
+        if (bytes < 1048576) { return DownloadJob.Tenths(bytes * 10 / 1024) + " KB"; }
+        if (bytes < 1073741824) {
+            return DownloadJob.Tenths(bytes * 10 / 1048576) + " MB";
+        }
+        return DownloadJob.Tenths(bytes * 10 / 1073741824) + " GB";
+    }
+
+    // 十倍定点数写成一位小数。
+    public static string Tenths(long tenths) {
+        long whole = tenths / 10;
+        long frac = tenths - whole * 10;
+        return Convert.ToString(whole) + "." + Convert.ToString(frac);
+    }
+
+    // 路径的目录部分（兼容 / 与 \ 分隔符）；无分隔符返回 "."。
+    private static string ParentDir(string path) {
+        for (int i = path.Length - 1; i >= 0; i = i - 1) {
+            int c = path[i] & 255;
+            if (c == 47 || c == 92) {
+                if (i == 0) { return "."; }
+                return path.Substring(0, i);
+            }
+        }
+        return ".";
+    }
+}

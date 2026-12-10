@@ -1,0 +1,411 @@
+using System;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using Zan.Net.WebSocket;
+using System.Text;
+using System.Threading;
+
+namespace Zan.Net;
+
+// WebSocket 协议分片：握手、帧循环、连接注册表与 Push。
+// 经 Worker.wsEntry 静态槽延迟接入，调用 WorkerWs.Install() 时才编入构建。
+public class WorkerWs {
+    public static void Install() {
+        Worker.wsEntry = WorkerWs.HandleWebSocket;
+        WorkerWs.EnableSharedBus("zan_ws_worker_bus");
+    }
+
+    // ---- 面向对象 WebSocketHub 服务委托 ----
+    public static WebSocketHub defaultHub = new WebSocketHub();
+    public static WebSocketHub Hub { get { return WorkerWs.defaultHub; } }
+
+    public static WsSharedBus sharedBus {
+        get { return WorkerWs.defaultHub.sharedBus; }
+        set { WorkerWs.defaultHub.sharedBus = value; }
+    }
+    public static WorkerWsConsumer busConsumer {
+        get { return WorkerWs.defaultHub.busConsumer; }
+        set { WorkerWs.defaultHub.busConsumer = value; }
+    }
+    public static Dict<string, List<Connection>> channels {
+        get { return WorkerWs.defaultHub.channels; }
+    }
+    public static nint chanLock {
+        get { return WorkerWs.defaultHub.chanLock; }
+        set { WorkerWs.defaultHub.chanLock = value; }
+    }
+    public static Dict<int, WsLink> conns {
+        get { return WorkerWs.defaultHub.conns; }
+    }
+    public static nint regLock {
+        get { return WorkerWs.defaultHub.regLock; }
+        set { WorkerWs.defaultHub.regLock = value; }
+    }
+
+    public static void ChanInit() { WorkerWs.defaultHub.ChanInit(); }
+    public static void RegInit() { WorkerWs.defaultHub.RegInit(); }
+
+    public static void EnableSharedBus(string busName) {
+        WorkerWs.defaultHub.EnableSharedBus(busName);
+    }
+
+    public static void DisableSharedBus() {
+        WorkerWs.defaultHub.DisableSharedBus();
+    }
+
+    public static void Uninstall() {
+        Worker.wsEntry = null;
+        WorkerWs.defaultHub.Clear();
+    }
+
+    public static void Join(string channel, Connection conn) {
+        WorkerWs.defaultHub.Join(channel, conn);
+    }
+
+    public static void Leave(string channel, Connection conn) {
+        WorkerWs.defaultHub.Leave(channel, conn);
+    }
+
+    public static void LeaveAllChannels(Connection conn) {
+        WorkerWs.defaultHub.LeaveAllChannels(conn);
+    }
+
+    public static void Attach(Connection conn, WsWriter writer, TcpClient client) {
+        WorkerWs.defaultHub.Attach(conn, writer, client);
+    }
+
+    public static void ConnRemove(Connection conn) {
+        WorkerWs.defaultHub.ConnRemove(conn);
+    }
+
+    public static WsLink LinkOf(int id) {
+        return WorkerWs.defaultHub.LinkOf(id);
+    }
+
+    public static int ConnCount() {
+        return WorkerWs.defaultHub.ConnCount();
+    }
+
+    public static int ClusterConnCount() {
+        return WorkerWs.defaultHub.ClusterConnCount();
+    }
+
+    // 按连接 id 取在线连接；不存在（已断开）返回 null。
+    // 用于定时器等无引用上下文里找回连接后 WorkerWs.Push(conn, ...)。
+    public static Connection ConnById(int id) {
+        WsLink link = WorkerWs.LinkOf(id);
+        if (link == null) { return null; }
+        return link.conn;
+    }
+
+    // 向本进程内所有在线 WebSocket 连接广播一条 Text 帧，返回成功投递数。
+    public static async int BroadcastLocal(string data) {
+        WorkerWs.RegInit();
+        Mutex.Lock(WorkerWs.regLock);
+        List<WsLink> snap = WorkerWs.conns.Values;
+        Mutex.Unlock(WorkerWs.regLock);
+        int sent = 0;
+        int j = 0;
+        while (j < snap.Count) {
+            bool ok = await WorkerWs.Push(snap[j].conn, data);
+            if (ok) { sent = sent + 1; }
+            j = j + 1;
+        }
+        return sent;
+    }
+
+    // 向所有 Worker 进程的所有在线 WebSocket 连接全局广播一条 Text 帧。
+    // 本进程连接立即本地推送，其他 Worker 进程经 SharedTable 环形总线接收后推送。
+    public static async int Broadcast(string data) {
+        int sent = await WorkerWs.BroadcastLocal(data);
+        if (WorkerWs.sharedBus != null && WorkerWs.sharedBus.IsAvailable()) {
+            WorkerWs.sharedBus.PublishBroadcast(data, data.Length);
+        }
+        return sent;
+    }
+
+    // 向本进程内加入指定频道/房间的所有连接广播一条 Text 帧。
+    public static async int BroadcastToLocal(string channel, string data) {
+        WorkerWs.ChanInit();
+        Mutex.Lock(WorkerWs.chanLock);
+        List<Connection> snap = new List<Connection>();
+        List<Connection> list;
+        if (WorkerWs.channels.TryGetValue(channel, out list)) {
+            for (int i = 0; i < list.Count; i = i + 1) {
+                snap.Add(list[i]);
+            }
+        }
+        Mutex.Unlock(WorkerWs.chanLock);
+        int sent = 0;
+        int j = 0;
+        while (j < snap.Count) {
+            bool ok = await WorkerWs.Push(snap[j], data);
+            if (ok) { sent = sent + 1; }
+            j = j + 1;
+        }
+        return sent;
+    }
+
+    // 跨 Worker 向加入指定频道/房间的所有在线连接广播 Text 帧。
+    public static async int BroadcastTo(string channel, string data) {
+        int sent = await WorkerWs.BroadcastToLocal(channel, data);
+        if (WorkerWs.sharedBus != null && WorkerWs.sharedBus.IsAvailable()) {
+            WorkerWs.sharedBus.PublishChannel(channel, data, data.Length);
+        }
+        return sent;
+    }
+
+    // 精准向指定连接 ID 发送消息。若该连接在本进程则立即发送；
+    // 若在集群其他 Worker 进程，则经 SharedTable 路由至目标进程发送。
+    public static async bool PushTo(int connId, string data) {
+        Connection localConn = WorkerWs.ConnById(connId);
+        if (localConn != null) {
+            return await WorkerWs.Push(localConn, data);
+        }
+        if (WorkerWs.sharedBus != null && WorkerWs.sharedBus.IsAvailable()) {
+            WorkerWs.sharedBus.PublishDirect(connId, data, data.Length);
+            return true;
+        }
+        return false;
+    }
+
+    // 接收来自其他 Worker 进程发来的跨进程共享总线消息。
+    public static async void OnSharedMessage(int targetType, string channel, int targetId, string payload, int payloadLen) {
+        if (targetType == 0) {
+            await WorkerWs.BroadcastLocal(payload);
+        } else if (targetType == 1) {
+            await WorkerWs.BroadcastToLocal(channel, payload);
+        } else if (targetType == 2) {
+            Connection c = WorkerWs.ConnById(targetId);
+            if (c != null) {
+                await WorkerWs.Push(c, payload);
+            }
+        }
+    }
+
+    private static async bool SendFrame(Connection c, WsLink link, WsFrame frame, int len) {
+        await link.LockAsync();
+        try {
+            if (c.IsClosed()) { return false; }
+            byte[] encoded = frame.Encode();
+            link.writer.Append(encoded, WsFrame.HeaderLen(len) + len);
+            int n = await link.writer.Flush(link.client);
+            if (n < 0) {
+                c.Close();
+                return false;
+            }
+            Worker.BumpSent();
+            return true;
+        } finally {
+            link.Unlock();
+        }
+    }
+
+    // 推送一条服务端 Text 帧（可从任意回调上下文调用）；已关闭或未升级返回 false。
+    public static async bool Push(Connection c, string data) {
+        WsLink link = WorkerWs.LinkOf(c.GetId());
+        if (link == null || c.IsClosed()) { return false; }
+        int len = data != null ? data.Length : 0;
+        return await WorkerWs.SendFrame(c, link, WsFrame.RawFrame(WsOpcode.Text, data != null ? data : "", len), len);
+    }
+
+    // 二进制 push：data 可含 NUL，len 为精确字节数（不做 strlen）。
+    public static async bool PushBinary(Connection c, string data, int len) {
+        WsLink link = WorkerWs.LinkOf(c.GetId());
+        if (link == null || c.IsClosed()) { return false; }
+        return await WorkerWs.SendFrame(c, link, WsFrame.RawFrame(WsOpcode.Binary, data, len), len);
+    }
+
+    // 原始字节数组 push：零中转字符串拷贝与二进制安全。
+    public static async bool PushBinary(Connection c, byte[] data, int offset, int len) {
+        if (data == null || offset < 0 || len <= 0 || offset + len > data.Length) { return false; }
+        WsLink link = WorkerWs.LinkOf(c.GetId());
+        if (link == null || c.IsClosed()) { return false; }
+        return await WorkerWs.SendFrame(c, link, WsFrame.RawBytes(WsOpcode.Binary, data, offset, len), len);
+    }
+
+    // WebSocket 原始字节数组 push 全量切片。
+    public static async bool PushBinary(Connection c, byte[] data) {
+        int len = data != null ? data.Length : 0;
+        return await WorkerWs.PushBinary(c, data, 0, len);
+    }
+
+    // ---- 帧循环 ----
+
+    private static async bool SendCloseAndFlush(WsWriter writer, TcpClient client, int code) {
+        byte[] enc = WsFrame.CloseFrameWithCode(code).Encode();
+        writer.Append(enc, 4);
+        int _f = await writer.Flush(client);
+        return false;
+    }
+
+    public static async void HandleWebSocket(Worker w, nint clientSock) {
+        TcpClient client = TcpClient.FromSocket(clientSock);
+
+        // 握手阶段沿用 requestTimeout 防慢速客户端占槽；进入帧循环后空闲不设限。
+        HttpDeadlineToken watch = HttpDeadline.Arm(clientSock, w.requestTimeout);
+        HttpFramer framer = HttpFramer.Create(clientSock);
+        int headerEnd = 0;
+        try {
+            headerEnd = await framer.ReadHead(w.maxHeaderBytes);
+            HttpDeadline.Disarm(watch);
+            watch = null;
+        } finally {
+            // ReadHead 半途抛出时 deadline 槽位必须释放（幂等）。
+            HttpDeadline.Disarm(watch);
+        }
+        if (headerEnd <= 0) {
+            framer.Dispose();
+            client.Close();
+            w.DropConn();
+            return;
+        }
+        HttpRequest req = HttpRequest.Parse(framer.Head(headerEnd), headerEnd);
+        bool wantsUpgrade = req.HasHeader("Sec-WebSocket-Key")
+            || req.HasHeader("Upgrade")
+            || req.HasHeader("Sec-WebSocket-Version")
+            || WsHandshake.HasToken(req.GetHeader("Connection"), "upgrade");
+        if (Worker.IsDebug()) {
+            Worker.Dbg("ws port got " + req.method + " " + req.path
+                + " headEnd=" + Convert.ToString(headerEnd)
+                + " parseStatus=" + Convert.ToString(req.parseStatus)
+                + " upgrade=" + Convert.ToString(wantsUpgrade));
+        }
+
+        if (!wantsUpgrade && req.parseStatus == 0) {
+            await HttpServer.ServeFramed(clientSock, w.RequestHandler(), framer,
+                w.maxHeaderBytes, w.maxRequestBytes, w.requestTimeout);
+            w.DropConn();
+            return;
+        }
+        string wsKey = req.GetHeader("Sec-WebSocket-Key");
+        if (!WsHandshake.Valid(req)) {
+            int _bad = await client.SendAsync("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            framer.Dispose();
+            client.Close();
+            w.DropConn();
+            return;
+        }
+        // 之后统一走末尾 finally 清理；不再提前 return。
+
+        StringBuilder sb = HttpBufferPool.Rent();
+        sb.Append("HTTP/1.1 101 Switching Protocols\r\n");
+        sb.Append("Upgrade: websocket\r\n");
+        sb.Append("Connection: Upgrade\r\n");
+        sb.Append("Sec-WebSocket-Accept: ");
+        sb.Append(Encoding.WebSocketAccept(wsKey));
+        sb.Append("\r\n\r\n");
+        string hsText = sb.ToString();
+        HttpBufferPool.Return(sb);
+        int _hs = await client.SendAsync(hsText);
+
+        Connection conn = w.NewConnection(clientSock);
+
+        WsReader reader = new WsReader(clientSock);
+        int afterHead = framer.Pending() - headerEnd;
+        if (afterHead > 0) {
+            reader.Prime(framer.Slice(headerEnd, afterHead), afterHead);
+        }
+        framer.Dispose();
+        WsWriter writer = new WsWriter();
+        // 须先 Attach 再触发 onOpen，否则回调内 WorkerWs.Push 会因注册项为空静默失败；
+        // 末尾 finally 必须执行 Close/ConnRemove/DropConn 避免死 socket 残留与计数漂移。
+        WorkerWs.Attach(conn, writer, client);
+        ConnectionHandler onUp = w.OpenHandler();
+        try {
+        if (onUp != null) { await onUp(conn); }
+        WsAssembler asm = new WsAssembler(reader.MaxLen());
+        MessageHandler onFrameData = w.MessageHandlerOf();
+        bool active = true;
+        while (active && !conn.IsClosed()) {
+            int total = reader.FrameSize();
+            while (total < 0) {
+                if (total == -2 || total == -3) {
+                    // -2 = 帧长编码违规（1002）；-3 = 消息过大（1009，防大帧 OOM）。
+                    active = await WorkerWs.SendCloseAndFlush(writer, client, total == -3 ? 1009 : 1002);
+                    break;
+                }
+                if (writer.Pending()) { int _f = await writer.Flush(client); }
+                int got = await reader.FillMore();
+                if (got == 0) {
+                    active = false;
+                    break;
+                }
+                total = reader.FrameSize();
+            }
+            if (!active) { break; }
+
+            WsFrame frame = reader.TakeFrame(total);
+
+            // RFC 6455 入站帧校验（RSV/掩码/控制帧边界/保留 opcode/Close UTF-8）。
+            if (!WsFrame.ValidInbound(frame, true)) {
+                active = await WorkerWs.SendCloseAndFlush(writer, client, 1002);
+                break;
+            }
+            if (frame.opcode == WsOpcode.Ping) {
+                // §5.5.3：Pong 须原样带回 Ping 应用数据。
+                WsFrame pong = WsFrame.RawFrame(WsOpcode.Pong, frame.payload, frame.payloadLen);
+                byte[] encoded = pong.Encode();
+                writer.Append(encoded, WsFrame.HeaderLen(frame.payloadLen) + frame.payloadLen);
+                continue;
+            }
+            if (frame.opcode == WsOpcode.Pong) { continue; }
+            if (frame.opcode == WsOpcode.Close) {
+                WsFrame closeResp = WsFrame.CloseFrame();
+                byte[] enc2 = closeResp.Encode();
+                writer.Append(enc2, 2);
+                int _c = await writer.Flush(client);
+                active = false;
+                break;
+            }
+            // 数据帧（Text/Binary/Continuation）在 fin 时整条交付。
+            int feed = asm.Feed(frame);
+            if (feed < 0) {
+                active = await WorkerWs.SendCloseAndFlush(writer, client, feed == -2 ? 1009 : 1002);
+                break;
+            }
+            if (feed == 0) { continue; }
+            if (!asm.ValidComplete()) {
+                active = await WorkerWs.SendCloseAndFlush(writer, client, 1007);
+                break;
+            }
+
+            int msgOpcode = asm.MessageOpcode();
+            string message = asm.Complete();
+
+            Worker.BumpStat();
+            string response = "";
+            if (onFrameData != null) {
+                // 用户帧回调异常只丢弃本条消息，保持连接存活。
+                try {
+                    response = await onFrameData(conn, message);
+                    if (response == null) { response = ""; }
+                } catch (Exception e) {
+                    Console.WriteLine("[ws] onMessage exception: " + e.Message);
+                    response = "";
+                }
+            } else {
+                response = message;  // default: echo
+            }
+            int respLen = response != null ? response.Length : 0;
+            if (respLen > 16777216) {
+                active = await WorkerWs.SendCloseAndFlush(writer, client, 1009);
+                break;
+            }
+            if (respLen > 0) {
+                WsFrame respFrame = WsFrame.RawFrame(msgOpcode, response, respLen);
+                byte[] encoded = respFrame.Encode();
+                writer.Append(encoded, WsFrame.HeaderLen(respLen) + respLen);
+                Worker.BumpSent();
+            }
+        }  // while (active && !conn.IsClosed())
+        } finally {
+            conn.Close();
+            WorkerWs.ConnRemove(conn);  // 先标记并移除注册表，再释放底层 socket 句柄
+            client.Close();
+            w.DropConn();
+            ConnectionCloseHandler onDown = w.onClose;
+            if (onDown != null) { await onDown(conn); }
+        }
+    }
+}

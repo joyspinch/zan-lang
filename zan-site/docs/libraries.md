@@ -12,7 +12,7 @@
 
 **按 `using` 精确裁剪（零级联吞并）**：`using X;` 只加载声明精确 `namespace X;` 的文件，**绝不隐式拉入 `X.Y` 后代命名空间或无关模块**。标准库与扩展包全部按功能细分子命名空间，用到哪块才编哪块——例如微信 SDK（`Zan.Sdk.Wechat`）将 213 个 API 与 5326 个模型隔离到 131 个子域，仅引用所需接口时不会把全包拖进构建。
 
-> 注意：部分扩展包沿用 `System.*` 命名空间（如 `Zan.Net` 的 `System.Net.Http.Client`、`Zan.Data` 的 `System.Data.Search`），以 `System` 开头不表示它属于 .NET，也不必都在 `stdlib/` 目录里；包名与源码 `namespace` 声明需分别核对。
+> 注意：部分扩展包沿用 `System.*` 命名空间（如 `Zan.Net` 的 `Zan.Net.Http.Client`、`Zan.Data` 的 `System.Data.Search`），以 `System` 开头不表示它属于 .NET，也不必都在 `stdlib/` 目录里；包名与源码 `namespace` 声明需分别核对。
 
 ## 常见包与命名空间速查
 
@@ -22,7 +22,7 @@
 | `Zan.Gui` / `Zan.Gui.Markup` | `Gui`、`Gui.Widget`、`Gui.Markup` | 138 个原生控件、HTML/CSS 声明式界面、Form 与 Nav 路由 |
 | `Zan.Render3D` / `Zan.Gui.Cad` | `Render3D`、`Gui.Cad` | D3D12/Vulkan/Metal 3 3D 渲染（含光追）与 2D/3D CAD |
 | `Zan.Xlsx` / `Zan.Docx` / `Zan.Pptx` | 见[包目录](packages.md) | 零 GUI 无头 Excel 公式引擎、Word、PPT、多维表与 PDF 导出 |
-| `Zan.Net` | `System.Net.Http.Client`、`System.Net.Mqtt` 等 | HTTP/1.1+2、TLS、WS、SSE、MQTT、SIP、CoAP、Modbus |
+| `Zan.Net` | `Zan.Net.Http.Client`、`Zan.Net.Mqtt` 等 | HTTP/1.1+2、TLS、WS、SSE、MQTT、SIP、CoAP、Modbus |
 | `Zan.Web` | `System.Web` | 原生 Web 内核、路由、控制器、GEO 与 `RequestProfiler` |
 | `Zan.Data` | `System.Data.*`、`System.Data.Search` | SQLite/MySQL/PG/MSSQL/Redis、ORM、ZanDb 与 BM25 检索 |
 | `Zan.Json` / `Zan.Xml` / `Zan.Formats` | `System.Json`、`Zan.Xml`、`Zan.Formats.Csv` | JSON Schema/Path/Patch、零 DOM 磁带 XML、CSV/YAML/TOML/Protobuf |
@@ -31,7 +31,7 @@
 
 ```zan-fragment
 using System.IO;
-using System.Net.Http.Client;
+using Zan.Net.Http.Client;
 using System.Json;
 using Gui;
 using Gui.Widget;

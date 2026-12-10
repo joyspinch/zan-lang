@@ -1,0 +1,119 @@
+using System;
+using System.Collections.Generic;
+using Zan.Net.Sockets;
+
+namespace Zan.Net.Http.Proxy;
+
+public class FwdReader : IDisposable {
+    public FwdChannel ch;
+    public ByteBuffer buf;
+    public byte[] recv;
+    public bool eof;
+    public int chunkBytes;
+
+    // chunkBytes 为单批读取与转发的块大小（字节）。
+    public FwdReader(FwdChannel ch, int chunkBytes) {
+        this.ch = ch;
+        this.buf = ByteBuffer.Alloc(chunkBytes);
+        this.recv = new byte[chunkBytes];
+        this.eof = false;
+        this.chunkBytes = chunkBytes;
+    }
+
+    public void Dispose() {
+        if (this.buf != null) {
+            this.buf.Free();
+            this.buf = null;
+        }
+    }
+
+    // 再读一批到缓冲；对端关闭时返回 false。
+    public async bool FillAsync() {
+        if (this.eof) { return false; }
+        int n = await this.ch.RecvBytesAsync(this.recv, this.chunkBytes);
+        if (n <= 0) {
+            this.eof = true;
+            return false;
+        }
+        this.buf.WriteBytes((nint)this.recv, n);
+        return true;
+    }
+
+    private async string ReadUntilCrlfAsync(int cap, bool doubleCrlf) {
+        int tail = doubleCrlf ? 4 : 2;
+        int scan = 0;
+        while (true) {
+            int len = this.buf.Length();
+            int idx = this.buf.IndexOfByte(scan, 13);
+            while (idx >= 0 && idx + tail - 1 < len) {
+                bool match = this.buf.ByteAt(idx + 1) == 10;
+                if (match && doubleCrlf) {
+                    match = this.buf.ByteAt(idx + 2) == 13 && this.buf.ByteAt(idx + 3) == 10;
+                }
+                if (match) {
+                    int end = idx + tail;
+                    int nul = this.buf.IndexOfByte(0, 0);
+                    if (end > cap || (nul >= 0 && nul < end)) { return ""; }
+                    string s = this.buf.Str(0, end);
+                    this.buf.Discard(end);
+                    return s;
+                }
+                idx = this.buf.IndexOfByte(idx + 1, 13);
+            }
+            if (len >= cap) { return ""; }
+            scan = len - (tail - 1);
+            if (scan < 0) { scan = 0; }
+            if (!await this.FillAsync()) { return ""; }
+        }
+        return "";
+    }
+
+    // 读到头块结束（含空行），正文仍留在原始字节缓冲中。
+    public async string ReadHeadAsync(int cap) {
+        return await this.ReadUntilCrlfAsync(cap, true);
+    }
+
+    // 读到行尾（含 CRLF），正文原样保留在缓冲中。
+    public async string ReadLineAsync(int cap) {
+        return await this.ReadUntilCrlfAsync(cap, false);
+    }
+
+    // 取至多 max 个原始字节，返回真实字节数；0 表示 EOF。
+    public async int ReadSomeBytesAsync(byte[] data, int max) {
+        if (data == null || max <= 0) { return 0; }
+        if (this.buf.Length() == 0) {
+            if (!await this.FillAsync()) { return 0; }
+        }
+        return this.TakeBufferedBytes(data, max);
+    }
+
+    // 仅取缓冲中已有字节，不读套接字。可循环取至返回 0。
+    public int TakeBufferedBytes(byte[] data, int max) {
+        if (data == null || max <= 0) { return 0; }
+        int n = this.buf.Length();
+        if (n > max) { n = max; }
+        if (n > data.Length) { n = data.Length; }
+        if (n <= 0) { return 0; }
+        NativeMemory.Copy((nint)data, this.buf.Raw(), n);
+        this.buf.Discard(n);
+        return n;
+    }
+
+    // 对端已关闭且缓冲取尽——链路已读到 EOF，不可再复用。
+    public bool AtEof() {
+        return this.eof && this.buf.Length() == 0;
+    }
+
+    // 从缓冲取一个字节，必要时从套接字补充。
+    public async int ReadByteAsync() {
+        if (this.buf.Length() == 0 && !await this.FillAsync()) { return -1; }
+        int b = this.buf.ByteAt(0);
+        this.buf.Discard(1);
+        return b;
+    }
+
+    // 缓冲已空且对端未关闭——正好停在帧边界。
+    public bool Drained() {
+        return this.buf.Length() == 0 && !this.eof;
+    }
+}

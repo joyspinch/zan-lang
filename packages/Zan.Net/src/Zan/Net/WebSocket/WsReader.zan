@@ -1,0 +1,342 @@
+using System;
+using System.Collections.Generic;
+using Zan.Net.Sockets;
+using Zan.Net.Tls;
+using System.Threading;
+
+namespace Zan.Net.WebSocket;
+
+public class WsReader {
+    private object receiveSync;
+    private bool stopped;
+    private bool readBusy;
+    private int activeSends;
+    private bool transportClosing;
+    private TcpClient closingConn;
+    private TlsStream closingStream;
+    private TlsContext closingContext;
+    public nint sock;
+    public TlsStream tlsSrc;
+    public byte[] buf;
+    public int len;
+    public int cap;
+    public byte[] tmp;
+    public int start;
+    // 单消息最大字节上限，防大帧声明引发 OOM。
+    public int maxLen;
+
+    public WsReader(nint sock) {
+        this.receiveSync = new object();
+        this.sock = sock;
+        this.tlsSrc = null;
+        this.cap = 65536;
+        this.buf = new byte[this.cap + 1];
+        this.len = 0;
+        this.start = 0;
+        this.tmp = new byte[65537];
+        this.maxLen = 16777216;
+    }
+
+    public static WsReader WrapTls(TlsStream stream) {
+        WsReader r = new WsReader((nint)0);
+        r.tlsSrc = stream;
+        return r;
+    }
+
+    public void SetMaxLen(int max) { this.maxLen = max; }
+    public int MaxLen() { return this.maxLen; }
+    public int Buffered() { return this.len - this.start; }
+
+    public void Compact() {
+        if (this.start == 0) { return; }
+        int rem = this.len - this.start;
+        if (rem > 0) {
+            NativeMemory.Copy((nint)this.buf, (nint)this.buf + (nint)this.start, rem);
+        }
+        this.len = rem;
+        this.start = 0;
+    }
+
+    public void Prime(string data, int n) {
+        if (n <= 0) { return; }
+        this.Ensure(this.len + n);
+        NativeMemory.PutString((nint)this.buf, this.len, data, n);
+        this.len = this.len + n;
+    }
+
+    public void Ensure(int need) {
+        long limit = (long)this.maxLen + 65536;
+        if (this.maxLen < 0 || limit > 1073741824 || need < 0 || (long)need > limit) {
+            throw new ArgumentException("WebSocket reader buffer limit exceeded");
+        }
+        if (need <= this.cap) { return; }
+        int maxCap = (int)limit;
+        int nc = this.cap * 2;
+        if (nc < 65536) { nc = 65536; }
+        while (nc < need) {
+            if (nc > 1073741824 / 2) { nc = 1073741824; break; }
+            nc = nc * 2;
+        }
+        if (nc > maxCap) { nc = maxCap; }
+        byte[] nb = new byte[nc + 1];
+        if (this.len > 0) { NativeMemory.Copy((nint)nb, (nint)this.buf, this.len); }
+        this.buf = nb;
+        this.cap = nc;
+    }
+
+    internal void Invalidate() {
+        lock (this.receiveSync) {
+            this.stopped = true;
+            this.sock = -1;
+        }
+    }
+
+    // 会话所有权一次性转移；Shutdown 唤醒挂起读，待读写全部退出后再释放句柄。
+    internal void CloseTransport(TcpClient conn, TlsStream stream, TlsContext context) {
+        lock (this.receiveSync) {
+            if (this.transportClosing) { return; }
+            this.transportClosing = true;
+            this.stopped = true;
+            this.sock = -1;
+            this.closingConn = conn;
+            this.closingStream = stream;
+            this.closingContext = context;
+            if (conn != null) { Socket.ShutdownBoth(conn.GetSocket()); }
+        }
+        this.DrainTransport();
+    }
+
+    internal bool AcquireSend() {
+        lock (this.receiveSync) {
+            if (this.stopped) { return false; }
+            this.activeSends = this.activeSends + 1;
+            return true;
+        }
+    }
+
+    internal void ReleaseSend() {
+        lock (this.receiveSync) { this.activeSends = this.activeSends - 1; }
+        this.DrainTransport();
+    }
+
+    private void DrainTransport() {
+        TcpClient conn = null;
+        TlsStream stream = null;
+        TlsContext context = null;
+        lock (this.receiveSync) {
+            if (this.readBusy || this.activeSends > 0) { return; }
+            conn = this.closingConn;
+            stream = this.closingStream;
+            context = this.closingContext;
+            this.closingConn = null;
+            this.closingStream = null;
+            this.closingContext = null;
+        }
+        // 绝不持锁执行 Close/Free。
+        try {
+            if (stream != null) { stream.Close(); }
+        } finally {
+            try {
+                if (conn != null) { conn.Close(); }
+            } finally {
+                if (context != null) { context.Free(); }
+            }
+        }
+    }
+
+    public async int FillMore() { return await this.FillMore(0); }
+
+    // 返回 >0 读取字节数，0 EOF/已失效，-1 空闲超时。
+    public async int FillMore(int timeoutMs) {
+        nint handle = -1;
+        TlsStream source = null;
+        lock (this.receiveSync) {
+            if (this.stopped || this.readBusy) { return 0; }
+            handle = this.sock;
+            source = this.tlsSrc;
+            if (source == null && Socket.SetNonBlocking(handle) != 0) { return 0; }
+            this.readBusy = true;
+        }
+        try {
+            this.Compact();
+            while (true) {
+                lock (this.receiveSync) { if (this.stopped) { return 0; } }
+                int n = 0;
+                bool direct = this.len == 0 && source == null;
+                byte[] dst = direct ? this.buf : this.tmp;
+                int dstCap = direct ? this.cap : 65536;
+                    if (source != null) {
+                        n = await source.RecvIntoAsync(this.tmp, 65536);
+                    } else if (timeoutMs > 0) {
+                        n = await Socket.RecvToOv(handle, dst, dstCap, timeoutMs);
+                    } else {
+                        lock (this.receiveSync) {
+                            if (this.stopped) { return 0; }
+                            n = Socket.Recv(handle, dst, dstCap);
+                        }
+                        if (n == -1) {
+                            await Socket.ReadReady(handle);
+                            lock (this.receiveSync) {
+                                if (this.stopped) { return 0; }
+                                n = Socket.Recv(handle, dst, dstCap);
+                            }
+                        }
+                    }
+                lock (this.receiveSync) {
+                    if (this.stopped) { return 0; }
+                    if (n > 0) {
+                        if (direct) {
+                            this.len = n;
+                        } else {
+                            this.Ensure(this.len + n);
+                            NativeMemory.Copy((nint)this.buf + (nint)this.len, (nint)this.tmp, n);
+                            this.len = this.len + n;
+                        }
+                        return n;
+                    }
+                    if (n == 0 || source != null) { return 0; }
+                    if (timeoutMs > 0) { return -1; }
+                    if (n <= -2) { return 0; }
+                }
+            }
+        } finally {
+            lock (this.receiveSync) { this.readBusy = false; }
+            this.DrainTransport();
+        }
+    }
+
+    // 返回帧总字节数，-1 未收全，-2 协议错误，-3 超过 maxLen。
+    public int FrameSize() {
+        int s = this.start;
+        int avail = this.len - s;
+        if (avail < 2) { return -1; }
+        int b0 = this.buf[s] & 255;
+        if (((b0 >> 4) & 7) != 0) { return -2; }
+        int opcode = b0 & 15;
+        if ((opcode >= 3 && opcode <= 7) || (opcode >= 11 && opcode <= 15)) { return -2; }
+        bool fin = (b0 & 128) != 0;
+        int b1 = this.buf[s + 1] & 255;
+        int payloadLen = b1 & 127;
+        if (opcode >= 8 && (!fin || payloadLen > 125)) { return -2; }
+        int offset = 2;
+        if (payloadLen == 126) {
+            if (avail < 4) { return -1; }
+            payloadLen = ((this.buf[s + 2] & 255) << 8) + (this.buf[s + 3] & 255);
+            if (payloadLen < 126) { return -2; }
+            offset = 4;
+        } else if (payloadLen == 127) {
+            if (avail < 10) { return -1; }
+            if ((this.buf[s + 2] & 255) != 0 || (this.buf[s + 3] & 255) != 0
+                || (this.buf[s + 4] & 255) != 0 || (this.buf[s + 5] & 255) != 0
+                || (this.buf[s + 6] & 128) != 0) {
+                return -2;
+            }
+            payloadLen = ((this.buf[s + 6] & 255) << 24) + ((this.buf[s + 7] & 255) << 16)
+                + ((this.buf[s + 8] & 255) << 8) + (this.buf[s + 9] & 255);
+            if (payloadLen < 65536) { return -2; }
+            offset = 10;
+        }
+        int total = offset + ((b1 & 128) != 0 ? 4 : 0) + payloadLen;
+        if (total < 0) { return -2; }
+        if (total > this.maxLen) { return -3; }
+        if (avail < total) { return -1; }
+        return total;
+    }
+
+    public WsFrame TakeFrame(int total) {
+        WsFrame frame = WsFrame.DecodeAt(this.buf, this.start, total);
+        this.Consume(total);
+        return frame;
+    }
+
+    // 单帧无分片快路径（FIN=1、RSV=0、Text/Binary）：就地 SIMD 去掩码并直切单条字符串，
+    // 免去 WsFrame、payload byte[]、ToStr 与 WsAssembler 二次拷贝（4 次堆分配 → 1 次）。
+    // 非单帧数据帧（控制帧/分片/掩码违例）返回 false，调用方退回 TakeFrame + WsAssembler。
+    public bool TryTakeFastMessage(int total, bool requireMasked, out int opcodeOut, out string textOut) {
+        opcodeOut = 0;
+        textOut = null;
+        if (total < 2) { return false; }
+        int s = this.start;
+        byte[] b = this.buf;
+        int b0 = b[s] & 255;
+        int b1 = b[s + 1] & 255;
+        if ((b0 & 128) == 0 || (b0 & 112) != 0) { return false; }
+        int op = b0 & 15;
+        if (op != WsOpcode.Text && op != WsOpcode.Binary) { return false; }
+        bool masked = (b1 & 128) != 0;
+        if (masked != requireMasked) { return false; }
+        int payloadLen = b1 & 127;
+        int off = s + 2;
+        if (payloadLen == 126) {
+            if (total < 4) { return false; }
+            payloadLen = ((b[s + 2] & 255) << 8) + (b[s + 3] & 255);
+            if (payloadLen < 126) { return false; }
+            off = s + 4;
+        } else if (payloadLen == 127) {
+            if (total < 10) { return false; }
+            if ((b[s + 2] & 255) != 0 || (b[s + 3] & 255) != 0
+                || (b[s + 4] & 255) != 0 || (b[s + 5] & 255) != 0
+                || (b[s + 6] & 128) != 0) {
+                return false;
+            }
+            payloadLen = ((b[s + 6] & 255) << 24) + ((b[s + 7] & 255) << 16)
+                + ((b[s + 8] & 255) << 8) + (b[s + 9] & 255);
+            if (payloadLen < 65536) { return false; }
+            off = s + 10;
+        }
+        int maskBytes = masked ? 4 : 0;
+        if (off + maskBytes + payloadLen != s + total) { return false; }
+        if (masked) {
+            long m0 = (long)(b[off] & 255);
+            long m1 = (long)(b[off + 1] & 255);
+            long m2 = (long)(b[off + 2] & 255);
+            long m3 = (long)(b[off + 3] & 255);
+            off = off + 4;
+            if (payloadLen > 0) {
+                WsFrame.XorMask(b, off, payloadLen, m0, m1, m2, m3);
+            }
+        }
+        opcodeOut = op;
+        textOut = payloadLen > 0 ? b.ToStr(off, payloadLen) : "";
+        this.Consume(total);
+        return true;
+    }
+
+    // 按字节下标扫描 CRLFCRLF（避免帧内 NUL 截断）。
+    public int FindHeaderEnd() {
+        int last = this.len - 4;
+        int i = this.start;
+        while (i <= last) {
+            int pos = MemoryExtensions.IndexOf(this.buf, (byte)13, i, last + 1 - i);
+            if (pos < 0 || pos > last) { return -1; }
+            if ((this.buf[pos + 1] & 255) == 10
+                && (this.buf[pos + 2] & 255) == 13
+                && (this.buf[pos + 3] & 255) == 10) {
+                return pos - this.start;
+            }
+            i = pos + 1;
+        }
+        return -1;
+    }
+
+    public string Slice(int n) {
+        if (n <= 0) { return ""; }
+        return this.buf.ToStr(this.start, n);
+    }
+
+    public void Append(string data, int n) {
+        if (n <= 0) { return; }
+        this.Compact();
+        this.Ensure(this.len + n);
+        NativeMemory.PutString((nint)this.buf, this.len, data, n);
+        this.len = this.len + n;
+    }
+
+    public void Consume(int total) {
+        this.start = this.start + total;
+        if (this.start >= this.len) {
+            this.start = 0;
+            this.len = 0;
+        }
+    }
+}

@@ -8,7 +8,7 @@
 
 ## 批次 2 · Layer 0 唯一宪法地基（根修·解锁全仓，最优先）
 
-- [ ] B-ID232 〔根修·解锁 B-ID238/244/247〕包依赖图、命名空间归位与编译器脱钩（`System.IO`/`System.Text`/`System.Diagnostics` 跨 `stdlib/`/`packages/` 撕裂已消除，`Zan.Mvc`/`Zan.Web` 命名空间倒挂已纠正，`DataFrame.RollingWindow`/`Desktop.AutomationWindow`/`Gui.Backend.BackendWindow` 均已消歧；62/88 包已完成 `包名 = 根目录 = 命名空间前缀` 对齐）：① 推动其余 26 个历史包全面对齐 `包名 = 根目录 = 命名空间前缀`；② 清除自举编译器内剩余 GUI 特权钩子（`DesignScanDirs`/`MarkupChecker`/`ControlCatalogSynth`/`CatalogPullIn`，待存量 GUI 切齐 `zan-gui-aot` 后退场）。
+- [ ] B-ID232 〔根修·解锁 B-ID238/244/247〕包依赖图、命名空间归位与编译器脱钩（`System.IO`/`System.Text`/`System.Diagnostics` 跨 `stdlib/`/`packages/` 撕裂已消除，`Zan.Mvc`/`Zan.Web` 命名空间倒挂已纠正，`DataFrame.RollingWindow`/`Desktop.AutomationWindow`/`Gui.Backend.BackendWindow` 均已消歧；63/88 包已完成 `包名 = 根目录 = 命名空间前缀` 对齐）：① 推动其余 25 个历史包全面对齐 `包名 = 根目录 = 命名空间前缀`；② 清除自举编译器内剩余 GUI 特权钩子（`DesignScanDirs`/`MarkupChecker`/`ControlCatalogSynth`/`CatalogPullIn`，待存量 GUI 切齐 `zan-gui-aot` 后退场）。
 
 ---
 

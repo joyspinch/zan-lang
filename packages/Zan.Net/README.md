@@ -1,33 +1,33 @@
 # Zan.Net
 
 Pure-Zan networking, extracted from the standard library (`stdlib/System/Net`)
-with namespaces preserved — `using System.Net;` and friends keep working with
+with namespaces preserved — `using Zan.Net;` and friends keep working with
 zero source changes; zanc resolves the namespaces across the stdlib and
 package source roots automatically.
 
 ## Contents (namespace → what lives there)
 
-- `System.Net` — root types: `IPAddress.zan` (DNS/endpoint helpers), `NetworkInterface`,
+- `Zan.Net` — root types: `IPAddress.zan` (DNS/endpoint helpers), `NetworkInterface`,
   `Ping`, `ServerBanner`, the `Worker`/`WorkerMqtt`/`WorkerSse`/`WorkerWs`
   background-worker family
-- `System.Net.Sockets` — `TcpClient`, `TcpListener`, `UdpClient`
-- `System.Net.Tls` — the managed TLS stack (record layer, handshake, trust,
+- `Zan.Net.Sockets` — `TcpClient`, `TcpListener`, `UdpClient`
+- `Zan.Net.Tls` — the managed TLS stack (record layer, handshake, trust,
   policy) riding on the sockets above; consumers: Zan.Data drivers (MySQL
   TLS), AppUpdate, Commercial, redis/sqlserver TLS paths
-- `System.Net.Http` + `.Client` + `.Download` + `.Proxy` — HTTP/1.1 and
+- `Zan.Net.Http` + `.Client` + `.Download` + `.Proxy` — HTTP/1.1 and
   HTTP/2 client (`HttpClient`, `CookieJar`, `SseSink`), download jobs, the
   reverse proxy/forwarder with tunnel support
-- `System.Net.Https` — HTTPS server plumbing
-- `System.Net.WebSocket` + `.Secure` — WS and WSS client/server
-- `System.Net.Sse` — server-sent events server side
-- `System.Net.Mqtt`, `System.Net.Coap`, `System.Net.Modbus`, `System.Net.Ntp`,
-  `System.Net.Sip`, `System.Net.WebDav` — application protocols
-- `System.Net.External` — adapters to OS/native network facilities
+- `Zan.Net.Https` — HTTPS server plumbing
+- `Zan.Net.WebSocket` + `.Secure` — WS and WSS client/server
+- `Zan.Net.Sse` — server-sent events server side
+- `Zan.Net.Mqtt`, `Zan.Net.Coap`, `Zan.Net.Modbus`, `Zan.Net.Ntp`,
+  `Zan.Net.Sip`, `Zan.Net.WebDav` — application protocols
+- `Zan.Net.External` — adapters to OS/native network facilities
 
 ## Consumers
 
 Zan.Mvc (HTTP server), Zan.Data drivers (socket transport for MySQL/Postgres/
-SqlServer/TDengine/Firebird), Zan.AppUpdate, Zan.Commercial, and any program spelling `using System.Net.*`.
+SqlServer/TDengine/Firebird), Zan.AppUpdate, Zan.Commercial, and any program spelling `using Zan.Net.*`.
 
 ## WebSocket close lifecycle
 

@@ -289,6 +289,7 @@ PREFIX_ALIGNED_PACKAGES = {
     "Zan.Media",
     "Zan.Messaging",
     "Zan.Mvc",
+    "Zan.Net",
     "Zan.Office.Collab",
     "Zan.Office.Collab.Net",
     "Zan.Office.Core",

@@ -102,7 +102,7 @@
   找到的位置返回成 -1，"存在吗"这个问题永远得到"不存在"的答案。
 * **跨包 namespace 免声明**：`zanc --package-project <repo>` 会扫所有
   `packages/*/src/`，跨包 `using` 直接可用，**不需要在 `zan.pkg` 里声明
-  依赖**（`Zan.Ai` 一直用 `Zan.Net` 的 `System.Net.Http.Client`，从没声明
+  依赖**（`Zan.Ai` 一直用 `Zan.Net` 的 `Zan.Net.Http.Client`，从没声明
   过）。新加一个包只要 `packages/<Name>/src/<Ns>/...` + `zan.pkg`，
   编译器就能解析到它的命名空间——不必先想好包名再改一堆引用。
 * **`Convert.ToString` 支持 int/long/double/bool**（编译器合成，stdlib 的
@@ -439,10 +439,10 @@
   会把异常抛给调用方。`JsonValue.ParseLenient` 是不抛的版本（返回
   已解析的部分）。
 * **包的命名空间按目录推导，`using` 要写到最深的那层**（实证，2026-10-26）：
-  `packages/Zan.Net/src/System/Net/Http/Client/HttpClient.zan` 声明的是
-  `namespace System.Net.Http.Client;`——`HttpClient` **不在**
-  `System.Net.Http` 里，`using System.Net.Http;` 拿不到它，必须
-  `using System.Net.Http.Client;`（`System.Net.Http` 里放的是
+  `packages/Zan.Net/src/Zan/Net/Http/Client/HttpClient.zan` 声明的是
+  `namespace Zan.Net.Http.Client;`——`HttpClient` **不在**
+  `Zan.Net.Http` 里，`using Zan.Net.Http;` 拿不到它，必须
+  `using Zan.Net.Http.Client;`（`Zan.Net.Http` 里放的是
   `HttpResponse`/`HttpRequest`）。判定方法：grep 目标类型所在文件的
   `^namespace` 行，别按目录名猜。
 * **泛型方法从数组实参推不出类型参数**（实证，2026-10-23）：

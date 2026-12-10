@@ -1,0 +1,890 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Net.Sockets;
+using Zan.Net.Tls;
+using Zan.Net.Http;
+using Zan.Net.Http.Hpack;
+using System.Text;
+using System.Threading;
+
+namespace Zan.Net.Http.Http2;
+
+// Bounded HTTP2 client. Push, informational responses and trailers are explicitly rejected.
+public class Http2ClientConnection : IDisposable {
+    public string host;
+    public int port;
+    public bool isSecure;
+    public bool connected;
+    private nint sock;
+    private TlsStream tls;
+    private TlsContext tlsCtx;
+    private int nextStreamId;
+    private int outboundConnWindow;
+    private int inboundConsumed;
+    private int initialStreamWindow = 65535;
+    private const int InboundCreditBatch = 32768;
+    private Http2HeaderBlock headerBlock;
+    private bool settingsReceived;
+    private int peerMaxStreams = 16;
+    private int bufferedResponseBytes;
+    private Queue<AsyncGate> wireWaiters;
+    private bool wireBusy;
+    private int activeOps;
+    private bool transportReleased;
+    private bool transportClosed;
+    public int maxHeaderBytes = 65536;
+    public int maxResponseBytes = 8388608;
+    public int maxConcurrentStreams = 16;
+    public int timeoutMs = 30000;
+
+    private HpackContext inboundHpack;
+    private HpackContext outboundHpack;
+    private List<Http2Stream> activeStreams;
+    private List<Gate> windowWaiters;
+    private byte[] readPayloadBuf;
+    private byte[] readPlainAhead;
+    private int readPlainHead;
+    private int readPlainLen;
+    private bool nonBlocking;
+    private HttpDeadlineToken connWatch;
+    private byte[] sendScratchBuf;
+    private byte[] hpackScratchBuf;
+    private List<HpackHeader> reqHeadersScratch;
+    private HpackHeader reqMethodH;
+    private HpackHeader reqPathH;
+    private HpackHeader reqSchemeH;
+    private HpackHeader reqAuthorityH;
+
+    private void NotifyWindowWaitersLocked() {
+        if (this.windowWaiters == null) { return; }
+        for (int i = 0; i < this.windowWaiters.Count; i = i + 1) {
+            this.windowWaiters[i].Signal();
+        }
+    }
+
+    public bool IsConnected() {
+        return this.connected;
+    }
+
+    public Http2ClientConnection(string host, int port, bool isSecure) {
+        this.host = host;
+        this.port = port;
+        this.isSecure = isSecure;
+        this.sock = -1;
+        this.tls = null;
+        this.tlsCtx = null;
+        this.connected = false;
+        this.nextStreamId = 1; // 客户端流 ID 必须为奇数（1, 3, 5, ...）
+        this.outboundConnWindow = Http2Settings.DEFAULT_INITIAL_WINDOW_SIZE; // RFC 7540 默认初始流控窗口
+        this.inboundConsumed = 0;
+        this.inboundHpack = new HpackContext(Http2Settings.DEFAULT_HEADER_TABLE_SIZE);
+        this.outboundHpack = new HpackContext(0);
+        this.headerBlock = new Http2HeaderBlock(65536);
+        this.wireWaiters = new Queue<AsyncGate>();
+        this.wireBusy = false;
+        this.activeStreams = new List<Http2Stream>();
+        this.readPayloadBuf = new byte[16384];
+        this.readPlainAhead = new byte[32768];
+        this.readPlainHead = 0;
+        this.readPlainLen = 0;
+        this.nonBlocking = false;
+        this.connWatch = null;
+        this.sendScratchBuf = new byte[32768];
+        this.hpackScratchBuf = new byte[4096];
+        this.reqHeadersScratch = new List<HpackHeader>();
+        this.reqMethodH = new HpackHeader(":method", "GET");
+        this.reqPathH = new HpackHeader(":path", "/");
+        this.reqSchemeH = new HpackHeader(":scheme", isSecure ? "https" : "http");
+        this.reqAuthorityH = new HpackHeader(":authority", host);
+    }
+
+    // 连接服务端并完成 HTTP/2 序言握手。
+    public static async Http2ClientConnection ConnectAsync(string host, int port) {
+        Http2ClientConnection conn = new Http2ClientConnection(host, port, false);
+        Socket.Initialize();
+        TcpClient client = await TcpClient.ConnectAsync(host, port);
+        if (client == null) {
+            conn.ReleaseTransport();
+            return null;
+        }
+        nint s = client.GetSocket();
+        conn.sock = s;
+        // 多路复用：多个流各自小写 HEADERS，Nagle 会把后写的扣到对端
+        // 延迟 ACK 才发（多流并发时 p99 30–50 ms）。
+        Socket.SetNoDelay(s);
+        conn.connected = true;
+
+        // 1+2. 合并发送 24 字节连接序言 + 15 字节初始 SETTINGS 帧（一次写入，免 PREFACE.ToBytes 与两次发送切换）
+        byte[] initBuf = new byte[39];
+        NativeMemory.Copy((nint)initBuf, (nint)Http2Frame.PREFACE, 24);
+        Http2Frame.WriteHeader(initBuf, 24, 6, Http2FrameType.SETTINGS, 0, 0);
+        initBuf[34] = 2; // SETTINGS_ENABLE_PUSH = 0
+        HttpDeadlineToken watch = HttpDeadline.Arm(s, 30000, 0);
+        conn.connWatch = watch;
+        try {
+        int _ss = await conn.SendRawAsync(initBuf, 39);
+        HttpDeadline.Touch(watch, 600000);
+        } catch (Exception ex) {
+            // Connection boundary: a partial preface cannot be retried.
+            conn.Close(); conn.ReleaseTransport(); return null;
+        }
+
+        // 3. 启动后台帧派发协程
+        Task.Spawn(conn.RunFrameLoopAsync());
+        return conn;
+    }
+
+    // 通过 TLS 安全加密通道与 ALPN "h2" 协商握手连接 HTTP/2 服务端（RFC 7540 §3.3）
+    public static async Http2ClientConnection ConnectTlsAsync(string host, int port) {
+        return await Http2ClientConnection.ConnectTlsAsync(host, port, true);
+    }
+
+    // 通过 TLS 安全通道连接 HTTP/2 服务端并控制证书校验
+    public static async Http2ClientConnection ConnectTlsAsync(string host, int port, bool verifyCert) {
+        Http2ClientConnection conn = new Http2ClientConnection(host, port, true);
+        Socket.Initialize();
+        TcpClient client = await TcpClient.ConnectAsync(host, port);
+        if (client == null) {
+            conn.ReleaseTransport();
+            return null;
+        }
+        nint s = client.GetSocket();
+        conn.sock = s;
+        // 多路复用：多个流各自小写 HEADERS，Nagle 会把后写的扣到对端
+        // 延迟 ACK 才发（多流并发时 p99 30–50 ms）。
+        Socket.SetNoDelay(s);
+
+        TlsContext ctx = TlsContext.CreateClient();
+        if (!verifyCert) {
+            ctx.DisableVerify();
+        }
+        ctx.alpnProtocols.Add("h2");
+
+        TlsStream ts = await TlsStream.ConnectAsync(ctx, s, host, 10000);
+        if (ts == null) {
+            conn.sock = -1;
+            client.Close();
+            ctx.Free();
+            conn.ReleaseTransport();
+            return null;
+        }
+        if (ts.NegotiatedAlpn() != "h2") {
+            conn.sock = -1;
+            ts.Close();
+            client.Close();
+            ctx.Free();
+            conn.ReleaseTransport();
+            return null;
+        }
+        conn.tls = ts;
+        conn.tlsCtx = ctx;
+        conn.connected = true;
+
+        // 1+2. 合并发送 24 字节连接序言 + 15 字节初始 SETTINGS 帧（一次写入，免 PREFACE.ToBytes 与两次发送切换）
+        byte[] initBuf = new byte[39];
+        NativeMemory.Copy((nint)initBuf, (nint)Http2Frame.PREFACE, 24);
+        Http2Frame.WriteHeader(initBuf, 24, 6, Http2FrameType.SETTINGS, 0, 0);
+        initBuf[34] = 2; // SETTINGS_ENABLE_PUSH = 0
+        HttpDeadlineToken watch = HttpDeadline.Arm(s, 30000, 0);
+        conn.connWatch = watch;
+        try {
+        int _ss = await conn.SendRawAsync(initBuf, 39);
+        HttpDeadline.Touch(watch, 600000);
+        } catch (Exception ex) {
+            // Connection boundary: a partial preface cannot be retried.
+            conn.Close(); conn.ReleaseTransport(); return null;
+        }
+
+        // 3. 启动后台帧派发协程
+        Task.Spawn(conn.RunFrameLoopAsync());
+        return conn;
+    }
+
+    // 后台帧调度循环：优先同步排空已就绪帧，避免每帧两次 ReadExactAsync 协程分配与逐帧堆分配。
+    private async void RunFrameLoopAsync() {
+        try {
+            byte[] hdr = new byte[9];
+            Http2Frame frame = new Http2Frame();
+            byte[] payload = this.readPayloadBuf;
+            while (this.connected) {
+                if (this.tls != null && (this.readPlainLen - this.readPlainHead) >= 9) {
+                    int hPos = this.readPlainHead;
+                    if (!Http2Frame.DecodeHeaderInto(this.readPlainAhead, hPos, frame) || frame.length > 16384) { break; }
+                    if (!this.settingsReceived && (frame.type != Http2FrameType.SETTINGS || (frame.flags & Http2Flags.ACK) != 0)) { break; }
+                    int needBytes = 9 + frame.length;
+                    if ((this.readPlainLen - hPos) >= needBytes) {
+                        if (frame.length > 0) {
+                            NativeMemory.Copy((nint)payload, (nint)this.readPlainAhead + (nint)(hPos + 9), frame.length);
+                        }
+                        this.readPlainHead = hPos + needBytes;
+                        if (this.readPlainHead == this.readPlainLen) { this.readPlainHead = 0; this.readPlainLen = 0; }
+                        int fastActionDirect = this.TryDispatchFrameFast(frame, payload);
+                        if (fastActionDirect == 1) {
+                            await this.DispatchSlowFollowupAsync(frame, payload);
+                        }
+                        continue;
+                    }
+                }
+                if (!this.TryReadExactSync(hdr, 9)) {
+                    int got = await this.ReadExactAsync(hdr, 9);
+                    if (got != 9) { break; }
+                }
+                if (!Http2Frame.DecodeHeaderInto(hdr, 0, frame) || frame.length > 16384) { break; }
+                if (!this.settingsReceived && (frame.type != Http2FrameType.SETTINGS || (frame.flags & Http2Flags.ACK) != 0)) { break; }
+                if (frame.length > 0 && !this.TryReadExactSync(payload, frame.length)) {
+                    int n = await this.ReadExactAsync(payload, frame.length);
+                    if (n != frame.length) { break; }
+                }
+                int fastAction = this.TryDispatchFrameFast(frame, payload);
+                if (fastAction == 1) {
+                    await this.DispatchSlowFollowupAsync(frame, payload);
+                }
+            }
+        } catch (Exception ex) {
+            // Frame-loop boundary: malformed peer input fails all outstanding requests.
+            this.connected = false;
+        } finally { this.Close(); this.ReleaseTransport(); }
+    }
+
+    // 帧分发路由核心（同步快路径）：返回 0=已完成；1=需异步发 SETTINGS/PING/WINDOW_UPDATE 应答。
+    private int TryDispatchFrameFast(Http2Frame frame, byte[] payload) {
+        int blockOff;
+        int blockLen;
+        byte[] block = this.headerBlock.AcceptSlice(frame, payload, out blockOff, out blockLen);
+        if (frame.type == Http2FrameType.SETTINGS) {
+            this.settingsReceived = true;
+            if ((frame.flags & Http2Flags.ACK) != 0) {
+                if (frame.length != 0) { throw new IOException("HTTP2 SETTINGS ACK non-empty"); }
+                return 0;
+            }
+            if ((frame.length % 6) != 0 || payload == null || payload.Length < frame.length) {
+                throw new IOException("Invalid HTTP2 SETTINGS frame size");
+            }
+            for (int p = 0; p < frame.length; p = p + 6) {
+                int id = ((payload[p] & 255) << 8) | (payload[p + 1] & 255);
+                long value = ((long)(payload[p + 2] & 255) << 24) | ((long)(payload[p + 3] & 255) << 16)
+                    | ((long)(payload[p + 4] & 255) << 8) | (long)(payload[p + 5] & 255);
+                if (id == 2 || (id == 4 && value > 2147483647) || (id == 5 && (value < 16384 || value > 16777215))) { throw new IOException("Invalid HTTP2 server settings"); }
+                if (id == 3) { this.peerMaxStreams = value < 16 ? (int)value : 16; }
+                if (id == 4) {
+                    lock (this.activeStreams) {
+                        int delta = (int)value - this.initialStreamWindow;
+                        for (int i = 0; i < this.activeStreams.Count; i = i + 1) {
+                            long next = (long)this.activeStreams[i].outboundWindow + delta;
+                            if (next > 2147483647 || next < -2147483647) { throw new IOException("HTTP2 window overflow"); }
+                            this.activeStreams[i].outboundWindow = (int)next;
+                        }
+                        this.initialStreamWindow = (int)value;
+                        if (delta > 0) { this.NotifyWindowWaitersLocked(); }
+                    }
+                }
+            }
+            return 1;
+        } else if (frame.type == Http2FrameType.PING) {
+            if (frame.length != 8 || payload == null || payload.Length < 8) {
+                throw new IOException("Invalid HTTP2 PING frame size");
+            }
+            return (frame.flags & Http2Flags.ACK) == 0 ? 1 : 0;
+        } else if (frame.type == Http2FrameType.HEADERS || frame.type == Http2FrameType.CONTINUATION) {
+            Http2Stream stream = this.FindStream(frame.streamId);
+            if (stream == null || stream.completed || stream.headersReceived) { throw new IOException("Unexpected HTTP2 headers or unsupported trailers"); }
+            if (block == null) { return 0; }
+            this.inboundHpack.maxHeaderBytes = this.maxHeaderBytes;
+            List<HpackHeader> headers = this.inboundHpack.DecodeHeaderBlock(block, blockOff, blockLen);
+            stream.declaredLength = Http2HeaderBlock.Validate(headers, false);
+            if (stream.declaredLength > stream.maxBodyBytes && !stream.suppressBody) { throw new IOException("HTTP2 response content-length limit"); }
+            stream.SetHeaders(headers);
+            stream.headersReceived = true;
+            if (stream.responseStatus == 204 || stream.responseStatus == 304) { stream.suppressBody = true; }
+            if (this.headerBlock.endStream) { stream.Complete(); }
+            return 0;
+        } else if (frame.type == Http2FrameType.DATA) {
+            Http2Stream stream = this.FindStream(frame.streamId);
+            if (stream == null || !stream.headersReceived || stream.completed) { throw new IOException("Unexpected HTTP2 DATA"); }
+            int offset = Http2HeaderBlock.DataOffset(frame, payload);
+            int count = Http2HeaderBlock.DataLength(frame, payload);
+            stream.inboundWindow = stream.inboundWindow - frame.length;
+            this.inboundConsumed = this.inboundConsumed + frame.length;
+            if (stream.inboundWindow < 0 || this.inboundConsumed > 65535) { throw new IOException("HTTP2 receive window exceeded"); }
+            lock (this.activeStreams) {
+                if (count > 8388608 - this.bufferedResponseBytes) { throw new IOException("HTTP2 aggregate response budget"); }
+                stream.AppendBody(payload, offset, count);
+                this.bufferedResponseBytes = this.bufferedResponseBytes + count;
+            }
+            if ((frame.flags & Http2Flags.END_STREAM) != 0) { stream.Complete(); }
+            if (this.connWatch != null) { HttpDeadline.Touch(this.connWatch, this.timeoutMs > 0 ? this.timeoutMs : 30000); }
+            if (frame.length > 0 && (this.inboundConsumed >= InboundCreditBatch || !stream.completed)) {
+                return 1;
+            }
+            return 0;
+        } else if (frame.type == Http2FrameType.WINDOW_UPDATE) {
+            if (frame.length != 4 || payload == null || payload.Length < 4) {
+                throw new IOException("Invalid HTTP2 WINDOW_UPDATE frame size");
+            }
+            int increment = ((payload[0] & 127) << 24) | ((payload[1] & 255) << 16) | ((payload[2] & 255) << 8) | (payload[3] & 255);
+            if (increment == 0) { throw new IOException("Zero HTTP2 window update"); }
+            lock (this.activeStreams) {
+                if (frame.streamId == 0) {
+                    long next = (long)this.outboundConnWindow + increment;
+                    if (next > 2147483647) { throw new IOException("HTTP2 connection window overflow"); }
+                    this.outboundConnWindow = (int)next;
+                } else {
+                    if (frame.streamId >= this.nextStreamId) { throw new IOException("HTTP2 window update on idle stream"); }
+                    for (int i = 0; i < this.activeStreams.Count; i = i + 1) {
+                        Http2Stream stream = this.activeStreams[i];
+                        if (stream.streamId == frame.streamId) {
+                            long next = (long)stream.outboundWindow + increment;
+                            if (next > 2147483647) { throw new IOException("HTTP2 stream window overflow"); }
+                            stream.outboundWindow = (int)next;
+                        }
+                    }
+                }
+                this.NotifyWindowWaitersLocked();
+            }
+            return 0;
+        } else if (frame.type == Http2FrameType.RST_STREAM) {
+            if (frame.length != 4 || payload == null || payload.Length < 4) {
+                throw new IOException("Invalid HTTP2 RST_STREAM frame size");
+            }
+            if (frame.streamId >= this.nextStreamId) { throw new IOException("HTTP2 reset on idle stream"); }
+            Http2Stream stream = this.FindStream(frame.streamId);
+            if (stream != null) {
+                stream.Reset(Http2Error.CANCEL);
+                lock (this.activeStreams) { this.NotifyWindowWaitersLocked(); }
+            }
+            return 0;
+        } else if (frame.type == Http2FrameType.PUSH_PROMISE) { throw new IOException("HTTP2 push unsupported"); }
+        else if (frame.type == Http2FrameType.PRIORITY) {
+            if (frame.length != 5 || payload == null || payload.Length < 5) {
+                throw new IOException("Invalid HTTP2 PRIORITY frame size");
+            }
+            int dependency = ((payload[0] & 127) << 24) | ((payload[1] & 255) << 16) | ((payload[2] & 255) << 8) | (payload[3] & 255);
+            if (dependency == frame.streamId) { throw new IOException("HTTP2 priority self dependency"); }
+            return 0;
+        } else if (frame.type == Http2FrameType.GOAWAY) {
+            if (frame.length < 8 || payload == null || payload.Length < 8) {
+                throw new IOException("Invalid HTTP2 GOAWAY frame size");
+            }
+            this.Close();
+            return 0;
+        }
+        return 0;
+    }
+
+    private async Task DispatchSlowFollowupAsync(Http2Frame frame, byte[] payload) {
+        if (frame.type == Http2FrameType.SETTINGS) {
+            byte[] ack = Http2Frame.BuildSettingsAck();
+            await this.SendRawAsync(ack, ack.Length);
+        } else if (frame.type == Http2FrameType.PING) {
+            byte[] ack = Http2Frame.BuildPing(payload, true);
+            await this.SendRawAsync(ack, ack.Length);
+        } else if (frame.type == Http2FrameType.DATA) {
+            if (this.inboundConsumed >= InboundCreditBatch) {
+                int credit = this.inboundConsumed;
+                await this.SendWindowUpdateAsync(0, credit);
+                this.inboundConsumed = this.inboundConsumed - credit;
+            }
+            Http2Stream stream = this.FindStream(frame.streamId);
+            if (stream != null && !stream.completed) {
+                await this.SendWindowUpdateAsync(frame.streamId, frame.length);
+                stream.inboundWindow = stream.inboundWindow + frame.length;
+            }
+        }
+    }
+
+    private Http2Stream FindStream(int id) {
+        lock (this.activeStreams) {
+            for (int i = 0; i < this.activeStreams.Count; i = i + 1) {
+                if (this.activeStreams[i].streamId == id) { return this.activeStreams[i]; }
+            }
+        }
+        return null;
+    }
+
+    private bool TryEnterWireGateFast() {
+        lock (this.activeStreams) {
+            if (!this.connected) { return false; }
+            if (!this.wireBusy && this.wireWaiters.Count() == 0) {
+                this.wireBusy = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private async bool EnterWireGateSlowAsync() {
+        AsyncGate waiter = null;
+        lock (this.activeStreams) {
+            if (!this.connected) { return false; }
+            if (!this.wireBusy && this.wireWaiters.Count() == 0) {
+                this.wireBusy = true;
+                return true;
+            }
+            waiter = new AsyncGate();
+            this.wireWaiters.Enqueue(waiter);
+        }
+        bool woke = false;
+        try {
+            woke = await waiter.Wait();
+        } finally {
+            waiter.Close();
+        }
+        if (!woke || !this.connected) {
+            if (woke) { this.ReleaseWireGate(); }
+            return false;
+        }
+        return true;
+    }
+
+    private void ReleaseWireGate() {
+        AsyncGate next = null;
+        lock (this.activeStreams) {
+            if (this.wireWaiters.Count() > 0) {
+                next = this.wireWaiters.Dequeue();
+            } else {
+                this.wireBusy = false;
+            }
+        }
+        if (next != null) { next.Signal(); }
+    }
+
+    // 在当前单条 HTTP/2 多路复用连接上发起异步请求并等待本流完成。
+    public async HttpResponse SendAsync(string method, string path, string hostHeader, List<HpackHeader> extraHeaders, string body) {
+        if (!this.connected) { return null; }
+        int bodyLength = body == null ? 0 : body.Length;
+        if (bodyLength > 8388608) { throw new IOException("HTTP2 request body limit"); }
+        if (extraHeaders != null) {
+            for (int i = 0; i < extraHeaders.Count; i = i + 1) {
+                if (extraHeaders[i].name.StartsWith(":")) { throw new IOException("Extra HTTP2 pseudo-header"); }
+            }
+        }
+        if (!this.BeginTransportOp()) { return null; }
+        try {
+        if (!this.TryEnterWireGateFast()) {
+            if (!await this.EnterWireGateSlowAsync()) { return null; }
+        }
+        Http2Stream stream = null;
+        int sid = 0;
+        int budget = this.timeoutMs > 0 ? this.timeoutMs : 30000;
+        long deadline = Stopwatch.GetMilliseconds() + budget;
+        try {
+            List<HpackHeader> headers = this.reqHeadersScratch;
+            headers.Clear();
+            this.reqMethodH.value = method;
+            this.reqPathH.value = path != null && path.Length > 0 ? path : "/";
+            this.reqAuthorityH.value = hostHeader != null ? hostHeader : this.host;
+            headers.Add(this.reqMethodH);
+            headers.Add(this.reqPathH);
+            headers.Add(this.reqSchemeH);
+            headers.Add(this.reqAuthorityH);
+            if (extraHeaders != null) {
+                for (int i = 0; i < extraHeaders.Count; i = i + 1) {
+                    headers.Add(extraHeaders[i]);
+                }
+            }
+            int declared = Http2HeaderBlock.Validate(headers, true);
+            if (declared >= 0 && declared != bodyLength) { throw new IOException("HTTP2 request content-length mismatch"); }
+            if (declared < 0 && bodyLength > 0) { headers.Add(new HpackHeader("content-length", Convert.ToString(bodyLength))); }
+            int headerBytes = 0;
+            for (int i = 0; i < headers.Count; i = i + 1) {
+                headerBytes = headerBytes + headers[i].name.Length + headers[i].value.Length + 32;
+                if (headers.Count > 128 || headerBytes > this.maxHeaderBytes || headerBytes > 65536) { throw new IOException("HTTP2 request header limit"); }
+            }
+            lock (this.activeStreams) {
+                if (!this.connected || this.activeStreams.Count >= this.maxConcurrentStreams || this.activeStreams.Count >= this.peerMaxStreams || this.activeStreams.Count >= 16 || this.nextStreamId > 2147483645) { return null; }
+                stream = new Http2Stream(this.nextStreamId);
+                this.nextStreamId = this.nextStreamId + 2;
+                stream.outboundWindow = this.initialStreamWindow;
+                stream.maxBodyBytes = this.maxResponseBytes > 0 && this.maxResponseBytes <= 8388608 ? this.maxResponseBytes : 8388608;
+                stream.suppressBody = method == "HEAD";
+                this.activeStreams.Add(stream);
+            }
+            sid = stream.streamId;
+            HttpDeadline.Touch(this.connWatch, budget);
+            int encLen = 0;
+            byte[] encoded = this.outboundHpack.EncodeHeadersInto(headers, false, this.hpackScratchBuf, out encLen);
+            this.hpackScratchBuf = encoded;
+            int offset = 0;
+            bool first = true;
+            while (offset < encLen || first) {
+                int size = encLen - offset;
+                if (size > 16384) { size = 16384; }
+                int flags = offset + size == encLen ? Http2Flags.END_HEADERS : 0;
+                if (first && bodyLength == 0) { flags = flags | Http2Flags.END_STREAM; }
+                int ftype = first ? Http2FrameType.HEADERS : Http2FrameType.CONTINUATION;
+                int pktLen = 9 + size;
+                if (this.tls != null && pktLen <= this.sendScratchBuf.Length) {
+                    Http2Frame.WriteHeader(this.sendScratchBuf, 0, size, ftype, flags, sid);
+                    if (size > 0) { NativeMemory.Copy((nint)this.sendScratchBuf + 9, (nint)encoded + offset, size); }
+                    long sr = this.tls.TrySendViewSyncRaw(new StringView((nint)this.sendScratchBuf, pktLen));
+                    if (sr != (long)pktLen) {
+                        await this.SendUnlockedFromSyncResultAsync(this.sendScratchBuf, pktLen, sr);
+                    }
+                } else {
+                    byte[] packet = this.Packet(ftype, flags, sid, encoded, offset, size);
+                    await this.SendUnlockedAsync(packet, packet.Length);
+                }
+                offset = offset + size;
+                first = false;
+            }
+        } catch (Exception ex) {
+            if (stream != null) {
+                lock (this.activeStreams) {
+                    for (int i = 0; i < this.activeStreams.Count; i = i + 1) {
+                        if (this.activeStreams[i].streamId == sid) { this.activeStreams.RemoveAt(i); break; }
+                    }
+                }
+                stream.gate.Close();
+            }
+            if (ex is IOException && stream == null) { throw; }
+            this.Close();
+            return null;
+        } finally { this.ReleaseWireGate(); }
+        try {
+            if (bodyLength > 0) {
+                nint bodyPtr = (nint)body;
+                int offset = 0;
+                Gate windowWait = null;
+                try {
+                    while (offset < bodyLength && this.connected && !stream.completed) {
+                        int size = 0;
+                        lock (this.activeStreams) {
+                            if (!this.connected || stream.completed) { break; }
+                            size = bodyLength - offset;
+                            if (size > 16384) { size = 16384; }
+                            if (size > this.outboundConnWindow) { size = this.outboundConnWindow; }
+                            if (size > stream.outboundWindow) { size = stream.outboundWindow; }
+                            if (size > 0) {
+                                this.outboundConnWindow = this.outboundConnWindow - size;
+                                stream.outboundWindow = stream.outboundWindow - size;
+                            } else if (windowWait == null) {
+                                windowWait = new Gate();
+                                if (this.windowWaiters == null) { this.windowWaiters = new List<Gate>(); }
+                                this.windowWaiters.Add(windowWait);
+                            }
+                        }
+                        if (size <= 0) {
+                            if (!this.connected || stream.completed) { break; }
+                            long left = deadline - Stopwatch.GetMilliseconds();
+                            if (left <= 0) { this.Close(); return null; }
+                            bool _ww = await windowWait.Wait((int)left);
+                            continue;
+                        }
+                        if (Stopwatch.GetMilliseconds() >= deadline) { this.Close(); return null; }
+                        int dFlags = offset + size == bodyLength ? Http2Flags.END_STREAM : 0;
+                        if (!this.BeginTransportOp()) { throw new IOException("HTTP2 connection closed"); }
+                        try {
+                            if (!this.TryEnterWireGateFast()) {
+                                if (!await this.EnterWireGateSlowAsync()) { throw new IOException("HTTP2 connection closed"); }
+                            }
+                            try {
+                                int pktLen = 9 + size;
+                                if (pktLen <= this.sendScratchBuf.Length) {
+                                    Http2Frame.WriteHeader(this.sendScratchBuf, 0, size, Http2FrameType.DATA, dFlags, sid);
+                                    NativeMemory.Copy((nint)this.sendScratchBuf + 9, bodyPtr + (nint)offset, size);
+                                    int _sent = await this.SendUnlockedAsync(this.sendScratchBuf, pktLen);
+                                } else {
+                                    byte[] packet = this.PacketPtr(Http2FrameType.DATA, dFlags, sid, bodyPtr + (nint)offset, size);
+                                    int _sent = await this.SendUnlockedAsync(packet, packet.Length);
+                                }
+                            } finally { this.ReleaseWireGate(); }
+                        } finally { this.EndTransportOp(); }
+                        offset = offset + size;
+                    }
+                } finally {
+                    if (windowWait != null) {
+                        lock (this.activeStreams) {
+                            if (this.windowWaiters != null) { this.windowWaiters.Remove(windowWait); }
+                        }
+                        windowWait.Close();
+                    }
+                }
+            }
+            // 等流完成：读循环的 Complete/Reset（含连接关闭时的全体 Reset）
+            // 都会 Signal 本流的门，计数语义不丢唤醒。
+            // budget >= 2000 且有连接级 connWatch 守护时使用无定时器 Wait()，
+            // 避免每请求 arm/cancel 全局定时器堆锁与 O(N) 扫描。
+            if (budget >= 2000 && this.connWatch != null) {
+                while (!stream.completed && this.connected) {
+                    if (Stopwatch.GetMilliseconds() >= deadline) { this.Close(); return null; }
+                    bool _woke = await stream.gate.Wait();
+                }
+            } else {
+                while (!stream.completed && this.connected) {
+                    long left = deadline - Stopwatch.GetMilliseconds();
+                    if (left <= 0) { this.Close(); return null; }
+                    bool _woke = await stream.gate.Wait((int)left);
+                }
+            }
+            if (!stream.completed || stream.errorCode != 0 || !stream.headersReceived) { return null; }
+            HttpResponse response = new HttpResponse();
+            response.statusCode = stream.responseStatus;
+            response.body = stream.TakeBodyString();
+            if (stream.responseHeaders != null) {
+                for (int i = 0; i < stream.responseHeaders.Count; i = i + 1) {
+                    HpackHeader h = stream.responseHeaders[i];
+                    if (!h.name.StartsWith(":")) { response.SetHeader(h.name, h.value); }
+                }
+            }
+            return response;
+        } catch (Exception ex) {
+            // Transport boundary: discard a potentially partial frame before returning failure.
+            this.Close();
+            return null;
+        } finally {
+            bool idle = false;
+            lock (this.activeStreams) {
+                for (int i = 0; i < this.activeStreams.Count; i = i + 1) {
+                    if (this.activeStreams[i].streamId == sid) { this.bufferedResponseBytes = this.bufferedResponseBytes - stream.bodyLength; this.activeStreams.RemoveAt(i); break; }
+                }
+                idle = this.activeStreams.Count == 0;
+            }
+            if (idle) { HttpDeadline.Touch(this.connWatch, 600000); }
+            stream.gate.Close();
+        }
+        } finally {
+            this.EndTransportOp();
+        }
+    }
+    private byte[] PacketPtr(int type, int flags, int id, nint dataPtr, int count) {
+        byte[] packet = new byte[9 + count];
+        Http2Frame.WriteHeader(packet, 0, count, type, flags, id);
+        if (count > 0 && dataPtr != (nint)0) { NativeMemory.Copy((nint)packet + 9, dataPtr, count); }
+        return packet;
+    }
+    private byte[] Packet(int type, int flags, int id, byte[] data, int offset, int count) {
+        return this.PacketPtr(type, flags, id, data != null ? (nint)data + (nint)offset : (nint)0, count);
+    }
+
+    private async int SendUnlockedFromSyncResultAsync(byte[] buf, int len, long r) {
+        int offset = 0;
+        if (r == -1L) { throw new IOException("HTTP2 send failed"); }
+        if (r <= -2L) {
+            offset = (int)((-r) - 2L);
+            if (offset == len) {
+                int flushed = await this.tls.SendBytesAsync(buf, 0);
+                if (flushed < 0) { throw new IOException("HTTP2 send failed"); }
+                return len;
+            }
+        } else if (r >= 0L && r < (long)len) {
+            offset = (int)r;
+        }
+        while (offset < len && this.connected) {
+            byte[] part = buf;
+            if (offset > 0) { part = new byte[len - offset]; NativeMemory.Copy((nint)part, (nint)buf + offset, part.Length); }
+            int sent = 0;
+            if (this.tls != null) { sent = await this.tls.SendBytesAsync(part, len - offset); }
+            else if (this.sock >= 0) { sent = await Socket.SendAsync(this.sock, part, len - offset); }
+            if (sent <= 0 || sent > len - offset) { throw new IOException("HTTP2 send failed"); }
+            offset = offset + sent;
+        }
+        if (offset != len) { throw new IOException("HTTP2 connection closed"); }
+        return offset;
+    }
+
+    private async int SendUnlockedAsync(byte[] buf, int len) {
+        int offset = 0;
+        if (this.tls != null && len > 0) {
+            long r = this.tls.TrySendViewSyncRaw(new StringView((nint)buf, len));
+            if (r == (long)len) { return len; }
+            if (r == -1L) { throw new IOException("HTTP2 send failed"); }
+            if (r <= -2L) {
+                offset = (int)((-r) - 2L);
+                if (offset == len) {
+                    int flushed = await this.tls.SendBytesAsync(buf, 0);
+                    if (flushed < 0) { throw new IOException("HTTP2 send failed"); }
+                    return len;
+                }
+            } else if (r >= 0L && r < (long)len) {
+                offset = (int)r;
+            }
+        }
+        while (offset < len && this.connected) {
+            byte[] part = buf;
+            if (offset > 0) { part = new byte[len - offset]; NativeMemory.Copy((nint)part, (nint)buf + offset, part.Length); }
+            int sent = 0;
+            if (this.tls != null) { sent = await this.tls.SendBytesAsync(part, len - offset); }
+            else if (this.sock >= 0) { sent = await Socket.SendAsync(this.sock, part, len - offset); }
+            if (sent <= 0 || sent > len - offset) { throw new IOException("HTTP2 send failed"); }
+            offset = offset + sent;
+        }
+        if (offset != len) { throw new IOException("HTTP2 connection closed"); }
+        return offset;
+    }
+    private async int SendRawAsync(byte[] buf, int len) {
+        if (!this.BeginTransportOp()) { throw new IOException("HTTP2 connection closed"); }
+        try {
+            if (!this.TryEnterWireGateFast()) {
+                if (!await this.EnterWireGateSlowAsync()) { throw new IOException("HTTP2 connection closed"); }
+            }
+            try { return await this.SendUnlockedAsync(buf, len); }
+            finally { this.ReleaseWireGate(); }
+        } finally {
+            this.EndTransportOp();
+        }
+    }
+
+    // 同步非阻塞读取指定字节数（TLS 直接从 appReadBuf / 非阻塞 socket 抽取，避免每帧两次 async 分配）。
+    private bool TryReadExactSync(byte[] buf, int count) {
+        if (count <= 0) { return true; }
+        if (this.tls == null) { return false; }
+        int got = this.readPlainLen - this.readPlainHead;
+        if (got >= count) {
+            NativeMemory.Copy((nint)buf, (nint)this.readPlainAhead + (nint)this.readPlainHead, count);
+            this.readPlainHead = this.readPlainHead + count;
+            if (this.readPlainHead == this.readPlainLen) { this.readPlainHead = 0; this.readPlainLen = 0; }
+            return true;
+        }
+        if (this.readPlainHead > 0 && got > 0) {
+            NativeMemory.Copy((nint)this.readPlainAhead, (nint)this.readPlainAhead + (nint)this.readPlainHead, got);
+            this.readPlainHead = 0;
+            this.readPlainLen = got;
+        } else if (got == 0) {
+            this.readPlainHead = 0;
+            this.readPlainLen = 0;
+        }
+        while (this.readPlainLen < count && this.connected) {
+            int room = this.readPlainAhead.Length - this.readPlainLen;
+            int n = this.tls.TryRecvPtrSync((nint)this.readPlainAhead + (nint)this.readPlainLen, room);
+            if (n > 0) {
+                this.readPlainLen = this.readPlainLen + n;
+            } else {
+                return false;
+            }
+        }
+        if (this.readPlainLen >= count) {
+            NativeMemory.Copy((nint)buf, (nint)this.readPlainAhead, count);
+            this.readPlainHead = count;
+            if (this.readPlainHead == this.readPlainLen) { this.readPlainHead = 0; this.readPlainLen = 0; }
+            return true;
+        }
+        return false;
+    }
+
+    // 精确读取指定字节数（TLS 与首次明文直读直接落入目标缓冲区，避免逐帧临时分配与逐字节拷贝）。
+    private async int ReadExactAsync(byte[] buf, int count) {
+        if (count <= 0) { return 0; }
+        int got = 0;
+        if (this.tls != null) {
+            int buffered = this.readPlainLen - this.readPlainHead;
+            if (buffered > 0) {
+                int take = buffered < count ? buffered : count;
+                NativeMemory.Copy((nint)buf, (nint)this.readPlainAhead + (nint)this.readPlainHead, take);
+                this.readPlainHead = this.readPlainHead + take;
+                if (this.readPlainHead == this.readPlainLen) { this.readPlainHead = 0; this.readPlainLen = 0; }
+                got = take;
+            }
+            while (got < count && this.connected) {
+                int need = count - got;
+                if (need <= this.readPlainAhead.Length) {
+                    this.readPlainHead = 0;
+                    this.readPlainLen = 0;
+                    int n = await this.tls.RecvPtrAsync((nint)this.readPlainAhead, this.readPlainAhead.Length);
+                    if (n <= 0) { break; }
+                    this.readPlainLen = n;
+                    int take = n < need ? n : need;
+                    NativeMemory.Copy((nint)buf + got, (nint)this.readPlainAhead, take);
+                    this.readPlainHead = take;
+                    if (this.readPlainHead == this.readPlainLen) { this.readPlainHead = 0; this.readPlainLen = 0; }
+                    got = got + take;
+                } else {
+                    int n = await this.tls.RecvBytesAsync(buf, got, need);
+                    if (n <= 0) { break; }
+                    got = got + n;
+                }
+            }
+            return got;
+        }
+        byte[] tmp = null;
+        while (got < count && this.connected) {
+            if (this.sock < 0) { break; }
+            if (got == 0) {
+                int n = await Socket.RecvOv(this.sock, buf, count);
+                if (n <= 0) { break; }
+                got = got + n;
+            } else {
+                int remain = count - got;
+                if (tmp == null || tmp.Length < remain) { tmp = new byte[remain]; }
+                int n = await Socket.RecvOv(this.sock, tmp, remain);
+                if (n <= 0) { break; }
+                NativeMemory.Copy((nint)buf + (nint)got, (nint)tmp, n);
+                got = got + n;
+            }
+        }
+        return got;
+    }
+
+    public void Close() {
+        this.connected = false;
+        if (this.sock >= 0) { Socket.ShutdownBoth(this.sock); }
+        List<AsyncGate> pendingWire = null;
+        lock (this.activeStreams) {
+            for (int i = 0; i < this.activeStreams.Count; i = i + 1) { this.activeStreams[i].Reset(Http2Error.CONNECT_ERROR); }
+            this.NotifyWindowWaitersLocked();
+            this.wireBusy = false;
+            if (this.wireWaiters.Count() > 0) {
+                pendingWire = new List<AsyncGate>();
+                while (this.wireWaiters.Count() > 0) { pendingWire.Add(this.wireWaiters.Dequeue()); }
+            }
+        }
+        if (pendingWire != null) {
+            for (int i = 0; i < pendingWire.Count; i = i + 1) { pendingWire[i].Signal(); }
+        }
+    }
+
+    private bool BeginTransportOp() {
+        lock (this.activeStreams) {
+            if (!this.connected || this.transportReleased) { return false; }
+            this.activeOps = this.activeOps + 1;
+            return true;
+        }
+    }
+
+    private void EndTransportOp() {
+        bool shouldRelease = false;
+        lock (this.activeStreams) {
+            if (this.activeOps > 0) { this.activeOps = this.activeOps - 1; }
+            if (this.transportReleased && this.activeOps == 0 && !this.transportClosed) {
+                this.transportClosed = true;
+                shouldRelease = true;
+            }
+        }
+        if (shouldRelease) { this.ReleaseTransportNow(); }
+    }
+
+    private void ReleaseTransport() {
+        bool shouldRelease = false;
+        lock (this.activeStreams) {
+            this.transportReleased = true;
+            if (this.activeOps == 0 && !this.transportClosed) {
+                this.transportClosed = true;
+                shouldRelease = true;
+            }
+        }
+        if (shouldRelease) { this.ReleaseTransportNow(); }
+    }
+
+    private void ReleaseTransportNow() {
+        if (this.connWatch != null) { HttpDeadline.Disarm(this.connWatch); this.connWatch = null; }
+        if (this.tls != null) { this.tls.Close(); this.tls = null; }
+        if (this.tlsCtx != null) { this.tlsCtx.Free(); this.tlsCtx = null; }
+        if (this.sock >= 0) { Socket.Close(this.sock); this.sock = -1; }
+    }
+
+    // 发送 WINDOW_UPDATE 帧更新指定流（或连接级 streamId=0）的接收窗口配额
+    public void SendWindowUpdate(int streamId, int increment) {
+        if (increment <= 0) { return; }
+        Task.Spawn(this.SendWindowUpdateAsync(streamId, increment));
+    }
+
+    public async Task SendWindowUpdateAsync(int streamId, int increment) {
+        if (increment <= 0) { return; }
+        byte[] wu = Http2Frame.BuildWindowUpdate(streamId, increment);
+        await this.SendRawAsync(wu, wu.Length);
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}
