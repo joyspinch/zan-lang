@@ -22,7 +22,7 @@ from wechat_typed_codegen import (
 )
 
 ROOT = Path.cwd()
-PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Sdk/Wechat'
+PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Zan/Sdk/Wechat'
 WECHAT_SRC = Path(os.environ.get('WECHAT_SDK_SRC', str(ROOT / 'stdlib/Sdk/WeiXinMPSDK-master')))
 VENDORED = WECHAT_SRC / 'src/Senparc.Weixin.TenPay'
 OUTPUT = PKG_WECHAT / 'TenPay'
@@ -351,12 +351,12 @@ def render_module(group, root, path, mode, index, models):
     dom = domain_for_wechat_api('TenPay', cls)
     dom_dir = OUTPUT / dom
     dom_dir.mkdir(parents=True, exist_ok=True)
-    dom_ns = f'Sdk.Wechat.TenPay.{dom}'
+    dom_ns = f'Zan.Sdk.Wechat.TenPay.{dom}'
     rel = path.relative_to(root).as_posix()
     client = 'WechatPayV3Client' if mode == 'v3' else ('WechatPayLegacyMpClient' if mode == 'legacy_mp' else 'WechatPayV2Client')
     lines = [
-        'using System;', 'using System.Json;', 'using System.Text;', 'using Sdk.Wechat;',
-        'using Sdk.Wechat.TenPay;', 'using Sdk.Wechat.Models.TenPay;', '',
+        'using System;', 'using System.Json;', 'using System.Text;', 'using Zan.Sdk.Wechat;',
+        'using Zan.Sdk.Wechat.TenPay;', 'using Zan.Sdk.Wechat.Models.TenPay;', '',
         f'namespace {dom_ns};', '',
         '/// <summary>', f'/// {rel} 的 Zan 微信支付强类型接口。',
         '/// 商户号、私钥、证书和 API 密钥由产品客户端配置统一提供。',
@@ -376,12 +376,12 @@ def render_module(group, root, path, mode, index, models):
     if req_blocks:
         write_layered_contracts(
             dom_dir, f'{dom}Requests.zan',
-            dom_ns, ['using System.Text;', 'using Sdk.Wechat;', 'using Sdk.Wechat.TenPay;', 'using Sdk.Wechat.Models.TenPay;'],
+            dom_ns, ['using System.Text;', 'using Zan.Sdk.Wechat;', 'using Zan.Sdk.Wechat.TenPay;', 'using Zan.Sdk.Wechat.Models.TenPay;'],
             MARKER, 'scripts/generate_wechat_tenpay_apis.py', req_blocks)
     if resp_blocks:
         write_layered_contracts(
             dom_dir, f'{dom}Responses.zan',
-            dom_ns, ['using Sdk.Wechat;', 'using Sdk.Wechat.TenPay;', 'using Sdk.Wechat.Models.TenPay;'],
+            dom_ns, ['using Zan.Sdk.Wechat;', 'using Zan.Sdk.Wechat.TenPay;', 'using Zan.Sdk.Wechat.Models.TenPay;'],
             MARKER, 'scripts/generate_wechat_tenpay_apis.py', resp_blocks)
     lines += [f'public class {cls} {{', f'    {client} client;', '', f'    public {cls}({client} client) {{ this.client = client; }}', '']
     for entry, req, resp, rfields in typed:
@@ -437,7 +437,7 @@ def main():
                             'file': f'{dom}/{filename}', 'class': target.stem, 'mode': mode,
                             'methods': [{k: v for k, v in entry.items() if not k.startswith('_')} for entry in entries]})
     models.render_domains(
-        PKG_WECHAT / 'Models/TenPay', 'Sdk.Wechat.Models.TenPay', MARKER,
+        PKG_WECHAT / 'Models/TenPay', 'Zan.Sdk.Wechat.Models.TenPay', MARKER,
         'scripts/generate_wechat_tenpay_apis.py', lambda name: 'Common')
 
     manifest = {

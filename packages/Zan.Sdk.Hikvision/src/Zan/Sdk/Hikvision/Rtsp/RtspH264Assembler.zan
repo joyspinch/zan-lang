@@ -1,0 +1,157 @@
+using System;
+
+namespace Zan.Sdk.Hikvision.Rtsp;
+
+// RFC 6184 H.264 RTP 解包器：支持 Single NALU (1..23)、STAP-A (24) 与 FU-A (28) 分片重组，
+// 输出带 Annex-B 起始码（00 00 00 01）的标准 H.264 NALU 字节流。
+public class RtspH264Assembler {
+    byte[] fuBuffer;
+    int fuLen;
+    bool inFu;
+
+    public RtspH264Assembler() {
+        this.fuBuffer = new byte[65536];
+        this.fuLen = 0;
+        this.inFu = false;
+    }
+
+    public void Reset() {
+        this.fuLen = 0;
+        this.inFu = false;
+    }
+
+    // 喂入一包 RTP 载荷；若重组出完整 NALU 则返回带 Annex-B 起始码的字节数组，未闭合分片返回 null。
+    public byte[] PushRtpPayload(byte[] payload) {
+        if (payload == null || payload.Length == 0) { return null; }
+        int header = payload[0] & 255;
+        int nalType = header & 31;
+
+        // 1..23: 单个完整 NALU
+        if (nalType >= 1 && nalType <= 23) {
+            this.inFu = false;
+            this.fuLen = 0;
+            return RtspH264Assembler.WrapAnnexB(payload, 0, payload.Length);
+        }
+
+        // 24: STAP-A 聚合包（将多个 NALU 顺序拼成 Annex-B 流）
+        if (nalType == 24) {
+            this.inFu = false;
+            this.fuLen = 0;
+            return RtspH264Assembler.UnpackStapA(payload);
+        }
+
+        // 28: FU-A 分片包
+        if (nalType == 28) {
+            if (payload.Length < 2) { return null; }
+            int fuHeader = payload[1] & 255;
+            bool isStart = ((fuHeader >> 7) & 1) != 0;
+            bool isEnd = ((fuHeader >> 6) & 1) != 0;
+            int origType = fuHeader & 31;
+            int reconstructedNalHeader = (header & 224) | origType;
+
+            if (isStart) {
+                this.inFu = true;
+                this.fuLen = 0;
+                this.EnsureCapacity(4 + 1 + (payload.Length - 2));
+                this.fuBuffer[0] = 0;
+                this.fuBuffer[1] = 0;
+                this.fuBuffer[2] = 0;
+                this.fuBuffer[3] = 1;
+                this.fuBuffer[4] = (byte)reconstructedNalHeader;
+                this.fuLen = 5;
+                int bodyLen = payload.Length - 2;
+                if (bodyLen > 0) {
+                    NativeMemory.Copy((nint)this.fuBuffer + (nint)this.fuLen, (nint)payload + 2, bodyLen);
+                    this.fuLen = this.fuLen + bodyLen;
+                }
+                if (isEnd) {
+                    return this.FlushFu();
+                }
+                return null;
+            }
+
+            if (!this.inFu) { return null; }
+            int fragLen = payload.Length - 2;
+            if (fragLen > 0) {
+                this.EnsureCapacity(this.fuLen + fragLen);
+                NativeMemory.Copy((nint)this.fuBuffer + (nint)this.fuLen, (nint)payload + 2, fragLen);
+                this.fuLen = this.fuLen + fragLen;
+            }
+            if (isEnd) {
+                return this.FlushFu();
+            }
+            return null;
+        }
+
+        return null;
+    }
+
+    // 判定 Annex-B NALU 是否为 H.264 IDR 关键帧（nal_unit_type == 5）。
+    public static bool IsIdrFrame(byte[] annexB) {
+        if (annexB == null || annexB.Length < 5) { return false; }
+        int nalType = annexB[4] & 31;
+        return nalType == 5;
+    }
+
+    private byte[] FlushFu() {
+        byte[] outBuf = new byte[this.fuLen];
+        if (this.fuLen > 0) {
+            NativeMemory.Copy((nint)outBuf, (nint)this.fuBuffer, this.fuLen);
+        }
+        this.fuLen = 0;
+        this.inFu = false;
+        return outBuf;
+    }
+
+    private void EnsureCapacity(int needed) {
+        if (needed <= this.fuBuffer.Length) { return; }
+        int newCap = this.fuBuffer.Length * 2;
+        while (newCap < needed) { newCap = newCap * 2; }
+        byte[] next = new byte[newCap];
+        if (this.fuLen > 0) {
+            NativeMemory.Copy((nint)next, (nint)this.fuBuffer, this.fuLen);
+        }
+        this.fuBuffer = next;
+    }
+
+    private static byte[] WrapAnnexB(byte[] src, int off, int len) {
+        byte[] outBuf = new byte[4 + len];
+        outBuf[0] = 0;
+        outBuf[1] = 0;
+        outBuf[2] = 0;
+        outBuf[3] = 1;
+        if (len > 0) {
+            NativeMemory.Copy((nint)outBuf + 4, (nint)src + (nint)off, len);
+        }
+        return outBuf;
+    }
+
+    private static byte[] UnpackStapA(byte[] payload) {
+        int totalOut = 0;
+        int pos = 1;
+        while (pos + 2 <= payload.Length) {
+            int sz = ((payload[pos] & 255) << 8) | (payload[pos + 1] & 255);
+            pos = pos + 2;
+            if (sz <= 0 || pos + sz > payload.Length) { break; }
+            totalOut = totalOut + 4 + sz;
+            pos = pos + sz;
+        }
+        if (totalOut == 0) { return null; }
+        byte[] outBuf = new byte[totalOut];
+        int dst = 0;
+        pos = 1;
+        while (pos + 2 <= payload.Length) {
+            int sz = ((payload[pos] & 255) << 8) | (payload[pos + 1] & 255);
+            pos = pos + 2;
+            if (sz <= 0 || pos + sz > payload.Length) { break; }
+            outBuf[dst] = 0;
+            outBuf[dst + 1] = 0;
+            outBuf[dst + 2] = 0;
+            outBuf[dst + 3] = 1;
+            NativeMemory.Copy((nint)outBuf + (nint)(dst + 4), (nint)payload + (nint)pos, sz);
+            dst = dst + 4 + sz;
+            pos = pos + sz;
+        }
+        return outBuf;
+    }
+}

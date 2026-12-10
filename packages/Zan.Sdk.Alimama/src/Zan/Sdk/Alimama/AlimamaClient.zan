@@ -1,0 +1,182 @@
+using System;
+using System.Json;
+using System.Net.External;
+using System.Net.Tls;
+
+namespace Zan.Sdk.Alimama;
+
+// Alimama 无头标准化顶层客户端：
+// - 完全无 GUI / 无 DB / 无全局静态状态，可并发服务多店铺
+// - 通过 WithSession / WithCookies / WithTokens 派生独立租户客户端
+// - 提供 BootstrapAsync 自动换取 csrfId / loginPointId，并提供 SendAsync / CallOneAsync / CallMtopAsync 逃生舱
+public class AlimamaClient {
+    private AlimamaTransport transport;
+
+    public AlimamaClient(AlimamaSession? session = null) {
+        this.transport = new AlimamaTransport(session);
+    }
+
+    private AlimamaClient(AlimamaTransport transport) {
+        this.transport = transport;
+    }
+
+    public AlimamaSession Session { get { return this.transport.Session; } }
+    public AlimamaTransport Transport { get { return this.transport; } }
+
+    // ---- 链式配置 ----
+
+    public AlimamaClient Server(string host, int port, bool useTls = true) {
+        this.transport.Server(host, port, useTls);
+        return this;
+    }
+
+    public AlimamaClient GatewayServer(AlimamaGateway gateway, string host, int port, bool useTls = true) {
+        this.transport.GatewayServer(gateway, host, port, useTls);
+        return this;
+    }
+
+    public AlimamaClient PlainHttpMode() {
+        this.transport.PlainHttpMode();
+        return this;
+    }
+
+    public AlimamaClient Timeout(int ms) {
+        this.transport.Timeout(ms);
+        return this;
+    }
+
+    public AlimamaClient MaxRetries(int n) {
+        this.transport.MaxRetries(n);
+        return this;
+    }
+
+    public AlimamaClient WithCallPolicy(ExternalCallPolicy policy) {
+        this.transport.WithCallPolicy(policy);
+        return this;
+    }
+
+    public AlimamaClient PinPublicKey(string spkiSha256Base64) {
+        this.transport.PinPublicKey(spkiSha256Base64);
+        return this;
+    }
+
+    public AlimamaClient SetCertPolicy(CertPolicyFn fn) {
+        this.transport.SetCertPolicy(fn);
+        return this;
+    }
+
+    public AlimamaClient SetClientCertificate(string certFile, string keyFile) {
+        this.transport.SetClientCertificate(certFile, keyFile);
+        return this;
+    }
+
+    // ---- 多租户轻量派生（不污染原客户端） ----
+
+    public AlimamaClient WithSession(AlimamaSession session) {
+        return new AlimamaClient(this.transport.CloneWithSession(session));
+    }
+
+    public AlimamaClient WithCookies(string cookieHeader, string domain = ".taobao.com") {
+        AlimamaSession next = this.Session.Clone();
+        next.Cookies.Clear();
+        next.Cookies.LoadHeader(cookieHeader, domain);
+        return new AlimamaClient(this.transport.CloneWithSession(next));
+    }
+
+    public AlimamaClient WithTokens(string csrfId, string loginPointId, string tbToken = "") {
+        AlimamaSession next = this.Session.Clone();
+        next.OneCsrfId = csrfId == null ? "" : csrfId;
+        next.CsrfId = next.OneCsrfId;
+        next.DmpCsrfId = next.OneCsrfId;
+        next.LoginPointId = loginPointId == null ? "" : loginPointId;
+        if (tbToken != null && tbToken.Length > 0) { next.TbToken = tbToken; }
+        return new AlimamaClient(this.transport.CloneWithSession(next));
+    }
+
+    // ---- 无头会话引导：调用 /member/checkAccess.json 自动填充 csrfId & loginPointId ----
+
+    public async MemberAccessInfo BootstrapAsync() {
+        AlimamaRequestSpec spec = new AlimamaRequestSpec(AlimamaGateway.One, "POST", "/member/checkAccess.json")
+            .AddQuery("_aem_uid", AlimamaSign.NextAemUid(1, 1000))
+            .AddQuery("lite2", "false")
+            .AddQuery("bizCode", "universalBP");
+        JsonValue body = JsonValue.NewObject();
+        body.Set("bizCode", JsonValue.NewStr("universalBP"));
+        spec.SetJsonBody(body);
+
+        AlimamaResponse resp = await this.transport.SendAsync(spec);
+        MemberAccessInfo info = MemberAccessInfo.FromResponse(resp);
+        if (info.CsrfId.Length > 0) {
+            this.Session.OneCsrfId = info.CsrfId;
+            this.Session.CsrfId = info.CsrfId;
+            if (this.Session.DmpCsrfId.Length == 0) {
+                this.Session.DmpCsrfId = info.CsrfId;
+            }
+        }
+        if (info.LoginPointId.Length > 0) {
+            this.Session.LoginPointId = info.LoginPointId;
+        }
+        return info;
+    }
+
+    // ---- 通用传输与各域逃生舱 ----
+
+    public async AlimamaResponse SendAsync(AlimamaRequestSpec spec) {
+        return await this.transport.SendAsync(spec);
+    }
+
+    // 万相台无界 JSON 接口通用调用（自动注入 _aem_uid/lite2/bizCode/csrfId/loginPointId）。
+    public async AlimamaResponse CallOneAsync(string path, BizCode bizCode, JsonValue? body = null,
+        bool lite2 = false, string method = "POST") {
+        string biz = AlimamaEnumNames.BizCodeStr(bizCode);
+        string csrf = this.Session.EffectiveOneCsrfId();
+        string lpid = this.Session.EffectiveLoginPointId();
+        AlimamaRequestSpec spec = new AlimamaRequestSpec(AlimamaGateway.One, method, path)
+            .AddQuery("_aem_uid", AlimamaSign.NextAemUid())
+            .AddQuery("lite2", lite2 ? "true" : "false")
+            .AddQuery("bizCode", biz);
+        if (csrf.Length > 0) { spec.AddQuery("csrfId", csrf); }
+        if (method != "GET") {
+            JsonValue payload = body == null ? JsonValue.NewObject() : (JsonValue)body;
+            if (payload.IsObject()) {
+                if (payload.Get("bizCode") == null) { payload.Set("bizCode", JsonValue.NewStr(biz)); }
+                if (payload.Get("lite2") == null) { payload.Set("lite2", JsonValue.NewBool(lite2)); }
+                if (payload.Get("csrfId") == null && csrf.Length > 0) { payload.Set("csrfId", JsonValue.NewStr(csrf)); }
+                if (payload.Get("loginPointId") == null && lpid.Length > 0) { payload.Set("loginPointId", JsonValue.NewStr(lpid)); }
+            }
+            spec.SetJsonBody(payload);
+        }
+        return await this.transport.SendAsync(spec);
+    }
+
+    // 淘宝 MTOP H5 签名网关通用调用（自动提取 _m_h5_tk 首段并计算 MD5 签名）。
+    public async AlimamaResponse CallMtopAsync(string apiName, string version, string dataJson,
+        string method = "POST", string referer = "", string jsv = "2.6.1", string type = "originaljson") {
+        string ts = AlimamaSign.NowMsStr();
+        string token = this.Session.EffectiveH5Token();
+        string appKey = this.Session.H5AppKey.Length > 0 ? this.Session.H5AppKey : AlimamaDefines.DefaultH5AppKey;
+        string data = dataJson == null ? "{}" : dataJson;
+        string sign = AlimamaSign.SignMtopH5(token, ts, appKey, data);
+
+        string path = "/h5/" + apiName + "/" + version + "/";
+        AlimamaRequestSpec spec = new AlimamaRequestSpec(AlimamaGateway.ShopH5, method, path)
+            .AddQuery("jsv", jsv)
+            .AddQuery("appKey", appKey)
+            .AddQuery("t", ts)
+            .AddQuery("sign", sign)
+            .AddQuery("api", apiName)
+            .AddQuery("v", version)
+            .AddQuery("type", type)
+            .AddQuery("dataType", "json")
+            .AddHeader("accept", "application/json")
+            .SetOrigin("https://qn.taobao.com");
+        if (referer != null && referer.Length > 0) { spec.SetReferer(referer); }
+        if (method.ToUpper() == "GET") {
+            spec.AddQuery("data", data);
+        } else {
+            spec.AddForm("data", data);
+            spec.SetContentType("application/x-www-form-urlencoded");
+        }
+        return await this.transport.SendAsync(spec);
+    }
+}

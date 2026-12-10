@@ -1,0 +1,347 @@
+using System;
+using System.Json;
+using System.Net.External;
+using System.Net.Http;
+using System.Net.Http.Client;
+using System.Net.Tls;
+using System.Text;
+using Zan.Sdk.Core.Http;
+
+namespace Zan.Sdk.Alimama;
+
+// Alimama 统一异步 HTTP/HTTPS 传输层：
+// - 实例级会话与连接池隔离（零静态全局状态，复用底层 keep-alive 连接）
+// - 基于 System.Net.Http.HttpClient.SendAsync/SendBytesAsync（真实状态码 + Set-Cookie 回写）
+// - 支持全局/按网关 Server 覆盖、PlainHttpMode、ExternalCallPolicy、429/503 指数退避重试
+public class AlimamaTransport : IDisposable {
+    private AlimamaSession session;
+    private string globalHost;
+    private int globalPort;
+    private bool globalUseTls;
+    private Dictionary<string, AlimamaEndpointOverride> gatewayOverrides;
+    private int timeoutMs;
+    private bool timeoutCustomized;
+    private int maxRetries;
+    private ExternalCallPolicy callPolicy;
+    private List<string>? tlsPins;
+    private CertPolicyFn certPolicy;
+    private string clientCertificateFile;
+    private string clientPrivateKeyFile;
+    private SdkHttpPool httpPool;
+
+    public AlimamaTransport(AlimamaSession? session = null) {
+        this.session = session == null ? new AlimamaSession() : session;
+        this.globalHost = "";
+        this.globalPort = 443;
+        this.globalUseTls = true;
+        this.gatewayOverrides = new Dictionary<string, AlimamaEndpointOverride>();
+        this.timeoutMs = 30000;
+        this.timeoutCustomized = false;
+        this.maxRetries = 1;
+        this.callPolicy = ExternalCallPolicy.Default();
+        this.tlsPins = null;
+        this.certPolicy = null;
+        this.clientCertificateFile = "";
+        this.clientPrivateKeyFile = "";
+        this.httpPool = new SdkHttpPool();
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
+    }
+
+    public AlimamaSession Session { get { return this.session; } }
+
+    public AlimamaTransport CloneWithSession(AlimamaSession newSession) {
+        AlimamaTransport copy = new AlimamaTransport(newSession);
+        copy.globalHost = this.globalHost;
+        copy.globalPort = this.globalPort;
+        copy.globalUseTls = this.globalUseTls;
+        List<string> keys = this.gatewayOverrides.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            string k = keys[i];
+            AlimamaEndpointOverride ov = null;
+            if (this.gatewayOverrides.TryGetValue(k, out ov) && ov != null) {
+                copy.gatewayOverrides[k] = ov.Clone();
+            }
+        }
+        copy.timeoutMs = this.timeoutMs;
+        copy.timeoutCustomized = this.timeoutCustomized;
+        copy.maxRetries = this.maxRetries;
+        copy.callPolicy = this.callPolicy;
+        if (this.tlsPins != null) {
+            List<string> srcPins = (List<string>)this.tlsPins;
+            List<string> pins = new List<string>();
+            for (int i = 0; i < srcPins.Count; i = i + 1) {
+                pins.Add(srcPins[i]);
+            }
+            copy.tlsPins = pins;
+        }
+        copy.certPolicy = this.certPolicy;
+        copy.clientCertificateFile = this.clientCertificateFile;
+        copy.clientPrivateKeyFile = this.clientPrivateKeyFile;
+        return copy;
+    }
+
+    public void Server(string host, int port, bool useTls = true) {
+        if (host == null || host.Length == 0 || port < 1 || port > 65535) {
+            throw new ArgumentException("网关必须有有效的 host 和 port");
+        }
+        this.globalHost = host;
+        this.globalPort = port;
+        this.globalUseTls = useTls;
+        this.httpPool.Invalidate();
+    }
+
+    public void GatewayServer(AlimamaGateway gateway, string host, int port, bool useTls = true) {
+        if (host == null || host.Length == 0 || port < 1 || port > 65535) {
+            throw new ArgumentException("网关必须有有效的 host 和 port");
+        }
+        this.gatewayOverrides[AlimamaGatewayInfo.Key(gateway)] = new AlimamaEndpointOverride(host, port, useTls);
+        this.httpPool.Invalidate();
+    }
+
+    public void PlainHttpMode() {
+        this.globalUseTls = false;
+        this.callPolicy = ExternalCallPolicy.Default().AllowLocalHttp();
+        this.httpPool.Invalidate();
+    }
+
+    public void Timeout(int ms) {
+        if (ms > 0) {
+            this.timeoutMs = ms;
+            this.timeoutCustomized = true;
+            this.httpPool.Invalidate();
+        }
+    }
+
+    public void MaxRetries(int n) {
+        this.maxRetries = n < 0 ? 0 : n;
+    }
+
+    public void WithCallPolicy(ExternalCallPolicy? policy) {
+        if (policy == null) {
+            this.callPolicy = ExternalCallPolicy.Default();
+        } else {
+            this.callPolicy = (ExternalCallPolicy)policy;
+        }
+        this.httpPool.Invalidate();
+    }
+
+    public void PinPublicKey(string spkiSha256Base64) {
+        if (spkiSha256Base64 != null && spkiSha256Base64.Length > 0) {
+            List<string> pins = this.tlsPins == null ? new List<string>() : (List<string>)this.tlsPins;
+            pins.Add(spkiSha256Base64);
+            this.tlsPins = pins;
+            this.httpPool.Invalidate();
+        }
+    }
+
+    public void SetCertPolicy(CertPolicyFn fn) {
+        this.certPolicy = fn;
+        this.httpPool.Invalidate();
+    }
+
+    public void SetClientCertificate(string certFile, string keyFile) {
+        this.clientCertificateFile = certFile == null ? "" : certFile;
+        this.clientPrivateKeyFile = keyFile == null ? "" : keyFile;
+        this.httpPool.Invalidate();
+    }
+
+    public async AlimamaResponse SendAsync(AlimamaRequestSpec spec) {
+        if (spec == null) { throw new ArgumentException("request spec 不能为空"); }
+        AlimamaTransport.ValidatePath(spec.Path);
+        int attempt = 0;
+        while (true) {
+            try {
+                return await this.SendOnceAsync(spec);
+            } catch (AlimamaException e) {
+                bool retryable = e.StatusCode == 429 || e.StatusCode == 503;
+                if (!retryable || attempt >= this.maxRetries) { throw e; }
+                attempt = attempt + 1;
+                await Task.Delay(100 * attempt);
+            }
+        }
+    }
+
+    private static void ValidatePath(string path) {
+        if (path == null || path.Length == 0 || !path.StartsWith("/")) {
+            throw new ArgumentException("请求 path 必须以 / 开头");
+        }
+        for (int i = 0; i < path.Length; i = i + 1) {
+            int c = path[i] & 255;
+            if (c < 32 || c == 127 || c == 32) {
+                throw new ArgumentException("请求 path 包含非法控制或空白字符");
+            }
+        }
+    }
+
+    private static void ValidateHeaderValue(string val) {
+        if (!SdkHttpPolicy.IsSafeHeaderValue(val)) {
+            throw new ArgumentException("HTTP 请求头包含非法控制字符");
+        }
+    }
+
+    private async AlimamaResponse SendOnceAsync(AlimamaRequestSpec spec) {
+        string logicalHost = spec.Gateway == AlimamaGateway.Custom
+            ? spec.CustomHost
+            : AlimamaGatewayInfo.DefaultHost(spec.Gateway);
+        string host = logicalHost;
+        int port = spec.Gateway == AlimamaGateway.Custom
+            ? spec.CustomPort
+            : AlimamaGatewayInfo.DefaultPort(spec.Gateway);
+        bool useTls = spec.Gateway == AlimamaGateway.Custom
+            ? spec.CustomUseTls
+            : AlimamaGatewayInfo.DefaultUseTls(spec.Gateway);
+
+        AlimamaEndpointOverride ov = null;
+        if (this.gatewayOverrides.TryGetValue(AlimamaGatewayInfo.Key(spec.Gateway), out ov) && ov != null) {
+            host = ov.Host;
+            port = ov.Port;
+            useTls = ov.UseTls;
+        } else if (this.globalHost.Length > 0) {
+            host = this.globalHost;
+            port = this.globalPort;
+            useTls = this.globalUseTls;
+        }
+
+        if (host == null || host.Length == 0) {
+            throw new ArgumentException("无法解析目标网关主机名");
+        }
+
+        string target = AlimamaSign.AppendQuery(spec.Path, spec.Query);
+        string contentType = spec.ContentType;
+        string bodyText = "";
+        byte[]? binaryBody = null;
+
+        if (spec.Multipart != null) {
+            AlimamaMultipart mp = (AlimamaMultipart)spec.Multipart;
+            contentType = mp.ContentType();
+            binaryBody = mp.Body(this.callPolicy.MaxRequestBytes());
+        } else if (spec.JsonBody != null) {
+            JsonValue jb = (JsonValue)spec.JsonBody;
+            bodyText = jb.ToJson();
+            if (contentType.Length == 0) { contentType = "application/json; charset=utf-8"; }
+        } else if (spec.RawBody != null && spec.RawBody.Length > 0) {
+            bodyText = spec.RawBody;
+            if (contentType.Length == 0) { contentType = "application/json; charset=utf-8"; }
+        } else if (spec.FormBody != null) {
+            Dictionary<string, string> fb = (Dictionary<string, string>)spec.FormBody;
+            if (fb.Count > 0) {
+                bodyText = AlimamaSign.EncodeForm(fb);
+                if (contentType.Length == 0) { contentType = "application/x-www-form-urlencoded; charset=utf-8"; }
+            }
+        }
+
+        string referer = spec.Referer.Length > 0
+            ? spec.Referer
+            : AlimamaGatewayInfo.DefaultReferer(spec.Gateway);
+
+        int status = 0;
+        string responseBody = "";
+        List<string> setCookies = new List<string>();
+
+        try {
+            ExternalCallPolicy effectivePolicy = this.timeoutCustomized
+                ? SdkHttpPolicy.CloneWithTimeout(this.callPolicy, this.timeoutMs)
+                : this.callPolicy;
+            using (SdkHttpLease lease = this.httpPool.Acquire(host, port, useTls, this.timeoutMs,
+                effectivePolicy, this.tlsPins, this.certPolicy,
+                this.clientCertificateFile, this.clientPrivateKeyFile)) {
+                HttpClient http = lease.Client;
+
+                if (this.session.UserAgent != null && this.session.UserAgent.Length > 0) {
+                    AlimamaTransport.ValidateHeaderValue(this.session.UserAgent);
+                    http.SetHeader("User-Agent", this.session.UserAgent);
+                }
+                if (referer.Length > 0) {
+                    AlimamaTransport.ValidateHeaderValue(referer);
+                    http.SetHeader("Referer", referer);
+                }
+                if (spec.Origin.Length > 0) {
+                    AlimamaTransport.ValidateHeaderValue(spec.Origin);
+                    http.SetHeader("Origin", spec.Origin);
+                }
+                if (spec.SendBrowserHeaders) {
+                    http.SetHeader("bx-v", "2.3");
+                    http.SetHeader("accept-language", "zh-CN,zh;q=0.9,en;q=0.8");
+                    http.SetHeader("sec-ch-ua", "\"Chromium\";v=\"103\"");
+                    http.SetHeader("sec-ch-ua-mobile", "?0");
+                    http.SetHeader("sec-ch-ua-platform", "\"Windows\"");
+                    http.SetHeader("sec-fetch-dest", "empty");
+                    http.SetHeader("sec-fetch-mode", "cors");
+                    http.SetHeader("sec-fetch-site", "same-origin");
+                    http.SetHeader("x-requested-with", "XMLHttpRequest");
+                }
+                if (contentType.Length > 0) {
+                    AlimamaTransport.ValidateHeaderValue(contentType);
+                    http.SetHeader("Content-Type", contentType);
+                }
+
+                // 自动携带会话 Cookie
+                if (spec.CookieScope != AlimamaCookieScope.None) {
+                    AlimamaCookieJar jar = this.session.JarFor(spec.CookieScope);
+                    string cookieHost = logicalHost.Length > 0 ? logicalHost : host;
+                    string ck = jar.BuildHeader(cookieHost);
+                    if (ck.Length > 0) {
+                        AlimamaTransport.ValidateHeaderValue(ck);
+                        http.SetHeader("Cookie", ck);
+                    }
+                }
+
+                // 逐请求附加头（可覆盖默认头）
+                if (spec.Headers != null) {
+                    Dictionary<string, string> hdrs = (Dictionary<string, string>)spec.Headers;
+                    List<string> hkeys = hdrs.Keys;
+                    for (int i = 0; i < hkeys.Count; i = i + 1) {
+                        string hk = hkeys[i];
+                        string hv = "";
+                        if (hdrs.TryGetValue(hk, out hv) && hv != null && hv.Length > 0) {
+                            AlimamaTransport.ValidateHeaderValue(hk);
+                            AlimamaTransport.ValidateHeaderValue(hv);
+                            http.SetHeader(hk, hv);
+                        }
+                    }
+                }
+
+                HttpResponse received;
+                if (binaryBody != null) {
+                    byte[] rawBytes = (byte[])binaryBody;
+                    received = await http.SendBytesAsync(spec.Method, target, rawBytes, rawBytes.Length);
+                } else {
+                    received = await http.SendAsync(spec.Method, target, bodyText);
+                }
+
+                using (HttpResponse response = received) {
+                    status = response.statusCode;
+                    responseBody = response.body;
+                    if (response.headers != null) {
+                        for (int hi = 0; hi < response.headers.Count; hi = hi + 1) {
+                            string line = response.headers[hi];
+                            int colon = line.IndexOf(":");
+                            if (colon <= 0) { continue; }
+                            string hn = line.Substring(0, colon).Trim().ToLower();
+                            if (hn == "set-cookie") {
+                                string hv = line.Substring(colon + 1).Trim();
+                                setCookies.Add(hv);
+                                if (spec.CookieScope != AlimamaCookieScope.None) {
+                                    string cookieDomain = logicalHost.Length > 0 ? logicalHost : host;
+                                    this.session.JarFor(spec.CookieScope).IngestSetCookie(hv, cookieDomain);
+                                }
+                            }
+                        }
+                    }
+                }
+                lease.MarkHealthy();
+            }
+        } catch (ArgumentException e) {
+            throw e;
+        } catch (AlimamaException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new AlimamaException("client.networkError", "请求未能完成: " + e.Message, 0, "", "", "");
+        }
+
+        return AlimamaResponse.Parse(status, responseBody, setCookies, spec.EnvelopeMode);
+    }
+}

@@ -10,8 +10,8 @@
 
 ```zan
 using System;
-using Sdk.Jd;
-using Sdk.Jd.Api.Ware;
+using Zan.Sdk.Jd;
+using Zan.Sdk.Jd.Api.Ware;
 
 class Program {
     static async void Main() {
@@ -32,4 +32,4 @@ class Program {
 }
 ```
 
-更多 API 与模块细节请查阅：[`src/Sdk/Jd/README.md`](src/Sdk/Jd/README.md)。
+更多 API 与模块细节请查阅：[`src/Zan/Sdk/Jd/README.md`](src/Zan/Sdk/Jd/README.md)。

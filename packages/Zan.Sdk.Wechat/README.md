@@ -18,7 +18,7 @@
 
 ## 分层目录架构
 
-源码按职责拆分在 `src/Sdk/Wechat/` 下（对外仍保持 `Sdk.Wechat.Models.<Product>` 等原命名空间兼容）：
+源码按职责拆分在 `src/Zan/Sdk/Wechat/` 下（对外仍保持 `Zan.Sdk.Wechat.Models.<Product>` 等原命名空间兼容）：
 - `Models/<Product>/`：按业务域拆分的纯 DTO 实体与枚举（零 Request/Response 契约）
 - `Requests/<Product>/`：强类型 `*Request` 传输契约（按业务域与子域拆分）
 - `Responses/<Product>/`：强类型 `*Response` 响应契约（按业务域拆分）
@@ -30,9 +30,9 @@
 
 ```zan
 using System;
-using Sdk.Wechat;
-using Sdk.Wechat.Mp;
-using Sdk.Wechat.Models.Mp;
+using Zan.Sdk.Wechat;
+using Zan.Sdk.Wechat.Mp;
+using Zan.Sdk.Wechat.Models.Mp;
 
 class Program {
     static async void Main() {
@@ -55,6 +55,6 @@ class Program {
 ```
 
 各产品线全量接口清单与架构细则请查阅：
-- 📘 详细开发手册：[`src/Sdk/Wechat/README.md`](src/Sdk/Wechat/README.md)
-- 📊 全产品线覆盖表：[`src/Sdk/Wechat/PRODUCT_COVERAGE.md`](src/Sdk/Wechat/PRODUCT_COVERAGE.md)
-- 📗 公众号高级接口清单：[`src/Sdk/Wechat/Mp/COVERAGE.md`](src/Sdk/Wechat/Mp/COVERAGE.md)
+- 📘 详细开发手册：[`src/Zan/Sdk/Wechat/README.md`](src/Zan/Sdk/Wechat/README.md)
+- 📊 全产品线覆盖表：[`src/Zan/Sdk/Wechat/PRODUCT_COVERAGE.md`](src/Zan/Sdk/Wechat/PRODUCT_COVERAGE.md)
+- 📗 公众号高级接口清单：[`src/Zan/Sdk/Wechat/Mp/COVERAGE.md`](src/Zan/Sdk/Wechat/Mp/COVERAGE.md)

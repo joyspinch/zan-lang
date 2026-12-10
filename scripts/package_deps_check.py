@@ -12,7 +12,7 @@ Zan.Json 这类环能长期潜伏（2026-11 修于 848fa8d9f）。本门禁从�
 
 依赖解析口径（避免共享命名空间造成假边）：
   - 命名空间的"拥有者"= 声明它的包；目录路径派生的命名空间同样计入（包索引
-    按目录派生命名空间找源文件，`using Sdk.Wechat.Models.TenPay` 即属此类）；
+    按目录派生命名空间找源文件，`using Zan.Sdk.Wechat.Models.TenPay` 即属此类）；
     stdlib 也算一个拥有者。
   - `using N` 只有一个拥有者且是别的包时，直接成边；
   - N 有多个拥有者（如 Gui.Component 跨 6 个包、System.Text 同时在 stdlib 与

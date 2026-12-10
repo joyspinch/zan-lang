@@ -4,9 +4,9 @@
 Reads stdlib/Sdk/jos-net-open-api-sdk-2.0/{Domain,Request,Response}/*.cs and
 emits Zan classes under stdlib/Sdk/Jd/:
 
-  Domain/           212 shared business models (Sdk.Jd.Domain)
+  Domain/           212 shared business models (Zan.Sdk.Jd.Domain)
   Api/<module>/     211 request + response contracts plus 44 module API clients,
-                    split by API module so that `using Sdk.Jd.Api.Ware;` does
+                    split by API module so that `using Zan.Sdk.Jd.Api.Ware;` does
                     not drag in all 211 interfaces (auto-stdlib globs a
                     namespace directory whole).
 
@@ -26,7 +26,7 @@ from collections import defaultdict
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 SRC = os.environ.get("JD_SDK_SRC", os.path.join(ROOT, "stdlib", "Sdk", "jos-net-open-api-sdk-2.0"))
-OUT = os.path.join(ROOT, "packages", "Zan.Sdk.Jd", "src", "Sdk", "Jd")
+OUT = os.path.join(ROOT, "packages", "Zan.Sdk.Jd", "src", "Zan", "Sdk", "Jd")
 
 # C# type -> Zan type. DateTime is not bindable by Json.Deserialize and the
 # gateway sends dates as strings anyway; Dictionary/object become JsonValue so
@@ -214,7 +214,7 @@ def main():
             body = ["    // (no bindable fields in the source class)"]
         text = (doc_header("Domain/" + origin)
                 + "using System;\nusing System.Json;\n\n"
-                + "namespace Sdk.Jd.Models;\n\n"
+                + "namespace Zan.Sdk.Jd.Models;\n\n"
                 + "public class %s {\n" % cls
                 + "\n".join(body) + "\n}\n")
         with open(os.path.join(dom_dir, cls + ".zan"), "w",
@@ -270,10 +270,10 @@ def main():
             resp_lines = [doc_header("Response/" + resp[0] if resp else "Request/" + origin),
                           "using System;",
                           "using System.Json;",
-                          "using Sdk.Jd;",
-                          "using Sdk.Jd.Models;",
+                          "using Zan.Sdk.Jd;",
+                          "using Zan.Sdk.Jd.Models;",
                           "",
-                          "namespace Sdk.Jd.Api.%s;" % ns,
+                          "namespace Zan.Sdk.Jd.Api.%s;" % ns,
                           "",
                           "/// <summary>Response of <c>%s</c>.</summary>" % api,
                           "public class %s {" % resp_cls]
@@ -288,10 +288,10 @@ def main():
             req_lines = [doc_header("Request/" + origin),
                          "using System;",
                          "using System.Json;",
-                         "using Sdk.Jd;",
-                         "using Sdk.Jd.Models;",
+                         "using Zan.Sdk.Jd;",
+                         "using Zan.Sdk.Jd.Models;",
                          "",
-                         "namespace Sdk.Jd.Api.%s;" % ns,
+                         "namespace Zan.Sdk.Jd.Api.%s;" % ns,
                          "",
                          "/// <summary>Request for <c>%s</c>.</summary>" % api,
                          "public class %s {" % cls,
@@ -331,9 +331,9 @@ def main():
         api_lines = [doc_header("Request/%s module" % mod),
                      "using System;",
                      "using System.Json;",
-                     "using Sdk.Jd;",
+                     "using Zan.Sdk.Jd;",
                      "",
-                     "namespace Sdk.Jd.Api.%s;" % ns,
+                     "namespace Zan.Sdk.Jd.Api.%s;" % ns,
                      "",
                      "/// <summary>Strongly typed client for jingdong.%s.*.</summary>" % mod,
                      "public class %s {" % api_class,

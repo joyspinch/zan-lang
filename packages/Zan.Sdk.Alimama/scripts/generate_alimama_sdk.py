@@ -16,7 +16,7 @@ from collections import defaultdict
 
 BIZAN_API_ROOT = r"D:\群爆款\BizanSoft\BizanSoft\Api"
 SDK_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-SRC_ROOT = os.path.join(SDK_ROOT, "src", "Sdk", "Alimama")
+SRC_ROOT = os.path.join(SDK_ROOT, "src", "Zan", "Sdk", "Alimama")
 CATALOG_PATH = os.path.join(SDK_ROOT, "catalog", "endpoints.json")
 
 DOMAINS = ["One", "Dmp", "Shop", "Sycm", "Hemaos"]
@@ -1300,10 +1300,10 @@ def generate_request_class(ep: dict) -> str:
 def generate_api_module(dom: str, sub: str, eps: list[dict]) -> tuple[dict[str, str], str]:
     """Return ({'<ClassName>.zan': content, ...}, api_file_content) with 1 Request class per file."""
     if dom == "One":
-        ns = f"Sdk.Alimama.One.Api.{sub}"
+        ns = f"Zan.Sdk.Alimama.One.Api.{sub}"
         api_cls = f"One{sub}Api"
     else:
-        ns = f"Sdk.Alimama.{dom}.Api"
+        ns = f"Zan.Sdk.Alimama.{dom}.Api"
         api_cls = f"{dom}Api"
 
     # One file per Request class (matching Zan.Sdk.Taobao / Zan.Sdk.Jd / Zan.Sdk.OceanEngine convention)
@@ -1314,7 +1314,7 @@ def generate_api_module(dom: str, sub: str, eps: list[dict]) -> tuple[dict[str, 
             "",
             "using System;",
             "using System.Json;",
-            "using Sdk.Alimama;",
+            "using Zan.Sdk.Alimama;",
             "",
             f"namespace {ns};",
             "",
@@ -1328,8 +1328,8 @@ def generate_api_module(dom: str, sub: str, eps: list[dict]) -> tuple[dict[str, 
         "",
         "using System;",
         "using System.Json;",
-        "using Sdk.Alimama;",
-        "using Sdk.Alimama.Models;",
+        "using Zan.Sdk.Alimama;",
+        "using Zan.Sdk.Alimama.Models;",
         "",
         f"namespace {ns};",
         "",
@@ -1414,13 +1414,13 @@ def generate_domain_clients(by_mod: dict) -> dict[str, str]:
         "// 由 scripts/generate_alimama_sdk.py 自动生成 —— 请勿手工编辑。",
         "",
         "using System;",
-        "using Sdk.Alimama;",
+        "using Zan.Sdk.Alimama;",
     ]
     for sub in one_subs:
-        lines.append(f"using Sdk.Alimama.One.Api.{sub};")
+        lines.append(f"using Zan.Sdk.Alimama.One.Api.{sub};")
     lines.extend([
         "",
-        "namespace Sdk.Alimama.One;",
+        "namespace Zan.Sdk.Alimama.One;",
         "",
         "// 万相台无界（one.alimama.com）领域客户端，聚合全部 13 个业务模块（116 个接口）。",
         "public class OneClient {",
@@ -1445,10 +1445,10 @@ def generate_domain_clients(by_mod: dict) -> dict[str, str]:
             "// 由 scripts/generate_alimama_sdk.py 自动生成 —— 请勿手工编辑。",
             "",
             "using System;",
-            "using Sdk.Alimama;",
-            f"using Sdk.Alimama.{dom}.Api;",
+            "using Zan.Sdk.Alimama;",
+            f"using Zan.Sdk.Alimama.{dom}.Api;",
             "",
-            f"namespace Sdk.Alimama.{dom};",
+            f"namespace Zan.Sdk.Alimama.{dom};",
             "",
             f"// {dom} 领域客户端（对标 BizanSoft/Api/{dom}）。",
             f"public class {dom}Client {{",

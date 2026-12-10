@@ -21,7 +21,7 @@ CONTRACTS_ROOT = pathlib.Path(
 API_DOCS_ROOT = pathlib.Path(
     os.environ.get("OCEANENGINE_API_DOCS_ROOT", str(REPO_ROOT.parent / "saas/docs/oceanengine/api"))
 )
-SDK_ROOT = REPO_ROOT / "packages/Zan.Sdk.OceanEngine/src/Sdk/OceanEngine"
+SDK_ROOT = REPO_ROOT / "packages/Zan.Sdk.OceanEngine/src/Zan/Sdk/OceanEngine"
 
 PLATFORM_MAP = {
     "巨量营销": "Marketing",
@@ -567,7 +567,7 @@ def chunk_and_write_models(out_dir: pathlib.Path, ns: str, class_blocks: list[li
         if re.search(r"\b(JsonValue|Json|JsonProperty)\b", body_text):
             usings.append("using System.Json;")
         if re.search(r"\bOceanEngine[A-Za-z0-9_]*\b", body_text):
-            usings.append("using Sdk.OceanEngine;")
+            usings.append("using Zan.Sdk.OceanEngine;")
         lines: list[str] = [
             "// 由 scripts/generate_oceanengine_sdk.py 自动生成 —— 请勿手工编辑。",
             "",
@@ -665,7 +665,7 @@ def generate_spi(spi_contracts: list[tuple[dict, list[str]]]) -> list[pathlib.Pa
         "using System.Security.Cryptography;",
         "using System.Text;",
         "",
-        "namespace Sdk.OceanEngine.Spi;",
+        "namespace Zan.Sdk.OceanEngine.Spi;",
         "",
         "// 巨量引擎 SPI 消息回调验签与 Webhook Challenge 解析。",
         "public class OceanEngineSpi {",
@@ -728,7 +728,7 @@ def generate_spi(spi_contracts: list[tuple[dict, list[str]]]) -> list[pathlib.Pa
         comment = f"{contract['title']} ({'/'.join(plats)}, doc={doc_id}, service_label={service_label or 'unknown'})"
         collector.emit_model(cls_name, fields, is_response=False, comment=comment)
 
-    written.extend(chunk_and_write_models(spi_dir, "Sdk.OceanEngine.Spi", collector.classes))
+    written.extend(chunk_and_write_models(spi_dir, "Zan.Sdk.OceanEngine.Spi", collector.classes))
     return written
 
 
@@ -788,7 +788,7 @@ def main() -> None:
 
     for plat in PLATFORM_ORDER:
         client_cls = f"OceanEngine{plat}Client"
-        plat_ns = f"Sdk.OceanEngine.{plat}"
+        plat_ns = f"Zan.Sdk.OceanEngine.{plat}"
         mod_map = modules_by_platform[plat]
 
         for mod_raw, entries in sorted(mod_map.items()):
@@ -920,7 +920,7 @@ def main() -> None:
                 "",
                 "using System;",
                 "using System.Json;",
-                "using Sdk.OceanEngine;",
+                "using Zan.Sdk.OceanEngine;",
                 f"using {plat_ns};",
                 f"using {models_ns};",
                 "",

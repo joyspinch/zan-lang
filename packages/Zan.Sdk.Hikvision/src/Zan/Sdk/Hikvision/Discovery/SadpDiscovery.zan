@@ -1,0 +1,66 @@
+using System;
+using System.Net.Sockets;
+using Zan.Sdk.Hikvision;
+
+namespace Zan.Sdk.Hikvision.Discovery;
+
+// 纯 Zan 海康 SADP（Search Active Devices Protocol）局域网设备发现客户端（零原生 DLL 依赖）。
+// 通过 UDP 向 239.255.255.250:37020 发送标准 XML inquiry 探测包，聚合局域网内全部在线海康设备。
+public class SadpDiscovery {
+    public const string DefaultMulticastIp = "239.255.255.250";
+    public const int DefaultPort = 37020;
+
+    // 构造标准 SADP 探测 XML 报文。
+    public static string BuildProbeXml(string uuid) {
+        string id = (uuid != null && uuid.Length > 0) ? uuid : HikvisionUtil.NewUuid().ToUpper();
+        return "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            + "<Probe><Uuid>" + HikvisionUtil.EscapeXml(id) + "</Uuid><Types>inquiry</Types></Probe>";
+    }
+
+    // 向默认海康 SADP 组播地址（239.255.255.250:37020）扫描局域网设备。
+    public static async List<SadpDeviceInfo> DiscoverAsync(int timeoutMs) {
+        return await SadpDiscovery.DiscoverToAsync(SadpDiscovery.DefaultMulticastIp, SadpDiscovery.DefaultPort, timeoutMs);
+    }
+
+    // 向指定目标地址与端口发送 SADP 探测（便于指定网段广播或本地回环测试）。
+    public static async List<SadpDeviceInfo> DiscoverToAsync(string targetIp, int targetPort, int timeoutMs) {
+        string ip = (targetIp != null && targetIp.Length > 0) ? targetIp : SadpDiscovery.DefaultMulticastIp;
+        int port = targetPort > 0 ? targetPort : SadpDiscovery.DefaultPort;
+        int waitTotal = timeoutMs > 0 ? timeoutMs : 1500;
+        List<SadpDeviceInfo> devices = new List<SadpDeviceInfo>();
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+
+        Socket.Initialize();
+        UdpClient udp = UdpClient.Bind("0.0.0.0", 0);
+        if (udp == null) {
+            throw new HikvisionException("client.networkError", "无法绑定本地 SADP UDP 套接字", "");
+        }
+        try {
+            udp.EnableBroadcast();
+            string probe = SadpDiscovery.BuildProbeXml("");
+            await udp.SendToAsync(probe, ip, port);
+
+            long deadline = DateTime.GetCurrentUnixMilliseconds() + (long)waitTotal;
+            byte[] recvBuf = new byte[8192];
+            while (DateTime.GetCurrentUnixMilliseconds() < deadline) {
+                int got = udp.RecvBytesFrom(recvBuf, recvBuf.Length);
+                if (got <= 0) {
+                    await Task.Delay(5);
+                    continue;
+                }
+                string peer = UdpClient.PeerIp();
+                string xml = recvBuf.ToStr(0, got);
+                SadpDeviceInfo dev = SadpDeviceInfo.ParseProbeMatchXml(xml, peer);
+                if (dev == null) { continue; }
+                string key = dev.DeviceSn.Length > 0 ? dev.DeviceSn : (dev.Mac.Length > 0 ? dev.Mac : dev.Ipv4Address);
+                if (!seen.ContainsKey(key)) {
+                    seen.Add(key, true);
+                    devices.Add(dev);
+                }
+            }
+        } finally {
+            udp.Close();
+        }
+        return devices;
+    }
+}

@@ -22,7 +22,7 @@ from wechat_typed_codegen import (
 )
 
 ROOT = Path.cwd()
-PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Sdk/Wechat'
+PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Zan/Sdk/Wechat'
 WECHAT_SRC = Path(os.environ.get('WECHAT_SDK_SRC', str(ROOT / 'stdlib/Sdk/WeiXinMPSDK-master')))
 MARKER = 'Generated from Senparc WeChat product APIs'
 
@@ -30,21 +30,21 @@ PRODUCTS = {
     'Work': {
         'source': WECHAT_SRC / 'src/Senparc.Weixin.Work/Senparc.Weixin.Work/AdvancedAPIs',
         'output': PKG_WECHAT / 'Work',
-        'namespace': 'Sdk.Wechat.Work',
+        'namespace': 'Zan.Sdk.Wechat.Work',
         'prefix': 'WechatWork',
         'client': 'WechatWorkClient',
     },
     'WxOpen': {
         'source': WECHAT_SRC / 'src/Senparc.Weixin.WxOpen/src/Senparc.Weixin.WxOpen/Senparc.Weixin.WxOpen/AdvancedAPIs',
         'output': PKG_WECHAT / 'WxOpen',
-        'namespace': 'Sdk.Wechat.WxOpen',
+        'namespace': 'Zan.Sdk.Wechat.WxOpen',
         'prefix': 'WechatWxOpen',
         'client': 'WechatWxOpenClient',
     },
     'Open': {
         'source': WECHAT_SRC / 'src/Senparc.Weixin.Open/Senparc.Weixin.Open',
         'output': PKG_WECHAT / 'Open',
-        'namespace': 'Sdk.Wechat.Open',
+        'namespace': 'Zan.Sdk.Wechat.Open',
         'prefix': 'WechatOpen',
         'client': 'WechatOpenClient',
     },
@@ -371,19 +371,19 @@ def generate_product(product, config):
         if req_blocks:
             write_layered_contracts(
                 dom_dir, f'{dom}Requests.zan',
-                dom_ns, ['using Sdk.Wechat;', f'using Sdk.Wechat.Models.{product};'], MARKER,
+                dom_ns, ['using Zan.Sdk.Wechat;', f'using Zan.Sdk.Wechat.Models.{product};'], MARKER,
                 'scripts/generate_wechat_product_apis.py', req_blocks)
         if resp_blocks:
             write_layered_contracts(
                 dom_dir, f'{dom}Responses.zan',
-                dom_ns, ['using Sdk.Wechat;', f'using Sdk.Wechat.Models.{product};'], MARKER,
+                dom_ns, ['using Zan.Sdk.Wechat;', f'using Zan.Sdk.Wechat.Models.{product};'], MARKER,
                 'scripts/generate_wechat_product_apis.py', resp_blocks)
         lines = [
             'using System;',
             'using System.Json;',
-            'using Sdk.Wechat;',
+            'using Zan.Sdk.Wechat;',
             f'using {config["namespace"]};',
-            f'using Sdk.Wechat.Models.{product};',
+            f'using Zan.Sdk.Wechat.Models.{product};',
             '',
             f'namespace {dom_ns};',
             '',
@@ -446,7 +446,7 @@ def generate_product(product, config):
         total += len(emitted)
 
     models.render_domains(
-        PKG_WECHAT / 'Models' / product, 'Sdk.Wechat.Models.' + product, MARKER,
+        PKG_WECHAT / 'Models' / product, 'Zan.Sdk.Wechat.Models.' + product, MARKER,
         'scripts/generate_wechat_product_apis.py', lambda name: 'Common')
 
     return {'modules': manifest, 'skipped': skipped, 'method_count': total,

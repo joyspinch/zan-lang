@@ -1,4 +1,4 @@
-# Sdk.Taobao —— 淘宝开放平台 TOP 客户端
+# Zan.Sdk.Taobao —— 淘宝开放平台 TOP 客户端
 
 `Zan.Sdk.Taobao` 是淘宝开放平台（TOP）的 Zan 原生异步 SDK，合并去重官方 `Topsdk`（.NET 6）与 `taobao-sdk-net-auto`（.NET 2.0），覆盖 **18 个业务域模块、392 个 TOP API** 的强类型 Request Builder 与 Response 模型，支持多租户会话派生、自动限流退避重试、文件上传与 `/router/batch` 批量网关。
 
@@ -8,8 +8,8 @@
 
 ```zan
 using System;
-using Sdk.Taobao;
-using Sdk.Taobao.Api.Fuwu;
+using Zan.Sdk.Taobao;
+using Zan.Sdk.Taobao.Api.Fuwu;
 
 class Program {
     static async void Main() {
@@ -33,7 +33,7 @@ class Program {
 }
 ```
 
-仅 `using` 你实际使用的模块（如 `Sdk.Taobao.Api.Fuwu`），编译器不会把其余 17 个模块拉入编译闭包。
+仅 `using` 你实际使用的模块（如 `Zan.Sdk.Taobao.Api.Fuwu`），编译器不会把其余 17 个模块拉入编译闭包。
 
 ## 多租户、签名模式与逃生舱
 
@@ -84,10 +84,10 @@ TaobaoBatchResponse br = await baseClient.ExecuteBatchAsync(batch);
 由 `scripts/generate_catalog.py` 确定性生成（`python -I packages/Zan.Sdk.Taobao/scripts/generate_catalog.py --check`）：
 
 ```text
-src/Sdk/Taobao/                         核心客户端、签名、响应解包、异常处理、Multipart、Batch
-src/Sdk/Taobao/Api/<Module>/            18 个按需模块客户端（Sdk.Taobao.Api.<Module>）
-src/Sdk/Taobao/Api/<Module>/Requests/   链式 Request Builder 与请求嵌套参数（*Param）
-src/Sdk/Taobao/Api/<Module>/Models/     强类型 Response DTO 与嵌套实体
+src/Zan/Sdk/Taobao/                         核心客户端、签名、响应解包、异常处理、Multipart、Batch
+src/Zan/Sdk/Taobao/Api/<Module>/            18 个按需模块客户端（Zan.Sdk.Taobao.Api.<Module>）
+src/Zan/Sdk/Taobao/Api/<Module>/Requests/   链式 Request Builder 与请求嵌套参数（*Param）
+src/Zan/Sdk/Taobao/Api/<Module>/Models/     强类型 Response DTO 与嵌套实体
 ```
 
 18 个业务模块：`Channel`、`Fenxiao`、`FenxiaoDealer`、`Fuwu`、`Inventory`、`Item`、`Miniapp`、`Promotion`、`Refund`、`Shop`、`Subuser`、`Tmc`、`UniversalbpAccount`、`UniversalbpAdgroup`、`UniversalbpCampaign`、`UniversalbpCreative`、`UniversalbpKeyword`、`UniversalbpReport`。

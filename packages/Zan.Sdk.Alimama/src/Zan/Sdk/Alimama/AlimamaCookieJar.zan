@@ -1,0 +1,202 @@
+using System;
+using System.Text;
+
+namespace Zan.Sdk.Alimama;
+
+// 实例级多域 Cookie 罐：支持长域优先匹配 + .taobao.com 核心凭证兜底 + Set-Cookie 自动回写。
+public class AlimamaCookieJar {
+    private List<AlimamaCookie> items;
+
+    public AlimamaCookieJar() {
+        this.items = new List<AlimamaCookie>();
+    }
+
+    public int Count { get { return this.items.Count; } }
+
+    public static string NormalizeDomain(string? domain) {
+        if (domain == null) { return ""; }
+        string d = domain.Trim().ToLower();
+        while (d.StartsWith(".")) {
+            d = d.Substring(1);
+        }
+        return d;
+    }
+
+    public AlimamaCookieJar Clone() {
+        AlimamaCookieJar copy = new AlimamaCookieJar();
+        for (int i = 0; i < this.items.Count; i = i + 1) {
+            copy.items.Add(this.items[i].Clone());
+        }
+        return copy;
+    }
+
+    public void Clear() {
+        this.items.Clear();
+    }
+
+    public AlimamaCookieJar Set(string name, string value, string domain = ".taobao.com", string path = "/") {
+        string n = name == null ? "" : name.Trim();
+        if (n.Length == 0) { return this; }
+        string d = AlimamaCookieJar.NormalizeDomain(domain);
+        string p = (path == null || path.Length == 0) ? "/" : path;
+        string v = value == null ? "" : value.Trim();
+        for (int i = 0; i < this.items.Count; i = i + 1) {
+            AlimamaCookie c = this.items[i];
+            if (c.Name == n && c.Domain == d && c.Path == p) {
+                c.Value = v;
+                return this;
+            }
+        }
+        this.items.Add(new AlimamaCookie(n, v, d, p));
+        return this;
+    }
+
+    // 解析标准浏览器 Cookie 头（"a=1; b=2; ..."）写入指定域。
+    public AlimamaCookieJar LoadHeader(string cookieHeader, string domain = ".taobao.com") {
+        if (cookieHeader == null || cookieHeader.Length == 0) { return this; }
+        List<string> parts = cookieHeader.Split(";");
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string seg = parts[i].Trim();
+            if (seg.Length == 0) { continue; }
+            int eq = seg.IndexOf("=");
+            if (eq <= 0) { continue; }
+            string k = seg.Substring(0, eq).Trim();
+            string v = seg.Substring(eq + 1).Trim();
+            if (k.Length > 0) {
+                this.Set(k, v, domain, "/");
+            }
+        }
+        return this;
+    }
+
+    // 解析 HTTP 响应中的 Set-Cookie 行并回写进罐。
+    public void IngestSetCookie(string setCookieLine, string defaultDomain) {
+        if (setCookieLine == null || setCookieLine.Length == 0) { return; }
+        List<string> parts = setCookieLine.Split(";");
+        if (parts.Count == 0) { return; }
+        string first = parts[0].Trim();
+        int eq = first.IndexOf("=");
+        if (eq <= 0) { return; }
+        string name = first.Substring(0, eq).Trim();
+        string val = first.Substring(eq + 1).Trim();
+        string domain = AlimamaCookieJar.NormalizeDomain(defaultDomain);
+        string path = "/";
+        for (int i = 1; i < parts.Count; i = i + 1) {
+            string attr = parts[i].Trim();
+            int aeq = attr.IndexOf("=");
+            if (aeq <= 0) { continue; }
+            string ak = attr.Substring(0, aeq).Trim().ToLower();
+            string av = attr.Substring(aeq + 1).Trim();
+            if (ak == "domain" && av.Length > 0) {
+                domain = AlimamaCookieJar.NormalizeDomain(av);
+            } else if (ak == "path" && av.Length > 0) {
+                path = av;
+            }
+        }
+        if (name.Length > 0) {
+            this.Set(name, val, domain, path);
+        }
+    }
+
+    private static bool DomainMatches(string host, string cookieDomain) {
+        if (cookieDomain.Length == 0) { return true; }
+        if (host.Length == 0) { return true; }
+        if (host == cookieDomain) { return true; }
+        if (host.Length > cookieDomain.Length && host.EndsWith("." + cookieDomain)) { return true; }
+        return false;
+    }
+
+    // 两阶段域匹配生成 Cookie 头：
+    // 1) 优先匹配目标 host 本域与精确子域（长域优先，防止 .taobao.com 覆盖 .alimama.com 本域值）；
+    // 2) 目标 host 未命中时，使用 .taobao.com 公共鉴权 Cookie 跨域兜底。
+    public string BuildHeader(string targetHost) {
+        if (this.items.Count == 0) { return ""; }
+        string host = AlimamaCookieJar.NormalizeDomain(targetHost);
+        Dictionary<string, string> selected = new Dictionary<string, string>();
+        Dictionary<string, int> bestLen = new Dictionary<string, int>();
+        List<string> order = new List<string>();
+
+        // 阶段一：精确/后缀匹配
+        for (int i = 0; i < this.items.Count; i = i + 1) {
+            AlimamaCookie c = this.items[i];
+            if (!AlimamaCookieJar.DomainMatches(host, c.Domain)) { continue; }
+            int dlen = c.Domain.Length;
+            int prevLen = -1;
+            if (!bestLen.TryGetValue(c.Name, out prevLen)) {
+                order.Add(c.Name);
+                selected[c.Name] = c.Value;
+                bestLen[c.Name] = dlen;
+            } else if (dlen >= prevLen) {
+                selected[c.Name] = c.Value;
+                bestLen[c.Name] = dlen;
+            }
+        }
+
+        // 阶段二：.taobao.com 跨域漫游兜底（如 one.alimama.com 复用登录态）
+        if (host.Length > 0 && !AlimamaCookieJar.DomainMatches(host, "taobao.com")) {
+            for (int i = 0; i < this.items.Count; i = i + 1) {
+                AlimamaCookie c = this.items[i];
+                if (c.Domain != "taobao.com" && !c.Domain.EndsWith(".taobao.com")) { continue; }
+                int existing = -1;
+                if (!bestLen.TryGetValue(c.Name, out existing)) {
+                    order.Add(c.Name);
+                    selected[c.Name] = c.Value;
+                    bestLen[c.Name] = c.Domain.Length;
+                }
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < order.Count; i = i + 1) {
+            string k = order[i];
+            string v = "";
+            if (!selected.TryGetValue(k, out v)) { continue; }
+            if (sb.Length > 0) { sb.Append("; "); }
+            sb.Append(k);
+            sb.Append("=");
+            sb.Append(v);
+        }
+        return sb.ToString();
+    }
+
+    public string Get(string name, string targetHost = "") {
+        if (name == null || name.Length == 0) { return ""; }
+        string host = AlimamaCookieJar.NormalizeDomain(targetHost);
+        string found = "";
+        int bestLen = -1;
+        for (int i = 0; i < this.items.Count; i = i + 1) {
+            AlimamaCookie c = this.items[i];
+            if (c.Name != name) { continue; }
+            if (host.Length > 0 && !AlimamaCookieJar.DomainMatches(host, c.Domain)) { continue; }
+            if (c.Domain.Length >= bestLen) {
+                found = c.Value;
+                bestLen = c.Domain.Length;
+            }
+        }
+        if (found.Length > 0 || host.Length == 0) { return found; }
+        // 兜底任意域
+        for (int i = 0; i < this.items.Count; i = i + 1) {
+            if (this.items[i].Name == name) { return this.items[i].Value; }
+        }
+        return "";
+    }
+
+    public string ExtractTbToken(string targetHost = "") {
+        return this.Get("_tb_token_", targetHost);
+    }
+
+    // 提取 MTOP H5 签名 token（_m_h5_tk 按 '_' 切分的首段）。
+    public string ExtractMtopH5Token() {
+        string raw = this.Get("_m_h5_tk", "h5api.m.taobao.com");
+        if (raw.Length == 0) { raw = this.Get("_m_h5_tk", ""); }
+        if (raw.Length == 0) { return ""; }
+        int idx = raw.IndexOf("_");
+        return idx > 0 ? raw.Substring(0, idx) : raw;
+    }
+
+    public string ExtractXsrfToken(string targetHost = "dmp.taobao.com") {
+        string v = this.Get("XSRF-TOKEN", targetHost);
+        if (v.Length == 0) { v = this.Get("X-XSRF-TOKEN", targetHost); }
+        return v;
+    }
+}

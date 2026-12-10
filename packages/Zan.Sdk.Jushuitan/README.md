@@ -1,4 +1,4 @@
-# Sdk.Jushuitan —— 聚水潭开放平台客户端
+# Zan.Sdk.Jushuitan —— 聚水潭开放平台客户端
 
 `Zan.Sdk.Jushuitan` 是聚水潭开放平台（POP）的 Zan SDK，覆盖 20 个常规业务分类（177 个业务接口强类型 Request/Response 契约）、3 种授权令牌流程与新版消息推送回调验签及强类型载荷。
 
@@ -8,8 +8,8 @@
 
 ```zan
 using System;
-using Sdk.Jushuitan;
-using Sdk.Jushuitan.Api.Order;
+using Zan.Sdk.Jushuitan;
+using Zan.Sdk.Jushuitan.Api.Order;
 
 class Program {
     static async void Main() {
@@ -33,7 +33,7 @@ class Program {
 }
 ```
 
-仅 `using` 你实际使用的模块（如 `Sdk.Jushuitan.Api.Order`），编译器不会把其余 19 个模块拉入编译闭包。
+仅 `using` 你实际使用的模块（如 `Zan.Sdk.Jushuitan.Api.Order`），编译器不会把其余 19 个模块拉入编译闭包。
 
 ## 多租户与链式配置
 
@@ -66,11 +66,11 @@ QueryOrdersResponse resB = await sharedOrderApi.QueryOrdersAsync(tokenB, req);
 由 `scripts/generate_catalog.py` 从 `docs/jushuitan/api/` 确定性生成：
 
 ```text
-src/Sdk/Jushuitan/                         核心客户端、签名、响应解包、令牌与授权
-src/Sdk/Jushuitan/Messages/                新版消息回调验签与 4 种强类型消息载荷
-src/Sdk/Jushuitan/Api/<Module>/            20 个按需模块客户端（Sdk.Jushuitan.Api.<Module>）
-src/Sdk/Jushuitan/Api/<Module>/Requests/   链式 Request Builder（直接操作 JsonValue，无多余代理层）
-src/Sdk/Jushuitan/Api/<Module>/Models/     强类型 Response DTO 与嵌套实体
+src/Zan/Sdk/Jushuitan/                         核心客户端、签名、响应解包、令牌与授权
+src/Zan/Sdk/Jushuitan/Messages/                新版消息回调验签与 4 种强类型消息载荷
+src/Zan/Sdk/Jushuitan/Api/<Module>/            20 个按需模块客户端（Zan.Sdk.Jushuitan.Api.<Module>）
+src/Zan/Sdk/Jushuitan/Api/<Module>/Requests/   链式 Request Builder（直接操作 JsonValue，无多余代理层）
+src/Zan/Sdk/Jushuitan/Api/<Module>/Models/     强类型 Response DTO 与嵌套实体
 ```
 
 - **浅层直白调用链**：`OrderApi.QueryOrdersAsync` → `JushuitanClient.CallAsync` → `PostFormWithRetryAsync`（内置限流退避重算 `timestamp`/`sign` 与 `using` 资源释放）→ `JushuitanResponse.Parse`。
@@ -100,7 +100,7 @@ if (selfToken.IsExpiringSoon(86400)) {
 
 ## 消息推送接收（文档 28）
 
-`Sdk.Jushuitan.Messages.JushuitanMessageCallback` 支持在验签后直接绑定为 4 种官方强类型消息：
+`Zan.Sdk.Jushuitan.Messages.JushuitanMessageCallback` 支持在验签后直接绑定为 4 种官方强类型消息：
 
 - `sync_shipped` → `msg.AsShipment()`（`ShipmentPushMessage`）
 - `business_sku_syn` → `msg.AsInventory()`（`InventoryPushMessage`）
@@ -108,7 +108,7 @@ if (selfToken.IsExpiringSoon(86400)) {
 - `receipt_action` → `msg.AsReceipt()`（`ReceiptPushMessage`，兼顾蓝票与红票冲红字段）
 
 ```zan
-using Sdk.Jushuitan.Messages;
+using Zan.Sdk.Jushuitan.Messages;
 
 // 可传第 4 个参数 maxAgeSeconds（如 600）开启重放时间窗校验
 JushuitanMessage msg = JushuitanMessageCallback.Parse(httpRequest, appKey, appSecret, 600);

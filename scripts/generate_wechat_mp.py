@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate Sdk.Wechat.Mp JSON wrappers from the vendored Senparc C# SDK.
+"""Regenerate Zan.Sdk.Wechat.Mp JSON wrappers from the vendored Senparc C# SDK.
 
 Run from the repository root:
     python scripts/generate_wechat_mp.py
@@ -18,7 +18,7 @@ from wechat_typed_codegen import (
 )
 
 ROOT = Path.cwd()
-PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Sdk/Wechat'
+PKG_WECHAT = ROOT / 'packages/Zan.Sdk.Wechat/src/Zan/Sdk/Wechat'
 WECHAT_SRC = Path(os.environ.get('WECHAT_SDK_SRC', str(ROOT / 'stdlib/Sdk/WeiXinMPSDK-master')))
 src = (WECHAT_SRC / 'src/Senparc.Weixin.MP/Senparc.Weixin.MP/AdvancedAPIs').resolve()
 out = PKG_WECHAT / 'Mp'
@@ -248,22 +248,22 @@ for p in files:
     dom = domain_for_wechat_api('Mp', cls)
     dom_dir = out / dom
     dom_dir.mkdir(parents=True, exist_ok=True)
-    dom_ns = f'Sdk.Wechat.Mp.{dom}'
+    dom_ns = f'Zan.Sdk.Wechat.Mp.{dom}'
     if req_blocks:
         write_layered_contracts(
             dom_dir, f'{dom}Requests.zan',
-            dom_ns, ['using Sdk.Wechat;', 'using Sdk.Wechat.Models.Mp;'], MARKER,
+            dom_ns, ['using Zan.Sdk.Wechat;', 'using Zan.Sdk.Wechat.Models.Mp;'], MARKER,
             'scripts/generate_wechat_mp.py', req_blocks)
     if resp_blocks:
         write_layered_contracts(
             dom_dir, f'{dom}Responses.zan',
-            dom_ns, ['using Sdk.Wechat;', 'using Sdk.Wechat.Models.Mp;'], MARKER,
+            dom_ns, ['using Zan.Sdk.Wechat;', 'using Zan.Sdk.Wechat.Models.Mp;'], MARKER,
             'scripts/generate_wechat_mp.py', resp_blocks)
     lines = [
         'using System;',
         'using System.Json;',
-        'using Sdk.Wechat;',
-        'using Sdk.Wechat.Models.Mp;',
+        'using Zan.Sdk.Wechat;',
+        'using Zan.Sdk.Wechat.Models.Mp;',
         '',
         f'namespace {dom_ns};',
         '',
@@ -319,7 +319,7 @@ for p in files:
     total += len(emitted)
 
 models.render_domains(
-    PKG_WECHAT / 'Models/Mp', 'Sdk.Wechat.Models.Mp', MARKER,
+    PKG_WECHAT / 'Models/Mp', 'Zan.Sdk.Wechat.Models.Mp', MARKER,
     'scripts/generate_wechat_mp.py', lambda name: 'Common')
 
 (ROOT / '_scratch/wechat_mp_generated_manifest.json').write_text(

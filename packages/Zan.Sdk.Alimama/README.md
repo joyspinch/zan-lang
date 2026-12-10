@@ -27,7 +27,7 @@ Zan.Sdk.Alimama/
 ├── zan.pkg                          # 包清单（依赖 Zan.Json / Zan.Net / Zan.Security）
 ├── catalog/endpoints.json           # 185 接口确定性目录清单
 ├── scripts/generate_alimama_sdk.py  # 确定性代码生成与 --check 校验脚本
-├── src/Sdk/Alimama/                 # 共 249 个 .zan 文件（严格一文件一公开类型）
+├── src/Zan/Sdk/Alimama/                 # 共 249 个 .zan 文件（严格一文件一公开类型）
 │   ├── AlimamaClient.zan            # 顶层无头客户端 + BootstrapAsync + 逃生舱
 │   ├── AlimamaSdk.zan               # 全量 5 域一站式聚合入口
 │   ├── AlimamaTransport.zan         # 异步 HTTP/HTTPS 传输层与重试
@@ -56,10 +56,10 @@ Zan.Sdk.Alimama/
 
 ```zan
 using System;
-using Sdk.Alimama;
-using Sdk.Alimama.Models;
-using Sdk.Alimama.One.Api.Campaign;
-using Sdk.Alimama.Dmp.Api;
+using Zan.Sdk.Alimama;
+using Zan.Sdk.Alimama.Models;
+using Zan.Sdk.Alimama.One.Api.Campaign;
+using Zan.Sdk.Alimama.Dmp.Api;
 
 public class HeadlessDemo {
     public static async void Main() {
@@ -107,7 +107,7 @@ public class HeadlessDemo {
 # 1. 校验生成代码与目录清单一致
 python packages/Zan.Sdk.Alimama/scripts/generate_alimama_sdk.py --check
 
-# 2. 直接通过 --auto-stdlib 编译运行测试（自动按需发现 Sdk.Alimama 包）
+# 2. 直接通过 --auto-stdlib 编译运行测试（自动按需发现 Zan.Sdk.Alimama 包）
 zanc packages/Zan.Sdk.Alimama/tests/sdk_alimama_modules.zan --auto-stdlib --check-leaks -o /tmp/sdk_alimama_mod.exe && /tmp/sdk_alimama_mod.exe
 zanc packages/Zan.Sdk.Alimama/tests/sdk_alimama_e2e.zan --auto-stdlib --check-leaks -o /tmp/sdk_alimama_e2e.exe && /tmp/sdk_alimama_e2e.exe
 ```

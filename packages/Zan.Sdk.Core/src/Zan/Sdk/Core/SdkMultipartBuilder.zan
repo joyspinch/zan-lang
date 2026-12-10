@@ -1,0 +1,186 @@
+using System;
+using System.Security.Cryptography;
+
+namespace Zan.Sdk.Core;
+
+// 真正二进制安全的 multipart/form-data 请求体构建器（基于 byte[] 缓冲 + NativeMemory.Copy，
+// 避免经 StringBuilder 破坏含 NUL 或任意二进制字节的文件负载，同时阻断头字段 CR/LF/引号注入）。
+public class SdkMultipartBuilder {
+    private string boundary;
+    private byte[] buf;
+    private int len;
+    private bool closed;
+
+    public SdkMultipartBuilder(string boundaryPrefix = "----ZanSdk") {
+        byte[] random = RandomNumberGenerator.GetBytes(16);
+        if (random == null || random.Length < 16) {
+            throw new InvalidOperationException("SdkMultipartBuilder: failed to generate random boundary");
+        }
+        string prefix = (boundaryPrefix != null && boundaryPrefix.Length > 0) ? boundaryPrefix : "----ZanSdk";
+        this.boundary = prefix + Hex.Encode(random, 16);
+        this.buf = new byte[1024];
+        this.len = 0;
+        this.closed = false;
+    }
+
+    public string Boundary() { return this.boundary; }
+    public string ContentType() { return "multipart/form-data; boundary=" + this.boundary; }
+
+    public SdkMultipartBuilder AddField(string name, string value) {
+        return this.AddFieldWithContentType(name, value, "");
+    }
+
+    public SdkMultipartBuilder AddFieldWithContentType(string name, string value, string contentType) {
+        this.EnsureOpen();
+        SdkMultipartBuilder.ValidateHeaderToken(name, true, "field name");
+        this.AppendStr("--");
+        this.AppendStr(this.boundary);
+        this.AppendStr("\r\nContent-Disposition: form-data; name=\"");
+        this.AppendStr(name);
+        if (contentType != null && contentType.Length > 0) {
+            SdkMultipartBuilder.ValidateHeaderToken(contentType, false, "content type");
+            this.AppendStr("\"\r\nContent-Type: ");
+            this.AppendStr(contentType);
+            this.AppendStr("\r\n\r\n");
+        } else {
+            this.AppendStr("\"\r\n\r\n");
+        }
+        if (value != null && value.Length > 0) {
+            this.AppendStr(value);
+        }
+        this.AppendStr("\r\n");
+        return this;
+    }
+
+    public SdkMultipartBuilder AddFile(string name, string fileName, string mediaType, byte[] data) {
+        int dataLen = data != null ? data.Length : 0;
+        return this.AddFile(name, fileName, mediaType, data, 0, dataLen);
+    }
+
+    public SdkMultipartBuilder AddFile(string name, string fileName, string mediaType, byte[] data, int offset, int count) {
+        this.EnsureOpen();
+        SdkMultipartBuilder.ValidateHeaderToken(name, true, "field name");
+        SdkMultipartBuilder.ValidateHeaderToken(fileName, true, "file name");
+        string ct = (mediaType != null && mediaType.Length > 0) ? mediaType : "application/octet-stream";
+        SdkMultipartBuilder.ValidateHeaderToken(ct, false, "media type");
+        this.AppendStr("--");
+        this.AppendStr(this.boundary);
+        this.AppendStr("\r\nContent-Disposition: form-data; name=\"");
+        this.AppendStr(name);
+        this.AppendStr("\"; filename=\"");
+        this.AppendStr(fileName);
+        this.AppendStr("\"\r\nContent-Type: ");
+        this.AppendStr(ct);
+        this.AppendStr("\r\n\r\n");
+        if (data != null && count > 0 && offset >= 0 && offset + count <= data.Length) {
+            this.AppendBytes(data, offset, count);
+        }
+        this.AppendStr("\r\n");
+        return this;
+    }
+
+    public SdkMultipartBuilder AddFileString(string name, string fileName, string mediaType, string data) {
+        this.EnsureOpen();
+        SdkMultipartBuilder.ValidateHeaderToken(name, true, "field name");
+        SdkMultipartBuilder.ValidateHeaderToken(fileName, true, "file name");
+        string ct = (mediaType != null && mediaType.Length > 0) ? mediaType : "application/octet-stream";
+        SdkMultipartBuilder.ValidateHeaderToken(ct, false, "media type");
+        this.AppendStr("--");
+        this.AppendStr(this.boundary);
+        this.AppendStr("\r\nContent-Disposition: form-data; name=\"");
+        this.AppendStr(name);
+        this.AppendStr("\"; filename=\"");
+        this.AppendStr(fileName);
+        this.AppendStr("\"\r\nContent-Type: ");
+        this.AppendStr(ct);
+        this.AppendStr("\r\n\r\n");
+        if (data != null && data.Length > 0) {
+            this.AppendStr(data);
+        }
+        this.AppendStr("\r\n");
+        return this;
+    }
+
+    public byte[] ToBytes() {
+        this.CloseIfNeeded();
+        byte[] outp = new byte[this.len];
+        if (this.len > 0) {
+            NativeMemory.Copy((nint)outp, (nint)this.buf, this.len);
+        }
+        return outp;
+    }
+
+    public byte[] ToBytesBounded(int maxBytes) {
+        this.CloseIfNeeded();
+        if (maxBytes >= 0 && this.len > maxBytes) {
+            throw new ArgumentException("multipart 正文超过请求字节预算");
+        }
+        byte[] outp = new byte[this.len];
+        if (this.len > 0) {
+            NativeMemory.Copy((nint)outp, (nint)this.buf, this.len);
+        }
+        return outp;
+    }
+
+    public string Body() {
+        this.CloseIfNeeded();
+        return this.len > 0 ? this.buf.ToStr(0, this.len) : "";
+    }
+
+    private void CloseIfNeeded() {
+        if (!this.closed) {
+            this.AppendStr("--");
+            this.AppendStr(this.boundary);
+            this.AppendStr("--\r\n");
+            this.closed = true;
+        }
+    }
+
+    private void EnsureOpen() {
+        if (this.closed) {
+            throw new InvalidOperationException("SdkMultipartBuilder: body already finalized");
+        }
+    }
+
+    private void Reserve(int extra) {
+        long need = (long)this.len + (long)extra;
+        if (need <= (long)this.buf.Length) { return; }
+        long cap = (long)this.buf.Length;
+        while (cap < need) { cap = cap * 2L; }
+        if (cap > 2147483591L) {
+            throw new InvalidOperationException("SdkMultipartBuilder: payload exceeds buffer limit");
+        }
+        byte[] next = new byte[(int)cap];
+        if (this.len > 0) {
+            NativeMemory.Copy((nint)next, (nint)this.buf, this.len);
+        }
+        this.buf = next;
+    }
+
+    private void AppendStr(string s) {
+        if (s == null || s.Length == 0) { return; }
+        int n = s.Length;
+        this.Reserve(n);
+        NativeMemory.Copy((nint)this.buf + (nint)this.len, (nint)s, n);
+        this.len = this.len + n;
+    }
+
+    private void AppendBytes(byte[] data, int offset, int count) {
+        if (data == null || count <= 0) { return; }
+        this.Reserve(count);
+        NativeMemory.Copy((nint)this.buf + (nint)this.len, (nint)data + (nint)offset, count);
+        this.len = this.len + count;
+    }
+
+    public static void ValidateHeaderToken(string val, bool forbidQuote, string label) {
+        if (val == null || val.Length == 0) {
+            throw new ArgumentException("multipart " + label + " is empty");
+        }
+        for (int i = 0; i < val.Length; i = i + 1) {
+            int c = val[i] & 255;
+            if (c < 32 || c == 127 || (forbidQuote && (c == 34 || c == 92))) {
+                throw new ArgumentException("invalid character in multipart " + label);
+            }
+        }
+    }
+}

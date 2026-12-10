@@ -2,24 +2,24 @@
 
 巨量引擎中国商业开放平台全量强类型 SDK，按业务平台拆分独立命名空间与客户端，避免跨平台同路径契约冲突。
 
-- **巨量营销 (`Sdk.OceanEngine.Marketing`)**：`OceanEngineMarketingClient` + 166 个强类型业务模块（564 个接口）
-- **巨量千川 (`Sdk.OceanEngine.Qianchuan`)**：`OceanEngineQianchuanClient` + 63 个强类型业务模块（181 个接口）
-- **巨量本地推 (`Sdk.OceanEngine.LocalPush`)**：`OceanEngineLocalPushClient` + 41 个强类型业务模块（123 个接口）
-- **巨量星图 (`Sdk.OceanEngine.StarMap`)**：`OceanEngineStarMapClient` + 12 个强类型业务模块（24 个接口）
-- **群峰服务市场 (`Sdk.OceanEngine.ServeMarket`)**：`OceanEngineServeMarketClient` + 3 个强类型业务模块（3 个接口）
-- **SPI 消息回调 (`Sdk.OceanEngine.Spi`)**：`OceanEngineSpi` 验签/Challenge 工具 + 25 个强类型事件模型
+- **巨量营销 (`Zan.Sdk.OceanEngine.Marketing`)**：`OceanEngineMarketingClient` + 166 个强类型业务模块（564 个接口）
+- **巨量千川 (`Zan.Sdk.OceanEngine.Qianchuan`)**：`OceanEngineQianchuanClient` + 63 个强类型业务模块（181 个接口）
+- **巨量本地推 (`Zan.Sdk.OceanEngine.LocalPush`)**：`OceanEngineLocalPushClient` + 41 个强类型业务模块（123 个接口）
+- **巨量星图 (`Zan.Sdk.OceanEngine.StarMap`)**：`OceanEngineStarMapClient` + 12 个强类型业务模块（24 个接口）
+- **群峰服务市场 (`Zan.Sdk.OceanEngine.ServeMarket`)**：`OceanEngineServeMarketClient` + 3 个强类型业务模块（3 个接口）
+- **SPI 消息回调 (`Zan.Sdk.OceanEngine.Spi`)**：`OceanEngineSpi` 验签/Challenge 工具 + 25 个强类型事件模型
 
-底层共享 `Sdk.OceanEngine` 传输层（`OceanEngineTransport`、`OceanEngineResponse`、`OceanEngineException`、`OceanEngineMultipart`、`OceanEngineJson`），依赖 `Zan.Net`、`Zan.Json` 与 `Zan.Security`。每次调用通过客户端派生（`WithAccessToken` / `WithAppAccessToken`）或单次调用传入对应令牌，令牌存储与刷新调度由接入方负责。
+底层共享 `Zan.Sdk.OceanEngine` 传输层（`OceanEngineTransport`、`OceanEngineResponse`、`OceanEngineException`、`OceanEngineMultipart`、`OceanEngineJson`），依赖 `Zan.Net`、`Zan.Json` 与 `Zan.Security`。每次调用通过客户端派生（`WithAccessToken` / `WithAppAccessToken`）或单次调用传入对应令牌，令牌存储与刷新调度由接入方负责。
 
 ## 接入示例
 
 ```csharp
 using System;
 using System.Json;
-using Sdk.OceanEngine;
-using Sdk.OceanEngine.Marketing;
-using Sdk.OceanEngine.Marketing.Api.Project;
-using Sdk.OceanEngine.Marketing.Models.Project;
+using Zan.Sdk.OceanEngine;
+using Zan.Sdk.OceanEngine.Marketing;
+using Zan.Sdk.OceanEngine.Marketing.Api.Project;
+using Zan.Sdk.OceanEngine.Marketing.Models.Project;
 
 class Example {
     public static async MarketingProjectListResponse LoadProjectsAsync(string accessToken, long advertiserId) {

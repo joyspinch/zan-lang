@@ -1,0 +1,331 @@
+using System;
+using System.Text;
+using System.Json;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Client;
+using System.Net.External;
+using Zan.Sdk.Core.Http;
+
+namespace Zan.Sdk.Steam;
+
+// Steamworks Web API（api.steampowered.com）客户端（内置连接池复用）。
+// 失败一律抛 SteamException；AuthenticateUserTicketAsync 须使用发行商 Web API key。
+public class SteamClient : IDisposable {
+    static string DEFAULT_HOST = "api.steampowered.com";
+    static int DEFAULT_PORT = 443;
+
+    string key;
+    int appId;
+    string host;
+    int port;
+    int timeoutMs;
+    bool plainHttp;
+    ExternalCallPolicy callPolicy;
+    SdkHttpPool httpPool;
+
+    public SteamClient(string key, int appId) {
+        this.key = key != null ? key : "";
+        this.appId = appId;
+        this.host = SteamClient.DEFAULT_HOST;
+        this.port = SteamClient.DEFAULT_PORT;
+        this.timeoutMs = 30000;
+        this.plainHttp = false;
+        this.callPolicy = ExternalCallPolicy.Default();
+        this.httpPool = new SdkHttpPool();
+    }
+
+    public void Dispose() {
+        this.httpPool.Dispose();
+    }
+
+    // 仅关闭 TLS，目标仍受 ExternalCallPolicy 约束（本地回环须配 AllowLocalHttp）。
+    public SteamClient PlainHttpMode() {
+        this.plainHttp = true;
+        this.httpPool.Invalidate();
+        return this;
+    }
+
+    public SteamClient Server(string host, int port) {
+        if (host == null || host.Length == 0) {
+            throw new SteamException("client.paramError", "host 不能为空", "");
+        }
+        if (port <= 0 || port > 65535) {
+            throw new SteamException("client.paramError", "port 必须在 1..65535 之间", "");
+        }
+        this.host = host;
+        this.port = port;
+        this.httpPool.Invalidate();
+        return this;
+    }
+
+    public SteamClient Timeout(int ms) {
+        if (ms <= 0) {
+            throw new SteamException("client.paramError", "timeoutMs 必须 > 0", "");
+        }
+        this.timeoutMs = ms;
+        this.httpPool.Invalidate();
+        return this;
+    }
+
+    private void RequireKey() {
+        if (this.key == null || this.key.Length == 0) {
+            throw new SteamException("client.paramError", "Steam Web API key 不能为空", "");
+        }
+    }
+
+    private static bool IsValidSteamIdToken(string id) {
+        if (id == null || id.Length == 0) { return false; }
+        for (int i = 0; i < id.Length; i = i + 1) {
+            int c = id[i] & 255;
+            if (c == 44 || c <= 32 || c == 127) { return false; }
+        }
+        return true;
+    }
+
+    public SteamClient WithCallPolicy(ExternalCallPolicy policy) {
+        this.callPolicy = policy == null ? ExternalCallPolicy.Default() : policy;
+        this.httpPool.Invalidate();
+        return this;
+    }
+
+    public ExternalCallPolicy CallPolicy() {
+        return this.callPolicy;
+    }
+
+    // ---- ISteamUserStats ------------------------------------------------------
+
+    // 查询当前在线人数（ISteamUserStats/GetNumberOfCurrentPlayers/v1，无需 key）。
+    public async SteamResponse GetNumberOfCurrentPlayersAsync() {
+        string path = "/ISteamUserStats/GetNumberOfCurrentPlayers/v1"
+            + "?appid=" + Convert.ToString(this.appId);
+        return await this.SendAsync("GET", path, "", "");
+    }
+
+    // 查询游戏成就与统计 Schema（ISteamUserStats/GetSchemaForGame/v2）。
+    public async SteamResponse GetSchemaForGameAsync(string language) {
+        this.RequireKey();
+        string path = "/ISteamUserStats/GetSchemaForGame/v2"
+            + "?key=" + Encoding.UrlEncode(this.key)
+            + "&appid=" + Convert.ToString(this.appId);
+        if (language != null && language.Length > 0) {
+            path = path + "&l=" + Encoding.UrlEncode(language);
+        }
+        return await this.SendAsync("GET", path, "", "");
+    }
+
+    // 上报成就与统计（ISteamUserStats/SetUserStatsForGame/v1，按官方文档携带 steamid / count / name[i] / value[i]）。
+    public async SteamResponse SetUserStatsForGameAsync(string steamId, JsonValue stats, int count) {
+        this.RequireKey();
+        if (steamId == null || steamId.Length == 0) {
+            throw new SteamException("client.paramError", "steamId 不能为空", "");
+        }
+        if (stats == null || !stats.IsObject()) {
+            throw new SteamException("client.paramError",
+                "stats 必须是 JSON 对象，如 {\"achieved\":1}", "");
+        }
+        if (count <= 0) {
+            throw new SteamException("client.paramError", "count 必须 > 0", "");
+        }
+        List<string> names = new List<string>();
+        List<int> values = new List<int>();
+        for (int i = 0; i < stats.Count() && names.Count < count; i = i + 1) {
+            string name = stats.KeyAt(i);
+            if (name == null || name.Length == 0) { continue; }
+            int value = stats.ValAt(i) != null ? stats.ValAt(i).AsInt(0) : 0;
+            names.Add(name);
+            values.Add(value);
+        }
+        if (names.Count == 0) {
+            throw new SteamException("client.paramError", "stats 至少包含一项有效字段", "");
+        }
+        StringBuilder body = new StringBuilder();
+        body.Append("key="); body.Append(Encoding.UrlEncode(this.key));
+        body.Append("&steamid="); body.Append(Encoding.UrlEncode(steamId));
+        body.Append("&appid="); body.Append(Convert.ToString(this.appId));
+        body.Append("&count="); body.Append(Convert.ToString(names.Count));
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string idx = Convert.ToString(i);
+            body.Append("&name["); body.Append(idx); body.Append("]=");
+            body.Append(Encoding.UrlEncode(names[i]));
+            body.Append("&value["); body.Append(idx); body.Append("]=");
+            body.Append(Convert.ToString(values[i]));
+        }
+        return await this.SendAsync("POST", "/ISteamUserStats/SetUserStatsForGame/v1",
+            body.ToString(), "application/x-www-form-urlencoded");
+    }
+
+    // 兼容旧两参签名：上报成就与统计（建议使用带 steamId 的三参重载）。
+    public async SteamResponse SetUserStatsForGameAsync(JsonValue stats, int count) {
+        this.RequireKey();
+        if (stats == null || !stats.IsObject()) {
+            throw new SteamException("client.paramError",
+                "stats 必须是 JSON 对象，如 {\"achieved\":1}", "");
+        }
+        if (count <= 0) {
+            throw new SteamException("client.paramError", "count 必须 > 0", "");
+        }
+        StringBuilder body = new StringBuilder();
+        body.Append("key="); body.Append(Encoding.UrlEncode(this.key));
+        body.Append("&appid="); body.Append(Convert.ToString(this.appId));
+        int added = 0;
+        for (int i = 0; i < stats.Count() && added < count; i = i + 1) {
+            string name = stats.KeyAt(i);
+            if (name == null || name.Length == 0) { continue; }
+            int value = stats.ValAt(i) != null ? stats.ValAt(i).AsInt(0) : 0;
+            body.Append("&stats["); body.Append(Encoding.UrlEncode(name));
+            body.Append("]="); body.Append(Convert.ToString(value));
+            added = added + 1;
+        }
+        if (added == 0) {
+            throw new SteamException("client.paramError", "stats 至少包含一项有效字段", "");
+        }
+        return await this.SendAsync("POST", "/ISteamUserStats/SetUserStatsForGame/v1",
+            body.ToString(), "application/x-www-form-urlencoded");
+    }
+
+    // ---- ISteamUser -----------------------------------------------------------
+
+    // 批量查询玩家资料（ISteamUser/GetPlayerSummaries/v0002，单次上限 100）。
+    public async SteamResponse GetPlayerSummariesAsync(List<string> steamIds) {
+        this.RequireKey();
+        if (steamIds == null || steamIds.Count == 0) {
+            throw new SteamException("client.paramError", "steamIds 不能为空", "");
+        }
+        if (steamIds.Count > 100) {
+            throw new SteamException("client.paramError",
+                "steamIds 一次最多 100 个（Steam 限制）", "");
+        }
+        StringBuilder ids = new StringBuilder();
+        for (int i = 0; i < steamIds.Count; i = i + 1) {
+            string sid = steamIds[i];
+            if (!SteamClient.IsValidSteamIdToken(sid)) {
+                throw new SteamException("client.paramError",
+                    "steamIds 包含空值或非法字符（禁止逗号与控制字符）", "");
+            }
+            if (i > 0) { ids.Append(","); }
+            ids.Append(sid);
+        }
+        string path = "/ISteamUser/GetPlayerSummaries/v0002"
+            + "?key=" + Encoding.UrlEncode(this.key)
+            + "&steamids=" + Encoding.UrlEncode(ids.ToString());
+        return await this.SendAsync("GET", path, "", "");
+    }
+
+    // ---- ISteamUserAuth -------------------------------------------------------
+
+    // 服务端校验客户端票据（ISteamUserAuth/AuthenticateUserTicket/v1，须发行商 key）。
+    public async SteamTicketResult AuthenticateUserTicketAsync(string ticket,
+                                                        string identity) {
+        this.RequireKey();
+        if (ticket == null || ticket.Length == 0) {
+            throw new SteamException("client.paramError", "ticket 不能为空", "");
+        }
+        string body = "key=" + Encoding.UrlEncode(this.key)
+            + "&appid=" + Convert.ToString(this.appId)
+            + "&ticket=" + Encoding.UrlEncode(ticket);
+        if (identity != null && identity.Length > 0) {
+            body = body + "&identity=" + Encoding.UrlEncode(identity);
+        }
+        SteamResponse resp = await this.SendAsync("POST",
+            "/ISteamUserAuth/AuthenticateUserTicket/v1", body,
+            "application/x-www-form-urlencoded");
+        return SteamTicketResult.Parse(resp.Value);
+    }
+
+    // ---- IPlayerService -------------------------------------------------------
+
+    // 查询玩家拥有的游戏（IPlayerService/GetOwnedGames/v0001）。
+    public async SteamResponse GetOwnedGamesAsync(string steamId, bool includeAppInfo,
+                                           bool includeFreeGames,
+                                           List<int> appIds) {
+        this.RequireKey();
+        if (steamId == null || steamId.Length == 0) {
+            throw new SteamException("client.paramError", "steamId 不能为空", "");
+        }
+        StringBuilder path = new StringBuilder();
+        path.Append("/IPlayerService/GetOwnedGames/v0001?key=");
+        path.Append(Encoding.UrlEncode(this.key));
+        path.Append("&steamid="); path.Append(Encoding.UrlEncode(steamId));
+        path.Append("&include_appinfo="); path.Append(includeAppInfo ? "1" : "0");
+        path.Append("&include_played_free_games="); path.Append(includeFreeGames ? "1" : "0");
+        if (appIds != null) {
+            for (int i = 0; i < appIds.Count; i = i + 1) {
+                path.Append("&appids_filter["); path.Append(Convert.ToString(i));
+                path.Append("]="); path.Append(Convert.ToString(appIds[i]));
+            }
+        }
+        return await this.SendAsync("GET", path.ToString(), "", "");
+    }
+
+    // ---- 便捷列表解析 ---------------------------------------------------------
+
+    public async List<SteamPlayerSummary> GetPlayersAsync(List<string> steamIds) {
+        SteamResponse resp = await this.GetPlayerSummariesAsync(steamIds);
+        List<SteamPlayerSummary> players = new List<SteamPlayerSummary>();
+        JsonValue arr = resp.Value.PathGet("response.players");
+        if (arr == null || !arr.IsArray()) { return players; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject()) { continue; }
+            players.Add(SteamPlayerSummary.From(item));
+        }
+        return players;
+    }
+
+    public async List<SteamAchievement> GetAchievementsSchemaAsync(string language) {
+        SteamResponse resp = await this.GetSchemaForGameAsync(language);
+        List<SteamAchievement> items = new List<SteamAchievement>();
+        JsonValue arr = resp.Value.PathGet("game.availableGameStats.achievements");
+        if (arr == null || !arr.IsArray()) { return items; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject()) { continue; }
+            items.Add(SteamAchievement.From(item));
+        }
+        return items;
+    }
+
+    public async List<SteamOwnedGame> GetOwnedGameListAsync(string steamId,
+                                                     bool includeAppInfo,
+                                                     bool includeFreeGames) {
+        SteamResponse resp = await this.GetOwnedGamesAsync(steamId,
+            includeAppInfo, includeFreeGames, null);
+        List<SteamOwnedGame> games = new List<SteamOwnedGame>();
+        JsonValue arr = resp.Value.PathGet("response.games");
+        if (arr == null || !arr.IsArray()) { return games; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject()) { continue; }
+            games.Add(SteamOwnedGame.From(item));
+        }
+        return games;
+    }
+
+    // ---- 传输 ------------------------------------------------------------------
+
+    private async SteamResponse SendAsync(string method, string path,
+                                          string body, string contentType) {
+        try {
+            using (SdkHttpLease lease = this.httpPool.Acquire(this.host, this.port, !this.plainHttp,
+                this.timeoutMs, this.callPolicy)) {
+                HttpClient http = lease.Client;
+                if (contentType.Length > 0) {
+                    http.SetHeader("Content-Type", contentType);
+                }
+                int sc = 0;
+                string rb = "";
+                using (HttpResponse parsed = await http.SendAsync(method, path, body)) {
+                    sc = parsed.statusCode;
+                    rb = parsed.body;
+                }
+                lease.MarkHealthy();
+                return SteamResponse.Parse(sc, rb);
+            }
+        } catch (SteamException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new SteamException("client.networkError", e.Message, "");
+        }
+    }
+}

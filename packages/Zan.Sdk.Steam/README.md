@@ -25,7 +25,7 @@
 
 ```zan
 using System;
-using Sdk.Steam;
+using Zan.Sdk.Steam;
 
 class SteamServer {
     static async void Main() {
