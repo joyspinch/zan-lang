@@ -420,10 +420,14 @@ public class BoundsCheckOptPass {
         int[] copySrc = new int[nLocals];
         int[] plusStepBase = new int[nLocals];
         long[] plusStepConst = new long[nLocals];
+        int[] plusStepBlk = new int[nLocals];
+        int[] plusStepIdx = new int[nLocals];
         for (int l = 0; l < nLocals; l = l + 1) {
             copySrc[l] = -1;
             plusStepBase[l] = -1;
             plusStepConst[l] = 0L;
+            plusStepBlk[l] = -1;
+            plusStepIdx[l] = -1;
         }
 
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
@@ -453,10 +457,14 @@ public class BoundsCheckOptPass {
                         int baseL = copySrc[inst.SrcA] >= 0 ? copySrc[inst.SrcA] : inst.SrcA;
                         plusStepBase[inst.DstLocal] = baseL;
                         plusStepConst[inst.DstLocal] = constIntVal[inst.SrcB];
+                        plusStepBlk[inst.DstLocal] = b;
+                        plusStepIdx[inst.DstLocal] = i;
                     } else if (hasConstInt[inst.SrcA] && constIntVal[inst.SrcA] > 0L) {
                         int baseL = copySrc[inst.SrcB] >= 0 ? copySrc[inst.SrcB] : inst.SrcB;
                         plusStepBase[inst.DstLocal] = baseL;
                         plusStepConst[inst.DstLocal] = constIntVal[inst.SrcA];
+                        plusStepBlk[inst.DstLocal] = b;
+                        plusStepIdx[inst.DstLocal] = i;
                     }
                 }
             }
@@ -466,6 +474,10 @@ public class BoundsCheckOptPass {
         // disqualify if any def is not (const >= 0) or (overflow-safe monotonic step of self) or addr-taken.
         bool[] hasAnyDef = new bool[nLocals];
         bool[] ok = new bool[nLocals];
+        // `j = i + 1` style definitions from another local: (dst, temp holding base + c).
+        // They count once the base is proven non-negative and its guard rules out overflow.
+        List<int> derivedDst = new List<int>();
+        List<int> derivedTmp = new List<int>();
         int[] stepDefCount = new int[nLocals];
         int[] stepDefBlk = new int[nLocals];
         int[] stepDefIdx = new int[nLocals];
@@ -508,6 +520,11 @@ public class BoundsCheckOptPass {
                         stepDefVal[dst] = plusStepConst[inst.SrcA];
                         continue;
                     }
+                    if (plusStepBase[inst.SrcA] >= 0 && defs[inst.SrcA] == 1) {
+                        derivedDst.Add(dst);
+                        derivedTmp.Add(inst.SrcA);
+                        continue;
+                    }
                 }
                 if (inst.Op == MirOp.Binary && inst.TokenOp == TokenKind.Plus &&
                     inst.SrcA == dst && inst.SrcB >= 0 && inst.SrcB < nLocals &&
@@ -526,20 +543,69 @@ public class BoundsCheckOptPass {
             }
         }
 
-        for (int l = 0; l < nLocals; l = l + 1) {
-            if (nonNeg[l] || !hasAnyDef[l] || !ok[l]) { continue; }
-            if (stepDefCount[l] == 0) {
-                nonNeg[l] = true;
-            } else if (stepDefCount[l] == 1) {
-                TypeKind tk = MirCfgUtil.LocalTypeKind(mod, fn, l);
-                if (BoundsCheckOptPass.StepCannotOverflowSigned(
-                        mod, fn, preds, idom, defs, guards, l, tk,
-                        stepDefBlk[l], stepDefIdx[l], stepDefVal[l])) {
+        bool[] hasDerived = new bool[nLocals];
+        for (int k = 0; k < derivedDst.Count; k = k + 1) { hasDerived[derivedDst[k]] = true; }
+        // Derived definitions depend on their base's verdict, so iterate to a fixed point;
+        // each round only adds locals, so it ends within nLocals rounds.
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int l = 0; l < nLocals; l = l + 1) {
+                if (nonNeg[l] || !hasAnyDef[l] || !ok[l]) { continue; }
+                if (hasDerived[l] && !BoundsCheckOptPass.DerivedDefsNonNeg(
+                        mod, fn, preds, idom, defs, guards, nonNeg, derivedDst, derivedTmp,
+                        plusStepBase, plusStepConst, plusStepBlk, plusStepIdx, l)) {
+                    continue;
+                }
+                if (stepDefCount[l] == 0) {
                     nonNeg[l] = true;
+                    changed = true;
+                } else if (stepDefCount[l] == 1) {
+                    TypeKind tk = MirCfgUtil.LocalTypeKind(mod, fn, l);
+                    if (BoundsCheckOptPass.StepCannotOverflowSigned(
+                            mod, fn, preds, idom, defs, guards, l, tk,
+                            stepDefBlk[l], stepDefIdx[l], stepDefVal[l])) {
+                        nonNeg[l] = true;
+                        changed = true;
+                    }
                 }
             }
         }
         return nonNeg;
+    }
+
+    // Every `dst = base + c` definition of `local` stays >= 0: the base is already proven
+    // non-negative, and a guard on the base dominating the add bounds it so `+ c` cannot wrap.
+    private static bool DerivedDefsNonNeg(
+        MirModule mod,
+        MirFunc fn,
+        List<List<int>> preds,
+        int[] idom,
+        int[] defs,
+        List<BoundsGuardFact> guards,
+        bool[] nonNeg,
+        List<int> derivedDst,
+        List<int> derivedTmp,
+        int[] plusStepBase,
+        long[] plusStepConst,
+        int[] plusStepBlk,
+        int[] plusStepIdx,
+        int local
+    ) {
+        for (int k = 0; k < derivedDst.Count; k = k + 1) {
+            if (derivedDst[k] != local) { continue; }
+            int tmp = derivedTmp[k];
+            int baseL = plusStepBase[tmp];
+            if (baseL < 0 || baseL == local || !nonNeg[baseL] || plusStepBlk[tmp] < 0) { return false; }
+            TypeKind tk = MirCfgUtil.LocalTypeKind(mod, fn, baseL);
+            if (MirCfgUtil.LocalTypeKind(mod, fn, local) != tk) { return false; }
+            if (!BoundsCheckOptPass.StepCannotOverflowSigned(
+                    mod, fn, preds, idom, defs, guards, baseL, tk,
+                    plusStepBlk[tmp], plusStepIdx[tmp], plusStepConst[tmp])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static List<BoundsGuardFact> CollectBranchGuards(
