@@ -4091,6 +4091,17 @@ add_test(NAME compiler_switch_exhaustive
 set_tests_properties(compiler_switch_exhaustive PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# S25 [Deterministic] effect check (S0132) & pure-Zan DetMath contract.
+add_test(NAME compiler_deterministic
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2_stage2${_exe_ext}
+    -DERR_SRC=${CMAKE_SOURCE_DIR}/tests/diag/deterministic_err.zan
+    -DOK_SRC=${CMAKE_SOURCE_DIR}/tests/diag/deterministic_ok.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/cases
+    -P ${CMAKE_SOURCE_DIR}/tests/run_deterministic.cmake)
+set_tests_properties(compiler_deterministic PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # `*p` as a place in the pure-Zan compiler: `(*p).F = v` must write through
 # the pointer (it used to write a temporary copy).  Pointer syntax is not
 # parsed by Stage0, so this runs on zanc2 only and lives in tests/codegen/.

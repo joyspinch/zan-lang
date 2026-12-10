@@ -93,6 +93,7 @@ stdlib/
 │   ├── Convert.zan                  # 进制/Base64/Hex 等转换扩展（与编译器内建 Convert 互补）
 │   ├── DateTime.zan                 # Date and time
 │   ├── Decimal.zan                  # 高精度十进制数
+│   ├── DetMath.zan                  # S25 纯 Zan 确定性 IEEE-754 位级一致数学库（无平台 libm 调用）
 │   ├── Environment.zan              # 进程/环境变量/目录辅助（与编译器内建 Environment 互补）
 │   ├── GC.zan                       # Allocation tracking + memory metrics (A464)
 │   ├── Guid.zan                     # UUID generation
