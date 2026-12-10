@@ -1,0 +1,1111 @@
+using System;
+using Zan.Office.Core;
+
+namespace Zan.Xlsx.Formula;
+
+// 公式引擎：依赖图构建 + 惰性拉取求值 + 脏标记扩散重算 + 环检测。
+//
+// 选型备忘：
+//   1. 图 = 单元格节点 + 前驱/后继邻接表（区域前驱展开，按表已用上界截断；单区域
+//      展开超过 100k 格的记"常脏"全量重算，不进图）。键 = (sheetId,row,col) 打包 long。
+//   2. 求值 = 拉取式（DFS）：算某格先递归算它的前驱；模型单元格值即缓存——引擎把
+//      结果经 writer 钩子写回模型，重算只发生在脏集内。UI 层可注入 SetCellValueCommand
+//      写回钩子让重算进撤销域（Core 使用范式的落点）。
+//   3. 环检测 = DFS 三色标记（未访/进行中/完成）；进环的格全部置 #REF! + info 报告，
+//      引擎保留环路径文本（A1→B1→A1）供 UI 展示。
+//   4. 状态全部实例级（Workbook/引擎一一对应），无包级 static。
+public class FormulaEngine {
+    // 结果写回钩子（默认直写模型；UI 可换成命令层执行）。
+    public delegate void ValueWriter(int sheetId, int row, int col, CellValue v);
+
+    public ValueWriter writeValue;
+    public ValueWriter writeSpillChild;
+
+    // 解析失败/环报告（每次 Rebuild/RecalcAll 清空；UI 可展示）。
+    public List<string> warnings;
+    // 环路径报告（"Sheet1!A1 → Sheet1!B1 → Sheet1!A1"）。
+    public List<string> cycles;
+
+    private class FormulaRangeGroup {
+        public int sheetId;
+        public RangeRef range;
+        public List<long> formulaKeys;
+        public HashSet<long> keySet;
+        public FormulaRangeGroup(int sheetId, RangeRef range) {
+            this.sheetId = sheetId;
+            this.range = range;
+            this.formulaKeys = new List<long>();
+            this.keySet = new HashSet<long>();
+        }
+    }
+
+    private Workbook doc;
+    private FormulaFuncs funcs;
+    // 图：公式格 → AST / 单元格后继 / 区域后继（>256 格的大区域按矩形分组挂边，不逐格展开）。
+    private Dictionary<long, FNode> asts;
+    private Dictionary<long, List<long>> dependents;
+    private Dictionary<int, List<FormulaRangeGroup>> rangeDeps;
+    private Dictionary<string, FormulaRangeGroup> rangeGroupIndex;
+    // 常脏格（易失函数 TODAY/NOW/RAND/RANDBETWEEN/RANDARRAY/INDIRECT/OFFSET）。
+    private List<long> alwaysDirty;
+    // 脏集。
+    private HashSet<long> dirty;
+    // 建图时的工作表集合快照（新增工作表时重建图）。
+    private HashSet<int> knownSheets;
+    // 环检测状态。
+    private Dictionary<long, bool> inProgress;
+    private List<long> pathStack;
+    private Dictionary<long, bool> computedThisPass;
+    // 被阻挡的溢出源格（key → 期望溢出范围，供解除阻塞时自动唤醒重算）。
+    private Dictionary<long, RangeRef> blockedSpills;
+    // 单次重算遍的精确查找哈希索引（VLOOKUP/HLOOKUP/MATCH/XLOOKUP/XMATCH O(1) 加速）。
+    private Dictionary<string, Dictionary<string, int>> lookupCache;
+    // 单次重算遍的每表有序行键缓存（消除大区间聚合每次全表拷贝排序的 O(N^2 log N) 退化）。
+    private Dictionary<int, List<int>> sortedRowsCache;
+    // 共享 DefinedName AST 缓存（消除建图与全量/增量重算中对同一名称 O(F*N) 重复词法+语法解析）。
+    private Dictionary<string, FNode> nameAstCache;
+    // 增量更新反向边账本：公式格 key → 其直接前驱格与大区域分组列表（用于 O(1) 卸载/重连单格公式）。
+    private Dictionary<long, List<long>> cellPreds;
+    private Dictionary<long, List<FormulaRangeGroup>> cellRangeGroups;
+    // 当前增量重算批作用域（非空时 EngineReadCell 不递归重算非脏祖先，直接读模型缓存值）。
+    private HashSet<long> activeDirtyScope;
+
+    // 区域逐格展开上限（超过走 rangeDeps 矩形索引，不展开亿级空白单元格）。
+    private static long RangeExpandCap = 256;
+
+    public FormulaEngine(Workbook doc) {
+        this.doc = doc;
+        this.writeValue = null;
+        this.warnings = new List<string>();
+        this.cycles = new List<string>();
+        this.funcs = new FormulaFuncs();
+        this.asts = new Dictionary<long, FNode>();
+        this.dependents = new Dictionary<long, List<long>>();
+        this.rangeDeps = new Dictionary<int, List<FormulaRangeGroup>>();
+        this.rangeGroupIndex = new Dictionary<string, FormulaRangeGroup>();
+        this.alwaysDirty = new List<long>();
+        this.dirty = new HashSet<long>();
+        this.knownSheets = new HashSet<int>();
+        this.inProgress = new Dictionary<long, bool>();
+        this.pathStack = new List<long>();
+        this.computedThisPass = new Dictionary<long, bool>();
+        this.blockedSpills = new Dictionary<long, RangeRef>();
+        this.lookupCache = new Dictionary<string, Dictionary<string, int>>();
+        this.sortedRowsCache = new Dictionary<int, List<int>>();
+        this.nameAstCache = new Dictionary<string, FNode>();
+        this.cellPreds = new Dictionary<long, List<long>>();
+        this.cellRangeGroups = new Dictionary<long, List<FormulaRangeGroup>>();
+        this.activeDirtyScope = null;
+    }
+
+    // ---- 键打包 ----
+
+    // (sheetId,row,col) → long（sheetId < 2^20，row/col < 2^22）。
+    public static long PackKey(int sheetId, int row, int col) {
+        return ((long)sheetId << 44) | ((long)row << 22) | (long)col;
+    }
+
+    public static int UnpackSheet(long key) {
+        return (int)(key >> 44);
+    }
+
+    public static int UnpackRow(long key) {
+        return (int)((key >> 22) & 4194303);
+    }
+
+    public static int UnpackCol(long key) {
+        return (int)(key & 4194303);
+    }
+
+    // 已登记公式格数。
+    public int FormulaCount {
+        get { return this.asts.Count; }
+    }
+
+    // ---- 图构建 ----
+
+    // 扫全簿公式 → 解析 + 建图。解析失败的格记 warning 并置 #NAME? 缓存值。
+    public void RebuildGraph() {
+        this.asts.Clear();
+        this.dependents.Clear();
+        this.rangeDeps.Clear();
+        this.rangeGroupIndex.Clear();
+        this.alwaysDirty.Clear();
+        this.warnings.Clear();
+        this.cycles.Clear();
+        this.knownSheets.Clear();
+        this.blockedSpills.Clear();
+        this.cellPreds.Clear();
+        this.cellRangeGroups.Clear();
+        this.nameAstCache.Clear();
+        for (int i = 0; i < this.doc.SheetCount; i = i + 1) {
+            Sheet sheet = this.doc.SheetAt(i);
+            if (sheet == null) { continue; }
+            this.knownSheets.Add(sheet.id);
+            List<int> rowKeys = new List<int>();
+            List<int> rks = sheet.rows.Keys;
+            for (int r = 0; r < rks.Count; r = r + 1) { rowKeys.Add(rks[r]); }
+            for (int r = 0; r < rowKeys.Count; r = r + 1) {
+                Row row = null;
+                if (!sheet.rows.TryGetValue(rowKeys[r], out row)) { continue; }
+                List<int> colKeys = new List<int>();
+                List<int> cks = row.cells.Keys;
+                for (int c = 0; c < cks.Count; c = c + 1) { colKeys.Add(cks[c]); }
+                for (int c = 0; c < colKeys.Count; c = c + 1) {
+                    Cell cell = null;
+                    if (!row.cells.TryGetValue(colKeys[c], out cell)) { continue; }
+                    if (cell.formula == null) { continue; }
+                    long key = FormulaEngine.PackKey(sheet.id, row.index, colKeys[c]);
+                    this.RegisterFormula(key, sheet, cell.formula);
+                }
+            }
+        }
+        // 清理已失去公式的孤立溢出子格（避免清掉溢出主公式后子格残留）。
+        for (int i = 0; i < this.doc.SheetCount; i = i + 1) {
+            Sheet sheet = this.doc.SheetAt(i);
+            if (sheet == null || sheet.spillRanges == null || sheet.spillRanges.Count == 0) { continue; }
+            List<long> origins = new List<long>();
+            List<long> keys = sheet.spillRanges.Keys;
+            for (int oi = 0; oi < keys.Count; oi = oi + 1) { origins.Add(keys[oi]); }
+            for (int oi = 0; oi < origins.Count; oi = oi + 1) {
+                long rcKey = origins[oi];
+                int oRow = Sheet.UnpackCellRow(rcKey);
+                int oCol = Sheet.UnpackCellCol(rcKey);
+                long fullKey = FormulaEngine.PackKey(sheet.id, oRow, oCol);
+                if (!this.asts.ContainsKey(fullKey)) {
+                    this.ClearPreviousSpill(sheet, oRow, oCol);
+                }
+            }
+        }
+    }
+
+    // 增量更新单格公式依赖图（新增/修改/删除单格公式，O(单格依赖) 替代全簿 RebuildGraph）。
+    public void UpdateCellFormula(int sheetId, int row, int col) {
+        Sheet sheet = this.doc.GetSheet(sheetId);
+        if (sheet == null || !this.knownSheets.Contains(sheetId) || this.cycles.Count > 0) {
+            this.RebuildGraph();
+            return;
+        }
+        long key = FormulaEngine.PackKey(sheetId, row, col);
+        this.UnregisterFormula(key);
+        Cell cell = sheet.GetCell(row, col);
+        if (cell == null || cell.formula == null) {
+            this.ClearPreviousSpill(sheet, row, col);
+            this.MarkDirty(sheetId, row, col);
+            return;
+        }
+        this.RegisterFormula(key, sheet, cell.formula);
+        this.MarkDirty(sheetId, row, col);
+    }
+
+    // 从依赖图精准卸载单个公式格（不影响其它公式与跨格边）。
+    private void UnregisterFormula(long key) {
+        this.asts.Remove(key);
+        if (this.blockedSpills.ContainsKey(key)) {
+            this.blockedSpills.Remove(key);
+        }
+        for (int i = this.alwaysDirty.Count - 1; i >= 0; i = i - 1) {
+            if (this.alwaysDirty[i] == key) {
+                this.alwaysDirty.RemoveAt(i);
+            }
+        }
+        List<long> preds = null;
+        if (this.cellPreds.TryGetValue(key, out preds) && preds != null) {
+            for (int i = 0; i < preds.Count; i = i + 1) {
+                long p = preds[i];
+                List<long> dl = null;
+                if (this.dependents.TryGetValue(p, out dl) && dl != null) {
+                    for (int j = dl.Count - 1; j >= 0; j = j - 1) {
+                        if (dl[j] == key) { dl.RemoveAt(j); }
+                    }
+                    if (dl.Count == 0) { this.dependents.Remove(p); }
+                }
+            }
+            this.cellPreds.Remove(key);
+        }
+        List<FormulaRangeGroup> grps = null;
+        if (this.cellRangeGroups.TryGetValue(key, out grps) && grps != null) {
+            for (int i = 0; i < grps.Count; i = i + 1) {
+                FormulaRangeGroup grp = grps[i];
+                if (grp != null && grp.keySet.Contains(key)) {
+                    grp.keySet.Remove(key);
+                    for (int j = grp.formulaKeys.Count - 1; j >= 0; j = j - 1) {
+                        if (grp.formulaKeys[j] == key) { grp.formulaKeys.RemoveAt(j); }
+                    }
+                    if (grp.formulaKeys.Count == 0) {
+                        List<FormulaRangeGroup> slist = null;
+                        if (this.rangeDeps.TryGetValue(grp.sheetId, out slist) && slist != null) {
+                            for (int k = slist.Count - 1; k >= 0; k = k - 1) {
+                                if (slist[k] == grp) { slist.RemoveAt(k); }
+                            }
+                            if (slist.Count == 0) { this.rangeDeps.Remove(grp.sheetId); }
+                        }
+                        string gk = grp.sheetId.ToString() + ":" + grp.range.minRow.ToString() + "," + grp.range.minCol.ToString() + "," + grp.range.maxRow.ToString() + "," + grp.range.maxCol.ToString();
+                        this.rangeGroupIndex.Remove(gk);
+                    }
+                }
+            }
+            this.cellRangeGroups.Remove(key);
+        }
+    }
+
+    // 登记一个公式（解析 + 前驱提取 + 后继挂边）。
+    private void RegisterFormula(long key, Sheet sheet, string formulaText) {
+        FormulaParser parser = new FormulaParser();
+        FNode ast = parser.Parse(formulaText);
+        if (ast == null) {
+            this.warnings.Add(sheet.name + "!" + A1.CellName(FormulaEngine.UnpackRow(key), FormulaEngine.UnpackCol(key)) +
+                " 公式解析失败: " + parser.error);
+            this.WriteResult(key, FormulaValue.Er(CellError.Name, "公式解析失败: " + parser.error));
+            return;
+        }
+        this.asts.Add(key, ast);
+        List<long> preds = new List<long>();
+        List<RangeRef> bigRanges = new List<RangeRef>();
+        List<int> bigSheets = new List<int>();
+        List<string> nameStack = new List<string>();
+        int[] refBudget = new int[] { FormulaEngine.MaxNameExpansions };
+        this.CollectRefs(ast, sheet.id, FormulaEngine.UnpackRow(key), FormulaEngine.UnpackCol(key), preds, bigRanges, bigSheets, nameStack, 0, refBudget, this.nameAstCache);
+        // 易失函数（TODAY/NOW/RAND/RANDBETWEEN/RANDARRAY/INDIRECT/OFFSET）→ 该格记常脏。
+        List<string> volStack = new List<string>();
+        int[] volBudget = new int[] { FormulaEngine.MaxNameExpansions };
+        bool isAlwaysDirty = FormulaEngine.ContainsVolatile(this.doc, sheet.id, ast, volStack, 0, volBudget, this.nameAstCache);
+        if (isAlwaysDirty) {
+            this.alwaysDirty.Add(key);
+        }
+        if (bigRanges.Count > 0) {
+            List<FormulaRangeGroup> attached = new List<FormulaRangeGroup>();
+            for (int i = 0; i < bigRanges.Count; i = i + 1) {
+                FormulaRangeGroup grp = this.AttachRangeGroup(key, bigRanges[i], bigSheets[i]);
+                if (grp != null) { attached.Add(grp); }
+            }
+            if (attached.Count > 0) { this.cellRangeGroups[key] = attached; }
+        }
+        if (preds.Count > 0) {
+            HashSet<long> seenPred = new HashSet<long>();
+            List<long> uniqPreds = new List<long>();
+            for (int i = 0; i < preds.Count; i = i + 1) {
+                long p = preds[i];
+                if (seenPred.Contains(p)) { continue; }
+                seenPred.Add(p);
+                uniqPreds.Add(p);
+                if (!this.dependents.ContainsKey(p)) { this.dependents.Add(p, new List<long>()); }
+                List<long> dl = null;
+                if (this.dependents.TryGetValue(p, out dl)) { dl.Add(key); }
+            }
+            if (uniqPreds.Count > 0) { this.cellPreds[key] = uniqPreds; }
+        }
+    }
+
+    private const int MaxWalkDepth = 256;
+    private const int MaxNameExpansions = 1000;
+
+    // AST 引用收集：单格前驱直接展开；区域前驱按已用上界截断，超过上限只挂上界内
+    // 已有格的边（脏标记沿这些边走），同时记常脏。带深度与 DefinedName 展开预算护栏。
+    private void CollectRefs(FNode node, int curSheetId, int curRow, int curCol, List<long> preds, List<RangeRef> bigRanges, List<int> bigSheets, List<string> nameStack, int depth, int[] nameBudget, Dictionary<string, FNode> nameAstCache) {
+        if (node == null || depth >= FormulaEngine.MaxWalkDepth) { return; }
+        if (node.kind == FNodeKind.NameRef) {
+            if (nameBudget != null && nameBudget.Length > 0) {
+                if (nameBudget[0] <= 0) { return; }
+                nameBudget[0] = nameBudget[0] - 1;
+            }
+            int evalSid = curSheetId;
+            string pushKey = "";
+            FNode subAst = null;
+            FormulaValue nerr = FormulaEval.ResolveNameCached(this.doc, curSheetId, node, nameStack, nameAstCache, out evalSid, out pushKey, out subAst);
+            if (nerr == null && subAst != null) {
+                nameStack.Add(pushKey);
+                this.CollectRefs(subAst, evalSid, curRow, curCol, preds, bigRanges, bigSheets, nameStack, depth + 1, nameBudget, nameAstCache);
+                nameStack.RemoveAt(nameStack.Count - 1);
+            }
+            return;
+        }
+        if (node.kind == FNodeKind.StructRef) {
+            FormulaValue sv = FormulaEval.ResolveStructRef(this.doc, curSheetId, curRow, curCol, node);
+            if (sv != null && sv.kind == FValKind.Range) {
+                int sid = sv.rangeSheetId;
+                RangeRef sr = sv.range;
+                if (sr.Area() > FormulaEngine.RangeExpandCap) {
+                    bigRanges.Add(sr);
+                    bigSheets.Add(sid);
+                } else {
+                    for (int r = sr.minRow; r <= sr.maxRow; r = r + 1) {
+                        for (int c = sr.minCol; c <= sr.maxCol; c = c + 1) {
+                            preds.Add(FormulaEngine.PackKey(sid, r, c));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (node.kind == FNodeKind.CellRef) {
+            int sid = node.sheetName.Length == 0 ? curSheetId : FormulaEngine.SheetIdByName(this.doc, node.sheetName);
+            if (sid >= 0 && node.row >= 0 && node.row < Sheet.MaxRows && node.col >= 0 && node.col < Sheet.MaxCols) {
+                preds.Add(FormulaEngine.PackKey(sid, node.row, node.col));
+            }
+            return;
+        }
+        if (node.kind == FNodeKind.RangeRef) {
+            List<int> sids = new List<int>();
+            if (node.sheetEndName != null && node.sheetEndName.Length > 0) {
+                List<int> s3 = FormulaEval.Resolve3DSheetIds(this.doc, node.sheetName, node.sheetEndName);
+                if (s3 != null) {
+                    for (int si = 0; si < s3.Count; si = si + 1) { sids.Add(s3[si]); }
+                }
+            } else {
+                int sid = node.sheetName.Length == 0 ? curSheetId : FormulaEngine.SheetIdByName(this.doc, node.sheetName);
+                if (sid >= 0) { sids.Add(sid); }
+            }
+            if (sids.Count == 0) { return; }
+            RangeRef nr = node.range.Normalized();
+            long area = nr.Area();
+            if (area > FormulaEngine.RangeExpandCap) {
+                for (int si = 0; si < sids.Count; si = si + 1) {
+                    bigRanges.Add(nr);
+                    bigSheets.Add(sids[si]);
+                }
+                return;
+            }
+            int r0 = FormulaEngine.IntMax(0, nr.minRow);
+            int r1 = FormulaEngine.IntMin(Sheet.MaxRows - 1, nr.maxRow);
+            int c0 = FormulaEngine.IntMax(0, nr.minCol);
+            int c1 = FormulaEngine.IntMin(Sheet.MaxCols - 1, nr.maxCol);
+            for (int si = 0; si < sids.Count; si = si + 1) {
+                int sid = sids[si];
+                for (int r = r0; r <= r1; r = r + 1) {
+                    for (int c = c0; c <= c1; c = c + 1) {
+                        preds.Add(FormulaEngine.PackKey(sid, r, c));
+                    }
+                }
+            }
+            return;
+        }
+        this.CollectRefs(node.left, curSheetId, curRow, curCol, preds, bigRanges, bigSheets, nameStack, depth + 1, nameBudget, nameAstCache);
+        this.CollectRefs(node.right, curSheetId, curRow, curCol, preds, bigRanges, bigSheets, nameStack, depth + 1, nameBudget, nameAstCache);
+        this.CollectRefs(node.operand, curSheetId, curRow, curCol, preds, bigRanges, bigSheets, nameStack, depth + 1, nameBudget, nameAstCache);
+        if (node.args != null) {
+            for (int i = 0; i < node.args.Count; i = i + 1) {
+                this.CollectRefs(node.args[i], curSheetId, curRow, curCol, preds, bigRanges, bigSheets, nameStack, depth + 1, nameBudget, nameAstCache);
+            }
+        }
+    }
+
+    // 大区域挂矩形分组依赖（同 sheetId + 同区域共享一组 formulaKeys，避免百万次字典分配）。
+    private FormulaRangeGroup AttachRangeGroup(long key, RangeRef range, int sheetId) {
+        RangeRef nr = range.Normalized();
+        string gKey = sheetId.ToString() + ":" + nr.minRow.ToString() + "," + nr.minCol.ToString() + "," + nr.maxRow.ToString() + "," + nr.maxCol.ToString();
+        FormulaRangeGroup grp = null;
+        if (!this.rangeGroupIndex.TryGetValue(gKey, out grp) || grp == null) {
+            grp = new FormulaRangeGroup(sheetId, nr);
+            this.rangeGroupIndex.Add(gKey, grp);
+            List<FormulaRangeGroup> list = null;
+            if (!this.rangeDeps.TryGetValue(sheetId, out list) || list == null) {
+                list = new List<FormulaRangeGroup>();
+                this.rangeDeps.Add(sheetId, list);
+            }
+            list.Add(grp);
+        }
+        if (!grp.keySet.Contains(key)) {
+            grp.keySet.Add(key);
+            grp.formulaKeys.Add(key);
+            return grp;
+        }
+        return null;
+    }
+
+    private void EnqueueRangeDependents(int sheetId, int row, int col, List<long> queue, HashSet<long> visitedGroups, bool directToDirty, long excludeKey) {
+        if (this.rangeDeps.Count == 0) { return; }
+        List<FormulaRangeGroup> list = null;
+        if (!this.rangeDeps.TryGetValue(sheetId, out list) || list == null) { return; }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            FormulaRangeGroup grp = list[i];
+            if (!grp.range.Contains(row, col)) { continue; }
+            if (visitedGroups != null) {
+                long gid = ((long)sheetId << 24) | (long)i;
+                if (visitedGroups.Contains(gid)) { continue; }
+                visitedGroups.Add(gid);
+            }
+            for (int j = 0; j < grp.formulaKeys.Count; j = j + 1) {
+                long fk = grp.formulaKeys[j];
+                if (fk == excludeKey) { continue; }
+                if (directToDirty) {
+                    if (this.asts.ContainsKey(fk)) { this.dirty.Add(fk); }
+                } else {
+                    queue.Add(fk);
+                }
+            }
+        }
+    }
+
+    private static bool ContainsVolatile(Workbook doc, int curSheetId, FNode node, List<string> nameStack, int depth, int[] nameBudget, Dictionary<string, FNode> nameAstCache) {
+        if (node == null || depth >= FormulaEngine.MaxWalkDepth) { return false; }
+        if (node.kind == FNodeKind.NameRef) {
+            if (nameBudget != null && nameBudget.Length > 0) {
+                if (nameBudget[0] <= 0) { return false; }
+                nameBudget[0] = nameBudget[0] - 1;
+            }
+            int evalSid = curSheetId;
+            string pushKey = "";
+            FNode subAst = null;
+            FormulaValue nerr = FormulaEval.ResolveNameCached(doc, curSheetId, node, nameStack, nameAstCache, out evalSid, out pushKey, out subAst);
+            if (nerr != null || subAst == null) { return false; }
+            nameStack.Add(pushKey);
+            bool v = FormulaEngine.ContainsVolatile(doc, evalSid, subAst, nameStack, depth + 1, nameBudget, nameAstCache);
+            nameStack.RemoveAt(nameStack.Count - 1);
+            return v;
+        }
+        if (node.kind == FNodeKind.Call && node.funcName != null) {
+            string up = FormulaFuncs.NormalizeFuncName(node.funcName);
+            if (up == "TODAY" || up == "NOW" || up == "RAND" || up == "RANDBETWEEN" ||
+                up == "RANDARRAY" || up == "INDIRECT" || up == "OFFSET") {
+                return true;
+            }
+        }
+        if (FormulaEngine.ContainsVolatile(doc, curSheetId, node.left, nameStack, depth + 1, nameBudget, nameAstCache)) { return true; }
+        if (FormulaEngine.ContainsVolatile(doc, curSheetId, node.right, nameStack, depth + 1, nameBudget, nameAstCache)) { return true; }
+        if (FormulaEngine.ContainsVolatile(doc, curSheetId, node.operand, nameStack, depth + 1, nameBudget, nameAstCache)) { return true; }
+        if (node.args != null) {
+            for (int i = 0; i < node.args.Count; i = i + 1) {
+                if (FormulaEngine.ContainsVolatile(doc, curSheetId, node.args[i], nameStack, depth + 1, nameBudget, nameAstCache)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private static int SheetIdByName(Workbook doc, string name) {
+        Sheet s = doc.GetSheetByName(name);
+        if (s == null) { return 0 - 1; }
+        return s.id;
+    }
+
+    // int 版 min/max（Math.Min/Max 是 double 语义，混 int 要显式收敛）。
+    private static int IntMin(int a, int b) {
+        return a < b ? a : b;
+    }
+
+    private static int IntMax(int a, int b) {
+        return a > b ? a : b;
+    }
+
+    // ---- 全量重算 ----
+
+    // 全量重算（加载后/图重建后调）。返回是否有环（环细节在 cycles）。
+    public bool RecalculateAll() {
+        this.cycles.Clear();
+        this.dirty.Clear();
+        this.computedThisPass.Clear();
+        this.lookupCache.Clear();
+        this.sortedRowsCache.Clear();
+        this.nameAstCache.Clear();
+        List<long> all = new List<long>();
+        List<long> keys = this.asts.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) { all.Add(keys[i]); }
+        this.activeDirtyScope = null;
+        for (int i = 0; i < all.Count; i = i + 1) {
+            this.ComputeRoot(all[i], null);
+        }
+        // 若溢出扩展影响了先算的后继格，补充重算一轮。
+        int pass = 0;
+        while (this.dirty.Count() > 0 && pass < 8) {
+            pass = pass + 1;
+            this.lookupCache.Clear();
+            this.sortedRowsCache.Clear();
+            List<long> extra = this.dirty.Keys();
+            this.dirty.Clear();
+            HashSet<long> extraSet = new HashSet<long>();
+            for (int i = 0; i < extra.Count; i = i + 1) {
+                this.computedThisPass.Remove(extra[i]);
+                extraSet.Add(extra[i]);
+            }
+            this.activeDirtyScope = extraSet;
+            for (int i = 0; i < extra.Count; i = i + 1) {
+                this.ComputeRoot(extra[i], extraSet);
+            }
+            this.activeDirtyScope = null;
+        }
+        this.dirty.Clear();
+        this.lookupCache.Clear();
+        this.sortedRowsCache.Clear();
+        // 环经 ReportCycle 记账（拉取式求值吞掉逐格 bool）——以环报告为准。
+        return this.cycles.Count > 0;
+    }
+
+    // ---- 脏标记与增量重算 ----
+
+    // 值变更 → 该格（若带公式）与其后继闭包置脏；同时唤醒关联溢出源格与解除阻挡的源格。
+    public void MarkDirty(int sheetId, int row, int col) {
+        Sheet sheet = this.doc.GetSheet(sheetId);
+        if (sheet == null) { return; }
+        if (!this.knownSheets.Contains(sheetId)) {
+            this.RebuildGraph();
+        }
+        HashSet<long> visited = new HashSet<long>();
+        HashSet<long> visitedGroups = new HashSet<long>();
+        List<long> queue = new List<long>();
+        queue.Add(FormulaEngine.PackKey(sheetId, row, col));
+        int oRow = 0;
+        int oCol = 0;
+        if (sheet.TryGetSpillOrigin(row, col, out oRow, out oCol)) {
+            queue.Add(FormulaEngine.PackKey(sheetId, oRow, oCol));
+        }
+        if (sheet.spillRanges != null && sheet.spillRanges.Count > 0) {
+            List<long> sKeys = sheet.spillRanges.Keys;
+            for (int si = 0; si < sKeys.Count; si = si + 1) {
+                RangeRef sr = RangeRef.Cell(0, 0);
+                if (sheet.spillRanges.TryGetValue(sKeys[si], out sr)) {
+                    if (row >= sr.minRow && row <= sr.maxRow && col >= sr.minCol && col <= sr.maxCol) {
+                        int sRow = Sheet.UnpackCellRow(sKeys[si]);
+                        int sCol = Sheet.UnpackCellCol(sKeys[si]);
+                        queue.Add(FormulaEngine.PackKey(sheetId, sRow, sCol));
+                    }
+                }
+            }
+        }
+        if (this.blockedSpills != null && this.blockedSpills.Count > 0) {
+            List<long> bKeys = this.blockedSpills.Keys;
+            for (int bi = 0; bi < bKeys.Count; bi = bi + 1) {
+                long bk = bKeys[bi];
+                if (FormulaEngine.UnpackSheet(bk) != sheetId) { continue; }
+                RangeRef br;
+                if (this.blockedSpills.TryGetValue(bk, out br)) {
+                    if (row >= br.minRow && row <= br.maxRow && col >= br.minCol && col <= br.maxCol) {
+                        queue.Add(bk);
+                    }
+                }
+            }
+        }
+        while (queue.Count > 0) {
+            long k = queue[queue.Count - 1];
+            queue.RemoveAt(queue.Count - 1);
+            if (visited.Contains(k)) { continue; }
+            visited.Add(k);
+            if (this.asts.ContainsKey(k)) { this.dirty.Add(k); }
+            List<long> deps = null;
+            if (this.dependents.TryGetValue(k, out deps)) {
+                for (int i = 0; i < deps.Count; i = i + 1) { queue.Add(deps[i]); }
+            }
+            if (this.rangeDeps.Count > 0) {
+                this.EnqueueRangeDependents(FormulaEngine.UnpackSheet(k), FormulaEngine.UnpackRow(k), FormulaEngine.UnpackCol(k), queue, visitedGroups, false, -1L);
+            }
+        }
+    }
+
+    // 增量重算（脏集 + 常脏格及其后继闭包按依赖序重算）。返回本次是否有新环报告。
+    public bool RecalculateDirty() {
+        this.cycles.Clear();
+        this.computedThisPass.Clear();
+        this.lookupCache.Clear();
+        this.sortedRowsCache.Clear();
+        this.nameAstCache.Clear();
+        if (this.alwaysDirty.Count > 0) {
+            HashSet<long> visited = new HashSet<long>();
+            HashSet<long> visitedGroups = new HashSet<long>();
+            List<long> queue = new List<long>();
+            for (int i = 0; i < this.alwaysDirty.Count; i = i + 1) {
+                queue.Add(this.alwaysDirty[i]);
+            }
+            while (queue.Count > 0) {
+                long k = queue[queue.Count - 1];
+                queue.RemoveAt(queue.Count - 1);
+                if (visited.Contains(k)) { continue; }
+                visited.Add(k);
+                if (this.asts.ContainsKey(k)) { this.dirty.Add(k); }
+                List<long> deps = null;
+                if (this.dependents.TryGetValue(k, out deps)) {
+                    for (int j = 0; j < deps.Count; j = j + 1) { queue.Add(deps[j]); }
+                }
+                if (this.rangeDeps.Count > 0) {
+                    this.EnqueueRangeDependents(FormulaEngine.UnpackSheet(k), FormulaEngine.UnpackRow(k), FormulaEngine.UnpackCol(k), queue, visitedGroups, false, -1L);
+                }
+            }
+        }
+        int pass = 0;
+        while (this.dirty.Count() > 0 && pass < 8) {
+            pass = pass + 1;
+            this.lookupCache.Clear();
+            this.sortedRowsCache.Clear();
+            List<long> keys = this.dirty.Keys();
+            this.dirty.Clear();
+            HashSet<long> batchSet = new HashSet<long>();
+            for (int i = 0; i < keys.Count; i = i + 1) {
+                this.computedThisPass.Remove(keys[i]);
+                batchSet.Add(keys[i]);
+            }
+            this.activeDirtyScope = batchSet;
+            for (int i = 0; i < keys.Count; i = i + 1) {
+                this.ComputeRoot(keys[i], batchSet);
+            }
+            this.activeDirtyScope = null;
+        }
+        this.dirty.Clear();
+        this.lookupCache.Clear();
+        this.sortedRowsCache.Clear();
+        return this.cycles.Count > 0;
+    }
+
+    // ---- 求值核心（显式堆工作栈拓扑预计算 + 拉取式 DFS，万行长链零栈溢出） ----
+
+    private void ComputeRoot(long rootKey, HashSet<long> scope) {
+        if (this.computedThisPass.ContainsKey(rootKey)) { return; }
+        if (!this.asts.ContainsKey(rootKey)) { return; }
+        List<long> stackKeys = new List<long>();
+        List<int> stackIdx = new List<int>();
+        HashSet<long> onStack = new HashSet<long>();
+        stackKeys.Add(rootKey);
+        stackIdx.Add(0);
+        onStack.Add(rootKey);
+        while (stackKeys.Count > 0) {
+            int top = stackKeys.Count - 1;
+            long cur = stackKeys[top];
+            int idx = stackIdx[top];
+            if (this.computedThisPass.ContainsKey(cur)) {
+                stackKeys.RemoveAt(top);
+                stackIdx.RemoveAt(top);
+                onStack.Remove(cur);
+                continue;
+            }
+            List<long> preds = null;
+            bool pushed = false;
+            if (this.cellPreds.TryGetValue(cur, out preds) && preds != null) {
+                while (idx < preds.Count) {
+                    long p = preds[idx];
+                    idx = idx + 1;
+                    if (!this.asts.ContainsKey(p)) { continue; }
+                    if (this.computedThisPass.ContainsKey(p)) { continue; }
+                    if (scope != null && !scope.Contains(p)) { continue; }
+                    // 静态后向边（可能为真环或 IF 未选分支）：跳过预计算，交由 Compute 运行期短路与真环检测裁决。
+                    if (onStack.Contains(p)) { continue; }
+                    stackIdx[top] = idx;
+                    stackKeys.Add(p);
+                    stackIdx.Add(0);
+                    onStack.Add(p);
+                    pushed = true;
+                    break;
+                }
+            }
+            if (!pushed) {
+                stackKeys.RemoveAt(top);
+                stackIdx.RemoveAt(top);
+                onStack.Remove(cur);
+                if (!this.computedThisPass.ContainsKey(cur)) {
+                    this.Compute(cur);
+                }
+            }
+        }
+    }
+
+    private const int MaxComputeDepth = 512;
+
+    // 计算一格（含公式链）。返回 false = 检出环或递归超限（该格已置错）。
+    private bool Compute(long key) {
+        if (this.computedThisPass.ContainsKey(key)) { return true; }
+        if (this.inProgress.ContainsKey(key)) {
+            this.ReportCycle(key);
+            return false;
+        }
+        if (this.pathStack.Count >= FormulaEngine.MaxComputeDepth) {
+            this.WriteResult(key, FormulaValue.Er(CellError.Calc, "公式计算链路深度超限"));
+            this.computedThisPass[key] = true;
+            return false;
+        }
+        FNode ast = null;
+        if (!this.asts.TryGetValue(key, out ast)) {
+            // 非公式格：值在模型里（可能刚被置脏标记，无需算）。
+            return true;
+        }
+        this.inProgress[key] = true;
+        this.pathStack.Add(key);
+        bool ok = true;
+        FormulaEval.Ctx ctx = new FormulaEval.Ctx(this.doc, FormulaEngine.UnpackSheet(key), this.EngineReadCell, this.nameAstCache);
+        ctx.curRow = FormulaEngine.UnpackRow(key);
+        ctx.curCol = FormulaEngine.UnpackCol(key);
+        ctx.funcs = this.funcs;
+        ctx.lookupCache = this.lookupCache;
+        ctx.sortedRowsCache = this.sortedRowsCache;
+        FormulaValue v = FormulaEval.Eval(ast, ctx);
+        if (v == null) { v = FormulaValue.Er(CellError.Calc, "求值失败"); }
+        // 若求值期间触发循环引用，ReportCycle 已将该格置为 #REF! 并标为 computedThisPass，
+        // 不得被外层 IFERROR/ISERROR 的返回值覆写。
+        if (!this.computedThisPass.ContainsKey(key)) {
+            this.computedThisPass[key] = true;
+            this.WriteResultWithCtx(key, v, ctx);
+        } else {
+            ok = false;
+        }
+        this.pathStack.RemoveAt(this.pathStack.Count - 1);
+        this.inProgress.Remove(key);
+        return ok;
+    }
+
+    // 引擎读格（ctx.readCell 注入点）：公式格或溢出子格先拉取计算再读模型；否则直接读。
+    private FormulaValue EngineReadCell(int sheetId, int row, int col) {
+        long key = FormulaEngine.PackKey(sheetId, row, col);
+        Sheet sheet = this.doc.GetSheet(sheetId);
+        if (this.asts.ContainsKey(key)) {
+            if (this.activeDirtyScope == null || this.activeDirtyScope.Contains(key)) {
+                this.Compute(key);
+            }
+            // 环内格已在 Compute 置错值；增量重算时非脏祖先直接复用已有缓存值。
+        } else if (sheet != null) {
+            int oRow = 0;
+            int oCol = 0;
+            if (sheet.TryGetSpillOrigin(row, col, out oRow, out oCol)) {
+                long oKey = FormulaEngine.PackKey(sheetId, oRow, oCol);
+                if (this.asts.ContainsKey(oKey)) {
+                    if (this.activeDirtyScope == null || this.activeDirtyScope.Contains(oKey)) {
+                        this.Compute(oKey);
+                    }
+                }
+            }
+        }
+        if (sheet == null || row < 0 || row >= Sheet.MaxRows || col < 0 || col >= Sheet.MaxCols) {
+            return FormulaValue.Er(CellError.Ref, "引用越界");
+        }
+        CellValue v = sheet.GetCellValue(row, col);
+        return FormulaEngine.FromCellValue(v);
+    }
+
+    // CellValue → FormulaValue（Blank 保持 Blank 语义）。
+    public static FormulaValue FromCellValue(CellValue v) {
+        if (v == null || v.kind == CellValueKind.Blank) { return FormulaValue.Blank(); }
+        if (v.kind == CellValueKind.Number) { return FormulaValue.Num(v.number); }
+        if (v.kind == CellValueKind.Text) { return FormulaValue.Txt(v.text); }
+        if (v.kind == CellValueKind.Bool) { return FormulaValue.Bl(v.flag); }
+        return FormulaValue.Er(v.error, v.text);
+    }
+
+    private static CellValue ToCellValue(FormulaValue v) {
+        if (v == null || v.kind == FValKind.Blank || v.kind == FValKind.Omitted) { return CellValue.Number(0.0); }
+        if (v.kind == FValKind.Number) { return CellValue.Number(v.number); }
+        if (v.kind == FValKind.Text) { return CellValue.Text(v.text); }
+        if (v.kind == FValKind.Bool) { return CellValue.Bool(v.flag); }
+        if (v.kind == FValKind.Lambda) { return CellValue.Error(CellError.Calc, "未调用的 LAMBDA"); }
+        return CellValue.Error(v.err, v.text);
+    }
+
+    private void WriteSingleCell(int sheetId, int row, int col, CellValue outp) {
+        if (this.writeValue != null) {
+            this.writeValue(sheetId, row, col, outp);
+            return;
+        }
+        Sheet sheet = this.doc.GetSheet(sheetId);
+        if (sheet == null) { return; }
+        sheet.SetCellValue(row, col, outp);
+    }
+
+    private void EnqueueCellDependents(long key, int sheetId, int row, int col) {
+        long startKey = FormulaEngine.PackKey(sheetId, row, col);
+        HashSet<long> visited = new HashSet<long>();
+        HashSet<long> visitedGroups = new HashSet<long>();
+        List<long> queue = new List<long>();
+        queue.Add(startKey);
+        while (queue.Count > 0) {
+            long k = queue[queue.Count - 1];
+            queue.RemoveAt(queue.Count - 1);
+            if (visited.Contains(k)) { continue; }
+            visited.Add(k);
+            if (k != startKey && k != key && this.asts.ContainsKey(k)) {
+                this.dirty.Add(k);
+            }
+            List<long> deps = null;
+            if (this.dependents.TryGetValue(k, out deps)) {
+                for (int i = 0; i < deps.Count; i = i + 1) {
+                    long dk = deps[i];
+                    if (dk != key && !visited.Contains(dk)) {
+                        queue.Add(dk);
+                    }
+                }
+            }
+            if (this.rangeDeps.Count > 0) {
+                this.EnqueueRangeDependents(FormulaEngine.UnpackSheet(k), FormulaEngine.UnpackRow(k), FormulaEngine.UnpackCol(k), queue, visitedGroups, false, key);
+            }
+        }
+    }
+
+    // 唤醒目标溢出区覆盖 (sheetId, row, col) 的受阻动态数组公式（用于上游溢出收缩/清除时联动解阻）。
+    private void EnqueueBlockedSpillsAt(int sheetId, int row, int col, long excludeKey) {
+        if (this.blockedSpills == null || this.blockedSpills.Count == 0) { return; }
+        List<long> bKeys = this.blockedSpills.Keys;
+        for (int bi = 0; bi < bKeys.Count; bi = bi + 1) {
+            long bk = bKeys[bi];
+            if (bk == excludeKey || FormulaEngine.UnpackSheet(bk) != sheetId) { continue; }
+            RangeRef br = RangeRef.Cell(0, 0);
+            if (this.blockedSpills.TryGetValue(bk, out br)) {
+                if (row >= br.minRow && row <= br.maxRow && col >= br.minCol && col <= br.maxCol) {
+                    if (this.asts.ContainsKey(bk)) {
+                        this.dirty.Add(bk);
+                    }
+                }
+            }
+        }
+    }
+
+    private void WriteSpillChild(Sheet sheet, int row, int col, CellValue value) {
+        if (this.writeSpillChild != null) {
+            this.writeSpillChild(sheet.id, row, col, value);
+        } else {
+            sheet.SetSpillChildValue(row, col, value);
+        }
+    }
+
+    private void ClearPreviousSpill(Sheet sheet, int originRow, int originCol) {
+        if (sheet == null) { return; }
+        RangeRef oldRange = RangeRef.Cell(0, 0);
+        if (!sheet.TryGetSpillRange(originRow, originCol, out oldRange)) { return; }
+        if (oldRange.minRow != originRow || oldRange.minCol != originCol) { return; }
+        long originKey = FormulaEngine.PackKey(sheet.id, originRow, originCol);
+        for (int r = oldRange.minRow; r <= oldRange.maxRow; r = r + 1) {
+            for (int c = oldRange.minCol; c <= oldRange.maxCol; c = c + 1) {
+                if (r == originRow && c == originCol) { continue; }
+                int oRow = 0; int oCol = 0;
+                if (sheet.TryGetSpillOrigin(r, c, out oRow, out oCol) && oRow == originRow && oCol == originCol) {
+                    // 若用户刚在该溢出子格录入了新公式，保留新公式不被旧溢出清理误抹除。
+                    Cell existing = sheet.GetCell(r, c);
+                    if (existing == null || !existing.HasFormula) {
+                        this.WriteSpillChild(sheet, r, c, CellValue.Blank());
+                        this.sortedRowsCache.Remove(sheet.id);
+                        this.lookupCache.Clear();
+                    }
+                    this.EnqueueCellDependents(originKey, sheet.id, r, c);
+                    this.EnqueueBlockedSpillsAt(sheet.id, r, c, originKey);
+                }
+            }
+        }
+        sheet.ClearSpillMeta(originRow, originCol);
+    }
+
+    private void WriteResult(long key, FormulaValue v) {
+        this.WriteResultWithCtx(key, v, null);
+    }
+
+    // 结果写回（经钩子或直写；Blank 结果按 Excel 口径落 0；Array/Range 支持动态数组溢出与 #SPILL!）。
+    private void WriteResultWithCtx(long key, FormulaValue v, FormulaEval.Ctx ctx) {
+        int sheetId = FormulaEngine.UnpackSheet(key);
+        int row = FormulaEngine.UnpackRow(key);
+        int col = FormulaEngine.UnpackCol(key);
+        Sheet sheet = this.doc.GetSheet(sheetId);
+        if (v != null && v.kind == FValKind.Range && ctx != null) {
+            int mr = 0; int mc = 0; List<FormulaValue> items = null; FormulaValue merr = null;
+            if (!FormulaEval.ToMatrix(v, ctx, out mr, out mc, out items, out merr)) {
+                v = merr;
+            } else if (mr == 1 && mc == 1) {
+                v = items[0];
+            } else {
+                v = FormulaValue.Arr(mr, mc, items);
+            }
+        }
+        if (v != null && v.kind == FValKind.Array) {
+            if (v.arrRows <= 0 || v.arrCols <= 0) {
+                if (this.blockedSpills.ContainsKey(key)) { this.blockedSpills.Remove(key); }
+                this.ClearPreviousSpill(sheet, row, col);
+                this.WriteSingleCell(sheetId, row, col, CellValue.Error(CellError.Calc, "空数组"));
+                return;
+            }
+            if (v.arrRows == 1 && v.arrCols == 1) {
+                if (this.blockedSpills.ContainsKey(key)) { this.blockedSpills.Remove(key); }
+                this.ClearPreviousSpill(sheet, row, col);
+                this.WriteSingleCell(sheetId, row, col, FormulaEngine.ToCellValue(v.GetArrayCell(0, 0)));
+                return;
+            }
+            this.ApplySpillResult(key, sheet, sheetId, row, col, v);
+            return;
+        }
+        if (this.blockedSpills.ContainsKey(key)) { this.blockedSpills.Remove(key); }
+        this.ClearPreviousSpill(sheet, row, col);
+        this.WriteSingleCell(sheetId, row, col, FormulaEngine.ToCellValue(v));
+    }
+
+    private void ApplySpillResult(long key, Sheet sheet, int sheetId, int row, int col, FormulaValue arr) {
+        if (sheet == null) { return; }
+        int r1 = row + arr.arrRows - 1;
+        int c1 = col + arr.arrCols - 1;
+        long area = (long)arr.arrRows * (long)arr.arrCols;
+        if (r1 >= Sheet.MaxRows || c1 >= Sheet.MaxCols || area <= 0L || area > (long)Sheet.MaxSpillCells) {
+            if (this.blockedSpills.ContainsKey(key)) { this.blockedSpills.Remove(key); }
+            this.ClearPreviousSpill(sheet, row, col);
+            this.WriteSingleCell(sheetId, row, col, CellValue.Error(CellError.Spill, "溢出区域超出工作表或容量边界"));
+            this.EnqueueCellDependents(key, sheetId, row, col);
+            return;
+        }
+        RangeRef target = RangeRef.Rect(row, col, r1, c1);
+        bool blocked = false;
+        // 合并单元格阻挡溢出（除单格自身外）。
+        if (sheet.merges != null) {
+            for (int mi = 0; mi < sheet.merges.Count; mi = mi + 1) {
+                if (sheet.merges[mi].Intersects(target)) {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        // Excel 规范：结构化表格（ListObject）不支持动态数组溢出，表内或与表重叠均触发 #SPILL!。
+        if (!blocked && sheet.tables != null) {
+            for (int ti = 0; ti < sheet.tables.Count; ti = ti + 1) {
+                TableDef td = sheet.tables[ti];
+                if (td != null && td.range.Intersects(target)) {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if (!blocked) {
+            for (int r = row; r <= r1 && !blocked; r = r + 1) {
+                for (int c = col; c <= c1; c = c + 1) {
+                    if (r == row && c == col) { continue; }
+                    Cell existing = sheet.GetCell(r, c);
+                    if (existing == null) { continue; }
+                    if (existing.HasFormula) { blocked = true; break; }
+                    if (existing.kind != CellValueKind.Blank) {
+                        int oRow = 0; int oCol = 0;
+                        if (!(sheet.TryGetSpillOrigin(r, c, out oRow, out oCol) && oRow == row && oCol == col)) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (blocked) {
+            this.ClearPreviousSpill(sheet, row, col);
+            this.blockedSpills[key] = target;
+            this.WriteSingleCell(sheetId, row, col, CellValue.Error(CellError.Spill, "溢出区域包含非空单元格、合并区或表格"));
+            this.EnqueueCellDependents(key, sheetId, row, col);
+            return;
+        }
+        if (this.blockedSpills.ContainsKey(key)) { this.blockedSpills.Remove(key); }
+        // 清理缩小后落在目标区域之外的旧溢出子格，并唤醒被该格阻塞的其他动态数组。
+        bool spillMutated = false;
+        RangeRef oldRange = RangeRef.Cell(0, 0);
+        if (sheet.TryGetSpillRange(row, col, out oldRange) && oldRange.minRow == row && oldRange.minCol == col) {
+            for (int r = oldRange.minRow; r <= oldRange.maxRow; r = r + 1) {
+                for (int c = oldRange.minCol; c <= oldRange.maxCol; c = c + 1) {
+                    if (r == row && c == col) { continue; }
+                    if (r >= row && r <= r1 && c >= col && c <= c1) { continue; }
+                    int oRow = 0; int oCol = 0;
+                    if (sheet.TryGetSpillOrigin(r, c, out oRow, out oCol) && oRow == row && oCol == col) {
+                        Cell existing = sheet.GetCell(r, c);
+                        if (existing == null || !existing.HasFormula) {
+                            this.WriteSpillChild(sheet, r, c, CellValue.Blank());
+                            spillMutated = true;
+                        }
+                        this.EnqueueCellDependents(key, sheetId, r, c);
+                        this.EnqueueBlockedSpillsAt(sheetId, r, c, key);
+                    }
+                }
+            }
+        }
+        sheet.SetSpill(row, col, target);
+        this.WriteSingleCell(sheetId, row, col, FormulaEngine.ToCellValue(arr.GetArrayCell(0, 0)));
+        for (int r = row; r <= r1; r = r + 1) {
+            for (int c = col; c <= c1; c = c + 1) {
+                if (r == row && c == col) { continue; }
+                FormulaValue item = arr.GetArrayCell(r - row, c - col);
+                this.WriteSpillChild(sheet, r, c, FormulaEngine.ToCellValue(item));
+                spillMutated = true;
+                this.EnqueueCellDependents(key, sheetId, r, c);
+            }
+        }
+        if (spillMutated) {
+            this.sortedRowsCache.Remove(sheetId);
+            this.lookupCache.Clear();
+        }
+        this.EnqueueCellDependents(key, sheetId, row, col);
+    }
+
+    // ---- 环检测 ----
+
+    // 在 inProgress 里撞到 key → 栈顶到 key 是一条环。
+    private void ReportCycle(long key) {
+        StringBuilder sb = new StringBuilder();
+        int start = 0 - 1;
+        for (int i = this.pathStack.Count - 1; i >= 0; i = i - 1) {
+            if (this.pathStack[i] == key) { start = i; break; }
+        }
+        if (start < 0) { start = 0; }
+        for (int i = start; i < this.pathStack.Count; i = i + 1) {
+            if (sb.Length > 0) { sb.Append(" → "); }
+            sb.Append(this.KeyName(this.pathStack[i]));
+        }
+        if (sb.Length > 0) { sb.Append(" → "); }
+        sb.Append(this.KeyName(key));
+        string text = sb.ToString();
+        this.cycles.Add(text);
+        // 环上所有格置 #REF!（Excel 显示循环引用告警；本包口径：显式错误值 + 报告）。
+        for (int i = start; i < this.pathStack.Count; i = i + 1) {
+            long k = this.pathStack[i];
+            this.WriteResult(k, FormulaValue.Er(CellError.Ref, "循环引用"));
+            this.computedThisPass[k] = true;
+        }
+        this.WriteResult(key, FormulaValue.Er(CellError.Ref, "循环引用"));
+        this.computedThisPass[key] = true;
+    }
+
+    private string KeyName(long key) {
+        int sheetId = FormulaEngine.UnpackSheet(key);
+        Sheet sheet = this.doc.GetSheet(sheetId);
+        string sheetName = sheet != null ? sheet.name : "?";
+        return sheetName + "!" + A1.CellName(FormulaEngine.UnpackRow(key), FormulaEngine.UnpackCol(key));
+    }
+
+    // ---- 超链接公式 / 定义名称辅助解析（供 UI/PDF 复用，不重复写解析器） ----
+
+    // 若 formulaText 是 =HYPERLINK(link_location, [friendly_name])，基于已缓存单元格值求值其第 1 参数并返回目标串；否则返回 ""。
+    public static string EvalHyperlinkTarget(Workbook doc, int sheetId, int row, int col, string formulaText) {
+        if (doc == null || formulaText == null || formulaText.Length == 0) { return ""; }
+        FormulaParser parser = new FormulaParser();
+        FNode ast = parser.Parse(formulaText);
+        if (ast == null || ast.kind != FNodeKind.Call) { return ""; }
+        string fn = ast.funcName != null ? ast.funcName.ToUpper() : "";
+        if (fn != "HYPERLINK" || ast.args == null || ast.args.Count < 1) { return ""; }
+        CachedCellReader reader = new CachedCellReader(doc);
+        FormulaEval.Ctx ctx = new FormulaEval.Ctx(doc, sheetId, reader.Read);
+        ctx.curRow = row;
+        ctx.curCol = col;
+        ctx.funcs = new FormulaFuncs();
+        FormulaValue v = FormulaEval.Eval(ast.args[0], ctx);
+        if (v == null || v.kind == FValKind.Error) { return ""; }
+        v = FormulaEval.Scalarize(v, ctx);
+        if (v == null || v.kind == FValKind.Error) { return ""; }
+        FormulaValue tv = FormulaEval.ToText(v);
+        if (tv == null || tv.kind == FValKind.Error || tv.text == null) { return ""; }
+        return tv.text;
+    }
+
+    // 解析定义名称的引用区域（单格或矩形区域）；非区域/解析失败返回 false。
+    public static bool TryResolveDefinedRange(Workbook doc, int curSheetId, DefinedName dn, out int outSheetId, out RangeRef outRange) {
+        outSheetId = 0 - 1;
+        outRange = new RangeRef(0, 0, 0, 0);
+        if (doc == null || dn == null || dn.refersTo == null) { return false; }
+        FormulaParser parser = new FormulaParser();
+        FNode ast = parser.Parse(dn.refersTo);
+        if (ast == null) { return false; }
+        int baseSid = dn.scopeSheetId >= 0 ? dn.scopeSheetId : curSheetId;
+        if (ast.kind == FNodeKind.CellRef) {
+            int sid = ast.sheetName.Length == 0 ? baseSid : FormulaEngine.SheetIdByName(doc, ast.sheetName);
+            if (sid < 0) { return false; }
+            outSheetId = sid;
+            outRange = RangeRef.Rect(ast.row, ast.col, ast.row, ast.col);
+            return true;
+        }
+        if (ast.kind == FNodeKind.RangeRef) {
+            int sid = ast.sheetName.Length == 0 ? baseSid : FormulaEngine.SheetIdByName(doc, ast.sheetName);
+            if (sid < 0) { return false; }
+            outSheetId = sid;
+            outRange = ast.range.Normalized();
+            return true;
+        }
+        return false;
+    }
+}
+
+class CachedCellReader {
+    private Workbook doc;
+    public CachedCellReader(Workbook doc) { this.doc = doc; }
+    public FormulaValue Read(int sheetId, int row, int col) {
+        Sheet s = this.doc != null ? this.doc.GetSheet(sheetId) : null;
+        if (s == null || row < 0 || row >= Sheet.MaxRows || col < 0 || col >= Sheet.MaxCols) {
+            return FormulaValue.Er(CellError.Ref, "引用越界");
+        }
+        return FormulaEngine.FromCellValue(s.GetCellValue(row, col));
+    }
+}

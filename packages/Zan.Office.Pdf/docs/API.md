@@ -1,7 +1,7 @@
 # Zan.Office.Pdf — 公开 API
 
-- 命名空间：`Office.Pdf`
-- 硬约束：纯 headless，不依赖 `Zan.Gui`；复用 `Zan.Pdf`（`PdfBuffer` / `PdfColor` / `PdfPageSize`）、`Office`（`Units` / `Workbook` / `Sheet` / `CellStyle`）、`Office.Format`（`FormatCode`）、`Office.TextLayout`、`Office.Docx`、`Office.Pptx`、`Office.Xlsx`（`NumText`）。
+- 命名空间：`Zan.Office.Pdf`
+- 硬约束：纯 headless，不依赖 `Zan.Gui`；复用 `Zan.Pdf`（`PdfBuffer` / `PdfColor` / `PdfPageSize`）、`Office`（`Units` / `Workbook` / `Sheet` / `CellStyle`）、`Zan.Office.Format`（`FormatCode`）、`Zan.TextLayout`、`Zan.Docx`、`Zan.Pptx`、`Zan.Xlsx`（`NumText`）。
 - 坐标口径：左上角原点，单位为 PDF 磅（`pt = 1/72 in`），`y` 向下；写 PDF 流时统一做 `pageHeight - y` 翻转。
 
 ## 类型与入口

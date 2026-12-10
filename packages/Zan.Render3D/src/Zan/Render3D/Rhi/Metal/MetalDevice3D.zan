@@ -1,0 +1,280 @@
+// MetalDevice3D.zan: 纯 Zan Apple Metal 原生 3D 显式计算与显存 RHI 后端（macOS / iOS arm64，零 C 胶水）。
+// 在 Apple 平台上通过 libobjc + Metal.framework 创建真实 MTLDevice / MTLCommandQueue / MTLBuffer / BlitEncoder，
+// 在非 Apple 平台上编译期安全降级返回不可用，与 VulkanDevice3D / D3D12Device3D 共同构成三大显式图形 API 闭环。
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Quality;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+internal sealed class MtlBufferEntry {
+    public long Handle;
+    public nint BufferObj;
+    public long Size;
+    public bool Shared;
+}
+
+public sealed class MetalDevice3D : IGpuComputeDevice3D {
+    private GpuCapabilities3D caps;
+    private bool ready;
+    private nint mtlDevice;
+    private nint cmdQueue;
+    private Dictionary<long, MtlBufferEntry> buffers;
+    private long nextBufHandle = 1L;
+
+#if (MACOS || IOS) && ARM64
+    private static bool objcLoaded;
+    private static nint fnSend;
+    private static nint fnCreateDevice;
+    private static nint fnSelRegister;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint selName;
+    private static nint selUtf8String;
+    private static nint selRecMaxWorkSet;
+    private static nint selNewCmdQueue;
+    private static nint selNewBufferLenOpts;
+    private static nint selContents;
+    private static nint selCommandBuffer;
+    private static nint selBlitCmdEncoder;
+    private static nint selCopyFromBuf;
+    private static nint selEndEncoding;
+    private static nint selCommit;
+    private static nint selWaitUntilCompleted;
+    private static nint selRelease;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        nint s = NativeMemory.Invoke<nint>(fnSelRegister, p);
+        Marshal.FreeHGlobal(p);
+        return s;
+    }
+
+    private static bool LoadMetal() {
+        if (objcLoaded) { return fnSend != (nint)0 && fnCreateDevice != (nint)0; }
+        objcLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        nint mtl = Interop.Load("/System/Library/Frameworks/Metal.framework/Metal");
+        if (objc == (nint)0 || mtl == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnSelRegister = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        fnCreateDevice = Interop.Symbol(mtl, "MTLCreateSystemDefaultDevice");
+        if (fnSend == (nint)0 || fnSelRegister == (nint)0 || fnCreateDevice == (nint)0) { return false; }
+        selName = RegSel("name");
+        selUtf8String = RegSel("UTF8String");
+        selRecMaxWorkSet = RegSel("recommendedMaxWorkingSetSize");
+        selNewCmdQueue = RegSel("newCommandQueue");
+        selNewBufferLenOpts = RegSel("newBufferWithLength:options:");
+        selContents = RegSel("contents");
+        selCommandBuffer = RegSel("commandBuffer");
+        selBlitCmdEncoder = RegSel("blitCommandEncoder");
+        selCopyFromBuf = RegSel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
+        selEndEncoding = RegSel("endEncoding");
+        selCommit = RegSel("commit");
+        selWaitUntilCompleted = RegSel("waitUntilCompleted");
+        selRelease = RegSel("release");
+        return true;
+    }
+#endif
+
+    public MetalDevice3D() {
+        this.caps = new GpuCapabilities3D();
+        this.caps.Backend = GpuBackendKind3D.Metal;
+        this.buffers = new Dictionary<long, MtlBufferEntry>();
+    }
+
+    public GpuBackendKind3D BackendKind { get { return GpuBackendKind3D.Metal; } }
+    public GpuCapabilities3D Capabilities { get { return this.caps; } }
+    public bool IsReady { get { return this.ready; } }
+    internal nint RawDevice { get { return this.mtlDevice; } }
+    internal nint RawCommandQueue { get { return this.cmdQueue; } }
+
+    internal nint GetBufferObj(long bufferHandle) {
+        MtlBufferEntry e;
+        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null) { return (nint)0; }
+        return e.BufferObj;
+    }
+
+    public static bool IsRuntimeAvailable() {
+#if (MACOS || IOS) && ARM64
+        return LoadMetal();
+#else
+        return false;
+#endif
+    }
+
+    public bool Initialize() {
+#if (MACOS || IOS) && ARM64
+        if (this.ready) { return true; }
+        if (!LoadMetal()) { return false; }
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint dev = NativeMemory.Invoke<nint>(fnCreateDevice);
+        if (dev == (nint)0) {
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            return false;
+        }
+        nint q = NativeMemory.Invoke<nint>(fnSend, dev, selNewCmdQueue);
+        if (q == (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, dev, selRelease);
+            if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+            return false;
+        }
+        this.mtlDevice = dev;
+        this.cmdQueue = q;
+
+        string gpuName = "Apple Metal GPU";
+        nint nsName = NativeMemory.Invoke<nint>(fnSend, dev, selName);
+        if (nsName != (nint)0) {
+            nint utf8 = NativeMemory.Invoke<nint>(fnSend, nsName, selUtf8String);
+            if (utf8 != (nint)0) {
+                string s = Marshal.PtrToStringUtf8(utf8);
+                if (s != null && s.Length > 0) { gpuName = s; }
+            }
+        }
+        ulong vram = NativeMemory.Invoke<ulong>(fnSend, dev, selRecMaxWorkSet);
+        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+
+        this.caps.Backend = GpuBackendKind3D.Metal;
+        this.caps.RendererName = gpuName;
+        this.caps.VendorName = "Apple";
+        this.caps.ApiMajorVersion = 3;
+        this.caps.ApiMinorVersion = 0;
+        this.caps.DedicatedVideoMemoryBytes = (long)vram;
+        this.caps.MaxTextureSize = 16384;
+        this.caps.MaxInstancesPerDraw = 1048576;
+        this.caps.MaxDynamicLights = 512;
+        this.caps.SupportsInstancing = true;
+        this.caps.SupportsCompute = true;
+        this.caps.SupportsIndirectDraw = true;
+        this.caps.SupportsMultiDrawIndirect = true;
+        this.caps.SupportsBindlessTextures = true;
+        this.caps.SupportsExplicitCommandLists = true;
+        this.caps.IsTileBasedGpu = true;
+        this.ready = true;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public long CreateBuffer(long sizeBytes, int usageFlags) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || sizeBytes <= 0L) { return 0L; }
+        bool shared = (usageFlags & (GpuBufferUsage3D.Upload | GpuBufferUsage3D.Readback)) != 0
+            || (usageFlags & GpuBufferUsage3D.DeviceLocal) == 0;
+        // MTLResourceStorageModeShared = 0, MTLResourceStorageModePrivate = 32 (2 << 4)
+        ulong opts = shared ? 0UL : 32UL;
+        nint buf = NativeMemory.Invoke<nint>(fnSend, this.mtlDevice, selNewBufferLenOpts, (ulong)sizeBytes, opts);
+        if (buf == (nint)0) { return 0L; }
+        MtlBufferEntry e = new MtlBufferEntry();
+        e.Handle = this.nextBufHandle;
+        this.nextBufHandle = this.nextBufHandle + 1L;
+        e.BufferObj = buf;
+        e.Size = sizeBytes;
+        e.Shared = shared;
+        this.buffers[e.Handle] = e;
+        return e.Handle;
+#else
+        return 0L;
+#endif
+    }
+
+    public bool UploadBuffer(long bufferHandle, nint srcPtr, long sizeBytes, long dstOffset) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || srcPtr == (nint)0 || sizeBytes <= 0L) { return false; }
+        MtlBufferEntry e;
+        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.Shared) { return false; }
+        if (dstOffset < 0L || dstOffset + sizeBytes > e.Size) { return false; }
+        nint p = NativeMemory.Invoke<nint>(fnSend, e.BufferObj, selContents);
+        if (p == (nint)0) { return false; }
+        NativeMemory.Copy(p + (nint)dstOffset, srcPtr, sizeBytes);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool ReadbackBuffer(long bufferHandle, nint dstPtr, long sizeBytes, long srcOffset) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || dstPtr == (nint)0 || sizeBytes <= 0L) { return false; }
+        MtlBufferEntry e;
+        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.Shared) { return false; }
+        if (srcOffset < 0L || srcOffset + sizeBytes > e.Size) { return false; }
+        nint p = NativeMemory.Invoke<nint>(fnSend, e.BufferObj, selContents);
+        if (p == (nint)0) { return false; }
+        NativeMemory.Copy(dstPtr, p + (nint)srcOffset, sizeBytes);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool CopyBuffer(long srcBuffer, long srcOffset, long dstBuffer, long dstOffset, long sizeBytes) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || sizeBytes <= 0L || srcOffset < 0L || dstOffset < 0L) { return false; }
+        MtlBufferEntry src;
+        MtlBufferEntry dst;
+        if (!this.buffers.TryGetValue(srcBuffer, out src) || !this.buffers.TryGetValue(dstBuffer, out dst)
+            || src == null || dst == null) {
+            return false;
+        }
+        if (srcOffset > src.Size - sizeBytes || dstOffset > dst.Size - sizeBytes) { return false; }
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint cb = NativeMemory.Invoke<nint>(fnSend, this.cmdQueue, selCommandBuffer);
+        bool ok = false;
+        if (cb != (nint)0) {
+            nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selBlitCmdEncoder);
+            if (enc != (nint)0) {
+                NativeMemory.InvokeVoid(fnSend, enc, selCopyFromBuf,
+                    src.BufferObj, (ulong)srcOffset, dst.BufferObj, (ulong)dstOffset, (ulong)sizeBytes);
+                NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                NativeMemory.InvokeVoid(fnSend, cb, selWaitUntilCompleted);
+                ok = true;
+            }
+        }
+        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public void DestroyBuffer(long bufferHandle) {
+        MtlBufferEntry e;
+        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null) { return; }
+        this.buffers.Remove(bufferHandle);
+#if (MACOS || IOS) && ARM64
+        if (e.BufferObj != (nint)0) {
+            NativeMemory.InvokeVoid(fnSend, e.BufferObj, selRelease);
+            e.BufferObj = (nint)0;
+        }
+#endif
+    }
+
+    public void WaitIdle() { }
+
+    public void Dispose() {
+#if (MACOS || IOS) && ARM64
+        if (this.buffers != null) {
+            foreach (long k in this.buffers.Keys) {
+                MtlBufferEntry e = this.buffers[k];
+                if (e != null && e.BufferObj != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, e.BufferObj, selRelease);
+                }
+            }
+            this.buffers.Clear();
+        }
+        if (this.cmdQueue != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.cmdQueue, selRelease); this.cmdQueue = (nint)0; }
+        if (this.mtlDevice != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.mtlDevice, selRelease); this.mtlDevice = (nint)0; }
+#endif
+        this.ready = false;
+    }
+}

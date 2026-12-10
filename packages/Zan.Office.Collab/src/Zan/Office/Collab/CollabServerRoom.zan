@@ -1,0 +1,1090 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Office.Collab;
+
+// 服务端房间内的已连接成员条目。
+public class CollabRoomMember {
+    public string clientId;
+    public CollabUserCtx userCtx;
+    public CollabPresence presence;
+    public int colorIdx;
+
+    public CollabRoomMember(string clientId, CollabUserCtx ctx, int colorIdx) {
+        this.clientId = clientId == null ? "" : clientId;
+        this.userCtx = ctx;
+        this.colorIdx = colorIdx;
+        this.presence = new CollabPresence();
+        this.presence.clientId = this.clientId;
+        if (ctx != null) {
+            this.presence.userId = ctx.userId;
+            this.presence.userName = ctx.userName;
+        }
+        this.presence.colorArgb = CollabPresence.PaletteColor(colorIdx);
+    }
+}
+
+// 服务端持久化的历史版本快照条目。
+public class CollabVersionSnapshot {
+    public CollabVersionMeta meta;
+    public string snapshotData;
+
+    public CollabVersionSnapshot(CollabVersionMeta meta, string snapshotData) {
+        this.meta = meta;
+        this.snapshotData = snapshotData == null ? "" : snapshotData;
+    }
+}
+
+// 通用服务端权威协同房间（无头）：
+//   - 权威身份目录与权限校验（authTokenDirectory + CanApplyOp，拒收伪造提权与越权 Op）
+//   - 幂等去重（processedOpIds 防止重连重复入账）
+//   - 区间 OT 追平（baseRev < serverRev 时对 opLog 做 TransformOp）
+//   - 视图脱敏广播（按成员权限裁剪敏感字段）
+//   - 历史版本快照与一键回滚广播（versionHistory + RestoreVersion）
+public class CollabServerRoom {
+    public static readonly int MaxProcessedOpIds = 4096;
+    public static readonly int MaxOpLogCount = 2000;
+    public static readonly int MaxOpsPerEnvelope = 256;
+    public static readonly int MaxVersionHistoryBytes = 33554432;
+
+    public string roomId;
+    public string docId;
+    public ICollabDocDriver driver;
+    public long serverRev;
+    public long snapshotRev;
+    public string cachedSnapshotData;
+    public List<CollabOp> opLog;
+    public Dictionary<string, long> processedOpIds;
+    private List<string> processedOpOrder;
+    private int processedOpHead;
+    public Dictionary<string, long> lastAckedSeq;
+    public Dictionary<string, CollabUserCtx> memberPermHistory;
+    public Dictionary<string, CollabRoomMember> members;
+    public List<string> memberOrder;
+    public int nextColorIdx;
+    public string authToken;
+    public bool creatorAssigned;
+    public string creatorClientId;
+    public Dictionary<string, CollabUserCtx> authTokenDirectory;
+    public bool requireAuthoritativeAuth;
+    public List<CollabVersionSnapshot> versionHistory;
+    public int nextVersionSeq;
+    public Dictionary<string, List<CollabClientRawOp>> clientRawOps;
+
+    public CollabServerRoom(string roomId, string docId, ICollabDocDriver driver) {
+        this.InitRoom(roomId, docId, driver, driver != null ? driver.ExportSnapshot() : "");
+    }
+
+    // 持久化加载专用重载：复用已读快照文本，避免刚 ImportSnapshot 后立即二次 ExportSnapshot。
+    public CollabServerRoom(string roomId, string docId, ICollabDocDriver driver, string preloadedSnapData) {
+        this.InitRoom(roomId, docId, driver, preloadedSnapData != null ? preloadedSnapData : "");
+    }
+
+    private void InitRoom(string roomId, string docId, ICollabDocDriver driver, string snapData) {
+        this.roomId = roomId == null ? "room_1" : roomId;
+        this.docId = docId == null ? "doc_1" : docId;
+        this.driver = driver;
+        this.serverRev = 0L;
+        this.snapshotRev = 0L;
+        this.cachedSnapshotData = snapData == null ? "" : snapData;
+        this.opLog = new List<CollabOp>();
+        this.processedOpIds = new Dictionary<string, long>();
+        this.processedOpOrder = new List<string>();
+        this.processedOpHead = 0;
+        this.lastAckedSeq = new Dictionary<string, long>();
+        this.memberPermHistory = new Dictionary<string, CollabUserCtx>();
+        this.members = new Dictionary<string, CollabRoomMember>();
+        this.memberOrder = new List<string>();
+        this.nextColorIdx = 0;
+        this.authToken = "";
+        this.creatorAssigned = false;
+        this.creatorClientId = "";
+        this.authTokenDirectory = new Dictionary<string, CollabUserCtx>();
+        this.requireAuthoritativeAuth = false;
+        this.versionHistory = new List<CollabVersionSnapshot>();
+        this.nextVersionSeq = 1;
+        this.clientRawOps = new Dictionary<string, List<CollabClientRawOp>>();
+    }
+
+    public void RecordProcessedOp(string opId, long rev) {
+        if (opId == null || opId == "") { return; }
+        if (!this.processedOpIds.ContainsKey(opId)) {
+            this.processedOpOrder.Add(opId);
+        }
+        this.processedOpIds[opId] = rev;
+        while ((this.processedOpOrder.Count - this.processedOpHead) > CollabServerRoom.MaxProcessedOpIds) {
+            string oldest = this.processedOpOrder[this.processedOpHead];
+            this.processedOpHead = this.processedOpHead + 1;
+            this.processedOpIds.Remove(oldest);
+        }
+        if (this.processedOpHead >= 512 && this.processedOpHead * 2 >= this.processedOpOrder.Count) {
+            List<string> compacted = new List<string>();
+            for (int i = this.processedOpHead; i < this.processedOpOrder.Count; i = i + 1) {
+                compacted.Add(this.processedOpOrder[i]);
+            }
+            this.processedOpOrder = compacted;
+            this.processedOpHead = 0;
+        }
+    }
+
+    // 导出最近 maxCount 条去重 opId 列表供持久化元信息落盘（按加入顺序）。
+    public List<string> GetRecentProcessedOpIds(int maxCount) {
+        List<string> res = new List<string>();
+        if (maxCount <= 0) { return res; }
+        int total = this.processedOpOrder.Count - this.processedOpHead;
+        if (total <= 0) { return res; }
+        int start = this.processedOpHead;
+        if (total > maxCount) {
+            start = this.processedOpOrder.Count - maxCount;
+        }
+        for (int i = start; i < this.processedOpOrder.Count; i = i + 1) {
+            string id = this.processedOpOrder[i];
+            if (this.processedOpIds.ContainsKey(id)) {
+                res.Add(id);
+            }
+        }
+        return res;
+    }
+
+    public void SetAuthToken(string token) {
+        this.authToken = token == null ? "" : token;
+    }
+
+    // 注册服务端权威用户令牌（启用后彻底忽略客户端自报的 permJson 提权）。
+    public void RegisterAuthToken(string token, CollabUserCtx authoritativeCtx) {
+        if (token == null || token == "" || authoritativeCtx == null) { return; }
+        CollabUserCtx copy = authoritativeCtx.Clone();
+        copy.authToken = "";
+        this.authTokenDirectory[token] = copy;
+    }
+
+    public bool RevokeAuthToken(string token) {
+        if (token == null || token == "") { return false; }
+        return this.authTokenDirectory.Remove(token);
+    }
+
+    public void SetRequireAuthoritativeAuth(bool strict) {
+        this.requireAuthoritativeAuth = strict;
+    }
+
+    // 创建命名历史版本快照（上限 50 条且总字节 <= 32MB）。
+    public CollabVersionMeta CreateVersionSnapshot(string label, string authorId, string authorName) {
+        if (this.driver == null) { return null; }
+        string snap = this.driver.ExportSnapshot();
+        if (snap == null) { snap = ""; }
+        if (snap.Length > CollabServerRoom.MaxVersionHistoryBytes) { return null; }
+        string vid = "ver_" + this.nextVersionSeq.ToString();
+        this.nextVersionSeq = this.nextVersionSeq + 1;
+        CollabVersionMeta meta = new CollabVersionMeta(vid, this.serverRev, label, authorId, authorName, 0L);
+        this.versionHistory.Add(new CollabVersionSnapshot(meta, snap));
+        int start = this.versionHistory.Count > 50 ? this.versionHistory.Count - 50 : 0;
+        long totalBytes = 0L;
+        for (int i = start; i < this.versionHistory.Count; i = i + 1) {
+            string sd = this.versionHistory[i].snapshotData;
+            totalBytes = totalBytes + (long)(sd != null ? sd.Length : 0);
+        }
+        while (start + 1 < this.versionHistory.Count && totalBytes > (long)CollabServerRoom.MaxVersionHistoryBytes) {
+            string sd0 = this.versionHistory[start].snapshotData;
+            totalBytes = totalBytes - (long)(sd0 != null ? sd0.Length : 0);
+            start = start + 1;
+        }
+        if (start > 0) {
+            List<CollabVersionSnapshot> kept = new List<CollabVersionSnapshot>();
+            for (int i = start; i < this.versionHistory.Count; i = i + 1) {
+                kept.Add(this.versionHistory[i]);
+            }
+            this.versionHistory = kept;
+        }
+        return meta.Clone();
+    }
+
+    public List<CollabVersionMeta> ListVersionMetas() {
+        List<CollabVersionMeta> list = new List<CollabVersionMeta>();
+        for (int i = 0; i < this.versionHistory.Count; i = i + 1) {
+            list.Add(this.versionHistory[i].meta.Clone());
+        }
+        return list;
+    }
+
+    public CollabVersionSnapshot FindVersion(string versionId) {
+        if (versionId == null || versionId == "") { return null; }
+        for (int i = 0; i < this.versionHistory.Count; i = i + 1) {
+            if (this.versionHistory[i].meta.versionId == versionId) {
+                return this.versionHistory[i];
+            }
+        }
+        return null;
+    }
+
+    // 回滚房间文档到指定历史版本，并生成全员脱敏 SnapshotSync 广播列表。
+    public List<CollabDispatchItem> RestoreVersion(string versionId, string actorId, string actorName) {
+        List<CollabDispatchItem> outList = new List<CollabDispatchItem>();
+        if (this.driver == null) { return outList; }
+        CollabVersionSnapshot target = this.FindVersion(versionId);
+        if (target == null || target.snapshotData == "") { return outList; }
+        // 回滚前自动保留当前态备份，防止误回滚丢数据
+        this.CreateVersionSnapshot("回滚前自动备份", actorId, actorName);
+        if (!this.driver.ImportSnapshot(target.snapshotData)) { return outList; }
+        this.serverRev = this.serverRev + 1L;
+        this.cachedSnapshotData = this.driver.ExportSnapshot();
+        this.snapshotRev = this.serverRev;
+        this.opLog.Clear();
+        this.clientRawOps.Clear();
+
+        for (int mi = 0; mi < this.memberOrder.Count; mi = mi + 1) {
+            string cid = this.memberOrder[mi];
+            CollabRoomMember peer = null;
+            if (!this.members.TryGetValue(cid, out peer) || peer == null) { continue; }
+            CollabEnvelope sync = new CollabEnvelope();
+            sync.kind = CollabMsgKind.SnapshotSync;
+            sync.roomId = this.roomId;
+            sync.docId = this.docId;
+            sync.senderClientId = "server";
+            sync.rev = this.serverRev;
+            sync.reason = "已恢复至版本：" + target.meta.label;
+            string rawSnap = this.cachedSnapshotData;
+            if (this.driver.DocKind() == CollabDocKind.Bitable && peer.userCtx != null) {
+                rawSnap = CollabPermissionEngine.RedactBitableSnapshotJson(peer.userCtx, rawSnap);
+            }
+            sync.snapshotData = rawSnap;
+            outList.Add(new CollabDispatchItem(cid, sync));
+        }
+        return outList;
+    }
+
+    public CollabRoomMember RegisterMember(string clientId, CollabUserCtx ctx) {
+        if (clientId == null || clientId == "" || ctx == null) { return null; }
+        if (this.memberPermHistory.Count < CollabServerRoom.MaxProcessedOpIds || this.memberPermHistory.ContainsKey(clientId)) {
+            this.memberPermHistory[clientId] = ctx.Clone();
+        }
+        CollabRoomMember existing = null;
+        if (this.members.TryGetValue(clientId, out existing) && existing != null) {
+            existing.userCtx = ctx;
+            return existing;
+        }
+        CollabRoomMember m = new CollabRoomMember(clientId, ctx, this.nextColorIdx);
+        this.nextColorIdx = this.nextColorIdx + 1;
+        m.presence.docKind = this.driver != null ? this.driver.DocKind() : CollabDocKind.Bitable;
+        this.members[clientId] = m;
+        this.memberOrder.Add(clientId);
+        return m;
+    }
+
+    public List<CollabPresence> SnapshotPresences() {
+        List<CollabPresence> list = new List<CollabPresence>();
+        for (int i = 0; i < this.memberOrder.Count; i = i + 1) {
+            CollabRoomMember m = null;
+            if (this.members.TryGetValue(this.memberOrder[i], out m) && m != null && m.presence != null) {
+                list.Add(m.presence.Clone());
+            }
+        }
+        return list;
+    }
+
+    public CollabEnvelope BuildJoinAck(CollabRoomMember m, long clientKnownRev) {
+        CollabEnvelope ack = new CollabEnvelope();
+        ack.kind = CollabMsgKind.JoinAck;
+        ack.roomId = this.roomId;
+        ack.docId = this.docId;
+        ack.senderClientId = "server";
+        ack.rev = this.serverRev;
+        long ackedSeq = 0L;
+        if (m != null && this.lastAckedSeq.TryGetValue(m.clientId, out ackedSeq) && ackedSeq > 0L) {
+            ack.ackOpId = ackedSeq.ToString();
+        }
+        if (m.userCtx != null) { ack.permJson = m.userCtx.EncodeJson(); }
+        ack.peers = this.SnapshotPresences();
+
+        // 若客户端已知版本 >= 最新快照版本且区间较短，仅下发增量 OpLog；否则下发脱敏快照 + 尾部 Op
+        if (clientKnownRev > 0L && clientKnownRev >= this.snapshotRev && clientKnownRev <= this.serverRev) {
+            for (int i = 0; i < this.opLog.Count; i = i + 1) {
+                if (this.opLog[i].serverRev > clientKnownRev) {
+                    ack.ops.Add(CollabPermissionEngine.FilterOpForUser(m.userCtx, this.opLog[i]));
+                }
+            }
+        } else {
+            if (this.cachedSnapshotData == "" && this.driver != null) {
+                this.cachedSnapshotData = this.driver.ExportSnapshot();
+                this.snapshotRev = this.serverRev;
+            }
+            string rawSnap = this.cachedSnapshotData;
+            if (this.driver != null && this.driver.DocKind() == CollabDocKind.Bitable && m.userCtx != null) {
+                rawSnap = CollabPermissionEngine.RedactBitableSnapshotJson(m.userCtx, rawSnap);
+            }
+            ack.snapshotData = rawSnap;
+            for (int i = 0; i < this.opLog.Count; i = i + 1) {
+                if (this.opLog[i].serverRev > this.snapshotRev) {
+                    ack.ops.Add(CollabPermissionEngine.FilterOpForUser(m.userCtx, this.opLog[i]));
+                }
+            }
+        }
+        return ack;
+    }
+
+    // 处理单个来自客户端的信封，返回需发送给发送者/其他客户端的响应包列表（targetClientId -> env）。
+    public List<CollabDispatchItem> ProcessEnvelope(string senderClientId, CollabUserCtx authoritativeUserCtx, CollabEnvelope env) {
+        List<CollabDispatchItem> outList = new List<CollabDispatchItem>();
+        if (env == null) { return outList; }
+
+        if (env.kind == CollabMsgKind.JoinReq) {
+            if (senderClientId == null || senderClientId == "") {
+                CollabEnvelope rej = new CollabEnvelope();
+                rej.kind = CollabMsgKind.OpReject;
+                rej.roomId = this.roomId;
+                rej.docId = this.docId;
+                rej.reason = "缺少客户端标识";
+                outList.Add(new CollabDispatchItem("", rej));
+                return outList;
+            }
+            CollabUserCtx ctx = null;
+            if (authoritativeUserCtx != null) {
+                ctx = authoritativeUserCtx.Clone();
+            } else {
+                CollabUserCtx claimed = CollabUserCtx.DecodeJson(env.permJson);
+                if (this.authTokenDirectory.Count > 0 || this.requireAuthoritativeAuth) {
+                    string tok = claimed != null ? claimed.authToken : "";
+                    CollabUserCtx dirCtx = null;
+                    if (tok == "" || !this.authTokenDirectory.TryGetValue(tok, out dirCtx) || dirCtx == null) {
+                        CollabEnvelope rej = new CollabEnvelope();
+                        rej.kind = CollabMsgKind.OpReject;
+                        rej.roomId = this.roomId;
+                        rej.docId = this.docId;
+                        rej.reason = "权威身份令牌无效或未授权";
+                        outList.Add(new CollabDispatchItem(senderClientId, rej));
+                        return outList;
+                    }
+                    // 严格以服务端目录权限为准，完全忽略客户端自报的 baseBits/rules
+                    ctx = dirCtx.Clone();
+                    ctx.authToken = "";
+                } else {
+                    if (this.authToken != "") {
+                        if (claimed == null || claimed.authToken != this.authToken) {
+                            CollabEnvelope rej = new CollabEnvelope();
+                            rej.kind = CollabMsgKind.OpReject;
+                            rej.roomId = this.roomId;
+                            rej.docId = this.docId;
+                            rej.reason = "房间认证令牌无效或缺失";
+                            outList.Add(new CollabDispatchItem(senderClientId, rej));
+                            return outList;
+                        }
+                    }
+                    if (claimed != null) {
+                        bool freshCreator = !this.creatorAssigned && this.members.Count == 0
+                            && this.serverRev == 0L && this.snapshotRev == 0L;
+                        claimed.baseBits = claimed.baseBits & CollabPermBits.Admin;
+                        if (!freshCreator) {
+                            // 共享房间令牌仅作接入认证，不得自报 Manage 或通过作用域 allowBits 提权；仅建房首客可持 Manage
+                            claimed.baseBits = claimed.baseBits & (~CollabPermBits.Manage);
+                            if (claimed.rules != null) {
+                                for (int ri = claimed.rules.Count - 1; ri >= 0; ri = ri - 1) {
+                                    CollabScopeRule cr = claimed.rules[ri];
+                                    if (cr == null) {
+                                        claimed.rules.RemoveAt(ri);
+                                        continue;
+                                    }
+                                    cr.allowBits = 0;
+                                    if (cr.denyBits == 0 && !cr.hidden) {
+                                        claimed.rules.RemoveAt(ri);
+                                    }
+                                }
+                            }
+                        } else if (CollabPermissionEngine.HasBit(claimed.baseBits, CollabPermBits.Manage)) {
+                            this.creatorClientId = senderClientId;
+                        }
+                        // 防止已加入或已离开重入成员通过重复 JoinReq / Leave+JoinReq 自报更高权限或注入/剥离作用域规则
+                        CollabUserCtx prevCtx = null;
+                        CollabRoomMember prevMem = null;
+                        if (this.members.TryGetValue(senderClientId, out prevMem) && prevMem != null && prevMem.userCtx != null) {
+                            prevCtx = prevMem.userCtx;
+                        } else {
+                            this.memberPermHistory.TryGetValue(senderClientId, out prevCtx);
+                        }
+                        if (prevCtx != null) {
+                            claimed.baseBits = prevCtx.baseBits & claimed.baseBits;
+                            claimed.rules.Clear();
+                            if (prevCtx.rules != null) {
+                                for (int ri = 0; ri < prevCtx.rules.Count; ri = ri + 1) {
+                                    claimed.rules.Add(prevCtx.rules[ri].Clone());
+                                }
+                            }
+                        }
+                        claimed.authToken = "";
+                        ctx = claimed;
+                    }
+                }
+            }
+            if (ctx == null || !CollabPermissionEngine.CanView(ctx)) {
+                CollabEnvelope rej = new CollabEnvelope();
+                rej.kind = CollabMsgKind.OpReject;
+                rej.roomId = this.roomId;
+                rej.docId = this.docId;
+                rej.reason = "无文档查看权限";
+                outList.Add(new CollabDispatchItem(senderClientId, rej));
+                return outList;
+            }
+            this.creatorAssigned = true;
+            CollabRoomMember m = this.RegisterMember(senderClientId, ctx);
+            if (m != null) {
+                outList.Add(new CollabDispatchItem(senderClientId, this.BuildJoinAck(m, env.rev)));
+                for (int mi = 0; mi < this.memberOrder.Count; mi = mi + 1) {
+                    string cid = this.memberOrder[mi];
+                    if (cid == senderClientId) { continue; }
+                    CollabEnvelope peerJoin = new CollabEnvelope();
+                    peerJoin.kind = CollabMsgKind.Presence;
+                    peerJoin.roomId = this.roomId;
+                    peerJoin.docId = this.docId;
+                    peerJoin.senderClientId = senderClientId;
+                    peerJoin.presence = m.presence.Clone();
+                    outList.Add(new CollabDispatchItem(cid, peerJoin));
+                }
+            }
+            return outList;
+        }
+
+        if (env.kind == CollabMsgKind.Leave) {
+            return this.RemoveMember(senderClientId);
+        }
+
+        CollabRoomMember sender = null;
+        if (senderClientId == null || senderClientId == ""
+            || !this.members.TryGetValue(senderClientId, out sender) || sender == null) {
+            CollabEnvelope rej = new CollabEnvelope();
+            rej.kind = CollabMsgKind.OpReject;
+            rej.roomId = this.roomId;
+            rej.docId = this.docId;
+            rej.reason = "尚未加入协同房间，请先执行 JoinReq";
+            outList.Add(new CollabDispatchItem(senderClientId == null ? "" : senderClientId, rej));
+            return outList;
+        }
+        CollabUserCtx effCtx = authoritativeUserCtx != null ? authoritativeUserCtx : sender.userCtx;
+
+        if (env.kind == CollabMsgKind.SnapshotSync) {
+            if (!CollabPermissionEngine.CanView(effCtx)) {
+                CollabEnvelope rej = new CollabEnvelope();
+                rej.kind = CollabMsgKind.OpReject;
+                rej.roomId = this.roomId;
+                rej.docId = this.docId;
+                rej.reason = "无文档查看权限";
+                outList.Add(new CollabDispatchItem(senderClientId, rej));
+                return outList;
+            }
+            CollabEnvelope sync = new CollabEnvelope();
+            sync.kind = CollabMsgKind.SnapshotSync;
+            sync.roomId = this.roomId;
+            sync.docId = this.docId;
+            sync.senderClientId = "server";
+            sync.rev = this.serverRev;
+            if (env.rev >= this.snapshotRev && env.rev <= this.serverRev) {
+                for (int i = 0; i < this.opLog.Count; i = i + 1) {
+                    if (this.opLog[i].serverRev > env.rev) {
+                        sync.ops.Add(CollabPermissionEngine.FilterOpForUser(effCtx, this.opLog[i]));
+                    }
+                }
+            } else {
+                if (this.cachedSnapshotData == "" && this.driver != null) {
+                    this.cachedSnapshotData = this.driver.ExportSnapshot();
+                    this.snapshotRev = this.serverRev;
+                }
+                string rawSnap = this.cachedSnapshotData;
+                if (this.driver != null && this.driver.DocKind() == CollabDocKind.Bitable && effCtx != null) {
+                    rawSnap = CollabPermissionEngine.RedactBitableSnapshotJson(effCtx, rawSnap);
+                }
+                sync.snapshotData = rawSnap;
+                for (int i = 0; i < this.opLog.Count; i = i + 1) {
+                    if (this.opLog[i].serverRev > this.snapshotRev) {
+                        sync.ops.Add(CollabPermissionEngine.FilterOpForUser(effCtx, this.opLog[i]));
+                    }
+                }
+            }
+            outList.Add(new CollabDispatchItem(senderClientId, sync));
+            return outList;
+        }
+
+        if (env.kind == CollabMsgKind.VersionListReq) {
+            CollabEnvelope vAck = new CollabEnvelope();
+            vAck.kind = CollabMsgKind.VersionListAck;
+            vAck.roomId = this.roomId;
+            vAck.docId = this.docId;
+            vAck.senderClientId = "server";
+            vAck.rev = this.serverRev;
+            vAck.versions = this.ListVersionMetas();
+            outList.Add(new CollabDispatchItem(senderClientId, vAck));
+            return outList;
+        }
+
+        if (env.kind == CollabMsgKind.VersionCreateReq) {
+            if (!CollabPermissionEngine.HasBit(effCtx.baseBits, CollabPermBits.Edit)) {
+                CollabEnvelope rej = new CollabEnvelope();
+                rej.kind = CollabMsgKind.OpReject;
+                rej.roomId = this.roomId;
+                rej.docId = this.docId;
+                rej.reason = "无权创建历史版本快照";
+                outList.Add(new CollabDispatchItem(senderClientId, rej));
+                return outList;
+            }
+            string lbl = env.reason != "" ? env.reason : ("手动快照 r" + this.serverRev.ToString());
+            this.CreateVersionSnapshot(lbl, effCtx.userId, effCtx.userName);
+            for (int mi = 0; mi < this.memberOrder.Count; mi = mi + 1) {
+                CollabEnvelope vAck = new CollabEnvelope();
+                vAck.kind = CollabMsgKind.VersionListAck;
+                vAck.roomId = this.roomId;
+                vAck.docId = this.docId;
+                vAck.senderClientId = "server";
+                vAck.rev = this.serverRev;
+                vAck.versions = this.ListVersionMetas();
+                outList.Add(new CollabDispatchItem(this.memberOrder[mi], vAck));
+            }
+            return outList;
+        }
+
+        if (env.kind == CollabMsgKind.VersionRestoreReq) {
+            bool hasRestrictRule = false;
+            if (effCtx != null && effCtx.rules != null) {
+                for (int ri = 0; ri < effCtx.rules.Count; ri = ri + 1) {
+                    if (effCtx.rules[ri].denyBits != 0 || effCtx.rules[ri].hidden) {
+                        hasRestrictRule = true;
+                        break;
+                    }
+                }
+            }
+            bool canRestore = effCtx != null && (CollabPermissionEngine.HasBit(effCtx.baseBits, CollabPermBits.Manage)
+                || (CollabPermissionEngine.HasBit(effCtx.baseBits, CollabPermBits.Edit) && !hasRestrictRule));
+            if (!canRestore) {
+                CollabEnvelope rej = new CollabEnvelope();
+                rej.kind = CollabMsgKind.OpReject;
+                rej.roomId = this.roomId;
+                rej.docId = this.docId;
+                rej.reason = "无权回滚历史版本（需管理员或无受限规则的编辑权限）";
+                outList.Add(new CollabDispatchItem(senderClientId, rej));
+                return outList;
+            }
+            string targetVid = env.ackOpId;
+            long prevRev = this.serverRev;
+            List<CollabDispatchItem> syncs = this.RestoreVersion(targetVid, effCtx.userId, effCtx.userName);
+            if (this.serverRev == prevRev) {
+                CollabEnvelope rej = new CollabEnvelope();
+                rej.kind = CollabMsgKind.OpReject;
+                rej.roomId = this.roomId;
+                rej.docId = this.docId;
+                rej.reason = "历史版本不存在或恢复失败：" + targetVid;
+                outList.Add(new CollabDispatchItem(senderClientId, rej));
+                return outList;
+            }
+            for (int si = 0; si < syncs.Count; si = si + 1) {
+                outList.Add(syncs[si]);
+            }
+            for (int mi = 0; mi < this.memberOrder.Count; mi = mi + 1) {
+                CollabEnvelope vAck = new CollabEnvelope();
+                vAck.kind = CollabMsgKind.VersionListAck;
+                vAck.roomId = this.roomId;
+                vAck.docId = this.docId;
+                vAck.senderClientId = "server";
+                vAck.rev = this.serverRev;
+                vAck.versions = this.ListVersionMetas();
+                outList.Add(new CollabDispatchItem(this.memberOrder[mi], vAck));
+            }
+            return outList;
+        }
+
+        if (env.kind == CollabMsgKind.Presence && env.presence != null) {
+            env.presence.clientId = senderClientId;
+            if (effCtx != null && effCtx.userId != "") {
+                env.presence.userId = effCtx.userId;
+            }
+            env.presence.colorArgb = sender.presence.colorArgb;
+            sender.presence = env.presence.Clone();
+            for (int i = 0; i < this.memberOrder.Count; i = i + 1) {
+                string cid = this.memberOrder[i];
+                if (cid != senderClientId) {
+                    CollabEnvelope fwd = new CollabEnvelope();
+                    fwd.kind = CollabMsgKind.Presence;
+                    fwd.roomId = this.roomId;
+                    fwd.docId = this.docId;
+                    fwd.senderClientId = senderClientId;
+                    fwd.presence = env.presence.Clone();
+                    outList.Add(new CollabDispatchItem(cid, fwd));
+                }
+            }
+            return outList;
+        }
+
+        if (env.kind == CollabMsgKind.OpSubmit && this.driver != null) {
+            if (env.ops.Count > CollabServerRoom.MaxOpsPerEnvelope) {
+                CollabEnvelope rejBatch = new CollabEnvelope();
+                rejBatch.kind = CollabMsgKind.OpReject;
+                rejBatch.roomId = this.roomId;
+                rejBatch.docId = this.docId;
+                rejBatch.rev = this.serverRev;
+                rejBatch.reason = "单次提交操作数超过上限";
+                outList.Add(new CollabDispatchItem(senderClientId, rejBatch));
+                return outList;
+            }
+            for (int i = 0; i < env.ops.Count; i = i + 1) {
+                CollabOp op = env.ops[i].Clone();
+                // 强制覆写客户端身份与文档类型，防止伪造 clientId/userId/docKind 绕过全部细粒度 RBAC 规则
+                op.clientId = senderClientId;
+                op.docKind = this.driver.DocKind();
+                if (effCtx != null && effCtx.userId != "") {
+                    op.userId = effCtx.userId;
+                }
+                if (CollabOp.IsNoopType(op.opType)) {
+                    CollabEnvelope rejNoop = new CollabEnvelope();
+                    rejNoop.kind = CollabMsgKind.OpReject;
+                    rejNoop.roomId = this.roomId;
+                    rejNoop.docId = this.docId;
+                    rejNoop.ackOpId = op.opId;
+                    rejNoop.rev = this.serverRev;
+                    rejNoop.reason = "禁止客户端直接提交内部 noop 操作";
+                    outList.Add(new CollabDispatchItem(senderClientId, rejNoop));
+                    continue;
+                }
+                long existingRev = 0L;
+                if (op.opId != "" && this.processedOpIds.TryGetValue(op.opId, out existingRev)) {
+                    // 幂等重放：已处理过的 op 直接回发原 serverRev 的 OpAck
+                    CollabEnvelope dupAck = new CollabEnvelope();
+                    dupAck.kind = CollabMsgKind.OpAck;
+                    dupAck.roomId = this.roomId;
+                    dupAck.docId = this.docId;
+                    dupAck.ackOpId = op.opId;
+                    dupAck.rev = existingRev;
+                    outList.Add(new CollabDispatchItem(senderClientId, dupAck));
+                    continue;
+                }
+
+                // 若快照已压缩越过 op.baseRev 且保留的 opLog 尾窗无法覆盖，拒绝旧坐标落库以防状态分叉
+                bool opLogCoversBase = this.opLog.Count > 0 && this.opLog[0].serverRev <= op.baseRev + 1L;
+                if (op.baseRev < this.snapshotRev && this.snapshotRev > 0L && !opLogCoversBase) {
+                    CollabEnvelope rejStale = new CollabEnvelope();
+                    rejStale.kind = CollabMsgKind.OpReject;
+                    rejStale.roomId = this.roomId;
+                    rejStale.docId = this.docId;
+                    rejStale.ackOpId = op.opId;
+                    rejStale.rev = this.serverRev;
+                    rejStale.reason = "版本落后于已压缩快照，请先同步最新文档";
+                    outList.Add(new CollabDispatchItem(senderClientId, rejStale));
+                    continue;
+                }
+
+                // 先将 targetScope 归一到权威标识，再执行区间 OT 追平，保证 op 与 hist 的作用域一致
+                string origOpId = op.opId;
+                long origSeq = op.seq;
+                CollabOp origRaw = op.Clone();
+                CollabTargetMeta metaPre = this.driver.ExtractTargetMeta(op);
+                if (metaPre != null && metaPre.resolvedScope != null && metaPre.resolvedScope != "") {
+                    op.targetScope = metaPre.resolvedScope;
+                }
+
+                // 区间 OT 追平（先变换再做最终权限裁决，防止旧 baseRev 经 OT 偏移落入锁定区域；
+                // 对流水线/离线重连批量提交，按 serverRev 合并遍历远端历史与本端已提交原始 op，
+                // 通过二维 OT 菱形把并发远端操作投影到本端前序 op 之后的坐标空间，避免坐标错位导致端云分叉）。
+                List<CollabOp> effOps = new List<CollabOp>();
+                effOps.Add(op);
+                if (op.baseRev < this.serverRev) {
+                    List<CollabClientRawOp> ownRawList = null;
+                    this.clientRawOps.TryGetValue(senderClientId, out ownRawList);
+                    int li = 0;
+                    int oi = 0;
+                    List<CollabOp> remoteBuf = new List<CollabOp>();
+                    while (true) {
+                        while (li < this.opLog.Count) {
+                            CollabOp h = this.opLog[li];
+                            if (h.serverRev <= op.baseRev
+                                || (h.clientId == op.clientId && h.seq > 0L && origSeq > 0L && h.seq < origSeq)) {
+                                li = li + 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        while (ownRawList != null && oi < ownRawList.Count) {
+                            CollabClientRawOp ro = ownRawList[oi];
+                            if (ro.serverRev <= op.baseRev || !(origSeq > 0L && ro.seq > 0L && ro.seq < origSeq)) {
+                                oi = oi + 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        bool hasLog = li < this.opLog.Count;
+                        bool hasOwn = ownRawList != null && oi < ownRawList.Count;
+                        if (!hasLog && !hasOwn) { break; }
+                        if (hasOwn && (!hasLog || ownRawList[oi].serverRev <= this.opLog[li].serverRev)) {
+                            if (remoteBuf.Count > 0) {
+                                remoteBuf = this.AdvanceRemoteBufAcrossOwnOp(remoteBuf, ownRawList[oi].rawOp);
+                            }
+                            oi = oi + 1;
+                        } else {
+                            remoteBuf.Add(this.opLog[li]);
+                            li = li + 1;
+                        }
+                    }
+                    for (int ri = 0; ri < remoteBuf.Count; ri = ri + 1) {
+                        CollabOp rHist = remoteBuf[ri];
+                        if (rHist == null || CollabOp.IsNoopType(rHist.opType)) { continue; }
+                        List<CollabOp> nextEff = new List<CollabOp>();
+                        for (int ei = 0; ei < effOps.Count; ei = ei + 1) {
+                            List<CollabOp> pieces = this.driver.TransformOpSplit(effOps[ei], rHist);
+                            for (int pi = 0; pi < pieces.Count; pi = pi + 1) {
+                                nextEff.Add(pieces[pi]);
+                            }
+                        }
+                        effOps = nextEff;
+                    }
+                }
+
+                // 过滤已被变换消解为 noop 的分片
+                List<CollabOp> activeOps = new List<CollabOp>();
+                for (int ei = 0; ei < effOps.Count; ei = ei + 1) {
+                    CollabOp sub = effOps[ei];
+                    if (sub == null || CollabOp.IsNoopType(sub.opType)) { continue; }
+                    activeOps.Add(sub);
+                }
+
+                if (activeOps.Count == 0) {
+                    this.serverRev = this.serverRev + 1L;
+                    if (origSeq > 0L) {
+                        this.RecordClientRawOp(senderClientId, origSeq, this.serverRev, origRaw);
+                    }
+                    if (origOpId != "") { this.RecordProcessedOp(origOpId, this.serverRev); }
+                    long prevSeqN = 0L;
+                    this.lastAckedSeq.TryGetValue(senderClientId, out prevSeqN);
+                    if (origSeq > prevSeqN) { this.lastAckedSeq[senderClientId] = origSeq; }
+                    CollabEnvelope ackNoop = new CollabEnvelope();
+                    ackNoop.kind = CollabMsgKind.OpAck;
+                    ackNoop.roomId = this.roomId;
+                    ackNoop.docId = this.docId;
+                    ackNoop.ackOpId = origOpId;
+                    ackNoop.rev = this.serverRev;
+                    outList.Add(new CollabDispatchItem(senderClientId, ackNoop));
+                    continue;
+                }
+
+                // 权威权限裁决：先对所有拆分分片做统一权限校验，任一分片拒绝则整笔拒绝
+                bool permOk = true;
+                string permErr = "";
+                for (int ei = 0; ei < activeOps.Count; ei = ei + 1) {
+                    CollabOp sub = activeOps[ei];
+                    CollabTargetMeta meta = this.driver.ExtractTargetMeta(sub);
+                    if (meta != null && meta.resolvedScope != null && meta.resolvedScope != "") {
+                        sub.targetScope = meta.resolvedScope;
+                    }
+                    CollabPermResult pr = CollabPermissionEngine.CanApplyOp(effCtx, sub, meta);
+                    if (!pr.allowed) {
+                        permOk = false;
+                        permErr = pr.reason;
+                        break;
+                    }
+                }
+                if (!permOk) {
+                    CollabEnvelope rej = new CollabEnvelope();
+                    rej.kind = CollabMsgKind.OpReject;
+                    rej.roomId = this.roomId;
+                    rej.docId = this.docId;
+                    rej.ackOpId = origOpId;
+                    rej.rev = this.serverRev;
+                    rej.reason = permErr;
+                    outList.Add(new CollabDispatchItem(senderClientId, rej));
+                    continue;
+                }
+
+                // 逐片应用（若多片中后续失败则逆序回滚已应用分片）
+                List<CollabOp> appliedSubs = new List<CollabOp>();
+                bool applyOk = true;
+                string applyErr = "";
+                for (int ei = 0; ei < activeOps.Count; ei = ei + 1) {
+                    CollabOp sub = activeOps[ei];
+                    CollabApplyResult ar = this.driver.ApplyOp(sub);
+                    if (!ar.ok) {
+                        applyOk = false;
+                        applyErr = ar.error;
+                        break;
+                    }
+                    sub.invertJson = ar.actualInvertJson;
+                    appliedSubs.Add(sub);
+                }
+                if (!applyOk) {
+                    for (int ri = appliedSubs.Count - 1; ri >= 0; ri = ri - 1) {
+                        if (appliedSubs[ri].invertJson != null && appliedSubs[ri].invertJson != "") {
+                            this.driver.ApplyInvert(appliedSubs[ri]);
+                        }
+                    }
+                    CollabEnvelope rej = new CollabEnvelope();
+                    rej.kind = CollabMsgKind.OpReject;
+                    rej.roomId = this.roomId;
+                    rej.docId = this.docId;
+                    rej.ackOpId = origOpId;
+                    rej.rev = this.serverRev;
+                    rej.reason = applyErr;
+                    outList.Add(new CollabDispatchItem(senderClientId, rej));
+                    continue;
+                }
+
+                long firstCommitRev = this.serverRev + 1L;
+                for (int ei = 0; ei < appliedSubs.Count; ei = ei + 1) {
+                    CollabOp sub = appliedSubs[ei];
+                    this.serverRev = this.serverRev + 1L;
+                    sub.serverRev = this.serverRev;
+                    this.opLog.Add(sub);
+                }
+                if (origSeq > 0L) {
+                    this.RecordClientRawOp(senderClientId, origSeq, firstCommitRev, origRaw);
+                }
+                if (origOpId != "") { this.RecordProcessedOp(origOpId, this.serverRev); }
+                long prevSeq = 0L;
+                this.lastAckedSeq.TryGetValue(senderClientId, out prevSeq);
+                if (origSeq > prevSeq) { this.lastAckedSeq[senderClientId] = origSeq; }
+                if (this.opLog.Count > CollabServerRoom.MaxOpLogCount) {
+                    this.CompactSnapshot(500);
+                }
+
+                CollabEnvelope ack = new CollabEnvelope();
+                ack.kind = CollabMsgKind.OpAck;
+                ack.roomId = this.roomId;
+                ack.docId = this.docId;
+                ack.ackOpId = origOpId;
+                ack.rev = this.serverRev;
+                outList.Add(new CollabDispatchItem(senderClientId, ack));
+
+                for (int mi = 0; mi < this.memberOrder.Count; mi = mi + 1) {
+                    string cid = this.memberOrder[mi];
+                    if (cid == senderClientId) { continue; }
+                    CollabRoomMember peer = null;
+                    this.members.TryGetValue(cid, out peer);
+                    CollabEnvelope bc = new CollabEnvelope();
+                    bc.kind = CollabMsgKind.OpBroadcast;
+                    bc.roomId = this.roomId;
+                    bc.docId = this.docId;
+                    bc.senderClientId = senderClientId;
+                    bc.senderUserId = effCtx != null ? effCtx.userId : "";
+                    bc.rev = this.serverRev;
+                    for (int ei = 0; ei < appliedSubs.Count; ei = ei + 1) {
+                        CollabOp filtered = CollabPermissionEngine.FilterOpForUser(peer != null ? peer.userCtx : null, appliedSubs[ei]);
+                        bc.ops.Add(filtered);
+                    }
+                    outList.Add(new CollabDispatchItem(cid, bc));
+                }
+            }
+        }
+        return outList;
+    }
+
+    void RecordClientRawOp(string clientId, long seq, long rev, CollabOp rawOp) {
+        if (clientId == null || clientId == "" || seq <= 0L || rawOp == null) { return; }
+        List<CollabClientRawOp> list = null;
+        if (!this.clientRawOps.TryGetValue(clientId, out list) || list == null) {
+            list = new List<CollabClientRawOp>();
+            this.clientRawOps[clientId] = list;
+        }
+        list.Add(new CollabClientRawOp(rev, seq, rawOp.Clone()));
+        // 批量倍增裁切（均摊 O(1)），替代每次 RemoveAt(0) 的 O(N) 搬移。
+        if (list.Count >= CollabServerRoom.MaxOpLogCount * 2) {
+            List<CollabClientRawOp> tail = new List<CollabClientRawOp>();
+            int start = list.Count - CollabServerRoom.MaxOpLogCount;
+            for (int i = start; i < list.Count; i = i + 1) {
+                tail.Add(list[i]);
+            }
+            this.clientRawOps[clientId] = tail;
+        }
+    }
+
+    // 二维菱形 OT 推进：将同基线的 remoteBuf 与 ownRawOp 互相穿越变换，输出跨越 ownRawOp 后的有效 remote 列表。
+    List<CollabOp> AdvanceRemoteBufAcrossOwnOp(List<CollabOp> remoteBuf, CollabOp ownRawOp) {
+        List<CollabOp> outRemote = new List<CollabOp>();
+        if (remoteBuf == null || remoteBuf.Count == 0 || ownRawOp == null || this.driver == null) {
+            if (remoteBuf != null) {
+                for (int i = 0; i < remoteBuf.Count; i = i + 1) { outRemote.Add(remoteBuf[i]); }
+            }
+            return outRemote;
+        }
+        List<CollabOp> curOwn = new List<CollabOp>();
+        if (!CollabOp.IsNoopType(ownRawOp.opType)) {
+            curOwn.Add(ownRawOp);
+        }
+        for (int ri = 0; ri < remoteBuf.Count; ri = ri + 1) {
+            CollabOp r0 = remoteBuf[ri];
+            if (r0 == null || CollabOp.IsNoopType(r0.opType)) { continue; }
+            List<CollabOp> curR = new List<CollabOp>();
+            curR.Add(r0);
+            List<CollabOp> nextOwn = new List<CollabOp>();
+            for (int oi = 0; oi < curOwn.Count; oi = oi + 1) {
+                CollabOp oAtom = curOwn[oi];
+                if (oAtom == null || CollabOp.IsNoopType(oAtom.opType)) { continue; }
+                List<CollabOp> oList = new List<CollabOp>();
+                oList.Add(oAtom);
+                List<CollabOp> nextR = new List<CollabOp>();
+                for (int rj = 0; rj < curR.Count; rj = rj + 1) {
+                    CollabOp rAtom = curR[rj];
+                    if (rAtom == null || CollabOp.IsNoopType(rAtom.opType)) { continue; }
+                    List<CollabOp> oAfter = new List<CollabOp>();
+                    for (int ok = 0; ok < oList.Count; ok = ok + 1) {
+                        List<CollabOp> oSp = this.driver.TransformOpSplit(oList[ok], rAtom);
+                        for (int s = 0; s < oSp.Count; s = s + 1) {
+                            if (oSp[s] != null && !CollabOp.IsNoopType(oSp[s].opType)) { oAfter.Add(oSp[s]); }
+                        }
+                    }
+                    List<CollabOp> rAfter = new List<CollabOp>();
+                    rAfter.Add(rAtom);
+                    for (int ok = 0; ok < oList.Count; ok = ok + 1) {
+                        List<CollabOp> rStep = new List<CollabOp>();
+                        for (int rk = 0; rk < rAfter.Count; rk = rk + 1) {
+                            List<CollabOp> rSp = this.driver.TransformOpSplit(rAfter[rk], oList[ok]);
+                            for (int s = 0; s < rSp.Count; s = s + 1) {
+                                if (rSp[s] != null && !CollabOp.IsNoopType(rSp[s].opType)) { rStep.Add(rSp[s]); }
+                            }
+                        }
+                        rAfter = rStep;
+                    }
+                    oList = oAfter;
+                    for (int rk = 0; rk < rAfter.Count; rk = rk + 1) { nextR.Add(rAfter[rk]); }
+                }
+                for (int ok = 0; ok < oList.Count; ok = ok + 1) { nextOwn.Add(oList[ok]); }
+                curR = nextR;
+            }
+            curOwn = nextOwn;
+            for (int rj = 0; rj < curR.Count; rj = rj + 1) {
+                if (curR[rj] != null && !CollabOp.IsNoopType(curR[rj].opType)) {
+                    outRemote.Add(curR[rj]);
+                }
+            }
+        }
+        return outRemote;
+    }
+
+    // 按最小保留版本裁剪各客户端原始操作缓存（供房间压缩与持久化层共用，防止内存无界增长）。
+    public void PruneClientRawOps(long minKeepRev) {
+        if (this.clientRawOps == null || this.clientRawOps.Count == 0) { return; }
+        List<string> rawKeys = this.clientRawOps.Keys;
+        for (int ki = 0; ki < rawKeys.Count; ki = ki + 1) {
+            List<CollabClientRawOp> rl = null;
+            if (this.clientRawOps.TryGetValue(rawKeys[ki], out rl) && rl != null) {
+                int firstKeep = 0;
+                while (firstKeep < rl.Count && rl[firstKeep].serverRev < minKeepRev) {
+                    firstKeep = firstKeep + 1;
+                }
+                if (firstKeep >= rl.Count) {
+                    this.clientRawOps.Remove(rawKeys[ki]);
+                } else if (firstKeep > 0) {
+                    List<CollabClientRawOp> kept = new List<CollabClientRawOp>();
+                    for (int i = firstKeep; i < rl.Count; i = i + 1) {
+                        kept.Add(rl[i]);
+                    }
+                    this.clientRawOps[rawKeys[ki]] = kept;
+                }
+            }
+        }
+    }
+
+    // 房间日志压缩：生成新基线快照并清理旧 OpLog，加快新成员加入同步。
+    public void CompactSnapshot(int keepTailOps) {
+        if (this.driver == null) { return; }
+        this.cachedSnapshotData = this.driver.ExportSnapshot();
+        this.snapshotRev = this.serverRev;
+        if (keepTailOps <= 0) {
+            this.opLog.Clear();
+            this.clientRawOps.Clear();
+            return;
+        }
+        if (this.opLog.Count > keepTailOps) {
+            List<CollabOp> tail = new List<CollabOp>();
+            int start = this.opLog.Count - keepTailOps;
+            for (int i = start; i < this.opLog.Count; i = i + 1) {
+                tail.Add(this.opLog[i]);
+            }
+            this.opLog = tail;
+        }
+        long minKeepRev = this.opLog.Count > 0 ? this.opLog[0].serverRev : this.serverRev;
+        this.PruneClientRawOps(minKeepRev);
+    }
+
+    public List<CollabDispatchItem> RemoveMember(string clientId) {
+        List<CollabDispatchItem> outList = new List<CollabDispatchItem>();
+        if (clientId == null || clientId == "") { return outList; }
+        bool existed = this.members.Remove(clientId);
+        // 保留 lastAckedSeq[clientId] 供该客户端断线重连后在 BuildJoinAck 中裁剪已入快照的 pending ops；
+        // 仅在规模超出上限时清理离线历史水位，防止内存无限增长。
+        if (this.lastAckedSeq.Count > 4096) {
+            List<string> seqKeys = this.lastAckedSeq.Keys;
+            for (int ki = 0; ki < seqKeys.Count && this.lastAckedSeq.Count > 2048; ki = ki + 1) {
+                string sk = seqKeys[ki];
+                if (sk != clientId && !this.members.ContainsKey(sk)) {
+                    this.lastAckedSeq.Remove(sk);
+                }
+            }
+        }
+        for (int i = this.memberOrder.Count - 1; i >= 0; i = i - 1) {
+            if (this.memberOrder[i] == clientId) {
+                this.memberOrder.RemoveAt(i);
+                existed = true;
+            }
+        }
+        if (!existed) { return outList; }
+        for (int i = 0; i < this.memberOrder.Count; i = i + 1) {
+            string cid = this.memberOrder[i];
+            CollabEnvelope lv = new CollabEnvelope();
+            lv.kind = CollabMsgKind.Leave;
+            lv.roomId = this.roomId;
+            lv.docId = this.docId;
+            lv.senderClientId = clientId;
+            outList.Add(new CollabDispatchItem(cid, lv));
+        }
+        return outList;
+    }
+}
+
+public class CollabClientRawOp {
+    public long serverRev;
+    public long seq;
+    public CollabOp rawOp;
+
+    public CollabClientRawOp(long serverRev, long seq, CollabOp rawOp) {
+        this.serverRev = serverRev;
+        this.seq = seq;
+        this.rawOp = rawOp;
+    }
+}
+
+public class CollabDispatchItem {
+    public string targetClientId;
+    public CollabEnvelope envelope;
+
+    public CollabDispatchItem(string targetClientId, CollabEnvelope envelope) {
+        this.targetClientId = targetClientId == null ? "" : targetClientId;
+        this.envelope = envelope;
+    }
+}
+
+// 进程内协同总线（将多端 InMemoryBusTransport 直接连到 CollabServerRoom）。
+public class InMemoryCollabBus {
+    public CollabServerRoom room;
+    public Dictionary<string, InMemoryBusTransport> endpoints;
+    public Dictionary<string, CollabUserCtx> authUsers;
+
+    public InMemoryCollabBus(CollabServerRoom room) {
+        this.room = room;
+        this.endpoints = new Dictionary<string, InMemoryBusTransport>();
+        this.authUsers = new Dictionary<string, CollabUserCtx>();
+    }
+
+    public InMemoryBusTransport ConnectClient(string clientId, CollabUserCtx authoritativeCtx) {
+        InMemoryBusTransport t = new InMemoryBusTransport(clientId, this);
+        this.endpoints[clientId] = t;
+        if (authoritativeCtx != null) {
+            this.authUsers[clientId] = authoritativeCtx;
+        }
+        return t;
+    }
+
+    public void SendFromClient(string senderClientId, string rawJson) {
+        if (this.room == null) { return; }
+        CollabEnvelope env = CollabEnvelope.DecodeJson(rawJson);
+        if (env == null) { return; }
+        CollabUserCtx authCtx = null;
+        this.authUsers.TryGetValue(senderClientId, out authCtx);
+        List<CollabDispatchItem> outs = this.room.ProcessEnvelope(senderClientId, authCtx, env);
+        for (int i = 0; i < outs.Count; i = i + 1) {
+            CollabDispatchItem item = outs[i];
+            InMemoryBusTransport ep = null;
+            if (this.endpoints.TryGetValue(item.targetClientId, out ep) && ep != null) {
+                ep.DeliverRaw(item.envelope.EncodeJson());
+            }
+        }
+    }
+}

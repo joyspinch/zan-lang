@@ -1,0 +1,468 @@
+// VulkanSwapchain3D.zan: 纯 Zan 原生 Vulkan WSI 窗口呈现交换链（VK_KHR_surface + VK_KHR_win32_surface + VK_KHR_swapchain）。
+//
+// 零 C 胶水、零 OpenGL/GDI 呈现层：
+//   - 直接绑定原生 Win32 HWND（或兼容扩展平台 Surface）；
+//   - 自动查询 Surface 能力、色彩格式（优先 B8G8R8A8_UNORM）与呈现模式（VSync FIFO / 极速 MAILBOX/IMMEDIATE）；
+//   - PresentFromPipeline 直接将 VulkanRasterPipeline3D 的 DeviceLocal 颜色附件经硬件 vkCmdBlitImage 零拷贝直出交换链并 vkQueuePresentKHR 上屏。
+
+using System;
+using System.Runtime.InteropServices;
+
+namespace Zan.Render3D.Rhi.Vulkan;
+
+public sealed class VulkanSwapchain3D {
+    private const int VkSuccess = 0;
+    private const int VkSuboptimalKhr = 1000001003;
+    private const uint VkFormatB8G8R8A8Unorm = 44u;
+    private const uint VkFormatA2B10G10R10Unorm = 64u;
+    private const uint VkFormatR16G16B16A16Sfloat = 97u;
+    private const uint VkColorSpaceHdr10St2084Ext = 1000104008u;
+    private const uint VkColorSpaceExtSrgbLinearExt = 1000104002u;
+    private const uint VkImageLayoutUndefined = 0u;
+    private const uint VkImageLayoutTransferSrcOptimal = 6u;
+    private const uint VkImageLayoutTransferDstOptimal = 7u;
+    private const uint VkImageLayoutPresentSrcKhr = 1000001002u;
+
+    private VulkanDevice3D vk;
+    private bool ready;
+    private int width;
+    private int height;
+    private uint surfaceFormat;
+    private uint colorSpace;
+    private uint presentMode;
+    private bool preferHdr10;
+    private long presentCount;
+
+    // WSI Instance / Device procs
+    private nint fnCreateWin32Surface;
+    private nint fnDestroySurface;
+    private nint fnGetSurfaceSupport;
+    private nint fnGetSurfaceCaps;
+    private nint fnGetSurfaceFormats;
+    private nint fnGetPresentModes;
+    private nint fnCreateSwapchain;
+    private nint fnDestroySwapchain;
+    private nint fnGetSwapchainImages;
+    private nint fnAcquireNextImage;
+    private nint fnQueuePresent;
+    private nint fnCreateSemaphore;
+    private nint fnDestroySemaphore;
+    private nint fnCmdBlitImage;
+    private nint fnCmdPipelineBarrier;
+
+    // Handles
+    private ulong surface;
+    private ulong swapchain;
+    private ulong[] images;
+    private ulong semImageAvail;
+    private ulong semRenderDone;
+
+    public VulkanSwapchain3D(VulkanDevice3D device) {
+        this.vk = device;
+        this.images = new ulong[0];
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public int ImageCount { get { return this.images != null ? this.images.Length : 0; } }
+    public uint SurfaceFormat { get { return this.surfaceFormat; } }
+    public uint ColorSpace { get { return this.colorSpace; } }
+    public uint PresentMode { get { return this.presentMode; } }
+    public bool IsHdr10Active { get { return this.surfaceFormat == VkFormatA2B10G10R10Unorm || this.surfaceFormat == VkFormatR16G16B16A16Sfloat; } }
+    public bool IsVrrLowLatencyMode { get { return this.presentMode == 0u || this.presentMode == 1u; } }
+    public long PresentCount { get { return this.presentCount; } }
+
+    // 绑定原生 Win32 窗口（HWND）并创建 Vulkan 硬件交换链。要求 VulkanDevice3D 已通过 InitializeWithSurface() 初始化。
+    public bool InitializeWin32(nint hinstance, nint hwnd, int targetWidth, int targetHeight, bool vsync) {
+        return this.InitializeWin32Ex(hinstance, hwnd, targetWidth, targetHeight, vsync, false);
+    }
+
+    // 扩展初始化：支持 10-bit HDR10 (A2B10G10R10_UNORM + ST.2084 PQ) / 16-bit scRGB 与低延迟 VRR (MAILBOX/IMMEDIATE) 模式协商。
+    public bool InitializeWin32Ex(nint hinstance, nint hwnd, int targetWidth, int targetHeight, bool vsync, bool requestHdr10) {
+        if (this.vk == null || !this.vk.IsReady || !this.vk.SurfaceExtensionsEnabled) { return false; }
+        if (hwnd == (nint)0 || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        this.Dispose();
+        this.preferHdr10 = requestHdr10;
+
+        if (!this.LoadWsiProcs()) { this.Dispose(); return false; }
+        if (this.fnCreateWin32Surface == (nint)0) { this.Dispose(); return false; }
+
+        // VkWin32SurfaceCreateInfoKHR (40B)
+        nint sci = NativeMemory.Alloc(40);
+        NativeMemory.Fill(sci, 0, 40);
+        NativeMemory.Write<uint>(sci + (nint)0, 1000009000u); // VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR
+        NativeMemory.Write<nint>(sci + (nint)24, hinstance);
+        NativeMemory.Write<nint>(sci + (nint)32, hwnd);
+        ulong surf = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.fnCreateWin32Surface, this.vk.RawInstance, sci, (nint)0, ref surf);
+        NativeMemory.Free(sci);
+        if (rc != VkSuccess || surf == 0UL) { this.Dispose(); return false; }
+        this.surface = surf;
+
+        // 校验物理设备队列支持该 Surface 呈现
+        if (this.fnGetSurfaceSupport != (nint)0) {
+            uint supported = 0u;
+            rc = NativeMemory.Invoke<int>(this.fnGetSurfaceSupport, this.vk.RawPhysicalDevice,
+                                          this.vk.QueueFamilyIndex, this.surface, ref supported);
+            if (rc != VkSuccess || supported == 0u) { this.Dispose(); return false; }
+        }
+
+        if (!this.CreateSemaphores()) { this.Dispose(); return false; }
+        if (!this.BuildSwapchain(targetWidth, targetHeight, vsync)) { this.Dispose(); return false; }
+
+        this.ready = true;
+        return true;
+    }
+
+    // 窗口尺寸变化或切换垂直同步时无缝重建交换链。
+    public bool Resize(int newWidth, int newHeight, bool vsync) {
+        if (this.vk == null || !this.vk.IsReady || this.surface == 0UL) { return false; }
+        if (newWidth <= 0 || newHeight <= 0) { return false; }
+        this.vk.WaitIdle();
+        this.DestroySwapchainOnly();
+        bool ok = this.BuildSwapchain(newWidth, newHeight, vsync);
+        this.ready = ok;
+        return ok;
+    }
+
+    private bool LoadWsiProcs() {
+        nint inst = this.vk.RawInstance;
+        nint dev = this.vk.RawDevice;
+        this.fnCreateWin32Surface = VulkanLoader.GetInstanceProc(inst, "vkCreateWin32SurfaceKHR");
+        this.fnDestroySurface = VulkanLoader.GetInstanceProc(inst, "vkDestroySurfaceKHR");
+        this.fnGetSurfaceSupport = VulkanLoader.GetInstanceProc(inst, "vkGetPhysicalDeviceSurfaceSupportKHR");
+        this.fnGetSurfaceCaps = VulkanLoader.GetInstanceProc(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        this.fnGetSurfaceFormats = VulkanLoader.GetInstanceProc(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        this.fnGetPresentModes = VulkanLoader.GetInstanceProc(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+
+        this.fnCreateSwapchain = VulkanLoader.GetDeviceProc(dev, "vkCreateSwapchainKHR");
+        this.fnDestroySwapchain = VulkanLoader.GetDeviceProc(dev, "vkDestroySwapchainKHR");
+        this.fnGetSwapchainImages = VulkanLoader.GetDeviceProc(dev, "vkGetSwapchainImagesKHR");
+        this.fnAcquireNextImage = VulkanLoader.GetDeviceProc(dev, "vkAcquireNextImageKHR");
+        this.fnQueuePresent = VulkanLoader.GetDeviceProc(dev, "vkQueuePresentKHR");
+        this.fnCreateSemaphore = VulkanLoader.GetDeviceProc(dev, "vkCreateSemaphore");
+        this.fnDestroySemaphore = VulkanLoader.GetDeviceProc(dev, "vkDestroySemaphore");
+        this.fnCmdBlitImage = VulkanLoader.GetDeviceProc(dev, "vkCmdBlitImage");
+        this.fnCmdPipelineBarrier = VulkanLoader.GetDeviceProc(dev, "vkCmdPipelineBarrier");
+
+        return this.fnDestroySurface != (nint)0 && this.fnGetSurfaceCaps != (nint)0
+            && this.fnGetSurfaceFormats != (nint)0 && this.fnCreateSwapchain != (nint)0
+            && this.fnGetSwapchainImages != (nint)0 && this.fnAcquireNextImage != (nint)0
+            && this.fnQueuePresent != (nint)0 && this.fnCreateSemaphore != (nint)0
+            && this.fnCmdBlitImage != (nint)0 && this.fnCmdPipelineBarrier != (nint)0;
+    }
+
+    private bool CreateSemaphores() {
+        nint dev = this.vk.RawDevice;
+        nint ci = NativeMemory.Alloc(24);
+        NativeMemory.Fill(ci, 0, 24);
+        NativeMemory.Write<uint>(ci + (nint)0, 9u); // VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+        ulong s1 = 0UL;
+        ulong s2 = 0UL;
+        int rc1 = NativeMemory.Invoke<int>(this.fnCreateSemaphore, dev, ci, (nint)0, ref s1);
+        int rc2 = NativeMemory.Invoke<int>(this.fnCreateSemaphore, dev, ci, (nint)0, ref s2);
+        NativeMemory.Free(ci);
+        if (rc1 != VkSuccess || rc2 != VkSuccess || s1 == 0UL || s2 == 0UL) { return false; }
+        this.semImageAvail = s1;
+        this.semRenderDone = s2;
+        return true;
+    }
+
+    private bool BuildSwapchain(int reqW, int reqH, bool vsync) {
+        nint pd = this.vk.RawPhysicalDevice;
+        nint dev = this.vk.RawDevice;
+
+        // 查询 Surface 能力 (52B)
+        nint caps = NativeMemory.Alloc(56);
+        NativeMemory.Fill(caps, 0, 56);
+        int rc = NativeMemory.Invoke<int>(this.fnGetSurfaceCaps, pd, this.surface, caps);
+        if (rc != VkSuccess) { NativeMemory.Free(caps); return false; }
+        uint minImgs = NativeMemory.Read<uint>(caps + (nint)0);
+        uint maxImgs = NativeMemory.Read<uint>(caps + (nint)4);
+        uint curW = NativeMemory.Read<uint>(caps + (nint)8);
+        uint curH = NativeMemory.Read<uint>(caps + (nint)12);
+        uint minW = NativeMemory.Read<uint>(caps + (nint)16);
+        uint minH = NativeMemory.Read<uint>(caps + (nint)20);
+        uint maxW = NativeMemory.Read<uint>(caps + (nint)24);
+        uint maxH = NativeMemory.Read<uint>(caps + (nint)28);
+        uint curTransform = NativeMemory.Read<uint>(caps + (nint)40);
+        NativeMemory.Free(caps);
+
+        uint imgCount = minImgs + 1u;
+        if (maxImgs > 0u && imgCount > maxImgs) { imgCount = maxImgs; }
+
+        uint extW = (curW != 0xFFFFFFFFu && curW > 0u) ? curW : (uint)reqW;
+        uint extH = (curH != 0xFFFFFFFFu && curH > 0u) ? curH : (uint)reqH;
+        if (extW < minW) { extW = minW; }
+        if (maxW > 0u && extW > maxW) { extW = maxW; }
+        if (extH < minH) { extH = minH; }
+        if (maxH > 0u && extH > maxH) { extH = maxH; }
+        if (extW == 0u || extH == 0u) { return false; }
+
+        // 选择色彩格式（优先 B8G8R8A8_UNORM）
+        uint fmtCount = 0u;
+        rc = NativeMemory.Invoke<int>(this.fnGetSurfaceFormats, pd, this.surface, ref fmtCount, (nint)0);
+        if (rc != VkSuccess || fmtCount == 0u) { return false; }
+        nint fmts = NativeMemory.Alloc((long)fmtCount * 8L);
+        rc = NativeMemory.Invoke<int>(this.fnGetSurfaceFormats, pd, this.surface, ref fmtCount, fmts);
+        if (rc != VkSuccess || fmtCount == 0u) { NativeMemory.Free(fmts); return false; }
+        uint chosenFmt = NativeMemory.Read<uint>(fmts + (nint)0);
+        uint chosenCs = NativeMemory.Read<uint>(fmts + (nint)4);
+        bool hdrFound = false;
+        if (this.preferHdr10) {
+            for (int i = 0; i < (int)fmtCount; i = i + 1) {
+                uint f = NativeMemory.Read<uint>(fmts + (nint)((long)i * 8L));
+                uint cs = NativeMemory.Read<uint>(fmts + (nint)((long)i * 8L + 4L));
+                if ((f == VkFormatA2B10G10R10Unorm && cs == VkColorSpaceHdr10St2084Ext)
+                    || (f == VkFormatR16G16B16A16Sfloat && cs == VkColorSpaceExtSrgbLinearExt)) {
+                    chosenFmt = f; chosenCs = cs; hdrFound = true; break;
+                }
+            }
+        }
+        if (!hdrFound) {
+            for (int i = 0; i < (int)fmtCount; i = i + 1) {
+                uint f = NativeMemory.Read<uint>(fmts + (nint)((long)i * 8L));
+                uint cs = NativeMemory.Read<uint>(fmts + (nint)((long)i * 8L + 4L));
+                if (f == VkFormatB8G8R8A8Unorm && cs == 0u) {
+                    chosenFmt = f; chosenCs = cs; break;
+                }
+            }
+        }
+        NativeMemory.Free(fmts);
+
+        // 选择呈现模式（vsync=true 用 FIFO(2)，vsync=false 优先 MAILBOX(1) 其次 IMMEDIATE(0)）
+        uint chosenMode = 2u; // FIFO_KHR 规范必选
+        if (!vsync && this.fnGetPresentModes != (nint)0) {
+            uint pmCount = 0u;
+            if (NativeMemory.Invoke<int>(this.fnGetPresentModes, pd, this.surface, ref pmCount, (nint)0) == VkSuccess && pmCount > 0u) {
+                nint pms = NativeMemory.Alloc((long)pmCount * 4L);
+                if (NativeMemory.Invoke<int>(this.fnGetPresentModes, pd, this.surface, ref pmCount, pms) == VkSuccess) {
+                    bool hasMailbox = false;
+                    bool hasImm = false;
+                    for (int i = 0; i < (int)pmCount; i = i + 1) {
+                        uint m = NativeMemory.Read<uint>(pms + (nint)((long)i * 4L));
+                        if (m == 1u) { hasMailbox = true; }
+                        if (m == 0u) { hasImm = true; }
+                    }
+                    if (hasMailbox) { chosenMode = 1u; }
+                    else if (hasImm) { chosenMode = 0u; }
+                }
+                NativeMemory.Free(pms);
+            }
+        }
+
+        // VkSwapchainCreateInfoKHR (104B)
+        nint swci = NativeMemory.Alloc(104);
+        NativeMemory.Fill(swci, 0, 104);
+        NativeMemory.Write<uint>(swci + (nint)0, 1000001000u); // VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR
+        NativeMemory.Write<ulong>(swci + (nint)24, this.surface);
+        NativeMemory.Write<uint>(swci + (nint)32, imgCount);
+        NativeMemory.Write<uint>(swci + (nint)36, chosenFmt);
+        NativeMemory.Write<uint>(swci + (nint)40, chosenCs);
+        NativeMemory.Write<uint>(swci + (nint)44, extW);
+        NativeMemory.Write<uint>(swci + (nint)48, extH);
+        NativeMemory.Write<uint>(swci + (nint)52, 1u);    // imageArrayLayers
+        NativeMemory.Write<uint>(swci + (nint)56, 0x12u); // COLOR_ATTACHMENT | TRANSFER_DST
+        NativeMemory.Write<uint>(swci + (nint)60, 0u);    // EXCLUSIVE
+        NativeMemory.Write<uint>(swci + (nint)80, curTransform != 0u ? curTransform : 1u);
+        NativeMemory.Write<uint>(swci + (nint)84, 1u);    // OPAQUE_BIT_KHR
+        NativeMemory.Write<uint>(swci + (nint)88, chosenMode);
+        NativeMemory.Write<uint>(swci + (nint)92, 1u);    // clipped = VK_TRUE
+
+        ulong sw = 0UL;
+        rc = NativeMemory.Invoke<int>(this.fnCreateSwapchain, dev, swci, (nint)0, ref sw);
+        NativeMemory.Free(swci);
+        if (rc != VkSuccess || sw == 0UL) { return false; }
+
+        uint actualCount = 0u;
+        rc = NativeMemory.Invoke<int>(this.fnGetSwapchainImages, dev, sw, ref actualCount, (nint)0);
+        if (rc != VkSuccess || actualCount == 0u) {
+            NativeMemory.InvokeVoid(this.fnDestroySwapchain, dev, sw, (nint)0);
+            return false;
+        }
+        nint imgPtr = NativeMemory.Alloc((long)actualCount * 8L);
+        rc = NativeMemory.Invoke<int>(this.fnGetSwapchainImages, dev, sw, ref actualCount, imgPtr);
+        if (rc != VkSuccess) {
+            NativeMemory.Free(imgPtr);
+            NativeMemory.InvokeVoid(this.fnDestroySwapchain, dev, sw, (nint)0);
+            return false;
+        }
+        ulong[] arr = new ulong[(int)actualCount];
+        for (int i = 0; i < (int)actualCount; i = i + 1) {
+            arr[i] = NativeMemory.Read<ulong>(imgPtr + (nint)((long)i * 8L));
+        }
+        NativeMemory.Free(imgPtr);
+
+        this.swapchain = sw;
+        this.images = arr;
+        this.width = (int)extW;
+        this.height = (int)extH;
+        this.surfaceFormat = chosenFmt;
+        this.colorSpace = chosenCs;
+        this.presentMode = chosenMode;
+        return true;
+    }
+
+    // 零拷贝 GPU-to-GPU Blit：将 VulkanRasterPipeline3D 的离屏颜色附件直接缩放/格式转换进交换链并上屏。
+    public bool PresentFromPipeline(VulkanRasterPipeline3D pipeline) {
+        if (pipeline == null || !pipeline.IsReady) { return false; }
+        return this.PresentFromImage(pipeline.RawColorImage, pipeline.Width, pipeline.Height);
+    }
+
+    // 零拷贝 GPU-to-GPU Blit：将任意处于 TRANSFER_SRC_OPTIMAL 的 DeviceLocal 颜色图像直出交换链。
+    public bool PresentFromImage(ulong srcImg, int srcWidth, int srcHeight) {
+        if (!this.ready || srcImg == 0UL || srcWidth <= 0 || srcHeight <= 0) { return false; }
+        if (this.images == null || this.images.Length == 0) { return false; }
+
+        nint dev = this.vk.RawDevice;
+        uint imgIdx = 0u;
+        int rc = NativeMemory.Invoke<int>(this.fnAcquireNextImage, dev, this.swapchain,
+                                          0xFFFFFFFFFFFFFFFFUL, this.semImageAvail, 0UL, ref imgIdx);
+        if (rc != VkSuccess && rc != VkSuboptimalKhr) { return false; }
+        if ((int)imgIdx >= this.images.Length) { return false; }
+        ulong dstImg = this.images[(int)imgIdx];
+
+        nint cmd = this.vk.RawCommandBuffer;
+        ulong fence = this.vk.RawFence;
+        NativeMemory.Invoke<int>(this.vk.FnResetCommandBuffer, cmd, 0u);
+        nint cbbi = NativeMemory.Alloc(32);
+        NativeMemory.Fill(cbbi, 0, 32);
+        NativeMemory.Write<uint>(cbbi + (nint)0, 42u); // COMMAND_BUFFER_BEGIN_INFO
+        NativeMemory.Write<uint>(cbbi + (nint)16, 1u); // ONE_TIME_SUBMIT_BIT
+        rc = NativeMemory.Invoke<int>(this.vk.FnBeginCommandBuffer, cmd, cbbi);
+        NativeMemory.Free(cbbi);
+        if (rc != VkSuccess) { return false; }
+
+        // Barrier 1: swapchain image UNDEFINED -> TRANSFER_DST_OPTIMAL
+        nint b1 = NativeMemory.Alloc(72);
+        NativeMemory.Fill(b1, 0, 72);
+        NativeMemory.Write<uint>(b1 + (nint)0, 45u);
+        NativeMemory.Write<uint>(b1 + (nint)20, 0x1000u); // TRANSFER_WRITE
+        NativeMemory.Write<uint>(b1 + (nint)24, VkImageLayoutUndefined);
+        NativeMemory.Write<uint>(b1 + (nint)28, VkImageLayoutTransferDstOptimal);
+        NativeMemory.Write<uint>(b1 + (nint)32, 0xFFFFFFFFu);
+        NativeMemory.Write<uint>(b1 + (nint)36, 0xFFFFFFFFu);
+        NativeMemory.Write<ulong>(b1 + (nint)40, dstImg);
+        NativeMemory.Write<uint>(b1 + (nint)48, 1u);
+        NativeMemory.Write<uint>(b1 + (nint)56, 1u);
+        NativeMemory.Write<uint>(b1 + (nint)64, 1u);
+        NativeMemory.InvokeVoid(this.fnCmdPipelineBarrier, cmd, 0x0001u, 0x1000u, 0u, 0u, (nint)0, 0u, (nint)0, 1u, b1);
+
+        // Hardware Blit (自动处理 RGBA8 -> BGRA8 与任意分辨率缩放)
+        nint blit = NativeMemory.Alloc(80);
+        NativeMemory.Fill(blit, 0, 80);
+        NativeMemory.Write<uint>(blit + (nint)0, 1u);  // src aspect COLOR
+        NativeMemory.Write<uint>(blit + (nint)12, 1u); // src layerCount
+        NativeMemory.Write<int>(blit + (nint)28, srcWidth);
+        NativeMemory.Write<int>(blit + (nint)32, srcHeight);
+        NativeMemory.Write<int>(blit + (nint)36, 1);
+        NativeMemory.Write<uint>(blit + (nint)40, 1u); // dst aspect COLOR
+        NativeMemory.Write<uint>(blit + (nint)52, 1u); // dst layerCount
+        NativeMemory.Write<int>(blit + (nint)68, this.width);
+        NativeMemory.Write<int>(blit + (nint)72, this.height);
+        NativeMemory.Write<int>(blit + (nint)76, 1);
+        NativeMemory.InvokeVoid(this.fnCmdBlitImage, cmd, srcImg, VkImageLayoutTransferSrcOptimal,
+                                dstImg, VkImageLayoutTransferDstOptimal, 1u, blit, 1u); // LINEAR
+
+        // Barrier 2: swapchain image TRANSFER_DST_OPTIMAL -> PRESENT_SRC_KHR
+        nint b2 = NativeMemory.Alloc(72);
+        NativeMemory.Fill(b2, 0, 72);
+        NativeMemory.Write<uint>(b2 + (nint)0, 45u);
+        NativeMemory.Write<uint>(b2 + (nint)16, 0x1000u); // TRANSFER_WRITE
+        NativeMemory.Write<uint>(b2 + (nint)24, VkImageLayoutTransferDstOptimal);
+        NativeMemory.Write<uint>(b2 + (nint)28, VkImageLayoutPresentSrcKhr);
+        NativeMemory.Write<uint>(b2 + (nint)32, 0xFFFFFFFFu);
+        NativeMemory.Write<uint>(b2 + (nint)36, 0xFFFFFFFFu);
+        NativeMemory.Write<ulong>(b2 + (nint)40, dstImg);
+        NativeMemory.Write<uint>(b2 + (nint)48, 1u);
+        NativeMemory.Write<uint>(b2 + (nint)56, 1u);
+        NativeMemory.Write<uint>(b2 + (nint)64, 1u);
+        NativeMemory.InvokeVoid(this.fnCmdPipelineBarrier, cmd, 0x1000u, 0x2000u, 0u, 0u, (nint)0, 0u, (nint)0, 1u, b2);
+
+        rc = NativeMemory.Invoke<int>(this.vk.FnEndCommandBuffer, cmd);
+        NativeMemory.Free(b2);
+        NativeMemory.Free(blit);
+        NativeMemory.Free(b1);
+        if (rc != VkSuccess) { return false; }
+
+        // 提交命令并关联信号量
+        nint pWaitSem = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(pWaitSem, this.semImageAvail);
+        nint pWaitStage = NativeMemory.Alloc(4); NativeMemory.Write<uint>(pWaitStage, 0x1000u); // TRANSFER_BIT
+        nint pCmd = NativeMemory.Alloc(8); NativeMemory.Write<nint>(pCmd, cmd);
+        nint pSigSem = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(pSigSem, this.semRenderDone);
+        nint si = NativeMemory.Alloc(72);
+        NativeMemory.Fill(si, 0, 72);
+        NativeMemory.Write<uint>(si + (nint)0, 4u); // VK_STRUCTURE_TYPE_SUBMIT_INFO
+        NativeMemory.Write<uint>(si + (nint)16, 1u);
+        NativeMemory.Write<nint>(si + (nint)24, pWaitSem);
+        NativeMemory.Write<nint>(si + (nint)32, pWaitStage);
+        NativeMemory.Write<uint>(si + (nint)40, 1u);
+        NativeMemory.Write<nint>(si + (nint)48, pCmd);
+        NativeMemory.Write<uint>(si + (nint)56, 1u);
+        NativeMemory.Write<nint>(si + (nint)64, pSigSem);
+
+        nint pFence = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(pFence, fence);
+        NativeMemory.Invoke<int>(this.vk.FnResetFences, dev, 1u, pFence);
+        rc = NativeMemory.Invoke<int>(this.vk.FnQueueSubmit, this.vk.RawQueue, 1u, si, fence);
+
+        bool presented = false;
+        if (rc == VkSuccess) {
+            nint pSw = NativeMemory.Alloc(8); NativeMemory.Write<ulong>(pSw, this.swapchain);
+            nint pIdx = NativeMemory.Alloc(4); NativeMemory.Write<uint>(pIdx, imgIdx);
+            nint pi = NativeMemory.Alloc(64);
+            NativeMemory.Fill(pi, 0, 64);
+            NativeMemory.Write<uint>(pi + (nint)0, 1000001001u); // VK_STRUCTURE_TYPE_PRESENT_INFO_KHR
+            NativeMemory.Write<uint>(pi + (nint)16, 1u);
+            NativeMemory.Write<nint>(pi + (nint)24, pSigSem);
+            NativeMemory.Write<uint>(pi + (nint)32, 1u);
+            NativeMemory.Write<nint>(pi + (nint)40, pSw);
+            NativeMemory.Write<nint>(pi + (nint)48, pIdx);
+            int prc = NativeMemory.Invoke<int>(this.fnQueuePresent, this.vk.RawQueue, pi);
+            NativeMemory.Free(pi);
+            NativeMemory.Free(pIdx);
+            NativeMemory.Free(pSw);
+            presented = prc == VkSuccess || prc == VkSuboptimalKhr;
+            NativeMemory.Invoke<int>(this.vk.FnWaitForFences, dev, 1u, pFence, 1u, 0xFFFFFFFFFFFFFFFFUL);
+        }
+
+        NativeMemory.Free(pFence);
+        NativeMemory.Free(si);
+        NativeMemory.Free(pSigSem);
+        NativeMemory.Free(pCmd);
+        NativeMemory.Free(pWaitStage);
+        NativeMemory.Free(pWaitSem);
+
+        if (presented) { this.presentCount = this.presentCount + 1L; }
+        return presented;
+    }
+
+    private void DestroySwapchainOnly() {
+        if (this.vk != null && this.vk.IsReady && this.swapchain != 0UL && this.fnDestroySwapchain != (nint)0) {
+            NativeMemory.InvokeVoid(this.fnDestroySwapchain, this.vk.RawDevice, this.swapchain, (nint)0);
+        }
+        this.swapchain = 0UL;
+        this.images = new ulong[0];
+    }
+
+    public void Dispose() {
+        if (this.vk != null && this.vk.IsReady) {
+            this.vk.WaitIdle();
+            nint dev = this.vk.RawDevice;
+            this.DestroySwapchainOnly();
+            if (this.semRenderDone != 0UL && this.fnDestroySemaphore != (nint)0) {
+                NativeMemory.InvokeVoid(this.fnDestroySemaphore, dev, this.semRenderDone, (nint)0);
+                this.semRenderDone = 0UL;
+            }
+            if (this.semImageAvail != 0UL && this.fnDestroySemaphore != (nint)0) {
+                NativeMemory.InvokeVoid(this.fnDestroySemaphore, dev, this.semImageAvail, (nint)0);
+                this.semImageAvail = 0UL;
+            }
+            if (this.surface != 0UL && this.fnDestroySurface != (nint)0) {
+                NativeMemory.InvokeVoid(this.fnDestroySurface, this.vk.RawInstance, this.surface, (nint)0);
+                this.surface = 0UL;
+            }
+        }
+        this.ready = false;
+    }
+}

@@ -1,0 +1,112 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+
+namespace Zan.Ai;
+
+// 工具白名单注册表：精确匹配名称（不做大小写折叠或前缀匹配），并用 maxCalls 限制单轮循环次数防死循环。
+public class ToolRegistry {
+    private Dictionary<string, AiToolImpl> tools;
+    private int maxCalls;
+    public string lastError;
+
+    public ToolRegistry() {
+        this.tools = new Dictionary<string, AiToolImpl>();
+        this.maxCalls = 8;
+        this.lastError = "";
+    }
+
+    bool ValidateRegister(AiTool tool, bool hasFn) {
+        if (tool == null || tool.name == null || tool.name.Length == 0) {
+            this.lastError = "工具名不能为空";
+            return false;
+        }
+        if (!hasFn) {
+            this.lastError = "工具没有实现：" + tool.name;
+            return false;
+        }
+        return true;
+    }
+
+    public void Register(AiTool tool, AiToolFn fn) {
+        if (!this.ValidateRegister(tool, fn != null)) { return; }
+        this.tools[tool.name] = new AiToolImpl(tool, fn);
+    }
+
+    // 同步/结果版各自独立命名，原因同 AiToolImpl.ForSync（避免委托重载误绑定）。
+    public void RegisterSync(AiTool tool, AiToolSyncFn fn) {
+        if (!this.ValidateRegister(tool, fn != null)) { return; }
+        this.tools[tool.name] = AiToolImpl.ForSync(tool, fn);
+    }
+
+    public void RegisterResult(AiTool tool, AiToolResultFn fn) {
+        if (!this.ValidateRegister(tool, fn != null)) { return; }
+        this.tools[tool.name] = AiToolImpl.ForResult(tool, fn);
+    }
+
+    public bool Has(string name) { return name != null && this.tools.ContainsKey(name); }
+    public int Count() { return this.tools.Count; }
+
+    public void SetMaxCalls(int n) {
+        if (n < 1) { n = 1; }
+        this.maxCalls = n;
+    }
+
+    public int MaxCalls() { return this.maxCalls; }
+
+    public List<AiTool> Declarations() {
+        List<AiTool> outp = new List<AiTool>();
+        List<string> keys = this.tools.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            outp.Add(this.tools[keys[i]].tool);
+        }
+        return outp;
+    }
+
+    public string DeclarationsJson() {
+        JsonWriter w = new JsonWriter();
+        w.WriteStartArray();
+        List<AiTool> decls = this.Declarations();
+        for (int i = 0; i < decls.Count; i = i + 1) {
+            decls[i].WriteTo(w);
+        }
+        w.WriteEndArray();
+        return w.ToJson();
+    }
+
+    public async AiToolResult Call(AiToolCall call) {
+        this.lastError = "";
+        if (call == null) { return AiToolResult.Error("", "空的工具调用"); }
+        if (call.name == null || !this.tools.ContainsKey(call.name)) {
+            this.lastError = "没有这个工具：" + (call.name == null ? "" : call.name);
+            return AiToolResult.Error(call.id == null ? "" : call.id, this.lastError);
+        }
+        Dictionary<string, string> args = call.ParseArgs();
+        if (args == null) {
+            this.lastError = "工具参数不是合法 JSON：" + call.name;
+            return AiToolResult.Error(call.id, this.lastError);
+        }
+        AiToolImpl impl = this.tools[call.name];
+        if (impl.resultFn != null) {
+            AiToolResult r = await impl.resultFn(args);
+            if (r == null) {
+                this.lastError = "工具执行失败：" + call.name;
+                return AiToolResult.Error(call.id, this.lastError);
+            }
+            r.id = call.id;
+            if (r.isError) { this.lastError = r.content; }
+            return r;
+        }
+        string outp = null;
+        if (impl.syncFn != null) {
+            outp = impl.syncFn(args);
+        } else if (impl.fn != null) {
+            outp = await impl.fn(args);
+        }
+        if (outp == null) {
+            this.lastError = "工具执行失败：" + call.name;
+            return AiToolResult.Error(call.id, this.lastError);
+        }
+        return AiToolResult.Ok(call.id, outp);
+    }
+}

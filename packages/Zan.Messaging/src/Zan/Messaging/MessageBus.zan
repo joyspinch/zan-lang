@@ -1,0 +1,203 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Messaging;
+
+// 进程内消息总线（非线程安全）：Publish 广播、Send 单播命令（非 1 订阅者报错）、QueryEndpoint 请求-响应。
+// 通道由调用方创建并按运行期引用类型过滤（消息须为 class）；中间件按 Use 顺序包裹每次投递。
+// 订阅者异常在未配置 OnError 时直接抛出，配置后包装为 MessageException(HandlerFailed) 交给 errorHandler；中间件异常原样抛出。
+public class MessageBus {
+    // 登记的通道。
+    private List<MessageChannelBase> channels;
+    // 中间件链。
+    private List<MessageMiddleware> middleware;
+    // 错误处理器（没有则订阅者异常直接抛出）。
+    private Action<Exception, object> errorHandler;
+    // 累计投递的订阅者次数。
+    private int delivered;
+
+    public MessageBus() {
+        this.channels = new List<MessageChannelBase>();
+        this.middleware = new List<MessageMiddleware>();
+        this.errorHandler = null;
+        this.delivered = 0;
+    }
+
+    // 登记一个通道（同一通道登记两次会收到两遍消息）。
+    public MessageBus Register(MessageChannelBase channel) {
+        if (channel == null) {
+            throw new MessageException(MessageError.InvalidHandler, null,
+                "MessageBus.Register: the channel must not be null");
+        }
+        this.channels.Add(channel);
+        return this;
+    }
+
+    // 把查询端点接到总线的中间件链上（端点仍然由使用者持有）。
+    public MessageBus RegisterEndpoint(QueryEndpointBase endpoint) {
+        if (endpoint == null) {
+            throw new MessageException(MessageError.InvalidHandler, null,
+                "MessageBus.RegisterEndpoint: the endpoint must not be null");
+        }
+        endpoint.Bus = this;
+        return this;
+    }
+
+    // 登记的通道数量。
+    public int ChannelCount() { return this.channels.Count; }
+
+    // 中间件数量。
+    public int MiddlewareCount() { return this.middleware.Count; }
+
+    // 累计投递次数（订阅者被调用的总次数）。
+    public int DeliveredCount() { return this.delivered; }
+
+    // 是否登记了错误处理器。
+    public bool HasErrorHandler() { return this.errorHandler != null; }
+
+    // 登记一个中间件（按登记顺序包裹投递）。
+    public MessageBus Use(MessageMiddleware handler) {
+        if (handler == null) {
+            throw new MessageException(MessageError.InvalidHandler, null,
+                "MessageBus.Use: the middleware must not be null");
+        }
+        this.middleware.Add(handler);
+        return this;
+    }
+
+    // 登记错误处理器（订阅者抛异常时调用；不登记则原样抛出）。
+    public MessageBus OnError(Action<Exception, object> handler) {
+        if (handler == null) {
+            throw new MessageException(MessageError.InvalidHandler, null,
+                "MessageBus.OnError: the handler must not be null");
+        }
+        this.errorHandler = handler;
+        return this;
+    }
+
+    // 广播：所有匹配通道的所有订阅者都收到（返回被调用的订阅者数量）。
+    public int Publish(object message) {
+        if (message == null) {
+            throw new MessageException(MessageError.InvalidMessage, null,
+                "MessageBus.Publish: the message must not be null");
+        }
+        return this.DispatchDelivery(message);
+    }
+
+    private int CountHandlers(object message) {
+        int handlers = 0;
+        int n = this.channels.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            MessageChannelBase channel = this.channels[i];
+            if (channel == null) { continue; }
+            int c = channel.CountIfAccepts(message);
+            if (c > 0) { handlers = handlers + c; }
+        }
+        return handlers;
+    }
+
+    private int DeliverDirect(object message) {
+        int called = 0;
+        int channelCount = this.channels.Count;
+        for (int i = 0; i < channelCount && i < this.channels.Count; i = i + 1) {
+            MessageChannelBase channel = this.channels[i];
+            if (channel == null) { continue; }
+            if (this.errorHandler != null) {
+                MessageBus b = this;
+                int okCount = channel.TryDispatch(message, (Exception ex) => {
+                    b.ReportError(ex, message);
+                });
+                if (okCount >= 0) { called = called + okCount; }
+            } else {
+                int okCount = channel.TryDispatch(message);
+                if (okCount >= 0) { called = called + okCount; }
+            }
+        }
+        return called;
+    }
+
+    // 命令：恰好一个订阅者，零个或多个都报错。
+    public void Send(object command) {
+        if (command == null) {
+            throw new MessageException(MessageError.InvalidMessage, null,
+                "MessageBus.Send: the command must not be null");
+        }
+        int handlers = this.CountHandlers(command);
+        if (handlers == 0) {
+            throw new MessageException(MessageError.NoHandler, command,
+                "MessageBus.Send: no handler is registered for this command");
+        }
+        if (handlers > 1) {
+            throw new MessageException(MessageError.TooManyHandlers, command,
+                "MessageBus.Send: expected exactly one handler, got " + handlers.ToString());
+        }
+        if (this.middleware.Count == 0) {
+            int called = this.DeliverDirect(command);
+            this.delivered = this.delivered + called;
+            return;
+        }
+        MessageBus self = this;
+        MessageHolder holder = new MessageHolder(command);
+        MessageDelivery delivery = new MessageDelivery(this, this.channels, holder);
+        Action finalAction = () => {
+            int now = self.CountHandlers(holder.Value);
+            if (now == 0) {
+                throw new MessageException(MessageError.NoHandler, holder.Value,
+                    "MessageBus.Send: no handler is registered for this command");
+            }
+            if (now > 1) {
+                throw new MessageException(MessageError.TooManyHandlers, holder.Value,
+                    "MessageBus.Send: expected exactly one handler, got " + now.ToString());
+            }
+            delivery.Run();
+        };
+        this.RunMiddleware(0, this.middleware.Count, holder, finalAction);
+        this.delivered = this.delivered + delivery.Delivered();
+    }
+
+    private int DispatchDelivery(object message) {
+        if (this.middleware.Count == 0) {
+            int called = this.DeliverDirect(message);
+            this.delivered = this.delivered + called;
+            return called;
+        }
+        MessageHolder holder = new MessageHolder(message);
+        MessageDelivery delivery = new MessageDelivery(this, this.channels, holder);
+        Action finalAction = () => { delivery.Run(); };
+        this.RunMiddleware(0, this.middleware.Count, holder, finalAction);
+        int called = delivery.Delivered();
+        this.delivered = this.delivered + called;
+        return called;
+    }
+
+    // 跑中间件链（公开给查询端点用）。
+    public void RunPipeline(object message, Action finalAction) {
+        int mc = this.middleware.Count;
+        if (mc == 0) {
+            if (finalAction != null) { finalAction(); }
+            return;
+        }
+        this.RunMiddleware(0, mc, new MessageHolder(message), finalAction);
+    }
+
+    // 报告订阅者的异常（登记了错误处理器时用）。
+    public void ReportError(Exception cause, object message) {
+        Action<Exception, object> handler = this.errorHandler;
+        if (handler == null) { return; }
+        string text = cause != null && cause.Message != null ? cause.Message : "subscriber failed";
+        MessageException wrapped = new MessageException(MessageError.HandlerFailed, message, text, cause);
+        handler(wrapped, message);
+    }
+
+    // 逐层跑中间件（递归深度 = 入口快照的中间件数量）。
+    private void RunMiddleware(int index, int count, MessageHolder holder, Action finalAction) {
+        if (index >= count || index >= this.middleware.Count) {
+            if (finalAction != null) { finalAction(); }
+            return;
+        }
+        MessageBus self = this;
+        Action next = () => { self.RunMiddleware(index + 1, count, holder, finalAction); };
+        MessageMiddleware handler = this.middleware[index];
+        handler(holder.Value, next);
+    }
+}

@@ -1,0 +1,430 @@
+using System;
+using Zan.Office.Core;
+
+namespace Zan.Office.Core.Commands;
+
+// 单元格级命令：设值 / 设样式 / 设公式。
+// 快照纪律：Execute 时把"旧事实"（值对象/样式 id/公式文本）抓进命令字段，
+// Undo 按绝对状态恢复——不做增量差分，重做走默认的重新 Execute。
+
+// 设单元格值。连续对同一单元格的输入合并为一个撤销单元（Office 惯例：
+// 键入 "1"、"12"、"123" 是一条撤销记录，撤销直接回到输入前的值）。
+public class SetCellValueCommand : DocumentCommand {
+    private int row;
+    private int col;
+    private CellValue value;
+    private CellValue old;
+    private string oldFormula;
+    public bool preserveFormula;
+
+    public SetCellValueCommand(int sheetId, int row, int col, CellValue value) : base("输入", sheetId) {
+        this.row = row;
+        this.col = col;
+        this.value = value;
+        this.old = CellValue.Blank();
+        this.oldFormula = null;
+        this.preserveFormula = false;
+    }
+
+    // 供公式引擎重算写回缓存值使用：只更新缓存值，保留单元格公式原文。
+    public static SetCellValueCommand ForRecalc(int sheetId, int row, int col, CellValue value) {
+        SetCellValueCommand cmd = new SetCellValueCommand(sheetId, row, col, value);
+        cmd.preserveFormula = true;
+        return cmd;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return this.FailWith("sheet not found: " + this.sheetId.ToString()); }
+        if (this.row < 0 || this.row >= Sheet.MaxRows || this.col < 0 || this.col >= Sheet.MaxCols) {
+            return this.FailWith("cell out of range");
+        }
+        Cell prev = sheet.GetCell(this.row, this.col);
+        this.old = sheet.GetCellValue(this.row, this.col);
+        this.oldFormula = (!this.preserveFormula && prev != null) ? prev.formula : null;
+        sheet.SetCellValue(this.row, this.col, this.value);
+        if (!this.preserveFormula && this.oldFormula != null) {
+            sheet.SetFormulaCore(this.row, this.col, null);
+        }
+        this.succeeded = true;
+        this.affected = RangeRef.Cell(this.row, this.col);
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return; }
+        sheet.SetCellValue(this.row, this.col, this.old);
+        if (!this.preserveFormula && this.oldFormula != null) {
+            sheet.SetFormulaCore(this.row, this.col, this.oldFormula);
+        }
+    }
+
+    // 合并条件：同为设值命令且目标同一单元格（合并后撤销回到第一次输入前的值）。
+    public override bool CanMerge(DocumentCommand next) {
+        if (this.preserveFormula) { return false; }
+        SetCellValueCommand v = next as SetCellValueCommand;
+        if (v == null || v.preserveFormula) { return false; }
+        return v.sheetId == this.sheetId && v.row == this.row && v.col == this.col;
+    }
+
+    // 吸收新值：旧值保持第一次的快照，目标值换成最新输入。
+    public override void Merge(DocumentCommand next) {
+        SetCellValueCommand v = next as SetCellValueCommand;
+        if (v == null) { return; }
+        this.value = v.value;
+    }
+}
+
+// 对矩形区域设样式 id（样式经 StyleTable.Intern 去重后取 id；改样式的正规姿势
+// 是 clone→改→Intern→本命令）。快照区域内每个既有单元格的原样式 id，
+// 新建的"格式化空格"在撤销时随样式回 0 一并被稀疏摘除。
+public class SetCellStyleCommand : DocumentCommand {
+    private RangeRef range;
+    private int styleId;
+    private Dictionary<long, int> oldStyles;  // PackRC → 原样式 id（新出现的位置记 0）
+
+    public SetCellStyleCommand(int sheetId, RangeRef range, int styleId) : base("设置单元格样式", sheetId) {
+        this.range = range.Normalized();
+        this.styleId = styleId;
+        this.oldStyles = new Dictionary<long, int>();
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return this.FailWith("sheet not found: " + this.sheetId.ToString()); }
+        if (!this.range.IsNormalized() || this.range.minRow < 0 || this.range.minCol < 0 ||
+            this.range.maxRow >= Sheet.MaxRows || this.range.maxCol >= Sheet.MaxCols) {
+            return this.FailWith("range out of range");
+        }
+        long area = (long)(this.range.maxRow - this.range.minRow + 1) * (long)(this.range.maxCol - this.range.minCol + 1);
+        if (this.styleId != 0 && area > (long)Sheet.MaxSpillCells) {
+            return this.FailWith("style range exceeds cell limit");
+        }
+        this.oldStyles = new Dictionary<long, int>();
+        if (this.styleId == 0 && area > 4096L) {
+            // 清除样式在大区域走稀疏键遍历，避免 O(R*C) 扫描空白区。
+            List<int> rKeys = new List<int>();
+            List<int> allRows = sheet.rows.Keys;
+            for (int ri = 0; ri < allRows.Count; ri = ri + 1) {
+                int rIdx = allRows[ri];
+                if (rIdx >= this.range.minRow && rIdx <= this.range.maxRow) { rKeys.Add(rIdx); }
+            }
+            for (int ri = 0; ri < rKeys.Count; ri = ri + 1) {
+                int r = rKeys[ri];
+                Row rowObj = sheet.GetRow(r);
+                if (rowObj == null) { continue; }
+                List<int> cKeys = new List<int>();
+                List<int> allCols = rowObj.cells.Keys;
+                for (int ci = 0; ci < allCols.Count; ci = ci + 1) {
+                    int cIdx = allCols[ci];
+                    if (cIdx >= this.range.minCol && cIdx <= this.range.maxCol) { cKeys.Add(cIdx); }
+                }
+                for (int ci = 0; ci < cKeys.Count; ci = ci + 1) {
+                    int c = cKeys[ci];
+                    Cell existing = rowObj.GetCell(c);
+                    if (existing != null && existing.styleId != 0) {
+                        this.oldStyles[StructuralOps.PackRC(r, c)] = existing.styleId;
+                        sheet.SetCellStyleCore(r, c, 0);
+                    }
+                }
+            }
+        } else {
+            for (int r = this.range.minRow; r <= this.range.maxRow; r = r + 1) {
+                for (int c = this.range.minCol; c <= this.range.maxCol; c = c + 1) {
+                    long key = StructuralOps.PackRC(r, c);
+                    if (!this.oldStyles.ContainsKey(key)) {
+                        Cell existing = sheet.GetCell(r, c);
+                        if (existing == null) {
+                            this.oldStyles.Add(key, 0);  // 原先没有记录：撤销目标 = 默认样式
+                        } else {
+                            this.oldStyles.Add(key, existing.styleId);
+                        }
+                    }
+                    sheet.SetCellStyleCore(r, c, this.styleId);
+                }
+            }
+        }
+        this.succeeded = true;
+        this.affected = this.range;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return; }
+        List<long> keys = this.oldStyles.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            int oldId = 0;
+            if (this.oldStyles.TryGetValue(keys[i], out oldId)) {
+                sheet.SetCellStyleCore(StructuralOps.UnpackRow(keys[i]), StructuralOps.UnpackCol(keys[i]), oldId);
+            }
+        }
+    }
+}
+
+// 设/清单元格公式文本（null = 清除）。只动公式不动缓存值——重算是上层引擎
+// （Zan.Xlsx 公式引擎）的责任，引擎算完用 SetCellValueCommand 写回结果。
+// 快照同时抓旧公式与旧值：撤销"输入公式"要同时还原两者。
+public class SetCellFormulaCommand : DocumentCommand {
+    private int row;
+    private int col;
+    private string formula;
+    private string oldFormula;
+    private CellValue oldValue;
+
+    public SetCellFormulaCommand(int sheetId, int row, int col, string formula) : base("设置公式", sheetId) {
+        this.row = row;
+        this.col = col;
+        this.formula = formula;
+        this.oldFormula = null;
+        this.oldValue = CellValue.Blank();
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return this.FailWith("sheet not found: " + this.sheetId.ToString()); }
+        if (this.row < 0 || this.row >= Sheet.MaxRows || this.col < 0 || this.col >= Sheet.MaxCols) {
+            return this.FailWith("cell out of range");
+        }
+        this.oldFormula = sheet.GetFormula(this.row, this.col);
+        this.oldValue = sheet.GetCellValue(this.row, this.col);
+        sheet.SetFormulaCore(this.row, this.col, this.formula);
+        this.succeeded = true;
+        this.affected = RangeRef.Cell(this.row, this.col);
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return; }
+        sheet.SetCellValue(this.row, this.col, this.oldValue);
+        sheet.SetFormulaCore(this.row, this.col, this.oldFormula);
+    }
+
+    // 公式栏连续键入合并（同单元格）。
+    public override bool CanMerge(DocumentCommand next) {
+        SetCellFormulaCommand f = next as SetCellFormulaCommand;
+        if (f == null) { return false; }
+        return f.sheetId == this.sheetId && f.row == this.row && f.col == this.col;
+    }
+
+    public override void Merge(DocumentCommand next) {
+        SetCellFormulaCommand f = next as SetCellFormulaCommand;
+        if (f == null) { return; }
+        this.formula = f.formula;
+    }
+}
+
+// 设/清单元格批注（text 为 null 或 "" 表示删除）。
+public class SetCellCommentCommand : DocumentCommand {
+    private int row;
+    private int col;
+    private string author;
+    private string text;
+    private bool hadOld;
+    private string oldAuthor;
+    private string oldText;
+    private bool oldModified;
+
+    public SetCellCommentCommand(int sheetId, int row, int col, string author, string text) : base("编辑批注", sheetId) {
+        this.row = row;
+        this.col = col;
+        this.author = author != null ? author : "";
+        this.text = text != null ? text : "";
+        this.hadOld = false;
+        this.oldAuthor = "";
+        this.oldText = "";
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return this.FailWith("sheet not found: " + this.sheetId.ToString()); }
+        if (this.row < 0 || this.row >= Sheet.MaxRows || this.col < 0 || this.col >= Sheet.MaxCols) {
+            return this.FailWith("cell out of range");
+        }
+        CellComment prev = sheet.FindComment(this.row, this.col);
+        this.oldModified = sheet.commentsModified;
+        if (prev != null) {
+            this.hadOld = true;
+            this.oldAuthor = prev.author;
+            this.oldText = prev.text;
+        } else {
+            this.hadOld = false;
+            this.oldAuthor = "";
+            this.oldText = "";
+        }
+        sheet.SetCommentCore(this.row, this.col, this.author, this.text);
+        this.succeeded = true;
+        this.affected = RangeRef.Cell(this.row, this.col);
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return; }
+        if (this.hadOld) {
+            sheet.SetCommentCore(this.row, this.col, this.oldAuthor, this.oldText);
+        } else {
+            sheet.SetCommentCore(this.row, this.col, "", "");
+        }
+        sheet.commentsModified = this.oldModified;
+    }
+}
+
+// 设置/删除单个单元格超链接（target 与 location 均为空串表示移除）。
+public class SetHyperlinkCommand : DocumentCommand {
+    private int row;
+    private int col;
+    private string target;
+    private string location;
+    private string tooltip;
+    private string display;
+    private List<SheetHyperlink> savedHyperlinks;
+    private bool savedModified;
+
+    public SetHyperlinkCommand(int sheetId, int row, int col,
+        string target, string location, string tooltip, string display)
+        : base("设置超链接", sheetId) {
+        this.row = row;
+        this.col = col;
+        this.target = target != null ? target : "";
+        this.location = location != null ? location : "";
+        this.tooltip = tooltip != null ? tooltip : "";
+        this.display = display != null ? display : "";
+        this.savedHyperlinks = new List<SheetHyperlink>();
+        this.savedModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return this.FailWith("sheet not found: " + this.sheetId.ToString()); }
+        if (this.row < 0 || this.row >= Sheet.MaxRows || this.col < 0 || this.col >= Sheet.MaxCols) {
+            return this.FailWith("cell out of range");
+        }
+        this.savedHyperlinks = StructuralOps.CopyHyperlinks(sheet.hyperlinks);
+        this.savedModified = sheet.hyperlinksModified;
+        sheet.SetHyperlinkCore(this.row, this.col, this.target, this.location, this.tooltip, this.display);
+        this.succeeded = true;
+        this.affected = RangeRef.Cell(this.row, this.col);
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return; }
+        sheet.hyperlinks = this.savedHyperlinks;
+        sheet.hyperlinksModified = this.savedModified;
+    }
+}
+
+// 整表替换工作簿定义名称集合（名称管理器增/删/改的统一撤销单元）。
+public class ReplaceDefinedNamesCommand : DocumentCommand {
+    private List<DefinedName> nextNames;
+    private List<DefinedName> oldNames;
+    private bool oldModified;
+
+    public ReplaceDefinedNamesCommand(int sheetId, string label, List<DefinedName> nextNames)
+        : base(label != null && label != "" ? label : "编辑名称", sheetId) {
+        this.nextNames = new List<DefinedName>();
+        if (nextNames != null) {
+            for (int i = 0; i < nextNames.Count; i = i + 1) {
+                if (nextNames[i] != null) { this.nextNames.Add(nextNames[i].Clone()); }
+            }
+        }
+        this.oldNames = new List<DefinedName>();
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        this.oldNames = doc.CloneDefinedNames();
+        this.oldModified = doc.definedNamesModified;
+        doc.definedNames = new List<DefinedName>();
+        for (int i = 0; i < this.nextNames.Count; i = i + 1) {
+            doc.definedNames.Add(this.nextNames[i].Clone());
+        }
+        doc.definedNamesModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        doc.definedNames = this.oldNames;
+        doc.definedNamesModified = this.oldModified;
+    }
+}
+
+// 设工作表保护配置（支持撤销）。
+public class SetSheetProtectionCommand : DocumentCommand {
+    private SheetProtection nextProt;
+    private SheetProtection oldProt;
+    private bool oldModified;
+
+    public SetSheetProtectionCommand(int sheetId, SheetProtection nextProt, string label)
+        : base(label != null ? label : "保护工作表", sheetId) {
+        this.nextProt = nextProt != null ? nextProt.Clone() : new SheetProtection();
+        this.oldProt = null;
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldProt = s.protection != null ? s.protection.Clone() : new SheetProtection();
+        this.oldModified = s.protectionModified;
+        s.protection = this.nextProt.Clone();
+        s.protectionModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.protection = this.oldProt != null ? this.oldProt.Clone() : new SheetProtection();
+        s.protectionModified = this.oldModified;
+    }
+}
+
+// 替换工作表迷你图组列表（支持添加/删除与一步撤销）。
+public class ReplaceSparklinesCommand : DocumentCommand {
+    private List<SparklineGroup> nextList;
+    private List<SparklineGroup> oldList;
+    private bool oldModified;
+
+    public ReplaceSparklinesCommand(int sheetId, List<SparklineGroup> nextList, string label)
+        : base(label != null ? label : "编辑迷你图", sheetId) {
+        this.nextList = ReplaceSparklinesCommand.CloneList(nextList);
+        this.oldList = null;
+        this.oldModified = false;
+    }
+
+    private static List<SparklineGroup> CloneList(List<SparklineGroup> src) {
+        List<SparklineGroup> dst = new List<SparklineGroup>();
+        if (src == null) { return dst; }
+        for (int i = 0; i < src.Count; i = i + 1) {
+            if (src[i] != null) { dst.Add(src[i].Clone()); }
+        }
+        return dst;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldList = ReplaceSparklinesCommand.CloneList(s.sparklines);
+        this.oldModified = s.sparklinesModified;
+        s.sparklines = ReplaceSparklinesCommand.CloneList(this.nextList);
+        s.sparklinesModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.sparklines = ReplaceSparklinesCommand.CloneList(this.oldList);
+        s.sparklinesModified = this.oldModified;
+    }
+}
+

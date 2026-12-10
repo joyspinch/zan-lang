@@ -1,0 +1,308 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+
+namespace Zan.Office.Format;
+
+// Excel 数字格式代码引擎（headless，显示层）。
+//
+// 契约：
+//   Format(value, code)      数值（含日期序列值）→ 显示文本（Excel .Text 口径）
+//   General(value)           General 口径（与 GridMetrics 现行为不同，见 FmtGeneral）
+//   FormatText(text, code)   文本走 @ 节；无文本节原样返回
+//   FormatBool(b, code)      布尔：有文本节走 @ 节（"T:TRUE"），否则 TRUE/FALSE
+//   FormatCell(cellValue, code)  CellValue 分派：Blank ""、Number → Format、
+//                            Text → FormatText、Bool → FormatBool、
+//                            Error → CellErrorText.Display（错误值原样，不受格式影响）
+//
+// 选段纪律（COM 定标）：无条件段 1=全部（负数自动前置"-"）2=正/零;负（负节不加
+// 号）3=正;负;零 4=正;负;零;文本。条件节（[>100] 等）按段序取第一个命中的段，
+// 全不命中落第一个无条件段，再无 → 42 个 "#"（Excel "####" 填充实测形态）。
+// 负号抑制仅限条件恰好 "<0" 命中（"[<0]\"B\"" -7 → "B"；"[<=0]\"neg\"" 负值 →
+// "-neg"，W5a 证伪 <= 半边）；两节格式回落段按负节语义不加号（"[>0]\"pos\";0.00"
+// 负值 → "1234.50"，W5a）。
+// code 为空 / 段为 "General" / 数值遇到 @ 节 → General 口径。
+public class FormatCode {
+    // 数值（含日期序列值）→ 显示文本。
+    public static string Format(double value, string code) {
+        if (code == null || code.Length == 0) {
+            return FmtGeneral.Render(value);
+        }
+        return FormatCode.FormatWithModel(value, FmtParse.Parse(code));
+    }
+
+    public static string FormatWithModel(double value, FmtCodeModel m) {
+        if (value != value || value > 1.7976931348623157e+308 || value < -1.7976931348623157e+308) {
+            return "#NUM!";
+        }
+        if (m == null || m.sections.Count == 0) {
+            return FmtGeneral.Render(value);
+        }
+        bool neg = value < 0.0;
+        double av = neg ? 0.0 - value : value;
+        bool isZero = av < 2.2250738585072014e-308;   // 非正规数按零参与节指派（实测 5e-324）
+        bool autoMinus = false;
+        FmtSection sec = FormatCode.PickSection(m, value, isZero, out autoMinus);
+        if (sec == null) {
+            // 无数值节（如单节 "@"）→ General；或条件全不命中 → "####"
+            bool anyNum = false;
+            for (int i = 0; i < m.sections.Count; i = i + 1) {
+                if (!m.sections[i].hasAt) { anyNum = true; break; }
+            }
+            if (!anyNum) { return FmtGeneral.Render(value); }
+            return FmtDate.HashFill();
+        }
+        if (sec.generalLit || sec.hasAt) {
+            StringBuilder prefix = new StringBuilder();
+            for (int ti = 0; ti < sec.toks.Count; ti = ti + 1) {
+                if (sec.toks[ti].kind == FmtTokKind.Lit && sec.toks[ti].text != null && sec.toks[ti].text.Length > 0) {
+                    prefix.Append(sec.toks[ti].text);
+                }
+            }
+            string pfx = prefix.ToString();
+            if (pfx.Length > 0) {
+                string numPart = FmtGeneral.Render(av);
+                return (autoMinus && neg) ? ("-" + pfx + numPart) : (pfx + numPart);
+            }
+            return FmtGeneral.Render(value);
+        }
+        if (sec.hasGeneral && !sec.isDate && !FmtDate.HasElapsed(sec)) {
+            bool hasDigitPh = false;
+            for (int ti = 0; ti < sec.toks.Count; ti = ti + 1) {
+                int tk = sec.toks[ti].kind;
+                if (tk == FmtTokKind.Dig0 || tk == FmtTokKind.DigHash || tk == FmtTokKind.DigQ) {
+                    hasDigitPh = true;
+                    break;
+                }
+            }
+            if (!hasDigitPh) {
+                StringBuilder gsb = new StringBuilder();
+                string gNum = FmtGeneral.Render(av);
+                for (int ti = 0; ti < sec.toks.Count; ti = ti + 1) {
+                    FmtTok t = sec.toks[ti];
+                    if (t.kind == FmtTokKind.General) { gsb.Append(gNum); }
+                    else if (t.kind == FmtTokKind.Lit && t.text != null) { gsb.Append(t.text); }
+                    else if (t.kind == FmtTokKind.Under) { gsb.Append(" "); }
+                    else if (t.kind == FmtTokKind.Percent) { gsb.Append("%"); }
+                }
+                string body = gsb.ToString();
+                if (autoMinus && neg && !isZero && !body.StartsWith("-")) {
+                    return "-" + body;
+                }
+                return body;
+            }
+        }
+        if (sec.isDate || FmtDate.HasElapsed(sec)) {
+            return FmtDate.Render(sec, value);
+        }
+        FmtDec d = FmtDec.FromDouble(av);
+        return FmtNumber.Render(sec, d, autoMinus && neg, av);
+    }
+
+    // General 口径。
+    public static string General(double value) {
+        return FmtGeneral.Render(value);
+    }
+
+    // 文本：走 @ 节；无文本节原样。
+    public static string FormatText(string text, string code) {
+        if (text == null) { return ""; }
+        if (code == null || code.Length == 0) { return text; }
+        return FormatCode.FormatTextWithModel(text, FmtParse.Parse(code));
+    }
+
+    public static string FormatTextWithModel(string text, FmtCodeModel m) {
+        if (text == null) { return ""; }
+        if (m == null) { return text; }
+        FmtSection sec = FormatCode.TextSection(m);
+        if (sec == null) { return text; }
+        return FormatCode.RenderTextSection(sec, text);
+    }
+
+    // 布尔：有文本节走 @ 节，否则 TRUE/FALSE。
+    public static string FormatBool(bool b, string code) {
+        string raw = b ? "TRUE" : "FALSE";
+        if (code == null || code.Length == 0) { return raw; }
+        return FormatCode.FormatBoolWithModel(b, FmtParse.Parse(code));
+    }
+
+    public static string FormatBoolWithModel(bool b, FmtCodeModel m) {
+        string raw = b ? "TRUE" : "FALSE";
+        if (m == null) { return raw; }
+        FmtSection sec = FormatCode.TextSection(m);
+        if (sec == null) { return raw; }
+        return FormatCode.RenderTextSection(sec, raw);
+    }
+
+    // CellValue 分派（Core 值模型对接）。
+    public static string FormatCell(CellValue v, string code) {
+        if (v == null || v.IsBlank()) { return ""; }
+        if (v.kind == CellValueKind.Number) { return FormatCode.Format(v.number, code); }
+        if (v.kind == CellValueKind.Text) { return FormatCode.FormatText(v.text, code); }
+        if (v.kind == CellValueKind.Bool) { return FormatCode.FormatBool(v.flag, code); }
+        return CellErrorText.Display(v.error);
+    }
+
+    // ---- 选段 ----
+
+    // 数值选段。数值节 = 不含 @ 的节（@ 节是文本节，实测 "0;@" 的负数走第一节
+    // 加负号：-1.5 → "-2"；单节 "@" 的数值走 General）。数值节间：条件节优先按序
+    // 取第一个命中；全不命中落第一个无条件段；无条件时按 1/2/3 节 正/负/零 指派
+    // （负数节渲染 |v| 不加号，"-7.00CR" 实测）。autoMinus：隐式负值（单数值节
+    // 全包 / 条件命中（恰 "<0" 除外，该命中抑制负号）/ 无条件兜底）→ true；
+    // 两节回落段（第二段）与显式负数节 → false。
+    public static FmtSection PickSection(FmtCodeModel m, double value, bool isZero, out bool autoMinus) {
+        autoMinus = false;
+        List<FmtSection> nums = new List<FmtSection>();
+        for (int i = 0; i < m.sections.Count; i = i + 1) {
+            if (!m.sections[i].hasAt) { nums.Add(m.sections[i]); }
+        }
+        if (nums.Count == 0) {
+            return null;                              // 无数值节 → General
+        }
+        bool anyCond = false;
+        for (int i = 0; i < nums.Count; i = i + 1) {
+            if (nums[i].hasCond) {
+                anyCond = true;
+                if (nums[i].CondMatch(value)) {
+                    // 负号抑制：条件节仅在恰好 "<0"（无等号、阈值 0）命中时"解释"
+                    // 了负号（实测 "[<0]\"B\"" -7 → "B" W4a；"[<=0]\"neg\"" -1234.5 →
+                    // "-neg" W5a 证伪 <= 半边；"[<=10]\"small\"" -7 → "-small" W4a）
+                    bool signExplained = nums[i].condOp == 1 && nums[i].condValue == 0.0;
+                    autoMinus = value < 0.0 && !signExplained;
+                    return nums[i];
+                }
+            }
+        }
+        if (anyCond) {
+            for (int i = 0; i < nums.Count; i = i + 1) {
+                if (!nums[i].hasCond) {
+                    if (nums.Count == 2 && i == 1) {
+                        // 两节回落段按负节语义：渲染绝对值、不加负号
+                        //（实测 "[>0]\"pos\";0.00" -1234.5 → "1234.50" W5a；
+                        // 与无条件两节 "pos;neg" 负节不加号同构）
+                        autoMinus = false;
+                    } else {
+                        // 三节及以上回落段保持前置负号（实测
+                        // "[>100]0.0;[>10]0.00;0.000" -1234.5 → "-1234.500" W4a）
+                        autoMinus = value < 0.0;
+                    }
+                    return nums[i];
+                }
+            }
+            return null;                              // 全条件且全不命中
+        }
+        if (nums.Count == 1) {
+            autoMinus = value < 0.0;
+            return nums[0];
+        }
+        if (nums.Count == 2) {
+            if (!isZero && value < 0.0) { return nums[1]; }
+            return nums[0];
+        }
+        if (!isZero && value < 0.0) { return nums[1]; }
+        if (!isZero && value > 0.0) { return nums[0]; }
+        return nums[2];                               // 零
+    }
+
+    // 文本节：4 节制取第 4 段；否则取含 @ 的最后一段；没有 → null（原样）。
+    public static FmtSection TextSection(FmtCodeModel m) {
+        if (m.sections.Count >= 4) { return m.sections[3]; }
+        for (int i = m.sections.Count - 1; i >= 0; i = i - 1) {
+            if (m.sections[i].hasAt) { return m.sections[i]; }
+        }
+        return null;
+    }
+
+    // @ 节渲染：@ → 文本；字面量原样；_x → 空格；其余记号跳过。
+    // 输出上限 65536 字节，防止恶意多 @ 格式串触发 GB 级放大 OOM。
+    public static string RenderTextSection(FmtSection sec, string text) {
+        if (text == null) { text = ""; }
+        StringBuilder sb = new StringBuilder();
+        int totalBytes = 0;
+        int maxBytes = 65536;
+        if (sec.generalLit) {
+            for (int i = 0; i < sec.toks.Count; i = i + 1) {
+                FmtTok t = sec.toks[i];
+                if (t.kind == FmtTokKind.Lit && t.text != null && t.text.Length > 0) {
+                    if (totalBytes + t.text.Length > maxBytes) { break; }
+                    sb.Append(t.text);
+                    totalBytes = totalBytes + t.text.Length;
+                }
+            }
+            if (text.Length > 0 && totalBytes < maxBytes) {
+                int avail = maxBytes - totalBytes;
+                string piece = text.Length <= avail ? text : text.Substring(0, avail);
+                sb.Append(piece);
+            }
+            return sb.ToString();
+        }
+        for (int i = 0; i < sec.toks.Count; i = i + 1) {
+            FmtTok t = sec.toks[i];
+            string piece = null;
+            if (t.kind == FmtTokKind.At) { piece = text; }
+            else if (t.kind == FmtTokKind.Lit) { piece = t.text; }
+            else if (t.kind == FmtTokKind.Under) { piece = " "; }
+            else if (t.kind == FmtTokKind.Dig0 || t.kind == FmtTokKind.DigHash || t.kind == FmtTokKind.DigQ) {
+                piece = t.text;                    // 文本节占位符按字面透出
+            }
+            else if (t.kind == FmtTokKind.Dot) { piece = "."; }
+            else if (t.kind == FmtTokKind.Comma) { piece = ","; }
+            else if (t.kind == FmtTokKind.Percent) { piece = "%"; }
+            else if (t.kind == FmtTokKind.Slash) { piece = "/"; }
+            if (piece == null || piece.Length == 0) { continue; }
+            if (totalBytes + piece.Length > maxBytes) { break; }
+            sb.Append(piece);
+            totalBytes = totalBytes + piece.Length;
+        }
+        return sb.ToString();
+    }
+}
+
+// 实例级数字格式解析缓存（零包级可变 static，供 GridControl/FormulaEngine/导出器按实例持有）。
+public class FormatCodeCache {
+    private Dictionary<string, FmtCodeModel> models;
+
+    public FormatCodeCache() {
+        this.models = new Dictionary<string, FmtCodeModel>();
+    }
+
+    public FmtCodeModel GetModel(string code) {
+        if (code == null || code.Length == 0) { return null; }
+        FmtCodeModel m = null;
+        if (this.models.TryGetValue(code, out m) && m != null) { return m; }
+        m = FmtParse.Parse(code);
+        if (this.models.Count >= 512) { this.models.Clear(); }
+        this.models[code] = m;
+        return m;
+    }
+
+    public string Format(double value, string code) {
+        if (code == null || code.Length == 0) { return FmtGeneral.Render(value); }
+        return FormatCode.FormatWithModel(value, this.GetModel(code));
+    }
+
+    public string FormatText(string text, string code) {
+        if (text == null) { return ""; }
+        if (code == null || code.Length == 0) { return text; }
+        return FormatCode.FormatTextWithModel(text, this.GetModel(code));
+    }
+
+    public string FormatBool(bool b, string code) {
+        string raw = b ? "TRUE" : "FALSE";
+        if (code == null || code.Length == 0) { return raw; }
+        return FormatCode.FormatBoolWithModel(b, this.GetModel(code));
+    }
+
+    public string FormatCell(CellValue v, string code) {
+        if (v == null || v.IsBlank()) { return ""; }
+        if (v.kind == CellValueKind.Number) { return this.Format(v.number, code); }
+        if (v.kind == CellValueKind.Text) { return this.FormatText(v.text, code); }
+        if (v.kind == CellValueKind.Bool) { return this.FormatBool(v.flag, code); }
+        return CellErrorText.Display(v.error);
+    }
+
+    public void Clear() {
+        this.models.Clear();
+    }
+}

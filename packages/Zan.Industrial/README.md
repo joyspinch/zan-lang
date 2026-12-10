@@ -33,7 +33,7 @@
 ```zan
 using System;
 using Gui;
-using Gui.Hmi;
+using Zan.Industrial.Hmi;
 
 class HmiScreen : Window {
     public HmiScreen() {

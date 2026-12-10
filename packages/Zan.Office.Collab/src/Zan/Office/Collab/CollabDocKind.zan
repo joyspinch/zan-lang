@@ -1,0 +1,449 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+
+namespace Zan.Office.Collab;
+
+// 异常安全的 JSON 解析辅助：协议/落盘/OT 边界统一经此入口解析，避免畸形输入抛穿调用栈。
+public static class CollabJsonUtil {
+    public static JsonValue SafeParse(string jsonText) {
+        if (jsonText == null || jsonText.Trim() == "") { return null; }
+        try {
+            return JsonValue.Parse(jsonText);
+        } catch (Exception) {
+            return null;
+        }
+    }
+
+    public static JsonValue SafeParseObjectOrEmpty(string jsonText, out bool ok) {
+        if (jsonText == null || jsonText.Trim() == "") {
+            ok = true;
+            return JsonValue.NewObject();
+        }
+        JsonValue jo = CollabJsonUtil.SafeParse(jsonText);
+        if (jo != null && jo.IsObject()) {
+            ok = true;
+            return jo;
+        }
+        ok = false;
+        return null;
+    }
+}
+
+// 协同文档种类（与四端引擎一一对应）。
+public enum CollabDocKind {
+    Xlsx = 1,
+    Bitable = 2,
+    Docx = 3,
+    Pptx = 4
+}
+
+// 协同消息信封类型（传输无关）。
+public enum CollabMsgKind {
+    JoinReq = 1,
+    JoinAck = 2,
+    OpSubmit = 3,
+    OpAck = 4,
+    OpBroadcast = 5,
+    OpReject = 6,
+    Presence = 7,
+    SnapshotSync = 8,
+    Leave = 9,
+    Ping = 10,
+    Pong = 11,
+    VersionCreateReq = 12,
+    VersionListReq = 13,
+    VersionListAck = 14,
+    VersionRestoreReq = 15
+}
+
+// 命名历史版本元数据（传输与时间线展示用，不含大快照体）。
+public class CollabVersionMeta {
+    public string versionId;
+    public long rev;
+    public string label;
+    public string authorId;
+    public string authorName;
+    public long createdAtMs;
+
+    public CollabVersionMeta(string versionId, long rev, string label, string authorId, string authorName, long createdAtMs) {
+        this.versionId = versionId == null ? "" : versionId;
+        this.rev = rev;
+        this.label = (label == null || label == "") ? ("版本 r" + rev.ToString()) : label;
+        this.authorId = authorId == null ? "" : authorId;
+        this.authorName = (authorName == null || authorName == "") ? "系统" : authorName;
+        this.createdAtMs = createdAtMs > 0L ? createdAtMs : DateTime.UtcNow().ToUnixMilliseconds();
+    }
+
+    public CollabVersionMeta Clone() {
+        return new CollabVersionMeta(this.versionId, this.rev, this.label, this.authorId, this.authorName, this.createdAtMs);
+    }
+
+    public JsonValue ToJsonValue() {
+        JsonValue jo = JsonValue.NewObject();
+        jo.PutStr("versionId", this.versionId);
+        jo.PutInt("rev", this.rev);
+        jo.PutStr("label", this.label);
+        jo.PutStr("authorId", this.authorId);
+        jo.PutStr("authorName", this.authorName);
+        jo.PutInt("createdAtMs", this.createdAtMs);
+        return jo;
+    }
+
+    public static CollabVersionMeta FromJsonValue(JsonValue jo) {
+        if (jo == null || !jo.IsObject()) { return null; }
+        return new CollabVersionMeta(
+            jo.Str("versionId", ""),
+            jo.Long("rev", 0L),
+            jo.Str("label", ""),
+            jo.Str("authorId", ""),
+            jo.Str("authorName", ""),
+            jo.Long("createdAtMs", 0L)
+        );
+    }
+}
+
+// 分布式防碰撞 ID 生成器（clientId + 单调序列，避免多端离线自增 ID 撞车）。
+public class CollabIdGen {
+    public string clientId;
+    public long seq;
+
+    public CollabIdGen(string clientId) {
+        this.clientId = (clientId == null || clientId == "") ? "cli_0" : clientId;
+        this.seq = 1L;
+    }
+
+    public string NextId(string prefix) {
+        string p = (prefix == null || prefix == "") ? "id" : prefix;
+        string outId = p + "_" + this.clientId + "_" + this.seq.ToString();
+        this.seq = this.seq + 1L;
+        return outId;
+    }
+
+    public long NextClock() {
+        long c = this.seq;
+        this.seq = this.seq + 1L;
+        return c;
+    }
+}
+
+// 统一原子协同操作（可序列化、可求逆、可做 OT 变换）。
+public class CollabOp {
+    public string opId;          // 全局唯一幂等键（clientId + seq）
+    public string clientId;
+    public string userId;
+    public long seq;             // 客户端单调序号
+    public long baseRev;         // 提交时客户端持有的全局版本号
+    public long serverRev;       // 服务端定序分配后的全局版本号（0=尚未定序）
+    public CollabDocKind docKind;
+    public string opType;        // 如 "bitable.set_cell", "xlsx.insert_rows", "pptx.move_shape", "docx.insert_text"
+    public string targetScope;   // 表/页/节 ID（如 tableId, sheetId, slideIdx, paraIdx）
+    public string targetId;      // 记录/格/形状 ID（如 recordId, "B3", shapeId）
+    public string fieldOrProp;   // 字段 ID / 属性名（如 fieldId, "fill", "text"）
+    public string payloadJson;   // 正向变更负载（JSON 对象字符串）
+    public string invertJson;    // 逆向变更负载（JSON 对象字符串，供本地撤销或 OP_REJECT 回滚）
+    public long timestampMs;
+
+    public CollabOp() {
+        this.opId = "";
+        this.clientId = "";
+        this.userId = "";
+        this.seq = 0L;
+        this.baseRev = 0L;
+        this.serverRev = 0L;
+        this.docKind = CollabDocKind.Bitable;
+        this.opType = "";
+        this.targetScope = "";
+        this.targetId = "";
+        this.fieldOrProp = "";
+        this.payloadJson = "{}";
+        this.invertJson = "{}";
+        this.timestampMs = 0L;
+    }
+
+    public static bool IsNoopType(string opType) {
+        return opType == "xlsx.noop" || opType == "docx.noop"
+            || opType == "pptx.noop" || opType == "bitable.noop";
+    }
+
+    public CollabOp Clone() {
+        CollabOp c = new CollabOp();
+        c.opId = this.opId;
+        c.clientId = this.clientId;
+        c.userId = this.userId;
+        c.seq = this.seq;
+        c.baseRev = this.baseRev;
+        c.serverRev = this.serverRev;
+        c.docKind = this.docKind;
+        c.opType = this.opType;
+        c.targetScope = this.targetScope;
+        c.targetId = this.targetId;
+        c.fieldOrProp = this.fieldOrProp;
+        c.payloadJson = this.payloadJson;
+        c.invertJson = this.invertJson;
+        c.timestampMs = this.timestampMs;
+        return c;
+    }
+
+    public JsonValue ToJsonValue() {
+        JsonValue jo = JsonValue.NewObject();
+        jo.PutStr("opId", this.opId);
+        jo.PutStr("clientId", this.clientId);
+        jo.PutStr("userId", this.userId);
+        jo.PutInt("seq", this.seq);
+        jo.PutInt("baseRev", this.baseRev);
+        jo.PutInt("serverRev", this.serverRev);
+        jo.PutInt("docKind", (long)((int)this.docKind));
+        jo.PutStr("opType", this.opType);
+        jo.PutStr("targetScope", this.targetScope);
+        jo.PutStr("targetId", this.targetId);
+        jo.PutStr("fieldOrProp", this.fieldOrProp);
+        jo.PutStr("payloadJson", this.payloadJson == null ? "{}" : this.payloadJson);
+        jo.PutStr("invertJson", this.invertJson == null ? "{}" : this.invertJson);
+        jo.PutInt("timestampMs", this.timestampMs);
+        return jo;
+    }
+
+    public static CollabOp FromJsonValue(JsonValue jo) {
+        if (jo == null || !jo.IsObject()) { return null; }
+        CollabOp op = new CollabOp();
+        op.opId = jo.Str("opId", "");
+        op.clientId = jo.Str("clientId", "");
+        op.userId = jo.Str("userId", "");
+        op.seq = jo.Long("seq", 0L);
+        op.baseRev = jo.Long("baseRev", 0L);
+        op.serverRev = jo.Long("serverRev", 0L);
+        int dk = jo.Int("docKind", 2);
+        if (dk == 1) { op.docKind = CollabDocKind.Xlsx; }
+        else if (dk == 3) { op.docKind = CollabDocKind.Docx; }
+        else if (dk == 4) { op.docKind = CollabDocKind.Pptx; }
+        else { op.docKind = CollabDocKind.Bitable; }
+        op.opType = jo.Str("opType", "");
+        op.targetScope = jo.Str("targetScope", "");
+        op.targetId = jo.Str("targetId", "");
+        op.fieldOrProp = jo.Str("fieldOrProp", "");
+        op.payloadJson = jo.Str("payloadJson", "{}");
+        op.invertJson = jo.Str("invertJson", "{}");
+        op.timestampMs = jo.Long("timestampMs", 0L);
+        return op;
+    }
+}
+
+// 实时协作者感知信息（光标 / 选区 / 正在编辑的软锁对象，不入 OpLog）。
+public class CollabPresence {
+    public string clientId;
+    public string userId;
+    public string userName;
+    public int colorArgb;
+    public CollabDocKind docKind;
+    public string scopeId;        // sheetId / tableId / slideIdx
+    public string cursorRef;      // 如 "B3" / "rec_1:fld_2" / "para=2,cp=5" / "shape=101"
+    public string selectionRef;   // 如 "B3:D5"
+    public string editingLockId;  // 正在独占编辑的对象（如 PPT shapeId 或 Bitable cell key）
+    public long updatedAtMs;
+
+    public CollabPresence() {
+        this.clientId = "";
+        this.userId = "";
+        this.userName = "";
+        this.colorArgb = (int)0xFF2563EB;
+        this.docKind = CollabDocKind.Bitable;
+        this.scopeId = "";
+        this.cursorRef = "";
+        this.selectionRef = "";
+        this.editingLockId = "";
+        this.updatedAtMs = 0L;
+    }
+
+    public CollabPresence Clone() {
+        CollabPresence p = new CollabPresence();
+        p.clientId = this.clientId;
+        p.userId = this.userId;
+        p.userName = this.userName;
+        p.colorArgb = this.colorArgb;
+        p.docKind = this.docKind;
+        p.scopeId = this.scopeId;
+        p.cursorRef = this.cursorRef;
+        p.selectionRef = this.selectionRef;
+        p.editingLockId = this.editingLockId;
+        p.updatedAtMs = this.updatedAtMs;
+        return p;
+    }
+
+    public JsonValue ToJsonValue() {
+        JsonValue jo = JsonValue.NewObject();
+        jo.PutStr("clientId", this.clientId);
+        jo.PutStr("userId", this.userId);
+        jo.PutStr("userName", this.userName);
+        jo.PutInt("colorArgb", (long)this.colorArgb);
+        jo.PutInt("docKind", (long)((int)this.docKind));
+        jo.PutStr("scopeId", this.scopeId);
+        jo.PutStr("cursorRef", this.cursorRef);
+        jo.PutStr("selectionRef", this.selectionRef);
+        jo.PutStr("editingLockId", this.editingLockId);
+        jo.PutInt("updatedAtMs", this.updatedAtMs);
+        return jo;
+    }
+
+    public static CollabPresence FromJsonValue(JsonValue jo) {
+        if (jo == null || !jo.IsObject()) { return null; }
+        CollabPresence p = new CollabPresence();
+        p.clientId = jo.Str("clientId", "");
+        p.userId = jo.Str("userId", "");
+        p.userName = jo.Str("userName", "");
+        p.colorArgb = jo.Int("colorArgb", (int)0xFF2563EB);
+        int dk = jo.Int("docKind", 2);
+        if (dk == 1) { p.docKind = CollabDocKind.Xlsx; }
+        else if (dk == 3) { p.docKind = CollabDocKind.Docx; }
+        else if (dk == 4) { p.docKind = CollabDocKind.Pptx; }
+        else { p.docKind = CollabDocKind.Bitable; }
+        p.scopeId = jo.Str("scopeId", "");
+        p.cursorRef = jo.Str("cursorRef", "");
+        p.selectionRef = jo.Str("selectionRef", "");
+        p.editingLockId = jo.Str("editingLockId", "");
+        p.updatedAtMs = jo.Long("updatedAtMs", 0L);
+        return p;
+    }
+
+    public static int PaletteColor(int idx) {
+        int m = idx < 0 ? (0 - idx) : idx;
+        m = m % 6;
+        if (m == 0) { return (int)0xFF2563EB; }
+        if (m == 1) { return (int)0xFF059669; }
+        if (m == 2) { return (int)0xFFD97706; }
+        if (m == 3) { return (int)0xFFDC2626; }
+        if (m == 4) { return (int)0xFF7C3AED; }
+        return (int)0xFF0891B2;
+    }
+}
+
+// 通用协议信封（直接交由外部 WS/RPC/MQ 通道序列化收发）。
+public class CollabEnvelope {
+    public CollabMsgKind kind;
+    public string roomId;
+    public string docId;
+    public string senderClientId;
+    public string senderUserId;
+    public long rev;
+    public string ackOpId;
+    public string reason;
+    public string snapshotData;    // JSON 或 Base64 二进制文档快照
+    public string permJson;        // JoinAck 下发的有效用户权限策略 JSON
+    public List<CollabOp> ops;
+    public CollabPresence presence;
+    public List<CollabPresence> peers;
+    public List<CollabVersionMeta> versions;
+
+    public CollabEnvelope() {
+        this.kind = CollabMsgKind.OpSubmit;
+        this.roomId = "";
+        this.docId = "";
+        this.senderClientId = "";
+        this.senderUserId = "";
+        this.rev = 0L;
+        this.ackOpId = "";
+        this.reason = "";
+        this.snapshotData = "";
+        this.permJson = "";
+        this.ops = new List<CollabOp>();
+        this.presence = null;
+        this.peers = new List<CollabPresence>();
+        this.versions = new List<CollabVersionMeta>();
+    }
+
+    public string EncodeJson() {
+        JsonValue jo = JsonValue.NewObject();
+        jo.PutInt("kind", (long)((int)this.kind));
+        jo.PutStr("roomId", this.roomId);
+        jo.PutStr("docId", this.docId);
+        jo.PutStr("senderClientId", this.senderClientId);
+        jo.PutStr("senderUserId", this.senderUserId);
+        jo.PutInt("rev", this.rev);
+        jo.PutStr("ackOpId", this.ackOpId);
+        jo.PutStr("reason", this.reason);
+        jo.PutStr("permJson", this.permJson);
+        jo.PutStr("snapshotData", this.snapshotData);
+
+        JsonValue opsArr = JsonValue.NewArray();
+        for (int i = 0; i < this.ops.Count; i = i + 1) {
+            opsArr.Append(this.ops[i].ToJsonValue());
+        }
+        jo.Put("ops", opsArr);
+
+        if (this.presence != null) {
+            jo.Put("presence", this.presence.ToJsonValue());
+        }
+        JsonValue peersArr = JsonValue.NewArray();
+        for (int i = 0; i < this.peers.Count; i = i + 1) {
+            peersArr.Append(this.peers[i].ToJsonValue());
+        }
+        jo.Put("peers", peersArr);
+        if (this.versions != null && this.versions.Count > 0) {
+            JsonValue versArr = JsonValue.NewArray();
+            for (int i = 0; i < this.versions.Count; i = i + 1) {
+                versArr.Append(this.versions[i].ToJsonValue());
+            }
+            jo.Put("versions", versArr);
+        }
+        return jo.ToJson();
+    }
+
+    public static CollabEnvelope DecodeJson(string jsonText) {
+        JsonValue jo = CollabJsonUtil.SafeParse(jsonText);
+        if (jo == null || !jo.IsObject()) { return null; }
+        CollabEnvelope env = new CollabEnvelope();
+        int k = jo.Int("kind", 3);
+        if (k == 1) { env.kind = CollabMsgKind.JoinReq; }
+        else if (k == 2) { env.kind = CollabMsgKind.JoinAck; }
+        else if (k == 3) { env.kind = CollabMsgKind.OpSubmit; }
+        else if (k == 4) { env.kind = CollabMsgKind.OpAck; }
+        else if (k == 5) { env.kind = CollabMsgKind.OpBroadcast; }
+        else if (k == 6) { env.kind = CollabMsgKind.OpReject; }
+        else if (k == 7) { env.kind = CollabMsgKind.Presence; }
+        else if (k == 8) { env.kind = CollabMsgKind.SnapshotSync; }
+        else if (k == 9) { env.kind = CollabMsgKind.Leave; }
+        else if (k == 10) { env.kind = CollabMsgKind.Ping; }
+        else if (k == 11) { env.kind = CollabMsgKind.Pong; }
+        else if (k == 12) { env.kind = CollabMsgKind.VersionCreateReq; }
+        else if (k == 13) { env.kind = CollabMsgKind.VersionListReq; }
+        else if (k == 14) { env.kind = CollabMsgKind.VersionListAck; }
+        else if (k == 15) { env.kind = CollabMsgKind.VersionRestoreReq; }
+
+        env.roomId = jo.Str("roomId", "");
+        env.docId = jo.Str("docId", "");
+        env.senderClientId = jo.Str("senderClientId", "");
+        env.senderUserId = jo.Str("senderUserId", "");
+        env.rev = jo.Long("rev", 0L);
+        env.ackOpId = jo.Str("ackOpId", "");
+        env.reason = jo.Str("reason", "");
+        env.snapshotData = jo.Str("snapshotData", "");
+        env.permJson = jo.Str("permJson", "");
+
+        JsonValue opsVal = jo.Get("ops");
+        if (opsVal != null && opsVal.IsArray() && opsVal.items != null) {
+            for (int i = 0; i < opsVal.items.Count; i = i + 1) {
+                CollabOp op = CollabOp.FromJsonValue(opsVal.items[i]);
+                if (op != null) { env.ops.Add(op); }
+            }
+        }
+        JsonValue presVal = jo.Get("presence");
+        if (presVal != null && presVal.IsObject()) {
+            env.presence = CollabPresence.FromJsonValue(presVal);
+        }
+        JsonValue peersVal = jo.Get("peers");
+        if (peersVal != null && peersVal.IsArray() && peersVal.items != null) {
+            for (int i = 0; i < peersVal.items.Count; i = i + 1) {
+                CollabPresence p = CollabPresence.FromJsonValue(peersVal.items[i]);
+                if (p != null) { env.peers.Add(p); }
+            }
+        }
+        JsonValue versVal = jo.Get("versions");
+        if (versVal != null && versVal.IsArray() && versVal.items != null) {
+            for (int i = 0; i < versVal.items.Count; i = i + 1) {
+                CollabVersionMeta vm = CollabVersionMeta.FromJsonValue(versVal.items[i]);
+                if (vm != null) { env.versions.Add(vm); }
+            }
+        }
+        return env;
+    }
+}

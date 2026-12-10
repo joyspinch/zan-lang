@@ -1,0 +1,294 @@
+using System;
+using System.Json;
+using System.Security.Cryptography;
+using Zan.Web3.Types;
+using Zan.Web3.Encoding;
+
+namespace Zan.Web3.Rpc;
+
+// 标准以太坊 JSON-RPC 生产客户端，涵盖节点通信、错误穿透、Gas 动态估算与交易确认轮询。
+// 传输驱动必须显式注入（IRpcTransport）：本包不内置真实网络栈，真实
+// Socket/HTTP 驱动由宿主按运行环境提供；不再提供静默默认 Mock 的单参
+// 构造——那会让"连着真链"的调用全部命中固定假回包。
+public class Web3Client {
+
+    public string RpcUrl;
+    public string Host;
+    public int Port;
+    public bool UseTls;
+    public string Path;
+    public IRpcTransport Transport;
+
+    public string LastError = "";           // 记录最近一次 RPC 调用的服务端错误信息 (Revert / Insufficient funds 等)
+
+    private int _requestId = 1;
+
+    public Web3Client(string rpcUrl, IRpcTransport transport) {
+        if (transport == null) {
+            throw new ArgumentException("Web3Client: transport must be explicit (inject IRpcTransport; use MockRpcTransport only for tests)");
+        }
+        RpcUrl = rpcUrl != null ? rpcUrl : "http://127.0.0.1:8545";
+        Transport = transport;
+        parseUrl(RpcUrl);
+    }
+
+    // 解析标准 HTTP / HTTPS RPC URL
+    private void parseUrl(string url) {
+        string u = url.Trim();
+        if (u.StartsWith("https://") || u.StartsWith("HTTPS://")) {
+            UseTls = true;
+            Port = 443;
+            u = u.Substring(8);
+        } else if (u.StartsWith("http://") || u.StartsWith("HTTP://")) {
+            UseTls = false;
+            Port = 8545;
+            u = u.Substring(7);
+        } else {
+            UseTls = false;
+            Port = 8545;
+        }
+
+        int slashIdx = u.IndexOf("/");
+        if (slashIdx >= 0) {
+            Host = u.Substring(0, slashIdx);
+            Path = u.Substring(slashIdx);
+        } else {
+            Host = u;
+            Path = "/";
+        }
+
+        if (Host.StartsWith("[")) {
+            int rb = Host.IndexOf("]");
+            if (rb > 1) {
+                string rest = Host.Substring(rb + 1);
+                Host = Host.Substring(1, rb - 1);
+                if (rest.StartsWith(":")) {
+                    string portStr = rest.Substring(1);
+                    int p = 0;
+                    for (int i = 0; i < portStr.Length; i = i + 1) {
+                        int c = portStr[i] - 48;
+                        if (c >= 0 && c <= 9) { p = p * 10 + c; }
+                    }
+                    if (p > 0 && p <= 65535) { Port = p; }
+                }
+            }
+        } else {
+            int colonIdx = Host.IndexOf(":");
+            if (colonIdx >= 0) {
+                string portStr = Host.Substring(colonIdx + 1);
+                Host = Host.Substring(0, colonIdx);
+                int p = 0;
+                for (int i = 0; i < portStr.Length; i = i + 1) {
+                    int c = portStr[i] - 48;
+                    if (c >= 0 && c <= 9) { p = p * 10 + c; }
+                }
+                if (p > 0 && p <= 65535) { Port = p; }
+            }
+        }
+    }
+
+    // 十六进制字符串转为 long 整数（处理形如 "0x1b4" 或 "0x0"；非法字符返回 0）
+    public static long HexToLong(string hex) {
+        if (hex == null) { return 0; }
+        string clean = hex.Trim();
+        if (clean.StartsWith("0x") || clean.StartsWith("0X")) {
+            clean = clean.Substring(2);
+        }
+        if (clean.Length == 0) { return 0; }
+        long val = 0;
+        for (int i = 0; i < clean.Length; i = i + 1) {
+            int c = clean[i] & 255;
+            int digit = -1;
+            if (c >= 48 && c <= 57) { digit = c - 48; }
+            else if (c >= 97 && c <= 102) { digit = c - 97 + 10; }
+            else if (c >= 65 && c <= 70) { digit = c - 65 + 10; }
+            if (digit < 0) { return 0; }
+            val = (val << 4) | (long)digit;
+        }
+        return val;
+    }
+
+    // 格式化以太坊 JSON-RPC QUANTITY 十六进制串（无多余前导零，零为 "0x0"）
+    private static string FormatQuantity(BigInt value) {
+        if (value == null) { return "0x0"; }
+        string raw = Hex.Encode(value.ToBytesBE(32), 32);
+        int start = 0;
+        while (start < raw.Length - 1 && raw[start] == '0') {
+            start = start + 1;
+        }
+        return "0x" + raw.Substring(start);
+    }
+
+    private static JsonDoc TryParseObject(string jsonResponse) {
+        if (jsonResponse == null || jsonResponse.Length == 0) { return null; }
+        try {
+            JsonDoc doc = JsonDoc.Parse(jsonResponse);
+            if (doc != null && doc.root >= 0 && doc.KindAt(doc.root) == 5) {
+                return doc;
+            }
+        } catch (Exception _ex) {
+            return null;
+        }
+        return null;
+    }
+
+    // 从 JSON 响应文本中提取 "error.message"（错误穿透防御，杜绝静默失败）
+    public static string ExtractError(string jsonResponse) {
+        JsonDoc doc = TryParseObject(jsonResponse);
+        if (doc == null) { return ""; }
+        int errNode = doc.Get(doc.root, "error");
+        if (errNode < 0 || doc.KindAt(errNode) == 0) { return ""; }
+        if (doc.KindAt(errNode) == 5) {
+            int msgNode = doc.Get(errNode, "message");
+            if (msgNode >= 0 && doc.KindAt(msgNode) == 3) {
+                string msg = doc.StrAt(msgNode, "");
+                return msg.Length > 0 ? msg : "RPC Error";
+            }
+            return "RPC Error";
+        }
+        if (doc.KindAt(errNode) == 3) {
+            string msg = doc.StrAt(errNode, "");
+            return msg.Length > 0 ? msg : "RPC Error";
+        }
+        return "RPC Error";
+    }
+
+    // 从 JSON 响应文本中提取 "result" 字段的值（去除外层引号）
+    public static string ExtractResult(string jsonResponse) {
+        JsonDoc doc = TryParseObject(jsonResponse);
+        if (doc == null) { return ""; }
+
+        int errNode = doc.Get(doc.root, "error");
+        if (errNode >= 0 && doc.KindAt(errNode) != 0) {
+            return "";
+        }
+
+        int resNode = doc.Get(doc.root, "result");
+        if (resNode < 0) { return ""; }
+        int k = doc.KindAt(resNode);
+        if (k == 0) { return "null"; }
+        return doc.StrAt(resNode, "");
+    }
+
+    private string SendPrebuiltRequest(string reqJson) {
+        string respJson = Transport.Send(Host, Port, UseTls, Path, reqJson);
+        LastError = ExtractError(respJson);
+        return ExtractResult(respJson);
+    }
+
+    private int NextRequestId() {
+        int id = _requestId;
+        _requestId = _requestId + 1;
+        return id;
+    }
+
+    // 发送基础 JSON-RPC 请求并返回提取后的结果字符串
+    public string SendRpc(string method, string paramsJson) {
+        string reqJson = JsonRpcBuilder.BuildRequest(method, paramsJson, NextRequestId());
+        return SendPrebuiltRequest(reqJson);
+    }
+
+    // 获取当前最新区块高度
+    public long GetBlockNumber() {
+        string res = SendPrebuiltRequest(JsonRpcBuilder.BlockNumber(NextRequestId()));
+        return HexToLong(res);
+    }
+
+    // 查询账户以太币余额 (Wei)
+    public BigInt GetBalance(Address address, string blockTag) {
+        string res = SendPrebuiltRequest(JsonRpcBuilder.GetBalance(address, blockTag, NextRequestId()));
+        return Abi.DecodeUint256(res);
+    }
+
+    // 查询网络当前实时 Gas 价格 (Wei)
+    public BigInt GetGasPrice() {
+        string res = SendPrebuiltRequest(JsonRpcBuilder.GasPrice(NextRequestId()));
+        return Abi.DecodeUint256(res);
+    }
+
+    // 动态估算交易所需 GasLimit (eth_estimateGas)
+    public long EstimateGas(Address from, Address to, string dataHex, BigInt value) {
+        string valHex = FormatQuantity(value);
+        string reqJson = JsonRpcBuilder.EstimateGas(
+            from != null ? from : Address.Zero,
+            to != null ? to : Address.Zero,
+            dataHex,
+            valHex,
+            NextRequestId());
+        string res = SendPrebuiltRequest(reqJson);
+        return HexToLong(res);
+    }
+
+    // 查询账户当前确认的交易笔数 (Nonce)
+    public long GetTransactionCount(Address address, string blockTag) {
+        string res = SendPrebuiltRequest(JsonRpcBuilder.GetTransactionCount(address, blockTag, NextRequestId()));
+        return HexToLong(res);
+    }
+
+    // 执行智能合约只读调用 (eth_call)
+    public string Call(Address to, string dataHex, string blockTag) {
+        return SendPrebuiltRequest(JsonRpcBuilder.Call(to, dataHex, blockTag, NextRequestId()));
+    }
+
+    // 广播已签名的原始交易十六进制字符串，返回交易哈希 (txHash)
+    public string SendRawTransaction(string rawTxHex) {
+        return SendPrebuiltRequest(JsonRpcBuilder.SendRawTransaction(rawTxHex, NextRequestId()));
+    }
+
+    // 查询交易收据 (eth_getTransactionReceipt)
+    public TransactionReceipt GetTransactionReceipt(string txHash) {
+        if (txHash == null || txHash.Length == 0) { return null; }
+        string reqJson = JsonRpcBuilder.GetTransactionReceipt(txHash, NextRequestId());
+        string respJson = Transport.Send(Host, Port, UseTls, Path, reqJson);
+        LastError = ExtractError(respJson);
+
+        JsonDoc doc = TryParseObject(respJson);
+        if (doc == null) { return null; }
+        int resNode = doc.Get(doc.root, "result");
+        if (resNode < 0 || doc.KindAt(resNode) != 5) {
+            return null;
+        }
+
+        TransactionReceipt receipt = new TransactionReceipt();
+        receipt.TransactionHash = txHash;
+        receipt.BlockNumber = HexToLong(doc.StrAt(doc.Get(resNode, "blockNumber"), ""));
+        receipt.Status = (int)HexToLong(doc.StrAt(doc.Get(resNode, "status"), ""));
+        receipt.GasUsed = HexToLong(doc.StrAt(doc.Get(resNode, "gasUsed"), ""));
+        string fromStr = doc.StrAt(doc.Get(resNode, "from"), "");
+        if (fromStr.Length > 0) {
+            Address parsedFrom = Address.Parse(fromStr);
+            if (parsedFrom != null) { receipt.From = parsedFrom; }
+        }
+        string toStr = doc.StrAt(doc.Get(resNode, "to"), "");
+        if (toStr.Length > 0) {
+            Address parsedTo = Address.Parse(toStr);
+            if (parsedTo != null) { receipt.To = parsedTo; }
+        }
+        string contractStr = doc.StrAt(doc.Get(resNode, "contractAddress"), "");
+        if (contractStr.Length > 0) {
+            Address parsedContract = Address.Parse(contractStr);
+            if (parsedContract != null) { receipt.ContractAddress = parsedContract; }
+        }
+        return receipt;
+    }
+
+    // 轮询等待交易上链打包并返回回执 (生产必备)
+    public TransactionReceipt WaitForTransactionReceipt(string txHash, int maxRetries) {
+        int retries = maxRetries > 0 ? maxRetries : 30;
+        for (int i = 0; i < retries; i = i + 1) {
+            TransactionReceipt receipt = GetTransactionReceipt(txHash);
+            if (receipt != null && receipt.BlockNumber > 0) {
+                return receipt;
+            }
+        }
+        return null;
+    }
+
+    // 查询 ERC-20 代币余额
+    public BigInt CallErc20BalanceOf(Address tokenContract, Address account) {
+        byte[] calldata = Abi.EncodeErc20BalanceOf(account);
+        string calldataHex = "0x" + Hex.Encode(calldata, calldata.Length);
+        string resHex = Call(tokenContract, calldataHex, "latest");
+        return Abi.DecodeUint256(resHex);
+    }
+}

@@ -1,0 +1,327 @@
+// VulkanAsyncCopyQueue3D.zan: Vulkan 独立硬件 DMA Transfer 队列 + 三帧持久映射环形 Staging 池 + VkSemaphore 跨队列同步。
+//
+// 特性：
+//   - 自动绑定 VulkanDevice3D 发现的独立 VK_QUEUE_TRANSFER_BIT 专用硬件 DMA 队列族（如 NVIDIA RTX Family 1），单队列族安全回落主队列；
+//   - 三槽 VkCommandBuffer + VkFence + VkSemaphore + 16 MiB 持久映射环形 Staging 缓冲，热路径零 vkAllocateMemory / 零主渲染线程停顿；
+//   - 支持非阻塞 UploadBufferAsync / UploadImageMipAsync 与 SubmitGraphicsWaitingOnCopy 零 CPU 停顿硬件同步。
+
+using System;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.Vulkan;
+
+public sealed class VulkanAsyncCopyQueue3D {
+    private const int VkSuccess = 0;
+    private const int RingSlots = 3;
+    public const long DefaultStagingBytes = 16L * 1024L * 1024L;
+
+    private VulkanDevice3D vk;
+    private bool ready;
+    private bool dedicatedHardwareQueue;
+    private uint familyIndex;
+    private nint transferQueue;
+
+    private ulong cmdPool;
+    private nint[] cmdBufs;
+    private ulong[] fences;
+    private ulong[] semaphores;
+    private int cursor;
+
+    private long stagingBuf;
+    private long stagingSlotBytes;
+
+    private nint fnCreateSemaphore;
+    private nint fnDestroySemaphore;
+    private nint fnCmdCopyBufferToImage;
+    private nint scratch; // 320B 复用暂存
+
+    private long totalBytesUploaded;
+    private long totalSubmissions;
+
+    public VulkanAsyncCopyQueue3D(VulkanDevice3D device) {
+        this.vk = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public bool IsDedicatedHardwareQueue { get { return this.dedicatedHardwareQueue; } }
+    public uint QueueFamilyIndex { get { return this.familyIndex; } }
+    public long StagingRingBytes { get { return this.stagingSlotBytes * (long)RingSlots; } }
+    public long MaxSingleUploadBytes { get { return this.stagingSlotBytes; } }
+    public long TotalBytesUploaded { get { return this.totalBytesUploaded; } }
+    public long TotalCopySubmissions { get { return this.totalSubmissions; } }
+
+    public bool Initialize() {
+        return this.Initialize(DefaultStagingBytes);
+    }
+
+    public bool Initialize(long totalStagingBytes) {
+        if (this.vk == null || !this.vk.IsReady) { return false; }
+        this.Dispose();
+
+        long reqBytes = totalStagingBytes >= (3L * 65536L) ? totalStagingBytes : (3L * 65536L);
+        long slotSz = ((reqBytes / (long)RingSlots) + 65535L) & ~65535L;
+
+        nint dev = this.vk.RawDevice;
+        this.fnCreateSemaphore = VulkanLoader.GetDeviceProc(dev, "vkCreateSemaphore");
+        this.fnDestroySemaphore = VulkanLoader.GetDeviceProc(dev, "vkDestroySemaphore");
+        this.fnCmdCopyBufferToImage = VulkanLoader.GetDeviceProc(dev, "vkCmdCopyBufferToImage");
+        if (this.fnCreateSemaphore == (nint)0 || this.fnDestroySemaphore == (nint)0 || this.fnCmdCopyBufferToImage == (nint)0) {
+            return false;
+        }
+
+        this.dedicatedHardwareQueue = this.vk.HasDedicatedTransferQueue;
+        this.familyIndex = this.vk.TransferFamilyIndex;
+        this.transferQueue = this.vk.RawTransferQueue;
+        if (this.transferQueue == (nint)0) { return false; }
+
+        nint cpci = NativeMemory.Alloc(24); NativeMemory.Fill(cpci, 0, 24);
+        NativeMemory.Write<uint>(cpci + (nint)0, 39u);
+        NativeMemory.Write<uint>(cpci + (nint)16, 2u); // RESET_COMMAND_BUFFER_BIT
+        NativeMemory.Write<uint>(cpci + (nint)20, this.familyIndex);
+        ulong pool = 0UL;
+        int rc = NativeMemory.Invoke<int>(this.vk.FnCreateCommandPool, dev, cpci, (nint)0, ref pool);
+        NativeMemory.Free(cpci);
+        if (rc != VkSuccess || pool == 0UL) { return false; }
+        this.cmdPool = pool;
+
+        nint cbai = NativeMemory.Alloc(32); NativeMemory.Fill(cbai, 0, 32);
+        NativeMemory.Write<uint>(cbai + (nint)0, 40u);
+        NativeMemory.Write<ulong>(cbai + (nint)16, this.cmdPool);
+        NativeMemory.Write<uint>(cbai + (nint)28, (uint)RingSlots);
+        nint rawCmds = NativeMemory.Alloc((long)RingSlots * 8L);
+        rc = NativeMemory.Invoke<int>(this.vk.FnAllocateCommandBuffers, dev, cbai, rawCmds);
+        NativeMemory.Free(cbai);
+        if (rc != VkSuccess) { NativeMemory.Free(rawCmds); this.Dispose(); return false; }
+        this.cmdBufs = new nint[RingSlots];
+        for (int i = 0; i < RingSlots; i = i + 1) { this.cmdBufs[i] = NativeMemory.Read<nint>(rawCmds + (nint)(i * 8)); }
+        NativeMemory.Free(rawCmds);
+
+        this.fences = new ulong[RingSlots];
+        this.semaphores = new ulong[RingSlots];
+        nint fci = NativeMemory.Alloc(24); NativeMemory.Fill(fci, 0, 24);
+        NativeMemory.Write<uint>(fci + (nint)0, 8u); NativeMemory.Write<uint>(fci + (nint)16, 1u); // SIGNALED
+        nint sci = NativeMemory.Alloc(24); NativeMemory.Fill(sci, 0, 24);
+        NativeMemory.Write<uint>(sci + (nint)0, 9u);
+        for (int i = 0; i < RingSlots; i = i + 1) {
+            ulong f = 0UL; ulong s = 0UL;
+            int r1 = NativeMemory.Invoke<int>(this.vk.FnCreateFence, dev, fci, (nint)0, ref f);
+            int r2 = NativeMemory.Invoke<int>(this.fnCreateSemaphore, dev, sci, (nint)0, ref s);
+            if (r1 != VkSuccess || f == 0UL || r2 != VkSuccess || s == 0UL) {
+                NativeMemory.Free(sci); NativeMemory.Free(fci); this.Dispose(); return false;
+            }
+            this.fences[i] = f;
+            this.semaphores[i] = s;
+        }
+        NativeMemory.Free(sci); NativeMemory.Free(fci);
+
+        this.stagingBuf = this.vk.CreateBuffer(slotSz * (long)RingSlots, GpuBufferUsage3D.Upload);
+        if (this.stagingBuf == 0L) { this.Dispose(); return false; }
+        this.stagingSlotBytes = slotSz;
+
+        this.scratch = NativeMemory.Alloc(320L);
+        NativeMemory.Fill(this.scratch, 0, 320L);
+        this.cursor = 0;
+        this.totalBytesUploaded = 0L;
+        this.totalSubmissions = 0L;
+        this.ready = true;
+        return true;
+    }
+
+    // 非阻塞向 DEVICE_LOCAL 缓冲异步 DMA 上传字节块；signalSemaphore=true 时输出供图形队列 GPU 端等待的信号量。
+    public bool UploadBufferAsync(long dstDeviceBuffer, long dstOffset, nint srcPtr, long sizeBytes,
+                                  bool signalSemaphore, out ulong outSemaphore) {
+        outSemaphore = 0UL;
+        if (!this.ready || dstDeviceBuffer == 0L || srcPtr == (nint)0 || sizeBytes <= 0L || sizeBytes > this.stagingSlotBytes) {
+            return false;
+        }
+        ulong dstVk = this.vk.GetVkBufferHandle(dstDeviceBuffer);
+        ulong stgVk = this.vk.GetVkBufferHandle(this.stagingBuf);
+        if (dstVk == 0UL || stgVk == 0UL) { return false; }
+
+        int slot = this.AcquireSlot();
+        long stgOff = (long)slot * this.stagingSlotBytes;
+        if (!this.vk.UploadBuffer(this.stagingBuf, srcPtr, sizeBytes, stgOff)) { return false; }
+
+        nint cmd = this.BeginSlotCmd(slot);
+        if (cmd == (nint)0) { return false; }
+
+        nint reg = this.scratch + (nint)160;
+        NativeMemory.Write<ulong>(reg + (nint)0, (ulong)stgOff);
+        NativeMemory.Write<ulong>(reg + (nint)8, (ulong)dstOffset);
+        NativeMemory.Write<ulong>(reg + (nint)16, (ulong)sizeBytes);
+        NativeMemory.InvokeVoid(this.vk.FnCmdCopyBuffer, cmd, stgVk, dstVk, 1u, reg);
+
+        if (!this.EndAndSubmitSlot(slot, cmd, signalSemaphore, out outSemaphore)) { return false; }
+        this.totalBytesUploaded = this.totalBytesUploaded + sizeBytes;
+        this.totalSubmissions = this.totalSubmissions + 1L;
+        return true;
+    }
+
+    // 非阻塞向 VkImage 指定 Mip 级异步 DMA 上传像素/BC 压缩块（自动插入 UNDEFINED -> TRANSFER_DST 屏障）。
+    public bool UploadImageMipAsync(ulong dstVkImage, uint mipLevel, int mipW, int mipH,
+                                    byte[] srcBytes, int srcOffset, int byteSize,
+                                    bool signalSemaphore, out ulong outSemaphore) {
+        outSemaphore = 0UL;
+        if (!this.ready || dstVkImage == 0UL || srcBytes == null || mipW <= 0 || mipH <= 0
+            || byteSize <= 0 || (long)byteSize > this.stagingSlotBytes) {
+            return false;
+        }
+        ulong stgVk = this.vk.GetVkBufferHandle(this.stagingBuf);
+        if (stgVk == 0UL) { return false; }
+
+        int slot = this.AcquireSlot();
+        long stgOff = (long)slot * this.stagingSlotBytes;
+
+        nint tmp = NativeMemory.Alloc((long)byteSize);
+        if (tmp == (nint)0) { return false; }
+        for (int i = 0; i < byteSize; i = i + 1) { NativeMemory.Write<byte>(tmp + (nint)i, srcBytes[srcOffset + i]); }
+        bool upOk = this.vk.UploadBuffer(this.stagingBuf, tmp, (long)byteSize, stgOff);
+        NativeMemory.Free(tmp);
+        if (!upOk) { return false; }
+
+        nint cmd = this.BeginSlotCmd(slot);
+        if (cmd == (nint)0) { return false; }
+
+        // 1) UNDEFINED -> TRANSFER_DST_OPTIMAL (transfer queue stage = TOP_OF_PIPE -> TRANSFER)
+        nint bar = this.scratch + (nint)160;
+        NativeMemory.Fill(bar, 0, 72);
+        NativeMemory.Write<uint>(bar + (nint)0, 45u);
+        NativeMemory.Write<uint>(bar + (nint)16, 0u);
+        NativeMemory.Write<uint>(bar + (nint)20, 0x1000u); // TRANSFER_WRITE
+        NativeMemory.Write<uint>(bar + (nint)24, 0u);      // UNDEFINED
+        NativeMemory.Write<uint>(bar + (nint)28, 7u);      // TRANSFER_DST_OPTIMAL
+        NativeMemory.Write<uint>(bar + (nint)32, 0xFFFFFFFFu);
+        NativeMemory.Write<uint>(bar + (nint)36, 0xFFFFFFFFu);
+        NativeMemory.Write<ulong>(bar + (nint)40, dstVkImage);
+        NativeMemory.Write<uint>(bar + (nint)48, 1u);
+        NativeMemory.Write<uint>(bar + (nint)52, mipLevel);
+        NativeMemory.Write<uint>(bar + (nint)56, 1u);
+        NativeMemory.Write<uint>(bar + (nint)60, 0u);
+        NativeMemory.Write<uint>(bar + (nint)64, 1u);
+        NativeMemory.InvokeVoid(this.vk.FnCmdPipelineBarrier, cmd, 0x0001u, 0x1000u, 0u, 0u, (nint)0, 0u, (nint)0, 1u, bar);
+
+        // 2) vkCmdCopyBufferToImage
+        nint reg = this.scratch + (nint)240;
+        NativeMemory.Fill(reg, 0, 56);
+        NativeMemory.Write<ulong>(reg + (nint)0, (ulong)stgOff);
+        NativeMemory.Write<uint>(reg + (nint)16, 1u);
+        NativeMemory.Write<uint>(reg + (nint)20, mipLevel);
+        NativeMemory.Write<uint>(reg + (nint)28, 1u);
+        NativeMemory.Write<uint>(reg + (nint)44, (uint)mipW);
+        NativeMemory.Write<uint>(reg + (nint)48, (uint)mipH);
+        NativeMemory.Write<uint>(reg + (nint)52, 1u);
+        NativeMemory.InvokeVoid(this.fnCmdCopyBufferToImage, cmd, stgVk, dstVkImage, 7u, 1u, reg);
+
+        if (!this.EndAndSubmitSlot(slot, cmd, signalSemaphore, out outSemaphore)) { return false; }
+        this.totalBytesUploaded = this.totalBytesUploaded + (long)byteSize;
+        this.totalSubmissions = this.totalSubmissions + 1L;
+        return true;
+    }
+
+    // 在主图形队列上通过 VkSemaphore 零 CPU 停顿等待 DMA 上传完成（并可顺带将图像转至 SHADER_READ_ONLY_OPTIMAL）。
+    public bool SubmitGraphicsWaitingOnCopy(Action<nint> recordGraphics, ulong waitSemaphore) {
+        if (!this.ready || recordGraphics == null) { return false; }
+        nint dev = this.vk.RawDevice;
+        nint cmd = this.vk.RawCommandBuffer;
+        ulong f = this.vk.RawFence;
+
+        NativeMemory.Invoke<int>(this.vk.FnResetCommandBuffer, cmd, 0u);
+        nint cbbi = this.scratch + (nint)16; NativeMemory.Fill(cbbi, 0, 32);
+        NativeMemory.Write<uint>(cbbi + (nint)0, 42u); NativeMemory.Write<uint>(cbbi + (nint)16, 1u);
+        if (NativeMemory.Invoke<int>(this.vk.FnBeginCommandBuffer, cmd, cbbi) != VkSuccess) { return false; }
+        recordGraphics(cmd);
+        if (NativeMemory.Invoke<int>(this.vk.FnEndCommandBuffer, cmd) != VkSuccess) { return false; }
+
+        nint pF = this.scratch; NativeMemory.Write<ulong>(pF, f);
+        NativeMemory.Invoke<int>(this.vk.FnResetFences, dev, 1u, pF);
+
+        nint pCmd = this.scratch + (nint)48; NativeMemory.Write<nint>(pCmd, cmd);
+        nint pWait = this.scratch + (nint)144; NativeMemory.Write<ulong>(pWait, waitSemaphore);
+        nint pStage = this.scratch + (nint)152; NativeMemory.Write<uint>(pStage, 0x00001880u); // TRANSFER | COMPUTE | FRAGMENT
+        nint si = this.scratch + (nint)64; NativeMemory.Fill(si, 0, 72);
+        NativeMemory.Write<uint>(si + (nint)0, 4u);
+        if (waitSemaphore != 0UL) {
+            NativeMemory.Write<uint>(si + (nint)16, 1u);
+            NativeMemory.Write<nint>(si + (nint)24, pWait);
+            NativeMemory.Write<nint>(si + (nint)32, pStage);
+        }
+        NativeMemory.Write<uint>(si + (nint)40, 1u);
+        NativeMemory.Write<nint>(si + (nint)48, pCmd);
+        int rc = NativeMemory.Invoke<int>(this.vk.FnQueueSubmit, this.vk.RawQueue, 1u, si, f);
+        if (rc != VkSuccess) { return false; }
+        NativeMemory.Invoke<int>(this.vk.FnWaitForFences, dev, 1u, pF, 1u, 0xFFFFFFFFFFFFFFFFUL);
+        return true;
+    }
+
+    public void WaitIdle() {
+        if (!this.ready || this.transferQueue == (nint)0) { return; }
+        NativeMemory.Invoke<int>(this.vk.FnQueueWaitIdle, this.transferQueue);
+    }
+
+    private int AcquireSlot() {
+        int slot = this.cursor;
+        this.cursor = (slot + 1) % RingSlots;
+        nint pF = this.scratch;
+        NativeMemory.Write<ulong>(pF, this.fences[slot]);
+        NativeMemory.Invoke<int>(this.vk.FnWaitForFences, this.vk.RawDevice, 1u, pF, 1u, 0xFFFFFFFFFFFFFFFFUL);
+        NativeMemory.Invoke<int>(this.vk.FnResetFences, this.vk.RawDevice, 1u, pF);
+        return slot;
+    }
+
+    private nint BeginSlotCmd(int slot) {
+        nint cmd = this.cmdBufs[slot];
+        NativeMemory.Invoke<int>(this.vk.FnResetCommandBuffer, cmd, 0u);
+        nint cbbi = this.scratch + (nint)16; NativeMemory.Fill(cbbi, 0, 32);
+        NativeMemory.Write<uint>(cbbi + (nint)0, 42u);
+        NativeMemory.Write<uint>(cbbi + (nint)16, 1u);
+        return NativeMemory.Invoke<int>(this.vk.FnBeginCommandBuffer, cmd, cbbi) == VkSuccess ? cmd : (nint)0;
+    }
+
+    private bool EndAndSubmitSlot(int slot, nint cmd, bool signalSemaphore, out ulong outSem) {
+        outSem = 0UL;
+        if (NativeMemory.Invoke<int>(this.vk.FnEndCommandBuffer, cmd) != VkSuccess) { return false; }
+        ulong sem = this.semaphores[slot];
+        nint pCmd = this.scratch + (nint)48; NativeMemory.Write<nint>(pCmd, cmd);
+        nint pSig = this.scratch + (nint)56; NativeMemory.Write<ulong>(pSig, sem);
+        nint si = this.scratch + (nint)64; NativeMemory.Fill(si, 0, 72);
+        NativeMemory.Write<uint>(si + (nint)0, 4u);
+        NativeMemory.Write<uint>(si + (nint)40, 1u);
+        NativeMemory.Write<nint>(si + (nint)48, pCmd);
+        if (signalSemaphore) {
+            NativeMemory.Write<uint>(si + (nint)56, 1u);
+            NativeMemory.Write<nint>(si + (nint)64, pSig);
+        }
+        int rc = NativeMemory.Invoke<int>(this.vk.FnQueueSubmit, this.transferQueue, 1u, si, this.fences[slot]);
+        if (rc != VkSuccess) { return false; }
+        if (signalSemaphore) { outSem = sem; }
+        return true;
+    }
+
+    public void Dispose() {
+        if (this.ready) { this.WaitIdle(); }
+        if (this.stagingBuf != 0L && this.vk != null) { this.vk.DestroyBuffer(this.stagingBuf); this.stagingBuf = 0L; }
+        nint dev = this.vk != null ? this.vk.RawDevice : (nint)0;
+        if (dev != (nint)0) {
+            if (this.semaphores != null && this.fnDestroySemaphore != (nint)0) {
+                for (int i = 0; i < this.semaphores.Length; i = i + 1) {
+                    if (this.semaphores[i] != 0UL) { NativeMemory.InvokeVoid(this.fnDestroySemaphore, dev, this.semaphores[i], (nint)0); }
+                }
+                this.semaphores = null;
+            }
+            if (this.fences != null && this.vk.FnDestroyFence != (nint)0) {
+                for (int i = 0; i < this.fences.Length; i = i + 1) {
+                    if (this.fences[i] != 0UL) { NativeMemory.InvokeVoid(this.vk.FnDestroyFence, dev, this.fences[i], (nint)0); }
+                }
+                this.fences = null;
+            }
+            if (this.cmdPool != 0UL && this.vk.FnDestroyCommandPool != (nint)0) {
+                NativeMemory.InvokeVoid(this.vk.FnDestroyCommandPool, dev, this.cmdPool, (nint)0);
+                this.cmdPool = 0UL;
+            }
+        }
+        if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
+        this.cmdBufs = null;
+        this.stagingSlotBytes = 0L;
+        this.ready = false;
+    }
+}

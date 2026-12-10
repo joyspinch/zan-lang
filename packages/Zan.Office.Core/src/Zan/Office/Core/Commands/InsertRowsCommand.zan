@@ -1,0 +1,316 @@
+using System;
+using Zan.Office.Core;
+
+namespace Zan.Office.Core.Commands;
+
+// 行结构命令：插入行 / 删除行 / 设行高。
+// 撤销策略：Execute 前快照"合并区列表 + 已用上界"，Undo 时平移回滚 + 原对象放回 +
+// 快照还原。被摘除的 Row 对象整条保留（行高、行样式、单元格一起回滚）——这是
+// 两级键控存储换来的直接红利。
+
+// 在 rowIndex 处插入 count 行：[rowIndex, ∞) 整体下移。行内单元格、行高、行样式、
+// 合并区（跨越插入点撑大、整体在下方平移）都跟随移动。
+public class InsertRowsCommand : DocumentCommand {
+    private int rowIndex;
+    private int count;
+    private List<RangeRef> savedMerges;
+    private int savedMaxRow;
+    private int savedMaxCol;
+    private List<StructuralOps.FormulaSnapshot> formulaSnaps;
+    private List<CondFormatRule> savedCondFormats;
+    private bool savedCondFormatsModified;
+    private List<DataValidationRule> savedValidations;
+    private bool savedValidationsModified;
+    private List<SheetChart> savedCharts;
+    private bool savedChartsModified;
+    private List<SheetPicture> savedPictures;
+    private List<CellComment> savedComments;
+    private bool savedCommentsModified;
+    private List<SheetHyperlink> savedHyperlinks;
+    private bool savedHyperlinksModified;
+    private Dictionary<long, string> savedRichRaw;
+    private Dictionary<long, string> savedRichPlain;
+    private StructuralOps.ExtrasSnapshot savedExtraState;
+    private StructuralOps.WorkbookExtrasSnapshot savedWbExtras;
+
+    public InsertRowsCommand(int sheetId, int rowIndex, int count) : base("插入行", sheetId) {
+        this.rowIndex = rowIndex;
+        this.count = count;
+        this.savedMerges = new List<RangeRef>();
+        this.savedMaxRow = 0 - 1;
+        this.savedMaxCol = 0 - 1;
+        this.formulaSnaps = new List<StructuralOps.FormulaSnapshot>();
+        this.savedCondFormats = new List<CondFormatRule>();
+        this.savedCondFormatsModified = false;
+        this.savedValidations = new List<DataValidationRule>();
+        this.savedValidationsModified = false;
+        this.savedCharts = new List<SheetChart>();
+        this.savedChartsModified = false;
+        this.savedPictures = new List<SheetPicture>();
+        this.savedComments = new List<CellComment>();
+        this.savedCommentsModified = false;
+        this.savedHyperlinks = new List<SheetHyperlink>();
+        this.savedHyperlinksModified = false;
+        this.savedRichRaw = new Dictionary<long, string>();
+        this.savedRichPlain = new Dictionary<long, string>();
+        this.savedExtraState = null;
+        this.savedWbExtras = null;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return this.FailWith("sheet not found: " + this.sheetId.ToString()); }
+        if (this.rowIndex < 0 || this.rowIndex >= Sheet.MaxRows || this.count < 1 ||
+            this.count > Sheet.MaxRows - this.rowIndex) {
+            return this.FailWith("insert rows out of range");
+        }
+        if (StructuralOps.HasRowsInTail(sheet, this.count)) {
+            return this.FailWith("cannot shift non-empty rows beyond sheet limit");
+        }
+        this.savedMerges = StructuralOps.CopyMerges(sheet.merges);
+        this.savedMaxRow = sheet.maxRow;
+        this.savedMaxCol = sheet.maxCol;
+        this.savedCondFormats = StructuralOps.CopyCondFormats(sheet.condFormats);
+        this.savedCondFormatsModified = sheet.condFormatsModified;
+        this.savedValidations = StructuralOps.CopyValidations(sheet.validations);
+        this.savedValidationsModified = sheet.validationsModified;
+        this.savedCharts = StructuralOps.CopyCharts(sheet.charts);
+        this.savedChartsModified = sheet.chartsModified;
+        this.savedPictures = StructuralOps.CopyPictures(sheet.pictures);
+        this.savedComments = StructuralOps.CopyComments(sheet.comments);
+        this.savedCommentsModified = sheet.commentsModified;
+        this.savedHyperlinks = StructuralOps.CopyHyperlinks(sheet.hyperlinks);
+        this.savedHyperlinksModified = sheet.hyperlinksModified;
+        this.savedRichRaw = StructuralOps.CopyLongStringDict(sheet.richTextRaw);
+        this.savedRichPlain = StructuralOps.CopyLongStringDict(sheet.richTextPlain);
+        this.savedExtraState = StructuralOps.ExtrasSnapshot.Capture(sheet);
+        this.savedWbExtras = StructuralOps.WorkbookExtrasSnapshot.Capture(doc, sheet);
+
+        StructuralOps.ShiftRows(sheet, this.rowIndex, this.count);
+        StructuralOps.AdjustMergesInsertRows(sheet, this.rowIndex, this.count);
+        if (sheet.maxRow >= this.rowIndex) {
+            sheet.maxRow = sheet.maxRow + this.count;
+            if (sheet.maxRow >= Sheet.MaxRows) { sheet.maxRow = Sheet.MaxRows - 1; }
+        }
+        this.formulaSnaps = StructuralOps.ShiftWorkbookFormulas(doc, sheet, true, true, this.rowIndex, this.count);
+        StructuralOps.AdjustExtrasInsert(sheet, true, this.rowIndex, this.count);
+        StructuralOps.ShiftWorkbookExtras(doc, sheet, true, true, this.rowIndex, this.count);
+        this.succeeded = true;
+        int right = sheet.maxCol < 0 ? 0 : sheet.maxCol;
+        this.affected = RangeRef.Rect(this.rowIndex, 0, Sheet.MaxRows - 1, right);
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return; }
+        StructuralOps.RestoreFormulas(doc, this.formulaSnaps);
+        // 先清空插入带内行，再把 [rowIndex + count, ..) 上移回原位，防止带内单元格与上方既有行撞键。
+        StructuralOps.TakeRows(sheet, this.rowIndex, this.count);
+        StructuralOps.ShiftRows(sheet, this.rowIndex + this.count, 0 - this.count);
+        sheet.merges = this.savedMerges;
+        sheet.maxRow = this.savedMaxRow;
+        sheet.maxCol = this.savedMaxCol;
+        sheet.condFormats = this.savedCondFormats;
+        sheet.condFormatsModified = this.savedCondFormatsModified;
+        sheet.validations = this.savedValidations;
+        sheet.validationsModified = this.savedValidationsModified;
+        sheet.charts = this.savedCharts;
+        sheet.chartsModified = this.savedChartsModified;
+        sheet.pictures = this.savedPictures;
+        sheet.comments = this.savedComments;
+        sheet.commentsModified = this.savedCommentsModified;
+        sheet.hyperlinks = this.savedHyperlinks;
+        sheet.hyperlinksModified = this.savedHyperlinksModified;
+        sheet.richTextRaw = this.savedRichRaw;
+        sheet.richTextPlain = this.savedRichPlain;
+        if (this.savedExtraState != null) { this.savedExtraState.Restore(sheet); }
+        if (this.savedWbExtras != null) { this.savedWbExtras.Restore(doc); }
+    }
+}
+
+// 删除 [rowIndex, rowIndex+count) 的行：带内行整条摘除（撤销原样放回），
+// 带后行整体上移，合并区按 xlsx 惯例收缩/平移/删除。
+public class DeleteRowsCommand : DocumentCommand {
+    private int rowIndex;
+    private int count;
+    private List<Row> removedRows;
+    private List<RangeRef> savedMerges;
+    private int savedMaxRow;
+    private int savedMaxCol;
+    private List<StructuralOps.FormulaSnapshot> formulaSnaps;
+    private List<CondFormatRule> savedCondFormats;
+    private bool savedCondFormatsModified;
+    private List<DataValidationRule> savedValidations;
+    private bool savedValidationsModified;
+    private List<SheetChart> savedCharts;
+    private bool savedChartsModified;
+    private List<SheetPicture> savedPictures;
+    private List<CellComment> savedComments;
+    private bool savedCommentsModified;
+    private List<SheetHyperlink> savedHyperlinks;
+    private bool savedHyperlinksModified;
+    private Dictionary<long, string> savedRichRaw;
+    private Dictionary<long, string> savedRichPlain;
+    private StructuralOps.ExtrasSnapshot savedExtraState;
+    private StructuralOps.WorkbookExtrasSnapshot savedWbExtras;
+
+    public DeleteRowsCommand(int sheetId, int rowIndex, int count) : base("删除行", sheetId) {
+        this.rowIndex = rowIndex;
+        this.count = count;
+        this.removedRows = new List<Row>();
+        this.savedMerges = new List<RangeRef>();
+        this.savedMaxRow = 0 - 1;
+        this.savedMaxCol = 0 - 1;
+        this.formulaSnaps = new List<StructuralOps.FormulaSnapshot>();
+        this.savedCondFormats = new List<CondFormatRule>();
+        this.savedCondFormatsModified = false;
+        this.savedValidations = new List<DataValidationRule>();
+        this.savedValidationsModified = false;
+        this.savedCharts = new List<SheetChart>();
+        this.savedChartsModified = false;
+        this.savedPictures = new List<SheetPicture>();
+        this.savedComments = new List<CellComment>();
+        this.savedCommentsModified = false;
+        this.savedHyperlinks = new List<SheetHyperlink>();
+        this.savedHyperlinksModified = false;
+        this.savedRichRaw = new Dictionary<long, string>();
+        this.savedRichPlain = new Dictionary<long, string>();
+        this.savedExtraState = null;
+        this.savedWbExtras = null;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return this.FailWith("sheet not found: " + this.sheetId.ToString()); }
+        if (this.rowIndex < 0 || this.rowIndex >= Sheet.MaxRows || this.count < 1 ||
+            this.count > Sheet.MaxRows - this.rowIndex) {
+            return this.FailWith("delete rows out of range");
+        }
+        this.savedMerges = StructuralOps.CopyMerges(sheet.merges);
+        this.savedMaxRow = sheet.maxRow;
+        this.savedMaxCol = sheet.maxCol;
+        this.savedCondFormats = StructuralOps.CopyCondFormats(sheet.condFormats);
+        this.savedCondFormatsModified = sheet.condFormatsModified;
+        this.savedValidations = StructuralOps.CopyValidations(sheet.validations);
+        this.savedValidationsModified = sheet.validationsModified;
+        this.savedCharts = StructuralOps.CopyCharts(sheet.charts);
+        this.savedChartsModified = sheet.chartsModified;
+        this.savedPictures = StructuralOps.CopyPictures(sheet.pictures);
+        this.savedComments = StructuralOps.CopyComments(sheet.comments);
+        this.savedCommentsModified = sheet.commentsModified;
+        this.savedHyperlinks = StructuralOps.CopyHyperlinks(sheet.hyperlinks);
+        this.savedHyperlinksModified = sheet.hyperlinksModified;
+        this.savedRichRaw = StructuralOps.CopyLongStringDict(sheet.richTextRaw);
+        this.savedRichPlain = StructuralOps.CopyLongStringDict(sheet.richTextPlain);
+        this.savedExtraState = StructuralOps.ExtrasSnapshot.Capture(sheet);
+        this.savedWbExtras = StructuralOps.WorkbookExtrasSnapshot.Capture(doc, sheet);
+
+        this.removedRows = StructuralOps.TakeRows(sheet, this.rowIndex, this.count);
+        StructuralOps.ShiftRows(sheet, this.rowIndex + this.count, 0 - this.count);
+        StructuralOps.AdjustMergesDeleteRows(sheet, this.rowIndex, this.count);
+        if (sheet.maxRow >= this.rowIndex) {
+            sheet.maxRow = StructuralOps.IntMax(this.rowIndex - 1, sheet.maxRow - this.count);
+        }
+        this.formulaSnaps = StructuralOps.ShiftWorkbookFormulas(doc, sheet, true, false, this.rowIndex, this.count);
+        StructuralOps.AdjustExtrasDelete(sheet, true, this.rowIndex, this.count);
+        StructuralOps.ShiftWorkbookExtras(doc, sheet, true, false, this.rowIndex, this.count);
+        this.succeeded = true;
+        int right = sheet.maxCol < 0 ? 0 : sheet.maxCol;
+        this.affected = RangeRef.Rect(this.rowIndex, 0, Sheet.MaxRows - 1, right);
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return; }
+        StructuralOps.RestoreFormulas(doc, this.formulaSnaps);
+        StructuralOps.ShiftRows(sheet, this.rowIndex, this.count);
+        StructuralOps.PutRowsBack(sheet, this.removedRows);
+        sheet.merges = this.savedMerges;
+        sheet.maxRow = this.savedMaxRow;
+        sheet.maxCol = this.savedMaxCol;
+        sheet.condFormats = this.savedCondFormats;
+        sheet.condFormatsModified = this.savedCondFormatsModified;
+        sheet.validations = this.savedValidations;
+        sheet.validationsModified = this.savedValidationsModified;
+        sheet.charts = this.savedCharts;
+        sheet.chartsModified = this.savedChartsModified;
+        sheet.pictures = this.savedPictures;
+        sheet.comments = this.savedComments;
+        sheet.commentsModified = this.savedCommentsModified;
+        sheet.hyperlinks = this.savedHyperlinks;
+        sheet.hyperlinksModified = this.savedHyperlinksModified;
+        sheet.richTextRaw = this.savedRichRaw;
+        sheet.richTextPlain = this.savedRichPlain;
+        if (this.savedExtraState != null) { this.savedExtraState.Restore(sheet); }
+        if (this.savedWbExtras != null) { this.savedWbExtras.Restore(doc); }
+    }
+}
+
+// 设行高（磅；height < 0 表示清除自定义行高、回落默认值）。
+// 只动行记录的 customHeight/height，不影响任何单元格内容。
+public class SetRowHeightCommand : DocumentCommand {
+    private int rowIndex;
+    private int rowCount;
+    private double height;
+    private List<bool> hadRec;      // 区域内每行执行前是否有行记录
+    private List<bool> hadCustom;
+    private List<double> oldHeight;
+
+    public SetRowHeightCommand(int sheetId, int rowIndex, int rowCount, double height) : base("设置行高", sheetId) {
+        this.rowIndex = rowIndex;
+        this.rowCount = rowCount;
+        this.height = height;
+        this.hadRec = new List<bool>();
+        this.hadCustom = new List<bool>();
+        this.oldHeight = new List<double>();
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return this.FailWith("sheet not found: " + this.sheetId.ToString()); }
+        if (this.rowIndex < 0 || this.rowIndex >= Sheet.MaxRows || this.rowCount < 1 ||
+            this.rowCount > Sheet.MaxRows - this.rowIndex) {
+            return this.FailWith("row range out of range");
+        }
+        this.hadRec = new List<bool>();
+        this.hadCustom = new List<bool>();
+        this.oldHeight = new List<double>();
+        for (int r = this.rowIndex; r < this.rowIndex + this.rowCount; r = r + 1) {
+            Row row = sheet.GetRow(r);
+            if (row == null) {
+                this.hadRec.Add(false);
+                this.hadCustom.Add(false);
+                this.oldHeight.Add(0.0);
+            } else {
+                this.hadRec.Add(true);
+                this.hadCustom.Add(row.customHeight);
+                this.oldHeight.Add(row.height);
+            }
+            sheet.SetRowHeightCore(r, this.height);
+        }
+        this.succeeded = true;
+        int right = sheet.maxCol < 0 ? 0 : sheet.maxCol;
+        this.affected = RangeRef.Rect(this.rowIndex, 0, this.rowIndex + this.rowCount - 1, right);
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet sheet = doc.GetSheet(this.sheetId);
+        if (sheet == null) { return; }
+        for (int i = 0; i < this.hadRec.Count; i = i + 1) {
+            int r = this.rowIndex + i;
+            if (!this.hadRec[i]) {
+                // 执行前没有行记录：清掉命令造成的自定义行高，空壳行随之回收。
+                sheet.ClearRowHeight(r);
+                continue;
+            }
+            if (this.hadCustom[i]) {
+                sheet.SetRowHeightCore(r, this.oldHeight[i]);
+            } else {
+                sheet.ClearRowHeight(r);
+            }
+        }
+    }
+}

@@ -1,0 +1,310 @@
+// GltfAnimator3D.zan: 纯 Zan glTF 2.0 关键帧骨骼动画播放器 + 动画混合树 + 内嵌 PBR 纹理绑定器。
+//
+// 完整实现 Khronos glTF 2.0 动画规范，零第三方依赖，直喂 UniversalSkinnedRenderer3D：
+//   - 插值模式：STEP（阶跃）、LINEAR（平移/缩放线性 + 旋转最短弧四元数 SLERP）、
+//              CUBICSPLINE（三次埃尔米特样条 p(t) + 切线 Δt 缩放 + 四元数单位化）；
+//   - 动画混合树：单剪辑循环/钳位播放、双剪辑交叉淡入淡出（Cross-Fade）、按骨骼掩码的分层叠加（Layered Override）；
+//   - 内嵌 PBR 材质与纹理直连：自动将解码后的 Albedo/Normal RGBA8 纹理与 Metallic/Roughness/NormalScale 绑定至
+//     UniversalSkinnedRenderer3D（同时支持 Vulkan 1.4 / Direct3D 12 / Metal / CPU LBS SoftRaster3D）。
+
+using System;
+using Zan.Render3D.Rhi.Universal;
+
+namespace Zan.Render3D.Assets;
+
+public sealed class GltfAnimator3D {
+    private GltfScene3D scene;
+    private float[] poseTA; private float[] poseRA; private float[] poseSA;
+    private float[] poseTB; private float[] poseRB; private float[] poseSB;
+    private float[] sampleScratch;
+    private float[] boneTmp;
+
+    public GltfAnimator3D(GltfScene3D targetScene) {
+        this.scene = targetScene;
+        int n = targetScene != null && targetScene.Nodes != null ? targetScene.Nodes.Count : 0;
+        this.poseTA = new float[n * 3]; this.poseRA = new float[n * 4]; this.poseSA = new float[n * 3];
+        this.poseTB = new float[n * 3]; this.poseRB = new float[n * 4]; this.poseSB = new float[n * 3];
+        this.sampleScratch = new float[4];
+        this.boneTmp = new float[16];
+        this.ResetPoseBuffer(this.poseTA, this.poseRA, this.poseSA);
+        this.ResetPoseBuffer(this.poseTB, this.poseRB, this.poseSB);
+    }
+
+    public GltfScene3D Scene { get { return this.scene; } }
+    public int ClipCount { get { return this.scene != null && this.scene.Animations != null ? this.scene.Animations.Count : 0; } }
+
+    private void ResetPoseBuffer(float[] t, float[] r, float[] s) {
+        if (this.scene == null || this.scene.Nodes == null) { return; }
+        int n = this.scene.Nodes.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            GltfNode3D nd = this.scene.Nodes[i];
+            t[i * 3 + 0] = nd.RestTranslation[0]; t[i * 3 + 1] = nd.RestTranslation[1]; t[i * 3 + 2] = nd.RestTranslation[2];
+            r[i * 4 + 0] = nd.RestRotation[0];    r[i * 4 + 1] = nd.RestRotation[1];
+            r[i * 4 + 2] = nd.RestRotation[2];    r[i * 4 + 3] = nd.RestRotation[3];
+            s[i * 3 + 0] = nd.RestScale[0];       s[i * 3 + 1] = nd.RestScale[1];       s[i * 3 + 2] = nd.RestScale[2];
+        }
+    }
+
+    private float WrapTime(float t, float duration, bool loop) {
+        if (duration <= 1e-6f) { return 0.0f; }
+        if (loop) {
+            float m = t % duration;
+            if (m < 0.0f) { m = m + duration; }
+            return m;
+        }
+        if (t < 0.0f) { return 0.0f; }
+        if (t > duration) { return duration; }
+        return t;
+    }
+
+    private void SampleClipInto(int clipIndex, float timeSec, bool loop, float[] dstT, float[] dstR, float[] dstS) {
+        this.ResetPoseBuffer(dstT, dstR, dstS);
+        if (this.scene == null || this.scene.Animations == null || clipIndex < 0 || clipIndex >= this.scene.Animations.Count) { return; }
+        GltfAnimation3D anim = this.scene.Animations[clipIndex];
+        if (anim == null || anim.Channels == null) { return; }
+        float t = this.WrapTime(timeSec, anim.Duration, loop);
+        int nodeCount = this.scene.Nodes.Count;
+
+        for (int ci = 0; ci < anim.Channels.Count; ci = ci + 1) {
+            GltfAnimationChannel3D ch = anim.Channels[ci];
+            if (ch == null || ch.TargetNodeIndex < 0 || ch.TargetNodeIndex >= nodeCount || ch.Times == null || ch.Times.Length == 0) { continue; }
+            float[] sampled = this.sampleScratch;
+            SampleChannelInto(ch, t, sampled);
+            int ni = ch.TargetNodeIndex;
+            if (ch.TargetPath == GltfAnimationChannel3D.PathTranslation) {
+                dstT[ni * 3 + 0] = sampled[0]; dstT[ni * 3 + 1] = sampled[1]; dstT[ni * 3 + 2] = sampled[2];
+            } else if (ch.TargetPath == GltfAnimationChannel3D.PathRotation) {
+                dstR[ni * 4 + 0] = sampled[0]; dstR[ni * 4 + 1] = sampled[1];
+                dstR[ni * 4 + 2] = sampled[2]; dstR[ni * 4 + 3] = sampled[3];
+            } else if (ch.TargetPath == GltfAnimationChannel3D.PathScale) {
+                dstS[ni * 3 + 0] = sampled[0]; dstS[ni * 3 + 1] = sampled[1]; dstS[ni * 3 + 2] = sampled[2];
+            }
+        }
+    }
+
+    // 采样单条动画通道：完整支持 STEP / LINEAR (SLERP) / CUBICSPLINE (Hermite)。
+    public static float[] SampleChannel(GltfAnimationChannel3D ch, float timeSec) {
+        float[] res = new float[ch.ComponentStride];
+        SampleChannelInto(ch, timeSec, res);
+        return res;
+    }
+
+    // 零分配通道采样：将结果写入调用方提供的 res[0..stride-1]。
+    public static void SampleChannelInto(GltfAnimationChannel3D ch, float timeSec, float[] res) {
+        int stride = ch.ComponentStride;
+        if (res == null || res.Length < stride) { return; }
+        int kCount = ch.Times.Length;
+        bool cubic = ch.Interpolation == GltfAnimationChannel3D.InterpCubicSpline;
+        int elemSpan = cubic ? (stride * 3) : stride;
+        int valOffset = cubic ? stride : 0;
+
+        if (kCount == 1 || timeSec <= ch.Times[0]) {
+            int off = valOffset;
+            for (int c = 0; c < stride; c = c + 1) { res[c] = (off + c < ch.Values.Length) ? ch.Values[off + c] : 0.0f; }
+            if (stride == 4) { NormalizeQuat(res); }
+            return;
+        }
+        if (timeSec >= ch.Times[kCount - 1]) {
+            int off = (kCount - 1) * elemSpan + valOffset;
+            for (int c = 0; c < stride; c = c + 1) { res[c] = (off + c < ch.Values.Length) ? ch.Values[off + c] : 0.0f; }
+            if (stride == 4) { NormalizeQuat(res); }
+            return;
+        }
+
+        // 二分定位关键帧区间 [k0, k1]
+        int lo = 0; int hi = kCount - 1;
+        while (hi - lo > 1) {
+            int mid = (lo + hi) >> 1;
+            if (ch.Times[mid] <= timeSec) { lo = mid; } else { hi = mid; }
+        }
+        int k0 = lo; int k1 = hi;
+        float t0 = ch.Times[k0]; float t1 = ch.Times[k1];
+        float dt = t1 - t0;
+        float s = dt > 1e-6f ? (timeSec - t0) / dt : 0.0f;
+        if (s < 0.0f) { s = 0.0f; }
+        if (s > 1.0f) { s = 1.0f; }
+
+        if (ch.Interpolation == GltfAnimationChannel3D.InterpStep) {
+            int off = k0 * elemSpan + valOffset;
+            for (int c = 0; c < stride; c = c + 1) { res[c] = ch.Values[off + c]; }
+            if (stride == 4) { NormalizeQuat(res); }
+            return;
+        }
+
+        if (cubic) {
+            int base0 = k0 * elemSpan;
+            int base1 = k1 * elemSpan;
+            float s2 = s * s;
+            float s3 = s2 * s;
+            float h00 = 2.0f * s3 - 3.0f * s2 + 1.0f;
+            float h10 = s3 - 2.0f * s2 + s;
+            float h01 = -2.0f * s3 + 3.0f * s2;
+            float h11 = s3 - s2;
+            for (int c = 0; c < stride; c = c + 1) {
+                float v0 = ch.Values[base0 + stride + c];
+                float b0 = ch.Values[base0 + stride * 2 + c]; // outTangent of k0
+                float a1 = ch.Values[base1 + c];              // inTangent of k1
+                float v1 = ch.Values[base1 + stride + c];
+                res[c] = h00 * v0 + h10 * dt * b0 + h01 * v1 + h11 * dt * a1;
+            }
+            if (stride == 4) { NormalizeQuat(res); }
+            return;
+        }
+
+        // LINEAR
+        int o0 = k0 * stride; int o1 = k1 * stride;
+        if (stride == 4) {
+            SlerpQuat(ch.Values[o0], ch.Values[o0 + 1], ch.Values[o0 + 2], ch.Values[o0 + 3],
+                      ch.Values[o1], ch.Values[o1 + 1], ch.Values[o1 + 2], ch.Values[o1 + 3], s, res);
+            return;
+        }
+        for (int c = 0; c < stride; c = c + 1) {
+            res[c] = ch.Values[o0 + c] + (ch.Values[o1 + c] - ch.Values[o0 + c]) * s;
+        }
+    }
+
+    public static void NormalizeQuat(float[] q) {
+        float len = (float)Math.Sqrt((double)(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]));
+        if (len < 1e-6f) { q[0] = 0.0f; q[1] = 0.0f; q[2] = 0.0f; q[3] = 1.0f; return; }
+        float inv = 1.0f / len;
+        q[0] = q[0] * inv; q[1] = q[1] * inv; q[2] = q[2] * inv; q[3] = q[3] * inv;
+    }
+
+    public static void SlerpQuat(float ax, float ay, float az, float aw,
+                                 float bx, float by, float bz, float bw, float t, float[] dst) {
+        float dot = ax * bx + ay * by + az * bz + aw * bw;
+        if (dot < 0.0f) {
+            dot = -dot;
+            bx = -bx; by = -by; bz = -bz; bw = -bw;
+        }
+        if (dot > 0.9995f) {
+            dst[0] = ax + (bx - ax) * t; dst[1] = ay + (by - ay) * t;
+            dst[2] = az + (bz - az) * t; dst[3] = aw + (bw - aw) * t;
+            NormalizeQuat(dst);
+            return;
+        }
+        if (dot > 1.0f) { dot = 1.0f; }
+        double theta0 = Math.Acos((double)dot);
+        double sinT0 = Math.Sin(theta0);
+        double theta = theta0 * (double)t;
+        float s0 = (float)(Math.Sin(theta0 - theta) / sinT0);
+        float s1 = (float)(Math.Sin(theta) / sinT0);
+        dst[0] = ax * s0 + bx * s1; dst[1] = ay * s0 + by * s1;
+        dst[2] = az * s0 + bz * s1; dst[3] = aw * s0 + bw * s1;
+        NormalizeQuat(dst);
+    }
+
+    private void CommitPoseToScene(float[] t, float[] r, float[] s) {
+        if (this.scene == null || this.scene.Nodes == null) { return; }
+        int n = this.scene.Nodes.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            GltfNode3D node = this.scene.Nodes[i];
+            if (node.LocalMatrixColMajor == null || node.LocalMatrixColMajor.Length < 16) {
+                node.LocalMatrixColMajor = new float[16];
+            }
+            GltfLoader3D.BuildTrsColMajorInto(
+                node.LocalMatrixColMajor,
+                t[i * 3 + 0], t[i * 3 + 1], t[i * 3 + 2],
+                r[i * 4 + 0], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3],
+                s[i * 3 + 0], s[i * 3 + 1], s[i * 3 + 2]);
+        }
+        this.scene.UpdateWorldTransforms();
+    }
+
+    // 单剪辑评估
+    public void EvaluateClip(int clipIndex, float timeSec, bool loop) {
+        this.SampleClipInto(clipIndex, timeSec, loop, this.poseTA, this.poseRA, this.poseSA);
+        this.CommitPoseToScene(this.poseTA, this.poseRA, this.poseSA);
+    }
+
+    // 动画混合树：双剪辑平滑 Cross-Fade（平移/缩放 LERP + 旋转最短弧 SLERP）
+    public void EvaluateBlended(int clipA, float timeA, bool loopA,
+                                int clipB, float timeB, bool loopB, float weightB) {
+        float w = weightB < 0.0f ? 0.0f : (weightB > 1.0f ? 1.0f : weightB);
+        this.SampleClipInto(clipA, timeA, loopA, this.poseTA, this.poseRA, this.poseSA);
+        if (w <= 1e-6f) { this.CommitPoseToScene(this.poseTA, this.poseRA, this.poseSA); return; }
+        this.SampleClipInto(clipB, timeB, loopB, this.poseTB, this.poseRB, this.poseSB);
+        if (w >= 1.0f - 1e-6f) { this.CommitPoseToScene(this.poseTB, this.poseRB, this.poseSB); return; }
+
+        int n = this.scene.Nodes.Count;
+        float[] qTmp = this.sampleScratch;
+        for (int i = 0; i < n; i = i + 1) {
+            int o3 = i * 3; int o4 = i * 4;
+            for (int c = 0; c < 3; c = c + 1) {
+                this.poseTA[o3 + c] = this.poseTA[o3 + c] + (this.poseTB[o3 + c] - this.poseTA[o3 + c]) * w;
+                this.poseSA[o3 + c] = this.poseSA[o3 + c] + (this.poseSB[o3 + c] - this.poseSA[o3 + c]) * w;
+            }
+            SlerpQuat(this.poseRA[o4], this.poseRA[o4 + 1], this.poseRA[o4 + 2], this.poseRA[o4 + 3],
+                      this.poseRB[o4], this.poseRB[o4 + 1], this.poseRB[o4 + 2], this.poseRB[o4 + 3], w, qTmp);
+            this.poseRA[o4] = qTmp[0]; this.poseRA[o4 + 1] = qTmp[1];
+            this.poseRA[o4 + 2] = qTmp[2]; this.poseRA[o4 + 3] = qTmp[3];
+        }
+        this.CommitPoseToScene(this.poseTA, this.poseRA, this.poseSA);
+    }
+
+    // 分层掩码混合（例如下半身跑步 + 上半身挥手/瞄准）
+    public void EvaluateLayered(int baseClip, float baseTime, bool baseLoop,
+                                int layerClip, float layerTime, bool layerLoop,
+                                float layerWeight, bool[] nodeMask) {
+        float w = layerWeight < 0.0f ? 0.0f : (layerWeight > 1.0f ? 1.0f : layerWeight);
+        this.SampleClipInto(baseClip, baseTime, baseLoop, this.poseTA, this.poseRA, this.poseSA);
+        if (w <= 1e-6f || nodeMask == null) { this.CommitPoseToScene(this.poseTA, this.poseRA, this.poseSA); return; }
+        this.SampleClipInto(layerClip, layerTime, layerLoop, this.poseTB, this.poseRB, this.poseSB);
+
+        int n = this.scene.Nodes.Count;
+        float[] qTmp = this.sampleScratch;
+        for (int i = 0; i < n && i < nodeMask.Length; i = i + 1) {
+            if (!nodeMask[i]) { continue; }
+            int o3 = i * 3; int o4 = i * 4;
+            for (int c = 0; c < 3; c = c + 1) {
+                this.poseTA[o3 + c] = this.poseTA[o3 + c] + (this.poseTB[o3 + c] - this.poseTA[o3 + c]) * w;
+                this.poseSA[o3 + c] = this.poseSA[o3 + c] + (this.poseSB[o3 + c] - this.poseSA[o3 + c]) * w;
+            }
+            SlerpQuat(this.poseRA[o4], this.poseRA[o4 + 1], this.poseRA[o4 + 2], this.poseRA[o4 + 3],
+                      this.poseRB[o4], this.poseRB[o4 + 1], this.poseRB[o4 + 2], this.poseRB[o4 + 3], w, qTmp);
+            this.poseRA[o4] = qTmp[0]; this.poseRA[o4 + 1] = qTmp[1];
+            this.poseRA[o4 + 2] = qTmp[2]; this.poseRA[o4 + 3] = qTmp[3];
+        }
+        this.CommitPoseToScene(this.poseTA, this.poseRA, this.poseSA);
+    }
+
+    // 将当前骨骼姿势调色板直喂 UniversalSkinnedRenderer3D 并上传 GPU/CPU 蒙皮缓冲
+    public bool ApplyToSkinnedRenderer(UniversalSkinnedRenderer3D renderer, int skinIndex) {
+        if (this.scene == null || renderer == null || !renderer.IsReady) { return false; }
+        if (this.scene.Skins == null || skinIndex < 0 || skinIndex >= this.scene.Skins.Count) { return false; }
+        GltfSkin3D skin = this.scene.Skins[skinIndex];
+        int jCount = skin.JointCount;
+        if (jCount > UniversalSkinnedRenderer3D.MaxBones) { jCount = UniversalSkinnedRenderer3D.MaxBones; }
+        for (int j = 0; j < jCount; j = j + 1) {
+            skin.ComputeBoneMatrixInto(this.scene, j, this.boneTmp);
+            renderer.SetBoneMatrix(j, this.boneTmp);
+        }
+        return renderer.UploadBones();
+    }
+
+    // 将 glTF PBR 材质参数与内嵌 Albedo / Normal 纹理自动绑定至 UniversalSkinnedRenderer3D
+    public bool ApplyMaterialToSkinnedRenderer(UniversalSkinnedRenderer3D renderer, int materialIndex,
+                                               UniversalSkinnedMaterial3D dstMat) {
+        if (this.scene == null || renderer == null || !renderer.IsReady) { return false; }
+        if (this.scene.Materials == null || materialIndex < 0 || materialIndex >= this.scene.Materials.Count) { return false; }
+        GltfMaterial3D mat = this.scene.Materials[materialIndex];
+        if (dstMat != null) {
+            dstMat.Metallic = mat.MetallicFactor;
+            dstMat.Roughness = mat.RoughnessFactor;
+            dstMat.NormalStrength = mat.NormalScale;
+        }
+        bool uploadedAlbedo = false;
+        GltfImage3D albedoImg = this.scene.ResolveTextureImage(mat.BaseColorTextureIndex);
+        if (albedoImg != null && albedoImg.HasDecodedPixels) {
+            uploadedAlbedo = renderer.SetAlbedoTextureRgba8(albedoImg.Width, albedoImg.Height, albedoImg.RgbaPixels);
+            if (dstMat != null) { dstMat.UseAlbedoTexture = uploadedAlbedo; }
+        }
+        bool uploadedNormal = false;
+        GltfImage3D normalImg = this.scene.ResolveTextureImage(mat.NormalTextureIndex);
+        if (normalImg != null && normalImg.HasDecodedPixels) {
+            uploadedNormal = renderer.SetNormalTextureRgba8(normalImg.Width, normalImg.Height, normalImg.RgbaPixels);
+            if (dstMat != null) { dstMat.UseNormalTexture = uploadedNormal; }
+        }
+        return true;
+    }
+}

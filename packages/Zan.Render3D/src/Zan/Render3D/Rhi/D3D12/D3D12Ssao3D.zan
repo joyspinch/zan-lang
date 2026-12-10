@@ -1,0 +1,552 @@
+// D3D12Ssao3D.zan: 纯 Zan 原生 Direct3D 12 硬件计算 SSAO + 深度保边双边滤波管线（零 C 胶水）。
+//
+// 对齐 VulkanSsao3D，全面覆盖 NVIDIA / AMD / Intel / Qualcomm / Microsoft WARP：
+//   单次命令列表提交完成 4-Pass 全 GPU Compute 闭环（8×8 线程组）：
+//   1. Pass 1 (CSSsaoHalf)：直采主通道 R32_TYPELESS / R32_FLOAT 硬件深度，半分辨率 IGN 旋转 8-Tap 对称螺旋屏幕空间遮蔽；
+//   2. Pass 2a/2b (CSBilateralH / CSBilateralV)：7-Tap 深度保边可分离双边滤波，消除噪点且不跨越几何轮廓漏黑；
+//   3. Pass 3 (CSApplySsao)：全分辨率双线性上采样 AO 并乘算合成至 outTex；
+//   4. 零拷贝衔接：可直连 D3D12CsmPipeline3D / D3D12InstancedShadowPipeline3D / D3D12DeferredPipeline3D，输出可直连 D3D12PostProcess3D。
+
+using System;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.D3D12;
+
+public sealed class D3D12SsaoConfig3D {
+    public float NearPlane;
+    public float FarPlane;
+    public float WorldRadius;
+    public float Bias;
+    public float Intensity;
+    public float MaxRange;
+    public float EdgeSharpness;
+    public float Strength;
+
+    public D3D12SsaoConfig3D() {
+        this.NearPlane = 0.2f;
+        this.FarPlane = 80.0f;
+        this.WorldRadius = 0.85f;
+        this.Bias = 0.04f;
+        this.Intensity = 2.6f;
+        this.MaxRange = 2.4f;
+        this.EdgeSharpness = 1.2f;
+        this.Strength = 0.85f;
+    }
+}
+
+public sealed class D3D12Ssao3D {
+    private const uint DxgiFormatR8G8B8A8Unorm = 28u;
+    private const uint DxgiFormatR32Float = 41u;
+    private const uint StateRenderTarget = 0x4u;
+    private const uint StateUnorderedAccess = 0x8u;
+    private const uint StateDepthWrite = 0x10u;
+    private const uint StateNonPixelShaderResource = 0x40u;
+    private const uint StateCopySource = 0x800u;
+
+    private D3D12Device3D d3d;
+    private int width;
+    private int height;
+    private int halfW;
+    private int halfH;
+    private int readbackRowPitch;
+    private bool ready;
+
+    private nint rootSig;
+    private nint psoSsao;
+    private nint psoBlurH;
+    private nint psoBlurV;
+    private nint psoApply;
+
+    // Heap slots (7):
+    //   0 = srcColor SRV (R8G8B8A8_UNORM)
+    //   1 = srcDepth SRV (R32_FLOAT)
+    //   2 = aoRaw SRV    (half-res RGBA8: .r=ao, .g=normDepth)
+    //   3 = aoRaw UAV
+    //   4 = aoTmp SRV
+    //   5 = aoTmp UAV
+    //   6 = outTex UAV   (full-res RGBA8)
+    private nint srvUavHeap;
+    private ulong heapCpuBase;
+    private ulong heapGpuBase;
+    private uint heapInc;
+
+    private nint aoRawTex;
+    private nint aoTmpTex;
+    private bool aliasedAo;
+    private nint outTex;
+    private nint lastBoundColor;
+    private nint lastBoundDepth;
+    private long cbBuf;
+    private long readbackBuf;
+    private nint frameScratch; // 640B: cb@0(256), bar@256(32), heapArr@288(8), dstLoc@304(48), srcLoc@352(48), srvDesc@400(40), bars@448(128=4*32)
+
+    public D3D12Ssao3D(D3D12Device3D device) {
+        this.d3d = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public bool UsesTransientHeap { get { return this.aliasedAo; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    internal nint OutputResource { get { return this.outTex; } }
+
+    public bool Initialize(int targetWidth, int targetHeight) {
+        return this.InitializeWithTransientHeap(targetWidth, targetHeight, null);
+    }
+
+    public bool InitializeWithTransientHeap(int targetWidth, int targetHeight, D3D12TransientHeap3D sharedHeap) {
+        if (this.d3d == null || !this.d3d.IsReady || targetWidth <= 0 || targetHeight <= 0) { return false; }
+        if (D3D12Com.FnD3D12SerializeRootSignature == (nint)0 || D3D12Com.FnD3DCompile == (nint)0) { return false; }
+        this.Dispose();
+
+        this.width = targetWidth;
+        this.height = targetHeight;
+        this.halfW = targetWidth / 2 > 1 ? targetWidth / 2 : 1;
+        this.halfH = targetHeight / 2 > 1 ? targetHeight / 2 : 1;
+        this.readbackRowPitch = ((this.width * 4 + 255) / 256) * 256;
+
+        if (!this.CreateRootSigAndPsos()) { this.Dispose(); return false; }
+        if (!this.CreateTexturesAndDescriptors(sharedHeap)) { this.Dispose(); return false; }
+
+        this.cbBuf = this.d3d.CreateBuffer(256L, GpuBufferUsage3D.Upload);
+        this.frameScratch = NativeMemory.Alloc(640L);
+        if (this.cbBuf == 0L || this.frameScratch == (nint)0) { this.Dispose(); return false; }
+
+        this.ready = true;
+        return true;
+    }
+
+    private nint EnsureReadbackResource() {
+        if (this.readbackBuf == 0L) {
+            this.readbackBuf = this.d3d.CreateBuffer((long)this.readbackRowPitch * (long)this.height, GpuBufferUsage3D.Readback);
+            if (this.readbackBuf == 0L) { return (nint)0; }
+        }
+        return this.d3d.GetResourcePtr(this.readbackBuf);
+    }
+
+    public bool ExecuteFromCsmPipeline(D3D12CsmPipeline3D pipe, D3D12SsaoConfig3D cfg, bool copyToReadback) {
+        if (!this.ready || pipe == null || !pipe.IsReady || pipe.Width != this.width || pipe.Height != this.height) { return false; }
+        return this.Execute(pipe.ColorResource, StateRenderTarget, pipe.DepthResource, StateDepthWrite, cfg, copyToReadback);
+    }
+
+    public bool ExecuteFromInstancedShadowPipeline(D3D12InstancedShadowPipeline3D pipe, D3D12SsaoConfig3D cfg, bool copyToReadback) {
+        if (!this.ready || pipe == null || !pipe.IsReady || pipe.Width != this.width || pipe.Height != this.height) { return false; }
+        return this.Execute(pipe.ColorResource, StateRenderTarget, pipe.DepthResource, StateDepthWrite, cfg, copyToReadback);
+    }
+
+    public bool ExecuteFromDeferredPipeline(D3D12DeferredPipeline3D pipe, D3D12SsaoConfig3D cfg, bool copyToReadback) {
+        if (!this.ready || pipe == null || !pipe.IsReady || pipe.Width != this.width || pipe.Height != this.height) { return false; }
+        return this.Execute(pipe.OutputResource, StateUnorderedAccess, pipe.DepthResource, StateDepthWrite, cfg, copyToReadback);
+    }
+
+    public bool Execute(nint srcColorRes, uint srcColorState, nint srcDepthRes, uint srcDepthState,
+                        D3D12SsaoConfig3D cfg, bool copyToReadback) {
+        if (!this.ready || srcColorRes == (nint)0 || srcDepthRes == (nint)0 || cfg == null) { return false; }
+        nint cbRes = this.d3d.GetResourcePtr(this.cbBuf);
+        if (cbRes == (nint)0) { return false; }
+        nint rbRes = copyToReadback ? this.EnsureReadbackResource() : (nint)0;
+        if (copyToReadback && rbRes == (nint)0) { return false; }
+
+        if (srcColorRes != this.lastBoundColor) {
+            this.BindSrv(0, srcColorRes, DxgiFormatR8G8B8A8Unorm);
+            this.lastBoundColor = srcColorRes;
+        }
+        if (srcDepthRes != this.lastBoundDepth) {
+            this.BindSrv(1, srcDepthRes, DxgiFormatR32Float);
+            this.lastBoundDepth = srcDepthRes;
+        }
+
+        nint cb = this.frameScratch;
+        NativeMemory.Fill(cb, 0, 256L);
+        NativeMemory.At<float>(cb, 0L)  = (float)this.width;
+        NativeMemory.At<float>(cb, 1L)  = (float)this.height;
+        NativeMemory.At<float>(cb, 2L)  = (float)this.halfW;
+        NativeMemory.At<float>(cb, 3L)  = (float)this.halfH;
+        NativeMemory.At<float>(cb, 4L)  = cfg.NearPlane > 0.001f ? cfg.NearPlane : 0.1f;
+        NativeMemory.At<float>(cb, 5L)  = cfg.FarPlane > cfg.NearPlane + 0.1f ? cfg.FarPlane : 100.0f;
+        NativeMemory.At<float>(cb, 6L)  = cfg.WorldRadius;
+        NativeMemory.At<float>(cb, 7L)  = cfg.Bias;
+        NativeMemory.At<float>(cb, 8L)  = cfg.Intensity;
+        NativeMemory.At<float>(cb, 9L)  = cfg.MaxRange;
+        NativeMemory.At<float>(cb, 10L) = cfg.EdgeSharpness;
+        NativeMemory.At<float>(cb, 11L) = cfg.Strength;
+        if (!this.d3d.UploadBuffer(this.cbBuf, cb, 256L, 0L)) { return false; }
+
+        ulong cbGpu = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(cbRes, 11), cbRes);
+        uint hx = (uint)((this.halfW + 7) / 8);
+        uint hy = (uint)((this.halfH + 7) / 8);
+        uint fx = (uint)((this.width + 7) / 8);
+        uint fy = (uint)((this.height + 7) / 8);
+
+        nint bar     = this.frameScratch + (nint)256;
+        nint heapArr = this.frameScratch + (nint)288; NativeMemory.Write<nint>(heapArr, this.srvUavHeap);
+        nint dstLoc  = this.frameScratch + (nint)304;
+        nint srcLoc  = this.frameScratch + (nint)352;
+        nint bars    = this.frameScratch + (nint)448;
+        if (copyToReadback) {
+            NativeMemory.Fill(dstLoc, 0, 48L);
+            NativeMemory.Write<nint>(dstLoc + (nint)0, rbRes);
+            NativeMemory.Write<uint>(dstLoc + (nint)8, 1u);
+            NativeMemory.Write<uint>(dstLoc + (nint)24, DxgiFormatR8G8B8A8Unorm);
+            NativeMemory.Write<uint>(dstLoc + (nint)28, (uint)this.width);
+            NativeMemory.Write<uint>(dstLoc + (nint)32, (uint)this.height);
+            NativeMemory.Write<uint>(dstLoc + (nint)36, 1u);
+            NativeMemory.Write<uint>(dstLoc + (nint)40, (uint)this.readbackRowPitch);
+            NativeMemory.Fill(srcLoc, 0, 48L);
+            NativeMemory.Write<nint>(srcLoc + (nint)0, this.outTex);
+        }
+
+        ulong inc = (ulong)this.heapInc;
+        ulong gColorSrv = this.heapGpuBase + 0UL * inc;
+        ulong gDepthSrv = this.heapGpuBase + 1UL * inc;
+        ulong gRawSrv   = this.heapGpuBase + 2UL * inc;
+        ulong gRawUav   = this.heapGpuBase + 3UL * inc;
+        ulong gTmpSrv   = this.heapGpuBase + 4UL * inc;
+        ulong gTmpUav   = this.heapGpuBase + 5UL * inc;
+        ulong gOutUav   = this.heapGpuBase + 6UL * inc;
+
+        bool ok = this.d3d.ExecuteAndWaitInternal((nint cl) => {
+            // 合批入口转换屏障（别名瞬态堆模式下附带 2 条 Aliasing 屏障）
+            D3D12Helper.WriteTransition(bars + (nint)0,  srcColorRes, srcColorState, StateNonPixelShaderResource);
+            D3D12Helper.WriteTransition(bars + (nint)32, srcDepthRes, srcDepthState, StateNonPixelShaderResource);
+            uint entCnt = 2u;
+            if (this.aliasedAo) {
+                D3D12Helper.WriteAliasingBarrier(bars + (nint)64, (nint)0, this.aoRawTex);
+                D3D12Helper.WriteAliasingBarrier(bars + (nint)96, (nint)0, this.aoTmpTex);
+                entCnt = 4u;
+            }
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, entCnt, bars);
+
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 28), cl, 1u, heapArr);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 29), cl, this.rootSig);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 37), cl, 0u, cbGpu); // b0
+
+            // Pass 1: Half-res IGN 8-tap SSAO from hardware depth (t1=srcDepth -> u0=aoRaw)
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoSsao);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gColorSrv);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gDepthSrv);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gRawUav);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, hx, hy, 1u);
+
+            // Pass 2a: Bilateral Blur Horizontal (t0=aoRaw -> u0=aoTmp)
+            EmitTransition(cl, bar, this.aoRawTex, StateUnorderedAccess, StateNonPixelShaderResource);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBlurH);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gRawSrv);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gTmpUav);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, hx, hy, 1u);
+
+            // Pass 2b: Bilateral Blur Vertical (t0=aoTmp -> u0=aoRaw) — 合批 2 条转换屏障
+            D3D12Helper.WriteTransition(bars + (nint)0,  this.aoRawTex, StateNonPixelShaderResource, StateUnorderedAccess);
+            D3D12Helper.WriteTransition(bars + (nint)32, this.aoTmpTex, StateUnorderedAccess, StateNonPixelShaderResource);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 2u, bars);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoBlurV);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gTmpSrv);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gRawUav);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, hx, hy, 1u);
+
+            // Pass 3: Full-res Upsample & Multiply Apply (t0=srcColor, t1=aoRaw -> u0=outTex)
+            EmitTransition(cl, bar, this.aoRawTex, StateUnorderedAccess, StateNonPixelShaderResource);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 25), cl, this.psoApply);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 1u, gColorSrv);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 2u, gRawSrv);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 31), cl, 3u, gOutUav);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 14), cl, fx, fy, 1u);
+
+            // 合批出口 4 条资源归位屏障
+            D3D12Helper.WriteTransition(bars + (nint)0,  this.aoRawTex, StateNonPixelShaderResource, StateUnorderedAccess);
+            D3D12Helper.WriteTransition(bars + (nint)32, this.aoTmpTex, StateNonPixelShaderResource, StateUnorderedAccess);
+            D3D12Helper.WriteTransition(bars + (nint)64, srcDepthRes, StateNonPixelShaderResource, srcDepthState);
+            D3D12Helper.WriteTransition(bars + (nint)96, srcColorRes, StateNonPixelShaderResource, srcColorState);
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 4u, bars);
+
+            if (copyToReadback) {
+                EmitTransition(cl, bar, this.outTex, StateUnorderedAccess, StateCopySource);
+                NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 16), cl, dstLoc, 0u, 0u, 0u, srcLoc, (nint)0);
+                EmitTransition(cl, bar, this.outTex, StateCopySource, StateUnorderedAccess);
+            }
+        });
+
+        return ok;
+    }
+
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+        if (!this.ready || dstRgbaPtr == (nint)0 || this.readbackBuf == 0L) { return false; }
+        long tightRow = (long)this.width * 4L;
+        if (this.readbackRowPitch == (int)tightRow) {
+            return this.d3d.ReadbackBuffer(this.readbackBuf, dstRgbaPtr, tightRow * (long)this.height, 0L);
+        }
+        long pitchedBytes = (long)this.readbackRowPitch * (long)this.height;
+        nint tmp = NativeMemory.Alloc(pitchedBytes);
+        if (tmp == (nint)0) { return false; }
+        bool ok = this.d3d.ReadbackBuffer(this.readbackBuf, tmp, pitchedBytes, 0L);
+        if (ok) {
+            for (int y = 0; y < this.height; y = y + 1) {
+                NativeMemory.Copy(dstRgbaPtr + (nint)((long)y * tightRow),
+                                  tmp + (nint)((long)y * (long)this.readbackRowPitch), tightRow);
+            }
+        }
+        NativeMemory.Free(tmp);
+        return ok;
+    }
+
+    private void BindSrv(int slot, nint res, uint dxgiFmt) {
+        nint dev = this.d3d.RawDevice;
+        nint srvDesc = this.frameScratch + (nint)400;
+        NativeMemory.Fill(srvDesc, 0, 40L);
+        NativeMemory.Write<uint>(srvDesc + (nint)0, dxgiFmt);
+        NativeMemory.Write<uint>(srvDesc + (nint)4, 4u); // TEXTURE2D
+        NativeMemory.Write<uint>(srvDesc + (nint)8, 0x1688u);
+        NativeMemory.Write<uint>(srvDesc + (nint)20, 1u);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, res, srvDesc, this.heapCpuBase + (ulong)slot * (ulong)this.heapInc);
+    }
+
+    private static void EmitTransition(nint cl, nint bar, nint res, uint before, uint after) {
+        D3D12Helper.WriteTransition(bar, res, before, after);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(cl, 26), cl, 1u, bar);
+    }
+
+    public static string BuildSsaoHlsl() {
+        return "cbuffer SsaoCB : register(b0) {\n"
+             + "  float4 uDims;   // w, h, halfW, halfH\n"
+             + "  float4 uDepth;  // near, far, worldRadius, bias\n"
+             + "  float4 uParams; // intensity, maxRange, edgeSharpness, strength\n"
+             + "};\n"
+             + "Texture2D<float4>   uTex0 : register(t0);\n"
+             + "Texture2D<float4>   uTex1 : register(t1);\n"
+             + "RWTexture2D<float4> uOut  : register(u0);\n"
+             + "SamplerState        uSamp : register(s0);\n"
+             + "float LinDepth(float d) {\n"
+             + "  float zn = uDepth.x; float zf = uDepth.y;\n"
+             + "  return (zn * zf) / max(zf - d * (zf - zn), 1e-5);\n"
+             + "}\n"
+             + "[numthreads(8, 8, 1)]\n"
+             + "void CSSsaoHalf(uint3 tid : SV_DispatchThreadID) {\n"
+             + "  if (tid.x >= (uint)uDims.z || tid.y >= (uint)uDims.w) { return; }\n"
+             + "  float2 uv = (float2(tid.xy) + 0.5) / uDims.zw;\n"
+             + "  float d0 = uTex1.SampleLevel(uSamp, uv, 0).r;\n"
+             + "  if (d0 >= 0.9999) { uOut[tid.xy] = float4(1.0, 1.0, 0.0, 1.0); return; }\n"
+             + "  float z0 = LinDepth(d0);\n"
+             + "  float radUv = clamp(uDepth.z / max(z0, 0.5), 0.004, 0.08);\n"
+             + "  float ang0 = frac(52.9829189 * frac(dot(float2(tid.xy), float2(0.06711056, 0.00583715)))) * 6.2831853;\n"
+             + "  float occ = 0.0;\n"
+             + "  [unroll] for (int i = 0; i < 4; i++) {\n"
+             + "    float a = ang0 + (float)i * 0.78539816;\n"
+             + "    float r = radUv * (0.35 + 0.20 * (float)i);\n"
+             + "    float2 dir = float2(cos(a), sin(a)) * r;\n"
+             + "    float zA = LinDepth(uTex1.SampleLevel(uSamp, uv + dir, 0).r);\n"
+             + "    float zB = LinDepth(uTex1.SampleLevel(uSamp, uv - dir, 0).r);\n"
+             + "    float pairAvg = 0.5 * (zA + zB);\n"
+             + "    float diff = z0 - pairAvg;\n"
+             + "    float minDiff = min(z0 - zA, z0 - zB);\n"
+             + "    float maxDiff = max(z0 - zA, z0 - zB);\n"
+             + "    if (diff > uDepth.w && maxDiff < uParams.y && minDiff > -uParams.y) {\n"
+             + "      occ += saturate((diff - uDepth.w) / max(uDepth.z, 0.05)) * smoothstep(uParams.y, uDepth.w, diff);\n"
+             + "    }\n"
+             + "  }\n"
+             + "  float ao = saturate(1.0 - (occ * 0.25) * uParams.x);\n"
+             + "  uOut[tid.xy] = float4(ao, saturate(z0 / uDepth.y), 0.0, 1.0);\n"
+             + "}\n"
+             + "static const float kBW[4] = { 0.30, 0.23, 0.12, 0.05 };\n"
+             + "[numthreads(8, 8, 1)]\n"
+             + "void CSBilateralH(uint3 tid : SV_DispatchThreadID) {\n"
+             + "  if (tid.x >= (uint)uDims.z || tid.y >= (uint)uDims.w) { return; }\n"
+             + "  float2 uv = (float2(tid.xy) + 0.5) / uDims.zw;\n"
+             + "  float2 c0 = uTex0.SampleLevel(uSamp, uv, 0).rg;\n"
+             + "  float sum = c0.x * kBW[0]; float wSum = kBW[0];\n"
+             + "  float dx = 1.0 / uDims.z; float sharp = uParams.z * uDepth.y;\n"
+             + "  [unroll] for (int i = 1; i <= 3; i++) {\n"
+             + "    float2 sP = uTex0.SampleLevel(uSamp, uv + float2(dx * i, 0), 0).rg;\n"
+             + "    float2 sN = uTex0.SampleLevel(uSamp, uv - float2(dx * i, 0), 0).rg;\n"
+             + "    float wP = kBW[i] * exp(-abs(sP.y - c0.y) * sharp);\n"
+             + "    float wN = kBW[i] * exp(-abs(sN.y - c0.y) * sharp);\n"
+             + "    sum += sP.x * wP + sN.x * wN; wSum += wP + wN;\n"
+             + "  }\n"
+             + "  uOut[tid.xy] = float4(sum / max(wSum, 1e-5), c0.y, 0.0, 1.0);\n"
+             + "}\n"
+             + "[numthreads(8, 8, 1)]\n"
+             + "void CSBilateralV(uint3 tid : SV_DispatchThreadID) {\n"
+             + "  if (tid.x >= (uint)uDims.z || tid.y >= (uint)uDims.w) { return; }\n"
+             + "  float2 uv = (float2(tid.xy) + 0.5) / uDims.zw;\n"
+             + "  float2 c0 = uTex0.SampleLevel(uSamp, uv, 0).rg;\n"
+             + "  float sum = c0.x * kBW[0]; float wSum = kBW[0];\n"
+             + "  float dy = 1.0 / uDims.w; float sharp = uParams.z * uDepth.y;\n"
+             + "  [unroll] for (int i = 1; i <= 3; i++) {\n"
+             + "    float2 sP = uTex0.SampleLevel(uSamp, uv + float2(0, dy * i), 0).rg;\n"
+             + "    float2 sN = uTex0.SampleLevel(uSamp, uv - float2(0, dy * i), 0).rg;\n"
+             + "    float wP = kBW[i] * exp(-abs(sP.y - c0.y) * sharp);\n"
+             + "    float wN = kBW[i] * exp(-abs(sN.y - c0.y) * sharp);\n"
+             + "    sum += sP.x * wP + sN.x * wN; wSum += wP + wN;\n"
+             + "  }\n"
+             + "  uOut[tid.xy] = float4(sum / max(wSum, 1e-5), c0.y, 0.0, 1.0);\n"
+             + "}\n"
+             + "[numthreads(8, 8, 1)]\n"
+             + "void CSApplySsao(uint3 tid : SV_DispatchThreadID) {\n"
+             + "  if (tid.x >= (uint)uDims.x || tid.y >= (uint)uDims.y) { return; }\n"
+             + "  float2 uv = (float2(tid.xy) + 0.5) / uDims.xy;\n"
+             + "  float4 col = uTex0.SampleLevel(uSamp, uv, 0);\n"
+             + "  float ao = uTex1.SampleLevel(uSamp, uv, 0).r;\n"
+             + "  float factor = lerp(1.0, ao, saturate(uParams.w));\n"
+             + "  uOut[tid.xy] = float4(col.rgb * factor, col.a);\n"
+             + "}\n";
+    }
+
+    private nint CompileCsPso(string hlsl, string entry) {
+        nint blob = D3D12Helper.CompileHlsl(hlsl, entry, "cs_5_0");
+        if (blob == (nint)0) { return (nint)0; }
+        nint pso = D3D12Helper.CreateComputePso(this.d3d.RawDevice, this.rootSig, blob);
+        D3D12Com.Release(ref blob);
+        return pso;
+    }
+
+    private bool CreateRootSigAndPsos() {
+        nint dev = this.d3d.RawDevice;
+        nint r0 = NativeMemory.Alloc(20); NativeMemory.Fill(r0, 0, 20);
+        NativeMemory.Write<uint>(r0 + (nint)0, 0u); NativeMemory.Write<uint>(r0 + (nint)4, 1u); NativeMemory.Write<uint>(r0 + (nint)8, 0u); // t0
+        nint r1 = NativeMemory.Alloc(20); NativeMemory.Fill(r1, 0, 20);
+        NativeMemory.Write<uint>(r1 + (nint)0, 0u); NativeMemory.Write<uint>(r1 + (nint)4, 1u); NativeMemory.Write<uint>(r1 + (nint)8, 1u); // t1
+        nint r2 = NativeMemory.Alloc(20); NativeMemory.Fill(r2, 0, 20);
+        NativeMemory.Write<uint>(r2 + (nint)0, 1u); NativeMemory.Write<uint>(r2 + (nint)4, 1u); NativeMemory.Write<uint>(r2 + (nint)8, 0u); // u0
+
+        nint rps = NativeMemory.Alloc(4 * 32); NativeMemory.Fill(rps, 0, 4 * 32);
+        NativeMemory.Write<uint>(rps + (nint)0,  2u); NativeMemory.Write<uint>(rps + (nint)8,  0u);
+        NativeMemory.Write<uint>(rps + (nint)32, 0u); NativeMemory.Write<uint>(rps + (nint)40, 1u); NativeMemory.Write<nint>(rps + (nint)48, r0);
+        NativeMemory.Write<uint>(rps + (nint)64, 0u); NativeMemory.Write<uint>(rps + (nint)72, 1u); NativeMemory.Write<nint>(rps + (nint)80, r1);
+        NativeMemory.Write<uint>(rps + (nint)96, 0u); NativeMemory.Write<uint>(rps + (nint)104, 1u); NativeMemory.Write<nint>(rps + (nint)112, r2);
+
+        nint samp = NativeMemory.Alloc(52); NativeMemory.Fill(samp, 0, 52);
+        NativeMemory.Write<uint>(samp + (nint)0, 0x15u); // MIN_MAG_MIP_LINEAR
+        NativeMemory.Write<uint>(samp + (nint)4, 3u); NativeMemory.Write<uint>(samp + (nint)8, 3u); NativeMemory.Write<uint>(samp + (nint)12, 3u); // CLAMP
+        NativeMemory.Write<uint>(samp + (nint)20, 1u); NativeMemory.Write<uint>(samp + (nint)24, 1u);
+        NativeMemory.Write<float>(samp + (nint)36, 3.4e38f);
+
+        nint rsd = NativeMemory.Alloc(40); NativeMemory.Fill(rsd, 0, 40);
+        NativeMemory.Write<uint>(rsd + (nint)0, 4u); NativeMemory.Write<nint>(rsd + (nint)8, rps);
+        NativeMemory.Write<uint>(rsd + (nint)16, 1u); NativeMemory.Write<nint>(rsd + (nint)24, samp);
+
+        nint rsBlob = (nint)0; nint err = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12SerializeRootSignature, rsd, 1u, ref rsBlob, ref err);
+        NativeMemory.Free(rsd); NativeMemory.Free(samp); NativeMemory.Free(rps);
+        NativeMemory.Free(r2); NativeMemory.Free(r1); NativeMemory.Free(r0);
+        if (err != (nint)0) { D3D12Com.Release(ref err); }
+        if (hr < 0 || rsBlob == (nint)0) { return false; }
+
+        nint rsPtr = NativeMemory.Invoke<nint>(D3D12Com.VtblSlot(rsBlob, 3), rsBlob);
+        ulong rsLen = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(rsBlob, 4), rsBlob);
+        nint rsObj = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 16), dev, 0u, rsPtr, rsLen, D3D12Com.IidD3D12RootSignature, ref rsObj);
+        D3D12Com.Release(ref rsBlob);
+        if (hr < 0 || rsObj == (nint)0) { return false; }
+        this.rootSig = rsObj;
+
+        string hlsl = BuildSsaoHlsl();
+        this.psoSsao  = this.CompileCsPso(hlsl, "CSSsaoHalf");
+        this.psoBlurH = this.CompileCsPso(hlsl, "CSBilateralH");
+        this.psoBlurV = this.CompileCsPso(hlsl, "CSBilateralV");
+        this.psoApply = this.CompileCsPso(hlsl, "CSApplySsao");
+        return this.psoSsao != (nint)0 && this.psoBlurH != (nint)0 && this.psoBlurV != (nint)0 && this.psoApply != (nint)0;
+    }
+
+    private nint CreateUavTex2D(int tw, int th) {
+        nint dev = this.d3d.RawDevice;
+        nint hp = NativeMemory.Alloc(24); NativeMemory.Fill(hp, 0, 24);
+        NativeMemory.Write<uint>(hp + (nint)0, 1u); NativeMemory.Write<uint>(hp + (nint)12, 1u); NativeMemory.Write<uint>(hp + (nint)16, 1u);
+        nint rd = NativeMemory.Alloc(56); NativeMemory.Fill(rd, 0, 56);
+        NativeMemory.Write<uint>(rd + (nint)0, 3u);
+        NativeMemory.Write<ulong>(rd + (nint)16, (ulong)tw);
+        NativeMemory.Write<uint>(rd + (nint)24, (uint)th);
+        NativeMemory.Write<ushort>(rd + (nint)28, (ushort)1); NativeMemory.Write<ushort>(rd + (nint)30, (ushort)1);
+        NativeMemory.Write<uint>(rd + (nint)32, DxgiFormatR8G8B8A8Unorm);
+        NativeMemory.Write<uint>(rd + (nint)36, 1u);
+        NativeMemory.Write<uint>(rd + (nint)48, 4u); // ALLOW_UNORDERED_ACCESS
+        nint res = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 27), dev, hp, 0u, rd, StateUnorderedAccess, (nint)0, D3D12Com.IidD3D12Resource, ref res);
+        NativeMemory.Free(rd); NativeMemory.Free(hp);
+        return hr >= 0 ? res : (nint)0;
+    }
+
+    private bool CreateTexturesAndDescriptors(D3D12TransientHeap3D sharedHeap) {
+        nint dev = this.d3d.RawDevice;
+        nint hd = NativeMemory.Alloc(16); NativeMemory.Fill(hd, 0, 16);
+        NativeMemory.Write<uint>(hd + (nint)0, 0u); NativeMemory.Write<uint>(hd + (nint)4, 7u); NativeMemory.Write<uint>(hd + (nint)8, 1u);
+        nint heap = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(dev, 14), dev, hd, D3D12Com.IidD3D12DescriptorHeap, ref heap);
+        NativeMemory.Free(hd);
+        if (hr < 0 || heap == (nint)0) { return false; }
+        this.srvUavHeap = heap;
+        this.heapInc = NativeMemory.Invoke<uint>(D3D12Com.VtblSlot(dev, 15), dev, 0u);
+
+        ulong cpu = 0UL; ulong gpu = 0UL;
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(heap, 9), heap, ref cpu);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(heap, 10), heap, ref gpu);
+        this.heapCpuBase = cpu; this.heapGpuBase = gpu;
+
+        this.aliasedAo = false;
+        if (sharedHeap != null && sharedHeap.IsReady) {
+            ulong halfSz; ulong halfAl;
+            if (sharedHeap.QueryTex2DAllocationInfo(this.halfW, this.halfH, DxgiFormatR8G8B8A8Unorm, 4u, out halfSz, out halfAl)) {
+                ulong off1 = D3D12MemoryAllocator3D.Align64K(halfSz);
+                if (off1 + halfSz <= sharedHeap.HeapBytes) {
+                    nint a0 = sharedHeap.CreateAliasedTex2D(this.halfW, this.halfH, DxgiFormatR8G8B8A8Unorm, 4u, StateUnorderedAccess, 0UL);
+                    nint a1 = a0 != (nint)0 ? sharedHeap.CreateAliasedTex2D(this.halfW, this.halfH, DxgiFormatR8G8B8A8Unorm, 4u, StateUnorderedAccess, off1) : (nint)0;
+                    if (a0 != (nint)0 && a1 != (nint)0) {
+                        this.aoRawTex = a0;
+                        this.aoTmpTex = a1;
+                        this.aliasedAo = true;
+                    }
+                }
+            }
+        }
+        if (!this.aliasedAo) {
+            this.aoRawTex = this.CreateUavTex2D(this.halfW, this.halfH);
+            this.aoTmpTex = this.CreateUavTex2D(this.halfW, this.halfH);
+        }
+        this.outTex   = this.CreateUavTex2D(this.width, this.height);
+        if (this.aoRawTex == (nint)0 || this.aoTmpTex == (nint)0 || this.outTex == (nint)0) { return false; }
+
+        nint srvD = NativeMemory.Alloc(40); NativeMemory.Fill(srvD, 0, 40);
+        NativeMemory.Write<uint>(srvD + (nint)0, DxgiFormatR8G8B8A8Unorm);
+        NativeMemory.Write<uint>(srvD + (nint)4, 4u);
+        NativeMemory.Write<uint>(srvD + (nint)8, 0x1688u);
+        NativeMemory.Write<uint>(srvD + (nint)20, 1u);
+        nint uavD = NativeMemory.Alloc(40); NativeMemory.Fill(uavD, 0, 40);
+        NativeMemory.Write<uint>(uavD + (nint)0, DxgiFormatR8G8B8A8Unorm);
+        NativeMemory.Write<uint>(uavD + (nint)4, 4u);
+
+        ulong inc = (ulong)this.heapInc;
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, this.aoRawTex, srvD, cpu + 2UL * inc);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 19), dev, this.aoRawTex, (nint)0, uavD, cpu + 3UL * inc);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 18), dev, this.aoTmpTex, srvD, cpu + 4UL * inc);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 19), dev, this.aoTmpTex, (nint)0, uavD, cpu + 5UL * inc);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(dev, 19), dev, this.outTex,   (nint)0, uavD, cpu + 6UL * inc);
+        NativeMemory.Free(uavD); NativeMemory.Free(srvD);
+        return true;
+    }
+
+    public void Dispose() {
+        if (this.d3d != null && this.d3d.IsReady) {
+            this.d3d.WaitIdle();
+            if (this.readbackBuf != 0L) { this.d3d.DestroyBuffer(this.readbackBuf); this.readbackBuf = 0L; }
+            if (this.cbBuf != 0L) { this.d3d.DestroyBuffer(this.cbBuf); this.cbBuf = 0L; }
+        }
+        if (this.frameScratch != (nint)0) { NativeMemory.Free(this.frameScratch); this.frameScratch = (nint)0; }
+        D3D12Com.Release(ref this.outTex);
+        if (!this.aliasedAo) {
+            D3D12Com.Release(ref this.aoTmpTex);
+            D3D12Com.Release(ref this.aoRawTex);
+        } else {
+            this.aoTmpTex = (nint)0;
+            this.aoRawTex = (nint)0;
+            this.aliasedAo = false;
+        }
+        D3D12Com.Release(ref this.srvUavHeap);
+        D3D12Com.Release(ref this.psoApply);
+        D3D12Com.Release(ref this.psoBlurV);
+        D3D12Com.Release(ref this.psoBlurH);
+        D3D12Com.Release(ref this.psoSsao);
+        D3D12Com.Release(ref this.rootSig);
+        this.lastBoundColor = (nint)0;
+        this.lastBoundDepth = (nint)0;
+        this.ready = false;
+    }
+}

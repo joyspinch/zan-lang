@@ -2,7 +2,7 @@
 
 - 版本：W2d 草案（2026-11-14，随波次 2d 交付）；W10b 增补保真透传（2026-11-19）
 - 状态：**草案**——波次 3（排版接入 + Designer/UI）对接时可按反馈微调；接入后升级冻结。
-- 命名空间：`Office.Pptx`（源码在 `src/Office/Pptx/`，一文件一类型）。
+- 命名空间：`Zan.Pptx`（源码在 `src/Office/Pptx/`，一文件一类型）。
 - 依赖：Zan 标准库 + `.zan-packages/` 的 Zan.IO（Zip）与 Zan.Xml（XML DOM）+
   `Zan.Office.Core`（仅 `Office.Argb` 颜色）。**不依赖 Zan.Gui**（headless 硬约束），
   **不依赖 Zan.TextLayout**（本波次不做排版接入；也不私拉 Zan.Docx/Xlsx）。
@@ -326,7 +326,7 @@ void SetRelId(owner, target, rid);  string RelId(owner, target);  string RootAtt
    EffectiveXfrm；图片按 imagePath 查 `presentation.images`（含原始字节，
    Designer 自行解码）；坐标原点左上、y 向下，与 Gui 一致。
 7. **Edit 路线**：本包模型是纯数据对象（公开字段），波次 3 的命令层包装在
-   Office.Commands 语义上另做（参照 Xlsx 的命令范式），不在本包内。
+   Zan.Office.Core.Commands 语义上另做（参照 Xlsx 的命令范式），不在本包内。
 8. 已知上游边界：TextLayout"两端对齐按空格近似"对 CJK 段落不齐——pptx 文本框
    大量 CJK，接入时优先评估"字间伸展"是否需要提前进 TextLayout。
 

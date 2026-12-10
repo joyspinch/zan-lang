@@ -1,0 +1,1581 @@
+using System;
+using System.Runtime.Intrinsics;
+using System.Threading;
+
+namespace Zan.Render3D.Software;
+
+// 纯 Zan CPU 软光栅（无 GPU 平台的 3D 回退：iOS / WASM / 无头 / GL 不可用的 CPU 表面）。
+//
+// - 齐次空间近平面 + 至多 6 个用户剖切面的 Sutherland-Hodgman 多边形裁剪（裁剪在投影前做，属性线性插值精确）；
+// - 32 位浮点深度缓冲（Less），透视校正的颜色插值，src-over 混合；
+// - 着色：Unlit / Flat（面法线）/ Lambert（顶点法线 Gouraud），至多 3 盏方向光 + 环境光 + 半 Lambert 包裹项，
+//   双面光照（背面翻转法线）、背/正面剔除、选中高亮混色与 Alpha 缩放（X 光）；
+// - 线框：齐次裁剪后 DDA 步进，带深度偏置避免与面 z-fighting；
+// - 拾取：WriteIds 模式只写 32 位实体 ID 缓冲（深度照常测试），PickNearest 在半径窗口内取最近命中。
+//
+// 矩阵：SetMvp/SetModel 吃行主序 float[16]（m[row*4+col]，列向量），*ColumnMajor 版本吃 GL 列主序指针。
+// 深度：ZeroToOneDepth=false 为 GL 约定（ndc z ∈ [-1,1]，近平面 z >= -w），true 为 D3D 约定（z >= 0）。
+// 像素：0xAARRGGBB，行主序，原点左上；NativeBitmapPtr() 给出与 GuiRuntime.BlitPixels 兼容的位图头。
+// 并行：三角形 / 线段在投影、裁剪、着色之后录成定长命令（原生内存），Flush 时按行带交给 Parallel.ForRange
+// 的工作线程光栅化（每条带按提交顺序执行全部命令，混合 / 深度次序不变）；逐像素结果只取决于像素坐标，
+// 与分带方式无关，所以并行与串行输出逐位一致。读缓冲 / 清屏 / 取位图前自动 Flush。
+public sealed class SoftRaster3D {
+    public const int ShadeUnlit = 0;
+    public const int ShadeFlat = 1;
+    public const int ShadeLambert = 2;
+    public const int CullNone = 0;
+    public const int CullBack = 1;
+    public const int CullFront = 2;
+    public const int MaxClipPlanes = 6;
+
+    internal const int Stride = 17;
+    internal const int MaxPolyVerts = 16;
+    // 命令记录：36 个 4 字节槽。[0] 种类 [1] 标志 [2] 实体 ID [3..6] x0,y0,x1,y1（已按剪裁窗口钳位）
+    internal const int CmdSlots = 36;
+    internal const int CmdBytes = 144;
+    internal const int CmdTri = 1;
+    internal const int CmdLine = 2;
+    internal const int FlagDepthTest = 1;
+    internal const int FlagDepthWrite = 2;
+    internal const int FlagBlend = 4;
+    internal const int FlagWriteIds = 8;
+    // 命令缓冲上限（条）；满了先 Flush，次序不变
+    const int CmdFlushAt = 16384;
+    // 延迟几何：每个作业最多处理的图元数（大网格拆成多个作业以均衡多核）
+    const int JobPrims = 512;
+    // 作业表：8 个 4 字节槽。[0] 绘制序号 [1] p0 [2] p1 [3] 输出起点（条）[4] 容量 [5] 实际条数 [6] 通过图元数 [7] 1=在溢出区
+    const int JobSlots = 8;
+    // 裁剪最坏情况：一个三角形扇出的三角形数（MaxPolyVerts - 2）
+    const int MaxFan = 14;
+
+    int width;
+    int height;
+    int capacity;
+    nint colorPtr;
+    nint depthPtr;
+    nint idPtr;
+    nint bitmapPtr;
+    ulong serial;
+
+    float[] mvp;
+    float[] model;
+    float[] planes;
+    int planeCount;
+    float[] lightDir;
+    float[] lightIntensity;
+    float[] lightWrap;
+    int lightCount;
+
+    int scX0;
+    int scY0;
+    int scX1;
+    int scY1;
+
+    public bool DepthTest;
+    public bool DepthWrite;
+    public bool Blend;
+    public int CullMode;
+    public int ShadeMode;
+    public bool DoubleSidedLighting;
+    public bool ZeroToOneDepth;
+    public bool WriteIds;
+    public int EntityId;
+    public int TintArgb;
+    public int HighlightArgb;
+    public float HighlightAmount;
+    public float AlphaScale;
+    public float Ambient;
+    public float ShadeMin;
+    public float ShadeMax;
+    public float LineDepthBias;
+    public int LineWidth;
+
+    int trianglesDrawn;
+    int linesDrawn;
+    long pixelsWritten;
+
+    // 几何前端（立即模式）与状态快照
+    SoftGeometry3D main;
+    nint snap;
+    nint writtenCell;
+    // 延迟几何：绘制记录（快照 + 网格参数）、作业表、命令区、溢出区
+    nint drawRecs;
+    int drawCount;
+    int drawCap;
+    nint jobs;
+    int jobCap;
+    nint arena;
+    long arenaCap;
+    nint spill;
+    long spillCap;
+    int drawsWithOutput;
+    // 放大上屏用的输出缓冲（PresentScaled）
+    nint outPtr;
+    int outCapacity;
+    nint outBitmapPtr;
+    ulong outSerial;
+
+    // 并行光栅化（默认开；单核 / WASM 自动串行）。关掉后 Flush 在调用线程上串行执行，结果逐位相同。
+    public bool ParallelRaster;
+    // 延迟几何（默认关）：DrawTriangles / DrawLines 只录状态快照与网格指针，Flush 时多核并行做变换 / 裁剪 / 着色，
+    // 再按行带光栅化；输出与立即模式逐位一致。调用方须保证网格内存在 Flush 前不变不释放；
+    // 此模式下 Draw* 返回提交的图元数，实际通过数见 Flush 后的 TrianglesDrawn / LinesDrawn / DrawsWithOutput。
+    public bool DeferGeometry;
+
+    public SoftRaster3D() {
+        this.mvp = new float[16];
+        this.model = new float[16];
+        this.planes = new float[24];
+        this.lightDir = new float[9];
+        this.lightIntensity = new float[3];
+        this.lightWrap = new float[3];
+        this.main = new SoftGeometry3D();
+        this.main.Owner = this;
+        this.serial = 1UL;
+        this.outSerial = 1UL;
+        this.ParallelRaster = true;
+        SetIdentity(this.mvp);
+        SetIdentity(this.model);
+        this.ResetState();
+    }
+
+    // 恢复默认渲染状态（不动缓冲内容与矩阵）。
+    public void ResetState() {
+        this.DepthTest = true;
+        this.DepthWrite = true;
+        this.Blend = false;
+        this.CullMode = CullNone;
+        this.ShadeMode = ShadeLambert;
+        this.DoubleSidedLighting = true;
+        this.WriteIds = false;
+        this.EntityId = 0;
+        this.TintArgb = -1;
+        this.HighlightArgb = 0;
+        this.HighlightAmount = 0.0f;
+        this.AlphaScale = 1.0f;
+        this.ShadeMin = 0.0f;
+        this.ShadeMax = 1.0f;
+        this.LineDepthBias = 0.0005f;
+        this.LineWidth = 1;
+        this.planeCount = 0;
+        this.ClearLights();
+        this.Ambient = 0.25f;
+        this.AddDirectionalLight(0.45f, 0.78f, 0.55f, 0.75f, 0.0f);
+    }
+
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public int TrianglesDrawn { get { this.FlushDeferred(); return this.trianglesDrawn; } }
+    public int LinesDrawn { get { this.FlushDeferred(); return this.linesDrawn; } }
+    // 至少通过一个图元的绘制调用累计数（延迟几何下由调用方取差值统计"画出的物体数"）。
+    public int DrawsWithOutput { get { this.FlushDeferred(); return this.drawsWithOutput; } }
+    public long PixelsWritten { get { this.Flush(); return this.pixelsWritten; } }
+    public nint ColorPtr { get { this.Flush(); return this.colorPtr; } }
+
+    // 调整目标尺寸（只增不缩地复用内存）。失败或尺寸非法返回 false。
+    public bool Resize(int w, int h) {
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) { return false; }
+        this.Flush();
+        long need = (long)w * (long)h;
+        if (need > (long)this.capacity) {
+            this.FreeBuffers();
+            nint bytes = (nint)(need * 4L);
+            this.colorPtr = NativeMemory.Alloc(bytes);
+            this.depthPtr = NativeMemory.Alloc(bytes);
+            if (this.colorPtr == 0 || this.depthPtr == 0) {
+                this.FreeBuffers();
+                return false;
+            }
+            this.capacity = (int)need;
+        }
+        this.width = w;
+        this.height = h;
+        this.ResetScissor();
+        return true;
+    }
+
+    // 实体拾取 ID 缓冲（1080p 约 8.3 MiB）仅在首次开启 WriteIds 绘制时按需分配，
+    // 常规纯渲染既省下 33% 帧缓冲内存，又免去每帧 Clear 的 1/3 写带宽。
+    bool EnsureIdBuffer() {
+        if (this.idPtr != 0) { return true; }
+        if (this.capacity <= 0) { return false; }
+        nint bytes = (nint)((long)this.capacity * 4L);
+        this.idPtr = NativeMemory.Alloc(bytes);
+        if (this.idPtr == 0) { return false; }
+        NativeMemory.Fill(this.idPtr, 0, bytes);
+        return true;
+    }
+
+    void FreeBuffers() {
+        if (this.colorPtr != 0) { NativeMemory.Free(this.colorPtr); this.colorPtr = 0; }
+        if (this.depthPtr != 0) { NativeMemory.Free(this.depthPtr); this.depthPtr = 0; }
+        if (this.idPtr != 0) { NativeMemory.Free(this.idPtr); this.idPtr = 0; }
+        this.capacity = 0;
+    }
+
+    public void Dispose() {
+        this.main.Count = 0;
+        this.drawCount = 0;
+        this.FreeBuffers();
+        if (this.bitmapPtr != 0) { NativeMemory.Free(this.bitmapPtr); this.bitmapPtr = 0; }
+        if (this.main.Out != 0) { NativeMemory.Free(this.main.Out); this.main.Out = 0; this.main.Cap = 0; }
+        if (this.snap != 0) { NativeMemory.Free(this.snap); this.snap = 0; }
+        if (this.drawRecs != 0) { NativeMemory.Free(this.drawRecs); this.drawRecs = 0; this.drawCap = 0; }
+        if (this.jobs != 0) { NativeMemory.Free(this.jobs); this.jobs = 0; this.jobCap = 0; }
+        if (this.arena != 0) { NativeMemory.Free(this.arena); this.arena = 0; this.arenaCap = 0L; }
+        if (this.spill != 0) { NativeMemory.Free(this.spill); this.spill = 0; this.spillCap = 0L; }
+        if (this.writtenCell != 0) { NativeMemory.Free(this.writtenCell); this.writtenCell = 0; }
+        if (this.outPtr != 0) { NativeMemory.Free(this.outPtr); this.outPtr = 0; }
+        if (this.outBitmapPtr != 0) { NativeMemory.Free(this.outBitmapPtr); this.outBitmapPtr = 0; }
+        this.outCapacity = 0;
+        this.width = 0;
+        this.height = 0;
+    }
+
+    public void ResetScissor() {
+        this.scX0 = 0;
+        this.scY0 = 0;
+        this.scX1 = this.width;
+        this.scY1 = this.height;
+    }
+
+    // 限定光栅化窗口 [x0,x1) × [y0,y1)（左上原点），自动钳位到目标尺寸。
+    public void SetScissor(int x0, int y0, int x1, int y1) {
+        this.scX0 = x0 < 0 ? 0 : x0;
+        this.scY0 = y0 < 0 ? 0 : y0;
+        this.scX1 = x1 > this.width ? this.width : x1;
+        this.scY1 = y1 > this.height ? this.height : y1;
+    }
+
+    // 清颜色 + 深度 + ID（只清剪裁窗口内）。
+    public void Clear(int argb) {
+        this.ClearRegion(true, argb, true, true);
+    }
+
+    public void ClearDepthAndIds() {
+        this.ClearRegion(false, 0, true, true);
+    }
+
+    void ClearRegion(bool color, int argb, bool depth, bool ids) {
+        if (this.colorPtr == 0) { return; }
+        this.Flush();
+        nint cp = color ? this.colorPtr : 0;
+        nint dp = depth ? this.depthPtr : 0;
+        nint ip = ids ? this.idPtr : 0;
+        int W = this.width;
+        int n = W * this.height;
+        uint cv = (uint)argb;
+        int x0 = this.scX0;
+        int x1 = this.scX1;
+        if (this.UseParallel(this.scY1 - this.scY0)) {
+            Parallel.ForRange(this.scY0, this.scY1, (int ys, int ye) => {
+                ClearRows(cp, dp, ip, W, n, cv, x0, x1, ys, ye);
+            });
+        } else {
+            ClearRows(cp, dp, ip, W, n, cv, x0, x1, this.scY0, this.scY1);
+        }
+        this.trianglesDrawn = 0;
+        this.linesDrawn = 0;
+        this.drawsWithOutput = 0;
+        this.pixelsWritten = 0L;
+    }
+
+    static void ClearRows(nint cp, nint dp, nint ip, int W, int n, uint cv, int x0, int x1, int ys, int ye) {
+        int span = x1 - x0;
+        if (span <= 0) { return; }
+        Vector256 vc = Vector256.Create((int)cv);
+        Vector256 vd = Vector256.Create(NativeMemory.AsI32(3.0e38f));
+        int span8 = span & ~7;
+        int spanBytes = span * 4;
+        for (int y = ys; y < ye; y = y + 1) {
+            long rowOffBytes = ((long)y * (long)W + (long)x0) * 4L;
+            if (cp != 0) {
+                nint p = cp + (nint)rowOffBytes;
+                for (int i = 0; i < span8; i = i + 8) {
+                    Vector256.Store(p + (nint)(i * 4), vc);
+                }
+                for (int i = span8; i < span; i = i + 1) {
+                    NativeMemory.At<uint>(p, (long)i) = cv;
+                }
+            }
+            if (dp != 0) {
+                nint p = dp + (nint)rowOffBytes;
+                for (int i = 0; i < span8; i = i + 8) {
+                    Vector256.Store(p + (nint)(i * 4), vd);
+                }
+                for (int i = span8; i < span; i = i + 1) {
+                    NativeMemory.At<float>(p, (long)i) = 3.0e38f;
+                }
+            }
+            if (ip != 0) {
+                NativeMemory.Fill(ip + (nint)rowOffBytes, 0, (nint)spanBytes);
+            }
+        }
+    }
+
+    bool UseParallel(int rows) {
+        return this.ParallelRaster && rows >= 64 && Parallel.ProcessorCount > 1;
+    }
+
+    // ---- 命令缓冲 ----
+
+    // 立即模式的命令区与快照（惰性分配）。
+    bool EnsureImmediate() {
+        if (this.main.Out == 0) {
+            this.main.Out = NativeMemory.Alloc((nint)(CmdFlushAt * CmdBytes));
+            if (this.main.Out == 0) { return false; }
+            this.main.Cap = CmdFlushAt;
+            this.main.Count = 0;
+        }
+        if (this.snap == 0) {
+            this.snap = NativeMemory.Alloc((nint)(SoftGeometry3D.SnapSlots * 4));
+            if (this.snap == 0) { return false; }
+        }
+        return true;
+    }
+
+    // 执行所有已录命令 / 延迟绘制（多核时并行）。读像素 / 清屏 / 取位图 / 调尺寸前自动调用。
+    public void Flush() {
+        this.FlushDeferred();
+        this.FlushImmediate();
+    }
+
+    // 执行立即模式已录命令（命令区满时由几何前端回调）。
+    internal void FlushImmediate() {
+        int count = this.main.Count;
+        if (count == 0) { return; }
+        this.main.Count = 0;
+        if (this.colorPtr == 0) { return; }
+        nint cmds = this.main.Out;
+        nint cp = this.colorPtr;
+        nint dp = this.depthPtr;
+        nint ip = this.idPtr;
+        int W = this.width;
+        int n = W * this.height;
+        if (this.UseParallel(this.height)) {
+            nint cell = this.WrittenCell();
+            if (cell == 0) { return; }
+            Parallel.ForRange(0, this.height, (int ys, int ye) => {
+                long wr = ExecRange(cmds, count, cp, dp, ip, W, n, ys, ye);
+                if (wr != 0L) { AtomicInt.NativeAdd(cell, wr); }
+            });
+            this.pixelsWritten = this.pixelsWritten + AtomicInt.NativeLoad(cell);
+        } else {
+            this.pixelsWritten = this.pixelsWritten + ExecRange(cmds, count, cp, dp, ip, W, n, 0, this.height);
+        }
+    }
+
+    nint WrittenCell() {
+        if (this.writtenCell == 0) {
+            this.writtenCell = NativeMemory.Alloc((nint)8);
+            if (this.writtenCell == 0) { return 0; }
+        }
+        new Span<long>(this.writtenCell, 1)[0] = 0L;
+        return this.writtenCell;
+    }
+
+    // 当前状态写成快照（布局见 SoftGeometry3D.S*），附带本次绘制的网格参数。
+    void WriteSnapshot(nint dst, int kind, nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
+                       nint idx, int icount) {
+        Span<float> f = new Span<float>(dst, SoftGeometry3D.SnapSlots);
+        Span<int> n = new Span<int>(dst, SoftGeometry3D.SnapSlots);
+        for (int i = 0; i < 16; i = i + 1) {
+            f[SoftGeometry3D.SMvp + i] = this.mvp[i];
+            f[SoftGeometry3D.SModel + i] = this.model[i];
+        }
+        n[SoftGeometry3D.SPlaneCount] = this.planeCount;
+        for (int i = 0; i < this.planeCount * 4; i = i + 1) { f[SoftGeometry3D.SPlanes + i] = this.planes[i]; }
+        n[SoftGeometry3D.SLightCount] = this.lightCount;
+        for (int i = 0; i < 9; i = i + 1) { f[SoftGeometry3D.SLightDir + i] = this.lightDir[i]; }
+        for (int i = 0; i < 3; i = i + 1) {
+            f[SoftGeometry3D.SLightInt + i] = this.lightIntensity[i];
+            f[SoftGeometry3D.SLightWrap + i] = this.lightWrap[i];
+        }
+        f[SoftGeometry3D.SAmbient] = this.Ambient;
+        f[SoftGeometry3D.SShadeMin] = this.ShadeMin;
+        f[SoftGeometry3D.SShadeMax] = this.ShadeMax;
+        n[SoftGeometry3D.SShadeMode] = this.ShadeMode;
+        n[SoftGeometry3D.SDoubleSided] = this.DoubleSidedLighting ? 1 : 0;
+        n[SoftGeometry3D.SZeroToOne] = this.ZeroToOneDepth ? 1 : 0;
+        n[SoftGeometry3D.SCull] = this.CullMode;
+        n[SoftGeometry3D.STint] = this.TintArgb;
+        n[SoftGeometry3D.SHighlight] = this.HighlightArgb;
+        f[SoftGeometry3D.SHighlightAmount] = this.HighlightAmount;
+        f[SoftGeometry3D.SAlphaScale] = this.AlphaScale;
+        f[SoftGeometry3D.SLineBias] = this.LineDepthBias;
+        n[SoftGeometry3D.SLineWidth] = this.LineWidth;
+        n[SoftGeometry3D.SFlags] = (this.DepthTest ? FlagDepthTest : 0) | (this.DepthWrite ? FlagDepthWrite : 0)
+            | (this.Blend ? FlagBlend : 0) | (this.WriteIds ? FlagWriteIds : 0);
+        n[SoftGeometry3D.SEntity] = this.EntityId;
+        n[SoftGeometry3D.SScissor] = this.scX0;
+        n[SoftGeometry3D.SScissor + 1] = this.scY0;
+        n[SoftGeometry3D.SScissor + 2] = this.scX1;
+        n[SoftGeometry3D.SScissor + 3] = this.scY1;
+        n[SoftGeometry3D.SWidth] = this.width;
+        n[SoftGeometry3D.SHeight] = this.height;
+        n[SoftGeometry3D.SKind] = kind;
+        n[SoftGeometry3D.SVcount] = vcount;
+        n[SoftGeometry3D.SStride] = strideFloats;
+        n[SoftGeometry3D.SPosOff] = posOff;
+        n[SoftGeometry3D.SNormOff] = normOff;
+        n[SoftGeometry3D.SColOff] = colOff;
+        n[SoftGeometry3D.SIcount] = icount;
+        new Span<nint>(dst + (nint)(SoftGeometry3D.SVerts * 4), 1)[0] = verts;
+        new Span<nint>(dst + (nint)(SoftGeometry3D.SIdx * 4), 1)[0] = idx;
+    }
+
+    // 提交一次绘制：立即模式当场跑几何前端；延迟模式只录快照。返回通过（延迟：提交）的图元数。
+    int Submit(int kind, nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
+               nint idx, int icount) {
+        int prims = SoftGeometry3D.PrimCount(kind, vcount, idx, icount);
+        if (prims <= 0) { return 0; }
+        if (this.WriteIds && !this.EnsureIdBuffer()) { return 0; }
+        if (this.DeferGeometry) {
+            this.FlushImmediate();
+            if (this.drawCount >= this.drawCap) {
+                int cap = this.drawCap < 256 ? 256 : this.drawCap * 2;
+                nint nr = NativeMemory.Alloc((nint)((long)cap * (long)(SoftGeometry3D.SnapSlots * 4)));
+                if (nr == 0) { return 0; }
+                if (this.drawRecs != 0) {
+                    NativeMemory.Copy(nr, this.drawRecs, (nint)((long)this.drawCount * (long)(SoftGeometry3D.SnapSlots * 4)));
+                    NativeMemory.Free(this.drawRecs);
+                }
+                this.drawRecs = nr;
+                this.drawCap = cap;
+            }
+            nint rec = this.drawRecs + (nint)((long)this.drawCount * (long)(SoftGeometry3D.SnapSlots * 4));
+            this.WriteSnapshot(rec, kind, verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount);
+            this.drawCount = this.drawCount + 1;
+            return prims;
+        }
+        this.FlushDeferred();
+        if (!this.EnsureImmediate()) { return 0; }
+        this.WriteSnapshot(this.snap, kind, verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount);
+        this.main.Load(this.snap);
+        int drawn = this.main.ProcessDraw(this.snap, 0, prims);
+        if (kind == SoftGeometry3D.KindLines) {
+            this.linesDrawn = this.linesDrawn + drawn;
+        } else {
+            this.trianglesDrawn = this.trianglesDrawn + drawn;
+        }
+        if (drawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+        return drawn;
+    }
+
+    // 延迟几何的两阶段执行：
+    // 1) 绘制按 JobPrims 拆成作业，按估计条数前缀和划出各自的命令区，多核并行跑几何前端（每个工作块一份前端）；
+    //    估计不足的作业在调用线程上按最坏容量重做进溢出区；
+    // 2) 按行带并行光栅化，每条带按作业（= 提交）顺序执行全部命令，与立即模式逐位一致。
+    void FlushDeferred() {
+        int dc = this.drawCount;
+        if (dc == 0) { return; }
+        this.drawCount = 0;
+        if (this.colorPtr == 0) { return; }
+        int rs = SoftGeometry3D.SnapSlots * 4;
+        // 作业数
+        long jc = 0L;
+        for (int d = 0; d < dc; d = d + 1) {
+            Span<int> r = new Span<int>(this.drawRecs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots);
+            nint idx = new Span<nint>(this.drawRecs + (nint)((long)d * (long)rs + (long)(SoftGeometry3D.SIdx * 4)), 1)[0];
+            int prims = SoftGeometry3D.PrimCount(r[SoftGeometry3D.SKind], r[SoftGeometry3D.SVcount], idx, r[SoftGeometry3D.SIcount]);
+            jc = jc + (long)((prims + JobPrims - 1) / JobPrims);
+        }
+        if (jc <= 0L || jc > 100000000L) { return; }
+        int jobCount = (int)jc;
+        if (jobCount > this.jobCap) {
+            if (this.jobs != 0) { NativeMemory.Free(this.jobs); }
+            int cap = jobCount < 1024 ? 1024 : jobCount + jobCount / 2;
+            this.jobs = NativeMemory.Alloc((nint)((long)cap * (long)(JobSlots * 4)));
+            this.jobCap = this.jobs != 0 ? cap : 0;
+            if (this.jobs == 0) { return; }
+        }
+        Span<int> jt = new Span<int>(this.jobs, jobCount * JobSlots);
+        long total = 0L;
+        int j = 0;
+        for (int d = 0; d < dc; d = d + 1) {
+            Span<int> r = new Span<int>(this.drawRecs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots);
+            nint idx = new Span<nint>(this.drawRecs + (nint)((long)d * (long)rs + (long)(SoftGeometry3D.SIdx * 4)), 1)[0];
+            int kind = r[SoftGeometry3D.SKind];
+            int prims = SoftGeometry3D.PrimCount(kind, r[SoftGeometry3D.SVcount], idx, r[SoftGeometry3D.SIcount]);
+            for (int p0 = 0; p0 < prims; p0 = p0 + JobPrims) {
+                int p1 = p0 + JobPrims < prims ? p0 + JobPrims : prims;
+                int np = p1 - p0;
+                // 三角形：多数一进一出，留 1/8 余量给裁剪扇出；线段一进一出
+                int est = kind == SoftGeometry3D.KindLines ? np + 4 : np + np / 8 + 16;
+                int o = j * JobSlots;
+                jt[o] = d; jt[o + 1] = p0; jt[o + 2] = p1;
+                jt[o + 3] = (int)total; jt[o + 4] = est; jt[o + 5] = 0; jt[o + 6] = 0; jt[o + 7] = 0;
+                total = total + (long)est;
+                j = j + 1;
+            }
+        }
+        if (total > 2000000000L / (long)CmdBytes) { total = 2000000000L / (long)CmdBytes; }
+        if (total > this.arenaCap) {
+            if (this.arena != 0) { NativeMemory.Free(this.arena); }
+            long cap = total + total / 4;
+            this.arena = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
+            this.arenaCap = this.arena != 0 ? cap : 0L;
+            if (this.arena == 0) { return; }
+        }
+        nint recs = this.drawRecs;
+        nint jobsP = this.jobs;
+        nint ar = this.arena;
+        if (this.ParallelRaster && jobCount > 1 && Parallel.ProcessorCount > 1) {
+            // 每个作业映射到 [j*64, j*64+64)，保证作业数不足 64 时也能分到多核；作业起点落在块内的归该块处理
+            Parallel.ForRange(0, jobCount * 64, (int s, int e) => {
+                int j0 = (s + 63) / 64;
+                int j1 = (e + 63) / 64;
+                if (j0 < j1) { GeometryJobs(recs, jobsP, ar, j0, j1); }
+            });
+        } else {
+            GeometryJobs(recs, jobsP, ar, 0, jobCount);
+        }
+        // 估计不足的作业：按最坏容量串行重做进溢出区
+        long spillUsed = 0L;
+        SoftGeometry3D redo = null;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            if (jt[o + 5] >= 0) { continue; }
+            long need = (long)(jt[o + 2] - jt[o + 1]) * (long)MaxFan + 16L;
+            if (spillUsed + need > this.spillCap) {
+                long cap = (spillUsed + need) * 2L;
+                nint ns = NativeMemory.Alloc((nint)(cap * (long)CmdBytes));
+                if (ns == 0) { jt[o + 5] = 0; continue; }
+                if (this.spill != 0) {
+                    if (spillUsed > 0L) { NativeMemory.Copy(ns, this.spill, (nint)(spillUsed * (long)CmdBytes)); }
+                    NativeMemory.Free(this.spill);
+                }
+                this.spill = ns;
+                this.spillCap = cap;
+            }
+            if (redo == null) { redo = new SoftGeometry3D(); }
+            nint rec = recs + (nint)((long)jt[o] * (long)rs);
+            redo.Load(rec);
+            redo.Out = this.spill + (nint)(spillUsed * (long)CmdBytes);
+            redo.Count = 0;
+            redo.Cap = (int)need;
+            redo.Overflow = false;
+            int drawn = redo.ProcessDraw(rec, jt[o + 1], jt[o + 2]);
+            jt[o + 3] = (int)spillUsed;
+            jt[o + 5] = redo.Overflow ? 0 : redo.Count;
+            jt[o + 6] = drawn;
+            jt[o + 7] = 1;
+            spillUsed = spillUsed + need;
+        }
+        // 统计（每个绘制：通过图元数之和 > 0 记一次）
+        int lastDraw = -1;
+        int drawDrawn = 0;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int d = jt[o];
+            if (d != lastDraw) {
+                if (drawDrawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+                lastDraw = d;
+                drawDrawn = 0;
+            }
+            drawDrawn = drawDrawn + jt[o + 6];
+            int kind = new Span<int>(recs + (nint)((long)d * (long)rs), SoftGeometry3D.SnapSlots)[SoftGeometry3D.SKind];
+            if (kind == SoftGeometry3D.KindLines) {
+                this.linesDrawn = this.linesDrawn + jt[o + 6];
+            } else {
+                this.trianglesDrawn = this.trianglesDrawn + jt[o + 6];
+            }
+        }
+        if (drawDrawn > 0) { this.drawsWithOutput = this.drawsWithOutput + 1; }
+        // 2) 按行带光栅化
+        nint sp = this.spill;
+        nint cp = this.colorPtr;
+        nint dp = this.depthPtr;
+        nint ip = this.idPtr;
+        int W = this.width;
+        int n = W * this.height;
+        if (this.UseParallel(this.height)) {
+            nint cell = this.WrittenCell();
+            if (cell == 0) { return; }
+            Parallel.ForRange(0, this.height, (int ys, int ye) => {
+                long wr = ExecJobs(jobsP, jobCount, ar, sp, cp, dp, ip, W, n, ys, ye);
+                if (wr != 0L) { AtomicInt.NativeAdd(cell, wr); }
+            });
+            this.pixelsWritten = this.pixelsWritten + AtomicInt.NativeLoad(cell);
+        } else {
+            this.pixelsWritten = this.pixelsWritten + ExecJobs(jobsP, jobCount, ar, sp, cp, dp, ip, W, n, 0, this.height);
+        }
+    }
+
+    // 跑作业 [j0, j1) 的几何前端（一个工作块一份前端；快照相同的相邻作业不重复 Load）。
+    static void GeometryJobs(nint recs, nint jobsP, nint ar, int j0, int j1) {
+        SoftGeometry3D g = new SoftGeometry3D();
+        int rs = SoftGeometry3D.SnapSlots * 4;
+        Span<int> jt = new Span<int>(jobsP + (nint)((long)j0 * (long)(JobSlots * 4)), (j1 - j0) * JobSlots);
+        int loaded = -1;
+        for (int k = 0; k < j1 - j0; k = k + 1) {
+            int o = k * JobSlots;
+            int d = jt[o];
+            nint rec = recs + (nint)((long)d * (long)rs);
+            if (d != loaded) {
+                g.Load(rec);
+                loaded = d;
+            }
+            g.Out = ar + (nint)((long)jt[o + 3] * (long)CmdBytes);
+            g.Count = 0;
+            g.Cap = jt[o + 4];
+            g.Overflow = false;
+            int drawn = g.ProcessDraw(rec, jt[o + 1], jt[o + 2]);
+            jt[o + 5] = g.Overflow ? -1 : g.Count;
+            jt[o + 6] = drawn;
+        }
+    }
+
+    static long ExecJobs(nint jobsP, int jobCount, nint ar, nint sp, nint cp, nint dp, nint ip, int W, int n,
+                         int ys, int ye) {
+        Span<int> jt = new Span<int>(jobsP, jobCount * JobSlots);
+        long written = 0L;
+        for (int k = 0; k < jobCount; k = k + 1) {
+            int o = k * JobSlots;
+            int cnt = jt[o + 5];
+            if (cnt <= 0) { continue; }
+            nint basePtr = jt[o + 7] != 0 ? sp : ar;
+            written = written + ExecRange(basePtr + (nint)((long)jt[o + 3] * (long)CmdBytes), cnt, cp, dp, ip, W, n, ys, ye);
+        }
+        return written;
+    }
+
+    static long ExecRange(nint cmds, int count, nint cp, nint dp, nint ip, int W, int n, int ys, int ye) {
+        long written = 0L;
+        for (int i = 0; i < count; i = i + 1) {
+            nint rec = cmds + (nint)(i * CmdBytes);
+            int y0 = NativeMemory.At<int>(rec, 4L);
+            int y1 = NativeMemory.At<int>(rec, 6L);
+            if (y1 <= ys || y0 >= ye) { continue; }
+            if (y0 < ys) { y0 = ys; }
+            if (y1 > ye) { y1 = ye; }
+            if (NativeMemory.At<int>(rec, 0L) == CmdTri) {
+                written = written + ExecTri(rec, cp, dp, ip, W, n, y0, y1);
+            } else {
+                written = written + ExecLine(rec, cp, dp, ip, W, n, y0, y1);
+            }
+        }
+        return written;
+    }
+
+    // ---- 矩阵 ----
+
+    public void SetMvp(float[] rowMajor16) { CopyMat(this.mvp, rowMajor16); }
+    public void SetModel(float[] rowMajor16) { CopyMat(this.model, rowMajor16); }
+    public void SetModelIdentity() { SetIdentity(this.model); }
+
+    public void SetMvpColumnMajor(nint colMajor16) { LoadColumnMajor(this.mvp, colMajor16); }
+
+    public void SetModelColumnMajor(nint colMajor16) {
+        if (colMajor16 == 0) { SetIdentity(this.model); return; }
+        LoadColumnMajor(this.model, colMajor16);
+    }
+
+    static void CopyMat(float[] dst, float[] src) {
+        if (src == null || src.Length < 16) { SetIdentity(dst); return; }
+        for (int i = 0; i < 16; i = i + 1) { dst[i] = src[i]; }
+    }
+
+    static void LoadColumnMajor(float[] dst, nint p) {
+        if (p == 0) { SetIdentity(dst); return; }
+        Span<float> s = new Span<float>(p, 16);
+        for (int col = 0; col < 4; col = col + 1) {
+            for (int row = 0; row < 4; row = row + 1) {
+                dst[row * 4 + col] = s[col * 4 + row];
+            }
+        }
+    }
+
+    static void SetIdentity(float[] m) {
+        for (int i = 0; i < 16; i = i + 1) { m[i] = 0.0f; }
+        m[0] = 1.0f; m[5] = 1.0f; m[10] = 1.0f; m[15] = 1.0f;
+    }
+
+    // ---- 剖切面（世界空间 dot(n, p) + d >= 0 保留） ----
+
+    public void ClearClipPlanes() { this.planeCount = 0; }
+
+    public void AddClipPlane(float nx, float ny, float nz, float d) {
+        if (this.planeCount >= MaxClipPlanes) { return; }
+        int o = this.planeCount * 4;
+        this.planes[o] = nx; this.planes[o + 1] = ny; this.planes[o + 2] = nz; this.planes[o + 3] = d;
+        this.planeCount = this.planeCount + 1;
+    }
+
+    public void SetClipPlanes(nint planes4f, int count) {
+        this.planeCount = 0;
+        if (planes4f == 0 || count <= 0) { return; }
+        if (count > MaxClipPlanes) { count = MaxClipPlanes; }
+        Span<float> p = new Span<float>(planes4f, count * 4);
+        for (int i = 0; i < count; i = i + 1) {
+            this.AddClipPlane(p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]);
+        }
+    }
+
+    public int ClipPlaneCount { get { return this.planeCount; } }
+
+    // ---- 光照 ----
+
+    public void ClearLights() { this.lightCount = 0; }
+
+    // 方向光（指向光源的方向，自动归一化）；wrap 为半 Lambert 包裹权重（(n·l)*0.5+0.5 项）。
+    public void AddDirectionalLight(float dx, float dy, float dz, float intensity, float wrap) {
+        if (this.lightCount >= 3) { return; }
+        float len = (float)Math.Sqrt((double)(dx * dx + dy * dy + dz * dz));
+        if (len < 1e-8f) { return; }
+        int o = this.lightCount * 3;
+        this.lightDir[o] = dx / len; this.lightDir[o + 1] = dy / len; this.lightDir[o + 2] = dz / len;
+        this.lightIntensity[this.lightCount] = intensity;
+        this.lightWrap[this.lightCount] = wrap;
+        this.lightCount = this.lightCount + 1;
+    }
+
+    public int LightCount { get { return this.lightCount; } }
+
+    // 单位法线的光照强度（已钳位到 [ShadeMin, ShadeMax]）。
+    public float ShadeNormal(float nx, float ny, float nz) {
+        float s = this.Ambient;
+        for (int i = 0; i < this.lightCount; i = i + 1) {
+            int o = i * 3;
+            float d = nx * this.lightDir[o] + ny * this.lightDir[o + 1] + nz * this.lightDir[o + 2];
+            if (d > 0.0f) { s = s + d * this.lightIntensity[i]; }
+            s = s + (d * 0.5f + 0.5f) * this.lightWrap[i];
+        }
+        if (s < this.ShadeMin) { s = this.ShadeMin; }
+        if (s > this.ShadeMax) { s = this.ShadeMax; }
+        return s;
+    }
+
+    // ---- 三角形 ----
+
+    // verts：float 交错顶点流（每顶点 strideFloats 个 float），posOff 为位置偏移，
+    // normOff/colOff 为法线 / RGBA 颜色偏移（-1 表示无）。idx 为 32 位索引（0 表示非索引按三个一组）。
+    // 返回实际光栅化的三角形数。
+    public int DrawTriangles(nint verts, int vcount, int strideFloats, int posOff, int normOff, int colOff,
+                             nint idx, int icount) {
+        if (this.colorPtr == 0 || verts == 0 || vcount <= 0 || strideFloats <= 0) { return 0; }
+        return this.Submit(SoftGeometry3D.KindTriangles, verts, vcount, strideFloats, posOff, normOff, colOff, idx, icount);
+    }
+
+    // 托管数组版本（同布局）。
+    public int DrawTrianglesArray(float[] verts, int strideFloats, int posOff, int normOff, int colOff, int[] idx) {
+        if (verts == null || verts.Length == 0) { return 0; }
+        nint vp = NativeMemory.Alloc((nint)(verts.Length * 4));
+        Span<float> vs = new Span<float>(vp, verts.Length);
+        for (int i = 0; i < verts.Length; i = i + 1) { vs[i] = verts[i]; }
+        nint ip = 0;
+        int ic = 0;
+        if (idx != null && idx.Length > 0) {
+            ic = idx.Length;
+            ip = NativeMemory.Alloc((nint)(ic * 4));
+            Span<int> is2 = new Span<int>(ip, ic);
+            for (int i = 0; i < ic; i = i + 1) { is2[i] = idx[i]; }
+        }
+        int r = this.DrawTriangles(vp, verts.Length / strideFloats, strideFloats, posOff, normOff, colOff, ip, ic);
+        // 延迟几何下记录引用的是临时缓冲：释放前先执行
+        this.FlushDeferred();
+        NativeMemory.Free(vp);
+        if (ip != 0) { NativeMemory.Free(ip); }
+        return r;
+    }
+
+    internal static float Clamp01(float x) {
+        if (x < 0.0f) { return 0.0f; }
+        if (x > 1.0f) { return 1.0f; }
+        return x;
+    }
+
+    // 按行区间 [ys, ye) 光栅化一条三角形命令，返回写入像素数。
+    static long ExecTri(nint rec, nint colorPtr, nint depthPtr, nint idPtr, int W, int n, int ys, int ye) {
+        Span<int> hd = new Span<int>(rec, 7);
+        Span<float> f = new Span<float>(rec + (nint)28, 24);
+        int flags = hd[1];
+        int x0 = hd[3];
+        int x1 = hd[5];
+        int y0 = ys;
+        int y1 = ye;
+        float ax = f[0]; float ay = f[1];
+        float bx = f[8]; float by = f[9];
+        float cx = f[16]; float cy = f[17];
+        float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        float invArea = 1.0f / area;
+        float az = f[2]; float bz = f[10]; float cz = f[18];
+        float aw = f[3]; float bw = f[11]; float cw = f[19];
+        float ar = f[4]; float ag = f[5]; float ab = f[6]; float aa = f[7];
+        float br = f[12]; float bg = f[13]; float bb = f[14]; float ba = f[15];
+        float cr = f[20]; float cg = f[21]; float cb = f[22]; float ca = f[23];
+
+        // 边函数 E_bc(p) 对应顶点 a 的权重，依此类推。每条边按端点字典序取规范方向求值再乘符号，
+        // 相邻三角形共享边上的同一像素得到严格相反的值（=0 时两边都覆盖），起点怎么取都不会出现裂缝。
+        // w_i(x) = c_i - k_i * (x + 0.5)，c_i 每行求一次。
+        float s0; float p0x; float p0y; float q0x; float q0y;
+        EdgeCanon(bx, by, cx, cy, out s0, out p0x, out p0y, out q0x, out q0y);
+        float s1; float p1x; float p1y; float q1x; float q1y;
+        EdgeCanon(cx, cy, ax, ay, out s1, out p1x, out p1y, out q1x, out q1y);
+        float s2; float p2x; float p2y; float q2x; float q2y;
+        EdgeCanon(ax, ay, bx, by, out s2, out p2x, out p2y, out q2x, out q2y);
+        float k0 = s0 * (q0y - p0y); float k1 = s1 * (q1y - p1y); float k2 = s2 * (q2y - p2y);
+        float h0 = s0 * (q0x - p0x); float h1 = s1 * (q1x - p1x); float h2 = s2 * (q2x - p2x);
+        float e0dx = -k0;
+        float e1dx = -k1;
+        float e2dx = -k2;
+
+        Span<uint> color = new Span<uint>(colorPtr, n);
+        Span<float> depth = new Span<float>(depthPtr, n);
+        Span<int> ids = idPtr != 0 ? new Span<int>(idPtr, n) : new Span<int>((nint)0, 0);
+        bool writeIds = (flags & FlagWriteIds) != 0 && idPtr != 0;
+        bool depthTest = (flags & FlagDepthTest) != 0;
+        bool depthWrite = (flags & FlagDepthWrite) != 0;
+        bool blend = (flags & FlagBlend) != 0;
+        int eid = hd[2];
+        long written = 0L;
+        // 三顶点颜色相同（平面着色的盒面 / 单色件最常见）：颜色恒定，免逐像素透视除法与颜色插值
+        float car = ar / aw; float cag = ag / aw; float cab = ab / aw; float caa = aa / aw;
+        bool constColor = !writeIds && !blend
+            && SameColor(car, br / bw) && SameColor(cag, bg / bw) && SameColor(cab, bb / bw) && SameColor(caa, ba / bw)
+            && SameColor(car, cr / cw) && SameColor(cag, cg / cw) && SameColor(cab, cb / cw) && SameColor(caa, ca / cw);
+        uint constPacked = PackOpaque(car, cag, cab);
+        bool constVisible = caa > 0.0f;
+        // 行区间收紧只对常规尺寸三角形启用：近平面裁剪产生的超大三角形顶点可达 1e6 像素量级，
+        // 行首边函数值在浮点相消下只剩数量级正确，按它解区间会切掉内部；这类三角形照旧逐像素测。
+        float span = 8192.0f;
+        bool narrowRows = ax > -span && ax < span && bx > -span && bx < span && cx > -span && cx < span
+            && ay > -span && ay < span && by > -span && by < span && cy > -span && cy < span;
+
+        if (!writeIds && constColor && !constVisible) { return 0L; }
+
+        bool fastConst = !writeIds && constColor && depthTest && depthWrite;
+        bool fastIds = writeIds && depthTest;
+        bool fastOpaqueGouraud = !writeIds && !constColor && !blend && depthTest && depthWrite;
+        float px0 = (float)x0 + 0.5f;
+        float azA = az * invArea; float bzA = bz * invArea; float czA = cz * invArea;
+        float dzdx = -(k0 * azA + k1 * bzA + k2 * czA);
+        Vector128 vConstColor = Vector128.Create((int)constPacked);
+        Vector128 vEid = Vector128.Create(eid);
+        Vector128 vDz = Vector128.Create(dzdx);
+        Vector128 vStep0123 = Vector128.Create(0.5f, 1.5f, 2.5f, 3.5f);
+        bool allOpaqueAlpha = (aa == aw && ba == bw && ca == cw);
+        float awA = aw * invArea; float bwA = bw * invArea; float cwA = cw * invArea;
+        float arA = ar * invArea; float brA = br * invArea; float crA = cr * invArea;
+        float agA = ag * invArea; float bgA = bg * invArea; float cgA = cg * invArea;
+        float abA = ab * invArea; float bbA = bb * invArea; float cbA = cb * invArea;
+        float aaA = aa * invArea; float baA = ba * invArea; float caA = ca * invArea;
+
+        for (int y = y0; y < y1; y = y + 1) {
+            float py = (float)y + 0.5f;
+            float c0 = h0 * (py - p0y) + k0 * p0x;
+            float c1 = h1 * (py - p1y) + k1 * p1x;
+            float c2 = h2 * (py - p2y) + k2 * p2x;
+            float w0 = c0 - k0 * px0;
+            float w1 = c1 - k1 * px0;
+            float w2 = c2 - k2 * px0;
+            int xs = x0;
+            int xe = x1;
+            if (narrowRows && (!RowSpan(w0, e0dx, x0, ref xs, ref xe) || !RowSpan(w1, e1dx, x0, ref xs, ref xe)
+                || !RowSpan(w2, e2dx, x0, ref xs, ref xe))) {
+                continue;
+            }
+            int row = y * W;
+            float zBase = c0 * azA + c1 * bzA + c2 * czA;
+
+            // 确认安全内区间 [inXs, inXe)：由于边函数关于 x 线性，只要两端点都在三角形内，
+            // 中间全部像素严格在内，可彻底省掉 3 次边测试并启用 4 宽 SIMD 深度测试与批量写回。
+            int inXs = xe;
+            int inXe = xe;
+            if (narrowRows && xe - xs >= 8) {
+                int candL = xs + 2;
+                int candR = xe - 2;
+                float fxL = (float)candL + 0.5f;
+                float fxR = (float)(candR - 1) + 0.5f;
+                if (c0 - k0 * fxL >= 0.0f && c1 - k1 * fxL >= 0.0f && c2 - k2 * fxL >= 0.0f
+                    && c0 - k0 * fxR >= 0.0f && c1 - k1 * fxR >= 0.0f && c2 - k2 * fxR >= 0.0f) {
+                    inXs = candL;
+                    inXe = candR;
+                }
+            }
+
+            if (fastConst) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int x = xs; x < leftEnd; x = x + 1) {
+                    float pxc = (float)x + 0.5f;
+                    w0 = c0 - k0 * pxc;
+                    if (w0 < 0.0f) { continue; }
+                    w1 = c1 - k1 * pxc;
+                    if (w1 < 0.0f) { continue; }
+                    w2 = c2 - k2 * pxc;
+                    if (w2 < 0.0f) { continue; }
+                    float z = zBase + dzdx * pxc;
+                    int o = row + x;
+                    if (z <= 1.0f && z < depth[o]) {
+                        color[o] = constPacked;
+                        depth[o] = z;
+                        written = written + 1L;
+                    }
+                }
+                if (inXs < inXe) {
+                    written = written + ExecTriInteriorSimd(colorPtr, depthPtr, row, inXs, inXe,
+                        zBase, dzdx, vDz, vStep0123, vConstColor, constPacked, false);
+                    for (int rx = inXe; rx < xe; rx = rx + 1) {
+                        float pxc = (float)rx + 0.5f;
+                        w0 = c0 - k0 * pxc;
+                        if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc;
+                        if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc;
+                        if (w2 < 0.0f) { continue; }
+                        float z = zBase + dzdx * pxc;
+                        int o = row + rx;
+                        if (z <= 1.0f && z < depth[o]) {
+                            color[o] = constPacked;
+                            depth[o] = z;
+                            written = written + 1L;
+                        }
+                    }
+                }
+            } else if (fastIds) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int x = xs; x < leftEnd; x = x + 1) {
+                    float pxc = (float)x + 0.5f;
+                    w0 = c0 - k0 * pxc;
+                    if (w0 < 0.0f) { continue; }
+                    w1 = c1 - k1 * pxc;
+                    if (w1 < 0.0f) { continue; }
+                    w2 = c2 - k2 * pxc;
+                    if (w2 < 0.0f) { continue; }
+                    float z = zBase + dzdx * pxc;
+                    int o = row + x;
+                    if (z <= 1.0f && z < depth[o]) {
+                        ids[o] = eid;
+                        depth[o] = z;
+                        written = written + 1L;
+                    }
+                }
+                if (inXs < inXe) {
+                    written = written + ExecTriInteriorSimd(idPtr, depthPtr, row, inXs, inXe,
+                        zBase, dzdx, vDz, vStep0123, vEid, (uint)eid, true);
+                    for (int rx = inXe; rx < xe; rx = rx + 1) {
+                        float pxc = (float)rx + 0.5f;
+                        w0 = c0 - k0 * pxc;
+                        if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc;
+                        if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc;
+                        if (w2 < 0.0f) { continue; }
+                        float z = zBase + dzdx * pxc;
+                        int o = row + rx;
+                        if (z <= 1.0f && z < depth[o]) {
+                            ids[o] = eid;
+                            depth[o] = z;
+                            written = written + 1L;
+                        }
+                    }
+                }
+            } else if (fastOpaqueGouraud) {
+                int leftEnd = inXs < xe ? inXs : xe;
+                for (int x = xs; x < leftEnd; x = x + 1) {
+                    float pxc = (float)x + 0.5f;
+                    w0 = c0 - k0 * pxc;
+                    if (w0 < 0.0f) { continue; }
+                    w1 = c1 - k1 * pxc;
+                    if (w1 < 0.0f) { continue; }
+                    w2 = c2 - k2 * pxc;
+                    if (w2 < 0.0f) { continue; }
+                    float z = zBase + dzdx * pxc;
+                    int o = row + x;
+                    if (z <= 1.0f && z < depth[o]) {
+                        float iw = w0 * awA + w1 * bwA + w2 * cwA;
+                        float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                        if (allOpaqueAlpha || (w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f) {
+                            float fr = (w0 * arA + w1 * brA + w2 * crA) * rw;
+                            float fg = (w0 * agA + w1 * bgA + w2 * cgA) * rw;
+                            float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
+                            color[o] = PackOpaque(fr, fg, fb);
+                            depth[o] = z;
+                            written = written + 1L;
+                        }
+                    }
+                }
+                if (inXs < inXe) {
+                    if (allOpaqueAlpha && inXe - inXs >= 8) {
+                        written = written + ExecTriGouraudSimd(colorPtr, depthPtr, row, inXs, inXe,
+                            zBase, dzdx,
+                            c0 * awA + c1 * bwA + c2 * cwA, -(k0 * awA + k1 * bwA + k2 * cwA),
+                            c0 * arA + c1 * brA + c2 * crA, -(k0 * arA + k1 * brA + k2 * crA),
+                            c0 * agA + c1 * bgA + c2 * cgA, -(k0 * agA + k1 * bgA + k2 * cgA),
+                            c0 * abA + c1 * bbA + c2 * cbA, -(k0 * abA + k1 * bbA + k2 * cbA));
+                    } else {
+                        for (int x = inXs; x < inXe; x = x + 1) {
+                            float pxc = (float)x + 0.5f;
+                            float z = zBase + dzdx * pxc;
+                            int o = row + x;
+                            if (z <= 1.0f && z < depth[o]) {
+                                w0 = c0 - k0 * pxc;
+                                w1 = c1 - k1 * pxc;
+                                w2 = c2 - k2 * pxc;
+                                float iw = w0 * awA + w1 * bwA + w2 * cwA;
+                                float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                                if ((w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f) {
+                                    float fr = (w0 * arA + w1 * brA + w2 * crA) * rw;
+                                    float fg = (w0 * agA + w1 * bgA + w2 * cgA) * rw;
+                                    float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
+                                    color[o] = PackOpaque(fr, fg, fb);
+                                    depth[o] = z;
+                                    written = written + 1L;
+                                }
+                            }
+                        }
+                    }
+                    for (int rx = inXe; rx < xe; rx = rx + 1) {
+                        float pxc = (float)rx + 0.5f;
+                        w0 = c0 - k0 * pxc;
+                        if (w0 < 0.0f) { continue; }
+                        w1 = c1 - k1 * pxc;
+                        if (w1 < 0.0f) { continue; }
+                        w2 = c2 - k2 * pxc;
+                        if (w2 < 0.0f) { continue; }
+                        float z = zBase + dzdx * pxc;
+                        int o = row + rx;
+                        if (z <= 1.0f && z < depth[o]) {
+                            float iw = w0 * awA + w1 * bwA + w2 * cwA;
+                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            if (allOpaqueAlpha || (w0 * aaA + w1 * baA + w2 * caA) * rw > 0.0f) {
+                                float fr = (w0 * arA + w1 * brA + w2 * crA) * rw;
+                                float fg = (w0 * agA + w1 * bgA + w2 * cgA) * rw;
+                                float fb = (w0 * abA + w1 * bbA + w2 * cbA) * rw;
+                                color[o] = PackOpaque(fr, fg, fb);
+                                depth[o] = z;
+                                written = written + 1L;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int x = xs; x < xe; x = x + 1) {
+                    float pxc = (float)x + 0.5f;
+                    w0 = c0 - k0 * pxc;
+                    if (w0 < 0.0f) { continue; }
+                    w1 = c1 - k1 * pxc;
+                    if (w1 < 0.0f) { continue; }
+                    w2 = c2 - k2 * pxc;
+                    if (w2 < 0.0f) { continue; }
+                    float l0 = w0 * invArea;
+                    float l1 = w1 * invArea;
+                    float l2 = w2 * invArea;
+                    float z = l0 * az + l1 * bz + l2 * cz;
+                    int o = row + x;
+                    if (z <= 1.0f && (!depthTest || z < depth[o])) {
+                        if (writeIds) {
+                            ids[o] = eid;
+                            depth[o] = z;
+                            written = written + 1L;
+                        } else if (constColor) {
+                            color[o] = constPacked;
+                            if (depthWrite) { depth[o] = z; }
+                            written = written + 1L;
+                        } else {
+                            float iw = l0 * aw + l1 * bw + l2 * cw;
+                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            float fa = (l0 * aa + l1 * ba + l2 * ca) * rw;
+                            if (fa > 0.0f) {
+                                float fr = (l0 * ar + l1 * br + l2 * cr) * rw;
+                                float fg = (l0 * ag + l1 * bg + l2 * cg) * rw;
+                                float fb = (l0 * ab + l1 * bb + l2 * cb) * rw;
+                                color[o] = blend ? BlendOver(color[o], fr, fg, fb, fa) : PackOpaque(fr, fg, fb);
+                                if (depthWrite) { depth[o] = z; }
+                                written = written + 1L;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return written;
+    }
+
+    // 安全内区间 [inXs, inXe) 上的增量 SIMD 深度测试与常量写回（供 fastConst 与 fastIds 共用）。
+    static long ExecTriInteriorSimd(nint dstPtr, nint depthPtr, int row, int inXs, int inXe,
+                                    float zBase, float dzdx, Vector128 vDz, Vector128 vStep0123,
+                                    Vector128 vPayload, uint payloadU32, bool isIds) {
+        long written = 0L;
+        float zL = zBase + dzdx * ((float)inXs + 0.5f);
+        float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
+        int x = inXs;
+        if (zL <= 1.0f && zR <= 1.0f && inXe - inXs >= 4) {
+            Vector128 vz = Vector128.Create(zL, zL + dzdx, zL + dzdx * 2.0f, zL + dzdx * 3.0f);
+            Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
+            if (inXe - inXs >= 16) {
+                int lim8 = inXe - 7;
+                Vector256 vPay8 = Vector256.Create((int)payloadU32);
+                while (x < lim8) {
+                    Vector128 vz1 = Vector128.AddFloat(vz, vDz4);
+                    long off = (long)(row + x);
+                    nint dAddr0 = depthPtr + (nint)(off * 4L);
+                    nint dAddr1 = dAddr0 + (nint)16;
+                    Vector128 vd0 = Vector128.Load(dAddr0);
+                    Vector128 vd1 = Vector128.Load(dAddr1);
+                    int m0 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd0)) & 0x8888;
+                    int m1 = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz1, vd1)) & 0x8888;
+                    if (m0 == 0x8888 && m1 == 0x8888) {
+                        Vector128.Store(dAddr0, vz);
+                        Vector128.Store(dAddr1, vz1);
+                        Vector256.Store(dstPtr + (nint)(off * 4L), vPay8);
+                        written = written + 8L;
+                    } else {
+                        if (m0 == 0x8888) {
+                            Vector128.Store(dAddr0, vz);
+                            Vector128.Store(dstPtr + (nint)(off * 4L), vPayload);
+                            written = written + 4L;
+                        } else if (m0 != 0) {
+                            written = written + WriteMasked4(dstPtr, depthPtr, off, m0, zBase, dzdx, x, payloadU32);
+                        }
+                        if (m1 == 0x8888) {
+                            Vector128.Store(dAddr1, vz1);
+                            Vector128.Store(dstPtr + (nint)((off + 4L) * 4L), vPayload);
+                            written = written + 4L;
+                        } else if (m1 != 0) {
+                            written = written + WriteMasked4(dstPtr, depthPtr, off + 4L, m1, zBase, dzdx, x + 4, payloadU32);
+                        }
+                    }
+                    vz = Vector128.AddFloat(vz1, vDz4);
+                    x = x + 8;
+                }
+            }
+            int lim4 = inXe - 3;
+            while (x < lim4) {
+                long off = (long)(row + x);
+                nint dAddr = depthPtr + (nint)(off * 4L);
+                Vector128 vd = Vector128.Load(dAddr);
+                int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
+                if (zMask == 0x8888) {
+                    Vector128.Store(dAddr, vz);
+                    Vector128.Store(dstPtr + (nint)(off * 4L), vPayload);
+                    written = written + 4L;
+                } else if (zMask != 0) {
+                    written = written + WriteMasked4(dstPtr, depthPtr, off, zMask, zBase, dzdx, x, payloadU32);
+                }
+                vz = Vector128.AddFloat(vz, vDz4);
+                x = x + 4;
+            }
+        }
+        for (; x < inXe; x = x + 1) {
+            float z = zBase + dzdx * ((float)x + 0.5f);
+            long off = (long)(row + x);
+            if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                NativeMemory.At<uint>(dstPtr, off) = payloadU32;
+                NativeMemory.At<float>(depthPtr, off) = z;
+                written = written + 1L;
+            }
+        }
+        return written;
+    }
+
+    static long WriteMasked4(nint dstPtr, nint depthPtr, long off, int zMask, float zBase, float dzdx, int x, uint payloadU32) {
+        long written = 0L;
+        if ((zMask & 0x0008) != 0) {
+            NativeMemory.At<uint>(dstPtr, off) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off) = zBase + dzdx * ((float)x + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x0080) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 1L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 1L) = zBase + dzdx * ((float)(x + 1) + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x0800) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 2L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 2L) = zBase + dzdx * ((float)(x + 2) + 0.5f);
+            written = written + 1L;
+        }
+        if ((zMask & 0x8000) != 0) {
+            NativeMemory.At<uint>(dstPtr, off + 3L) = payloadU32;
+            NativeMemory.At<float>(depthPtr, off + 3L) = zBase + dzdx * ((float)(x + 3) + 0.5f);
+            written = written + 1L;
+        }
+        return written;
+    }
+
+    // Gouraud 不透明内区间 [inXs, inXe)：4 宽 SIMD 深度早拒 + 线性化透视属性求值（被遮挡像素零颜色算术）。
+    static long ExecTriGouraudSimd(nint colorPtr, nint depthPtr, int row, int inXs, int inXe,
+                                   float zBase, float dzdx,
+                                   float iwBase, float diwdx,
+                                   float rBase, float drdx,
+                                   float gBase, float dgdx,
+                                   float bBase, float dbdx) {
+        long written = 0L;
+        float zL = zBase + dzdx * ((float)inXs + 0.5f);
+        float zR = zBase + dzdx * ((float)(inXe - 1) + 0.5f);
+        int x = inXs;
+        if (zL <= 1.0f && zR <= 1.0f) {
+            Vector128 vz = Vector128.Create(zL, zL + dzdx, zL + dzdx * 2.0f, zL + dzdx * 3.0f);
+            Vector128 vDz4 = Vector128.Create(dzdx * 4.0f);
+            int lim4 = inXe - 3;
+            while (x < lim4) {
+                long off = (long)(row + x);
+                nint dAddr = depthPtr + (nint)(off * 4L);
+                Vector128 vd = Vector128.Load(dAddr);
+                int zMask = Vector128.ExtractMostSignificantBits(Vector128.SubtractFloat(vz, vd)) & 0x8888;
+                if (zMask == 0) {
+                    vz = Vector128.AddFloat(vz, vDz4);
+                    x = x + 4;
+                    continue;
+                }
+                if (zMask == 0x8888) {
+                    Vector128.Store(dAddr, vz);
+                    for (int lane = 0; lane < 4; lane = lane + 1) {
+                        float pxc = (float)(x + lane) + 0.5f;
+                        float iw = iwBase + diwdx * pxc;
+                        float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                        NativeMemory.At<uint>(colorPtr, off + (long)lane) = PackOpaque(
+                            (rBase + drdx * pxc) * rw,
+                            (gBase + dgdx * pxc) * rw,
+                            (bBase + dbdx * pxc) * rw);
+                    }
+                    written = written + 4L;
+                } else {
+                    for (int lane = 0; lane < 4; lane = lane + 1) {
+                        if ((zMask & (8 << (lane * 4))) != 0) {
+                            float pxc = (float)(x + lane) + 0.5f;
+                            float iw = iwBase + diwdx * pxc;
+                            float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                            NativeMemory.At<uint>(colorPtr, off + (long)lane) = PackOpaque(
+                                (rBase + drdx * pxc) * rw,
+                                (gBase + dgdx * pxc) * rw,
+                                (bBase + dbdx * pxc) * rw);
+                            NativeMemory.At<float>(depthPtr, off + (long)lane) = zBase + dzdx * pxc;
+                            written = written + 1L;
+                        }
+                    }
+                }
+                vz = Vector128.AddFloat(vz, vDz4);
+                x = x + 4;
+            }
+        }
+        for (; x < inXe; x = x + 1) {
+            float pxc = (float)x + 0.5f;
+            float z = zBase + dzdx * pxc;
+            long off = (long)(row + x);
+            if (z <= 1.0f && z < NativeMemory.At<float>(depthPtr, off)) {
+                float iw = iwBase + diwdx * pxc;
+                float rw = iw > 1e-30f ? 1.0f / iw : 0.0f;
+                NativeMemory.At<uint>(colorPtr, off) = PackOpaque(
+                    (rBase + drdx * pxc) * rw,
+                    (gBase + dgdx * pxc) * rw,
+                    (bBase + dbdx * pxc) * rw);
+                NativeMemory.At<float>(depthPtr, off) = z;
+                written = written + 1L;
+            }
+        }
+        return written;
+    }
+
+    // 边 (ux,uy)→(vx,vy) 的规范方向：端点按 (x, y) 字典序取小者为起点，反向时符号为 -1。
+    static void EdgeCanon(float ux, float uy, float vx, float vy,
+                          out float sign, out float px, out float py, out float qx, out float qy) {
+        if (ux < vx || (ux == vx && uy <= vy)) {
+            sign = 1.0f; px = ux; py = uy; qx = vx; qy = vy;
+        } else {
+            sign = -1.0f; px = vx; py = vy; qx = ux; qy = uy;
+        }
+    }
+
+    // 颜色分量是否相同（按 8 位量化后不可区分即视为相同）。
+    static bool SameColor(float x, float y) {
+        float d = x - y;
+        return d < 0.0005f && d > -0.0005f;
+    }
+
+    // 收紧行区间 [xs, xe) 到边函数 w(x) = w + (x - x0) * dx >= 0 的部分（保守，留 1 像素余量）。
+    // 整行不覆盖返回 false。
+    static bool RowSpan(float w, float dx, int x0, ref int xs, ref int xe) {
+        if (dx > 0.0f) {
+            // w + t*dx >= 0  ⇔  t >= -w/dx
+            if (w < 0.0f) {
+                float t = -w / dx;
+                if (t > 1.0e9f) { return false; }
+                int lo = x0 + (int)t - 1;
+                if (lo > xs) { xs = lo; }
+            }
+        } else if (dx < 0.0f) {
+            // t <= w/(-dx)
+            if (w < 0.0f) { return false; }
+            float t = w / -dx;
+            if (t < 1.0e9f) {
+                int hi = x0 + (int)t + 2;
+                if (hi < xe) { xe = hi; }
+            }
+        } else if (w < 0.0f) {
+            return false;
+        }
+        return xs < xe;
+    }
+
+    static uint PackOpaque(float r, float g, float b) {
+        uint ri = (uint)(Clamp01(r) * 255.0f + 0.5f);
+        uint gi = (uint)(Clamp01(g) * 255.0f + 0.5f);
+        uint bi = (uint)(Clamp01(b) * 255.0f + 0.5f);
+        return 0xFF000000U | (ri << 16) | (gi << 8) | bi;
+    }
+
+    static uint BlendOver(uint dst, float r, float g, float b, float a) {
+        float al = Clamp01(a);
+        float ia = 1.0f - al;
+        float dr = (float)((dst >> 16) & 255U) / 255.0f;
+        float dg = (float)((dst >> 8) & 255U) / 255.0f;
+        float db = (float)(dst & 255U) / 255.0f;
+        float da = (float)((dst >> 24) & 255U) / 255.0f;
+        float oa = al + da * ia;
+        uint ai = (uint)(Clamp01(oa) * 255.0f + 0.5f);
+        uint ri = (uint)(Clamp01(r * al + dr * ia) * 255.0f + 0.5f);
+        uint gi = (uint)(Clamp01(g * al + dg * ia) * 255.0f + 0.5f);
+        uint bi = (uint)(Clamp01(b * al + db * ia) * 255.0f + 0.5f);
+        return (ai << 24) | (ri << 16) | (gi << 8) | bi;
+    }
+
+    // ---- 线段 ----
+
+    // 线段对（每两个顶点一条）；idx 为 0 时按顶点顺序成对。颜色为 RGBA 浮点（colOff=-1 用白色），乘 TintArgb。
+    public int DrawLines(nint verts, int vcount, int strideFloats, int posOff, int colOff, nint idx, int icount) {
+        if (this.colorPtr == 0 || verts == 0 || vcount <= 0 || strideFloats <= 0) { return 0; }
+        return this.Submit(SoftGeometry3D.KindLines, verts, vcount, strideFloats, posOff, -1, colOff, idx, icount);
+    }
+
+    // 按行区间 [ys, ye) 执行一条线段命令（DDA 逐步、线宽方块），返回写入像素数。
+    static long ExecLine(nint rec, nint colorPtr, nint depthPtr, nint idPtr, int W, int n, int ys, int ye) {
+        Span<int> hd = new Span<int>(rec, 10);
+        Span<float> f = new Span<float>(rec + (nint)32, 28);
+        int flags = hd[1];
+        int eid = hd[2];
+        int scX0 = hd[3];
+        int scX1 = hd[5];
+        int lw = hd[7];
+        int half = (lw - 1) / 2;
+        bool depthTest = (flags & FlagDepthTest) != 0;
+        bool depthWrite = (flags & FlagDepthWrite) != 0;
+        bool blend = (flags & FlagBlend) != 0;
+        bool writeIds = (flags & FlagWriteIds) != 0 && idPtr != 0;
+        float tr = f[14]; float tg = f[15]; float tb = f[16]; float ta = f[17];
+        float hr = f[18]; float hg = f[19]; float hb = f[20];
+        float hAmount = f[21];
+        float alphaScale = f[22];
+        float bias = f[23];
+        float e0 = f[0]; float e1 = f[1]; float e2 = f[2];
+        float e9 = f[7]; float e10 = f[8]; float e11 = f[9];
+        float dx = e9 - e0;
+        float dy = e10 - e1;
+        float adx = dx < 0.0f ? -dx : dx;
+        float ady = dy < 0.0f ? -dy : dy;
+        int steps = (int)Math.Ceiling((double)(adx > ady ? adx : ady));
+        if (steps < 1) { steps = 1; }
+        if (steps > 65536) { steps = 65536; }
+        // 只走可能落进本行带的步（y 单调；两端各放宽 2 步，步内仍逐像素判行）
+        int s0 = 0;
+        int s1 = steps;
+        if (ady > 1e-6f) {
+            float ta0 = ((float)(ys - lw - 1) - e1) / dy;
+            float ta1 = ((float)(ye + lw + 1) - e1) / dy;
+            float tlo = ta0 < ta1 ? ta0 : ta1;
+            float thi = ta0 > ta1 ? ta0 : ta1;
+            if (thi < 0.0f || tlo > 1.0f) { return 0L; }
+            if (tlo > 0.0f) { s0 = (int)(tlo * (float)steps) - 2; }
+            if (thi < 1.0f) { s1 = (int)(thi * (float)steps) + 2; }
+            if (s0 < 0) { s0 = 0; }
+            if (s1 > steps) { s1 = steps; }
+        }
+        Span<uint> color = new Span<uint>(colorPtr, n);
+        Span<float> depth = new Span<float>(depthPtr, n);
+        Span<int> ids = idPtr != 0 ? new Span<int>(idPtr, n) : new Span<int>((nint)0, 0);
+        long written = 0L;
+        for (int s = s0; s <= s1; s = s + 1) {
+            float t = (float)s / (float)steps;
+            float fx = e0 + dx * t;
+            float fy = e1 + dy * t;
+            float z = e2 + (e11 - e2) * t - bias;
+            if (z > 1.0f) { continue; }
+            float r = (f[3] + (f[10] - f[3]) * t) * tr;
+            float g = (f[4] + (f[11] - f[4]) * t) * tg;
+            float bl = (f[5] + (f[12] - f[5]) * t) * tb;
+            float al = (f[6] + (f[13] - f[6]) * t) * ta * alphaScale;
+            if (hAmount > 0.0f) {
+                float h = hAmount;
+                r = r + (hr - r) * h; g = g + (hg - g) * h; bl = bl + (hb - bl) * h;
+            }
+            int bx = (int)Math.Floor((double)fx) - half;
+            int by = (int)Math.Floor((double)fy) - half;
+            for (int oy = 0; oy < lw; oy = oy + 1) {
+                int py = by + oy;
+                if (py < ys || py >= ye) { continue; }
+                for (int ox = 0; ox < lw; ox = ox + 1) {
+                    int px = bx + ox;
+                    if (px < scX0 || px >= scX1) { continue; }
+                    int o = py * W + px;
+                    if (depthTest && !(z <= depth[o])) { continue; }
+                    if (writeIds) {
+                        ids[o] = eid;
+                        depth[o] = z;
+                    } else {
+                        if (al <= 0.0f) { continue; }
+                        color[o] = (blend || al < 0.999f) ? BlendOver(color[o], r, g, bl, al) : PackOpaque(r, g, bl);
+                        if (depthWrite) { depth[o] = z; }
+                    }
+                    written = written + 1L;
+                }
+            }
+        }
+        return written;
+    }
+
+    // ---- 读回 ----
+
+    public int ReadPixel(int x, int y) {
+        this.Flush();
+        if (this.colorPtr == 0 || x < 0 || y < 0 || x >= this.width || y >= this.height) { return 0; }
+        return (int)new Span<uint>(this.colorPtr + (nint)((y * this.width + x) * 4), 1)[0];
+    }
+
+    public float ReadDepth(int x, int y) {
+        this.Flush();
+        if (this.depthPtr == 0 || x < 0 || y < 0 || x >= this.width || y >= this.height) { return 3.0e38f; }
+        return new Span<float>(this.depthPtr + (nint)((y * this.width + x) * 4), 1)[0];
+    }
+
+    public int ReadId(int x, int y) {
+        this.Flush();
+        if (this.idPtr == 0 || x < 0 || y < 0 || x >= this.width || y >= this.height) { return 0; }
+        return new Span<int>(this.idPtr + (nint)((y * this.width + x) * 4), 1)[0];
+    }
+
+    // 半径窗口内离 (px,py) 最近的非零实体 ID；没有命中返回 0。
+    public int PickNearest(int px, int py, int radius) {
+        this.Flush();
+        if (this.idPtr == 0) { return 0; }
+        if (radius < 0) { radius = 0; }
+        int best = 0;
+        int bestD2 = 2147483647;
+        Span<int> ids = new Span<int>(this.idPtr, this.width * this.height);
+        for (int y = py - radius; y <= py + radius; y = y + 1) {
+            if (y < 0 || y >= this.height) { continue; }
+            for (int x = px - radius; x <= px + radius; x = x + 1) {
+                if (x < 0 || x >= this.width) { continue; }
+                int id = ids[y * this.width + x];
+                if (id == 0) { continue; }
+                int d2 = (x - px) * (x - px) + (y - py) * (y - py);
+                if (d2 < bestD2) { bestD2 = d2; best = id; }
+            }
+        }
+        return best;
+    }
+
+    // 与 GuiRuntime.BlitPixels 兼容的原生位图头（{pixels, w, h, stride, serial}）；每次调用递增 serial 使 GPU 纹理缓存失效。
+    public nint NativeBitmapPtr() {
+        this.Flush();
+        if (this.colorPtr == 0) { return 0; }
+        int ps = sizeof(nint);
+        int sz = ps == 8 ? 32 : 24;
+        if (this.bitmapPtr == 0) {
+            this.bitmapPtr = NativeMemory.Alloc((nint)sz);
+            if (this.bitmapPtr == 0) { return 0; }
+            NativeMemory.Fill(this.bitmapPtr, 0, (nint)sz);
+        }
+        this.serial = this.serial + 1UL;
+        new Span<nint>(this.bitmapPtr, 1)[0] = this.colorPtr;
+        new Span<int>(this.bitmapPtr + (nint)ps, 1)[0] = this.width;
+        new Span<int>(this.bitmapPtr + (nint)(ps + 4), 1)[0] = this.height;
+        new Span<int>(this.bitmapPtr + (nint)(ps + 8), 1)[0] = this.width;
+        new Span<ulong>(this.bitmapPtr + (nint)(ps == 8 ? 24 : 16), 1)[0] = this.serial;
+        return this.bitmapPtr;
+    }
+
+    // 上屏用位图：目标尺寸与渲染尺寸相同直接给 NativeBitmapPtr()；内部比例 < 1（渲染尺寸小于 dw x dh）时
+    // 在本对象的输出缓冲里做双线性放大（多核按行并行），返回其位图头，调用方照常 1:1 BlitPixels。
+    public nint PresentScaled(int dw, int dh) {
+        if (dw == this.width && dh == this.height) { return this.NativeBitmapPtr(); }
+        this.Flush();
+        if (this.colorPtr == 0 || dw <= 0 || dh <= 0 || dw > 16384 || dh > 16384) { return 0; }
+        long need = (long)dw * (long)dh;
+        if (need > (long)this.outCapacity) {
+            if (this.outPtr != 0) { NativeMemory.Free(this.outPtr); }
+            this.outPtr = NativeMemory.Alloc((nint)(need * 4L));
+            this.outCapacity = this.outPtr != 0 ? (int)need : 0;
+            if (this.outPtr == 0) { return 0; }
+        }
+        nint src = this.colorPtr;
+        nint dst = this.outPtr;
+        int sw = this.width;
+        int sh = this.height;
+        if (this.UseParallel(dh)) {
+            Parallel.ForRange(0, dh, (int ys, int ye) => { UpscaleRows(src, sw, sh, dst, dw, dh, ys, ye); });
+        } else {
+            UpscaleRows(src, sw, sh, dst, dw, dh, 0, dh);
+        }
+        int ps = sizeof(nint);
+        int sz = ps == 8 ? 32 : 24;
+        if (this.outBitmapPtr == 0) {
+            this.outBitmapPtr = NativeMemory.Alloc((nint)sz);
+            if (this.outBitmapPtr == 0) { return 0; }
+            NativeMemory.Fill(this.outBitmapPtr, 0, (nint)sz);
+        }
+        this.outSerial = this.outSerial + 1UL;
+        new Span<nint>(this.outBitmapPtr, 1)[0] = dst;
+        new Span<int>(this.outBitmapPtr + (nint)ps, 1)[0] = dw;
+        new Span<int>(this.outBitmapPtr + (nint)(ps + 4), 1)[0] = dh;
+        new Span<int>(this.outBitmapPtr + (nint)(ps + 8), 1)[0] = dw;
+        new Span<ulong>(this.outBitmapPtr + (nint)(ps == 8 ? 24 : 16), 1)[0] = this.outSerial;
+        return this.outBitmapPtr;
+    }
+
+    // 双线性放大 [ys, ye) 行（像素中心对齐，16.16 定点权重，逐通道含 alpha）。
+    static void UpscaleRows(nint src, int sw, int sh, nint dst, int dw, int dh, int ys, int ye) {
+        Span<uint> s = new Span<uint>(src, sw * sh);
+        Span<uint> d = new Span<uint>(dst, dw * dh);
+        long stepX = ((long)sw << 16) / (long)dw;
+        long stepY = ((long)sh << 16) / (long)dh;
+        long maxX = (long)(sw - 1) << 16;
+        long maxY = (long)(sh - 1) << 16;
+        long fxStart = (stepX >> 1) - 32768L;
+        for (int y = ys; y < ye; y = y + 1) {
+            long fy = (((long)y * 2L + 1L) * stepY >> 1) - 32768L;
+            if (fy < 0L) { fy = 0L; }
+            if (fy > maxY) { fy = maxY; }
+            int sy0 = (int)(fy >> 16);
+            int sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
+            uint wy = (uint)((fy >> 8) & 255L);
+            int r0 = sy0 * sw;
+            int r1 = sy1 * sw;
+            int drow = y * dw;
+            long fx = fxStart;
+            for (int x = 0; x < dw; x = x + 1) {
+                long fxc = fx;
+                if (fxc < 0L) { fxc = 0L; }
+                else if (fxc > maxX) { fxc = maxX; }
+                int sx0 = (int)(fxc >> 16);
+                int sx1 = sx0 + 1 < sw ? sx0 + 1 : sx0;
+                uint wx = (uint)((fxc >> 8) & 255L);
+                d[drow + x] = Lerp2(s[r0 + sx0], s[r0 + sx1], s[r1 + sx0], s[r1 + sx1], wx, wy);
+                fx = fx + stepX;
+            }
+        }
+    }
+
+    static uint Lerp2(uint a, uint b, uint c, uint e, uint wx, uint wy) {
+        if (a == b && a == c && a == e) { return a; }
+        uint ix = 256U - wx;
+        uint iy = 256U - wy;
+        uint w00 = ix * iy;
+        uint w10 = wx * iy;
+        uint w01 = ix * wy;
+        uint w11 = wx * wy;
+        // 两通道一组摊到 64 位的低 / 高 32 位里同时乘加（权重和 = 65536，单通道积 < 2^24 不串位）
+        ulong rb = Spread(a) * w00 + Spread(b) * w10 + Spread(c) * w01 + Spread(e) * w11;
+        ulong ag = Spread(a >> 8) * w00 + Spread(b >> 8) * w10 + Spread(c >> 8) * w01 + Spread(e >> 8) * w11;
+        rb = (rb + 0x0000800000008000UL) >> 16;
+        ag = (ag + 0x0000800000008000UL) >> 16;
+        uint orb = (uint)rb & 0x00FF00FFU;
+        uint oag = (uint)ag & 0x00FF00FFU;
+        return orb | (oag << 8);
+    }
+
+    // 取 v 的第 0 / 第 2 字节，分别放到 64 位的 bit 0 与 bit 32。
+    static ulong Spread(uint v) {
+        return (ulong)(v & 0xFFU) | ((ulong)(v & 0x00FF0000U) << 16);
+    }
+}

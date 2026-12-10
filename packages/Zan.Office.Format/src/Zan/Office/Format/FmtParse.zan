@@ -1,0 +1,354 @@
+using System;
+
+namespace Zan.Office.Format;
+
+// 格式代码 → 节 → 记号流。
+//
+// 节：顶层 ';' 切分（引号内分号是字面量）。
+//   1 节 = 全部数值（负数自动补负号）；2 节 = 正/零；负；
+//   3 节 = 正；负；零；4 节 = 正；负；零；文本。
+//   条件节（[>100] 等在段首）覆盖正/负/零指派：按段序取第一个条件命中的段，
+//   全不命中落第一个无条件段，再无 → "####"（Excel 同口径，实测）。
+// 记号：字面量（引号/反斜杠转义）、占位（0 # ?）、点、逗号（分组/缩放）、
+//   %、/（分数）、@（文本）、E+/-（科学）、_x（宽度保留，.Text 不出字）、
+//   *x（填充，列宽相关 → v1 边界）、[...]（颜色/条件/elapsed）、AM/PM、日期字母。
+// 颜色节（[Red]/[红色] 等英文与中文色名）解析后忽略（.Text 无颜色信息）。
+public class FmtTok {
+    public int kind;
+    public string text;   // LIT 文本 / DIG 占位字符 / BRACKET 段内容 / AMPM 原文 / DTOK 字母
+    public int num;       // EXP 符号(+1/-1)；DTOK 连跑长度；DIG: '0'=1 '#'=2 '?'=3
+
+    public FmtTok(int kind) {
+        this.kind = kind;
+        this.text = "";
+        this.num = 0;
+    }
+}
+
+// 记号种类。
+public class FmtTokKind {
+    public static readonly int Lit = 0;        // 字面量（含引号串）
+    public static readonly int Dig0 = 1;       // '0' 强制位
+    public static readonly int DigHash = 2;    // '#' 可选位
+    public static readonly int DigQ = 3;       // '?' 位（缺省补空格）
+    public static readonly int Dot = 4;        // '.'
+    public static readonly int Comma = 5;      // ','
+    public static readonly int Percent = 6;    // '%'
+    public static readonly int Slash = 7;      // '/'（分数）
+    public static readonly int At = 8;         // '@'
+    public static readonly int Exp = 9;        // E+/E-
+    public static readonly int Under = 10;     // _x（宽度保留，不渲染）
+    public static readonly int Star = 11;      // *x（填充，列宽相关）
+    public static readonly int Bracket = 12;   // [...]（颜色/条件/elapsed/其他）
+    public static readonly int Ampm = 13;      // AM/PM / a/p（text 保留原大小写）
+    public static readonly int Dtok = 14;      // 日期字母连跑（text=小写字母，num=长度）
+    public static readonly int General = 15;   // General 数值占位（可与字面量组合，如 General" kg"）
+}
+
+public class FmtSection {
+    public List<FmtTok> toks;
+    public bool hasCond;
+    public int condOp;        // 0 > 1 < 2 >= 3 <= 4 <> 5 =
+    public double condValue;
+    public bool isDate;
+    public bool hasAt;
+    public bool generalLit;   // 段文本就是 "General"
+    public bool hasGeneral;   // 段内含 General 占位记号
+
+    public FmtSection() {
+        this.toks = new List<FmtTok>();
+        this.hasCond = false;
+        this.condOp = 0;
+        this.condValue = 0.0;
+        this.isDate = false;
+        this.hasAt = false;
+        this.generalLit = false;
+        this.hasGeneral = false;
+    }
+
+    // 条件判定（数值节选段用）。
+    public bool CondMatch(double v) {
+        if (this.condOp == 0) { return v > this.condValue; }
+        if (this.condOp == 1) { return v < this.condValue; }
+        if (this.condOp == 2) { return v >= this.condValue; }
+        if (this.condOp == 3) { return v <= this.condValue; }
+        if (this.condOp == 4) { return v != this.condValue; }
+        return v == this.condValue;
+    }
+}
+
+public class FmtCodeModel {
+    public List<FmtSection> sections;
+
+    public FmtCodeModel() {
+        this.sections = new List<FmtSection>();
+    }
+}
+
+public class FmtParse {
+    // 格式串长度上限（Excel 标准上限 255；此处给 4096 宽限防恶意超长格式串引发 O(N^2)/OOM）。
+    public const int MaxFormatCodeBytes = 4096;
+
+    // 解析格式代码（每次调用重新解析；无包级缓存——禁包级可变 static）。
+    public static FmtCodeModel Parse(string code) {
+        FmtCodeModel m = new FmtCodeModel();
+        if (code == null) { return m; }
+        if (code.Length > FmtParse.MaxFormatCodeBytes) {
+            code = code.Substring(0, FmtParse.MaxFormatCodeBytes);
+        }
+        // 顶层 ';' 切段（引号内与 '\' 转义后不分；[] 段内无 ';'）
+        List<string> parts = new List<string>();
+        int start = 0;
+        bool inQuote = false;
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int c = code[i];
+            if (!inQuote && c == 92 && i + 1 < code.Length) {
+                i = i + 1;
+                continue;
+            }
+            if (c == 34) { inQuote = !inQuote; }
+            else if (c == 59 && !inQuote) {
+                parts.Add(code.Substring(start, i - start));
+                start = i + 1;
+                if (parts.Count >= 4) { break; }
+            }
+        }
+        if (parts.Count < 4) { parts.Add(code.Substring(start)); }
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            m.sections.Add(FmtParse.ParseSection(parts[i]));
+        }
+        return m;
+    }
+
+    // 处理方括号段：[$sym-LCID] 提取货币符号作为 Lit 渲染，其余保持 Bracket。
+    private static void AppendBracketToken(string inner, List<FmtTok> toks) {
+        if (inner != null && inner.Length >= 2 && inner[0] == 36) {
+            int dash = inner.IndexOf("-", 1);
+            string sym = dash >= 0 ? inner.Substring(1, dash - 1) : inner.Substring(1);
+            if (sym.Length > 0) {
+                FmtTok tl = new FmtTok(FmtTokKind.Lit);
+                tl.text = sym;
+                toks.Add(tl);
+                return;
+            }
+        }
+        FmtTok tb = new FmtTok(FmtTokKind.Bracket);
+        tb.text = inner;
+        toks.Add(tb);
+    }
+
+    public static FmtSection ParseSection(string s) {
+        FmtSection sec = new FmtSection();
+        int i = 0;
+        // 段首条件：连续 [ 开头的段，内容以 <> = 起头且可解析 → 条件（只取第一个）；
+        // 颜色/区域/货币括号解析后入记号流。
+        int condTaken = 0;
+        while (i < s.Length && s[i] == 91) {
+            int end = s.IndexOf("]", i + 1);
+            if (end < 0) { break; }
+            string inner = s.Substring(i + 1, end - i - 1);
+            bool isCond = false;
+            if (inner.Length > 0 && (inner[0] == 60 || inner[0] == 62 || inner[0] == 61)) {
+                if (condTaken == 0 && FmtParse.TryCond(inner, sec)) {
+                    condTaken = 1;
+                    isCond = true;
+                }
+            }
+            if (!isCond) {
+                FmtParse.AppendBracketToken(inner, sec.toks);
+            }
+            i = end + 1;
+        }
+        // 剥离段首条件/颜色/区域括号后再判定 General（修复 [Red]General / [>0]General;0）。
+        string rest = i < s.Length ? s.Substring(i) : "";
+        sec.generalLit = rest.ToLower() == "general";
+        if (sec.generalLit) {
+            return sec;
+        }
+        // 主体记号
+        while (i < s.Length) {
+            i = FmtParse.Tok(s, i, sec.toks);
+        }
+        // 分析
+        for (int i2 = 0; i2 < sec.toks.Count; i2 = i2 + 1) {
+            FmtTok t = sec.toks[i2];
+            if (t.kind == FmtTokKind.At) { sec.hasAt = true; }
+            if (t.kind == FmtTokKind.General) { sec.hasGeneral = true; }
+            if (t.kind == FmtTokKind.Dtok || t.kind == FmtTokKind.Ampm) { sec.isDate = true; }
+            if (t.kind == FmtTokKind.Bracket) {
+                string bl = t.text.ToLower();
+                if (bl == "h" || bl == "hh") { sec.isDate = true; }
+            }
+        }
+        return sec;
+    }
+
+    // 段首条件解析：">100" "<=10" "<>0" "=5" 等。
+    public static bool TryCond(string inner, FmtSection sec) {
+        int op = -1;
+        int vi = 0;
+        if (inner.Length >= 2 && inner[0] == 62 && inner[1] == 61) { op = 2; vi = 2; }
+        else if (inner.Length >= 2 && inner[0] == 60 && inner[1] == 61) { op = 3; vi = 2; }
+        else if (inner.Length >= 2 && inner[0] == 60 && inner[1] == 62) { op = 4; vi = 2; }
+        else if (inner[0] == 62) { op = 0; vi = 1; }
+        else if (inner[0] == 60) { op = 1; vi = 1; }
+        else if (inner[0] == 61) { op = 5; vi = 1; }
+        if (op < 0 || vi >= inner.Length) { return false; }
+        string numText = inner.Substring(vi);
+        double v = 0.0;
+        if (!FmtParse.StrictNum(numText, out v)) { return false; }
+        sec.hasCond = true;
+        sec.condOp = op;
+        sec.condValue = v;
+        return true;
+    }
+
+    // 严格数字（[+-]?d[.d][(e|E)[+-]d]；strtod 收口）。
+    public static bool StrictNum(string s, out double value) {
+        value = 0.0;
+        if (s == null || s.Length == 0) { return false; }
+        int i = 0;
+        if (s[i] == 43 || s[i] == 45) { i = i + 1; }
+        int digits = 0;
+        while (i < s.Length && s[i] >= 48 && s[i] <= 57) { i = i + 1; digits = digits + 1; }
+        if (i < s.Length && s[i] == 46) {
+            i = i + 1;
+            while (i < s.Length && s[i] >= 48 && s[i] <= 57) { i = i + 1; digits = digits + 1; }
+        }
+        if (digits == 0) { return false; }
+        if (i < s.Length && (s[i] == 101 || s[i] == 69)) {
+            i = i + 1;
+            if (i < s.Length && (s[i] == 43 || s[i] == 45)) { i = i + 1; }
+            int ed = 0;
+            while (i < s.Length && s[i] >= 48 && s[i] <= 57) { i = i + 1; ed = ed + 1; }
+            if (ed == 0) { return false; }
+        }
+        if (i != s.Length) { return false; }
+        value = s.ToDouble();
+        return true;
+    }
+
+    // 单个记号扫描，返回推进后的下标。
+    public static int Tok(string s, int i, List<FmtTok> toks) {
+        int c = s[i];
+        if (c == 34) {                                       // '"'
+            int end = s.IndexOf("\"", i + 1);
+            if (end < 0) { end = s.Length; }
+            FmtTok t = new FmtTok(FmtTokKind.Lit);
+            t.text = s.Substring(i + 1, end - i - 1);
+            toks.Add(t);
+            return end + 1;
+        }
+        if (c == 92) {                                        // '\' 转义下一码点 → 字面量
+            int len0 = FmtParse.CodepointLen(s, i + 1);
+            FmtTok t0 = new FmtTok(FmtTokKind.Lit);
+            t0.text = i + 1 < s.Length ? s.Substring(i + 1, len0) : "";
+            toks.Add(t0);
+            return i + 1 + len0;
+        }
+        if (c == 95 || c == 42) {                             // '_' 宽度保留（渲染 1 空格）
+                                                              // '*' 填充（列宽相关，v1 不渲染）
+            FmtTok t2 = new FmtTok(c == 95 ? FmtTokKind.Under : FmtTokKind.Star);
+            int len = FmtParse.CodepointLen(s, i + 1);
+            t2.text = i + 1 < s.Length ? s.Substring(i + 1, len) : "";
+            toks.Add(t2);
+            return i + 1 + len;
+        }
+        if (c == 91) {                                       // '['
+            int end = s.IndexOf("]", i + 1);
+            if (end < 0) { end = s.Length; }
+            string inner = s.Substring(i + 1, end - i - 1);
+            FmtParse.AppendBracketToken(inner, toks);
+            return end + 1;
+        }
+        if (c == 48 || c == 35 || c == 63) {                  // '0' '#' '?'
+            FmtTok t4 = new FmtTok(c == 48 ? FmtTokKind.Dig0 : (c == 35 ? FmtTokKind.DigHash : FmtTokKind.DigQ));
+            t4.text = s.Substring(i, 1);
+            toks.Add(t4);
+            return i + 1;
+        }
+        if (c == 46) { toks.Add(new FmtTok(FmtTokKind.Dot)); return i + 1; }
+        if (c == 44) { toks.Add(new FmtTok(FmtTokKind.Comma)); return i + 1; }
+        if (c == 37) { toks.Add(new FmtTok(FmtTokKind.Percent)); return i + 1; }
+        if (c == 47) { toks.Add(new FmtTok(FmtTokKind.Slash)); return i + 1; }
+        if (c == 64) { toks.Add(new FmtTok(FmtTokKind.At)); return i + 1; }
+        if (c == 69 || c == 101) {                           // 'E' 'e'
+            if (i + 1 < s.Length && (s[i + 1] == 43 || s[i + 1] == 45)) {
+                FmtTok t5 = new FmtTok(FmtTokKind.Exp);
+                t5.num = s[i + 1] == 43 ? 1 : -1;
+                toks.Add(t5);
+                return i + 2;
+            }
+            return FmtParse.LitOne(s, i, toks);
+        }
+        if (c == 121 || c == 109 || c == 100 || c == 104 || c == 115 ||
+            c == 89 || c == 77 || c == 68 || c == 72 || c == 83) {   // y m d h s 大小写（连续混合大小写合并为一个 Dtok）
+            int lower = c >= 65 && c <= 90 ? c + 32 : c;
+            int j = i;
+            while (j < s.Length) {
+                int cj = s[j];
+                int lj = cj >= 65 && cj <= 90 ? cj + 32 : cj;
+                if (lj != lower) { break; }
+                j = j + 1;
+            }
+            FmtTok t6 = new FmtTok(FmtTokKind.Dtok);
+            t6.text = ((char)lower).ToString();
+            t6.num = j - i;
+            toks.Add(t6);
+            return j;
+        }
+        if (c == 97 || c == 65) {                            // 'a' 'A' → AM/PM / a/p
+            int remain = s.Length - i;
+            if (remain >= 5) {
+                string p5 = s.Substring(i, 5);
+                if (p5.ToLower() == "am/pm") {
+                    FmtTok t7 = new FmtTok(FmtTokKind.Ampm);
+                    t7.text = p5;
+                    toks.Add(t7);
+                    return i + 5;
+                }
+            }
+            if (remain >= 3) {
+                string p3 = s.Substring(i, 3);
+                if (p3.ToLower() == "a/p") {
+                    FmtTok t8 = new FmtTok(FmtTokKind.Ampm);
+                    t8.text = p3;
+                    toks.Add(t8);
+                    return i + 3;
+                }
+            }
+            return FmtParse.LitOne(s, i, toks);
+        }
+        if (c == 71 || c == 103) {                           // 'G' 'g' → General 关键字（非引号内）
+            if (s.Length - i >= 7 && s.Substring(i, 7).ToLower() == "general") {
+                toks.Add(new FmtTok(FmtTokKind.General));
+                return i + 7;
+            }
+            return FmtParse.LitOne(s, i, toks);
+        }
+        return FmtParse.LitOne(s, i, toks);
+    }
+
+    // 其余字符按码点作字面量（非 ASCII 原样透传）。
+    public static int LitOne(string s, int i, List<FmtTok> toks) {
+        int len = FmtParse.CodepointLen(s, i);
+        FmtTok t = new FmtTok(FmtTokKind.Lit);
+        t.text = s.Substring(i, len);
+        toks.Add(t);
+        return i + len;
+    }
+
+    // UTF-8 码点字节长度（i 越界给 1；截断多字节序列夹紧到剩余字节数）。
+    public static int CodepointLen(string s, int i) {
+        if (s == null || i < 0 || i >= s.Length) { return 1; }
+        int c = s[i] & 255;
+        int len = 1;
+        if (c < 0x80) { len = 1; }
+        else if ((c & 0xE0) == 0xC0) { len = 2; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; }
+        int rem = s.Length - i;
+        if (len > rem) { len = rem; }
+        return len;
+    }
+}

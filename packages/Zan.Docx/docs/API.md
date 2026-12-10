@@ -2,7 +2,7 @@
 
 - 版本：W2c 草案（2026-11-14，随波次 2c 交付）；W10b 增补保真透传（2026-11-19）
 - 状态：**草案**——波次 3（排版接入 + UI）对接时可按反馈微调；接入后升级冻结。
-- 命名空间：`Office.Docx`（源码在 `src/Office/Docx/`，一文件一类型）。
+- 命名空间：`Zan.Docx`（源码在 `src/Office/Docx/`，一文件一类型）。
 - 依赖：Zan 标准库 + `.zan-packages/` 的 Zan.IO（Zip）与 Zan.Xml（XML DOM）+
   `Zan.Office.Core`（仅 `Office.Argb` 颜色）。**不依赖 Zan.Gui**（headless 硬约束），
   **不依赖 Zan.TextLayout**（本波次不做排版接入；也不私拉 Zan.Xlsx）。

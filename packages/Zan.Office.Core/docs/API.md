@@ -2,7 +2,7 @@
 
 - 版本：W1 冻结版（2026-11-14）
 - 状态：**冻结**。改动需过冻结变更评审（改 Core = 所有下游重编译回归）。
-- 命名空间：`Office`（模型 + 共享类型）、`Office.Commands`（命令层）。
+- 命名空间：`Office`（模型 + 共享类型）、`Zan.Office.Core.Commands`（命令层）。
 - 依赖：仅 Zan 标准库。**不依赖 Zan.Gui**（headless 硬约束）。
 - 坐标口径：**0 基**（row 0..1048575，col 0..16383，xlsx 上限）。A1 记法互转见 `A1`。
 - 日期口径：日期/时间一律以 Excel 序列值（double）存于 number；是否按日期呈现
@@ -96,11 +96,11 @@ static int    A1.ColumnIndex(string name)                  // →0 基；非法 
 static string A1.CellName(int row, int col)                // (2,1)→"B3"
 static bool   A1.TryParseCell(string text, out int row, out int col)
 //   列字母**双射 26 进制**（W6d 修复，ColumnIndex/TryParseCell 与
-//   Office.Formula 求值侧 ParseRefShape 同口径）：位值 +1 累积、末尾整体 -1——
+//   Zan.Xlsx.Formula 求值侧 ParseRefShape 同口径）：位值 +1 累积、末尾整体 -1——
 //   A=0..Z=25、AA=26、ZZ=701、AAA=702、XFD=16383。CellName ↔ TryParseCell
 //   全域（列 0..16383 × 行 0..1048575）往返恒等。拒绝面：假列（>XFD）、
 //   ≥4 列字母、悬空 $、尾部杂字符、越界行、行号 >8 位；$ 旗标不在本面
-//   （公式词走 Office.Formula.FormulaParser.TryParseRefWordEx）。
+//   （公式词走 Zan.Xlsx.Formula.FormulaParser.TryParseRefWordEx）。
 static string A1.RangeName(RangeRef r)                     // "A1" 或 "A1:C4"
 
 // CellValue（工厂构造，创建后不得改字段）
@@ -136,7 +136,7 @@ bool   AddMerge(RangeRef)    // 归一+面积≥2+不重叠；违反 false
 bool   RemoveMerge(RangeRef) // 形状精确匹配
 long   CellCount();  RangeRef GetUsedRange()   // 上界口径
 static int Sheet.MaxRows = 1048576;  static int Sheet.MaxCols = 16384
-// 写入原语（命令层的执行面；加载器/批量导入可直接用，UI 编辑一律走 Office.Commands）
+// 写入原语（命令层的执行面；加载器/批量导入可直接用，UI 编辑一律走 Zan.Office.Core.Commands）
 void SetCellValue(int,int,CellValue)      // Blank=清内容（样式保留）；不动公式
 void SetCellStyleCore(int,int,int styleId)
 void SetFormulaCore(int,int,string)       // null=清除；不动值
@@ -168,7 +168,7 @@ string Get(int id)         // 越界抛
 int    Count { get; }  bool Contains(string s)
 ```
 
-## namespace Office.Commands — 命令层
+## namespace Zan.Office.Core.Commands — 命令层
 
 | 类型 | 职责 |
 |---|---|

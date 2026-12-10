@@ -2,11 +2,11 @@
 
 - 版本：W4a（2026-11-15）
 - 状态：**草案**——随 W4a 验收定稿；下游（Xlsx TEXT 函数、UI 网格）按此对接。
-- 命名空间：`Office.Format`。
+- 命名空间：`Zan.Office.Format`。
 - 依赖：仅 Zan.Office.Core（`Office` 值模型）。**不依赖 Zan.Gui / Zan.Xlsx**
   （headless 硬约束；依赖方向 Xlsx → Format 用于 TEXT/FIXED 集成，见"依赖备忘"）。
 
-## namespace Office.Format
+## namespace Zan.Office.Format
 
 | 类型 | 形态 | 职责 |
 |---|---|---|

@@ -1,0 +1,645 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Office.Core;
+
+// MS-CFB（OLE2 复合文档容器）无头读写器，用于 OOXML 加密包封装：
+//   Root Entry -> EncryptionInfo + EncryptedPackage。
+// 遵循 MS-CFB v3（512B 扇区 / 64B MiniStream，4096B 阈值，含 DIFAT 溢出链）。
+public class CfbfEntry {
+    public string name;
+    public byte[] data;
+
+    public CfbfEntry(string name, byte[] data) {
+        this.name = name == null ? "" : name;
+        this.data = data == null ? new byte[0] : data;
+    }
+}
+
+public class CfbfReader {
+    public string error;
+    Dictionary<string, byte[]> streams;
+
+    const int FREESECT = -1;
+    const int ENDOFCHAIN = -2;
+
+    public CfbfReader() {
+        this.error = "";
+        this.streams = new Dictionary<string, byte[]>();
+    }
+
+    public static bool IsCfbf(byte[] data) {
+        if (data == null || data.Length < 512) { return false; }
+        return (data[0] & 255) == 0xD0 && (data[1] & 255) == 0xCF
+            && (data[2] & 255) == 0x11 && (data[3] & 255) == 0xE0
+            && (data[4] & 255) == 0xA1 && (data[5] & 255) == 0xB1
+            && (data[6] & 255) == 0x1A && (data[7] & 255) == 0xE1;
+    }
+
+    static int ReadU16(byte[] b, int off) {
+        return (b[off] & 255) | ((b[off + 1] & 255) << 8);
+    }
+
+    static int ReadI32(byte[] b, int off) {
+        return (b[off] & 255)
+            | ((b[off + 1] & 255) << 8)
+            | ((b[off + 2] & 255) << 16)
+            | ((b[off + 3] & 255) << 24);
+    }
+
+    static long ReadU64(byte[] b, int off) {
+        long lo = (long)(uint)CfbfReader.ReadI32(b, off);
+        long hi = (long)(uint)CfbfReader.ReadI32(b, off + 4);
+        return lo | (hi << 32);
+    }
+
+    static string DecodeUtf16Name(byte[] b, int off, int byteLen) {
+        if (byteLen <= 2) { return ""; }
+        int maxBytes = byteLen - 2;
+        if (maxBytes > 62) { maxBytes = 62; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i + 1 < maxBytes; i = i + 2) {
+            int ch = CfbfReader.ReadU16(b, off + i);
+            if (ch == 0) { break; }
+            if (ch < 0x80) {
+                byte[] one = new byte[1];
+                one[0] = (byte)ch;
+                sb.Append(one.ToStr(0, 1));
+            } else {
+                sb.Append(Encoding.Utf8FromCodePoint(ch));
+            }
+        }
+        return sb.ToString();
+    }
+
+    static byte[] ReadChain(byte[] data, int sectorSize, int[] fat, int startSec, long limitBytes) {
+        if (startSec < 0 || limitBytes <= 0 || data == null || sectorSize <= 0 || fat == null) { return new byte[0]; }
+        long cap = limitBytes > (long)data.Length ? (long)data.Length : limitBytes;
+        List<byte[]> chunks = new List<byte[]>();
+        Dictionary<int, bool> seen = new Dictionary<int, bool>();
+        long total = 0;
+        int sec = startSec;
+        int maxSteps = (data.Length / sectorSize) + 2;
+        if (fat.Length + 2 < maxSteps) { maxSteps = fat.Length + 2; }
+        int steps = 0;
+        while (sec >= 0 && sec < fat.Length && steps < maxSteps) {
+            if (seen.ContainsKey(sec)) { break; }
+            seen[sec] = true;
+            long fileOff = ((long)sec + 1L) * (long)sectorSize;
+            if (fileOff < 0 || fileOff + (long)sectorSize > (long)data.Length) { break; }
+            int take = sectorSize;
+            if (total + (long)take > cap) {
+                take = (int)(cap - total);
+            }
+            if (take > 0) {
+                byte[] chunk = new byte[take];
+                int fOff = (int)fileOff;
+                for (int i = 0; i < take; i = i + 1) { chunk[i] = data[fOff + i]; }
+                chunks.Add(chunk);
+                total = total + (long)take;
+            }
+            if (total >= cap) { break; }
+            int next = fat[sec];
+            if (next < 0) { break; }
+            sec = next;
+            steps = steps + 1;
+        }
+        byte[] outb = new byte[(int)total];
+        int pos = 0;
+        for (int ci = 0; ci < chunks.Count; ci = ci + 1) {
+            byte[] c = chunks[ci];
+            for (int j = 0; j < c.Length; j = j + 1) {
+                outb[pos] = c[j];
+                pos = pos + 1;
+            }
+        }
+        return outb;
+    }
+
+    static byte[] ReadMiniChain(byte[] miniStream, int miniSectorSize, int[] miniFat, int startSec, long sizeBytes) {
+        if (startSec < 0 || sizeBytes <= 0 || miniStream == null || miniSectorSize <= 0 || miniFat == null) { return new byte[0]; }
+        long cap = sizeBytes > (long)miniStream.Length ? (long)miniStream.Length : sizeBytes;
+        if (cap <= 0) { return new byte[0]; }
+        byte[] outb = new byte[(int)cap];
+        Dictionary<int, bool> seen = new Dictionary<int, bool>();
+        int pos = 0;
+        int sec = startSec;
+        int maxSteps = (miniStream.Length / miniSectorSize) + 2;
+        if (miniFat.Length + 2 < maxSteps) { maxSteps = miniFat.Length + 2; }
+        int steps = 0;
+        while (sec >= 0 && sec < miniFat.Length && pos < outb.Length && steps < maxSteps) {
+            if (seen.ContainsKey(sec)) { break; }
+            seen[sec] = true;
+            long offL = (long)sec * (long)miniSectorSize;
+            if (offL < 0 || offL + (long)miniSectorSize > (long)miniStream.Length) { break; }
+            int off = (int)offL;
+            int take = miniSectorSize;
+            if (pos + take > outb.Length) { take = outb.Length - pos; }
+            for (int i = 0; i < take; i = i + 1) {
+                outb[pos + i] = miniStream[off + i];
+            }
+            pos = pos + take;
+            int next = miniFat[sec];
+            if (next < 0) { break; }
+            sec = next;
+            steps = steps + 1;
+        }
+        if (pos < outb.Length) {
+            byte[] trimmed = new byte[pos];
+            for (int i = 0; i < pos; i = i + 1) { trimmed[i] = outb[i]; }
+            return trimmed;
+        }
+        return outb;
+    }
+
+    bool LoadInternal(byte[] data, bool directoryOnly) {
+        this.error = "";
+        this.streams = new Dictionary<string, byte[]>();
+        if (!CfbfReader.IsCfbf(data)) {
+            this.error = "cfbf: 非法 OLE2 复合文档签名";
+            return false;
+        }
+        int majorVer = CfbfReader.ReadU16(data, 26);
+        int sectorShift = CfbfReader.ReadU16(data, 30);
+        int miniShift = CfbfReader.ReadU16(data, 32);
+        if (sectorShift != 9 && sectorShift != 12) {
+            this.error = "cfbf: 不支持的扇区位移 " + sectorShift.ToString();
+            return false;
+        }
+        if (miniShift < 1 || miniShift >= sectorShift) {
+            this.error = "cfbf: 非法迷你扇区位移 " + miniShift.ToString();
+            return false;
+        }
+        int sectorSize = 1 << sectorShift;
+        int miniSectorSize = 1 << miniShift;
+        if (miniSectorSize <= 0 || data.Length < sectorSize) {
+            this.error = "cfbf: 头部参数损坏";
+            return false;
+        }
+        int maxFileSectors = (data.Length / sectorSize) + 1;
+        int numFatSectors = CfbfReader.ReadI32(data, 44);
+        int firstDirSector = CfbfReader.ReadI32(data, 48);
+        int miniCutoff = CfbfReader.ReadI32(data, 56);
+        int firstMiniFatSector = CfbfReader.ReadI32(data, 60);
+        int numMiniFatSectors = CfbfReader.ReadI32(data, 64);
+        int firstDifatSector = CfbfReader.ReadI32(data, 68);
+        int numDifatSectors = CfbfReader.ReadI32(data, 72);
+        if (numFatSectors <= 0 || numFatSectors > maxFileSectors
+            || numDifatSectors < 0 || numDifatSectors > maxFileSectors
+            || numMiniFatSectors < 0 || numMiniFatSectors > maxFileSectors
+            || miniCutoff < 0 || miniCutoff > 65536) {
+            this.error = "cfbf: 头部扇区计数越界";
+            return false;
+        }
+
+        List<int> fatSectorIds = new List<int>();
+        for (int i = 0; i < 109 && fatSectorIds.Count < numFatSectors; i = i + 1) {
+            int sid = CfbfReader.ReadI32(data, 76 + i * 4);
+            if (sid >= 0) { fatSectorIds.Add(sid); }
+        }
+        int difatSec = firstDifatSector;
+        int difatStep = 0;
+        int entriesPerDifat = (sectorSize / 4) - 1;
+        Dictionary<int, bool> seenDifat = new Dictionary<int, bool>();
+        while (difatSec >= 0 && difatStep < numDifatSectors + 4 && difatStep < maxFileSectors && fatSectorIds.Count < numFatSectors) {
+            if (seenDifat.ContainsKey(difatSec)) { break; }
+            seenDifat[difatSec] = true;
+            long offL = ((long)difatSec + 1L) * (long)sectorSize;
+            if (offL < 0 || offL + (long)sectorSize > (long)data.Length) { break; }
+            int off = (int)offL;
+            for (int i = 0; i < entriesPerDifat && fatSectorIds.Count < numFatSectors; i = i + 1) {
+                int sid = CfbfReader.ReadI32(data, off + i * 4);
+                if (sid >= 0) { fatSectorIds.Add(sid); }
+            }
+            difatSec = CfbfReader.ReadI32(data, off + entriesPerDifat * 4);
+            difatStep = difatStep + 1;
+        }
+
+        int entriesPerFat = sectorSize / 4;
+        long totalFatEntries = (long)fatSectorIds.Count * (long)entriesPerFat;
+        if (totalFatEntries <= 0 || totalFatEntries > (long)data.Length) {
+            this.error = "cfbf: FAT 表大小异常";
+            return false;
+        }
+        int[] fat = new int[(int)totalFatEntries];
+        for (int i = 0; i < fatSectorIds.Count; i = i + 1) {
+            long offL = ((long)fatSectorIds[i] + 1L) * (long)sectorSize;
+            if (offL < 0 || offL + (long)sectorSize > (long)data.Length) {
+                this.error = "cfbf: FAT 扇区越界";
+                return false;
+            }
+            int off = (int)offL;
+            for (int j = 0; j < entriesPerFat; j = j + 1) {
+                fat[i * entriesPerFat + j] = CfbfReader.ReadI32(data, off + j * 4);
+            }
+        }
+
+        // 读取完整目录链（按扇区数上限保护）
+        long maxDirBytes = (long)data.Length;
+        byte[] dirBytes = CfbfReader.ReadChain(data, sectorSize, fat, firstDirSector, maxDirBytes);
+        if (dirBytes.Length < 128) {
+            this.error = "cfbf: 目录流缺失";
+            return false;
+        }
+
+        // 仅加载目录项模式（用于快速检测加密包，不解压流正文，避免 DoS）
+        if (directoryOnly) {
+            int numDirOnly = dirBytes.Length / 128;
+            for (int i = 1; i < numDirOnly; i = i + 1) {
+                int off = i * 128;
+                int objType = dirBytes[off + 66] & 255;
+                if (objType != 2) { continue; }
+                int nameBytes = CfbfReader.ReadU16(dirBytes, off + 64);
+                string nm = CfbfReader.DecodeUtf16Name(dirBytes, off, nameBytes);
+                if (nm == "") { continue; }
+                this.streams[nm.ToLower()] = new byte[0];
+            }
+            return true;
+        }
+
+        // 先读取 Root Entry 以取得 MiniStream
+        int rootStart = CfbfReader.ReadI32(dirBytes, 116);
+        long rootSize = CfbfReader.ReadU64(dirBytes, 120);
+        if (majorVer == 3) { rootSize = rootSize & 0xFFFFFFFFL; }
+        byte[] miniStream = new byte[0];
+        int[] miniFat = new int[0];
+        if (rootStart >= 0 && rootSize > 0) {
+            miniStream = CfbfReader.ReadChain(data, sectorSize, fat, rootStart, rootSize);
+            if (firstMiniFatSector >= 0 && numMiniFatSectors > 0) {
+                byte[] mfBytes = CfbfReader.ReadChain(data, sectorSize, fat, firstMiniFatSector, (long)numMiniFatSectors * (long)sectorSize);
+                int mfCount = mfBytes.Length / 4;
+                miniFat = new int[mfCount];
+                for (int i = 0; i < mfCount; i = i + 1) {
+                    miniFat[i] = CfbfReader.ReadI32(mfBytes, i * 4);
+                }
+            }
+        }
+
+        // 累计提取预算上限：防多个目录项指向同一 FAT 链导致二次内存放大 DoS
+        long maxTotalBytes = (long)data.Length * 4L;
+        if (maxTotalBytes < 16777216L) { maxTotalBytes = 16777216L; }
+        if (maxTotalBytes > 268435456L) { maxTotalBytes = 268435456L; }
+        long totalExtracted = 0L;
+
+        int numEntries = dirBytes.Length / 128;
+        for (int i = 1; i < numEntries; i = i + 1) {
+            int off = i * 128;
+            int objType = dirBytes[off + 66] & 255;
+            if (objType != 2) { continue; } // 仅收集流对象
+            int nameBytes = CfbfReader.ReadU16(dirBytes, off + 64);
+            string nm = CfbfReader.DecodeUtf16Name(dirBytes, off, nameBytes);
+            if (nm == "") { continue; }
+            int st = CfbfReader.ReadI32(dirBytes, off + 116);
+            long sz = CfbfReader.ReadU64(dirBytes, off + 120);
+            if (majorVer == 3) { sz = sz & 0xFFFFFFFFL; }
+            byte[] payload;
+            if (sz <= 0 || st < 0) {
+                payload = new byte[0];
+            } else {
+                long remaining = maxTotalBytes - totalExtracted;
+                if (remaining <= 0L) {
+                    this.error = "cfbf: 复合文档累计流体积超过安全上限";
+                    return false;
+                }
+                long cappedSz = sz > (long)data.Length ? (long)data.Length : sz;
+                if (cappedSz > remaining) {
+                    this.error = "cfbf: 复合文档累计流体积超过安全上限";
+                    return false;
+                }
+                if (sz < (long)miniCutoff) {
+                    payload = CfbfReader.ReadMiniChain(miniStream, miniSectorSize, miniFat, st, sz);
+                } else {
+                    payload = CfbfReader.ReadChain(data, sectorSize, fat, st, sz);
+                }
+                totalExtracted = totalExtracted + (long)payload.Length;
+                if (totalExtracted > maxTotalBytes) {
+                    this.error = "cfbf: 复合文档累计流体积超过安全上限";
+                    return false;
+                }
+            }
+            this.streams[nm.ToLower()] = payload;
+        }
+        return true;
+    }
+
+    public bool Load(byte[] data) {
+        return this.LoadInternal(data, false);
+    }
+
+    public bool LoadDirectoryOnly(byte[] data) {
+        return this.LoadInternal(data, true);
+    }
+
+    public bool HasStream(string name) {
+        if (name == null) { return false; }
+        return this.streams.ContainsKey(name.ToLower());
+    }
+
+    public byte[] GetStream(string name) {
+        if (name == null) { return null; }
+        string k = name.ToLower();
+        if (!this.streams.ContainsKey(k)) { return null; }
+        return this.streams[k];
+    }
+}
+
+public static class CfbfWriter {
+    const int SectorSize = 512;
+    const int MiniSectorSize = 64;
+    const int MiniCutoff = 4096;
+    const int FatEntriesPerSec = 128;
+    const int DifatEntriesPerSec = 127;
+    const int FREESECT = -1;
+    const int ENDOFCHAIN = -2;
+    const int FATSECT = -3;
+    const int DIFSECT = -4;
+
+    static void WriteU16(byte[] b, int off, int v) {
+        b[off] = (byte)(v & 255);
+        b[off + 1] = (byte)((v >> 8) & 255);
+    }
+
+    static void WriteI32(byte[] b, int off, int v) {
+        b[off] = (byte)(v & 255);
+        b[off + 1] = (byte)((v >> 8) & 255);
+        b[off + 2] = (byte)((v >> 16) & 255);
+        b[off + 3] = (byte)((v >> 24) & 255);
+    }
+
+    static void WriteU64(byte[] b, int off, long v) {
+        CfbfWriter.WriteI32(b, off, (int)(v & 0xFFFFFFFFL));
+        CfbfWriter.WriteI32(b, off + 4, (int)((v >> 32) & 0xFFFFFFFFL));
+    }
+
+    static int CompareCfbfName(string a, string b) {
+        if (a.Length != b.Length) { return a.Length < b.Length ? -1 : 1; }
+        string ua = a.ToUpper();
+        string ub = b.ToUpper();
+        for (int i = 0; i < ua.Length; i = i + 1) {
+            int ca = ua[i] & 255;
+            int cb = ub[i] & 255;
+            if (ca != cb) { return ca < cb ? -1 : 1; }
+        }
+        return 0;
+    }
+
+    static void WriteDirEntry(byte[] dir, int idx, string name, int objType, int color,
+                              int leftId, int rightId, int childId, int startSec, long size) {
+        int off = idx * 128;
+        int n = name.Length;
+        if (n > 31) { n = 31; }
+        for (int i = 0; i < n; i = i + 1) {
+            int ch = name[i] & 255;
+            CfbfWriter.WriteU16(dir, off + i * 2, ch);
+        }
+        CfbfWriter.WriteU16(dir, off + n * 2, 0);
+        CfbfWriter.WriteU16(dir, off + 64, (n + 1) * 2);
+        dir[off + 66] = (byte)objType;
+        dir[off + 67] = (byte)color;
+        CfbfWriter.WriteI32(dir, off + 68, leftId);
+        CfbfWriter.WriteI32(dir, off + 72, rightId);
+        CfbfWriter.WriteI32(dir, off + 76, childId);
+        CfbfWriter.WriteI32(dir, off + 116, startSec);
+        CfbfWriter.WriteU64(dir, off + 120, size);
+    }
+
+    static int BuildBalancedTree(byte[] dir, int lo, int hi, int color, int[] dirIndices) {
+        if (lo > hi) { return -1; }
+        int mid = (lo + hi) / 2;
+        int entryId = dirIndices[mid];
+        int nextColor = color == 1 ? 0 : 1;
+        int left = CfbfWriter.BuildBalancedTree(dir, lo, mid - 1, nextColor, dirIndices);
+        int right = CfbfWriter.BuildBalancedTree(dir, mid + 1, hi, nextColor, dirIndices);
+        int off = entryId * 128;
+        dir[off + 67] = (byte)color;
+        CfbfWriter.WriteI32(dir, off + 68, left);
+        CfbfWriter.WriteI32(dir, off + 72, right);
+        return entryId;
+    }
+
+    public static byte[] Write(List<CfbfEntry> entries) {
+        List<CfbfEntry> list = new List<CfbfEntry>();
+        if (entries != null) {
+            for (int i = 0; i < entries.Count; i = i + 1) {
+                if (entries[i] != null && entries[i].name != "") {
+                    list.Add(entries[i]);
+                }
+            }
+        }
+        // 按 MS-CFB 目录比较规则排序（长度优先，再 ASCII 大写序）
+        for (int i = 1; i < list.Count; i = i + 1) {
+            CfbfEntry key = list[i];
+            int j = i - 1;
+            while (j >= 0 && CfbfWriter.CompareCfbfName(list[j].name, key.name) > 0) {
+                list[j + 1] = list[j];
+                j = j - 1;
+            }
+            list[j + 1] = key;
+        }
+
+        // 1) 构建 MiniStream 与 MiniFAT（所有 < 4096 字节的流进入 MiniStream）
+        List<int> miniFatList = new List<int>();
+        List<byte> miniStreamBytes = new List<byte>();
+        int[] startSecs = new int[list.Count];
+        bool[] isMini = new bool[list.Count];
+        for (int i = 0; i < list.Count; i = i + 1) {
+            byte[] d = list[i].data;
+            if (d.Length == 0) {
+                startSecs[i] = ENDOFCHAIN;
+                isMini[i] = false;
+            } else if (d.Length < MiniCutoff) {
+                isMini[i] = true;
+                int miniCount = (d.Length + MiniSectorSize - 1) / MiniSectorSize;
+                int firstMini = miniFatList.Count;
+                startSecs[i] = firstMini;
+                for (int m = 0; m < miniCount; m = m + 1) {
+                    miniFatList.Add(m + 1 < miniCount ? (firstMini + m + 1) : ENDOFCHAIN);
+                    int srcOff = m * MiniSectorSize;
+                    for (int k = 0; k < MiniSectorSize; k = k + 1) {
+                        int idx = srcOff + k;
+                        miniStreamBytes.Add(idx < d.Length ? d[idx] : (byte)0);
+                    }
+                }
+            } else {
+                isMini[i] = false;
+            }
+        }
+
+        // 2) 计算各区扇区数并串联扇区编号
+        int curSec = 0;
+
+        int miniFatStart = ENDOFCHAIN;
+        int miniFatSecs = miniFatList.Count > 0 ? ((miniFatList.Count * 4 + SectorSize - 1) / SectorSize) : 0;
+        if (miniFatSecs > 0) {
+            miniFatStart = curSec;
+            curSec = curSec + miniFatSecs;
+        }
+
+        int miniStreamStart = ENDOFCHAIN;
+        int miniStreamSize = miniStreamBytes.Count;
+        int miniStreamSecs = miniStreamSize > 0 ? ((miniStreamSize + SectorSize - 1) / SectorSize) : 0;
+        if (miniStreamSecs > 0) {
+            miniStreamStart = curSec;
+            curSec = curSec + miniStreamSecs;
+        }
+
+        int[] regSecCounts = new int[list.Count];
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (!isMini[i] && list[i].data.Length > 0) {
+                int sc = (list[i].data.Length + SectorSize - 1) / SectorSize;
+                startSecs[i] = curSec;
+                regSecCounts[i] = sc;
+                curSec = curSec + sc;
+            }
+        }
+
+        int totalDirEntries = 1 + list.Count;
+        int dirEntriesPerSec = SectorSize / 128; // 4
+        int dirSecs = (totalDirEntries + dirEntriesPerSec - 1) / dirEntriesPerSec;
+        int firstDirSec = curSec;
+        curSec = curSec + dirSecs;
+
+        int payloadAndDirSecs = curSec;
+
+        // 迭代求解 FAT 扇区数与 DIFAT 扇区数（每增加一个 FAT/DIFAT 扇区也占 FAT 槽位）
+        int numFatSecs = 1;
+        int numDifatSecs = 0;
+        for (int iter = 0; iter < 8; iter = iter + 1) {
+            int totalSecsGuess = payloadAndDirSecs + numFatSecs + numDifatSecs;
+            int needFat = (totalSecsGuess + FatEntriesPerSec - 1) / FatEntriesPerSec;
+            if (needFat < 1) { needFat = 1; }
+            int needDifat = needFat > 109 ? ((needFat - 109 + DifatEntriesPerSec - 1) / DifatEntriesPerSec) : 0;
+            if (needFat == numFatSecs && needDifat == numDifatSecs) { break; }
+            numFatSecs = needFat;
+            numDifatSecs = needDifat;
+        }
+
+        int firstFatSec = curSec;
+        curSec = curSec + numFatSecs;
+        int firstDifatSec = numDifatSecs > 0 ? curSec : ENDOFCHAIN;
+        curSec = curSec + numDifatSecs;
+        int totalSecs = curSec;
+
+        // 3) 填充 FAT 表
+        int[] fat = new int[numFatSecs * FatEntriesPerSec];
+        for (int i = 0; i < fat.Length; i = i + 1) { fat[i] = FREESECT; }
+
+        if (miniFatSecs > 0) {
+            for (int i = 0; i < miniFatSecs; i = i + 1) {
+                fat[miniFatStart + i] = (i + 1 < miniFatSecs) ? (miniFatStart + i + 1) : ENDOFCHAIN;
+            }
+        }
+        if (miniStreamSecs > 0) {
+            for (int i = 0; i < miniStreamSecs; i = i + 1) {
+                fat[miniStreamStart + i] = (i + 1 < miniStreamSecs) ? (miniStreamStart + i + 1) : ENDOFCHAIN;
+            }
+        }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (!isMini[i] && regSecCounts[i] > 0) {
+                int s0 = startSecs[i];
+                for (int k = 0; k < regSecCounts[i]; k = k + 1) {
+                    fat[s0 + k] = (k + 1 < regSecCounts[i]) ? (s0 + k + 1) : ENDOFCHAIN;
+                }
+            }
+        }
+        for (int i = 0; i < dirSecs; i = i + 1) {
+            fat[firstDirSec + i] = (i + 1 < dirSecs) ? (firstDirSec + i + 1) : ENDOFCHAIN;
+        }
+        for (int i = 0; i < numFatSecs; i = i + 1) {
+            fat[firstFatSec + i] = FATSECT;
+        }
+        for (int i = 0; i < numDifatSecs; i = i + 1) {
+            fat[firstDifatSec + i] = DIFSECT;
+        }
+
+        // 4) 组装完整二进制镜像
+        byte[] outb = new byte[(totalSecs + 1) * SectorSize];
+
+        // 4a. Header
+        outb[0] = 0xD0; outb[1] = 0xCF; outb[2] = 0x11; outb[3] = 0xE0;
+        outb[4] = 0xA1; outb[5] = 0xB1; outb[6] = 0x1A; outb[7] = 0xE1;
+        CfbfWriter.WriteU16(outb, 24, 0x003E);
+        CfbfWriter.WriteU16(outb, 26, 0x0003);
+        CfbfWriter.WriteU16(outb, 28, 0xFFFE);
+        CfbfWriter.WriteU16(outb, 30, 9);
+        CfbfWriter.WriteU16(outb, 32, 6);
+        CfbfWriter.WriteI32(outb, 44, numFatSecs);
+        CfbfWriter.WriteI32(outb, 48, firstDirSec);
+        CfbfWriter.WriteI32(outb, 56, MiniCutoff);
+        CfbfWriter.WriteI32(outb, 60, miniFatStart);
+        CfbfWriter.WriteI32(outb, 64, miniFatSecs);
+        CfbfWriter.WriteI32(outb, 68, firstDifatSec);
+        CfbfWriter.WriteI32(outb, 72, numDifatSecs);
+        for (int i = 0; i < 109; i = i + 1) {
+            int val = i < numFatSecs ? (firstFatSec + i) : FREESECT;
+            CfbfWriter.WriteI32(outb, 76 + i * 4, val);
+        }
+
+        // 4b. MiniFAT 扇区
+        if (miniFatSecs > 0) {
+            int mfBase = (miniFatStart + 1) * SectorSize;
+            int totalMfSlots = miniFatSecs * FatEntriesPerSec;
+            for (int i = 0; i < totalMfSlots; i = i + 1) {
+                int v = i < miniFatList.Count ? miniFatList[i] : FREESECT;
+                CfbfWriter.WriteI32(outb, mfBase + i * 4, v);
+            }
+        }
+
+        // 4c. MiniStream 扇区
+        if (miniStreamSecs > 0) {
+            int msBase = (miniStreamStart + 1) * SectorSize;
+            for (int i = 0; i < miniStreamSize; i = i + 1) {
+                outb[msBase + i] = miniStreamBytes[i];
+            }
+        }
+
+        // 4d. 常规流扇区
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (!isMini[i] && list[i].data.Length > 0) {
+                int baseOff = (startSecs[i] + 1) * SectorSize;
+                byte[] d = list[i].data;
+                for (int k = 0; k < d.Length; k = k + 1) {
+                    outb[baseOff + k] = d[k];
+                }
+            }
+        }
+
+        // 4e. 目录扇区
+        byte[] dir = new byte[dirSecs * SectorSize];
+        int[] dirIndices = new int[list.Count];
+        for (int i = 0; i < list.Count; i = i + 1) {
+            dirIndices[i] = i + 1;
+            CfbfWriter.WriteDirEntry(dir, i + 1, list[i].name, 2, 1, -1, -1, -1,
+                startSecs[i], (long)list[i].data.Length);
+        }
+        int rootChild = list.Count > 0 ? CfbfWriter.BuildBalancedTree(dir, 0, list.Count - 1, 1, dirIndices) : -1;
+        CfbfWriter.WriteDirEntry(dir, 0, "Root Entry", 5, 1, -1, -1, rootChild,
+            miniStreamStart, (long)miniStreamSize);
+        int dirBase = (firstDirSec + 1) * SectorSize;
+        for (int i = 0; i < dir.Length; i = i + 1) {
+            outb[dirBase + i] = dir[i];
+        }
+
+        // 4f. FAT 扇区
+        int fatBase = (firstFatSec + 1) * SectorSize;
+        for (int i = 0; i < fat.Length; i = i + 1) {
+            CfbfWriter.WriteI32(outb, fatBase + i * 4, fat[i]);
+        }
+
+        // 4g. DIFAT 扇区（若有 >109 FAT 扇区）
+        int fatIdx = 109;
+        for (int di = 0; di < numDifatSecs; di = di + 1) {
+            int dBase = (firstDifatSec + di + 1) * SectorSize;
+            for (int j = 0; j < DifatEntriesPerSec; j = j + 1) {
+                int v = fatIdx < numFatSecs ? (firstFatSec + fatIdx) : FREESECT;
+                CfbfWriter.WriteI32(outb, dBase + j * 4, v);
+                fatIdx = fatIdx + 1;
+            }
+            int nextD = (di + 1 < numDifatSecs) ? (firstDifatSec + di + 1) : ENDOFCHAIN;
+            CfbfWriter.WriteI32(outb, dBase + DifatEntriesPerSec * 4, nextD);
+        }
+
+        return outb;
+    }
+}

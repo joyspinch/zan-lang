@@ -1,0 +1,1923 @@
+using System;
+using Zan.IO.Compression;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Xlsx.Formula;
+
+namespace Zan.Xlsx;
+
+// xlsx 读入器：zip 字节流 → Core Workbook。
+//
+// 覆盖面：sharedStrings + inlineStr（含富文本 run 拼接）、styles.xml 基础解析
+// （字体/填充/边框/对齐/数字格式 → CellStyle，经 StyleTable.Intern 去重）、合并区、
+// 列宽/行高、sheetFormatPr 默认宽高、冻结窗格、公式文本（SetFormulaCore）、
+// 多 sheet（保留文件 sheetId）、日期格式识别（numberFormat → 样式，值仍是序列值）。
+//
+// 纪律（对齐 Core"使用范式"）：加载不走命令层，用 Sheet 写原语批量建模；加载完成
+// 后由调用方对历史调 history.Clear()（加载不在撤销域内）。
+//
+// 失败口径：结构性失败（坏 zip / 缺部件 / 坏 XML）返回 null，error 给出"阶段: 细节"
+// 诊断；非致命问题（越界索引、未知属性值）进 warnings 继续加载。
+// 已知限制：数组公式（<f t="array">）的从属格无公式元素、只留缓存值；
+// 图案/渐变填充降级为近似单色（Core CellStyle 只承载一个 Argb）。
+public class XlsxReader {
+    // 最近一次失败诊断（成功为 ""）。Load 返回 null 时必读。
+    public string error;
+    // 若失败原因为文档已密码加密（或密码错误），置为 true 供 UI 弹窗提示输入密码。
+    public bool passwordRequired;
+    // 非致命问题清单（每次 Load 开始清空）。
+    public List<string> warnings;
+    // 透传包上下文（Load 成功后非 null；写侧 XlsxWriter.package 接此对象）。
+    public XlsxPackage package;
+
+    private byte[] zipData;
+    private List<ZipEntry> zipEntries;
+    private List<string> sharedStrings;
+    private List<string> sharedRichRaw;
+    private List<List<CellRichRun>> sharedRichRuns;
+    private XlsxStyleReader styleReader;
+    // 共享公式主格表：si → 主格锚点 + 公式文本（从属格按位移翻译）。
+    private Dictionary<int, XlsxSharedFormula> sharedMasters;
+    // 从属格若出现在主格之前先暂存，整张 sheetData 读完后二次展开。
+    private List<int> pendingSharedRows;
+    private List<int> pendingSharedCols;
+    private List<int> pendingSharedSis;
+    private List<SparklineItem> pendingSparkItems;
+    private List<string> pendingSparkSheets;
+
+    public XlsxReader() {
+        this.error = "";
+        this.passwordRequired = false;
+        this.warnings = new List<string>();
+        this.package = null;
+        this.zipData = null;
+        this.zipEntries = null;
+        this.sharedStrings = null;
+        this.sharedRichRaw = null;
+        this.sharedRichRuns = null;
+        this.styleReader = null;
+        this.sharedMasters = new Dictionary<int, XlsxSharedFormula>();
+        this.pendingSharedRows = null;
+        this.pendingSharedCols = null;
+        this.pendingSharedSis = null;
+        this.pendingSparkItems = new List<SparklineItem>();
+        this.pendingSparkSheets = new List<string>();
+    }
+
+    // 带密码读入：若为 MS-OFFCRYPTO 加密容器则先解密 ZIP 明文再加载，否则等价于 Load。
+    public Workbook LoadWithPassword(byte[] data, string password) {
+        this.error = "";
+        this.passwordRequired = false;
+        if (OoxmlAgileCrypto.IsEncryptedPackage(data)) {
+            if (password == null || password == "") {
+                this.passwordRequired = true;
+                this.error = "encrypted: 文档已加密，需要打开密码";
+                return null;
+            }
+            string decErr = "";
+            byte[] plainZip = OoxmlAgileCrypto.Decrypt(data, password, out decErr);
+            if (plainZip == null) {
+                this.passwordRequired = true;
+                this.error = decErr != "" ? decErr : "encrypted: 解密失败";
+                return null;
+            }
+            return this.Load(plainZip);
+        }
+        return this.Load(data);
+    }
+
+    // 读入。失败返回 null（判空后取 error）。成功后检查 warnings 看降级项。
+    public Workbook Load(byte[] data) {
+        this.error = "";
+        this.passwordRequired = false;
+        this.warnings = new List<string>();
+        this.sharedStrings = null;
+        this.sharedRichRaw = null;
+        this.sharedRichRuns = null;
+        this.styleReader = null;
+        this.sharedMasters = new Dictionary<int, XlsxSharedFormula>();
+        if (data == null || data.Length == 0) {
+            this.error = "input: 字节流为空";
+            return null;
+        }
+        if (OoxmlAgileCrypto.IsEncryptedPackage(data)) {
+            this.passwordRequired = true;
+            this.error = "encrypted: 文档已加密，需要打开密码";
+            return null;
+        }
+        List<ZipEntry> entries = Zip.Read(data);
+        if (entries == null) {
+            this.error = "zip: 不是合法的 zip 归档（签名/中央目录损坏）";
+            return null;
+        }
+        if (entries.Count > OoxmlPackage.MaxZipEntries) {
+            this.error = "zip: 归档条目数超限（>" + OoxmlPackage.MaxZipEntries.ToString() + "）";
+            return null;
+        }
+        this.pendingSparkItems.Clear();
+        this.pendingSparkSheets.Clear();
+        this.zipData = data;
+        this.zipEntries = entries;
+        // 透传上下文（部件路径随后按关系补全；Load 失败则保持 null）。
+        XlsxPackage pkg = new XlsxPackage();
+        pkg.zipData = data;
+        pkg.zipEntries = entries;
+        this.package = pkg;
+
+        // 1) 根关系 → 主部件（xl/workbook.xml）。
+        XmlDocument rootRels = this.TryLoadXml("_rels/.rels", true);
+        if (rootRels == null) { return null; }
+        string workbookPath = this.FindTargetByType(rootRels, "officeDocument");
+        if (workbookPath.Length == 0) {
+            this.error = "package: _rels/.rels 里没有 officeDocument 关系";
+            return null;
+        }
+        pkg.workbookPath = workbookPath;
+
+        // 2) workbook.xml。
+        XmlDocument wbDoc = this.TryLoadXml(workbookPath, true);
+        if (wbDoc == null) { return null; }
+        XmlNode wbRoot = wbDoc.RootElement();
+        if (wbRoot == null) {
+            this.error = "xml[" + workbookPath + "]: 无根元素";
+            return null;
+        }
+
+        // 3) workbook 级关系表（sheet/sharedStrings/styles 的路径都在这）。
+        string relsPath = XlsxReader.DirName(workbookPath) + "_rels/" + XlsxReader.BaseName(workbookPath) + ".rels";
+        pkg.workbookRelsPath = relsPath;
+        XmlDocument wbRels = this.TryLoadXml(relsPath, false);
+        Dictionary<string, XlsxRel> rels = new Dictionary<string, XlsxRel>();
+        if (wbRels != null) { this.CollectRels(wbRels, rels); }
+        else { this.warnings.Add("package: 缺少 " + relsPath + "，无关系可解析"); }
+
+        // 4) 样式（先于单元格——单元格 s= 引用 xf）。
+        Workbook doc = new Workbook();
+        this.styleReader = new XlsxStyleReader();
+        this.curStyles = doc.styles;
+        this.xfStyleIdCache = new Dictionary<int, int>();
+        // 4a) 主题部件（可选）——styles.xml 的 theme 色按它解析成 RGB。
+        XlsxRel themeRel = this.FindRelByType(rels, "theme");
+        if (themeRel != null) {
+            string themePath = XlsxReader.JoinPath(workbookPath, themeRel.target);
+            XmlDocument themeDoc = this.TryLoadXml(themePath, false);
+            if (themeDoc != null) {
+                this.styleReader.theme = XlsxTheme.Parse(themeDoc);
+            }
+        }
+        XlsxRel stylesRel = this.FindRelByType(rels, "styles");
+        if (stylesRel != null) {
+            string path = XlsxReader.JoinPath(workbookPath, stylesRel.target);
+            pkg.stylesPath = path;
+            XmlDocument stDoc = this.TryLoadXml(path, false);
+            if (stDoc != null) {
+                try {
+                    this.styleReader.Parse(stDoc);
+                } catch (XmlException e) {
+                    this.error = "xml[" + path + "]: " + e.Message;
+                    return null;
+                }
+                if (this.styleReader.fileDefaultFontName.Length > 0) {
+                    doc.defaultFontName = this.styleReader.fileDefaultFontName;
+                }
+                if (this.styleReader.fileDefaultFontSize > 0.0) {
+                    doc.defaultFontSize = this.styleReader.fileDefaultFontSize;
+                }
+            }
+        } else {
+            this.warnings.Add("package: 无 styles 部件，全部按默认样式处理");
+        }
+
+        // 5) sharedStrings（可选部件）。
+        XlsxRel ssRel = this.FindRelByType(rels, "sharedStrings");
+        if (ssRel != null) {
+            string path = XlsxReader.JoinPath(workbookPath, ssRel.target);
+            pkg.sharedStringsPath = path;
+            this.LoadSharedStrings(path);
+        }
+
+        // 6) sheets：按 workbook.xml 顺序建表（保留文件 sheetId）。
+        //    占位策略：Workbook() 自带 "Sheet1"（id=1）。文件首表 sheetId==1（最常见）
+        //    时直接把占位表改名顶上（同 id 同语义）；否则占位表留位、末尾摘除——
+        //    RemoveSheet 拒绝空簿，所以不能先摘。
+        Sheet placeholderSheet = doc.SheetAt(0);
+        bool placeholderUsed = false;
+        List<int> tabSheetIds = new List<int>();
+        XmlNode sheetsEl = wbRoot.Element("sheets");
+        if (sheetsEl == null) {
+            this.error = "xml[" + workbookPath + "]: 缺少 <sheets>";
+            return null;
+        }
+        List<XmlNode> sheetEls = sheetsEl.Elements("sheet");
+        if (sheetEls.Count == 0) {
+            this.error = "xml[" + workbookPath + "]: <sheets> 为空";
+            return null;
+        }
+        for (int i = 0; i < sheetEls.Count; i = i + 1) {
+            XmlNode el = sheetEls[i];
+            string name = el.AttrOr("name", "");
+            if (name.Length == 0) {
+                this.error = "xml[" + workbookPath + "]: sheet[" + i.ToString() + "] 缺 name";
+                return null;
+            }
+            int fileSheetId = 0;
+            string idText = el.AttrOr("sheetId", "");
+            if (!NumText.TryParseInt(idText, out fileSheetId) || fileSheetId < 1) {
+                fileSheetId = 0;   // 非法 sheetId → 让 AddSheet 发号
+            }
+            string rid = el.AttrOr("r:id", "");
+            string partPath = "";
+            XlsxRel rel = null;
+            if (rid.Length > 0 && rels.TryGetValue(rid, out rel)) {
+                // chartsheet/dialogsheet/macrosheet 不是 worksheet：不建模，按部件透传
+                // 保留（workbook.xml 原 <sheet> 元素与 workbook rels 关系一并合并写回）。
+                if (rel.type != "worksheet") {
+                    this.warnings.Add("sheet '" + name + "': 关系类型 '" + rel.type +
+                        "' 未建模，按部件透传保留");
+                    tabSheetIds.Add(0 - 1);
+                    continue;
+                }
+                partPath = XlsxReader.JoinPath(workbookPath, rel.target);
+            } else {
+                this.warnings.Add("xml[" + workbookPath + "]: sheet '" + name + "' 的 r:id '" + rid + "' 无关系，部件按缺失处理");
+            }
+            Sheet sheet = null;
+            if (!placeholderUsed && placeholderSheet != null && doc.SheetCount == 1 && fileSheetId == placeholderSheet.id) {
+                // 首张真实工作表的 sheetId 与占位表同 id：占位表直接顶上（改名即用，内容写进去）。
+                if (name != placeholderSheet.name) {
+                    doc.RenameSheet(placeholderSheet.id, name);
+                }
+                sheet = placeholderSheet;
+                placeholderUsed = true;
+            } else {
+                // 占位表尚未被复用：若簿内已有真实工作表，立即摘除以释放 id=1 与 "Sheet1" 名称；
+                // 否则先将占位表临时改名避让，避免 AddSheetWithId/AddSheet 因重名失败。
+                if (!placeholderUsed && placeholderSheet != null) {
+                    if (doc.SheetCount > 1) {
+                        doc.RemoveSheet(placeholderSheet.id);
+                        placeholderSheet = null;
+                    } else if (doc.GetSheetByName(name) != null) {
+                        doc.RenameSheet(placeholderSheet.id, XlsxReader.TempSheetName(doc, name));
+                    }
+                }
+                sheet = fileSheetId >= 1 ? doc.AddSheetWithId(fileSheetId, name) : null;
+                if (sheet == null) { sheet = doc.AddSheet(name); }
+            }
+            if (sheet == null) {
+                this.error = "workbook: sheet '" + name + "' 无法加入（重名）";
+                return null;
+            }
+            tabSheetIds.Add(sheet.id);
+            // sheetFormatPr 先于单元格（默认宽高）。
+            if (partPath.Length > 0) {
+                pkg.sheetParts.Add(new XlsxSheetPart(sheet.id, partPath,
+                    OoxmlPackage.RelsPathFor(partPath)));
+                XmlDocument partDoc = this.TryLoadXml(partPath, false);
+                if (partDoc == null) { return null; }
+                try {
+                    this.ParseWorksheet(partDoc, sheet, partPath);
+                } catch (XmlException e) {
+                    this.error = "xml[" + partPath + "]: " + e.Message;
+                    return null;
+                }
+            }
+        }
+
+        // 7) 占位表未顶用（首表 id != 1）时摘除——此时已 ≥2 张表，RemoveSheet 允许。
+        if (placeholderSheet != null && !placeholderUsed) {
+            doc.RemoveSheet(placeholderSheet.id);
+        }
+
+        // 解析跨表迷你图引用中的目标表 id，并释放临时索引。
+        for (int si = 0; si < this.pendingSparkItems.Count; si = si + 1) {
+            SparklineItem spk = this.pendingSparkItems[si];
+            string sn = this.pendingSparkSheets[si];
+            if (spk != null && sn != "") {
+                Sheet targetSh = doc.GetSheetByName(sn);
+                if (targetSh != null) { spk.dataSheetId = targetSh.id; }
+            }
+        }
+        this.pendingSparkItems.Clear();
+        this.pendingSparkSheets.Clear();
+
+        // 7.5) 定义名称（definedNames）。
+        this.ParseDefinedNames(XlsxReader.FindChildLocal(wbRoot, "definedNames"), doc, tabSheetIds);
+
+        // 7.6) 数据透视表（pivotCaches + 各表 rels 的 pivotTableDefinition）。
+        this.ParsePivotTables(wbRoot, workbookPath, rels, doc, pkg);
+
+        // 7.7) 结构化表格（各表 rels 的 table 关系 → xl/tables/table*.xml）。
+        this.ParseTables(doc, pkg);
+
+        // 8) 活动表（workbookView activeTab 是 workbook.xml <sheets> 顺序下标，需经 tabSheetIds 映射以跳过图表/宏工作表）。
+        XmlNode view = wbRoot.Element("bookViews");
+        if (view != null) {
+            XmlNode wv = view.Element("workbookView");
+            if (wv != null) {
+                int tab = 0;
+                if (NumText.TryParseInt(wv.AttrOr("activeTab", ""), out tab) && tab >= 0) {
+                    if (tab < tabSheetIds.Count && tabSheetIds[tab] > 0) {
+                        doc.activeSheetId = tabSheetIds[tab];
+                    } else if (tabSheetIds.Count == 0 && tab < doc.SheetCount) {
+                        Sheet active = doc.SheetAt(tab);
+                        if (active != null) { doc.activeSheetId = active.id; }
+                    }
+                }
+            }
+        }
+        // 兜底：活动 id 悬空（无 bookViews/占位摘除残留）落到第一张表。
+        if (doc.GetSheet(doc.activeSheetId) == null && doc.SheetCount > 0) {
+            Sheet first = doc.SheetAt(0);
+            if (first != null) { doc.activeSheetId = first.id; }
+        }
+
+        // 9) 合并样式读侧 warning。
+        if (this.styleReader != null) {
+            for (int i = 0; i < this.styleReader.warnings.Count; i = i + 1) {
+                this.warnings.Add(this.styleReader.warnings[i]);
+            }
+        }
+        return doc;
+    }
+
+    // ---- zip / xml 小件 ----
+
+    // 占位表临时名（不与簿内现有表重名）。
+    private static string TempSheetName(Workbook doc, string name) {
+        int n = 1;
+        while (true) {
+            string t = name + "~" + n.ToString();
+            if (doc.GetSheetByName(t) == null) { return t; }
+            n = n + 1;
+        }
+    }
+
+    // 按名找 zip 条目（线性扫；部件数少）。
+    private ZipEntry FindEntry(string name) {
+        if (this.zipEntries == null) { return null; }
+        for (int i = 0; i < this.zipEntries.Count; i = i + 1) {
+            ZipEntry e = this.zipEntries[i];
+            if (!e.isDirectory && e.name == name) { return e; }
+        }
+        return null;
+    }
+
+    // 解包并解析一个部件（经 OoxmlPackage.PartBytes 统一执行 O(1) 查找与 ZIP 炸弹预算）。
+    // must=true 时缺失/坏 XML 记 error；false 时给 warning。
+    private XmlDocument TryLoadXml(string path, bool must) {
+        if (this.package == null || !this.package.HasPart(path)) {
+            string msg = "package: 缺少部件 " + path;
+            if (must) { this.error = msg; } else { this.warnings.Add(msg); }
+            return null;
+        }
+        byte[] bytes = this.package.PartBytes(path);
+        if (bytes == null) {
+            string msg2 = "zip: 部件解压失败或超出安全预算 " + path;
+            if (must) { this.error = msg2; } else { this.warnings.Add(msg2); }
+            return null;
+        }
+        try {
+            return XmlDocument.Parse(Encoding.GetString(bytes));
+        } catch (XmlException ex) {
+            string msg3 = "xml[" + path + "]: " + ex.Message;
+            if (must) { this.error = msg3; } else { this.warnings.Add(msg3); }
+            return null;
+        } catch (Exception ex2) {
+            string msg4 = "xml[" + path + "]: 解码失败：" + ex2.Message;
+            if (must) { this.error = msg4; } else { this.warnings.Add(msg4); }
+            return null;
+        }
+    }
+
+    // 关系记录（rels 解析的产物）。
+    private class XlsxRel {
+        public string type;
+        public string target;
+
+        public XlsxRel(string type, string target) {
+            this.type = type;
+            this.target = target;
+        }
+    }
+
+    // 收集 <Relationship Id Type Target/>。
+    private void CollectRels(XmlDocument relsDoc, Dictionary<string, XlsxRel> rels) {
+        XmlNode root = relsDoc.RootElement();
+        if (root == null) { return; }
+        List<XmlNode> items = root.Elements("Relationship");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            string id = n.AttrOr("Id", "");
+            string type = n.AttrOr("Type", "");
+            string target = n.AttrOr("Target", "");
+            string mode = n.AttrOr("TargetMode", "");
+            if (id.Length == 0 || target.Length == 0) { continue; }
+            // 保留前导 '/' 的包根绝对路径（如 "/xl/worksheets/sheet1.xml"），交由 JoinPath / OoxmlPackage.ResolveTarget 按 OPC 规范解析。
+            // 类型取末段（officeDocument/2006/relationships/worksheet → worksheet）。
+            string tail = type;
+            int slash = type.LastIndexOf("/");
+            if (slash >= 0) { tail = type.Substring(slash + 1); }
+            if (!rels.ContainsKey(id)) {
+                rels.Add(id, new XlsxRel(tail, target));
+            }
+        }
+    }
+
+    // 按 id 取关系。
+    private XlsxRel GetRel(Dictionary<string, XlsxRel> rels, string rid) {
+        XlsxRel rel = null;
+        if (rels.TryGetValue(rid, out rel)) { return rel; }
+        return null;
+    }
+
+    // 按 type 找第一条关系。
+    private XlsxRel FindRelByType(Dictionary<string, XlsxRel> rels, string typeTail) {
+        List<string> keys = rels.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            XlsxRel rel = null;
+            if (rels.TryGetValue(keys[i], out rel) && rel.type == typeTail) { return rel; }
+        }
+        return null;
+    }
+
+    // 根关系表里找 officeDocument 主部件（FindTargetByType 的独立实现，多关系容忍）。
+    private string FindTargetByType(XmlDocument relsDoc, string typeTail) {
+        XmlNode root = relsDoc.RootElement();
+        if (root == null) { return ""; }
+        List<XmlNode> items = root.Elements("Relationship");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            string type = n.AttrOr("Type", "");
+            int slash = type.LastIndexOf("/");
+            if (slash >= 0) { type = type.Substring(slash + 1); }
+            if (type != typeTail) { continue; }
+            string target = n.AttrOr("Target", "");
+            return OoxmlPackage.ResolveTarget("", target);
+        }
+        return "";
+    }
+
+    // 关系目标 → 包内路径（相对主部件所在目录）。
+    private string ResolvePath(Dictionary<string, XlsxRel> rels, string basePath, string typeTail, bool warn) {
+        XlsxRel rel = this.FindRelByType(rels, typeTail);
+        if (rel == null) { return ""; }
+        return XlsxReader.JoinPath(basePath, rel.target);
+    }
+
+    // "xl/workbook.xml" + "worksheets/sheet1.xml" → "xl/worksheets/sheet1.xml"；
+    // 复用 OoxmlPackage.ResolveTarget 统一抵御 ../ 越狱、反斜杠与控制字符。
+    public static string JoinPath(string basePath, string target) {
+        return OoxmlPackage.ResolveTarget(basePath, target);
+    }
+
+    // 取目录段（含结尾斜杠；无目录给 ""）。
+    public static string DirName(string path) {
+        int slash = path.LastIndexOf("/");
+        if (slash < 0) { return ""; }
+        return path.Substring(0, slash + 1);
+    }
+
+    // 取文件名段。
+    public static string BaseName(string path) {
+        int slash = path.LastIndexOf("/");
+        return path.Substring(slash + 1);
+    }
+
+    // ---- sharedStrings ----
+
+    private void LoadSharedStrings(string path) {
+        XmlDocument doc = this.TryLoadXml(path, false);
+        if (doc == null) { return; }
+        XmlNode root = doc.RootElement();
+        if (root == null) { return; }
+        this.sharedStrings = new List<string>();
+        this.sharedRichRaw = new List<string>();
+        this.sharedRichRuns = new List<List<CellRichRun>>();
+        XlsxTheme th = this.styleReader != null ? this.styleReader.theme : null;
+        List<XmlNode> items = root.Elements("si");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            this.sharedStrings.Add(XlsxReader.RichText(items[i]));
+            this.sharedRichRaw.Add(XlsxReader.ExtractRichRaw(items[i]));
+            this.sharedRichRuns.Add(XlsxReader.ExtractRichRuns(items[i], th, this.warnings));
+        }
+    }
+
+    // 解析 <si>/<is> 下的 <r><rPr>...</rPr><t>...</t></r> 为结构化 CellRichRun 列表。
+    private static List<CellRichRun> ExtractRichRuns(XmlNode container, XlsxTheme theme, List<string> warnings) {
+        if (container == null || container.children == null) { return null; }
+        List<CellRichRun> runs = null;
+        for (int i = 0; i < container.children.Count; i = i + 1) {
+            XmlNode ch = container.children[i];
+            if (ch.kind != 0 || XmlNode.LocalNameOf(ch.name) != "r") { continue; }
+            XmlNode tNode = ch.Element("t");
+            string txt = tNode != null ? tNode.InnerText() : "";
+            CellRichRun rr = new CellRichRun(txt);
+            XmlNode rPr = ch.Element("rPr");
+            if (rPr != null) {
+                XmlNode bEl = rPr.Element("b");
+                if (bEl != null && bEl.AttrOr("val", "1") != "0") { rr.bold = true; }
+                XmlNode iEl = rPr.Element("i");
+                if (iEl != null && iEl.AttrOr("val", "1") != "0") { rr.italic = true; }
+                XmlNode uEl = rPr.Element("u");
+                if (uEl != null && uEl.AttrOr("val", "single") != "none") { rr.underline = true; }
+                XmlNode sEl = rPr.Element("strike");
+                if (sEl != null && sEl.AttrOr("val", "1") != "0") { rr.strike = true; }
+                XmlNode szEl = rPr.Element("sz");
+                if (szEl != null) {
+                    double sz = 0.0;
+                    if (NumText.TryParse(szEl.AttrOr("val", ""), out sz) && sz > 0.0) { rr.fontSizePt = sz; }
+                }
+                XmlNode rfEl = rPr.Element("rFont");
+                if (rfEl != null) { rr.fontName = rfEl.AttrOr("val", ""); }
+                XmlNode colEl = rPr.Element("color");
+                if (colEl != null) {
+                    Argb c = XlsxStyles.ColorOf(colEl, warnings, theme);
+                    if (!c.IsNone()) { rr.colorArgb = c.value; }
+                }
+            }
+            if (runs == null) { runs = new List<CellRichRun>(); }
+            runs.Add(rr);
+        }
+        return runs;
+    }
+
+    // 若 <si>/<is> 含富文本 <r> run，序列化其原始子元素 XML（供写侧无损回写）；否则 ""。
+    private static string ExtractRichRaw(XmlNode container) {
+        if (container == null || container.children == null) { return ""; }
+        bool hasRun = false;
+        for (int i = 0; i < container.children.Count; i = i + 1) {
+            XmlNode ch = container.children[i];
+            if (ch.kind == 0 && XmlNode.LocalNameOf(ch.name) == "r") {
+                hasRun = true;
+                break;
+            }
+        }
+        if (!hasRun) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < container.children.Count; i = i + 1) {
+            XmlNode ch = container.children[i];
+            if (ch.kind == 1) { continue; }
+            XmlDocument.WriteNode(sb, ch, 0, false);
+        }
+        return sb.ToString();
+    }
+
+    // <si> 文本：单 <t> 或富文本多 <r><t> run 拼接；拼音 <rPh> 剔除（忽略命名空间前缀）。
+    public static string RichText(XmlNode si) {
+        StringBuilder sb = new StringBuilder();
+        List<XmlNode> children = si.ElementChildren();
+        for (int i = 0; i < children.Count; i = i + 1) {
+            XmlNode n = children[i];
+            string ln = XmlNode.LocalNameOf(n.name);
+            if (ln == "rPh") { continue; }           // 拼音注音不进文本
+            if (ln == "t") {
+                sb.Append(n.InnerText());
+            } else if (ln == "r") {
+                List<XmlNode> ts = n.Elements("t");
+                for (int k = 0; k < ts.Count; k = k + 1) {
+                    sb.Append(ts[k].InnerText());
+                }
+            }
+        }
+        if (sb.Length == 0) {
+            // 纯 <t> 直挂 si 下的形态也接住。
+            XmlNode direct = si.Element("t");
+            if (direct != null) { return direct.InnerText(); }
+        }
+        return sb.ToString();
+    }
+
+    // ---- worksheet ----
+
+    private void ParseWorksheet(XmlDocument doc, Sheet sheet, string partPath) {
+        XmlNode root = doc.RootElement();
+        if (root == null) { this.warnings.Add("worksheet: 无根元素"); return; }
+        // 共享公式的 si 索引按**工作表**作用域（ECMA-376 §18.3.1.40）——换表即换表。
+        this.sharedMasters = new Dictionary<int, XlsxSharedFormula>();
+        this.pendingSharedRows = null;
+        this.pendingSharedCols = null;
+        this.pendingSharedSis = null;
+        this.ParseSheetPr(root.Element("sheetPr"), sheet);
+        this.ParseSheetViews(root.Element("sheetViews"), sheet);
+        this.ParseFormatPr(root.Element("sheetFormatPr"), sheet);
+        this.ParseCols(root.Element("cols"), sheet);
+        this.ParseSheetData(root.Element("sheetData"), sheet);
+        this.ParseSheetProtection(root.Element("sheetProtection"), sheet);
+        this.ParseAutoFilter(root.Element("autoFilter"), sheet);
+        this.ParseMerges(root.Element("mergeCells"), sheet);
+        this.ParseConditionalFormatting(root, sheet);
+        this.ParseDataValidations(root.Element("dataValidations"), sheet);
+        this.ParseSheetHyperlinks(root.Element("hyperlinks"), sheet, partPath);
+        this.ParsePrintOptions(root.Element("printOptions"), sheet);
+        this.ParsePageMargins(root.Element("pageMargins"), sheet);
+        this.ParsePageSetup(root.Element("pageSetup"), sheet);
+        this.ParseSheetDrawingCharts(root.Element("drawing"), sheet, partPath);
+        this.ParseSheetComments(sheet, partPath);
+        this.ParseSparklines(root.Element("extLst"), sheet);
+    }
+
+    private void ParseSheetPr(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        XmlNode ps = el.Element("pageSetUpPr");
+        if (ps != null && XlsxStyles.FlagOf(ps, "fitToPage")) {
+            if (sheet.fitToWidth <= 0) { sheet.fitToWidth = 1; }
+        }
+        XmlNode tc = el.Element("tabColor");
+        if (tc == null) { return; }
+        XlsxTheme th = this.styleReader != null ? this.styleReader.theme : null;
+        Argb col = XlsxStyles.ColorOf(tc, this.warnings, th);
+        if (!col.IsNone()) { sheet.tabColorArgb = col.value; }
+    }
+
+    private void ParsePageMargins(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        double v = 0.0;
+        if (NumText.TryParse(el.AttrOr("left", ""), out v) && v >= 0.0) { sheet.marginLeftIn = v; }
+        if (NumText.TryParse(el.AttrOr("right", ""), out v) && v >= 0.0) { sheet.marginRightIn = v; }
+        if (NumText.TryParse(el.AttrOr("top", ""), out v) && v >= 0.0) { sheet.marginTopIn = v; }
+        if (NumText.TryParse(el.AttrOr("bottom", ""), out v) && v >= 0.0) { sheet.marginBottomIn = v; }
+    }
+
+    private void ParsePageSetup(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        string ori = el.AttrOr("orientation", "").ToLower();
+        if (ori == "portrait") { sheet.pageOrientation = 1; }
+        else if (ori == "landscape") { sheet.pageOrientation = 2; }
+        int ps = 0;
+        if (NumText.TryParseInt(el.AttrOr("paperSize", ""), out ps) && ps > 0) {
+            sheet.pagePaperSize = ps;
+        }
+        int fw = 0;
+        if (NumText.TryParseInt(el.AttrOr("fitToWidth", ""), out fw) && fw >= 0) {
+            sheet.fitToWidth = fw;
+        }
+        int fh = 0;
+        if (NumText.TryParseInt(el.AttrOr("fitToHeight", ""), out fh) && fh >= 0) {
+            sheet.fitToHeight = fh;
+        }
+    }
+
+    private void ParsePrintOptions(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        sheet.printGridlines = XlsxStyles.FlagOf(el, "gridLines");
+    }
+
+    private void ParseSheetProtection(XmlNode el, Sheet sheet) {
+        if (el == null || sheet == null) { return; }
+        SheetProtection p = new SheetProtection();
+        p.enabled = XlsxStyles.FlagOf(el, "sheet");
+        p.passwordHash = el.AttrOr("password", "");
+        // ECMA-376 §18.3.1.85：selectLockedCells/selectUnlockedCells 缺省为 "0"(允许)，"1" 表示禁止！
+        p.selectLockedCells = !XlsxStyles.FlagOf(el, "selectLockedCells");
+        p.selectUnlockedCells = !XlsxStyles.FlagOf(el, "selectUnlockedCells");
+        // 其余项缺省为 "1"(禁止)，"0" 表示允许！
+        string fc = el.AttrOr("formatCells", "1").ToLower();
+        p.formatCells = (fc == "0" || fc == "false");
+        string fcol = el.AttrOr("formatColumns", "1").ToLower();
+        p.formatColumns = (fcol == "0" || fcol == "false");
+        string fr = el.AttrOr("formatRows", "1").ToLower();
+        p.formatRows = (fr == "0" || fr == "false");
+        string ic = el.AttrOr("insertColumns", "1").ToLower();
+        p.insertColumns = (ic == "0" || ic == "false");
+        string ir = el.AttrOr("insertRows", "1").ToLower();
+        p.insertRows = (ir == "0" || ir == "false");
+        string dc = el.AttrOr("deleteColumns", "1").ToLower();
+        p.deleteColumns = (dc == "0" || dc == "false");
+        string dr = el.AttrOr("deleteRows", "1").ToLower();
+        p.deleteRows = (dr == "0" || dr == "false");
+        string st = el.AttrOr("sort", "1").ToLower();
+        p.sort = (st == "0" || st == "false");
+        string af = el.AttrOr("autoFilter", "1").ToLower();
+        p.autoFilter = (af == "0" || af == "false");
+        sheet.protection = p;
+    }
+
+    private void ParseSparklines(XmlNode extLst, Sheet sheet) {
+        if (extLst == null || sheet == null || extLst.children == null) { return; }
+        XlsxTheme th = this.styleReader != null ? this.styleReader.theme : null;
+        for (int ei = 0; ei < extLst.children.Count; ei = ei + 1) {
+            XmlNode ext = extLst.children[ei];
+            if (ext.kind != 0 || XmlNode.LocalNameOf(ext.name) != "ext") { continue; }
+            XmlNode groups = XlsxReader.FindChildLocal(ext, "sparklineGroups");
+            if (groups == null || groups.children == null) { continue; }
+            for (int gi = 0; gi < groups.children.Count; gi = gi + 1) {
+                XmlNode gn = groups.children[gi];
+                if (gn.kind != 0 || XmlNode.LocalNameOf(gn.name) != "sparklineGroup") { continue; }
+                SparklineGroup g = new SparklineGroup();
+                string tp = gn.AttrOr("type", "line").ToLower();
+                if (tp == "column") { g.kind = SparklineKind.Column; }
+                else if (tp == "stacked") { g.kind = SparklineKind.WinLoss; }
+                else { g.kind = SparklineKind.Line; }
+                if (XlsxStyles.FlagOf(gn, "markers")) { g.showMarkers = true; }
+                if (XlsxStyles.FlagOf(gn, "high")) { g.showHigh = true; }
+                if (XlsxStyles.FlagOf(gn, "low")) { g.showLow = true; }
+                if (XlsxStyles.FlagOf(gn, "negative")) { g.showNegative = true; }
+                if (XlsxStyles.FlagOf(gn, "displayXAxis")) { g.showAxis = true; }
+                double lw = 0.0;
+                if (NumText.TryParse(gn.AttrOr("lineWeight", ""), out lw) && lw > 0.0) { g.lineWeight = lw; }
+                XmlNode cs = XlsxReader.FindChildLocal(gn, "colorSeries");
+                if (cs != null) {
+                    Argb c0 = XlsxStyles.ColorOf(cs, this.warnings, th);
+                    if (!c0.IsNone()) { g.seriesColor = c0.value; }
+                }
+                XmlNode cn = XlsxReader.FindChildLocal(gn, "colorNegative");
+                if (cn != null) {
+                    Argb c1 = XlsxStyles.ColorOf(cn, this.warnings, th);
+                    if (!c1.IsNone()) { g.negativeColor = c1.value; }
+                }
+                XmlNode ch = XlsxReader.FindChildLocal(gn, "colorHigh");
+                if (ch != null) {
+                    Argb c2 = XlsxStyles.ColorOf(ch, this.warnings, th);
+                    if (!c2.IsNone()) { g.highColor = c2.value; }
+                }
+                XmlNode cl = XlsxReader.FindChildLocal(gn, "colorLow");
+                if (cl != null) {
+                    Argb c3 = XlsxStyles.ColorOf(cl, this.warnings, th);
+                    if (!c3.IsNone()) { g.lowColor = c3.value; }
+                }
+                XmlNode spList = XlsxReader.FindChildLocal(gn, "sparklines");
+                if (spList != null && spList.children != null) {
+                    for (int si = 0; si < spList.children.Count; si = si + 1) {
+                        XmlNode sn = spList.children[si];
+                        if (sn.kind != 0 || XmlNode.LocalNameOf(sn.name) != "sparkline") { continue; }
+                        XmlNode fNode = XlsxReader.FindChildLocal(sn, "f");
+                        XmlNode sqNode = XlsxReader.FindChildLocal(sn, "sqref");
+                        if (fNode == null || sqNode == null) { continue; }
+                        string fTxt = fNode.InnerText().Trim();
+                        string sqTxt = sqNode.InnerText().Trim();
+                        int sr = 0; int sc = 0;
+                        if (!A1.TryParseCell(sqTxt.Replace("$", ""), out sr, out sc)) { continue; }
+                        string refSheet = "";
+                        string refBody = fTxt;
+                        int bang = fTxt.LastIndexOf("!");
+                        if (bang >= 0) {
+                            refSheet = fTxt.Substring(0, bang).Trim();
+                            if (refSheet.Length >= 2 && refSheet[0] == 39 && refSheet[refSheet.Length - 1] == 39) {
+                                refSheet = refSheet.Substring(1, refSheet.Length - 2).Replace("''", "'");
+                            }
+                            refBody = fTxt.Substring(bang + 1).Trim();
+                        }
+                        RangeRef dr = XlsxReader.ParseRange(refBody.Replace("$", ""));
+                        if (dr.minRow > dr.maxRow || dr.minCol > dr.maxCol) { continue; }
+                        SparklineItem item = new SparklineItem(dr, sr, sc);
+                        if (refSheet != "" && refSheet != sheet.name) {
+                            this.pendingSparkItems.Add(item);
+                            this.pendingSparkSheets.Add(refSheet);
+                        }
+                        g.items.Add(item);
+                    }
+                }
+                if (g.items.Count > 0) {
+                    sheet.sparklines.Add(g);
+                }
+            }
+        }
+    }
+
+    private void ParseAutoFilter(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        string refAttr = el.AttrOr("ref", "");
+        if (refAttr.Length == 0) { return; }
+        RangeRef r = XlsxReader.ParseRange(refAttr);
+        if (r.minRow <= r.maxRow && r.minCol <= r.maxCol) {
+            sheet.hasAutoFilter = true;
+            sheet.autoFilterRange = r.Normalized();
+        }
+    }
+
+    private void ParseSheetViews(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        XmlNode view = el.Element("sheetView");
+        if (view == null) { return; }
+        string sg = view.AttrOr("showGridLines", "1").ToLower();
+        if (sg == "0" || sg == "false") { sheet.showGridlines = false; }
+        XmlNode pane = view.Element("pane");
+        if (pane == null) { return; }
+        string state = pane.AttrOr("state", "split");
+        if (state != "frozen" && state != "frozenSplit") { return; }
+        int v = 0;
+        if (NumText.TryParseInt(pane.AttrOr("ySplit", "0"), out v) && v > 0) {
+            sheet.freezeRows = v > Sheet.MaxRows ? Sheet.MaxRows : v;
+        }
+        if (NumText.TryParseInt(pane.AttrOr("xSplit", "0"), out v) && v > 0) {
+            sheet.freezeCols = v > Sheet.MaxCols ? Sheet.MaxCols : v;
+        }
+    }
+
+    private void ParseFormatPr(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        double w = 0.0;
+        string cw = el.AttrOr("defaultColWidth", "");
+        if (NumText.TryParse(cw, out w) && w > 0.0) { sheet.defaultColWidth = w; }
+        double h = 0.0;
+        string rh = el.AttrOr("defaultRowHeight", "");
+        if (NumText.TryParse(rh, out h) && h > 0.0) { sheet.defaultRowHeight = h; }
+    }
+
+    private void ParseCols(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        List<XmlNode> items = el.Elements("col");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            int min = 0;
+            int max = 0;
+            if (!NumText.TryParseInt(n.AttrOr("min", "0"), out min) || !NumText.TryParseInt(n.AttrOr("max", "0"), out max)) {
+                this.warnings.Add("cols: min/max 非法 '" + n.AttrOr("min", "?") + ".." + n.AttrOr("max", "?") + "'");
+                continue;
+            }
+            if (min < 1) { min = 1; }
+            if (max > Sheet.MaxCols) { max = Sheet.MaxCols; }
+            if (max < min) { continue; }
+            double width = 0.0;
+            bool hasWidth = NumText.TryParse(n.AttrOr("width", ""), out width);
+            bool custom = XlsxStyles.FlagOf(n, "customWidth");
+            bool hidden = XlsxStyles.FlagOf(n, "hidden");
+            bool bestFit = XlsxStyles.FlagOf(n, "bestFit");
+            int styleIdx = 0;
+            bool hasStyle = NumText.TryParseInt(n.AttrOr("style", ""), out styleIdx);
+            int span = max - min + 1;
+            // 全表默认宽段（如 <col min="1" max="16384" width="9"/>）直接沉淀为表默认列宽，
+            // 避免无意义展开 16,384 个 Column 对象引发内存与导出 XML 膨胀。
+            if (span >= 1024 && !hidden && !hasStyle) {
+                if (min == 1 && hasWidth && width > 0.0) { sheet.defaultColWidth = width; }
+                continue;
+            }
+            if (span > 2048) {
+                max = min + 2048 - 1;
+                this.warnings.Add("cols: 超大列段已截断至 2048 列");
+            }
+            int resolvedStyleId = hasStyle ? this.StyleIdOf(styleIdx) : 0;
+            for (int c = min - 1; c <= max - 1; c = c + 1) {
+                Column col = sheet.EnsureColumn(c);
+                if (hasWidth && custom) { col.width = width; col.customWidth = true; }
+                else if (hasWidth) { col.width = width; }   // 提示性宽度（不带 customWidth 标记）
+                if (hidden) { col.hidden = true; }
+                if (bestFit) { col.bestFit = true; }
+                if (resolvedStyleId != 0) { col.styleId = resolvedStyleId; }
+            }
+        }
+    }
+
+    // xf 下标 → Core 样式 id（经 Intern；0 保持 0；按 xfIndex 缓存避免逐格重复 Resolve + Intern）。
+    private int StyleIdOf(int xfIndex) {
+        if (this.styleReader == null) { return 0; }
+        int cachedId = 0;
+        if (this.xfStyleIdCache != null && this.xfStyleIdCache.TryGetValue(xfIndex, out cachedId)) {
+            return cachedId;
+        }
+        CellStyle s = this.styleReader.Resolve(xfIndex);
+        // Resolve 对越界给全默认——全默认 Intern 后仍是 0，稀疏缺省语义保住。
+        int sid = this.styleTableOf().Intern(s);
+        if (this.xfStyleIdCache != null) {
+            this.xfStyleIdCache[xfIndex] = sid;
+        }
+        return sid;
+    }
+
+    private StyleTable styleTableOf() {
+        // Workbook.styles 的访问经由 Load 局部 doc 传入会更直白，但 ParseCols/ParseSheetData
+        // 深层调用链拿不到 doc——样式表在 Load 期间通过字段暂存（加载期单线程，安全）。
+        return this.curStyles;
+    }
+
+    private StyleTable curStyles;
+    private Dictionary<int, int> xfStyleIdCache;
+    private List<long> pendingSpillKeys;
+    private List<RangeRef> pendingSpillRanges;
+
+    private void ParseSheetData(XmlNode el, Sheet sheet) {
+        if (el == null) { this.warnings.Add("worksheet: 缺少 <sheetData>"); return; }
+        this.pendingSpillKeys = new List<long>();
+        this.pendingSpillRanges = new List<RangeRef>();
+        List<XmlNode> rows = el.Elements("row");
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            XmlNode rowEl = rows[i];
+            int rowIdx = 0;
+            string rText = rowEl.AttrOr("r", "");
+            if (!NumText.TryParseInt(rText, out rowIdx) || rowIdx < 1) {
+                rowIdx = i + 1;   // 无 r 属性按出现顺序
+            } else if (rowIdx > Sheet.MaxRows) {
+                this.warnings.Add("row: 行号越界 " + rText);
+                continue;
+            }
+            int row = rowIdx - 1;
+            double ht = 0.0;
+            bool hasHt = NumText.TryParse(rowEl.AttrOr("ht", ""), out ht);
+            bool customHt = XlsxStyles.FlagOf(rowEl, "customHeight");
+            if (hasHt && customHt && ht > 0.0) { sheet.SetRowHeightCore(row, ht); }
+            if (XlsxStyles.FlagOf(rowEl, "hidden")) { sheet.EnsureRow(row).hidden = true; }
+            int rowStyleIdx = 0;
+            if (NumText.TryParseInt(rowEl.AttrOr("s", ""), out rowStyleIdx) && XlsxStyles.FlagOf(rowEl, "customFormat")) {
+                int rowStyleId = this.StyleIdOf(rowStyleIdx);
+                if (rowStyleId != 0) { sheet.EnsureRow(row).styleId = rowStyleId; }
+            }
+            // 行内单元格。
+            List<XmlNode> cells = rowEl.Elements("c");
+            int runCol = 0;   // 缺 r 属性时的顺序游标
+            for (int k = 0; k < cells.Count; k = k + 1) {
+                XmlNode cellEl = cells[k];
+                string refText = cellEl.AttrOr("r", "");
+                int col = 0 - 1;
+                if (refText.Length > 0) {
+                    int r2 = 0;
+                    int c2 = 0;
+                    if (A1.TryParseCell(refText, out r2, out c2)) { col = c2; }
+                }
+                if (col < 0) { col = runCol; }
+                runCol = col + 1;
+                if (col >= Sheet.MaxCols) {
+                    this.warnings.Add("cell: 列号越界 " + refText);
+                    continue;
+                }
+                this.ParseCell(cellEl, sheet, row, col);
+            }
+        }
+        if (this.pendingSharedSis != null) {
+            for (int pi = 0; pi < this.pendingSharedSis.Count; pi = pi + 1) {
+                int psi = this.pendingSharedSis[pi];
+                int pr = this.pendingSharedRows[pi];
+                int pc = this.pendingSharedCols[pi];
+                XlsxSharedFormula master = null;
+                if (!this.sharedMasters.TryGetValue(psi, out master) || master == null) {
+                    this.warnings.Add("cell: 共享公式从属格 si=" + psi.ToString() + " 未见主格，公式留空");
+                    continue;
+                }
+                string shifted = FormulaShift.Shift(master.formula, master.row, master.col,
+                    pr - master.row, pc - master.col);
+                if (shifted == null || shifted.Length == 0) {
+                    this.warnings.Add("cell: 共享公式从属格 si=" + psi.ToString() + " 平移失败，公式留空");
+                    continue;
+                }
+                if (shifted[0] == 61) { shifted = shifted.Substring(1); }
+                sheet.SetFormulaCore(pr, pc, shifted);
+            }
+            this.pendingSharedRows = null;
+            this.pendingSharedCols = null;
+            this.pendingSharedSis = null;
+        }
+        if (this.pendingSpillKeys != null) {
+            for (int si = 0; si < this.pendingSpillKeys.Count; si = si + 1) {
+                long sk = this.pendingSpillKeys[si];
+                sheet.SetSpill(Sheet.UnpackCellRow(sk), Sheet.UnpackCellCol(sk), this.pendingSpillRanges[si]);
+            }
+            this.pendingSpillKeys = null;
+            this.pendingSpillRanges = null;
+        }
+    }
+
+    private void ParseCell(XmlNode cellEl, Sheet sheet, int row, int col) {
+        // 样式。
+        int styleIdx = 0;
+        bool hasStyle = NumText.TryParseInt(cellEl.AttrOr("s", ""), out styleIdx);
+        if (hasStyle) {
+            int styleId = this.StyleIdOf(styleIdx);
+            if (styleId != 0) { sheet.SetCellStyleCore(row, col, styleId); }
+        }
+        // 公式文本（先于值：SetCellValue 对非 Blank 值不动公式，次序无歧义）。
+        XmlNode fEl = cellEl.Element("f");
+        if (fEl != null) {
+            string fText = fEl.InnerText();
+            string fType = fEl.AttrOr("t", "");
+            if (fType == "shared") {
+                this.ParseSharedFormula(fEl, fText, sheet, row, col);
+            } else if (fText.Length > 0) {
+                if (fText[0] == 61) { fText = fText.Substring(1); }   // '='
+                sheet.SetFormulaCore(row, col, fText);
+                if (fType == "array") {
+                    string aRef = fEl.AttrOr("ref", "");
+                    if (aRef.Length > 0) {
+                        RangeRef sr = XlsxReader.ParseRange(aRef).Normalized();
+                        long srArea = (sr.minRow <= sr.maxRow && sr.minCol <= sr.maxCol)
+                            ? ((long)(sr.maxRow - sr.minRow + 1) * (long)(sr.maxCol - sr.minCol + 1)) : 0L;
+                        if (sr.minRow == row && sr.minCol == col && srArea > 1L && srArea <= (long)Sheet.MaxSpillCells) {
+                            if (this.pendingSpillKeys != null) {
+                                this.pendingSpillKeys.Add(Sheet.PackCellKey(row, col));
+                                this.pendingSpillRanges.Add(sr);
+                            } else {
+                                sheet.SetSpill(row, col, sr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 值。
+        string t = cellEl.AttrOr("t", "n");
+        string vText = "";
+        XmlNode vEl = cellEl.Element("v");
+        if (vEl != null) { vText = vEl.InnerText(); }
+        CellValue value = null;
+        string richRaw = "";
+        string richPlain = "";
+        List<CellRichRun> richRuns = null;
+        if (t == "s") {
+            int idx = 0 - 1;
+            if (NumText.TryParseInt(vText, out idx) && this.sharedStrings != null && idx >= 0 && idx < this.sharedStrings.Count) {
+                string txt = this.sharedStrings[idx];
+                value = CellValue.Text(txt);
+                if (this.sharedRichRaw != null && idx < this.sharedRichRaw.Count && this.sharedRichRaw[idx].Length > 0) {
+                    richRaw = this.sharedRichRaw[idx];
+                    richPlain = txt;
+                }
+                if (this.sharedRichRuns != null && idx < this.sharedRichRuns.Count && this.sharedRichRuns[idx] != null) {
+                    richRuns = this.sharedRichRuns[idx];
+                }
+            } else {
+                this.warnings.Add("cell: sharedStrings 下标越界 '" + vText + "'");
+            }
+        } else if (t == "str") {
+            value = CellValue.Text(vText);
+        } else if (t == "inlineStr") {
+            XmlNode isEl = cellEl.Element("is");
+            if (isEl != null) {
+                string txt = XlsxReader.RichText(isEl);
+                value = CellValue.Text(txt);
+                string rr = XlsxReader.ExtractRichRaw(isEl);
+                if (rr.Length > 0) {
+                    richRaw = rr;
+                    richPlain = txt;
+                }
+                XlsxTheme th = this.styleReader != null ? this.styleReader.theme : null;
+                richRuns = XlsxReader.ExtractRichRuns(isEl, th, this.warnings);
+            }
+        } else if (t == "b") {
+            value = CellValue.Bool(vText == "1" || vText == "true");
+        } else if (t == "e") {
+            value = CellValue.Error(XlsxReader.ParseErrorText(vText), "");
+        } else if (t == "d") {
+            // OOXML ISO-8601 日期单元格（t="d"，如 2026-11-27 或 2026-11-27T12:30:00Z）→ Excel 序列号
+            double serial = 0.0;
+            if (XlsxReader.TryParseIsoDateSerial(vText, out serial)) {
+                value = CellValue.Number(serial);
+            } else if (vText.Length > 0) {
+                value = CellValue.Text(vText);
+                this.warnings.Add("cell: ISO 日期解析失败 '" + vText + "'");
+            }
+        } else {
+            // "n" 或缺省：数字（空 v → 留空，样式/公式仍保留）。
+            double n = 0.0;
+            if (vText.Length > 0 && NumText.TryParse(vText, out n)) {
+                value = CellValue.Number(n);
+            } else if (vText.Length > 0) {
+                this.warnings.Add("cell: 数字文本非法 '" + vText + "'");
+            }
+        }
+        if (value != null) {
+            if (sheet.IsSpillChild(row, col)) {
+                sheet.SetSpillChildValue(row, col, value);
+            } else {
+                sheet.SetCellValue(row, col, value);
+            }
+            if (richRaw.Length > 0) {
+                long rk = ((long)row << 20) | (long)col;
+                sheet.richTextRaw[rk] = richRaw;
+                sheet.richTextPlain[rk] = richPlain;
+            }
+            if (richRuns != null && richRuns.Count > 0) {
+                long rk2 = Sheet.RichKey(row, col);
+                sheet.richTextRuns[rk2] = richRuns;
+            }
+        }
+    }
+
+    // 共享公式（<f t="shared" si="n">）：主格带公式文本与 ref 范围，从属格只有
+    // si。读侧按 si 表把主格公式按位移平移给从属格（Excel 语义）——平移用
+    // FormulaShift（词法跨距重写，保留 $ 绝对标志）。
+    private void ParseSharedFormula(XmlNode fEl, string fText, Sheet sheet, int row, int col) {
+        int si = 0 - 1;
+        string siText = fEl.AttrOr("si", "");
+        if (siText.Length > 0) { NumText.TryParseInt(siText, out si); }
+        if (fText.Length > 0) {
+            // 主格：登记（si → 锚点 + 公式），公式本身入模。
+            string formula = fText;
+            if (formula[0] == 61) { formula = formula.Substring(1); }   // '='
+            if (si >= 0 && !this.sharedMasters.ContainsKey(si)) {
+                this.sharedMasters.Add(si, new XlsxSharedFormula(row, col, formula));
+            }
+            sheet.SetFormulaCore(row, col, formula);
+            return;
+        }
+        // 从属格：按主格位移平移。
+        if (si < 0) {
+            this.warnings.Add("cell: 共享公式从属格缺 si，无法翻译偏移");
+            return;
+        }
+        XlsxSharedFormula master = null;
+        if (!this.sharedMasters.TryGetValue(si, out master)) {
+            if (this.pendingSharedSis == null) {
+                this.pendingSharedRows = new List<int>();
+                this.pendingSharedCols = new List<int>();
+                this.pendingSharedSis = new List<int>();
+            }
+            this.pendingSharedRows.Add(row);
+            this.pendingSharedCols.Add(col);
+            this.pendingSharedSis.Add(si);
+            return;
+        }
+        string shifted = FormulaShift.Shift(master.formula, master.row, master.col,
+            row - master.row, col - master.col);
+        if (shifted == null || shifted.Length == 0) {
+            this.warnings.Add("cell: 共享公式从属格 si=" + si.ToString() + " 平移失败，公式留空");
+            return;
+        }
+        if (shifted[0] == 61) { shifted = shifted.Substring(1); }
+        sheet.SetFormulaCore(row, col, shifted);
+    }
+
+    // 解析 OOXML t="d" ISO-8601 日期/日期时间为 Excel 1900 日期序列号。
+    private static bool TryParseIsoDateSerial(string s, out double serial) {
+        serial = 0.0;
+        if (s == null || s.Length < 10) { return false; }
+        if (s[4] != 45 || s[7] != 45) { return false; }
+        int y = 0;
+        int m = 0;
+        int d = 0;
+        if (!NumText.TryParseInt(s.Substring(0, 4), out y) ||
+            !NumText.TryParseInt(s.Substring(5, 2), out m) ||
+            !NumText.TryParseInt(s.Substring(8, 2), out d)) {
+            return false;
+        }
+        if (y < 1900 || m < 1 || m > 12 || d < 1 || d > 31) { return false; }
+        // Howard Hinnant civil-from-days 算法：将公历 (y,m,d) 转为 1970-01-01 起的绝对天数，再换算 Excel 序列号（1970-01-01 = 25569）。
+        long yy = (long)(m <= 2 ? (y - 1) : y);
+        long era = yy >= 0 ? (yy / 400) : ((yy - 399) / 400);
+        long yoe = yy - era * 400;
+        long mm = (long)(m > 2 ? (m - 3) : (m + 9));
+        long doy = (153 * mm + 2) / 5 + (long)d - 1;
+        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        long daysSince1970 = era * 146097 + doe - 719468;
+        long excelDays = daysSince1970 + 25569;
+        if (excelDays <= 60) { excelDays = excelDays - 1; } // 1900-02-29 兼容偏移（1900-02-28 应落 59）
+        double frac = 0.0;
+        if (s.Length >= 19 && (s[10] == 84 || s[10] == 32) && s[13] == 58 && s[16] == 58) {
+            int hh = 0;
+            int mi = 0;
+            int ss = 0;
+            if (NumText.TryParseInt(s.Substring(11, 2), out hh) &&
+                NumText.TryParseInt(s.Substring(14, 2), out mi) &&
+                NumText.TryParseInt(s.Substring(17, 2), out ss)) {
+                frac = ((double)(hh * 3600 + mi * 60 + ss)) / 86400.0;
+            }
+        }
+        serial = (double)excelDays + frac;
+        return true;
+    }
+
+    private void ParseMerges(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        List<XmlNode> items = el.Elements("mergeCell");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            string refText = items[i].AttrOr("ref", "");
+            RangeRef range = XlsxReader.ParseRange(refText);
+            if (range.minRow > range.maxRow) {
+                this.warnings.Add("merge: ref 非法 '" + refText + "'");
+                continue;
+            }
+            if (!sheet.AddMerge(range)) {
+                this.warnings.Add("merge: '" + refText + "' 非法或与现有合并重叠，已跳过");
+            }
+        }
+    }
+
+    // "A1:B2" → RangeRef；单格 "A1" 也收。非法给 min>max 形状。
+    public static RangeRef ParseRange(string text) {
+        int colon = text.IndexOf(":");
+        if (colon < 0) {
+            int row = 0 - 1;
+            int col = 0 - 1;
+            if (A1.TryParseCell(text, out row, out col)) { return RangeRef.Cell(row, col); }
+            return new RangeRef(0, 0, 0 - 1, 0 - 1);
+        }
+        int r0 = 0 - 1;
+        int c0 = 0 - 1;
+        int r1 = 0 - 1;
+        int c1 = 0 - 1;
+        bool a = A1.TryParseCell(text.Substring(0, colon), out r0, out c0);
+        bool b = A1.TryParseCell(text.Substring(colon + 1), out r1, out c1);
+        if (a && b) { return RangeRef.Rect(r0, c0, r1, c1); }
+        return new RangeRef(0, 0, 0 - 1, 0 - 1);
+    }
+
+    // 错误串 → CellError（CellErrorText.Display 的逆向映射；未知给 Calc，不静默）。
+    public static CellError ParseErrorText(string s) {
+        if (s == "#NULL!") { return CellError.Null; }
+        if (s == "#DIV/0!") { return CellError.Div0; }
+        if (s == "#VALUE!") { return CellError.Value; }
+        if (s == "#REF!") { return CellError.Ref; }
+        if (s == "#NAME?") { return CellError.Name; }
+        if (s == "#NUM!") { return CellError.Num; }
+        if (s == "#N/A") { return CellError.NA; }
+        if (s == "#SPILL!") { return CellError.Spill; }
+        if (s == "#CALC!") { return CellError.Calc; }
+        if (s == "#GETTING_DATA") { return CellError.GettingData; }
+        return CellError.Calc;
+    }
+
+    // ---- 条件格式 / 数据验证 / 图表解析（Wave 3）----
+
+    private static bool ParseSqref(string sqref, out RangeRef first, List<RangeRef> extras) {
+        first = RangeRef.Cell(0, 0);
+        if (sqref == null || sqref.Length == 0) { return false; }
+        List<string> parts = sqref.Trim().Split(" ");
+        bool any = false;
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string p = parts[i].Trim();
+            if (p.Length == 0) { continue; }
+            RangeRef r = XlsxReader.ParseRange(p);
+            if (r.minRow > r.maxRow) { continue; }
+            if (!any) { first = r; any = true; }
+            else if (extras != null) { extras.Add(r); }
+        }
+        return any;
+    }
+
+    private static int ParseCondOp(string opText) {
+        if (opText == "lessThan") { return CondOp.LessThan; }
+        if (opText == "equal") { return CondOp.Equal; }
+        if (opText == "between") { return CondOp.Between; }
+        if (opText == "greaterThanOrEqual") { return CondOp.GreaterOrEqual; }
+        if (opText == "lessThanOrEqual") { return CondOp.LessOrEqual; }
+        if (opText == "notEqual") { return CondOp.NotEqual; }
+        return CondOp.GreaterThan;
+    }
+
+    private void ParseConditionalFormatting(XmlNode root, Sheet sheet) {
+        List<XmlNode> cfs = root.Elements("conditionalFormatting");
+        for (int i = 0; i < cfs.Count; i = i + 1) {
+            XmlNode cf = cfs[i];
+            RangeRef first;
+            List<RangeRef> extras = new List<RangeRef>();
+            if (!XlsxReader.ParseSqref(cf.AttrOr("sqref", ""), out first, extras)) { continue; }
+            List<XmlNode> rules = cf.Elements("cfRule");
+            for (int k = 0; k < rules.Count; k = k + 1) {
+                XmlNode rn = rules[k];
+                string rtype = rn.AttrOr("type", "");
+                CondFormatRule rule = new CondFormatRule();
+                rule.range = first;
+                List<RangeRef> ruleExtras = new List<RangeRef>();
+                for (int ej = 0; ej < extras.Count; ej = ej + 1) {
+                    ruleExtras.Add(extras[ej]);
+                }
+                rule.extraRanges = ruleExtras;
+                int prio = 1;
+                if (NumText.TryParseInt(rn.AttrOr("priority", "1"), out prio)) { rule.priority = prio; }
+                int dxfId = 0 - 1;
+                if (NumText.TryParseInt(rn.AttrOr("dxfId", "-1"), out dxfId) && dxfId >= 0 && this.styleReader != null) {
+                    if (dxfId < this.styleReader.dxfFillArgbs.Count && this.styleReader.dxfFillArgbs[dxfId] != 0) {
+                        rule.fillArgb = this.styleReader.dxfFillArgbs[dxfId];
+                    }
+                    if (dxfId < this.styleReader.dxfFontArgbs.Count && this.styleReader.dxfFontArgbs[dxfId] != 0) {
+                        rule.fontArgb = this.styleReader.dxfFontArgbs[dxfId];
+                    }
+                }
+                if (rtype == "cellIs") {
+                    rule.kind = CondRuleKind.CellIs;
+                    rule.op = XlsxReader.ParseCondOp(rn.AttrOr("operator", "greaterThan"));
+                    List<XmlNode> forms = rn.Elements("formula");
+                    if (forms.Count >= 1) { rule.val1 = forms[0].InnerText(); }
+                    if (forms.Count >= 2) { rule.val2 = forms[1].InnerText(); }
+                    sheet.condFormats.Add(rule);
+                } else if (rtype == "containsText") {
+                    rule.kind = CondRuleKind.TextContains;
+                    rule.val1 = rn.AttrOr("text", "");
+                    sheet.condFormats.Add(rule);
+                } else if (rtype == "dataBar") {
+                    rule.kind = CondRuleKind.DataBar;
+                    XmlNode db = rn.Element("dataBar");
+                    if (db != null) {
+                        XlsxTheme th = this.styleReader != null ? this.styleReader.theme : null;
+                        Argb dc = XlsxStyles.ColorOf(db.Element("color"), this.warnings, th);
+                        rule.fillArgb = dc.IsNone() ? 0xFF638EC6 : dc.value;
+                    } else {
+                        rule.fillArgb = 0xFF638EC6;
+                    }
+                    sheet.condFormats.Add(rule);
+                } else if (rtype == "colorScale") {
+                    rule.kind = CondRuleKind.ColorScale;
+                    XmlNode cs = rn.Element("colorScale");
+                    if (cs != null) {
+                        List<XmlNode> cols = cs.Elements("color");
+                        XlsxTheme th = this.styleReader != null ? this.styleReader.theme : null;
+                        if (cols.Count >= 1) {
+                            Argb c0 = XlsxStyles.ColorOf(cols[0], this.warnings, th);
+                            if (!c0.IsNone()) { rule.minArgb = c0.value; }
+                        }
+                        if (cols.Count >= 3) {
+                            Argb cm = XlsxStyles.ColorOf(cols[1], this.warnings, th);
+                            if (!cm.IsNone()) {
+                                rule.hasMidColor = true;
+                                rule.midArgb = cm.value;
+                            }
+                        }
+                        if (cols.Count >= 2) {
+                            Argb c1 = XlsxStyles.ColorOf(cols[cols.Count - 1], this.warnings, th);
+                            if (!c1.IsNone()) { rule.maxArgb = c1.value; }
+                        }
+                    }
+                    sheet.condFormats.Add(rule);
+                } else if (rtype == "expression") {
+                    rule.kind = CondRuleKind.Formula;
+                    List<XmlNode> forms = rn.Elements("formula");
+                    if (forms.Count >= 1) {
+                        rule.formulaExpr = forms[0].InnerText();
+                        rule.val1 = rule.formulaExpr;
+                    }
+                    sheet.condFormats.Add(rule);
+                } else if (rtype == "iconSet") {
+                    rule.kind = CondRuleKind.IconSet;
+                    XmlNode iset = rn.Element("iconSet");
+                    if (iset != null) {
+                        string st = iset.AttrOr("iconSet", "3TrafficLights1");
+                        if (st != "") { rule.iconSetStyle = st; }
+                    }
+                    sheet.condFormats.Add(rule);
+                } else if (rtype == "duplicateValues") {
+                    rule.kind = CondRuleKind.DuplicateValues;
+                    sheet.condFormats.Add(rule);
+                } else if (rtype == "uniqueValues") {
+                    rule.kind = CondRuleKind.UniqueValues;
+                    sheet.condFormats.Add(rule);
+                }
+            }
+        }
+    }
+
+    private void ParseDataValidations(XmlNode el, Sheet sheet) {
+        if (el == null) { return; }
+        List<XmlNode> dvs = el.Elements("dataValidation");
+        for (int i = 0; i < dvs.Count; i = i + 1) {
+            XmlNode dv = dvs[i];
+            RangeRef first;
+            List<RangeRef> extras = new List<RangeRef>();
+            if (!XlsxReader.ParseSqref(dv.AttrOr("sqref", ""), out first, extras)) { continue; }
+            DataValidationRule rule = new DataValidationRule();
+            rule.range = first;
+            rule.extraRanges = extras;
+            string t = dv.AttrOr("type", "list");
+            if (t == "list") { rule.kind = ValidationKind.List; }
+            else if (t == "whole") { rule.kind = ValidationKind.WholeNumber; }
+            else if (t == "decimal") { rule.kind = ValidationKind.Decimal; }
+            else if (t == "textLength") { rule.kind = ValidationKind.TextLength; }
+            else { continue; }
+            rule.op = XlsxReader.ParseCondOp(dv.AttrOr("operator", "between"));
+            rule.allowBlank = dv.AttrOr("allowBlank", "1") != "0";
+            // ECMA-376 §18.3.1.32: showDropDown="1" 表示隐藏下拉箭头，缺省或 "0" 显示。
+            rule.showDropDown = dv.AttrOr("showDropDown", "0") != "1";
+            rule.promptTitle = dv.AttrOr("promptTitle", "");
+            rule.prompt = dv.AttrOr("prompt", "");
+            rule.errorTitle = dv.AttrOr("errorTitle", "输入无效");
+            rule.errorMsg = dv.AttrOr("error", "输入值不符合该单元格的数据验证规则。");
+            XmlNode f1 = dv.Element("formula1");
+            if (f1 != null) { rule.formula1 = f1.InnerText(); }
+            XmlNode f2 = dv.Element("formula2");
+            if (f2 != null) { rule.formula2 = f2.InnerText(); }
+            sheet.validations.Add(rule);
+        }
+    }
+
+    private static XmlNode FindChildLocal(XmlNode parent, string localName) {
+        if (parent == null || parent.children == null) { return null; }
+        for (int i = 0; i < parent.children.Count; i = i + 1) {
+            XmlNode c = parent.children[i];
+            if (c.kind == 0 && XmlNode.LocalNameOf(c.name) == localName) { return c; }
+        }
+        return null;
+    }
+
+    private static XmlNode FindDescendantLocal(XmlNode root, string localName) {
+        if (root == null || root.children == null) { return null; }
+        for (int i = 0; i < root.children.Count; i = i + 1) {
+            XmlNode c = root.children[i];
+            if (c.kind != 0) { continue; }
+            if (XmlNode.LocalNameOf(c.name) == localName) { return c; }
+            XmlNode sub = XlsxReader.FindDescendantLocal(c, localName);
+            if (sub != null) { return sub; }
+        }
+        return null;
+    }
+
+    private void ParseSheetDrawingCharts(XmlNode drawingEl, Sheet sheet, string sheetPath) {
+        if (drawingEl == null || sheetPath == null || sheetPath.Length == 0) { return; }
+        string rid = drawingEl.AttrOr("r:id", "");
+        if (rid.Length == 0) { return; }
+        string sheetRelsPath = OoxmlPackage.RelsPathFor(sheetPath);
+        XmlDocument sheetRelsDoc = this.TryLoadXml(sheetRelsPath, false);
+        if (sheetRelsDoc == null) { return; }
+        Dictionary<string, XlsxRel> sRels = new Dictionary<string, XlsxRel>();
+        this.CollectRels(sheetRelsDoc, sRels);
+        XlsxRel dRel = this.GetRel(sRels, rid);
+        if (dRel == null) { return; }
+        string drawingPath = OoxmlPackage.ResolveTarget(sheetPath, dRel.target);
+        XmlDocument drawingDoc = this.TryLoadXml(drawingPath, false);
+        if (drawingDoc == null) { return; }
+        XmlNode dRoot = drawingDoc.RootElement();
+        if (dRoot == null || dRoot.children == null) { return; }
+
+        Dictionary<string, XlsxRel> dRels = new Dictionary<string, XlsxRel>();
+        XmlDocument dRelsDoc = this.TryLoadXml(OoxmlPackage.RelsPathFor(drawingPath), false);
+        if (dRelsDoc != null) { this.CollectRels(dRelsDoc, dRels); }
+
+        for (int i = 0; i < dRoot.children.Count; i = i + 1) {
+            XmlNode anc = dRoot.children[i];
+            if (anc.kind != 0) { continue; }
+            string ln = XmlNode.LocalNameOf(anc.name);
+            if (ln != "twoCellAnchor" && ln != "oneCellAnchor") { continue; }
+            XmlNode chartNode = XlsxReader.FindDescendantLocal(anc, "chart");
+            if (chartNode == null) {
+                XmlNode picNode = XlsxReader.FindDescendantLocal(anc, "pic");
+                if (picNode != null) {
+                    this.ParseDrawingPicture(anc, picNode, dRels, drawingPath, sheet);
+                }
+                continue;
+            }
+            string crid = chartNode.AttrOr("r:id", "");
+            if (crid.Length == 0) { continue; }
+            XlsxRel cRel = this.GetRel(dRels, crid);
+            if (cRel == null) { continue; }
+            string chartPath = OoxmlPackage.ResolveTarget(drawingPath, cRel.target);
+            XmlDocument chartDoc = this.TryLoadXml(chartPath, false);
+            if (chartDoc == null) { continue; }
+
+            SheetChart sc = new SheetChart();
+            XmlNode fromEl = XlsxReader.FindChildLocal(anc, "from");
+            if (fromEl != null) {
+                XmlNode colEl = XlsxReader.FindChildLocal(fromEl, "col");
+                XmlNode rowEl = XlsxReader.FindChildLocal(fromEl, "row");
+                int v = 0;
+                if (colEl != null && NumText.TryParseInt(colEl.InnerText(), out v) && v >= 0 && v < Sheet.MaxCols) { sc.anchorCol = v; }
+                if (rowEl != null && NumText.TryParseInt(rowEl.InnerText(), out v) && v >= 0 && v < Sheet.MaxRows) { sc.anchorRow = v; }
+                sc.xPx = (double)(sc.anchorCol * 72);
+                sc.yPx = (double)(sc.anchorRow * 22);
+            }
+            XmlNode toEl = XlsxReader.FindChildLocal(anc, "to");
+            if (toEl != null) {
+                XmlNode tCol = XlsxReader.FindChildLocal(toEl, "col");
+                XmlNode tRow = XlsxReader.FindChildLocal(toEl, "row");
+                int c2 = sc.anchorCol + 5;
+                int r2 = sc.anchorRow + 10;
+                int v = 0;
+                if (tCol != null && NumText.TryParseInt(tCol.InnerText(), out v) && v > sc.anchorCol && v <= Sheet.MaxCols) { c2 = v; }
+                if (tRow != null && NumText.TryParseInt(tRow.InnerText(), out v) && v > sc.anchorRow && v <= Sheet.MaxRows) { r2 = v; }
+                sc.wPx = (double)((c2 - sc.anchorCol) * 72);
+                sc.hPx = (double)((r2 - sc.anchorRow) * 22);
+                if (sc.wPx < 220.0) { sc.wPx = 220.0; }
+                if (sc.hPx < 160.0) { sc.hPx = 160.0; }
+                if (sc.wPx > 4096.0) { sc.wPx = 4096.0; }
+                if (sc.hPx > 4096.0) { sc.hPx = 4096.0; }
+            }
+            this.ParseChartXml(chartDoc, sc);
+            sheet.charts.Add(sc);
+        }
+    }
+
+    private static bool TryParseLong(string s, out long value) {
+        value = 0;
+        if (s == null) { return false; }
+        string t = s.Trim();
+        if (t.Length == 0) { return false; }
+        int i = 0;
+        bool neg = false;
+        if (t[0] == 45) { neg = true; i = 1; }
+        else if (t[0] == 43) { i = 1; }
+        if (i >= t.Length) { return false; }
+        long v = 0;
+        int digits = 0;
+        while (i < t.Length) {
+            int c = t[i];
+            if (c < 48 || c > 57) { return false; }
+            v = v * 10 + (long)(c - 48);
+            i = i + 1;
+            digits = digits + 1;
+            if (digits > 18) { return false; }
+        }
+        value = neg ? (0 - v) : v;
+        return true;
+    }
+
+    private void ParseDrawingPicture(XmlNode anc, XmlNode picNode,
+        Dictionary<string, XlsxRel> dRels, string drawingPath, Sheet sheet) {
+        SheetPicture pic = new SheetPicture();
+        pic.toCol = 0 - 1;
+        pic.toRow = 0 - 1;
+
+        XmlNode fromEl = XlsxReader.FindChildLocal(anc, "from");
+        if (fromEl != null) {
+            XmlNode colEl = XlsxReader.FindChildLocal(fromEl, "col");
+            XmlNode rowEl = XlsxReader.FindChildLocal(fromEl, "row");
+            XmlNode colOffEl = XlsxReader.FindChildLocal(fromEl, "colOff");
+            XmlNode rowOffEl = XlsxReader.FindChildLocal(fromEl, "rowOff");
+            int iv = 0;
+            long lv = 0;
+            if (colEl != null && NumText.TryParseInt(colEl.InnerText().Trim(), out iv) && iv >= 0 && iv < Sheet.MaxCols) { pic.anchorCol = iv; }
+            if (rowEl != null && NumText.TryParseInt(rowEl.InnerText().Trim(), out iv) && iv >= 0 && iv < Sheet.MaxRows) { pic.anchorRow = iv; }
+            if (colOffEl != null && XlsxReader.TryParseLong(colOffEl.InnerText(), out lv) && lv >= 0L) { pic.colOffEmu = lv; }
+            if (rowOffEl != null && XlsxReader.TryParseLong(rowOffEl.InnerText(), out lv) && lv >= 0L) { pic.rowOffEmu = lv; }
+        }
+
+        XmlNode toEl = XlsxReader.FindChildLocal(anc, "to");
+        if (toEl != null) {
+            XmlNode tCol = XlsxReader.FindChildLocal(toEl, "col");
+            XmlNode tRow = XlsxReader.FindChildLocal(toEl, "row");
+            XmlNode tColOff = XlsxReader.FindChildLocal(toEl, "colOff");
+            XmlNode tRowOff = XlsxReader.FindChildLocal(toEl, "rowOff");
+            int iv = 0;
+            long lv = 0;
+            if (tCol != null && NumText.TryParseInt(tCol.InnerText().Trim(), out iv) && iv >= 0 && iv <= Sheet.MaxCols) { pic.toCol = iv; }
+            if (tRow != null && NumText.TryParseInt(tRow.InnerText().Trim(), out iv) && iv >= 0 && iv <= Sheet.MaxRows) { pic.toRow = iv; }
+            if (tColOff != null && XlsxReader.TryParseLong(tColOff.InnerText(), out lv) && lv >= 0L) { pic.toColOffEmu = lv; }
+            if (tRowOff != null && XlsxReader.TryParseLong(tRowOff.InnerText(), out lv) && lv >= 0L) { pic.toRowOffEmu = lv; }
+        }
+
+        XmlNode extEl = XlsxReader.FindChildLocal(anc, "ext");
+        if (extEl == null) {
+            XmlNode spPr = XlsxReader.FindChildLocal(picNode, "spPr");
+            if (spPr != null) {
+                XmlNode xfrm = XlsxReader.FindChildLocal(spPr, "xfrm");
+                if (xfrm != null) { extEl = XlsxReader.FindChildLocal(xfrm, "ext"); }
+            }
+        }
+        if (extEl != null) {
+            long cx = 0;
+            long cy = 0;
+            if (XlsxReader.TryParseLong(extEl.AttrOr("cx", ""), out cx) && cx > 0) {
+                pic.wPx = (double)cx / 9525.0;
+            }
+            if (XlsxReader.TryParseLong(extEl.AttrOr("cy", ""), out cy) && cy > 0) {
+                pic.hPx = (double)cy / 9525.0;
+            }
+        }
+        if (pic.wPx <= 0.0 && pic.toCol > pic.anchorCol) {
+            pic.wPx = (double)((pic.toCol - pic.anchorCol) * 72);
+        }
+        if (pic.hPx <= 0.0 && pic.toRow > pic.anchorRow) {
+            pic.hPx = (double)((pic.toRow - pic.anchorRow) * 22);
+        }
+
+        XmlNode cNvPr = XlsxReader.FindDescendantLocal(picNode, "cNvPr");
+        if (cNvPr != null) {
+            pic.name = cNvPr.AttrOr("name", "");
+        }
+
+        XmlNode blip = XlsxReader.FindDescendantLocal(picNode, "blip");
+        if (blip != null) {
+            string prid = blip.AttrOr("r:embed", "");
+            if (prid.Length == 0) { prid = blip.AttrOr("r:link", ""); }
+            XlsxRel pRel = prid.Length > 0 ? this.GetRel(dRels, prid) : null;
+            if (pRel != null) {
+                string mediaPath = OoxmlPackage.ResolveTarget(drawingPath, pRel.target);
+                pic.imageExt = OoxmlPackage.ExtensionOf(mediaPath);
+                if (this.package != null && this.package.HasPart(mediaPath)) {
+                    byte[] rawPic = this.package.PartBytes(mediaPath);
+                    if (rawPic != null) {
+                        pic.data = rawPic;
+                    } else {
+                        this.warnings.Add("media: 图片解压失败或超出安全预算 " + mediaPath);
+                    }
+                }
+            }
+        }
+
+        sheet.pictures.Add(pic);
+    }
+
+    private void ParseChartXml(XmlDocument chartDoc, SheetChart sc) {
+        XmlNode root = chartDoc.RootElement();
+        if (root == null) { return; }
+        XmlNode chartEl = XlsxReader.FindDescendantLocal(root, "chart");
+        if (chartEl == null) { return; }
+        XmlNode titleEl = XlsxReader.FindChildLocal(chartEl, "title");
+        if (titleEl != null) {
+            XmlNode tEl = XlsxReader.FindDescendantLocal(titleEl, "t");
+            if (tEl != null && tEl.InnerText().Length > 0) { sc.title = tEl.InnerText(); }
+        }
+        XmlNode plot = XlsxReader.FindChildLocal(chartEl, "plotArea");
+        if (plot == null) { return; }
+        XmlNode barNode = XlsxReader.FindChildLocal(plot, "barChart");
+        XmlNode lineNode = XlsxReader.FindChildLocal(plot, "lineChart");
+        XmlNode pieNode = XlsxReader.FindChildLocal(plot, "pieChart");
+        XmlNode scatterNode = XlsxReader.FindChildLocal(plot, "scatterChart");
+        XmlNode areaNode = XlsxReader.FindChildLocal(plot, "areaChart");
+        XmlNode radarNode = XlsxReader.FindChildLocal(plot, "radarChart");
+
+        List<XmlNode> chartNodes = new List<XmlNode>();
+        if (barNode != null && lineNode != null) {
+            sc.chartKind = SheetChartKind.Combo;
+            chartNodes.Add(barNode);
+            chartNodes.Add(lineNode);
+        } else if (barNode != null) {
+            sc.chartKind = SheetChartKind.Bar;
+            chartNodes.Add(barNode);
+        } else if (lineNode != null) {
+            sc.chartKind = SheetChartKind.Line;
+            chartNodes.Add(lineNode);
+        } else if (pieNode != null) {
+            sc.chartKind = SheetChartKind.Pie;
+            chartNodes.Add(pieNode);
+        } else if (scatterNode != null) {
+            sc.chartKind = SheetChartKind.Scatter;
+            chartNodes.Add(scatterNode);
+        } else if (areaNode != null) {
+            sc.chartKind = SheetChartKind.Area;
+            chartNodes.Add(areaNode);
+        } else if (radarNode != null) {
+            sc.chartKind = SheetChartKind.Radar;
+            chartNodes.Add(radarNode);
+        }
+        if (chartNodes.Count == 0) { return; }
+
+        RangeRef catR = RangeRef.Cell(0, 0);
+        bool hasCat = false;
+        RangeRef valR = RangeRef.Cell(0, 0);
+        bool hasVal = false;
+        int serOrdinal = 0;
+        for (int ci = 0; ci < chartNodes.Count; ci = ci + 1) {
+            XmlNode cn = chartNodes[ci];
+            if (cn == null || cn.children == null) { continue; }
+            for (int k = 0; k < cn.children.Count; k = k + 1) {
+                XmlNode ser = cn.children[k];
+                if (ser.LocalName() != "ser") { continue; }
+                if (XlsxReader.FindChildLocal(ser, "trendline") != null) {
+                    sc.showTrendline = true;
+                    sc.trendlineSeries = serOrdinal;
+                }
+                serOrdinal = serOrdinal + 1;
+                XmlNode cat = XlsxReader.FindChildLocal(ser, "cat");
+                if (cat == null) { cat = XlsxReader.FindChildLocal(ser, "xVal"); }
+                if (cat != null && !hasCat) {
+                    XmlNode fCat = XlsxReader.FindDescendantLocal(cat, "f");
+                    if (fCat != null && XlsxReader.TryParseChartRef(fCat.InnerText(), out catR)) {
+                        hasCat = true;
+                    }
+                }
+                XmlNode val = XlsxReader.FindChildLocal(ser, "val");
+                if (val == null) { val = XlsxReader.FindChildLocal(ser, "yVal"); }
+                if (val != null) {
+                    XmlNode fVal = XlsxReader.FindDescendantLocal(val, "f");
+                    RangeRef oneVal = RangeRef.Cell(0, 0);
+                    if (fVal != null && XlsxReader.TryParseChartRef(fVal.InnerText(), out oneVal)) {
+                        if (!hasVal) {
+                            valR = oneVal;
+                            hasVal = true;
+                        } else {
+                            int vr0 = valR.minRow < oneVal.minRow ? valR.minRow : oneVal.minRow;
+                            int vc0 = valR.minCol < oneVal.minCol ? valR.minCol : oneVal.minCol;
+                            int vr1 = valR.maxRow > oneVal.maxRow ? valR.maxRow : oneVal.maxRow;
+                            int vc1 = valR.maxCol > oneVal.maxCol ? valR.maxCol : oneVal.maxCol;
+                            valR = RangeRef.Rect(vr0, vc0, vr1, vc1);
+                        }
+                    }
+                }
+            }
+        }
+        if (hasCat && hasVal) {
+            int r0 = catR.minRow < valR.minRow ? catR.minRow : valR.minRow;
+            int c0 = catR.minCol < valR.minCol ? catR.minCol : valR.minCol;
+            int r1 = catR.maxRow > valR.maxRow ? catR.maxRow : valR.maxRow;
+            int c1 = catR.maxCol > valR.maxCol ? catR.maxCol : valR.maxCol;
+            // 若第 r0-1 行为系列标题且仅差一行，一并包含以便图表显示图例。
+            if (r0 > 0) { r0 = r0 - 1; }
+            sc.dataRange = RangeRef.Rect(r0, c0, r1, c1);
+        } else if (hasVal) {
+            sc.dataRange = valR;
+        }
+        // 检测右侧次坐标轴（<c:valAx><c:axPos val="r"/>）。
+        if (plot.children != null) {
+            for (int ai = 0; ai < plot.children.Count; ai = ai + 1) {
+                XmlNode ax = plot.children[ai];
+                if (ax.LocalName() == "valAx") {
+                    XmlNode posEl = XlsxReader.FindChildLocal(ax, "axPos");
+                    if (posEl != null && posEl.AttrOr("val", "") == "r") {
+                        sc.secondaryAxis = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool TryParseChartRef(string fText, out RangeRef rr) {
+        rr = RangeRef.Cell(0, 0);
+        if (fText == null || fText.Length == 0) { return false; }
+        string s = fText.Trim();
+        int bang = s.LastIndexOf("!");
+        if (bang >= 0) { s = s.Substring(bang + 1); }
+        s = s.Replace("$", "");
+        RangeRef parsed = XlsxReader.ParseRange(s);
+        if (parsed.minRow <= parsed.maxRow) {
+            rr = parsed;
+            return true;
+        }
+        return false;
+    }
+
+    private void ParseSheetComments(Sheet sheet, string sheetPath) {
+        if (sheet == null || sheetPath == null || sheetPath.Length == 0) { return; }
+        string sheetRelsPath = OoxmlPackage.RelsPathFor(sheetPath);
+        XmlDocument sheetRelsDoc = this.TryLoadXml(sheetRelsPath, false);
+        if (sheetRelsDoc == null) { return; }
+        Dictionary<string, XlsxRel> sRels = new Dictionary<string, XlsxRel>();
+        this.CollectRels(sheetRelsDoc, sRels);
+        XlsxRel cRel = this.FindRelByType(sRels, "comments");
+        if (cRel == null) { return; }
+        string commentPath = OoxmlPackage.ResolveTarget(sheetPath, cRel.target);
+        XmlDocument cDoc = this.TryLoadXml(commentPath, false);
+        if (cDoc == null) { return; }
+        XmlNode root = cDoc.RootElement();
+        if (root == null) { return; }
+
+        List<string> authors = new List<string>();
+        XmlNode authorsEl = XlsxReader.FindChildLocal(root, "authors");
+        if (authorsEl != null && authorsEl.children != null) {
+            for (int i = 0; i < authorsEl.children.Count; i = i + 1) {
+                XmlNode a = authorsEl.children[i];
+                if (a.kind == 0 && XmlNode.LocalNameOf(a.name) == "author") {
+                    authors.Add(a.InnerText());
+                }
+            }
+        }
+
+        XmlNode listEl = XlsxReader.FindChildLocal(root, "commentList");
+        if (listEl == null || listEl.children == null) { return; }
+        for (int i = 0; i < listEl.children.Count; i = i + 1) {
+            XmlNode cmNode = listEl.children[i];
+            if (cmNode.kind != 0 || XmlNode.LocalNameOf(cmNode.name) != "comment") { continue; }
+            string refAttr = cmNode.AttrOr("ref", "");
+            int row = 0;
+            int col = 0;
+            if (!A1.TryParseCell(refAttr, out row, out col)) { continue; }
+            int authIdx = 0;
+            string auth = "";
+            if (NumText.TryParseInt(cmNode.AttrOr("authorId", "0"), out authIdx)) {
+                if (authIdx >= 0 && authIdx < authors.Count) { auth = authors[authIdx]; }
+            }
+            XmlNode textEl = XlsxReader.FindChildLocal(cmNode, "text");
+            string txt = "";
+            if (textEl != null) {
+                StringBuilder sb = new StringBuilder();
+                XlsxReader.CollectCommentText(textEl, sb);
+                txt = sb.ToString();
+            }
+            if (txt.Length > 0) {
+                sheet.comments.Add(new CellComment(row, col, auth, txt));
+            }
+        }
+    }
+
+    private static void CollectCommentText(XmlNode node, StringBuilder sb) {
+        if (node == null) { return; }
+        if (node.kind == 0 && XmlNode.LocalNameOf(node.name) == "t") {
+            sb.Append(node.InnerText());
+            return;
+        }
+        if (node.children == null) { return; }
+        for (int i = 0; i < node.children.Count; i = i + 1) {
+            XlsxReader.CollectCommentText(node.children[i], sb);
+        }
+    }
+
+    private void ParseDefinedNames(XmlNode el, Workbook doc, List<int> tabSheetIds) {
+        if (el == null || el.children == null || doc == null) { return; }
+        for (int i = 0; i < el.children.Count; i = i + 1) {
+            XmlNode dnNode = el.children[i];
+            if (dnNode.kind != 0 || XmlNode.LocalNameOf(dnNode.name) != "definedName") { continue; }
+            string nm = dnNode.AttrOr("name", "");
+            if (nm.Length == 0) { continue; }
+            int scopeSid = 0 - 1;
+            string lsidStr = dnNode.AttrOr("localSheetId", "");
+            if (lsidStr.Length > 0) {
+                int lsid = 0;
+                if (NumText.TryParseInt(lsidStr, out lsid) && tabSheetIds != null &&
+                    lsid >= 0 && lsid < tabSheetIds.Count && tabSheetIds[lsid] >= 0) {
+                    scopeSid = tabSheetIds[lsid];
+                } else {
+                    continue;
+                }
+            }
+            string refers = dnNode.InnerText();
+            string comment = dnNode.AttrOr("comment", "");
+            string hidStr = dnNode.AttrOr("hidden", "0").ToLower();
+            bool hidden = hidStr == "1" || hidStr == "true";
+            DefinedName dnObj = new DefinedName(nm, refers, scopeSid);
+            dnObj.comment = comment;
+            dnObj.hidden = hidden;
+            doc.definedNames.Add(dnObj);
+        }
+    }
+
+    private void ParseSheetHyperlinks(XmlNode hlEl, Sheet sheet, string sheetPath) {
+        if (hlEl == null || hlEl.children == null || sheet == null) { return; }
+        Dictionary<string, XlsxRel> sRels = null;
+        bool relsLoaded = false;
+        for (int i = 0; i < hlEl.children.Count; i = i + 1) {
+            XmlNode hn = hlEl.children[i];
+            if (hn.kind != 0 || XmlNode.LocalNameOf(hn.name) != "hyperlink") { continue; }
+            string refAttr = hn.AttrOr("ref", "");
+            if (refAttr.Length == 0) { continue; }
+            RangeRef rr = XlsxReader.ParseRange(refAttr);
+            if (rr.minRow > rr.maxRow || rr.minCol > rr.maxCol) { continue; }
+            string rid = hn.AttrOr("r:id", "");
+            string target = "";
+            if (rid.Length > 0) {
+                if (!relsLoaded) {
+                    relsLoaded = true;
+                    if (sheetPath != null && sheetPath.Length > 0) {
+                        string sheetRelsPath = OoxmlPackage.RelsPathFor(sheetPath);
+                        XmlDocument sheetRelsDoc = this.TryLoadXml(sheetRelsPath, false);
+                        if (sheetRelsDoc != null) {
+                            sRels = new Dictionary<string, XlsxRel>();
+                            this.CollectRels(sheetRelsDoc, sRels);
+                        }
+                    }
+                }
+                if (sRels != null) {
+                    XlsxRel rel = this.GetRel(sRels, rid);
+                    if (rel != null) { target = rel.target; }
+                }
+            }
+            string loc = hn.AttrOr("location", "");
+            string tooltip = hn.AttrOr("tooltip", "");
+            string display = hn.AttrOr("display", "");
+            if (target.Length > 0 || loc.Length > 0) {
+                sheet.hyperlinks.Add(new SheetHyperlink(rr, target, loc, tooltip, display));
+            }
+        }
+    }
+
+    private void ParsePivotTables(XmlNode wbRoot, string workbookPath,
+        Dictionary<string, XlsxRel> wbRels, Workbook doc, XlsxPackage pkg) {
+        if (wbRoot == null || doc == null || pkg == null) { return; }
+        Dictionary<int, XlsxPivotCacheInfo> caches = new Dictionary<int, XlsxPivotCacheInfo>();
+        XmlNode pcsEl = XlsxReader.FindChildLocal(wbRoot, "pivotCaches");
+        if (pcsEl != null) {
+            List<XmlNode> pcList = pcsEl.Elements("pivotCache");
+            for (int i = 0; i < pcList.Count; i = i + 1) {
+                XmlNode pc = pcList[i];
+                int cid = 0;
+                if (!NumText.TryParseInt(pc.AttrOr("cacheId", "0"), out cid) || cid <= 0) { continue; }
+                string rid = pc.AttrOr("r:id", "");
+                XlsxRel rel = this.GetRel(wbRels, rid);
+                if (rel == null || rel.target == "") { continue; }
+                string cachePath = XlsxReader.JoinPath(workbookPath, rel.target);
+                XmlDocument cDoc = this.TryLoadXml(cachePath, false);
+                if (cDoc == null || cDoc.RootElement() == null) { continue; }
+                XlsxPivotCacheInfo info = XlsxPivotCodec.ParseCacheDef(cDoc.RootElement(), doc, cid);
+                if (!caches.ContainsKey(cid)) { caches.Add(cid, info); }
+            }
+        }
+
+        for (int si = 0; si < pkg.sheetParts.Count; si = si + 1) {
+            XlsxSheetPart sp = pkg.sheetParts[si];
+            Sheet sh = doc.GetSheet(sp.sheetId);
+            if (sh == null || sp.partPath == "" || sp.relsPath == "") { continue; }
+            XmlDocument sRelsDoc = this.TryLoadXml(sp.relsPath, false);
+            if (sRelsDoc == null || sRelsDoc.RootElement() == null) { continue; }
+            XmlNode rRoot = sRelsDoc.RootElement();
+            if (rRoot.children == null) { continue; }
+            for (int ri = 0; ri < rRoot.children.Count; ri = ri + 1) {
+                XmlNode rn = rRoot.children[ri];
+                if (rn.kind != 0 || XmlNode.LocalNameOf(rn.name) != "Relationship") { continue; }
+                string typ = rn.AttrOr("Type", "");
+                if (!typ.EndsWith("/pivotTable")) { continue; }
+                string tgt = rn.AttrOr("Target", "");
+                if (tgt == "") { continue; }
+                string ptPath = OoxmlPackage.ResolveTarget(sp.partPath, tgt);
+                XmlDocument ptDoc = this.TryLoadXml(ptPath, false);
+                if (ptDoc == null || ptDoc.RootElement() == null) { continue; }
+                PivotTableDef pt = XlsxPivotCodec.ParsePivotTableDef(ptDoc.RootElement(), caches);
+                if (pt != null) {
+                    sh.pivotTables.Add(pt);
+                }
+            }
+        }
+    }
+
+    private void ParseTables(Workbook doc, XlsxPackage pkg) {
+        if (doc == null || pkg == null) { return; }
+        for (int si = 0; si < pkg.sheetParts.Count; si = si + 1) {
+            XlsxSheetPart sp = pkg.sheetParts[si];
+            Sheet sh = doc.GetSheet(sp.sheetId);
+            if (sh == null || sp.partPath == "" || sp.relsPath == "") { continue; }
+            XmlDocument sRelsDoc = this.TryLoadXml(sp.relsPath, false);
+            if (sRelsDoc == null || sRelsDoc.RootElement() == null) { continue; }
+            XmlNode rRoot = sRelsDoc.RootElement();
+            if (rRoot.children == null) { continue; }
+            for (int ri = 0; ri < rRoot.children.Count; ri = ri + 1) {
+                XmlNode rn = rRoot.children[ri];
+                if (rn.kind != 0 || XmlNode.LocalNameOf(rn.name) != "Relationship") { continue; }
+                string typ = rn.AttrOr("Type", "");
+                if (!typ.EndsWith("/table")) { continue; }
+                string tgt = rn.AttrOr("Target", "");
+                if (tgt == "") { continue; }
+                string tblPath = OoxmlPackage.ResolveTarget(sp.partPath, tgt);
+                XmlDocument tblDoc = this.TryLoadXml(tblPath, false);
+                if (tblDoc == null || tblDoc.RootElement() == null) { continue; }
+                TableDef tb = XlsxTableCodec.ParseTableXml(tblDoc.RootElement());
+                if (tb != null) {
+                    if (tb.columns.Count == 0) { tb.SyncColumnsFromSheet(sh); }
+                    sh.tables.Add(tb);
+                }
+            }
+        }
+    }
+}

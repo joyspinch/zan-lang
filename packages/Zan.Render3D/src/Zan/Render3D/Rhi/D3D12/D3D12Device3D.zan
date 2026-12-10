@@ -1,0 +1,538 @@
+// D3D12Device3D.zan: 纯 Zan 原生 Direct3D 12 显式 GPU 设备、CommittedResource 显存与 CommandList/Fence 后端。
+// 实现 IGpuComputeDevice3D 契约：支持 DXGI 硬件适配器枚举、Upload/Default(VRAM)/Readback 显存资源、
+// CopyBufferRegion 硬件命令列表传输与 Fence 事件同步。
+
+using System;
+using System.Collections.Generic;
+using Zan.Render3D.Quality;
+using Zan.Render3D.Rhi;
+
+namespace Zan.Render3D.Rhi.D3D12;
+
+internal sealed class D3D12BufferEntry {
+    public long Handle;
+    public nint Resource;
+    public nint MappedPtr; // UPLOAD 堆持久映射指针（零每帧 Map/Unmap）
+    public long Size;
+    public int HeapType; // 1=DEFAULT, 2=UPLOAD, 3=READBACK
+    public uint State;
+    public int SlabId;          // >0 表示来自 D3D12MemoryAllocator3D 块池的 PlacedResource
+    public ulong SlabOffset;
+    public ulong SlabAlignedSz;
+}
+
+public sealed class D3D12Device3D : IGpuComputeDevice3D {
+    private const uint FeatureLevel12_0 = 0xc000u;
+    private const uint FeatureLevel11_0 = 0xb000u;
+    private const uint StateCommon = 0u;
+    private const uint StateGenericRead = 0x1u | 0x2u | 0x40u | 0x80u | 0x200u | 0x800u; // 0xAC3 (UPLOAD required)
+    private const uint StateCopyDest = 0x400u;
+    private const uint StateCopySource = 0x800u;
+
+    private GpuCapabilities3D caps;
+    private bool ready;
+    private nint dxgiFactory;
+    private nint adapter;
+    private nint device;
+    private nint cmdQueue;
+    private nint cmdAlloc;
+    private nint cmdList;
+    private nint fence;
+    private nint fenceEvent;
+    private ulong fenceValue;
+    private int availableAdapterCount;
+    private bool isSoftwareAdapter;
+
+    private Dictionary<long, D3D12BufferEntry> buffers;
+    private long nextBufHandle = 1L;
+    private D3D12MemoryAllocator3D allocator;
+    // 复用的 96B 设备热路径暂存区（+0:16B readRange, +16:16B emptyWritten, +32:8B listArr, +40:32B barrier）
+    private nint scratch;
+    // 单帧统一 CommandList 录制模式：跨 Deferred/SSAO/SSR+TAA/PostProcess 合批为单次提交，消除帧内多次 WaitIdle 停顿。
+    private bool batchRecording;
+
+    public D3D12Device3D() {
+        this.caps = new GpuCapabilities3D();
+        this.caps.Backend = GpuBackendKind3D.Direct3D12;
+        this.buffers = new Dictionary<long, D3D12BufferEntry>();
+    }
+
+    public GpuBackendKind3D BackendKind { get { return GpuBackendKind3D.Direct3D12; } }
+    public GpuCapabilities3D Capabilities { get { return this.caps; } }
+    public bool IsReady { get { return this.ready; } }
+    public int AvailableAdapterCount { get { return this.availableAdapterCount; } }
+    public bool IsSoftwareAdapter { get { return this.isSoftwareAdapter; } }
+    public bool IsBatchRecording { get { return this.batchRecording; } }
+    public D3D12MemoryAllocator3D Allocator { get { return this.allocator; } }
+
+    internal nint RawDevice { get { return this.device; } }
+    internal nint RawCommandQueue { get { return this.cmdQueue; } }
+    internal nint RawCommandAllocator { get { return this.cmdAlloc; } }
+    internal nint RawCommandList { get { return this.cmdList; } }
+
+    internal nint GetResourcePtr(long bufferHandle) {
+        D3D12BufferEntry e;
+        if (this.buffers != null && this.buffers.TryGetValue(bufferHandle, out e) && e != null) {
+            return e.Resource;
+        }
+        return (nint)0;
+    }
+
+    // 开启单帧统一 CommandList 录制：后续各管线的 ExecuteAndWaitInternal 将连续录进同一张命令列表，直到 EndFrameBatchAndWait 一次性提交。
+    public bool BeginFrameBatch() {
+        if (!this.ready || this.batchRecording) { return false; }
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdAlloc, 8), this.cmdAlloc);
+        if (hr < 0) { return false; }
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 10), this.cmdList, this.cmdAlloc, (nint)0);
+        if (hr < 0) { return false; }
+        this.batchRecording = true;
+        return true;
+    }
+
+    // 结束单帧统一 CommandList 录制并一次性提交执行、单次 Fence 同步。
+    public bool EndFrameBatchAndWait() {
+        if (!this.ready || !this.batchRecording) { return false; }
+        this.batchRecording = false;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 9), this.cmdList);
+        if (hr < 0) { return false; }
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint listArr = this.scratch != (nint)0 ? (this.scratch + (nint)32) : NativeMemory.Alloc(sizeof(nint));
+        NativeMemory.Write<nint>(listArr, this.cmdList);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cmdQueue, 10), this.cmdQueue, 1u, listArr);
+        if (this.scratch == (nint)0) { NativeMemory.Free(listArr); }
+        this.WaitIdle();
+        return true;
+    }
+
+    // 异常/提前失败时安全中止当前单帧批录制，避免 CommandList 悬停在录制态。
+    public void AbortFrameBatch() {
+        if (!this.batchRecording) { return; }
+        this.batchRecording = false;
+        if (this.cmdList != (nint)0) {
+            NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 9), this.cmdList);
+        }
+    }
+
+    internal bool ExecuteAndWaitInternal(Action<nint> record) {
+        if (!this.ready || record == null) { return false; }
+        if (this.batchRecording) {
+            record(this.cmdList);
+            return true;
+        }
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdAlloc, 8), this.cmdAlloc);
+        if (hr < 0) { return false; }
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 10), this.cmdList, this.cmdAlloc, (nint)0);
+        if (hr < 0) { return false; }
+        record(this.cmdList);
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 9), this.cmdList);
+        if (hr < 0) { return false; }
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint listArr = this.scratch != (nint)0 ? (this.scratch + (nint)32) : NativeMemory.Alloc(sizeof(nint));
+        NativeMemory.Write<nint>(listArr, this.cmdList);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cmdQueue, 10), this.cmdQueue, 1u, listArr);
+        if (this.scratch == (nint)0) { NativeMemory.Free(listArr); }
+        this.WaitIdle();
+        return true;
+    }
+
+    public static bool IsRuntimeAvailable() {
+        return D3D12Com.Load();
+    }
+
+    public bool Initialize() {
+        return this.InitializeInternal(-1, false);
+    }
+
+    // 按 DXGI 适配器索引显式初始化（支持在多卡机器上分别验证 NVIDIA 独显 / Intel 核显 / WARP 软设备）。
+    public bool InitializeByAdapterIndex(int adapterIndex) {
+        if (adapterIndex < 0) { return false; }
+        return this.InitializeInternal(adapterIndex, false);
+    }
+
+    // 强制初始化 Microsoft Basic Render Driver (WARP) CPU 软件 D3D12 设备（无 GPU 服务器/CI 保底）。
+    public bool InitializeWarpSoftware() {
+        return this.InitializeInternal(-1, true);
+    }
+
+    private bool InitializeInternal(int forcedIndex, bool preferWarp) {
+        if (this.ready) { return true; }
+        if (!D3D12Com.Load()) { return false; }
+
+        nint factory = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.FnCreateDXGIFactory1, D3D12Com.IidDxgiFactory1, ref factory);
+        if (hr < 0 || factory == (nint)0) { return false; }
+        this.dxgiFactory = factory;
+
+        // 枚举 DXGI 适配器：优先最强硬件 GPU，无硬件 GPU 时自动回落 WARP 软件适配器
+        nint fnEnum = D3D12Com.VtblSlot(factory, 12); // IDXGIFactory1::EnumAdapters1
+        nint descBuf = NativeMemory.Alloc(320);
+        nint bestAdapter = (nint)0;
+        long bestVram = -1L;
+        string bestName = "Direct3D 12 GPU";
+        uint bestVendor = 0u;
+        bool bestIsSw = false;
+        nint warpAdapter = (nint)0;
+        string warpName = "Microsoft Basic Render Driver";
+        uint warpVendor = 0x1414u;
+        int count = 0;
+
+        for (uint i = 0u; i < 16u; i = i + 1u) {
+            nint cand = (nint)0;
+            hr = NativeMemory.Invoke<int>(fnEnum, factory, i, ref cand);
+            if (hr < 0 || cand == (nint)0) { break; }
+            count = count + 1;
+            nint fnGetDesc1 = D3D12Com.VtblSlot(cand, 10); // IDXGIAdapter1::GetDesc1
+            NativeMemory.Fill(descBuf, 0, 320);
+            hr = NativeMemory.Invoke<int>(fnGetDesc1, cand, descBuf);
+            if (hr < 0) { D3D12Com.Release(ref cand); continue; }
+
+            uint flags = NativeMemory.Read<uint>(descBuf + (nint)304);
+            bool isSw = (flags & 2u) != 0u;
+            long vram = (long)NativeMemory.Read<ulong>(descBuf + (nint)272);
+            uint vid = NativeMemory.Read<uint>(descBuf + (nint)256);
+            string nm = D3D12Com.ReadUtf16Z(descBuf, 128);
+
+            if (forcedIndex >= 0) {
+                if ((int)i == forcedIndex) {
+                    bestAdapter = cand; bestVram = vram; bestVendor = vid; bestName = nm; bestIsSw = isSw;
+                } else {
+                    D3D12Com.Release(ref cand);
+                }
+                continue;
+            }
+            if (isSw) {
+                if (warpAdapter == (nint)0) { warpAdapter = cand; warpName = nm; warpVendor = vid; }
+                else { D3D12Com.Release(ref cand); }
+                continue;
+            }
+            if (!preferWarp && vram > bestVram) {
+                if (bestAdapter != (nint)0) { D3D12Com.Release(ref bestAdapter); }
+                bestAdapter = cand; bestVram = vram; bestVendor = vid; bestName = nm; bestIsSw = false;
+            } else {
+                D3D12Com.Release(ref cand);
+            }
+        }
+        NativeMemory.Free(descBuf);
+        this.availableAdapterCount = count;
+
+        if (preferWarp || bestAdapter == (nint)0) {
+            if (bestAdapter != (nint)0) { D3D12Com.Release(ref bestAdapter); }
+            if (warpAdapter == (nint)0) { this.Dispose(); return false; }
+            bestAdapter = warpAdapter; bestName = warpName; bestVendor = warpVendor; bestVram = 0L; bestIsSw = true;
+            warpAdapter = (nint)0;
+        }
+        if (warpAdapter != (nint)0) { D3D12Com.Release(ref warpAdapter); }
+        this.adapter = bestAdapter;
+        this.isSoftwareAdapter = bestIsSw;
+
+        // 创建 ID3D12Device（优先 Feature Level 12.0，回落 11.0）
+        nint dev = (nint)0;
+        int apiMaj = 12;
+        int apiMin = 0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12CreateDevice, this.adapter, FeatureLevel12_0, D3D12Com.IidD3D12Device, ref dev);
+        if (hr < 0 || dev == (nint)0) {
+            apiMaj = 11; apiMin = 0;
+            hr = NativeMemory.Invoke<int>(D3D12Com.FnD3D12CreateDevice, this.adapter, FeatureLevel11_0, D3D12Com.IidD3D12Device, ref dev);
+        }
+        if (hr < 0 || dev == (nint)0) { this.Dispose(); return false; }
+        this.device = dev;
+
+        // 创建 DIRECT CommandQueue
+        nint qDesc = NativeMemory.Alloc(16);
+        NativeMemory.Fill(qDesc, 0, 16);
+        nint q = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.device, 8), this.device, qDesc, D3D12Com.IidD3D12CommandQueue, ref q);
+        NativeMemory.Free(qDesc);
+        if (hr < 0 || q == (nint)0) { this.Dispose(); return false; }
+        this.cmdQueue = q;
+
+        // 创建 CommandAllocator
+        nint alloc = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.device, 9), this.device, 0u, D3D12Com.IidD3D12CommandAllocator, ref alloc);
+        if (hr < 0 || alloc == (nint)0) { this.Dispose(); return false; }
+        this.cmdAlloc = alloc;
+
+        // 创建 GraphicsCommandList 并立即 Close 处于待命态
+        nint cl = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.device, 12), this.device, 0u, 0u, this.cmdAlloc, (nint)0, D3D12Com.IidD3D12GraphicsCommandList, ref cl);
+        if (hr < 0 || cl == (nint)0) { this.Dispose(); return false; }
+        this.cmdList = cl;
+        NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 9), this.cmdList); // Close
+
+        // 创建 ID3D12Fence 与 Win32 Event
+        nint fnc = (nint)0;
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.device, 36), this.device, 0UL, 0u, D3D12Com.IidD3D12Fence, ref fnc);
+        if (hr < 0 || fnc == (nint)0) { this.Dispose(); return false; }
+        this.fence = fnc;
+        this.fenceValue = 0UL;
+        this.fenceEvent = NativeMemory.Invoke<nint>(D3D12Com.FnCreateEventW, (nint)0, 0, 0, (nint)0);
+        if (this.fenceEvent == (nint)0) { this.Dispose(); return false; }
+
+        this.caps.Backend = GpuBackendKind3D.Direct3D12;
+        this.caps.RendererName = bestName;
+        this.caps.VendorName = VendorFromId(bestVendor);
+        this.caps.ApiMajorVersion = apiMaj;
+        this.caps.ApiMinorVersion = apiMin;
+        this.caps.DedicatedVideoMemoryBytes = bestVram;
+        this.caps.MaxTextureSize = 16384;
+        this.caps.MaxInstancesPerDraw = 1048576;
+        this.caps.MaxDynamicLights = 512;
+        this.caps.SupportsInstancing = true;
+        this.caps.SupportsCompute = true;
+        this.caps.SupportsIndirectDraw = true;
+        this.caps.SupportsMultiDrawIndirect = true;
+        this.caps.SupportsBindlessTextures = true;
+        this.caps.SupportsExplicitCommandLists = true;
+        this.caps.IsTileBasedGpu = false;
+
+        this.allocator = new D3D12MemoryAllocator3D(this.device);
+        this.ready = true;
+        return true;
+    }
+
+    private static string VendorFromId(uint vid) {
+        if (vid == 0x10DEu) { return "NVIDIA"; }
+        if (vid == 0x1002u) { return "AMD"; }
+        if (vid == 0x8086u) { return "Intel"; }
+        if (vid == 0x5143u || vid == 0x4D4Fu) { return "Qualcomm"; }
+        if (vid == 0x1414u || vid == 0x5140u) { return "Microsoft"; }
+        return "0x" + vid.ToString("X");
+    }
+
+    public long CreateBuffer(long sizeBytes, int usageFlags) {
+        if (!this.ready || sizeBytes <= 0L) { return 0L; }
+        int heapType = 1; // DEFAULT (VRAM)
+        uint initState = StateCommon;
+        uint resFlags = 0u;
+        if ((usageFlags & GpuBufferUsage3D.Upload) != 0) {
+            heapType = 2; // UPLOAD
+            initState = StateGenericRead;
+        } else if ((usageFlags & GpuBufferUsage3D.Readback) != 0) {
+            heapType = 3; // READBACK
+            initState = StateCopyDest;
+        } else if ((usageFlags & GpuBufferUsage3D.Storage) != 0) {
+            resFlags = 4u; // D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        }
+
+        nint res = (nint)0;
+        int slabId = 0;
+        ulong slabOff = 0UL;
+        ulong slabAligned = 0UL;
+        // 优先走 16 MiB 块池子分配（PlacedResource），大幅削减内核态 CreateCommittedResource 开销
+        if (this.allocator != null && (heapType == 1 || heapType == 2)) {
+            res = this.allocator.TryCreatePlacedBuffer(heapType, (ulong)sizeBytes, resFlags, initState,
+                                                       out slabId, out slabOff, out slabAligned);
+        }
+        if (res == (nint)0) {
+            nint heapProps = NativeMemory.Alloc(24);
+            NativeMemory.Fill(heapProps, 0, 24);
+            NativeMemory.Write<uint>(heapProps + (nint)0, (uint)heapType);
+            NativeMemory.Write<uint>(heapProps + (nint)12, 1u);
+            NativeMemory.Write<uint>(heapProps + (nint)16, 1u);
+
+            nint resDesc = NativeMemory.Alloc(56);
+            NativeMemory.Fill(resDesc, 0, 56);
+            NativeMemory.Write<uint>(resDesc + (nint)0, 1u); // DIMENSION_BUFFER
+            NativeMemory.Write<ulong>(resDesc + (nint)16, (ulong)sizeBytes);
+            NativeMemory.Write<uint>(resDesc + (nint)24, 1u); // Height
+            NativeMemory.Write<ushort>(resDesc + (nint)28, (ushort)1); // DepthOrArraySize
+            NativeMemory.Write<ushort>(resDesc + (nint)30, (ushort)1); // MipLevels
+            NativeMemory.Write<uint>(resDesc + (nint)36, 1u); // SampleDesc.Count
+            NativeMemory.Write<uint>(resDesc + (nint)44, 1u); // TEXTURE_LAYOUT_ROW_MAJOR
+            NativeMemory.Write<uint>(resDesc + (nint)48, resFlags);
+
+            int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.device, 27),
+                this.device, heapProps, 0u, resDesc, initState, (nint)0, D3D12Com.IidD3D12Resource, ref res);
+            NativeMemory.Free(resDesc);
+            NativeMemory.Free(heapProps);
+            if (hr < 0 || res == (nint)0) { return 0L; }
+        }
+
+        D3D12BufferEntry e = new D3D12BufferEntry();
+        e.Handle = this.nextBufHandle;
+        this.nextBufHandle = this.nextBufHandle + 1L;
+        e.Resource = res;
+        e.MappedPtr = (nint)0;
+        e.Size = sizeBytes;
+        e.HeapType = heapType;
+        e.State = initState;
+        e.SlabId = slabId;
+        e.SlabOffset = slabOff;
+        e.SlabAlignedSz = slabAligned;
+        if (heapType == 2) {
+            if (this.scratch == (nint)0) {
+                this.scratch = NativeMemory.Alloc(96L);
+                if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+            }
+            nint emptyRange = this.scratch != (nint)0 ? (this.scratch + (nint)16) : (nint)0;
+            if (emptyRange != (nint)0) { NativeMemory.Fill(emptyRange, 0, 16L); }
+            nint mapped = (nint)0;
+            int mhr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(res, 8), res, 0u, emptyRange, ref mapped);
+            if (mhr >= 0 && mapped != (nint)0) { e.MappedPtr = mapped; }
+        }
+        this.buffers[e.Handle] = e;
+        return e.Handle;
+    }
+
+    public bool UploadBuffer(long bufferHandle, nint srcPtr, long sizeBytes, long dstOffset) {
+        if (!this.ready || srcPtr == (nint)0 || sizeBytes <= 0L) { return false; }
+        D3D12BufferEntry e;
+        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || e.HeapType != 2) { return false; }
+        if (dstOffset < 0L || dstOffset + sizeBytes > e.Size) { return false; }
+        if (e.MappedPtr != (nint)0) {
+            NativeMemory.Copy(e.MappedPtr + (nint)dstOffset, srcPtr, sizeBytes);
+            return true;
+        }
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint readRange = this.scratch != (nint)0 ? (this.scratch + (nint)16) : NativeMemory.Alloc(16);
+        NativeMemory.Fill(readRange, 0, 16);
+        nint mapped = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(e.Resource, 8), e.Resource, 0u, readRange, ref mapped);
+        if (this.scratch == (nint)0) { NativeMemory.Free(readRange); }
+        if (hr < 0 || mapped == (nint)0) { return false; }
+        NativeMemory.Copy(mapped + (nint)dstOffset, srcPtr, sizeBytes);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, (nint)0);
+        return true;
+    }
+
+    public bool ReadbackBuffer(long bufferHandle, nint dstPtr, long sizeBytes, long srcOffset) {
+        if (!this.ready || dstPtr == (nint)0 || sizeBytes <= 0L) { return false; }
+        D3D12BufferEntry e;
+        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || e.HeapType != 3) { return false; }
+        if (srcOffset < 0L || srcOffset + sizeBytes > e.Size) { return false; }
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint readRange = this.scratch != (nint)0 ? (this.scratch + (nint)0) : NativeMemory.Alloc(16);
+        NativeMemory.Write<ulong>(readRange + (nint)0, (ulong)srcOffset);
+        NativeMemory.Write<ulong>(readRange + (nint)8, (ulong)(srcOffset + sizeBytes));
+        nint mapped = (nint)0;
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(e.Resource, 8), e.Resource, 0u, readRange, ref mapped);
+        if (this.scratch == (nint)0) { NativeMemory.Free(readRange); }
+        if (hr < 0 || mapped == (nint)0) { return false; }
+        NativeMemory.Copy(dstPtr, mapped + (nint)srcOffset, sizeBytes);
+        nint emptyWritten = this.scratch != (nint)0 ? (this.scratch + (nint)16) : NativeMemory.Alloc(16);
+        NativeMemory.Fill(emptyWritten, 0, 16);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, emptyWritten);
+        if (this.scratch == (nint)0) { NativeMemory.Free(emptyWritten); }
+        return true;
+    }
+
+    private void TransitionIfDefault(D3D12BufferEntry e, uint newState) {
+        if (e.HeapType != 1 || e.State == newState) { return; }
+        if (this.scratch == (nint)0) {
+            this.scratch = NativeMemory.Alloc(96L);
+            if (this.scratch != (nint)0) { NativeMemory.Fill(this.scratch, 0, 96L); }
+        }
+        nint bar = this.scratch != (nint)0 ? (this.scratch + (nint)40) : NativeMemory.Alloc(32);
+        D3D12Helper.WriteTransition(bar, e.Resource, e.State, newState);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cmdList, 26), this.cmdList, 1u, bar);
+        if (this.scratch == (nint)0) { NativeMemory.Free(bar); }
+        e.State = newState;
+    }
+
+    public bool CopyBuffer(long srcBuffer, long srcOffset, long dstBuffer, long dstOffset, long sizeBytes) {
+        if (!this.ready || sizeBytes <= 0L) { return false; }
+        D3D12BufferEntry src;
+        D3D12BufferEntry dst;
+        if (!this.buffers.TryGetValue(srcBuffer, out src) || !this.buffers.TryGetValue(dstBuffer, out dst)
+            || src == null || dst == null) {
+            return false;
+        }
+        int hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdAlloc, 8), this.cmdAlloc); // Reset
+        if (hr < 0) { return false; }
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 10), this.cmdList, this.cmdAlloc, (nint)0); // Reset
+        if (hr < 0) { return false; }
+
+        this.TransitionIfDefault(src, StateCopySource);
+        this.TransitionIfDefault(dst, StateCopyDest);
+
+        // CopyBufferRegion(dst, dstOffset, src, srcOffset, numBytes)
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cmdList, 15),
+            this.cmdList, dst.Resource, (ulong)dstOffset, src.Resource, (ulong)srcOffset, (ulong)sizeBytes);
+
+        hr = NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdList, 9), this.cmdList); // Close
+        if (hr < 0) { return false; }
+
+        nint listArr = this.scratch != (nint)0 ? (this.scratch + (nint)32) : NativeMemory.Alloc(sizeof(nint));
+        NativeMemory.Write<nint>(listArr, this.cmdList);
+        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(this.cmdQueue, 10), this.cmdQueue, 1u, listArr); // ExecuteCommandLists
+        if (this.scratch == (nint)0) { NativeMemory.Free(listArr); }
+
+        this.WaitIdle();
+        return true;
+    }
+
+    public void DestroyBuffer(long bufferHandle) {
+        D3D12BufferEntry e;
+        if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null) { return; }
+        this.buffers.Remove(bufferHandle);
+        if (e.Resource != (nint)0 && e.MappedPtr != (nint)0) {
+            NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, (nint)0);
+            e.MappedPtr = (nint)0;
+        }
+        nint res = e.Resource;
+        D3D12Com.Release(ref res);
+        e.Resource = (nint)0;
+        if (e.SlabId > 0 && this.allocator != null) {
+            this.allocator.FreePlacedRange(e.SlabId, e.SlabOffset, e.SlabAlignedSz);
+            e.SlabId = 0;
+        }
+    }
+
+    public void WaitIdle() {
+        if (!this.ready || this.cmdQueue == (nint)0 || this.fence == (nint)0) { return; }
+        this.fenceValue = this.fenceValue + 1UL;
+        ulong target = this.fenceValue;
+        NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.cmdQueue, 14), this.cmdQueue, this.fence, target); // Signal
+        ulong completed = NativeMemory.Invoke<ulong>(D3D12Com.VtblSlot(this.fence, 8), this.fence); // GetCompletedValue
+        if (completed < target) {
+            NativeMemory.Invoke<int>(D3D12Com.VtblSlot(this.fence, 9), this.fence, target, this.fenceEvent);
+            NativeMemory.Invoke<uint>(D3D12Com.FnWaitForSingleObject, this.fenceEvent, 0xFFFFFFFFu);
+        }
+    }
+
+    public void Dispose() {
+        this.AbortFrameBatch();
+        this.WaitIdle();
+        if (this.buffers != null) {
+            foreach (long k in this.buffers.Keys) {
+                D3D12BufferEntry e = this.buffers[k];
+                if (e != null && e.Resource != (nint)0) {
+                    if (e.MappedPtr != (nint)0) {
+                        NativeMemory.InvokeVoid(D3D12Com.VtblSlot(e.Resource, 9), e.Resource, 0u, (nint)0);
+                        e.MappedPtr = (nint)0;
+                    }
+                    nint r = e.Resource;
+                    D3D12Com.Release(ref r);
+                    e.Resource = (nint)0;
+                }
+            }
+            this.buffers.Clear();
+        }
+        if (this.allocator != null) { this.allocator.Dispose(); this.allocator = null; }
+        if (this.scratch != (nint)0) { NativeMemory.Free(this.scratch); this.scratch = (nint)0; }
+        if (this.fenceEvent != (nint)0 && D3D12Com.FnCloseHandle != (nint)0) {
+            NativeMemory.Invoke<int>(D3D12Com.FnCloseHandle, this.fenceEvent);
+            this.fenceEvent = (nint)0;
+        }
+        D3D12Com.Release(ref this.fence);
+        D3D12Com.Release(ref this.cmdList);
+        D3D12Com.Release(ref this.cmdAlloc);
+        D3D12Com.Release(ref this.cmdQueue);
+        D3D12Com.Release(ref this.device);
+        D3D12Com.Release(ref this.adapter);
+        D3D12Com.Release(ref this.dxgiFactory);
+        this.ready = false;
+    }
+}

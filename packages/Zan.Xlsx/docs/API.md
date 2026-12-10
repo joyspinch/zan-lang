@@ -3,8 +3,8 @@
 - 版本：W2a（2026-11-14）；W5a 补账（2026-11-15）：函数清单 115 口径、TEXT/FIXED
   语义与边界、依赖行加 Zan.Office.Format。
 - 状态：**草案**——随 W2a 验收定稿；下游（UI 层）按此对接。
-- 命名空间：`Office.Xlsx`（读写 + 编解码小件）、`Office.Formula`（公式引擎）。
-- 依赖：`Zan.Office.Core`（`Office` 模型 + `Office.Commands` 写回钩子可选）、
+- 命名空间：`Zan.Xlsx`（读写 + 编解码小件）、`Zan.Xlsx.Formula`（公式引擎）。
+- 依赖：`Zan.Office.Core`（`Office` 模型 + `Zan.Office.Core.Commands` 写回钩子可选）、
   `Zan.IO`（Zip）、`Zan.Xml`（DOM）、`Zan.Office.Format`（W5a 起：TEXT 的格式
   代码引擎；Format 仅依赖 Core，无环）。**不依赖 Zan.Gui**（headless 硬约束）。
 - 坐标/日期口径：全部沿用 Core 冻结口径（0 基坐标；日期 = 序列值 double，
@@ -35,7 +35,7 @@
    假闰日映射到 1900-02-28 并入 59 段）。1900-03-01 起走 +1 桥接
    （`NumFmt.SerialFromParts` / `SplitSerial` 唯一实现，TEXT/DATE/YEAR/CSV 共用）。
 
-## namespace Office.Xlsx
+## namespace Zan.Xlsx
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
@@ -138,7 +138,7 @@ static Argb ApplyTint(Argb c, double tint)  // HSL 亮度调整（色相/饱和�
 **写回纪律（Core 对接建议的落点）**：加载用 Sheet 写原语批量建模，**加载完成后
 由调用方对 CommandHistory 调 `history.Clear()`**（加载不在撤销域内）。
 
-## namespace Office.Formula
+## namespace Zan.Xlsx.Formula
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
@@ -332,7 +332,7 @@ if (out == null) { show(writer.error); }
 > 数据验证/表/主题/VML/打印设置等）。实现分两层：`XlsxReader.package`（透传包上下文）
 > + `XlsxWriter.package`（透传回写装配）。
 
-### 装配上下文（Office.Xlsx）
+### 装配上下文（Zan.Xlsx）
 
 ```zan
 public class XlsxReader {

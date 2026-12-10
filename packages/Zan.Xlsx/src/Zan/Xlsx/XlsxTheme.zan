@@ -1,0 +1,196 @@
+using System;
+using System.Collections.Generic;
+using Zan.Xml;
+using Zan.Office.Core;
+
+namespace Zan.Xlsx;
+
+// 主题色板（xl/theme/theme1.xml 的 a:clrScheme）+ tint 变暗/变亮。
+//
+// **theme 索引口径**（ECMA-376 §18.8.27 / MS-OI29500）：styles.xml 里
+// `<color theme="n"/>` 的 n 指的是**主题索引序**，与 clrScheme 的 XML 元素顺序
+// 不同——前两对互换：
+//   0=lt1(背景1) 1=dk1(文字1) 2=lt2(背景2) 3=dk2(文字2)
+//   4..9=accent1..6 10=hlink 11=folHlink
+// （Excel 的默认主题里 `<color theme="1"/>` 是正文黑字——即 dk1，可作口径校验。）
+//
+// 色值来源：a:srgbClr 取 val；a:sysClr 取 lastClr（系统色已解析的 RGB）。
+//
+// tint 口径（DrawingML lumMod/lumOff）：在 HSL 空间调整亮度 L——
+//   tint<0：L' = L*(1+tint)（变暗）；tint>0：L' = L*(1-tint)+tint（变亮）。
+// **色相 H 与饱和度 S 保持不变**（S 取原色，未经亮度调整前的值）——这是 Excel 的
+// 口径：主题色 accent1(4472C4) 的 "Darker 25%"（tint=-0.24997711）结果是
+// #2F5597、"Lighter 40%"（tint=+0.39997559）是 #8FAADC。若用调整后的 L 反算 S，
+// 会得到 #335693 这类偏差值（实测 2026-11-19）。
+public class XlsxTheme {
+    // 12 槽 RRGGBB（主题索引序）；"" = 该槽无色（部件缺项/解析失败）。
+    public List<string> colors;
+
+    public XlsxTheme() {
+        this.colors = new List<string>();
+        for (int i = 0; i < 12; i = i + 1) { this.colors.Add(""); }
+    }
+
+    // 解析 theme1.xml（取 a:themeElements/a:clrScheme）。部件坏/缺 → 空色板。
+    public static XlsxTheme Parse(XmlDocument doc) {
+        XlsxTheme t = new XlsxTheme();
+        if (doc == null) { return t; }
+        XmlNode root = doc.RootElement();
+        if (root == null) { return t; }
+        XmlNode scheme = root.Element("themeElements");
+        if (scheme == null) { return t; }
+        XmlNode clr = scheme.Element("clrScheme");
+        if (clr == null) { return t; }
+        List<XmlNode> kids = clr.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            string name = kids[i].LocalName();
+            int idx = XlsxTheme.IndexOfColor(name);
+            if (idx < 0) { continue; }
+            string hex = XlsxTheme.ColorHex(kids[i]);
+            if (hex.Length > 0) { t.colors[idx] = hex; }
+        }
+        return t;
+    }
+
+    // clrScheme 子元素名 → 主题索引（-1 = 未知）。
+    public static int IndexOfColor(string name) {
+        if (name == "lt1") { return 0; }
+        if (name == "dk1") { return 1; }
+        if (name == "lt2") { return 2; }
+        if (name == "dk2") { return 3; }
+        if (name == "accent1") { return 4; }
+        if (name == "accent2") { return 5; }
+        if (name == "accent3") { return 6; }
+        if (name == "accent4") { return 7; }
+        if (name == "accent5") { return 8; }
+        if (name == "accent6") { return 9; }
+        if (name == "hlink") { return 10; }
+        if (name == "folHlink") { return 11; }
+        return 0 - 1;
+    }
+
+    // clrScheme 槽 → RRGGBB（a:srgbClr val / a:sysClr lastClr）。
+    public static string ColorHex(XmlNode slot) {
+        if (slot == null) { return ""; }
+        XmlNode srgb = slot.Element("srgbClr");
+        if (srgb != null) { return srgb.AttrOr("val", ""); }
+        XmlNode sysc = slot.Element("sysClr");
+        if (sysc != null) { return sysc.AttrOr("lastClr", ""); }
+        return "";
+    }
+
+    // 主题索引 → RRGGBB（无色给 ""）。
+    public string ColorAt(int themeIndex) {
+        if (themeIndex < 0 || themeIndex >= this.colors.Count) { return ""; }
+        return this.colors[themeIndex];
+    }
+
+    // RRGGBB → Argb（非法给 None）。十六进制逐位解析（NumText 只认十进制）。
+    public static Argb ArgbOf(string hex) {
+        Argb none = Argb.None();
+        if (hex == null || hex.Length != 6) { return none; }
+        int r = XlsxTheme.HexByte(hex, 0);
+        int g = XlsxTheme.HexByte(hex, 2);
+        int b = XlsxTheme.HexByte(hex, 4);
+        if (r < 0 || g < 0 || b < 0) { return none; }
+        return Argb.FromRgb(r, g, b);
+    }
+
+    // 第 pos 起的两个十六进制位 → 0..255（非法给 -1）。
+    private static int HexByte(string hex, int pos) {
+        int hi = XlsxTheme.HexDigit(hex[pos]);
+        int lo = XlsxTheme.HexDigit(hex[pos + 1]);
+        if (hi < 0 || lo < 0) { return 0 - 1; }
+        return hi * 16 + lo;
+    }
+
+    // 单个十六进制字符 → 0..15（非法给 -1）。
+    private static int HexDigit(int c) {
+        if (c >= 48 && c <= 57) { return c - 48; }        // '0'..'9'
+        if (c >= 65 && c <= 70) { return c - 55; }        // 'A'..'F'
+        if (c >= 97 && c <= 102) { return c - 87; }       // 'a'..'f'
+        return 0 - 1;
+    }
+
+    // tint 应用（HSL 亮度调整；色相/饱和度不变；tint=0 原样；None 原样）。
+    public static Argb ApplyTint(Argb c, double tint) {
+        if (c.IsNone()) { return c; }
+        if (tint == 0.0) { return c; }
+        if (tint < 0.0 - 1.0) { tint = 0.0 - 1.0; }
+        if (tint > 1.0) { tint = 1.0; }
+        double r = c.R() / 255.0;
+        double g = c.G() / 255.0;
+        double b = c.B() / 255.0;
+        double max = r;
+        if (g > max) { max = g; }
+        if (b > max) { max = b; }
+        double min = r;
+        if (g < min) { min = g; }
+        if (b < min) { min = b; }
+        double d = max - min;
+        // 饱和度按**原色**算（亮度调整前）——Excel 的 tint 只改亮度。
+        double l0 = (max + min) / 2.0;
+        double s = 0.0;
+        if (d != 0.0) {
+            if (l0 > 0.5) {
+                s = d / (2.0 - max - min);
+            } else {
+                s = d / (max + min);
+            }
+        }
+        // 亮度调整。
+        double l = l0;
+        if (tint < 0.0) {
+            l = l * (1.0 + tint);
+        } else {
+            l = l * (1.0 - tint) + tint;
+        }
+        if (l < 0.0) { l = 0.0; }
+        if (l > 1.0) { l = 1.0; }
+        // HSL → RGB：色相/饱和度沿用原色，只有亮度变了。
+        double rr = 0.0;
+        double gg = 0.0;
+        double bb = 0.0;
+        if (d == 0.0) {
+            rr = l; gg = l; bb = l;
+        } else {
+            double h = 0.0;
+            if (max == r) {
+                h = (g - b) / d + (g < b ? 6.0 : 0.0);
+            } else if (max == g) {
+                h = (b - r) / d + 2.0;
+            } else {
+                h = (r - g) / d + 4.0;
+            }
+            h = h / 6.0;
+            double q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+            double p = 2.0 * l - q;
+            rr = XlsxTheme.HueToRgb(p, q, h + 1.0 / 3.0);
+            gg = XlsxTheme.HueToRgb(p, q, h);
+            bb = XlsxTheme.HueToRgb(p, q, h - 1.0 / 3.0);
+        }
+        int ri = XlsxTheme.ByteOf(rr);
+        int gi = XlsxTheme.ByteOf(gg);
+        int bi = XlsxTheme.ByteOf(bb);
+        return Argb.FromRgb(ri, gi, bi);
+    }
+
+    // 0..1 → 0..255（四舍五入）。
+    private static int ByteOf(double v) {
+        double d = v * 255.0 + 0.5;
+        int n = (int)d;
+        if (n < 0) { n = 0; }
+        if (n > 255) { n = 255; }
+        return n;
+    }
+
+    // HSL 的 h 分量 → RGB 分量。
+    private static double HueToRgb(double p, double q, double h) {
+        if (h < 0.0) { h = h + 1.0; }
+        if (h > 1.0) { h = h - 1.0; }
+        if (h < 1.0 / 6.0) { return p + (q - p) * 6.0 * h; }
+        if (h < 0.5) { return q; }
+        if (h < 2.0 / 3.0) { return p + (q - p) * (2.0 / 3.0 - h) * 6.0; }
+        return p;
+    }
+}

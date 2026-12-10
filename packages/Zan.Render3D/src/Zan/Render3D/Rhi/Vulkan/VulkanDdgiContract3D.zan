@@ -1,0 +1,182 @@
+// VulkanDdgiContract3D.zan: Vulkan GLSL 4.60 + GL_EXT_ray_query DDGI 探针体积着色器契约与跨后端数学参考。
+//
+// 与 D3D12Ddgi3D.zan 1:1 共享：
+//   - 8×8 八面体辐照度图集（6×6 有效区 + 1px 回绕边框）
+//   - 16×16 八面体切比雪夫距离/二阶矩图集（14×14 有效区 + 1px 回绕边框）
+//   - 球面斐波那契旋转采样 + 切比雪夫防漏光可见性 + 递归多反弹更新
+//   - 纯 Zan 确定性八面体编解码 / 切比雪夫计算辅助函数（供无 GPU/跨平台一致性单测与 CPU 探针调试复用）
+
+using System;
+
+namespace Zan.Render3D.Rhi.Vulkan;
+
+public static class VulkanDdgiContract3D {
+    public const int IrradianceTileSize = 8;
+    public const int IrradianceInteriorSize = 6;
+    public const int DistanceTileSize = 16;
+    public const int DistanceInteriorSize = 14;
+
+    private static float SignNotZero(float v) {
+        return v >= 0.0f ? 1.0f : -1.0f;
+    }
+
+    private static float AbsF(float v) {
+        return v < 0.0f ? -v : v;
+    }
+
+    // 单位方向向量 -> 八面体坐标 [-1, 1]^2（与 D3D12Ddgi3D HLSL OctEncode 逐比特对齐）
+    public static void OctEncode(float vx, float vy, float vz, out float outX, out float outY) {
+        float l1 = AbsF(vx) + AbsF(vy) + AbsF(vz);
+        if (l1 < 1e-6f) { l1 = 1e-6f; }
+        float px = vx / l1;
+        float py = vy / l1;
+        if (vz <= 0.0f) {
+            outX = (1.0f - AbsF(py)) * SignNotZero(px);
+            outY = (1.0f - AbsF(px)) * SignNotZero(py);
+        } else {
+            outX = px;
+            outY = py;
+        }
+    }
+
+    // 八面体坐标 [-1, 1]^2 -> 单位方向向量（与 D3D12Ddgi3D HLSL OctDecode 逐比特对齐）
+    public static void OctDecode(float ex, float ey, out float outX, out float outY, out float outZ) {
+        float x = ex;
+        float y = ey;
+        float z = 1.0f - AbsF(ex) - AbsF(ey);
+        if (z < 0.0f) {
+            float ox = (1.0f - AbsF(y)) * SignNotZero(x);
+            float oy = (1.0f - AbsF(x)) * SignNotZero(y);
+            x = ox;
+            y = oy;
+        }
+        float len = (float)Math.Sqrt((double)(x * x + y * y + z * z));
+        if (len < 1e-6f) { len = 1e-6f; }
+        outX = x / len;
+        outY = y / len;
+        outZ = z / len;
+    }
+
+    // 切比雪夫单侧不等式可见性权重（与 D3D12Ddgi3D SampleDdgiVolume 对齐）
+    public static float ChebyshevVisibility(float dist, float meanDist, float meanDistSq) {
+        if (dist <= meanDist) { return 1.0f; }
+        float variance = AbsF(meanDistSq - meanDist * meanDist);
+        float delta = dist - meanDist;
+        float cheb = variance / (variance + delta * delta + 1e-4f);
+        float c3 = cheb * cheb * cheb;
+        return c3 < 0.05f ? 0.05f : c3;
+    }
+
+    // Vulkan GLSL 4.60 + GL_EXT_ray_query 探针光线追踪阶段着色器源码
+    public static string BuildTraceRaysGlsl() {
+        return "#version 460\n"
+            + "#extension GL_EXT_ray_query : require\n"
+            + "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n"
+            + "layout(set = 0, binding = 0) uniform accelerationStructureEXT uTlas;\n"
+            + "layout(set = 0, binding = 1) uniform DdgiUbo {\n"
+            + "  vec4 uOriginBias; vec4 uSpacingMaxD; vec4 uLightHyst; vec4 uLightColInd;\n"
+            + "  vec4 uSkyExp; vec4 uRot; uvec4 uGridRays; uvec4 uSceneFrame;\n"
+            + "};\n"
+            + "struct RayHit { vec4 radDist; vec4 normFlags; };\n"
+            + "layout(std430, set = 0, binding = 2) writeonly buffer RayHitBuf { RayHit gHits[]; };\n"
+            + "layout(set = 0, binding = 3) uniform sampler2D gIrrIn;\n"
+            + "layout(set = 0, binding = 4) uniform sampler2D gDistIn;\n"
+            + "vec3 SphericalFibonacci(uint i, uint n) {\n"
+            + "  float phi = 6.2831853 * fract(float(i) * 0.61803399);\n"
+            + "  float cosT = 1.0 - (2.0 * float(i) + 1.0) / float(n);\n"
+            + "  float sinT = sqrt(clamp(1.0 - cosT * cosT, 0.0, 1.0));\n"
+            + "  vec3 d = vec3(cos(phi) * sinT, cosT, sin(phi) * sinT);\n"
+            + "  vec3 r1 = vec3(d.x * uRot.x - d.z * uRot.y, d.y, d.x * uRot.y + d.z * uRot.x);\n"
+            + "  return normalize(vec3(r1.x, r1.y * uRot.z - r1.z * uRot.w, r1.y * uRot.w + r1.z * uRot.z));\n"
+            + "}\n"
+            + "void main() {\n"
+            + "  uint totalProbes = uGridRays.x * uGridRays.y * uGridRays.z;\n"
+            + "  uint idx = gl_GlobalInvocationID.x;\n"
+            + "  if (idx >= totalProbes * uGridRays.w) return;\n"
+            + "  uint pIdx = idx / uGridRays.w; uint rIdx = idx % uGridRays.w;\n"
+            + "  uint px = pIdx % uGridRays.x; uint pz = (pIdx / uGridRays.x) % uGridRays.z; uint py = pIdx / (uGridRays.x * uGridRays.z);\n"
+            + "  vec3 o = uOriginBias.xyz + vec3(px, py, pz) * uSpacingMaxD.xyz;\n"
+            + "  vec3 d = SphericalFibonacci(rIdx, uGridRays.w);\n"
+            + "  rayQueryEXT rq;\n"
+            + "  rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsOpaqueEXT, 0xFF, o, 0.002, d, uSpacingMaxD.w);\n"
+            + "  while (rayQueryProceedEXT(rq)) {}\n"
+            + "  RayHit rh; rh.normFlags = vec4(0.0, 1.0, 0.0, 0.0);\n"
+            + "  if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {\n"
+            + "    rh.radDist = vec4(uSkyExp.rgb, uSpacingMaxD.w);\n"
+            + "  } else {\n"
+            + "    float t = rayQueryGetIntersectionTEXT(rq, true);\n"
+            + "    bool front = rayQueryGetIntersectionFrontFaceEXT(rq, true);\n"
+            + "    rh.radDist = front ? vec4(uLightColInd.rgb, t) : vec4(0.0, 0.0, 0.0, -0.2 * t);\n"
+            + "    rh.normFlags = vec4(0.0, 1.0, 0.0, front ? 0.0 : 1.0);\n"
+            + "  }\n"
+            + "  gHits[idx] = rh;\n"
+            + "}\n";
+    }
+
+    // Vulkan GLSL 4.60 8×8 八面体辐照度图集融合着色器源码（带 1px 八面体回绕边框）
+    public static string BuildBlendIrradianceGlsl() {
+        return "#version 460\n"
+            + "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n"
+            + "layout(set = 0, binding = 1) uniform DdgiUbo {\n"
+            + "  vec4 uOriginBias; vec4 uSpacingMaxD; vec4 uLightHyst; vec4 uLightColInd;\n"
+            + "  vec4 uSkyExp; vec4 uRot; uvec4 uGridRays; uvec4 uSceneFrame;\n"
+            + "};\n"
+            + "struct RayHit { vec4 radDist; vec4 normFlags; };\n"
+            + "layout(std430, set = 0, binding = 2) readonly buffer RayHitBuf { RayHit gHits[]; };\n"
+            + "layout(set = 0, binding = 3) uniform sampler2D gIrrIn;\n"
+            + "layout(rgba16f, set = 0, binding = 5) writeonly uniform image2D gIrrOut;\n"
+            + "vec2 SignNotZero(vec2 v) { return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0); }\n"
+            + "vec3 OctDecode(vec2 e) {\n"
+            + "  vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));\n"
+            + "  if (v.z < 0.0) { v.xy = (1.0 - abs(v.yx)) * SignNotZero(v.xy); }\n"
+            + "  return normalize(v);\n"
+            + "}\n"
+            + "ivec2 WrapOctBorder(ivec2 lc, int inner) {\n"
+            + "  ivec2 c = lc - ivec2(1, 1);\n"
+            + "  if (c.x < 0) { c.x = 0; c.y = inner - 1 - clamp(c.y, 0, inner - 1); }\n"
+            + "  else if (c.x >= inner) { c.x = inner - 1; c.y = inner - 1 - clamp(c.y, 0, inner - 1); }\n"
+            + "  if (c.y < 0) { c.y = 0; c.x = inner - 1 - clamp(c.x, 0, inner - 1); }\n"
+            + "  else if (c.y >= inner) { c.y = inner - 1; c.x = inner - 1 - clamp(c.x, 0, inner - 1); }\n"
+            + "  return c;\n"
+            + "}\n"
+            + "void main() {\n"
+            + "  uint px = gl_WorkGroupID.x % uGridRays.x; uint pz = gl_WorkGroupID.x / uGridRays.x; uint py = gl_WorkGroupID.y;\n"
+            + "  uint pIdx = (py * uGridRays.z + pz) * uGridRays.x + px;\n"
+            + "  ivec2 ic = WrapOctBorder(ivec2(gl_LocalInvocationID.xy), 6);\n"
+            + "  vec3 dir = OctDecode(((vec2(ic) + 0.5) / 6.0) * 2.0 - 1.0);\n"
+            + "  vec3 acc = vec3(0.0); float wSum = 0.0;\n"
+            + "  uint baseR = pIdx * uGridRays.w;\n"
+            + "  for (uint r = 0u; r < uGridRays.w; r++) {\n"
+            + "    RayHit rh = gHits[baseR + r];\n"
+            + "    if (rh.radDist.w < 0.0) continue;\n"
+            + "    float phi = 6.2831853 * fract(float(r) * 0.61803399);\n"
+            + "    float cosT = 1.0 - (2.0 * float(r) + 1.0) / float(uGridRays.w);\n"
+            + "    float sinT = sqrt(clamp(1.0 - cosT * cosT, 0.0, 1.0));\n"
+            + "    vec3 rd = normalize(vec3(cos(phi) * sinT, cosT, sin(phi) * sinT));\n"
+            + "    float w = max(dot(dir, rd), 0.0);\n"
+            + "    if (w > 1e-4) { acc += rh.radDist.rgb * w; wSum += w; }\n"
+            + "  }\n"
+            + "  vec3 newIrr = acc / max(wSum, 1e-4);\n"
+            + "  ivec2 outPx = ivec2(gl_WorkGroupID.x * 8u + gl_LocalInvocationID.x, gl_WorkGroupID.y * 8u + gl_LocalInvocationID.y);\n"
+            + "  vec3 prevIrr = texelFetch(gIrrIn, outPx, 0).rgb;\n"
+            + "  vec3 finalIrr = (uLightHyst.w <= 0.0001) ? newIrr : mix(newIrr, prevIrr, uLightHyst.w);\n"
+            + "  imageStore(gIrrOut, outPx, vec4(finalIrr, 1.0));\n"
+            + "}\n";
+    }
+
+    // Vulkan GLSL 4.60 延迟/前向着色阶段 DDGI 体积三线性 + 切比雪夫采样片段函数
+    public static string BuildSampleDdgiGlsl() {
+        return "vec2 DdgiOctEncode(vec3 v) {\n"
+            + "  float l1 = abs(v.x) + abs(v.y) + abs(v.z);\n"
+            + "  vec2 p = v.xy / max(l1, 1e-6);\n"
+            + "  return (v.z <= 0.0) ? ((1.0 - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0)) : p;\n"
+            + "}\n"
+            + "float DdgiChebyshevVisibility(float dist, vec2 moments) {\n"
+            + "  if (dist <= moments.x) return 1.0;\n"
+            + "  float var = abs(moments.y - moments.x * moments.x);\n"
+            + "  float dlt = dist - moments.x;\n"
+            + "  float cheb = var / (var + dlt * dlt + 1e-4);\n"
+            + "  return max(cheb * cheb * cheb, 0.05);\n"
+            + "}\n";
+    }
+}

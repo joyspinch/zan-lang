@@ -1,0 +1,833 @@
+using System;
+
+namespace Zan.Office.Core;
+
+// 工作表：行→(列→单元格) 两级键控稀疏表 + 列宽表 + 合并区 + 视图事实（冻结窗格）。
+//
+// 存储选型（两方案取舍，结论：两级键控，弃"行段数组"）：
+//   1) 两级键控（本实现）：Sheet.rows: Dict<行号, Row>，Row.cells: Dict<列号, Cell>。
+//      插入/删除行只对受影响行的"行键"重挂（O(受影响行数)），整行属性随 Row 对象
+//      一起搬；行/列属性有天然挂点；稀疏语义干净（没内容就没记录）。
+//   2) 行段数组（xlsx 内存模型常见）：行内连续列槽 + run 编码。缓存友好，但插入/
+//      删除要搬移与重编码槽位，Zan 无结构体数组与 Sort，实现与验证成本高出一个量级；
+//      且稀疏大表（10 万行×用 3 列）下段数组要么浪费要么碎片化。
+//   渲染热路径走 UI 层自己的快照/游标，不靠这里的遍历性能。
+//
+// 稀疏不变量（读改一致）：单元格记录存在 ⇔ kind!=Blank || styleId!=0 || formula!=null；
+// 行记录存在 ⇔ 有单元格记录 || customHeight || hidden || styleId!=0；列记录同理。
+// 所有写入走 SetXxxCore 原语（命令层是唯一正规入口），原语负责维护不变量与 maxRow/maxCol。
+public class Sheet {
+    // 行/列上限（xlsx 口径：1048576 行 × 16384 列）。命令层用它校验越界。
+    public static int MaxRows = 1048576;
+    public static int MaxCols = 16384;
+
+    // 工作簿内稳定 id（命令按 id 寻址；重命名/移动/删除其他表都不打断既有命令引用）。
+    public int id;
+    // 表名（工作簿内唯一）。
+    public string name;
+    // 行号 → 行记录（键控稀疏）。
+    public Dictionary<int, Row> rows;
+    // 列号 → 列记录（只有显式设置过的列才有）。
+    public Dictionary<int, Column> cols;
+    // 合并区列表（文档事实；AddMerge 保证互不重叠）。
+    public List<RangeRef> merges;
+    // 本表字符串池（文本/错误信息；单元格持 id）。
+    public StringPool strings;
+    // 默认列宽（字符单位，xlsx 口径）与默认行高（磅）。
+    public double defaultColWidth;
+    public double defaultRowHeight;
+    // 冻结窗格（前 N 行/列冻结；0 = 不冻结）。
+    public int freezeRows;
+    public int freezeCols;
+    // 已用范围上界（写时维护的派生数：只增不减，可能偏大；给 xlsx <dimension> 与
+    // UI 初始化范围用，别当精确 bbox 用）。
+    public int maxRow;
+    public int maxCol;
+    // 标签颜色（0 = 无/默认；非零为 ARGB，例如 0xFF217346）。
+    public int tabColorArgb;
+    public bool tabColorModified;
+    // 条件格式规则列表。
+    public List<CondFormatRule> condFormats;
+    public bool condFormatsModified;
+    // 数据验证规则列表。
+    public List<DataValidationRule> validations;
+    public bool validationsModified;
+    // 嵌入式图表列表。
+    public List<SheetChart> charts;
+    public bool chartsModified;
+    // 嵌入式图片列表。
+    public List<SheetPicture> pictures;
+    public bool picturesModified;
+    // 行/列结构（插入/删除）是否被修改（避免 passthrough 将旧行/列索引的未建模属性错贴到新索引）。
+    public bool rowsStructurallyModified;
+    public bool colsStructurallyModified;
+    // 单元格批注列表（ECMA-376 xl/comments*.xml）。
+    public List<CellComment> comments;
+    public bool commentsModified;
+    // 单元格超链接列表（ECMA-376 <hyperlinks> + sheet .rels）。
+    public List<SheetHyperlink> hyperlinks;
+    public bool hyperlinksModified;
+    // 富文本 sharedStrings 保真映射（((long)row << 20) | (long)col → 原纯文本与 <si> 内部 XML）。
+    public Dictionary<long, string> richTextRaw;
+    public Dictionary<long, string> richTextPlain;
+    // 单元格内局部富文本模型（按单元格键拆表，保持 Cell 窄主记录零膨胀）。
+    public Dictionary<long, List<CellRichRun>> richTextRuns;
+    // 页面设置（0=默认/横向，1=纵向 portrait，2=横向 landscape；页边距单位英寸）。
+    public int pageOrientation;
+    public int pagePaperSize;
+    public double marginTopIn;
+    public double marginBottomIn;
+    public double marginLeftIn;
+    public double marginRightIn;
+    public int fitToWidth;
+    public int fitToHeight;
+    public bool repeatHeaderRows;
+    public bool pageSetupModified;
+    // 视图与打印网格线、自动筛选范围（ECMA-376 roundtrip 保真）。
+    public bool showGridlines;
+    public bool printGridlines;
+    public bool printOptionsModified;
+    public bool hasAutoFilter;
+    public RangeRef autoFilterRange;
+    public bool autoFilterModified;
+    // Wave 10G：数据透视表列表。
+    public List<PivotTableDef> pivotTables;
+    public bool pivotTablesModified;
+    // Wave 11B：结构化表格列表（ListObject）。
+    public List<TableDef> tables;
+    public bool tablesModified;
+    // Wave 11A：动态数组溢出追踪（派生运行态，不进 undo 栈；key = ((long)row << 22) | (long)col）。
+    public Dictionary<long, RangeRef> spillRanges;
+    public Dictionary<long, long> spillOwners;
+    // 单元格内容/公式变更版本号（供条件格式 DataBar/ColorScale 等缓存跨格统计值）。
+    public int dataRevision;
+    // 工作表保护与单元格迷你图。
+    public SheetProtection protection;
+    public bool protectionModified;
+    public List<SparklineGroup> sparklines;
+    public bool sparklinesModified;
+
+    public Sheet(int id, string name) {
+        this.id = id;
+        this.name = name;
+        this.rows = new Dictionary<int, Row>();
+        this.cols = new Dictionary<int, Column>();
+        this.merges = new List<RangeRef>();
+        this.strings = new StringPool();
+        this.defaultColWidth = 8.43;
+        this.defaultRowHeight = 15.0;
+        this.freezeRows = 0;
+        this.freezeCols = 0;
+        this.maxRow = 0 - 1;
+        this.maxCol = 0 - 1;
+        this.tabColorArgb = 0;
+        this.tabColorModified = false;
+        this.condFormats = new List<CondFormatRule>();
+        this.condFormatsModified = false;
+        this.validations = new List<DataValidationRule>();
+        this.validationsModified = false;
+        this.charts = new List<SheetChart>();
+        this.chartsModified = false;
+        this.pictures = new List<SheetPicture>();
+        this.picturesModified = false;
+        this.rowsStructurallyModified = false;
+        this.colsStructurallyModified = false;
+        this.comments = new List<CellComment>();
+        this.commentsModified = false;
+        this.hyperlinks = new List<SheetHyperlink>();
+        this.hyperlinksModified = false;
+        this.richTextRaw = new Dictionary<long, string>();
+        this.richTextPlain = new Dictionary<long, string>();
+        this.richTextRuns = new Dictionary<long, List<CellRichRun>>();
+        this.pageOrientation = 0;
+        this.pagePaperSize = 9;
+        this.marginTopIn = 0.75;
+        this.marginBottomIn = 0.75;
+        this.marginLeftIn = 0.70;
+        this.marginRightIn = 0.70;
+        this.fitToWidth = 0;
+        this.fitToHeight = 0;
+        this.repeatHeaderRows = false;
+        this.pageSetupModified = false;
+        this.showGridlines = true;
+        this.printGridlines = false;
+        this.printOptionsModified = false;
+        this.hasAutoFilter = false;
+        this.autoFilterRange = RangeRef.Cell(0, 0);
+        this.autoFilterModified = false;
+        this.pivotTables = new List<PivotTableDef>();
+        this.pivotTablesModified = false;
+        this.tables = new List<TableDef>();
+        this.tablesModified = false;
+        this.spillRanges = new Dictionary<long, RangeRef>();
+        this.spillOwners = new Dictionary<long, long>();
+        this.dataRevision = 1;
+        this.protection = new SheetProtection();
+        this.protectionModified = false;
+        this.sparklines = new List<SparklineGroup>();
+        this.sparklinesModified = false;
+    }
+
+    // ---- 行/列记录 ----
+
+    public static long RichKey(int row, int col) {
+        return ((long)row << 20) | (long)col;
+    }
+
+    // 写入单元格局部富文本（同步更新单元格纯文本值并清理旧 raw 透传缓存）。
+    public void SetCellRichRuns(int row, int col, List<CellRichRun> runs) {
+        long rk = Sheet.RichKey(row, col);
+        if (runs == null || runs.Count == 0) {
+            if (this.richTextRuns.ContainsKey(rk)) { this.richTextRuns.Remove(rk); }
+            return;
+        }
+        List<CellRichRun> copied = new List<CellRichRun>();
+        for (int i = 0; i < runs.Count; i = i + 1) {
+            if (runs[i] != null) { copied.Add(runs[i].Clone()); }
+        }
+        string plain = CellRichRun.PlainText(copied);
+        this.SetCellValue(row, col, CellValue.Text(plain));
+        this.richTextRuns[rk] = copied;
+        if (this.richTextRaw.ContainsKey(rk)) { this.richTextRaw.Remove(rk); }
+        if (this.richTextPlain.ContainsKey(rk)) { this.richTextPlain.Remove(rk); }
+    }
+
+    // 读取单元格局部富文本（仅当拼串仍与当前单元格文本一致时返回）。
+    public List<CellRichRun> GetCellRichRuns(int row, int col) {
+        if (this.richTextRuns == null || this.richTextRuns.Count == 0) { return null; }
+        long rk = Sheet.RichKey(row, col);
+        List<CellRichRun> runs = null;
+        if (!this.richTextRuns.TryGetValue(rk, out runs) || runs == null || runs.Count == 0) { return null; }
+        Cell c = this.GetCell(row, col);
+        if (c == null || c.kind != CellValueKind.Text) { return null; }
+        string curTxt = this.GetText(row, col);
+        if (CellRichRun.PlainText(runs) != curTxt) { return null; }
+        return runs;
+    }
+
+    public void ClearCellRichRuns(int row, int col) {
+        long rk = Sheet.RichKey(row, col);
+        if (this.richTextRuns != null && this.richTextRuns.ContainsKey(rk)) {
+            this.richTextRuns.Remove(rk);
+        }
+    }
+
+    // 取行记录；不存在返回 null（稀疏）。
+    public Row GetRow(int rowIndex) {
+        Row r = null;
+        if (this.rows.TryGetValue(rowIndex, out r)) {
+            return r;
+        }
+        return null;
+    }
+
+    // 取或建行记录；顺带推进 maxRow 上界（所有行记录的创建都过这里——maxRow 是
+    // "任何记录"的上界，不只是单元格，行高/行样式行也算用过）。
+    public Row EnsureRow(int rowIndex) {
+        Row r = null;
+        if (this.rows.TryGetValue(rowIndex, out r)) {
+            return r;
+        }
+        Row made = new Row(rowIndex);
+        this.rows.Add(rowIndex, made);
+        if (rowIndex > this.maxRow) { this.maxRow = rowIndex; }
+        return made;
+    }
+
+    // 取列记录；不存在返回 null。
+    public Column GetColumn(int colIndex) {
+        Column c = null;
+        if (this.cols.TryGetValue(colIndex, out c)) {
+            return c;
+        }
+        return null;
+    }
+
+    // 取或建列记录；顺带推进 maxCol 上界（口径同 EnsureRow）。
+    public Column EnsureColumn(int colIndex) {
+        Column c = null;
+        if (this.cols.TryGetValue(colIndex, out c)) {
+            return c;
+        }
+        Column made = new Column(colIndex);
+        this.cols.Add(colIndex, made);
+        if (colIndex > this.maxCol) { this.maxCol = colIndex; }
+        return made;
+    }
+
+    // ---- 单元格读取 ----
+
+    // 取单元格记录；不存在返回 null（调用方判空——编译期强制）。
+    public Cell GetCell(int row, int col) {
+        Row r = this.GetRow(row);
+        if (r == null) { return null; }
+        return r.GetCell(col);
+    }
+
+    // 取或建单元格记录；上界推进由 EnsureRow（maxRow）与这里（maxCol）完成。
+    public Cell EnsureCell(int row, int col) {
+        Row r = this.EnsureRow(row);
+        Cell c = r.EnsureCell(col);
+        if (col > this.maxCol) { this.maxCol = col; }
+        return c;
+    }
+
+    // 值种类（无分配快速路径——UI 每帧取种类走这里）。
+    public CellValueKind GetKind(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null) { return CellValueKind.Blank; }
+        return c.kind;
+    }
+
+    // 数字值（非数字返回 0——先 GetKind 判种类再取值是正规姿势）。
+    public double GetNumber(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null || c.kind != CellValueKind.Number) { return 0.0; }
+        return c.number;
+    }
+
+    // 文本值（非文本返回空串）。
+    public string GetText(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null || c.kind != CellValueKind.Text) { return ""; }
+        if (c.textId < 0) { return ""; }
+        return this.strings.Get(c.textId);
+    }
+
+    // 布尔值（非布尔返回 false）。
+    public bool GetBool(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null || c.kind != CellValueKind.Bool) { return false; }
+        return c.flag;
+    }
+
+    // 错误码（非错误返回 None）。
+    public CellError GetError(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null || c.kind != CellValueKind.Error) { return CellError.None; }
+        return c.err;
+    }
+
+    // 错误补充信息（非错误返回空串）。
+    public string GetErrorInfo(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null || c.kind != CellValueKind.Error) { return ""; }
+        if (c.textId < 0) { return ""; }
+        return this.strings.Get(c.textId);
+    }
+
+    // 完整值对象（每次新建；批量拷贝/存盘用，热路径用上面的无分配取值器）。
+    public CellValue GetCellValue(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null || c.kind == CellValueKind.Blank) { return CellValue.Blank(); }
+        CellValue v = new CellValue(c.kind);
+        v.number = c.number;
+        v.flag = c.flag;
+        v.error = c.err;
+        if (c.textId >= 0) { v.text = this.strings.Get(c.textId); }
+        return v;
+    }
+
+    // 样式 id（0 = 默认）。
+    public int GetStyleId(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null) { return 0; }
+        return c.styleId;
+    }
+
+    // 有效样式 id（按 ECMA-376 继承链：单元格 -> 行 -> 列 -> 默认 0）。
+    public int EffectiveStyleIdAt(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c != null && c.styleId != 0) { return c.styleId; }
+        Row r = this.GetRow(row);
+        if (r != null && r.styleId != 0) { return r.styleId; }
+        Column cl = this.GetColumn(col);
+        if (cl != null && cl.styleId != 0) { return cl.styleId; }
+        return 0;
+    }
+
+    // 公式文本（无公式返回 null）。
+    public string GetFormula(int row, int col) {
+        Cell c = this.GetCell(row, col);
+        if (c == null) { return null; }
+        return c.formula;
+    }
+
+    // 单元格是否有任何记录（含"仅样式"的格式化空格）。
+    public bool HasCell(int row, int col) {
+        return this.GetCell(row, col) != null;
+    }
+
+    // ---- 写入原语（命令层的执行面） ----
+
+    // 设值。Blank 语义 = 清内容（值、公式全清，样式保留；样式也为默认则摘除记录——
+    // 稀疏纪律）。设非 Blank 值不动公式（公式与值是两个事实，重算引擎分开写）。
+    // 若该格原是溢出子格，则摘除 spillOwners 标记表示已被真实内容覆盖。
+    public void SetCellValue(int row, int col, CellValue v) {
+        if (this.spillOwners != null) {
+            long sk = Sheet.PackCellKey(row, col);
+            if (this.spillOwners.ContainsKey(sk)) {
+                this.spillOwners.Remove(sk);
+            }
+        }
+        this.SetCellValueRaw(row, col, v);
+    }
+
+    // 溢出引擎写回子格值（保留 spillOwners 归属关系）。
+    public void SetSpillChildValue(int row, int col, CellValue v) {
+        this.SetCellValueRaw(row, col, v);
+    }
+
+    private void SetCellValueRaw(int row, int col, CellValue v) {
+        if (v.kind == CellValueKind.Blank) {
+            Cell c = this.GetCell(row, col);
+            if (c == null) { return; }
+            c.kind = CellValueKind.Blank;
+            c.number = 0.0;
+            c.flag = false;
+            c.err = CellError.None;
+            c.textId = 0 - 1;
+            c.formula = null;
+            this.PruneCell(row, col);
+            this.dataRevision = this.dataRevision + 1;
+            return;
+        }
+        Cell cell = this.EnsureCell(row, col);
+        cell.kind = v.kind;
+        cell.number = v.number;
+        cell.flag = v.flag;
+        cell.err = v.error;
+        cell.textId = this.strings.Intern(v.text);
+        this.dataRevision = this.dataRevision + 1;
+    }
+
+    // 设样式 id（0 = 回默认；记录随之可摘）。
+    public void SetCellStyleCore(int row, int col, int styleId) {
+        Cell c = this.EnsureCell(row, col);
+        c.styleId = styleId;
+        this.PruneCell(row, col);
+    }
+
+    // 设公式文本（null = 清除；不动缓存值——重算由上层引擎负责）。
+    public void SetFormulaCore(int row, int col, string formula) {
+        Cell c = this.EnsureCell(row, col);
+        c.formula = formula;
+        this.PruneCell(row, col);
+        this.dataRevision = this.dataRevision + 1;
+    }
+
+    // 行高（磅；customHeight=true）。height 传负数等效清除自定义行高。
+    public void SetRowHeightCore(int row, double height) {
+        if (height < 0.0) {
+            this.ClearRowHeight(row);
+            return;
+        }
+        Row r = this.EnsureRow(row);
+        r.height = height;
+        r.customHeight = true;
+    }
+
+    // 清自定义行高（回落 defaultRowHeight；行记录若无其他属性则回收）。
+    public void ClearRowHeight(int row) {
+        Row r = this.GetRow(row);
+        if (r == null) { return; }
+        r.customHeight = false;
+        r.height = 0.0;
+        this.PruneRow(row);
+    }
+
+    // 列宽（字符单位）。width 传负数等效清除自定义列宽。
+    public void SetColWidthCore(int col, double width) {
+        if (width < 0.0) {
+            this.ClearColWidth(col);
+            return;
+        }
+        Column c = this.EnsureColumn(col);
+        c.width = width;
+        c.customWidth = true;
+    }
+
+    // 清自定义列宽。
+    public void ClearColWidth(int col) {
+        Column c = this.GetColumn(col);
+        if (c == null) { return; }
+        c.customWidth = false;
+        c.width = 0.0;
+        if (c.IsEmpty()) { this.cols.Remove(col); }
+    }
+
+    // 生效列宽（自定义或默认）。
+    public double GetColWidth(int col) {
+        Column c = this.GetColumn(col);
+        if (c == null || !c.customWidth) { return this.defaultColWidth; }
+        return c.width;
+    }
+
+    // 生效行高（自定义或默认）。
+    public double GetRowHeight(int row) {
+        Row r = this.GetRow(row);
+        if (r == null || !r.customHeight) { return this.defaultRowHeight; }
+        return r.height;
+    }
+
+    // 加合并区：要求归一、面积≥2、与现有合并区不重叠。违反返回 false（不抛异常，
+    // 命令层要把"用户选了个非法合并"翻译成可查询的失败）。
+    public bool AddMerge(RangeRef r) {
+        if (!r.IsNormalized() || r.Area() < 2) { return false; }
+        for (int i = 0; i < this.merges.Count; i = i + 1) {
+            if (this.merges[i].Intersects(r)) { return false; }
+        }
+        this.merges.Add(r);
+        return true;
+    }
+
+    // 移除合并区（按形状精确匹配）。
+    public bool RemoveMerge(RangeRef r) {
+        for (int i = 0; i < this.merges.Count; i = i + 1) {
+            if (this.merges[i].SameAs(r)) {
+                this.merges.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 单元格记录总数（稀疏度观察用）。
+    public long CellCount() {
+        long n = 0;
+        List<int> rowKeys = this.rows.Keys;
+        for (int i = 0; i < rowKeys.Count; i = i + 1) {
+            Row r = null;
+            if (this.rows.TryGetValue(rowKeys[i], out r)) {
+                n = n + r.cells.Count;
+            }
+        }
+        return n;
+    }
+
+    // 已用范围上界（0 基矩形；空表返回 (0,0,-1,-1) 形状——min>max 表示"无内容"）。
+    public RangeRef GetUsedRange() {
+        return new RangeRef(0, 0, this.maxRow, this.maxCol);
+    }
+
+    // 查找覆盖指定格的首条数据验证规则。
+    public DataValidationRule FindValidation(int row, int col) {
+        if (this.validations == null) { return null; }
+        for (int i = this.validations.Count - 1; i >= 0; i = i - 1) {
+            if (this.validations[i].Contains(row, col)) {
+                return this.validations[i];
+            }
+        }
+        return null;
+    }
+
+    // 查找指定格批注；无批注返回 null。
+    public CellComment FindComment(int row, int col) {
+        if (this.comments == null) { return null; }
+        for (int i = 0; i < this.comments.Count; i = i + 1) {
+            CellComment cm = this.comments[i];
+            if (cm != null && cm.row == row && cm.col == col) { return cm; }
+        }
+        return null;
+    }
+
+    // 设置或删除指定格批注（text 为 null 或空串表示删除）。
+    public void SetCommentCore(int row, int col, string author, string text) {
+        if (this.comments == null) { this.comments = new List<CellComment>(); }
+        string txt = text != null ? text : "";
+        string auth = author != null ? author : "";
+        for (int i = 0; i < this.comments.Count; i = i + 1) {
+            CellComment cm = this.comments[i];
+            if (cm != null && cm.row == row && cm.col == col) {
+                if (txt.Length == 0) {
+                    this.comments.RemoveAt(i);
+                } else {
+                    cm.author = auth;
+                    cm.text = txt;
+                }
+                this.commentsModified = true;
+                return;
+            }
+        }
+        if (txt.Length > 0) {
+            this.comments.Add(new CellComment(row, col, auth, txt));
+            this.commentsModified = true;
+        }
+    }
+
+    // 查找指定格超链接；无则返回 null。
+    public SheetHyperlink FindHyperlink(int row, int col) {
+        if (this.hyperlinks == null) { return null; }
+        for (int i = this.hyperlinks.Count - 1; i >= 0; i = i - 1) {
+            SheetHyperlink hl = this.hyperlinks[i];
+            if (hl != null && hl.Contains(row, col)) { return hl; }
+        }
+        return null;
+    }
+
+    // 设置或移除指定格超链接（target 与 location 均为空时移除）。
+    public void SetHyperlinkCore(int row, int col, string target, string location, string tooltip, string display) {
+        if (this.hyperlinks == null) { this.hyperlinks = new List<SheetHyperlink>(); }
+        string tgt = target != null ? target.Trim() : "";
+        string loc = location != null ? location.Trim() : "";
+        string tip = tooltip != null ? tooltip : "";
+        string disp = display != null ? display : "";
+        for (int i = this.hyperlinks.Count - 1; i >= 0; i = i - 1) {
+            SheetHyperlink hl = this.hyperlinks[i];
+            if (hl != null && hl.Contains(row, col)) {
+                if (hl.range.minRow == row && hl.range.maxRow == row &&
+                    hl.range.minCol == col && hl.range.maxCol == col) {
+                    this.hyperlinks.RemoveAt(i);
+                }
+            }
+        }
+        if (tgt.Length > 0 || loc.Length > 0) {
+            this.hyperlinks.Add(new SheetHyperlink(RangeRef.Cell(row, col), tgt, loc, tip, disp));
+        }
+        this.hyperlinksModified = true;
+    }
+
+    public PivotTableDef FindPivotAt(int row, int col) {
+        if (this.pivotTables == null) { return null; }
+        for (int i = this.pivotTables.Count - 1; i >= 0; i = i - 1) {
+            PivotTableDef pt = this.pivotTables[i];
+            if (pt != null && pt.ContainsCell(row, col)) { return pt; }
+        }
+        return null;
+    }
+
+    public int FindPivotIndexAt(int row, int col) {
+        if (this.pivotTables == null) { return 0 - 1; }
+        for (int i = this.pivotTables.Count - 1; i >= 0; i = i - 1) {
+            PivotTableDef pt = this.pivotTables[i];
+            if (pt != null && pt.ContainsCell(row, col)) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    public TableDef FindTableAt(int row, int col) {
+        if (this.tables == null) { return null; }
+        for (int i = this.tables.Count - 1; i >= 0; i = i - 1) {
+            TableDef tb = this.tables[i];
+            if (tb != null && tb.Contains(row, col)) { return tb; }
+        }
+        return null;
+    }
+
+    public TableDef FindTableByName(string name) {
+        if (this.tables == null || name == null || name.Length == 0) { return null; }
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < this.tables.Count; i = i + 1) {
+            TableDef tb = this.tables[i];
+            if (tb == null) { continue; }
+            if (tb.name != null && tb.name.Trim().ToLower() == low) { return tb; }
+            if (tb.displayName != null && tb.displayName.Trim().ToLower() == low) { return tb; }
+        }
+        return null;
+    }
+
+    // 评估指定格的条件格式效果（命中 CellIs/TextContains/ColorScale/DataBar/Formula/IconSet/Duplicates）。
+    public bool EvaluateCondFormat(int row, int col,
+        out int outFillArgb, out int outFontArgb, out double outBarRatio, out int outBarColor) {
+        int iconDummy = 0;
+        return this.EvaluateCondFormatEx(row, col, out outFillArgb, out outFontArgb, out outBarRatio, out outBarColor, out iconDummy);
+    }
+
+    public bool EvaluateCondFormatEx(int row, int col,
+        out int outFillArgb, out int outFontArgb, out double outBarRatio, out int outBarColor, out int outIconCode) {
+        outFillArgb = 0;
+        outFontArgb = 0;
+        outBarRatio = 0.0;
+        outBarColor = 0;
+        outIconCode = 0;
+        if (this.condFormats == null || this.condFormats.Count == 0) { return false; }
+        bool any = false;
+        for (int i = 0; i < this.condFormats.Count; i = i + 1) {
+            int f = 0;
+            int fg = 0;
+            double br = 0.0;
+            int bc = 0;
+            int ic = 0;
+            if (this.condFormats[i].MatchCellEx(this, row, col, out f, out fg, out br, out bc, out ic)) {
+                if (f != 0 && outFillArgb == 0) { outFillArgb = f; }
+                if (fg != 0 && outFontArgb == 0) { outFontArgb = fg; }
+                if (br > 0.0 && outBarRatio <= 0.0) { outBarRatio = br; outBarColor = bc; }
+                if (ic > 0 && outIconCode == 0) { outIconCode = ic; }
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    // ---- Wave 11A：动态数组溢出追踪原语 ----
+
+    public static long PackCellKey(int row, int col) {
+        return ((long)row << 22) | (long)col;
+    }
+
+    public static int UnpackCellRow(long key) {
+        return (int)((key >> 22) & 4194303);
+    }
+
+    public static int UnpackCellCol(long key) {
+        return (int)(key & 4194303);
+    }
+
+    public bool IsSpillChild(int row, int col) {
+        if (this.spillOwners == null) { return false; }
+        return this.spillOwners.ContainsKey(Sheet.PackCellKey(row, col));
+    }
+
+    public bool TryGetSpillOrigin(int row, int col, out int originRow, out int originCol) {
+        originRow = 0 - 1;
+        originCol = 0 - 1;
+        if (this.spillOwners == null) { return false; }
+        long oKey = 0;
+        if (this.spillOwners.TryGetValue(Sheet.PackCellKey(row, col), out oKey)) {
+            originRow = Sheet.UnpackCellRow(oKey);
+            originCol = Sheet.UnpackCellCol(oKey);
+            return true;
+        }
+        return false;
+    }
+
+    public bool TryGetSpillRange(int row, int col, out RangeRef outRange) {
+        outRange = RangeRef.Cell(row, col);
+        long key = Sheet.PackCellKey(row, col);
+        if (this.spillRanges != null && this.spillRanges.TryGetValue(key, out outRange)) {
+            return true;
+        }
+        long oKey = 0;
+        if (this.spillOwners != null && this.spillOwners.TryGetValue(key, out oKey)) {
+            if (this.spillRanges != null && this.spillRanges.TryGetValue(oKey, out outRange)) {
+                return true;
+            }
+        }
+        outRange = RangeRef.Cell(row, col);
+        return false;
+    }
+
+    public const int MaxSpillCells = 200000;
+
+    public void SetSpill(int originRow, int originCol, RangeRef range) {
+        if (this.spillRanges == null) { this.spillRanges = new Dictionary<long, RangeRef>(); }
+        if (this.spillOwners == null) { this.spillOwners = new Dictionary<long, long>(); }
+        RangeRef norm = range.Normalized();
+        if (norm.minRow < 0 || norm.minCol < 0 || norm.maxRow >= Sheet.MaxRows || norm.maxCol >= Sheet.MaxCols) {
+            return;
+        }
+        long area = (long)(norm.maxRow - norm.minRow + 1) * (long)(norm.maxCol - norm.minCol + 1);
+        if (area <= 0L || area > (long)Sheet.MaxSpillCells) {
+            return;
+        }
+        long oKey = Sheet.PackCellKey(originRow, originCol);
+        this.ClearSpillMeta(originRow, originCol);
+        this.spillRanges[oKey] = norm;
+        for (int r = norm.minRow; r <= norm.maxRow; r = r + 1) {
+            for (int c = norm.minCol; c <= norm.maxCol; c = c + 1) {
+                if (r == originRow && c == originCol) { continue; }
+                long cKey = Sheet.PackCellKey(r, c);
+                this.spillOwners[cKey] = oKey;
+            }
+        }
+    }
+
+    public void ClearSpillMeta(int originRow, int originCol) {
+        if (this.spillRanges == null) { return; }
+        long oKey = Sheet.PackCellKey(originRow, originCol);
+        RangeRef oldRange;
+        if (!this.spillRanges.TryGetValue(oKey, out oldRange)) { return; }
+        this.spillRanges.Remove(oKey);
+        if (this.spillOwners == null) { return; }
+        for (int r = oldRange.minRow; r <= oldRange.maxRow; r = r + 1) {
+            for (int c = oldRange.minCol; c <= oldRange.maxCol; c = c + 1) {
+                if (r == originRow && c == originCol) { continue; }
+                long cKey = Sheet.PackCellKey(r, c);
+                long curOwner = 0;
+                if (this.spillOwners.TryGetValue(cKey, out curOwner) && curOwner == oKey) {
+                    this.spillOwners.Remove(cKey);
+                }
+            }
+        }
+    }
+
+    public void ClearAllSpills() {
+        if (this.spillRanges != null) { this.spillRanges.Clear(); }
+        if (this.spillOwners != null) { this.spillOwners.Clear(); }
+    }
+
+    // 工作表保护生效时判定某单元格是否被锁定（按 Cell -> Row -> Col 样式继承；styleId==0 默认 locked=true）。
+    public bool IsCellLocked(Workbook wb, int row, int col) {
+        if (this.protection == null || !this.protection.enabled) { return false; }
+        int sid = this.EffectiveStyleIdAt(row, col);
+        if (sid <= 0 || wb == null || wb.styles == null) { return true; }
+        if (sid >= wb.styles.Count) { return true; }
+        CellStyle st = wb.styles.Get(sid);
+        return st == null ? true : st.locked;
+    }
+
+    public bool IsRangeHasLockedCell(Workbook wb, RangeRef rng) {
+        if (this.protection == null || !this.protection.enabled) { return false; }
+        RangeRef n = rng.Normalized();
+        long area = n.Area();
+        if (area <= 4096) {
+            for (int r = n.minRow; r <= n.maxRow; r = r + 1) {
+                for (int c = n.minCol; c <= n.maxCol; c = c + 1) {
+                    if (this.IsCellLocked(wb, r, c)) { return true; }
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    public bool IsCellFormulaHidden(Workbook wb, int row, int col) {
+        if (this.protection == null || !this.protection.enabled) { return false; }
+        int sid = this.EffectiveStyleIdAt(row, col);
+        if (sid <= 0 || wb == null || wb.styles == null) { return false; }
+        if (sid >= wb.styles.Count) { return false; }
+        CellStyle st = wb.styles.Get(sid);
+        return st != null && st.hidden;
+    }
+
+    public bool FindSparkline(int row, int col, out SparklineGroup outGroup, out SparklineItem outItem) {
+        outGroup = null;
+        outItem = null;
+        if (this.sparklines == null || this.sparklines.Count == 0) { return false; }
+        for (int gi = this.sparklines.Count - 1; gi >= 0; gi = gi - 1) {
+            SparklineGroup g = this.sparklines[gi];
+            if (g == null || g.items == null) { continue; }
+            for (int ii = g.items.Count - 1; ii >= 0; ii = ii - 1) {
+                SparklineItem it = g.items[ii];
+                if (it != null && it.row == row && it.col == col) {
+                    outGroup = g;
+                    outItem = it;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ---- 稀疏不变量维护（原语内部用） ----
+
+    // 摘除"空"单元格记录；行记录随之也可能回收。
+    private void PruneCell(int row, int col) {
+        Row r = this.GetRow(row);
+        if (r == null) { return; }
+        Cell c = r.GetCell(col);
+        if (c == null) { return; }
+        if (!c.IsEmpty()) { return; }
+        r.cells.Remove(col);
+        this.PruneRow(row);
+    }
+
+    // 行记录无内容且无行级属性时回收。
+    private void PruneRow(int row) {
+        Row r = this.GetRow(row);
+        if (r == null) { return; }
+        if (!r.IsEmpty()) { return; }
+        if (r.customHeight || r.hidden || r.styleId != 0) { return; }
+        this.rows.Remove(row);
+    }
+}

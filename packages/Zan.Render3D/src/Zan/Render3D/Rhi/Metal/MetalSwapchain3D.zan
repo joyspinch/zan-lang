@@ -1,0 +1,162 @@
+// MetalSwapchain3D.zan: 纯 Zan Apple Metal 原生 CAMetalLayer 零拷贝窗口呈现交换链（macOS / iOS arm64，零 C 胶水）。
+//
+// 特性：
+//   - 绑定宿主窗口的 CAMetalLayer，配置 MTLDevice、BGRA8Unorm/RGBA8Unorm 像素格式与 drawableSize；
+//   - PresentFromPipeline 通过 nextDrawable + MTLBlitCommandEncoder::copyFromTexture:toTexture: + presentDrawable:
+//     将 MetalRasterPipeline3D 渲染目标零 CPU 回读直出屏幕；
+//   - 支持动态 Resize(w, h) 更新 drawableSize，在非 Apple 平台编译期安全降级返回 false。
+
+using System;
+using System.Runtime.InteropServices;
+
+namespace Zan.Render3D.Rhi.Metal;
+
+public sealed class MetalSwapchain3D {
+    private MetalDevice3D mtl;
+    private nint metalLayer;
+    private int width;
+    private int height;
+    private long presentCount;
+    private bool ready;
+
+#if (MACOS || IOS) && ARM64
+    private static bool selsLoaded;
+    private static nint fnSend;
+    private static nint fnSelReg;
+    private static nint fnPoolPush;
+    private static nint fnPoolPop;
+    private static nint selSetDevice;
+    private static nint selSetPixelFmt;
+    private static nint selSetFramebufferOnly;
+    private static nint selSetDrawableSize;
+    private static nint selNextDrawable;
+    private static nint selTexture;
+    private static nint selCmdBuffer;
+    private static nint selBlitEncoder;
+    private static nint selCopyTex;
+    private static nint selEndEncoding;
+    private static nint selPresentDrawable;
+    private static nint selCommit;
+
+    private static nint RegSel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        nint s = NativeMemory.Invoke<nint>(fnSelReg, p);
+        Marshal.FreeHGlobal(p);
+        return s;
+    }
+
+    private static bool LoadSelectors() {
+        if (selsLoaded) { return fnSend != (nint)0 && selNextDrawable != (nint)0; }
+        selsLoaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objc == (nint)0) { return false; }
+        fnSend = Interop.Symbol(objc, "objc_msgSend");
+        fnSelReg = Interop.Symbol(objc, "sel_registerName");
+        fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnSend == (nint)0 || fnSelReg == (nint)0) { return false; }
+        selSetDevice = RegSel("setDevice:");
+        selSetPixelFmt = RegSel("setPixelFormat:");
+        selSetFramebufferOnly = RegSel("setFramebufferOnly:");
+        selSetDrawableSize = RegSel("setDrawableSize:");
+        selNextDrawable = RegSel("nextDrawable");
+        selTexture = RegSel("texture");
+        selCmdBuffer = RegSel("commandBuffer");
+        selBlitEncoder = RegSel("blitCommandEncoder");
+        selCopyTex = RegSel("copyFromTexture:toTexture:");
+        selEndEncoding = RegSel("endEncoding");
+        selPresentDrawable = RegSel("presentDrawable:");
+        selCommit = RegSel("commit");
+        return true;
+    }
+#endif
+
+    public MetalSwapchain3D(MetalDevice3D device) {
+        this.mtl = device;
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int Width { get { return this.width; } }
+    public int Height { get { return this.height; } }
+    public long PresentCount { get { return this.presentCount; } }
+
+    public bool InitializeMetalLayer(nint caMetalLayer, int targetWidth, int targetHeight) {
+#if (MACOS || IOS) && ARM64
+        if (this.mtl == null || !this.mtl.IsReady || caMetalLayer == (nint)0 || targetWidth <= 0 || targetHeight <= 0) {
+            return false;
+        }
+        if (!LoadSelectors()) { return false; }
+        this.metalLayer = caMetalLayer;
+        this.width = targetWidth;
+        this.height = targetHeight;
+
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDevice, this.mtl.RawDevice);
+        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetPixelFmt, 70UL); // MTLPixelFormatRGBA8Unorm
+        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetFramebufferOnly, 0); // NO -> allow Blit dst
+        // CGSize = { double width, double height } -> ARM64 HFA in d0, d1
+        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDrawableSize, (double)this.width, (double)this.height);
+        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+
+        this.ready = true;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool Resize(int newWidth, int newHeight) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || this.metalLayer == (nint)0 || newWidth <= 0 || newHeight <= 0) { return false; }
+        this.width = newWidth;
+        this.height = newHeight;
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        NativeMemory.InvokeVoid(fnSend, this.metalLayer, selSetDrawableSize, (double)this.width, (double)this.height);
+        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool PresentFromPipeline(MetalRasterPipeline3D pipeline) {
+        if (!this.ready || pipeline == null || !pipeline.IsReady) { return false; }
+        return this.PresentFromTexture(pipeline.ColorTextureObj);
+    }
+
+    public bool PresentFromTexture(nint srcTexObj) {
+#if (MACOS || IOS) && ARM64
+        if (!this.ready || srcTexObj == (nint)0) {
+            return false;
+        }
+        nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
+        nint drawable = NativeMemory.Invoke<nint>(fnSend, this.metalLayer, selNextDrawable);
+        bool ok = false;
+        if (drawable != (nint)0) {
+            nint dstTex = NativeMemory.Invoke<nint>(fnSend, drawable, selTexture);
+            nint cb = NativeMemory.Invoke<nint>(fnSend, this.mtl.RawCommandQueue, selCmdBuffer);
+            if (dstTex != (nint)0 && cb != (nint)0) {
+                nint enc = NativeMemory.Invoke<nint>(fnSend, cb, selBlitEncoder);
+                if (enc != (nint)0) {
+                    NativeMemory.InvokeVoid(fnSend, enc, selCopyTex, srcTexObj, dstTex);
+                    NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
+                    NativeMemory.InvokeVoid(fnSend, cb, selPresentDrawable, drawable);
+                    NativeMemory.InvokeVoid(fnSend, cb, selCommit);
+                    this.presentCount = this.presentCount + 1L;
+                    ok = true;
+                }
+            }
+        }
+        if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
+        return ok;
+#else
+        return false;
+#endif
+    }
+
+    public void Dispose() {
+        this.metalLayer = (nint)0;
+        this.ready = false;
+    }
+}

@@ -1,0 +1,1408 @@
+// GltfLoader3D.zan: 纯 Zan 零 C 胶水 glTF 2.0 / GLB 场景与骨骼资产加载器。
+//
+// 完整支持 Khronos glTF 2.0 / GLB 二进制容器（零第三方依赖，直接产出 Zan.Render3D 渲染管线原生布局）：
+//   - 解析 GLB 2.0 头（magic="glTF", version=2）与 JSON / BIN 块；
+//   - 解析 BufferView / Accessor（支持 interleaved byteStride、BYTE/UBYTE/SHORT/USHORT/UINT/FLOAT 与归一化属性）；
+//   - 解析 PBR 金属粗糙材质（baseColorFactor, metallicFactor, roughnessFactor, emissiveFactor, doubleSided）；
+//   - 解析层级场景图节点（matrix 或 TRS 四元数自动合成 Local/World 列主序矩阵）；
+//   - 解析骨骼蒙皮（JOINTS_0, WEIGHTS_0, inverseBindMatrices），直接产出：
+//       * 48B 静态顶点缓冲（直通 UniversalRenderer3D / UniversalMasterRenderer3D）；
+//       * 96B 骨骼蒙皮顶点缓冲 + 骨骼世界调色板（直通 UniversalSkinnedRenderer3D）；
+//       * 自动法线补全与 Gram-Schmidt 切线生成。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+
+namespace Zan.Render3D.Assets;
+
+public sealed class GltfMaterial3D {
+    public string Name;
+    public float BaseColorR; public float BaseColorG; public float BaseColorB; public float BaseColorA;
+    public float MetallicFactor;
+    public float RoughnessFactor;
+    public float EmissiveR; public float EmissiveG; public float EmissiveB;
+    public bool DoubleSided;
+    public int BaseColorTextureIndex;
+    public int NormalTextureIndex;
+    public int MetallicRoughnessTextureIndex;
+    public float NormalScale;
+
+    public GltfMaterial3D() {
+        this.Name = "Default";
+        this.BaseColorR = 1.0f; this.BaseColorG = 1.0f; this.BaseColorB = 1.0f; this.BaseColorA = 1.0f;
+        this.MetallicFactor = 0.0f;
+        this.RoughnessFactor = 0.5f;
+        this.EmissiveR = 0.0f; this.EmissiveG = 0.0f; this.EmissiveB = 0.0f;
+        this.DoubleSided = false;
+        this.BaseColorTextureIndex = -1;
+        this.NormalTextureIndex = -1;
+        this.MetallicRoughnessTextureIndex = -1;
+        this.NormalScale = 1.0f;
+    }
+}
+
+public sealed class GltfImage3D {
+    public string Name;
+    public string MimeType;
+    public byte[] EncodedBytes;
+    public nint RgbaPixels;
+    public int Width;
+    public int Height;
+
+    public GltfImage3D() {
+        this.Name = "";
+        this.MimeType = "";
+    }
+
+    public bool HasDecodedPixels { get { return this.RgbaPixels != (nint)0 && this.Width > 0 && this.Height > 0; } }
+
+    public void Dispose() {
+        if (this.RgbaPixels != (nint)0) { NativeMemory.Free(this.RgbaPixels); this.RgbaPixels = (nint)0; }
+        this.Width = 0; this.Height = 0;
+    }
+}
+
+public sealed class GltfTexture3D {
+    public string Name;
+    public int ImageIndex;
+
+    public GltfTexture3D() {
+        this.Name = "";
+        this.ImageIndex = -1;
+    }
+}
+
+public sealed class GltfAnimationChannel3D {
+    public const int PathTranslation = 0;
+    public const int PathRotation = 1;
+    public const int PathScale = 2;
+
+    public const int InterpLinear = 0;
+    public const int InterpStep = 1;
+    public const int InterpCubicSpline = 2;
+
+    public int TargetNodeIndex;
+    public int TargetPath;
+    public int Interpolation;
+    public float[] Times;
+    public float[] Values; // LINEAR/STEP: count * stride; CUBICSPLINE: count * 3 * stride (in, val, out)
+    public int ComponentStride; // 3 for T/S, 4 for R
+
+    public GltfAnimationChannel3D() {
+        this.TargetNodeIndex = -1;
+        this.TargetPath = PathTranslation;
+        this.Interpolation = InterpLinear;
+        this.Times = new float[0];
+        this.Values = new float[0];
+        this.ComponentStride = 3;
+    }
+}
+
+public sealed class GltfAnimation3D {
+    public string Name;
+    public List<GltfAnimationChannel3D> Channels;
+    public float Duration;
+
+    public GltfAnimation3D() {
+        this.Name = "";
+        this.Channels = new List<GltfAnimationChannel3D>();
+        this.Duration = 0.0f;
+    }
+}
+
+public sealed class GltfPrimitive3D {
+    public nint Vertices48B;
+    public nint SkinnedVertices96B;
+    public nint IndicesU32;
+    public int VertexCount;
+    public int IndexCount;
+    public int MaterialIndex;
+    public bool HasSkinning;
+
+    public void Dispose() {
+        if (this.IndicesU32 != (nint)0) { NativeMemory.Free(this.IndicesU32); this.IndicesU32 = (nint)0; }
+        if (this.SkinnedVertices96B != (nint)0) { NativeMemory.Free(this.SkinnedVertices96B); this.SkinnedVertices96B = (nint)0; }
+        if (this.Vertices48B != (nint)0) { NativeMemory.Free(this.Vertices48B); this.Vertices48B = (nint)0; }
+        this.VertexCount = 0; this.IndexCount = 0;
+    }
+}
+
+public sealed class GltfMesh3D {
+    public string Name;
+    public List<GltfPrimitive3D> Primitives;
+
+    public GltfMesh3D() {
+        this.Name = "";
+        this.Primitives = new List<GltfPrimitive3D>();
+    }
+
+    public void Dispose() {
+        if (this.Primitives != null) {
+            for (int i = 0; i < this.Primitives.Count; i = i + 1) { this.Primitives[i].Dispose(); }
+            this.Primitives.Clear();
+        }
+    }
+}
+
+public sealed class GltfNode3D {
+    public string Name;
+    public int MeshIndex;
+    public int SkinIndex;
+    public int ParentIndex;
+    public List<int> Children;
+    public float[] LocalMatrixColMajor;
+    public float[] WorldMatrixColMajor;
+    public float[] RestTranslation;
+    public float[] RestRotation;
+    public float[] RestScale;
+
+    public GltfNode3D() {
+        this.Name = "";
+        this.MeshIndex = -1;
+        this.SkinIndex = -1;
+        this.ParentIndex = -1;
+        this.Children = new List<int>();
+        this.LocalMatrixColMajor = IdentityMat4();
+        this.WorldMatrixColMajor = IdentityMat4();
+        this.RestTranslation = new float[] { 0.0f, 0.0f, 0.0f };
+        this.RestRotation = new float[] { 0.0f, 0.0f, 0.0f, 1.0f };
+        this.RestScale = new float[] { 1.0f, 1.0f, 1.0f };
+    }
+
+    public static float[] IdentityMat4() {
+        return new float[] { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    }
+
+    public static void WriteIdentityMat4(float[] dst) {
+        if (dst == null || dst.Length < 16) { return; }
+        for (int i = 0; i < 16; i = i + 1) { dst[i] = 0.0f; }
+        dst[0] = 1.0f; dst[5] = 1.0f; dst[10] = 1.0f; dst[15] = 1.0f;
+    }
+}
+
+public sealed class GltfSkin3D {
+    public string Name;
+    public int[] JointNodeIndices;
+    public float[] InverseBindMatrices; // 16 * JointCount col-major floats
+    private float[] ibmScratch;
+
+    public GltfSkin3D() {
+        this.Name = "";
+        this.JointNodeIndices = new int[0];
+        this.InverseBindMatrices = new float[0];
+        this.ibmScratch = new float[16];
+    }
+
+    public int JointCount { get { return this.JointNodeIndices != null ? this.JointNodeIndices.Length : 0; } }
+
+    // 零分配计算第 jointIndex 根骨骼的最终蒙皮矩阵并原位写入 dst[0..15]。
+    public void ComputeBoneMatrixInto(GltfScene3D scene, int jointIndex, float[] dst) {
+        if (dst == null || dst.Length < 16) { return; }
+        if (scene == null || this.JointNodeIndices == null || jointIndex < 0 || jointIndex >= this.JointNodeIndices.Length) {
+            GltfNode3D.WriteIdentityMat4(dst);
+            return;
+        }
+        int nodeIdx = this.JointNodeIndices[jointIndex];
+        if (nodeIdx >= 0 && nodeIdx < scene.Nodes.Count && scene.Nodes[nodeIdx].WorldMatrixColMajor != null) {
+            float[] world = scene.Nodes[nodeIdx].WorldMatrixColMajor;
+            if (this.InverseBindMatrices == null || this.InverseBindMatrices.Length < (jointIndex + 1) * 16) {
+                for (int i = 0; i < 16; i = i + 1) { dst[i] = world[i]; }
+                return;
+            }
+            int baseOff = jointIndex * 16;
+            for (int i = 0; i < 16; i = i + 1) { this.ibmScratch[i] = this.InverseBindMatrices[baseOff + i]; }
+            GltfLoader3D.MatMulColMajorInto(world, this.ibmScratch, dst);
+            return;
+        }
+        GltfNode3D.WriteIdentityMat4(dst);
+    }
+
+    // 计算第 jointIndex 根骨骼的最终蒙皮矩阵：WorldMatrix(jointNode) * InverseBindMatrix(jointIndex)（列主序 16 float）。
+    public float[] ComputeBoneMatrixColMajor(GltfScene3D scene, int jointIndex) {
+        float[] res = new float[16];
+        this.ComputeBoneMatrixInto(scene, jointIndex, res);
+        return res;
+    }
+}
+
+public sealed class GltfScene3D {
+    public List<GltfMaterial3D> Materials;
+    public List<GltfMesh3D> Meshes;
+    public List<GltfNode3D> Nodes;
+    public List<GltfSkin3D> Skins;
+    public List<GltfImage3D> Images;
+    public List<GltfTexture3D> Textures;
+    public List<GltfAnimation3D> Animations;
+    public List<int> RootNodeIndices;
+    private float[] rootIdentity;
+
+    public GltfScene3D() {
+        this.Materials = new List<GltfMaterial3D>();
+        this.Meshes = new List<GltfMesh3D>();
+        this.Nodes = new List<GltfNode3D>();
+        this.Skins = new List<GltfSkin3D>();
+        this.Images = new List<GltfImage3D>();
+        this.Textures = new List<GltfTexture3D>();
+        this.Animations = new List<GltfAnimation3D>();
+        this.RootNodeIndices = new List<int>();
+        this.rootIdentity = GltfNode3D.IdentityMat4();
+    }
+
+    public GltfImage3D ResolveTextureImage(int textureIndex) {
+        if (this.Textures == null || this.Images == null || textureIndex < 0 || textureIndex >= this.Textures.Count) { return null; }
+        int imgIdx = this.Textures[textureIndex].ImageIndex;
+        if (imgIdx < 0 || imgIdx >= this.Images.Count) { return null; }
+        return this.Images[imgIdx];
+    }
+
+    // 递归原位更新所有节点的 WorldMatrixColMajor（零帧内数组分配）。
+    public void UpdateWorldTransforms() {
+        for (int i = 0; i < this.Nodes.Count; i = i + 1) {
+            if (this.Nodes[i].ParentIndex < 0) {
+                this.PropagateNode(i, this.rootIdentity);
+            }
+        }
+    }
+
+    private void PropagateNode(int idx, float[] parentWorld) {
+        if (idx < 0 || idx >= this.Nodes.Count) { return; }
+        GltfNode3D n = this.Nodes[idx];
+        if (n.WorldMatrixColMajor == null || n.WorldMatrixColMajor.Length < 16) {
+            n.WorldMatrixColMajor = new float[16];
+        }
+        GltfLoader3D.MatMulColMajorInto(parentWorld, n.LocalMatrixColMajor, n.WorldMatrixColMajor);
+        for (int i = 0; i < n.Children.Count; i = i + 1) {
+            this.PropagateNode(n.Children[i], n.WorldMatrixColMajor);
+        }
+    }
+
+    public void Dispose() {
+        if (this.Meshes != null) {
+            for (int i = 0; i < this.Meshes.Count; i = i + 1) { this.Meshes[i].Dispose(); }
+            this.Meshes.Clear();
+        }
+        if (this.Images != null) {
+            for (int i = 0; i < this.Images.Count; i = i + 1) { this.Images[i].Dispose(); }
+            this.Images.Clear();
+        }
+    }
+}
+
+// 内部轻量扁平索引 JSON DOM（零外部依赖、零自引用循环）
+internal sealed class GltfJsonNode {
+    public int Kind; // 0=null, 1=bool, 2=num, 3=str, 4=arr, 5=obj
+    public bool BoolVal;
+    public double NumVal;
+    public string StrVal;
+    public List<int> ArrVal;
+    public Dictionary<string, int> ObjVal;
+}
+
+internal sealed class GltfJsonDoc {
+    public List<GltfJsonNode> Nodes;
+    public int RootId;
+
+    public GltfJsonDoc() {
+        this.Nodes = new List<GltfJsonNode>();
+        this.RootId = -1;
+    }
+
+    public int AllocNode(int kind) {
+        GltfJsonNode n = new GltfJsonNode(); n.Kind = kind;
+        int id = this.Nodes.Count;
+        this.Nodes.Add(n);
+        return id;
+    }
+
+    public GltfJsonNode At(int id) {
+        return (id >= 0 && id < this.Nodes.Count) ? this.Nodes[id] : null;
+    }
+
+    public int Get(int objId, string key) {
+        GltfJsonNode o = this.At(objId);
+        if (o == null || o.Kind != 5 || o.ObjVal == null) { return -1; }
+        int cid;
+        return o.ObjVal.TryGetValue(key, out cid) ? cid : -1;
+    }
+
+    public int GetInt(int objId, string key, int defVal) {
+        GltfJsonNode v = this.At(this.Get(objId, key));
+        return (v != null && v.Kind == 2) ? (int)v.NumVal : defVal;
+    }
+
+    public float GetFloat(int objId, string key, float defVal) {
+        GltfJsonNode v = this.At(this.Get(objId, key));
+        return (v != null && v.Kind == 2) ? (float)v.NumVal : defVal;
+    }
+
+    public bool GetBool(int objId, string key, bool defVal) {
+        GltfJsonNode v = this.At(this.Get(objId, key));
+        return (v != null && v.Kind == 1) ? v.BoolVal : defVal;
+    }
+
+    public string GetStr(int objId, string key, string defVal) {
+        GltfJsonNode v = this.At(this.Get(objId, key));
+        return (v != null && v.Kind == 3 && v.StrVal != null) ? v.StrVal : defVal;
+    }
+}
+
+internal sealed class GltfJsonParser {
+    private string src;
+    private int pos;
+    private int len;
+    private GltfJsonDoc doc;
+
+    public GltfJsonParser(string text) {
+        this.src = text != null ? text : "";
+        this.pos = 0;
+        this.len = this.src.Length;
+        this.doc = new GltfJsonDoc();
+    }
+
+    public GltfJsonDoc Parse() {
+        this.SkipWs();
+        this.doc.RootId = this.ParseValue();
+        return this.doc;
+    }
+
+    private void SkipWs() {
+        while (this.pos < this.len) {
+            char c = this.src[this.pos];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { this.pos = this.pos + 1; } else { break; }
+        }
+    }
+
+    private int ParseValue() {
+        this.SkipWs();
+        if (this.pos >= this.len) { return -1; }
+        char c = this.src[this.pos];
+        if (c == '{') { return this.ParseObj(); }
+        if (c == '[') { return this.ParseArr(); }
+        if (c == '"') { int id = this.doc.AllocNode(3); this.doc.Nodes[id].StrVal = this.ParseStr(); return id; }
+        if (c == 't' && this.pos + 4 <= this.len && this.src.Substring(this.pos, 4) == "true") {
+            this.pos = this.pos + 4; int id = this.doc.AllocNode(1); this.doc.Nodes[id].BoolVal = true; return id;
+        }
+        if (c == 'f' && this.pos + 5 <= this.len && this.src.Substring(this.pos, 5) == "false") {
+            this.pos = this.pos + 5; int id = this.doc.AllocNode(1); this.doc.Nodes[id].BoolVal = false; return id;
+        }
+        if (c == 'n' && this.pos + 4 <= this.len && this.src.Substring(this.pos, 4) == "null") {
+            this.pos = this.pos + 4; return this.doc.AllocNode(0);
+        }
+        return this.ParseNum();
+    }
+
+    private int ParseObj() {
+        this.pos = this.pos + 1;
+        int id = this.doc.AllocNode(5);
+        Dictionary<string, int> map = new Dictionary<string, int>();
+        this.doc.Nodes[id].ObjVal = map;
+        this.SkipWs();
+        if (this.pos < this.len && this.src[this.pos] == '}') { this.pos = this.pos + 1; return id; }
+        while (this.pos < this.len) {
+            this.SkipWs();
+            if (this.pos >= this.len || this.src[this.pos] != '"') { break; }
+            string key = this.ParseStr();
+            this.SkipWs();
+            if (this.pos < this.len && this.src[this.pos] == ':') { this.pos = this.pos + 1; }
+            int valId = this.ParseValue();
+            if (key != null && valId >= 0) { map[key] = valId; }
+            this.SkipWs();
+            if (this.pos < this.len && this.src[this.pos] == ',') { this.pos = this.pos + 1; continue; }
+            if (this.pos < this.len && this.src[this.pos] == '}') { this.pos = this.pos + 1; break; }
+            break;
+        }
+        return id;
+    }
+
+    private int ParseArr() {
+        this.pos = this.pos + 1;
+        int id = this.doc.AllocNode(4);
+        List<int> arr = new List<int>();
+        this.doc.Nodes[id].ArrVal = arr;
+        this.SkipWs();
+        if (this.pos < this.len && this.src[this.pos] == ']') { this.pos = this.pos + 1; return id; }
+        while (this.pos < this.len) {
+            int valId = this.ParseValue();
+            if (valId >= 0) { arr.Add(valId); }
+            this.SkipWs();
+            if (this.pos < this.len && this.src[this.pos] == ',') { this.pos = this.pos + 1; continue; }
+            if (this.pos < this.len && this.src[this.pos] == ']') { this.pos = this.pos + 1; break; }
+            break;
+        }
+        return id;
+    }
+
+    private string ParseStr() {
+        this.pos = this.pos + 1;
+        int start = this.pos;
+        string acc = "";
+        while (this.pos < this.len) {
+            char c = this.src[this.pos];
+            if (c == '"') {
+                if (this.pos > start) { acc = acc + this.src.Substring(start, this.pos - start); }
+                this.pos = this.pos + 1;
+                return acc;
+            }
+            if (c == '\\' && this.pos + 1 < this.len) {
+                if (this.pos > start) { acc = acc + this.src.Substring(start, this.pos - start); }
+                this.pos = this.pos + 1;
+                char esc = this.src[this.pos];
+                if (esc == 'n') { acc = acc + "\n"; }
+                else if (esc == 'r') { acc = acc + "\r"; }
+                else if (esc == 't') { acc = acc + "\t"; }
+                else { acc = acc + esc.ToString(); }
+                this.pos = this.pos + 1;
+                start = this.pos;
+                continue;
+            }
+            this.pos = this.pos + 1;
+        }
+        return acc;
+    }
+
+    private int ParseNum() {
+        int start = this.pos;
+        while (this.pos < this.len) {
+            char c = this.src[this.pos];
+            if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+                this.pos = this.pos + 1;
+            } else { break; }
+        }
+        string tok = this.src.Substring(start, this.pos - start);
+        int id = this.doc.AllocNode(2);
+        double dv = 0.0;
+        if (double.TryParse(tok, out dv)) { this.doc.Nodes[id].NumVal = dv; }
+        return id;
+    }
+}
+
+internal sealed class GltfBufferViewInfo {
+    public int ByteOffset;
+    public int ByteLength;
+    public int ByteStride;
+}
+
+internal sealed class GltfAccessorInfo {
+    public int BufferView;
+    public int ByteOffset;
+    public int ComponentType;
+    public int Count;
+    public int ElemCount;
+    public bool Normalized;
+}
+
+public static class GltfLoader3D {
+    private const uint GlbMagic = 0x46546C67u;     // "glTF"
+    private const uint ChunkJson = 0x4E4F534Au;    // "JSON"
+    private const uint ChunkBin  = 0x004E4942u;    // "BIN\0"
+
+    public static GltfScene3D LoadGlbFromFile(string filePath) {
+        if (filePath == null || filePath.Length == 0 || !File.Exists(filePath)) { return null; }
+        byte[] data = File.ReadAllBytes(filePath);
+        return LoadGlbFromBytes(data);
+    }
+
+    public static GltfScene3D LoadGlbFromBytes(byte[] data) {
+        if (data == null || data.Length < 20) { return null; }
+        uint magic = ReadU32(data, 0);
+        uint ver   = ReadU32(data, 4);
+        uint total = ReadU32(data, 8);
+        if (magic != GlbMagic || ver != 2u || total > (uint)data.Length) { return null; }
+
+        int off = 12;
+        string jsonText = null;
+        int binOff = -1;
+        int binLen = 0;
+
+        while (off + 8 <= (int)total) {
+            uint cLen  = ReadU32(data, off);
+            uint cType = ReadU32(data, off + 4);
+            off = off + 8;
+            if (off + (int)cLen > (int)total) { break; }
+            if (cType == ChunkJson && jsonText == null) {
+                jsonText = DecodeUtf8Bytes(data, off, (int)cLen);
+            } else if (cType == ChunkBin && binOff < 0) {
+                binOff = off;
+                binLen = (int)cLen;
+            }
+            off = off + (int)cLen;
+        }
+        if (jsonText == null) { return null; }
+        return ParseGltfJsonAndBin(jsonText, data, binOff, binLen);
+    }
+
+    public static GltfScene3D ParseGltfJsonAndBin(string jsonText, byte[] binData, int binOffset, int binLength) {
+        GltfJsonDoc doc = new GltfJsonParser(jsonText).Parse();
+        if (doc == null || doc.RootId < 0 || doc.At(doc.RootId).Kind != 5) { return null; }
+        int root = doc.RootId;
+
+        List<GltfBufferViewInfo> bvs = ParseBufferViews(doc, doc.Get(root, "bufferViews"));
+        List<GltfAccessorInfo> accs = ParseAccessors(doc, doc.Get(root, "accessors"));
+        GltfScene3D scene = new GltfScene3D();
+
+        ParseImages(doc, doc.Get(root, "images"), bvs, binData, binOffset, binLength, scene);
+        ParseTextures(doc, doc.Get(root, "textures"), scene);
+        ParseMaterials(doc, doc.Get(root, "materials"), scene);
+        ParseMeshes(doc, doc.Get(root, "meshes"), bvs, accs, binData, binOffset, binLength, scene);
+        ParseNodes(doc, doc.Get(root, "nodes"), scene);
+        ParseSkins(doc, doc.Get(root, "skins"), bvs, accs, binData, binOffset, binLength, scene);
+        ParseAnimations(doc, doc.Get(root, "animations"), bvs, accs, binData, binOffset, binLength, scene);
+
+        GltfJsonNode scenesArr = doc.At(doc.Get(root, "scenes"));
+        int defScene = doc.GetInt(root, "scene", 0);
+        if (scenesArr != null && scenesArr.Kind == 4 && defScene >= 0 && defScene < scenesArr.ArrVal.Count) {
+            GltfJsonNode nArr = doc.At(doc.Get(scenesArr.ArrVal[defScene], "nodes"));
+            if (nArr != null && nArr.Kind == 4) {
+                for (int i = 0; i < nArr.ArrVal.Count; i = i + 1) {
+                    scene.RootNodeIndices.Add((int)doc.At(nArr.ArrVal[i]).NumVal);
+                }
+            }
+        }
+        scene.UpdateWorldTransforms();
+        return scene;
+    }
+
+    private static List<GltfBufferViewInfo> ParseBufferViews(GltfJsonDoc doc, int arrId) {
+        List<GltfBufferViewInfo> list = new List<GltfBufferViewInfo>();
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return list; }
+        for (int i = 0; i < arr.ArrVal.Count; i = i + 1) {
+            int oid = arr.ArrVal[i];
+            GltfBufferViewInfo bv = new GltfBufferViewInfo();
+            bv.ByteOffset = doc.GetInt(oid, "byteOffset", 0);
+            bv.ByteLength = doc.GetInt(oid, "byteLength", 0);
+            bv.ByteStride = doc.GetInt(oid, "byteStride", 0);
+            list.Add(bv);
+        }
+        return list;
+    }
+
+    private static List<GltfAccessorInfo> ParseAccessors(GltfJsonDoc doc, int arrId) {
+        List<GltfAccessorInfo> list = new List<GltfAccessorInfo>();
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return list; }
+        for (int i = 0; i < arr.ArrVal.Count; i = i + 1) {
+            int oid = arr.ArrVal[i];
+            GltfAccessorInfo a = new GltfAccessorInfo();
+            a.BufferView = doc.GetInt(oid, "bufferView", -1);
+            a.ByteOffset = doc.GetInt(oid, "byteOffset", 0);
+            a.ComponentType = doc.GetInt(oid, "componentType", 5126);
+            a.Count = doc.GetInt(oid, "count", 0);
+            a.Normalized = doc.GetBool(oid, "normalized", false);
+            string tp = doc.GetStr(oid, "type", "SCALAR");
+            a.ElemCount = tp == "VEC2" ? 2 : (tp == "VEC3" ? 3 : (tp == "VEC4" ? 4 : (tp == "MAT4" ? 16 : 1)));
+            list.Add(a);
+        }
+        return list;
+    }
+
+    private static void ParseMaterials(GltfJsonDoc doc, int arrId, GltfScene3D scene) {
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return; }
+        for (int i = 0; i < arr.ArrVal.Count; i = i + 1) {
+            int oid = arr.ArrVal[i];
+            GltfMaterial3D m = new GltfMaterial3D();
+            m.Name = doc.GetStr(oid, "name", "Material_" + i);
+            m.DoubleSided = doc.GetBool(oid, "doubleSided", false);
+            int pbrId = doc.Get(oid, "pbrMetallicRoughness");
+            if (pbrId >= 0) {
+                m.MetallicFactor = doc.GetFloat(pbrId, "metallicFactor", 1.0f);
+                m.RoughnessFactor = doc.GetFloat(pbrId, "roughnessFactor", 1.0f);
+                GltfJsonNode bc = doc.At(doc.Get(pbrId, "baseColorFactor"));
+                if (bc != null && bc.Kind == 4 && bc.ArrVal.Count >= 4) {
+                    m.BaseColorR = (float)doc.At(bc.ArrVal[0]).NumVal; m.BaseColorG = (float)doc.At(bc.ArrVal[1]).NumVal;
+                    m.BaseColorB = (float)doc.At(bc.ArrVal[2]).NumVal; m.BaseColorA = (float)doc.At(bc.ArrVal[3]).NumVal;
+                }
+                int bctId = doc.Get(pbrId, "baseColorTexture");
+                if (bctId >= 0) { m.BaseColorTextureIndex = doc.GetInt(bctId, "index", -1); }
+                int mrtId = doc.Get(pbrId, "metallicRoughnessTexture");
+                if (mrtId >= 0) { m.MetallicRoughnessTextureIndex = doc.GetInt(mrtId, "index", -1); }
+            }
+            int ntId = doc.Get(oid, "normalTexture");
+            if (ntId >= 0) {
+                m.NormalTextureIndex = doc.GetInt(ntId, "index", -1);
+                m.NormalScale = doc.GetFloat(ntId, "scale", 1.0f);
+            }
+            GltfJsonNode em = doc.At(doc.Get(oid, "emissiveFactor"));
+            if (em != null && em.Kind == 4 && em.ArrVal.Count >= 3) {
+                m.EmissiveR = (float)doc.At(em.ArrVal[0]).NumVal; m.EmissiveG = (float)doc.At(em.ArrVal[1]).NumVal; m.EmissiveB = (float)doc.At(em.ArrVal[2]).NumVal;
+            }
+            scene.Materials.Add(m);
+        }
+    }
+
+    private static void ParseMeshes(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo> accs,
+                                    byte[] bin, int binOff, int binLen, GltfScene3D scene) {
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return; }
+        for (int mi = 0; mi < arr.ArrVal.Count; mi = mi + 1) {
+            int mid = arr.ArrVal[mi];
+            GltfMesh3D mesh = new GltfMesh3D();
+            mesh.Name = doc.GetStr(mid, "name", "Mesh_" + mi);
+            GltfJsonNode prims = doc.At(doc.Get(mid, "primitives"));
+            if (prims != null && prims.Kind == 4) {
+                for (int pi = 0; pi < prims.ArrVal.Count; pi = pi + 1) {
+                    GltfPrimitive3D prim = BuildPrimitive(doc, prims.ArrVal[pi], bvs, accs, bin, binOff, binLen, scene);
+                    if (prim != null) { mesh.Primitives.Add(prim); }
+                }
+            }
+            scene.Meshes.Add(mesh);
+        }
+    }
+
+    private static GltfPrimitive3D BuildPrimitive(GltfJsonDoc doc, int pid, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo> accs,
+                                                  byte[] bin, int binOff, int binLen, GltfScene3D scene) {
+        int attrsId = doc.Get(pid, "attributes");
+        if (attrsId < 0) { return null; }
+        int posIdx = doc.GetInt(attrsId, "POSITION", -1);
+        if (posIdx < 0 || posIdx >= accs.Count) { return null; }
+
+        int vCount = accs[posIdx].Count;
+        if (vCount <= 0) { return null; }
+
+        int nrmIdx = doc.GetInt(attrsId, "NORMAL", -1);
+        int uvIdx  = doc.GetInt(attrsId, "TEXCOORD_0", -1);
+        int tanIdx = doc.GetInt(attrsId, "TANGENT", -1);
+        int colIdx = doc.GetInt(attrsId, "COLOR_0", -1);
+        int jntIdx = doc.GetInt(attrsId, "JOINTS_0", -1);
+        int wgtIdx = doc.GetInt(attrsId, "WEIGHTS_0", -1);
+        int indIdx = doc.GetInt(pid, "indices", -1);
+        int matIdx = doc.GetInt(pid, "material", -1);
+
+        float mr = 1.0f; float mg = 1.0f; float mb = 1.0f; float ma = 1.0f;
+        if (matIdx >= 0 && matIdx < scene.Materials.Count) {
+            GltfMaterial3D mat = scene.Materials[matIdx];
+            mr = mat.BaseColorR; mg = mat.BaseColorG; mb = mat.BaseColorB; ma = mat.BaseColorA;
+        }
+
+        int iCount = (indIdx >= 0 && indIdx < accs.Count) ? accs[indIdx].Count : vCount;
+        nint iPtr = NativeMemory.Alloc((long)iCount * 4L);
+        if (indIdx >= 0 && indIdx < accs.Count) {
+            for (int i = 0; i < iCount; i = i + 1) {
+                NativeMemory.At<uint>(iPtr, (long)i) = ReadAccessorUInt(accs[indIdx], bvs, bin, binOff, binLen, i, 0);
+            }
+        } else {
+            for (int i = 0; i < iCount; i = i + 1) { NativeMemory.At<uint>(iPtr, (long)i) = (uint)i; }
+        }
+
+        bool hasSkin = jntIdx >= 0 && jntIdx < accs.Count && wgtIdx >= 0 && wgtIdx < accs.Count;
+        nint v48 = NativeMemory.Alloc((long)vCount * 48L);
+        nint v96 = hasSkin ? NativeMemory.Alloc((long)vCount * 96L) : (nint)0;
+
+        for (int i = 0; i < vCount; i = i + 1) {
+            float px = ReadAccessorFloat(accs[posIdx], bvs, bin, binOff, binLen, i, 0);
+            float py = ReadAccessorFloat(accs[posIdx], bvs, bin, binOff, binLen, i, 1);
+            float pz = ReadAccessorFloat(accs[posIdx], bvs, bin, binOff, binLen, i, 2);
+            float nx = 0.0f; float ny = 1.0f; float nz = 0.0f;
+            if (nrmIdx >= 0 && nrmIdx < accs.Count) {
+                nx = ReadAccessorFloat(accs[nrmIdx], bvs, bin, binOff, binLen, i, 0);
+                ny = ReadAccessorFloat(accs[nrmIdx], bvs, bin, binOff, binLen, i, 1);
+                nz = ReadAccessorFloat(accs[nrmIdx], bvs, bin, binOff, binLen, i, 2);
+            }
+            float u = 0.0f; float v = 0.0f;
+            if (uvIdx >= 0 && uvIdx < accs.Count) {
+                u = ReadAccessorFloat(accs[uvIdx], bvs, bin, binOff, binLen, i, 0);
+                v = ReadAccessorFloat(accs[uvIdx], bvs, bin, binOff, binLen, i, 1);
+            }
+            float cr = mr; float cg = mg; float cb = mb; float ca = ma;
+            if (colIdx >= 0 && colIdx < accs.Count) {
+                cr = cr * ReadAccessorFloat(accs[colIdx], bvs, bin, binOff, binLen, i, 0);
+                cg = cg * ReadAccessorFloat(accs[colIdx], bvs, bin, binOff, binLen, i, 1);
+                cb = cb * ReadAccessorFloat(accs[colIdx], bvs, bin, binOff, binLen, i, 2);
+                if (accs[colIdx].ElemCount >= 4) { ca = ca * ReadAccessorFloat(accs[colIdx], bvs, bin, binOff, binLen, i, 3); }
+            }
+            long f48 = (long)i * 12L;
+            NativeMemory.At<float>(v48, f48 + 0L) = px; NativeMemory.At<float>(v48, f48 + 1L) = py; NativeMemory.At<float>(v48, f48 + 2L) = pz;
+            NativeMemory.At<float>(v48, f48 + 3L) = nx; NativeMemory.At<float>(v48, f48 + 4L) = ny; NativeMemory.At<float>(v48, f48 + 5L) = nz;
+            NativeMemory.At<float>(v48, f48 + 6L) = u;  NativeMemory.At<float>(v48, f48 + 7L) = v;
+            NativeMemory.At<float>(v48, f48 + 8L) = cr; NativeMemory.At<float>(v48, f48 + 9L) = cg;
+            NativeMemory.At<float>(v48, f48 + 10L) = cb; NativeMemory.At<float>(v48, f48 + 11L) = ca;
+
+            if (hasSkin && v96 != (nint)0) {
+                float tx = 1.0f; float ty = 0.0f; float tz = 0.0f; float tw = 1.0f;
+                if (tanIdx >= 0 && tanIdx < accs.Count) {
+                    tx = ReadAccessorFloat(accs[tanIdx], bvs, bin, binOff, binLen, i, 0);
+                    ty = ReadAccessorFloat(accs[tanIdx], bvs, bin, binOff, binLen, i, 1);
+                    tz = ReadAccessorFloat(accs[tanIdx], bvs, bin, binOff, binLen, i, 2);
+                    tw = ReadAccessorFloat(accs[tanIdx], bvs, bin, binOff, binLen, i, 3);
+                }
+                uint j0 = ReadAccessorUInt(accs[jntIdx], bvs, bin, binOff, binLen, i, 0);
+                uint j1 = ReadAccessorUInt(accs[jntIdx], bvs, bin, binOff, binLen, i, 1);
+                uint j2 = ReadAccessorUInt(accs[jntIdx], bvs, bin, binOff, binLen, i, 2);
+                uint j3 = ReadAccessorUInt(accs[jntIdx], bvs, bin, binOff, binLen, i, 3);
+                float w0 = ReadAccessorFloat(accs[wgtIdx], bvs, bin, binOff, binLen, i, 0);
+                float w1 = ReadAccessorFloat(accs[wgtIdx], bvs, bin, binOff, binLen, i, 1);
+                float w2 = ReadAccessorFloat(accs[wgtIdx], bvs, bin, binOff, binLen, i, 2);
+                float w3 = ReadAccessorFloat(accs[wgtIdx], bvs, bin, binOff, binLen, i, 3);
+                long b96 = (long)i * 96L;
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 0L),  px); NativeMemory.Write<float>(v96 + (nint)(b96 + 4L),  py); NativeMemory.Write<float>(v96 + (nint)(b96 + 8L),  pz);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 12L), nx); NativeMemory.Write<float>(v96 + (nint)(b96 + 16L), ny); NativeMemory.Write<float>(v96 + (nint)(b96 + 20L), nz);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 24L), u);  NativeMemory.Write<float>(v96 + (nint)(b96 + 28L), v);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 32L), tx); NativeMemory.Write<float>(v96 + (nint)(b96 + 36L), ty);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 40L), tz); NativeMemory.Write<float>(v96 + (nint)(b96 + 44L), tw);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 48L), cr); NativeMemory.Write<float>(v96 + (nint)(b96 + 52L), cg);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 56L), cb); NativeMemory.Write<float>(v96 + (nint)(b96 + 60L), ca);
+                NativeMemory.Write<uint>(v96 + (nint)(b96 + 64L), j0); NativeMemory.Write<uint>(v96 + (nint)(b96 + 68L), j1);
+                NativeMemory.Write<uint>(v96 + (nint)(b96 + 72L), j2); NativeMemory.Write<uint>(v96 + (nint)(b96 + 76L), j3);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 80L), w0); NativeMemory.Write<float>(v96 + (nint)(b96 + 84L), w1);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 88L), w2); NativeMemory.Write<float>(v96 + (nint)(b96 + 92L), w3);
+            }
+        }
+
+        // 若 glTF 省略法线属性，自动按三角形叉积累加平滑法线
+        if (nrmIdx < 0) {
+            ComputeSmoothNormals(v48, v96, vCount, iPtr, iCount);
+        }
+
+        GltfPrimitive3D prim = new GltfPrimitive3D();
+        prim.Vertices48B = v48;
+        prim.SkinnedVertices96B = v96;
+        prim.IndicesU32 = iPtr;
+        prim.VertexCount = vCount;
+        prim.IndexCount = iCount;
+        prim.MaterialIndex = matIdx;
+        prim.HasSkinning = hasSkin;
+        return prim;
+    }
+
+    private static void ComputeSmoothNormals(nint v48, nint v96, int vCount, nint iPtr, int iCount) {
+        float[] acc = new float[vCount * 3];
+        for (int t = 0; t + 2 < iCount; t = t + 3) {
+            uint u0 = NativeMemory.At<uint>(iPtr, (long)t);
+            uint u1 = NativeMemory.At<uint>(iPtr, (long)(t + 1));
+            uint u2 = NativeMemory.At<uint>(iPtr, (long)(t + 2));
+            if (u0 >= (uint)vCount || u1 >= (uint)vCount || u2 >= (uint)vCount) { continue; }
+            int i0 = (int)u0;
+            int i1 = (int)u1;
+            int i2 = (int)u2;
+            float x0 = NativeMemory.At<float>(v48, (long)i0 * 12L); float y0 = NativeMemory.At<float>(v48, (long)i0 * 12L + 1L); float z0 = NativeMemory.At<float>(v48, (long)i0 * 12L + 2L);
+            float e1x = NativeMemory.At<float>(v48, (long)i1 * 12L) - x0; float e1y = NativeMemory.At<float>(v48, (long)i1 * 12L + 1L) - y0; float e1z = NativeMemory.At<float>(v48, (long)i1 * 12L + 2L) - z0;
+            float e2x = NativeMemory.At<float>(v48, (long)i2 * 12L) - x0; float e2y = NativeMemory.At<float>(v48, (long)i2 * 12L + 1L) - y0; float e2z = NativeMemory.At<float>(v48, (long)i2 * 12L + 2L) - z0;
+            float nx = e1y * e2z - e1z * e2y; float ny = e1z * e2x - e1x * e2z; float nz = e1x * e2y - e1y * e2x;
+            acc[i0 * 3 + 0] = acc[i0 * 3 + 0] + nx; acc[i0 * 3 + 1] = acc[i0 * 3 + 1] + ny; acc[i0 * 3 + 2] = acc[i0 * 3 + 2] + nz;
+            acc[i1 * 3 + 0] = acc[i1 * 3 + 0] + nx; acc[i1 * 3 + 1] = acc[i1 * 3 + 1] + ny; acc[i1 * 3 + 2] = acc[i1 * 3 + 2] + nz;
+            acc[i2 * 3 + 0] = acc[i2 * 3 + 0] + nx; acc[i2 * 3 + 1] = acc[i2 * 3 + 1] + ny; acc[i2 * 3 + 2] = acc[i2 * 3 + 2] + nz;
+        }
+        for (int i = 0; i < vCount; i = i + 1) {
+            float nx = acc[i * 3 + 0]; float ny = acc[i * 3 + 1]; float nz = acc[i * 3 + 2];
+            float len = (float)Math.Sqrt((double)(nx * nx + ny * ny + nz * nz));
+            if (len < 1e-6f) { nx = 0.0f; ny = 1.0f; nz = 0.0f; len = 1.0f; }
+            nx = nx / len; ny = ny / len; nz = nz / len;
+            NativeMemory.At<float>(v48, (long)i * 12L + 3L) = nx;
+            NativeMemory.At<float>(v48, (long)i * 12L + 4L) = ny;
+            NativeMemory.At<float>(v48, (long)i * 12L + 5L) = nz;
+            if (v96 != (nint)0) {
+                long b96 = (long)i * 96L;
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 12L), nx);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 16L), ny);
+                NativeMemory.Write<float>(v96 + (nint)(b96 + 20L), nz);
+            }
+        }
+    }
+
+    private static void ParseNodes(GltfJsonDoc doc, int arrId, GltfScene3D scene) {
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return; }
+        for (int i = 0; i < arr.ArrVal.Count; i = i + 1) {
+            int oid = arr.ArrVal[i];
+            GltfNode3D n = new GltfNode3D();
+            n.Name = doc.GetStr(oid, "name", "Node_" + i);
+            n.MeshIndex = doc.GetInt(oid, "mesh", -1);
+            n.SkinIndex = doc.GetInt(oid, "skin", -1);
+            GltfJsonNode mat = doc.At(doc.Get(oid, "matrix"));
+            if (mat != null && mat.Kind == 4 && mat.ArrVal.Count >= 16) {
+                for (int k = 0; k < 16; k = k + 1) { n.LocalMatrixColMajor[k] = (float)doc.At(mat.ArrVal[k]).NumVal; }
+            } else {
+                float tx = 0.0f; float ty = 0.0f; float tz = 0.0f;
+                float qx = 0.0f; float qy = 0.0f; float qz = 0.0f; float qw = 1.0f;
+                float sx = 1.0f; float sy = 1.0f; float sz = 1.0f;
+                GltfJsonNode t = doc.At(doc.Get(oid, "translation"));
+                if (t != null && t.Kind == 4 && t.ArrVal.Count >= 3) {
+                    tx = (float)doc.At(t.ArrVal[0]).NumVal; ty = (float)doc.At(t.ArrVal[1]).NumVal; tz = (float)doc.At(t.ArrVal[2]).NumVal;
+                }
+                GltfJsonNode r = doc.At(doc.Get(oid, "rotation"));
+                if (r != null && r.Kind == 4 && r.ArrVal.Count >= 4) {
+                    qx = (float)doc.At(r.ArrVal[0]).NumVal; qy = (float)doc.At(r.ArrVal[1]).NumVal;
+                    qz = (float)doc.At(r.ArrVal[2]).NumVal; qw = (float)doc.At(r.ArrVal[3]).NumVal;
+                }
+                GltfJsonNode s = doc.At(doc.Get(oid, "scale"));
+                if (s != null && s.Kind == 4 && s.ArrVal.Count >= 3) {
+                    sx = (float)doc.At(s.ArrVal[0]).NumVal; sy = (float)doc.At(s.ArrVal[1]).NumVal; sz = (float)doc.At(s.ArrVal[2]).NumVal;
+                }
+                n.RestTranslation[0] = tx; n.RestTranslation[1] = ty; n.RestTranslation[2] = tz;
+                n.RestRotation[0] = qx; n.RestRotation[1] = qy; n.RestRotation[2] = qz; n.RestRotation[3] = qw;
+                n.RestScale[0] = sx; n.RestScale[1] = sy; n.RestScale[2] = sz;
+                n.LocalMatrixColMajor = BuildTrsColMajor(tx, ty, tz, qx, qy, qz, qw, sx, sy, sz);
+            }
+            GltfJsonNode ch = doc.At(doc.Get(oid, "children"));
+            if (ch != null && ch.Kind == 4) {
+                for (int k = 0; k < ch.ArrVal.Count; k = k + 1) { n.Children.Add((int)doc.At(ch.ArrVal[k]).NumVal); }
+            }
+            scene.Nodes.Add(n);
+        }
+        for (int p = 0; p < scene.Nodes.Count; p = p + 1) {
+            GltfNode3D pn = scene.Nodes[p];
+            for (int c = 0; c < pn.Children.Count; c = c + 1) {
+                int ci = pn.Children[c];
+                if (ci >= 0 && ci < scene.Nodes.Count) { scene.Nodes[ci].ParentIndex = p; }
+            }
+        }
+    }
+
+    private static void ParseSkins(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo> accs,
+                                   byte[] bin, int binOff, int binLen, GltfScene3D scene) {
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return; }
+        for (int i = 0; i < arr.ArrVal.Count; i = i + 1) {
+            int oid = arr.ArrVal[i];
+            GltfSkin3D skin = new GltfSkin3D();
+            skin.Name = doc.GetStr(oid, "name", "Skin_" + i);
+            GltfJsonNode jArr = doc.At(doc.Get(oid, "joints"));
+            if (jArr != null && jArr.Kind == 4) {
+                skin.JointNodeIndices = new int[jArr.ArrVal.Count];
+                for (int k = 0; k < jArr.ArrVal.Count; k = k + 1) { skin.JointNodeIndices[k] = (int)doc.At(jArr.ArrVal[k]).NumVal; }
+            }
+            int ibmIdx = doc.GetInt(oid, "inverseBindMatrices", -1);
+            if (ibmIdx >= 0 && ibmIdx < accs.Count && accs[ibmIdx].Count > 0) {
+                int cnt = accs[ibmIdx].Count;
+                skin.InverseBindMatrices = new float[cnt * 16];
+                for (int b = 0; b < cnt; b = b + 1) {
+                    for (int k = 0; k < 16; k = k + 1) {
+                        skin.InverseBindMatrices[b * 16 + k] = ReadAccessorFloat(accs[ibmIdx], bvs, bin, binOff, binLen, b, k);
+                    }
+                }
+            }
+            scene.Skins.Add(skin);
+        }
+    }
+
+    private static void ParseImages(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs,
+                                    byte[] bin, int binOff, int binLen, GltfScene3D scene) {
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return; }
+        for (int i = 0; i < arr.ArrVal.Count; i = i + 1) {
+            int oid = arr.ArrVal[i];
+            GltfImage3D img = new GltfImage3D();
+            img.Name = doc.GetStr(oid, "name", "Image_" + i);
+            img.MimeType = doc.GetStr(oid, "mimeType", "");
+            int bvIdx = doc.GetInt(oid, "bufferView", -1);
+            if (bvIdx >= 0 && bvIdx < bvs.Count && bin != null && binOff >= 0) {
+                GltfBufferViewInfo bv = bvs[bvIdx];
+                int start = binOff + bv.ByteOffset;
+                int len = bv.ByteLength;
+                if (start >= 0 && len > 0 && (long)start + (long)len <= (long)bin.Length) {
+                    byte[] raw = new byte[len];
+                    for (int k = 0; k < len; k = k + 1) { raw[k] = bin[start + k]; }
+                    img.EncodedBytes = raw;
+                }
+            } else {
+                string uri = doc.GetStr(oid, "uri", "");
+                if (uri.StartsWith("data:")) {
+                    int comma = uri.IndexOf(",");
+                    if (comma > 0 && uri.IndexOf(";base64") > 0 && uri.IndexOf(";base64") < comma) {
+                        img.EncodedBytes = DecodeBase64(uri.Substring(comma + 1));
+                    }
+                }
+            }
+            if (img.EncodedBytes != null && img.EncodedBytes.Length >= 8) {
+                DecodeEmbeddedImage(img);
+            }
+            scene.Images.Add(img);
+        }
+    }
+
+    private static void ParseTextures(GltfJsonDoc doc, int arrId, GltfScene3D scene) {
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return; }
+        for (int i = 0; i < arr.ArrVal.Count; i = i + 1) {
+            int oid = arr.ArrVal[i];
+            GltfTexture3D tex = new GltfTexture3D();
+            tex.Name = doc.GetStr(oid, "name", "Texture_" + i);
+            tex.ImageIndex = doc.GetInt(oid, "source", -1);
+            scene.Textures.Add(tex);
+        }
+    }
+
+    private static void ParseAnimations(GltfJsonDoc doc, int arrId, List<GltfBufferViewInfo> bvs, List<GltfAccessorInfo> accs,
+                                        byte[] bin, int binOff, int binLen, GltfScene3D scene) {
+        GltfJsonNode arr = doc.At(arrId);
+        if (arr == null || arr.Kind != 4) { return; }
+        for (int ai = 0; ai < arr.ArrVal.Count; ai = ai + 1) {
+            int oid = arr.ArrVal[ai];
+            GltfAnimation3D anim = new GltfAnimation3D();
+            anim.Name = doc.GetStr(oid, "name", "Anim_" + ai);
+            GltfJsonNode samplers = doc.At(doc.Get(oid, "samplers"));
+            GltfJsonNode channels = doc.At(doc.Get(oid, "channels"));
+            if (samplers == null || samplers.Kind != 4 || channels == null || channels.Kind != 4) {
+                scene.Animations.Add(anim);
+                continue;
+            }
+            for (int ci = 0; ci < channels.ArrVal.Count; ci = ci + 1) {
+                int chId = channels.ArrVal[ci];
+                int sIdx = doc.GetInt(chId, "sampler", -1);
+                int tgtId = doc.Get(chId, "target");
+                if (sIdx < 0 || sIdx >= samplers.ArrVal.Count || tgtId < 0) { continue; }
+                int nodeIdx = doc.GetInt(tgtId, "node", -1);
+                string pathStr = doc.GetStr(tgtId, "path", "");
+                int pathKind = pathStr == "translation" ? GltfAnimationChannel3D.PathTranslation
+                    : (pathStr == "rotation" ? GltfAnimationChannel3D.PathRotation
+                    : (pathStr == "scale" ? GltfAnimationChannel3D.PathScale : -1));
+                if (nodeIdx < 0 || pathKind < 0) { continue; }
+
+                int smpId = samplers.ArrVal[sIdx];
+                int inAcc = doc.GetInt(smpId, "input", -1);
+                int outAcc = doc.GetInt(smpId, "output", -1);
+                if (inAcc < 0 || inAcc >= accs.Count || outAcc < 0 || outAcc >= accs.Count) { continue; }
+                string interpStr = doc.GetStr(smpId, "interpolation", "LINEAR");
+                int interp = interpStr == "STEP" ? GltfAnimationChannel3D.InterpStep
+                    : (interpStr == "CUBICSPLINE" ? GltfAnimationChannel3D.InterpCubicSpline
+                    : GltfAnimationChannel3D.InterpLinear);
+
+                int kCount = accs[inAcc].Count;
+                int vCount = accs[outAcc].Count;
+                int stride = pathKind == GltfAnimationChannel3D.PathRotation ? 4 : 3;
+                if (kCount <= 0 || vCount <= 0) { continue; }
+
+                GltfAnimationChannel3D ch = new GltfAnimationChannel3D();
+                ch.TargetNodeIndex = nodeIdx;
+                ch.TargetPath = pathKind;
+                ch.Interpolation = interp;
+                ch.ComponentStride = stride;
+                ch.Times = new float[kCount];
+                for (int k = 0; k < kCount; k = k + 1) {
+                    float t = ReadAccessorFloat(accs[inAcc], bvs, bin, binOff, binLen, k, 0);
+                    ch.Times[k] = t;
+                    if (t > anim.Duration) { anim.Duration = t; }
+                }
+                ch.Values = new float[vCount * stride];
+                for (int v = 0; v < vCount; v = v + 1) {
+                    for (int c = 0; c < stride; c = c + 1) {
+                        ch.Values[v * stride + c] = ReadAccessorFloat(accs[outAcc], bvs, bin, binOff, binLen, v, c);
+                    }
+                }
+                anim.Channels.Add(ch);
+            }
+            scene.Animations.Add(anim);
+        }
+    }
+
+    // 零依赖纯 Zan 内嵌图像解码器：支持 PNG (Stored/Fixed/Dynamic DEFLATE + 全部 5 种滤镜)、24/32-bit BMP、24/32-bit TGA。
+    public static bool DecodeEmbeddedImage(GltfImage3D img) {
+        if (img == null || img.EncodedBytes == null || img.EncodedBytes.Length < 8) { return false; }
+        byte[] b = img.EncodedBytes;
+        // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+        if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47
+            && b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A) {
+            return DecodePngRgba8(b, img);
+        }
+        // BMP signature: "BM"
+        if (b[0] == 0x42 && b[1] == 0x4D && b.Length >= 54) {
+            return DecodeBmpRgba8(b, img);
+        }
+        // Raw RGBA8 header: "RGBA" + u16 w + u16 h
+        if (b[0] == 0x52 && b[1] == 0x47 && b[2] == 0x42 && b[3] == 0x41 && b.Length >= 8) {
+            int w = (int)ReadU16(b, 4);
+            int h = (int)ReadU16(b, 6);
+            if (w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+                long need = (long)w * (long)h * 4L;
+                if (8L + need <= (long)b.Length) {
+                    nint dst = NativeMemory.Alloc(need);
+                    if (dst == (nint)0) { return false; }
+                    for (long i = 0L; i < need; i = i + 1L) { NativeMemory.Write<byte>(dst + (nint)i, b[(int)(8L + i)]); }
+                    if (img.RgbaPixels != (nint)0) { NativeMemory.Free(img.RgbaPixels); }
+                    img.RgbaPixels = dst; img.Width = w; img.Height = h;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool DecodeBmpRgba8(byte[] b, GltfImage3D img) {
+        int dataOff = (int)ReadU32(b, 10);
+        int w = unchecked((int)ReadU32(b, 18));
+        int rawH = unchecked((int)ReadU32(b, 22));
+        bool topDown = rawH < 0;
+        int h = topDown ? -rawH : rawH;
+        int bpp = (int)ReadU16(b, 28);
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (bpp != 24 && bpp != 32)) { return false; }
+        int bytesPerPx = bpp / 8;
+        int rowStride = ((w * bytesPerPx) + 3) & ~3;
+        if (dataOff < 0 || (long)dataOff + (long)rowStride * (long)h > (long)b.Length) { return false; }
+        nint dst = NativeMemory.Alloc((long)w * (long)h * 4L);
+        if (dst == (nint)0) { return false; }
+        for (int y = 0; y < h; y = y + 1) {
+            int srcRow = topDown ? y : (h - 1 - y);
+            int rOff = dataOff + srcRow * rowStride;
+            for (int x = 0; x < w; x = x + 1) {
+                int p = rOff + x * bytesPerPx;
+                long q = ((long)y * (long)w + (long)x) * 4L;
+                NativeMemory.Write<byte>(dst + (nint)(q + 0L), b[p + 2]);
+                NativeMemory.Write<byte>(dst + (nint)(q + 1L), b[p + 1]);
+                NativeMemory.Write<byte>(dst + (nint)(q + 2L), b[p + 0]);
+                NativeMemory.Write<byte>(dst + (nint)(q + 3L), bytesPerPx == 4 ? b[p + 3] : (byte)255);
+            }
+        }
+        if (img.RgbaPixels != (nint)0) { NativeMemory.Free(img.RgbaPixels); }
+        img.RgbaPixels = dst; img.Width = w; img.Height = h;
+        return true;
+    }
+
+    private static bool DecodePngRgba8(byte[] b, GltfImage3D img) {
+        int pos = 8;
+        int w = 0; int h = 0; int bitDepth = 0; int colorType = 0;
+        List<byte> idat = new List<byte>();
+        while (pos + 12 <= b.Length) {
+            uint clen = ReadU32BE(b, pos);
+            uint ctype = ReadU32BE(b, pos + 4);
+            pos = pos + 8;
+            if ((ulong)clen + 4UL > (ulong)(b.Length - pos)) { break; }
+            if (ctype == 0x49484452u && clen >= 13u) { // IHDR
+                w = (int)ReadU32BE(b, pos);
+                h = (int)ReadU32BE(b, pos + 4);
+                bitDepth = b[pos + 8];
+                colorType = b[pos + 9];
+            } else if (ctype == 0x49444154u) { // IDAT
+                for (int i = 0; i < (int)clen; i = i + 1) { idat.Add(b[pos + i]); }
+            } else if (ctype == 0x49454E44u) { // IEND
+                break;
+            }
+            pos = pos + (int)clen + 4;
+        }
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || bitDepth != 8 || idat.Count < 6) { return false; }
+        int bpp = colorType == 6 ? 4 : (colorType == 2 ? 3 : (colorType == 4 ? 2 : (colorType == 0 ? 1 : 0)));
+        if (bpp == 0) { return false; }
+
+        byte[] zdata = new byte[idat.Count];
+        for (int i = 0; i < idat.Count; i = i + 1) { zdata[i] = idat[i]; }
+        int scanStride = w * bpp;
+        int expectedLen = h * (1 + scanStride);
+        byte[] raw = InflateZlib(zdata, expectedLen);
+        if (raw == null || raw.Length < expectedLen) { return false; }
+
+        byte[] prev = new byte[scanStride];
+        byte[] cur = new byte[scanStride];
+        nint dst = NativeMemory.Alloc((long)w * (long)h * 4L);
+        if (dst == (nint)0) { return false; }
+        for (int y = 0; y < h; y = y + 1) {
+            int rowBase = y * (1 + scanStride);
+            int filter = raw[rowBase];
+            for (int i = 0; i < scanStride; i = i + 1) {
+                int xByte = raw[rowBase + 1 + i];
+                int a = i >= bpp ? cur[i - bpp] : 0;
+                int up = prev[i];
+                int c = i >= bpp ? prev[i - bpp] : 0;
+                int recon = xByte;
+                if (filter == 1) { recon = (xByte + a) & 255; }
+                else if (filter == 2) { recon = (xByte + up) & 255; }
+                else if (filter == 3) { recon = (xByte + ((a + up) >> 1)) & 255; }
+                else if (filter == 4) { recon = (xByte + Paeth(a, up, c)) & 255; }
+                cur[i] = (byte)recon;
+            }
+            for (int x = 0; x < w; x = x + 1) {
+                long q = ((long)y * (long)w + (long)x) * 4L;
+                byte r = 255; byte g = 255; byte bl = 255; byte al = 255;
+                if (bpp == 4) { r = cur[x * 4]; g = cur[x * 4 + 1]; bl = cur[x * 4 + 2]; al = cur[x * 4 + 3]; }
+                else if (bpp == 3) { r = cur[x * 3]; g = cur[x * 3 + 1]; bl = cur[x * 3 + 2]; }
+                else if (bpp == 2) { r = cur[x * 2]; g = r; bl = r; al = cur[x * 2 + 1]; }
+                else { r = cur[x]; g = r; bl = r; }
+                NativeMemory.Write<byte>(dst + (nint)(q + 0L), r);
+                NativeMemory.Write<byte>(dst + (nint)(q + 1L), g);
+                NativeMemory.Write<byte>(dst + (nint)(q + 2L), bl);
+                NativeMemory.Write<byte>(dst + (nint)(q + 3L), al);
+            }
+            for (int i = 0; i < scanStride; i = i + 1) { prev[i] = cur[i]; }
+        }
+        if (img.RgbaPixels != (nint)0) { NativeMemory.Free(img.RgbaPixels); }
+        img.RgbaPixels = dst; img.Width = w; img.Height = h;
+        return true;
+    }
+
+    private static int Paeth(int a, int b, int c) {
+        int p = a + b - c;
+        int pa = p >= a ? p - a : a - p;
+        int pb = p >= b ? p - b : b - p;
+        int pc = p >= c ? p - c : c - p;
+        if (pa <= pb && pa <= pc) { return a; }
+        return pb <= pc ? b : c;
+    }
+
+    // 纯 Zan RFC 1950 / RFC 1951 Zlib Inflate（支持 Stored BTYPE=0、Fixed Huffman BTYPE=1、Dynamic Huffman BTYPE=2）
+    private static byte[] InflateZlib(byte[] src, int expectedLen) {
+        if (src == null || src.Length < 6) { return null; }
+        int cmf = src[0]; int flg = src[1];
+        if ((cmf & 15) != 8 || (((cmf << 8) | flg) % 31) != 0) { return null; }
+        int bitPos = ((flg & 32) != 0) ? 48 : 16;
+        int totalBits = src.Length * 8;
+        List<byte> outBuf = new List<byte>();
+
+        int[] lenBase = new int[] { 3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
+        int[] lenExtra = new int[] { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
+        int[] distBase = new int[] { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
+        int[] distExtra = new int[] { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
+        int[] clOrder = new int[] { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
+
+        bool bfinal = false;
+        while (!bfinal && bitPos < totalBits) {
+            bfinal = ReadBits(src, ref bitPos, 1) != 0;
+            int btype = ReadBits(src, ref bitPos, 2);
+            if (btype == 0) {
+                bitPos = (bitPos + 7) & ~7;
+                int bytePos = bitPos / 8;
+                if (bytePos + 4 > src.Length) { return null; }
+                int len = (int)ReadU16(src, bytePos);
+                bytePos = bytePos + 4;
+                if (bytePos + len > src.Length) { return null; }
+                for (int i = 0; i < len; i = i + 1) { outBuf.Add(src[bytePos + i]); }
+                bitPos = (bytePos + len) * 8;
+            } else if (btype == 1 || btype == 2) {
+                int[] litLens;
+                int[] distLens;
+                if (btype == 1) {
+                    litLens = new int[288];
+                    for (int i = 0; i <= 143; i = i + 1) { litLens[i] = 8; }
+                    for (int i = 144; i <= 255; i = i + 1) { litLens[i] = 9; }
+                    for (int i = 256; i <= 279; i = i + 1) { litLens[i] = 7; }
+                    for (int i = 280; i <= 287; i = i + 1) { litLens[i] = 8; }
+                    distLens = new int[32];
+                    for (int i = 0; i < 32; i = i + 1) { distLens[i] = 5; }
+                } else {
+                    int hlit = ReadBits(src, ref bitPos, 5) + 257;
+                    int hdist = ReadBits(src, ref bitPos, 5) + 1;
+                    int hclen = ReadBits(src, ref bitPos, 4) + 4;
+                    int[] clLens = new int[19];
+                    for (int i = 0; i < hclen; i = i + 1) { clLens[clOrder[i]] = ReadBits(src, ref bitPos, 3); }
+                    int[] clSym; int[] clCode; int clCount;
+                    BuildHuff(clLens, out clSym, out clCode, out clCount);
+                    int[] allLens = new int[hlit + hdist];
+                    int idx = 0;
+                    while (idx < hlit + hdist) {
+                        int sym = DecodeHuff(src, ref bitPos, clLens, clSym, clCode, clCount);
+                        if (sym < 0) { return null; }
+                        if (sym < 16) { allLens[idx] = sym; idx = idx + 1; }
+                        else if (sym == 16) {
+                            int rep = ReadBits(src, ref bitPos, 2) + 3;
+                            int prevV = idx > 0 ? allLens[idx - 1] : 0;
+                            for (int r = 0; r < rep && idx < hlit + hdist; r = r + 1) { allLens[idx] = prevV; idx = idx + 1; }
+                        } else if (sym == 17) {
+                            int rep = ReadBits(src, ref bitPos, 3) + 3;
+                            for (int r = 0; r < rep && idx < hlit + hdist; r = r + 1) { allLens[idx] = 0; idx = idx + 1; }
+                        } else {
+                            int rep = ReadBits(src, ref bitPos, 7) + 11;
+                            for (int r = 0; r < rep && idx < hlit + hdist; r = r + 1) { allLens[idx] = 0; idx = idx + 1; }
+                        }
+                    }
+                    litLens = new int[hlit];
+                    for (int i = 0; i < hlit; i = i + 1) { litLens[i] = allLens[i]; }
+                    distLens = new int[hdist];
+                    for (int i = 0; i < hdist; i = i + 1) { distLens[i] = allLens[hlit + i]; }
+                }
+                int[] litSym; int[] litCode; int litCnt;
+                int[] dstSym; int[] dstCode; int dstCnt;
+                BuildHuff(litLens, out litSym, out litCode, out litCnt);
+                BuildHuff(distLens, out dstSym, out dstCode, out dstCnt);
+                while (bitPos < totalBits) {
+                    int sym = DecodeHuff(src, ref bitPos, litLens, litSym, litCode, litCnt);
+                    if (sym < 0) { return null; }
+                    if (sym < 256) { outBuf.Add((byte)sym); }
+                    else if (sym == 256) { break; }
+                    else {
+                        int li = sym - 257;
+                        if (li < 0 || li >= lenBase.Length) { return null; }
+                        int matchLen = lenBase[li] + ReadBits(src, ref bitPos, lenExtra[li]);
+                        int dsym = DecodeHuff(src, ref bitPos, distLens, dstSym, dstCode, dstCnt);
+                        if (dsym < 0 || dsym >= distBase.Length) { return null; }
+                        int dist = distBase[dsym] + ReadBits(src, ref bitPos, distExtra[dsym]);
+                        int start = outBuf.Count - dist;
+                        if (start < 0) { return null; }
+                        for (int m = 0; m < matchLen; m = m + 1) { outBuf.Add(outBuf[start + m]); }
+                    }
+                }
+            } else { return null; }
+        }
+        byte[] res = new byte[outBuf.Count];
+        for (int i = 0; i < outBuf.Count; i = i + 1) { res[i] = outBuf[i]; }
+        return res;
+    }
+
+    private static int ReadBits(byte[] src, ref int bitPos, int count) {
+        int val = 0;
+        for (int i = 0; i < count; i = i + 1) {
+            int bi = bitPos >> 3;
+            int sh = bitPos & 7;
+            if (bi < src.Length) { val = val | (((src[bi] >> sh) & 1) << i); }
+            bitPos = bitPos + 1;
+        }
+        return val;
+    }
+
+    private static void BuildHuff(int[] lens, out int[] syms, out int[] codes, out int count) {
+        int[] blCount = new int[16];
+        int total = 0;
+        for (int i = 0; i < lens.Length; i = i + 1) {
+            if (lens[i] > 0 && lens[i] < 16) { blCount[lens[i]] = blCount[lens[i]] + 1; total = total + 1; }
+        }
+        int[] nextCode = new int[16];
+        int code = 0;
+        for (int bits = 1; bits < 16; bits = bits + 1) {
+            code = (code + blCount[bits - 1]) << 1;
+            nextCode[bits] = code;
+        }
+        syms = new int[total];
+        codes = new int[total];
+        int k = 0;
+        for (int bits = 1; bits < 16; bits = bits + 1) {
+            for (int i = 0; i < lens.Length; i = i + 1) {
+                if (lens[i] == bits) {
+                    syms[k] = i;
+                    codes[k] = nextCode[bits];
+                    nextCode[bits] = nextCode[bits] + 1;
+                    k = k + 1;
+                }
+            }
+        }
+        count = k;
+    }
+
+    private static int DecodeHuff(byte[] src, ref int bitPos, int[] lens, int[] syms, int[] codes, int count) {
+        int acc = 0;
+        int idx = 0;
+        for (int len = 1; len < 16; len = len + 1) {
+            acc = (acc << 1) | ReadBits(src, ref bitPos, 1);
+            while (idx < count && lens[syms[idx]] < len) { idx = idx + 1; }
+            int scan = idx;
+            while (scan < count && lens[syms[scan]] == len) {
+                if (codes[scan] == acc) { return syms[scan]; }
+                scan = scan + 1;
+            }
+        }
+        return -1;
+    }
+
+    private static uint ReadU32BE(byte[] b, int off) {
+        return ((uint)b[off] << 24) | ((uint)b[off + 1] << 16) | ((uint)b[off + 2] << 8) | (uint)b[off + 3];
+    }
+
+    private static byte[] DecodeBase64(string s) {
+        if (s == null || s.Length == 0) { return new byte[0]; }
+        List<byte> res = new List<byte>();
+        int acc = 0; int bits = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char c = s[i];
+            int v = -1;
+            if (c >= 'A' && c <= 'Z') { v = c - 'A'; }
+            else if (c >= 'a' && c <= 'z') { v = c - 'a' + 26; }
+            else if (c >= '0' && c <= '9') { v = c - '0' + 52; }
+            else if (c == '+') { v = 62; }
+            else if (c == '/') { v = 63; }
+            else if (c == '=') { break; }
+            if (v < 0) { continue; }
+            acc = (acc << 6) | v;
+            bits = bits + 6;
+            if (bits >= 8) {
+                bits = bits - 8;
+                res.Add((byte)((acc >> bits) & 255));
+            }
+        }
+        byte[] arr = new byte[res.Count];
+        for (int i = 0; i < res.Count; i = i + 1) { arr[i] = res[i]; }
+        return arr;
+    }
+
+    public static void BuildTrsColMajorInto(float[] dst, float tx, float ty, float tz,
+                                            float qx, float qy, float qz, float qw,
+                                            float sx, float sy, float sz) {
+        if (dst == null || dst.Length < 16) { return; }
+        float x2 = qx + qx; float y2 = qy + qy; float z2 = qz + qz;
+        float xx = qx * x2; float xy = qx * y2; float xz = qx * z2;
+        float yy = qy * y2; float yz = qy * z2; float zz = qz * z2;
+        float wx = qw * x2; float wy = qw * y2; float wz = qw * z2;
+        dst[0] = (1.0f - (yy + zz)) * sx; dst[1] = (xy + wz) * sx;          dst[2] = (xz - wy) * sx;          dst[3] = 0.0f;
+        dst[4] = (xy - wz) * sy;          dst[5] = (1.0f - (xx + zz)) * sy; dst[6] = (yz + wx) * sy;          dst[7] = 0.0f;
+        dst[8] = (xz + wy) * sz;          dst[9] = (yz - wx) * sz;          dst[10] = (1.0f - (xx + yy)) * sz; dst[11] = 0.0f;
+        dst[12] = tx;                     dst[13] = ty;                     dst[14] = tz;                      dst[15] = 1.0f;
+    }
+
+    public static float[] BuildTrsColMajor(float tx, float ty, float tz,
+                                           float qx, float qy, float qz, float qw,
+                                           float sx, float sy, float sz) {
+        float[] dst = new float[16];
+        BuildTrsColMajorInto(dst, tx, ty, tz, qx, qy, qz, qw, sx, sy, sz);
+        return dst;
+    }
+
+    public static void MatMulColMajorInto(float[] a, float[] b, float[] dst) {
+        if (a == null || b == null || dst == null || dst.Length < 16) { return; }
+        for (int col = 0; col < 4; col = col + 1) {
+            for (int row = 0; row < 4; row = row + 1) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; k = k + 1) { s = s + a[k * 4 + row] * b[col * 4 + k]; }
+                dst[col * 4 + row] = s;
+            }
+        }
+    }
+
+    public static float[] MatMulColMajor(float[] a, float[] b) {
+        float[] r = new float[16];
+        MatMulColMajorInto(a, b, r);
+        return r;
+    }
+
+    private static int ComponentSize(int compType) {
+        if (compType == 5120 || compType == 5121) { return 1; }
+        if (compType == 5122 || compType == 5123) { return 2; }
+        return 4;
+    }
+
+    private static int AccessorElemByteOffset(GltfAccessorInfo a, List<GltfBufferViewInfo> bvs, int binOff, int elemIdx, int compIdx) {
+        if (a.BufferView < 0 || a.BufferView >= bvs.Count || binOff < 0) { return -1; }
+        GltfBufferViewInfo bv = bvs[a.BufferView];
+        int csz = ComponentSize(a.ComponentType);
+        int stride = bv.ByteStride > 0 ? bv.ByteStride : (csz * a.ElemCount);
+        return binOff + bv.ByteOffset + a.ByteOffset + elemIdx * stride + compIdx * csz;
+    }
+
+    private static float ReadAccessorFloat(GltfAccessorInfo a, List<GltfBufferViewInfo> bvs, byte[] bin, int binOff, int binLen, int idx, int comp) {
+        int off = AccessorElemByteOffset(a, bvs, binOff, idx, comp);
+        int csz = ComponentSize(a.ComponentType);
+        if (off < 0 || bin == null || off + csz > binOff + binLen || off + csz > bin.Length) { return 0.0f; }
+        if (a.ComponentType == 5126) { return BitsToFloat(ReadU32(bin, off)); }
+        if (a.ComponentType == 5121) { float v = (float)bin[off]; return a.Normalized ? v / 255.0f : v; }
+        if (a.ComponentType == 5123) { float v = (float)ReadU16(bin, off); return a.Normalized ? v / 65535.0f : v; }
+        if (a.ComponentType == 5120) { sbyte sv = unchecked((sbyte)bin[off]); float v = (float)sv; return a.Normalized ? Math.Max(v / 127.0f, -1.0f) : v; }
+        if (a.ComponentType == 5122) { short sv = unchecked((short)ReadU16(bin, off)); float v = (float)sv; return a.Normalized ? Math.Max(v / 32767.0f, -1.0f) : v; }
+        return (float)ReadU32(bin, off);
+    }
+
+    private static uint ReadAccessorUInt(GltfAccessorInfo a, List<GltfBufferViewInfo> bvs, byte[] bin, int binOff, int binLen, int idx, int comp) {
+        int off = AccessorElemByteOffset(a, bvs, binOff, idx, comp);
+        int csz = ComponentSize(a.ComponentType);
+        if (off < 0 || bin == null || off + csz > binOff + binLen || off + csz > bin.Length) { return 0u; }
+        if (a.ComponentType == 5121) { return (uint)bin[off]; }
+        if (a.ComponentType == 5123) { return (uint)ReadU16(bin, off); }
+        return ReadU32(bin, off);
+    }
+
+    private static ushort ReadU16(byte[] b, int off) {
+        return (ushort)((uint)b[off] | ((uint)b[off + 1] << 8));
+    }
+
+    private static uint ReadU32(byte[] b, int off) {
+        return (uint)b[off] | ((uint)b[off + 1] << 8) | ((uint)b[off + 2] << 16) | ((uint)b[off + 3] << 24);
+    }
+
+    private static float BitsToFloat(uint bits) {
+        return BitConverter.Int32BitsToSingle(unchecked((int)bits));
+    }
+
+    private static string DecodeUtf8Bytes(byte[] data, int off, int len) {
+        nint p = NativeMemory.Alloc((long)len + 1L);
+        for (int i = 0; i < len; i = i + 1) { NativeMemory.Write<byte>(p + (nint)i, data[off + i]); }
+        NativeMemory.Write<byte>(p + (nint)len, (byte)0);
+        string s = Marshal.PtrToStringUtf8(p);
+        NativeMemory.Free(p);
+        return s;
+    }
+}

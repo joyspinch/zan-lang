@@ -2,7 +2,7 @@
 
 - 版本：W2b 草案（2026-11-14，随波次 2b 交付）
 - 状态：**草案**——Docx/UI 接入前可按对接反馈微调；接入后升级冻结。
-- 命名空间：`Office.TextLayout`（源码在 `src/Office/TextLayout/`，一文件一类型）。
+- 命名空间：`Zan.TextLayout`（源码在 `src/Office/TextLayout/`，一文件一类型）。
 - 依赖：Zan 标准库 + `Zan.Office.Core`（仅复用 `Office.HAlign`/`Office.VAlign` 两个对齐枚举）。**不依赖 Zan.Gui**（headless 硬约束）。
 - 定位：纯计算流式排版引擎——产出**布局事实**（换行点/位置/尺寸/字节区间），
   不画任何东西。同一套计算两条度量数据源：实机由 Gui 提供度量实现，无头用固定表。

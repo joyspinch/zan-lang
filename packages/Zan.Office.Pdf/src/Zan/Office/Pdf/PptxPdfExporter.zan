@@ -1,0 +1,1991 @@
+using System;
+using System.Collections.Generic;
+using Zan.Xml;
+using Zan.Pdf;
+using Zan.Office.Core;
+using Zan.Pptx;
+using Zan.TextLayout;
+
+namespace Zan.Office.Pdf;
+
+class PptPdfRunSpan {
+    public int byteStart;
+    public int byteEnd;
+    public PptRunFormat fmt;
+
+    public PptPdfRunSpan(int s, int e, PptRunFormat f) {
+        this.byteStart = s;
+        this.byteEnd = e;
+        this.fmt = f;
+    }
+}
+
+class PptPdfParaLayout {
+    public string text;
+    public List<PptPdfRunSpan> spans;
+    public List<LayoutLine> lines;
+    public double fontPt;
+    public double fontScale;
+    public double lineAdv;
+    public string bulletPrefix;
+    public double bulletX;
+    public double bulletW;
+    public string algn;
+
+    public PptPdfParaLayout(string text, double fontPt, double lineAdv) {
+        this.text = text;
+        this.spans = new List<PptPdfRunSpan>();
+        this.lines = new List<LayoutLine>();
+        this.fontPt = fontPt;
+        this.fontScale = 1.0;
+        this.lineAdv = lineAdv;
+        this.bulletPrefix = "";
+        this.bulletX = 0.0;
+        this.bulletW = 0.0;
+        this.algn = "";
+    }
+}
+
+class PptPdfShapeVisual {
+    public bool hasFill;
+    public PdfColor fillColor;
+    public bool hasGradFill;
+    public PdfColor gradEndColor;
+    public int gradAngleDeg;
+    public bool hasShadow;
+    public PdfColor shadowColor;
+    public double shadowAlpha;
+    public double shadowDistPt;
+    public int shadowAngleDeg;
+    public bool hasLine;
+    public PdfColor lineColor;
+    public double lineWidth;
+    public bool lineDashed;
+    public string lineHeadEnd;
+    public string lineTailEnd;
+    public double rotDeg;
+    public bool flipH;
+    public bool flipV;
+
+    public PptPdfShapeVisual(PdfColor defStroke) {
+        this.hasFill = false;
+        this.fillColor = PdfColor.White;
+        this.hasGradFill = false;
+        this.gradEndColor = PdfColor.White;
+        this.gradAngleDeg = 90;
+        this.hasShadow = false;
+        this.shadowColor = PdfColor.FromRgb(0, 0, 0);
+        this.shadowAlpha = 0.28;
+        this.shadowDistPt = 3.0;
+        this.shadowAngleDeg = 45;
+        this.hasLine = true;
+        this.lineColor = defStroke;
+        this.lineWidth = 1.0;
+        this.lineDashed = false;
+        this.lineHeadEnd = "";
+        this.lineTailEnd = "";
+        this.rotDeg = 0.0;
+        this.flipH = false;
+        this.flipV = false;
+    }
+}
+
+// 演示文稿（Presentation）→ PDF 导出器（纯 headless，一页幻灯片一页 PDF）。
+public static class PptxPdfExporter {
+    public static PdfExportResult Export(Presentation pres, string outPath) {
+        return PptxPdfExporter.Export(pres, outPath, false);
+    }
+
+    public static PdfExportResult ExportWithNotes(Presentation pres, string outPath) {
+        return PptxPdfExporter.Export(pres, outPath, true);
+    }
+
+    public static PdfExportResult Export(Presentation pres, string outPath, bool includeNotes) {
+        PdfExportResult res;
+        byte[] bytes = PptxPdfExporter.ExportToBytes(pres, includeNotes, out res);
+        if (!res.ok) { return res; }
+        string errOut = "";
+        if (!PdfCanvas.WriteBytesAtomic(outPath, bytes, out errOut)) {
+            return PdfExportResult.Fail(errOut);
+        }
+        return res;
+    }
+
+    static string FindFirstTitleInShapes(List<PptShape> shapes, bool requirePlaceholder, int depth) {
+        if (shapes == null || depth > 8) { return ""; }
+        for (int i = 0; i < shapes.Count; i = i + 1) {
+            PptShape sp = shapes[i];
+            if (sp == null) { continue; }
+            if (sp is PptRawShape) {
+                PptRawShape rs = (PptRawShape)sp;
+                if (rs.expandedShapes != null && rs.expandedShapes.Count > 0) {
+                    string gt = PptxPdfExporter.FindFirstTitleInShapes(rs.expandedShapes, requirePlaceholder, depth + 1);
+                    if (gt != "") { return gt; }
+                }
+                continue;
+            }
+            if (sp.groupChildren != null && sp.groupChildren.Count > 0) {
+                string gt2 = PptxPdfExporter.FindFirstTitleInShapes(sp.groupChildren, requirePlaceholder, depth + 1);
+                if (gt2 != "") { return gt2; }
+            }
+            if (requirePlaceholder) {
+                if (sp.ph == null || (sp.ph.type != "title" && sp.ph.type != "ctrTitle")) { continue; }
+            }
+            string t = PptxPdfExporter.ExtractShapeText(sp);
+            if (t != "") { return t; }
+        }
+        return "";
+    }
+
+    public static string BuildNotesText(Presentation pres) {
+        if (pres == null || pres.slides == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < pres.slides.Count; i = i + 1) {
+            Slide sl = pres.slides[i];
+            if (sl == null) { continue; }
+            string title = PptxPdfExporter.FindFirstTitleInShapes(sl.shapes, true, 0);
+            if (title == "") {
+                title = PptxPdfExporter.FindFirstTitleInShapes(sl.shapes, false, 0);
+            }
+            sb.Append("## 第 " + (i + 1).ToString() + " 页");
+            if (title != "") {
+                sb.Append("：" + title);
+            }
+            sb.Append("\r\n");
+            string notes = (sl.notesText != null && sl.notesText.Trim() != "")
+                ? sl.notesText.Trim() : "（无演讲者备注）";
+            sb.Append(notes);
+            sb.Append("\r\n\r\n");
+        }
+        return sb.ToString();
+    }
+
+    public static PdfExportResult ExportNotesText(Presentation pres, string outPath) {
+        if (pres == null) { return PdfExportResult.Fail("演示文稿为空"); }
+        if (outPath == null || outPath == "") { return PdfExportResult.Fail("导出路径为空"); }
+        string txt = PptxPdfExporter.BuildNotesText(pres);
+        string errOut = "";
+        if (!PdfCanvas.WriteTextAtomic(outPath, txt, out errOut)) {
+            return PdfExportResult.Fail(errOut);
+        }
+        return PdfExportResult.Success(pres.slides != null ? pres.slides.Count : 0);
+    }
+
+    public static byte[] ExportToBytes(Presentation pres, out PdfExportResult result) {
+        return PptxPdfExporter.ExportToBytes(pres, false, out result);
+    }
+
+    public static byte[] ExportToBytes(Presentation pres, bool includeNotes, out PdfExportResult result) {
+        if (pres == null) {
+            result = PdfExportResult.Fail("演示文稿为空");
+            return new byte[0];
+        }
+        double slideW = pres.slideW > 0 ? Units.PointsFromEmu(pres.slideW) : 960.0;
+        double slideH = pres.slideH > 0 ? Units.PointsFromEmu(pres.slideH) : 540.0;
+        double notesBandH = includeNotes ? 230.0 : 0.0;
+        double pageH = slideH + notesBandH;
+
+        PdfCanvas canvas = new PdfCanvas();
+        canvas.title = "Zan Office Presentation";
+
+        if (pres.slides == null || pres.slides.Count == 0) {
+            canvas.AddPage(slideW, pageH);
+            canvas.FillRect(0.0, 0.0, slideW, slideH, PdfColor.White);
+            if (includeNotes) {
+                PptxPdfExporter.RenderNotesBand(canvas, 0, slideW, slideH, notesBandH, "");
+            }
+        } else {
+            for (int i = 0; i < pres.slides.Count; i = i + 1) {
+                Slide slide = pres.slides[i];
+                canvas.AddPage(slideW, pageH);
+                string bmLabel = PptxPdfExporter.SlideBookmarkTitle(slide, i);
+                canvas.AddBookmark(bmLabel, canvas.PageCount() - 1, 0.0, 0);
+                PptSlideLayout layout = PptInherit.FindLayoutOfSlide(pres, slide);
+                PptSlideMaster master = PptInherit.FindMasterOfLayout(pres, layout);
+                if (master == null && layout == null && pres.masters != null && pres.masters.Count > 0) {
+                    master = pres.masters[0];
+                }
+                PdfColor bg = PptxPdfExporter.ResolveSlideBgColor(slide, layout, master);
+                canvas.FillRect(0.0, 0.0, slideW, slideH, bg);
+                canvas.PushClip(0.0, 0.0, slideW, slideH);
+                PptxPdfExporter.RenderSlide(canvas, pres, slide, layout, master);
+                canvas.PopClip();
+                if (includeNotes) {
+                    PptxPdfExporter.RenderNotesBand(canvas, i, slideW, slideH, notesBandH, slide != null ? slide.notesText : "");
+                }
+            }
+        }
+
+        byte[] data = canvas.ToBytes();
+        result = PdfExportResult.Success(canvas.PageCount());
+        return data;
+    }
+
+    static void RenderNotesBand(PdfCanvas canvas, int slideIdx, double slideW, double slideH, double bandH, string notesText) {
+        canvas.FillRect(0.0, slideH, slideW, bandH, PdfColor.FromRgb(248, 250, 252));
+        canvas.DrawLine(0.0, slideH, slideW, slideH, PdfColor.FromRgb(203, 213, 225), 1.0, false);
+        double padX = 28.0;
+        double hdrY = slideH + 22.0;
+        string hdr = "第 " + (slideIdx + 1).ToString() + " 页 · 演讲者备注";
+        canvas.DrawTextRun(padX, hdrY, hdr, 11.0, PdfColor.FromRgb(30, 41, 59), true, false, false, false);
+        canvas.DrawLine(padX, slideH + 30.0, slideW - padX, slideH + 30.0, PdfColor.FromRgb(226, 232, 240), 0.7, false);
+
+        string body = (notesText != null && notesText.Trim() != "") ? notesText.Trim() : "（本页无演讲者备注）";
+        PdfColor ink = (notesText != null && notesText.Trim() != "")
+            ? PdfColor.FromRgb(51, 65, 85) : PdfColor.FromRgb(148, 163, 184);
+        double fontPt = 10.5;
+        PdfFontMetrics fm = new PdfFontMetrics(fontPt, false);
+        ParagraphStyle st = new ParagraphStyle();
+        st.align = HAlign.Left;
+        st.lineSpacing = 1.3;
+        double adv = TextLayoutEngine.LineAdvance(fm, st);
+        double maxW = slideW - padX * 2.0;
+        double curY = slideH + 48.0;
+        double maxY = slideH + bandH - 14.0;
+        List<string> paras = body.Split('\n');
+        for (int pi = 0; pi < paras.Count && curY <= maxY; pi = pi + 1) {
+            string pLine = paras[pi];
+            if (pLine.EndsWith("\r")) { pLine = pLine.Substring(0, pLine.Length - 1); }
+            if (pLine == "") {
+                curY = curY + adv * 0.7;
+                continue;
+            }
+            List<LayoutLine> lines = TextLayoutEngine.LayoutParagraph(pLine, fm, st, maxW);
+            for (int li = 0; li < lines.Count && curY <= maxY; li = li + 1) {
+                LayoutLine ln = lines[li];
+                string seg = ln.text != null ? ln.text : "";
+                canvas.DrawTextRun(padX, curY, seg, fontPt, ink, false, false, false, false);
+                curY = curY + adv;
+            }
+        }
+    }
+
+    static PdfColor ResolveSlideBgColor(Slide slide, PptSlideLayout layout, PptSlideMaster master) {
+        if (slide != null && !slide.resolvedBgColor.IsNone()) {
+            return PdfCanvas.ColorFromArgb(slide.resolvedBgColor, PdfColor.White);
+        }
+        if (layout != null) {
+            if (!layout.bgColor.IsNone()) {
+                return PdfCanvas.ColorFromArgb(layout.bgColor, PdfColor.White);
+            }
+            if (!layout.resolvedBgColor.IsNone()) {
+                return PdfCanvas.ColorFromArgb(layout.resolvedBgColor, PdfColor.White);
+            }
+        }
+        if (master != null) {
+            if (!master.bgColor.IsNone()) {
+                return PdfCanvas.ColorFromArgb(master.bgColor, PdfColor.White);
+            }
+            if (!master.resolvedBgColor.IsNone()) {
+                return PdfCanvas.ColorFromArgb(master.resolvedBgColor, PdfColor.White);
+            }
+        }
+        return PdfColor.White;
+    }
+
+    static void RenderSlide(PdfCanvas canvas, Presentation pres, Slide slide,
+        PptSlideLayout layout, PptSlideMaster master) {
+        PdfColor shapeStroke = PdfColor.FromRgb(46, 117, 182);
+        PdfColor defaultInk = PdfColor.FromRgb(51, 51, 51);
+        Dictionary<string, string> clrMap = PptInherit.EffectiveClrMap(pres, slide);
+        if (clrMap == null && master != null && master.clrMap != null && master.clrMap.Count > 0) {
+            clrMap = master.clrMap;
+        }
+
+        bool showMasterShapes = (slide == null || slide.showMasterSp) && (layout == null || layout.showMasterSp);
+        if (showMasterShapes && master != null && master.shapes != null) {
+            PptxPdfExporter.RenderShapeList(canvas, pres, slide, clrMap, master.shapes, true, shapeStroke, defaultInk);
+        }
+        if ((slide == null || slide.showMasterSp) && layout != null && layout.shapes != null) {
+            PptxPdfExporter.RenderShapeList(canvas, pres, slide, clrMap, layout.shapes, true, shapeStroke, defaultInk);
+        }
+        if (slide != null && slide.shapes != null) {
+            PptxPdfExporter.RenderShapeList(canvas, pres, slide, clrMap, slide.shapes, false, shapeStroke, defaultInk);
+        }
+    }
+
+    static void RenderShapeList(PdfCanvas canvas, Presentation pres, Slide slide,
+        Dictionary<string, string> clrMap,
+        List<PptShape> shapes, bool skipPlaceholders, PdfColor shapeStroke, PdfColor defaultInk) {
+        if (shapes == null || shapes.Count == 0) { return; }
+
+        List<PptShape> renderList = new List<PptShape>();
+        for (int i = 0; i < shapes.Count; i = i + 1) {
+            PptShape rawCandidate = shapes[i];
+            if (rawCandidate == null) { continue; }
+            if (skipPlaceholders && rawCandidate.ph != null) { continue; }
+            PptRawShape rawSp = rawCandidate as PptRawShape;
+            if (rawSp != null && rawSp.expandedShapes != null && rawSp.expandedShapes.Count > 0) {
+                for (int ei = 0; ei < rawSp.expandedShapes.Count; ei = ei + 1) {
+                    PptShape esp = rawSp.expandedShapes[ei];
+                    if (esp == null) { continue; }
+                    if (skipPlaceholders && esp.ph != null) { continue; }
+                    renderList.Add(esp);
+                }
+            } else {
+                renderList.Add(rawCandidate);
+            }
+        }
+
+        for (int i = 0; i < renderList.Count; i = i + 1) {
+            PptShape sp = renderList[i];
+            if (sp == null) { continue; }
+            PptXfrm xf = PptInherit.EffectiveXfrm(pres, slide, sp);
+            if (xf == null || (xf.cx <= 0 && xf.cy <= 0)) { continue; }
+            bool isLineLike = sp.isConnector || sp.prstGeom == "line" || sp.prstGeom == "straightConnector1"
+                || sp.prstGeom.StartsWith("bentConnector") || sp.prstGeom.StartsWith("curvedConnector");
+            if (!isLineLike && (xf.cx <= 0 || xf.cy <= 0)) { continue; }
+            double x = Units.PointsFromEmu(xf.x);
+            double y = Units.PointsFromEmu(xf.y);
+            double w = Units.PointsFromEmu(xf.cx);
+            double h = Units.PointsFromEmu(xf.cy);
+
+            PptTable tbl = sp as PptTable;
+            if (tbl != null) {
+                PptxPdfExporter.RenderTableOnPdf(canvas, tbl, x, y, w, h, shapeStroke, defaultInk);
+                continue;
+            }
+
+            PptChart ch = sp as PptChart;
+            if (ch != null) {
+                PptxPdfExporter.RenderChartOnPdf(canvas, ch, x, y, w, h);
+                continue;
+            }
+
+            PptPicture pic = sp as PptPicture;
+            if (pic != null) {
+                PptPdfShapeVisual picVis = PptxPdfExporter.ParseVisual(pres, clrMap, pic, xf, shapeStroke);
+                // 图片默认无描边，仅当显式声明线条颜色时绘制边框。
+                bool picHasBorder = !pic.resolvedLineColor.IsNone();
+                if (picVis.hasShadow) {
+                    double sRad = picVis.shadowAngleDeg * 3.141592653589793 / 180.0;
+                    double sdx = Math.Cos(sRad) * picVis.shadowDistPt;
+                    double sdy = Math.Sin(sRad) * picVis.shadowDistPt;
+                    canvas.PushAlpha(picVis.shadowAlpha, picVis.shadowAlpha);
+                    canvas.FillRect(x + sdx, y + sdy, w, h, picVis.shadowColor);
+                    canvas.PopAlpha();
+                }
+                PptImage img = null;
+                if (pic.imagePath != null && pic.imagePath.Length > 0) {
+                    img = pres.FindImage(pic.imagePath);
+                    if (img == null && pic.imagePath.StartsWith("/")) {
+                        img = pres.FindImage(pic.imagePath.Substring(1));
+                    }
+                }
+                bool drawn = false;
+                if (img != null && img.data != null && img.data.Length > 0) {
+                    if (pic.HasCrop()) {
+                        double cl = (double)pic.cropL / 100000.0;
+                        double ct = (double)pic.cropT / 100000.0;
+                        double cr = (double)pic.cropR / 100000.0;
+                        double cb = (double)pic.cropB / 100000.0;
+                        drawn = canvas.DrawImageBytesTransformed(x, y, w, h, img.data,
+                            picVis.rotDeg, picVis.flipH, picVis.flipV, true, cl, ct, cr, cb);
+                    } else {
+                        drawn = canvas.DrawImageBytesTransformed(x, y, w, h, img.data,
+                            picVis.rotDeg, picVis.flipH, picVis.flipV, false, 0.0, 0.0, 0.0, 0.0);
+                    }
+                }
+                if (!drawn) {
+                    canvas.FillRect(x, y, w, h, PdfColor.FromRgb(245, 247, 250));
+                    canvas.StrokeRect(x, y, w, h, PdfColor.FromRgb(180, 190, 204), 0.75, false);
+                    string label = pic.imagePath != null && pic.imagePath.Length > 0
+                        ? ("[图片: " + pic.imagePath + "]") : "[图片]";
+                    canvas.DrawTextRun(x + 8.0, y + 18.0, label, 9.0,
+                        PdfColor.FromRgb(90, 105, 125), false, false, false, false);
+                } else if (picHasBorder) {
+                    if (picVis.rotDeg != 0.0) {
+                        PptPdfShapeVisual borderVis = new PptPdfShapeVisual(picVis.lineColor);
+                        borderVis.hasFill = false;
+                        borderVis.hasLine = true;
+                        borderVis.lineColor = picVis.lineColor;
+                        borderVis.lineWidth = picVis.lineWidth;
+                        borderVis.rotDeg = picVis.rotDeg;
+                        PptxPdfExporter.RenderPresetPolygon(canvas, "rect", x, y, w, h, borderVis);
+                    } else {
+                        canvas.StrokeRect(x, y, w, h, picVis.lineColor, picVis.lineWidth, false);
+                    }
+                }
+                continue;
+            }
+
+            PptPdfShapeVisual vis = PptxPdfExporter.ParseVisual(pres, clrMap, sp, xf, shapeStroke);
+            string geom = sp.prstGeom == null ? "" : sp.prstGeom;
+            if (vis.hasShadow && !sp.isConnector && geom != "line") {
+                double sRad = vis.shadowAngleDeg * 3.141592653589793 / 180.0;
+                double sdx = Math.Cos(sRad) * vis.shadowDistPt;
+                double sdy = Math.Sin(sRad) * vis.shadowDistPt;
+                canvas.PushAlpha(vis.shadowAlpha, vis.shadowAlpha);
+                if (geom == "ellipse") {
+                    canvas.FillEllipse(x + sdx, y + sdy, w, h, vis.shadowColor);
+                } else if (geom == "roundRect" && vis.rotDeg == 0.0) {
+                    canvas.FillRoundRect(x + sdx, y + sdy, w, h, 8.0, vis.shadowColor);
+                } else {
+                    canvas.FillRect(x + sdx, y + sdy, w, h, vis.shadowColor);
+                }
+                canvas.PopAlpha();
+            }
+            if (sp.isConnector || geom == "line" || geom == "straightConnector1"
+                || geom.StartsWith("bentConnector") || geom.StartsWith("curvedConnector")) {
+                if (vis.hasLine) {
+                    double lx1 = vis.flipH ? (w * 0.5) : (-w * 0.5);
+                    double ly1 = vis.flipV ? (h * 0.5) : (-h * 0.5);
+                    double lx2 = 0.0 - lx1;
+                    double ly2 = 0.0 - ly1;
+                    double mcx = x + w * 0.5;
+                    double mcy = y + h * 0.5;
+                    double sx1 = mcx + lx1;
+                    double sy1 = mcy + ly1;
+                    double sx2 = mcx + lx2;
+                    double sy2 = mcy + ly2;
+                    if (vis.rotDeg != 0.0) {
+                        double rad = vis.rotDeg * 3.141592653589793 / 180.0;
+                        double cs = Math.Cos(rad);
+                        double sn = Math.Sin(rad);
+                        sx1 = mcx + lx1 * cs - ly1 * sn;
+                        sy1 = mcy + lx1 * sn + ly1 * cs;
+                        sx2 = mcx + lx2 * cs - ly2 * sn;
+                        sy2 = mcy + lx2 * sn + ly2 * cs;
+                    }
+                    canvas.DrawLine(sx1, sy1, sx2, sy2, vis.lineColor, vis.lineWidth, vis.lineDashed);
+                    double dx = sx2 - sx1;
+                    double dy = sy2 - sy1;
+                    double segLen = Math.Sqrt(dx * dx + dy * dy);
+                    if (segLen > 0.5) {
+                        double ux = dx / segLen;
+                        double uy = dy / segLen;
+                        if (vis.lineHeadEnd != null && vis.lineHeadEnd != "" && vis.lineHeadEnd != "none") {
+                            PptxPdfExporter.DrawPdfArrowHead(canvas, sx1, sy1, -ux, -uy, vis.lineColor, vis.lineWidth, vis.lineHeadEnd);
+                        }
+                        if (vis.lineTailEnd != null && vis.lineTailEnd != "" && vis.lineTailEnd != "none") {
+                            PptxPdfExporter.DrawPdfArrowHead(canvas, sx2, sy2, ux, uy, vis.lineColor, vis.lineWidth, vis.lineTailEnd);
+                        }
+                    }
+                }
+            } else if (sp.customPaths != null && sp.customPaths.Count > 0) {
+                PptxPdfExporter.RenderCustomPaths(canvas, sp.customPaths, x, y, w, h, vis);
+            } else if (geom == "ellipse") {
+                if (vis.hasFill) { canvas.FillEllipse(x, y, w, h, vis.fillColor); }
+                if (vis.hasLine) { canvas.StrokeEllipse(x, y, w, h, vis.lineColor, vis.lineWidth); }
+            } else if ((geom == "roundRect" || geom == "round2SameRect" || geom == "round1Rect") && vis.rotDeg == 0.0) {
+                if (vis.hasGradFill) {
+                    canvas.FillLinearGradientRect(x, y, w, h, vis.fillColor, vis.gradEndColor, vis.gradAngleDeg);
+                } else if (vis.hasFill) {
+                    canvas.FillRoundRect(x, y, w, h, 8.0, vis.fillColor);
+                }
+                if (vis.hasLine) { canvas.StrokeRoundRect(x, y, w, h, 8.0, vis.lineColor, vis.lineWidth); }
+            } else if (PptxPdfExporter.IsPresetPolygonGeom(geom)) {
+                PptxPdfExporter.RenderPresetPolygon(canvas, geom, x, y, w, h, vis);
+            } else if (vis.rotDeg != 0.0) {
+                PptxPdfExporter.RenderPresetPolygon(canvas, "rect", x, y, w, h, vis);
+            } else if (!sp.isTextBox || geom != "" || vis.hasFill || vis.hasGradFill) {
+                if (vis.hasGradFill) {
+                    canvas.FillLinearGradientRect(x, y, w, h, vis.fillColor, vis.gradEndColor, vis.gradAngleDeg);
+                } else if (vis.hasFill) {
+                    canvas.FillRect(x, y, w, h, vis.fillColor);
+                }
+                if (vis.hasLine && ((!sp.isTextBox && !sp.IsPlaceholder()) || geom != "" || !sp.resolvedLineColor.IsNone())) {
+                    canvas.StrokeRect(x, y, w, h, vis.lineColor, vis.lineWidth, vis.lineDashed);
+                }
+            }
+
+            PptTextBody tb = PptInherit.ResolveEffectiveTextBody(pres, slide, sp);
+            if (tb == null || tb.paras.Count == 0) { continue; }
+
+            PdfColor shapeInk = defaultInk;
+            if (!sp.resolvedTextColor.IsNone()) {
+                shapeInk = PdfCanvas.ColorFromArgb(sp.resolvedTextColor, defaultInk);
+            }
+
+            double lPt = PptxPdfExporter.ParseBodyInsetPt(tb.bodyPrAttrs, "lIns", 7.2);
+            double rPt = PptxPdfExporter.ParseBodyInsetPt(tb.bodyPrAttrs, "rIns", 7.2);
+            double tPt = PptxPdfExporter.ParseBodyInsetPt(tb.bodyPrAttrs, "tIns", 3.6);
+            double bPt = PptxPdfExporter.ParseBodyInsetPt(tb.bodyPrAttrs, "bIns", 3.6);
+            double padX = lPt;
+            double padR = rPt;
+            double padY = tPt;
+            double padB = bPt;
+            if (padX + padR > w - 12.0) { padX = 4.0; padR = 4.0; }
+            if (padY + padB > h - 8.0) { padY = 2.0; padB = 2.0; }
+            double boxW = w - padX - padR;
+            double boxH = h - padY - padB;
+            if (boxW < 4.0) { boxW = 4.0; }
+            if (boxH < 4.0) { boxH = 4.0; }
+            double autoScale = PptxPdfExporter.ParseNormAutofitScale(tb.bodyPrXml);
+            double curScale = autoScale;
+
+            List<PptPdfParaLayout> layouts = new List<PptPdfParaLayout>();
+            double totalH = PptxPdfExporter.BuildBoxLayouts(tb, boxW, curScale, layouts);
+            bool canShrink = tb.bodyPrXml != null
+                && (tb.bodyPrXml.IndexOf("normAutofit") >= 0 || tb.bodyPrXml.IndexOf("noAutofit") < 0);
+            if (canShrink && boxH > 12.0) {
+                for (int iter = 0; iter < 3 && totalH > boxH + 1.5 && curScale > 0.50; iter = iter + 1) {
+                    double ratio = (boxH / totalH) * 0.96;
+                    if (ratio > 0.92) { ratio = 0.92; }
+                    if (ratio < 0.60) { ratio = 0.60; }
+                    curScale = curScale * ratio;
+                    if (curScale < 0.50) { curScale = 0.50; }
+                    layouts.Clear();
+                    totalH = PptxPdfExporter.BuildBoxLayouts(tb, boxW, curScale, layouts);
+                }
+            }
+
+            VAlign va = VAlign.Top;
+            if (tb.anchor == "ctr") { va = VAlign.Center; }
+            else if (tb.anchor == "b") { va = VAlign.Bottom; }
+            double vOff = TextLayoutEngine.VerticalOffset(va, totalH, boxH);
+            if (vOff < 0.0) { vOff = 0.0; }
+
+            canvas.PushClip(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
+            double curY = y + padY + vOff;
+            for (int pi = 0; pi < layouts.Count; pi = pi + 1) {
+                PptPdfParaLayout pl = layouts[pi];
+                PptParagraph p = tb.paras[pi];
+                if (p.paraFormat.spcBefPts > 0 && pi > 0) {
+                    curY = curY + p.paraFormat.spcBefPts / 100.0;
+                }
+                double asc = pl.fontPt * 0.85;
+                if (pl.lines.Count == 0) {
+                    if (pl.bulletPrefix != "") {
+                        canvas.DrawTextRunJustified(x + padX + pl.bulletX, curY + asc,
+                            pl.bulletPrefix, pl.fontPt, shapeInk, false, false, false, false, 0.0);
+                    }
+                    curY = curY + pl.lineAdv;
+                } else {
+                    for (int li = 0; li < pl.lines.Count; li = li + 1) {
+                        LayoutLine ln = pl.lines[li];
+                        PptxPdfExporter.DrawParaLine(canvas, x + padX, curY + asc,
+                            ln, pl, shapeInk, li == 0);
+                        curY = curY + pl.lineAdv;
+                    }
+                }
+                if (p.paraFormat.spcAftPts > 0) {
+                    curY = curY + p.paraFormat.spcAftPts / 100.0;
+                }
+            }
+            canvas.PopClip();
+        }
+    }
+
+    static void RenderTableOnPdf(PdfCanvas canvas, PptTable tbl, double x, double y, double w, double h,
+        PdfColor defStroke, PdfColor defaultInk) {
+        int rCnt = tbl.RowCount();
+        int cCnt = tbl.ColCount();
+        if (rCnt <= 0 || cCnt <= 0 || (long)rCnt * (long)cCnt > 200000L) {
+            canvas.StrokeRect(x, y, w, h, defStroke, 0.75, false);
+            return;
+        }
+        double[] colX0 = new double[cCnt + 1];
+        for (int c = 0; c < cCnt; c = c + 1) {
+            int cwE = (c < tbl.colWidths.Count && tbl.colWidths[c] > 0) ? tbl.colWidths[c] : 914400;
+            colX0[c + 1] = colX0[c] + cwE;
+        }
+        double sumCW = colX0[cCnt] > 0.0 ? colX0[cCnt] : 1.0;
+        for (int c = 0; c <= cCnt; c = c + 1) { colX0[c] = (colX0[c] / sumCW) * w; }
+
+        double[] rowY0 = new double[rCnt + 1];
+        for (int r = 0; r < rCnt; r = r + 1) {
+            int rhE = tbl.rows[r].heightEmu > 0 ? tbl.rows[r].heightEmu : 370840;
+            rowY0[r + 1] = rowY0[r] + rhE;
+        }
+        double sumRH = rowY0[rCnt] > 0.0 ? rowY0[rCnt] : 1.0;
+        for (int r = 0; r <= rCnt; r = r + 1) { rowY0[r] = (rowY0[r] / sumRH) * h; }
+
+        PdfColor hdrFill = PdfColor.FromRgb(30, 58, 138);
+        PdfColor bodyFill = PdfColor.FromRgb(248, 250, 252);
+        PdfColor subtleBorder = PdfColor.FromRgb(226, 232, 240);
+        bool[] covered = new bool[rCnt * cCnt];
+        for (int r = 0; r < rCnt; r = r + 1) {
+            PptTableRow row = tbl.rows[r];
+            for (int c = 0; c < cCnt; c = c + 1) {
+                if (covered[r * cCnt + c]) { continue; }
+                PptTableCell tc = c < row.cells.Count ? row.cells[c] : null;
+
+                int gSpan = (tc != null && tc.gridSpan > 1) ? tc.gridSpan : 1;
+                int rSpan = (tc != null && tc.rowSpan > 1) ? tc.rowSpan : 1;
+                if (gSpan == 1 && tc != null) {
+                    while (c + gSpan < cCnt && c + gSpan < row.cells.Count && row.cells[c + gSpan].hMerge) {
+                        gSpan = gSpan + 1;
+                    }
+                }
+                if (rSpan == 1 && tc != null) {
+                    while (r + rSpan < rCnt && c < tbl.rows[r + rSpan].cells.Count && tbl.rows[r + rSpan].cells[c].vMerge) {
+                        rSpan = rSpan + 1;
+                    }
+                }
+                if (c + gSpan > cCnt) { gSpan = cCnt - c; }
+                if (r + rSpan > rCnt) { rSpan = rCnt - r; }
+                for (int rr = r; rr < r + rSpan; rr = rr + 1) {
+                    for (int cc = c; cc < c + gSpan; cc = cc + 1) {
+                        covered[rr * cCnt + cc] = true;
+                    }
+                }
+
+                double cx = x + colX0[c];
+                double cw = colX0[c + gSpan] - colX0[c];
+                double cy = y + rowY0[r];
+                double ch = rowY0[r + rSpan] - rowY0[r];
+                if (cw < 1.0) { cw = 1.0; }
+                if (ch < 1.0) { ch = 1.0; }
+
+                bool isHdr = tbl.firstRow && r == 0;
+                bool isBand = tbl.bandRow && (r % 2 == 1);
+                PdfColor fillCol = isHdr ? hdrFill : (isBand ? bodyFill : PdfColor.White);
+                if (tc != null && !tc.fillColor.IsNone()) {
+                    fillCol = PdfCanvas.ColorFromArgb(tc.fillColor, fillCol);
+                }
+                canvas.FillRect(cx, cy, cw, ch, fillCol);
+                PdfColor bCol = subtleBorder;
+                double bW = 0.6;
+                if (tc != null && !tc.borderColor.IsNone()) {
+                    bCol = PdfCanvas.ColorFromArgb(tc.borderColor, subtleBorder);
+                }
+                if (tc != null && tc.borderWidthPt > 0.0) { bW = tc.borderWidthPt; }
+                canvas.StrokeRect(cx, cy, cw, ch, bCol, bW, false);
+
+                if (tc != null && tc.txBody != null && tc.txBody.paras.Count > 0) {
+                    PdfColor cellInk = isHdr ? PdfColor.White : defaultInk;
+                    double padL = tc.marL >= 0 ? Units.PointsFromEmu(tc.marL) : 4.0;
+                    double padR = tc.marR >= 0 ? Units.PointsFromEmu(tc.marR) : 4.0;
+                    double padT = tc.marT >= 0 ? Units.PointsFromEmu(tc.marT) : 2.5;
+                    double padB = tc.marB >= 0 ? Units.PointsFromEmu(tc.marB) : 2.5;
+                    if (padL + padR > cw - 6.0) {
+                        padL = cw > 6.0 ? 2.5 : 1.0;
+                        padR = cw > 6.0 ? 2.5 : 1.0;
+                    }
+                    if (padT + padB > ch - 4.0) {
+                        padT = ch > 4.0 ? 1.5 : 0.5;
+                        padB = ch > 4.0 ? 1.5 : 0.5;
+                    }
+                    double boxW = cw - padL - padR;
+                    double boxH = ch - padT - padB;
+                    if (boxW < 4.0) { boxW = 4.0; }
+                    if (boxH < 4.0) { boxH = 4.0; }
+                    double defPt = isHdr ? 12.0 : 10.5;
+
+                    List<PptPdfParaLayout> layouts = new List<PptPdfParaLayout>();
+                    double totalH = 0.0;
+                    int autoNumCounter = 0;
+                    int autoNumLvl = 0 - 1;
+                    for (int pi = 0; pi < tc.txBody.paras.Count; pi = pi + 1) {
+                        PptParagraph p = tc.txBody.paras[pi];
+                        string bp = "";
+                        int bk = p.paraFormat.bulletKind;
+                        if (bk == 2) {
+                            autoNumCounter = 0;
+                            autoNumLvl = 0 - 1;
+                            bp = (p.paraFormat.bulletChar != null && p.paraFormat.bulletChar != "")
+                                ? p.paraFormat.bulletChar : "•";
+                        } else if (bk == 3) {
+                            int sa = p.paraFormat.bulletStartAt > 0 ? p.paraFormat.bulletStartAt : 1;
+                            if (autoNumCounter <= 0 || p.paraFormat.lvl != autoNumLvl) {
+                                autoNumCounter = sa;
+                                autoNumLvl = p.paraFormat.lvl;
+                            } else {
+                                autoNumCounter = autoNumCounter + 1;
+                            }
+                            bp = autoNumCounter.ToString() + ".";
+                        } else {
+                            autoNumCounter = 0;
+                            autoNumLvl = 0 - 1;
+                        }
+                        PptPdfParaLayout pl = PptxPdfExporter.LayoutPara(p, boxW, bp, defPt);
+                        layouts.Add(pl);
+                        int lc = pl.lines.Count > 0 ? pl.lines.Count : 1;
+                        if (pi > 0 && p.paraFormat.spcBefPts > 0) {
+                            totalH = totalH + p.paraFormat.spcBefPts / 100.0;
+                        }
+                        totalH = totalH + lc * pl.lineAdv;
+                        if (p.paraFormat.spcAftPts > 0) {
+                            totalH = totalH + p.paraFormat.spcAftPts / 100.0;
+                        }
+                    }
+
+                    VAlign va = VAlign.Top;
+                    if (tc.txBody.anchor == "ctr") { va = VAlign.Center; }
+                    else if (tc.txBody.anchor == "b") { va = VAlign.Bottom; }
+                    double vOff = TextLayoutEngine.VerticalOffset(va, totalH, boxH);
+                    if (vOff < 0.0) { vOff = 0.0; }
+
+                    canvas.PushClip(cx + 0.5, cy + 0.5, cw > 1.0 ? cw - 1.0 : 1.0, ch > 1.0 ? ch - 1.0 : 1.0);
+                    double textY = cy + padT + vOff;
+                    for (int pi = 0; pi < layouts.Count; pi = pi + 1) {
+                        PptPdfParaLayout pl = layouts[pi];
+                        PptParagraph p = tc.txBody.paras[pi];
+                        if (p.paraFormat.spcBefPts > 0 && pi > 0) {
+                            textY = textY + p.paraFormat.spcBefPts / 100.0;
+                        }
+                        double asc = pl.fontPt * 0.85;
+                        if (pl.lines.Count == 0) {
+                            if (pl.bulletPrefix != "") {
+                                canvas.DrawTextRunJustified(cx + padL + pl.bulletX, textY + asc,
+                                    pl.bulletPrefix, pl.fontPt, cellInk, isHdr, false, false, false, 0.0);
+                            }
+                            textY = textY + pl.lineAdv;
+                        } else {
+                            for (int li = 0; li < pl.lines.Count; li = li + 1) {
+                                LayoutLine ln = pl.lines[li];
+                                PptxPdfExporter.DrawParaLine(canvas, cx + padL, textY + asc,
+                                    ln, pl, cellInk, li == 0);
+                                textY = textY + pl.lineAdv;
+                            }
+                        }
+                        if (p.paraFormat.spcAftPts > 0) {
+                            textY = textY + p.paraFormat.spcAftPts / 100.0;
+                        }
+                    }
+                    canvas.PopClip();
+                }
+            }
+        }
+    }
+
+    static void RenderChartOnPdf(PdfCanvas canvas, PptChart ch, double x, double y, double w, double h) {
+        canvas.FillRoundRect(x, y, w, h, 4.0, PdfColor.White);
+        canvas.StrokeRoundRect(x, y, w, h, 4.0, PdfColor.FromRgb(203, 213, 225), 0.8);
+        string title = (ch.title != null && ch.title != "") ? ch.title : "图表";
+        canvas.DrawTextRun(x + 12.0, y + 20.0, title, 11.0, PdfColor.FromRgb(30, 41, 59), true, false, false, false);
+        List<PptChartSeries> serList = ch.EffectiveSeries();
+        if (serList.Count == 0) { return; }
+        int cnt = 0;
+        for (int si = 0; si < serList.Count; si = si + 1) {
+            if (serList[si].values != null && serList[si].values.Count > cnt) {
+                cnt = serList[si].values.Count;
+            }
+        }
+        if (cnt == 0) { return; }
+
+        PdfColor[] palette = new PdfColor[6];
+        palette[0] = PdfColor.FromRgb(37, 99, 235);
+        palette[1] = PdfColor.FromRgb(16, 185, 129);
+        palette[2] = PdfColor.FromRgb(245, 158, 11);
+        palette[3] = PdfColor.FromRgb(239, 68, 68);
+        palette[4] = PdfColor.FromRgb(139, 92, 246);
+        palette[5] = PdfColor.FromRgb(6, 182, 212);
+
+        PdfColor[] softPalette = new PdfColor[6];
+        softPalette[0] = PdfColor.FromRgb(191, 219, 254);
+        softPalette[1] = PdfColor.FromRgb(167, 243, 208);
+        softPalette[2] = PdfColor.FromRgb(253, 230, 138);
+        softPalette[3] = PdfColor.FromRgb(254, 202, 202);
+        softPalette[4] = PdfColor.FromRgb(221, 214, 254);
+        softPalette[5] = PdfColor.FromRgb(165, 243, 252);
+
+        bool multiSer = serList.Count > 1 && ch.chartKind != PptChartKind.Pie;
+        bool legTwoRows = false;
+        if (multiSer) {
+            double titleW = PdfFontMetrics.MeasureString(title, 11.0, true);
+            double legTotalW = 0.0;
+            for (int si = 0; si < serList.Count; si = si + 1) {
+                PptChartSeries serItem = serList[si];
+                if (serItem == null) { continue; }
+                string sn = serItem.name != null ? serItem.name : ("系列" + (si + 1).ToString());
+                legTotalW = legTotalW + PdfFontMetrics.MeasureString(sn, 7.5, false) + 18.0;
+            }
+            legTwoRows = (x + 12.0 + titleW + 12.0 + legTotalW) > (x + w - 12.0);
+            double legBoxY = legTwoRows ? (y + 24.5) : (y + 13.0);
+            double legTextY = legTwoRows ? (y + 31.0) : (y + 19.5);
+            double lgX = x + w - 14.0;
+            for (int si = serList.Count - 1; si >= 0; si = si - 1) {
+                PptChartSeries serItem = serList[si];
+                if (serItem == null) { continue; }
+                string sn = serItem.name != null ? serItem.name : ("系列" + (si + 1).ToString());
+                double sw = PdfFontMetrics.MeasureString(sn, 7.5, false) + 18.0;
+                lgX = lgX - sw;
+                if (!legTwoRows && lgX < x + 12.0 + titleW + 8.0) { break; }
+                if (legTwoRows && lgX < x + 12.0) { break; }
+                canvas.FillRect(lgX, legBoxY, 7.0, 7.0, palette[si % 6]);
+                canvas.DrawTextRun(lgX + 10.0, legTextY, sn, 7.5, PdfColor.FromRgb(71, 85, 105), false, false, false, false);
+            }
+        }
+
+        double px = x + 22.0;
+        double py = y + (legTwoRows ? 44.0 : 34.0);
+        double pw = w - 40.0;
+        double ph = h - (legTwoRows ? 64.0 : 54.0);
+        if (pw <= 10.0 || ph <= 10.0) { return; }
+
+        if (ch.chartKind == PptChartKind.Pie) {
+            if (serList[0] == null || serList[0].values == null) { return; }
+            List<double> vals = serList[0].values;
+            int pCnt = vals.Count;
+            double total = 0.0;
+            for (int i = 0; i < pCnt; i = i + 1) {
+                double v = vals[i];
+                if (v == v && (v - v == 0.0) && v > 0.0) { total = total + v; }
+            }
+            if (!(total == total) || (total - total != 0.0) || total <= 0.0) { return; }
+            double rad = (pw < ph ? pw : ph) * 0.38;
+            double cx = px + rad + 8.0;
+            double cy = py + ph * 0.5;
+            if (ch.is3D) {
+                double rx = rad;
+                double ry = rad * 0.64;
+                double depth = rad * 0.24;
+                if (depth < 5.0) { depth = 5.0; }
+                if (depth > 18.0) { depth = 18.0; }
+                double cyTop = cy - depth * 0.35;
+                double skirtAng = -1.57079632679;
+                for (int i = 0; i < pCnt; i = i + 1) {
+                    double v = vals[i];
+                    if (!(v == v) || (v - v != 0.0) || v <= 0.0) { continue; }
+                    double sweep = (v / total) * 6.28318530718;
+                    if (!(sweep == sweep) || (sweep - sweep != 0.0) || sweep <= 0.0) { continue; }
+                    PdfColor baseC = palette[i % 6];
+                    PdfColor darkC = new PdfColor(baseC.R * 0.68, baseC.G * 0.68, baseC.B * 0.68);
+                    int segs = (int)(sweep / 0.14) + 2;
+                    if (segs < 4) { segs = 4; }
+                    if (segs > 72) { segs = 72; }
+                    for (int s = 0; s < segs; s = s + 1) {
+                        double a0 = skirtAng + sweep * ((double)s / (double)segs);
+                        double a1 = skirtAng + sweep * ((double)(s + 1) / (double)segs);
+                        if (Math.Sin((a0 + a1) * 0.5) <= 0.0) { continue; }
+                        double[] qx = new double[4];
+                        double[] qy = new double[4];
+                        qx[0] = cx + rx * Math.Cos(a0);
+                        qy[0] = cyTop + ry * Math.Sin(a0);
+                        qx[1] = cx + rx * Math.Cos(a1);
+                        qy[1] = cyTop + ry * Math.Sin(a1);
+                        qx[2] = qx[1];
+                        qy[2] = qy[1] + depth;
+                        qx[3] = qx[0];
+                        qy[3] = qy[0] + depth;
+                        canvas.FillStrokePolygon(qx, qy, 4, true, darkC, false, darkC, 0.0);
+                    }
+                    skirtAng = skirtAng + sweep;
+                }
+                double topAng = -1.57079632679;
+                for (int i = 0; i < pCnt; i = i + 1) {
+                    double v = vals[i];
+                    if (!(v == v) || (v - v != 0.0) || v <= 0.0) { continue; }
+                    double sweep = (v / total) * 6.28318530718;
+                    if (!(sweep == sweep) || (sweep - sweep != 0.0) || sweep <= 0.0) { continue; }
+                    int segs = (int)(sweep / 0.18) + 2;
+                    if (segs < 4) { segs = 4; }
+                    if (segs > 128) { segs = 128; }
+                    double[] xs = new double[segs + 2];
+                    double[] ys = new double[segs + 2];
+                    xs[0] = cx;
+                    ys[0] = cyTop;
+                    for (int s = 0; s <= segs; s = s + 1) {
+                        double a = topAng + sweep * ((double)s / (double)segs);
+                        xs[s + 1] = cx + rx * Math.Cos(a);
+                        ys[s + 1] = cyTop + ry * Math.Sin(a);
+                    }
+                    canvas.FillStrokePolygon(xs, ys, segs + 2, true, palette[i % 6], true, PdfColor.White, 0.7);
+                    topAng = topAng + sweep;
+                }
+            } else {
+                double ang = -1.57079632679;
+                for (int i = 0; i < pCnt; i = i + 1) {
+                    double v = vals[i];
+                    if (!(v == v) || (v - v != 0.0) || v <= 0.0) { continue; }
+                    double sweep = (v / total) * 6.28318530718;
+                    if (!(sweep == sweep) || (sweep - sweep != 0.0) || sweep <= 0.0) { continue; }
+                    int segs = (int)(sweep / 0.18) + 2;
+                    if (segs < 4) { segs = 4; }
+                    if (segs > 256) { segs = 256; }
+                    double[] xs = new double[segs + 2];
+                    double[] ys = new double[segs + 2];
+                    xs[0] = cx;
+                    ys[0] = cy;
+                    for (int s = 0; s <= segs; s = s + 1) {
+                        double a = ang + sweep * ((double)s / (double)segs);
+                        xs[s + 1] = cx + rad * Math.Cos(a);
+                        ys[s + 1] = cy + rad * Math.Sin(a);
+                    }
+                    canvas.FillStrokePolygon(xs, ys, segs + 2, true, palette[i % 6], true, PdfColor.White, 0.7);
+                    ang = ang + sweep;
+                }
+            }
+            double lx = cx + rad + 14.0;
+            double ly = py + 12.0;
+            for (int i = 0; i < pCnt && ly + 12.0 <= py + ph; i = i + 1) {
+                string lbl = (ch.categories != null && i < ch.categories.Count) ? ch.categories[i] : ("项" + (i + 1).ToString());
+                double vv = i < vals.Count ? vals[i] : 0.0;
+                int pct = vv > 0.0 ? (int)Math.Round((vv / total) * 100.0) : 0;
+                canvas.FillRect(lx, ly - 6.0, 7.0, 7.0, palette[i % 6]);
+                canvas.DrawTextRun(lx + 11.0, ly, lbl + " " + pct.ToString() + "%", 8.0, PdfColor.FromRgb(71, 85, 105), false, false, false, false);
+                ly = ly + 14.0;
+            }
+            return;
+        }
+
+        double maxV = 0.0;
+        double minV = 0.0;
+        for (int si = 0; si < serList.Count; si = si + 1) {
+            if (serList[si] == null || serList[si].values == null) { continue; }
+            List<double> sv = serList[si].values;
+            for (int i = 0; i < sv.Count; i = i + 1) {
+                double v = sv[i];
+                if (!(v == v) || (v - v != 0.0)) { continue; }
+                if (v > maxV) { maxV = v; }
+                if (v < minV) { minV = v; }
+            }
+        }
+        double radMax = maxV > 0.0 ? maxV : 1.0;
+        if (maxV > 0.0 && ch.chartKind != PptChartKind.Radar) { maxV = maxV * 1.18; }
+        double valSpan = maxV - minV;
+        if (valSpan <= 0.0 || (valSpan - valSpan) != 0.0) { maxV = 1.0; minV = 0.0; valSpan = 1.0; }
+        double plotH = ph - 6.0;
+        double zeroY = py + 3.0 + (maxV / valSpan) * plotH;
+
+        if (ch.chartKind == PptChartKind.Radar && cnt >= 3) {
+            double radR = (pw < ph ? pw : ph) * 0.40;
+            double rcx = px + pw * 0.5;
+            double rcy = py + ph * 0.5;
+            for (int ring = 1; ring <= 3; ring = ring + 1) {
+                double rr = radR * ((double)ring / 3.0);
+                double[] rxs = new double[cnt];
+                double[] rys = new double[cnt];
+                for (int k = 0; k < cnt; k = k + 1) {
+                    double ang = -1.57079632679 + (6.28318530718 * (double)k) / (double)cnt;
+                    rxs[k] = rcx + rr * Math.Cos(ang);
+                    rys[k] = rcy + rr * Math.Sin(ang);
+                }
+                canvas.FillStrokePolygon(rxs, rys, cnt, false, PdfColor.White, true, PdfColor.FromRgb(203, 213, 225), 0.5);
+            }
+            for (int k = 0; k < cnt; k = k + 1) {
+                double ang = -1.57079632679 + (6.28318530718 * (double)k) / (double)cnt;
+                double ex = rcx + radR * Math.Cos(ang);
+                double ey = rcy + radR * Math.Sin(ang);
+                canvas.DrawLine(rcx, rcy, ex, ey, PdfColor.FromRgb(226, 232, 240), 0.5, false);
+                string lbl = (ch.categories != null && k < ch.categories.Count) ? ch.categories[k] : ("项" + (k + 1).ToString());
+                double lx = rcx + (radR + 10.0) * Math.Cos(ang) - 8.0;
+                double ly = rcy + (radR + 10.0) * Math.Sin(ang) + 3.0;
+                canvas.DrawTextRun(lx, ly, lbl, 7.5, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+            }
+            for (int si = 0; si < serList.Count; si = si + 1) {
+                if (serList[si] == null || serList[si].values == null) { continue; }
+                List<double> sv = serList[si].values;
+                double[] pxs = new double[cnt];
+                double[] pys = new double[cnt];
+                for (int k = 0; k < cnt; k = k + 1) {
+                    double val = k < sv.Count ? sv[k] : 0.0;
+                    if (!(val == val) || (val - val != 0.0)) { val = 0.0; }
+                    double frac = val > 0.0 ? (val / radMax) : 0.0;
+                    if (frac > 1.0) { frac = 1.0; }
+                    double ang = -1.57079632679 + (6.28318530718 * (double)k) / (double)cnt;
+                    pxs[k] = rcx + radR * frac * Math.Cos(ang);
+                    pys[k] = rcy + radR * frac * Math.Sin(ang);
+                }
+                canvas.FillStrokePolygon(pxs, pys, cnt, true, softPalette[si % 6], true, palette[si % 6], 1.2);
+            }
+            return;
+        }
+
+        canvas.DrawLine(px, zeroY, px + pw, zeroY, PdfColor.FromRgb(148, 163, 184), 0.8, false);
+        canvas.DrawLine(px, py, px, py + ph, PdfColor.FromRgb(148, 163, 184), 0.8, false);
+        double slot = pw / (double)cnt;
+
+        if (ch.chartKind == PptChartKind.Scatter) {
+            double[] xVals = new double[cnt];
+            double minX = 1.0;
+            double maxX = (double)cnt;
+            bool anyNumCat = false;
+            for (int i = 0; i < cnt; i = i + 1) {
+                double xv = (double)(i + 1);
+                if (ch.categories != null && i < ch.categories.Count) {
+                    double pv = 0.0;
+                    if (double.TryParse(ch.categories[i], out pv) && (pv - pv) == 0.0) {
+                        xv = pv;
+                        anyNumCat = true;
+                    }
+                }
+                xVals[i] = xv;
+                if (i == 0 || xv < minX) { minX = xv; }
+                if (i == 0 || xv > maxX) { maxX = xv; }
+            }
+            if (!anyNumCat) { minX = 0.5; maxX = (double)cnt + 0.5; }
+            double xSpan = maxX - minX;
+            if (xSpan <= 0.0 || (xSpan - xSpan) != 0.0) { xSpan = 1.0; }
+            canvas.PushClip(px, py, pw, ph);
+            for (int si = 0; si < serList.Count; si = si + 1) {
+                if (serList[si] == null || serList[si].values == null) { continue; }
+                List<double> sv = serList[si].values;
+                double prevX = 0.0;
+                double prevY = 0.0;
+                bool hasPrev = false;
+                for (int i = 0; i < sv.Count && i < cnt; i = i + 1) {
+                    double v = sv[i];
+                    if (!(v == v) || (v - v != 0.0)) { hasPrev = false; continue; }
+                    double sx = px + ((xVals[i] - minX) / xSpan) * (pw - 12.0) + 6.0;
+                    double sy = py + 3.0 + ((maxV - v) / valSpan) * plotH;
+                    if (hasPrev) {
+                        canvas.DrawLine(prevX, prevY, sx, sy, palette[si % 6], 1.1, false);
+                    }
+                    canvas.FillEllipse(sx - 2.6, sy - 2.6, 5.2, 5.2, palette[si % 6]);
+                    prevX = sx;
+                    prevY = sy;
+                    hasPrev = true;
+                }
+            }
+            canvas.PopClip();
+            for (int i = 0; i < cnt; i = i + 1) {
+                string lbl = (ch.categories != null && i < ch.categories.Count) ? ch.categories[i] : ("项" + (i + 1).ToString());
+                double sx = px + ((xVals[i] - minX) / xSpan) * (pw - 12.0) + 6.0;
+                canvas.DrawTextRun(sx - 6.0, py + ph + 10.0, lbl, 7.5, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+            }
+        } else if (ch.chartKind == PptChartKind.Bar) {
+            int sc = serList.Count;
+            double bw = (slot * 0.68) / (double)sc;
+            if (bw < 3.0) { bw = 3.0; }
+            canvas.PushClip(px, py, pw, ph);
+            for (int si = 0; si < sc; si = si + 1) {
+                if (serList[si] == null || serList[si].values == null) { continue; }
+                List<double> sv = serList[si].values;
+                for (int i = 0; i < cnt && i < sv.Count; i = i + 1) {
+                    double v = sv[i];
+                    if (!(v == v) || (v - v != 0.0)) { continue; }
+                    double vy = py + 3.0 + ((maxV - v) / valSpan) * plotH;
+                    double by = v >= 0.0 ? vy : zeroY;
+                    double bh = v >= 0.0 ? (zeroY - vy) : (vy - zeroY);
+                    if (bh <= 0.0) { continue; }
+                    double bx = px + i * slot + slot * 0.16 + (double)si * bw;
+                    canvas.FillRect(bx, by, bw, bh, sc == 1 ? palette[i % 6] : palette[si % 6]);
+                    if (v >= 0.0 && cnt <= 8 && sc <= 2 && by >= py + 10.0) {
+                        string vLbl = (Math.Abs(v - Math.Round(v)) < 0.05) ? ((long)Math.Round(v)).ToString() : ((double)Math.Round(v * 10.0) / 10.0).ToString();
+                        double lw = PdfFontMetrics.MeasureString(vLbl, 7.0, false);
+                        canvas.DrawTextRun(bx + (bw - lw) * 0.5, by - 3.0, vLbl, 7.0, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+                    }
+                }
+            }
+            canvas.PopClip();
+            for (int i = 0; i < cnt; i = i + 1) {
+                string lbl = (ch.categories != null && i < ch.categories.Count) ? ch.categories[i] : ("项" + (i + 1).ToString());
+                canvas.DrawTextRun(px + i * slot + slot * 0.25, py + ph + 10.0, lbl, 7.5, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+            }
+        } else if (ch.chartKind == PptChartKind.Combo) {
+            int sc = serList.Count;
+            int barCnt = sc > 1 ? (sc - 1) : 1;
+            double bw = (slot * 0.66) / (double)barCnt;
+            if (bw < 3.0) { bw = 3.0; }
+            canvas.PushClip(px, py, pw, ph);
+            for (int si = 0; si < barCnt; si = si + 1) {
+                if (serList[si] == null || serList[si].values == null) { continue; }
+                List<double> sv = serList[si].values;
+                for (int i = 0; i < cnt && i < sv.Count; i = i + 1) {
+                    double v = sv[i];
+                    if (!(v == v) || (v - v != 0.0)) { continue; }
+                    double vy = py + 3.0 + ((maxV - v) / valSpan) * plotH;
+                    double by = v >= 0.0 ? vy : zeroY;
+                    double bh = v >= 0.0 ? (zeroY - vy) : (vy - zeroY);
+                    if (bh <= 0.0) { continue; }
+                    double bx = px + i * slot + slot * 0.17 + (double)si * bw;
+                    canvas.FillRect(bx, by, bw, bh, palette[si % 6]);
+                }
+            }
+            if (sc > 1 && serList[sc - 1] != null && serList[sc - 1].values != null) {
+                int lsi = sc - 1;
+                List<double> lsv = serList[lsi].values;
+                double prevX = 0.0;
+                double prevY = 0.0;
+                bool hasPrev = false;
+                for (int i = 0; i < cnt && i < lsv.Count; i = i + 1) {
+                    double v = lsv[i];
+                    if (!(v == v) || (v - v != 0.0)) { hasPrev = false; continue; }
+                    double cx = px + (i + 0.5) * slot;
+                    double cy = py + 3.0 + ((maxV - v) / valSpan) * plotH;
+                    if (hasPrev) {
+                        canvas.DrawLine(prevX, prevY, cx, cy, palette[lsi % 6], 1.5, false);
+                    }
+                    canvas.FillEllipse(cx - 2.5, cy - 2.5, 5.0, 5.0, palette[lsi % 6]);
+                    prevX = cx;
+                    prevY = cy;
+                    hasPrev = true;
+                }
+            }
+            canvas.PopClip();
+            for (int i = 0; i < cnt; i = i + 1) {
+                string lbl = (ch.categories != null && i < ch.categories.Count) ? ch.categories[i] : ("项" + (i + 1).ToString());
+                canvas.DrawTextRun(px + i * slot + slot * 0.25, py + ph + 10.0, lbl, 7.5, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+            }
+        } else if (ch.chartKind == PptChartKind.Area) {
+            canvas.PushClip(px, py, pw, ph);
+            for (int si = 0; si < serList.Count; si = si + 1) {
+                if (serList[si] == null || serList[si].values == null) { continue; }
+                List<double> sv = serList[si].values;
+                int vc = sv.Count;
+                if (vc <= 0) { continue; }
+                double[] pxs = new double[vc + 2];
+                double[] pys = new double[vc + 2];
+                for (int i = 0; i < vc; i = i + 1) {
+                    double v = sv[i];
+                    if (!(v == v) || (v - v != 0.0)) { v = 0.0; }
+                    pxs[i] = vc == 1 ? (px + pw * 0.5) : (px + pw * ((double)i / (double)(vc - 1)));
+                    pys[i] = py + 3.0 + ((maxV - v) / valSpan) * plotH;
+                }
+                pxs[vc] = pxs[vc - 1]; pys[vc] = zeroY;
+                pxs[vc + 1] = pxs[0]; pys[vc + 1] = zeroY;
+                canvas.FillStrokePolygon(pxs, pys, vc + 2, true, softPalette[si % 6], false, PdfColor.White, 0.0);
+                for (int i = 1; i < vc; i = i + 1) {
+                    canvas.DrawLine(pxs[i - 1], pys[i - 1], pxs[i], pys[i], palette[si % 6], 1.4, false);
+                }
+            }
+            canvas.PopClip();
+            for (int i = 0; i < cnt; i = i + 1) {
+                double lx = cnt == 1 ? (px + pw * 0.5) : (px + pw * ((double)i / (double)(cnt - 1)));
+                string lbl = (ch.categories != null && i < ch.categories.Count) ? ch.categories[i] : ("项" + (i + 1).ToString());
+                canvas.DrawTextRun(lx - 8.0, py + ph + 10.0, lbl, 7.5, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+            }
+        } else {
+            canvas.PushClip(px, py, pw, ph);
+            for (int si = 0; si < serList.Count; si = si + 1) {
+                if (serList[si] == null || serList[si].values == null) { continue; }
+                List<double> sv = serList[si].values;
+                double prevX = 0.0;
+                double prevY = 0.0;
+                bool hasPrev = false;
+                for (int i = 0; i < cnt && i < sv.Count; i = i + 1) {
+                    double v = sv[i];
+                    if (!(v == v) || (v - v != 0.0)) { hasPrev = false; continue; }
+                    double cx = px + (i + 0.5) * slot;
+                    double cy = py + 3.0 + ((maxV - v) / valSpan) * plotH;
+                    if (hasPrev) {
+                        canvas.DrawLine(prevX, prevY, cx, cy, palette[si % 6], 1.5, false);
+                    }
+                    canvas.FillEllipse(cx - 2.5, cy - 2.5, 5.0, 5.0, palette[si % 6]);
+                    prevX = cx;
+                    prevY = cy;
+                    hasPrev = true;
+                }
+            }
+            canvas.PopClip();
+            for (int i = 0; i < cnt; i = i + 1) {
+                double cx = px + (i + 0.5) * slot;
+                string lbl = (ch.categories != null && i < ch.categories.Count) ? ch.categories[i] : ("项" + (i + 1).ToString());
+                canvas.DrawTextRun(cx - 8.0, py + ph + 10.0, lbl, 7.5, PdfColor.FromRgb(100, 116, 139), false, false, false, false);
+            }
+        }
+    }
+
+    static double ParseBodyInsetPt(string attrs, string name, double fallbackPt) {
+        if (attrs == null || attrs == "") { return fallbackPt; }
+        string pat = name + "=\"";
+        int idx = attrs.IndexOf(pat);
+        if (idx < 0) { return fallbackPt; }
+        int s = idx + pat.Length;
+        int e = attrs.IndexOf("\"", s);
+        if (e <= s) { return fallbackPt; }
+        int val = 0;
+        if (PptxXml.TryParseInt(attrs.Substring(s, e - s), out val) && val >= 0) {
+            return Units.PointsFromEmu(val);
+        }
+        return fallbackPt;
+    }
+
+    static double ParseNormAutofitScale(string bodyPrXml) {
+        if (bodyPrXml == null || bodyPrXml == "") { return 1.0; }
+        int ni = bodyPrXml.IndexOf("normAutofit");
+        if (ni < 0) { return 1.0; }
+        int fsIdx = bodyPrXml.IndexOf("fontScale=\"", ni);
+        if (fsIdx < 0) { return 1.0; }
+        int s = fsIdx + 11;
+        int e = bodyPrXml.IndexOf("\"", s);
+        if (e <= s) { return 1.0; }
+        int val = 100000;
+        if (PptxXml.TryParseInt(bodyPrXml.Substring(s, e - s), out val) && val > 10000 && val <= 100000) {
+            return val / 100000.0;
+        }
+        return 1.0;
+    }
+
+    static double BuildBoxLayouts(PptTextBody tb, double boxW, double fontScale, List<PptPdfParaLayout> outList) {
+        double totalH = 0.0;
+        int autoNumCounter = 0;
+        int autoNumLvl = 0 - 1;
+        for (int pi = 0; pi < tb.paras.Count; pi = pi + 1) {
+            PptParagraph p = tb.paras[pi];
+            string bp = "";
+            int bk = p.paraFormat.bulletKind;
+            if (bk == 2) {
+                autoNumCounter = 0;
+                autoNumLvl = 0 - 1;
+                bp = (p.paraFormat.bulletChar != null && p.paraFormat.bulletChar != "")
+                    ? p.paraFormat.bulletChar : "•";
+            } else if (bk == 3) {
+                int sa = p.paraFormat.bulletStartAt > 0 ? p.paraFormat.bulletStartAt : 1;
+                if (autoNumCounter <= 0 || p.paraFormat.lvl != autoNumLvl) {
+                    autoNumCounter = sa;
+                    autoNumLvl = p.paraFormat.lvl;
+                } else {
+                    autoNumCounter = autoNumCounter + 1;
+                }
+                bp = autoNumCounter.ToString() + ".";
+            } else {
+                autoNumCounter = 0;
+                autoNumLvl = 0 - 1;
+            }
+            PptPdfParaLayout pl = PptxPdfExporter.LayoutParaScaled(p, boxW, bp, 18.0, fontScale);
+            outList.Add(pl);
+            int lc = pl.lines.Count > 0 ? pl.lines.Count : 1;
+            totalH = totalH + lc * pl.lineAdv;
+            if (p.paraFormat.spcBefPts > 0 && pi > 0) {
+                totalH = totalH + p.paraFormat.spcBefPts / 100.0;
+            }
+            if (p.paraFormat.spcAftPts > 0) {
+                totalH = totalH + p.paraFormat.spcAftPts / 100.0;
+            }
+        }
+        return totalH;
+    }
+
+    static PptPdfParaLayout LayoutPara(PptParagraph p, double boxW, string bulletPrefix, double defaultPt) {
+        return PptxPdfExporter.LayoutParaScaled(p, boxW, bulletPrefix, defaultPt, 1.0);
+    }
+
+    static PptPdfParaLayout LayoutParaScaled(PptParagraph p, double boxW, string bulletPrefix, double defaultPt, double fontScale) {
+        StringBuilder sb = new StringBuilder();
+        List<PptPdfRunSpan> spans = new List<PptPdfRunSpan>();
+        double maxPt = 0.0;
+        bool domBold = false;
+        string domLat = "";
+        string domEa = "";
+        bool domSet = false;
+        int bytePos = 0;
+
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            if (r.runFormat.sz > 0) {
+                double pt = r.runFormat.sz / 100.0;
+                if (pt > maxPt) { maxPt = pt; }
+            }
+            if (!domSet && !r.isBr && r.text != null && r.text != "") {
+                domSet = true;
+                domBold = r.runFormat.bold == PptTriState.On;
+                domLat = r.runFormat.fontName != null ? r.runFormat.fontName : "";
+                domEa = r.runFormat.eastAsia != null ? r.runFormat.eastAsia : "";
+            }
+            if (r.isBr) {
+                sb.Append("\n");
+                spans.Add(new PptPdfRunSpan(bytePos, bytePos + 1, r.runFormat));
+                bytePos = bytePos + 1;
+            } else if (r.text != null && r.text != "") {
+                sb.Append(r.text);
+                spans.Add(new PptPdfRunSpan(bytePos, bytePos + r.text.Length, r.runFormat));
+                bytePos = bytePos + r.text.Length;
+            }
+        }
+
+        double domPt = (maxPt > 0.0 ? maxPt : defaultPt) * fontScale;
+        ParagraphStyle st = new ParagraphStyle();
+        string algn = p.paraFormat.algn;
+        if (algn == "ctr") { st.align = HAlign.Center; }
+        else if (algn == "r") { st.align = HAlign.Right; }
+        else if (algn == "just") { st.align = HAlign.Justify; }
+        else { st.align = HAlign.Left; }
+
+        if (p.paraFormat.lnSpcPct > 0) {
+            st.lineSpacing = p.paraFormat.lnSpcPct / 100000.0;
+        } else {
+            st.lineSpacing = 1.15;
+        }
+
+        PdfFontMetrics fm = new PdfFontMetrics(domPt, domBold, domLat, domEa);
+        double marLPt = p.paraFormat.marL > 0 ? Units.PointsFromEmu(p.paraFormat.marL) : 0.0;
+        double indentPt = Units.PointsFromEmu(p.paraFormat.indent);
+        double bulletX = 0.0;
+        double bulletW = 0.0;
+        string bp = bulletPrefix == null ? "" : bulletPrefix;
+        if (bp != "") {
+            string bWithSp = bp + " ";
+            int bi = 0;
+            int[] cp = new int[1];
+            while (bi < bWithSp.Length) {
+                int used = Encoding.DecodeCodePoint(bWithSp, bi, cp);
+                if (used <= 0) { break; }
+                bulletW = bulletW + fm.AdvanceOf(cp[0]);
+                bi = bi + used;
+            }
+            bulletX = marLPt + indentPt;
+            if (bulletX < 0.0) { bulletX = 0.0; }
+            double text0 = bulletX + bulletW;
+            if (marLPt > text0) { text0 = marLPt; }
+            double wrapX = marLPt > bulletW ? marLPt : bulletW;
+            st.leftIndent = wrapX;
+            st.firstLineIndent = text0 - wrapX;
+        } else {
+            if (marLPt > 0.0) { st.leftIndent = marLPt; }
+            if (indentPt != 0.0) { st.firstLineIndent = indentPt; }
+        }
+
+        double adv = TextLayoutEngine.LineAdvance(fm, st);
+        if (p.paraFormat.lnSpcPts > 0) {
+            adv = p.paraFormat.lnSpcPts / 100.0;
+        }
+
+        PptPdfParaLayout pl = new PptPdfParaLayout(sb.ToString(), domPt, adv);
+        pl.fontScale = fontScale;
+        pl.spans = spans;
+        pl.bulletPrefix = bp;
+        pl.bulletX = bulletX;
+        pl.bulletW = bulletW;
+        pl.algn = algn == null ? "" : algn;
+        List<TextMetricSpan> mspans = null;
+        if (spans.Count > 1) {
+            bool hasDiff = false;
+            for (int si = 0; si < spans.Count; si = si + 1) {
+                PptRunFormat rf = spans[si].fmt;
+                double spt = (rf != null && rf.sz > 0 ? (rf.sz / 100.0) : defaultPt) * fontScale;
+                bool sb2 = rf != null && rf.bold == PptTriState.On;
+                if (Math.Abs(spt - domPt) > 0.05 || sb2 != domBold) { hasDiff = true; break; }
+            }
+            if (hasDiff) {
+                mspans = new List<TextMetricSpan>();
+                for (int si = 0; si < spans.Count; si = si + 1) {
+                    PptPdfRunSpan rs = spans[si];
+                    PptRunFormat rf = rs.fmt;
+                    double spt = (rf != null && rf.sz > 0 ? (rf.sz / 100.0) : defaultPt) * fontScale;
+                    bool sb2 = rf != null && rf.bold == PptTriState.On;
+                    string fn = (rf != null && rf.fontName != null) ? rf.fontName : "";
+                    string ea = (rf != null && rf.eastAsia != null) ? rf.eastAsia : "";
+                    mspans.Add(new TextMetricSpan(rs.byteStart, rs.byteEnd, new PdfFontMetrics(spt, sb2, fn, ea)));
+                }
+            }
+        }
+        pl.lines = mspans != null
+            ? TextLayoutEngine.LayoutParagraphSpans(pl.text, fm, mspans, st, boxW)
+            : TextLayoutEngine.LayoutParagraph(pl.text, fm, st, boxW);
+        return pl;
+    }
+
+    static void DrawParaLine(PdfCanvas canvas, double boxX, double baseY,
+        LayoutLine ln, PptPdfParaLayout pl, PdfColor defaultInk, bool isFirstLine) {
+        if (isFirstLine && pl.bulletPrefix != "") {
+            double bx = boxX + pl.bulletX;
+            if (pl.algn == "ctr" || pl.algn == "r") {
+                bx = boxX + ln.startX - pl.bulletW;
+                if (bx < boxX) { bx = boxX; }
+            }
+            PdfColor bInk = defaultInk;
+            if (pl.spans.Count > 0) {
+                bInk = PdfCanvas.ColorFromArgb(pl.spans[0].fmt.EffectiveColor(), defaultInk);
+            }
+            canvas.DrawTextRunJustified(bx, baseY, pl.bulletPrefix, pl.fontPt,
+                bInk, false, false, false, false, 0.0);
+        }
+        if (ln.text == null || ln.text == "" || pl.spans.Count == 0) {
+            if (ln.text != null && ln.text != "") {
+                canvas.DrawTextRunJustified(boxX + ln.startX, baseY, ln.text, pl.fontPt,
+                    defaultInk, false, false, false, false, ln.spaceExtra);
+            }
+            return;
+        }
+        double curX = boxX + ln.startX;
+        int lineStart = ln.byteStart;
+        int lineEnd = ln.byteEnd;
+        for (int i = 0; i < pl.spans.Count; i = i + 1) {
+            PptPdfRunSpan sp = pl.spans[i];
+            int os = sp.byteStart > lineStart ? sp.byteStart : lineStart;
+            int oe = sp.byteEnd < lineEnd ? sp.byteEnd : lineEnd;
+            if (os >= oe || os >= pl.text.Length) { continue; }
+            if (oe > pl.text.Length) { oe = pl.text.Length; }
+            string slice = pl.text.Substring(os, oe - os);
+            if (slice == "" || slice == "\n") { continue; }
+            PptRunFormat rf = sp.fmt;
+            double szPt = rf.sz > 0 ? ((rf.sz / 100.0) * pl.fontScale) : pl.fontPt;
+            double runBaseY = baseY;
+            if (rf.baseline > 0) {
+                runBaseY = baseY - szPt * 0.34;
+                szPt = szPt * 0.65;
+                if (szPt < 5.0) { szPt = 5.0; }
+            } else if (rf.baseline < 0) {
+                runBaseY = baseY + szPt * 0.18;
+                szPt = szPt * 0.65;
+                if (szPt < 5.0) { szPt = 5.0; }
+            }
+            bool bold = rf.bold == PptTriState.On;
+            bool italic = rf.italic == PptTriState.On;
+            bool under = rf.underline != "" && rf.underline != "none";
+            bool strike = rf.strike != "" && rf.strike != "noStrike";
+            double effCharExtra = ln.charExtra;
+            if (rf.spc != 0) {
+                effCharExtra = effCharExtra + (rf.spc / 100.0);
+            }
+            PdfColor ink = PdfCanvas.ColorFromArgb(rf.EffectiveColor(), defaultInk);
+            curX = canvas.DrawTextRunJustifiedTabbedEx(curX, runBaseY, slice, szPt,
+                ink, bold, italic, under, strike, ln.spaceExtra, effCharExtra, rf.fontName, rf.eastAsia, boxX + ln.startX, 0.0);
+        }
+    }
+
+    static string ExtractShapeText(PptShape sp) {
+        if (sp == null || sp.txBody == null || sp.txBody.paras == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int pi = 0; pi < sp.txBody.paras.Count; pi = pi + 1) {
+            PptParagraph pp = sp.txBody.paras[pi];
+            if (pp == null || pp.runs == null) { continue; }
+            if (sb.Length > 0) { sb.Append(" "); }
+            for (int ri = 0; ri < pp.runs.Count; ri = ri + 1) {
+                if (pp.runs[ri] != null && pp.runs[ri].text != null) {
+                    sb.Append(pp.runs[ri].text);
+                }
+            }
+        }
+        return sb.ToString().Trim();
+    }
+
+    static string SlideBookmarkTitle(Slide slide, int slideIdx) {
+        string prefix = "幻灯片 " + (slideIdx + 1).ToString();
+        if (slide == null || slide.shapes == null) { return prefix; }
+        string t = PptxPdfExporter.FindFirstTitleInShapes(slide.shapes, true, 0);
+        if (t == "") {
+            t = PptxPdfExporter.FindFirstTitleInShapes(slide.shapes, false, 0);
+        }
+        return t != "" ? (prefix + " - " + t) : prefix;
+    }
+
+    private static string VisualWrapHead = "<root xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+        + " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+        + " xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\""
+        + " xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\""
+        + " xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\""
+        + " xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""
+        + " xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\""
+        + " xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\""
+        + " xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">";
+
+    static PptPdfShapeVisual ParseVisual(Presentation pres, Dictionary<string, string> clrMap,
+        PptShape sp, PptXfrm xf, PdfColor defStroke) {
+        PptPdfShapeVisual vis = new PptPdfShapeVisual(defStroke);
+        if (xf != null && xf.attrs != null) {
+            if (xf.attrs.Contains("rot=\"")) {
+                int idx = xf.attrs.IndexOf("rot=\"");
+                int start = idx + 5;
+                int end = xf.attrs.IndexOf("\"", start);
+                int rot60k = 0;
+                if (end > start && PptxXml.TryParseInt(xf.attrs.Substring(start, end - start), out rot60k)) {
+                    vis.rotDeg = rot60k / 60000.0;
+                }
+            }
+            if (xf.attrs.Contains("flipH=\"1\"") || xf.attrs.Contains("flipH=\"true\"")) {
+                vis.flipH = true;
+            }
+            if (xf.attrs.Contains("flipV=\"1\"") || xf.attrs.Contains("flipV=\"true\"")) {
+                vis.flipV = true;
+            }
+        }
+        if (sp == null) { return vis; }
+        if (sp.isTextBox || sp.IsPlaceholder() || (sp.prstGeom == "" && sp.resolvedLineColor.IsNone())) {
+            vis.hasLine = false;
+        }
+        if (!sp.resolvedFillColor.IsNone()) {
+            vis.hasFill = true;
+            vis.fillColor = PdfCanvas.ColorFromArgb(sp.resolvedFillColor, PdfColor.White);
+        }
+        if (!sp.resolvedLineColor.IsNone()) {
+            vis.hasLine = true;
+            vis.lineColor = PdfCanvas.ColorFromArgb(sp.resolvedLineColor, defStroke);
+        }
+        if (sp.lineWidthPt > 0.0) {
+            double lw = sp.lineWidthPt;
+            if (lw < 0.5) { lw = 0.5; }
+            if (lw > 8.0) { lw = 8.0; }
+            vis.lineWidth = lw;
+        }
+        if (sp.hasGradFill && !sp.gradStartColor.IsNone()) {
+            vis.hasFill = true;
+            vis.hasGradFill = true;
+            vis.fillColor = PdfCanvas.ColorFromArgb(sp.gradStartColor, PdfColor.White);
+            vis.gradEndColor = sp.gradEndColor.IsNone()
+                ? vis.fillColor : PdfCanvas.ColorFromArgb(sp.gradEndColor, vis.fillColor);
+            vis.gradAngleDeg = sp.gradAngleDeg;
+        }
+        if (sp.hasShadow) {
+            vis.hasShadow = true;
+            vis.shadowColor = PdfCanvas.ColorFromArgb(sp.shadowColor, PdfColor.FromRgb(0, 0, 0));
+            int aByte = sp.shadowColor.IsNone() ? 72 : ((sp.shadowColor.value >> 24) & 255);
+            vis.shadowAlpha = aByte > 0 ? ((double)aByte / 255.0) : 0.28;
+            vis.shadowDistPt = sp.shadowDistPt > 0.0 ? sp.shadowDistPt : 3.0;
+            vis.shadowAngleDeg = sp.shadowAngleDeg;
+        }
+        if (sp.spPrExtra == null || sp.spPrExtra == "") { return vis; }
+        if (sp.spPrExtra.IndexOf("Fill") < 0 && sp.spPrExtra.IndexOf("noFill") < 0
+            && sp.spPrExtra.IndexOf("effectLst") < 0 && sp.spPrExtra.IndexOf("ln") < 0) {
+            return vis;
+        }
+        try {
+            string wrapped = PptxPdfExporter.VisualWrapHead + sp.spPrExtra + "</root>";
+            XmlDocument doc = XmlDocument.Parse(wrapped);
+            XmlNode root = doc.RootElement();
+            if (root == null) { return vis; }
+            List<XmlNode> kids = root.ElementChildren();
+            for (int i = 0; i < kids.Count; i = i + 1) {
+                XmlNode n = kids[i];
+                string ln = n.LocalName();
+                if (ln == "noFill") {
+                    vis.hasFill = false;
+                    vis.hasGradFill = false;
+                } else if (ln == "solidFill") {
+                    PdfColor fc;
+                    if (PptxPdfExporter.TryParseXmlColor(pres, clrMap, n, out fc)) {
+                        vis.hasFill = true;
+                        vis.hasGradFill = false;
+                        vis.fillColor = fc;
+                    }
+                } else if (ln == "gradFill") {
+                    XmlNode gsLst = n.Element("gsLst");
+                    if (gsLst != null) {
+                        List<XmlNode> gs = gsLst.Elements("gs");
+                        if (gs.Count >= 1) {
+                            PdfColor fc;
+                            if (PptxPdfExporter.TryParseXmlColor(pres, clrMap, gs[0], out fc)) {
+                                vis.hasFill = true;
+                                vis.hasGradFill = true;
+                                vis.fillColor = fc;
+                                PdfColor ec = fc;
+                                if (gs.Count >= 2) {
+                                    PdfColor tmpE;
+                                    if (PptxPdfExporter.TryParseXmlColor(pres, clrMap, gs[gs.Count - 1], out tmpE)) {
+                                        ec = tmpE;
+                                    }
+                                }
+                                vis.gradEndColor = ec;
+                            }
+                        }
+                    }
+                    XmlNode lin = n.Element("lin");
+                    if (lin != null) {
+                        int ang = 0;
+                        if (PptxXml.TryParseInt(lin.AttrOr("ang", "5400000"), out ang)) {
+                            vis.gradAngleDeg = (ang / 60000) % 360;
+                        }
+                    }
+                } else if (ln == "effectLst") {
+                    XmlNode shdw = n.Element("outerShdw");
+                    if (shdw != null) {
+                        vis.hasShadow = true;
+                        int distE = 0;
+                        if (PptxXml.TryParseInt(shdw.AttrOr("dist", "38100"), out distE) && distE >= 0) {
+                            vis.shadowDistPt = (double)distE / 12700.0;
+                        }
+                        int dir60k = 0;
+                        if (PptxXml.TryParseInt(shdw.AttrOr("dir", "2700000"), out dir60k)) {
+                            vis.shadowAngleDeg = (dir60k / 60000) % 360;
+                        }
+                        PdfColor sc;
+                        if (PptxPdfExporter.TryParseXmlColor(pres, clrMap, shdw, out sc)) {
+                            vis.shadowColor = sc;
+                        }
+                    }
+                } else if (ln == "ln") {
+                    int wEmu = 0;
+                    if (PptxXml.TryParseInt(n.AttrOr("w", "0"), out wEmu) && wEmu > 0) {
+                        double lw = Units.PointsFromEmu(wEmu);
+                        if (lw < 0.5) { lw = 0.5; }
+                        if (lw > 8.0) { lw = 8.0; }
+                        vis.lineWidth = lw;
+                    }
+                    if (n.Element("noFill") != null) {
+                        vis.hasLine = false;
+                    } else if (n.Element("solidFill") != null) {
+                        PdfColor lc;
+                        if (PptxPdfExporter.TryParseXmlColor(pres, clrMap, n.Element("solidFill"), out lc)) {
+                            vis.hasLine = true;
+                            vis.lineColor = lc;
+                        }
+                    }
+                    XmlNode pDash = n.Element("prstDash");
+                    if (pDash != null) {
+                        string dv = pDash.AttrOr("val", "");
+                        vis.lineDashed = (dv != "" && dv != "solid");
+                    }
+                    XmlNode hEnd = n.Element("headEnd");
+                    if (hEnd != null) {
+                        vis.lineHeadEnd = hEnd.AttrOr("type", "");
+                    }
+                    XmlNode tEnd = n.Element("tailEnd");
+                    if (tEnd != null) {
+                        vis.lineTailEnd = tEnd.AttrOr("type", "");
+                    }
+                }
+            }
+        } catch (XmlException) {
+        }
+        return vis;
+    }
+
+    static bool TryParseXmlColor(Presentation pres, Dictionary<string, string> clrMap, XmlNode parent, out PdfColor col) {
+        col = PdfColor.White;
+        if (parent == null) { return false; }
+        if (pres != null) {
+            Argb resolved = PptxReader.ResolveSchemeColorWithMap(pres, parent, clrMap);
+            if (!resolved.IsNone()) {
+                col = PdfCanvas.ColorFromArgb(resolved, PdfColor.White);
+                return true;
+            }
+        }
+        XmlNode srgb = parent.Element("srgbClr");
+        if (srgb == null) { return false; }
+        string val = srgb.AttrOr("val", "");
+        if (val == null || val.Length < 6) { return false; }
+        int r = PptxPdfExporter.HexByte(val, 0);
+        int g = PptxPdfExporter.HexByte(val, 2);
+        int b = PptxPdfExporter.HexByte(val, 4);
+        if (r < 0 || g < 0 || b < 0) { return false; }
+        col = PdfColor.FromRgb(r, g, b);
+        return true;
+    }
+
+    static int HexByte(string s, int idx) {
+        int hi = PptxPdfExporter.HexDigit(s[idx]);
+        int lo = PptxPdfExporter.HexDigit(s[idx + 1]);
+        if (hi < 0 || lo < 0) { return -1; }
+        return hi * 16 + lo;
+    }
+
+    static int HexDigit(int ch) {
+        if (ch >= 48 && ch <= 57) { return ch - 48; }
+        if (ch >= 65 && ch <= 70) { return ch - 55; }
+        if (ch >= 97 && ch <= 102) { return ch - 87; }
+        return -1;
+    }
+
+    static bool IsPresetPolygonGeom(string geom) {
+        return geom == "triangle" || geom == "diamond" || geom == "rightArrow" || geom == "star5"
+            || geom == "chevron" || geom == "homePlate" || geom == "hexagon" || geom == "parallelogram"
+            || geom == "leftArrow" || geom == "upArrow" || geom == "downArrow" || geom == "leftRightArrow"
+            || geom == "pentagon" || geom == "trapezoid" || geom == "octagon" || geom == "rtTriangle"
+            || geom == "plus" || geom == "mathPlus" || geom == "snip1Rect"
+            || geom == "snip2SameRect" || geom == "snip2DiagRect"
+            || geom == "wedgeRectCallout" || geom == "wedgeRoundRectCallout"
+            || geom == "callout1" || geom == "callout2" || geom == "callout3"
+            || geom == "star4" || geom == "star6" || geom == "upDownArrow" || geom == "notchedRightArrow";
+    }
+
+    static void DrawPdfArrowHead(PdfCanvas canvas, double tipX, double tipY, double ux, double uy,
+        PdfColor col, double lw, string kind) {
+        double sz = lw * 4.2;
+        if (sz < 5.5) { sz = 5.5; }
+        if (sz > 15.0) { sz = 15.0; }
+        double px = -uy;
+        double py = ux;
+        if (kind == "oval") {
+            double r = sz * 0.38;
+            canvas.FillEllipse(tipX - r, tipY - r, r * 2.0, r * 2.0, col);
+            return;
+        }
+        if (kind == "diamond") {
+            double[] ax = new double[4];
+            double[] ay = new double[4];
+            double half = sz * 0.55;
+            ax[0] = tipX; ay[0] = tipY;
+            ax[1] = tipX - ux * half + px * (half * 0.65); ay[1] = tipY - uy * half + py * (half * 0.65);
+            ax[2] = tipX - ux * (half * 2.0);              ay[2] = tipY - uy * (half * 2.0);
+            ax[3] = tipX - ux * half - px * (half * 0.65); ay[3] = tipY - uy * half - py * (half * 0.65);
+            canvas.FillStrokePolygon(ax, ay, 4, true, col, false, col, 0.0);
+            return;
+        }
+        double hw = sz * 0.46;
+        if (kind == "stealth") {
+            double[] ax = new double[4];
+            double[] ay = new double[4];
+            ax[0] = tipX; ay[0] = tipY;
+            ax[1] = tipX - ux * sz + px * hw; ay[1] = tipY - uy * sz + py * hw;
+            ax[2] = tipX - ux * (sz * 0.72);  ay[2] = tipY - uy * (sz * 0.72);
+            ax[3] = tipX - ux * sz - px * hw; ay[3] = tipY - uy * sz - py * hw;
+            canvas.FillStrokePolygon(ax, ay, 4, true, col, false, col, 0.0);
+            return;
+        }
+        double[] tx = new double[3];
+        double[] ty = new double[3];
+        tx[0] = tipX; ty[0] = tipY;
+        tx[1] = tipX - ux * sz + px * hw; ty[1] = tipY - uy * sz + py * hw;
+        tx[2] = tipX - ux * sz - px * hw; ty[2] = tipY - uy * sz - py * hw;
+        canvas.FillStrokePolygon(tx, ty, 3, true, col, false, col, 0.0);
+    }
+
+    static void RenderPresetPolygon(PdfCanvas canvas, string geom,
+        double x, double y, double w, double h, PptPdfShapeVisual vis) {
+        if (!vis.hasFill && !vis.hasLine) { return; }
+        double[] xs = new double[16];
+        double[] ys = new double[16];
+        int n = 0;
+        if (geom == "triangle") {
+            n = 3;
+            xs[0] = x + w * 0.5; ys[0] = y;
+            xs[1] = x + w;       ys[1] = y + h;
+            xs[2] = x;           ys[2] = y + h;
+        } else if (geom == "diamond") {
+            n = 4;
+            xs[0] = x + w * 0.5; ys[0] = y;
+            xs[1] = x + w;       ys[1] = y + h * 0.5;
+            xs[2] = x + w * 0.5; ys[2] = y + h;
+            xs[3] = x;           ys[3] = y + h * 0.5;
+        } else if (geom == "rightArrow") {
+            n = 7;
+            xs[0] = x;           ys[0] = y + h * 0.25;
+            xs[1] = x + w * 0.6; ys[1] = y + h * 0.25;
+            xs[2] = x + w * 0.6; ys[2] = y;
+            xs[3] = x + w;       ys[3] = y + h * 0.5;
+            xs[4] = x + w * 0.6; ys[4] = y + h;
+            xs[5] = x + w * 0.6; ys[5] = y + h * 0.75;
+            xs[6] = x;           ys[6] = y + h * 0.75;
+        } else if (geom == "star5") {
+            n = 10;
+            double mcx = x + w * 0.5;
+            double mcy = y + h * 0.5;
+            double rx = w * 0.5;
+            double ry = h * 0.5;
+            for (int i = 0; i < 10; i = i + 1) {
+                double a = -1.5707963267948966 + i * 0.6283185307179586;
+                double rf = (i % 2 == 0) ? 1.0 : 0.4;
+                xs[i] = mcx + rx * rf * Math.Cos(a);
+                ys[i] = mcy + ry * rf * Math.Sin(a);
+            }
+        } else if (geom == "chevron" || geom == "homePlate") {
+            n = 6;
+            double tip = (w * 0.16 < h * 0.45) ? (w * 0.16) : (h * 0.45);
+            xs[0] = x;           ys[0] = y;
+            xs[1] = x + w - tip; ys[1] = y;
+            xs[2] = x + w;       ys[2] = y + h * 0.5;
+            xs[3] = x + w - tip; ys[3] = y + h;
+            xs[4] = x;           ys[4] = y + h;
+            xs[5] = x + tip;     ys[5] = y + h * 0.5;
+        } else if (geom == "hexagon") {
+            n = 6;
+            double cut = (w * 0.2 < h * 0.45) ? (w * 0.2) : (h * 0.45);
+            xs[0] = x + cut;     ys[0] = y;
+            xs[1] = x + w - cut; ys[1] = y;
+            xs[2] = x + w;       ys[2] = y + h * 0.5;
+            xs[3] = x + w - cut; ys[3] = y + h;
+            xs[4] = x + cut;     ys[4] = y + h;
+            xs[5] = x;           ys[5] = y + h * 0.5;
+        } else if (geom == "parallelogram") {
+            n = 4;
+            double skew = w * 0.16;
+            xs[0] = x + skew;    ys[0] = y;
+            xs[1] = x + w;       ys[1] = y;
+            xs[2] = x + w - skew; ys[2] = y + h;
+            xs[3] = x;           ys[3] = y + h;
+        } else if (geom == "leftArrow") {
+            n = 7;
+            double sx = x + w * 0.42;
+            xs[0] = x;     ys[0] = y + h * 0.5;
+            xs[1] = sx;    ys[1] = y;
+            xs[2] = sx;    ys[2] = y + h * 0.25;
+            xs[3] = x + w; ys[3] = y + h * 0.25;
+            xs[4] = x + w; ys[4] = y + h * 0.75;
+            xs[5] = sx;    ys[5] = y + h * 0.75;
+            xs[6] = sx;    ys[6] = y + h;
+        } else if (geom == "upArrow") {
+            n = 7;
+            double sy = y + h * 0.42;
+            xs[0] = x + w * 0.5;  ys[0] = y;
+            xs[1] = x + w;        ys[1] = sy;
+            xs[2] = x + w * 0.75; ys[2] = sy;
+            xs[3] = x + w * 0.75; ys[3] = y + h;
+            xs[4] = x + w * 0.25; ys[4] = y + h;
+            xs[5] = x + w * 0.25; ys[5] = sy;
+            xs[6] = x;            ys[6] = sy;
+        } else if (geom == "downArrow") {
+            n = 7;
+            double sy = y + h * 0.58;
+            xs[0] = x + w * 0.25; ys[0] = y;
+            xs[1] = x + w * 0.75; ys[1] = y;
+            xs[2] = x + w * 0.75; ys[2] = sy;
+            xs[3] = x + w;        ys[3] = sy;
+            xs[4] = x + w * 0.5;  ys[4] = y + h;
+            xs[5] = x;            ys[5] = sy;
+            xs[6] = x + w * 0.25; ys[6] = sy;
+        } else if (geom == "leftRightArrow") {
+            n = 10;
+            double xl = x + w * 0.24; double xr = x + w * 0.76;
+            xs[0] = x;     ys[0] = y + h * 0.5;
+            xs[1] = xl;    ys[1] = y;
+            xs[2] = xl;    ys[2] = y + h * 0.25;
+            xs[3] = xr;    ys[3] = y + h * 0.25;
+            xs[4] = xr;    ys[4] = y;
+            xs[5] = x + w; ys[5] = y + h * 0.5;
+            xs[6] = xr;    ys[6] = y + h;
+            xs[7] = xr;    ys[7] = y + h * 0.75;
+            xs[8] = xl;    ys[8] = y + h * 0.75;
+            xs[9] = xl;    ys[9] = y + h;
+        } else if (geom == "pentagon") {
+            n = 5;
+            double mcx = x + w * 0.5; double mcy = y + h * 0.5;
+            for (int i = 0; i < 5; i = i + 1) {
+                double a = -1.5707963267948966 + i * 1.2566370614359172;
+                xs[i] = mcx + w * 0.5 * Math.Cos(a);
+                ys[i] = mcy + h * 0.5 * Math.Sin(a);
+            }
+        } else if (geom == "trapezoid") {
+            n = 4;
+            double inset = w * 0.18;
+            xs[0] = x + inset;     ys[0] = y;
+            xs[1] = x + w - inset; ys[1] = y;
+            xs[2] = x + w;         ys[2] = y + h;
+            xs[3] = x;             ys[3] = y + h;
+        } else if (geom == "octagon") {
+            n = 8;
+            double cx0 = w * 0.28; double cy0 = h * 0.28;
+            xs[0] = x + cx0;     ys[0] = y;
+            xs[1] = x + w - cx0; ys[1] = y;
+            xs[2] = x + w;       ys[2] = y + cy0;
+            xs[3] = x + w;       ys[3] = y + h - cy0;
+            xs[4] = x + w - cx0; ys[4] = y + h;
+            xs[5] = x + cx0;     ys[5] = y + h;
+            xs[6] = x;           ys[6] = y + h - cy0;
+            xs[7] = x;           ys[7] = y + cy0;
+        } else if (geom == "rtTriangle") {
+            n = 3;
+            xs[0] = x;     ys[0] = y;
+            xs[1] = x + w; ys[1] = y + h;
+            xs[2] = x;     ys[2] = y + h;
+        } else if (geom == "plus" || geom == "mathPlus") {
+            n = 12;
+            double x1 = x + w * 0.32; double x2 = x + w * 0.68;
+            double y1 = y + h * 0.32; double y2 = y + h * 0.68;
+            xs[0] = x1;    ys[0] = y;
+            xs[1] = x2;    ys[1] = y;
+            xs[2] = x2;    ys[2] = y1;
+            xs[3] = x + w; ys[3] = y1;
+            xs[4] = x + w; ys[4] = y2;
+            xs[5] = x2;    ys[5] = y2;
+            xs[6] = x2;    ys[6] = y + h;
+            xs[7] = x1;    ys[7] = y + h;
+            xs[8] = x1;    ys[8] = y2;
+            xs[9] = x;     ys[9] = y2;
+            xs[10] = x;    ys[10] = y1;
+            xs[11] = x1;   ys[11] = y1;
+        } else if (geom == "snip1Rect") {
+            n = 5;
+            double snp = (w < h ? w : h) * 0.22;
+            xs[0] = x;           ys[0] = y;
+            xs[1] = x + w - snp; ys[1] = y;
+            xs[2] = x + w;       ys[2] = y + snp;
+            xs[3] = x + w;       ys[3] = y + h;
+            xs[4] = x;           ys[4] = y + h;
+        } else if (geom == "snip2SameRect" || geom == "snip2DiagRect") {
+            n = 6;
+            double snp = (w < h ? w : h) * 0.22;
+            xs[0] = x + snp;     ys[0] = y;
+            xs[1] = x + w - snp; ys[1] = y;
+            xs[2] = x + w;       ys[2] = y + snp;
+            xs[3] = x + w;       ys[3] = y + h;
+            xs[4] = x;           ys[4] = y + h;
+            xs[5] = x;           ys[5] = y + snp;
+        } else if (geom == "wedgeRectCallout" || geom == "wedgeRoundRectCallout"
+            || geom == "callout1" || geom == "callout2" || geom == "callout3") {
+            n = 7;
+            double bh = h * 0.78;
+            xs[0] = x;            ys[0] = y;
+            xs[1] = x + w;        ys[1] = y;
+            xs[2] = x + w;        ys[2] = y + bh;
+            xs[3] = x + w * 0.42; ys[3] = y + bh;
+            xs[4] = x + w * 0.22; ys[4] = y + h;
+            xs[5] = x + w * 0.25; ys[5] = y + bh;
+            xs[6] = x;            ys[6] = y + bh;
+        } else if (geom == "star4") {
+            n = 8;
+            double mcx = x + w * 0.5; double mcy = y + h * 0.5;
+            for (int i = 0; i < 8; i = i + 1) {
+                double a = -1.5707963267948966 + i * 0.7853981633974483;
+                double rf = (i % 2 == 0) ? 0.5 : 0.18;
+                xs[i] = mcx + w * rf * Math.Cos(a);
+                ys[i] = mcy + h * rf * Math.Sin(a);
+            }
+        } else if (geom == "star6") {
+            n = 12;
+            double mcx = x + w * 0.5; double mcy = y + h * 0.5;
+            for (int i = 0; i < 12; i = i + 1) {
+                double a = -1.5707963267948966 + i * 0.5235987755982988;
+                double rf = (i % 2 == 0) ? 0.5 : 0.26;
+                xs[i] = mcx + w * rf * Math.Cos(a);
+                ys[i] = mcy + h * rf * Math.Sin(a);
+            }
+        } else if (geom == "upDownArrow") {
+            n = 10;
+            double yt = y + h * 0.24; double yb = y + h * 0.76;
+            xs[0] = x + w * 0.5;  ys[0] = y;
+            xs[1] = x + w;        ys[1] = yt;
+            xs[2] = x + w * 0.75; ys[2] = yt;
+            xs[3] = x + w * 0.75; ys[3] = yb;
+            xs[4] = x + w;        ys[4] = yb;
+            xs[5] = x + w * 0.5;  ys[5] = y + h;
+            xs[6] = x;            ys[6] = yb;
+            xs[7] = x + w * 0.25; ys[7] = yb;
+            xs[8] = x + w * 0.25; ys[8] = yt;
+            xs[9] = x;            ys[9] = yt;
+        } else if (geom == "notchedRightArrow") {
+            n = 8;
+            double sx = x + w * 0.62; double nt = x + w * 0.14;
+            xs[0] = x;     ys[0] = y + h * 0.24;
+            xs[1] = sx;    ys[1] = y + h * 0.24;
+            xs[2] = sx;    ys[2] = y;
+            xs[3] = x + w; ys[3] = y + h * 0.5;
+            xs[4] = sx;    ys[4] = y + h;
+            xs[5] = sx;    ys[5] = y + h * 0.76;
+            xs[6] = x;     ys[6] = y + h * 0.76;
+            xs[7] = nt;    ys[7] = y + h * 0.5;
+        } else {
+            n = 4;
+            xs[0] = x;     ys[0] = y;
+            xs[1] = x + w; ys[1] = y;
+            xs[2] = x + w; ys[2] = y + h;
+            xs[3] = x;     ys[3] = y + h;
+        }
+        if (vis.flipH || vis.flipV) {
+            double fcx = x + w * 0.5;
+            double fcy = y + h * 0.5;
+            for (int i = 0; i < n; i = i + 1) {
+                if (vis.flipH) { xs[i] = 2.0 * fcx - xs[i]; }
+                if (vis.flipV) { ys[i] = 2.0 * fcy - ys[i]; }
+            }
+        }
+        if (vis.rotDeg != 0.0) {
+            double rad = vis.rotDeg * 3.141592653589793 / 180.0;
+            double cs = Math.Cos(rad);
+            double sn = Math.Sin(rad);
+            double mcx = x + w * 0.5;
+            double mcy = y + h * 0.5;
+            for (int i = 0; i < n; i = i + 1) {
+                double dx = xs[i] - mcx;
+                double dy = ys[i] - mcy;
+                xs[i] = mcx + dx * cs - dy * sn;
+                ys[i] = mcy + dx * sn + dy * cs;
+            }
+        }
+        canvas.FillStrokePolygon(xs, ys, n, vis.hasFill, vis.fillColor, vis.hasLine, vis.lineColor, vis.lineWidth);
+    }
+
+    static void RenderCustomPaths(PdfCanvas canvas, List<PptCustomPath> paths,
+        double x, double y, double w, double h, PptPdfShapeVisual vis) {
+        if (!vis.hasFill && !vis.hasLine) { return; }
+        double rad = vis.rotDeg * 3.141592653589793 / 180.0;
+        double cs = vis.rotDeg != 0.0 ? Math.Cos(rad) : 1.0;
+        double sn = vis.rotDeg != 0.0 ? Math.Sin(rad) : 0.0;
+        double mcx = x + w * 0.5;
+        double mcy = y + h * 0.5;
+        for (int pi = 0; pi < paths.Count; pi = pi + 1) {
+            PptCustomPath cp = paths[pi];
+            if (cp == null || cp.xs == null || cp.ys == null) { continue; }
+            int cnt = cp.xs.Count < cp.ys.Count ? cp.xs.Count : cp.ys.Count;
+            if (cnt < 2) { continue; }
+            double[] px = new double[cnt];
+            double[] py = new double[cnt];
+            for (int k = 0; k < cnt; k = k + 1) {
+                double nx = vis.flipH ? (1.0 - cp.xs[k]) : cp.xs[k];
+                double ny = vis.flipV ? (1.0 - cp.ys[k]) : cp.ys[k];
+                double vx = x + nx * w;
+                double vy = y + ny * h;
+                if (vis.rotDeg != 0.0) {
+                    double dx = vx - mcx;
+                    double dy = vy - mcy;
+                    vx = mcx + dx * cs - dy * sn;
+                    vy = mcy + dx * sn + dy * cs;
+                }
+                px[k] = vx;
+                py[k] = vy;
+            }
+            bool doFill = vis.hasFill && !cp.noFill && cnt >= 3 && cp.closed;
+            bool doLine = vis.hasLine && !cp.noStroke;
+            if (cp.closed && cnt >= 3) {
+                canvas.FillStrokePolygon(px, py, cnt, doFill, vis.fillColor, doLine, vis.lineColor, vis.lineWidth);
+            } else if (doLine) {
+                for (int k = 0; k + 1 < cnt; k = k + 1) {
+                    canvas.DrawLine(px[k], py[k], px[k + 1], py[k + 1], vis.lineColor, vis.lineWidth, vis.lineDashed);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,196 @@
+using System;
+using System.Security.Cryptography;
+
+namespace Zan.Web3.Encoding;
+
+// 以太坊黄皮书标准的 RLP (Recursive Length Prefix) 编解码器。
+public class Rlp {
+
+    private static int BigEndianLenSize(int length) {
+        if (length <= 0xFF) { return 1; }
+        if (length <= 0xFFFF) { return 2; }
+        if (length <= 0xFFFFFF) { return 3; }
+        return 4;
+    }
+
+    private static int WriteBigEndianLen(byte[] dst, int pos, int length, int lenOfLen) {
+        for (int i = lenOfLen - 1; i >= 0; i = i - 1) {
+            dst[pos + i] = (byte)(length & 255);
+            length = length >> 8;
+        }
+        return pos + lenOfLen;
+    }
+
+    private static int MeasureList(RlpItem listItem, RlpSizePlan plan) {
+        int slot = plan.AllocSlot();
+        int payloadLen = 0;
+        List<RlpItem> items = listItem.Items;
+        if (items != null) {
+            int cnt = items.Count;
+            for (int i = 0; i < cnt; i = i + 1) {
+                RlpItem child = items[i];
+                if (child == null) {
+                    payloadLen = payloadLen + 1;
+                } else if (child.Type == RlpType.Bytes) {
+                    byte[] b = child.RawBytes;
+                    if (b == null || b.Length == 0) {
+                        payloadLen = payloadLen + 1;
+                    } else {
+                        int blen = b.Length;
+                        if (blen == 1 && (b[0] & 255) <= 0x7f) {
+                            payloadLen = payloadLen + 1;
+                        } else if (blen <= 55) {
+                            payloadLen = payloadLen + 1 + blen;
+                        } else {
+                            payloadLen = payloadLen + 1 + BigEndianLenSize(blen) + blen;
+                        }
+                    }
+                } else {
+                    payloadLen = payloadLen + MeasureList(child, plan);
+                }
+            }
+        }
+        plan.lens[slot] = payloadLen;
+        if (payloadLen <= 55) { return 1 + payloadLen; }
+        return 1 + BigEndianLenSize(payloadLen) + payloadLen;
+    }
+
+    private static int WriteList(RlpItem listItem, byte[] dst, nint dstPtr, int pos, int[] lens, RlpSizePlan plan) {
+        int payloadLen = lens[plan.readPos];
+        plan.readPos = plan.readPos + 1;
+        if (payloadLen <= 55) {
+            dst[pos] = (byte)(0xc0 + payloadLen);
+            pos = pos + 1;
+        } else {
+            int lol = BigEndianLenSize(payloadLen);
+            dst[pos] = (byte)(0xf7 + lol);
+            pos = WriteBigEndianLen(dst, pos + 1, payloadLen, lol);
+        }
+        List<RlpItem> items = listItem.Items;
+        int cnt = items != null ? items.Count : 0;
+        for (int i = 0; i < cnt; i = i + 1) {
+            RlpItem child = items[i];
+            if (child == null) {
+                dst[pos] = 0x80;
+                pos = pos + 1;
+            } else if (child.Type == RlpType.Bytes) {
+                byte[] b = child.RawBytes;
+                if (b == null || b.Length == 0) {
+                    dst[pos] = 0x80;
+                    pos = pos + 1;
+                } else {
+                    int blen = b.Length;
+                    if (blen == 1 && (b[0] & 255) <= 0x7f) {
+                        dst[pos] = b[0];
+                        pos = pos + 1;
+                    } else {
+                        if (blen <= 55) {
+                            dst[pos] = (byte)(0x80 + blen);
+                            pos = pos + 1;
+                        } else {
+                            int lol = BigEndianLenSize(blen);
+                            dst[pos] = (byte)(0xb7 + lol);
+                            pos = WriteBigEndianLen(dst, pos + 1, blen, lol);
+                        }
+                        if (blen >= 16) {
+                            NativeMemory.Copy(dstPtr + (nint)pos, (nint)b, blen);
+                        } else {
+                            for (int k = 0; k < blen; k = k + 1) { dst[pos + k] = b[k]; }
+                        }
+                        pos = pos + blen;
+                    }
+                }
+            } else {
+                pos = WriteList(child, dst, dstPtr, pos, lens, plan);
+            }
+        }
+        return pos;
+    }
+
+    // 编码原始字节串
+    public static byte[] EncodeBytes(byte[] bytes) {
+        if (bytes == null || bytes.Length == 0) {
+            byte[] empty = new byte[1];
+            empty[0] = 0x80;
+            return empty;
+        }
+        int blen = bytes.Length;
+        if (blen == 1 && (bytes[0] & 255) <= 0x7f) {
+            byte[] single = new byte[1];
+            single[0] = bytes[0];
+            return single;
+        }
+        if (blen <= 55) {
+            byte[] res = new byte[1 + blen];
+            res[0] = (byte)(0x80 + blen);
+            if (blen >= 16) {
+                NativeMemory.Copy((nint)res + 1, (nint)bytes, blen);
+            } else {
+                for (int i = 0; i < blen; i = i + 1) { res[1 + i] = bytes[i]; }
+            }
+            return res;
+        }
+        int lol = BigEndianLenSize(blen);
+        byte[] outb = new byte[1 + lol + blen];
+        outb[0] = (byte)(0xb7 + lol);
+        int offset = WriteBigEndianLen(outb, 1, blen, lol);
+        NativeMemory.Copy((nint)outb + offset, (nint)bytes, blen);
+        return outb;
+    }
+
+    // 编码字符串
+    public static byte[] EncodeString(string text) {
+        if (text == null) { return EncodeBytes(new byte[0]); }
+        return EncodeBytes(text.ToBytes());
+    }
+
+    // 编码已经序列化的子项列表
+    public static byte[] EncodeListRaw(List<byte[]> encodedItems) {
+        int totalPayloadLen = 0;
+        int cnt = encodedItems != null ? encodedItems.Count : 0;
+        for (int i = 0; i < cnt; i = i + 1) {
+            byte[] it = encodedItems[i];
+            totalPayloadLen = totalPayloadLen + (it != null ? it.Length : 1);
+        }
+        byte[] outb;
+        int offset;
+        if (totalPayloadLen <= 55) {
+            outb = new byte[1 + totalPayloadLen];
+            outb[0] = (byte)(0xc0 + totalPayloadLen);
+            offset = 1;
+        } else {
+            int lol = BigEndianLenSize(totalPayloadLen);
+            outb = new byte[1 + lol + totalPayloadLen];
+            outb[0] = (byte)(0xf7 + lol);
+            offset = WriteBigEndianLen(outb, 1, totalPayloadLen, lol);
+        }
+        for (int i = 0; i < cnt; i = i + 1) {
+            byte[] item = encodedItems[i];
+            if (item == null) {
+                outb[offset] = 0x80;
+                offset = offset + 1;
+                continue;
+            }
+            int ilen = item.Length;
+            if (ilen >= 16) {
+                NativeMemory.Copy((nint)outb + offset, (nint)item, ilen);
+            } else {
+                for (int j = 0; j < ilen; j = j + 1) { outb[offset + j] = item[j]; }
+            }
+            offset = offset + ilen;
+        }
+        return outb;
+    }
+
+    // 递归编码 RlpItem 结构（严格 O(N) 单遍前序度量 + 精确一次输出分配 + 零子数组分配）
+    public static byte[] Encode(RlpItem item) {
+        if (item == null || item.Type == RlpType.Bytes) {
+            return EncodeBytes(item != null ? item.RawBytes : null);
+        }
+        RlpSizePlan plan = new RlpSizePlan();
+        int total = MeasureList(item, plan);
+        byte[] outb = new byte[total];
+        WriteList(item, outb, (nint)outb, 0, plan.lens, plan);
+        return outb;
+    }
+}

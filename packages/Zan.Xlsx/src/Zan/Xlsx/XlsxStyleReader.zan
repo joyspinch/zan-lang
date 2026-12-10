@@ -1,0 +1,380 @@
+using System;
+using Zan.Xml;
+using Zan.Office.Core;
+
+namespace Zan.Xlsx;
+
+// styles.xml 解构：先拆成字体/填充/边框/xf 的中间 spec（无 Core 依赖的裸表），
+// 再按 cellXfs 下标 Resolve 成 Core CellStyle（Workbook.styles.Intern 负责去重与发号）。
+// 归一口径：
+//   - font 0（或任何"名字+字号与簿默认一致"的字体）解析成继承形态（fontName=null、
+//     fontSize=0）——与写侧"0 号字体 = 簿默认"对称，往返后 0 号样式仍是全默认；
+//   - 主题色（<color theme="n"/>）按主题色板解析成 RGB（theme 部件已给时），
+//     tint 按 HSL 亮度调整（色相/饱和度不变，见 XlsxTheme.ApplyTint）；
+//   - 非 solid 图案填充降级为**背景色近似**（ISO/IEC 29500-1 §18.8.20：带图案
+//     的填充，单元格填充色由 bgColor 决定；bgColor 缺失退回 fgColor）——Core
+//     CellStyle 只有一个 Argb fillColor，图案类型无处安放；
+//   - 渐变填充降级为停靠点均色；均记 warning；
+//   - auto 色（随平台）→ None + warning。
+public class XlsxStyleReader {
+    // 非致命问题（越界索引、图案降级等）——由调用方并进总 warning 列表。
+    public List<string> warnings;
+    // 文件 font 0 的字体名/字号（调用方回填 workbook.defaultFontName/Size）。
+    public string fileDefaultFontName;
+    public double fileDefaultFontSize;
+    // 主题色板（null = 无 theme 部件，主题色降级为 None + warning）。
+    public XlsxTheme theme;
+
+    public List<XlsxFontSpec> fonts;
+    public List<XlsxFillSpec> fills;
+    public List<XlsxBorderSpec> borders;
+    public List<XlsxXfSpec> xfs;
+    // 条件格式差异样式（dxfs）：字体色与填充色。
+    public List<int> dxfFontArgbs;
+    public List<int> dxfFillArgbs;
+    // 自定义数字格式（numFmtId ≥164 → 代码串）。
+    public Dictionary<int, string> customNumFmts;
+    // xf 下标 → 已解析 CellStyle（同一 xf 只解析一次：降级 warning 只记一次，
+    // 否则同一图案填充的每个单元格都会重复一条 warning）。
+    private Dictionary<int, CellStyle> resolved;
+
+    public XlsxStyleReader() {
+        this.warnings = new List<string>();
+        this.fileDefaultFontName = "";
+        this.fileDefaultFontSize = 0.0;
+        this.theme = null;
+        this.fonts = new List<XlsxFontSpec>();
+        this.fills = new List<XlsxFillSpec>();
+        this.borders = new List<XlsxBorderSpec>();
+        this.xfs = new List<XlsxXfSpec>();
+        this.dxfFontArgbs = new List<int>();
+        this.dxfFillArgbs = new List<int>();
+        this.customNumFmts = new Dictionary<int, string>();
+        this.resolved = new Dictionary<int, CellStyle>();
+    }
+
+    // ---- 中间 spec ----
+    // （不进 Core：xlsx 的字体/填充/边框是 xf 的引用目标，中间形态只在解构期存在。）
+
+    // 解析 styles.xml。格式非法抛 XmlException（由 XlsxReader 统一转失败结果）。
+    public void Parse(XmlDocument doc) {
+        XmlNode root = doc.RootElement();
+        if (root == null) { this.warnings.Add("styles: 无根元素，全部按默认样式处理"); return; }
+        this.ParseNumFmts(root.Element("numFmts"));
+        this.ParseFonts(root.Element("fonts"));
+        this.ParseFills(root.Element("fills"));
+        this.ParseBorders(root.Element("borders"));
+        this.ParseCellXfs(root.Element("cellXfs"));
+        this.ParseDxfs(root.Element("dxfs"));
+    }
+
+    // numFmtId → 格式代码（内建段查 NumFmt.BuiltinCode，自定义段查表）。
+    public string NumFmtCode(int numFmtId) {
+        string custom = "";
+        if (this.customNumFmts.TryGetValue(numFmtId, out custom)) { return custom; }
+        return NumFmt.BuiltinCode(numFmtId);
+    }
+
+    // xf 下标 → CellStyle（不含去重；越界给全默认 + warning）。
+    // 同一 xf 只解析一次（结果缓存）——降级 warning 按 xf 记一次，不按单元格记。
+    // 返回的是共享实例（与 StyleTable.Get 同口径）：调用方不要就地改写，
+    // StyleTable.Intern 会防御性 Clone。
+    public CellStyle Resolve(int xfIndex) {
+        CellStyle cached = null;
+        if (this.resolved.TryGetValue(xfIndex, out cached)) { return cached; }
+        CellStyle s = this.ResolveUncached(xfIndex);
+        this.resolved[xfIndex] = s;
+        return s;
+    }
+
+    private CellStyle ResolveUncached(int xfIndex) {
+        CellStyle s = new CellStyle();
+        XlsxXfSpec xf = null;
+        if (xfIndex >= 0 && xfIndex < this.xfs.Count) { xf = this.xfs[xfIndex]; }
+        if (xf == null) {
+            if (xfIndex != 0) { this.warnings.Add("styles: cellXf 下标越界 " + xfIndex.ToString() + "，按默认样式处理"); }
+            return s;
+        }
+        // 字体（font 0 保留名称/字号继承，但显式加粗/斜体/删除线/下划线/颜色仍需生效）。
+        if (xf.fontId > 0 && xf.fontId < this.fonts.Count) {
+            XlsxFontSpec f = this.fonts[xf.fontId];
+            s.fontName = f.name;
+            s.fontSize = f.size;
+            s.bold = f.bold;
+            s.italic = f.italic;
+            s.strikeout = f.strikeout;
+            s.underline = f.underline;
+            s.fontColor = f.color;
+        } else if (xf.fontId == 0 && this.fonts.Count > 0) {
+            XlsxFontSpec f0 = this.fonts[0];
+            s.bold = f0.bold;
+            s.italic = f0.italic;
+            s.strikeout = f0.strikeout;
+            s.underline = f0.underline;
+            if (!f0.color.IsNone() && f0.color.value != 0xFF000000) { s.fontColor = f0.color; }
+        } else if (xf.fontId < 0 || xf.fontId >= this.fonts.Count) {
+            this.warnings.Add("styles: fontId 越界 " + xf.fontId.ToString());
+        }
+        // 填充（兼容 fillId == 0 携带非 none 填充的非标文件）。
+        if (xf.fillId >= 0 && xf.fillId < this.fills.Count) {
+            XlsxFillSpec fl = this.fills[xf.fillId];
+            Argb fc = this.ResolveFill(fl);
+            bool hasNonEmptyFill = xf.fillId > 0 || !fc.IsNone() || fl.gradient
+                || (fl.patternType != "" && fl.patternType != "none");
+            if (hasNonEmptyFill) {
+                s.fillColor = fc;
+                if (fl.gradient) {
+                    s.fillGradient = true;
+                    s.fillGradStart = fl.gradFirst;
+                    s.fillGradEnd = fl.gradLast;
+                    s.fillGradAngle = fl.gradAngle;
+                } else if (fl.patternType != "" && fl.patternType != "none" && fl.patternType != "solid") {
+                    s.fillPatternType = fl.patternType;
+                    s.fillFgColor = fl.fgColor;
+                }
+            }
+        } else if (xf.fillId < 0 || xf.fillId >= this.fills.Count) {
+            this.warnings.Add("styles: fillId 越界 " + xf.fillId.ToString());
+        }
+        // 边框（兼容 borderId == 0 携带真实边框的非标文件）。
+        if (xf.borderId >= 0 && xf.borderId < this.borders.Count) {
+            XlsxBorderSpec b = this.borders[xf.borderId];
+            if (xf.borderId > 0 || b.left != BorderStyle.None || b.right != BorderStyle.None
+                || b.top != BorderStyle.None || b.bottom != BorderStyle.None) {
+                s.borderLeft = b.left; s.borderLeftColor = b.leftColor;
+                s.borderRight = b.right; s.borderRightColor = b.rightColor;
+                s.borderTop = b.top; s.borderTopColor = b.topColor;
+                s.borderBottom = b.bottom; s.borderBottomColor = b.bottomColor;
+            }
+        } else if (xf.borderId < 0 || xf.borderId >= this.borders.Count) {
+            this.warnings.Add("styles: borderId 越界 " + xf.borderId.ToString());
+        }
+        // 数字格式（0/General → null）。
+        string code = this.NumFmtCode(xf.numFmtId);
+        if (code != "" && code != "General") { s.numberFormat = code; }
+        // 对齐。
+        s.horizontal = xf.horizontal;
+        s.vertical = xf.vertical;
+        s.wrapText = xf.wrapText;
+        s.shrinkToFit = xf.shrinkToFit;
+        s.textRotation = xf.textRotation;
+        s.indent = xf.indent;
+        s.locked = xf.locked;
+        s.hidden = xf.hidden;
+        return s;
+    }
+
+    // ---- 部件解析 ----
+
+    private void ParseNumFmts(XmlNode el) {
+        if (el == null) { return; }
+        List<XmlNode> items = el.Elements("numFmt");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            string idText = n.AttrOr("numFmtId", "");
+            string code = n.AttrOr("formatCode", "");
+            if (idText.Length == 0 || code.Length == 0) { continue; }
+            int id = 0;
+            if (!NumText.TryParseInt(idText, out id)) {
+                this.warnings.Add("styles: numFmtId 非法 '" + idText + "'");
+                continue;
+            }
+            if (!this.customNumFmts.ContainsKey(id)) { this.customNumFmts.Add(id, code); }
+        }
+    }
+
+    private static bool BoolElem(XmlNode el) {
+        if (el == null) { return false; }
+        string v = el.AttrOr("val", "");
+        if (v == "0" || v == "false" || v == "FALSE") { return false; }
+        return true;
+    }
+
+    private void ParseFonts(XmlNode el) {
+        if (el == null) { return; }
+        List<XmlNode> items = el.Elements("font");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XlsxFontSpec f = new XlsxFontSpec();
+            XmlNode n = items[i];
+            XmlNode sz = n.Element("sz");
+            if (sz != null) {
+                double v = 0.0;
+                if (NumText.TryParse(sz.AttrOr("val", sz.AttrOr("v", "")), out v)) { f.size = v; }
+            }
+            XmlNode name = n.Element("name");
+            if (name != null) { f.name = name.AttrOr("val", name.AttrOr("v", "")); }
+            if (XlsxStyleReader.BoolElem(n.Element("b"))) { f.bold = true; }
+            if (XlsxStyleReader.BoolElem(n.Element("i"))) { f.italic = true; }
+            if (XlsxStyleReader.BoolElem(n.Element("strike"))) { f.strikeout = true; }
+            XmlNode u = n.Element("u");
+            if (u != null) { f.underline = XlsxStyles.UnderlineOf(u.AttrOr("val", "")); }
+            f.color = XlsxStyles.ColorOf(n.Element("color"), this.warnings, this.theme);
+            this.fonts.Add(f);
+        }
+        // 文件默认字体 = font 0 的名字/字号（回填 workbook 用）。
+        if (this.fonts.Count > 0) {
+            this.fileDefaultFontName = this.fonts[0].name;
+            this.fileDefaultFontSize = this.fonts[0].size;
+        }
+    }
+
+    private void ParseFills(XmlNode el) {
+        if (el == null) { return; }
+        List<XmlNode> items = el.Elements("fill");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XlsxFillSpec f = new XlsxFillSpec();
+            XmlNode pf = items[i].Element("patternFill");
+            if (pf != null) {
+                f.patternType = pf.AttrOr("patternType", "");
+                f.fgColor = XlsxStyles.ColorOf(pf.Element("fgColor"), this.warnings, this.theme);
+                f.bgColor = XlsxStyles.ColorOf(pf.Element("bgColor"), this.warnings, this.theme);
+            }
+            XmlNode gf = items[i].Element("gradientFill");
+            if (gf != null) {
+                f.gradient = true;
+                double deg = 0.0;
+                if (NumText.TryParse(gf.AttrOr("degree", ""), out deg)) { f.gradAngle = deg; }
+                List<XmlNode> stops = gf.Elements("stop");
+                int sr = 0;
+                int sg = 0;
+                int sb = 0;
+                int count = 0;
+                for (int k = 0; k < stops.Count; k = k + 1) {
+                    Argb c = XlsxStyles.ColorOf(stops[k].Element("color"), this.warnings, this.theme);
+                    if (c.IsNone()) { continue; }
+                    if (count == 0) { f.gradFirst = c; }
+                    f.gradLast = c;
+                    sr = sr + c.R();
+                    sg = sg + c.G();
+                    sb = sb + c.B();
+                    count = count + 1;
+                }
+                if (count > 0) {
+                    f.gradAvg = Argb.FromRgb(XlsxStyleReader.MixChannel(sr, count),
+                        XlsxStyleReader.MixChannel(sg, count), XlsxStyleReader.MixChannel(sb, count));
+                }
+            }
+            this.fills.Add(f);
+        }
+    }
+
+    // 通道均值（四舍五入；显式 double 除法，不依赖整数除法语义）。
+    private static int MixChannel(int sum, int count) {
+        double avg = (double)sum / count;
+        int v = (int)(avg + 0.5);
+        if (v < 0) { v = 0; }
+        if (v > 255) { v = 255; }
+        return v;
+    }
+
+    // 填充 spec → CellStyle.fillColor（单色近似口径）。
+    //   solid → fgColor（ISO/IEC 29500-1 §18.8.20：纯色填充用 fgColor）；
+    //   none → 无填充；
+    //   其余图案 → bgColor（同条：带图案的填充，单元格填充色由 bgColor 决定；
+    //     bgColor 缺失时退回 fgColor）——图案几何本身丢失（Core 只有单色槽）；
+    //   渐变 → 全部停靠点的均色（线性渐变的面积均色近似）。
+    private Argb ResolveFill(XlsxFillSpec fl) {
+        if (fl == null) { return Argb.None(); }
+        if (fl.gradient) {
+            if (fl.gradAvg.IsNone()) { return Argb.None(); }
+            this.warnings.Add("styles: 渐变填充降级为停靠点均色（Core 填充只承载单色）");
+            return fl.gradAvg;
+        }
+        if (fl.patternType == "none" || fl.patternType.Length == 0) { return Argb.None(); }
+        if (fl.patternType == "solid") { return fl.fgColor; }
+        // 图案填充：按标准取 bgColor（缺失则 fgColor）。
+        if (!fl.bgColor.IsNone()) {
+            this.warnings.Add("styles: 图案填充 " + fl.patternType + " 降级为背景色近似（图案几何丢失）");
+            return fl.bgColor;
+        }
+        if (!fl.fgColor.IsNone()) {
+            this.warnings.Add("styles: 图案填充 " + fl.patternType + " 降级为前景色近似（图案几何丢失）");
+            return fl.fgColor;
+        }
+        return Argb.None();
+    }
+
+    private void ParseBorders(XmlNode el) {
+        if (el == null) { return; }
+        List<XmlNode> items = el.Elements("border");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XlsxBorderSpec b = new XlsxBorderSpec();
+            XmlNode n = items[i];
+            this.ParseBorderSide(n.Element("left"), out b.left, out b.leftColor);
+            this.ParseBorderSide(n.Element("right"), out b.right, out b.rightColor);
+            this.ParseBorderSide(n.Element("top"), out b.top, out b.topColor);
+            this.ParseBorderSide(n.Element("bottom"), out b.bottom, out b.bottomColor);
+            this.borders.Add(b);
+        }
+    }
+
+    private void ParseBorderSide(XmlNode n, out BorderStyle style, out Argb color) {
+        style = BorderStyle.None;
+        color = Argb.None();
+        if (n == null) { return; }
+        style = XlsxStyles.BorderOf(n.AttrOr("style", ""));
+        color = XlsxStyles.ColorOf(n.Element("color"), this.warnings, this.theme);
+    }
+
+    private void ParseCellXfs(XmlNode el) {
+        if (el == null) { return; }
+        List<XmlNode> items = el.Elements("xf");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            XlsxXfSpec xf = new XlsxXfSpec();
+            int v = 0;
+            if (NumText.TryParseInt(n.AttrOr("numFmtId", "0"), out v) && v >= 0) { xf.numFmtId = v; }
+            if (NumText.TryParseInt(n.AttrOr("fontId", "0"), out v) && v >= 0) { xf.fontId = v; }
+            if (NumText.TryParseInt(n.AttrOr("fillId", "0"), out v) && v >= 0) { xf.fillId = v; }
+            if (NumText.TryParseInt(n.AttrOr("borderId", "0"), out v) && v >= 0) { xf.borderId = v; }
+            XmlNode al = n.Element("alignment");
+            if (al != null) {
+                xf.horizontal = XlsxStyles.HAlignOf(al.AttrOr("horizontal", ""));
+                xf.vertical = XlsxStyles.VAlignOf(al.AttrOr("vertical", ""));
+                xf.wrapText = XlsxStyles.FlagOf(al, "wrapText");
+                xf.shrinkToFit = XlsxStyles.FlagOf(al, "shrinkToFit");                int r = 0;
+                if (NumText.TryParseInt(al.AttrOr("textRotation", "0"), out r)) { xf.textRotation = r; }
+                int ind = 0;
+                if (NumText.TryParseInt(al.AttrOr("indent", "0"), out ind)) { xf.indent = ind; }
+            }
+            XmlNode prot = n.Element("protection");
+            if (prot != null) {
+                string lk = prot.AttrOr("locked", "1").ToLower();
+                if (lk == "0" || lk == "false") { xf.locked = false; }
+                if (XlsxStyles.FlagOf(prot, "hidden")) { xf.hidden = true; }
+            }
+            this.xfs.Add(xf);
+        }
+    }
+
+    private void ParseDxfs(XmlNode el) {
+        if (el == null) { return; }
+        List<XmlNode> items = el.Elements("dxf");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode dxf = items[i];
+            int fontCol = 0;
+            int fillCol = 0;
+            XmlNode fn = dxf.Element("font");
+            if (fn != null) {
+                Argb fc = XlsxStyles.ColorOf(fn.Element("color"), this.warnings, this.theme);
+                if (!fc.IsNone()) { fontCol = fc.value; }
+            }
+            XmlNode fl = dxf.Element("fill");
+            if (fl != null) {
+                XmlNode pf = fl.Element("patternFill");
+                if (pf != null) {
+                    Argb bg = XlsxStyles.ColorOf(pf.Element("bgColor"), this.warnings, this.theme);
+                    if (!bg.IsNone()) { fillCol = bg.value; }
+                    else {
+                        Argb fg = XlsxStyles.ColorOf(pf.Element("fgColor"), this.warnings, this.theme);
+                        if (!fg.IsNone()) { fillCol = fg.value; }
+                    }
+                }
+            }
+            this.dxfFontArgbs.Add(fontCol);
+            this.dxfFillArgbs.Add(fillCol);
+        }
+    }
+}
+
+// 布尔属性解析（"1"/"true"/缺省 0）统一在 XlsxStyles.FlagOf。

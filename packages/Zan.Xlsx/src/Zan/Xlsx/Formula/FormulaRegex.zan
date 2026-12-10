@@ -1,0 +1,756 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Office.Core;
+
+namespace Zan.Xlsx.Formula;
+
+// Wave 50：Excel 365 正则函数族（REGEXMATCH / REGEXEXTRACT / REGEXREPLACE）。
+// 内置纯无头、码点安全的回溯正则引擎（含 ReDoS 步数上限护栏），支持：
+//   ^ $ . * + ? {m,n} | (...) 捕获组 [a-z0-9] [^...] \d \D \w \W \s \S 转义
+//   以及 REGEXREPLACE 中的 $0 / $1..$9 / $$ 反向替换。
+
+class RxNode {
+    // kind: 0=Seq 1=Alt 2=Lit 3=Dot 4=Class 5=Quant 6=Group 7=AnchorStart 8=AnchorEnd
+    public int kind;
+    public int cp;
+    public bool neg;
+    public List<int> clsStarts;
+    public List<int> clsEnds;
+    public List<RxNode> children;
+    public RxNode sub;
+    public int qMin;
+    public int qMax;       // -1 = unbounded
+    public bool lazy;
+    public int groupId;
+
+    public RxNode(int kind) {
+        this.kind = kind;
+        this.cp = 0;
+        this.neg = false;
+        this.clsStarts = null;
+        this.clsEnds = null;
+        this.children = null;
+        this.sub = null;
+        this.qMin = 0;
+        this.qMax = 0;
+        this.lazy = false;
+        this.groupId = 0;
+    }
+}
+
+class RxParser {
+    List<int> pat;
+    int pos;
+    public int groupCount;
+    public string error;
+
+    public RxParser(List<int> pat) {
+        this.pat = pat;
+        this.pos = 0;
+        this.groupCount = 0;
+        this.error = "";
+    }
+
+    public RxNode Parse() {
+        RxNode root = this.ParseAlt();
+        if (this.error != "") { return null; }
+        if (this.pos < this.pat.Count) {
+            this.error = "正则存在未匹配的右括号";
+            return null;
+        }
+        return root;
+    }
+
+    RxNode ParseAlt() {
+        List<RxNode> branches = new List<RxNode>();
+        branches.Add(this.ParseSeq());
+        while (this.error == "" && this.pos < this.pat.Count && this.pat[this.pos] == 124) { // '|'
+            this.pos = this.pos + 1;
+            branches.Add(this.ParseSeq());
+        }
+        if (branches.Count == 1) { return branches[0]; }
+        RxNode alt = new RxNode(1);
+        alt.children = branches;
+        return alt;
+    }
+
+    RxNode ParseSeq() {
+        RxNode seq = new RxNode(0);
+        seq.children = new List<RxNode>();
+        while (this.error == "" && this.pos < this.pat.Count) {
+            int c = this.pat[this.pos];
+            if (c == 124 || c == 41) { break; } // '|' or ')'
+            RxNode atom = this.ParseAtom();
+            if (this.error != "" || atom == null) { return null; }
+            atom = this.ParseQuant(atom);
+            if (this.error != "") { return null; }
+            seq.children.Add(atom);
+        }
+        return seq;
+    }
+
+    RxNode ParseAtom() {
+        int c = this.pat[this.pos];
+        if (c == 94) { this.pos = this.pos + 1; return new RxNode(7); }   // '^'
+        if (c == 36) { this.pos = this.pos + 1; return new RxNode(8); }   // '$'
+        if (c == 46) { this.pos = this.pos + 1; return new RxNode(3); }   // '.'
+        if (c == 40) {                                                    // '('
+            this.pos = this.pos + 1;
+            int gid = 0;
+            if (this.pos + 1 < this.pat.Count && this.pat[this.pos] == 63 && this.pat[this.pos + 1] == 58) {
+                // 非捕获组 (?:...)
+                this.pos = this.pos + 2;
+            } else {
+                this.groupCount = this.groupCount + 1;
+                gid = this.groupCount;
+            }
+            RxNode inner = this.ParseAlt();
+            if (this.error != "") { return null; }
+            if (this.pos >= this.pat.Count || this.pat[this.pos] != 41) {
+                this.error = "正则括号未闭合";
+                return null;
+            }
+            this.pos = this.pos + 1;
+            RxNode grp = new RxNode(6);
+            grp.groupId = gid;
+            grp.sub = inner;
+            return grp;
+        }
+        if (c == 91) { return this.ParseClass(); }                        // '['
+        if (c == 92) {                                                    // '\'
+            this.pos = this.pos + 1;
+            if (this.pos >= this.pat.Count) { this.error = "正则转义不完整"; return null; }
+            int esc = this.pat[this.pos];
+            this.pos = this.pos + 1;
+            return this.EscapeNode(esc);
+        }
+        if (c == 42 || c == 43 || c == 63) {
+            this.error = "正则量词前缺少目标";
+            return null;
+        }
+        this.pos = this.pos + 1;
+        RxNode lit = new RxNode(2);
+        lit.cp = c;
+        return lit;
+    }
+
+    RxNode EscapeNode(int esc) {
+        if (esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83) {
+            RxNode cls = new RxNode(4);
+            cls.clsStarts = new List<int>();
+            cls.clsEnds = new List<int>();
+            if (esc == 100 || esc == 68) {
+                cls.neg = (esc == 68);
+                cls.clsStarts.Add(48); cls.clsEnds.Add(57);
+            } else if (esc == 119 || esc == 87) {
+                cls.neg = (esc == 87);
+                cls.clsStarts.Add(48); cls.clsEnds.Add(57);
+                cls.clsStarts.Add(65); cls.clsEnds.Add(90);
+                cls.clsStarts.Add(97); cls.clsEnds.Add(122);
+                cls.clsStarts.Add(95); cls.clsEnds.Add(95);
+            } else {
+                cls.neg = (esc == 83);
+                cls.clsStarts.Add(32); cls.clsEnds.Add(32);
+                cls.clsStarts.Add(9); cls.clsEnds.Add(13);
+            }
+            return cls;
+        }
+        RxNode lit = new RxNode(2);
+        if (esc == 110) { lit.cp = 10; }
+        else if (esc == 114) { lit.cp = 13; }
+        else if (esc == 116) { lit.cp = 9; }
+        else { lit.cp = esc; }
+        return lit;
+    }
+
+    RxNode ParseClass() {
+        this.pos = this.pos + 1; // '['
+        RxNode cls = new RxNode(4);
+        cls.clsStarts = new List<int>();
+        cls.clsEnds = new List<int>();
+        if (this.pos < this.pat.Count && this.pat[this.pos] == 94) {
+            cls.neg = true;
+            this.pos = this.pos + 1;
+        }
+        bool first = true;
+        while (this.pos < this.pat.Count) {
+            int c = this.pat[this.pos];
+            if (c == 93 && !first) {
+                this.pos = this.pos + 1;
+                return cls;
+            }
+            first = false;
+            int startCp = this.ReadClassItem(cls);
+            if (startCp == 0 - 2) { continue; } // shorthand class already added
+            if (this.pos + 1 < this.pat.Count && this.pat[this.pos] == 45 && this.pat[this.pos + 1] != 93) {
+                this.pos = this.pos + 1; // '-'
+                int endCp = this.ReadClassSingle();
+                if (endCp < startCp) { this.error = "正则字符类范围非法"; return null; }
+                cls.clsStarts.Add(startCp);
+                cls.clsEnds.Add(endCp);
+            } else {
+                cls.clsStarts.Add(startCp);
+                cls.clsEnds.Add(startCp);
+            }
+        }
+        this.error = "正则字符类未闭合";
+        return null;
+    }
+
+    int ReadClassItem(RxNode cls) {
+        int c = this.pat[this.pos];
+        if (c == 92 && this.pos + 1 < this.pat.Count) {
+            int esc = this.pat[this.pos + 1];
+            this.pos = this.pos + 2;
+            if (esc == 100) { cls.clsStarts.Add(48); cls.clsEnds.Add(57); return 0 - 2; }
+            if (esc == 119) {
+                cls.clsStarts.Add(48); cls.clsEnds.Add(57);
+                cls.clsStarts.Add(65); cls.clsEnds.Add(90);
+                cls.clsStarts.Add(97); cls.clsEnds.Add(122);
+                cls.clsStarts.Add(95); cls.clsEnds.Add(95);
+                return 0 - 2;
+            }
+            if (esc == 115) {
+                cls.clsStarts.Add(32); cls.clsEnds.Add(32);
+                cls.clsStarts.Add(9); cls.clsEnds.Add(13);
+                return 0 - 2;
+            }
+            if (esc == 110) { return 10; }
+            if (esc == 114) { return 13; }
+            if (esc == 116) { return 9; }
+            return esc;
+        }
+        this.pos = this.pos + 1;
+        return c;
+    }
+
+    int ReadClassSingle() {
+        int c = this.pat[this.pos];
+        if (c == 92 && this.pos + 1 < this.pat.Count) {
+            int esc = this.pat[this.pos + 1];
+            this.pos = this.pos + 2;
+            if (esc == 110) { return 10; }
+            if (esc == 114) { return 13; }
+            if (esc == 116) { return 9; }
+            return esc;
+        }
+        this.pos = this.pos + 1;
+        return c;
+    }
+
+    RxNode ParseQuant(RxNode atom) {
+        if (this.pos >= this.pat.Count) { return atom; }
+        int c = this.pat[this.pos];
+        int qMin = 0; int qMax = 0; bool hasQ = false;
+        if (c == 42) { qMin = 0; qMax = 0 - 1; hasQ = true; this.pos = this.pos + 1; }
+        else if (c == 43) { qMin = 1; qMax = 0 - 1; hasQ = true; this.pos = this.pos + 1; }
+        else if (c == 63) { qMin = 0; qMax = 1; hasQ = true; this.pos = this.pos + 1; }
+        else if (c == 123) {
+            int save = this.pos;
+            this.pos = this.pos + 1;
+            int m = 0; int digits = 0;
+            while (this.pos < this.pat.Count && this.pat[this.pos] >= 48 && this.pat[this.pos] <= 57) {
+                m = m * 10 + (this.pat[this.pos] - 48);
+                digits = digits + 1;
+                this.pos = this.pos + 1;
+            }
+            if (digits > 0 && this.pos < this.pat.Count) {
+                if (this.pat[this.pos] == 125) {
+                    this.pos = this.pos + 1;
+                    qMin = m; qMax = m; hasQ = true;
+                } else if (this.pat[this.pos] == 44) {
+                    this.pos = this.pos + 1;
+                    if (this.pos < this.pat.Count && this.pat[this.pos] == 125) {
+                        this.pos = this.pos + 1;
+                        qMin = m; qMax = 0 - 1; hasQ = true;
+                    } else {
+                        int mx = 0; int d2 = 0;
+                        while (this.pos < this.pat.Count && this.pat[this.pos] >= 48 && this.pat[this.pos] <= 57) {
+                            mx = mx * 10 + (this.pat[this.pos] - 48);
+                            d2 = d2 + 1;
+                            this.pos = this.pos + 1;
+                        }
+                        if (d2 > 0 && this.pos < this.pat.Count && this.pat[this.pos] == 125 && mx >= m) {
+                            this.pos = this.pos + 1;
+                            qMin = m; qMax = mx; hasQ = true;
+                        }
+                    }
+                }
+            }
+            if (!hasQ) { this.pos = save; }
+        }
+        if (!hasQ) { return atom; }
+        bool lazy = false;
+        if (this.pos < this.pat.Count && this.pat[this.pos] == 63) {
+            lazy = true;
+            this.pos = this.pos + 1;
+        }
+        RxNode q = new RxNode(5);
+        q.sub = atom;
+        q.qMin = qMin;
+        q.qMax = qMax;
+        q.lazy = lazy;
+        return q;
+    }
+}
+
+class RxMatch {
+    public int startCp;
+    public int endCp;
+    public List<int> grpStarts;
+    public List<int> grpEnds;
+
+    public RxMatch(int s, int e, List<int> gs, List<int> ge) {
+        this.startCp = s;
+        this.endCp = e;
+        this.grpStarts = gs;
+        this.grpEnds = ge;
+    }
+}
+
+class RxMatcher {
+    List<int> text;
+    bool ignoreCase;
+    int groupCount;
+    int steps;
+    const int MaxSteps = 100000;
+    public bool stepExceeded;
+    List<int> grpStarts;
+    List<int> grpEnds;
+
+    public RxMatcher(List<int> text, bool ignoreCase, int groupCount) {
+        this.text = text;
+        this.ignoreCase = ignoreCase;
+        this.groupCount = groupCount;
+        this.steps = 0;
+        this.stepExceeded = false;
+        this.grpStarts = new List<int>();
+        this.grpEnds = new List<int>();
+        for (int i = 0; i <= groupCount; i = i + 1) {
+            this.grpStarts.Add(0 - 1);
+            this.grpEnds.Add(0 - 1);
+        }
+    }
+
+    static int LowerAscii(int cp) {
+        if (cp >= 65 && cp <= 90) { return cp + 32; }
+        return cp;
+    }
+
+    bool CharEq(int a, int b) {
+        if (a == b) { return true; }
+        if (this.ignoreCase) { return RxMatcher.LowerAscii(a) == RxMatcher.LowerAscii(b); }
+        return false;
+    }
+
+    bool MatchClass(RxNode cls, int cp) {
+        bool hit = false;
+        int chk = this.ignoreCase ? RxMatcher.LowerAscii(cp) : cp;
+        int n = cls.clsStarts != null ? cls.clsStarts.Count : 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int s = cls.clsStarts[i];
+            int e = cls.clsEnds[i];
+            if (this.ignoreCase) {
+                int ls = RxMatcher.LowerAscii(s);
+                int le = RxMatcher.LowerAscii(e);
+                if (ls <= le && chk >= ls && chk <= le) { hit = true; break; }
+            }
+            if (cp >= s && cp <= e) { hit = true; break; }
+        }
+        return cls.neg ? !hit : hit;
+    }
+
+    public RxMatch FindFrom(RxNode root, int fromCp) {
+        for (int s = fromCp; s <= this.text.Count; s = s + 1) {
+            for (int g = 0; g <= this.groupCount; g = g + 1) {
+                this.grpStarts[g] = 0 - 1;
+                this.grpEnds[g] = 0 - 1;
+            }
+            int endPos = 0 - 1;
+            if (this.MatchNode(root, s, out endPos)) {
+                this.grpStarts[0] = s;
+                this.grpEnds[0] = endPos;
+                List<int> gs = new List<int>();
+                List<int> ge = new List<int>();
+                for (int g = 0; g <= this.groupCount; g = g + 1) {
+                    gs.Add(this.grpStarts[g]);
+                    ge.Add(this.grpEnds[g]);
+                }
+                return new RxMatch(s, endPos, gs, ge);
+            }
+            if (this.stepExceeded) { return null; }
+        }
+        return null;
+    }
+
+    bool MatchSeqAt(List<RxNode> items, int idx, int pos, out int endPos) {
+        this.steps = this.steps + 1;
+        if (this.steps > RxMatcher.MaxSteps) {
+            this.stepExceeded = true;
+            endPos = 0 - 1;
+            return false;
+        }
+        if (idx >= items.Count) { endPos = pos; return true; }
+        RxNode cur = items[idx];
+        if (cur.kind == 5) {
+            return this.MatchQuantTail(cur, items, idx + 1, pos, out endPos);
+        }
+        if (cur.kind == 1) {
+            for (int b = 0; b < cur.children.Count; b = b + 1) {
+                List<int> savedS = this.Snap(this.grpStarts);
+                List<int> savedE = this.Snap(this.grpEnds);
+                int mid = 0 - 1;
+                if (this.MatchNode(cur.children[b], pos, out mid)) {
+                    if (this.MatchSeqAt(items, idx + 1, mid, out endPos)) { return true; }
+                }
+                this.Restore(savedS, savedE);
+                if (this.stepExceeded) { endPos = 0 - 1; return false; }
+            }
+            endPos = 0 - 1;
+            return false;
+        }
+        if (cur.kind == 6) {
+            int gid = cur.groupId;
+            List<int> savedS = this.Snap(this.grpStarts);
+            List<int> savedE = this.Snap(this.grpEnds);
+            int mid = 0 - 1;
+            if (this.MatchNode(cur.sub, pos, out mid)) {
+                if (gid > 0 && gid <= this.groupCount) {
+                    this.grpStarts[gid] = pos;
+                    this.grpEnds[gid] = mid;
+                }
+                if (this.MatchSeqAt(items, idx + 1, mid, out endPos)) { return true; }
+            }
+            this.Restore(savedS, savedE);
+            endPos = 0 - 1;
+            return false;
+        }
+        int nextPos = 0 - 1;
+        if (!this.MatchAtom(cur, pos, out nextPos)) { endPos = 0 - 1; return false; }
+        return this.MatchSeqAt(items, idx + 1, nextPos, out endPos);
+    }
+
+    bool MatchNode(RxNode n, int pos, out int endPos) {
+        if (n.kind == 0) {
+            return this.MatchSeqAt(n.children, 0, pos, out endPos);
+        }
+        List<RxNode> wrap = new List<RxNode>();
+        wrap.Add(n);
+        return this.MatchSeqAt(wrap, 0, pos, out endPos);
+    }
+
+    bool MatchAtom(RxNode n, int pos, out int endPos) {
+        if (n.kind == 7) { endPos = pos; return pos == 0; }
+        if (n.kind == 8) { endPos = pos; return pos == this.text.Count; }
+        if (n.kind == 3) {
+            if (pos < this.text.Count && this.text[pos] != 10 && this.text[pos] != 13) {
+                endPos = pos + 1;
+                return true;
+            }
+            endPos = 0 - 1;
+            return false;
+        }
+        if (n.kind == 2) {
+            if (pos < this.text.Count && this.CharEq(this.text[pos], n.cp)) {
+                endPos = pos + 1;
+                return true;
+            }
+            endPos = 0 - 1;
+            return false;
+        }
+        if (n.kind == 4) {
+            if (pos < this.text.Count && this.MatchClass(n, this.text[pos])) {
+                endPos = pos + 1;
+                return true;
+            }
+            endPos = 0 - 1;
+            return false;
+        }
+        return this.MatchNode(n, pos, out endPos);
+    }
+
+    bool MatchQuantTail(RxNode q, List<RxNode> items, int nextIdx, int pos, out int endPos) {
+        List<int> positions = new List<int>();
+        List<List<int>> snapsS = new List<List<int>>();
+        List<List<int>> snapsE = new List<List<int>>();
+        positions.Add(pos);
+        snapsS.Add(this.Snap(this.grpStarts));
+        snapsE.Add(this.Snap(this.grpEnds));
+        int curPos = pos;
+        int count = 0;
+        while (q.qMax < 0 || count < q.qMax) {
+            int nxt = 0 - 1;
+            if (!this.MatchNode(q.sub, curPos, out nxt)) { break; }
+            if (this.stepExceeded) { endPos = 0 - 1; return false; }
+            count = count + 1;
+            if (nxt == curPos && count > q.qMin) { break; } // 避免空匹配死循环
+            curPos = nxt;
+            positions.Add(curPos);
+            snapsS.Add(this.Snap(this.grpStarts));
+            snapsE.Add(this.Snap(this.grpEnds));
+        }
+        if (count < q.qMin) {
+            this.Restore(snapsS[0], snapsE[0]);
+            endPos = 0 - 1;
+            return false;
+        }
+        if (q.lazy) {
+            for (int k = q.qMin; k <= count; k = k + 1) {
+                this.Restore(snapsS[k], snapsE[k]);
+                if (this.MatchSeqAt(items, nextIdx, positions[k], out endPos)) { return true; }
+                if (this.stepExceeded) { endPos = 0 - 1; return false; }
+            }
+        } else {
+            for (int k = count; k >= q.qMin; k = k - 1) {
+                this.Restore(snapsS[k], snapsE[k]);
+                if (this.MatchSeqAt(items, nextIdx, positions[k], out endPos)) { return true; }
+                if (this.stepExceeded) { endPos = 0 - 1; return false; }
+            }
+        }
+        this.Restore(snapsS[0], snapsE[0]);
+        endPos = 0 - 1;
+        return false;
+    }
+
+    List<int> Snap(List<int> src) {
+        List<int> c = new List<int>();
+        for (int i = 0; i < src.Count; i = i + 1) { c.Add(src[i]); }
+        return c;
+    }
+
+    void Restore(List<int> s, List<int> e) {
+        for (int i = 0; i < s.Count; i = i + 1) {
+            this.grpStarts[i] = s[i];
+            this.grpEnds[i] = e[i];
+        }
+    }
+}
+
+public static class FormulaRegex {
+    public static void RegisterAll(FormulaFuncs f) {
+        f.Register("REGEXMATCH", FnRegexMatch);
+        f.Register("REGEXEXTRACT", FnRegexExtract);
+        f.Register("REGEXREPLACE", FnRegexReplace);
+    }
+
+    static List<int> ToCodePoints(string s, out List<int> byteOffsets) {
+        List<int> cps = new List<int>();
+        byteOffsets = new List<int>();
+        if (s == null) { byteOffsets.Add(0); return cps; }
+        int[] buf = new int[1];
+        int i = 0;
+        while (i < s.Length) {
+            byteOffsets.Add(i);
+            int u = Encoding.DecodeCodePoint(s, i, buf);
+            if (u <= 0) { u = 1; buf[0] = 63; }
+            cps.Add(buf[0]);
+            i = i + u;
+        }
+        byteOffsets.Add(s.Length);
+        return cps;
+    }
+
+    static string SliceCps(string s, List<int> byteOffsets, int cpStart, int cpEnd) {
+        if (cpStart < 0 || cpEnd < cpStart || cpEnd >= byteOffsets.Count) { return ""; }
+        int bs = byteOffsets[cpStart];
+        int be = byteOffsets[cpEnd];
+        if (be <= bs) { return ""; }
+        return s.Substring(bs, be - bs);
+    }
+
+    static bool TryCompile(string pattern, out RxNode root, out int groupCount, out FormulaValue err) {
+        root = null; groupCount = 0; err = null;
+        List<int> pOff = null;
+        List<int> pCps = FormulaRegex.ToCodePoints(pattern, out pOff);
+        RxParser p = new RxParser(pCps);
+        root = p.Parse();
+        if (root == null || p.error != "") {
+            err = FormulaValue.Er(CellError.Value, "正则表达式无效：" + p.error);
+            return false;
+        }
+        groupCount = p.groupCount;
+        return true;
+    }
+
+    static FormulaValue ScalarText(List<FormulaValue> a, int idx, FormulaEval.Ctx ctx, out string outStr) {
+        outStr = "";
+        if (idx >= a.Count || a[idx] == null) { return null; }
+        FormulaValue v = FormulaEval.Scalarize(a[idx], ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        FormulaValue tv = FormulaEval.ToText(v);
+        if (tv.kind == FValKind.Error) { return tv; }
+        outStr = tv.text == null ? "" : tv.text;
+        return null;
+    }
+
+    // REGEXMATCH(text, pattern, [case_sensitivity])  case_sensitivity: 0=区分(默认), 1=不区分
+    static FormulaValue FnRegexMatch(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 2 || a.Count > 3) { return FormulaValue.Er(CellError.Value, "REGEXMATCH 需要 2..3 参数"); }
+        string txt = ""; string pat = "";
+        FormulaValue e1 = FormulaRegex.ScalarText(a, 0, ctx, out txt);
+        if (e1 != null) { return e1; }
+        FormulaValue e2 = FormulaRegex.ScalarText(a, 1, ctx, out pat);
+        if (e2 != null) { return e2; }
+        bool ic = false;
+        if (a.Count >= 3 && a[2] != null && a[2].kind != FValKind.Blank) {
+            FormulaValue nv = FormulaEval.ToNumber(FormulaEval.Scalarize(a[2], ctx));
+            if (nv.kind == FValKind.Error) { return nv; }
+            ic = ((int)nv.number) != 0;
+        }
+        RxNode root = null; int gc = 0; FormulaValue cerr = null;
+        if (!FormulaRegex.TryCompile(pat, out root, out gc, out cerr)) { return cerr; }
+        List<int> off = null;
+        List<int> cps = FormulaRegex.ToCodePoints(txt, out off);
+        RxMatcher m = new RxMatcher(cps, ic, gc);
+        RxMatch hit = m.FindFrom(root, 0);
+        if (m.stepExceeded) { return FormulaValue.Er(CellError.Calc, "正则匹配回溯步数超限"); }
+        return FormulaValue.Bl(hit != null);
+    }
+
+    // REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])
+    // return_mode: 0=首个匹配(默认), 1=全部匹配(横向溢出), 2=首个匹配的捕获组(横向溢出)
+    static FormulaValue FnRegexExtract(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 2 || a.Count > 4) { return FormulaValue.Er(CellError.Value, "REGEXEXTRACT 需要 2..4 参数"); }
+        string txt = ""; string pat = "";
+        FormulaValue e1 = FormulaRegex.ScalarText(a, 0, ctx, out txt);
+        if (e1 != null) { return e1; }
+        FormulaValue e2 = FormulaRegex.ScalarText(a, 1, ctx, out pat);
+        if (e2 != null) { return e2; }
+        int mode = 0;
+        if (a.Count >= 3 && a[2] != null && a[2].kind != FValKind.Blank) {
+            FormulaValue mv = FormulaEval.ToNumber(FormulaEval.Scalarize(a[2], ctx));
+            if (mv.kind == FValKind.Error) { return mv; }
+            mode = (int)mv.number;
+            if (mode < 0 || mode > 2) { return FormulaValue.Er(CellError.Value, "REGEXEXTRACT return_mode 须为 0/1/2"); }
+        }
+        bool ic = false;
+        if (a.Count >= 4 && a[3] != null && a[3].kind != FValKind.Blank) {
+            FormulaValue cv = FormulaEval.ToNumber(FormulaEval.Scalarize(a[3], ctx));
+            if (cv.kind == FValKind.Error) { return cv; }
+            ic = ((int)cv.number) != 0;
+        }
+        RxNode root = null; int gc = 0; FormulaValue cerr = null;
+        if (!FormulaRegex.TryCompile(pat, out root, out gc, out cerr)) { return cerr; }
+        List<int> off = null;
+        List<int> cps = FormulaRegex.ToCodePoints(txt, out off);
+        RxMatcher m = new RxMatcher(cps, ic, gc);
+        if (mode == 0) {
+            RxMatch hit = m.FindFrom(root, 0);
+            if (m.stepExceeded) { return FormulaValue.Er(CellError.Calc, "正则匹配超限"); }
+            if (hit == null) { return FormulaValue.Er(CellError.NA, "未匹配"); }
+            return FormulaValue.Txt(FormulaRegex.SliceCps(txt, off, hit.startCp, hit.endCp));
+        }
+        if (mode == 2) {
+            RxMatch hit = m.FindFrom(root, 0);
+            if (m.stepExceeded) { return FormulaValue.Er(CellError.Calc, "正则匹配超限"); }
+            if (hit == null) { return FormulaValue.Er(CellError.NA, "未匹配"); }
+            if (gc <= 0) { return FormulaValue.Txt(FormulaRegex.SliceCps(txt, off, hit.startCp, hit.endCp)); }
+            List<FormulaValue> cols = new List<FormulaValue>();
+            for (int g = 1; g <= gc; g = g + 1) {
+                int gs = hit.grpStarts[g];
+                int ge = hit.grpEnds[g];
+                if (gs < 0 || ge < gs) { cols.Add(FormulaValue.Er(CellError.NA, "")); }
+                else { cols.Add(FormulaValue.Txt(FormulaRegex.SliceCps(txt, off, gs, ge))); }
+            }
+            return FormulaValue.Arr(1, cols.Count, cols);
+        }
+        // mode == 1: all matches
+        List<FormulaValue> all = new List<FormulaValue>();
+        int cur = 0;
+        while (cur <= cps.Count && all.Count < 10000) {
+            RxMatch hit = m.FindFrom(root, cur);
+            if (m.stepExceeded) { return FormulaValue.Er(CellError.Calc, "正则匹配超限"); }
+            if (hit == null) { break; }
+            all.Add(FormulaValue.Txt(FormulaRegex.SliceCps(txt, off, hit.startCp, hit.endCp)));
+            cur = hit.endCp > hit.startCp ? hit.endCp : (hit.startCp + 1);
+        }
+        if (all.Count == 0) { return FormulaValue.Er(CellError.NA, "未匹配"); }
+        return FormulaValue.Arr(1, all.Count, all);
+    }
+
+    static string ExpandReplacement(string repl, string txt, List<int> off, RxMatch hit) {
+        if (repl == null || repl.IndexOf("$") < 0) { return repl == null ? "" : repl; }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < repl.Length) {
+            if (repl[i] == 36 && i + 1 < repl.Length) { // '$'
+                int nxt = repl[i + 1];
+                if (nxt == 36) {
+                    sb.Append("$");
+                    i = i + 2;
+                    continue;
+                }
+                if (nxt >= 48 && nxt <= 57) {
+                    int g = nxt - 48;
+                    if (g < hit.grpStarts.Count && hit.grpStarts[g] >= 0) {
+                        sb.Append(FormulaRegex.SliceCps(txt, off, hit.grpStarts[g], hit.grpEnds[g]));
+                    }
+                    i = i + 2;
+                    continue;
+                }
+            }
+            sb.Append(repl.Substring(i, 1));
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+
+    // REGEXREPLACE(text, pattern, replacement, [occurrence], [case_sensitivity])
+    // occurrence: 0=全部(默认), >0=第 N 次, <0=倒数第 |N| 次
+    static FormulaValue FnRegexReplace(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        if (a.Count < 3 || a.Count > 5) { return FormulaValue.Er(CellError.Value, "REGEXREPLACE 需要 3..5 参数"); }
+        string txt = ""; string pat = ""; string repl = "";
+        FormulaValue e1 = FormulaRegex.ScalarText(a, 0, ctx, out txt);
+        if (e1 != null) { return e1; }
+        FormulaValue e2 = FormulaRegex.ScalarText(a, 1, ctx, out pat);
+        if (e2 != null) { return e2; }
+        FormulaValue e3 = FormulaRegex.ScalarText(a, 2, ctx, out repl);
+        if (e3 != null) { return e3; }
+        int occ = 0;
+        if (a.Count >= 4 && a[3] != null && a[3].kind != FValKind.Blank) {
+            FormulaValue ov = FormulaEval.ToNumber(FormulaEval.Scalarize(a[3], ctx));
+            if (ov.kind == FValKind.Error) { return ov; }
+            occ = (int)ov.number;
+        }
+        bool ic = false;
+        if (a.Count >= 5 && a[4] != null && a[4].kind != FValKind.Blank) {
+            FormulaValue cv = FormulaEval.ToNumber(FormulaEval.Scalarize(a[4], ctx));
+            if (cv.kind == FValKind.Error) { return cv; }
+            ic = ((int)cv.number) != 0;
+        }
+        RxNode root = null; int gc = 0; FormulaValue cerr = null;
+        if (!FormulaRegex.TryCompile(pat, out root, out gc, out cerr)) { return cerr; }
+        List<int> off = null;
+        List<int> cps = FormulaRegex.ToCodePoints(txt, out off);
+        RxMatcher m = new RxMatcher(cps, ic, gc);
+        List<RxMatch> hits = new List<RxMatch>();
+        int cur = 0;
+        while (cur <= cps.Count && hits.Count < 10000) {
+            RxMatch hit = m.FindFrom(root, cur);
+            if (m.stepExceeded) { return FormulaValue.Er(CellError.Calc, "正则替换超限"); }
+            if (hit == null) { break; }
+            hits.Add(hit);
+            cur = hit.endCp > hit.startCp ? hit.endCp : (hit.startCp + 1);
+        }
+        if (hits.Count == 0) { return FormulaValue.Txt(txt); }
+        int targetIdx = 0 - 1;
+        if (occ > 0) { targetIdx = occ - 1; }
+        else if (occ < 0) { targetIdx = hits.Count + occ; }
+        StringBuilder sb = new StringBuilder();
+        int prevCp = 0;
+        for (int hi = 0; hi < hits.Count; hi = hi + 1) {
+            if (occ != 0 && hi != targetIdx) { continue; }
+            RxMatch h = hits[hi];
+            if (h.startCp > prevCp) {
+                sb.Append(FormulaRegex.SliceCps(txt, off, prevCp, h.startCp));
+            }
+            sb.Append(FormulaRegex.ExpandReplacement(repl, txt, off, h));
+            prevCp = h.endCp;
+        }
+        if (prevCp < cps.Count) {
+            sb.Append(FormulaRegex.SliceCps(txt, off, prevCp, cps.Count));
+        }
+        return FormulaValue.Txt(sb.ToString());
+    }
+}

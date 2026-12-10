@@ -1,0 +1,867 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Json;
+using System.Net.External;
+using System.Net.Http;
+using System.Net.Http.Client;
+using System.Text;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Zan.Docx;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Zan.Xlsx;
+using Zan.Workflow;
+
+namespace Zan.Office.Workflow;
+
+// 可注入 Webhook 派发钩子（默认真实 HTTP 请求，单测可注入离线桩）。
+public delegate bool OfficeWorkflowWebhookSender(string method, string url, string body, string headers, string[] statusOut);
+
+// 办公自动化无头工作流引擎工厂（零 GUI 依赖）。
+public static class OfficeWorkflowEngine {
+    public static OfficeWorkflowWebhookSender customWebhookSender = null;
+
+    public static WorkflowRunner CreateRunner() {
+        WorkflowRunner runner = new WorkflowRunner();
+        runner.RegisterRunner("office_read_xlsx", new OfficeReadXlsxRunner());
+        runner.RegisterRunner("office_write_xlsx", new OfficeWriteXlsxRunner());
+        runner.RegisterRunner("office_read_csv", new OfficeReadCsvRunner());
+        runner.RegisterRunner("office_write_csv", new OfficeWriteCsvRunner());
+        runner.RegisterRunner("office_filter_rows", new OfficeFilterRowsRunner());
+        runner.RegisterRunner("office_docx_template", new OfficeDocxTemplateRunner());
+        runner.RegisterRunner("office_export_pdf", new OfficeExportPdfRunner());
+        runner.RegisterRunner("office_bitable_read", new OfficeBitableReadRunner());
+        runner.RegisterRunner("office_bitable_append", new OfficeBitableAppendRunner());
+        runner.RegisterRunner("office_text_template", new OfficeTextTemplateRunner());
+        runner.RegisterRunner("office_webhook", new OfficeWebhookRunner());
+        return runner;
+    }
+
+    internal static string ResolvePath(string p, string baseDir) {
+        if (p == null) { return ""; }
+        string trimmed = p.Trim();
+        if (trimmed == "") { return ""; }
+        if (baseDir == null || baseDir == "") { return trimmed; }
+        if (trimmed.StartsWith("/") || trimmed.StartsWith("\\")) { return trimmed; }
+        if (trimmed.Length >= 2 && trimmed[1] == ':') { return trimmed; }
+        return Path.Combine(baseDir, trimmed);
+    }
+
+    internal static void EnsureParentDir(string outPath) {
+        if (outPath == null || outPath == "") { return; }
+        string dir = Path.GetDirectoryName(outPath);
+        if (dir != null && dir != "" && !Directory.Exists(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+    }
+
+    internal static string CellDisplayText(Sheet sh, int r, int c) {
+        CellValueKind k = sh.GetKind(r, c);
+        if (k == CellValueKind.Text) { return sh.GetText(r, c); }
+        if (k == CellValueKind.Number) {
+            string numOut = "";
+            if (NumText.TryEncode(sh.GetNumber(r, c), out numOut)) { return numOut; }
+            return Convert.ToString(sh.GetNumber(r, c));
+        }
+        if (k == CellValueKind.Bool) { return sh.GetBool(r, c) ? "TRUE" : "FALSE"; }
+        if (k == CellValueKind.Error) { return sh.GetErrorInfo(r, c); }
+        return "";
+    }
+
+    internal static string ReplaceVars(string tpl, Dictionary<string, string> vars) {
+        if (tpl == null || tpl == "") { return ""; }
+        if (vars == null || vars.Count == 0) { return tpl; }
+        string cur = tpl;
+        List<string> ks = vars.Keys;
+        for (int i = 0; i < ks.Count; i = i + 1) {
+            string k = ks[i];
+            if (k == null || k == "") { continue; }
+            string token = "{{" + k + "}}";
+            if (cur.IndexOf(token) >= 0) {
+                cur = cur.Replace(token, vars[k]);
+            }
+        }
+        return cur;
+    }
+
+    internal static void ParseVarsLines(string text, Dictionary<string, string> dest) {
+        if (text == null || text == "" || dest == null) { return; }
+        int pos = 0;
+        while (pos < text.Length) {
+            int nl = text.IndexOf("\n", pos);
+            string line = nl >= 0 ? text.Substring(pos, nl - pos) : text.Substring(pos);
+            pos = nl >= 0 ? (nl + 1) : text.Length;
+            line = line.Trim();
+            if (line == "") { continue; }
+            int eq = line.IndexOf("=");
+            if (eq > 0) {
+                string k = line.Substring(0, eq).Trim();
+                string v = line.Substring(eq + 1).Trim();
+                if (k != "") { dest[k] = v; }
+            }
+        }
+    }
+
+    internal static void ExtractRowVars(string jsonText, Dictionary<string, string> dest) {
+        if (jsonText == null || jsonText.Trim() == "" || dest == null) { return; }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(jsonText); } catch (Exception) { return; }
+        if (root == null) { return; }
+        if (root.IsArray()) {
+            dest["count"] = Convert.ToString(root.Count());
+            if (root.Count() > 0) {
+                JsonValue first = root.At(0);
+                if (first != null && first.IsObject() && first.keys != null && first.vals != null) {
+                    int cnt = first.keys.Count < first.vals.Count ? first.keys.Count : first.vals.Count;
+                    for (int i = 0; i < cnt; i = i + 1) {
+                        string k = first.keys[i];
+                        JsonValue v = first.vals[i];
+                        if (k != null && k != "") { dest[k] = v != null ? v.AsString("") : ""; }
+                    }
+                }
+            }
+            return;
+        }
+        if (root.IsObject() && root.keys != null && root.vals != null) {
+            int cnt = root.keys.Count < root.vals.Count ? root.keys.Count : root.vals.Count;
+            for (int i = 0; i < cnt; i = i + 1) {
+                string k = root.keys[i];
+                JsonValue v = root.vals[i];
+                if (k != null && k != "") { dest[k] = v != null ? v.AsString("") : ""; }
+            }
+        }
+    }
+
+    internal static string SummarizeRows(JsonValue arr) {
+        if (arr == null || !arr.IsArray() || arr.Count() == 0) { return "（无匹配记录）"; }
+        StringBuilder sb = new StringBuilder();
+        int limit = arr.Count() < 50 ? arr.Count() : 50;
+        for (int i = 0; i < limit; i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject() || item.keys == null || item.vals == null) { continue; }
+            if (i > 0) { sb.Append("\n"); }
+            sb.Append(Convert.ToString(i + 1));
+            sb.Append(". ");
+            int cnt = item.keys.Count < item.vals.Count ? item.keys.Count : item.vals.Count;
+            for (int j = 0; j < cnt; j = j + 1) {
+                if (j > 0) { sb.Append(" | "); }
+                sb.Append(item.keys[j]);
+                sb.Append("=");
+                sb.Append(item.vals[j] != null ? item.vals[j].AsString("") : "");
+            }
+        }
+        return sb.ToString();
+    }
+
+    internal static string CsvEscape(string s) {
+        if (s == null) { return ""; }
+        bool needQuote = s.IndexOf(",") >= 0 || s.IndexOf("\"") >= 0
+            || s.IndexOf("\n") >= 0 || s.IndexOf("\r") >= 0;
+        if (!needQuote) { return s; }
+        return "\"" + s.Replace("\"", "\"\"") + "\"";
+    }
+
+    internal static List<List<string>> ParseCsv(string content) {
+        List<List<string>> rows = new List<List<string>>();
+        if (content == null || content == "") { return rows; }
+        List<string> curRow = new List<string>();
+        StringBuilder field = new StringBuilder();
+        bool inQuotes = false;
+        int n = content.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            int ch = content[i] & 255;
+            if (inQuotes) {
+                if (ch == 34) { // '"'
+                    if (i + 1 < n && (content[i + 1] & 255) == 34) {
+                        field.Append("\"");
+                        i = i + 1;
+                    } else {
+                        inQuotes = false;
+                    }
+                } else {
+                    field.Append(content.Substring(i, 1));
+                }
+            } else {
+                if (ch == 34) {
+                    inQuotes = true;
+                } else if (ch == 44) { // ','
+                    curRow.Add(field.ToString());
+                    field = new StringBuilder();
+                } else if (ch == 13) { // '\r'
+                    continue;
+                } else if (ch == 10) { // '\n'
+                    curRow.Add(field.ToString());
+                    field = new StringBuilder();
+                    rows.Add(curRow);
+                    curRow = new List<string>();
+                } else {
+                    field.Append(content.Substring(i, 1));
+                }
+            }
+        }
+        if (field.Length > 0 || curRow.Count > 0) {
+            curRow.Add(field.ToString());
+            rows.Add(curRow);
+        }
+        return rows;
+    }
+
+    internal static void ReplaceDocBlocks(List<DocBlock> blocks, Dictionary<string, string> vars) {
+        if (blocks == null) { return; }
+        for (int i = 0; i < blocks.Count; i = i + 1) {
+            DocBlock blk = blocks[i];
+            if (blk == null) { continue; }
+            if (blk.kind == DocBlockKind.Paragraph) {
+                OfficeWorkflowEngine.ReplaceDocParagraph((DocParagraph)blk, vars);
+            } else if (blk.kind == DocBlockKind.Table) {
+                DocTable tbl = (DocTable)blk;
+                for (int r = 0; r < tbl.rows.Count; r = r + 1) {
+                    DocTableRow row = tbl.rows[r];
+                    if (row == null) { continue; }
+                    for (int c = 0; c < row.cells.Count; c = c + 1) {
+                        DocTableCell cell = row.cells[c];
+                        if (cell != null && cell.blocks != null) {
+                            OfficeWorkflowEngine.ReplaceDocBlocks(cell.blocks, vars);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    internal static void ReplaceDocParagraph(DocParagraph p, Dictionary<string, string> vars) {
+        if (p == null || p.runs == null || p.runs.Count == 0) { return; }
+        // 先逐 run 替换；若占位符跨 run 拆分，则合并回首 run 再替换以保证命中。
+        bool anyPlaceholder = false;
+        StringBuilder joined = new StringBuilder();
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            DocRun r = p.runs[i];
+            if (r == null || r.text == null) { continue; }
+            string replaced = OfficeWorkflowEngine.ReplaceVars(r.text, vars);
+            r.text = replaced;
+            joined.Append(replaced);
+            if (replaced.IndexOf("{{") >= 0) { anyPlaceholder = true; }
+        }
+        if (anyPlaceholder) {
+            string full = joined.ToString();
+            string after = OfficeWorkflowEngine.ReplaceVars(full, vars);
+            if (after != full && p.runs.Count > 0) {
+                p.runs[0].text = after;
+                for (int i = 1; i < p.runs.Count; i = i + 1) {
+                    if (p.runs[i] != null) { p.runs[i].text = ""; }
+                }
+            }
+        }
+    }
+}
+
+// 1. 读取 XLSX 工作表 → JSON 行数组。
+public class OfficeReadXlsxRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string path = ctx.GetInput("path", "");
+        if (path == "") { path = ctx.GetParam("path", ""); }
+        path = path.Trim();
+        if (path == "" || !File.Exists(path)) {
+            return WorkflowNodeResult.Fail("XLSX 文件不存在：" + path);
+        }
+        byte[] bytes = File.ReadAllBytes(path);
+        XlsxReader reader = new XlsxReader();
+        Workbook wb = reader.Load(bytes);
+        if (wb == null) {
+            return WorkflowNodeResult.Fail("读取 XLSX 失败：" + reader.error);
+        }
+        string sheetName = ctx.GetParam("sheet", "").Trim();
+        Sheet sh = sheetName != "" ? wb.GetSheetByName(sheetName) : (wb.SheetCount > 0 ? wb.SheetAt(0) : null);
+        if (sh == null) {
+            return WorkflowNodeResult.Fail("未找到工作表：" + sheetName);
+        }
+
+        List<string> headers = new List<string>();
+        int maxCol = sh.maxCol;
+        if (maxCol < 0) { maxCol = 0; }
+        for (int c = 0; c <= maxCol; c = c + 1) {
+            string h = OfficeWorkflowEngine.CellDisplayText(sh, 0, c).Trim();
+            if (h == "") { h = "Col" + Convert.ToString(c + 1); }
+            headers.Add(h);
+        }
+
+        JsonValue arr = JsonValue.NewArray();
+        for (int r = 1; r <= sh.maxRow; r = r + 1) {
+            bool anyNonEmpty = false;
+            JsonValue rowObj = JsonValue.NewObject();
+            for (int c = 0; c < headers.Count; c = c + 1) {
+                string val = OfficeWorkflowEngine.CellDisplayText(sh, r, c);
+                if (val != "") { anyNonEmpty = true; }
+                rowObj.PutStr(headers[c], val);
+            }
+            if (anyNonEmpty) { arr.Append(rowObj); }
+        }
+        string jsonOut = arr.ToJson();
+        string summary = sh.name + " · " + Convert.ToString(arr.Count()) + " 行 × " + Convert.ToString(headers.Count) + " 列";
+        return WorkflowNodeResult.Success(summary)
+            .SetOutput("rows", jsonOut)
+            .SetOutput("summary", summary)
+            .SetOutput("default", jsonOut);
+    }
+}
+
+// 2. JSON 行数组 → 写入 XLSX 工作簿。
+public class OfficeWriteXlsxRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string outPath = ctx.GetParam("outPath", "").Trim();
+        if (outPath == "") { return WorkflowNodeResult.Fail("未指定输出 outPath"); }
+        string sheetName = ctx.GetParam("sheet", "Sheet1").Trim();
+        if (sheetName == "") { sheetName = "Sheet1"; }
+        string rowsJson = ctx.GetInput("rows", "");
+        if (rowsJson == "") { rowsJson = ctx.GetParam("rows", "[]"); }
+
+        JsonValue arr = null;
+        try { arr = JsonValue.Parse(rowsJson); } catch (Exception) { arr = null; }
+        if (arr == null || !arr.IsArray()) {
+            return WorkflowNodeResult.Fail("输入 rows 不是合法 JSON 数组");
+        }
+
+        Workbook wb = new Workbook();
+        Sheet sh = wb.SheetCount > 0 ? wb.SheetAt(0) : wb.AddSheet(sheetName);
+        if (sh == null) {
+            return WorkflowNodeResult.Fail("创建工作表失败");
+        }
+        if (sh.name != sheetName && Workbook.IsValidSheetName(sheetName)) {
+            wb.RenameSheet(sh.id, sheetName);
+        }
+        List<string> cols = new List<string>();
+        Dictionary<string, int> colIdx = new Dictionary<string, int>();
+
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject() || item.keys == null) { continue; }
+            for (int k = 0; k < item.keys.Count; k = k + 1) {
+                string key = item.keys[k];
+                if (key != null && key != "" && !colIdx.ContainsKey(key)) {
+                    colIdx[key] = cols.Count;
+                    cols.Add(key);
+                }
+            }
+        }
+        for (int c = 0; c < cols.Count; c = c + 1) {
+            sh.SetCellValue(0, c, CellValue.Text(cols[c]));
+        }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject() || item.keys == null || item.vals == null) { continue; }
+            int cnt = item.keys.Count < item.vals.Count ? item.keys.Count : item.vals.Count;
+            for (int k = 0; k < cnt; k = k + 1) {
+                string key = item.keys[k];
+                int c = 0;
+                if (!colIdx.TryGetValue(key, out c)) { continue; }
+                string sv = item.vals[k] != null ? item.vals[k].AsString("") : "";
+                double num = 0.0;
+                if (sv != "" && NumText.TryParse(sv, out num)) {
+                    sh.SetCellValue(i + 1, c, CellValue.Number(num));
+                } else {
+                    sh.SetCellValue(i + 1, c, CellValue.Text(sv));
+                }
+            }
+        }
+
+        XlsxWriter writer = new XlsxWriter();
+        byte[] bytes = writer.Save(wb);
+        if (bytes == null) {
+            return WorkflowNodeResult.Fail("写出 XLSX 失败：" + writer.error);
+        }
+        OfficeWorkflowEngine.EnsureParentDir(outPath);
+        string saveErr = "";
+        if (!OfficeFileSave.Write(outPath, bytes, null, out saveErr)) {
+            return WorkflowNodeResult.Fail("保存 XLSX 失败：" + saveErr);
+        }
+        string preview = Path.GetFileName(outPath) + " · " + Convert.ToString(arr.Count()) + " 行";
+        return WorkflowNodeResult.Success(preview)
+            .SetOutput("path", outPath)
+            .SetOutput("default", outPath);
+    }
+}
+
+// 3. 读取 CSV → JSON 行数组。
+public class OfficeReadCsvRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string path = ctx.GetInput("path", "");
+        if (path == "") { path = ctx.GetParam("path", ""); }
+        path = path.Trim();
+        if (path == "" || !File.Exists(path)) {
+            return WorkflowNodeResult.Fail("CSV 文件不存在：" + path);
+        }
+        byte[] raw = File.ReadAllBytes(path);
+        string text = OfficeFileSave.DecodeText(raw);
+        List<List<string>> rows = OfficeWorkflowEngine.ParseCsv(text);
+        if (rows.Count == 0) {
+            return WorkflowNodeResult.Success("0 行")
+                .SetOutput("rows", "[]")
+                .SetOutput("summary", "0 行");
+        }
+        List<string> headers = rows[0];
+        JsonValue arr = JsonValue.NewArray();
+        for (int r = 1; r < rows.Count; r = r + 1) {
+            List<string> row = rows[r];
+            JsonValue jo = JsonValue.NewObject();
+            for (int c = 0; c < headers.Count; c = c + 1) {
+                string hk = headers[c].Trim();
+                if (hk == "") { hk = "Col" + Convert.ToString(c + 1); }
+                string val = c < row.Count ? row[c] : "";
+                jo.PutStr(hk, val);
+            }
+            arr.Append(jo);
+        }
+        string outJson = arr.ToJson();
+        string summary = Path.GetFileName(path) + " · " + Convert.ToString(arr.Count()) + " 行";
+        return WorkflowNodeResult.Success(summary)
+            .SetOutput("rows", outJson)
+            .SetOutput("summary", summary)
+            .SetOutput("default", outJson);
+    }
+}
+
+// 4. JSON 行数组 → 导出 CSV。
+public class OfficeWriteCsvRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string outPath = ctx.GetParam("outPath", "").Trim();
+        if (outPath == "") { return WorkflowNodeResult.Fail("未指定输出 outPath"); }
+        string rowsJson = ctx.GetInput("rows", "");
+        if (rowsJson == "") { rowsJson = ctx.GetParam("rows", "[]"); }
+        JsonValue arr = null;
+        try { arr = JsonValue.Parse(rowsJson); } catch (Exception) { arr = null; }
+        if (arr == null || !arr.IsArray()) {
+            return WorkflowNodeResult.Fail("输入 rows 不是合法 JSON 数组");
+        }
+        List<string> cols = new List<string>();
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject() || item.keys == null) { continue; }
+            for (int k = 0; k < item.keys.Count; k = k + 1) {
+                string key = item.keys[k];
+                if (key != null && key != "" && !seen.ContainsKey(key)) {
+                    seen[key] = true;
+                    cols.Add(key);
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int c = 0; c < cols.Count; c = c + 1) {
+            if (c > 0) { sb.Append(","); }
+            sb.Append(OfficeWorkflowEngine.CsvEscape(cols[c]));
+        }
+        sb.Append("\n");
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject()) { continue; }
+            for (int c = 0; c < cols.Count; c = c + 1) {
+                if (c > 0) { sb.Append(","); }
+                JsonValue v = item.Get(cols[c]);
+                sb.Append(OfficeWorkflowEngine.CsvEscape(v != null ? v.AsString("") : ""));
+            }
+            sb.Append("\n");
+        }
+        OfficeWorkflowEngine.EnsureParentDir(outPath);
+        string saveErr = "";
+        if (!OfficeFileSave.Write(outPath, Encoding.GetBytes(sb.ToString()), null, out saveErr)) {
+            return WorkflowNodeResult.Fail("保存 CSV 失败：" + saveErr);
+        }
+        string preview = Path.GetFileName(outPath) + " · " + Convert.ToString(arr.Count()) + " 行";
+        return WorkflowNodeResult.Success(preview)
+            .SetOutput("path", outPath)
+            .SetOutput("default", outPath);
+    }
+}
+
+// 5. 条件筛选与行汇总。
+public class OfficeFilterRowsRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string rowsJson = ctx.GetInput("rows", "");
+        if (rowsJson == "") { rowsJson = ctx.GetParam("rows", "[]"); }
+        JsonValue arr = null;
+        try { arr = JsonValue.Parse(rowsJson); } catch (Exception) { arr = null; }
+        if (arr == null || !arr.IsArray()) {
+            return WorkflowNodeResult.Fail("输入 rows 不是合法 JSON 数组");
+        }
+        string field = ctx.GetParam("field", "").Trim();
+        string op = ctx.GetParam("op", "contains").Trim().ToLower();
+        string target = ctx.GetParam("value", "");
+
+        JsonValue matched = JsonValue.NewArray();
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue row = arr.At(i);
+            if (row == null || !row.IsObject()) { continue; }
+            if (field == "") {
+                matched.Append(row);
+                continue;
+            }
+            JsonValue fv = row.Get(field);
+            string actual = fv != null ? fv.AsString("") : "";
+            if (OfficeFilterRowsRunner.MatchValue(actual, op, target)) {
+                matched.Append(row);
+            }
+        }
+        string outJson = matched.ToJson();
+        string countStr = Convert.ToString(matched.Count());
+        string summaryText = OfficeWorkflowEngine.SummarizeRows(matched);
+        string preview = "命中 " + countStr + " / " + Convert.ToString(arr.Count()) + " 行";
+        return WorkflowNodeResult.Success(preview)
+            .SetOutput("rows", outJson)
+            .SetOutput("count", countStr)
+            .SetOutput("text", summaryText)
+            .SetOutput("default", outJson);
+    }
+
+    private static bool MatchValue(string actual, string op, string target) {
+        string a = actual == null ? "" : actual;
+        string t = target == null ? "" : target;
+        if (op == "eq" || op == "==" || op == "equals") { return a == t; }
+        if (op == "neq" || op == "!=" || op == "not_equals") { return a != t; }
+        if (op == "not_empty") { return a.Trim() != ""; }
+        if (op == "empty") { return a.Trim() == ""; }
+        if (op == "gt" || op == "gte" || op == "lt" || op == "lte") {
+            double an = 0.0;
+            double tn = 0.0;
+            if (!NumText.TryParse(a, out an) || !NumText.TryParse(t, out tn)) { return false; }
+            if (op == "gt") { return an > tn; }
+            if (op == "gte") { return an >= tn; }
+            if (op == "lt") { return an < tn; }
+            return an <= tn;
+        }
+        return a.ToLower().IndexOf(t.ToLower()) >= 0;
+    }
+}
+
+// 6. Word 模板变量替换生成 DOCX。
+public class OfficeDocxTemplateRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string templatePath = ctx.GetParam("templatePath", "").Trim();
+        string templateText = ctx.GetParam("templateText", "");
+        string outPath = ctx.GetParam("outPath", "").Trim();
+        if (outPath == "") { return WorkflowNodeResult.Fail("未指定输出 outPath"); }
+
+        Dictionary<string, string> vars = new Dictionary<string, string>();
+        string dataJson = ctx.GetInput("data", "");
+        string textIn = ctx.GetInput("text", "");
+        OfficeWorkflowEngine.ExtractRowVars(dataJson, vars);
+        if (textIn != "") {
+            vars["input"] = textIn;
+            vars["summary"] = textIn;
+        }
+        OfficeWorkflowEngine.ParseVarsLines(ctx.GetParam("vars", ""), vars);
+
+        DocDocument doc = null;
+        DocxPackage passPkg = null;
+        if (templatePath != "" && File.Exists(templatePath)) {
+            DocxReader reader = new DocxReader();
+            doc = reader.Load(File.ReadAllBytes(templatePath));
+            if (doc == null) {
+                return WorkflowNodeResult.Fail("读取模板 DOCX 失败：" + reader.error);
+            }
+            passPkg = reader.package;
+            OfficeWorkflowEngine.ReplaceDocBlocks(doc.blocks, vars);
+        } else {
+            doc = new DocDocument();
+            string src = templateText != "" ? templateText : (textIn != "" ? textIn : "工作流生成文档");
+            string rendered = OfficeWorkflowEngine.ReplaceVars(src, vars);
+            int pos = 0;
+            while (pos <= rendered.Length) {
+                int nl = rendered.IndexOf("\n", pos);
+                string line = nl >= 0 ? rendered.Substring(pos, nl - pos) : rendered.Substring(pos);
+                doc.AddText(line.Replace("\r", ""));
+                if (nl < 0) { break; }
+                pos = nl + 1;
+            }
+        }
+
+        DocxWriter writer = new DocxWriter();
+        writer.package = passPkg;
+        byte[] bytes = writer.Save(doc);
+        if (bytes == null) {
+            return WorkflowNodeResult.Fail("写出 DOCX 失败：" + writer.error);
+        }
+        OfficeWorkflowEngine.EnsureParentDir(outPath);
+        string saveErr = "";
+        if (!OfficeFileSave.Write(outPath, bytes, null, out saveErr)) {
+            return WorkflowNodeResult.Fail("保存 DOCX 失败：" + saveErr);
+        }
+
+        StringBuilder plain = new StringBuilder();
+        for (int i = 0; i < doc.blocks.Count; i = i + 1) {
+            DocBlock blk = doc.blocks[i];
+            if (blk != null && blk.kind == DocBlockKind.Paragraph) {
+                DocParagraph dp = (DocParagraph)blk;
+                if (plain.Length > 0) { plain.Append("\n"); }
+                for (int ri = 0; ri < dp.runs.Count; ri = ri + 1) {
+                    if (dp.runs[ri] != null && dp.runs[ri].text != null) {
+                        plain.Append(dp.runs[ri].text);
+                    }
+                }
+            }
+        }
+        string preview = Path.GetFileName(outPath) + " · " + Convert.ToString(doc.blocks.Count) + " 块";
+        return WorkflowNodeResult.Success(preview)
+            .SetOutput("path", outPath)
+            .SetOutput("text", plain.ToString())
+            .SetOutput("default", outPath);
+    }
+}
+
+// 7. XLSX / DOCX / PPTX → PDF 导出。
+public class OfficeExportPdfRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string srcPath = ctx.GetInput("path", "").Trim();
+        if (srcPath == "") { srcPath = ctx.GetParam("sourcePath", "").Trim(); }
+        string outPath = ctx.GetParam("outPath", "").Trim();
+        if (srcPath == "" || !File.Exists(srcPath)) {
+            return WorkflowNodeResult.Fail("源文档不存在：" + srcPath);
+        }
+        if (outPath == "") {
+            outPath = srcPath + ".pdf";
+        }
+        OfficeWorkflowEngine.EnsureParentDir(outPath);
+        string lower = srcPath.ToLower();
+        byte[] bytes = File.ReadAllBytes(srcPath);
+        PdfExportResult res = null;
+
+        if (lower.EndsWith(".xlsx")) {
+            XlsxReader r = new XlsxReader();
+            Workbook wb = r.Load(bytes);
+            if (wb == null) { return WorkflowNodeResult.Fail("解析 XLSX 失败：" + r.error); }
+            res = XlsxPdfExporter.Export(wb, outPath);
+        } else if (lower.EndsWith(".docx")) {
+            DocxReader r = new DocxReader();
+            DocDocument doc = r.Load(bytes);
+            if (doc == null) { return WorkflowNodeResult.Fail("解析 DOCX 失败：" + r.error); }
+            res = DocxPdfExporter.Export(doc, outPath);
+        } else if (lower.EndsWith(".pptx")) {
+            PptxReader r = new PptxReader();
+            Presentation pres = r.Load(bytes);
+            if (pres == null) { return WorkflowNodeResult.Fail("解析 PPTX 失败：" + r.error); }
+            res = PptxPdfExporter.Export(pres, outPath);
+        } else {
+            return WorkflowNodeResult.Fail("仅支持 .xlsx/.docx/.pptx 导出 PDF：" + srcPath);
+        }
+
+        if (res == null || !res.ok) {
+            string errMsg = res != null ? res.error : "导出失败";
+            return WorkflowNodeResult.Fail("导出 PDF 失败：" + errMsg);
+        }
+        string summary = Path.GetFileName(outPath) + " · " + Convert.ToString(res.pageCount) + " 页";
+        return WorkflowNodeResult.Success(summary)
+            .SetOutput("path", outPath)
+            .SetOutput("summary", summary)
+            .SetOutput("default", outPath);
+    }
+}
+
+// 8. 读取多维表 (.zbit) → JSON 行数组。
+public class OfficeBitableReadRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string path = ctx.GetInput("path", "").Trim();
+        if (path == "") { path = ctx.GetParam("path", "").Trim(); }
+        if (path == "" || !File.Exists(path)) {
+            return WorkflowNodeResult.Fail("多维表文件不存在：" + path);
+        }
+        string loadErr = "";
+        BitableBase model = BitableCodec.LoadFile(path, out loadErr);
+        if (model == null) {
+            return WorkflowNodeResult.Fail("读取多维表失败：" + loadErr);
+        }
+        string tableKey = ctx.GetParam("table", "").Trim();
+        BitableTable tbl = null;
+        if (tableKey != "") {
+            tbl = model.GetTable(tableKey);
+            if (tbl == null) {
+                for (int i = 0; i < model.tables.Count; i = i + 1) {
+                    if (model.tables[i].name == tableKey) { tbl = model.tables[i]; break; }
+                }
+            }
+        } else {
+            tbl = model.ActiveTable();
+        }
+        if (tbl == null) {
+            return WorkflowNodeResult.Fail("未找到数据表：" + tableKey);
+        }
+
+        JsonValue arr = JsonValue.NewArray();
+        for (int ri = 0; ri < tbl.records.Count; ri = ri + 1) {
+            BitableRecord rec = tbl.records[ri];
+            JsonValue jo = JsonValue.NewObject();
+            jo.PutStr("_recordId", rec.id);
+            for (int fi = 0; fi < tbl.fields.Count; fi = fi + 1) {
+                FieldDef f = tbl.fields[fi];
+                CellData cd = rec.GetCell(f.id);
+                jo.PutStr(f.name, cd != null ? cd.DisplayText(f) : "");
+            }
+            arr.Append(jo);
+        }
+        string jsonOut = arr.ToJson();
+        string summary = tbl.name + " · " + Convert.ToString(arr.Count()) + " 条记录";
+        return WorkflowNodeResult.Success(summary)
+            .SetOutput("rows", jsonOut)
+            .SetOutput("summary", summary)
+            .SetOutput("default", jsonOut);
+    }
+}
+
+// 9. 将 JSON 行数组写入/追加到多维表 (.zbit)。
+public class OfficeBitableAppendRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string path = ctx.GetParam("path", "").Trim();
+        if (path == "") { return WorkflowNodeResult.Fail("未指定目标 .zbit 路径"); }
+        string tableName = ctx.GetParam("table", "归档记录").Trim();
+        if (tableName == "") { tableName = "归档记录"; }
+        string rowsJson = ctx.GetInput("rows", "");
+        if (rowsJson == "") { rowsJson = ctx.GetParam("rows", "[]"); }
+
+        JsonValue arr = null;
+        try { arr = JsonValue.Parse(rowsJson); } catch (Exception) { arr = null; }
+        if (arr == null || !arr.IsArray()) {
+            return WorkflowNodeResult.Fail("输入 rows 不是合法 JSON 数组");
+        }
+
+        BitableBase model = null;
+        if (File.Exists(path)) {
+            string loadErr = "";
+            model = BitableCodec.LoadFile(path, out loadErr);
+            if (model == null) { return WorkflowNodeResult.Fail("加载目标 .zbit 失败：" + loadErr); }
+        } else {
+            model = new BitableBase(Path.GetFileNameWithoutExtension(path));
+        }
+
+        BitableTable tbl = null;
+        for (int i = 0; i < model.tables.Count; i = i + 1) {
+            if (model.tables[i].name == tableName || model.tables[i].id == tableName) {
+                tbl = model.tables[i];
+                break;
+            }
+        }
+        if (tbl == null) {
+            tbl = model.AddTable(tableName);
+            tbl.AddView("表格视图", ViewKind.Grid);
+        }
+
+        int added = 0;
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject() || item.keys == null || item.vals == null) { continue; }
+            int cnt = item.keys.Count < item.vals.Count ? item.keys.Count : item.vals.Count;
+            BitableRecord rec = tbl.AddRecord();
+            for (int k = 0; k < cnt; k = k + 1) {
+                string key = item.keys[k];
+                if (key == null || key == "" || key == "_recordId") { continue; }
+                FieldDef f = tbl.FindFieldByName(key);
+                if (f == null) {
+                    f = tbl.AddField(key, FieldKind.Text);
+                }
+                string sv = item.vals[k] != null ? item.vals[k].AsString("") : "";
+                if (f.kind == FieldKind.Number) {
+                    double n = 0.0;
+                    if (NumText.TryParse(sv, out n)) {
+                        rec.SetCell(f.id, CellData.FromNumber(n));
+                    } else {
+                        rec.SetCell(f.id, CellData.FromText(sv));
+                    }
+                } else if (f.kind == FieldKind.SingleSelect) {
+                    if (sv != "") { f.EnsureOption(sv); }
+                    rec.SetCell(f.id, CellData.FromSingleSelect(sv));
+                } else {
+                    rec.SetCell(f.id, CellData.FromText(sv));
+                }
+            }
+            added = added + 1;
+        }
+        tbl.RebuildIndexes();
+        tbl.RefreshSystemFields();
+
+        OfficeWorkflowEngine.EnsureParentDir(path);
+        string saveErr = "";
+        if (!BitableCodec.SaveFile(model, path, out saveErr)) {
+            return WorkflowNodeResult.Fail("保存 .zbit 失败：" + saveErr);
+        }
+        string summary = tbl.name + " 新增 " + Convert.ToString(added) + " 条";
+        return WorkflowNodeResult.Success(summary)
+            .SetOutput("path", path)
+            .SetOutput("summary", summary)
+            .SetOutput("default", path);
+    }
+}
+
+// 10. 文本模板组装节点。
+public class OfficeTextTemplateRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string tpl = ctx.GetParam("template", "{{input}}");
+        Dictionary<string, string> vars = new Dictionary<string, string>();
+        string dataJson = ctx.GetInput("data", "");
+        OfficeWorkflowEngine.ExtractRowVars(dataJson, vars);
+        string textIn = ctx.GetInput("input", "");
+        vars["input"] = textIn;
+        if (!vars.ContainsKey("count")) { vars["count"] = "0"; }
+        string rendered = OfficeWorkflowEngine.ReplaceVars(tpl, vars);
+        string preview = rendered.Length > 42 ? (rendered.Substring(0, 42) + "...") : rendered;
+        return WorkflowNodeResult.Success(preview)
+            .SetOutput("text", rendered)
+            .SetOutput("default", rendered);
+    }
+}
+
+// 11. Webhook 通知节点。
+public class OfficeWebhookRunner : IWorkflowNodeRunner {
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string url = ctx.GetParam("url", "").Trim();
+        if (url == "") { return WorkflowNodeResult.Fail("Webhook URL 为空"); }
+        string method = ctx.GetParam("method", "POST").Trim().ToUpper();
+        if (method == "") { method = "POST"; }
+        string headers = ctx.GetParam("headers", "");
+        string payload = ctx.GetInput("payload", "");
+        if (payload == "") { payload = ctx.GetParam("body", "{}"); }
+
+        if (OfficeWorkflowEngine.customWebhookSender != null) {
+            string[] box = new string[] { "" };
+            bool ok = OfficeWorkflowEngine.customWebhookSender(method, url, payload, headers, box);
+            if (!ok) { return WorkflowNodeResult.Fail("Webhook 失败：" + box[0]); }
+            return WorkflowNodeResult.Success(box[0] != "" ? box[0] : "HTTP 200")
+                .SetOutput("status", box[0])
+                .SetOutput("default", box[0]);
+        }
+
+        // 无外网桩时采用轻量验证/发送，默认安全返回诊断，避免在同步 UI 线程阻塞。
+        try {
+            ExternalTarget? targetOpt = ExternalTarget.Parse(url);
+            if (targetOpt == null) { return WorkflowNodeResult.Fail("仅支持合法的 http:// 或 https:// 地址"); }
+            ExternalTarget target = (ExternalTarget)targetOpt;
+            ExternalCallPolicy policy = ExternalCallPolicy.Default().TotalTimeout(5000);
+            if (!ExternalTargetPolicy.IsClientAllowed(target.Host(), target.Port(), target.IsTls(),
+                policy.AllowsLoopback(), policy.AllowsHttp(), policy.LocalHttpOnly())) {
+                return WorkflowNodeResult.Fail("Webhook 目标地址被安全策略拒绝（禁止内网/环回/明文 HTTP）");
+            }
+            string reqPath = target.Path();
+            if (target.Query().Length > 0) { reqPath = reqPath + "?" + target.Query(); }
+            int code = 0;
+            using (HttpClient cli = target.IsTls()
+                ? HttpClient.CreateHttps(target.Host(), target.Port())
+                : new HttpClient(target.Host(), target.Port())) {
+                cli.SetCallPolicy(policy);
+                cli.SetHeader("Content-Type", "application/json");
+                HttpResponse? respOpt = await cli.SendAsync(method, reqPath, payload);
+                if (respOpt != null) {
+                    using (HttpResponse resp = (HttpResponse)respOpt) {
+                        code = resp.statusCode;
+                    }
+                }
+            }
+            string status = "HTTP " + Convert.ToString(code);
+            if (code >= 200 && code < 300) {
+                return WorkflowNodeResult.Success(status)
+                    .SetOutput("status", status)
+                    .SetOutput("default", status);
+            }
+            return WorkflowNodeResult.Fail("Webhook 响应异常：" + status);
+        } catch (Exception ex) {
+            return WorkflowNodeResult.Fail("Webhook 异常：" + ex.Message);
+        }
+    }
+}

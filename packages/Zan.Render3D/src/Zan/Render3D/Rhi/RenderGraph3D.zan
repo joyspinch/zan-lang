@@ -1,0 +1,751 @@
+// RenderGraph3D.zan: 跨后端声明式渲染图编译器（RHI-Agnostic Declarative RenderGraph / FrameGraph）。
+//
+// 核心能力（对标 Frostbite FrameGraph / UE5 RDG）：
+//   1. 声明式资源与 Pass 依赖图（DAG）：支持瞬态纹理/缓冲与外部导入资源，自动检测环依赖；
+//   2. 死 Pass 裁剪（Dead-Pass Elimination）：从最终输出与外部副作用 Pass 反向可达性分析，零成本剔除无用 Pass 与显存；
+//   3. 拓扑排序（Kahn + 声明序保序）与瞬态资源生命周期区间 [FirstPass, LastPass] 精确推导；
+//   4. 贪心区间显存别名打包（Interval Bin-Packing，64 KiB 对齐，自动区分 Non-RT/DS、RT/DS 与 Buffer 三个 Tier-1 兼容堆）；
+//   5. 自动状态追踪与批量屏障合并（Transition / UAV / Aliasing 屏障按 Pass 合并，零冗余同态转换）；
+//   6. 自动 Graphics <-> AsyncCompute 跨队列拆分与硬件同步点（RgSyncPoint3D）生成。
+
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Render3D.Rhi;
+
+public enum RgResourceKind3D {
+    Texture2D = 0,
+    Buffer    = 1
+}
+
+public enum RgTextureFormat3D {
+    Rgba8Unorm     = 0, // 4 B/px
+    Rgba16Float    = 1, // 8 B/px
+    R32Float       = 2, // 4 B/px
+    D32Float       = 3, // 4 B/px (depth)
+    R11G11B10Float = 4  // 4 B/px
+}
+
+public enum RgResourceState3D {
+    Undefined       = 0,
+    RenderTarget    = 1,
+    DepthWrite      = 2,
+    DepthRead       = 3,
+    ShaderRead      = 4,
+    UnorderedAccess = 5,
+    CopySrc         = 6,
+    CopyDst         = 7,
+    Present         = 8,
+    IndirectArg     = 9
+}
+
+public enum RgQueueKind3D {
+    Graphics     = 0,
+    AsyncCompute = 1
+}
+
+public enum RgBarrierKind3D {
+    Transition = 0,
+    Uav        = 1,
+    Aliasing   = 2
+}
+
+public sealed class RgResourceDesc3D {
+    public int Id;
+    public string Name;
+    public RgResourceKind3D Kind;
+    public RgTextureFormat3D Format;
+    public int Width;
+    public int Height;
+    public ulong BufferBytes;
+    public bool IsImported;
+    public bool AllowRenderTargetOrDepth;
+    public RgResourceState3D InitialState;
+
+    // 编译期显存布局与别名结果
+    public ulong ByteSize;
+    public ulong Alignment;
+    public int PoolKind; // 0 = NonRtDsTex, 1 = RtDsTex, 2 = Buffer
+    public int FirstPassOrder;
+    public int LastPassOrder;
+    public ulong AliasOffset;
+    public int AliasedFromResourceId;
+    public bool IsAlive;
+
+    public RgResourceDesc3D() {
+        this.FirstPassOrder = -1;
+        this.LastPassOrder = -1;
+        this.AliasedFromResourceId = -1;
+    }
+
+    public static int BytesPerPixel(RgTextureFormat3D fmt) {
+        if (fmt == RgTextureFormat3D.Rgba16Float) { return 8; }
+        return 4;
+    }
+
+    public static uint ToDxgiFormat(RgTextureFormat3D fmt) {
+        if (fmt == RgTextureFormat3D.Rgba16Float)    { return 10u; } // DXGI_FORMAT_R16G16B16A16_FLOAT
+        if (fmt == RgTextureFormat3D.R32Float)       { return 41u; } // DXGI_FORMAT_R32_FLOAT
+        if (fmt == RgTextureFormat3D.D32Float)       { return 40u; } // DXGI_FORMAT_D32_FLOAT
+        if (fmt == RgTextureFormat3D.R11G11B10Float) { return 26u; } // DXGI_FORMAT_R11G11B10_FLOAT
+        return 28u;                                                  // DXGI_FORMAT_R8G8B8A8_UNORM
+    }
+
+    public static uint ToVkFormat(RgTextureFormat3D fmt) {
+        if (fmt == RgTextureFormat3D.Rgba16Float)    { return 97u; }  // VK_FORMAT_R16G16B16A16_SFLOAT
+        if (fmt == RgTextureFormat3D.R32Float)       { return 100u; } // VK_FORMAT_R32_SFLOAT
+        if (fmt == RgTextureFormat3D.D32Float)       { return 126u; } // VK_FORMAT_D32_SFLOAT
+        if (fmt == RgTextureFormat3D.R11G11B10Float) { return 122u; } // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        return 37u;                                                   // VK_FORMAT_R8G8B8A8_UNORM
+    }
+
+    public static bool IsDepthFormat(RgTextureFormat3D fmt) {
+        return fmt == RgTextureFormat3D.D32Float;
+    }
+}
+
+public sealed class RgPassUsage3D {
+    public int ResourceId;
+    public RgResourceState3D State;
+    public bool IsWrite;
+
+    public RgPassUsage3D(int resId, RgResourceState3D state, bool isWrite) {
+        this.ResourceId = resId;
+        this.State = state;
+        this.IsWrite = isWrite;
+    }
+}
+
+public sealed class RgBarrier3D {
+    public RgBarrierKind3D Kind;
+    public int ResourceId;
+    public int BeforeResourceId;
+    public RgResourceState3D StateBefore;
+    public RgResourceState3D StateAfter;
+}
+
+public sealed class RgSyncPoint3D {
+    public int SyncId;
+    public RgQueueKind3D ProducerQueue;
+    public RgQueueKind3D ConsumerQueue;
+    public int ProducerPassOrder;
+    public int ConsumerPassOrder;
+    public int ResourceId;
+}
+
+public sealed class RgPassNode3D {
+    public int PassId;
+    public string Name;
+    public RgQueueKind3D Queue;
+    public bool HasSideEffects;
+    public List<RgPassUsage3D> Usages;
+    public Action<nint> ExecuteCallback;
+
+    // 编译期输出
+    public bool Culled;
+    public int CompiledOrder;
+    public List<RgBarrier3D> PreBarriers;
+    public List<int> WaitSyncIds;
+    public List<int> SignalSyncIds;
+
+    public RgPassNode3D(int id, string name, RgQueueKind3D queue) {
+        this.PassId = id;
+        this.Name = name != null ? name : ("Pass" + id.ToString());
+        this.Queue = queue;
+        this.Usages = new List<RgPassUsage3D>();
+        this.PreBarriers = new List<RgBarrier3D>();
+        this.WaitSyncIds = new List<int>();
+        this.SignalSyncIds = new List<int>();
+        this.CompiledOrder = -1;
+    }
+}
+
+public sealed class RgPassBuilder3D {
+    private RgPassNode3D node;
+
+    internal RgPassBuilder3D(RgPassNode3D passNode) {
+        this.node = passNode;
+    }
+
+    public int PassId { get { return this.node.PassId; } }
+
+    public RgPassBuilder3D Read(int resourceId, RgResourceState3D state) {
+        this.node.Usages.Add(new RgPassUsage3D(resourceId, state, false));
+        return this;
+    }
+
+    public RgPassBuilder3D Write(int resourceId, RgResourceState3D state) {
+        this.node.Usages.Add(new RgPassUsage3D(resourceId, state, true));
+        return this;
+    }
+
+    public RgPassBuilder3D ReadWrite(int resourceId, RgResourceState3D state) {
+        this.node.Usages.Add(new RgPassUsage3D(resourceId, state, true));
+        return this;
+    }
+
+    public RgPassBuilder3D SideEffect() {
+        this.node.HasSideEffects = true;
+        return this;
+    }
+
+    public RgPassBuilder3D OnExecute(Action<nint> callback) {
+        this.node.ExecuteCallback = callback;
+        return this;
+    }
+}
+
+internal sealed class RgAliasedBlock {
+    public int ResourceId;
+    public ulong Offset;
+    public ulong Size;
+    public int FirstPass;
+    public int LastPass;
+}
+
+public sealed class RenderGraph3D {
+    public const ulong DefaultPlacementAlign = 65536UL; // 64 KiB
+
+    private List<RgResourceDesc3D> resources;
+    private List<RgPassNode3D> passes;
+    private List<int> outputResources;
+    private List<RgPassNode3D> compiledPasses;
+    private List<RgSyncPoint3D> syncPoints;
+
+    private bool compiled;
+    private string lastError;
+    private int culledPassCount;
+    private int totalBarriers;
+    private int skippedRedundantTransitions;
+    private ulong unaliasedTotalBytes;
+    private ulong peakNonRtDsTexBytes;
+    private ulong peakRtDsTexBytes;
+    private ulong peakBufferBytes;
+
+    public RenderGraph3D() {
+        this.resources = new List<RgResourceDesc3D>();
+        this.passes = new List<RgPassNode3D>();
+        this.outputResources = new List<int>();
+        this.compiledPasses = new List<RgPassNode3D>();
+        this.syncPoints = new List<RgSyncPoint3D>();
+        this.lastError = "";
+    }
+
+    public bool IsCompiled { get { return this.compiled; } }
+    public string LastError { get { return this.lastError; } }
+    public int ResourceCount { get { return this.resources.Count; } }
+    public int DeclaredPassCount { get { return this.passes.Count; } }
+    public int CompiledPassCount { get { return this.compiledPasses.Count; } }
+    public int CulledPassCount { get { return this.culledPassCount; } }
+    public int TotalBarrierCount { get { return this.totalBarriers; } }
+    public int SkippedRedundantTransitions { get { return this.skippedRedundantTransitions; } }
+    public int SyncPointCount { get { return this.syncPoints.Count; } }
+    public ulong UnaliasedTotalBytes { get { return this.unaliasedTotalBytes; } }
+    public ulong PeakNonRtDsTexBytes { get { return this.peakNonRtDsTexBytes; } }
+    public ulong PeakRtDsTexBytes { get { return this.peakRtDsTexBytes; } }
+    public ulong PeakBufferBytes { get { return this.peakBufferBytes; } }
+    public ulong PeakAliasedTotalBytes { get { return this.peakNonRtDsTexBytes + this.peakRtDsTexBytes + this.peakBufferBytes; } }
+
+    public double VramSavingsPercent {
+        get {
+            if (this.unaliasedTotalBytes == 0UL) { return 0.0; }
+            ulong aliased = this.PeakAliasedTotalBytes;
+            if (aliased >= this.unaliasedTotalBytes) { return 0.0; }
+            return (double)(this.unaliasedTotalBytes - aliased) * 100.0 / (double)this.unaliasedTotalBytes;
+        }
+    }
+
+    public RgResourceDesc3D GetResource(int resId) {
+        if (resId < 0 || resId >= this.resources.Count) { return null; }
+        return this.resources[resId];
+    }
+
+    public RgPassNode3D GetCompiledPass(int compiledIndex) {
+        if (compiledIndex < 0 || compiledIndex >= this.compiledPasses.Count) { return null; }
+        return this.compiledPasses[compiledIndex];
+    }
+
+    public RgSyncPoint3D GetSyncPoint(int syncId) {
+        if (syncId < 0 || syncId >= this.syncPoints.Count) { return null; }
+        return this.syncPoints[syncId];
+    }
+
+    public void Reset() {
+        this.resources.Clear();
+        this.passes.Clear();
+        this.outputResources.Clear();
+        this.compiledPasses.Clear();
+        this.syncPoints.Clear();
+        this.compiled = false;
+        this.lastError = "";
+        this.culledPassCount = 0;
+        this.totalBarriers = 0;
+        this.skippedRedundantTransitions = 0;
+        this.unaliasedTotalBytes = 0UL;
+        this.peakNonRtDsTexBytes = 0UL;
+        this.peakRtDsTexBytes = 0UL;
+        this.peakBufferBytes = 0UL;
+    }
+
+    public int AddTexture(string name, int width, int height, RgTextureFormat3D fmt, bool allowRtOrDepth) {
+        RgResourceDesc3D r = new RgResourceDesc3D();
+        r.Id = this.resources.Count;
+        r.Name = name != null ? name : ("Tex" + r.Id.ToString());
+        r.Kind = RgResourceKind3D.Texture2D;
+        r.Format = fmt;
+        r.Width = width > 0 ? width : 1;
+        r.Height = height > 0 ? height : 1;
+        r.IsImported = false;
+        r.AllowRenderTargetOrDepth = allowRtOrDepth || RgResourceDesc3D.IsDepthFormat(fmt);
+        r.InitialState = RgResourceState3D.Undefined;
+        r.Alignment = DefaultPlacementAlign;
+        ulong rawBytes = (ulong)r.Width * (ulong)r.Height * (ulong)RgResourceDesc3D.BytesPerPixel(fmt);
+        r.ByteSize = AlignUp(rawBytes, DefaultPlacementAlign);
+        r.PoolKind = r.AllowRenderTargetOrDepth ? 1 : 0;
+        this.resources.Add(r);
+        this.compiled = false;
+        return r.Id;
+    }
+
+    public int AddBuffer(string name, ulong sizeBytes) {
+        RgResourceDesc3D r = new RgResourceDesc3D();
+        r.Id = this.resources.Count;
+        r.Name = name != null ? name : ("Buf" + r.Id.ToString());
+        r.Kind = RgResourceKind3D.Buffer;
+        r.BufferBytes = sizeBytes > 0UL ? sizeBytes : 256UL;
+        r.IsImported = false;
+        r.InitialState = RgResourceState3D.Undefined;
+        r.Alignment = DefaultPlacementAlign;
+        r.ByteSize = AlignUp(r.BufferBytes, DefaultPlacementAlign);
+        r.PoolKind = 2;
+        this.resources.Add(r);
+        this.compiled = false;
+        return r.Id;
+    }
+
+    public int ImportTexture(string name, int width, int height, RgTextureFormat3D fmt, RgResourceState3D initialState) {
+        RgResourceDesc3D r = new RgResourceDesc3D();
+        r.Id = this.resources.Count;
+        r.Name = name != null ? name : ("ExtTex" + r.Id.ToString());
+        r.Kind = RgResourceKind3D.Texture2D;
+        r.Format = fmt;
+        r.Width = width > 0 ? width : 1;
+        r.Height = height > 0 ? height : 1;
+        r.IsImported = true;
+        r.InitialState = initialState;
+        r.PoolKind = -1;
+        this.resources.Add(r);
+        this.compiled = false;
+        return r.Id;
+    }
+
+    public int ImportBuffer(string name, ulong sizeBytes, RgResourceState3D initialState) {
+        RgResourceDesc3D r = new RgResourceDesc3D();
+        r.Id = this.resources.Count;
+        r.Name = name != null ? name : ("ExtBuf" + r.Id.ToString());
+        r.Kind = RgResourceKind3D.Buffer;
+        r.BufferBytes = sizeBytes;
+        r.IsImported = true;
+        r.InitialState = initialState;
+        r.PoolKind = -1;
+        this.resources.Add(r);
+        this.compiled = false;
+        return r.Id;
+    }
+
+    // 允许具体后端执行器在 Compile() 前注入真实驱动查询到的显存大小与对齐（如 GetResourceAllocationInfo / vkGetImageMemoryRequirements）。
+    public void OverrideResourceMemoryLayout(int resId, ulong sizeBytes, ulong alignment) {
+        RgResourceDesc3D r = this.GetResource(resId);
+        if (r == null || r.IsImported || sizeBytes == 0UL) { return; }
+        ulong al = alignment >= DefaultPlacementAlign ? alignment : DefaultPlacementAlign;
+        r.Alignment = al;
+        r.ByteSize = AlignUp(sizeBytes, al);
+        this.compiled = false;
+    }
+
+    public RgPassBuilder3D AddPass(string name, RgQueueKind3D queue) {
+        RgPassNode3D p = new RgPassNode3D(this.passes.Count, name, queue);
+        this.passes.Add(p);
+        this.compiled = false;
+        return new RgPassBuilder3D(p);
+    }
+
+    public void MarkOutput(int resourceId) {
+        if (resourceId >= 0 && resourceId < this.resources.Count) {
+            this.outputResources.Add(resourceId);
+            this.compiled = false;
+        }
+    }
+
+    public bool Compile() {
+        this.compiled = false;
+        this.lastError = "";
+        this.compiledPasses.Clear();
+        this.syncPoints.Clear();
+        this.culledPassCount = 0;
+        this.totalBarriers = 0;
+        this.skippedRedundantTransitions = 0;
+        this.unaliasedTotalBytes = 0UL;
+        this.peakNonRtDsTexBytes = 0UL;
+        this.peakRtDsTexBytes = 0UL;
+        this.peakBufferBytes = 0UL;
+
+        int nP = this.passes.Count;
+        int nR = this.resources.Count;
+        if (nP == 0) { this.compiled = true; return true; }
+
+        for (int i = 0; i < nP; i = i + 1) {
+            RgPassNode3D p = this.passes[i];
+            p.Culled = false;
+            p.CompiledOrder = -1;
+            p.PreBarriers.Clear();
+            p.WaitSyncIds.Clear();
+            p.SignalSyncIds.Clear();
+        }
+        for (int i = 0; i < nR; i = i + 1) {
+            RgResourceDesc3D r = this.resources[i];
+            r.FirstPassOrder = -1;
+            r.LastPassOrder = -1;
+            r.AliasOffset = 0UL;
+            r.AliasedFromResourceId = -1;
+            r.IsAlive = false;
+        }
+
+        // 1) 构建 DAG 依赖边（Writer->Reader, Writer->NextWriter, Reader->NextWriter）
+        List<int>[] adj = new List<int>[nP];
+        List<int>[] revAdj = new List<int>[nP];
+        int[] inDeg = new int[nP];
+        for (int i = 0; i < nP; i = i + 1) {
+            adj[i] = new List<int>();
+            revAdj[i] = new List<int>();
+        }
+        int[] lastWriter = new int[nR];
+        List<int>[] readersSinceWrite = new List<int>[nR];
+        for (int i = 0; i < nR; i = i + 1) {
+            lastWriter[i] = -1;
+            readersSinceWrite[i] = new List<int>();
+        }
+
+        for (int pi = 0; pi < nP; pi = pi + 1) {
+            RgPassNode3D p = this.passes[pi];
+            for (int ui = 0; ui < p.Usages.Count; ui = ui + 1) {
+                RgPassUsage3D u = p.Usages[ui];
+                if (u.ResourceId < 0 || u.ResourceId >= nR) {
+                    this.lastError = "Invalid resource handle in pass " + p.Name;
+                    return false;
+                }
+                int rid = u.ResourceId;
+                if (u.IsWrite) {
+                    if (lastWriter[rid] >= 0 && lastWriter[rid] != pi) {
+                        AddEdge(adj, revAdj, inDeg, lastWriter[rid], pi);
+                    }
+                    List<int> rds = readersSinceWrite[rid];
+                    for (int ri = 0; ri < rds.Count; ri = ri + 1) {
+                        if (rds[ri] != pi) { AddEdge(adj, revAdj, inDeg, rds[ri], pi); }
+                    }
+                    rds.Clear();
+                    lastWriter[rid] = pi;
+                } else {
+                    if (lastWriter[rid] >= 0 && lastWriter[rid] != pi) {
+                        AddEdge(adj, revAdj, inDeg, lastWriter[rid], pi);
+                    }
+                    readersSinceWrite[rid].Add(pi);
+                }
+            }
+        }
+
+        // 2) 死 Pass 裁剪（反向 BFS 保留所有通向输出资源、外部导入写入或副作用 Pass 的节点）
+        bool[] passAlive = new bool[nP];
+        List<int> queue = new List<int>();
+        bool[] isOutputRes = new bool[nR];
+        for (int i = 0; i < this.outputResources.Count; i = i + 1) { isOutputRes[this.outputResources[i]] = true; }
+
+        for (int pi = 0; pi < nP; pi = pi + 1) {
+            RgPassNode3D p = this.passes[pi];
+            bool root = p.HasSideEffects;
+            if (!root) {
+                for (int ui = 0; ui < p.Usages.Count; ui = ui + 1) {
+                    RgPassUsage3D u = p.Usages[ui];
+                    if (u.IsWrite && (isOutputRes[u.ResourceId] || this.resources[u.ResourceId].IsImported)) {
+                        root = true; break;
+                    }
+                }
+            }
+            if (root) { passAlive[pi] = true; queue.Add(pi); }
+        }
+        int qHead = 0;
+        while (qHead < queue.Count) {
+            int cur = queue[qHead];
+            qHead = qHead + 1;
+            List<int> parents = revAdj[cur];
+            for (int i = 0; i < parents.Count; i = i + 1) {
+                int par = parents[i];
+                if (!passAlive[par]) {
+                    passAlive[par] = true;
+                    queue.Add(par);
+                }
+            }
+        }
+
+        // 3) 对存活 Pass 执行保序 Kahn 拓扑排序（同时检测环）
+        int aliveTotal = 0;
+        int[] remIn = new int[nP];
+        for (int pi = 0; pi < nP; pi = pi + 1) {
+            if (!passAlive[pi]) {
+                this.passes[pi].Culled = true;
+                this.culledPassCount = this.culledPassCount + 1;
+                continue;
+            }
+            aliveTotal = aliveTotal + 1;
+            List<int> pars = revAdj[pi];
+            int deg = 0;
+            for (int j = 0; j < pars.Count; j = j + 1) {
+                if (passAlive[pars[j]]) { deg = deg + 1; }
+            }
+            remIn[pi] = deg;
+        }
+
+        bool[] emitted = new bool[nP];
+        while (this.compiledPasses.Count < aliveTotal) {
+            int pick = -1;
+            for (int pi = 0; pi < nP; pi = pi + 1) {
+                if (passAlive[pi] && !emitted[pi] && remIn[pi] == 0) {
+                    pick = pi; break;
+                }
+            }
+            if (pick < 0) {
+                this.lastError = "Cycle detected in RenderGraph pass dependencies";
+                return false;
+            }
+            emitted[pick] = true;
+            RgPassNode3D node = this.passes[pick];
+            node.CompiledOrder = this.compiledPasses.Count;
+            this.compiledPasses.Add(node);
+            List<int> nexts = adj[pick];
+            for (int j = 0; j < nexts.Count; j = j + 1) {
+                int nx = nexts[j];
+                if (passAlive[nx]) { remIn[nx] = remIn[nx] - 1; }
+            }
+        }
+
+        // 4) 推导所有存活资源的精确生命周期 [FirstPassOrder, LastPassOrder]
+        for (int ord = 0; ord < this.compiledPasses.Count; ord = ord + 1) {
+            RgPassNode3D p = this.compiledPasses[ord];
+            for (int ui = 0; ui < p.Usages.Count; ui = ui + 1) {
+                RgResourceDesc3D r = this.resources[p.Usages[ui].ResourceId];
+                r.IsAlive = true;
+                if (r.FirstPassOrder < 0 || ord < r.FirstPassOrder) { r.FirstPassOrder = ord; }
+                if (ord > r.LastPassOrder) { r.LastPassOrder = ord; }
+            }
+        }
+
+        // 5) 瞬态显存贪心区间别名打包（按 PoolKind 分别打包，100% 满足 D3D12 Tier 1 与 Vulkan 堆兼容规范）
+        this.peakNonRtDsTexBytes = this.PackTransientPool(0);
+        this.peakRtDsTexBytes    = this.PackTransientPool(1);
+        this.peakBufferBytes     = this.PackTransientPool(2);
+
+        // 6) 自动状态追踪、批量屏障合成（Aliasing / UAV / Transition）与跨队列同步点生成
+        this.SynthesizeBarriersAndSyncPoints();
+
+        this.compiled = true;
+        return true;
+    }
+
+    private ulong PackTransientPool(int poolKind) {
+        List<RgResourceDesc3D> cands = new List<RgResourceDesc3D>();
+        for (int i = 0; i < this.resources.Count; i = i + 1) {
+            RgResourceDesc3D r = this.resources[i];
+            if (!r.IsImported && r.IsAlive && r.PoolKind == poolKind && r.FirstPassOrder >= 0) {
+                cands.Add(r);
+                this.unaliasedTotalBytes = this.unaliasedTotalBytes + r.ByteSize;
+            }
+        }
+        // 按 FirstPassOrder 升序、同起点按 ByteSize 降序排列（经典 First-Fit 区间装箱启发式）
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            for (int j = i + 1; j < cands.Count; j = j + 1) {
+                bool swap = cands[j].FirstPassOrder < cands[i].FirstPassOrder
+                    || (cands[j].FirstPassOrder == cands[i].FirstPassOrder && cands[j].ByteSize > cands[i].ByteSize);
+                if (swap) {
+                    RgResourceDesc3D tmp = cands[i]; cands[i] = cands[j]; cands[j] = tmp;
+                }
+            }
+        }
+
+        List<RgAliasedBlock> placed = new List<RgAliasedBlock>();
+        ulong peakBytes = 0UL;
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            RgResourceDesc3D r = cands[i];
+            ulong al = r.Alignment >= DefaultPlacementAlign ? r.Alignment : DefaultPlacementAlign;
+            ulong candOff = 0UL;
+            int priorOverlapRes = -1;
+
+            // 扫描与 [r.FirstPassOrder, r.LastPassOrder] 生命周期重叠的已放置块，寻找最低无冲突偏移
+            bool found = false;
+            while (!found) {
+                candOff = AlignUp(candOff, al);
+                ulong candEnd = candOff + r.ByteSize;
+                ulong conflictEnd = 0UL;
+                for (int k = 0; k < placed.Count; k = k + 1) {
+                    RgAliasedBlock b = placed[k];
+                    bool timeOverlap = !(b.LastPass < r.FirstPassOrder || r.LastPassOrder < b.FirstPass);
+                    if (!timeOverlap) { continue; }
+                    bool memOverlap = !(b.Offset + b.Size <= candOff || candEnd <= b.Offset);
+                    if (memOverlap) {
+                        if (b.Offset + b.Size > conflictEnd) { conflictEnd = b.Offset + b.Size; }
+                    }
+                }
+                if (conflictEnd == 0UL) {
+                    found = true;
+                } else {
+                    candOff = conflictEnd;
+                }
+            }
+
+            // 查找在本偏移区间内最近结束的复用前驱资源，供后续发射精准 Aliasing Barrier
+            int latestPriorPass = -1;
+            for (int k = 0; k < placed.Count; k = k + 1) {
+                RgAliasedBlock b = placed[k];
+                if (b.LastPass < r.FirstPassOrder) {
+                    bool memOverlap = !(b.Offset + b.Size <= candOff || candOff + r.ByteSize <= b.Offset);
+                    if (memOverlap && b.LastPass > latestPriorPass) {
+                        latestPriorPass = b.LastPass;
+                        priorOverlapRes = b.ResourceId;
+                    }
+                }
+            }
+
+            r.AliasOffset = candOff;
+            r.AliasedFromResourceId = priorOverlapRes;
+            RgAliasedBlock nb = new RgAliasedBlock();
+            nb.ResourceId = r.Id;
+            nb.Offset = candOff;
+            nb.Size = r.ByteSize;
+            nb.FirstPass = r.FirstPassOrder;
+            nb.LastPass = r.LastPassOrder;
+            placed.Add(nb);
+            if (candOff + r.ByteSize > peakBytes) { peakBytes = candOff + r.ByteSize; }
+        }
+        return peakBytes;
+    }
+
+    private void SynthesizeBarriersAndSyncPoints() {
+        int nR = this.resources.Count;
+        RgResourceState3D[] curState = new RgResourceState3D[nR];
+        RgQueueKind3D[] lastQueue = new RgQueueKind3D[nR];
+        int[] lastPassOrd = new int[nR];
+        bool[] activated = new bool[nR];
+        for (int i = 0; i < nR; i = i + 1) {
+            curState[i] = this.resources[i].InitialState;
+            lastQueue[i] = RgQueueKind3D.Graphics;
+            lastPassOrd[i] = -1;
+            activated[i] = this.resources[i].IsImported;
+        }
+
+        for (int ord = 0; ord < this.compiledPasses.Count; ord = ord + 1) {
+            RgPassNode3D p = this.compiledPasses[ord];
+            for (int ui = 0; ui < p.Usages.Count; ui = ui + 1) {
+                RgPassUsage3D u = p.Usages[ui];
+                int rid = u.ResourceId;
+                RgResourceDesc3D r = this.resources[rid];
+
+                // 跨队列依赖检测：若上一次使用（写或别名激活）在另一硬件队列，则自动插桩跨队列同步点
+                if (lastPassOrd[rid] >= 0 && lastQueue[rid] != p.Queue) {
+                    this.AddSyncPointIfMissing(lastQueue[rid], p.Queue, lastPassOrd[rid], ord, rid);
+                }
+
+                // 1) 首次激活瞬态别名资源：插入精准 Aliasing Barrier
+                if (!activated[rid]) {
+                    activated[rid] = true;
+                    if (r.AliasedFromResourceId >= 0) {
+                        RgBarrier3D ab = new RgBarrier3D();
+                        ab.Kind = RgBarrierKind3D.Aliasing;
+                        ab.BeforeResourceId = r.AliasedFromResourceId;
+                        ab.ResourceId = rid;
+                        p.PreBarriers.Add(ab);
+                        this.totalBarriers = this.totalBarriers + 1;
+                    }
+                }
+
+                // 2) 状态转换与 UAV 写后读写屏障
+                RgResourceState3D prev = curState[rid];
+                if (prev == u.State) {
+                    if (u.State == RgResourceState3D.UnorderedAccess) {
+                        RgBarrier3D ub = new RgBarrier3D();
+                        ub.Kind = RgBarrierKind3D.Uav;
+                        ub.ResourceId = rid;
+                        ub.StateBefore = prev;
+                        ub.StateAfter = u.State;
+                        p.PreBarriers.Add(ub);
+                        this.totalBarriers = this.totalBarriers + 1;
+                    } else {
+                        this.skippedRedundantTransitions = this.skippedRedundantTransitions + 1;
+                    }
+                } else {
+                    RgBarrier3D tb = new RgBarrier3D();
+                    tb.Kind = RgBarrierKind3D.Transition;
+                    tb.ResourceId = rid;
+                    tb.StateBefore = prev;
+                    tb.StateAfter = u.State;
+                    p.PreBarriers.Add(tb);
+                    this.totalBarriers = this.totalBarriers + 1;
+                    curState[rid] = u.State;
+                }
+
+                lastQueue[rid] = p.Queue;
+                lastPassOrd[rid] = ord;
+            }
+        }
+    }
+
+    private void AddSyncPointIfMissing(RgQueueKind3D prodQ, RgQueueKind3D consQ, int prodOrd, int consOrd, int resId) {
+        for (int i = 0; i < this.syncPoints.Count; i = i + 1) {
+            RgSyncPoint3D sp = this.syncPoints[i];
+            if (sp.ProducerPassOrder == prodOrd && sp.ConsumerPassOrder == consOrd) { return; }
+        }
+        RgSyncPoint3D nsp = new RgSyncPoint3D();
+        nsp.SyncId = this.syncPoints.Count;
+        nsp.ProducerQueue = prodQ;
+        nsp.ConsumerQueue = consQ;
+        nsp.ProducerPassOrder = prodOrd;
+        nsp.ConsumerPassOrder = consOrd;
+        nsp.ResourceId = resId;
+        this.syncPoints.Add(nsp);
+        this.compiledPasses[prodOrd].SignalSyncIds.Add(nsp.SyncId);
+        this.compiledPasses[consOrd].WaitSyncIds.Add(nsp.SyncId);
+    }
+
+    private static void AddEdge(List<int>[] adj, List<int>[] revAdj, int[] inDeg, int from, int to) {
+        List<int> list = adj[from];
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == to) { return; }
+        }
+        list.Add(to);
+        revAdj[to].Add(from);
+        inDeg[to] = inDeg[to] + 1;
+    }
+
+    public static ulong AlignUp(ulong value, ulong align) {
+        if (align <= 1UL) { return value; }
+        return ((value + align - 1UL) / align) * align;
+    }
+
+    // 导出可执行计划的 Mermaid 流程图与显存别名统计报告（供架构调试与可视化分析）。
+    public string DumpMermaid() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("flowchart LR\n");
+        for (int i = 0; i < this.compiledPasses.Count; i = i + 1) {
+            RgPassNode3D p = this.compiledPasses[i];
+            string qTag = p.Queue == RgQueueKind3D.AsyncCompute ? "AsyncCompute" : "Graphics";
+            sb.Append($"  P{i}[\"{i}: {p.Name} ({qTag}, {p.PreBarriers.Count} barriers)\"]\n");
+            if (i > 0) {
+                sb.Append($"  P{i - 1} --> P{i}\n");
+            }
+        }
+        for (int i = 0; i < this.syncPoints.Count; i = i + 1) {
+            RgSyncPoint3D sp = this.syncPoints[i];
+            sb.Append($"  P{sp.ProducerPassOrder} -. \"Sync#{sp.SyncId}\" .-> P{sp.ConsumerPassOrder}\n");
+        }
+        return sb.ToString();
+    }
+}

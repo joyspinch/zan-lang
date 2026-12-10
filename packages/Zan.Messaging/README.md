@@ -117,5 +117,5 @@ ARC 守卫（`run_case_modes.cmake`）干净，`--check-leaks` 无泄漏。
 
 ## 放置
 
-包约定：`packages/Zan.Messaging/src/Messaging/*.zan`。
+包约定：`packages/Zan.Messaging/src/Zan/Messaging/*.zan`。
 非游戏领域能力走独立包并单独版本化，不进 stdlib。

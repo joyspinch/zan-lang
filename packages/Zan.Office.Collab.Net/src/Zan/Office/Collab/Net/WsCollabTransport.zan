@@ -1,0 +1,527 @@
+using System;
+using System.Collections.Generic;
+using System.Net.WebSocket;
+using System.Net.WebSocket.Secure;
+using System.Threading;
+using Zan.Office.Collab;
+
+namespace Zan.Office.Collab.Net;
+
+// UI 主线程即时唤醒钩子（保持 Collab.Net 零 GUI 依赖，由应用层注入 App.Post+Invalidate）。
+public abstract class ICollabWakeup {
+    public abstract void Wake();
+}
+
+// 生产级 WebSocket 协同客户端传输实现：
+//   - 实现 ICollabTransport，与 CollabClientSession 无缝衔接
+//   - 支持 ws:// 与 wss://（TLS）双协议传输
+//   - 独立后台线程运行 WebSocketClient/WssClient 建连 / 收发 / 心跳保活 / 指数退避自动重连
+//   - Mutex 隔离出站/入站队列与连接态事件，主线程/UI 线程调用 PollIncoming() 零阻塞排空
+public class WsCollabTransport : ICollabTransport, IDisposable {
+    public string host;
+    public int port;
+    public string path;
+    public bool useTls;
+    public bool running;
+    public bool connected;
+    public bool stopRequested;
+    public bool workerExited;
+    public int reconnectDelayMs;
+    public int heartbeatIntervalMs;
+    public int heartbeatTimeoutMs;
+    public int pongCount;
+
+    private Mutex ioLock;
+    private List<string> outboundQueue;
+    private List<int> inboundEventKinds;     // 0 = disconnected, 1 = connected, 2 = message
+    private List<CollabEnvelope> inboundEnvelopes;
+    private WebSocketClient activeClient;
+    private WssClient activeWssClient;
+    private long lastActivityMs;
+    private long pingSentMs;
+    private bool pingPending;
+    weak CollabSink sink;
+    public ICollabWakeup wakeup;
+
+    public WsCollabTransport(string wsUrl) {
+        this.host = "127.0.0.1";
+        this.port = 9640;
+        this.path = "/ws";
+        this.useTls = false;
+        this.ParseUrl(wsUrl);
+        this.running = false;
+        this.connected = false;
+        this.stopRequested = false;
+        this.workerExited = true;
+        this.reconnectDelayMs = 800;
+        this.heartbeatIntervalMs = 15000;
+        this.heartbeatTimeoutMs = 10000;
+        this.pongCount = 0;
+        this.ioLock = new Mutex();
+        this.outboundQueue = new List<string>();
+        this.inboundEventKinds = new List<int>();
+        this.inboundEnvelopes = new List<CollabEnvelope>();
+        this.activeClient = null;
+        this.activeWssClient = null;
+        this.lastActivityMs = 0L;
+        this.pingSentMs = 0L;
+        this.pingPending = false;
+        this.sink = null;
+        this.wakeup = null;
+    }
+
+    public static int NextBackoffDelay(int currentMs) {
+        if (currentMs <= 0) { return 800; }
+        int next = currentMs * 2;
+        if (next > 15000) { next = 15000; }
+        return next;
+    }
+
+    // 带 +/-20% 伪随机抖动的重连退避，避免服务端抖动时全量客户端同频惊群重连。
+    public static int ApplyBackoffJitter(int baseMs, long seed) {
+        int b = baseMs > 200 ? baseMs : 200;
+        long h = (seed ^ 0x5DEECE66DL) * 6364136223846793005L + 1442695040888963407L;
+        if (h < 0L) { h = 0L - h; }
+        int pct = (int)(h % 41L) - 20; // -20% .. +20%
+        int outMs = b + (b * pct) / 100;
+        if (outMs < 200) { outMs = 200; }
+        if (outMs > 18000) { outMs = 18000; }
+        return outMs;
+    }
+
+    public void ParseUrl(string wsUrl) {
+        if (wsUrl == null || wsUrl == "") { return; }
+        string s = wsUrl.Trim();
+        this.useTls = false;
+        if (s.StartsWith("ws://")) {
+            s = s.Substring(5, s.Length - 5);
+        } else if (s.StartsWith("wss://")) {
+            this.useTls = true;
+            s = s.Substring(6, s.Length - 6);
+        }
+        int slash = s.IndexOf("/");
+        string hostPort = slash >= 0 ? s.Substring(0, slash) : s;
+        this.path = slash >= 0 ? s.Substring(slash, s.Length - slash) : "/ws";
+        if (this.path == "") { this.path = "/ws"; }
+        int colon = hostPort.IndexOf(":");
+        if (colon >= 0) {
+            this.host = hostPort.Substring(0, colon);
+            string portStr = hostPort.Substring(colon + 1, hostPort.Length - colon - 1);
+            int p = 0;
+            if (int.TryParse(portStr, out p) && p > 0 && p <= 65535) {
+                this.port = p;
+            }
+        } else if (hostPort != "") {
+            this.host = hostPort;
+            if (this.useTls) {
+                this.port = 443;
+            }
+        }
+    }
+
+    public void SetWakeup(ICollabWakeup w) {
+        this.wakeup = w;
+    }
+
+    public override bool IsConnected() {
+        this.ioLock.WaitOne();
+        try {
+            return this.connected;
+        } finally {
+            this.ioLock.ReleaseMutex();
+        }
+    }
+
+    public override void SetSink(CollabSink sink) {
+        this.sink = sink;
+    }
+
+    public static readonly int MaxQueueSize = 2048;
+
+    public override bool SendEnvelope(CollabEnvelope env) {
+        if (env == null) { return false; }
+        string raw = env.EncodeJson();
+        this.ioLock.WaitOne();
+        try {
+            if (!this.connected) { return false; }
+            if (this.outboundQueue.Count >= WsCollabTransport.MaxQueueSize) { return false; }
+            this.outboundQueue.Add(raw);
+            return true;
+        } finally {
+            this.ioLock.ReleaseMutex();
+        }
+    }
+
+    public void Start() {
+        this.ioLock.WaitOne();
+        bool alreadyRunning = this.running;
+        bool needWait = !this.running && !this.workerExited;
+        this.ioLock.ReleaseMutex();
+        if (alreadyRunning) { return; }
+        if (needWait) {
+            this.WaitStopped(500);
+        }
+        this.ioLock.WaitOne();
+        if (this.running || !this.workerExited) {
+            this.ioLock.ReleaseMutex();
+            return;
+        }
+        this.running = true;
+        this.stopRequested = false;
+        this.workerExited = false;
+        this.ioLock.ReleaseMutex();
+        Thread.Start(this.WorkerThreadEntry);
+    }
+
+    public void Stop() {
+        WebSocketClient cli = null;
+        WssClient wssCli = null;
+        this.ioLock.WaitOne();
+        this.stopRequested = true;
+        this.running = false;
+        this.connected = false;
+        this.pingPending = false;
+        cli = this.activeClient;
+        wssCli = this.activeWssClient;
+        this.activeClient = null;
+        this.activeWssClient = null;
+        this.outboundQueue.Clear();
+        this.inboundEventKinds.Clear();
+        this.inboundEnvelopes.Clear();
+        this.ioLock.ReleaseMutex();
+
+        if (cli != null) {
+            cli.CloseNow();
+        }
+        if (wssCli != null) {
+            wssCli.CloseNow();
+        }
+    }
+
+    public void ClearCallbacks() {
+        this.sink = null;
+        this.wakeup = null;
+    }
+
+    public bool WaitStopped(int timeoutMs) {
+        int waited = 0;
+        while (waited < timeoutMs) {
+            this.ioLock.WaitOne();
+            bool done = this.workerExited;
+            this.ioLock.ReleaseMutex();
+            if (done) { return true; }
+            Thread.Sleep(10);
+            waited = waited + 10;
+        }
+        this.ioLock.WaitOne();
+        bool fin = this.workerExited;
+        this.ioLock.ReleaseMutex();
+        return fin;
+    }
+
+    public void Dispose() {
+        this.Stop();
+        this.ClearCallbacks();
+    }
+
+    // 主线程 / UI 帧循环调用：非阻塞按严格 FIFO 到达顺序排空后台线程收到的连接事件与协同信封。
+    public int PollIncoming() {
+        List<int> kinds = new List<int>();
+        List<CollabEnvelope> envs = new List<CollabEnvelope>();
+        this.ioLock.WaitOne();
+        for (int i = 0; i < this.inboundEventKinds.Count; i = i + 1) {
+            kinds.Add(this.inboundEventKinds[i]);
+            envs.Add(this.inboundEnvelopes[i]);
+        }
+        this.inboundEventKinds.Clear();
+        this.inboundEnvelopes.Clear();
+        this.ioLock.ReleaseMutex();
+
+        int handled = 0;
+        CollabSink s = this.sink;
+        for (int i = 0; i < kinds.Count; i = i + 1) {
+            int k = kinds[i];
+            if (k == 0 || k == 1) {
+                if (s != null) {
+                    s.OnConnectionChanged(k != 0);
+                }
+                handled = handled + 1;
+            } else if (k == 2) {
+                CollabEnvelope env = envs[i];
+                if (env != null && s != null) {
+                    s.OnEnvelope(env);
+                    handled = handled + 1;
+                }
+            }
+        }
+        return handled;
+    }
+
+    bool ShouldStop() {
+        this.ioLock.WaitOne();
+        bool s = this.stopRequested;
+        this.ioLock.ReleaseMutex();
+        return s;
+    }
+
+    void TriggerWake() {
+        ICollabWakeup w = this.wakeup;
+        if (w != null) {
+            w.Wake();
+        }
+    }
+
+    void WorkerThreadEntry() {
+        int r = await this.RunWorkerAsync();
+    }
+
+    static bool IsClientConnected(WebSocketClient ws, WssClient wss) {
+        if (ws != null) { return ws.IsConnected(); }
+        if (wss != null) { return wss.IsConnected(); }
+        return false;
+    }
+
+    static void CloseClientNow(WebSocketClient ws, WssClient wss) {
+        if (ws != null) { ws.CloseNow(); }
+        if (wss != null) { wss.CloseNow(); }
+    }
+
+    static async bool SendClientTextAsync(WebSocketClient ws, WssClient wss, string text) {
+        if (text == null) { return false; }
+        try {
+            if (ws != null) {
+                if (!ws.IsConnected()) { return false; }
+                await ws.SendText(text);
+                return ws.IsConnected();
+            }
+            if (wss != null) {
+                if (!wss.IsConnected()) { return false; }
+                await wss.SendText(text);
+                return wss.IsConnected();
+            }
+        } catch (Exception ex) {
+            return false;
+        }
+        return false;
+    }
+
+    void MarkConnectionDropped(WebSocketClient ws, WssClient wss) {
+        bool emitDrop = false;
+        this.ioLock.WaitOne();
+        if (this.connected && this.activeClient == ws && this.activeWssClient == wss) {
+            this.connected = false;
+            this.activeClient = null;
+            this.activeWssClient = null;
+            this.pingPending = false;
+            this.outboundQueue.Clear();
+            if (!this.stopRequested) {
+                this.inboundEventKinds.Add(0);
+                this.inboundEnvelopes.Add(null);
+                emitDrop = true;
+            }
+        }
+        this.ioLock.ReleaseMutex();
+        WsCollabTransport.CloseClientNow(ws, wss);
+        if (emitDrop) {
+            this.TriggerWake();
+        }
+    }
+
+    async void SendLoopAsync(WebSocketClient ws, WssClient wss) {
+        while (!this.ShouldStop() && WsCollabTransport.IsClientConnected(ws, wss)) {
+            List<string> batch = null;
+            bool needPing = false;
+            bool pingTimedOut = false;
+            long now = Environment.TickCount64;
+
+            this.ioLock.WaitOne();
+            if (!this.connected || this.activeClient != ws || this.activeWssClient != wss) {
+                this.ioLock.ReleaseMutex();
+                break;
+            }
+            if (this.outboundQueue.Count > 0) {
+                batch = new List<string>();
+                for (int i = 0; i < this.outboundQueue.Count; i = i + 1) {
+                    batch.Add(this.outboundQueue[i]);
+                }
+                this.outboundQueue.Clear();
+            }
+            // 心跳与超时检测独立于出站队列运行，防止持续外发 Presence/OpSubmit 掩盖半开死连接。
+            if (this.heartbeatIntervalMs > 0) {
+                if (this.pingPending) {
+                    if (this.heartbeatTimeoutMs > 0 && (now - this.pingSentMs) >= (long)this.heartbeatTimeoutMs) {
+                        pingTimedOut = true;
+                    }
+                } else if ((now - this.lastActivityMs) >= (long)this.heartbeatIntervalMs) {
+                    needPing = true;
+                    this.pingPending = true;
+                    this.pingSentMs = now;
+                }
+            }
+            this.ioLock.ReleaseMutex();
+
+            if (pingTimedOut) {
+                this.MarkConnectionDropped(ws, wss);
+                break;
+            }
+
+            if (needPing) {
+                CollabEnvelope pingEnv = new CollabEnvelope();
+                pingEnv.kind = CollabMsgKind.Ping;
+                pingEnv.senderClientId = "client";
+                bool pingOk = await WsCollabTransport.SendClientTextAsync(ws, wss, pingEnv.EncodeJson());
+                if (!pingOk) {
+                    this.MarkConnectionDropped(ws, wss);
+                    break;
+                }
+            }
+
+            if (batch != null) {
+                bool sendFailed = false;
+                for (int i = 0; i < batch.Count; i = i + 1) {
+                    if (this.ShouldStop() || !WsCollabTransport.IsClientConnected(ws, wss)) {
+                        sendFailed = true;
+                        break;
+                    }
+                    bool ok = await WsCollabTransport.SendClientTextAsync(ws, wss, batch[i]);
+                    if (!ok) {
+                        sendFailed = true;
+                        break;
+                    }
+                }
+                if (sendFailed) {
+                    this.MarkConnectionDropped(ws, wss);
+                    break;
+                }
+            } else if (!needPing) {
+                await Task.Delay(5);
+            }
+        }
+    }
+
+    async int RunWorkerAsync() {
+        try {
+            while (!this.ShouldStop()) {
+                WebSocketClient ws = null;
+                WssClient wss = null;
+                try {
+                    if (this.useTls) {
+                        wss = await WssClient.ConnectAsync(this.host, this.port, this.path);
+                    } else {
+                        ws = await WebSocketClient.ConnectAsync(this.host, this.port, this.path);
+                    }
+                } catch (Exception) {
+                    WsCollabTransport.CloseClientNow(ws, wss);
+                    ws = null;
+                    wss = null;
+                }
+
+                if (this.ShouldStop()) {
+                    WsCollabTransport.CloseClientNow(ws, wss);
+                    break;
+                }
+
+                if (!WsCollabTransport.IsClientConnected(ws, wss)) {
+                    WsCollabTransport.CloseClientNow(ws, wss);
+                    int waitMs = WsCollabTransport.ApplyBackoffJitter(this.reconnectDelayMs, Environment.TickCount64);
+                    int waited = 0;
+                    while (waited < waitMs && !this.ShouldStop()) {
+                        await Task.Delay(50);
+                        waited = waited + 50;
+                    }
+                    this.reconnectDelayMs = WsCollabTransport.NextBackoffDelay(this.reconnectDelayMs);
+                    continue;
+                }
+
+                this.ioLock.WaitOne();
+                if (this.stopRequested) {
+                    this.ioLock.ReleaseMutex();
+                    WsCollabTransport.CloseClientNow(ws, wss);
+                    break;
+                }
+                this.activeClient = ws;
+                this.activeWssClient = wss;
+                this.connected = true;
+                this.lastActivityMs = Environment.TickCount64;
+                this.pingSentMs = 0L;
+                this.pingPending = false;
+                this.inboundEventKinds.Add(1);
+                this.inboundEnvelopes.Add(null);
+                this.ioLock.ReleaseMutex();
+                this.TriggerWake();
+
+                Task.Spawn(this.SendLoopAsync(ws, wss));
+
+                while (!this.ShouldStop() && WsCollabTransport.IsClientConnected(ws, wss)) {
+                    string txt = "";
+                    try {
+                        txt = ws != null ? await ws.RecvText(150) : await wss.RecvText();
+                    } catch (Exception) {
+                        break;
+                    }
+                    if (txt != null && txt != "") {
+                        CollabEnvelope probe = CollabEnvelope.DecodeJson(txt);
+                        if (probe == null) { continue; }
+                        bool isPreBindReject = (probe.kind == CollabMsgKind.OpReject && (probe.ackOpId == null || probe.ackOpId == ""));
+                        if (!isPreBindReject) {
+                            this.ioLock.WaitOne();
+                            this.lastActivityMs = Environment.TickCount64;
+                            this.pingPending = false;
+                            this.ioLock.ReleaseMutex();
+                        }
+                        if (probe.kind != CollabMsgKind.OpReject) {
+                            // 仅在收到有效服务端响应（非鉴权/绑定拒连）后重置重连退避，防 800ms 高频重连风暴。
+                            this.reconnectDelayMs = 800;
+                        }
+                        if (probe.kind == CollabMsgKind.Pong) {
+                            this.ioLock.WaitOne();
+                            this.pongCount = this.pongCount + 1;
+                            this.ioLock.ReleaseMutex();
+                            continue;
+                        }
+
+                        bool overflowed = false;
+                        this.ioLock.WaitOne();
+                        if (this.inboundEventKinds.Count < WsCollabTransport.MaxQueueSize) {
+                            this.inboundEventKinds.Add(2);
+                            this.inboundEnvelopes.Add(probe);
+                        } else {
+                            // 禁止静默丢帧导致端云永久分叉：清空过期队列并主动断连触发重连全量同步。
+                            this.inboundEventKinds.Clear();
+                            this.inboundEnvelopes.Clear();
+                            overflowed = true;
+                        }
+                        this.ioLock.ReleaseMutex();
+                        if (overflowed) { break; }
+                        this.TriggerWake();
+                        if (isPreBindReject && probe.reason != null
+                            && (probe.reason.Contains("令牌") || probe.reason.Contains("身份")
+                                || probe.reason.Contains("JoinReq") || probe.reason.Contains("上限"))) {
+                            break;
+                        }
+                    }
+                }
+
+                this.MarkConnectionDropped(ws, wss);
+
+                if (!this.ShouldStop()) {
+                    int waitMs = WsCollabTransport.ApplyBackoffJitter(this.reconnectDelayMs, Environment.TickCount64);
+                    int waited = 0;
+                    while (waited < waitMs && !this.ShouldStop()) {
+                        await Task.Delay(50);
+                        waited = waited + 50;
+                    }
+                    this.reconnectDelayMs = WsCollabTransport.NextBackoffDelay(this.reconnectDelayMs);
+                }
+            }
+        } catch (Exception) {
+        } finally {
+            this.ioLock.WaitOne();
+            this.connected = false;
+            this.workerExited = true;
+            this.running = false;
+            this.ioLock.ReleaseMutex();
+        }
+        return 0;
+    }
+}

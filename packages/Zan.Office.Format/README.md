@@ -25,7 +25,7 @@ D:/project/zan-lang/build/zanc.exe $(find packages/Zan.Office.Format/src package
 ## 使用范式
 
 ```
-using Office.Format;
+using Zan.Office.Format;
 
 string s = FormatCode.Format(1234.5678, "#,##0.00");   // "1,234.57"
 string d = FormatCode.Format(45658.0, "yyyy-mm-dd");   // "2025-01-01"
