@@ -10044,13 +10044,19 @@ add_test(NAME tool_zanfmt
     -DWORKFILE=${CMAKE_BINARY_DIR}/zanfmt_work.zan
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanfmt.cmake)
 
-# ---- zandoc (documentation generator, written in Zan) ----
+# ---- zandoc (AST-backed documentation generator reusing Zan.Compiler.{Base,Frontend}) ----
+file(GLOB _zandoc_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/doc/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
+)
+list(SORT _zandoc_srcs)
 set(_zandoc_exe ${CMAKE_BINARY_DIR}/zandoc${_exe_ext})
 add_custom_command(OUTPUT ${_zandoc_exe}
-    COMMAND "${_zanc2_tool_compiler}" ${CMAKE_SOURCE_DIR}/src/doc/ZanDoc.zan ${CMAKE_SOURCE_DIR}/src/doc/DocMember.zan
-            --auto-stdlib ${_zanc2_tool_rt_flags} -o ${_zandoc_exe}
-    DEPENDS ${_zanc2_tool_rt_deps} ${CMAKE_SOURCE_DIR}/src/doc/ZanDoc.zan ${CMAKE_SOURCE_DIR}/src/doc/DocMember.zan
-    COMMENT "Building zandoc from Zan source")
+    COMMAND "${_zanc2_tool_compiler}" ${_zandoc_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zandoc_exe}
+    DEPENDS ${_zanc2_tool_rt_deps} ${_zandoc_srcs}
+    COMMENT "Building AST-backed zandoc from Zan source")
 add_custom_target(zandoc_tool ALL DEPENDS ${_zandoc_exe})
 if(_zanc2_tool_target_deps)
   add_dependencies(zandoc_tool ${_zanc2_tool_target_deps})
