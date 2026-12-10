@@ -293,10 +293,27 @@ public partial class Win32Shell {
     static void Sleep(int ms) {
         if (ms > 0) { Win32Shell.SleepW(ms); }
     }
+    static nint ClipboardOwnerHwnd() {
+        if (Win32Shell.mainHwnd != 0) { return Win32Shell.mainHwnd; }
+        if (Win32Shell.eventHwnd != 0) { return Win32Shell.eventHwnd; }
+        if (Win32Shell.clipHwnd == 0) {
+            // MSDN: EmptyClipboard() after OpenClipboard(NULL) leaves owner NULL and causes SetClipboardData to fail.
+            // Use a lightweight message-only STATIC window (HWND_MESSAGE = -3) as owner when no GUI window exists yet.
+            nint cls = Wide.Of("STATIC");
+            nint empty = Wide.Of("");
+            if (cls != 0 && empty != 0) {
+                Win32Shell.clipHwnd = Win32Shell.CreateWindowExW(0, cls, empty, 0, 0, 0, 0, 0, (nint)(0 - 3), 0, 0, 0);
+            }
+            if (cls != 0) { Wide.Free(cls); }
+            if (empty != 0) { Wide.Free(empty); }
+        }
+        return Win32Shell.clipHwnd;
+    }
     static bool OpenClipboardRetry() {
+        nint owner = Win32Shell.ClipboardOwnerHwnd();
         int tries = 0;
         while (tries < 12) {
-            if (Win32Shell.OpenClipboard(Win32Shell.mainHwnd) != 0) { return true; }
+            if (Win32Shell.OpenClipboard(owner) != 0) { return true; }
             Win32Shell.SleepW(10);
             tries = tries + 1;
         }
@@ -347,6 +364,92 @@ public partial class Win32Shell {
         }
         Win32Shell.CloseClipboard();
         return text2;
+    }
+    static int EnsureCfHtmlFormat() {
+        if (Win32Shell.cfHtmlFormat > 0) { return Win32Shell.cfHtmlFormat; }
+        nint w = Wide.Of("HTML Format");
+        if (w == 0) { return 0; }
+        int fmt = Win32Shell.RegisterClipboardFormatW(w);
+        Wide.Free(w);
+        if (fmt > 0) { Win32Shell.cfHtmlFormat = fmt; }
+        return fmt;
+    }
+    static bool SetClipboardHtml(string plainText, string cfHtmlPayload) {
+        Win32Shell.Init();
+        string plain = plainText != null ? plainText : "";
+        string html = cfHtmlPayload != null ? cfHtmlPayload : "";
+        if (html == "") { return Win32Shell.SetClipboard(plain); }
+        int fmtHtml = Win32Shell.EnsureCfHtmlFormat();
+        if (fmtHtml <= 0) { return Win32Shell.SetClipboard(plain); }
+        nint wide = Wide.Of(plain);
+        int units = Wide.Length(wide);
+        nint memW = Win32Shell.GlobalAlloc(2, (units + 1) * 2);
+        if (memW == 0) { Wide.Free(wide); return Win32Shell.SetClipboard(plain); }
+        nint dstW = Win32Shell.GlobalLock(memW);
+        if (dstW == 0) {
+            Win32Shell.GlobalFree(memW);
+            Wide.Free(wide);
+            return Win32Shell.SetClipboard(plain);
+        }
+        NativeMemory.Copy(dstW, wide, (units + 1) * 2);
+        Win32Shell.GlobalUnlock(memW);
+        Wide.Free(wide);
+
+        int htmlLen = html.Length;
+        nint memH = Win32Shell.GlobalAlloc(2, htmlLen + 1);
+        if (memH == 0) {
+            Win32Shell.GlobalFree(memW);
+            return Win32Shell.SetClipboard(plain);
+        }
+        nint dstH = Win32Shell.GlobalLock(memH);
+        if (dstH == 0) {
+            Win32Shell.GlobalFree(memH);
+            Win32Shell.GlobalFree(memW);
+            return Win32Shell.SetClipboard(plain);
+        }
+        NativeMemory.PutString(dstH, 0, html, htmlLen);
+        NativeMemory.Fill(dstH + (nint)htmlLen, 0, 1);
+        Win32Shell.GlobalUnlock(memH);
+
+        if (!Win32Shell.OpenClipboardRetry()) {
+            Win32Shell.GlobalFree(memH);
+            Win32Shell.GlobalFree(memW);
+            return false;
+        }
+        Win32Shell.EmptyClipboard();
+        nint okW = Win32Shell.SetClipboardData(13, memW);
+        nint okH = Win32Shell.SetClipboardData(fmtHtml, memH);
+        Win32Shell.CloseClipboard();
+        if (okW == 0) { Win32Shell.GlobalFree(memW); }
+        if (okH == 0) { Win32Shell.GlobalFree(memH); }
+        return okW != 0 && okH != 0;
+    }
+    static string GetClipboardHtml() {
+        Win32Shell.Init();
+        int fmtHtml = Win32Shell.EnsureCfHtmlFormat();
+        if (fmtHtml <= 0 || Win32Shell.IsClipboardFormatAvailable(fmtHtml) == 0) { return ""; }
+        if (!Win32Shell.OpenClipboardRetry()) { return ""; }
+        nint handle = Win32Shell.GetClipboardData(fmtHtml);
+        if (handle == 0) {
+            Win32Shell.CloseClipboard();
+            return "";
+        }
+        long gsz = Win32Shell.GlobalSize(handle);
+        if (gsz <= 0L || gsz > 16777216L) {
+            Win32Shell.CloseClipboard();
+            return "";
+        }
+        int maxBytes = (int)gsz;
+        nint ptr = Win32Shell.GlobalLock(handle);
+        string raw = "";
+        if (ptr != 0) {
+            int nul = NativeMemory.Find(ptr, 0, 0, maxBytes);
+            int len = nul >= 0 ? nul : maxBytes;
+            if (len > 0) { raw = NativeMemory.GetString(ptr, 0, len); }
+            Win32Shell.GlobalUnlock(handle);
+        }
+        Win32Shell.CloseClipboard();
+        return raw;
     }
 }
 #endif

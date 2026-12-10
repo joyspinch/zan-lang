@@ -4,8 +4,9 @@ using Gui;
 using Gui.Backend;
 using Gui.Widget;
 using Gui.Component.DataTable;
-using Game.Foundation.Gui;
-using Game.Core;
+using Zan.Game.Foundation.Gui;
+using Zan.Game.Core;
+using Zan.Game.Kit;
 
 class GuiHostTableSource : DataSource {
     public override int RowCount() { return 30; }
@@ -24,6 +25,105 @@ class GuiHostFocusProbe : Control {
         if (target != null) { target.Focus(this.App); }
         GuiHost host = replaceHost;
         if (host != null) { host.SetContentRoot(replacement); }
+    }
+}
+
+class MinimizeRestoreLoop : IGuiHostLoop {
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "SetTimer")]
+    static extern nint SetTimer(nint hwnd, nint timerId, int interval, nint callback);
+    [DllImport("user32", EntryPoint = "KillTimer")]
+    static extern int KillTimer(nint hwnd, nint timerId);
+    static nint restoreHwnd;
+    static void RestoreTimerProc(nint hwnd, int msg, nint timerId, int tick) {
+        MinimizeRestoreLoop.KillTimer(0, timerId);
+        if (MinimizeRestoreLoop.restoreHwnd != 0) {
+            Win32Shell.ShowWindow(MinimizeRestoreLoop.restoreHwnd, 9);
+        }
+    }
+    #endif
+    int phase;
+    int preFrames;
+    int minUpdates;
+    int restoredFrames;
+    int baseCanvasW;
+    int baseCanvasH;
+    int baseStageW;
+    int baseStageH;
+    int baseVpS;
+    long startUs;
+
+    public void Start(GuiHost host) {
+        this.startUs = Stopwatch.GetMicroseconds();
+        App app = host.App();
+        app.window.Show();
+        #if WINDOWS
+        if (Win32Shell.IsIconic(app.window.handle) != 0) {
+            Win32Shell.ShowWindow(app.window.handle, 9);
+        }
+        MinimizeRestoreLoop.restoreHwnd = app.window.handle;
+        #endif
+    }
+    public void Event(GuiHost host, int kind, int keycode) { }
+    public void FixedUpdate(GuiHost host, int deltaMilliseconds) { }
+    public void Update(GuiHost host, int deltaMilliseconds) {
+        App app = host.App();
+        if (Stopwatch.GetMicroseconds() - this.startUs > 5000000) {
+            throw new Exception("GuiHost minimize/restore regression timed out");
+        }
+        if (this.phase == 1) {
+            if (!app.window.IsVisible()) {
+                this.minUpdates = this.minUpdates + 1;
+                if (app.canvas.Width() != this.baseCanvasW || app.canvas.Height() != this.baseCanvasH) {
+                    throw new Exception("Minimized window must not shrink canvas");
+                }
+                if (app.window.ClientWidth() != 0 || app.window.ClientHeight() != 0) {
+                    throw new Exception("Iconic window must report zero client size");
+                }
+                if (this.minUpdates > 60) {
+                    throw new Exception("Minimized GuiHost loop busy-spun");
+                }
+            } else {
+                this.phase = 2;
+            }
+        }
+    }
+    public void Render(GuiHost host, Canvas c, double alpha) {
+        App app = host.App();
+        CDraw.Clear(c, host.StageWidth(), host.StageHeight(), CDraw.Argb(255, 24, 36, 56));
+        CDraw.FillRect(c, 40, 40, 200, 120, CDraw.Argb(255, 220, 120, 40));
+        if (this.phase == 0) {
+            this.preFrames = this.preFrames + 1;
+            if (this.preFrames >= 3) {
+                this.baseCanvasW = app.canvas.Width();
+                this.baseCanvasH = app.canvas.Height();
+                this.baseStageW = host.StageWidth();
+                this.baseStageH = host.StageHeight();
+                this.baseVpS = CDraw.vpS;
+                this.phase = 1;
+                #if WINDOWS
+                MinimizeRestoreLoop.SetTimer(0, 0, 200, (nint)MinimizeRestoreLoop.RestoreTimerProc);
+                #endif
+                app.MinimizeWindow();
+            }
+        } else if (this.phase == 2) {
+            this.restoredFrames = this.restoredFrames + 1;
+            if (app.canvas.Width() != this.baseCanvasW || app.canvas.Height() != this.baseCanvasH) {
+                throw new Exception("Restored canvas size drifted");
+            }
+            if (host.StageWidth() != this.baseStageW || host.StageHeight() != this.baseStageH || CDraw.vpS != this.baseVpS) {
+                throw new Exception("Restored stage viewport drifted");
+            }
+            if (this.restoredFrames >= 3) { host.RequestStop(); }
+        }
+    }
+    public void Stop(GuiHost host) {
+        #if WINDOWS
+        MinimizeRestoreLoop.restoreHwnd = 0;
+        #endif
+        if (this.phase != 2 || this.restoredFrames < 3) {
+            throw new Exception("GuiHost minimize/restore did not complete");
+        }
     }
 }
 
@@ -798,6 +898,10 @@ class GuiHostLoopTest : IGuiHostLoop {
             "retired HUD measurement releases both Apps the layer and the borrowed root");
         }
         TestHudReleaseReentry();
+        #if WINDOWS
+        GuiHost minHost = new GuiHost("GuiHost minimize restore regression", 480, 320, 16);
+        GuiHostLoopTest.Require(minHost.Run(new MinimizeRestoreLoop()), "minimize/restore host returns normally");
+        #endif
         GuiHostLoopTest loop = new GuiHostLoopTest();
         GuiHost host = new GuiHost("GuiHost HUD input regression", 360, 240, 100);
         GuiHostLoopTest.Check(host.Run(loop), "host returns normally");

@@ -47,6 +47,15 @@ public class WindowsFileSystem : IPlatformFileSystem {
     [DllImport("kernel32", EntryPoint = "DeleteFileW")]
     private static extern int WinDeleteFile(nint path);
 
+    [DllImport("kernel32", EntryPoint = "MoveFileExW")]
+    private static extern int WinMoveFileEx(nint src, nint dst, int flags);
+
+    [DllImport("kernel32", EntryPoint = "SetFileAttributesW")]
+    private static extern int WinSetFileAttributes(nint path, int attrs);
+
+    [DllImport("kernel32", EntryPoint = "GetFileAttributesExW")]
+    private static extern int WinGetFileAttributesEx(nint path, int infoLevelId, nint lpFileInformation);
+
     [DllImport("crt", EntryPoint = "zan_file_remove")]
     private static extern int zan_file_remove(string path);
 
@@ -262,7 +271,31 @@ public class WindowsFileSystem : IPlatformFileSystem {
     }
 
     public void Move(string src, string dst, bool overwrite) {
-        zan_file_rename(src, dst);
+        if (src == null || dst == null || src == "" || dst == "") {
+            throw new IOException("Invalid move path");
+        }
+        if (!this.FileExists(src) && !this.DirectoryExists(src)) {
+            throw new FileNotFoundException("Could not find file: " + src);
+        }
+        if (!overwrite && (this.FileExists(dst) || this.DirectoryExists(dst))) {
+            throw new IOException("Destination already exists: " + dst);
+        }
+        nint wsrc = Wide.Of(src);
+        nint wdst = Wide.Of(dst);
+        int ok = 0;
+        try {
+            if (wsrc != 0 && wdst != 0) {
+                // MOVEFILE_WRITE_THROUGH (0x8) | optional MOVEFILE_REPLACE_EXISTING (0x1)
+                int flags = overwrite ? 9 : 8;
+                ok = WinMoveFileEx(wsrc, wdst, flags);
+            }
+        } finally {
+            if (wsrc != 0) { Wide.Free(wsrc); }
+            if (wdst != 0) { Wide.Free(wdst); }
+        }
+        if (ok == 0) {
+            throw new IOException("Could not move file: " + src + " -> " + dst);
+        }
     }
 
     public long GetLength(string path) {
@@ -274,11 +307,58 @@ public class WindowsFileSystem : IPlatformFileSystem {
     }
 
     public bool SetAttributes(string path, int attrs) {
-        return false;
+        if (path == null || path == "") { return false; }
+        int winAttrs = 0;
+        if ((attrs & 1) != 0) { winAttrs = winAttrs | 1; } // FILE_ATTRIBUTE_READONLY
+        if ((attrs & 2) != 0) { winAttrs = winAttrs | 2; } // FILE_ATTRIBUTE_HIDDEN
+        if (winAttrs == 0) { winAttrs = 128; }             // FILE_ATTRIBUTE_NORMAL
+        nint wpath = Wide.Of(path);
+        if (wpath == 0) { return false; }
+        int ok = 0;
+        try {
+            ok = WinSetFileAttributes(wpath, winAttrs);
+        } finally {
+            Wide.Free(wpath);
+        }
+        return ok != 0;
     }
 
     public long GetTime(string path, int which) {
-        return 0;
+        if (path == null || path == "") { return 0; }
+        nint wpath = Wide.Of(path);
+        if (wpath == 0) { return 0; }
+        // WIN32_FILE_ATTRIBUTE_DATA (36 bytes):
+        //   dwFileAttributes @ 0, ftCreationTime @ 4, ftLastAccessTime @ 12, ftLastWriteTime @ 20
+        nint info = NativeMemory.Alloc(36);
+        if (info == 0) {
+            Wide.Free(wpath);
+            return 0;
+        }
+        long unixSec = 0;
+        try {
+            if (WinGetFileAttributesEx(wpath, 0, info) != 0) {
+                int off = 20; // 0 = LastWrite
+                if (which == 1) { off = 4; }       // Creation
+                else if (which == 2) { off = 12; } // LastAccess
+                Span<byte> ftSpan = new Span<byte>(info + off, 8);
+                long ftLow = ((long)(ftSpan[0] & 255))
+                    | (((long)(ftSpan[1] & 255)) << 8)
+                    | (((long)(ftSpan[2] & 255)) << 16)
+                    | (((long)(ftSpan[3] & 255)) << 24);
+                long ftHigh = ((long)(ftSpan[4] & 255))
+                    | (((long)(ftSpan[5] & 255)) << 8)
+                    | (((long)(ftSpan[6] & 255)) << 16)
+                    | (((long)(ftSpan[7] & 255)) << 24);
+                long ft = (ftHigh << 32) | ftLow;
+                if (ft > 116444736000000000L) {
+                    unixSec = (ft - 116444736000000000L) / 10000000L;
+                }
+            }
+        } finally {
+            NativeMemory.Free(info);
+            Wide.Free(wpath);
+        }
+        return unixSec;
     }
 
     public bool SetTime(string path, int which, long unixSec) {
