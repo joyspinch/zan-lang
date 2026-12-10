@@ -28,14 +28,17 @@ public class AssetStore {
     private List<IAssetProvider> providers;
     // id → 运行时条目。
     private Dictionary<string, AssetEntryState> states;
+    // 扁平条目列表，供 LRU 淘汰直接线性遍历，避免构造 Keys 与重复哈希查表。
+    private List<AssetEntryState> stateList;
     // 使用序号（单调递增，做 LRU 时间戳）。
     private long useCounter;
     // 状态建立序号（同 lastUse 时的定序依据）。
     private long seqCounter;
     // 内存预算（字节）。0 = 不限。
     private long budgetBytes;
-    // 当前已驻留的总字节数。
+    // 当前已驻留的总字节数与条目数。
     private long loadedBytes;
+    private int loadedCount;
     // 统计：真正读了来源的次数。
     private long loadCount;
     // 统计：Acquire 命中（已驻留，直接返回）的次数。
@@ -49,10 +52,12 @@ public class AssetStore {
         this.manifest = manifest != null ? manifest : new AssetManifest();
         this.providers = new List<IAssetProvider>();
         this.states = new Dictionary<string, AssetEntryState>();
+        this.stateList = new List<AssetEntryState>();
         this.useCounter = 0L;
         this.seqCounter = 0L;
         this.budgetBytes = 0L;
         this.loadedBytes = 0L;
+        this.loadedCount = 0;
         this.loadCount = 0L;
         this.hitCount = 0L;
         this.evictCount = 0L;
@@ -167,12 +172,7 @@ public class AssetStore {
 
     // 已驻留资源数。
     public int LoadedCount() {
-        int n = 0;
-        List<string> keys = this.states.Keys;
-        for (int i = 0; i < keys.Count; i = i + 1) {
-            if (this.states[keys[i]].loaded) { n = n + 1; }
-        }
-        return n;
+        return this.loadedCount;
     }
 
     /* ---------- 统计 ---------- */
@@ -200,6 +200,7 @@ public class AssetStore {
         }
         AssetEntryState st = new AssetEntryState(id, kind, path, this.seqCounter);
         this.states[id] = st;
+        this.stateList.Add(st);
         return st;
     }
 
@@ -258,6 +259,7 @@ public class AssetStore {
         st.size = data != null ? (long)data.Length : 0L;
         st.loaded = true;
         this.loadedBytes = this.loadedBytes + st.size;
+        this.loadedCount = this.loadedCount + 1;
         this.loadCount = this.loadCount + 1L;
         this.Touch(st);
     }
@@ -280,6 +282,7 @@ public class AssetStore {
         st.loaded = false;
         st.data = null;
         this.loadedBytes = this.loadedBytes - st.size;
+        this.loadedCount = this.loadedCount - 1;
         st.size = 0L;
         this.evictCount = this.evictCount + 1L;
         AssetEntry e = this.manifest.Get(st.id);
@@ -324,9 +327,8 @@ public class AssetStore {
     // 回收全部闲置资源（不看预算）。返回回收数量。
     public int TrimIdle() {
         int evicted = 0;
-        List<string> keys = this.states.Keys;
         while (true) {
-            AssetEntryState victim = this.PickVictim(keys);
+            AssetEntryState victim = this.PickVictim();
             if (victim == null) { break; }
             this.Unload(victim);
             evicted = evicted + 1;
@@ -336,10 +338,11 @@ public class AssetStore {
 
     // 选淘汰对象：闲置（无引用、无依赖、未钉住）且最久没用的。
     // 同 lastUse 时按状态建立序号定序——保证确定性。
-    private AssetEntryState PickVictim(List<string> keys) {
+    private AssetEntryState PickVictim() {
         AssetEntryState best = null;
-        for (int i = 0; i < keys.Count; i = i + 1) {
-            AssetEntryState st = this.states[keys[i]];
+        int n = this.stateList.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            AssetEntryState st = this.stateList[i];
             if (!st.loaded) { continue; }
             if (st.pinned) { continue; }
             if (st.refCount > 0) { continue; }

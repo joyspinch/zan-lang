@@ -19,23 +19,30 @@ public class LockstepUdpBridge {
     private KcpSession kcp;
     private int framesSent;
     private int framesReceived;
+    private byte[] txBuf;
+    private byte[] rxBuf;
 
     public LockstepUdpBridge(LockstepManager manager, KcpSession session) {
         this.lockstep = manager;
         this.kcp = session;
         this.framesSent = 0;
         this.framesReceived = 0;
+        this.txBuf = new byte[7 + 32 * CMD_BYTES];
+        this.rxBuf = new byte[7 + 256 * CMD_BYTES];
     }
 
     public int FramesSent { get { return this.framesSent; } }
     public int FramesReceived { get { return this.framesReceived; } }
 
-    public static byte[] EncodeFrame(int frameIdx, PlayerCommand[] cmds, int count) {
+    public static int EncodeFrameInto(int frameIdx, PlayerCommand[] cmds, int count, ref byte[] buf) {
         int n = cmds != null ? count : 0;
         if (n < 0) { n = 0; }
         if (cmds != null && n > cmds.Length) { n = cmds.Length; }
         if (n > 256) { n = 256; }
-        byte[] buf = new byte[7 + n * CMD_BYTES];
+        int totalLen = 7 + n * CMD_BYTES;
+        if (buf == null || buf.Length < totalLen) {
+            buf = new byte[totalLen];
+        }
         buf[0] = (byte)MSG_AUTH_FRAME;
         WriteI32(buf, 1, frameIdx);
         buf[5] = (byte)(n & 255);
@@ -57,38 +64,49 @@ public class LockstepUdpBridge {
             WriteI32(buf, off + 20, ext);
             off = off + CMD_BYTES;
         }
+        return totalLen;
+    }
+
+    public static byte[] EncodeFrame(int frameIdx, PlayerCommand[] cmds, int count) {
+        int n = cmds != null ? count : 0;
+        if (n < 0) { n = 0; }
+        if (cmds != null && n > cmds.Length) { n = cmds.Length; }
+        if (n > 256) { n = 256; }
+        byte[] buf = new byte[7 + n * CMD_BYTES];
+        EncodeFrameInto(frameIdx, cmds, n, ref buf);
         return buf;
     }
 
     public bool SendAuthorityFrame(int frameIdx, PlayerCommand[] cmds, int count) {
         if (this.kcp == null) { return false; }
-        byte[] wire = LockstepUdpBridge.EncodeFrame(frameIdx, cmds, count);
-        if (this.kcp.Send(wire) == 0) {
+        int len = LockstepUdpBridge.EncodeFrameInto(frameIdx, cmds, count, ref this.txBuf);
+        if (this.kcp.Send(this.txBuf, 0, len) == 0) {
             this.framesSent = this.framesSent + 1;
             return true;
         }
         return false;
     }
 
-    // 抽取 KCP 中所有完整到达的权威帧并投喂给 LockstepManager。返回接收到的帧数。
+    // 抽取 KCP 中所有完整到达的权威帧并投喂给 LockstepManager（复用 rxBuf 消除每包 byte[] 分配）。
     public int PumpIncoming() {
         if (this.kcp == null || this.lockstep == null) { return 0; }
         int got = 0;
-        byte[] pkt = this.kcp.Recv();
-        while (pkt != null) {
-            if (pkt.Length >= 7 && (pkt[0] & 255) == MSG_AUTH_FRAME) {
-                int frameIdx = ReadI32(pkt, 1);
-                int count = (pkt[5] & 255) | ((pkt[6] & 255) << 8);
-                if (7 + count * CMD_BYTES <= pkt.Length) {
-                    PlayerCommand[] cmds = new PlayerCommand[count];
+        while (true) {
+            int n = this.kcp.RecvInto(this.rxBuf);
+            if (n <= 0) { break; }
+            if (n >= 7 && (this.rxBuf[0] & 255) == MSG_AUTH_FRAME) {
+                int frameIdx = ReadI32(this.rxBuf, 1);
+                int count = (this.rxBuf[5] & 255) | ((this.rxBuf[6] & 255) << 8);
+                if (7 + count * CMD_BYTES <= n) {
+                    PlayerCommand[] cmds = count > 0 ? new PlayerCommand[count] : null;
                     int off = 7;
                     for (int i = 0; i < count; i = i + 1) {
-                        int pid = ReadI32(pkt, off);
-                        int typ = ReadI32(pkt, off + 4);
-                        double tx = (double)ReadI32(pkt, off + 8) / 1000.0;
-                        double ty = (double)ReadI32(pkt, off + 12) / 1000.0;
-                        int tid = ReadI32(pkt, off + 16);
-                        int ext = ReadI32(pkt, off + 20);
+                        int pid = ReadI32(this.rxBuf, off);
+                        int typ = ReadI32(this.rxBuf, off + 4);
+                        double tx = (double)ReadI32(this.rxBuf, off + 8) / 1000.0;
+                        double ty = (double)ReadI32(this.rxBuf, off + 12) / 1000.0;
+                        int tid = ReadI32(this.rxBuf, off + 16);
+                        int ext = ReadI32(this.rxBuf, off + 20);
                         cmds[i] = new PlayerCommand(pid, typ, tx, ty, tid, ext);
                         off = off + CMD_BYTES;
                     }
@@ -97,7 +115,6 @@ public class LockstepUdpBridge {
                     got = got + 1;
                 }
             }
-            pkt = this.kcp.Recv();
         }
         return got;
     }

@@ -22,6 +22,7 @@ public class PhysicsWorld {
     private List<Aabb> aabbs;
     private List<int> dynamicOrder;
     private List<int> staticOrder;
+    private double[] staticPrefixMaxX;
     private bool staticOrderDirty;
     private int stepCounter;
 
@@ -42,6 +43,7 @@ public class PhysicsWorld {
         this.aabbs = new List<Aabb>();
         this.dynamicOrder = new List<int>();
         this.staticOrder = new List<int>();
+        this.staticPrefixMaxX = new double[0];
         this.staticOrderDirty = false;
         this.stepCounter = 0;
     }
@@ -155,10 +157,11 @@ public class PhysicsWorld {
         this.ClearForces();
     }
 
-    // 速度积分：重力 + 外力 + 阻尼。
+    // 速度积分：重力 + 外力 + 阻尼（仅遍历动态体分区）。
     private void IntegrateVelocities(double h) {
-        for (int i = 0; i < this.bodies.Count; i = i + 1) {
-            RigidBody body = this.bodies[i];
+        int dynCount = this.dynamicOrder.Count;
+        for (int i = 0; i < dynCount; i = i + 1) {
+            RigidBody body = this.bodies[this.dynamicOrder[i]];
             if (body.isStatic) { continue; }
             Vec2 accel = this.gravity + body.force * body.invMass;
             body.velocity = body.velocity + accel * h;
@@ -174,20 +177,22 @@ public class PhysicsWorld {
         }
     }
 
-    // 位置积分（真实速度）。
+    // 位置积分（真实速度，仅遍历动态体分区）。
     private void IntegratePositions(double h) {
-        for (int i = 0; i < this.bodies.Count; i = i + 1) {
-            RigidBody body = this.bodies[i];
+        int dynCount = this.dynamicOrder.Count;
+        for (int i = 0; i < dynCount; i = i + 1) {
+            RigidBody body = this.bodies[this.dynamicOrder[i]];
             if (body.isStatic) { continue; }
             body.position = body.position + body.velocity * h;
             body.angle = body.angle + body.angularVelocity * h;
         }
     }
 
-    // 位置积分（伪速度：只用于穿透修正，不进入真实速度）。
+    // 位置积分（伪速度：只用于穿透修正，不进入真实速度，仅遍历动态体分区）。
     private void ApplyPseudoPositions(double h) {
-        for (int i = 0; i < this.bodies.Count; i = i + 1) {
-            RigidBody body = this.bodies[i];
+        int dynCount = this.dynamicOrder.Count;
+        for (int i = 0; i < dynCount; i = i + 1) {
+            RigidBody body = this.bodies[this.dynamicOrder[i]];
             if (body.isStatic) { continue; }
             body.position = body.position + body.pseudoVelocity * h;
             body.angle = body.angle + body.pseudoAngularVelocity * h;
@@ -267,8 +272,19 @@ public class PhysicsWorld {
             }
         }
         this.SortOrderList(this.dynamicOrder);
-        if (this.staticOrderDirty) {
+        if (this.staticOrderDirty || this.staticPrefixMaxX.Length < statCount) {
             this.SortOrderList(this.staticOrder);
+            if (this.staticPrefixMaxX.Length < statCount) {
+                int nextCap = this.staticPrefixMaxX.Length < 16 ? 16 : this.staticPrefixMaxX.Length * 2;
+                while (nextCap < statCount) { nextCap = nextCap * 2; }
+                this.staticPrefixMaxX = new double[nextCap];
+            }
+            double runMax = 0.0;
+            for (int k = 0; k < statCount; k = k + 1) {
+                double mx = this.aabbs[this.staticOrder[k]].maxX;
+                if (k == 0 || mx > runMax) { runMax = mx; }
+                this.staticPrefixMaxX[k] = runMax;
+            }
             this.staticOrderDirty = false;
         }
         for (int i = 0; i < this.contacts.Count; i = i + 1) {
@@ -286,15 +302,25 @@ public class PhysicsWorld {
                 this.TestBroadphasePair(ia, ib);
             }
         }
-        for (int i = 0; i < dynCount; i = i + 1) {
-            int ia = this.dynamicOrder[i];
-            Aabb aabbA = this.aabbs[ia];
-            for (int j = 0; j < statCount; j = j + 1) {
-                int ib = this.staticOrder[j];
-                Aabb aabbB = this.aabbs[ib];
-                if (aabbB.minX > aabbA.maxX) { break; }
-                if (!aabbA.Overlaps(aabbB)) { continue; }
-                this.TestBroadphasePair(ia, ib);
+        if (statCount > 0) {
+            for (int i = 0; i < dynCount; i = i + 1) {
+                int ia = this.dynamicOrder[i];
+                Aabb aabbA = this.aabbs[ia];
+                // 二分跳过所有 maxX < aabbA.minX 的静态前缀，将 O(D*S) 降至 O(D log S + overlaps)。
+                int lo = 0;
+                int hi = statCount;
+                while (lo < hi) {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if (this.staticPrefixMaxX[mid] < aabbA.minX) { lo = mid + 1; }
+                    else { hi = mid; }
+                }
+                for (int j = lo; j < statCount; j = j + 1) {
+                    int ib = this.staticOrder[j];
+                    Aabb aabbB = this.aabbs[ib];
+                    if (aabbB.minX > aabbA.maxX) { break; }
+                    if (!aabbA.Overlaps(aabbB)) { continue; }
+                    this.TestBroadphasePair(ia, ib);
+                }
             }
         }
         this.PruneStaleContacts();

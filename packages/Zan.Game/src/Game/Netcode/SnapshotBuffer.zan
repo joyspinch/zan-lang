@@ -18,8 +18,9 @@ public class SnapshotBuffer {
     private byte[][] slots;
     // 每槽的有效长度。
     private int[] lengths;
-    // 每槽的校验和。
+    // 每槽的校验和（惰性计算，仅 ChecksumOf 查询时才算 FNV-1a）。
     private int[] checksums;
+    private bool[] checksumComputed;
     // 每槽是否有效。
     private bool[] valid;
     // 容量。
@@ -37,12 +38,14 @@ public class SnapshotBuffer {
         this.slots = new byte[cap][];
         this.lengths = new int[cap];
         this.checksums = new int[cap];
+        this.checksumComputed = new bool[cap];
         this.valid = new bool[cap];
         for (int i = 0; i < cap; i = i + 1) {
             this.frames[i] = -1;
             this.slots[i] = new byte[size];
             this.lengths[i] = 0;
             this.checksums[i] = 0;
+            this.checksumComputed[i] = false;
             this.valid[i] = false;
         }
     }
@@ -53,7 +56,26 @@ public class SnapshotBuffer {
     // 单帧状态字节数。
     public int StateSize() { return this.stateSize; }
 
-    // 存一份快照（拷贝 stateSize 字节）。
+    // 零拷贝写入：直接取该帧槽位内部缓冲供调用方写入，写完后调用 CommitSlot。
+    public byte[] AcquireSlotBuffer(int frameIndex) {
+        if (frameIndex < 0) { return null; }
+        return this.slots[frameIndex % this.capacity];
+    }
+
+    public void CommitSlot(int frameIndex, int length) {
+        if (frameIndex < 0) { return; }
+        int slot = frameIndex % this.capacity;
+        int n = length;
+        if (n < 0) { n = 0; }
+        if (n > this.stateSize) { n = this.stateSize; }
+        this.lengths[slot] = n;
+        this.checksums[slot] = 0;
+        this.checksumComputed[slot] = false;
+        this.frames[slot] = frameIndex;
+        this.valid[slot] = true;
+    }
+
+    // 存一份快照（拷贝 stateSize 字节，校验和延后至 ChecksumOf 按需计算）。
     public void Store(int frameIndex, byte[] data) {
         if (frameIndex < 0 || data == null) { return; }
         int slot = frameIndex % this.capacity;
@@ -63,7 +85,8 @@ public class SnapshotBuffer {
             NativeMemory.Copy((nint)dst, (nint)data, n);
         }
         this.lengths[slot] = n;
-        this.checksums[slot] = Checksum.Of(dst, n);
+        this.checksums[slot] = 0;
+        this.checksumComputed[slot] = false;
         this.frames[slot] = frameIndex;
         this.valid[slot] = true;
     }
@@ -75,10 +98,15 @@ public class SnapshotBuffer {
         return this.valid[slot] && this.frames[slot] == frameIndex;
     }
 
-    // 该帧快照的校验和（不在则返回 -1）。
+    // 该帧快照的校验和（不在则返回 -1；首次查询时惰性计算）。
     public int ChecksumOf(int frameIndex) {
         if (!this.Has(frameIndex)) { return -1; }
-        return this.checksums[frameIndex % this.capacity];
+        int slot = frameIndex % this.capacity;
+        if (!this.checksumComputed[slot]) {
+            this.checksums[slot] = Checksum.Of(this.slots[slot], this.lengths[slot]);
+            this.checksumComputed[slot] = true;
+        }
+        return this.checksums[slot];
     }
 
     // 把该帧的快照拷进 dest（dest 长度需 >= StateSize()）。
@@ -103,6 +131,7 @@ public class SnapshotBuffer {
             this.frames[i] = -1;
             this.lengths[i] = 0;
             this.checksums[i] = 0;
+            this.checksumComputed[i] = false;
             this.valid[i] = false;
         }
     }

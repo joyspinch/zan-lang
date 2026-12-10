@@ -38,6 +38,11 @@ public class WfcSolver {
     private long[] scratchAllowed;  // [wordCount]
     private int[] propQueue;
     private bool[] propInQueue;
+    // 确定性最小熵索引堆：仅追踪 1 < domainCounts[c] < tileCount 的收缩前沿，平局按最小格号定序。
+    private int[] entropyHeap;
+    private int[] entropyHeapPos;
+    private int entropyHeapSize;
+    private int uncollapsedCursor;
     // 随机源。
     private Rng rng;
     // 已坍缩的格子数。
@@ -62,6 +67,10 @@ public class WfcSolver {
         this.scratchAllowed = null;
         this.propQueue = null;
         this.propInQueue = null;
+        this.entropyHeap = null;
+        this.entropyHeapPos = null;
+        this.entropyHeapSize = 0;
+        this.uncollapsedCursor = 0;
         this.collapsedCount = 0;
         this.conflict = "";
         this.conflictCell = -1;
@@ -160,6 +169,7 @@ public class WfcSolver {
                 }
                 this.domainBits[baseOff + (chosenIdx >> 6)] = 1L << (chosenIdx & 63);
                 this.domainCounts[cell] = 1;
+                this.UpdateEntropyHeap(cell);
                 this.collapsedCount = this.collapsedCount + 1;
             }
             if (!this.Propagate(cell)) {
@@ -224,31 +234,112 @@ public class WfcSolver {
         this.domainBits = new long[cellCount * wc];
         this.domainCounts = new int[cellCount];
         this.scratchAllowed = new long[wc];
+        if (this.propQueue == null || this.propQueue.Length < cellCount) {
+            this.propQueue = new int[cellCount];
+            this.propInQueue = new bool[cellCount];
+            this.entropyHeap = new int[cellCount];
+            this.entropyHeapPos = new int[cellCount];
+        }
+        this.entropyHeapSize = 0;
+        this.uncollapsedCursor = 0;
         for (int c = 0; c < cellCount; c = c + 1) {
             int cbase = c * wc;
             for (int k = 0; k < wc; k = k + 1) {
                 this.domainBits[cbase + k] = allMask[k];
             }
             this.domainCounts[c] = this.tileCount;
+            this.propInQueue[c] = false;
+            this.entropyHeapPos[c] = -1;
+        }
+    }
+
+    private bool EntropyLess(int cellA, int cellB) {
+        int ca = this.domainCounts[cellA];
+        int cb = this.domainCounts[cellB];
+        if (ca != cb) { return ca < cb; }
+        return cellA < cellB;
+    }
+
+    private void HeapSwap(int i, int j) {
+        int a = this.entropyHeap[i];
+        int b = this.entropyHeap[j];
+        this.entropyHeap[i] = b;
+        this.entropyHeap[j] = a;
+        this.entropyHeapPos[b] = i;
+        this.entropyHeapPos[a] = j;
+    }
+
+    private void HeapSiftUp(int i) {
+        while (i > 0) {
+            int p = (i - 1) >> 1;
+            if (!this.EntropyLess(this.entropyHeap[i], this.entropyHeap[p])) { break; }
+            this.HeapSwap(i, p);
+            i = p;
+        }
+    }
+
+    private void HeapSiftDown(int i) {
+        int n = this.entropyHeapSize;
+        while (true) {
+            int l = (i << 1) + 1;
+            if (l >= n) { break; }
+            int best = l;
+            int r = l + 1;
+            if (r < n && this.EntropyLess(this.entropyHeap[r], this.entropyHeap[l])) {
+                best = r;
+            }
+            if (!this.EntropyLess(this.entropyHeap[best], this.entropyHeap[i])) { break; }
+            this.HeapSwap(i, best);
+            i = best;
+        }
+    }
+
+    private void UpdateEntropyHeap(int cell) {
+        int cnt = this.domainCounts[cell];
+        int pos = this.entropyHeapPos[cell];
+        if (cnt <= 1 || cnt >= this.tileCount) {
+            if (pos >= 0) {
+                int last = this.entropyHeapSize - 1;
+                this.entropyHeapSize = last;
+                if (pos < last) {
+                    int moved = this.entropyHeap[last];
+                    this.entropyHeap[pos] = moved;
+                    this.entropyHeapPos[moved] = pos;
+                    this.entropyHeapPos[cell] = -1;
+                    this.HeapSiftUp(pos);
+                    this.HeapSiftDown(this.entropyHeapPos[moved]);
+                } else {
+                    this.entropyHeapPos[cell] = -1;
+                }
+            }
+            return;
+        }
+        if (pos < 0) {
+            int idx = this.entropyHeapSize;
+            this.entropyHeapSize = idx + 1;
+            this.entropyHeap[idx] = cell;
+            this.entropyHeapPos[cell] = idx;
+            this.HeapSiftUp(idx);
+        } else {
+            this.HeapSiftUp(pos);
         }
     }
 
     // 挑熵最低的格子（候选数最少且 > 1）；没有则返回 -1。
     //
-    // 平局时取**索引最小**的——保证确定性（不依赖遍历顺序的偶然性）。
+    // 平局时取**索引最小**的——与全表线性扫描严格同构，保证 100% 确定性。
     private int PickLowestEntropy() {
-        int best = -1;
-        int bestCount = 0;
-        int cellCount = this.domainCounts.Length;
-        for (int i = 0; i < cellCount; i = i + 1) {
-            int c = this.domainCounts[i];
-            if (c <= 1) { continue; }
-            if (best < 0 || c < bestCount) {
-                best = i;
-                bestCount = c;
-            }
+        if (this.entropyHeapSize > 0) {
+            return this.entropyHeap[0];
         }
-        return best;
+        int cellCount = this.domainCounts.Length;
+        while (this.uncollapsedCursor < cellCount && this.domainCounts[this.uncollapsedCursor] <= 1) {
+            this.uncollapsedCursor = this.uncollapsedCursor + 1;
+        }
+        if (this.uncollapsedCursor < cellCount) {
+            return this.uncollapsedCursor;
+        }
+        return -1;
     }
 
     // 按权重挑一个候选瓦片索引（与原候选列表按瓦片加入顺序一致，保证同 seed 完全确定性）。
@@ -307,12 +398,6 @@ public class WfcSolver {
     private bool Propagate(int startCell) {
         int cellCount = this.width * this.height;
         int wc = this.wordCount;
-        if (this.propQueue == null || this.propQueue.Length < cellCount) {
-            this.propQueue = new int[cellCount];
-            this.propInQueue = new bool[cellCount];
-        } else {
-            for (int i = 0; i < cellCount; i = i + 1) { this.propInQueue[i] = false; }
-        }
         int[] queue = this.propQueue;
         bool[] inQueue = this.propInQueue;
         int head = 0;
@@ -362,7 +447,13 @@ public class WfcSolver {
                     continue;
                 }
                 this.domainCounts[ncell] = newCount;
+                this.UpdateEntropyHeap(ncell);
                 if (newCount == 0) {
+                    while (head != tail) {
+                        inQueue[queue[head]] = false;
+                        head = head + 1;
+                        if (head >= cellCount) { head = 0; }
+                    }
                     this.MarkConflict(ncell);
                     return false;
                 }

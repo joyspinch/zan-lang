@@ -62,13 +62,42 @@ public class PacketFramer {
         // 4. routeId (大端 8 字节)
         WriteInt64(bytes, 12, packet.routeId);
 
-        // 5. payload
+        // 5. payload（整块拷贝）
         if (packet.payload != null && payLen > 0) {
-            for (int i = 0; i < payLen; i = i + 1) {
-                bytes[Packet.HEADER_SIZE + i] = packet.payload[i];
-            }
+            Array.Copy(packet.payload, 0, bytes, Packet.HEADER_SIZE, payLen);
         }
         return bytes;
+    }
+
+    // 复用发送缓冲编码整包，返回写入字节数（热路径零分配）。
+    public static int EncodeInto(Packet packet, ref byte[] scratch) {
+        if (packet == null) { return 0; }
+        int payLen = packet.payload == null ? 0 : packet.payloadLength;
+        if (packet.payload != null && payLen > packet.payload.Length) {
+            payLen = packet.payload.Length;
+        }
+        if (payLen < 0) { payLen = 0; }
+        long totalLenL = (long)Packet.HEADER_SIZE + (long)payLen;
+        if (totalLenL > 2147483647L) {
+            throw new ArgumentException("PacketFramer payload overflow");
+        }
+        int totalLen = (int)totalLenL;
+        if (scratch == null || scratch.Length < totalLen) {
+            int cap = (scratch == null || scratch.Length < 256) ? 256 : scratch.Length * 2;
+            while (cap < totalLen) {
+                if (cap > 1073741823) { cap = totalLen; break; }
+                cap = cap * 2;
+            }
+            scratch = new byte[cap];
+        }
+        WriteInt32(scratch, 0, totalLen);
+        WriteInt32(scratch, 4, packet.opCode);
+        WriteInt32(scratch, 8, packet.seq);
+        WriteInt64(scratch, 12, packet.routeId);
+        if (packet.payload != null && payLen > 0) {
+            Array.Copy(packet.payload, 0, scratch, Packet.HEADER_SIZE, payLen);
+        }
+        return totalLen;
     }
 
     // 接收字节流追加到缓冲中。
@@ -77,12 +106,14 @@ public class PacketFramer {
             return false;
         }
 
-        // 检查缓冲容量，必要时压缩或扩容
-        this.EnsureCapacity(count);
-
-        for (int i = 0; i < count; i = i + 1) {
-            this.buffer[this.writePos + i] = chunk[offset + i];
+        // 检查缓冲容量，受 maxPacketSize*2 上界约束防恶意半包/不 Poll 撑爆内存
+        if (!this.EnsureCapacity(count)) {
+            this.corrupted = true;
+            this.Reset();
+            return false;
         }
+
+        Array.Copy(chunk, offset, this.buffer, this.writePos, count);
         this.writePos = this.writePos + count;
         return true;
     }
@@ -116,10 +147,7 @@ public class PacketFramer {
         byte[] payload = null;
         if (payloadLen > 0) {
             payload = new byte[payloadLen];
-            int pStart = this.readPos + Packet.HEADER_SIZE;
-            for (int i = 0; i < payloadLen; i = i + 1) {
-                payload[i] = this.buffer[pStart + i];
-            }
+            Array.Copy(this.buffer, this.readPos + Packet.HEADER_SIZE, payload, 0, payloadLen);
         }
 
         this.readPos = this.readPos + totalLen;
@@ -142,44 +170,49 @@ public class PacketFramer {
         return this.writePos - this.readPos;
     }
 
-    private void EnsureCapacity(int needed) {
-        if (needed <= 0) { return; }
+    private bool EnsureCapacity(int needed) {
+        if (needed <= 0) { return true; }
         int available = this.buffer.Length - this.writePos;
         if (available >= needed) {
-            return;
+            return true;
         }
 
         int unconsumed = this.writePos - this.readPos;
-        // 如果头部有空出的已读区域，先向前紧凑搬移
-        if (this.readPos > 0) {
-            for (int i = 0; i < unconsumed; i = i + 1) {
-                this.buffer[i] = this.buffer[this.readPos + i];
+        long target = (long)unconsumed + (long)needed;
+        long maxBuf = (long)this.maxPacketSize * 2L;
+        if (maxBuf < (long)this.buffer.Length) { maxBuf = (long)this.buffer.Length; }
+        if (maxBuf > 2147483647L) { maxBuf = 2147483647L; }
+        if (target > maxBuf) {
+            return false;
+        }
+
+        // 若单靠当前缓冲紧凑即可容纳，仅原地前移一次；否则直接一次拷贝进新缓冲（零二次搬移）。
+        if (target <= (long)this.buffer.Length) {
+            if (this.readPos > 0 && unconsumed > 0) {
+                Array.Copy(this.buffer, this.readPos, this.buffer, 0, unconsumed);
             }
             this.readPos = 0;
             this.writePos = unconsumed;
+            return true;
         }
 
-        // 重新检查容量，若仍不够则以 64 位算术防溢出扩容
-        if (this.buffer.Length - this.writePos < needed) {
-            long target = (long)this.writePos + (long)needed;
-            if (target > 2147483647L) {
-                throw new ArgumentException("PacketFramer buffer capacity overflow");
+        long newCap = (long)this.buffer.Length * 2L;
+        if (newCap < 16L) { newCap = 16L; }
+        while (newCap < target) {
+            newCap = newCap * 2L;
+            if (newCap > maxBuf) {
+                newCap = target;
+                break;
             }
-            long newCap = (long)this.buffer.Length * 2L;
-            if (newCap < 16L) { newCap = 16L; }
-            while (newCap < target) {
-                newCap = newCap * 2L;
-                if (newCap > 2147483647L) {
-                    newCap = target;
-                    break;
-                }
-            }
-            byte[] newBuf = new byte[(int)newCap];
-            for (int i = 0; i < this.writePos; i = i + 1) {
-                newBuf[i] = this.buffer[i];
-            }
-            this.buffer = newBuf;
         }
+        byte[] newBuf = new byte[(int)newCap];
+        if (unconsumed > 0) {
+            Array.Copy(this.buffer, this.readPos, newBuf, 0, unconsumed);
+        }
+        this.buffer = newBuf;
+        this.readPos = 0;
+        this.writePos = unconsumed;
+        return true;
     }
 
     public static void WriteInt32(byte[] dest, int offset, int val) {

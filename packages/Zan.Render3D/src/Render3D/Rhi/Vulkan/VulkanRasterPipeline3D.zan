@@ -113,6 +113,11 @@ public sealed class VulkanRasterPipeline3D {
     private ulong depthImage;
     private ulong depthMem;
     private ulong depthView;
+    // 持久帧级原生临时块：消除 RenderFrame 每帧 9 次 NativeMemory.Alloc/Free。
+    // 布局（总 360 字节）：
+    //   0..32: clearVals(32) | 32..96: rpbi(64) | 96..120: vpStruct(24) | 120..136: scStruct(16)
+    //   136..264: pcBuf(128) | 264..272: vbArr(8) | 272..280: vbOff(8) | 280..288: dsArr(8) | 288..344: copyRegion(56)
+    private nint frameScratch;
     private ulong renderPass;
     private ulong framebuffer;
     private ulong sampler;
@@ -710,7 +715,12 @@ public sealed class VulkanRasterPipeline3D {
 
     public bool RenderFrame(List<VulkanDrawItem3D> items, float clearR, float clearG, float clearB, bool copyToReadback) {
         if (!this.ready || items == null) { return false; }
-        nint clearVals = NativeMemory.Alloc(32);
+        if (this.frameScratch == (nint)0) {
+            this.frameScratch = NativeMemory.Alloc(352);
+            if (this.frameScratch == (nint)0) { return false; }
+        }
+        nint scratch = this.frameScratch;
+        nint clearVals = scratch + (nint)0;
         NativeMemory.Write<float>(clearVals + (nint)0, clearR);
         NativeMemory.Write<float>(clearVals + (nint)4, clearG);
         NativeMemory.Write<float>(clearVals + (nint)8, clearB);
@@ -718,7 +728,7 @@ public sealed class VulkanRasterPipeline3D {
         NativeMemory.Write<float>(clearVals + (nint)16, 1.0f);
         NativeMemory.Write<uint>(clearVals + (nint)20, 0u);
 
-        nint rpbi = NativeMemory.Alloc(64);
+        nint rpbi = scratch + (nint)32;
         NativeMemory.Fill(rpbi, 0, 64);
         NativeMemory.Write<uint>(rpbi + (nint)0, 43u);
         NativeMemory.Write<ulong>(rpbi + (nint)16, this.renderPass);
@@ -728,7 +738,7 @@ public sealed class VulkanRasterPipeline3D {
         NativeMemory.Write<uint>(rpbi + (nint)48, 2u);
         NativeMemory.Write<nint>(rpbi + (nint)56, clearVals);
 
-        nint vpStruct = NativeMemory.Alloc(24);
+        nint vpStruct = scratch + (nint)96;
         NativeMemory.Write<float>(vpStruct + (nint)0, 0.0f);
         NativeMemory.Write<float>(vpStruct + (nint)4, 0.0f);
         NativeMemory.Write<float>(vpStruct + (nint)8, (float)this.width);
@@ -736,19 +746,19 @@ public sealed class VulkanRasterPipeline3D {
         NativeMemory.Write<float>(vpStruct + (nint)16, 0.0f);
         NativeMemory.Write<float>(vpStruct + (nint)20, 1.0f);
 
-        nint scStruct = NativeMemory.Alloc(16);
+        nint scStruct = scratch + (nint)120;
         NativeMemory.Write<int>(scStruct + (nint)0, 0);
         NativeMemory.Write<int>(scStruct + (nint)4, 0);
         NativeMemory.Write<uint>(scStruct + (nint)8, (uint)this.width);
         NativeMemory.Write<uint>(scStruct + (nint)12, (uint)this.height);
 
-        nint pcBuf = NativeMemory.Alloc(128);
-        nint vbArr = NativeMemory.Alloc(8);
-        nint vbOff = NativeMemory.Alloc(8);
+        nint pcBuf = scratch + (nint)136;
+        nint vbArr = scratch + (nint)264;
+        nint vbOff = scratch + (nint)272;
         NativeMemory.Write<ulong>(vbOff, 0UL);
-        nint dsArr = NativeMemory.Alloc(8);
+        nint dsArr = scratch + (nint)280;
 
-        nint copyRegion = NativeMemory.Alloc(56);
+        nint copyRegion = scratch + (nint)288;
         NativeMemory.Fill(copyRegion, 0, 56);
         NativeMemory.Write<uint>(copyRegion + (nint)16, 1u);
         NativeMemory.Write<uint>(copyRegion + (nint)28, 1u);
@@ -758,9 +768,6 @@ public sealed class VulkanRasterPipeline3D {
 
         ulong rbVkBuf = copyToReadback ? this.EnsureReadbackVkBuffer() : 0UL;
         if (copyToReadback && rbVkBuf == 0UL) {
-            NativeMemory.Free(copyRegion); NativeMemory.Free(dsArr); NativeMemory.Free(vbOff); NativeMemory.Free(vbArr);
-            NativeMemory.Free(pcBuf); NativeMemory.Free(scStruct); NativeMemory.Free(vpStruct);
-            NativeMemory.Free(rpbi); NativeMemory.Free(clearVals);
             return false;
         }
         nint cmd = this.vk.RawCommandBuffer;
@@ -770,6 +777,8 @@ public sealed class VulkanRasterPipeline3D {
             NativeMemory.InvokeVoid(this.fnCmdSetViewport, cmd, 0u, 1u, vpStruct);
             NativeMemory.InvokeVoid(this.fnCmdSetScissor, cmd, 0u, 1u, scStruct);
             ulong lastBoundSet = 0UL;
+            ulong lastVbuf = 0UL;
+            ulong lastIbuf = 0UL;
             for (int i = 0; i < items.Count; i = i + 1) {
                 VulkanDrawItem3D it = items[i];
                 if (it == null || it.IndexCount <= 0 || it.MvpColMajor == null || it.MvpColMajor.Length < 16) { continue; }
@@ -803,9 +812,15 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.At<float>(pcBuf, 31L) = it.SpecularStrength;
 
                 NativeMemory.InvokeVoid(this.fnCmdPushConstants, cmd, this.pipeLayout, 0x11u, 0u, 128u, pcBuf);
-                NativeMemory.Write<ulong>(vbArr, vbuf);
-                NativeMemory.InvokeVoid(this.fnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
-                NativeMemory.InvokeVoid(this.fnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
+                if (vbuf != lastVbuf) {
+                    NativeMemory.Write<ulong>(vbArr, vbuf);
+                    NativeMemory.InvokeVoid(this.fnCmdBindVertexBuffers, cmd, 0u, 1u, vbArr, vbOff);
+                    lastVbuf = vbuf;
+                }
+                if (ibuf != lastIbuf) {
+                    NativeMemory.InvokeVoid(this.fnCmdBindIndexBuffer, cmd, ibuf, 0UL, 1u);
+                    lastIbuf = ibuf;
+                }
                 NativeMemory.InvokeVoid(this.fnCmdDrawIndexed, cmd, (uint)it.IndexCount, 1u, 0u, 0, 0u);
             }
             NativeMemory.InvokeVoid(this.fnCmdEndRenderPass, cmd);
@@ -813,16 +828,6 @@ public sealed class VulkanRasterPipeline3D {
                 NativeMemory.InvokeVoid(this.fnCmdCopyImageToBuffer, cmd, this.colorImage, 6u, rbVkBuf, 1u, copyRegion);
             }
         });
-
-        NativeMemory.Free(copyRegion);
-        NativeMemory.Free(dsArr);
-        NativeMemory.Free(vbOff);
-        NativeMemory.Free(vbArr);
-        NativeMemory.Free(pcBuf);
-        NativeMemory.Free(scStruct);
-        NativeMemory.Free(vpStruct);
-        NativeMemory.Free(rpbi);
-        NativeMemory.Free(clearVals);
         return ok;
     }
 
@@ -865,6 +870,10 @@ public sealed class VulkanRasterPipeline3D {
             if (this.colorView != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImageView, dev, this.colorView, (nint)0); this.colorView = 0UL; }
             if (this.colorImage != 0UL) { NativeMemory.InvokeVoid(this.fnDestroyImage, dev, this.colorImage, (nint)0); this.colorImage = 0UL; }
             if (this.colorMem != 0UL) { NativeMemory.InvokeVoid(this.vk.FnFreeMemory, dev, this.colorMem, (nint)0); this.colorMem = 0UL; }
+        }
+        if (this.frameScratch != (nint)0) {
+            NativeMemory.Free(this.frameScratch);
+            this.frameScratch = (nint)0;
         }
         this.ready = false;
     }

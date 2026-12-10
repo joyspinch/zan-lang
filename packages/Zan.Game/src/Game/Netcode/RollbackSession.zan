@@ -17,6 +17,7 @@ public class RollbackSession {
     private int currentFrame;
     private int pendingResim;
     private int[] lastKnown;
+    private int[] resimPredicted;
     private int[] checksumValues;
     private int[] checksumFrames;
     private bool[] checksumValid;
@@ -46,6 +47,7 @@ public class RollbackSession {
         this.currentFrame = -1;
         this.pendingResim = -1;
         this.lastKnown = new int[players];
+        this.resimPredicted = new int[players];
         this.checksumCapacity = cap;
         this.checksumValues = new int[cap];
         this.checksumFrames = new int[cap];
@@ -96,8 +98,11 @@ public class RollbackSession {
         this.FillRemoteInputs(rec, frame, true);
 
         if (this.captureFn != null) {
-            this.captureFn(this.scratch);
-            this.snapshots.Store(frame, this.scratch);
+            byte[] slotBuf = this.snapshots.AcquireSlotBuffer(frame);
+            if (slotBuf != null) {
+                this.captureFn(slotBuf);
+                this.snapshots.CommitSlot(frame, slotBuf.Length);
+            }
         }
         if (this.stepFn != null) {
             this.stepFn(frame, rec.inputs);
@@ -157,6 +162,13 @@ public class RollbackSession {
             this.restoreFn(this.scratch);
         }
 
+        // 预热重放起点前各远端玩家最近权威输入，重放循环中 O(1) 增量前推，避免 O(W*P*Cap) 回扫。
+        for (int p = 0; p < this.playerCount; p = p + 1) {
+            if (p != this.localPlayerId) {
+                this.resimPredicted[p] = this.PredictInput(start, p);
+            }
+        }
+
         int replayed = 0;
         for (int f = start; f <= this.currentFrame; f = f + 1) {
             InputFrame rec = this.inputs.Get(f);
@@ -164,11 +176,21 @@ public class RollbackSession {
                 this.pendingResim = -1;
                 return -1;
             }
-            this.FillRemoteInputs(rec, f, false);
-            // 同步更新重放中间帧的状态快照，避免后续更晚起始帧的连续回滚读取到旧预测状态导致失步。
+            for (int p = 0; p < this.playerCount; p = p + 1) {
+                if (p == this.localPlayerId) { continue; }
+                if (rec.IsAuthoritative(p)) {
+                    this.resimPredicted[p] = rec.InputOf(p);
+                } else {
+                    rec.SetPredicted(p, this.resimPredicted[p]);
+                }
+            }
+            // 同步更新重放中间帧的状态快照（直写环形槽位零拷贝）。
             if (f > start && this.captureFn != null) {
-                this.captureFn(this.scratch);
-                this.snapshots.Store(f, this.scratch);
+                byte[] slotBuf = this.snapshots.AcquireSlotBuffer(f);
+                if (slotBuf != null) {
+                    this.captureFn(slotBuf);
+                    this.snapshots.CommitSlot(f, slotBuf.Length);
+                }
             }
             if (this.stepFn != null) {
                 this.stepFn(f, rec.inputs);

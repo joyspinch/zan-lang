@@ -115,6 +115,13 @@ public sealed class UniversalMasterRenderer3D {
     private bool windowAttached;
     private nint boundWindowHandle;
     private float[] prevDeferredVp;
+    private bool hasPrevDeferredVp;
+    private UniversalShadowScene3D reuseFallbackShadow;
+    private MetalShadowScene3D reuseMetalShadow;
+    private float[] swMdlCol;
+    private float[] swMvpCol;
+    private float[] swMvpRow;
+    private float[] swMdlRow;
 
     private VulkanDevice3D vkDev;
     private VulkanSwapchain3D vkSwap;
@@ -830,13 +837,17 @@ public sealed class UniversalMasterRenderer3D {
                 D3D12SsrTaaConfig3D stc = this.reuseD3dSsrTaa;
                 stc.EnableSsr = postCfg.EnableSsr; stc.EnableTaa = postCfg.EnableTaa;
                 stc.SsrStrength = postCfg.SsrStrength; stc.TaaAlpha = postCfg.TaaAlpha;
-                float[] prevVp = this.prevDeferredVp != null ? this.prevDeferredVp : s.ViewProjColMajor;
+                float[] prevVp = this.hasPrevDeferredVp && this.prevDeferredVp != null ? this.prevDeferredVp : s.ViewProjColMajor;
                 if (!this.d3dSsrTaa.ExecuteFromDeferredPipeline(this.d3dDeferred, s.ViewProjColMajor, prevVp,
                                                                 s.EyeX, s.EyeY, s.EyeZ, stc, copyToReadback && !runPost)) {
                     if (batched) { this.d3dDev.AbortFrameBatch(); }
                     return false;
                 }
-                this.prevDeferredVp = s.ViewProjColMajor;
+                if (s.ViewProjColMajor != null && s.ViewProjColMajor.Length >= 16) {
+                    if (this.prevDeferredVp == null) { this.prevDeferredVp = new float[16]; }
+                    for (int k = 0; k < 16; k = k + 1) { this.prevDeferredVp[k] = s.ViewProjColMajor[k]; }
+                    this.hasPrevDeferredVp = true;
+                }
                 this.lastFrameUsedSsrTaa = true;
             } else if (runSsao && this.d3dSsao != null) {
                 if (this.reuseD3dSsao == null) { this.reuseD3dSsao = new D3D12SsaoConfig3D(); }
@@ -872,8 +883,9 @@ public sealed class UniversalMasterRenderer3D {
             return true;
         }
 
-        // 不支持延迟管线的后端（Metal / CPU Software）自动回落至前向光照保证渲染不中断
-        UniversalShadowScene3D fb = new UniversalShadowScene3D();
+        // 不支持延迟管线的后端（Metal / CPU Software）自动回落至前向光照保证渲染不中断（复用配置对象）
+        if (this.reuseFallbackShadow == null) { this.reuseFallbackShadow = new UniversalShadowScene3D(); }
+        UniversalShadowScene3D fb = this.reuseFallbackShadow;
         fb.ViewProjColMajor = s.ViewProjColMajor;
         fb.LightViewProjColMajor = UniversalShadowScene3D.BuildDirectionalLightOrthoColMajor(
             s.SunDirX, s.SunDirY, s.SunDirZ, s.TgtX, s.TgtY, s.TgtZ, 12.0f, 20.0f, 1.0f, 45.0f, true);
@@ -998,7 +1010,8 @@ public sealed class UniversalMasterRenderer3D {
         }
 
         if (this.activeBackend == GpuBackendKind3D.Metal && this.mtlShadow != null) {
-            MetalShadowScene3D ms = new MetalShadowScene3D();
+            if (this.reuseMetalShadow == null) { this.reuseMetalShadow = new MetalShadowScene3D(); }
+            MetalShadowScene3D ms = this.reuseMetalShadow;
             ms.ViewProjColMajor = s.ViewProjColMajor; ms.LightViewProjColMajor = s.LightViewProjColMajor;
             ms.LightDirX = s.LightDirX; ms.LightDirY = s.LightDirY; ms.LightDirZ = s.LightDirZ;
             ms.CamPosX = s.CamPosX; ms.CamPosY = s.CamPosY; ms.CamPosZ = s.CamPosZ;
@@ -1016,14 +1029,32 @@ public sealed class UniversalMasterRenderer3D {
             this.softRaster.ClearLights();
             this.softRaster.Ambient = s.Ambient;
             this.softRaster.AddDirectionalLight(s.LightDirX, s.LightDirY, s.LightDirZ, (s.LightR + s.LightG + s.LightB) / 3.0f, 0.0f);
-            float[] mdlCol = new float[16]; float[] mvpRow = new float[16]; float[] mdlRow = new float[16];
+            if (this.swMdlCol == null) {
+                this.swMdlCol = new float[16];
+                this.swMvpCol = new float[16];
+                this.swMvpRow = new float[16];
+                this.swMdlRow = new float[16];
+            }
+            float[] mdlCol = this.swMdlCol;
+            float[] mvpCol = this.swMvpCol;
+            float[] mvpRow = this.swMvpRow;
+            float[] mdlRow = this.swMdlRow;
+            float[] vp = s.ViewProjColMajor;
             for (int i = 0; i < this.instCount; i = i + 1) {
                 long f = (long)i * 20L;
                 for (int k = 0; k < 16; k = k + 1) { mdlCol[k] = NativeMemory.At<float>(this.cpuInstances, f + (long)k); }
                 float cr = NativeMemory.At<float>(this.cpuInstances, f + 16L);
                 float cg = NativeMemory.At<float>(this.cpuInstances, f + 17L);
                 float cb = NativeMemory.At<float>(this.cpuInstances, f + 18L);
-                float[] mvpCol = UniversalLighting3D.MatMulColMajor(s.ViewProjColMajor, mdlCol);
+                // 原地列主序 4x4 矩阵乘法，消除每实例 new float[16] 分配
+                for (int col = 0; col < 4; col = col + 1) {
+                    int cBase = col * 4;
+                    float b0 = mdlCol[cBase + 0]; float b1 = mdlCol[cBase + 1];
+                    float b2 = mdlCol[cBase + 2]; float b3 = mdlCol[cBase + 3];
+                    for (int row = 0; row < 4; row = row + 1) {
+                        mvpCol[cBase + row] = vp[row] * b0 + vp[4 + row] * b1 + vp[8 + row] * b2 + vp[12 + row] * b3;
+                    }
+                }
                 for (int row = 0; row < 4; row = row + 1) {
                     float ySign = (s.FlipYForVulkanViewProj && row == 1) ? -1.0f : 1.0f;
                     for (int col = 0; col < 4; col = col + 1) {

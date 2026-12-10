@@ -22,6 +22,7 @@ public class PhysicsWorld {
     private List<Aabb> aabbs;
     private List<int> dynamicOrder;
     private List<int> staticOrder;
+    private double[] staticPrefixMaxX;
     private bool staticOrderDirty;
     private int stepCounter;
 
@@ -41,6 +42,7 @@ public class PhysicsWorld {
         this.aabbs = new List<Aabb>();
         this.dynamicOrder = new List<int>();
         this.staticOrder = new List<int>();
+        this.staticPrefixMaxX = new double[0];
         this.staticOrderDirty = false;
         this.stepCounter = 0;
     }
@@ -104,24 +106,39 @@ public class PhysicsWorld {
         }
         this.WarmStart();
         for (int i = 0; i < this.velocityIterations; i = i + 1) {
-            for (int j = 0; j < this.contacts.Count; j = j + 1) {
-                this.SolveContactVelocity(this.contacts[j]);
+            bool rev = (i & 1) != 0;
+            if (!rev) {
+                for (int j = 0; j < this.contacts.Count; j = j + 1) {
+                    this.SolveContactVelocity(this.contacts[j], false);
+                }
+            } else {
+                for (int j = this.contacts.Count - 1; j >= 0; j = j - 1) {
+                    this.SolveContactVelocity(this.contacts[j], true);
+                }
             }
         }
         this.IntegratePositions(h);
         for (int i = 0; i < this.positionIterations; i = i + 1) {
-            for (int j = 0; j < this.contacts.Count; j = j + 1) {
-                this.SolveContactPosition(this.contacts[j], h);
+            bool rev = (i & 1) != 0;
+            if (!rev) {
+                for (int j = 0; j < this.contacts.Count; j = j + 1) {
+                    this.SolveContactPosition(this.contacts[j], h, false);
+                }
+            } else {
+                for (int j = this.contacts.Count - 1; j >= 0; j = j - 1) {
+                    this.SolveContactPosition(this.contacts[j], h, true);
+                }
             }
         }
         this.ApplyPseudoPositions(h);
         this.ClearForces();
     }
 
-    // 速度积分：重力 + 外力 + 阻尼。
+    // 速度积分：重力 + 外力 + 阻尼（仅遍历动态体分区）。
     private void IntegrateVelocities(double h) {
-        for (int i = 0; i < this.bodies.Count; i = i + 1) {
-            RigidBody body = this.bodies[i];
+        int dynCount = this.dynamicOrder.Count;
+        for (int i = 0; i < dynCount; i = i + 1) {
+            RigidBody body = this.bodies[this.dynamicOrder[i]];
             if (body.isStatic) { continue; }
             Vec3 accel = this.gravity + body.force * body.invMass;
             body.velocity = body.velocity + accel * h;
@@ -139,26 +156,30 @@ public class PhysicsWorld {
         }
     }
 
-    // 位置积分（真实速度）。
+    // 位置积分（真实速度，仅遍历动态体分区）。
     private void IntegratePositions(double h) {
-        for (int i = 0; i < this.bodies.Count; i = i + 1) {
-            RigidBody body = this.bodies[i];
+        int dynCount = this.dynamicOrder.Count;
+        for (int i = 0; i < dynCount; i = i + 1) {
+            RigidBody body = this.bodies[this.dynamicOrder[i]];
             if (body.isStatic) { continue; }
             body.position = body.position + body.velocity * h;
             body.IntegrateOrientation(h);
         }
     }
 
-    // 位置积分（伪速度：只用于穿透修正，不进入真实速度）。
+    // 位置积分（伪速度：只用于穿透修正，不进入真实速度，仅遍历动态体分区）。
     private void ApplyPseudoPositions(double h) {
-        for (int i = 0; i < this.bodies.Count; i = i + 1) {
-            RigidBody body = this.bodies[i];
+        int dynCount = this.dynamicOrder.Count;
+        for (int i = 0; i < dynCount; i = i + 1) {
+            RigidBody body = this.bodies[this.dynamicOrder[i]];
             if (body.isStatic) { continue; }
             body.position = body.position + body.pseudoVelocity * h;
-            // 伪角速度也走四元数积分（用临时角速度，不动真实姿态）。
+            // 伪角速度也走四元数积分（q' = (Quat(0.5*h*w, 1) * q).Normalized()，不动真实角速度）。
             Vec3 w = body.pseudoAngularVelocity;
-            Quat spin = new Quat(w.x * 0.5 * h, w.y * 0.5 * h, w.z * 0.5 * h, 0.0);
-            body.orientation = (spin * body.orientation).Normalized();
+            if (w.x != 0.0 || w.y != 0.0 || w.z != 0.0) {
+                Quat delta = new Quat(w.x * 0.5 * h, w.y * 0.5 * h, w.z * 0.5 * h, 1.0);
+                body.orientation = (delta * body.orientation).Normalized();
+            }
         }
     }
 
@@ -238,8 +259,19 @@ public class PhysicsWorld {
             }
         }
         this.SortOrderList(this.dynamicOrder);
-        if (this.staticOrderDirty) {
+        if (this.staticOrderDirty || this.staticPrefixMaxX.Length < statCount) {
             this.SortOrderList(this.staticOrder);
+            if (this.staticPrefixMaxX.Length < statCount) {
+                int nextCap = this.staticPrefixMaxX.Length < 16 ? 16 : this.staticPrefixMaxX.Length * 2;
+                while (nextCap < statCount) { nextCap = nextCap * 2; }
+                this.staticPrefixMaxX = new double[nextCap];
+            }
+            double runMax = 0.0;
+            for (int k = 0; k < statCount; k = k + 1) {
+                double mx = this.aabbs[this.staticOrder[k]].maxX;
+                if (k == 0 || mx > runMax) { runMax = mx; }
+                this.staticPrefixMaxX[k] = runMax;
+            }
             this.staticOrderDirty = false;
         }
         for (int i = 0; i < this.contacts.Count; i = i + 1) {
@@ -257,15 +289,24 @@ public class PhysicsWorld {
                 this.TestBroadphasePair(ia, ib);
             }
         }
-        for (int i = 0; i < dynCount; i = i + 1) {
-            int ia = this.dynamicOrder[i];
-            Aabb aabbA = this.aabbs[ia];
-            for (int j = 0; j < statCount; j = j + 1) {
-                int ib = this.staticOrder[j];
-                Aabb aabbB = this.aabbs[ib];
-                if (aabbB.minX > aabbA.maxX) { break; }
-                if (!aabbA.Overlaps(aabbB)) { continue; }
-                this.TestBroadphasePair(ia, ib);
+        if (statCount > 0) {
+            for (int i = 0; i < dynCount; i = i + 1) {
+                int ia = this.dynamicOrder[i];
+                Aabb aabbA = this.aabbs[ia];
+                int lo = 0;
+                int hi = statCount;
+                while (lo < hi) {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if (this.staticPrefixMaxX[mid] < aabbA.minX) { lo = mid + 1; }
+                    else { hi = mid; }
+                }
+                for (int j = lo; j < statCount; j = j + 1) {
+                    int ib = this.staticOrder[j];
+                    Aabb aabbB = this.aabbs[ib];
+                    if (aabbB.minX > aabbA.maxX) { break; }
+                    if (!aabbA.Overlaps(aabbB)) { continue; }
+                    this.TestBroadphasePair(ia, ib);
+                }
             }
         }
         this.PruneStaleContacts();
@@ -427,12 +468,14 @@ public class PhysicsWorld {
         }
     }
 
-    // 速度迭代：法线约束 + 库仑摩擦（两个切向合成一个摩擦锥）。
-    private void SolveContactVelocity(Contact contact) {
+    // 速度迭代：法线约束 + 库仑摩擦（对称 Gauss-Seidel 正反交替扫掠消除 4 点顺序偏置）。
+    private void SolveContactVelocity(Contact contact, bool reverse) {
         Vec3 normal = contact.manifold.normal;
         Vec3 tangent1 = contact.tangent1;
         Vec3 tangent2 = contact.tangent2;
-        for (int i = 0; i < contact.manifold.points.Count; i = i + 1) {
+        int ptCount = contact.manifold.points.Count;
+        for (int k = 0; k < ptCount; k = k + 1) {
+            int i = reverse ? (ptCount - 1 - k) : k;
             ContactPoint point = contact.manifold.points[i];
 
             // 法线：把相对法线速度拉到目标值。
@@ -446,7 +489,7 @@ public class PhysicsWorld {
             lambda = point.normalImpulse - oldImpulse;
             this.ApplyImpulse(contact, point, normal * lambda);
 
-            // 摩擦：两个切向各解一次，再把合成的切向冲量夹进摩擦锥。
+            // 摩擦：两个切向各解一次，再把合成的切向冲量夹进摩擦锥（两次切向投影共用同一 relative）。
             relative = contact.bodyB.VelocityAt(point.position)
                 - contact.bodyA.VelocityAt(point.position);
             double along1 = Vec3.Dot(relative, tangent1);
@@ -454,8 +497,6 @@ public class PhysicsWorld {
             double oldT1 = point.tangentImpulse1;
             point.tangentImpulse1 = oldT1 + lambdaT1;
 
-            relative = contact.bodyB.VelocityAt(point.position)
-                - contact.bodyA.VelocityAt(point.position);
             double along2 = Vec3.Dot(relative, tangent2);
             double lambdaT2 = -point.tangentMass2 * along2;
             double oldT2 = point.tangentImpulse2;
@@ -482,10 +523,12 @@ public class PhysicsWorld {
         }
     }
 
-    // 位置迭代：分离冲量（伪速度）修正穿透，不给真实速度加能量。
-    private void SolveContactPosition(Contact contact, double h) {
+    // 位置迭代：分离冲量（伪速度）修正穿透，不给真实速度加能量（正反交替扫掠）。
+    private void SolveContactPosition(Contact contact, double h, bool reverse) {
         Vec3 normal = contact.manifold.normal;
-        for (int i = 0; i < contact.manifold.points.Count; i = i + 1) {
+        int ptCount = contact.manifold.points.Count;
+        for (int k = 0; k < ptCount; k = k + 1) {
+            int i = reverse ? (ptCount - 1 - k) : k;
             ContactPoint point = contact.manifold.points[i];
             double error = point.separation;
             if (error > -this.linearSlop) { continue; }
