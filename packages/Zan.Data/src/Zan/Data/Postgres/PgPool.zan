@@ -1,0 +1,132 @@
+using System;
+using Zan.Data;
+using System.Threading;
+
+namespace Zan.Data.Postgres;
+
+// 面向 PgConnection 的协程化连接池（惰性增长至 maxSize，事件驱动等待，纯 Zan 异步握手建连）。
+public class PgPool : IDisposable {
+    string conninfo;
+    PoolCore<PgConnection> core;
+    private string lastError;
+
+    public PgPool(string conninfo, int maxSize) {
+        this.conninfo = conninfo;
+        this.core = new PoolCore<PgConnection>(maxSize);
+        this.lastError = "";
+    }
+
+    public string LastError() { return this.lastError; }
+
+    // 以主机/端口/库/用户/密码构造连接池（内部按 libpq 规则转义拼成 conninfo）。
+    public PgPool(string host, int port, string database, string user,
+            string password, int maxSize) : this(
+                PgConnector.BuildConninfo(host, port, database, user, password),
+                maxSize) {
+    }
+
+    // 新建一条物理连接（池扩容时由 AcquireAsync 调用）；失败返回 null。
+    async PgConnection OpenOne() {
+        return await PgConnection.OpenAsync(this.conninfo);
+    }
+
+    // 借出连接：复用空闲连接或扩容新建，达上限时挂起等待直到归还或超时返回 null；池关闭返回 null。
+    public async PgConnection AcquireAsync() {
+        PoolOpenAsync<PgConnection> open = this.OpenOne;
+        Predicate<PgConnection> connected = PgPool.IsUsable;
+        Action<PgConnection> close = PgPool.CloseConnection;
+        PoolOpenFailure<PgConnection> failed = this.RecordOpenFailure;
+        return await this.core.AcquireAsync(open, connected, close, failed);
+    }
+
+    static bool IsUsable(PgConnection c) { return c.IsConnected(); }
+    static void CloseConnection(PgConnection c) { c.Close(); }
+
+    private void RecordOpenFailure(PgConnection c, Exception error) {
+        string why = error != null ? error.Message : (c != null ? c.lastError : "");
+        this.lastError = (why != null && why.Length > 0) ? why : "refused, timeout, or auth rejected";
+    }
+
+    private void Discard(PgConnection c) {
+        try { c.Close(); }
+        finally { this.core.Drop(c); }
+    }
+
+    private async void RollbackAndReturnAsync(PgConnection c) {
+        bool failed = false;
+        try {
+            if (!await c.RollbackAsync()) { failed = true; }
+        } catch (Exception _ex) {
+            failed = true;
+        }
+        c.inTxn = false;
+        if (failed || this.core.IsClosed() || !c.IsConnected()) {
+            this.Discard(c);
+            return;
+        }
+        if (!this.core.Pool(c)) { c.Close(); }
+    }
+
+    // 将连接归还连接池；损坏、池已关闭或回滚失败的连接直接关闭丢弃。
+    public void Release(PgConnection c) {
+        if (c == null) {
+            return;
+        }
+        if (this.core.IsClosed() || !c.IsConnected()) {
+            this.Discard(c);
+            return;
+        }
+        if (c.inTxn) {
+            if (c.HasAsyncTls()) {
+                Task.Spawn(this.RollbackAndReturnAsync(c));
+                return;
+            }
+            bool failed = false;
+            try {
+                c.Rollback();
+            } catch (Exception _ex) {
+                failed = true;
+            }
+            c.inTxn = false;
+            if (failed || this.core.IsClosed() || !c.IsConnected()) {
+                this.Discard(c);
+                return;
+            }
+        }
+        if (!this.core.Pool(c)) { c.Close(); }
+    }
+
+    // 空闲（已入池、立即可用）连接数。
+    public int IdleCount() {
+        return this.core.IdleCount();
+    }
+
+    // 存活连接总数（空闲 + 借出）。
+    public int LiveCount() {
+        return this.core.LiveCount();
+    }
+
+    // 当前停泊等待连接的协程数。
+    public int WaitingCount() {
+        return this.core.WaitingCount();
+    }
+
+    // 关闭所有空闲连接并标记连接池已关闭（借出连接在归还时关闭）。
+    public void Close() {
+        this.core.MarkClosed();
+        try {
+            PgConnection c = this.core.TakeClosing();
+            while (c != null) {
+                this.Discard(c);
+                c = this.core.TakeClosing();
+            }
+        } finally {
+            this.core.WakeAll();
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}
+

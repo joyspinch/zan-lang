@@ -1,0 +1,121 @@
+using System;
+using Zan.Data;
+using System.Threading;
+
+namespace Zan.Data.TDengine;
+
+// 面向 TDengineConnection 的协程化连接池（惰性增长至 maxSize，事件驱动等待，非阻塞建连与查询）。
+public class TDenginePool : IDisposable {
+    string host;
+    int port;
+    string user;
+    string password;
+    string token;  // "" 表示使用用户名/密码
+    string database;
+    PoolCore<TDengineConnection> core;
+    string lastError;
+
+    public TDenginePool(string host, int port, string user, string password,
+            string token, string database, int maxSize) {
+        this.host = host;
+        this.port = port;
+        this.user = user;
+        this.password = password;
+        this.token = token;
+        this.database = database;
+        this.core = new PoolCore<TDengineConnection>(maxSize);
+        this.lastError = "";
+    }
+
+    public string LastError() {
+        return this.lastError == null ? "" : this.lastError;
+    }
+
+    // 令牌登录形式的构造，委托给完整构造（无用户名/密码）。
+    public TDenginePool(string host, int port, string token,
+            string database, int maxSize) : this(host, port, "", "", token,
+                    database, maxSize) {
+    }
+
+    // 新建一个连接：有 token 走令牌登录，否则用户名/密码。
+    async TDengineConnection OpenOne() {
+        if (this.token != null && this.token.Length > 0) {
+            return await TDengineConnection.OpenTokenAsync(this.host, this.port,
+                                                           this.token, this.database);
+        }
+        return await TDengineConnection.OpenAsync(this.host, this.port, this.user,
+                                                  this.password, this.database);
+    }
+
+    // 借出连接：复用空闲连接或扩容新建，达上限时挂起等待直到归还或超时返回 null；池关闭返回 null。
+    public async TDengineConnection AcquireAsync() {
+        PoolOpenAsync<TDengineConnection> open = this.OpenOne;
+        Predicate<TDengineConnection> connected = TDenginePool.IsUsable;
+        Action<TDengineConnection> close = TDenginePool.CloseConnection;
+        PoolOpenFailure<TDengineConnection> failed = this.ReportOpenFailure;
+        return await this.core.AcquireAsync(open, connected, close, failed);
+    }
+
+    static bool IsUsable(TDengineConnection c) { return c.IsConnected(); }
+    static void CloseConnection(TDengineConnection c) { c.Close(); }
+
+    void ReportOpenFailure(TDengineConnection c, Exception error) {
+        string why = error != null ? error.Message : (c != null ? c.lastError : "");
+        this.lastError = why != null && why.Length > 0 ? why : "refused, timeout, or auth rejected";
+    }
+
+    private void Discard(TDengineConnection c) {
+        try { c.Close(); }
+        finally { this.core.Drop(c); }
+    }
+
+    // 将连接归还连接池；损坏或池已关闭的连接直接关闭丢弃。
+    public void Release(TDengineConnection c) {
+        if (c == null) {
+            return;
+        }
+        if (this.core.IsClosed() || !c.IsConnected()) {
+            this.Discard(c);
+            return;
+        }
+        if (!this.core.Pool(c)) { c.Close(); }
+    }
+
+    // 空闲（已入池、可用）连接数。
+    public int IdleCount() {
+        return this.core.IdleCount();
+    }
+
+    // 存活连接总数（空闲 + 已借出）。
+    public int LiveCount() {
+        return this.core.LiveCount();
+    }
+
+    // 当前挂起等待连接的协程数。
+    public int WaitingCount() {
+        return this.core.WaitingCount();
+    }
+
+    // 并发存活连接数的上限。
+    public int MaxSize() {
+        return this.core.MaxSize();
+    }
+
+    // 关闭所有空闲连接并将池标记为已关闭（借出连接在归还时关闭）。
+    public void Close() {
+        this.core.MarkClosed();
+        try {
+            TDengineConnection c = this.core.TakeClosing();
+            while (c != null) {
+                this.Discard(c);
+                c = this.core.TakeClosing();
+            }
+        } finally {
+            this.core.WakeAll();
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}

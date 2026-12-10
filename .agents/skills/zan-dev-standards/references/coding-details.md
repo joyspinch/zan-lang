@@ -353,9 +353,9 @@
   **排名**不看分数（`score(d) = Σ 1/(k + rank_i(d))`，k=60 取自原论文），
   对量纲完全免疫。两路原始排名与分数都保留在命中实体上，要自己加权时可用。
   ⑦ **依赖用子命名空间而不是包根**：`System.Ai` 依赖
-  `System.Data.ZanDb`（HNSW 索引，17 个编译单元）与 `System.Text`
-  （BM25，37 个）——**不拖 ORM 与 sqlite 驱动**（那些在 `System.Data` 根与
-  `System.Data.Orm` 下）。实测编译单元数是判断依赖代价的硬指标。
+  `Zan.Data.ZanDb`（HNSW 索引，17 个编译单元）与 `System.Text`
+  （BM25，37 个）——**不拖 ORM 与 sqlite 驱动**（那些在 `Zan.Data` 根与
+  `Zan.Data.Orm` 下）。实测编译单元数是判断依赖代价的硬指标。
   ⑧ **`double` → `float` 的转换代价要实测再写文档**：向量索引用 `float[]`
   （单精度，因为索引常驻内存、量大），embedding 服务返回 `double`。实测
   分量相对误差约 1e-8、余弦偏差约 1e-9，对检索排序没有可观察影响——但要

@@ -1,0 +1,429 @@
+using System;
+using System.Text;
+using Zan.Data;
+using Zan.Linq;
+namespace Zan.Data.Orm;
+
+public class Delete {
+    private static const string IN_MARKS8 = ", ?, ?, ?, ?, ?, ?, ?, ?";
+
+    public IDbExecutor db;
+    public Meta meta;
+    public string tbl;
+    private StringBuilder wBuf;
+    private DbParams ps;
+    private bool on;
+
+    // 私有构造；统一经 <see cref="Create"/> 创建。
+    public Delete(IDbExecutor db, Meta meta) {
+        if (meta == null) { throw new ArgumentNullException("meta"); }
+        this.db = db;
+        this.meta = meta;
+        this.tbl = meta.Table;
+        this.wBuf = null;
+        this.ps = new DbParams();
+        this.on = true;
+    }
+
+    // 为实体创建一个空 DELETE 构造器。
+    public static Delete Create(IDbExecutor db, Meta meta) {
+        return new Delete(db, meta);
+    }
+
+    private StringBuilder EnsureWhereBuf() {
+        if (this.wBuf == null) { this.wBuf = new StringBuilder(128); }
+        return this.wBuf;
+    }
+
+    private static void AppendQuotedIdent(StringBuilder wb, int prov, string col) {
+        if (col == null || col.Length == 0) { return; }
+        int len = col.Length;
+        if (len > 0 && !(len == 1 && (col[0] & 255) == 42)) {
+            int openCh = 34;
+            int closeCh = 34;
+            string openStr = "\"";
+            string closeStr = "\"";
+            if (prov == DbProvider.MySQL || prov == DbProvider.MariaDB) {
+                openCh = 96; closeCh = 96; openStr = "`"; closeStr = "`";
+            } else if (prov == DbProvider.SqlServer) {
+                openCh = 91; closeCh = 93; openStr = "["; closeStr = "]";
+            }
+            nint cp = (nint)col;
+            if ((col[0] & 255) != openCh && NativeMemory.IndexOfAny(cp, len, 46, (byte)closeCh) < 0) {
+                wb.Append(openStr);
+                wb.Append(col);
+                wb.Append(closeStr);
+                return;
+            }
+        }
+        wb.Append(Dialect.QuoteIdentifier(prov, col));
+    }
+
+    private void AppendWhereRaw(string frag) {
+        if (frag == null || frag.Length == 0) { return; }
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" AND "); }
+        wb.Append(frag);
+    }
+
+    private void AppendWhereEqCol(int prov, string col) {
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" AND "); }
+        Delete.AppendQuotedIdent(wb, prov, col);
+        wb.Append(" = ?");
+    }
+
+    private void AppendWhereInMarksCol(int prov, string col, int count) {
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" AND "); }
+        Delete.AppendQuotedIdent(wb, prov, col);
+        wb.Append(" IN (?");
+        int rem = count - 1;
+        while (rem >= 8) {
+            wb.Append(Delete.IN_MARKS8);
+            rem = rem - 8;
+        }
+        while (rem > 0) {
+            wb.Append(", ?");
+            rem = rem - 1;
+        }
+        wb.Append(")");
+    }
+
+    // 参数与 WHERE 属于这次执行，谓词筛选不能污染原构造器。
+    public Delete Snapshot() {
+        Delete copy = new Delete(this.db, this.meta);
+        copy.tbl = this.tbl;
+        if (this.wBuf != null && this.wBuf.Length > 0) {
+            string ws = this.wBuf.ToString();
+            copy.wBuf = new StringBuilder(ws.Length + 32);
+            copy.wBuf.Append(ws);
+        }
+        Dialect.CopyInto(this.ps, copy.ps);
+        copy.on = this.on;
+        return copy;
+    }
+
+    // 保留原 SQL 条件整体，OR 不能绕过委托生成的主键条件。
+    public void PredicateCondition(string condition) {
+        if (condition == null || condition.Length == 0) { return; }
+        if (this.wBuf == null || this.wBuf.Length == 0) {
+            StringBuilder wb = this.EnsureWhereBuf();
+            wb.Append(condition);
+            return;
+        }
+        string cur = this.wBuf.ToString();
+        int clen = condition == null ? 0 : condition.Length;
+        StringBuilder nb = new StringBuilder(cur.Length + clen + 9);
+        nb.Append("(");
+        nb.Append(cur);
+        nb.Append(") AND (");
+        nb.Append(condition);
+        nb.Append(")");
+        this.wBuf = nb;
+    }
+
+    public string CandidateWhere() {
+        return (this.wBuf == null || this.wBuf.Length == 0) ? "" : this.wBuf.ToString();
+    }
+    public DbParams CandidateParams() {
+        DbParams copy = new DbParams();
+        Dialect.CopyInto(this.ps, copy);
+        return copy;
+    }
+
+    // 改写到另一张表（标识符校验，防注入）。
+    public void AsTable(string t) { this.tbl = QueryBuilder.RequireIdent(t); }
+    // 条件开关：false 期间 W/P* 收集的片段全部失效（ORM 内部
+    // 按条件组合调用，应用层一般不直接用）。
+    public void CondBegin(bool c) { this.on = c; }
+    // 结束条件区间，恢复片段收集。
+    public void CondEnd() { this.on = true; }
+
+    public int Provider() {
+        if (this.db != null) { return this.db.GetProvider(); }
+        return DbProvider.SQLite;
+    }
+
+    public string QuoteCol(string c) {
+        return Dialect.QuoteIdentifier(this.Provider(), this.RequireCol(c));
+    }
+
+    // WHERE 片段：多个片段以 AND 连接。
+    public void W(string f) {
+        if (!this.on) { return; }
+        this.AppendWhereRaw(Dialect.Unalias(f));
+    }
+
+    // 表达式树下推到 DELETE WHERE 条件（编译期降级，零反射零装箱，跨库方言转义且不带 t. 别名）
+    public void WExpr(ExprNode root) {
+        if (!this.on) { return; }
+        ExprSql.Validate(root);
+        this.BindTreeCols(root);
+        StringBuilder sb = new StringBuilder();
+        ExprSql.Build(root, sb, this.ps, this.Provider(), false);
+        this.AppendWhereRaw(sb.ToString());
+    }
+
+    public void BindTreeCols(ExprNode n) {
+        Update.BindTree(this.meta, n);
+    }
+
+    public Col ColByField(string f) {
+        return Update.FindColByField(this.meta, f);
+    }
+
+    // 字典键值批量进 WHERE（等值条件，列名经元数据单次查表校验并直写引号标识符）。
+    public void WhereDict(DbValues v) {
+        if (!this.on || v == null) { return; }
+        int cnt = v.Count();
+        if (cnt == 0) { return; }
+        int prov = this.Provider();
+        for (int i = 0; i < cnt; i = i + 1) {
+            string raw = v.NameAt(i);
+            if (raw == null || raw.Length == 0) {
+                throw new Exception(this.meta.Entity + " has no column: ");
+            }
+            string n = raw;
+            if (n.Length > 2 && (n[0] & 255) == 116 && (n[1] & 255) == 46) {
+                n = n.Substring(2);
+            }
+            Col col = this.meta.Find(n);
+            if (col == null) {
+                throw new Exception(this.meta.Entity + " has no column: " + raw);
+            }
+            this.AppendWhereEqCol(prov, n);
+            v.BindAs(this.ps, i, col.PKind());
+        }
+    }
+
+    /* ---- 值自带条件原语：条件与值同一次调用原子绑定。单表 DELETE
+     * 没有 "t." 别名，列名按实体校验（多余前缀剥掉），未知列抛异常。 */
+
+    // 校验列名属于本实体（剥掉可选的 "t." 前缀）；未知列抛异常。
+    public string RequireCol(string c) {
+        if (c == null || c.Length == 0) {
+            throw new Exception(this.meta.Table + " has no column: ");
+        }
+        string n = c;
+        if (n.Length > 2 && (n[0] & 255) == 116 && (n[1] & 255) == 46) {
+            n = n.Substring(2);
+        }
+        if (!this.meta.Has(n)) {
+            throw new Exception(this.meta.Table + " has no column: " + c);
+        }
+        return n;
+    }
+
+    private void AppendWhereCmpCol(int prov, string col, string op) {
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" AND "); }
+        Delete.AppendQuotedIdent(wb, prov, col);
+        wb.Append(op);
+    }
+
+    // column = 文本值。
+    public void WhereEq(string c, string v) {
+        if (!this.on) { return; }
+        this.AppendWhereEqCol(this.Provider(), this.RequireCol(c));
+        this.ps.Add(v);
+    }
+
+    // column = 整数值。
+    public void WhereEq(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereEqCol(this.Provider(), this.RequireCol(c));
+        this.ps.AddInt(v);
+    }
+
+    // column = 64 位整数值。
+    public void WhereEq(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereEqCol(this.Provider(), this.RequireCol(c));
+        this.ps.AddLong(v);
+    }
+
+    public void WhereNe(string c, string v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <> ?");
+        this.ps.Add(v);
+    }
+
+    public void WhereNe(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <> ?");
+        this.ps.AddInt(v);
+    }
+
+    public void WhereNe(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <> ?");
+        this.ps.AddLong(v);
+    }
+
+    public void WhereGe(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " >= ?");
+        this.ps.AddInt(v);
+    }
+
+    public void WhereGe(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " >= ?");
+        this.ps.AddLong(v);
+    }
+
+    public void WhereLe(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <= ?");
+        this.ps.AddInt(v);
+    }
+
+    public void WhereLe(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " <= ?");
+        this.ps.AddLong(v);
+    }
+
+    public void WhereGt(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " > ?");
+        this.ps.AddInt(v);
+    }
+
+    public void WhereGt(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " > ?");
+        this.ps.AddLong(v);
+    }
+
+    public void WhereLt(string c, int v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " < ?");
+        this.ps.AddInt(v);
+    }
+
+    public void WhereLt(string c, long v) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " < ?");
+        this.ps.AddLong(v);
+    }
+
+    public void WhereIsNull(string c) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " IS NULL");
+    }
+
+    public void WhereIsNotNull(string c) {
+        if (!this.on) { return; }
+        this.AppendWhereCmpCol(this.Provider(), this.RequireCol(c), " IS NOT NULL");
+    }
+
+    // 主键等值条件（自适应主键列名，消除上层对 "id" 字段名的硬编码）。
+    public void WherePk(int id) {
+        Col pk = this.meta.PkCol();
+        string col = pk != null ? pk.Col : "id";
+        this.WhereEq(col, id);
+    }
+
+    public void WherePk(long id) {
+        Col pk = this.meta.PkCol();
+        string col = pk != null ? pk.Col : "id";
+        this.WhereEq(col, id);
+    }
+
+    public void WherePk(string id) {
+        Col pk = this.meta.PkCol();
+        string col = pk != null ? pk.Col : "id";
+        this.WhereEq(col, id);
+    }
+
+    // column IN (逐个占位符)；空列表按恒假处理，不生成 `IN ()`。带 2000 参数安全防御上限。
+    public void WhereIn(string c, List<int> vs) {
+        if (!this.on) { return; }
+        int cnt = vs == null ? 0 : vs.Count;
+        if (cnt == 0) { this.AppendWhereRaw("1 = 0"); return; }
+        if (cnt > 2000) {
+            throw new Exception("WhereIn parameter count exceeds safety limit of 2000");
+        }
+        this.AppendWhereInMarksCol(this.Provider(), this.RequireCol(c), cnt);
+        for (int i = 0; i < cnt; i = i + 1) {
+            this.ps.AddInt(vs[i]);
+        }
+    }
+
+    // <see cref="WhereIn"/> 的 long 版本。
+    public void WhereIn(string c, List<long> vs) {
+        if (!this.on) { return; }
+        int cnt = vs == null ? 0 : vs.Count;
+        if (cnt == 0) { this.AppendWhereRaw("1 = 0"); return; }
+        if (cnt > 2000) {
+            throw new Exception("WhereIn parameter count exceeds safety limit of 2000");
+        }
+        this.AppendWhereInMarksCol(this.Provider(), this.RequireCol(c), cnt);
+        for (int i = 0; i < cnt; i = i + 1) {
+            this.ps.AddLong(vs[i]);
+        }
+    }
+
+    // <see cref="WhereIn"/> 的 string 版本。
+    public void WhereIn(string c, List<string> vs) {
+        if (!this.on) { return; }
+        int cnt = vs == null ? 0 : vs.Count;
+        if (cnt == 0) { this.AppendWhereRaw("1 = 0"); return; }
+        if (cnt > 2000) {
+            throw new Exception("WhereIn parameter count exceeds safety limit of 2000");
+        }
+        this.AppendWhereInMarksCol(this.Provider(), this.RequireCol(c), cnt);
+        for (int i = 0; i < cnt; i = i + 1) {
+            this.ps.Add(vs[i]);
+        }
+    }
+
+    // 恒假条件：数据边界为空集时用它表达"一行都不许删"。
+    public void WhereNone() {
+        if (!this.on) { return; }
+        this.AppendWhereRaw("1 = 0");
+    }
+
+    // WHERE 参数：与 W 片段中占位符的出现顺序一致。
+    public void P(string v) { if (this.on) { this.ps.Add(v); } }
+    // WHERE 整数参数。
+    public void Pi(int v) { if (this.on) { this.ps.AddInt(v); } }
+    // WHERE 64 位整数参数。
+    public void Pl(long v) { if (this.on) { this.ps.AddLong(v); } }
+    // WHERE 浮点参数。
+    public void Pd(double v) { if (this.on) { this.ps.AddDouble(v); } }
+
+    private IDbExecutor RequireDb() {
+        if (this.db == null) { throw new InvalidOperationException("Delete executor is null"); }
+        return this.db;
+    }
+
+    // 执行 DELETE 并返回受影响行数；无 WHERE 时不执行（不生成
+    // 全表删除）。
+    public int ExecuteAffrows() {
+        if (this.wBuf == null || this.wBuf.Length == 0) { return 0; }
+        string qtbl = Dialect.QuoteIdentifier(this.Provider(), this.tbl);
+        string wStr = this.wBuf.ToString();
+        StringBuilder sb = new StringBuilder(19 + qtbl.Length + wStr.Length);
+        sb.Append("DELETE FROM ");
+        sb.Append(qtbl);
+        sb.Append(" WHERE ");
+        sb.Append(wStr);
+        return this.RequireDb().Execute(sb.ToString(), this.ps);
+    }
+
+    // 异步执行 DELETE。
+    public async int ExecuteAffrowsAsync() {
+        if (this.wBuf == null || this.wBuf.Length == 0) { return 0; }
+        string qtbl = Dialect.QuoteIdentifier(this.Provider(), this.tbl);
+        string wStr = this.wBuf.ToString();
+        StringBuilder sb = new StringBuilder(19 + qtbl.Length + wStr.Length);
+        sb.Append("DELETE FROM ");
+        sb.Append(qtbl);
+        sb.Append(" WHERE ");
+        sb.Append(wStr);
+        return await this.RequireDb().ExecuteAsync(sb.ToString(), this.ps);
+    }
+}

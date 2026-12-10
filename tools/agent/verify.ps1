@@ -112,8 +112,8 @@ function Resolve-CtestFromPath([string]$rel) {
 # 旧映射给 stdlib 一律 "^conformance_"：一次命中 1181 条（≈92 CPU 分钟），而且
 # tests/conformance/<b>.zan 生成的用例名是 case_<b>，粗前缀根本匹配不到它们——
 # 双重错误，正是"改几行跑十几分钟"的根因。收窄必须基于真实依赖：
-#   改动文件 -> 命名空间（packages/Zan.Data/src/System/Data/Excel/Models/XlsxBook.zan
-#   -> System.Data.Excel.Models）-> git grep tests/ 找引用它的用例源 -> 锚定正则
+#   改动文件 -> 命名空间（packages/Zan.Data/src/Zan/Data/Excel/Models/XlsxBook.zan
+#   -> Zan.Data.Excel.Models）-> git grep tests/ 找引用它的用例源 -> 锚定正则
 #   （case_<b> / conformance_gui_<b> / tool_<b>，刻意不含 det 孪生）。
 # 从最长命名空间向短试，第一个命中的就是最窄面。
 function Resolve-ImportNarrow([string]$rel) {

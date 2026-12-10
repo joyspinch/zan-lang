@@ -514,7 +514,7 @@ endif()
 
 # ---- Native database drivers (publish-time bundling) ----
 # Each native driver now lives inside the package module that owns it
-# (e.g. packages/Zan.Data/src/System/Data/Sqlite/drivers/<target>/), so it
+# (e.g. packages/Zan.Data/src/Zan/Data/Sqlite/drivers/<target>/), so it
 # travels with the package and needs no separate staging next to zanc: zanc
 # resolves it from <source_root>/<module>/drivers/<target>/ for both the
 # stdlib root and package roots. Driver binaries are gitignored and

@@ -147,7 +147,7 @@ namespace Sample.Core;
 | `protected` | 声明类型及派生类型内部 |
 | `internal` | 同一命名空间模块 |
 
-`internal` 的模块按命名空间前两段划分，例如 `System.Data.SqlServer` 和 `System.Data.MySql` 同属 `System.Data`。它不是程序集边界。顶层类型本身的访问修饰符当前不提供与成员同等的限制。
+`internal` 的模块按命名空间前两段划分，例如 `Zan.Data.SqlServer` 和 `Zan.Data.MySql` 同属 `Zan.Data`。它不是程序集边界。顶层类型本身的访问修饰符当前不提供与成员同等的限制。
 
 静态字段初始化器与静态构造器在 `Main` 前执行，字段初始化先于该类型的静态构造器。初始化顺序有外部依赖时，应考虑把需要失败处理的工作明确放进入口流程。
 

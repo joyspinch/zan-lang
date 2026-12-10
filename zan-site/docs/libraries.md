@@ -12,7 +12,7 @@
 
 **按 `using` 精确裁剪（零级联吞并）**：`using X;` 只加载声明精确 `namespace X;` 的文件，**绝不隐式拉入 `X.Y` 后代命名空间或无关模块**。标准库与扩展包全部按功能细分子命名空间，用到哪块才编哪块——例如微信 SDK（`Zan.Sdk.Wechat`）将 213 个 API 与 5326 个模型隔离到 131 个子域，仅引用所需接口时不会把全包拖进构建。
 
-> 注意：部分扩展包沿用 `System.*` 命名空间（如 `Zan.Net` 的 `Zan.Net.Http.Client`、`Zan.Data` 的 `System.Data.Search`），以 `System` 开头不表示它属于 .NET，也不必都在 `stdlib/` 目录里；包名与源码 `namespace` 声明需分别核对。
+> 注意：部分扩展包沿用 `System.*` 命名空间（如 `Zan.Net` 的 `Zan.Net.Http.Client`、`Zan.Data` 的 `Zan.Data.Search`），以 `System` 开头不表示它属于 .NET，也不必都在 `stdlib/` 目录里；包名与源码 `namespace` 声明需分别核对。
 
 ## 常见包与命名空间速查
 
@@ -24,7 +24,7 @@
 | `Zan.Xlsx` / `Zan.Docx` / `Zan.Pptx` | 见[包目录](packages.md) | 零 GUI 无头 Excel 公式引擎、Word、PPT、多维表与 PDF 导出 |
 | `Zan.Net` | `Zan.Net.Http.Client`、`Zan.Net.Mqtt` 等 | HTTP/1.1+2、TLS、WS、SSE、MQTT、SIP、CoAP、Modbus |
 | `Zan.Web` | `System.Web` | 原生 Web 内核、路由、控制器、GEO 与 `RequestProfiler` |
-| `Zan.Data` | `System.Data.*`、`System.Data.Search` | SQLite/MySQL/PG/MSSQL/Redis、ORM、ZanDb 与 BM25 检索 |
+| `Zan.Data` | `Zan.Data.*`、`Zan.Data.Search` | SQLite/MySQL/PG/MSSQL/Redis、ORM、ZanDb 与 BM25 检索 |
 | `Zan.Json` / `Zan.Xml` / `Zan.Formats` | `System.Json`、`Zan.Xml`、`Zan.Formats.Csv` | JSON Schema/Path/Patch、零 DOM 磁带 XML、CSV/YAML/TOML/Protobuf |
 | `Zan.Ai` | `Ai`、`Ai.Rag` | 模型客户端、流式工具调用、向量与 RAG 检索 |
 | `Zan.Game` + 玩法包 | `Game.*` | 固定步长帧循环、ARPG/卡牌/棋盘/撤离射击/塔防/工厂/放置 |
@@ -82,7 +82,7 @@ Zan 提供一整套**零 GUI 依赖、纯 Zan 实现**的办公文档处理与�
 
 ## 数据库、存储与高性能格式
 
-- **`Zan.Data`**：统一连接与池化接口，涵盖 **SQLite、MySQL、PostgreSQL、SQL Server、ODBC、Redis**（强类型自动池化）、**ORM**、**BM25 全文检索（`System.Data.Search`）** 以及纯 Zan 嵌入式持久化引擎 **`ZanDb`**（WAL + 快照 + 崩溃恢复）。
+- **`Zan.Data`**：统一连接与池化接口，涵盖 **SQLite、MySQL、PostgreSQL、SQL Server、ODBC、Redis**（强类型自动池化）、**ORM**、**BM25 全文检索（`Zan.Data.Search`）** 以及纯 Zan 嵌入式持久化引擎 **`ZanDb`**（WAL + 快照 + 崩溃恢复）。
 - **高性能数据格式**：`Zan.Json`（Schema 2020-12 / JSONPath / JSON Patch）、`Zan.Xml`（零 DOM 磁带模型 + Vector128 SIMD 扫描）、`Zan.Formats`（CSV / YAML / TOML / BSON / CBOR / MessagePack / Protobuf wire）、`Zan.DataFrame`（列式分析）、`Zan.Tensor`（多维张量）。
 
 ## AI 应用、游戏与商业 SDK

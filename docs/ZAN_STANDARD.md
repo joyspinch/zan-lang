@@ -74,7 +74,7 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 
 ### 2.1 S6 上下文感知的插值字符串（已落地）
 
-**已落地**：见 `stdlib/System/SqlInterpolation.zan`、`stdlib/System/HtmlInterpolation.zan`、`stdlib/System/ArgvInterpolation.zan`、`stdlib/System/Diagnostics/Process.zan`、`packages/Zan.Data/src/System/Data/DbExecutorInterpolationExtensions.zan`、`packages/Zan.Web/src/Zan/Web/HttpContext.Response.zan` 及诊断 `S0134`（默认告警）/ `S0135`（`--publish` 报错）。直接传入 `$"..."` 时自动优先匹配上下文安全处理器重载（SQL 参数化、HTML 自动转义、Argv 拆分不经 shell）；拼接成普通 `string` 再传入时发 `S0134`/`S0135`。
+**已落地**：见 `stdlib/System/SqlInterpolation.zan`、`stdlib/System/HtmlInterpolation.zan`、`stdlib/System/ArgvInterpolation.zan`、`stdlib/System/Diagnostics/Process.zan`、`packages/Zan.Data/src/Zan/Data/DbExecutorInterpolationExtensions.zan`、`packages/Zan.Web/src/Zan/Web/HttpContext.Response.zan` 及诊断 `S0134`（默认告警）/ `S0135`（`--publish` 报错）。直接传入 `$"..."` 时自动优先匹配上下文安全处理器重载（SQL 参数化、HTML 自动转义、Argv 拆分不经 shell）；拼接成普通 `string` 再传入时发 `S0134`/`S0135`。
 
 ### 2.2 S7 包能力清单（已落地）
 

@@ -1,0 +1,1435 @@
+using System;
+using System.Interop;
+using System.IO;
+using System.Json;
+using System.Threading;
+
+namespace Zan.Data.ZanDb;
+
+public class VectorIndex {
+    public VectorIndexOptions options;
+    public List<VectorChunk> chunks;
+    // 量化码平行存储（options.quantize 时独占，float 块不驻留）。
+    public List<VectorCodeChunk> codeChunks;
+    public List<VectorNode> nodes;
+    public Dict<int, int> idSlots;
+    public int chunkRows;
+    private int chunkShift;
+    private int chunkMask;
+    // 热路径扁平原语缓存：直接按槽位索引，消除距离评估与图遍历中的 List 索引和对象 ARC 原子操作。
+    private nint[] chunkPtrs;
+    private nint[] codeChunkPtrs;
+    private int[] nodeIds;
+    private byte[] nodeActive;
+    private double[] nodeInvNorms;
+    private double[] nodeQuantScales;
+    private double[] nodeQuantOffsets;
+    private long[] nodeQuantCodeSums;
+    private int l0Cap;
+    private int[] l0Slots;
+    private int[] l0Counts;
+    public int entry;
+    public int maxLevel;
+    public long randomState;
+    public AtomicInt lastDistanceCount;
+    public float[] scratch;
+    // 导入期间复用的向量暂存（量化路径逐槽解码用，避免批量堆垃圾）。
+    private float[] importScratch;
+    // 写入路径复用的工作区与堆（避免 Add() / Link() 频繁分配 O(N²) visited[] 与临时堆）。
+    private VectorWorkspace addWork;
+    private VectorHeap addCandHeap;
+    private VectorHeap addNearHeap;
+    private VectorHeap addOrderHeap;
+    private VectorHeap addLinkHeap;
+    private int[] addRejected;
+    // 二进制快照导入期间的待挂边暂存：pendingEdges 按
+    // 「数量, 槽位…」逐层打包，pendingEdgeBase 记每个槽位的起始
+    // 下标。边可指向任意槽位（含后位），故全部记录就位后由
+    // ImportFinish 统一接线。
+    private List<int> pendingEdges;
+    private List<int> pendingEdgeBase;
+
+    public VectorIndex(VectorIndexOptions options) {
+        if (options == null) { throw new ArgumentException("Missing vector options"); }
+        options.Validate();
+        this.options = options.Clone();
+        this.chunks = new List<VectorChunk>();
+        this.codeChunks = new List<VectorCodeChunk>();
+        this.nodes = new List<VectorNode>();
+        this.idSlots = new Dict<int, int>();
+        this.chunkRows = 65536 / options.dimensions;
+        if (this.chunkRows > 256) { this.chunkRows = 256; }
+        if (this.chunkRows > 0 && (this.chunkRows & (this.chunkRows - 1)) == 0) {
+            int sh = 0;
+            int cr = this.chunkRows;
+            while (cr > 1) { cr = cr >> 1; sh = sh + 1; }
+            this.chunkShift = sh;
+            this.chunkMask = this.chunkRows - 1;
+        } else {
+            this.chunkShift = -1;
+            this.chunkMask = 0;
+        }
+        this.chunkPtrs = new nint[16];
+        this.codeChunkPtrs = new nint[16];
+        this.nodeIds = new int[64];
+        this.nodeActive = new byte[64];
+        this.nodeInvNorms = new double[64];
+        this.nodeQuantScales = new double[64];
+        this.nodeQuantOffsets = new double[64];
+        this.nodeQuantCodeSums = new long[64];
+        this.l0Cap = options.m * 2;
+        this.l0Slots = new int[64 * this.l0Cap];
+        this.l0Counts = new int[64];
+        this.entry = -1;
+        this.maxLevel = -1;
+        long seedValue = (long)options.seed % 2147483646;
+        if (seedValue < 0) { seedValue = seedValue + 2147483646; }
+        this.randomState = seedValue + 1;
+        this.lastDistanceCount = new AtomicInt(0);
+        this.scratch = new float[4];
+    }
+
+    public VectorIndexOptions Options() { return this.options.Clone(); }
+    public int Count() { return this.idSlots.Count; }
+    public long LastDistanceCount() { return this.lastDistanceCount.Load(); }
+
+    public int NextLevel() {
+        int level = 0;
+        while (level < 32) {
+            this.randomState = (this.randomState * 48271) % 2147483647;
+            if (this.randomState % this.options.m != 0) { break; }
+            level = level + 1;
+        }
+        return level;
+    }
+
+    public void ValidateDimensions(float[] vector) {
+        if (vector == null) { throw new ArgumentException("Missing vector"); }
+        if (vector.Length != this.options.dimensions) { throw new ArgumentException("Vector dimension mismatch"); }
+    }
+
+    public double ValidateCoordinates(float[] vector, int offset) {
+        double norm = 0;
+        for (int i = 0; i < this.options.dimensions; i = i + 1) {
+            double value = (double)vector[offset + i];
+            if (value != value || value - value != 0) { throw new ArgumentException("Vector coordinates must be finite"); }
+            norm = norm + value * value;
+        }
+        if (this.options.metric == 0) {
+            if (norm <= 0) { throw new ArgumentException("Cosine vector norm must be positive"); }
+            return 1.0 / Math.Sqrt(norm);
+        }
+        return 0;
+    }
+
+    public double ValidateVector(float[] vector) {
+        this.ValidateDimensions(vector);
+        return this.ValidateCoordinates(vector, 0);
+    }
+
+    private void AppendFloatChunk() {
+        int idx = this.chunks.Count;
+        VectorChunk chunk = new VectorChunk(this.chunkRows * this.options.dimensions);
+        this.chunks.Add(chunk);
+        if (idx >= this.chunkPtrs.Length) {
+            nint[] np = new nint[this.chunkPtrs.Length * 2];
+            for (int i = 0; i < this.chunkPtrs.Length; i = i + 1) { np[i] = this.chunkPtrs[i]; }
+            this.chunkPtrs = np;
+        }
+        this.chunkPtrs[idx] = (nint)chunk.values;
+    }
+
+    private void AppendCodeChunk() {
+        int idx = this.codeChunks.Count;
+        VectorCodeChunk chunk = new VectorCodeChunk(this.chunkRows * this.options.dimensions);
+        this.codeChunks.Add(chunk);
+        if (idx >= this.codeChunkPtrs.Length) {
+            nint[] np = new nint[this.codeChunkPtrs.Length * 2];
+            for (int i = 0; i < this.codeChunkPtrs.Length; i = i + 1) { np[i] = this.codeChunkPtrs[i]; }
+            this.codeChunkPtrs = np;
+        }
+        this.codeChunkPtrs[idx] = (nint)chunk.values;
+    }
+
+    private void RegisterNodeMeta(int slot, int id, int active, double invNorm, double qScale, double qOffset, long qCodeSum) {
+        if (slot >= this.nodeIds.Length) {
+            long capL = (long)this.nodeIds.Length * 2L;
+            while (capL <= (long)slot) { capL = capL * 2L; }
+            if (capL > 2147483647L || capL * (long)this.l0Cap > 2147483647L) {
+                throw new InvalidOperationException("VectorIndex node metadata capacity overflow");
+            }
+            int cap = (int)capL;
+            int[] nIds = new int[cap];
+            byte[] nAct = new byte[cap];
+            double[] nInv = new double[cap];
+            double[] nSc = new double[cap];
+            double[] nOff = new double[cap];
+            long[] nSum = new long[cap];
+            int[] nL0C = new int[cap];
+            int[] nL0S = new int[cap * this.l0Cap];
+            int old = this.nodeIds.Length;
+            NativeMemory.Copy((nint)nIds, (nint)this.nodeIds, old * 4);
+            NativeMemory.Copy((nint)nAct, (nint)this.nodeActive, old);
+            NativeMemory.Copy((nint)nInv, (nint)this.nodeInvNorms, old * 8);
+            NativeMemory.Copy((nint)nSc, (nint)this.nodeQuantScales, old * 8);
+            NativeMemory.Copy((nint)nOff, (nint)this.nodeQuantOffsets, old * 8);
+            NativeMemory.Copy((nint)nSum, (nint)this.nodeQuantCodeSums, old * 8);
+            NativeMemory.Copy((nint)nL0C, (nint)this.l0Counts, old * 4);
+            NativeMemory.Copy((nint)nL0S, (nint)this.l0Slots, old * this.l0Cap * 4);
+            this.nodeIds = nIds;
+            this.nodeActive = nAct;
+            this.nodeInvNorms = nInv;
+            this.nodeQuantScales = nSc;
+            this.nodeQuantOffsets = nOff;
+            this.nodeQuantCodeSums = nSum;
+            this.l0Counts = nL0C;
+            this.l0Slots = nL0S;
+        }
+        this.nodeIds[slot] = id;
+        this.nodeActive[slot] = (byte)active;
+        this.nodeInvNorms[slot] = invNorm;
+        this.nodeQuantScales[slot] = qScale;
+        this.nodeQuantOffsets[slot] = qOffset;
+        this.nodeQuantCodeSums[slot] = qCodeSum;
+        this.l0Counts[slot] = 0;
+    }
+
+    public void CopyIntoSlot(int slot, float[] vector) {
+        int chunk = this.chunkShift >= 0 ? (slot >> this.chunkShift) : (slot / this.chunkRows);
+        if (chunk == this.chunks.Count) {
+            this.AppendFloatChunk();
+        }
+        int row = this.chunkShift >= 0 ? (slot & this.chunkMask) : (slot % this.chunkRows);
+        int dims = this.options.dimensions;
+        NativeMemory.Copy(this.chunkPtrs[chunk] + (nint)(row * dims * 4), (nint)vector, dims * 4);
+    }
+
+    // 槽位量化码存储就位：与 CopyIntoSlot 相同的块增长规则。
+    public void EnsureCodeStorage(int slot) {
+        int chunk = this.chunkShift >= 0 ? (slot >> this.chunkShift) : (slot / this.chunkRows);
+        if (chunk == this.codeChunks.Count) {
+            this.AppendCodeChunk();
+        }
+    }
+
+    // SQ8 量化写入：每向量 min-max 归一到 [0,255]。返回 inverseNorm
+    //（与 ValidateCoordinates 同口径），scale/offset 经 out 交付。
+    // 非退化向量（max==min）按 1e-12 量程处理，码全落 0。
+    public double QuantizeIntoSlot(int slot, float[] vector, out double scale, out double offset) {
+        long codeSum = 0L;
+        return this.QuantizeIntoSlotWithSum(slot, vector, out scale, out offset, out codeSum);
+    }
+
+    private double QuantizeIntoSlotWithSum(int slot, float[] vector, out double scale, out double offset, out long codeSum) {
+        int dims = this.options.dimensions;
+        double min = vector[0];
+        double max = vector[0];
+        for (int i = 1; i < dims; i = i + 1) {
+            double v = vector[i];
+            if (v < min) { min = v; }
+            if (v > max) { max = v; }
+        }
+        double range = max - min;
+        if (range <= 0) { range = 1e-12; }
+        double s = range / 255.0;
+        double invS = 1.0 / s;
+        scale = s;
+        offset = min;
+        this.EnsureCodeStorage(slot);
+        VectorCodeChunk owner = this.codeChunks[slot / this.chunkRows];
+        byte[] dst = owner.values;
+        int at = (slot % this.chunkRows) * dims;
+        long sumCodes = 0L;
+        for (int i = 0; i < dims; i = i + 1) {
+            double q = (vector[i] - min) * invS;
+            if (q < 0) { q = 0; }
+            if (q > 255) { q = 255; }
+            int b = (int)(byte)q;
+            dst[at + i] = (byte)b;
+            sumCodes = sumCodes + (long)b;
+        }
+        codeSum = sumCodes;
+        return this.ValidateCoordinates(vector, 0);
+    }
+
+    // 槽位是否持有量化码（量化模式）。
+    public bool IsQuantized() { return this.options.quantize; }
+
+    // 量化码反量化距离：查询向量 work.query 对槽位码的近似距离。
+    // cosine: 1 - invNq·invNs·(s·Σq·code + o·Σq)，Σq 预存 work.sumQuery；
+    // L2: Σ (q - (code·s + o))² 逐维。
+    public double DistanceToCode(VectorWorkspace work, int slot) {
+        int dims = this.options.dimensions;
+        int cIdx = this.chunkShift >= 0 ? (slot >> this.chunkShift) : (slot / this.chunkRows);
+        int row = this.chunkShift >= 0 ? (slot & this.chunkMask) : (slot % this.chunkRows);
+        nint cBase = this.codeChunkPtrs[cIdx] + (nint)(row * dims);
+        nint qBase = (nint)work.query + (nint)(work.offset * 4);
+        double scale = this.nodeQuantScales[slot];
+        double shift = this.nodeQuantOffsets[slot];
+        int limit4 = dims - (dims & 3);
+        if (this.options.metric == 1) {
+            double s0 = 0.0;
+            double s1 = 0.0;
+            double s2 = 0.0;
+            double s3 = 0.0;
+            for (int i = 0; i < limit4; i = i + 4) {
+                Span<byte> c4 = new Span<byte>(cBase + (nint)i, 4);
+                Span<float> q4 = new Span<float>(qBase + (nint)(i * 4), 4);
+                double d0 = (double)q4[0] - ((double)(c4[0] & 255) * scale + shift);
+                double d1 = (double)q4[1] - ((double)(c4[1] & 255) * scale + shift);
+                double d2 = (double)q4[2] - ((double)(c4[2] & 255) * scale + shift);
+                double d3 = (double)q4[3] - ((double)(c4[3] & 255) * scale + shift);
+                s0 = s0 + d0 * d0;
+                s1 = s1 + d1 * d1;
+                s2 = s2 + d2 * d2;
+                s3 = s3 + d3 * d3;
+            }
+            double sum = (s0 + s1) + (s2 + s3);
+            if (limit4 < dims) {
+                Span<byte> codes = new Span<byte>(cBase, dims);
+                Span<float> q = new Span<float>(qBase, dims);
+                for (int i = limit4; i < dims; i = i + 1) {
+                    double delta = (double)q[i] - ((double)(codes[i] & 255) * scale + shift);
+                    sum = sum + delta * delta;
+                }
+            }
+            return sum;
+        }
+        double a0 = 0.0;
+        double a1 = 0.0;
+        double a2 = 0.0;
+        double a3 = 0.0;
+        for (int i = 0; i < limit4; i = i + 4) {
+            Span<byte> c4 = new Span<byte>(cBase + (nint)i, 4);
+            Span<float> q4 = new Span<float>(qBase + (nint)(i * 4), 4);
+            a0 = a0 + (double)q4[0] * (double)(c4[0] & 255);
+            a1 = a1 + (double)q4[1] * (double)(c4[1] & 255);
+            a2 = a2 + (double)q4[2] * (double)(c4[2] & 255);
+            a3 = a3 + (double)q4[3] * (double)(c4[3] & 255);
+        }
+        double dotSum = (a0 + a1) + (a2 + a3);
+        if (limit4 < dims) {
+            Span<byte> codes = new Span<byte>(cBase, dims);
+            Span<float> q = new Span<float>(qBase, dims);
+            for (int i = limit4; i < dims; i = i + 1) {
+                dotSum = dotSum + (double)q[i] * (double)(codes[i] & 255);
+            }
+        }
+        double approx = dotSum * scale + shift * work.sumQuery;
+        double distance = 1.0 - approx * work.inverseNorm * this.nodeInvNorms[slot];
+        if (distance < 0) { return 0; }
+        if (distance > 2) { return 2; }
+        return distance;
+    }
+
+    public float[] CopyVector(int slot) {
+        if (this.options.quantize) {
+            throw new IOException("quantized index has no resident vector to copy");
+        }
+        VectorChunk owner = this.chunks[slot / this.chunkRows];
+        int offset = (slot % this.chunkRows) * this.options.dimensions;
+        float[] vector = new float[this.options.dimensions];
+        NativeMemory.Copy((nint)vector, (nint)owner.values + offset * 4, vector.Length * 4);
+        return vector;
+    }
+
+    public double DistanceTo(VectorWorkspace work, int slot) {
+        work.distanceCount = work.distanceCount + 1;
+        if (this.options.quantize) { return this.DistanceToCode(work, slot); }
+        int dims = this.options.dimensions;
+        int cIdx = this.chunkShift >= 0 ? (slot >> this.chunkShift) : (slot / this.chunkRows);
+        int row = this.chunkShift >= 0 ? (slot & this.chunkMask) : (slot % this.chunkRows);
+        nint vBase = this.chunkPtrs[cIdx] + (nint)(row * dims * 4);
+        nint qBase = (nint)work.query + (nint)(work.offset * 4);
+        int limit4 = dims - (dims & 3);
+        if (this.options.metric == 1) {
+            double s0 = 0.0;
+            double s1 = 0.0;
+            double s2 = 0.0;
+            double s3 = 0.0;
+            for (int i = 0; i < limit4; i = i + 4) {
+                nint off = (nint)(i * 4);
+                Span<float> q4 = new Span<float>(qBase + off, 4);
+                Span<float> v4 = new Span<float>(vBase + off, 4);
+                double d0 = (double)q4[0] - (double)v4[0];
+                double d1 = (double)q4[1] - (double)v4[1];
+                double d2 = (double)q4[2] - (double)v4[2];
+                double d3 = (double)q4[3] - (double)v4[3];
+                s0 = s0 + d0 * d0;
+                s1 = s1 + d1 * d1;
+                s2 = s2 + d2 * d2;
+                s3 = s3 + d3 * d3;
+            }
+            double sum = (s0 + s1) + (s2 + s3);
+            if (limit4 < dims) {
+                Span<float> q = new Span<float>(qBase, dims);
+                Span<float> v = new Span<float>(vBase, dims);
+                for (int i = limit4; i < dims; i = i + 1) {
+                    double delta = (double)q[i] - (double)v[i];
+                    sum = sum + delta * delta;
+                }
+            }
+            return sum;
+        }
+        double a0 = 0.0;
+        double a1 = 0.0;
+        double a2 = 0.0;
+        double a3 = 0.0;
+        for (int i = 0; i < limit4; i = i + 4) {
+            nint off = (nint)(i * 4);
+            Span<float> q4 = new Span<float>(qBase + off, 4);
+            Span<float> v4 = new Span<float>(vBase + off, 4);
+            a0 = a0 + (double)q4[0] * (double)v4[0];
+            a1 = a1 + (double)q4[1] * (double)v4[1];
+            a2 = a2 + (double)q4[2] * (double)v4[2];
+            a3 = a3 + (double)q4[3] * (double)v4[3];
+        }
+        double dot = (a0 + a1) + (a2 + a3);
+        if (limit4 < dims) {
+            Span<float> q = new Span<float>(qBase, dims);
+            Span<float> v = new Span<float>(vBase, dims);
+            for (int i = limit4; i < dims; i = i + 1) {
+                dot = dot + (double)q[i] * (double)v[i];
+            }
+        }
+        double distance = 1.0 - dot * work.inverseNorm * this.nodeInvNorms[slot];
+        if (distance < 0) { return 0; }
+        if (distance > 2) { return 2; }
+        return distance;
+    }
+
+    public double DistanceBetween(int a, int b) {
+        if (this.options.quantize) { return this.DistanceBetweenCode(a, b); }
+        int dims = this.options.dimensions;
+        int caIdx = this.chunkShift >= 0 ? (a >> this.chunkShift) : (a / this.chunkRows);
+        int cbIdx = this.chunkShift >= 0 ? (b >> this.chunkShift) : (b / this.chunkRows);
+        int ra = this.chunkShift >= 0 ? (a & this.chunkMask) : (a % this.chunkRows);
+        int rb = this.chunkShift >= 0 ? (b & this.chunkMask) : (b % this.chunkRows);
+        nint aBase = this.chunkPtrs[caIdx] + (nint)(ra * dims * 4);
+        nint bBase = this.chunkPtrs[cbIdx] + (nint)(rb * dims * 4);
+        int limit4 = dims - (dims & 3);
+        if (this.options.metric == 1) {
+            double s0 = 0.0;
+            double s1 = 0.0;
+            double s2 = 0.0;
+            double s3 = 0.0;
+            for (int i = 0; i < limit4; i = i + 4) {
+                nint off = (nint)(i * 4);
+                Span<float> va4 = new Span<float>(aBase + off, 4);
+                Span<float> vb4 = new Span<float>(bBase + off, 4);
+                double d0 = (double)va4[0] - (double)vb4[0];
+                double d1 = (double)va4[1] - (double)vb4[1];
+                double d2 = (double)va4[2] - (double)vb4[2];
+                double d3 = (double)va4[3] - (double)vb4[3];
+                s0 = s0 + d0 * d0;
+                s1 = s1 + d1 * d1;
+                s2 = s2 + d2 * d2;
+                s3 = s3 + d3 * d3;
+            }
+            double sum = (s0 + s1) + (s2 + s3);
+            if (limit4 < dims) {
+                Span<float> va = new Span<float>(aBase, dims);
+                Span<float> vb = new Span<float>(bBase, dims);
+                for (int i = limit4; i < dims; i = i + 1) {
+                    double delta = (double)va[i] - (double)vb[i];
+                    sum = sum + delta * delta;
+                }
+            }
+            return sum;
+        }
+        double a0 = 0.0;
+        double a1 = 0.0;
+        double a2 = 0.0;
+        double a3 = 0.0;
+        for (int i = 0; i < limit4; i = i + 4) {
+            nint off = (nint)(i * 4);
+            Span<float> va4 = new Span<float>(aBase + off, 4);
+            Span<float> vb4 = new Span<float>(bBase + off, 4);
+            a0 = a0 + (double)va4[0] * (double)vb4[0];
+            a1 = a1 + (double)va4[1] * (double)vb4[1];
+            a2 = a2 + (double)va4[2] * (double)vb4[2];
+            a3 = a3 + (double)va4[3] * (double)vb4[3];
+        }
+        double dot = (a0 + a1) + (a2 + a3);
+        if (limit4 < dims) {
+            Span<float> va = new Span<float>(aBase, dims);
+            Span<float> vb = new Span<float>(bBase, dims);
+            for (int i = limit4; i < dims; i = i + 1) {
+                dot = dot + (double)va[i] * (double)vb[i];
+            }
+        }
+        double distance = 1.0 - dot * this.nodeInvNorms[a] * this.nodeInvNorms[b];
+        if (distance < 0) { return 0; }
+        if (distance > 2) { return 2; }
+        return distance;
+    }
+
+    // 码间反量化距离（图构建互距）。余弦模式走 4 路精确整型点积 + 预存码和；
+    // L2 模式 4 路展开；全程直接从扁平数组与定长 Span(4) 读取，零越界分支、零 ARC 原子开销。
+    public double DistanceBetweenCode(int a, int b) {
+        int dims = this.options.dimensions;
+        int caIdx = this.chunkShift >= 0 ? (a >> this.chunkShift) : (a / this.chunkRows);
+        int cbIdx = this.chunkShift >= 0 ? (b >> this.chunkShift) : (b / this.chunkRows);
+        int ra = this.chunkShift >= 0 ? (a & this.chunkMask) : (a % this.chunkRows);
+        int rb = this.chunkShift >= 0 ? (b & this.chunkMask) : (b % this.chunkRows);
+        nint aBase = this.codeChunkPtrs[caIdx] + (nint)(ra * dims);
+        nint bBase = this.codeChunkPtrs[cbIdx] + (nint)(rb * dims);
+        double sA = this.nodeQuantScales[a];
+        double sB = this.nodeQuantScales[b];
+        double oA = this.nodeQuantOffsets[a];
+        double oB = this.nodeQuantOffsets[b];
+        int limit4 = dims - (dims & 3);
+        if (this.options.metric == 1) {
+            double offDiff = oA - oB;
+            double d0s = 0.0;
+            double d1s = 0.0;
+            double d2s = 0.0;
+            double d3s = 0.0;
+            for (int i = 0; i < limit4; i = i + 4) {
+                Span<byte> va4 = new Span<byte>(aBase + (nint)i, 4);
+                Span<byte> vb4 = new Span<byte>(bBase + (nint)i, 4);
+                double d0 = (double)(va4[0] & 255) * sA - (double)(vb4[0] & 255) * sB + offDiff;
+                double d1 = (double)(va4[1] & 255) * sA - (double)(vb4[1] & 255) * sB + offDiff;
+                double d2 = (double)(va4[2] & 255) * sA - (double)(vb4[2] & 255) * sB + offDiff;
+                double d3 = (double)(va4[3] & 255) * sA - (double)(vb4[3] & 255) * sB + offDiff;
+                d0s = d0s + d0 * d0;
+                d1s = d1s + d1 * d1;
+                d2s = d2s + d2 * d2;
+                d3s = d3s + d3 * d3;
+            }
+            double sum = (d0s + d1s) + (d2s + d3s);
+            if (limit4 < dims) {
+                Span<byte> va = new Span<byte>(aBase, dims);
+                Span<byte> vb = new Span<byte>(bBase, dims);
+                for (int i = limit4; i < dims; i = i + 1) {
+                    double delta = (double)(va[i] & 255) * sA - (double)(vb[i] & 255) * sB + offDiff;
+                    sum = sum + delta * delta;
+                }
+            }
+            return sum;
+        }
+        long sumAB = 0L;
+        for (int i = 0; i < limit4; i = i + 4) {
+            Span<byte> va4 = new Span<byte>(aBase + (nint)i, 4);
+            Span<byte> vb4 = new Span<byte>(bBase + (nint)i, 4);
+            int p0 = (va4[0] & 255) * (vb4[0] & 255);
+            int p1 = (va4[1] & 255) * (vb4[1] & 255);
+            int p2 = (va4[2] & 255) * (vb4[2] & 255);
+            int p3 = (va4[3] & 255) * (vb4[3] & 255);
+            sumAB = sumAB + (long)(p0 + p1 + p2 + p3);
+        }
+        if (limit4 < dims) {
+            Span<byte> va = new Span<byte>(aBase, dims);
+            Span<byte> vb = new Span<byte>(bBase, dims);
+            for (int i = limit4; i < dims; i = i + 1) {
+                sumAB = sumAB + (long)((va[i] & 255) * (vb[i] & 255));
+            }
+        }
+        double approx = sA * sB * (double)sumAB
+        + sA * oB * (double)this.nodeQuantCodeSums[b]
+        + oA * sB * (double)this.nodeQuantCodeSums[a]
+        + oA * oB * (double)dims;
+        double distance = 1.0 - approx * this.nodeInvNorms[a] * this.nodeInvNorms[b];
+        if (distance < 0) { return 0; }
+        if (distance > 2) { return 2; }
+        return distance;
+    }
+
+    public bool Current(int slot) {
+        VectorNode node = this.nodes[slot];
+        if (node.active == 0) { return false; }
+        int curSlot = 0;
+        if (!this.idSlots.TryGetValue(node.id, out curSlot)) { return false; }
+        return curSlot == slot;
+    }
+
+    public bool Admit(int slot, bool activeOnly, VectorFilter filter) {
+        if (!activeOnly) { return true; }
+        if (!this.Current(slot)) { return false; }
+        if (filter == null) { return true; }
+        return filter(this.nodes[slot].id);
+    }
+
+    public int Greedy(VectorWorkspace work, int start, int layer) {
+        int best = start;
+        double bestDistance = this.DistanceTo(work, best);
+        int bestId = this.nodeIds[best];
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            VectorNeighbors neighbors = this.nodes[best].layers[layer];
+            int nCount = neighbors.count;
+            for (int i = 0; i < nCount; i = i + 1) {
+                int candidate = neighbors.slots[i];
+                double distance = this.DistanceTo(work, candidate);
+                int candId = this.nodeIds[candidate];
+                if (distance < bestDistance || (distance == bestDistance && (candId < bestId || (candId == bestId && candidate < best)))) {
+                    best = candidate;
+                    bestDistance = distance;
+                    bestId = candId;
+                    changed = true;
+                }
+            }
+        }
+        return best;
+    }
+
+    public VectorHeap SearchLayer(VectorWorkspace work, int start, int layer, int ef,
+    bool activeOnly, VectorFilter filter) {
+        VectorHeap candidates = new VectorHeap(ef + 1, false);
+        VectorHeap nearest = new VectorHeap(ef + 1, true);
+        this.SearchLayerInto(work, start, layer, ef, activeOnly, filter, candidates, nearest);
+        return nearest;
+    }
+
+    private void SearchLayerInto(VectorWorkspace work, int start, int layer, int ef,
+    bool activeOnly, VectorFilter filter, VectorHeap candidates, VectorHeap nearest) {
+        candidates.count = 0;
+        nearest.count = 0;
+        if (start < 0 || start >= this.nodes.Count || ef <= 0) { return; }
+        int epoch = work.epoch + 1;
+        work.epoch = epoch;
+        work.visited[start] = epoch;
+        double firstDistance = this.DistanceTo(work, start);
+        int startId = this.nodeIds[start];
+        candidates.Push(start, startId, firstDistance);
+        if (!activeOnly || (this.nodeActive[start] != 0 && (filter == null || filter(startId)))) {
+            nearest.Push(start, startId, firstDistance);
+        }
+        if (layer == 0) {
+            int stride = this.l0Cap;
+            while (candidates.count > 0) {
+                int current = candidates.slots[0];
+                double currentDistance = candidates.distances[0];
+                if (nearest.count >= ef && currentDistance > nearest.distances[0]) { break; }
+                candidates.Pop();
+                int nCount = this.l0Counts[current];
+                int baseIdx = current * stride;
+                for (int i = 0; i < nCount; i = i + 1) {
+                    int neighbor = this.l0Slots[baseIdx + i];
+                    if (work.visited[neighbor] == epoch) { continue; }
+                    work.visited[neighbor] = epoch;
+                    double distance = this.DistanceTo(work, neighbor);
+                    if (nearest.count < ef || distance <= nearest.distances[0]) {
+                        int id = this.nodeIds[neighbor];
+                        candidates.Push(neighbor, id, distance);
+                        if (!activeOnly || (this.nodeActive[neighbor] != 0 && (filter == null || filter(id)))) {
+                            nearest.Push(neighbor, id, distance);
+                            if (nearest.count > ef) { nearest.Pop(); }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        while (candidates.count > 0) {
+            int current = candidates.slots[0];
+            double currentDistance = candidates.distances[0];
+            if (nearest.count >= ef && currentDistance > nearest.distances[0]) { break; }
+            candidates.Pop();
+            VectorNeighbors neighbors = this.nodes[current].layers[layer];
+            int nCount = neighbors.count;
+            for (int i = 0; i < nCount; i = i + 1) {
+                int neighbor = neighbors.slots[i];
+                if (work.visited[neighbor] == epoch) { continue; }
+                work.visited[neighbor] = epoch;
+                double distance = this.DistanceTo(work, neighbor);
+                if (nearest.count < ef || distance <= nearest.distances[0]) {
+                    int id = this.nodeIds[neighbor];
+                    candidates.Push(neighbor, id, distance);
+                    if (!activeOnly || (this.nodeActive[neighbor] != 0 && (filter == null || filter(id)))) {
+                        nearest.Push(neighbor, id, distance);
+                        if (nearest.count > ef) { nearest.Pop(); }
+                    }
+                }
+            }
+        }
+    }
+
+    public VectorNeighbors SelectNeighbors(int center, VectorHeap candidates, int limit) {
+        int cCount = candidates.count;
+        if (this.addOrderHeap == null) {
+            this.addOrderHeap = new VectorHeap(cCount + 1, false);
+        }
+        if (this.addRejected == null || this.addRejected.Length < cCount) {
+            int cap = cCount < 64 ? 64 : cCount * 2;
+            this.addRejected = new int[cap];
+        }
+        return this.SelectNeighborsInto(center, candidates, limit, new VectorNeighbors(limit), this.addOrderHeap, this.addRejected);
+    }
+
+    private VectorNeighbors SelectNeighborsInto(int center, VectorHeap candidates, int limit,
+    VectorNeighbors selected, VectorHeap ordered, int[] rejected) {
+        int cCount = candidates.count;
+        ordered.count = 0;
+        for (int i = 0; i < cCount; i = i + 1) {
+            ordered.Push(candidates.slots[i], candidates.ids[i], candidates.distances[i]);
+        }
+        selected.count = 0;
+        int rejCount = 0;
+        while (ordered.count > 0 && selected.count < limit) {
+            int candidate = ordered.slots[0];
+            double distance = ordered.distances[0];
+            ordered.Pop();
+            if (candidate == center || selected.Contains(candidate)) { continue; }
+            bool diverse = true;
+            int sc = selected.count;
+            for (int i = 0; i < sc; i = i + 1) {
+                if (this.DistanceBetween(candidate, selected.slots[i]) < distance) { diverse = false; break; }
+            }
+            if (diverse) {
+                selected.slots[sc] = candidate;
+                selected.count = sc + 1;
+            } else {
+                rejected[rejCount] = candidate;
+                rejCount = rejCount + 1;
+            }
+        }
+        for (int i = 0; i < rejCount && selected.count < limit; i = i + 1) {
+            int candidate = rejected[i];
+            if (!selected.Contains(candidate)) {
+                selected.slots[selected.count] = candidate;
+                selected.count = selected.count + 1;
+            }
+        }
+        return selected;
+    }
+
+    public void Link(int from, int to, int layer) {
+        VectorNeighbors neighbors = this.nodes[from].layers[layer];
+        if (neighbors.Contains(to)) { return; }
+        int cap = neighbors.slots.Length;
+        if (neighbors.count < cap) {
+            int idx = neighbors.count;
+            neighbors.slots[idx] = to;
+            neighbors.count = idx + 1;
+            if (layer == 0) {
+                this.l0Slots[from * this.l0Cap + idx] = to;
+                this.l0Counts[from] = idx + 1;
+            }
+            return;
+        }
+        if (this.addLinkHeap == null) {
+            this.addLinkHeap = new VectorHeap(cap + 2, false);
+        }
+        this.addLinkHeap.count = 0;
+        int nCount = neighbors.count;
+        for (int i = 0; i < nCount; i = i + 1) {
+            int slot = neighbors.slots[i];
+            this.addLinkHeap.Push(slot, this.nodeIds[slot], this.DistanceBetween(from, slot));
+        }
+        this.addLinkHeap.Push(to, this.nodeIds[to], this.DistanceBetween(from, to));
+        if (this.addOrderHeap == null) {
+            this.addOrderHeap = new VectorHeap(this.addLinkHeap.count + 1, false);
+        }
+        if (this.addRejected == null || this.addRejected.Length < this.addLinkHeap.count) {
+            int rcap = this.addLinkHeap.count < 64 ? 64 : this.addLinkHeap.count * 2;
+            this.addRejected = new int[rcap];
+        }
+        this.SelectNeighborsInto(from, this.addLinkHeap, cap, neighbors, this.addOrderHeap, this.addRejected);
+        if (layer == 0) {
+            int nc = neighbors.count;
+            this.l0Counts[from] = nc;
+            int baseIdx = from * this.l0Cap;
+            for (int i = 0; i < nc; i = i + 1) {
+                this.l0Slots[baseIdx + i] = neighbors.slots[i];
+            }
+        }
+    }
+
+    private VectorWorkspace PrepareAddWorkspace(float[] query, int offset, double inverseNorm, double sumQuery) {
+        int needed = this.nodes.Count;
+        VectorWorkspace work = this.addWork;
+        if (work == null) {
+            int cap = needed < 64 ? 64 : needed;
+            work = new VectorWorkspace(query, offset, inverseNorm, cap);
+            this.addWork = work;
+        } else {
+            if (work.visited.Length < needed) {
+                int cap = work.visited.Length * 2;
+                while (cap < needed) { cap = cap * 2; }
+                work.visited = new int[cap];
+                work.epoch = 0;
+            } else if (work.epoch >= 2147483600) {
+                int[] v = work.visited;
+                for (int i = 0; i < v.Length; i = i + 1) { v[i] = 0; }
+                work.epoch = 0;
+            }
+            work.query = query;
+            work.offset = offset;
+            work.inverseNorm = inverseNorm;
+            work.distanceCount = 0;
+        }
+        work.sumQuery = sumQuery;
+        return work;
+    }
+
+    // 将传入向量一次性复制至紧凑连续存储；更新时保留旧槽位可达性。
+    public void Add(int id, float[] vector) {
+        double inverseNorm = this.ValidateVector(vector);
+        int slot = this.nodes.Count;
+        if (slot >= 2147483646) { throw new InvalidOperationException("Vector slot capacity exhausted"); }
+        double quantScale = 0;
+        double quantOffset = 0;
+        long quantCodeSum = 0L;
+        if (this.options.quantize) {
+            // 量化模式不驻留 float 块：码 + scale/offset/codeSum 即全部驻留。
+            this.QuantizeIntoSlotWithSum(slot, vector, out quantScale, out quantOffset, out quantCodeSum);
+        } else {
+            this.CopyIntoSlot(slot, vector);
+        }
+        int level = this.NextLevel();
+        VectorNode node = new VectorNode(id, level, this.options.m, inverseNorm);
+        if (this.options.quantize) {
+            node.quantScale = quantScale;
+            node.quantOffset = quantOffset;
+            node.quantCodeSum = quantCodeSum;
+        }
+        this.nodes.Add(node);
+        this.RegisterNodeMeta(slot, id, 1, inverseNorm, quantScale, quantOffset, quantCodeSum);
+        int prevSlot = 0;
+        if (this.idSlots.TryGetValue(id, out prevSlot)) {
+            this.nodes[prevSlot].active = 0;
+            this.nodeActive[prevSlot] = (byte)0;
+        }
+        this.idSlots[id] = slot;
+        if (this.entry < 0) { this.entry = slot; this.maxLevel = level; return; }
+        VectorWorkspace work;
+        if (this.options.quantize) {
+            double sumQuery = 0;
+            int dims = this.options.dimensions;
+            for (int i = 0; i < dims; i = i + 1) { sumQuery = sumQuery + vector[i]; }
+            work = this.PrepareAddWorkspace(vector, 0, inverseNorm, sumQuery);
+        } else {
+            VectorChunk owner = this.chunks[slot / this.chunkRows];
+            int offset = (slot % this.chunkRows) * this.options.dimensions;
+            work = this.PrepareAddWorkspace(owner.values, offset, inverseNorm, 0.0);
+        }
+        int current = this.entry;
+        for (int layer = this.maxLevel; layer > level; layer = layer - 1) {
+            current = this.Greedy(work, current, layer);
+        }
+        int top = level;
+        if (top > this.maxLevel) { top = this.maxLevel; }
+        int constructionEf = this.options.efConstruction;
+        if (constructionEf > slot) { constructionEf = slot; }
+        if (this.addCandHeap == null) {
+            this.addCandHeap = new VectorHeap(this.options.efConstruction + 2, false);
+            this.addNearHeap = new VectorHeap(this.options.efConstruction + 2, true);
+        }
+        for (int layer = top; layer >= 0; layer = layer - 1) {
+            this.SearchLayerInto(work, current, layer, constructionEf, false, null, this.addCandHeap, this.addNearHeap);
+            int next = this.addNearHeap.NearestSlot();
+            VectorNeighbors selected = this.SelectNeighbors(slot, this.addNearHeap, this.options.m);
+            for (int i = 0; i < selected.count; i = i + 1) {
+                int neighbor = selected.slots[i];
+                this.Link(slot, neighbor, layer);
+                this.Link(neighbor, slot, layer);
+            }
+            current = next;
+        }
+        if (level > this.maxLevel) { this.entry = slot; this.maxLevel = level; }
+    }
+
+    public bool Remove(int id) {
+        int slot = 0;
+        if (!this.idSlots.TryGetValue(id, out slot)) { return false; }
+        this.nodes[slot].active = 0;
+        this.nodeActive[slot] = (byte)0;
+        this.idSlots.Remove(id);
+        return true;
+    }
+
+    public VectorWorkspace QueryWorkspace(float[] query) {
+        this.ValidateDimensions(query);
+        float[] owned = new float[this.options.dimensions];
+        NativeMemory.Copy((nint)owned, (nint)query, owned.Length * 4);
+        double inverseNorm = this.ValidateCoordinates(owned, 0);
+        VectorWorkspace work = new VectorWorkspace(owned, 0, inverseNorm, this.nodes.Count);
+        if (this.options.quantize) {
+            double sumQuery = 0;
+            for (int i = 0; i < this.options.dimensions; i = i + 1) { sumQuery = sumQuery + owned[i]; }
+            work.sumQuery = sumQuery;
+        }
+        return work;
+    }
+
+    public int QueryLimit(int k) {
+        if (k < 0 || k > 1000000) { throw new ArgumentException("Vector k must be in [0,1000000]"); }
+        if (k > this.Count()) { return this.Count(); }
+        return k;
+    }
+
+    public List<VectorHit> Hits(VectorHeap nearest, int k) {
+        while (nearest.count > k) { nearest.Pop(); }
+        List<VectorHit> hits = new List<VectorHit>();
+        while (nearest.count > 0) {
+            hits.Add(new VectorHit(nearest.ids[0], nearest.distances[0]));
+            nearest.Pop();
+        }
+        hits.Reverse();
+        return hits;
+    }
+
+    public List<VectorHit> Search(float[] query, int k, int efSearch) {
+        return this.SearchFiltered(query, k, efSearch, null);
+    }
+
+    public List<VectorHit> SearchFiltered(float[] query, int k, int efSearch, VectorFilter filter) {
+        int limit = this.QueryLimit(k);
+        if (efSearch < 0 || efSearch > 1000000) { throw new ArgumentException("Vector efSearch must be in [0,1000000]"); }
+        if (efSearch == 0) { efSearch = this.options.efSearch; }
+        if (efSearch < limit) { efSearch = limit; }
+        if (efSearch > this.nodes.Count) { efSearch = this.nodes.Count; }
+        VectorWorkspace work = this.QueryWorkspace(query);
+        if (limit == 0 || this.entry < 0 || this.entry >= this.nodes.Count) {
+            this.lastDistanceCount.Store(0);
+            return new List<VectorHit>();
+        }
+        int current = this.entry;
+        for (int layer = this.maxLevel; layer > 0; layer = layer - 1) {
+            current = this.Greedy(work, current, layer);
+        }
+        VectorHeap nearest = this.SearchLayer(work, current, 0, efSearch, true, filter);
+        List<VectorHit> hits = this.Hits(nearest, limit);
+        this.lastDistanceCount.Store(work.distanceCount);
+        return hits;
+    }
+
+    // 原向量精确距离（重打分内核）：查询 workspace + 原向量，
+    // 与 <see cref="SearchExactFiltered"/> 同式——余弦
+    // 1 - dot·invNq·(1/√nv)，L2 逐维差平方和。
+    public double RescoreDistance(VectorWorkspace work, float[] vector) {
+        double dot = 0;
+        double nv = 0;
+        int dims = this.options.dimensions;
+        int simdLimit = dims - (dims % 4);
+        if (this.options.metric == 1) {
+            Vector128 acc = Vector128.Zero;
+            for (int i = 0; i < simdLimit; i = i + 4) {
+                Vector128 q = Vector128.Load(work.query, work.offset + i);
+                Vector128 v = Vector128.Load(vector, i);
+                Vector128 diff = Vector128.SubtractFloat(q, v);
+                acc = Vector128.MultiplyAdd(diff, diff, acc);
+            }
+            Vector128.Store(work.scratch, 0, acc);
+            dot = (double)work.scratch[0] + (double)work.scratch[1] + (double)work.scratch[2] + (double)work.scratch[3];
+            for (int i = simdLimit; i < dims; i = i + 1) {
+                double delta = (double)work.query[work.offset + i] - (double)vector[i];
+                dot = dot + delta * delta;
+            }
+            return dot;
+        }
+        Vector128 accDot = Vector128.Zero;
+        Vector128 accNv = Vector128.Zero;
+        for (int i = 0; i < simdLimit; i = i + 4) {
+            Vector128 q = Vector128.Load(work.query, work.offset + i);
+            Vector128 v = Vector128.Load(vector, i);
+            accDot = Vector128.MultiplyAdd(q, v, accDot);
+            accNv = Vector128.MultiplyAdd(v, v, accNv);
+        }
+        Vector128.Store(work.scratch, 0, accDot);
+        dot = (double)work.scratch[0] + (double)work.scratch[1] + (double)work.scratch[2] + (double)work.scratch[3];
+        Vector128.Store(work.scratch, 0, accNv);
+        nv = (double)work.scratch[0] + (double)work.scratch[1] + (double)work.scratch[2] + (double)work.scratch[3];
+        for (int i = simdLimit; i < dims; i = i + 1) {
+            dot = dot + (double)work.query[work.offset + i] * (double)vector[i];
+            nv = nv + (double)vector[i] * (double)vector[i];
+        }
+        if (nv <= 0.0) { return 1.0; }
+        double distance = 1.0 - dot * work.inverseNorm / Math.Sqrt(nv);
+        if (distance < 0) { return 0; }
+        if (distance > 2) { return 2; }
+        return distance;
+    }
+
+    // 两段式重打分（刀3b）：量化索引的召回补全——近召回段用
+    // ADC 距离取 k×4 候选（图遍历照常），精排段对每个候选 id 经
+    // source 从文档行取回原向量重算精确距离，按精确距离排序取
+    // top-k。候选数放大是召回上限，非量化索引直接走普通近似
+    // 搜索（其距离本就精确，重打分无意义）。source 缺失或返回
+    // 维度不符抛 IOException——精排段拿不到原向量就是错误配置。
+    public List<VectorHit> SearchRescoreFiltered(float[] query, int k, int efSearch, VectorFilter filter, VectorSource source) {
+        if (!this.options.quantize) { return this.SearchFiltered(query, k, efSearch, filter); }
+        if (source == null) { throw new IOException("rescore requires a vector source"); }
+        int limit = this.QueryLimit(k);
+        if (limit == 0) { return new List<VectorHit>(); }
+        int candidates = limit * 4;
+        int active = this.Count();
+        if (candidates > active) { candidates = active; }
+        List<VectorHit> recalled = this.SearchFiltered(query, candidates, efSearch, filter);
+        VectorWorkspace work = this.QueryWorkspace(query);
+        VectorHeap best = new VectorHeap(limit + 1, true);
+        for (int i = 0; i < recalled.Count; i = i + 1) {
+            int id = recalled[i].id;
+            float[] vector = source(id);
+            if (vector == null || vector.Length != this.options.dimensions) {
+                throw new IOException("rescore vector source returned invalid vector");
+            }
+            double distance = this.RescoreDistance(work, vector);
+            best.Push(id, id, distance);
+            if (best.count > limit) { best.Pop(); }
+        }
+        return this.Hits(best, limit);
+    }
+
+    public List<VectorHit> SearchExact(float[] query, int k) {
+        return this.SearchExactFiltered(query, k, null);
+    }
+
+    public List<VectorHit> SearchExactFiltered(float[] query, int k, VectorFilter filter) {
+        int limit = this.QueryLimit(k);
+        VectorWorkspace work = this.QueryWorkspace(query);
+        VectorHeap nearest = new VectorHeap(limit + 1, true);
+        if (limit > 0) {
+            for (int slot = 0; slot < this.nodes.Count; slot = slot + 1) {
+                if (!this.Admit(slot, true, filter)) { continue; }
+                double distance = this.DistanceTo(work, slot);
+                nearest.Push(slot, this.nodes[slot].id, distance);
+                if (nearest.count > limit) { nearest.Pop(); }
+            }
+        }
+        List<VectorHit> hits = this.Hits(nearest, limit);
+        this.lastDistanceCount.Store(work.distanceCount);
+        return hits;
+    }
+
+    public void Rebuild() {
+        if (this.options.quantize) {
+            throw new InvalidOperationException("Rebuild is not supported in quantized mode without raw vectors");
+        }
+        VectorHeap active = new VectorHeap(this.Count() + 1, false);
+        for (int slot = 0; slot < this.nodes.Count; slot = slot + 1) {
+            if (this.Current(slot)) { active.Push(slot, this.nodes[slot].id, 0); }
+        }
+        VectorIndex rebuilt = new VectorIndex(this.options);
+        while (active.count > 0) {
+            int slot = active.slots[0];
+            rebuilt.Add(this.nodes[slot].id, this.CopyVector(slot));
+            active.Pop();
+        }
+        this.chunks = rebuilt.chunks;
+        this.codeChunks = rebuilt.codeChunks;
+        this.chunkPtrs = rebuilt.chunkPtrs;
+        this.codeChunkPtrs = rebuilt.codeChunkPtrs;
+        this.nodeIds = rebuilt.nodeIds;
+        this.nodeActive = rebuilt.nodeActive;
+        this.nodeInvNorms = rebuilt.nodeInvNorms;
+        this.nodeQuantScales = rebuilt.nodeQuantScales;
+        this.nodeQuantOffsets = rebuilt.nodeQuantOffsets;
+        this.nodeQuantCodeSums = rebuilt.nodeQuantCodeSums;
+        this.l0Slots = rebuilt.l0Slots;
+        this.l0Counts = rebuilt.l0Counts;
+        this.nodes = rebuilt.nodes;
+        this.idSlots = rebuilt.idSlots;
+        this.entry = rebuilt.entry;
+        this.maxLevel = rebuilt.maxLevel;
+        this.randomState = rebuilt.randomState;
+        this.addWork = null;
+        this.addCandHeap = null;
+        this.addNearHeap = null;
+        this.addOrderHeap = null;
+        this.addLinkHeap = null;
+        this.addRejected = null;
+        this.lastDistanceCount.Store(0);
+    }
+
+    public JsonValue ExportState() {
+        if (this.options.quantize) {
+            throw new InvalidOperationException("ExportState is not supported in quantized mode; use ExportBatches with VectorSource");
+        }
+        JsonValue state = JsonValue.NewObject();
+        state.Put("format", JsonValue.NewInt(1));
+        state.Put("options", this.options.ToJson());
+        state.Put("entry", JsonValue.NewInt(this.entry));
+        state.Put("maxLevel", JsonValue.NewInt(this.maxLevel));
+        state.Put("rng", JsonValue.NewInt(this.randomState));
+        JsonValue records = JsonValue.NewArray();
+        for (int slot = 0; slot < this.nodes.Count; slot = slot + 1) {
+            VectorNode node = this.nodes[slot];
+            JsonValue record = JsonValue.NewObject();
+            record.Put("id", JsonValue.NewInt(node.id));
+            record.Put("active", JsonValue.NewInt(node.active));
+            record.Put("level", JsonValue.NewInt(node.level));
+            JsonValue vector = JsonValue.NewArray();
+            VectorChunk owner = this.chunks[slot / this.chunkRows];
+            int offset = (slot % this.chunkRows) * this.options.dimensions;
+            for (int i = 0; i < this.options.dimensions; i = i + 1) {
+                vector.Append(JsonValue.NewDouble((double)owner.values[offset + i]));
+            }
+            record.Put("vector", vector);
+            JsonValue layers = JsonValue.NewArray();
+            for (int layer = 0; layer <= node.level; layer = layer + 1) {
+                JsonValue edges = JsonValue.NewArray();
+                VectorNeighbors neighbors = node.layers[layer];
+                for (int i = 0; i < neighbors.count; i = i + 1) { edges.Append(JsonValue.NewInt(neighbors.slots[i])); }
+                layers.Append(edges);
+            }
+            record.Put("layers", layers);
+            records.Append(record);
+        }
+        state.Put("nodes", records);
+        return state;
+    }
+
+    public static VectorIndex ImportState(JsonValue state) {
+        VectorStateJson.RequireObject(state);
+        if (VectorStateJson.IntField(state, "format") != 1) { throw new ArgumentException("Unsupported vector state format"); }
+        VectorIndexOptions options = VectorIndexOptions.FromJson(VectorStateJson.Field(state, "options"));
+        VectorIndex result = new VectorIndex(options);
+        JsonValue records = VectorStateJson.ArrayField(state, "nodes");
+        int count = records.Count();
+        if (count >= 2147483646) { throw new ArgumentException("Vector state has too many nodes"); }
+        int highest = -1;
+        for (int slot = 0; slot < count; slot = slot + 1) {
+            JsonValue record = records.At(slot);
+            VectorStateJson.RequireObject(record);
+            int id = VectorStateJson.IntField(record, "id");
+            int active = VectorStateJson.IntField(record, "active");
+            int level = VectorStateJson.IntField(record, "level");
+            if (active != 0 && active != 1) { throw new ArgumentException("Invalid vector active flag"); }
+            if (level < 0 || level > 32) { throw new ArgumentException("Invalid vector node level"); }
+            JsonValue coordinates = VectorStateJson.ArrayField(record, "vector");
+            if (coordinates.Count() != options.dimensions) { throw new ArgumentException("Invalid checkpoint vector dimensions"); }
+            float[] vector = new float[options.dimensions];
+            for (int i = 0; i < vector.Length; i = i + 1) {
+                JsonValue coordinate = coordinates.At(i);
+                if (coordinate == null) { throw new ArgumentException("Missing checkpoint coordinate"); }
+                if (!coordinate.IsNumber()) { throw new ArgumentException("Invalid checkpoint coordinate"); }
+                double value = coordinate.AsDouble(0);
+                if (value != value || value - value != 0) {
+                    throw new ArgumentException("Checkpoint coordinate must be finite float32");
+                }
+                vector[i] = (float)value;
+            }
+            double inverseNorm = result.ValidateVector(vector);
+            VectorNode node = new VectorNode(id, level, options.m, inverseNorm);
+            node.active = active;
+            result.CopyIntoSlot(slot, vector);
+            result.nodes.Add(node);
+            result.RegisterNodeMeta(slot, id, active, inverseNorm, 0.0, 0.0, 0L);
+            if (active == 1) {
+                if (result.idSlots.ContainsKey(id)) { throw new ArgumentException("Duplicate active checkpoint id"); }
+                result.idSlots.Add(id, slot);
+            }
+            if (level > highest) { highest = level; }
+        }
+        for (int slot = 0; slot < count; slot = slot + 1) {
+            JsonValue record = records.At(slot);
+            JsonValue layers = VectorStateJson.ArrayField(record, "layers");
+            VectorNode node = result.nodes[slot];
+            if (layers.Count() != node.level + 1) { throw new ArgumentException("Invalid checkpoint layer count"); }
+            for (int layer = 0; layer <= node.level; layer = layer + 1) {
+                JsonValue edges = layers.At(layer);
+                if (edges == null) { throw new ArgumentException("Missing checkpoint edges"); }
+                if (!edges.IsArray()) { throw new ArgumentException("Invalid checkpoint edges"); }
+                VectorNeighbors neighbors = node.layers[layer];
+                if (edges.Count() > neighbors.slots.Length) { throw new ArgumentException("Checkpoint neighbor bound exceeded"); }
+                for (int i = 0; i < edges.Count(); i = i + 1) {
+                    int target = VectorStateJson.IntValue(edges.At(i));
+                    if (target < 0 || target >= count || target == slot) { throw new ArgumentException("Invalid checkpoint edge target"); }
+                    if (result.nodes[target].level < layer || neighbors.Contains(target)) {
+                        throw new ArgumentException("Invalid checkpoint layer edge");
+                    }
+                    neighbors.slots[neighbors.count] = target;
+                    neighbors.count = neighbors.count + 1;
+                }
+                if (layer == 0) {
+                    result.l0Counts[slot] = neighbors.count;
+                    int baseIdx = slot * result.l0Cap;
+                    for (int i = 0; i < neighbors.count; i = i + 1) {
+                        result.l0Slots[baseIdx + i] = neighbors.slots[i];
+                    }
+                }
+            }
+        }
+        result.entry = VectorStateJson.IntField(state, "entry");
+        result.maxLevel = VectorStateJson.IntField(state, "maxLevel");
+        int rng = VectorStateJson.IntField(state, "rng");
+        if (rng < 1 || rng >= 2147483647) { throw new ArgumentException("Invalid checkpoint RNG state"); }
+        result.randomState = rng;
+        if (count == 0) {
+            if (result.entry != -1 || result.maxLevel != -1) { throw new ArgumentException("Invalid empty checkpoint entry"); }
+        } else {
+            if (result.entry < 0 || result.entry >= count || result.maxLevel != highest) {
+                throw new ArgumentException("Invalid checkpoint entry or maximum level");
+            }
+            if (result.nodes[result.entry].level != result.maxLevel) { throw new ArgumentException("Checkpoint entry level mismatch"); }
+        }
+        return result;
+    }
+
+    // ===== 二进制快照（格式 v2）：流式导出/导入，全程不物化 JSON 树 =====
+    // 记录布局（依槽位序）：
+    //   U8 active          0/1
+    //   U8 level           0..32
+    //   VarInt id          文档 id（≥0）
+    //   dims×4 字节        float32 向量（原生小端，与存储层一致）
+    //   level+1 组边       VarInt 数量 + 数量×VarInt 槽位
+    // 批次是纯字节流的任意切段，按序拼接后必须落在记录边界上。
+    // 头部信息（options/entry/maxLevel/rng/槽数/批数）由快照头部
+    // JSON 携带，不在本编码内。
+
+    // 就位槽位向量存储：与 CopyIntoSlot 相同的块增长规则。
+    private void EnsureSlotStorage(int slot) {
+        int chunk = this.chunkShift >= 0 ? (slot >> this.chunkShift) : (slot / this.chunkRows);
+        if (chunk == this.chunks.Count) {
+            this.AppendFloatChunk();
+        }
+    }
+
+    // 记录的层边段编码（两种导出通道共用）。
+    private void WriteNodeEdges(ByteBuffer b, VectorNode node) {
+        for (int layer = 0; layer <= node.level; layer = layer + 1) {
+            VectorNeighbors neighbors = node.layers[layer];
+            b.WriteVarInt(neighbors.count);
+            for (int i = 0; i < neighbors.count; i = i + 1) {
+                b.WriteVarInt(neighbors.slots[i]);
+            }
+        }
+    }
+
+    // 把全部槽位记录流式编码为若干批次载荷（每批约 batchBytes
+    // 字节），经 sink 交付。内存峰值 = 一个批次的编码缓冲；向量
+    // 直接从紧凑块存储上 memcpy，不逐维装箱。
+    public void ExportBatches(VectorBatchSink sink, int batchBytes) {
+        if (sink == null) { throw new ArgumentException("Missing vector batch sink"); }
+        if (this.options.quantize) { throw new ArgumentException("quantized checkpoint export requires a vector source"); }
+        if (batchBytes < 4096) { batchBytes = 4096; }
+        ByteBuffer b = ByteBuffer.Alloc(batchBytes + 4096);
+        try {
+            for (int slot = 0; slot < this.nodes.Count; slot = slot + 1) {
+                VectorNode node = this.nodes[slot];
+                b.WriteU8(node.active);
+                b.WriteU8(node.level);
+                b.WriteVarInt(node.id);
+                VectorChunk owner = this.chunks[slot / this.chunkRows];
+                int offset = (slot % this.chunkRows) * this.options.dimensions;
+                b.WriteBytes((nint)owner.values + offset * 4, this.options.dimensions * 4);
+                this.WriteNodeEdges(b, node);
+                if (b.Length() >= batchBytes) {
+                    sink(b.ToStr());
+                    b.Clear();
+                }
+            }
+            if (b.Length() > 0) { sink(b.ToStr()); }
+        } finally {
+            b.Free();
+        }
+    }
+
+    // 量化模式导出：float 块不驻留，原向量经 source 从文档流式
+    // 取回（只对 active 槽调用）；墓碑槽写全零向量，导入侧按码
+    // 重建。载荷格式与非量化完全一致（canonical float32），两种
+    // 模式的检查点可以互换。
+    public void ExportBatches(VectorBatchSink sink, int batchBytes, VectorSource source) {
+        if (sink == null) { throw new ArgumentException("Missing vector batch sink"); }
+        if (!this.options.quantize) { this.ExportBatches(sink, batchBytes); return; }
+        if (source == null) { throw new ArgumentException("quantized checkpoint export requires a vector source"); }
+        if (batchBytes < 4096) { batchBytes = 4096; }
+        int bytes = this.options.dimensions * 4;
+        float[] zero = new float[this.options.dimensions];
+        ByteBuffer b = ByteBuffer.Alloc(batchBytes + 4096);
+        try {
+            for (int slot = 0; slot < this.nodes.Count; slot = slot + 1) {
+                VectorNode node = this.nodes[slot];
+                b.WriteU8(node.active);
+                b.WriteU8(node.level);
+                b.WriteVarInt(node.id);
+                float[] vector = zero;
+                if (node.active == 1) {
+                    vector = source(node.id);
+                    if (vector == null || vector.Length != this.options.dimensions) {
+                        throw new IOException("checkpoint vector source returned invalid vector");
+                    }
+                }
+                b.WriteBytes((nint)vector, bytes);
+                this.WriteNodeEdges(b, node);
+                if (b.Length() >= batchBytes) {
+                    sink(b.ToStr());
+                    b.Clear();
+                }
+            }
+            if (b.Length() > 0) { sink(b.ToStr()); }
+        } finally {
+            b.Free();
+        }
+    }
+
+    // 解码一个批次载荷，追加到待接线状态。可分任意多次调用，
+    // 但每次交付都必须落在记录边界上。
+    public void ImportBatch(string payload) {
+        if (payload == null || payload.Length == 0) { throw new ArgumentException("Empty vector checkpoint batch"); }
+        if (this.pendingEdges == null) {
+            this.pendingEdges = new List<int>();
+            this.pendingEdgeBase = new List<int>();
+        }
+        ByteBuffer b = ByteBuffer.FromStr(payload);
+        try {
+            while (b.Remaining() > 0) {
+                if (!b.CanRead(2)) {
+                    throw new ArgumentException("Truncated checkpoint record header");
+                }
+                int active = b.ReadU8();
+                int level = b.ReadU8();
+                if (active > 1 || level < 0 || level > 32) {
+                    throw new ArgumentException("Invalid checkpoint record header");
+                }
+                if (!b.CanRead(1)) {
+                    throw new ArgumentException("Truncated checkpoint record id");
+                }
+                long id = b.ReadVarInt();
+                if (id < 0 || id > 2147483646) {
+                    throw new ArgumentException("Invalid checkpoint record id");
+                }
+                int bytes = this.options.dimensions * 4;
+                if (!b.CanRead(bytes)) {
+                    throw new ArgumentException("Truncated checkpoint vector");
+                }
+                int slot = this.nodes.Count;
+                if (slot >= 2147483646) {
+                    throw new InvalidOperationException("Vector slot capacity exhausted");
+                }
+                VectorNode node;
+                if (this.options.quantize) {
+                    // 量化模式：float 块不驻留，码由暂存向量现建。墓碑槽
+                    // 码全零、scale/offset 失效——零向量过不了余弦范数
+                    // 校验，必须跳过校验（搜索不会把它当结果返回）。
+                    if (this.importScratch == null) { this.importScratch = new float[this.options.dimensions]; }
+                    NativeMemory.Copy((nint)this.importScratch, b.Raw() + b.ReadPos(), bytes);
+                    b.SeekRead(b.ReadPos() + bytes);
+                    double scale = 0;
+                    double shift = 0;
+                    long codeSum = 0L;
+                    double inverseNorm = 0;
+                    if (active == 1) {
+                        inverseNorm = this.QuantizeIntoSlotWithSum(slot, this.importScratch, out scale, out shift, out codeSum);
+                    } else {
+                        this.EnsureCodeStorage(slot);
+                    }
+                    node = new VectorNode((int)id, level, this.options.m, inverseNorm);
+                    node.quantScale = scale;
+                    node.quantOffset = shift;
+                    node.quantCodeSum = codeSum;
+                } else {
+                    this.EnsureSlotStorage(slot);
+                    VectorChunk owner = this.chunks[slot / this.chunkRows];
+                    int offset = (slot % this.chunkRows) * this.options.dimensions;
+                    NativeMemory.Copy((nint)owner.values + offset * 4, b.Raw() + b.ReadPos(), bytes);
+                    b.SeekRead(b.ReadPos() + bytes);
+                    double inverseNorm = this.ValidateCoordinates(owner.values, offset);
+                    node = new VectorNode((int)id, level, this.options.m, inverseNorm);
+                }
+                if (active == 0) { node.active = 0; }
+                this.nodes.Add(node);
+                this.RegisterNodeMeta(slot, node.id, active, node.inverseNorm, node.quantScale, node.quantOffset, node.quantCodeSum);
+                if (active == 1) {
+                    if (this.idSlots.ContainsKey(node.id)) {
+                        throw new ArgumentException("Duplicate active checkpoint id");
+                    }
+                    this.idSlots.Add(node.id, slot);
+                }
+                this.pendingEdgeBase.Add(this.pendingEdges.Count);
+                for (int layer = 0; layer <= level; layer = layer + 1) {
+                    if (!b.CanRead(1)) {
+                        throw new ArgumentException("Truncated checkpoint edge count");
+                    }
+                    long count = b.ReadVarInt();
+                    // 层容量上界 = m×2 ≤ 256（options.Validate 保证），
+                    // 越界即格式损坏，直接拒绝。
+                    if (count < 0 || count > 256) {
+                        throw new ArgumentException("Invalid checkpoint edge count");
+                    }
+                    this.pendingEdges.Add((int)count);
+                    for (int i = 0; i < (int)count; i = i + 1) {
+                        if (!b.CanRead(1)) {
+                            throw new ArgumentException("Truncated checkpoint edge target");
+                        }
+                        long target = b.ReadVarInt();
+                        if (target < 0L || target > 2147483646L) {
+                            throw new ArgumentException("Invalid checkpoint edge target");
+                        }
+                        this.pendingEdges.Add((int)target);
+                    }
+                }
+            }
+        } finally {
+            b.Free();
+        }
+    }
+
+    // 全部批次就位后接线并固化头部校验（与 v1 ImportState 同一口
+    // 径：槽数一致、边指向合法层位、入口层 = 最高层、RNG 在界）。
+    public void ImportFinish(int entry, int maxLevel, int rng, long expectedCount) {
+        if (this.pendingEdges == null) {
+            this.pendingEdges = new List<int>();
+            this.pendingEdgeBase = new List<int>();
+        }
+        if ((long)this.nodes.Count != expectedCount) {
+            throw new ArgumentException("Vector checkpoint slot count mismatch");
+        }
+        if (this.pendingEdgeBase.Count != this.nodes.Count) {
+            throw new ArgumentException("Vector checkpoint edge table mismatch");
+        }
+        int highest = -1;
+        for (int slot = 0; slot < this.nodes.Count; slot = slot + 1) {
+            if (this.nodes[slot].level > highest) { highest = this.nodes[slot].level; }
+        }
+        for (int slot = 0; slot < this.nodes.Count; slot = slot + 1) {
+            VectorNode node = this.nodes[slot];
+            int cursor = this.pendingEdgeBase[slot];
+            for (int layer = 0; layer <= node.level; layer = layer + 1) {
+                if (cursor < 0 || cursor >= this.pendingEdges.Count) {
+                    throw new ArgumentException("Truncated checkpoint edge table");
+                }
+                int count = this.pendingEdges[cursor];
+                cursor = cursor + 1;
+                VectorNeighbors neighbors = node.layers[layer];
+                if (count < 0 || count > neighbors.slots.Length || cursor + count > this.pendingEdges.Count) {
+                    throw new ArgumentException("Checkpoint neighbor bound exceeded");
+                }
+                for (int i = 0; i < count; i = i + 1) {
+                    int target = this.pendingEdges[cursor];
+                    cursor = cursor + 1;
+                    if (target < 0 || target >= this.nodes.Count || target == slot) {
+                        throw new ArgumentException("Invalid checkpoint edge target");
+                    }
+                    if (this.nodes[target].level < layer || neighbors.Contains(target)) {
+                        throw new ArgumentException("Invalid checkpoint layer edge");
+                    }
+                    neighbors.slots[i] = target;
+                }
+                neighbors.count = count;
+                if (layer == 0) {
+                    this.l0Counts[slot] = count;
+                    int baseIdx = slot * this.l0Cap;
+                    for (int i = 0; i < count; i = i + 1) {
+                        this.l0Slots[baseIdx + i] = neighbors.slots[i];
+                    }
+                }
+            }
+        }
+        this.pendingEdges = null;
+        this.pendingEdgeBase = null;
+        if (rng < 1 || rng >= 2147483647) {
+            throw new ArgumentException("Invalid checkpoint RNG state");
+        }
+        this.randomState = rng;
+        if (this.nodes.Count == 0) {
+            if (entry != -1 || maxLevel != -1) {
+                throw new ArgumentException("Invalid empty checkpoint entry");
+            }
+            this.entry = -1;
+            this.maxLevel = -1;
+            return;
+        }
+        if (entry < 0 || entry >= this.nodes.Count || maxLevel != highest) {
+            throw new ArgumentException("Invalid checkpoint entry or maximum level");
+        }
+        if (this.nodes[entry].level != maxLevel) {
+            throw new ArgumentException("Checkpoint entry level mismatch");
+        }
+        this.entry = entry;
+        this.maxLevel = maxLevel;
+    }
+}

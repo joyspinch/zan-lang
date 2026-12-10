@@ -602,7 +602,7 @@
   用到哪块子命名空间才 `using` 哪块。
 * **ORM 的 `Insert<T>` / `Select<T>` / `Update<T>` / `Delete<T>` 是扩展方法，
   不是 `IDbConnection` / `IDbExecutor` 的接口方法**：真身在纯反射 ORM 库
-  `packages/Zan.Data/src/System/Data/Orm/`（`DbExtensions.zan` 按反射物化
+  `packages/Zan.Data/src/Zan/Data/Orm/`（`DbExtensions.zan` 按反射物化
   实体行），静态绑定——泛型基类模板体里的 `db.Select<T>()` 也直接解析。
   看到"接口上没有 `Insert`"**不要去补接口**——补了只是多一份要同步的
   空契约；泛型仓储按惯例继承使用，由派生类把 `T` 落成具体实体。

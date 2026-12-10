@@ -1,0 +1,274 @@
+using System;
+using System.Json;
+using Zan.Net.Sockets;
+using Zan.Security.Cryptography;
+using System.Text;
+using System.Threading;
+namespace Zan.Data.ZanDb.Server;
+
+public class ZanDbProtocol {
+    public static int VERSION = 1;
+    public static int MAX_PAYLOAD = 8388608;
+    public static int DEFAULT_TIMEOUT_MS = 30000;
+    public static int MAX_BATCH = 1000;
+    public static int MAX_RESULTS = 1000;
+    public static int MAX_VECTOR_DIMENSIONS = 65536;
+    public static int MAX_ID = 128;
+    public static int MAX_CLIENT = 64;
+
+    public static JsonValue Member(JsonValue obj, string key) {
+        if (obj == null) { return JsonValue.NewNull(); }
+        JsonValue v = obj.Get(key);
+        return v != null ? v : JsonValue.NewNull();
+    }
+
+    public static string RequireString(JsonValue obj, string key) {
+        if (obj == null) { throw new ZanDbRequestException("invalid_request", key + " must be a string."); }
+        JsonValue v = obj.Get(key);
+        if (v == null || !v.IsString()) { throw new ZanDbRequestException("invalid_request", key + " must be a string."); }
+        return v.strVal;
+    }
+
+    public static int IntOption(JsonValue obj, string key, int fallback, int lo, int hi) {
+        if (obj == null) { return fallback; }
+        JsonValue v = obj.Get(key);
+        if (v == null) { return fallback; }
+        if (!v.IsInt()) { throw new ZanDbRequestException("invalid_request", key + " must be an integer."); }
+        long n = v.AsLong(0);
+        if (n < lo || n > hi) { throw new ZanDbRequestException("invalid_request", key + " is out of range."); }
+        return (int)n;
+    }
+
+    public static int DocumentId(JsonValue obj) {
+        JsonValue v = ZanDbProtocol.Member(obj, "document_id");
+        if (!v.IsInt()) { throw new ZanDbRequestException("invalid_request", "document_id must be an integer."); }
+        return ZanDbProtocol.IntOption(obj, "document_id", 0, 1, 2147483646);
+    }
+
+    public static int RowId(JsonValue obj) {
+        JsonValue v = ZanDbProtocol.Member(obj, "row_id");
+        if (!v.IsInt()) { throw new ZanDbRequestException("invalid_request", "row_id must be an integer."); }
+        return ZanDbProtocol.IntOption(obj, "row_id", 0, 1, 2147483646);
+    }
+
+    public static bool SafeId(string value, int maxBytes) {
+        if (value == null || value.Length == 0 || value.Length > maxBytes) { return false; }
+        for (int i = 0; i < value.Length; i = i + 1) {
+            int c = value[i] & 255;
+            if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+                (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95) { continue; }
+            return false;
+        }
+        return true;
+    }
+
+    public static string Name(JsonValue obj, string key) {
+        string s = ZanDbProtocol.RequireString(obj, key);
+        if (!ZanDbProtocol.SafeId(s, 128)) {
+            throw new ZanDbRequestException("invalid_request", key + " must contain 1..128 ASCII letters, digits, dot, dash or underscore.");
+        }
+        return s;
+    }
+
+    public static bool IsWrite(string action) {
+        return action == "insert" || action == "upsert" || action == "update" ||
+            action == "delete" || action == "batch" || action == "ensure_index" ||
+            action == "ensure_text_index" || action == "ensure_vector_index" ||
+            action == "checkpoint_search" || action == "rebuild_search" ||
+            action == "record_create_table" || action == "record_insert" ||
+            action == "record_update" || action == "record_delete" ||
+            action == "record_ensure_index" || action == "vector_create_table" ||
+            action == "vector_add" || action == "vector_remove";
+    }
+
+    public static bool IsMaintenance(string action) {
+        return action == "ensure_text_index" || action == "ensure_vector_index" ||
+            action == "checkpoint_search" || action == "rebuild_search" ||
+            action == "record_create_table" || action == "record_insert" ||
+            action == "record_update" || action == "record_delete" ||
+            action == "record_ensure_index" || action == "vector_create_table" ||
+            action == "vector_add" || action == "vector_remove";
+    }
+
+    public static bool IsAction(string action) {
+        return ZanDbProtocol.IsWrite(action) || action == "ping" || action == "stats" || action == "list_tables" || action == "get" ||
+            action == "query" || action == "list_indexes" || action == "search_text" ||
+            action == "search_vector" || action == "search_vector_exact" || action == "search_hybrid" ||
+            action == "record_get" || action == "record_query" ||
+            action == "vector_get" || action == "vector_search";
+    }
+
+    public static JsonValue Canonical(JsonValue value, int depth) {
+        if (value == null) { return JsonValue.NewNull(); }
+        if (depth > 64) { throw new ZanDbRequestException("invalid_request", "JSON nesting exceeds 64."); }
+        if (value.IsObject()) {
+            List<string> names = new List<string>();
+            Dict<string, JsonValue> values = new Dict<string, JsonValue>();
+            for (int i = 0; i < value.Count(); i = i + 1) {
+                string key = value.KeyAt(i);
+                if (values.ContainsKey(key)) { throw new ZanDbRequestException("invalid_request", "Duplicate JSON member."); }
+                names.Add(key);
+                values.Add(key, value.ValAt(i));
+            }
+            names.Sort();
+            JsonValue sorted = JsonValue.NewObject();
+            for (int i = 0; i < names.Count; i = i + 1) {
+                sorted.Put(names[i], ZanDbProtocol.Canonical(values[names[i]], depth + 1));
+            }
+            return sorted;
+        }
+        if (value.IsArray()) {
+            JsonValue arr = JsonValue.NewArray();
+            for (int i = 0; i < value.Count(); i = i + 1) {
+                arr.Append(ZanDbProtocol.Canonical(value.At(i), depth + 1));
+            }
+            return arr;
+        }
+        return value.Clone();
+    }
+
+    public static string Hash(string text) {
+        if (text == null) { text = ""; }
+        return Hex.Encode(Sha256.Hash(text, Encoding.GetByteCount(text)), 32);
+    }
+
+    public static string Fingerprint(JsonValue request) {
+        if (request == null || !request.IsObject()) { return ""; }
+        JsonValue body = JsonValue.NewObject();
+        for (int i = 0; i < request.Count(); i = i + 1) {
+            string key = request.KeyAt(i);
+            if (key == "token" || key == "client" || key == "id") { continue; }
+            body.Put(key, request.ValAt(i));
+        }
+        return ZanDbProtocol.Hash(ZanDbProtocol.Canonical(body, 0).ToJson());
+    }
+
+    public static JsonValue Response(string id, long revision, JsonValue result) {
+        JsonValue r = JsonValue.NewObject();
+        r.PutInt("v", ZanDbProtocol.VERSION);
+        r.PutStr("id", id != null ? id : "");
+        r.PutBool("ok", true);
+        r.PutInt("revision", revision);
+        r.Put("result", result != null ? result.Clone() : JsonValue.NewNull());
+        return r;
+    }
+
+    public static JsonValue Error(string id, long revision, string code, string message) {
+        JsonValue detail = JsonValue.NewObject();
+        detail.PutStr("code", code != null ? code : "unknown_error");
+        detail.PutStr("message", message != null ? message : "");
+        JsonValue r = JsonValue.NewObject();
+        r.PutInt("v", ZanDbProtocol.VERSION);
+        r.PutStr("id", id != null ? id : "");
+        r.PutBool("ok", false);
+        r.PutInt("revision", revision);
+        r.Put("error", detail);
+        return r;
+    }
+
+    public static byte[] Header(int length) {
+        if (length <= 0 || length > ZanDbProtocol.MAX_PAYLOAD) {
+            throw new ZanDbRequestException("frame_too_large", "Payload must contain 1..8388608 bytes.");
+        }
+        byte[] h = new byte[4];
+        h[0] = (byte)((length >> 24) & 255);
+        h[1] = (byte)((length >> 16) & 255);
+        h[2] = (byte)((length >> 8) & 255);
+        h[3] = (byte)(length & 255);
+        return h;
+    }
+
+    public static int Length(byte[] header) {
+        if (header == null || header.Length < 4) {
+            throw new ZanDbRequestException("frame_too_large", "Header must contain 4 bytes.");
+        }
+        long n = ((long)(header[0] & 255) << 24) | ((long)(header[1] & 255) << 16) |
+            ((long)(header[2] & 255) << 8) | (long)(header[3] & 255);
+        if (n <= 0 || n > ZanDbProtocol.MAX_PAYLOAD) {
+            throw new ZanDbRequestException("frame_too_large", "Payload must contain 1..8388608 bytes.");
+        }
+        return (int)n;
+    }
+
+    public static async bool ReadExact(TcpClient client, byte[] destination, int length, bool allowEof) {
+        if (client == null || client.GetSocket() <= (nint)0) { throw new ArgumentException("Active client required."); }
+        if (destination == null || length < 0 || destination.Length < length) { throw new ArgumentException("Valid destination buffer required."); }
+        if (length == 0) { return true; }
+        client.EnsureNonBlocking();
+        int at = 0;
+        int chunkSize = length < 65536 ? length : 65536;
+        byte[] chunk = new byte[chunkSize];
+        while (at < length) {
+            int remaining = length - at;
+            int take = remaining < chunkSize ? remaining : chunkSize;
+            int n = await Socket.RecvBytesAsync(client.GetSocket(), chunk, take);
+            if (n <= 0) {
+                if (at == 0 && allowEof) { return false; }
+                throw new IOException("Truncated ZanDB frame.");
+            }
+            if (at + n > destination.Length) { throw new IOException("ZanDB destination buffer overflow."); }
+            NativeMemory.Copy((nint)destination + at, (nint)chunk, n);
+            at = at + n;
+        }
+        return true;
+    }
+
+    public static async JsonValue ReadAsync(TcpClient client, int timeoutMs, CancellationToken cancellation) {
+        if (client == null) { throw new ArgumentException("Active client required."); }
+        if (timeoutMs <= 0) { throw new ArgumentException("timeoutMs must be positive."); }
+        ZanDbIoLease lease = new ZanDbIoLease(client, timeoutMs, cancellation);
+        JsonValue result = null;
+        try {
+            byte[] header = new byte[4];
+            bool present = await ZanDbProtocol.ReadExact(client, header, 4, true);
+            lease.ThrowIfAborted();
+            if (present) {
+                int length = ZanDbProtocol.Length(header);
+                byte[] body = new byte[length];
+                await ZanDbProtocol.ReadExact(client, body, length, false);
+                lease.ThrowIfAborted();
+                string raw = body.ToStr(0, length);
+                string decoded = Encoding.GetString(body, 0, length);
+                if (Encoding.GetByteCount(raw) != length || decoded != raw) {
+                    throw new ZanDbRequestException("invalid_request", "Frame must contain valid UTF-8 without literal NUL.");
+                }
+                result = JsonValue.Parse(raw);
+                if (result == null || !result.IsObject()) { throw new ZanDbRequestException("invalid_request", "Frame must contain a JSON object."); }
+            }
+        } finally {
+            await lease.FinishAsync();
+            lease.ThrowIfAborted();
+        }
+        return result;
+    }
+
+    public static async void WriteExact(TcpClient client, byte[] bytes, int length) {
+        if (client == null || client.GetSocket() <= (nint)0) { throw new ArgumentException("Active client required."); }
+        if (bytes == null || length < 0 || bytes.Length < length) { throw new ArgumentException("Valid source buffer required."); }
+        int at = 0;
+        while (at < length) {
+            int n = await client.SendBytesAsync(bytes, at, length - at);
+            if (n <= 0) { throw new IOException("Incomplete ZanDB frame write."); }
+            at = at + n;
+        }
+    }
+
+    public static async void WriteAsync(TcpClient client, JsonValue value, int timeoutMs, CancellationToken cancellation) {
+        if (client == null) { throw new ArgumentException("Active client required."); }
+        if (value == null) { throw new ArgumentException("Response value must not be null."); }
+        if (timeoutMs <= 0) { throw new ArgumentException("timeoutMs must be positive."); }
+        string text = value.ToJson();
+        int length = Encoding.GetByteCount(text);
+        byte[] header = ZanDbProtocol.Header(length);
+        byte[] body = Encoding.GetBytes(text);
+        ZanDbIoLease lease = new ZanDbIoLease(client, timeoutMs, cancellation);
+        try {
+            await ZanDbProtocol.WriteExact(client, header, 4);
+            lease.ThrowIfAborted();
+            await ZanDbProtocol.WriteExact(client, body, length);
+        } finally {
+            await lease.FinishAsync();
+            lease.ThrowIfAborted();
+        }
+    }
+}

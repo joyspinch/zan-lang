@@ -4,9 +4,9 @@ Data access for Zan, extracted from the standard library. Namespaces are
 unchanged. Make the package visible to zanc through project `packages/`,
 `.zan-packages/`, or a toolchain-relative `packages/` store.
 
-- `System.Data` — `DbConnection` / `DbPool` / `DbResult` core, connector and
+- `Zan.Data` — `DbConnection` / `DbPool` / `DbResult` core, connector and
   executor interfaces, tracing wrapper.
-- `System.Data.Orm` — ZanSQL ORM. `[DbTable]` models plus
+- `Zan.Data.Orm` — ZanSQL ORM. `[DbTable]` models plus
   `db.Select<T>()` fluent queries; entity facades are built from runtime
   reflection (`TypeInfo`), so user code never spells `OrmMeta`/`OrmSelect`
   directly. Navigation is **bidirectional**:
@@ -20,19 +20,19 @@ unchanged. Make the package visible to zanc through project `packages/`,
   dialect follows the backend (SQL Server uses `SAVE TRANSACTION`, the Oracle
   family has no `RELEASE`), and savepoint names are validated as identifiers
   because they land in the SQL text.
-- Wire-protocol drivers (no ODBC needed): `System.Data.MySql`,
-  `System.Data.Postgres` (pure-Zan PostgreSQL wire protocol; no libpq dependency),
-  `System.Data.SqlServer` (TDS), `System.Data.Sqlite` (embedded),
-  `System.Data.Firebird`, `System.Data.TDengine` (REST), plus the generic
+- Wire-protocol drivers (no ODBC needed): `Zan.Data.MySql`,
+  `Zan.Data.Postgres` (pure-Zan PostgreSQL wire protocol; no libpq dependency),
+  `Zan.Data.SqlServer` (TDS), `Zan.Data.Sqlite` (embedded),
+  `Zan.Data.Firebird`, `Zan.Data.TDengine` (REST), plus the generic
   `OdbcConnector`.
-- `System.Data.Redis` — client and connection pool.
-- `System.Data.Search` — BM25 full-text index (`Bm25Index`) and the
+- `Zan.Data.Redis` — client and connection pool.
+- `Zan.Data.Search` — BM25 full-text index (`Bm25Index`) and the
   CJK-aware `TextTokenizer`, with JSON state export/import. ZanDb collection
   search and Zan.Ai retrieval build on it. (Moved here from Zan.Text so that
   Zan.Text no longer depends on Zan.Json.)
-- `System.Data.ZanDb` — embedded pure-Zan document/KV store (no native
+- `Zan.Data.ZanDb` — embedded pure-Zan document/KV store (no native
   dependencies).
-- `System.Data.Excel` — Xlsx spreadsheet reader.
+- `Zan.Data.Excel` — Xlsx spreadsheet reader.
 
 Server-shaped code pulls these namespaces on demand exactly as before; a
 program that never references them compiles without this package.

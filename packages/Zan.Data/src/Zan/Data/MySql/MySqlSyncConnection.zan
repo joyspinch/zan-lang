@@ -1,0 +1,934 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using System.Interop;
+using Zan.Net.Sockets;
+using Zan.Security.Cryptography;
+
+namespace Zan.Data.MySql;
+
+// 同步的原生 MySQL / MariaDB 客户端，直接实现 MySQL wire
+// 协议（阻塞套接字），无需 ODBC 驱动、libmariadb 或原生
+// 数据库 DLL。<see cref="DbConnection.OpenMySQL"/> 默认使用此驱动，
+// 因此 ORM（Model / QueryBuilder / Migration）在只装有
+// MySQL server（而无 ODBC 驱动）的机器上即可开箱即用，
+// 无需任何额外原生驱动。
+// // 认证实现了 <c>caching_sha2_password</c> 快速认证（MySQL
+// 8.x 的默认方式），并提供完整认证（使用服务器公钥的 RSA-OAEP）以应对
+// 凭据缓存冷启动的情况，以及 <c>mysql_native_password</c> 认证切换——全部
+// 用纯 Zan 实现（System.Security.Cryptography 中的 Sha256/Sha1/Rsa）。
+// // 参数化语句使用 COM_STMT_PREPARE / COM_STMT_EXECUTE，值
+// 通过二进制协议带外传输，因此通过值进行注入
+// 是不可能的。
+// // 用法（推荐使用标准工厂）：
+// IDbConnection db = DbConnection.OpenMySQL("127.0.0.1", 3306,
+// "app", "root", "secret");
+// db.Close();
+public class MySqlSyncConnection : IDbConnection {
+    nint sock;
+    bool connected;
+    string lastError;
+    int lastNumber;             // 服务器返回的错误码，无错误时为 0
+    int lastLen;                // 最近读取的数据包的有效载荷长度
+    int lastSeq;                // 最近读取的数据包的序号
+    int lastAffected;           // 上一条语句影响的行数
+    bool hadError;              // 上一条语句是否返回了 ERR 数据包
+    Dictionary<string, int> stmtBySql;  // 预编译语句缓存（SQL -> 服务器 id，O(1) 查找）
+    Queue<string> stmtOrder;
+
+    // 空连接；外部经 <see cref="OpenParams"/> 构造。
+    public MySqlSyncConnection() {
+        this.sock = -1;
+        this.connected = false;
+        this.lastError = "";
+        this.lastLen = 0;
+        this.lastSeq = 0;
+        this.lastAffected = 0;
+        this.hadError = false;
+        this.stmtBySql = new Dictionary<string, int>();
+        this.stmtOrder = new Queue<string>();
+        this.recvScratch = new byte[4096];
+        this.hdrBuf = new byte[4];
+    }
+
+    private byte[] recvScratch;
+    private byte[] hdrBuf;
+
+    // ============================================================
+    // 字节 / 数据包辅助函数（同步）
+    // ============================================================
+
+    // 将 <paramref name="need"/> 字节读入
+    // <paramref name="dst"/> 的 <paramref name="off"/> 偏移处（复用连接级 scratch 缓冲，零包头堆分配）。
+    int recvExact(byte[] dst, int off, int need) {
+        if (need <= 0) { return 0; }
+        int got = 0;
+        byte[] tmp = this.recvScratch;
+        int cap = tmp.Length;
+        while (got < need) {
+            int want = need - got;
+            if (want > cap) { want = cap; }
+            int n = Socket.Recv(this.sock, tmp, want);
+            if (n == -1) { continue; }
+            if (n <= 0) { return got; }
+            NativeMemory.Copy((nint)dst + (nint)(off + got), (nint)tmp, n);
+            got = got + n;
+        }
+        return got;
+    }
+
+    // 读取一个协议数据包，返回其有效载荷，
+    // 长度记录在 <c>lastLen</c>；连接关闭时返回 null。
+    // Continuations share a 64 MiB logical-message budget; a zero-length
+    // terminator is valid even at the budget. An incomplete message cannot
+    // leave a reusable session or return its already-received prefix.
+    byte[] readPacket() {
+        byte[] hdr = this.hdrBuf;
+        byte[] pay = new byte[1];
+        int totalLen = 0;
+        this.lastLen = -1;
+        bool complete = false;
+        try {
+            while (true) {
+                int got = this.recvExact(hdr, 0, 4);
+                if (got < 4) { this.lastError = "truncated MySQL packet header"; return null; }
+                int len = (hdr[0]&255) | ((hdr[1]&255)<<8) | ((hdr[2]&255)<<16);
+                this.lastSeq = hdr[3] & 255;
+                int nextLen = MySqlPacketBounds.AppendLength(totalLen, len);
+                if (nextLen < 0) {
+                    this.lastError = "MySQL message exceeds 64 MiB receive limit";
+                    return null;
+                }
+                if (len > 0) {
+                    byte[] merged = new byte[nextLen + 1];
+                    if (totalLen > 0) { NativeMemory.Copy((nint)merged, (nint)pay, totalLen); }
+                    pay = merged;
+                    int body = this.recvExact(pay, totalLen, len);
+                    if (body < len) { this.lastError = "truncated MySQL packet body"; return null; }
+                }
+                totalLen = nextLen;
+                if (len < MySqlPacketBounds.MaxChunkBytes) {
+                    this.lastLen = totalLen;
+                    complete = true;
+                    return pay;
+                }
+            }
+        } finally {
+            // Any failed/throwing read leaves framing uncertain; never pool it.
+            if (!complete) { this.Close(); }
+        }
+    }
+
+    int sendAllSync(byte[] buf, int len) {
+        int off = 0;
+        while (off < len) {
+            int rem = len - off;
+            int sent;
+            if (off == 0) {
+                sent = Socket.Send(this.sock, buf, rem);
+            } else {
+                byte[] tail = new byte[rem + 1];
+                NativeMemory.Copy((nint)tail, (nint)buf + (nint)off, rem);
+                sent = Socket.Send(this.sock, tail, rem);
+            }
+            if (sent <= 0) { return -1; }
+            off = off + sent;
+        }
+        return len;
+    }
+
+    // 写入一个协议数据包（4 字节包头 + 有效载荷）。超 16MB 时按 MySQL 规范自动分片。
+    int writePacket(string payload, int len, int seq) {
+        if (len < 16777215) {
+            byte[] buf = new byte[len + 5];
+            buf[0]=(byte)(len&255); buf[1]=(byte)((len>>8)&255); buf[2]=(byte)((len>>16)&255); buf[3]=(byte)(seq&255);
+            NativeMemory.PutString((nint)buf + (nint)4, 0, payload, len);
+            return this.sendAllSync(buf, len + 4);
+        }
+        int offset = 0;
+        int curSeq = seq;
+        int sentTotal = 0;
+        while (offset < len) {
+            int chunkLen = len - offset;
+            if (chunkLen > 16777215) { chunkLen = 16777215; }
+            byte[] buf = new byte[chunkLen + 5];
+            buf[0]=(byte)(chunkLen&255); buf[1]=(byte)((chunkLen>>8)&255); buf[2]=(byte)((chunkLen>>16)&255); buf[3]=(byte)(curSeq&255);
+            NativeMemory.PutString((nint)buf + (nint)4, 0, payload.Substring(offset, chunkLen), chunkLen);
+            int r = this.sendAllSync(buf, chunkLen + 4);
+            if (r <= 0) { return r; }
+            sentTotal = sentTotal + r;
+            offset = offset + chunkLen;
+            curSeq = (curSeq + 1) & 255;
+        }
+        if (len % 16777215 == 0) {
+            byte[] term = new byte[5];
+            term[3] = (byte)(curSeq & 255);
+            int tr = this.sendAllSync(term, 4);
+            if (tr <= 0) { return tr; }
+            sentTotal = sentTotal + tr;
+        }
+        return sentTotal;
+    }
+
+    // 将缓冲区中的 <paramref name="len"/> 字节复制到新的
+    // Zan 字符串。
+
+    // 在游标 <c>cur[0]</c> 处解码长度编码整数，
+    // 并推进游标；NULL 标记（0xFB）返回 -1。
+
+    // 在游标 <c>cur[0]</c> 处解码长度编码字符串。
+    // NULL（0xFB）返回空字符串。
+
+    // 是否为 EOF 包（0xFE 首字节且负载短于 9 字节，以区分行首恰为 0xFE 的长负载）。
+    bool isEof(byte[] pkt) {
+        return (pkt[0] & 255) == 254 && this.lastLen < 9;
+    }
+
+    // ============================================================
+    // 连接（同步握手 + 认证；认证辅助复用 MySqlConnection）
+    // ============================================================
+
+    // 使用 wire 协议在阻塞套接字上打开原生 MySQL/MariaDB 连接。
+    // 成功时连接已通过握手认证；失败时返回的对象 connected=false，
+    // <see cref="GetError"/> 携带失败原因。常规入口是
+    // <see cref="DbConnection.OpenMySQL"/> 工厂，本方法用于显式构造。
+    public static MySqlSyncConnection OpenParams(string host, int port,
+            string database, string user, string password) {
+        Socket.Initialize();
+        MySqlSyncConnection conn = new MySqlSyncConnection();
+        bool ok = conn.doConnect(host, port, database, user, password);
+        conn.connected = ok;
+        if (!ok) {
+            conn.Close();
+        }
+        return conn;
+    }
+
+    // 完整握手与认证：解析握手包（含 auth-switch / RSA 全量认证）、
+    // 发送握手响应并等待结果。返回认证是否成功；失败原因写入 lastError。
+    bool doConnect(string host, int port, string db, string user, string pw) {
+        if (host == null || host.Length == 0 || port <= 0 || port > 65535) {
+            this.lastError = "invalid MySQL host or port";
+            return false;
+        }
+        string safeDb = db != null ? db : "";
+        string safeUser = user != null ? user : "";
+        string safePw = pw != null ? pw : "";
+        this.sock = Socket.CreateTcp();
+        if (this.sock < 0) { this.lastError = "socket create failed"; return false; }
+        int cr = Socket.Connect(this.sock, host, port);
+        if (cr != 0) { this.lastError = "connect failed: " + Convert.ToString(cr); return false; }
+
+        // --- 读取并解析握手包（数据包序号 0） ---
+        byte[] hs = this.readPacket();
+        if (hs == null || this.lastLen < 1) { this.lastError = "no handshake from server"; return false; }
+        int proto = hs[0] & 255;
+        if (proto == 255) {
+            int code = this.lastLen >= 3 ? ((hs[1]&255)|((hs[2]&255)<<8)) : 0;
+            this.lastError = "handshake err " + Convert.ToString(code) + ": "
+                + (this.lastLen > 3 ? MySqlWire.BytesToStr(hs, 3, this.lastLen - 3) : "");
+            return false;
+        }
+        int p = 1;
+        while (p < this.lastLen && (hs[p] & 255) != 0) { p = p + 1; }   // 服务器版本（NUL 结尾）
+        if (p + 32 > this.lastLen) {
+            this.lastError = "truncated MySQL handshake packet";
+            return false;
+        }
+        p = p + 1;
+        p = p + 4;                                    // 线程 id
+        byte[] nonce = new byte[21];
+        int i = 0;
+        for (; i < 8; i = i + 1) { nonce[i] = (byte)(hs[p+i] & 255); }
+        p = p + 8;
+        p = p + 1;                                    // 填充
+        int capLow = (hs[p]&255)|((hs[p+1]&255)<<8);
+        p = p + 2;                                    // 能力标志（低位）
+        p = p + 1;                                    // 字符集
+        p = p + 2;                                    // 状态标志
+        int capHigh = (hs[p]&255)|((hs[p+1]&255)<<8);
+        int caps = capLow | (capHigh << 16);
+        int capPluginAuth = (caps & 524288) != 0 ? 1 : 0;
+        p = p + 2;                                    // 能力标志（高位）
+        int authLen = hs[p] & 255;
+        p = p + 1;                                    // 认证插件数据长度
+        p = p + 10;                                   // 保留字段
+        int part2 = authLen - 8;
+        if (part2 < 13) { part2 = 13; }
+        int copy2 = part2;
+        if (copy2 > 12) { copy2 = 12; }
+        if (p < this.lastLen) {
+            int avail = this.lastLen - p;
+            if (copy2 > avail) { copy2 = avail; }
+            i = 0;
+            while (i < copy2) { nonce[8 + i] = (byte)(hs[p+i] & 255); i = i + 1; }
+        }
+        p = p + part2;
+        string plugin = "mysql_native_password";
+        if (capPluginAuth != 0 && p < this.lastLen) {
+            int pluginEnd = p;
+            while (pluginEnd < this.lastLen && (hs[pluginEnd] & 255) != 0) {
+                pluginEnd = pluginEnd + 1;
+            }
+            if (pluginEnd > p) { plugin = MySqlWire.BytesToStr(hs, p, pluginEnd - p); }
+        }
+        int caps2 = 1 | 2 | 4 | 512 | 8192 | 32768 | 524288;
+        bool hasDb = safeDb.Length > 0;
+        if (hasDb) { caps2 = caps2 | 8; }
+        List<int> tokenLenOut = new List<int>(); tokenLenOut.Add(0);
+        byte[] token = MySqlConnection.authToken(plugin, safePw, nonce, tokenLenOut);
+        int tokenLen = tokenLenOut[0];
+        if (token == null || tokenLen < 0) {
+            this.lastError = "unsupported auth plugin: " + plugin;
+            return false;
+        }
+        int userLen = safeUser.Length;
+        int respLen = 4 + 4 + 1 + 23 + userLen + 1 + 1 + tokenLen;
+        if (hasDb) { respLen = respLen + safeDb.Length + 1; }
+        respLen = respLen + plugin.Length + 1;
+        byte[] resp = new byte[respLen + 1];
+        int q = 0;
+        resp[q] = (byte)(caps2&255); resp[q+1] = (byte)((caps2>>8)&255); resp[q+2] = (byte)((caps2>>16)&255); resp[q+3] = (byte)((caps2>>24)&255); q=q+4;
+        MySqlPacketBounds.Advertise(resp, q); q=q+4;
+        resp[q] = (byte)(45); q=q+1;
+        q = q + 23;
+        i = 0; while (i < userLen) { resp[q+i] = (byte)(safeUser[i] & 255); i = i + 1; } q = q + userLen;
+        resp[q] = (byte)(0); q=q+1;
+        resp[q] = (byte)(tokenLen); q=q+1;
+        i = 0; while (i < tokenLen) { resp[q+i] = (byte)(token[i] & 255); i = i + 1; } q = q + tokenLen;
+        if (hasDb) {
+            i = 0; while (i < safeDb.Length) { resp[q+i] = (byte)(safeDb[i] & 255); i = i + 1; } q = q + safeDb.Length;
+            resp[q] = (byte)(0); q=q+1;
+        }
+        i = 0; while (i < plugin.Length) { resp[q+i] = (byte)(plugin[i] & 255); i = i + 1; } q = q + plugin.Length;
+        resp[q] = (byte)(0); q=q+1;
+        if (this.writePacket(resp, respLen, 1) <= 0) {
+            this.lastError = "failed to send handshake response";
+            return false;
+        }
+        // --- 认证结果 ---
+        while (true) {
+            byte[] r = this.readPacket();
+            if (r == null || this.lastLen < 1) { this.lastError = "connection closed during auth"; return false; }
+            int b0 = r[0] & 255;
+            if (b0 == 0) { return true; }
+            if (b0 == 255) {
+                int code = this.lastLen >= 3 ? ((r[1]&255)|((r[2]&255)<<8)) : 0;
+                this.lastError = "auth err " + Convert.ToString(code) + ": "
+                    + (this.lastLen > 9 ? MySqlWire.BytesToStr(r, 9, this.lastLen - 9) : "");
+                return false;
+            }
+            if (b0 == 1) {
+                if (this.lastLen < 2) { this.lastError = "truncated auth-more-data packet"; return false; }
+                int more = r[1] & 255;
+                if (more == 3) { continue; }
+                if (more == 4) {
+                    byte[] req = new byte[2]; req[0] = 2;
+                    if (this.writePacket(req, 1, this.lastSeq + 1) <= 0) {
+                        this.lastError = "failed to request RSA public key";
+                        return false;
+                    }
+                    byte[] pk = this.readPacket();
+                    if (pk == null || this.lastLen < 2) { this.lastError = "no RSA public key from server"; return false; }
+                    int pemLen = this.lastLen - 1;
+                    byte[] pem = new byte[pemLen + 1];
+                    i = 0; while (i < pemLen) { pem[i] = (byte)(pk[1 + i] & 255); i = i + 1; }
+                    List<int> derLen = new List<int>(); derLen.Add(0);
+                    byte[] der = MySqlConnection.pemToDer(pem, pemLen, derLen);
+                    if (der == null || derLen[0] <= 0) { this.lastError = "bad RSA public key PEM"; return false; }
+                    int pwLen = safePw.Length;
+                    int obfLen = pwLen + 1;
+                    byte[] obf = new byte[obfLen + 1];
+                    i = 0;
+                    while (i < obfLen) {
+                        int pb = i < pwLen ? (safePw[i] & 255) : 0;
+                        obf[i] = (byte)(pb ^ (nonce[i % 20] & 255));
+                        i = i + 1;
+                    }
+                    byte[] seed = RandomNumberGenerator.GetBytes(20);
+                    if (seed == null) {
+                        this.lastError = "secure RNG unavailable for full-auth";
+                        return false;
+                    }
+                    List<int> kOut = new List<int>(); kOut.Add(0);
+                    byte[] cipher = MySqlConnection.fullAuthCipher(der, derLen[0], obf, obfLen, seed, kOut);
+                    if (cipher == null || kOut[0] <= 0) {
+                        this.lastError = "RSA full-auth encryption failed";
+                        return false;
+                    }
+                    if (this.writePacket(cipher, kOut[0], this.lastSeq + 1) <= 0) {
+                        this.lastError = "failed to send RSA full-auth payload";
+                        return false;
+                    }
+                    continue;
+                }
+                this.lastError = "unexpected auth-more-data " + Convert.ToString(more);
+                return false;
+            }
+            if (b0 == 254) {
+                int pluginEnd = 1;
+                while (pluginEnd < this.lastLen && (r[pluginEnd] & 255) != 0) {
+                    pluginEnd = pluginEnd + 1;
+                }
+                string switchPlugin = MySqlWire.BytesToStr(r, 1, pluginEnd - 1);
+                int nonceStart = pluginEnd + 1;
+                int switchNonceLen = this.lastLen - nonceStart;
+                if (switchNonceLen < 0) { switchNonceLen = 0; }
+                if (switchNonceLen > 20) { switchNonceLen = 20; }
+                byte[] switchNonce = new byte[21];
+                i = 0;
+                while (i < switchNonceLen) {
+                    switchNonce[i] = (byte)(r[nonceStart + i] & 255);
+                    i = i + 1;
+                }
+                List<int> switchLenOut = new List<int>(); switchLenOut.Add(0);
+                byte[] switchToken = MySqlConnection.authToken(switchPlugin, safePw, switchNonce, switchLenOut);
+                int switchLen = switchLenOut[0];
+                if (switchToken == null || switchLen < 0) {
+                    this.lastError = "unsupported auth-switch plugin: " + switchPlugin;
+                    return false;
+                }
+                nonce = switchNonce;
+                if (this.writePacket(switchToken, switchLen, this.lastSeq + 1) <= 0) {
+                    this.lastError = "failed to send auth-switch response";
+                    return false;
+                }
+                continue;
+            }
+            this.lastError = "unexpected auth packet " + Convert.ToString(b0);
+            return false;
+        }
+        return false;
+    }
+
+    // ============================================================
+    // 文本查询（COM_QUERY）
+    // ============================================================
+
+    // 发送 COM_QUERY 文本查询。
+    int comQuery(string sql) {
+        if (sql == null) { return -1; }
+        int len = sql.Length + 1;
+        byte[] pay = new byte[len + 1];
+        pay[0] = (byte)(3);
+        for (int i = 0; i < sql.Length; i = i + 1) { pay[i+1] = (byte)(sql[i] & 255); }
+        return this.writePacket(pay, len, 0);
+    }
+
+    // 执行 COM_QUERY 并收集文本结果集；语句出错或连接断开时
+    // hadError=true 且结果为空。SELECT 的行数记入 lastAffected。
+    DbResult querySync(string sql) {
+        DbResult result = new DbResult();
+        this.hadError = false;
+        this.lastAffected = 0;
+        this.lastError = "";
+        if (sql == null) {
+            this.hadError = true;
+            this.lastError = "sql is null";
+            return result;
+        }
+        if (!this.connected) {
+            this.hadError = true;
+            this.lastError = "not connected";
+            return result;
+        }
+        if (this.comQuery(sql) <= 0) {
+            this.hadError = true;
+            this.lastError = "failed to send query";
+            this.connected = false;
+            return result;
+        }
+        byte[] first = this.readPacket();
+        if (first == null || this.lastLen < 1) {
+            this.hadError = true;
+            this.lastError = "connection closed";
+            this.connected = false;
+            return result;
+        }
+        int b0 = first[0] & 255;
+        if (b0 == 255) {
+            int code = this.lastLen >= 3 ? ((first[1]&255)|((first[2]&255)<<8)) : 0;
+            this.lastError = "err " + Convert.ToString(code) + ": "
+                + (this.lastLen > 9 ? MySqlWire.BytesToStr(first, 9, this.lastLen - 9) : "");
+            this.hadError = true;
+            this.lastNumber = code;
+            return result;
+        }
+        if (b0 == 0 || b0 == 254) {
+            int p = 1;
+            this.lastAffected = (int)MySqlWire.ReadLenencRaw(first, ref p);
+            return result;
+        }
+        int pcc = 0;
+        long ncolsL = MySqlWire.ReadLenencRaw(first, ref pcc);
+        if (ncolsL < 0 || ncolsL > 65535) {
+            this.lastError = "invalid column count";
+            this.hadError = true;
+            this.connected = false;
+            return result;
+        }
+        int ncols = (int)ncolsL;
+        result.SetColumnCount(ncols);
+        List<int> colTypes = new List<int>();
+        List<int> colFlags = new List<int>();
+        int c = 0;
+        for (; c < ncols; c = c + 1) {
+            byte[] cd = this.readPacket();
+            if (cd == null) {
+                this.lastError = "truncated column definition";
+                this.hadError = true;
+                this.connected = false;
+                return result;
+            }
+            int p = 0;
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            result.AddColumnName(MySqlWire.ReadLenencStrRaw(cd, ref p));
+            MySqlWire.ReadLenencStrRaw(cd, ref p);   // org_name
+            MySqlWire.ReadLenencRaw(cd, ref p);      // 定长字段标记（0x0c）
+            if (p + 9 > cd.Length) {
+                this.lastError = "truncated column definition";
+                this.hadError = true;
+                this.connected = false;
+                return result;
+            }
+            colTypes.Add(cd[p + 6] & 255);      // 字符集 2 + 长度 4
+            colFlags.Add((cd[p+7]&255) | ((cd[p+8]&255) << 8));
+        }
+        byte[] colEof = this.readPacket();
+        if (colEof == null) {
+            this.lastError = "truncated column EOF packet";
+            this.hadError = true;
+            this.connected = false;
+            return result;
+        }
+        if (this.lastLen >= 1 && (colEof[0] & 255) == 255) {
+            int code = this.lastLen >= 3 ? ((colEof[1] & 255) | ((colEof[2] & 255) << 8)) : 0;
+            this.lastError = "err " + Convert.ToString(code) + ": "
+                + (this.lastLen > 9 ? MySqlWire.BytesToStr(colEof, 9, this.lastLen - 9) : "");
+            this.hadError = true;
+            this.lastNumber = code;
+            return result;
+        }
+        int rowCount = 0;
+        while (true) {
+            byte[] row = this.readPacket();
+            if (row == null) {
+                this.lastError = "unexpected EOF while reading result rows";
+                this.hadError = true;
+                this.connected = false;
+                return result;
+            }
+            if (this.lastLen >= 1 && (row[0] & 255) == 255) {
+                int code = this.lastLen >= 3 ? ((row[1] & 255) | ((row[2] & 255) << 8)) : 0;
+                this.lastError = "err " + Convert.ToString(code) + ": "
+                    + (this.lastLen > 9 ? MySqlWire.BytesToStr(row, 9, this.lastLen - 9) : "");
+                this.hadError = true;
+                this.lastNumber = code;
+                return result;
+            }
+            if (this.isEof(row)) { break; }
+            int p = 0;
+            List<DbCell> cells = new List<DbCell>();
+            List<string> texts = new List<string>();
+            c = 0;
+            while (c < ncols) {
+                if (p >= row.Length) {
+                    this.lastError = "truncated row packet";
+                    this.hadError = true;
+                    this.connected = false;
+                    return result;
+                }
+                DbCell cell = new DbCell();
+                if ((row[p] & 255) == 251) {   // NULL 标记
+                    p = p + 1;
+                    texts.Add("");
+                } else {
+                    int ct = colTypes[c];
+                    if ((ct == 1 || ct == 2 || ct == 3 || ct == 9 || ct == 13)
+                            || (ct == 8 && (colFlags[c] & 32) == 0)) {
+                        cell.kind = 1;
+                        cell.ival = MySqlWire.readLenencIntRaw(row, ref p);
+                        texts.Add("");
+                    } else {
+                        string v = MySqlWire.ReadLenencStrRaw(row, ref p);
+                        cell.kind = 2;
+                        texts.Add(v);
+                    }
+                }
+                cells.Add(cell);
+                c = c + 1;
+            }
+            result.AddRowCells(cells, texts);
+            rowCount = rowCount + 1;
+        }
+        this.lastAffected = rowCount;
+        return result;
+    }
+
+    // ============================================================
+    // 预编译语句（COM_STMT_PREPARE / COM_STMT_EXECUTE）
+    // ============================================================
+
+    // 按列类型解码二进制协议行值，返回其文本形式（整型带符号处理，
+    // 日期/时间/浮点按 wire 格式渲染，其余按 lenenc 字符串，复用 MySqlConnection 解码。
+
+    // 发送 COM_STMT_PREPARE；成功时把语句 id、列数、参数数依次写入 outIds，
+    // 并读掉随后的参数/列定义包。
+    bool stmtPrepare(string sql, List<int> outIds) {
+        if (sql == null) { this.lastError = "sql is null"; return false; }
+        int len = 0;
+        byte[] pay = MySqlWire.BuildStmtPreparePayload(sql, out len);
+        if (this.writePacket(pay, len, 0) <= 0) { this.lastError = "failed to send prepare"; this.connected = false; return false; }
+        byte[] r = this.readPacket();
+        if (r == null || this.lastLen < 1) { this.lastError = "connection closed"; this.connected = false; return false; }
+        int b0 = r[0] & 255;
+        if (b0 == 255) {
+            int code = 0;
+            this.lastError = MySqlWire.ParseErrPacket(r, this.lastLen, "prepare err", out code);
+            this.lastNumber = code;
+            return false;
+        }
+        if (this.lastLen < 9) { this.lastError = "truncated prepare response"; this.connected = false; return false; }
+        int stmtId = (r[1]&255) | ((r[2]&255)<<8) | ((r[3]&255)<<16) | ((r[4]&255)<<24);
+        int numCols = (r[5]&255) | ((r[6]&255)<<8);
+        int numParams = (r[7]&255) | ((r[8]&255)<<8);
+        outIds.Add(stmtId); outIds.Add(numCols); outIds.Add(numParams);
+        int skip = 0;
+        if (numParams > 0) { skip = numParams + 1; }
+        if (numCols > 0) { skip = skip + numCols + 1; }
+        for (int k = 0; k < skip; k = k + 1) {
+            byte[] d = this.readPacket();
+            if (d == null) { this.connected = false; return false; }
+        }
+        return true;
+    }
+
+    // 发送 COM_STMT_EXECUTE（载荷编码复用 MySqlWire）。
+    int stmtExecute(int stmtId, DbParams prms) {
+        int q = 0;
+        byte[] pay = MySqlWire.BuildStmtExecutePayload(stmtId, prms, out q);
+        if (pay == null) {
+            this.lastError = "prepared statement payload too large";
+            this.hadError = true;
+            return -1;
+        }
+        return this.writePacket(pay, q, 0);
+    }
+
+    // 发送 COM_STMT_CLOSE，释放服务器端的语句句柄。
+    int stmtClose(int stmtId) {
+        byte[] pay = MySqlWire.BuildStmtClosePayload(stmtId);
+        return this.writePacket(pay, 5, 0);
+    }
+
+    // 把语句加入缓存；满 32 条时按 FIFO 淘汰最旧的有效条目（O(1)）。
+    void stmtCacheAdd(string sql, int stmtId) {
+        while (this.stmtBySql.Count >= 32 && this.stmtOrder.Count() > 0) {
+            string oldSql = this.stmtOrder.Dequeue();
+            int oldId = 0;
+            if (this.stmtBySql.TryGetValue(oldSql, out oldId)) {
+                this.stmtBySql.Remove(oldSql);
+                this.stmtClose(oldId);
+                break;
+            }
+        }
+        bool existed = this.stmtBySql.ContainsKey(sql);
+        this.stmtBySql[sql] = stmtId;
+        if (!existed) {
+            this.stmtOrder.Enqueue(sql);
+        }
+    }
+
+    // 按 SQL 把出错/失效的语句从缓存移除。
+    void stmtCacheRemove(string sql) {
+        this.stmtBySql.Remove(sql);
+    }
+
+    // 参数化查询：SQL 首次出现时预编译并缓存句柄，随后 COM_STMT_EXECUTE
+    // 执行并解码二进制结果集；语句出错时 hadError=true 并从缓存剔除。
+    DbResult queryParams(string sql, DbParams prms) {
+        DbResult result = new DbResult();
+        this.hadError = false;
+        this.lastAffected = 0;
+        this.lastError = "";
+        if (sql == null) {
+            this.hadError = true;
+            this.lastError = "sql is null";
+            return result;
+        }
+        if (!this.connected) {
+            this.hadError = true;
+            this.lastError = "not connected";
+            return result;
+        }
+        int stmtId = 0;
+        if (!this.stmtBySql.TryGetValue(sql, out stmtId)) {
+            List<int> ids = new List<int>();
+            bool ok = this.stmtPrepare(sql, ids);
+            if (!ok) { this.hadError = true; return result; }
+            stmtId = ids[0];
+            this.stmtCacheAdd(sql, stmtId);
+        }
+        if (this.stmtExecute(stmtId, prms) <= 0) {
+            this.hadError = true;
+            if (this.lastError.Length == 0) { this.lastError = "failed to send prepared execute"; }
+            this.connected = false;
+            return result;
+        }
+        byte[] first = this.readPacket();
+        if (first == null || this.lastLen < 1) {
+            this.hadError = true;
+            this.lastError = "connection closed";
+            this.connected = false;
+            return result;
+        }
+        int b0 = first[0] & 255;
+        if (b0 == 255) {
+            int code = this.lastLen >= 3 ? ((first[1]&255)|((first[2]&255)<<8)) : 0;
+            this.lastError = "err " + Convert.ToString(code) + ": "
+                + (this.lastLen > 9 ? MySqlWire.BytesToStr(first, 9, this.lastLen - 9) : "");
+            this.hadError = true;
+            this.lastNumber = code;
+            this.stmtCacheRemove(sql);
+            this.stmtClose(stmtId);
+            return result;
+        }
+        if (b0 == 0 || b0 == 254) {
+            int p = 1;
+            this.lastAffected = (int)MySqlWire.ReadLenencRaw(first, ref p);
+            return result;
+        }
+        int pcc = 0;
+        long ncolsL = MySqlWire.ReadLenencRaw(first, ref pcc);
+        if (ncolsL < 0 || ncolsL > 65535) {
+            this.lastError = "invalid column count";
+            this.hadError = true;
+            this.connected = false;
+            return result;
+        }
+        int ncols = (int)ncolsL;
+        result.SetColumnCount(ncols);
+        List<int> colTypes = new List<int>();
+        List<int> colFlags = new List<int>();
+        int c = 0;
+        for (; c < ncols; c = c + 1) {
+            byte[] cd = this.readPacket();
+            if (cd == null) {
+                this.lastError = "truncated column definition";
+                this.hadError = true;
+                this.connected = false;
+                return result;
+            }
+            int p = 0;
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            result.AddColumnName(MySqlWire.ReadLenencStrRaw(cd, ref p));
+            MySqlWire.ReadLenencStrRaw(cd, ref p);
+            MySqlWire.ReadLenencRaw(cd, ref p);
+            if (p + 9 > cd.Length) {
+                this.lastError = "truncated column definition";
+                this.hadError = true;
+                this.connected = false;
+                return result;
+            }
+            int ctype = cd[p + 6] & 255;
+            int cflags = (cd[p+7]&255) | ((cd[p+8]&255) << 8);
+            colTypes.Add(ctype);
+            colFlags.Add(cflags);
+        }
+        byte[] colEof = this.readPacket();
+        if (colEof == null) {
+            this.lastError = "truncated column EOF packet";
+            this.hadError = true;
+            this.connected = false;
+            return result;
+        }
+        if (this.lastLen >= 1 && (colEof[0] & 255) == 255) {
+            int code = this.lastLen >= 3 ? ((colEof[1] & 255) | ((colEof[2] & 255) << 8)) : 0;
+            this.lastError = "err " + Convert.ToString(code) + ": "
+                + (this.lastLen > 9 ? MySqlWire.BytesToStr(colEof, 9, this.lastLen - 9) : "");
+            this.hadError = true;
+            this.lastNumber = code;
+            return result;
+        }
+        int rowCount = 0;
+        while (true) {
+            byte[] row = this.readPacket();
+            if (row == null) {
+                this.lastError = "unexpected EOF while reading binary rows";
+                this.hadError = true;
+                this.connected = false;
+                return result;
+            }
+            if (this.lastLen >= 1 && (row[0] & 255) == 255) {
+                int code = this.lastLen >= 3 ? ((row[1] & 255) | ((row[2] & 255) << 8)) : 0;
+                this.lastError = "err " + Convert.ToString(code) + ": "
+                    + (this.lastLen > 9 ? MySqlWire.BytesToStr(row, 9, this.lastLen - 9) : "");
+                this.hadError = true;
+                this.lastNumber = code;
+                return result;
+            }
+            if (this.isEof(row)) { break; }
+            int rowLen = this.lastLen >= 0 && this.lastLen <= row.Length ? this.lastLen : row.Length;
+            int bmLen = (ncols + 9) / 8;
+            if (1 + bmLen > rowLen) {
+                this.lastError = "truncated binary row packet";
+                this.hadError = true;
+                this.connected = false;
+                return result;
+            }
+            int p = 1 + bmLen;
+            List<DbCell> cells = new List<DbCell>();
+            List<string> texts = new List<string>();
+            c = 0;
+            while (c < ncols) {
+                DbCell cell = new DbCell();
+                int bit = c + 2;
+                int nb = row[1 + bit / 8] & 255;
+                if (((nb >> (bit % 8)) & 1) == 1) {
+                    texts.Add("");
+                } else {
+                    int ct = colTypes[c];
+                    int cf = colFlags[c];
+                    if ((ct == 1 || ct == 2 || ct == 3 || ct == 9 || ct == 13)
+                            || (ct == 8 && (cf & 32) == 0)) {
+                        cell.kind = 1;    // 整型直取（无符号 BIGINT 走文本通道防 >= 2^63 回绕为负）
+                        cell.ival = MySqlConnection.ReadBinLongBounded(row, rowLen, ref p, ct, cf);
+                        texts.Add("");
+                    } else {
+                        cell.kind = 2;
+                        texts.Add(MySqlConnection.ReadBinValueBounded(row, rowLen, ref p, ct, cf));
+                    }
+                }
+                cells.Add(cell);
+                c = c + 1;
+            }
+            result.AddRowCells(cells, texts);
+            rowCount = rowCount + 1;
+        }
+        this.lastAffected = rowCount;
+        return result;
+    }
+
+    // ============================================================
+    // IDbExecutor / IDbConnection
+    // ============================================================
+
+    // 带参数的查询：走 COM_STMT_PREPARE / COM_STMT_EXECUTE
+    // 二进制协议，值带外传输、注入免疫。SQL 文本首次出现时预编译并
+    // 缓存（每连接最多 32 条，超出后 LRU 淘汰并关闭最旧语句），同一
+    // SQL 再次执行直接复用服务器语句句柄。
+    public DbResult Query(string sql, DbParams prms) {
+        return this.queryParams(sql, prms);
+    }
+
+    // 执行语句，返回受影响行数；语句出错时返回 -1
+    // （错误详情见 <see cref="GetError"/>）。受 CLIENT_FOUND_ROWS
+    // 影响，UPDATE/DELETE 报告匹配行数（值未变也算命中）。
+    public int Execute(string sql, DbParams prms) {
+        DbResult r = this.queryParams(sql, prms);
+        if (this.hadError) { return -1; }
+        return this.lastAffected;
+    }
+
+    // 无参数查询，走 COM_QUERY 文本协议。SELECT 返回结果集，
+    // 行数记入受影响行数；出错时结果为空且 hadError=true。
+    public DbResult Query(string sql) {
+        return this.querySync(sql);
+    }
+
+    // 执行语句，返回受影响行数（语义同带参版本）；
+    // 出错时返回 -1。
+    public int Execute(string sql) {
+        DbResult r = this.querySync(sql);
+        if (this.hadError) { return -1; }
+        return this.lastAffected;
+    }
+
+    // 取结果集第一行第一列的值（字符串形式）；无行或值为
+    // NULL 时返回 ""。
+    public string ExecuteScalar(string sql) {
+        DbResult r = this.querySync(sql);
+        if (r.RowCount() > 0) { return r.GetString(0, 0); }
+        return "";
+    }
+
+    // 带参数的 ExecuteScalar（语义同无参版本）。
+    public string ExecuteScalar(string sql, DbParams prms) {
+        DbResult r = this.queryParams(sql, prms);
+        if (r.RowCount() > 0) { return r.GetString(0, 0); }
+        return "";
+    }
+
+    // 驱动标识，恒为 <see cref="DbProvider.MySQL"/>。
+    public int GetProvider() {
+        return DbProvider.MySQL;
+    }
+
+    // 此连接上记录的最后一条错误消息。
+    public string GetError() {
+        return this.lastError;
+    }
+
+    // 在当前会话上开启事务（START TRANSACTION）。
+    // ===== 协程孪生方法 =====
+    // 该驱动的 IO 是同步的，所以这里仅转发。提供这些方法是为了让调用方
+    // （以及生成的 ORM 终端）能对所有驱动统一使用异步调用链，
+    // 在驱动支持的情况下获得真正的非阻塞 IO。
+    // <see cref="Query"/> 的协程孪生：本驱动 IO 为同步，直接转发。
+    public async DbResult QueryAsync(string sql) { return this.Query(sql); }
+    // <see cref="Query"/> 的协程孪生：本驱动 IO 为同步，直接转发。
+    public async DbResult QueryAsync(string sql, DbParams prms) { return this.Query(sql, prms); }
+    // <see cref="Execute"/> 的协程孪生：本驱动 IO 为同步，直接转发。
+    public async int ExecuteAsync(string sql) { return this.Execute(sql); }
+    // <see cref="Execute"/> 的协程孪生：本驱动 IO 为同步，直接转发。
+    public async int ExecuteAsync(string sql, DbParams prms) { return this.Execute(sql, prms); }
+    // <see cref="ExecuteScalar"/> 的协程孪生：本驱动 IO 为同步，直接转发。
+    public async string ExecuteScalarAsync(string sql) { return this.ExecuteScalar(sql); }
+    // <see cref="ExecuteScalar"/> 的协程孪生：本驱动 IO 为同步，直接转发。
+    public async string ExecuteScalarAsync(string sql, DbParams prms) { return this.ExecuteScalar(sql, prms); }
+    // <see cref="BeginTransaction"/> 的协程孪生，恒返回 true。
+    public async bool BeginTransactionAsync() { this.BeginTransaction(); return true; }
+    // <see cref="Commit"/> 的协程孪生，恒返回 true。
+    public async bool CommitAsync() { this.Commit(); return true; }
+    // <see cref="Rollback"/> 的协程孪生，恒返回 true。
+    public async bool RollbackAsync() { this.Rollback(); return true; }
+
+    // 在当前会话上开启事务（START TRANSACTION）。
+    public void BeginTransaction() { this.Execute("START TRANSACTION"); }
+
+    // 提交当前事务。
+    public void Commit() { this.Execute("COMMIT"); }
+
+    // 回滚当前事务。
+    public void Rollback() { this.Execute("ROLLBACK"); }
+
+    // 连接是否仍处于打开状态。查询中途服务器断开也会把
+    // 状态置为 false。
+    public bool IsConnected() {
+        return this.connected;
+    }
+
+    // 关闭套接字并清空预编译语句缓存。重复调用安全；
+    // 未连接时也只做缓存清理。
+    public void Close() {
+        this.connected = false;
+        nint s = this.sock;
+        this.sock = -1;
+        if (s >= 0) {
+            Socket.Close(s);
+        }
+        this.stmtBySql = new Dictionary<string, int>();
+        this.stmtOrder = new Queue<string>();
+    }
+
+    // 释放连接持有的资源（实现 IDisposable，等同于 Close）。
+    public void Dispose() {
+        this.Close();
+    }
+}

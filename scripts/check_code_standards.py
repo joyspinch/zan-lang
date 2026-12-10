@@ -272,6 +272,7 @@ PREFIX_ALIGNED_PACKAGES = {
     "Zan.Commercial",
     "Zan.Companion",
     "Zan.Configuration",
+    "Zan.Data",
     "Zan.DataFrame",
     "Zan.Desktop",
     "Zan.Diagnostics",

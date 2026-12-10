@@ -1,0 +1,396 @@
+using System;
+using System.IO;
+using System.Json;
+using System.Text;
+using System.Threading;
+
+namespace Zan.Data.ZanDb;
+
+public partial class Collection {
+    public int ScanNumField(string field, NumVisit visit) {
+        if (visit == null) { throw new ArgumentNullException("visit"); }
+        this.tlock.EnterRead();
+        try {
+            SyncMeta();
+            int kid = KeyIdOf(field);
+            if (kid == 0) { return 0; }
+            string hi = "c:" + this.name + ";";
+            int n = 0;
+            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                long v;
+                if (FieldNumRow(row, kid, out v)) {
+                    n = n + 1;
+                    if (!visit(Collection.IdOfKey(row.Key()), v)) { return false; }
+                }
+                return true;
+            });
+            return n;
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    public int ScanStrField(string field, StrVisit visit) {
+        if (visit == null) { throw new ArgumentNullException("visit"); }
+        this.tlock.EnterRead();
+        try {
+            SyncMeta();
+            int kid = KeyIdOf(field);
+            if (kid == 0) { return 0; }
+            string hi = "c:" + this.name + ";";
+            int n = 0;
+            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                string s = FieldTextRow(row, kid);
+                if (s != null) {
+                    n = n + 1;
+                    if (!visit(Collection.IdOfKey(row.Key()), s)) { return false; }
+                }
+                return true;
+            });
+            return n;
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    public long SumField(string field) {
+        this.tlock.EnterRead();
+        try {
+            SyncMeta();
+            int kid = KeyIdOf(field);
+            if (kid == 0) { return 0; }
+            NumAcc acc = new NumAcc();
+            int fromId;
+            if (NumAggregateLocked(field, acc, out fromId)) {
+                return acc.Sum();
+            }
+            long sum = 0;
+            string hi = "c:" + this.name + ";";
+            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                long v;
+                if (FieldNumRow(row, kid, out v)) { sum = sum + v; }
+                return true;
+            });
+            return sum;
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    static void IncGroup(Dictionary<string, int> groups, string key) {
+        int c;
+        if (groups.TryGetValue(key, out c)) {
+            groups.Remove(key);
+            groups.Add(key, c + 1);
+        } else {
+            groups.Add(key, 1);
+        }
+    }
+
+    public Dictionary<string, int> CountGroups(string field) {
+        this.tlock.EnterRead();
+        try {
+            return CountGroupsLocked(field);
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    public Dictionary<string, int> CountGroupsLocked(string field) {
+        SyncMeta();
+        Dictionary<string, int> groups = new Dictionary<string, int>();
+        int kid = KeyIdOf(field);
+        if (kid == 0) { return groups; }
+        if (IndexReadyLocked(field)) {
+            // 索引键按 "i:{coll}:{kid}:{value}\t{id}" 有序连片排列，只在跨组时物化一次组值。
+            string head = "i:" + this.name + ":" + Collection.PadId(kid) + ":";
+            string endKey = "i:" + this.name + ":" + Collection.PadId(kid) + ";";
+            int baseLen = head.Length;
+            string[] lastVal = new string[1];
+            int[] lastCount = new int[1];
+            int kernelN = this.kv.TryScanKeyKernel(head, endKey,
+            delegate(nint basePtr, int keyOff, int keyLen) {
+                int vStart = keyOff + baseLen;
+                int vLen = 0;
+                for (int i = vStart; i < keyOff + keyLen; i = i + 1) {
+                    if (Collection.PeekB(basePtr + i) == 9) { vLen = i - vStart; break; }
+                }
+                if (vLen == 0 && keyOff + keyLen == vStart) { vLen = 0; }
+                bool same = false;
+                if (lastVal[0] != null) {
+                    string lv = lastVal[0];
+                    if (lv.Length == vLen && NativeMemory.Compare(basePtr + vStart, lv, vLen) == 0) {
+                        same = true;
+                    }
+                }
+                if (same) {
+                    lastCount[0] = lastCount[0] + 1;
+                    return true;
+                }
+                if (lastVal[0] != null) { groups.Add(lastVal[0], lastCount[0]); }
+                lastVal[0] = NativeMemory.GetString(basePtr, vStart, vLen);
+                lastCount[0] = 1;
+                return true;
+            });
+            if (kernelN >= 0) {
+                if (lastVal[0] != null) { groups.Add(lastVal[0], lastCount[0]); }
+                return groups;
+            }
+            List<KvEntry> entries = new List<KvEntry>();
+            this.kv.ScanRange(head, endKey, 0, entries);
+            for (int i = 0; i < entries.Count; i = i + 1) {
+                string k = entries[i].key;
+                int tab = k.IndexOf("\t", baseLen);
+                string val = tab > baseLen ? k.Substring(baseLen, tab - baseLen) : "";
+                Collection.IncGroup(groups, val);
+            }
+            return groups;
+        }
+        string docHi = "c:" + this.name + ";";
+        this.kv.ScanRows("c:" + this.name + ":", docHi, delegate(ScanRow row) {
+            string s = FieldTextRow(row, kid);
+            if (s != null) { Collection.IncGroup(groups, s); }
+            return true;
+        });
+        return groups;
+    }
+
+    public int CountByField(string field, string val) {
+        this.tlock.EnterRead();
+        try {
+            SyncMeta();
+            int n = 0;
+            if (HasIndexLocked(field) && !this.kv.Contains(IdxPosKey(field))) {
+                List<KvEntry> entries = new List<KvEntry>();
+                return this.kv.ScanPrefix(IdxPrefix(field, val), 0, entries);
+            }
+            int kid = KeyIdOf(field);
+            if (kid == 0) { return 0; }
+            bool fastReject = EqFastReject(val);
+            string hi = "c:" + this.name + ";";
+            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                if (FieldEqualsRow(row, kid, val, fastReject)) { n = n + 1; }
+                return true;
+            });
+            return n;
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    public int Count() {
+        this.tlock.EnterRead();
+        try {
+            return this.kv.CountRange("c:" + this.name + ":", "c:" + this.name + ";");
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    public List<JsonValue> FindAll() {
+        this.tlock.EnterRead();
+        try { return FindRangeLocked(0, 0, 0); } finally { this.tlock.ExitRead(); }
+    }
+
+    public List<JsonValue> FindRange(int fromId, int toId, int limit) {
+        this.tlock.EnterRead();
+        try { return FindRangeLocked(fromId, toId, limit); } finally { this.tlock.ExitRead(); }
+    }
+
+    public List<JsonValue> FindRangeLocked(int fromId, int toId, int limit) {
+        SyncMeta();
+        string lo = DocKey(fromId);
+        string hi = toId > 0 ? DocKey(toId) : ("c:" + this.name + ";");
+        List<JsonValue> docs = new List<JsonValue>();
+        this.kv.ScanBetween(lo, hi, delegate(string k, string v) {
+            JsonValue doc = DecodeDoc(v);
+            doc.Set("_id", JsonValue.NewNum(Convert.ToString(Collection.IdOfKey(k))));
+            docs.Add(doc);
+            return limit <= 0 || docs.Count < limit;
+        });
+        return docs;
+    }
+
+    public int ScanField(string field, FieldVisit visit) {
+        if (visit == null) { throw new ArgumentNullException("visit"); }
+        this.tlock.EnterRead();
+        try {
+            SyncMeta();
+            int kid = KeyIdOf(field);
+            if (kid == 0) { return 0; }
+            string hi = "c:" + this.name + ";";
+            int n = 0;
+            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                JsonValue f = FieldOfRow(row, kid);
+                if (f != null) {
+                    n = n + 1;
+                    if (!visit(Collection.IdOfKey(row.Key()), f)) { return false; }
+                }
+                return true;
+            });
+            return n;
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    public bool NumAggregate(string field, NumAcc acc, out int fromId) {
+        this.tlock.EnterRead();
+        try { return NumAggregateLocked(field, acc, out fromId); } finally { this.tlock.ExitRead(); }
+    }
+
+    // 单段稳态走块级内核；遇转义/文本数值时在该行起回退权威字符串走读，避免重复计入。
+    public bool NumAggregateLocked(string field, NumAcc acc, out int fromId) {
+        fromId = 0;
+        int kid = KeyIdOf(field);
+        if (kid == 0) { return true; }
+        string lo = "c:" + this.name + ":";
+        string hi = "c:" + this.name + ";";
+        int[] fallbackId = new int[1];
+        fallbackId[0] = -1;
+        bool[] walk = new bool[1];
+        int kernelN = this.kv.TryScanKernel(lo, hi,
+        delegate(nint basePtr, int keyOff, int keyLen, int valOff, int valLen) {
+            int id = Collection.IdOfPtr(basePtr + keyOff, keyLen);
+            if (id <= fallbackId[0]) { return true; }
+            if (!Collection.RecAccNum(basePtr, valOff, valLen, kid, acc)) {
+                walk[0] = true;
+                fallbackId[0] = id;
+                return false;
+            }
+            return true;
+        });
+        if (kernelN < 0) { return false; }
+        fromId = walk[0] ? fallbackId[0] : 0;
+        if (!walk[0]) { return true; }
+        this.kv.ScanRows(DocKey(fromId), hi, delegate(ScanRow row) {
+            long x;
+            if (FieldNumRow(row, kid, out x)) { acc.Add(x); }
+            return true;
+        });
+        return true;
+    }
+
+    bool ExtremumField(string field, bool wantMin, out long v) {
+        this.tlock.EnterRead();
+        try {
+            v = 0;
+            SyncMeta();
+            int kid = KeyIdOf(field);
+            if (kid == 0) { return false; }
+            NumAcc a = new NumAcc();
+            int fromId;
+            bool ok = NumAggregateLocked(field, a, out fromId);
+            if (ok && a.Count() > 0) {
+                v = wantMin ? a.Min() : a.Max();
+                return true;
+            }
+            // out 参数被闭包捕获的是副本，先累计到局部数组/变量后再写回。
+            bool has = false;
+            long acc = 0;
+            string hi = "c:" + this.name + ";";
+            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                long x;
+                if (FieldNumRow(row, kid, out x)) {
+                    if (!has || (wantMin ? x < acc : x > acc)) { acc = x; has = true; }
+                }
+                return true;
+            });
+            if (has) { v = acc; }
+            return has;
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    public bool MinField(string field, out long v) { return ExtremumField(field, true, out v); }
+    public bool MaxField(string field, out long v) { return ExtremumField(field, false, out v); }
+
+    public double AvgField(string field) {
+        this.tlock.EnterRead();
+        try {
+            SyncMeta();
+            int kid = KeyIdOf(field);
+            if (kid == 0) { return 0.0; }
+            NumAcc a = new NumAcc();
+            int fromId;
+            if (NumAggregateLocked(field, a, out fromId)) {
+                return a.Count() == 0 ? 0.0 : (double)a.Sum() / (double)a.Count();
+            }
+            long sum = 0;
+            long cnt = 0;
+            string hi = "c:" + this.name + ";";
+            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                long x;
+                if (FieldNumRow(row, kid, out x)) {
+                    sum = sum + x;
+                    cnt = cnt + 1;
+                }
+                return true;
+            });
+            return cnt == 0 ? 0.0 : (double)sum / (double)cnt;
+        } finally { this.tlock.ExitRead(); }
+    }
+
+    public List<int> FindTopIds(string field, int n) {
+        this.tlock.EnterRead();
+        try { return FindTopIdsLocked(field, n); } finally { this.tlock.ExitRead(); }
+    }
+
+    public List<int> FindTopIdsLocked(string field, int n) {
+        List<int> tops = new List<int>();
+        if (n <= 0) { return tops; }
+        SyncMeta();
+        int kid = KeyIdOf(field);
+        if (kid == 0) { return tops; }
+        List<long> heapVal = new List<long>();
+        List<int> heapId = new List<int>();
+        string hi = "c:" + this.name + ";";
+        this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+            long v;
+            if (FieldNumRow(row, kid, out v)) {
+                int id = Collection.IdOfKey(row.Key());
+                if (heapVal.Count < n) {
+                    HeapPush(heapVal, heapId, v, id);
+                } else if (ZanCollectionBetter(v, id, heapVal[0], heapId[0])) {
+                    heapVal[0] = v;
+                    heapId[0] = id;
+                    HeapSiftDown(heapVal, heapId);
+                }
+            }
+            return true;
+        });
+        int total = heapVal.Count;
+        for (int out2 = 0; out2 < total; out2 = out2 + 1) {
+            int best = 0;
+            for (int i = 1; i < heapVal.Count; i = i + 1) {
+                if (ZanCollectionBetter(heapVal[i], heapId[i], heapVal[best], heapId[best])) { best = i; }
+            }
+            tops.Add(heapId[best]);
+            heapVal.RemoveAt(best);
+            heapId.RemoveAt(best);
+        }
+        return tops;
+    }
+
+    public static bool ZanCollectionBetter(long va, int ia, long vb, int ib) {
+        if (va != vb) { return va > vb; }
+        return ia < ib;
+    }
+
+    // 堆不变量（worst-at-top）：根永远是当前保留集里第 n 名。
+    public static void HeapPush(List<long> hv, List<int> hi, long v, int id) {
+        hv.Add(v);
+        hi.Add(id);
+        int c = hv.Count - 1;
+        while (c > 0) {
+            int p = (c - 1) / 2;
+            if (ZanCollectionBetter(hv[p], hi[p], hv[c], hi[c])) {
+                long tv = hv[c]; hv[c] = hv[p]; hv[p] = tv;
+                int ti = hi[c]; hi[c] = hi[p]; hi[p] = ti;
+                c = p;
+            } else { break; }
+        }
+    }
+
+    public static void HeapSiftDown(List<long> hv, List<int> hi) {
+        int p = 0;
+        while (true) {
+            int l = p * 2 + 1;
+            int r = l + 1;
+            int worst = p;
+            if (l < hv.Count && !ZanCollectionBetter(hv[l], hi[l], hv[worst], hi[worst])) { worst = l; }
+            if (r < hv.Count && !ZanCollectionBetter(hv[r], hi[r], hv[worst], hi[worst])) { worst = r; }
+            if (worst == p) { break; }
+            long tv = hv[p]; hv[p] = hv[worst]; hv[worst] = tv;
+            int ti = hi[p]; hi[p] = hi[worst]; hi[worst] = ti;
+            p = worst;
+        }
+    }
+
+    public DocQuery Query() { return DocQuery.Of(this); }
+}

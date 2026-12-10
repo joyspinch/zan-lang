@@ -1,0 +1,750 @@
+using System;
+using System.Text;
+using Zan.Data;
+namespace Zan.Data.Orm;
+
+public class QueryBuilder {
+    public string tableName;
+    public string whereClause;
+    public string orderByClause;
+    public string groupByClause;
+    public string havingClause;
+    public string joinClause;
+    public int limitVal;
+    public int offsetVal;
+    public int dialect;
+    public List<SetClause> sets;
+    public bool distinct;
+
+    private StringBuilder whereBuf;
+    private StringBuilder joinBuf;
+
+    public DbParams whereParams;
+
+    public QueryBuilder(string table) {
+        this.tableName = QueryBuilder.RequireIdent(table);
+        this.whereClause = "";
+        this.orderByClause = "";
+        this.groupByClause = "";
+        this.havingClause = "";
+        this.joinClause = "";
+        this.whereBuf = null;
+        this.joinBuf = null;
+        this.limitVal = -1;
+        this.offsetVal = -1;
+        this.dialect = SqlDialect.Standard;
+        this.sets = new List<SetClause>();
+        this.distinct = false;
+        this.whereParams = new DbParams();
+    }
+
+    private StringBuilder EnsureWhereBuf() {
+        if (this.whereBuf == null) {
+            this.whereBuf = new StringBuilder();
+            if (this.whereClause.Length > 0) { this.whereBuf.Append(this.whereClause); }
+        }
+        return this.whereBuf;
+    }
+
+    private StringBuilder EnsureJoinBuf() {
+        if (this.joinBuf == null) {
+            this.joinBuf = new StringBuilder();
+            if (this.joinClause.Length > 0) { this.joinBuf.Append(this.joinClause); }
+        }
+        return this.joinBuf;
+    }
+
+    private string MaterializeWhere() {
+        if (this.whereBuf != null) { return this.whereBuf.ToString(); }
+        return this.whereClause;
+    }
+
+    private string MaterializeJoin() {
+        if (this.joinBuf != null) { return this.joinBuf.ToString(); }
+        return this.joinClause;
+    }
+
+    private void AppendQuotedIdentTo(StringBuilder sb, string ident) {
+        string openQ = this.dialect == SqlDialect.SqlServer ? "[" : (this.dialect == SqlDialect.MySql ? "`" : "\"");
+        string closeQ = this.dialect == SqlDialect.SqlServer ? "]" : openQ;
+        int n = ident.Length;
+        int start = 0;
+        int dot = ident.IndexOf(".", 0);
+        if (dot < 0) {
+            sb.Append(openQ);
+            sb.Append(ident);
+            sb.Append(closeQ);
+            return;
+        }
+        while (true) {
+            int segEnd = dot >= 0 ? dot : n;
+            sb.Append(openQ);
+            sb.Append(ident.Substring(start, segEnd - start));
+            sb.Append(closeQ);
+            if (dot < 0) { break; }
+            sb.Append(".");
+            start = dot + 1;
+            dot = start < n ? ident.IndexOf(".", start) : -1;
+        }
+    }
+
+    public int Provider() {
+        if (this.dialect == SqlDialect.SqlServer) { return DbProvider.SqlServer; }
+        if (this.dialect == SqlDialect.Oracle) { return DbProvider.Oracle; }
+        if (this.dialect == SqlDialect.MySql) { return DbProvider.MySQL; }
+        return DbProvider.SQLite;
+    }
+
+    public string Quote(string ident) {
+        return Dialect.QuoteIdentifier(this.Provider(), QueryBuilder.RequireIdent(ident));
+    }
+
+    // 校验 SQL 标识符：[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*
+    public static bool IsIdent(string s) {
+        if (s == null) { return false; }
+        int n = s.Length;
+        if (n == 0) { return false; }
+        int c0 = s[0] & 255;
+        if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95)) { return false; }
+        bool prevDot = false;
+        for (int i = 1; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95) {
+                prevDot = false;
+            } else if (c == 46) {
+                if (prevDot || i == n - 1) { return false; }
+                prevDot = true;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static string RequireIdent(string s) {
+        if (!QueryBuilder.IsIdent(s)) { throw new Exception("unsafe SQL identifier: " + s); }
+        return s;
+    }
+
+    // 校验手工传入的 SQL 片段（HAVING/JOIN ON/投影列表等）：拒绝 NUL、分号（语句拼接）与注释符（-- / /* / */）。
+    public static string RequireSafeSqlFragment(string s) {
+        if (s == null) { return ""; }
+        int n = s.Length;
+        bool inStr = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 0) { throw new Exception("unsafe SQL fragment: NUL byte"); }
+            if (c == 39) {
+                if (inStr && i + 1 < n && (s[i + 1] & 255) == 39) { i = i + 1; }
+                else { inStr = !inStr; }
+                continue;
+            }
+            if (inStr) { continue; }
+            if (c == 59) { throw new Exception("unsafe SQL fragment: semicolon"); }
+            if (c == 45 && i + 1 < n && (s[i + 1] & 255) == 45) {
+                throw new Exception("unsafe SQL fragment: line comment");
+            }
+            if (c == 47 && i + 1 < n && (s[i + 1] & 255) == 42) {
+                throw new Exception("unsafe SQL fragment: block comment");
+            }
+            if (c == 42 && i + 1 < n && (s[i + 1] & 255) == 47) {
+                throw new Exception("unsafe SQL fragment: block comment");
+            }
+        }
+        return s;
+    }
+
+    // 对已通过 IsIdent 校验的标识符计算方言引号包装后的精确字节数并直接写入缓冲（零中间字符串）。
+    private int OpenQuoteByte() {
+        if (this.dialect == SqlDialect.SqlServer) { return 91; }
+        if (this.dialect == SqlDialect.MySql) { return 96; }
+        return 34;
+    }
+
+    private int CloseQuoteByte() {
+        if (this.dialect == SqlDialect.SqlServer) { return 93; }
+        if (this.dialect == SqlDialect.MySql) { return 96; }
+        return 34;
+    }
+
+    private static int ValidatedQuotedLen(string ident) {
+        int n = ident.Length;
+        nint ip = (nint)ident;
+        int dots = 0;
+        int pos = NativeMemory.Find(ip, 0, 46, n);
+        while (pos >= 0) {
+            dots = dots + 1;
+            int next = pos + 1;
+            pos = next < n ? NativeMemory.Find(ip, next, 46, n - next) : -1;
+        }
+        return n + (dots + 1) * 2;
+    }
+
+    private static int WriteValidatedQuoted(string ident, byte[] bspan, nint bp, int dst, int openCh, int closeCh) {
+        int n = ident.Length;
+        nint ip = (nint)ident;
+        int start = 0;
+        int dot = NativeMemory.Find(ip, 0, 46, n);
+        if (dot < 0) {
+            bspan[dst] = (byte)openCh;
+            NativeMemory.Copy(bp + (nint)(dst + 1), ip, n);
+            bspan[dst + 1 + n] = (byte)closeCh;
+            return dst + n + 2;
+        }
+        while (true) {
+            int segEnd = dot >= 0 ? dot : n;
+            int segLen = segEnd - start;
+            bspan[dst] = (byte)openCh;
+            NativeMemory.Copy(bp + (nint)(dst + 1), ip + (nint)start, segLen);
+            bspan[dst + 1 + segLen] = (byte)closeCh;
+            dst = dst + segLen + 2;
+            if (dot < 0) { break; }
+            bspan[dst] = (byte)46;
+            dst = dst + 1;
+            start = dot + 1;
+            dot = start < n ? NativeMemory.Find(ip, start, 46, n - start) : -1;
+        }
+        return dst;
+    }
+
+    private static int IntDecLen(int v) {
+        if (v == 0) { return 1; }
+        int len = 0;
+        if (v < 0) {
+            len = 1;
+            if (v == -2147483647 - 1) { return 11; }
+            v = -v;
+        }
+        while (v > 0) { len = len + 1; v = v / 10; }
+        return len;
+    }
+
+    private static int WriteIntDec(byte[] buf, int pos, int v) {
+        if (v == 0) { buf[pos] = (byte)48; return pos + 1; }
+        if (v == -2147483647 - 1) {
+            string ms = "-2147483648";
+            for (int i = 0; i < 11; i = i + 1) { buf[pos + i] = (byte)(ms[i] & 255); }
+            return pos + 11;
+        }
+        if (v < 0) { buf[pos] = (byte)45; pos = pos + 1; v = -v; }
+        int start = pos;
+        while (v > 0) {
+            int q = v / 10;
+            buf[pos] = (byte)(48 + (v - q * 10));
+            pos = pos + 1;
+            v = q;
+        }
+        int l = start;
+        int r = pos - 1;
+        while (l < r) {
+            byte tmp = buf[l];
+            buf[l] = buf[r];
+            buf[r] = tmp;
+            l = l + 1;
+            r = r - 1;
+        }
+        return pos;
+    }
+
+    // 校验 DDL 列类型文本，拒绝分号与注释符等注入通道。
+    public static string RequireDdlType(string s) {
+        if (s == null || s.Length == 0) { throw new Exception("unsafe SQL column type: empty"); }
+        int n = s.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            bool ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+                || (c >= 48 && c <= 57) || c == 32 || c == 40 || c == 41
+                || c == 44 || c == 39 || c == 46;
+            if (!ok) { throw new Exception("unsafe SQL column type: " + s); }
+        }
+        return s;
+    }
+
+    public static QueryBuilder From(string table) { return new QueryBuilder(table); }
+    public static QueryBuilder InsertInto(string table) { return new QueryBuilder(table); }
+    public static QueryBuilder Update(string table) { return new QueryBuilder(table); }
+    public static QueryBuilder DeleteFrom(string table) { return new QueryBuilder(table); }
+
+    public QueryBuilder Where(string condition) {
+        if (condition == null || condition.Length == 0) { return this; }
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" AND "); }
+        wb.Append(condition);
+        return this;
+    }
+
+    public QueryBuilder OrWhere(string condition) {
+        if (condition == null || condition.Length == 0) { return this; }
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" OR "); }
+        wb.Append(condition);
+        return this;
+    }
+
+    // 均摊 O(1) 追加 "[ AND ]<quotedCol><op>"，避免每加一个条件就 O(N²) 重分配拷贝整条 WHERE。
+    private QueryBuilder AppendWhereQuotedOp(string column, string op) {
+        QueryBuilder.RequireIdent(column);
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" AND "); }
+        this.AppendQuotedIdentTo(wb, column);
+        if (op.Length > 0) { wb.Append(op); }
+        return this;
+    }
+
+    private QueryBuilder AppendCmpStr(string column, string op, string val) {
+        QueryBuilder.RequireIdent(column);
+        this.whereParams.Add(val);
+        return this.AppendWhereQuotedOp(column, op);
+    }
+
+    private QueryBuilder AppendCmpInt(string column, string op, int val) {
+        QueryBuilder.RequireIdent(column);
+        this.whereParams.AddInt(val);
+        return this.AppendWhereQuotedOp(column, op);
+    }
+
+    private QueryBuilder AppendCmpLong(string column, string op, long val) {
+        QueryBuilder.RequireIdent(column);
+        this.whereParams.AddLong(val);
+        return this.AppendWhereQuotedOp(column, op);
+    }
+
+    public QueryBuilder WhereEq(string column, string val) { return this.AppendCmpStr(column, " = ?", val); }
+    public QueryBuilder WhereEqInt(string column, int val) { return this.AppendCmpInt(column, " = ?", val); }
+    public QueryBuilder WhereEqLong(string column, long val) { return this.AppendCmpLong(column, " = ?", val); }
+    public QueryBuilder WhereGeLong(string column, long val) { return this.AppendCmpLong(column, " >= ?", val); }
+    public QueryBuilder WhereLeLong(string column, long val) { return this.AppendCmpLong(column, " <= ?", val); }
+
+    public QueryBuilder WhereValueAt(DbValues vals, int i) {
+        if (vals == null) { throw new ArgumentNullException("vals"); }
+        string col = vals.NameAt(i);
+        QueryBuilder.RequireIdent(col);
+        vals.BindTo(this.whereParams, i);
+        return this.AppendWhereQuotedOp(col, " = ?");
+    }
+
+    private static int MaxInPlaceholders = 2000;
+
+    private QueryBuilder AppendWhereIn(string column, string op, int count) {
+        QueryBuilder.RequireIdent(column);
+        if (count < 0) { count = 0; }
+        if (count > QueryBuilder.MaxInPlaceholders) {
+            throw new ArgumentException("too many SQL placeholders (limit 2000)");
+        }
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" AND "); }
+        this.AppendQuotedIdentTo(wb, column);
+        wb.Append(op);
+        if (count == 0) {
+            wb.Append("NULL");
+        } else {
+            wb.Append("?");
+            for (int i = 1; i < count; i = i + 1) {
+                wb.Append(", ?");
+            }
+        }
+        wb.Append(")");
+        return this;
+    }
+
+    public QueryBuilder WhereIn(string column, List<string> values) {
+        QueryBuilder.RequireIdent(column);
+        int n = values != null ? values.Count : 0;
+        for (int i = 0; i < n; i = i + 1) { this.whereParams.Add(values[i]); }
+        return this.AppendWhereIn(column, " IN (", n);
+    }
+
+    // 空列表生成 IN (NULL) 恒假；避免非法 IN ()。
+    public QueryBuilder WhereInInts(string column, List<int> values) {
+        QueryBuilder.RequireIdent(column);
+        int n = values != null ? values.Count : 0;
+        for (int i = 0; i < n; i = i + 1) { this.whereParams.AddInt(values[i]); }
+        return this.AppendWhereIn(column, " IN (", n);
+    }
+
+    public QueryBuilder WhereInLongs(string column, List<long> values) {
+        QueryBuilder.RequireIdent(column);
+        int n = values != null ? values.Count : 0;
+        for (int i = 0; i < n; i = i + 1) { this.whereParams.AddLong(values[i]); }
+        return this.AppendWhereIn(column, " IN (", n);
+    }
+
+    public QueryBuilder WhereNotIn(string column, List<string> values) {
+        QueryBuilder.RequireIdent(column);
+        int n = values != null ? values.Count : 0;
+        if (n == 0) { return this; }
+        for (int i = 0; i < n; i = i + 1) { this.whereParams.Add(values[i]); }
+        return this.AppendWhereIn(column, " NOT IN (", n);
+    }
+
+    public QueryBuilder WhereLike(string column, string pattern) { return this.AppendCmpStr(column, " LIKE ?", pattern); }
+    public QueryBuilder WhereNotLike(string column, string pattern) { return this.AppendCmpStr(column, " NOT LIKE ?", pattern); }
+
+    private QueryBuilder AppendEscapedLike(string column, string val, int wrap) {
+        string pat = ExprSql.EscapeLikeWrappedWith(val != null ? val : "", wrap, 33, this.dialect == SqlDialect.SqlServer);
+        return this.AppendCmpStr(column, " LIKE ? ESCAPE '!'", pat);
+    }
+
+    public QueryBuilder WhereContains(string column, string val) { return this.AppendEscapedLike(column, val, 3); }
+    public QueryBuilder WhereStartsWith(string column, string val) { return this.AppendEscapedLike(column, val, 1); }
+    public QueryBuilder WhereEndsWith(string column, string val) { return this.AppendEscapedLike(column, val, 2); }
+
+    public QueryBuilder WhereAnyLike(List<string> columns, string val) {
+        if (columns == null || columns.Count == 0) { return this; }
+        int n = columns.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            QueryBuilder.RequireIdent(columns[i]);
+        }
+        string pat = ExprSql.EscapeLikeWrappedWith(val != null ? val : "", 3, 33, this.dialect == SqlDialect.SqlServer);
+        StringBuilder wb = this.EnsureWhereBuf();
+        if (wb.Length > 0) { wb.Append(" AND "); }
+        wb.Append("(");
+        for (int i = 0; i < n; i = i + 1) {
+            if (i > 0) { wb.Append(" OR "); }
+            this.AppendQuotedIdentTo(wb, columns[i]);
+            wb.Append(" LIKE ? ESCAPE '!'");
+            this.whereParams.Add(pat);
+        }
+        wb.Append(")");
+        return this;
+    }
+
+    public QueryBuilder WhereNe(string column, string val) { return this.AppendCmpStr(column, " <> ?", val); }
+    public QueryBuilder WhereNeInt(string column, int val) { return this.AppendCmpInt(column, " <> ?", val); }
+    public QueryBuilder WhereGtInt(string column, int val) { return this.AppendCmpInt(column, " > ?", val); }
+    public QueryBuilder WhereGeInt(string column, int val) { return this.AppendCmpInt(column, " >= ?", val); }
+    public QueryBuilder WhereLtInt(string column, int val) { return this.AppendCmpInt(column, " < ?", val); }
+    public QueryBuilder WhereLeInt(string column, int val) { return this.AppendCmpInt(column, " <= ?", val); }
+
+    public QueryBuilder WhereBetween(string column, string low, string high) {
+        QueryBuilder.RequireIdent(column);
+        this.whereParams.Add(low);
+        this.whereParams.Add(high);
+        return this.AppendWhereQuotedOp(column, " BETWEEN ? AND ?");
+    }
+
+    public QueryBuilder WhereNull(string column) { return this.AppendWhereQuotedOp(column, " IS NULL"); }
+    public QueryBuilder WhereNotNull(string column) { return this.AppendWhereQuotedOp(column, " IS NOT NULL"); }
+
+    public QueryBuilder OrderBy(string column) {
+        this.orderByClause = QueryBuilder.RequireIdent(column);
+        return this;
+    }
+
+    public QueryBuilder OrderByDesc(string column) {
+        this.orderByClause = QueryBuilder.RequireIdent(column) + " DESC";
+        return this;
+    }
+
+    public static void CheckAllowed(string column, List<string> allowed) {
+        if (allowed != null) {
+            for (int i = 0; i < allowed.Count; i = i + 1) {
+                if (allowed[i] == column) { return; }
+            }
+        }
+        throw new Exception("column not in allowed list: " + column);
+    }
+
+    // 排序列无法参数化：来自用户输入的列必须经白名单校验以防布尔预言机泄密。
+    public QueryBuilder OrderBySafe(string column, List<string> allowed) {
+        QueryBuilder.CheckAllowed(column, allowed);
+        return this.OrderBy(column);
+    }
+
+    public QueryBuilder OrderBySafeDesc(string column, List<string> allowed) {
+        QueryBuilder.CheckAllowed(column, allowed);
+        return this.OrderByDesc(column);
+    }
+
+    public QueryBuilder GroupBy(string column) {
+        this.groupByClause = QueryBuilder.RequireIdent(column);
+        return this;
+    }
+
+    public QueryBuilder Having(string condition) {
+        this.havingClause = QueryBuilder.RequireSafeSqlFragment(condition);
+        return this;
+    }
+
+    private QueryBuilder AddJoin(string keyword, string table, string on) {
+        string t = QueryBuilder.RequireIdent(table);
+        string safeOn = QueryBuilder.RequireSafeSqlFragment(on);
+        StringBuilder jb = this.EnsureJoinBuf();
+        jb.Append(keyword);
+        jb.Append(t);
+        jb.Append(" ON ");
+        if (safeOn.Length > 0) { jb.Append(safeOn); }
+        return this;
+    }
+
+    public QueryBuilder Join(string table, string on) { return this.AddJoin(" JOIN ", table, on); }
+    public QueryBuilder LeftJoin(string table, string on) { return this.AddJoin(" LEFT JOIN ", table, on); }
+    public QueryBuilder RightJoin(string table, string on) { return this.AddJoin(" RIGHT JOIN ", table, on); }
+
+    public QueryBuilder Limit(int count) { this.limitVal = count; return this; }
+    public QueryBuilder Offset(int count) { this.offsetVal = count; return this; }
+    public QueryBuilder Dialect(int d) { this.dialect = d; return this; }
+    public QueryBuilder Distinct() { this.distinct = true; return this; }
+
+    public QueryBuilder Set(string column, string val) {
+        this.sets.Add(new SetClause(QueryBuilder.RequireIdent(column), val));
+        return this;
+    }
+
+    public QueryBuilder SetParam(string column) { return this.Set(column, ""); }
+    public QueryBuilder SetInt(string column, int val) { return this.Set(column, Convert.ToString(val)); }
+
+    public void AppendClauses(StringBuilder sb) {
+        if (sb == null) { return; }
+        string jc = this.MaterializeJoin();
+        string wc = this.MaterializeWhere();
+        if (jc.Length > 0) { sb.Append(jc); }
+        if (wc.Length > 0) { sb.Append(" WHERE "); sb.Append(wc); }
+        if (this.groupByClause.Length > 0) { sb.Append(" GROUP BY "); sb.Append(this.groupByClause); }
+        if (this.havingClause.Length > 0) { sb.Append(" HAVING "); sb.Append(this.havingClause); }
+        if (this.orderByClause.Length > 0) { sb.Append(" ORDER BY "); sb.Append(this.orderByClause); }
+        if (this.dialect == SqlDialect.Standard || this.dialect == SqlDialect.MySql) {
+            if (this.limitVal >= 0) { sb.Append(" LIMIT "); sb.Append(Convert.ToString(this.limitVal)); }
+            if (this.offsetVal >= 0) { sb.Append(" OFFSET "); sb.Append(Convert.ToString(this.offsetVal)); }
+        } else if (this.offsetVal >= 0 || this.limitVal >= 0) {
+            if (this.orderByClause.Length == 0) {
+                if (this.dialect == SqlDialect.Oracle) { sb.Append(" ORDER BY (SELECT 0 FROM DUAL)"); }
+                else { sb.Append(" ORDER BY (SELECT 0)"); }
+            }
+            int off = this.offsetVal < 0 ? 0 : this.offsetVal;
+            sb.Append(" OFFSET ");
+            sb.Append(Convert.ToString(off));
+            sb.Append(" ROWS");
+            if (this.limitVal >= 0) {
+                sb.Append(" FETCH NEXT ");
+                sb.Append(Convert.ToString(this.limitVal));
+                sb.Append(" ROWS ONLY");
+            }
+        }
+    }
+
+    public string BuildSelectParams(string columns) {
+        if (columns == null) { columns = "*"; }
+        else { columns = QueryBuilder.RequireSafeSqlFragment(columns); }
+        string tbl = QueryBuilder.RequireIdent(this.tableName);
+        string jc = this.MaterializeJoin();
+        string wc = this.MaterializeWhere();
+        int total = 7 + (this.distinct ? 9 : 0) + columns.Length + 6 + QueryBuilder.ValidatedQuotedLen(tbl);
+        if (jc.Length > 0) { total = total + jc.Length; }
+        if (wc.Length > 0) { total = total + 7 + wc.Length; }
+        if (this.groupByClause.Length > 0) { total = total + 10 + this.groupByClause.Length; }
+        if (this.havingClause.Length > 0) { total = total + 8 + this.havingClause.Length; }
+        if (this.orderByClause.Length > 0) { total = total + 10 + this.orderByClause.Length; }
+        int off = this.offsetVal < 0 ? 0 : this.offsetVal;
+        bool limitStyle = this.dialect == SqlDialect.Standard || this.dialect == SqlDialect.MySql;
+        bool needDefaultOrder = !limitStyle && (this.offsetVal >= 0 || this.limitVal >= 0) && this.orderByClause.Length == 0;
+        if (limitStyle) {
+            if (this.limitVal >= 0) { total = total + 7 + QueryBuilder.IntDecLen(this.limitVal); }
+            if (this.offsetVal >= 0) { total = total + 8 + QueryBuilder.IntDecLen(this.offsetVal); }
+        } else if (this.offsetVal >= 0 || this.limitVal >= 0) {
+            if (needDefaultOrder) {
+                total = total + (this.dialect == SqlDialect.Oracle ? 30 : 20);
+            }
+            total = total + 8 + QueryBuilder.IntDecLen(off) + 5;
+            if (this.limitVal >= 0) { total = total + 12 + QueryBuilder.IntDecLen(this.limitVal) + 10; }
+        }
+
+        byte[] buf = new byte[total];
+        nint bp = (nint)buf;
+        byte[] bspan = buf;
+        int p = 0;
+        NativeMemory.Copy(bp + (nint)p, (nint)"SELECT ", 7); p = p + 7;
+        if (this.distinct) { NativeMemory.Copy(bp + (nint)p, (nint)"DISTINCT ", 9); p = p + 9; }
+        if (columns.Length > 0) { NativeMemory.Copy(bp + (nint)p, (nint)columns, columns.Length); p = p + columns.Length; }
+        NativeMemory.Copy(bp + (nint)p, (nint)" FROM ", 6); p = p + 6;
+        p = QueryBuilder.WriteValidatedQuoted(tbl, bspan, bp, p, this.OpenQuoteByte(), this.CloseQuoteByte());
+
+        if (jc.Length > 0) { NativeMemory.Copy(bp + (nint)p, (nint)jc, jc.Length); p = p + jc.Length; }
+        if (wc.Length > 0) {
+            NativeMemory.Copy(bp + (nint)p, (nint)" WHERE ", 7); p = p + 7;
+            NativeMemory.Copy(bp + (nint)p, (nint)wc, wc.Length); p = p + wc.Length;
+        }
+        if (this.groupByClause.Length > 0) {
+            NativeMemory.Copy(bp + (nint)p, (nint)" GROUP BY ", 10); p = p + 10;
+            NativeMemory.Copy(bp + (nint)p, (nint)this.groupByClause, this.groupByClause.Length); p = p + this.groupByClause.Length;
+        }
+        if (this.havingClause.Length > 0) {
+            NativeMemory.Copy(bp + (nint)p, (nint)" HAVING ", 8); p = p + 8;
+            NativeMemory.Copy(bp + (nint)p, (nint)this.havingClause, this.havingClause.Length); p = p + this.havingClause.Length;
+        }
+        if (this.orderByClause.Length > 0) {
+            NativeMemory.Copy(bp + (nint)p, (nint)" ORDER BY ", 10); p = p + 10;
+            NativeMemory.Copy(bp + (nint)p, (nint)this.orderByClause, this.orderByClause.Length); p = p + this.orderByClause.Length;
+        }
+        if (limitStyle) {
+            if (this.limitVal >= 0) {
+                NativeMemory.Copy(bp + (nint)p, (nint)" LIMIT ", 7); p = p + 7;
+                p = QueryBuilder.WriteIntDec(bspan, p, this.limitVal);
+            }
+            if (this.offsetVal >= 0) {
+                NativeMemory.Copy(bp + (nint)p, (nint)" OFFSET ", 8); p = p + 8;
+                p = QueryBuilder.WriteIntDec(bspan, p, this.offsetVal);
+            }
+        } else if (this.offsetVal >= 0 || this.limitVal >= 0) {
+            if (needDefaultOrder) {
+                if (this.dialect == SqlDialect.Oracle) {
+                    NativeMemory.Copy(bp + (nint)p, (nint)" ORDER BY (SELECT 0 FROM DUAL)", 30); p = p + 30;
+                } else {
+                    NativeMemory.Copy(bp + (nint)p, (nint)" ORDER BY (SELECT 0)", 20); p = p + 20;
+                }
+            }
+            NativeMemory.Copy(bp + (nint)p, (nint)" OFFSET ", 8); p = p + 8;
+            p = QueryBuilder.WriteIntDec(bspan, p, off);
+            NativeMemory.Copy(bp + (nint)p, (nint)" ROWS", 5); p = p + 5;
+            if (this.limitVal >= 0) {
+                NativeMemory.Copy(bp + (nint)p, (nint)" FETCH NEXT ", 12); p = p + 12;
+                p = QueryBuilder.WriteIntDec(bspan, p, this.limitVal);
+                NativeMemory.Copy(bp + (nint)p, (nint)" ROWS ONLY", 10); p = p + 10;
+            }
+        }
+        return NativeMemory.GetString(bp, 0, total);
+    }
+
+    public DbParams SelectParams() { return this.whereParams; }
+
+    public string BuildInsertParams() {
+        string tbl = QueryBuilder.RequireIdent(this.tableName);
+        int sn = this.sets.Count;
+        int total = 12 + QueryBuilder.ValidatedQuotedLen(tbl) + 2 + 10 + 1; // "INSERT INTO " + tbl + " (" + ") VALUES (" + ")"
+        if (sn > 0) {
+            total = total + (sn - 1) * 2 + (sn * 3 - 2);
+            for (int i = 0; i < sn; i = i + 1) {
+                string col = QueryBuilder.RequireIdent(this.sets[i].column);
+                total = total + QueryBuilder.ValidatedQuotedLen(col);
+            }
+        }
+        byte[] buf = new byte[total];
+        nint bp = (nint)buf;
+        byte[] bspan = buf;
+        int openCh = this.OpenQuoteByte();
+        int closeCh = this.CloseQuoteByte();
+        int p = 0;
+        NativeMemory.Copy(bp + (nint)p, (nint)"INSERT INTO ", 12); p = p + 12;
+        p = QueryBuilder.WriteValidatedQuoted(tbl, bspan, bp, p, openCh, closeCh);
+        bspan[p] = (byte)32; bspan[p + 1] = (byte)40; p = p + 2;
+        for (int i = 0; i < sn; i = i + 1) {
+            if (i > 0) { bspan[p] = (byte)44; bspan[p + 1] = (byte)32; p = p + 2; }
+            p = QueryBuilder.WriteValidatedQuoted(this.sets[i].column, bspan, bp, p, openCh, closeCh);
+        }
+        NativeMemory.Copy(bp + (nint)p, (nint)") VALUES (", 10); p = p + 10;
+        if (sn > 0) {
+            bspan[p] = (byte)63; p = p + 1;
+            for (int i = 1; i < sn; i = i + 1) {
+                bspan[p] = (byte)44; bspan[p + 1] = (byte)32; bspan[p + 2] = (byte)63; p = p + 3;
+            }
+        }
+        bspan[p] = (byte)41;
+        return NativeMemory.GetString(bp, 0, total);
+    }
+
+    public DbParams InsertParams() {
+        DbParams p = new DbParams();
+        foreach (SetClause s in this.sets) { p.Add(s.val); }
+        return p;
+    }
+
+    public string BuildUpdateParams() {
+        string tbl = QueryBuilder.RequireIdent(this.tableName);
+        int sn = this.sets.Count;
+        int total = 7 + QueryBuilder.ValidatedQuotedLen(tbl) + 5; // "UPDATE " + tbl + " SET "
+        if (sn > 0) {
+            total = total + (sn - 1) * 2 + sn * 4; // ", "*(sn-1) + " = ?"*sn
+            for (int i = 0; i < sn; i = i + 1) {
+                string col = QueryBuilder.RequireIdent(this.sets[i].column);
+                total = total + QueryBuilder.ValidatedQuotedLen(col);
+            }
+        }
+        string wc = this.MaterializeWhere();
+        if (wc.Length > 0) { total = total + 7 + wc.Length; }
+        byte[] buf = new byte[total];
+        nint bp = (nint)buf;
+        byte[] bspan = buf;
+        int openCh = this.OpenQuoteByte();
+        int closeCh = this.CloseQuoteByte();
+        int p = 0;
+        NativeMemory.Copy(bp + (nint)p, (nint)"UPDATE ", 7); p = p + 7;
+        p = QueryBuilder.WriteValidatedQuoted(tbl, bspan, bp, p, openCh, closeCh);
+        NativeMemory.Copy(bp + (nint)p, (nint)" SET ", 5); p = p + 5;
+        for (int i = 0; i < sn; i = i + 1) {
+            if (i > 0) { bspan[p] = (byte)44; bspan[p + 1] = (byte)32; p = p + 2; }
+            p = QueryBuilder.WriteValidatedQuoted(this.sets[i].column, bspan, bp, p, openCh, closeCh);
+            NativeMemory.Copy(bp + (nint)p, (nint)" = ?", 4); p = p + 4;
+        }
+        if (wc.Length > 0) {
+            NativeMemory.Copy(bp + (nint)p, (nint)" WHERE ", 7); p = p + 7;
+            NativeMemory.Copy(bp + (nint)p, (nint)wc, wc.Length);
+        }
+        return NativeMemory.GetString(bp, 0, total);
+    }
+
+    public DbParams UpdateParams() {
+        DbParams p = new DbParams();
+        foreach (SetClause s in this.sets) { p.Add(s.val); }
+        int wn = this.whereParams.Count();
+        for (int i = 0; i < wn; i = i + 1) {
+            int k = this.whereParams.KindAt(i);
+            if (k == 1) { p.AddLong(this.whereParams.IntAt(i)); }
+            else if (k == 2) { p.AddDouble(this.whereParams.DoubleAt(i)); }
+            else if (k == 3) { p.Add(this.whereParams.TextAt(i)); }
+            else { p.AddNull(); }
+        }
+        return p;
+    }
+
+    public string BuildDeleteParams() {
+        string tbl = QueryBuilder.RequireIdent(this.tableName);
+        string wc = this.MaterializeWhere();
+        int total = 12 + QueryBuilder.ValidatedQuotedLen(tbl);
+        if (wc.Length > 0) { total = total + 7 + wc.Length; }
+        byte[] buf = new byte[total];
+        nint bp = (nint)buf;
+        byte[] bspan = buf;
+        int p = 0;
+        NativeMemory.Copy(bp + (nint)p, (nint)"DELETE FROM ", 12); p = p + 12;
+        p = QueryBuilder.WriteValidatedQuoted(tbl, bspan, bp, p, this.OpenQuoteByte(), this.CloseQuoteByte());
+        if (wc.Length > 0) {
+            NativeMemory.Copy(bp + (nint)p, (nint)" WHERE ", 7); p = p + 7;
+            NativeMemory.Copy(bp + (nint)p, (nint)wc, wc.Length);
+        }
+        return NativeMemory.GetString(bp, 0, total);
+    }
+
+    // 仅用于无法参数化的 DDL DEFAULT 字面量；DML 一律走 `?` 参数绑定。
+    public static string EscapeDdlLiteral(string val) {
+        return QueryBuilder.EscapeDdlLiteral(val, 0);
+    }
+
+    // 带方言感知的 DDL 字面量转义：剥离 NUL，双写单引号；MySQL/MariaDB 额外转义反斜杠。
+    public static string EscapeDdlLiteral(string val, int provider) {
+        if (val == null || val.Length == 0) { return ""; }
+        bool escBackslash = provider == DbProvider.MySQL || provider == DbProvider.MariaDB;
+        int n = val.Length;
+        bool needEsc = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int ch = val[i] & 255;
+            if (ch == 39 || ch == 0 || (escBackslash && ch == 92)) {
+                needEsc = true;
+                break;
+            }
+        }
+        if (!needEsc) { return val; }
+        StringBuilder sb = new StringBuilder(n + 8);
+        int segStart = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int ch = val[i] & 255;
+            if (ch == 0 || ch == 39 || (escBackslash && ch == 92)) {
+                if (i > segStart) { sb.Append(val.Substring(segStart, i - segStart)); }
+                if (ch == 39) { sb.Append("''"); }
+                else if (escBackslash && ch == 92) { sb.Append("\\\\"); }
+                segStart = i + 1;
+            }
+        }
+        if (segStart < n) { sb.Append(val.Substring(segStart, n - segStart)); }
+        return sb.ToString();
+    }
+}

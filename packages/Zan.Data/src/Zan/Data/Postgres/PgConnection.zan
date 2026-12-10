@@ -1,0 +1,1081 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+using Zan.Net.Buffers;
+using Zan.Net.Sockets;
+using Zan.Net.Tls;
+using System.Text;
+using System.Threading;
+
+namespace Zan.Data.Postgres;
+
+// 纯 Zan 的 PostgreSQL 客户端，直接用 Zan 套接字讲 PG wire protocol v3
+// （适用于 PG wire 兼容引擎：openGauss / GaussDB, KingbaseES 人大金仓,
+// Vastbase and QuestDB）。静态发布无需任何第三方 C 客户端驱动库。
+// 协议能力：
+// - SSLRequest → 'S' → 通道整体升级 TLS（sslmode=prefer/require；
+// prefer 回退明文，require 不支持即失败——绝不静默降级）。
+// 异步路径走 TlsStream.ConnectAsync；同步路径直接驱动
+// TlsEngine 分步泵（与 SqlServer 驱动的带内升级同一招法）。
+// - 认证：SCRAM-SHA-256（PG 10+ 默认；纯 Zan 的 PBKDF2-HMAC-
+// SHA256/HMAC/SHA256，RFC 5802 含服务器签名校验）、MD5、
+// 明文。GSSAPI/SSPI/Kerberos 显式报不支持。
+// - 查询：简单协议（Q）与扩展协议（Parse/Bind/Describe/Execute/
+// Sync）；`?` 占位符改写为 $1..$n，参数文本格式带外传输。
+// 用法：
+// PgConnection db = PgConnection.Open(
+// db.Close();
+// 参数化（推荐做法——值从不进入 SQL 文本；`?` 占位符会转换为
+// $1..$n 形式）：
+// conninfo 支持标准关键字/值格式：host、port、dbname、user、
+// 按 require 处理且证书校验恒开）、connect_timeout（秒，异步连接
+// 生效）、sslrootcert（PEM；非 Windows 客户端 TLS 必须提供或经
+// <see cref="SetTlsVerify"/> 关校验——与 HttpClient/MySql 同一约束）。
+public partial class PgConnection : IDbConnection {
+    nint sock;
+    TlsStream tls;  // 非空 = 异步通道已加密
+    TlsEngine syncTls;  // 非空 = 同步通道已加密（直接驱动引擎）
+    byte[] tlsIn;  // 同步 TLS 的密文读缓冲
+    bool connected;
+    string lastError;
+    int lastAffected;
+    bool hadError;  // 最近一次语句是否失败
+    int msgType;  // 最近读到的服务端消息类型字节
+    int msgLen;  // 最近读到的消息总长（含 4 字节长度域）
+    // conninfo 解析产物
+    string host;
+    int port;
+    string database;
+    string user;
+    string password;
+    int sslMode;  // 0=disable 1=prefer 2=require
+    string sslRootCert;
+    int connectTimeout;  // 秒（异步连接生效；0 = 默认）
+    int backendPid;  // BackendKeyData，取消请求备用
+    int backendSecret;
+    // 消息构造器（单连接内串行使用）
+    byte[] bb;
+    int bp;
+    object syncLock;
+    bool busy;
+    Queue<AsyncGate> waiters;
+    byte[] hdrBuf;
+    IoPipe readPipe;
+
+    internal bool HasAsyncTls() {
+        return this.tls != null && this.syncTls == null;
+    }
+
+    async bool AcquireLock() {
+        AsyncGate g = null;
+        lock (this.syncLock) {
+            if (!this.busy) {
+                this.busy = true;
+                return true;
+            }
+            g = new AsyncGate();
+            if (this.waiters == null) { this.waiters = new Queue<AsyncGate>(); }
+            this.waiters.Enqueue(g);
+        }
+        bool acquired = false;
+        try {
+            await g.Wait();
+            acquired = true;
+            return true;
+        } finally {
+            g.Close();
+            if (!acquired) {
+                bool foundInQueue = false;
+                lock (this.syncLock) {
+                    if (this.waiters != null) {
+                        int n = this.waiters.Count();
+                        for (int i = 0; i < n; i = i + 1) {
+                            AsyncGate cur = this.waiters.Dequeue();
+                            if (cur == g) { foundInQueue = true; }
+                            else { this.waiters.Enqueue(cur); }
+                        }
+                    }
+                }
+                if (!foundInQueue) { this.ReleaseLock(); }
+            }
+        }
+    }
+
+    void ReleaseLock() {
+        AsyncGate g = null;
+        lock (this.syncLock) {
+            if (this.waiters != null && this.waiters.Count() > 0) {
+                g = this.waiters.Dequeue();
+            } else {
+                this.busy = false;
+            }
+        }
+        if (g != null) { g.Signal(); }
+    }
+
+    // TLS 校验开关：默认开启——证书链与主机名都验。自签/测试服务器
+    // 可经 SetTlsVerify(false) 放宽（只加密不校验），与 HttpClient 的
+    // verifyTls 开关同一语义；非 Windows 无系统信任根，须配
+    // sslrootcert 或关校验。
+    private static object stateLock = new object();
+    private static bool defaultVerifyTls = true;
+    public static bool verifyTls {
+        get { lock (PgConnection.stateLock) { return PgConnection.defaultVerifyTls; } }
+        set { lock (PgConnection.stateLock) { PgConnection.defaultVerifyTls = value; } }
+    }
+
+    // 切换后续 Open/OpenAsync 的证书与主机名校验。
+    // 仅测试/开发自签场景关闭；生产保持默认开启。
+    public static void SetTlsVerify(bool verify) {
+        lock (PgConnection.stateLock) { PgConnection.defaultVerifyTls = verify; }
+    }
+
+    // 统一经 <see cref="Open"/>/<see cref="OpenAsync"/> 创建。
+    public bool tlsVerify = true;
+
+    public PgConnection() {
+        this.sock = -1;
+        this.tls = null;
+        this.syncTls = null;
+        this.tlsIn = null;
+        this.connected = false;
+        this.lastError = "";
+        this.lastAffected = 0;
+        this.hadError = false;
+        this.msgType = 0;
+        this.msgLen = 0;
+        this.host = "localhost";
+        this.port = 5432;
+        this.database = "";
+        this.user = "";
+        this.password = "";
+        this.sslMode = 1;  // prefer，与 libpq 默认一致
+        this.sslRootCert = "";
+        this.connectTimeout = 0;
+        this.backendPid = 0;
+        this.backendSecret = 0;
+        this.bb = null;
+        this.bp = 0;
+        this.syncLock = new object();
+        this.hdrBuf = new byte[6];
+        this.readPipe = null;
+    }
+
+    internal void DisposeReadPipe() {
+        IoPipe rp = this.readPipe;
+        this.readPipe = null;
+        if (rp != null) { rp.Dispose(); }
+    }
+
+    // 消息构造器
+
+    // 准备容量为 cap 字节的新构造缓冲。
+    void begin(int cap) {
+        this.bb = new byte[cap + 1];
+        this.bp = 0;
+    }
+
+    void put8(int v) {
+        this.bb[this.bp] = (byte)(v & 255);
+        this.bp = this.bp + 1;
+    }
+
+    // 大端 int32（消息长度域、认证子码、参数长度）。
+    void put32(int v) {
+        this.put8(v >> 24);
+        this.put8(v >> 16);
+        this.put8(v >> 8);
+        this.put8(v);
+    }
+
+    // 大端 int16（参数/结果格式码、列数）。
+    void put16(int v) {
+        this.put8(v >> 8);
+        this.put8(v);
+    }
+
+    // 追加字符串字节（不带 NUL）。
+    void putRaw(string s) {
+        int n = s.Length;
+        int i = 0;
+        for (; i < n; i = i + 1) { this.bb[this.bp + i] = (byte)(s[i] & 255); }
+        this.bp = this.bp + n;
+    }
+
+    // 追加字符串 + NUL 终止符。
+    void putCstr(string s) {
+        this.putRaw(s);
+        this.put8(0);
+    }
+
+    void putBytes(byte[] b, int len) {
+        int i = 0;
+        for (; i < len; i = i + 1) { this.bb[this.bp + i] = (byte)(b[i] & 255); }
+        this.bp = this.bp + len;
+    }
+
+    // 同步 IO（阻塞套接字；TLS 时直接驱动 TlsEngine）
+
+    // 同步 TLS：把引擎积累的网络密文全部发到套接字。
+    int tlsFlushSync() {
+        while (this.syncTls.OutNetLength() > 0) {
+            int toSend = this.syncTls.OutNetLength();
+            byte[] out1 = new byte[toSend + 1];
+            NativeMemory.Copy(out1, this.syncTls.OutNetBuffer(), toSend);
+            int sent = Socket.Send(this.sock, out1, toSend);
+            if (sent <= 0) { return -1; }
+            this.syncTls.DropOutNet(sent);
+        }
+        return 0;
+    }
+
+    // 同步 TLS 收：泵引擎（Step 会消费已喂入的密文）直到能解出
+    // 明文；引擎要更多密文时从套接字收一段喂进去。关闭返回 0，致命错误返回 -1。
+    int tlsRecvSync(byte[] dst, int want) {
+        if (this.tlsIn == null) { this.tlsIn = new byte[65537]; }
+        while (true) {
+            int st = this.syncTls.Step();
+            if (st < 0) {
+                this.lastError = "TLS step failed";
+                return -1;
+            }
+            if (this.tlsFlushSync() < 0) {
+                this.lastError = "TLS flush failed";
+                return -1;
+            }
+            int avail = this.syncTls.AvailableAppData();
+            if (avail > 0) {
+                int toRead = avail > want ? want : avail;
+                int r = this.syncTls.RecvAppData(dst, 0, toRead);
+                if (r > 0) { return r; }
+            }
+            if (this.syncTls.IsClosed()) { return 0; }
+            int n = Socket.Recv(this.sock, this.tlsIn, 65536);
+            if (n <= 0) { return n < 0 ? -1 : 0; }
+            this.syncTls.FeedNetwork(this.tlsIn, 0, n);
+        }
+    }
+
+    // 同步 TLS 发：循环加密并冲刷全部字节（防单条 TLS 记录 16 KiB 短写截断）。
+    int tlsSendSync(byte[] data, int len) {
+        int off = 0;
+        while (off < len) {
+            int r = this.syncTls.SendAppData(data, off, len - off);
+            if (r <= 0) { return -1; }
+            if (this.tlsFlushSync() < 0) { return -1; }
+            off = off + r;
+        }
+        return len;
+    }
+
+    // 恰好读取 need 字节到 dst 的 off 处；对端关闭或致命错误返回不足。
+    int recvExactSync(byte[] dst, int off, int need) {
+        if (need <= 0) { return 0; }
+        if (this.syncTls == null && this.tls != null) {
+            this.lastError = "cannot perform sync I/O on async TLS connection";
+            return 0;
+        }
+        int got = 0;
+        byte[] tmp = new byte[need + 1];
+        while (got < need) {
+            int n;
+            if (this.syncTls != null) {
+                n = this.tlsRecvSync(tmp, need - got);
+            } else {
+                n = Socket.Recv(this.sock, tmp, need - got);
+            }
+            if (n <= 0) { return got; }
+            NativeMemory.Copy((nint)dst + (nint)(off + got), (nint)tmp, n);
+            got = got + n;
+        }
+        return got;
+    }
+
+    // 发原始字节（SSLRequest / Startup / TLS 密文），循环发送直至全部写出。
+    int sendRawSync(byte[] buf, int len) {
+        if (this.syncTls != null) { return this.tlsSendSync(buf, len); }
+        if (this.tls != null) {
+            this.lastError = "cannot perform sync I/O on async TLS connection";
+            return -1;
+        }
+        int off = 0;
+        while (off < len) {
+            int rem = len - off;
+            int sent;
+            if (off == 0) {
+                sent = Socket.Send(this.sock, buf, rem);
+            } else {
+                byte[] tail = new byte[rem + 1];
+                NativeMemory.Copy((nint)tail, (nint)buf + (nint)off, rem);
+                sent = Socket.Send(this.sock, tail, rem);
+            }
+            if (sent <= 0) { return -1; }
+            off = off + sent;
+        }
+        return len;
+    }
+
+    // 发一条前端消息：类型字节 + 大端长度（含自身，不含类型）。
+    int sendMessageSync(int type, byte[] pay, int len) {
+        if (len < 0 || (len > 0 && pay == null)) { return -1; }
+        byte[] buf = new byte[len + 6];
+        buf[0] = (byte)(type & 255);
+        int total = len + 4;
+        buf[1] = (byte)((total >> 24) & 255);
+        buf[2] = (byte)((total >> 16) & 255);
+        buf[3] = (byte)((total >> 8) & 255);
+        buf[4] = (byte)(total & 255);
+        int i = 0;
+        for (; i < len; i = i + 1) { buf[5 + i] = (byte)(pay[i] & 255); }
+        return this.sendRawSync(buf, len + 5);
+    }
+
+    // 收一条后端消息：类型字节 + 大端长度。负载存入 pay，
+    // 长度记入 msgLen（含长度域自身）。连接关闭返回 null。
+    byte[] recvMessageSync() {
+        byte[] hdr = this.hdrBuf;
+        if (hdr == null) { hdr = new byte[6]; this.hdrBuf = hdr; }
+        int got = this.recvExactSync(hdr, 0, 5);
+        if (got < 5) { return null; }
+        this.msgType = hdr[0] & 255;
+        int blen = ((hdr[1] & 255) << 24) | ((hdr[2] & 255) << 16)
+            | ((hdr[3] & 255) << 8) | (hdr[4] & 255);
+        if (blen < 4 || blen > 1073741824) { return null; }
+        this.msgLen = blen;
+        int plen = blen - 4;
+        byte[] pay = new byte[plen + 1];
+        if (plen > 0) {
+            int g2 = this.recvExactSync(pay, 0, plen);
+            if (g2 < plen) { return null; }
+        }
+        return pay;
+    }
+
+    int sendPasswordSync(string text) {
+        byte[] b = PgWire.strToBytes(text, text.Length);
+        return this.sendMessageSync(112, b, text.Length);  // 'p'
+    }
+
+    // 异步 IO（IO reactor 挂起；TLS 经 TlsStream）
+
+    async int recvExactAsync(byte[] dst, int off, int need) {
+        if (need <= 0) { return 0; }
+        if (this.tls != null) {
+            int have = 0;
+            while (have < need) {
+                int read = await this.tls.RecvBytesAsync(dst, off + have, need - have);
+                if (read <= 0) { return have; }
+                have = have + read;
+            }
+            return have;
+        }
+        if (this.readPipe == null) {
+            this.readPipe = new IoPipe();
+        }
+        IoPipe pipe = this.readPipe;
+        int got = 0;
+        while (got < need) {
+            int avail = pipe.ReadableBytes();
+            if (avail > 0) {
+                int take = need - got;
+                if (take > avail) { take = avail; }
+                got = got + pipe.Read(dst, off + got, take);
+                if (got >= need) { break; }
+            }
+            int cap = pipe.ContiguousWritable();
+            if (cap <= 0) { return got; }
+            int n = await Socket.RecvPtrAsync(this.sock, pipe.WritePtr(), cap);
+            if (n <= 0) { return got; }
+            pipe.AdvanceWriter(n);
+        }
+        return got;
+    }
+
+    async int sendRawAsync(byte[] buf, int len) {
+        if (len <= 0) { return 0; }
+        if (this.tls != null) {
+            return await this.tls.SendBytesAsync(buf, 0, len);
+        }
+        int off = 0;
+        while (off < len) {
+            int sent = await Socket.SendBytesAsync(this.sock, buf, off, len - off);
+            if (sent <= 0) { return -1; }
+            off = off + sent;
+        }
+        return len;
+    }
+
+    async int sendMessageAsync(int type, byte[] pay, int len) {
+        if (len < 0 || (len > 0 && pay == null)) { return -1; }
+        byte[] buf = new byte[len + 6];
+        buf[0] = (byte)(type & 255);
+        int total = len + 4;
+        buf[1] = (byte)((total >> 24) & 255);
+        buf[2] = (byte)((total >> 16) & 255);
+        buf[3] = (byte)((total >> 8) & 255);
+        buf[4] = (byte)(total & 255);
+        int i = 0;
+        for (; i < len; i = i + 1) { buf[5 + i] = (byte)(pay[i] & 255); }
+        return await this.sendRawAsync(buf, len + 5);
+    }
+
+    async byte[] recvMessageAsync() {
+        byte[] hdr = this.hdrBuf;
+        if (hdr == null) { hdr = new byte[6]; this.hdrBuf = hdr; }
+        int got = await this.recvExactAsync(hdr, 0, 5);
+        if (got < 5) { return null; }
+        this.msgType = hdr[0] & 255;
+        int blen = ((hdr[1] & 255) << 24) | ((hdr[2] & 255) << 16)
+            | ((hdr[3] & 255) << 8) | (hdr[4] & 255);
+        if (blen < 4 || blen > 1073741824) { return null; }
+        this.msgLen = blen;
+        int plen = blen - 4;
+        byte[] pay = new byte[plen + 1];
+        if (plen > 0) {
+            int g2 = await this.recvExactAsync(pay, 0, plen);
+            if (g2 < plen) { return null; }
+        }
+        return pay;
+    }
+
+    async int sendPasswordAsync(string text) {
+        byte[] b = PgWire.strToBytes(text, text.Length);
+        return await this.sendMessageAsync(112, b, text.Length);  // 'p'
+    }
+
+    // 连接建立
+
+    private static bool IsAllDigits(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return false; }
+        }
+        return true;
+    }
+
+    // 解析 conninfo 并套用到本连接的参数字段；
+    // 语法或必填项问题写入 lastError 并返回 -1。
+    int applyConninfo(string conninfo) {
+        List<string> outs = new List<string>();
+        int k = 0;
+        for (; k < 8; k = k + 1) { outs.Add(""); }
+        if (conninfo != null && conninfo.Length > 0) {
+            if (PgWire.ParseConninfo(conninfo, outs) != 0) {
+                this.lastError = "invalid conninfo syntax";
+                return -1;
+            }
+        }
+        if (outs[0].Length > 0) { this.host = outs[0]; }
+        if (outs[1].Length > 0) {
+            int p = PgConnection.IsAllDigits(outs[1]) ? outs[1].ToInt32() : -1;
+            if (p <= 0 || p > 65535) {
+                this.lastError = "invalid port: " + outs[1];
+                return -1;
+            }
+            this.port = p;
+        }
+        if (outs[2].Length > 0) { this.database = outs[2]; }
+        if (outs[3].Length > 0) { this.user = outs[3]; }
+        if (outs[4].Length > 0) { this.password = outs[4]; }
+        if (outs[5].Length > 0) {
+            string m = outs[5];
+            if (m == "disable") { this.sslMode = 0; }
+            else if (m == "prefer") { this.sslMode = 1; }
+            else if (m == "require" || m == "verify-ca" || m == "verify-full") {
+                // 校验级别跟随全局 SetTlsVerify（默认全验）。
+                this.sslMode = 2;
+            } else {
+                this.lastError = "invalid sslmode: " + m;
+                return -1;
+            }
+        }
+        if (outs[6].Length > 0) {
+            int t = PgConnection.IsAllDigits(outs[6]) ? outs[6].ToInt32() : -1;
+            if (t < 0 || t > 86400) {
+                this.lastError = "invalid connect_timeout: " + outs[6];
+                return -1;
+            }
+            this.connectTimeout = t;
+        }
+        if (outs[7].Length > 0) { this.sslRootCert = outs[7]; }
+        if (this.user.Length == 0) {
+            this.lastError = "no user name specified in conninfo";
+            return -1;
+        }
+        return 0;
+    }
+
+    // 发送 SSLRequest（长度 8 + 代码 80877103，无类型字节）并读
+    // 单字节答复：'S' = 支持 TLS，'N' = 不支持。返回答复字节，
+    // 连接失败返回 0。
+    int sslNegotiateSync() {
+        byte[] req = new byte[9];
+        req[0] = 0; req[1] = 0; req[2] = 0; req[3] = 8;
+        req[4] = 4; req[5] = 210; req[6] = 22; req[7] = 47;  // 80877103
+        int sn = Socket.Send(this.sock, req, 8);
+        if (sn < 8) { return 0; }
+        byte[] rsp = new byte[2];
+        int got = this.recvExactSync(rsp, 0, 1);
+        if (got < 1) { return 0; }
+        return rsp[0] & 255;
+    }
+
+    async int sslNegotiateAsync() {
+        byte[] req = new byte[9];
+        req[0] = 0; req[1] = 0; req[2] = 0; req[3] = 8;
+        req[4] = 4; req[5] = 210; req[6] = 22; req[7] = 47;  // 80877103
+        int sent = await Socket.SendAsync(this.sock, req, 8);
+        if (sent <= 0) { return 0; }
+        byte[] rsp = new byte[2];
+        int got = await this.recvExactAsync(rsp, 0, 1);
+        if (got < 1) { return 0; }
+        return rsp[0] & 255;
+    }
+
+    // 同步 TLS 升级：直接构造 TlsEngine 并用阻塞套接字
+    // 泵握手。PG 的 SSLRequest 之后整个通道换 TLS，同步方法无法
+    // await，因此不走 TlsStream（其收发皆异步），与 SqlServer
+    // 驱动的带内升级同一招法。
+    bool tlsUpgradeSync() {
+        List<X509Certificate> trust = null;
+        if (this.sslRootCert.Length > 0) {
+            trust = TlsContext.ReadTrustBundle(this.sslRootCert, true);
+            if (trust == null) {
+                this.lastError = "sslrootcert could not be read: " + this.sslRootCert;
+                return false;
+            }
+        }
+        this.syncTls = TlsEngine.CreateClient(this.host, !this.tlsVerify || !PgConnection.verifyTls, false,
+            null, false, null, trust);
+        this.syncTls.StartHandshake();
+        if (this.tlsIn == null) { this.tlsIn = new byte[65537]; }
+        while (true) {
+            int st = this.syncTls.Step();
+            if (this.tlsFlushSync() < 0) {
+                this.lastError = "TLS handshake send failed";
+                return false;
+            }
+            if (st == 1) { return true; }
+            if (st < 0) {
+                this.lastError = "TLS handshake failed: " + this.syncTls.LastError();
+                return false;
+            }
+            int n = Socket.Recv(this.sock, this.tlsIn, 65536);
+            if (n == -1) { continue; }
+            if (n <= 0) {
+                this.lastError = "server closed connection during TLS handshake";
+                return false;
+            }
+            this.syncTls.FeedNetwork(this.tlsIn, 0, n);
+        }
+        return false;
+    }
+
+    // 构造完整 StartupMessage（长度域 + 协议 3.0 + 参数表）。
+    // 长度域先占位、按最终 bp 回填——估算长度差一字节服务器就会
+    // 永久等待不存在的尾字节（本驱动踩过的第一坑）。
+    byte[] startupPayload() {
+        int est = 4
+            + 5 + this.user.Length + 1
+            + (this.database.Length > 0 ? 9 + this.database.Length + 1 : 0)
+            + 15 + 1 + 5 + 1  // client_encoding=UTF8
+            + 16 + 1 + 3 + 1  // application_name=zan
+            + 1;
+        this.begin(est + 4);
+        this.put32(0);  // 长度域占位
+        this.put32(196608);  // 协议 3.0
+        this.putCstr("user");
+        this.putCstr(this.user);
+        if (this.database.Length > 0) {
+            this.putCstr("database");
+            this.putCstr(this.database);
+        }
+        this.putCstr("client_encoding");
+        this.putCstr("UTF8");
+        this.putCstr("application_name");
+        this.putCstr("zan");
+        this.put8(0);  // 参数表终止符
+        this.bb[0] = (byte)((this.bp >> 24) & 255);
+        this.bb[1] = (byte)((this.bp >> 16) & 255);
+        this.bb[2] = (byte)((this.bp >> 8) & 255);
+        this.bb[3] = (byte)(this.bp & 255);
+        return this.bb;
+    }
+
+    // 完整同步握手：TCP → SSLRequest/TLS → Startup → 认证 →
+    // ReadyForQuery。失败原因写入 lastError。
+    bool doConnectSync() {
+        this.sock = Socket.CreateTcp();
+        if (this.sock < 0) { this.lastError = "socket create failed"; return false; }
+        int cr = Socket.Connect(this.sock, this.host, this.port);
+        if (cr < 0) {
+            this.lastError = "could not connect to " + this.host + ":"
+                + Convert.ToString(this.port);
+            Socket.Close(this.sock);
+            this.sock = -1;
+            return false;
+        }
+        if (this.sslMode != 0) {
+            int rsp = this.sslNegotiateSync();
+            if (rsp == 83) {  // 'S'
+                if (!this.tlsUpgradeSync()) { return false; }
+            } else {
+                if (rsp == 0) {
+                    this.lastError = "server closed connection during SSL negotiation";
+                    return false;
+                }
+                if (this.sslMode == 2) {
+                    this.lastError = "server does not support SSL, but SSL was required";
+                    return false;
+                }
+                // prefer：'N' 回退明文。
+            }
+        }
+        byte[] sup = this.startupPayload();
+        if (this.sendRawSync(sup, this.bp) <= 0) {
+            this.lastError = "could not send startup message";
+            return false;
+        }
+        if (!this.authLoopSync()) { return false; }
+        while (true) {
+            byte[] pay = this.recvMessageSync();
+            if (pay == null) {
+                this.lastError = "connection closed during startup";
+                return false;
+            }
+            if (this.msgType == 69) {  // 'E'
+                this.lastError = PgWire.formatError(pay, this.msgLen - 4);
+                return false;
+            }
+            if (this.msgType == 83) {  // 'S' ParameterStatus
+                this.recordParamStatus(pay);
+            } else if (this.msgType == 75 && this.msgLen - 4 >= 8) {  // 'K' BackendKeyData
+                this.backendPid = PgWire.be32(pay, 0);
+                this.backendSecret = PgWire.be32(pay, 4);
+            } else if (this.msgType == 90) {  // 'Z' ReadyForQuery
+                return true;
+            }
+            // 'N' NoticeResponse 忽略
+        }
+        return false;
+    }
+
+    // 完整异步握手（协程版）：TCP（reactor + 可选超时）→
+    // SSLRequest/TLS（TlsStream.ConnectAsync）→ Startup → 认证 →
+    // ReadyForQuery。
+    async bool doConnectAsync() {
+        this.sock = Socket.CreateTcp();
+        if (this.sock < 0) { this.lastError = "socket create failed"; return false; }
+        Socket.SetNonBlocking(this.sock);
+        int cr;
+        if (this.connectTimeout > 0) {
+            cr = await Socket.ConnectAsync(this.sock, this.host, this.port,
+                this.connectTimeout * 1000);
+        } else {
+            cr = await Socket.ConnectAsync(this.sock, this.host, this.port);
+        }
+        if (cr < 0) {
+            this.lastError = "could not connect to " + this.host + ":"
+                + Convert.ToString(this.port);
+            Socket.Close(this.sock);
+            this.sock = -1;
+            return false;
+        }
+        if (this.sslMode != 0) {
+            int rsp = await this.sslNegotiateAsync();
+            if (rsp == 83) {  // 'S'
+                TlsContext ctx = TlsContext.CreateClient();
+                if (ctx == null) {
+                    this.lastError = "TLS init failed: " + TlsStream.LastError();
+                    return false;
+                }
+                if (!this.tlsVerify || !PgConnection.verifyTls) { ctx.DisableVerify(); }
+                if (this.sslRootCert.Length > 0 && !ctx.AddTrustedCert(this.sslRootCert)) {
+                    this.lastError = "sslrootcert could not be read: " + this.sslRootCert;
+                    return false;
+                }
+                this.DisposeReadPipe();
+                this.tls = await TlsStream.ConnectAsync(ctx, this.sock, this.host, 15000);
+                if (this.tls == null) {
+                    this.lastError = "TLS handshake failed: " + TlsStream.LastError();
+                    return false;
+                }
+            } else {
+                if (rsp == 0) {
+                    this.lastError = "server closed connection during SSL negotiation";
+                    return false;
+                }
+                if (this.sslMode == 2) {
+                    this.lastError = "server does not support SSL, but SSL was required";
+                    return false;
+                }
+            }
+        }
+        byte[] sup = this.startupPayload();
+        if (await this.sendRawAsync(sup, this.bp) <= 0) {
+            this.lastError = "could not send startup message";
+            return false;
+        }
+        if (!await this.authLoopAsync()) { return false; }
+        while (true) {
+            byte[] pay = await this.recvMessageAsync();
+            if (pay == null) {
+                this.lastError = "connection closed during startup";
+                return false;
+            }
+            if (this.msgType == 69) {  // 'E'
+                this.lastError = PgWire.formatError(pay, this.msgLen - 4);
+                return false;
+            }
+            if (this.msgType == 83) {  // 'S'
+                this.recordParamStatus(pay);
+            } else if (this.msgType == 75) {  // 'K'
+                this.backendPid = PgWire.be32(pay, 0);
+                this.backendSecret = PgWire.be32(pay, 4);
+            } else if (this.msgType == 90) {  // 'Z'
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ParameterStatus('S')：key\0value\0。只记 server_version 与
+    // client_encoding（后者应为 UTF8——Startup 里已指定）。
+    void recordParamStatus(byte[] pay) {
+        int p = 0;
+        int len = this.msgLen - 4;
+        int ks = 0;
+        while (p < len && (pay[p] & 255) != 0) { p = p + 1; }
+        string key = PgWire.BytesToStr(pay, ks, p - ks);
+        p = p + 1;
+        int vs = p;
+        while (p < len && (pay[p] & 255) != 0) { p = p + 1; }
+        string val = PgWire.BytesToStr(pay, vs, p - vs);
+        if (key == "server_version") { this.serverVersion = val; }
+        else if (key == "client_encoding") { this.clientEncoding = val; }
+    }
+
+    // 认证
+
+    // 同步认证循环：处理 AuthenticationOk / Cleartext / MD5 /
+    // SASL(SCRAM-SHA-256) 直到 AuthenticationOk；ErrorResponse
+    // 即失败。SCRAM 服务器签名在此一并校验。
+    bool authLoopSync() {
+        string clientNonceB64 = "";
+        string clientFirstBare = "";
+        byte[] serverKey = null;
+        string authMessage = "";
+        bool scramActive = false;
+        bool scramVerified = false;
+        while (true) {
+            byte[] pay = this.recvMessageSync();
+            if (pay == null) {
+                this.lastError = "connection closed during authentication";
+                return false;
+            }
+            if (this.msgType == 69) {  // 'E'
+                this.lastError = PgWire.formatError(pay, this.msgLen - 4);
+                return false;
+            }
+            if (this.msgType != 82) {  // 'R'
+                this.lastError = "unexpected message during authentication";
+                return false;
+            }
+            int plen = this.msgLen - 4;
+            if (plen < 4) {
+                this.lastError = "truncated authentication message";
+                return false;
+            }
+            int code = PgWire.be32(pay, 0);
+            if (code == 0) {  // AuthenticationOk
+                if (scramActive && !scramVerified) {
+                    this.lastError = "SCRAM authentication completed without server verification";
+                    return false;
+                }
+                return true;
+            }
+            if (code == 3) {  // CleartextPassword
+                if (this.sendPasswordSync(this.password) <= 0) {
+                    this.lastError = "could not send password";
+                    return false;
+                }
+                continue;
+            }
+            if (code == 5) {  // MD5Password
+                if (plen < 8) {
+                    this.lastError = "truncated MD5 salt";
+                    return false;
+                }
+                if (this.sendPasswordSync(
+                        PgWire.md5PasswordToken(this.password, this.user,
+                            PgWire.slice4(pay, 4))) <= 0) {
+                    this.lastError = "could not send password";
+                    return false;
+                }
+                continue;
+            }
+            if (code == 10) {  // AuthenticationSASL
+                bool mechOk = false;
+                int p = 4;
+                while (p < plen) {
+                    if ((pay[p] & 255) == 0) { break; }
+                    int ns = p;
+                    while (p < plen && (pay[p] & 255) != 0) { p = p + 1; }
+                    string m = PgWire.BytesToStr(pay, ns, p - ns);
+                    p = p + 1;
+                    if (m == "SCRAM-SHA-256") { mechOk = true; }
+                }
+                if (!mechOk) {
+                    this.lastError = "server does not offer SCRAM-SHA-256";
+                    return false;
+                }
+                clientNonceB64 = PgWire.clientNonce();
+                if (clientNonceB64.Length == 0) {
+                    this.lastError = "secure RNG unavailable for SCRAM";
+                    return false;
+                }
+                scramActive = true;
+                scramVerified = false;
+                clientFirstBare = "n=,r=" + clientNonceB64;
+                string clientFirst = "n,," + clientFirstBare;
+                this.begin(13 + 1 + 4 + clientFirst.Length + 8);
+                this.putCstr("SCRAM-SHA-256");
+                this.put32(clientFirst.Length);
+                this.putRaw(clientFirst);
+                if (this.sendMessageSync(112, this.bb, this.bp) <= 0) {
+                    this.lastError = "could not send SASL initial response";
+                    return false;
+                }
+                continue;
+            }
+            if (code == 11) {  // AuthenticationSASLContinue
+                if (!scramActive || clientNonceB64.Length == 0) {
+                    this.lastError = "unexpected SCRAM server-first-message";
+                    return false;
+                }
+                string serverFirst = PgWire.BytesToStr(pay, 4, plen - 4);
+                string serverNonce = PgWire.scramField(serverFirst, "r");
+                string saltB64 = PgWire.scramField(serverFirst, "s");
+                string iterStr = PgWire.scramField(serverFirst, "i");
+                int iters = PgConnection.IsAllDigits(iterStr) ? iterStr.ToInt32() : -1;
+                if (!PgWire.hasPrefix(serverNonce, clientNonceB64)
+                        || serverNonce.Length <= clientNonceB64.Length
+                        || saltB64.Length == 0 || iters < 1 || iters > 10000000) {
+                    this.lastError = "invalid SCRAM server-first-message";
+                    return false;
+                }
+                byte[] salt = Base64.Decode(saltB64);
+                if (salt == null || salt.Length == 0) {
+                    this.lastError = "invalid SCRAM salt";
+                    return false;
+                }
+                byte[] salted = PgWire.Pbkdf2Sha256(this.password, salt,
+                    salt.Length, iters);
+                byte[] clientKey = Hmac.Sha256(salted, 32,
+                    PgWire.strToBytes("Client Key", 10), 10);
+                byte[] storedKey = Sha256.Hash(clientKey, 32);
+                string finalWoProof = "c=biws,r=" + serverNonce;
+                authMessage = clientFirstBare + "," + serverFirst + ","
+                    + finalWoProof;
+                byte[] authBytes = PgWire.strToBytes(authMessage,
+                    authMessage.Length);
+                byte[] clientSig = Hmac.Sha256(storedKey, 32, authBytes,
+                    authMessage.Length);
+                byte[] proof = PgWire.Xor32(clientKey, clientSig);
+                serverKey = Hmac.Sha256(salted, 32,
+                    PgWire.strToBytes("Server Key", 10), 10);
+                string finalMsg = finalWoProof + ",p="
+                    + Base64.Encode(proof.ToStr(0, 32), 32);
+                if (this.sendPasswordSync(finalMsg) <= 0) {
+                    this.lastError = "could not send SASL response";
+                    return false;
+                }
+                continue;
+            }
+            if (code == 12) {  // AuthenticationSASLFinal
+                if (!scramActive || serverKey == null || authMessage.Length == 0) {
+                    this.lastError = "unexpected SCRAM final message";
+                    return false;
+                }
+                string verifier = PgWire.BytesToStr(pay, 4, plen - 4);
+                byte[] authBytes2 = PgWire.strToBytes(authMessage,
+                    authMessage.Length);
+                byte[] serverSig = Hmac.Sha256(serverKey, 32, authBytes2,
+                    authMessage.Length);
+                string expect = "v=" + Base64.Encode(serverSig.ToStr(0, 32), 32);
+                if (verifier != expect) {
+                    this.lastError = "SCRAM server signature mismatch";
+                    return false;
+                }
+                scramVerified = true;
+                continue;  // AuthenticationOk 随后到达
+            }
+            // 2=KerberosV5 6=SCM 7=GSS 8=GSSContinue 9=SSPI——纯 Zan
+            // 客户端不支持企业 SSO 族认证。
+            this.lastError = "unsupported authentication method "
+                + Convert.ToString(code) + " (GSSAPI/SSPI/Kerberos are not supported)";
+            return false;
+        }
+        return false;
+    }
+
+    // 异步认证循环（协程版），逻辑与 <see cref="authLoopSync"/> 逐分支一致。
+    async bool authLoopAsync() {
+        string clientNonceB64 = "";
+        string clientFirstBare = "";
+        byte[] serverKey = null;
+        string authMessage = "";
+        bool scramActive = false;
+        bool scramVerified = false;
+        while (true) {
+            byte[] pay = await this.recvMessageAsync();
+            if (pay == null) {
+                this.lastError = "connection closed during authentication";
+                return false;
+            }
+            if (this.msgType == 69) {  // 'E'
+                this.lastError = PgWire.formatError(pay, this.msgLen - 4);
+                return false;
+            }
+            if (this.msgType != 82) {  // 'R'
+                this.lastError = "unexpected message during authentication";
+                return false;
+            }
+            int plen = this.msgLen - 4;
+            if (plen < 4) {
+                this.lastError = "truncated authentication message";
+                return false;
+            }
+            int code = PgWire.be32(pay, 0);
+            if (code == 0) {
+                if (scramActive && !scramVerified) {
+                    this.lastError = "SCRAM authentication completed without server verification";
+                    return false;
+                }
+                return true;
+            }
+            if (code == 3) {
+                if (await this.sendPasswordAsync(this.password) <= 0) {
+                    this.lastError = "could not send password";
+                    return false;
+                }
+                continue;
+            }
+            if (code == 5) {
+                if (plen < 8) {
+                    this.lastError = "truncated MD5 salt";
+                    return false;
+                }
+                if (await this.sendPasswordAsync(
+                        PgWire.md5PasswordToken(this.password, this.user,
+                            PgWire.slice4(pay, 4))) <= 0) {
+                    this.lastError = "could not send password";
+                    return false;
+                }
+                continue;
+            }
+            if (code == 10) {
+                bool mechOk = false;
+                int p = 4;
+                while (p < plen) {
+                    if ((pay[p] & 255) == 0) { break; }
+                    int ns = p;
+                    while (p < plen && (pay[p] & 255) != 0) { p = p + 1; }
+                    string m = PgWire.BytesToStr(pay, ns, p - ns);
+                    p = p + 1;
+                    if (m == "SCRAM-SHA-256") { mechOk = true; }
+                }
+                if (!mechOk) {
+                    this.lastError = "server does not offer SCRAM-SHA-256";
+                    return false;
+                }
+                clientNonceB64 = PgWire.clientNonce();
+                if (clientNonceB64.Length == 0) {
+                    this.lastError = "secure RNG unavailable for SCRAM";
+                    return false;
+                }
+                scramActive = true;
+                scramVerified = false;
+                clientFirstBare = "n=,r=" + clientNonceB64;
+                string clientFirst = "n,," + clientFirstBare;
+                this.begin(13 + 1 + 4 + clientFirst.Length + 8);
+                this.putCstr("SCRAM-SHA-256");
+                this.put32(clientFirst.Length);
+                this.putRaw(clientFirst);
+                if (await this.sendMessageAsync(112, this.bb, this.bp) <= 0) {
+                    this.lastError = "could not send SASL initial response";
+                    return false;
+                }
+                continue;
+            }
+            if (code == 11) {
+                if (!scramActive || clientNonceB64.Length == 0) {
+                    this.lastError = "unexpected SCRAM server-first-message";
+                    return false;
+                }
+                string serverFirst = PgWire.BytesToStr(pay, 4, plen - 4);
+                string serverNonce = PgWire.scramField(serverFirst, "r");
+                string saltB64 = PgWire.scramField(serverFirst, "s");
+                string iterStr = PgWire.scramField(serverFirst, "i");
+                int iters = PgConnection.IsAllDigits(iterStr) ? iterStr.ToInt32() : -1;
+                if (!PgWire.hasPrefix(serverNonce, clientNonceB64)
+                        || serverNonce.Length <= clientNonceB64.Length
+                        || saltB64.Length == 0 || iters < 1 || iters > 10000000) {
+                    this.lastError = "invalid SCRAM server-first-message";
+                    return false;
+                }
+                byte[] salt = Base64.Decode(saltB64);
+                if (salt == null || salt.Length == 0) {
+                    this.lastError = "invalid SCRAM salt";
+                    return false;
+                }
+                byte[] salted = PgWire.Pbkdf2Sha256(this.password, salt,
+                    salt.Length, iters);
+                byte[] clientKey = Hmac.Sha256(salted, 32,
+                    PgWire.strToBytes("Client Key", 10), 10);
+                byte[] storedKey = Sha256.Hash(clientKey, 32);
+                string finalWoProof = "c=biws,r=" + serverNonce;
+                authMessage = clientFirstBare + "," + serverFirst + ","
+                    + finalWoProof;
+                byte[] authBytes = PgWire.strToBytes(authMessage,
+                    authMessage.Length);
+                byte[] clientSig = Hmac.Sha256(storedKey, 32, authBytes,
+                    authMessage.Length);
+                byte[] proof = PgWire.Xor32(clientKey, clientSig);
+                serverKey = Hmac.Sha256(salted, 32,
+                    PgWire.strToBytes("Server Key", 10), 10);
+                string finalMsg = finalWoProof + ",p="
+                    + Base64.Encode(proof.ToStr(0, 32), 32);
+                if (await this.sendPasswordAsync(finalMsg) <= 0) {
+                    this.lastError = "could not send SASL response";
+                    return false;
+                }
+                continue;
+            }
+            if (code == 12) {
+                if (!scramActive || serverKey == null || authMessage.Length == 0) {
+                    this.lastError = "unexpected SCRAM final message";
+                    return false;
+                }
+                string verifier = PgWire.BytesToStr(pay, 4, plen - 4);
+                byte[] authBytes2 = PgWire.strToBytes(authMessage,
+                    authMessage.Length);
+                byte[] serverSig = Hmac.Sha256(serverKey, 32, authBytes2,
+                    authMessage.Length);
+                string expect = "v=" + Base64.Encode(serverSig.ToStr(0, 32), 32);
+                if (verifier != expect) {
+                    this.lastError = "SCRAM server signature mismatch";
+                    return false;
+                }
+                scramVerified = true;
+                continue;
+            }
+            this.lastError = "unsupported authentication method "
+                + Convert.ToString(code) + " (GSSAPI/SSPI/Kerberos are not supported)";
+            return false;
+        }
+        return false;
+    }
+
+}

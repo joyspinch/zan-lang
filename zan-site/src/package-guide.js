@@ -116,7 +116,7 @@ export const packageDescriptions = {
   'Zan.Commercial': '实验性商业软件授权客户端模块，采用专有许可证，使用前请核对包内授权条款。',
   'Zan.Companion': '桌面伴侣业务领域模块（番茄钟、健康提醒、习惯追踪、桌宠状态、对话与换装），与操作系统原语解耦。',
   'Zan.Configuration': '统一读取内存、环境变量、dotenv 与 JSON 配置，提供类型化读取与热重载回调。',
-  'Zan.Data': '多数据库连接器（SQLite/MySQL/PostgreSQL/SQL Server/ODBC）、连接池、ORM、Redis 客户端、BM25 全文检索（System.Data.Search）与嵌入式 ZanDb（WAL+快照）。',
+  'Zan.Data': '多数据库连接器（SQLite/MySQL/PostgreSQL/SQL Server/ODBC）、连接池、ORM、Redis 客户端、BM25 全文检索（Zan.Data.Search）与嵌入式 ZanDb（WAL+快照）。',
   'Zan.DataFrame': '列式数据帧：类型推断、筛选、排序、分组聚合与表关联；CSV 等交换格式由 Zan.Formats 提供。',
   'Zan.Desktop': '剪贴板、系统托盘、全局热键与音频等桌面集成，以及 UI 自动化、系统信息与注册表接口。',
   'Zan.Diagnostics': '进程控制、Windows 服务集成、结构化日志，以及请求、SQL 与慢路径可观测性指标。',

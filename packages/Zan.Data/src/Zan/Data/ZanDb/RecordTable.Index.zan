@@ -1,0 +1,1105 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+
+namespace Zan.Data.ZanDb;
+
+public partial class RecordTable {
+    // 为列构建二级索引（复用 BuildSingleIndexDataLocked 分块扫描，避免代码重复）
+    public void EnsureIndex(string colName) {
+        if (colName == null || colName.Length == 0) { return; }
+        this.tlock.EnterWrite();
+        try {
+            if (!this.IsOpen() || this.schema == null) { return; }
+            RecordColumn col = this.schema.FindColumn(colName);
+            if (col == null) { return; }
+            colName = col.name;
+            if (this.indexes.ContainsKey(colName)) { return; }
+            Dictionary<string, List<int>> idx = new Dictionary<string, List<int>>();
+            List<string> sortedKeys = new List<string>();
+            this.BuildSingleIndexDataLocked(col, idx, sortedKeys, false);
+            if (sortedKeys.Count > 1) {
+                RecordTable.SortKeysOrdinal(sortedKeys, 0, sortedKeys.Count - 1);
+            }
+            this.indexes[colName] = idx;
+            this.indexKeyTrees[colName] = SortedKeyTree.FromSorted(sortedKeys);
+            this.SaveIndexesLocked();
+        } finally {
+            this.tlock.ExitWrite();
+        }
+    }
+
+    public void IndexRowLocked(RecordRow r) {
+        if (this.indexes.Count == 0 || r == null) { return; }
+        int colCount = this.schema.columns.Count;
+        for (int i = 0; i < colCount; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            string colName = col.name;
+            Dictionary<string, List<int>> idx = null;
+            if (this.indexes.TryGetValue(colName, out idx)) {
+                string key = RecordTable.ExtractColKeyFor(r, col);
+                if (key != null) {
+                    List<int> bucket = null;
+                    if (!idx.TryGetValue(key, out bucket)) {
+                        bucket = new List<int>();
+                        idx[key] = bucket;
+                        SortedKeyTree tree = null;
+                        if (this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                            tree.Insert(key);
+                        }
+                        bucket.Add(r.id);
+                    } else {
+                        int bcnt = bucket.Count;
+                        if (bcnt == 0 || bucket[bcnt - 1] < r.id) {
+                            bucket.Add(r.id);
+                        } else if (bucket[bcnt - 1] != r.id) {
+                            int lo = 0;
+                            int hi = bcnt - 1;
+                            int ins = bcnt;
+                            bool exists = false;
+                            while (lo <= hi) {
+                                int mid = lo + ((hi - lo) >> 1);
+                                int v = bucket[mid];
+                                if (v == r.id) { exists = true; break; }
+                                if (v < r.id) { lo = mid + 1; }
+                                else { ins = mid; hi = mid - 1; }
+                            }
+                            if (!exists) {
+                                if (ins >= bcnt) { bucket.Add(r.id); }
+                                else { bucket.Insert(ins, r.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 同步维护复合索引
+        if (this.compositeIndexes != null && this.compositeIndexes.Count > 0) {
+            List<string> compNames = this.compositeIndexes.Keys;
+            for (int c = 0; c < compNames.Count; c = c + 1) {
+                string idxName = compNames[c];
+                Dictionary<string, List<int>> idx = null;
+                if (!this.indexes.TryGetValue(idxName, out idx)) { continue; }
+                string key = this.ExtractCompositeKeyLocked(r, this.compositeIndexes[idxName]);
+                List<int> bucket = null;
+                if (!idx.TryGetValue(key, out bucket)) {
+                    bucket = new List<int>();
+                    idx[key] = bucket;
+                    SortedKeyTree tree = null;
+                    if (this.indexKeyTrees.TryGetValue(idxName, out tree)) {
+                        tree.Insert(key);
+                    }
+                    bucket.Add(r.id);
+                } else {
+                    int bcnt = bucket.Count;
+                    if (bcnt == 0 || bucket[bcnt - 1] < r.id) {
+                        bucket.Add(r.id);
+                    } else if (bucket[bcnt - 1] != r.id) {
+                        int lo = 0;
+                        int hi = bcnt - 1;
+                        int ins = bcnt;
+                        bool exists = false;
+                        while (lo <= hi) {
+                            int mid = lo + ((hi - lo) >> 1);
+                            int v = bucket[mid];
+                            if (v == r.id) { exists = true; break; }
+                            if (v < r.id) { lo = mid + 1; }
+                            else { ins = mid; hi = mid - 1; }
+                        }
+                        if (!exists) {
+                            if (ins >= bcnt) { bucket.Add(r.id); }
+                            else { bucket.Insert(ins, r.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public void UnindexRowLocked(RecordRow r) {
+        if (this.indexes.Count == 0 || r == null) { return; }
+        int colCount = this.schema.columns.Count;
+        for (int i = 0; i < colCount; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            string colName = col.name;
+            Dictionary<string, List<int>> idx = null;
+            if (this.indexes.TryGetValue(colName, out idx)) {
+                string key = RecordTable.ExtractColKeyFor(r, col);
+                List<int> list = null;
+                if (key != null && idx.TryGetValue(key, out list)) {
+                    int lo = 0;
+                    int hi = list.Count - 1;
+                    int found = -1;
+                    while (lo <= hi) {
+                        int mid = lo + ((hi - lo) >> 1);
+                        int v = list[mid];
+                        if (v == r.id) { found = mid; break; }
+                        if (v < r.id) { lo = mid + 1; }
+                        else { hi = mid - 1; }
+                    }
+                    if (found >= 0) {
+                        list.RemoveAt(found);
+                    } else {
+                        // 兼容外部未排序桶的回退路径
+                        for (int j = 0; j < list.Count; j = j + 1) {
+                            if (list[j] == r.id) {
+                                list.RemoveAt(j);
+                                break;
+                            }
+                        }
+                    }
+                    if (list.Count == 0) {
+                        idx.Remove(key);
+                        SortedKeyTree tree = null;
+                        if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                            tree.Remove(key);
+                        }
+                    }
+                }
+            }
+        }
+        // 同步从复合索引摘除
+        if (this.compositeIndexes != null && this.compositeIndexes.Count > 0) {
+            List<string> compNames = this.compositeIndexes.Keys;
+            for (int c = 0; c < compNames.Count; c = c + 1) {
+                string idxName = compNames[c];
+                Dictionary<string, List<int>> idx = null;
+                if (!this.indexes.TryGetValue(idxName, out idx)) { continue; }
+                string key = this.ExtractCompositeKeyLocked(r, this.compositeIndexes[idxName]);
+                List<int> list = null;
+                if (idx.TryGetValue(key, out list)) {
+                    int lo = 0;
+                    int hi = list.Count - 1;
+                    int found = -1;
+                    while (lo <= hi) {
+                        int mid = lo + ((hi - lo) >> 1);
+                        int v = list[mid];
+                        if (v == r.id) { found = mid; break; }
+                        if (v < r.id) { lo = mid + 1; }
+                        else { hi = mid - 1; }
+                    }
+                    if (found >= 0) {
+                        list.RemoveAt(found);
+                    } else {
+                        for (int j = 0; j < list.Count; j = j + 1) {
+                            if (list[j] == r.id) { list.RemoveAt(j); break; }
+                        }
+                    }
+                    if (list.Count == 0) {
+                        idx.Remove(key);
+                        SortedKeyTree tree = null;
+                        if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(idxName, out tree)) {
+                            tree.Remove(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public static string FormatIntKey(int v) {
+        long u = (long)v + 2147483648L;
+        return Convert.ToString(u).PadLeft(10, "0");
+    }
+
+    public static string FormatInt64Key(long v) {
+        int hi = (int)(v >> 32);
+        int lo = (int)(v & 4294967295L);
+        long uHi = (long)hi + 2147483648L;
+        long uLo = (long)lo & 4294967295L;
+        return Convert.ToString(uHi).PadLeft(10, "0") + "_" + Convert.ToString(uLo).PadLeft(10, "0");
+    }
+
+    public static string FormatFloat64Key(double v) {
+        long bits = BitConverter.DoubleToInt64Bits(v);
+        if (bits < 0L) {
+            long inv = ~bits;
+            return "0_" + Convert.ToString(inv).PadLeft(19, "0");
+        } else {
+            return "1_" + Convert.ToString(bits).PadLeft(19, "0");
+        }
+    }
+
+    public string NormalizeIndexKey(string colName, string val) {
+        if (val == null) { return ""; }
+        RecordColumn col = this.schema.FindColumn(colName);
+        if (col == null) { return val; }
+        if (col.dataType == RecordDataType.Int32) {
+            try {
+                return RecordTable.FormatIntKey(Convert.ToInt32(val));
+            } catch (Exception e) {
+                return val;
+            }
+        } else if (col.dataType == RecordDataType.Int64) {
+            try {
+                return RecordTable.FormatInt64Key(Convert.ToInt64(val));
+            } catch (Exception e) {
+                return val;
+            }
+        } else if (col.dataType == RecordDataType.Float64) {
+            try {
+                return RecordTable.FormatFloat64Key(Convert.ToDouble(val));
+            } catch (Exception e) {
+                return val;
+            }
+        }
+        return val;
+    }
+
+    public static void RemoveSortedKey(List<string> list, string key) {
+        if (list == null || key == null) { return; }
+        int lo = 0;
+        int hi = list.Count - 1;
+        while (lo <= hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            int cmp = String.CompareOrdinal(list[mid], key);
+            if (cmp == 0) {
+                list.RemoveAt(mid);
+                return;
+            }
+            if (cmp < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+
+    public static void InsertSortedKey(List<string> list, string key) {
+        if (list == null || key == null) { return; }
+        int lo = 0;
+        int hi = list.Count - 1;
+        int ins = list.Count;
+        while (lo <= hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            int cmp = String.CompareOrdinal(list[mid], key);
+            if (cmp == 0) { return; }
+            if (cmp < 0) {
+                lo = mid + 1;
+            } else {
+                ins = mid;
+                hi = mid - 1;
+            }
+        }
+        if (lo > ins) { ins = lo; }
+        if (ins >= list.Count) {
+            list.Add(key);
+        } else {
+            list.Insert(ins, key);
+        }
+    }
+
+    private static void SortKeysOrdinal(List<string> a, int lo, int hi) {
+        while (hi - lo > 16) {
+            int mid = lo + ((hi - lo) >> 1);
+            string x = a[lo];
+            string y = a[mid];
+            string z = a[hi];
+            string pivot = String.CompareOrdinal(x, y) < 0
+                ? (String.CompareOrdinal(y, z) < 0 ? y : (String.CompareOrdinal(x, z) < 0 ? z : x))
+                : (String.CompareOrdinal(x, z) < 0 ? x : (String.CompareOrdinal(y, z) < 0 ? z : y));
+            int i = lo;
+            int j = hi;
+            while (i <= j) {
+                while (String.CompareOrdinal(a[i], pivot) < 0) { i = i + 1; }
+                while (String.CompareOrdinal(a[j], pivot) > 0) { j = j - 1; }
+                if (i <= j) {
+                    string t = a[i];
+                    a[i] = a[j];
+                    a[j] = t;
+                    i = i + 1;
+                    j = j - 1;
+                }
+            }
+            if (j - lo < hi - i) {
+                if (lo < j) { RecordTable.SortKeysOrdinal(a, lo, j); }
+                lo = i;
+            } else {
+                if (i < hi) { RecordTable.SortKeysOrdinal(a, i, hi); }
+                hi = j;
+            }
+        }
+        for (int i = lo + 1; i <= hi; i = i + 1) {
+            string v = a[i];
+            int j = i - 1;
+            while (j >= lo && String.CompareOrdinal(a[j], v) > 0) {
+                a[j + 1] = a[j];
+                j = j - 1;
+            }
+            a[j + 1] = v;
+        }
+    }
+
+    private static string ExtractColKeyFor(RecordRow r, RecordColumn col) {
+        if (col == null) { return null; }
+        string colName = col.name;
+        if (col.dataType == RecordDataType.Int32) {
+            return RecordTable.FormatIntKey(r.GetInt32(colName));
+        } else if (col.dataType == RecordDataType.FixedStr) {
+            return r.GetStr(colName);
+        } else if (col.dataType == RecordDataType.VarStr) {
+            return r.GetVarStr(colName);
+        } else if (col.dataType == RecordDataType.Int64) {
+            return RecordTable.FormatInt64Key(r.GetInt64(colName));
+        } else if (col.dataType == RecordDataType.Float64) {
+            return RecordTable.FormatFloat64Key(r.GetFloat64(colName));
+        } else if (col.dataType == RecordDataType.Bool) {
+            return r.GetBool(colName) ? "1" : "0";
+        }
+        return null;
+    }
+
+    public string ExtractColKey(RecordRow r, string colName) {
+        return RecordTable.ExtractColKeyFor(r, this.schema.FindColumn(colName));
+    }
+
+    private static bool EqualsAsciiIgnoreCase(string a, string b) {
+        if (a == null || b == null) { return a == b; }
+        if (a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            int ca = a[i] & 255;
+            int cb = b[i] & 255;
+            if (ca >= 65 && ca <= 90) { ca = ca + 32; }
+            if (cb >= 65 && cb <= 90) { cb = cb + 32; }
+            if (ca != cb) { return false; }
+        }
+        return true;
+    }
+
+    private string ResolveIndexKey(string colName) {
+        if (this.indexes == null || colName == null) { return null; }
+        if (this.indexes.ContainsKey(colName)) { return colName; }
+        RecordColumn col = this.schema.FindColumn(colName);
+        if (col != null && this.indexes.ContainsKey(col.name)) {
+            return col.name;
+        }
+        List<string> keys = this.indexes.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            if (RecordTable.EqualsAsciiIgnoreCase(keys[i], colName)) {
+                return keys[i];
+            }
+        }
+        return null;
+    }
+
+    public bool HasIndex(string colName) {
+        if (colName == null || this.ioMtx == 0) { return false; }
+        this.tlock.EnterRead();
+        try {
+            return this.ResolveIndexKey(colName) != null;
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    // 二级索引键匹配 ID 列表
+    public List<int> FindIdsByIndex(string colName, string val) {
+        this.tlock.EnterRead();
+        try {
+            List<int> res = new List<int>();
+            string resolved = this.ResolveIndexKey(colName);
+            if (resolved == null) {
+                throw new InvalidOperationException("index not found on column: " + colName);
+            }
+            colName = resolved;
+            string searchKey = this.NormalizeIndexKey(colName, val);
+            Dictionary<string, List<int>> idx = this.indexes[colName];
+            if (!idx.ContainsKey(searchKey)) { return res; }
+            List<int> ids = idx[searchKey];
+            for (int i = 0; i < ids.Count; i = i + 1) {
+                int id = ids[i];
+                if (!this.tombstones.ContainsKey(id)) {
+                    res.Add(id);
+                }
+            }
+            return res;
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    // 基于二级索引等值查找
+    public List<RecordRow> FindByIndex(string colName, string val) {
+        List<int> ids = this.FindIdsByIndex(colName, val);
+        List<RecordRow> res = new List<RecordRow>();
+        for (int i = 0; i < ids.Count; i = i + 1) {
+            RecordRow r = this.Get(ids[i]);
+            if (r != null) { res.Add(r); }
+        }
+        return res;
+    }
+
+    // 返回指定索引列的当前有序键快照（供诊断与测试核验，避免暴露可变内部结构）
+    public List<string> GetSortedIndexKeys(string colName) {
+        this.tlock.EnterRead();
+        try {
+            List<string> res = new List<string>();
+            string resolved = this.ResolveIndexKey(colName);
+            if (resolved == null || this.indexKeyTrees == null) {
+                return res;
+            }
+            SortedKeyTree tree = null;
+            if (this.indexKeyTrees.TryGetValue(resolved, out tree)) {
+                res.Reserve(tree.Count());
+                tree.CollectAll(res);
+            }
+            return res;
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    // 范围索引匹配 ID 列表（支持 <, <=, >, >=, BETWEEN）
+    public List<int> FindIdsByRange(string colName, string lo, string hi) {
+        this.tlock.EnterRead();
+        try {
+            List<int> res = new List<int>();
+            string resolved = this.ResolveIndexKey(colName);
+            if (resolved == null) {
+                throw new InvalidOperationException("index not found on column: " + colName);
+            }
+            colName = resolved;
+            string loKey = this.NormalizeIndexKey(colName, lo);
+            string hiKey = this.NormalizeIndexKey(colName, hi);
+
+            SortedKeyTree tree = null;
+            if (this.indexKeyTrees == null || !this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                return res;
+            }
+            Dictionary<string, List<int>> map = this.indexes[colName];
+
+            bool hasLo = lo != null && lo.Length > 0;
+            bool hasHi = hi != null && hi.Length > 0;
+            List<string> matchedKeys = new List<string>();
+            tree.CollectRange(loKey, hasLo, hiKey, hasHi, matchedKeys);
+
+            for (int k = 0; k < matchedKeys.Count; k = k + 1) {
+                string key = matchedKeys[k];
+                List<int> ids = null;
+                if (map.TryGetValue(key, out ids)) {
+                    for (int i = 0; i < ids.Count; i = i + 1) {
+                        int id = ids[i];
+                        if (!this.tombstones.ContainsKey(id)) {
+                            res.Add(id);
+                        }
+                    }
+                }
+            }
+            return res;
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    // 范围索引检索（支持 <, <=, >, >=）
+    public List<RecordRow> FindRange(string colName, string lo, string hi) {
+        List<int> ids = this.FindIdsByRange(colName, lo, hi);
+        List<RecordRow> rows = new List<RecordRow>();
+        for (int i = 0; i < ids.Count; i = i + 1) {
+            RecordRow r = this.Get(ids[i]);
+            if (r != null) { rows.Add(r); }
+        }
+        return rows;
+    }
+
+    // 二级索引持久化写入 .zidx 文件
+    public void SaveIndexesLocked() {
+        if (this.indexes == null || this.indexes.Count == 0) {
+            if (File.Exists(this.idxPath)) { File.Delete(this.idxPath); }
+            return;
+        }
+        ByteBuffer b = ByteBuffer.Alloc(1024);
+        string tmpIdx = this.idxPath + ".tmp";
+        PageFile pf = null;
+        try {
+            b.WriteRaw(MAGIC_IDX, 4);
+            b.WriteU32((long)IDX_VERSION);
+            b.WriteU32((long)this.indexes.Count);
+            b.WriteU64((long)this.totalRows);
+            b.WriteU64((long)this.activeRows);
+            b.WriteU32(0L); // reserved
+
+            // 收集全部待持久化索引名（单列按 schema 顺序，随后复合索引）
+            List<string> saveNames = new List<string>();
+            for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+                string cn = this.schema.columns[i].name;
+                if (this.indexes.ContainsKey(cn)) { saveNames.Add(cn); }
+            }
+            if (this.compositeIndexes != null && this.compositeIndexes.Count > 0) {
+                List<string> cNames = this.compositeIndexes.Keys;
+                for (int i = 0; i < cNames.Count; i = i + 1) {
+                    if (this.indexes.ContainsKey(cNames[i])) { saveNames.Add(cNames[i]); }
+                }
+            }
+
+            for (int i = 0; i < saveNames.Count; i = i + 1) {
+                string colName = saveNames[i];
+                Dictionary<string, List<int>> map = null;
+                if (this.indexes.TryGetValue(colName, out map)) {
+                    int nlen = colName != null ? colName.Length : 0;
+                    if (nlen > 255) {
+                        throw new InvalidOperationException("index column name exceeds 255 bytes");
+                    }
+                    b.WriteU8(nlen);
+                    if (nlen > 0) { b.WriteRaw(colName, nlen); }
+
+                    // v2 索引元数据标志：bit0=unique, bit1=composite
+                    bool isUnique = this.uniqueIndexes != null && this.uniqueIndexes.ContainsKey(colName);
+                    List<string> compParts = null;
+                    bool isComp = this.compositeIndexes != null && this.compositeIndexes.TryGetValue(colName, out compParts);
+                    int flags = (isUnique ? 1 : 0) | (isComp ? 2 : 0);
+                    b.WriteU8(flags);
+                    if (isComp) {
+                        b.WriteU8(compParts.Count);
+                        for (int p = 0; p < compParts.Count; p = p + 1) {
+                            string pn = compParts[p];
+                            int plen = pn != null ? pn.Length : 0;
+                            b.WriteU8(plen);
+                            if (plen > 0) { b.WriteRaw(pn, plen); }
+                        }
+                    }
+
+                    // 优先按有序键树中序持久化，加载时即可保持有序
+                    List<string> keys = null;
+                    SortedKeyTree tree = null;
+                    if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                        keys = new List<string>();
+                        keys.Reserve(tree.Count());
+                        tree.CollectAll(keys);
+                    } else {
+                        keys = map.Keys;
+                    }
+                    int kCount = keys.Count;
+                    b.WriteU32((long)kCount);
+                    for (int k = 0; k < kCount; k = k + 1) {
+                        string key = keys[k];
+                        int klen = key != null ? key.Length : 0;
+                        if (klen > 65535) {
+                            throw new InvalidOperationException("index key exceeds 65535 bytes");
+                        }
+                        b.WriteU16(klen);
+                        if (klen > 0) { b.WriteRaw(key, klen); }
+                        List<int> idList = null;
+                        map.TryGetValue(key, out idList);
+                        int idCount = idList != null ? idList.Count : 0;
+                        b.WriteU32((long)idCount);
+                        for (int j = 0; j < idCount; j = j + 1) {
+                            b.WriteU32((long)idList[j]);
+                        }
+                    }
+                }
+            }
+
+            if (File.Exists(tmpIdx)) { File.Delete(tmpIdx); }
+            pf = PageFile.Open(tmpIdx);
+            this.RequireIo(pf != null && pf.IsOpen(), "open index checkpoint", pf);
+            this.RequireIo(pf.WriteAt(0, b.Raw(), b.Length()) == b.Length(), "write index checkpoint", pf);
+            this.RequireIo(pf.Sync(), "sync index checkpoint", pf);
+            pf.Close();
+            pf = null;
+            if (File.Exists(this.idxPath)) { File.Delete(this.idxPath); }
+            File.Move(tmpIdx, this.idxPath);
+        } catch (Exception ex) {
+            if (pf != null) { pf.Close(); pf = null; }
+            if (File.Exists(tmpIdx)) { File.Delete(tmpIdx); }
+            throw;
+        } finally {
+            if (pf != null) { pf.Close(); }
+            b.Free();
+        }
+    }
+
+    // 从 .zidx 文件装载二级索引
+    public bool LoadIndexesLocked() {
+        if (!File.Exists(this.idxPath)) { return false; }
+        PageFile pf = PageFile.OpenReadOnly(this.idxPath);
+        if (pf == null || !pf.IsOpen()) { return false; }
+
+        ByteBuffer b = null;
+        try {
+            long fsizeL = pf.Size();
+            if (fsizeL < (long)IDX_HEADER_SIZE || fsizeL > 268435456L) {
+                return false;
+            }
+            int fsize = (int)fsizeL;
+
+            b = ByteBuffer.Alloc(fsize);
+            if (pf.ReadAt(0, b, fsize) != fsize) {
+                return false;
+            }
+            pf.Close();
+            pf = null;
+
+            b.SeekRead(0);
+            string magic = b.Str(0, 4);
+            b.SeekRead(4);
+            int ver = (int)b.ReadU32();
+            long idxColCountL = b.ReadU32();
+            long tRows = b.ReadU64();
+            long aRows = b.ReadU64();
+            b.ReadU32(); // reserved
+
+            if (magic != MAGIC_IDX || (ver != VERSION && ver != IDX_VERSION) || idxColCountL < 0L || idxColCountL > 4096L
+                || tRows != (long)this.totalRows || aRows != (long)this.activeRows) {
+                return false;
+            }
+            int idxColCount = (int)idxColCountL;
+
+            Dictionary<string, Dictionary<string, List<int>>> newIndexes = new Dictionary<string, Dictionary<string, List<int>>>();
+            Dictionary<string, SortedKeyTree> newTrees = new Dictionary<string, SortedKeyTree>();
+            Dictionary<string, bool> newUnique = new Dictionary<string, bool>();
+            Dictionary<string, List<string>> newComposite = new Dictionary<string, List<string>>();
+            for (int c = 0; c < idxColCount; c = c + 1) {
+                if (!b.CanRead(1)) { return false; }
+                int nlen = b.ReadU8();
+                if (!b.CanRead(nlen + (ver == IDX_VERSION ? 5 : 4))) { return false; }
+                string colName = nlen > 0 ? NativeMemory.GetString(b.data, b.rpos, nlen) : "";
+                b.SeekRead(b.rpos + nlen);
+
+                if (ver == IDX_VERSION) {
+                    int flags = b.ReadU8();
+                    if ((flags & 1) != 0) {
+                        newUnique[colName] = true;
+                    }
+                    if ((flags & 2) != 0) {
+                        if (!b.CanRead(1)) { return false; }
+                        int partCount = b.ReadU8();
+                        if (partCount < 2 || partCount > 32) { return false; }
+                        List<string> parts = new List<string>();
+                        for (int p = 0; p < partCount; p = p + 1) {
+                            if (!b.CanRead(1)) { return false; }
+                            int plen = b.ReadU8();
+                            if (!b.CanRead(plen)) { return false; }
+                            string pn = plen > 0 ? NativeMemory.GetString(b.data, b.rpos, plen) : "";
+                            b.SeekRead(b.rpos + plen);
+                            parts.Add(pn);
+                        }
+                        newComposite[colName] = parts;
+                    }
+                    if (!b.CanRead(4)) { return false; }
+                }
+
+                Dictionary<string, List<int>> map = new Dictionary<string, List<int>>();
+                List<string> sortedKeys = new List<string>();
+                long kCountL = b.ReadU32();
+                if (kCountL < 0L || kCountL > (long)b.Remaining()) { return false; }
+                int kCount = (int)kCountL;
+                sortedKeys.Reserve(kCount);
+                bool alreadySorted = true;
+                string prevKey = null;
+                for (int k = 0; k < kCount; k = k + 1) {
+                    if (!b.CanRead(2)) { return false; }
+                    int klen = b.ReadU16();
+                    if (!b.CanRead(klen + 4)) { return false; }
+                    string key = klen > 0 ? NativeMemory.GetString(b.data, b.rpos, klen) : "";
+                    b.SeekRead(b.rpos + klen);
+
+                    long idCountL = b.ReadU32();
+                    if (idCountL < 0L || idCountL * 4L > (long)b.Remaining()) { return false; }
+                    int idCount = (int)idCountL;
+                    List<int> ids = new List<int>();
+                    ids.Reserve(idCount);
+                    for (int j = 0; j < idCount; j = j + 1) {
+                        ids.Add((int)b.ReadU32());
+                    }
+                    map[key] = ids;
+                    if (prevKey != null && String.CompareOrdinal(prevKey, key) >= 0) {
+                        alreadySorted = false;
+                    }
+                    prevKey = key;
+                    sortedKeys.Add(key);
+                }
+                if (!alreadySorted && sortedKeys.Count > 1) {
+                    RecordTable.SortKeysOrdinal(sortedKeys, 0, sortedKeys.Count - 1);
+                }
+                newIndexes[colName] = map;
+                newTrees[colName] = SortedKeyTree.FromSorted(sortedKeys);
+            }
+            this.indexes = newIndexes;
+            this.indexKeyTrees = newTrees;
+            this.uniqueIndexes = newUnique;
+            this.compositeIndexes = newComposite;
+            return true;
+        } finally {
+            if (pf != null) { pf.Close(); }
+            if (b != null) { b.Free(); }
+        }
+    }
+
+    // 只读打开遇到过期 .zidx（行数落后于 .ztab）时：仅解析 .zidx 的索引定义并在内存重建，绝不写盘
+    internal void RebuildStaleIndexesReadOnlyLocked() {
+        if (!File.Exists(this.idxPath) || this.schema == null) { return; }
+        PageFile pf = PageFile.OpenReadOnly(this.idxPath);
+        if (pf == null || !pf.IsOpen()) { return; }
+        ByteBuffer b = null;
+        try {
+            long fsizeL = pf.Size();
+            if (fsizeL < (long)IDX_HEADER_SIZE || fsizeL > 268435456L) { return; }
+            int fsize = (int)fsizeL;
+            b = ByteBuffer.Alloc(fsize);
+            if (pf.ReadAt(0, b, fsize) != fsize) { return; }
+            pf.Close();
+            pf = null;
+
+            b.SeekRead(0);
+            string magic = b.Str(0, 4);
+            b.SeekRead(4);
+            int ver = (int)b.ReadU32();
+            long idxColCountL = b.ReadU32();
+            b.ReadU64(); // tRows（已过期）
+            b.ReadU64(); // aRows
+            b.ReadU32(); // reserved
+            if (magic != MAGIC_IDX || (ver != VERSION && ver != IDX_VERSION) || idxColCountL <= 0L || idxColCountL > 4096L) {
+                return;
+            }
+            int idxColCount = (int)idxColCountL;
+            for (int c = 0; c < idxColCount; c = c + 1) {
+                if (!b.CanRead(1)) { return; }
+                int nlen = b.ReadU8();
+                if (!b.CanRead(nlen + (ver == IDX_VERSION ? 5 : 4))) { return; }
+                string colName = nlen > 0 ? NativeMemory.GetString(b.data, b.rpos, nlen) : "";
+                b.SeekRead(b.rpos + nlen);
+                bool isUnique = false;
+                List<string> compParts = null;
+                if (ver == IDX_VERSION) {
+                    int flags = b.ReadU8();
+                    isUnique = (flags & 1) != 0;
+                    if ((flags & 2) != 0) {
+                        if (!b.CanRead(1)) { return; }
+                        int partCount = b.ReadU8();
+                        if (partCount < 2 || partCount > 32) { return; }
+                        compParts = new List<string>();
+                        for (int p = 0; p < partCount; p = p + 1) {
+                            if (!b.CanRead(1)) { return; }
+                            int plen = b.ReadU8();
+                            if (!b.CanRead(plen)) { return; }
+                            string pn = plen > 0 ? NativeMemory.GetString(b.data, b.rpos, plen) : "";
+                            b.SeekRead(b.rpos + plen);
+                            compParts.Add(pn);
+                        }
+                    }
+                    if (!b.CanRead(4)) { return; }
+                }
+                long kCountL = b.ReadU32();
+                if (kCountL < 0L || kCountL > (long)b.Remaining()) { return; }
+                int kCount = (int)kCountL;
+                for (int k = 0; k < kCount; k = k + 1) {
+                    if (!b.CanRead(2)) { return; }
+                    int klen = b.ReadU16();
+                    if (!b.CanRead(klen + 4)) { return; }
+                    b.SeekRead(b.rpos + klen);
+                    long idCountL = b.ReadU32();
+                    if (idCountL < 0L || idCountL * 4L > (long)b.Remaining()) { return; }
+                    b.SeekRead(b.rpos + (int)(idCountL * 4L));
+                }
+                // 按解析到的定义在内存中重建该索引（不写 .zidx）
+                if (compParts != null) {
+                    List<RecordColumn> cols = new List<RecordColumn>();
+                    bool allFound = true;
+                    for (int p = 0; p < compParts.Count; p = p + 1) {
+                        RecordColumn rc = this.schema.FindColumn(compParts[p]);
+                        if (rc == null) { allFound = false; break; }
+                        cols.Add(rc);
+                    }
+                    if (allFound) {
+                        Dictionary<string, List<int>> idx = new Dictionary<string, List<int>>();
+                        List<string> sortedKeys = new List<string>();
+                        this.BuildCompositeIndexDataLocked(colName, cols, idx, sortedKeys, false);
+                        if (sortedKeys.Count > 1) { RecordTable.SortKeysOrdinal(sortedKeys, 0, sortedKeys.Count - 1); }
+                        this.indexes[colName] = idx;
+                        this.indexKeyTrees[colName] = SortedKeyTree.FromSorted(sortedKeys);
+                        this.compositeIndexes[colName] = compParts;
+                        if (isUnique) { this.uniqueIndexes[colName] = true; }
+                    }
+                } else {
+                    RecordColumn rc = this.schema.FindColumn(colName);
+                    if (rc != null) {
+                        Dictionary<string, List<int>> idx = new Dictionary<string, List<int>>();
+                        List<string> sortedKeys = new List<string>();
+                        this.BuildSingleIndexDataLocked(rc, idx, sortedKeys, false);
+                        if (sortedKeys.Count > 1) { RecordTable.SortKeysOrdinal(sortedKeys, 0, sortedKeys.Count - 1); }
+                        this.indexes[rc.name] = idx;
+                        this.indexKeyTrees[rc.name] = SortedKeyTree.FromSorted(sortedKeys);
+                        if (isUnique) { this.uniqueIndexes[rc.name] = true; }
+                    }
+                }
+            }
+        } finally {
+            if (pf != null) { pf.Close(); }
+            if (b != null) { b.Free(); }
+        }
+    }
+
+    // 批量分块全表顺序扫描（64 KiB 连续块读消除逐行加锁与 OS ReadFile syscall，每行仍保留独立所有权缓冲）
+    public void Scan(RecordRowVisitor visitor) {
+        this.tlock.EnterRead();
+        try {
+            if (visitor == null || !this.IsOpen()) { return; }
+            int rbytes = this.schema.rowBytes;
+            int total = this.totalRows;
+            if (rbytes <= 0 || total <= 0) { return; }
+
+            int chunkRows = 65536 / rbytes;
+            if (chunkRows < 1) { chunkRows = 1; }
+            if (chunkRows > total) { chunkRows = total; }
+            byte[] chunk = new byte[chunkRows * rbytes];
+            nint chunkPtr = (nint)chunk;
+
+            int id = 1;
+            while (id <= total) {
+                int batch = total - id + 1;
+                if (batch > chunkRows) { batch = chunkRows; }
+                int wantBytes = batch * rbytes;
+                long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
+                int got = 0;
+                Mutex.Lock(this.ioMtx);
+                try {
+                    got = this.file.ReadRaw(off, chunkPtr, wantBytes);
+                } finally {
+                    Mutex.Unlock(this.ioMtx);
+                }
+                int gotRows = got / rbytes;
+                if (gotRows <= 0) { break; }
+
+                bool hasTombs = this.tombstones.Count > 0;
+                for (int k = 0; k < gotRows; k = k + 1) {
+                    int curId = id + k;
+                    if (hasTombs && this.tombstones.ContainsKey(curId)) { continue; }
+                    int rowOff = k * rbytes;
+                    if (chunk[rowOff] == 0) {
+                        continue;
+                    }
+                    byte[] buf = new byte[rbytes];
+                    NativeMemory.Copy((nint)buf, chunkPtr + (nint)rowOff, rbytes);
+                    RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
+                    bool cont = visitor(curId, r);
+                    if (!cont) { return; }
+                }
+                if (gotRows < batch) { break; }
+                id = id + gotRows;
+            }
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    // 强类型查询构造器入口
+    public RecordQuery Query() {
+        return new RecordQuery(this);
+    }
+
+    public RecordQuery Where(ExprNode expr) {
+        return new RecordQuery(this).Where(expr);
+    }
+
+    // 物理整理（Vacuum）：回收墓碑空洞与 .zblob 垃圾空间，并重建并持久化二级索引
+    public void Vacuum() {
+        this.tlock.EnterWrite();
+        try {
+            if (!this.IsOpen()) { return; }
+            if (this.inTx) { throw new InvalidOperationException("cannot vacuum RecordTable during transaction"); }
+            List<string> oldIndexCols = this.indexes.Keys;
+            string vacBase = this.tabPath + ".vac";
+            string tmpFile = vacBase + "." + this.name + ".ztab";
+            string tmpBlob = vacBase + "." + this.name + ".zblob";
+            string tmpIdx = vacBase + "." + this.name + ".zidx";
+            string tmpWal = vacBase + "." + this.name + ".zwal";
+            if (File.Exists(tmpFile)) { File.Delete(tmpFile); }
+            if (File.Exists(tmpBlob)) { File.Delete(tmpBlob); }
+            if (File.Exists(tmpIdx)) { File.Delete(tmpIdx); }
+            if (File.Exists(tmpWal)) { File.Delete(tmpWal); }
+
+            RecordTable tmp = RecordTable.Open(vacBase, this.name, this.schema);
+            int newTotalRows = 0;
+            int newActiveRows = 0;
+            try {
+                for (int id = 1; id <= this.totalRows; id = id + 1) {
+                    if (!this.tombstones.ContainsKey(id)) {
+                        RecordRow r = this.GetLocked(id);
+                        if (r != null) {
+                            // 预先取出变长内容，确保搬迁至新库新 blob 文件
+                            for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+                                RecordColumn col = this.schema.columns[i];
+                                if (col.dataType == RecordDataType.VarStr) {
+                                    r.varStrs[col.name] = r.GetVarStr(col.name);
+                                } else if (col.dataType == RecordDataType.Blob) {
+                                    r.blobs[col.name] = r.GetBlob(col.name);
+                                }
+                            }
+                            tmp.Add(r);
+                        }
+                    }
+                }
+                // 为新紧凑表重建原有二级索引（保留唯一约束与复合索引定义）
+                for (int i = 0; i < oldIndexCols.Count; i = i + 1) {
+                    string idxName = oldIndexCols[i];
+                    bool isUnique = this.uniqueIndexes != null && this.uniqueIndexes.ContainsKey(idxName);
+                    List<string> compParts = null;
+                    if (this.compositeIndexes != null && this.compositeIndexes.TryGetValue(idxName, out compParts)) {
+                        string[] colArr = new string[compParts.Count];
+                        for (int p = 0; p < compParts.Count; p = p + 1) { colArr[p] = compParts[p]; }
+                        if (isUnique) { tmp.EnsureUniqueCompositeIndex(colArr); }
+                        else { tmp.EnsureCompositeIndex(colArr); }
+                    } else {
+                        if (isUnique) { tmp.EnsureUniqueIndex(idxName); }
+                        else { tmp.EnsureIndex(idxName); }
+                    }
+                }
+                tmp.Flush();
+                newTotalRows = tmp.TotalRows();
+                newActiveRows = tmp.Count();
+            } catch (Exception ex) {
+                tmp.Close();
+                if (File.Exists(tmpFile)) { File.Delete(tmpFile); }
+                if (File.Exists(tmpBlob)) { File.Delete(tmpBlob); }
+                if (File.Exists(tmpIdx)) { File.Delete(tmpIdx); }
+                if (File.Exists(tmpWal)) { File.Delete(tmpWal); }
+                throw ex;
+            }
+            tmp.Close();
+
+            this.file.Close();
+            if (this.blobFile != null && this.blobFile.IsOpen()) {
+                this.blobFile.Close();
+            }
+            if (this.walFile != null && this.walFile.IsOpen()) {
+                this.walFile.Close();
+            }
+
+            string bakTab = this.tabPath + ".bak";
+            string bakBlob = this.blobPath + ".bak";
+            string bakIdx = this.idxPath + ".bak";
+            if (File.Exists(bakTab)) { File.Delete(bakTab); }
+            if (File.Exists(bakBlob)) { File.Delete(bakBlob); }
+            if (File.Exists(bakIdx)) { File.Delete(bakIdx); }
+
+            bool tabBacked = false;
+            bool blobBacked = false;
+            bool idxBacked = false;
+            try {
+                if (File.Exists(this.tabPath)) {
+                    File.Move(this.tabPath, bakTab);
+                    tabBacked = true;
+                }
+                if (File.Exists(this.blobPath)) {
+                    File.Move(this.blobPath, bakBlob);
+                    blobBacked = true;
+                }
+                if (File.Exists(this.idxPath)) {
+                    File.Move(this.idxPath, bakIdx);
+                    idxBacked = true;
+                }
+
+                File.Move(tmpFile, this.tabPath);
+                if (File.Exists(tmpBlob)) {
+                    File.Move(tmpBlob, this.blobPath);
+                }
+                if (File.Exists(tmpIdx)) {
+                    File.Move(tmpIdx, this.idxPath);
+                }
+                if (File.Exists(tmpWal)) { File.Delete(tmpWal); }
+                if (File.Exists(this.walPath)) { File.Delete(this.walPath); }
+
+                PageFile reopened = PageFile.OpenExisting(this.tabPath);
+                if (reopened == null || !reopened.IsOpen()) {
+                    throw new IOException("failed to reopen vacuumed RecordTable");
+                }
+                this.file = reopened;
+                this.OpenOrCreateBlobFileLocked();
+                this.OpenOrCreateWalFileLocked();
+                this.totalRows = newTotalRows;
+                this.activeRows = newActiveRows;
+                this.tombstones.Clear();
+                this.LoadIndexesLocked();
+            } catch (Exception ex) {
+                if (this.file != null && this.file.IsOpen()) { this.file.Close(); }
+                if (this.blobFile != null && this.blobFile.IsOpen()) { this.blobFile.Close(); }
+                if (this.walFile != null && this.walFile.IsOpen()) { this.walFile.Close(); }
+                if (tabBacked && File.Exists(bakTab)) {
+                    if (File.Exists(this.tabPath)) { File.Delete(this.tabPath); }
+                    File.Move(bakTab, this.tabPath);
+                }
+                if (blobBacked && File.Exists(bakBlob)) {
+                    if (File.Exists(this.blobPath)) { File.Delete(this.blobPath); }
+                    File.Move(bakBlob, this.blobPath);
+                }
+                if (idxBacked && File.Exists(bakIdx)) {
+                    if (File.Exists(this.idxPath)) { File.Delete(this.idxPath); }
+                    File.Move(bakIdx, this.idxPath);
+                }
+                if (File.Exists(this.tabPath)) {
+                    this.file = PageFile.OpenExisting(this.tabPath);
+                    this.OpenOrCreateBlobFileLocked();
+                    this.OpenOrCreateWalFileLocked();
+                }
+                throw ex;
+            }
+            if (File.Exists(bakTab)) { File.Delete(bakTab); }
+            if (File.Exists(bakBlob)) { File.Delete(bakBlob); }
+            if (File.Exists(bakIdx)) { File.Delete(bakIdx); }
+        } finally {
+            this.tlock.ExitWrite();
+        }
+    }
+
+    // Reset the recovery log only after every checkpoint dependency has succeeded.
+    private void CheckpointLocked() {
+        this.RequireWritable();
+        if (this.inTx) { throw new InvalidOperationException("cannot checkpoint RecordTable during transaction"); }
+        this.RequireIo(this.walFile != null && this.walFile.IsOpen(), "WAL file is closed", this.walFile);
+        this.WriteHeaderLocked();
+        this.WriteBlobHeaderLocked();
+        Mutex.Lock(this.ioMtx);
+        try {
+            this.BeforePersistenceIo("table-sync");
+            this.RequireIo(this.file.Sync(), "sync table checkpoint", this.file);
+            this.BeforePersistenceIo("blob-sync");
+            this.RequireIo(this.blobFile.Sync(), "sync blob checkpoint", this.blobFile);
+        } finally {
+            Mutex.Unlock(this.ioMtx);
+        }
+        this.SaveIndexesLocked();
+        this.ResetWalLocked();
+    }
+
+    public void Flush() {
+        if (this.readOnly) { throw new InvalidOperationException("RecordTable " + this.name + " is opened read-only"); }
+        if (this.ioMtx == 0) { return; }
+        this.tlock.EnterWrite();
+        try {
+            this.CheckpointLocked();
+        } catch (IOException ex) {
+            if (this.lastError == "") { this.lastError = "checkpoint failed: " + ex.Message; }
+            throw;
+        } finally {
+            this.tlock.ExitWrite();
+        }
+    }
+
+    public void Close() {
+        if (this.ioMtx == 0) { return; }
+        this.tlock.EnterWrite();
+        try {
+            // Failed/active-transaction handles release resources without publishing staged state.
+            if (!this.readOnly && this.lastError == "" && !this.inTx && this.schema != null && this.file != null) {
+                this.CheckpointLocked();
+            }
+        } catch (IOException ex) {
+            // Close is also used by facade cleanup: retain the failure without stopping other releases.
+            if (this.lastError == "") { this.lastError = "close checkpoint failed: " + ex.Message; }
+        } finally {
+            if (this.file != null) { this.file.Close(); }
+            if (this.blobFile != null) { this.blobFile.Close(); }
+            if (this.walFile != null) { this.walFile.Close(); }
+            this.txOps.Clear();
+            this.inTx = false;
+            this.beforePersistenceIo = null;
+            this.tlock.ExitWrite();
+            Mutex.Destroy(this.ioMtx);
+            this.ioMtx = 0;
+            this.tlock.Close();
+        }
+    }
+
+}
