@@ -67,12 +67,20 @@ public class EhCodegen {
     /// instead of zan_eh_tls_get -> pthread_getspecific. CoreEh.EhTlsExit parks exited threads'
     /// blocks instead of freeing them on these targets, so a cached address never dangles.
     public bool TlsCache;
+    /// Apple arm64 with the runtime in this module: the cache helper reads the block straight
+    /// from the thread's pthread TSD slot (`mrs tpidrro_el0` + loads, key from the runtime's
+    /// zan_eh_tls_keyp1) instead of a Mach-O thread_local, which costs a TLV call per access.
+    public bool DarwinTsdDirect;
     private nint tlsCachedFn;
     private nint tlsCachedTy;
 
     private nint GetTlsCachedFn(LlvmBuilder builder, nint slowTy, nint slowFn) {
         if (this.tlsCachedFn != 0) { return this.tlsCachedFn; }
         nint ptrTy = this.ctx.PtrType();
+        if (this.DarwinTsdDirect) {
+            nint direct = this.BuildDarwinTsdCachedFn(builder, slowTy, slowFn);
+            if (direct != 0) { return direct; }
+        }
         nint cache = this.mod.AddGlobal(ptrTy, "zan_eh_tls_cache");
         this.mod.SetInitializer(cache, this.ctx.ConstPointerNull(ptrTy));
         this.mod.SetLinkage(cache, LlvmLinkage.Internal);
@@ -100,6 +108,46 @@ public class EhCodegen {
         nint got = builder.BuildCall2(slowTy, slowFn, new nint[0], "p");
         builder.BuildStore(got, cache);
         builder.BuildRet(got);
+        if (savedBb != 0) { builder.PositionAtEnd(savedBb); }
+        this.tlsCachedFn = fn;
+        return fn;
+    }
+
+    private nint BuildDarwinTsdCachedFn(LlvmBuilder builder, nint slowTy, nint slowFn) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i64Ty = this.ctx.Int64Type();
+        nint keyFn = this.mod.GetNamedFunction("zan_eh_tls_keyp1");
+        if (keyFn == 0) { return 0; }
+        nint keyTy = this.ctx.FunctionType(i64Ty, new nint[0], false);
+        nint readTy = 0;
+        nint readFn = this.mod.GetIntrinsic("llvm.read_register", new nint[] { i64Ty }, out readTy);
+        if (readFn == 0 || readTy == 0) { return 0; }
+        nint regName = this.ctx.MetadataAsValue(this.ctx.MDNode(new nint[] { this.ctx.MDString("tpidrro_el0") }));
+        if (regName == 0) { return 0; }
+
+        this.tlsCachedTy = this.ctx.FunctionType(ptrTy, new nint[0], false);
+        nint fn = this.mod.AddFunction("zan_eh_tls_cached", this.tlsCachedTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        this.mod.AddFunctionAttr(fn, "noinline");
+        nint savedBb = builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint tsdBb = this.mod.AppendBasicBlock(fn, "tsd");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+        nint hitBb = this.mod.AppendBasicBlock(fn, "hit");
+        builder.PositionAtEnd(entryBb);
+        nint kp1 = builder.BuildCall2(keyTy, keyFn, new nint[0], "kp1");
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, kp1, zero64, "nokey"), slowBb, tsdBb);
+        builder.PositionAtEnd(tsdBb);
+        nint key = builder.BuildSub(kp1, this.ctx.ConstInt(i64Ty, 1UL, false), "key");
+        nint tsd = builder.BuildIntToPtr(builder.BuildCall2(readTy, readFn, new nint[] { regName }, "tsd"), ptrTy, "tsd.p");
+        nint cur = builder.BuildLoad2(ptrTy, builder.BuildInBoundsGep2(ptrTy, tsd, new nint[] { key }, "slot"), "c");
+        builder.BuildCondBr(builder.BuildICmp(LlvmIntPredicate.Eq, cur, this.ctx.ConstPointerNull(ptrTy), "miss"), slowBb, hitBb);
+        builder.PositionAtEnd(hitBb);
+        builder.BuildRet(cur);
+        builder.PositionAtEnd(slowBb);
+        builder.BuildRet(builder.BuildCall2(slowTy, slowFn, new nint[0], "p"));
         if (savedBb != 0) { builder.PositionAtEnd(savedBb); }
         this.tlsCachedFn = fn;
         return fn;

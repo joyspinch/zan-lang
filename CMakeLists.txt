@@ -7310,6 +7310,16 @@ add_test(NAME codegen_list_width_hoist
   -P ${CMAKE_SOURCE_DIR}/tests/run_list_width_hoist_ir.cmake)
 set_tests_properties(codegen_list_width_hoist PROPERTIES TIMEOUT 120)
 
+# Apple arm64 reads per-thread runtime state (allocator cache, EH/ARC block) straight from the
+# pthread TSD slot instead of calling pthread_getspecific or a Mach-O thread_local accessor.
+add_test(NAME codegen_darwin_tsd
+  COMMAND ${CMAKE_COMMAND}
+  -DZANC=${_zanc2_tool_compiler}
+  -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/darwin_tsd.zan
+  -DWORKDIR=${CMAKE_BINARY_DIR}
+  -P ${CMAKE_SOURCE_DIR}/tests/run_darwin_tsd_ir.cmake)
+set_tests_properties(codegen_darwin_tsd PROPERTIES TIMEOUT 120)
+
 # A pointer-width native handle must never be implicitly truncated into a
 # fixed 32-bit int. Exercise every conversion boundary independently so a new
 # lowering path cannot bypass the source-language diagnostic.

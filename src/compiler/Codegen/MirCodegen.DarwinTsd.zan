@@ -1,0 +1,58 @@
+using System;
+using Zan.Compiler.Llvm;
+
+namespace Zan.Compiler.Codegen;
+
+// Apple arm64: pthread_getspecific(key) is tsd[key], with the thread's TSD base in TPIDRRO_EL0.
+// That layout is the one libpthread's own inline _pthread_getspecific_direct (tsd_private.h) and
+// the Swift runtime rely on, so it is fixed ABI on macOS and iOS.
+//
+// The runtime keeps every per-thread block (allocator cache, EH/ARC block, IO/timer/sync state)
+// behind a pthread key, and the allocator and ARC release paths look one up per allocation, free
+// or final release. As a call that is stub -> libpthread -> 3 instructions; defining the module's
+// own declaration as an internal always-inline body makes each lookup `mrs` + one load.
+public partial class MirCodegen {
+    private bool darwinArm64Tsd;
+
+    private static bool IsDarwinArm64Triple(string triple) {
+        if (triple == null || triple.Length == 0) { return false; }
+        string low = triple.ToLower();
+        bool apple = low.Contains("apple") || low.Contains("darwin") || low.Contains("macos") || low.Contains("ios");
+        return apple && (low.StartsWith("arm64") || low.StartsWith("aarch64"));
+    }
+
+    private void InlineDarwinTsdGet() {
+        if (!this.darwinArm64Tsd) { return; }
+        nint fn = this.mod.GetNamedFunction("pthread_getspecific");
+        if (fn == 0 || !this.mod.IsDeclaration(fn)) { return; }
+        nint i64Ty = this.ctx.Int64Type();
+        nint ptrTy = this.ctx.PtrType();
+        // DllImport declarations return `nint` (i64) or a pointer; the slot is loaded as that type.
+        nint retTy = this.ctx.FunctionReturnType(fn);
+        if (retTy != i64Ty && retTy != ptrTy) { return; }
+        nint readTy = 0;
+        nint readFn = this.mod.GetIntrinsic("llvm.read_register", new nint[] { i64Ty }, out readTy);
+        if (readFn == 0 || readTy == 0) { return; }
+        nint regName = this.ctx.MetadataAsValue(this.ctx.MDNode(new nint[] { this.ctx.MDString("tpidrro_el0") }));
+        if (regName == 0) { return; }
+
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "alwaysinline");
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        this.mod.AddFunctionAttr(fn, "willreturn");
+        nint savedBb = this.builder.GetInsertBlock();
+        this.debugInfo.ClearLocation(this.builder);
+        nint entry = this.mod.AppendBasicBlock(fn, "entry");
+        this.builder.PositionAtEnd(entry);
+        nint key = this.mod.GetParam(fn, 0U);
+        // pthread_key_t is unsigned long on Darwin; a declaration taking a 32-bit key widens it.
+        if (this.ctx.TypeOf(key) != i64Ty) {
+            key = this.builder.BuildZExt(key, i64Ty, "key");
+        }
+        nint tsd = this.builder.BuildCall2(readTy, readFn, new nint[] { regName }, "tsd");
+        nint basePtr = this.builder.BuildIntToPtr(tsd, ptrTy, "tsd.p");
+        nint slot = this.builder.BuildInBoundsGep2(ptrTy, basePtr, new nint[] { key }, "slot");
+        this.builder.BuildRet(this.builder.BuildLoad2(retTy, slot, "v"));
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+    }
+}
