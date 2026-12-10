@@ -14,6 +14,7 @@ public class PoolCore<T> {
     bool openFailed;
     int skipped;
     int retryEvery;
+    object syncLock;
 
     public PoolCore(int maxSize) {
         if (maxSize < 1) { maxSize = 1; }
@@ -27,6 +28,7 @@ public class PoolCore<T> {
         this.openFailed = false;
         this.skipped = 0;
         this.retryEvery = 64;
+        this.syncLock = new object();
     }
 
     // 回调按次传入而非长期持有，避免实例打开器与连接池形成 ARC 环。
@@ -102,7 +104,7 @@ public class PoolCore<T> {
     }
 
     T TakeIdleEntry(bool requireClosed) {
-        lock (this) {
+        lock (this.syncLock) {
             if (this.closed != requireClosed || this.idle.Count == 0) {
                 return null;
             }
@@ -118,7 +120,7 @@ public class PoolCore<T> {
 
     // 仅回收仍在 borrowed 中的连接，避免重复归还误释放槽位；返回 false 表示池已关闭需调用方销毁。
     public bool Pool(T c) {
-        lock (this) {
+        lock (this.syncLock) {
             if (!this.RemoveBorrowed(c)) { return true; }
             if (this.closed) {
                 if (this.liveCount > 0) { this.liveCount = this.liveCount - 1; }
@@ -134,7 +136,7 @@ public class PoolCore<T> {
 
     // 只有确实从 borrowed 摘除才递减 liveCount，防止重复 Drop 把 liveCount 减穿而超限建连。
     public void Drop(T c) {
-        lock (this) {
+        lock (this.syncLock) {
             if (!this.RemoveBorrowed(c)) { return; }
             if (this.liveCount > 0) { this.liveCount = this.liveCount - 1; }
             if (this.waiting > 0) { this.gate.Signal(); }
@@ -144,7 +146,7 @@ public class PoolCore<T> {
     public bool Borrow(T c) { return this.CompleteReserve(c, false); }
 
     bool CompleteReserve(T c, bool clearBackoff) {
-        lock (this) {
+        lock (this.syncLock) {
             if (this.closed) {
                 if (this.liveCount > 0) { this.liveCount = this.liveCount - 1; }
                 return false;
@@ -159,7 +161,7 @@ public class PoolCore<T> {
     }
 
     public bool TryReserve() {
-        lock (this) {
+        lock (this.syncLock) {
             if (!this.closed && this.liveCount < this.maxSize) {
                 this.liveCount = this.liveCount + 1;
                 return true;
@@ -169,14 +171,14 @@ public class PoolCore<T> {
     }
 
     public void UndoReserve() {
-        lock (this) {
+        lock (this.syncLock) {
             if (this.liveCount > 0) { this.liveCount = this.liveCount - 1; }
             if (this.waiting > 0) { this.gate.Signal(); }
         }
     }
 
     public bool RemoveBorrowed(T c) {
-        lock (this) {
+        lock (this.syncLock) {
             int n = this.borrowed.Count;
             for (int i = 0; i < n; i = i + 1) {
                 if (this.borrowed[i] == c) {
@@ -190,7 +192,7 @@ public class PoolCore<T> {
 
     // 后端不可达时按计数退避（每 retryEvery 次放行一次重试），不依赖时钟，跨平台一致。
     public bool OpenBlocked() {
-        lock (this) {
+        lock (this.syncLock) {
             if (!this.openFailed) { return false; }
             this.skipped = this.skipped + 1;
             if (this.skipped >= this.retryEvery) {
@@ -204,7 +206,7 @@ public class PoolCore<T> {
     public void NoteOpenFailed() { this.BeginOpenFailure(); }
 
     bool BeginOpenFailure() {
-        lock (this) {
+        lock (this.syncLock) {
             bool first = !this.openFailed;
             this.openFailed = true;
             this.skipped = 0;
@@ -213,41 +215,41 @@ public class PoolCore<T> {
     }
 
     public void NoteOpenOk() {
-        lock (this) {
+        lock (this.syncLock) {
             this.openFailed = false;
             this.skipped = 0;
         }
     }
 
     public bool OpenFailing() {
-        lock (this) { return this.openFailed; }
+        lock (this.syncLock) { return this.openFailed; }
     }
 
     public Gate Waiter() { return this.gate; }
 
     public void EnterWait() {
-        lock (this) { this.waiting = this.waiting + 1; }
+        lock (this.syncLock) { this.waiting = this.waiting + 1; }
     }
 
     public void LeaveWait() {
-        lock (this) {
+        lock (this.syncLock) {
             if (this.waiting > 0) { this.waiting = this.waiting - 1; }
         }
     }
 
-    public int IdleCount() { lock (this) { return this.idle.Count; } }
-    public int LiveCount() { lock (this) { return this.liveCount; } }
-    public int WaitingCount() { lock (this) { return this.waiting; } }
+    public int IdleCount() { lock (this.syncLock) { return this.idle.Count; } }
+    public int LiveCount() { lock (this.syncLock) { return this.liveCount; } }
+    public int WaitingCount() { lock (this.syncLock) { return this.waiting; } }
     public int MaxSize() { return this.maxSize; }
-    public bool IsClosed() { lock (this) { return this.closed; } }
+    public bool IsClosed() { lock (this.syncLock) { return this.closed; } }
 
     public void MarkClosed() {
-        lock (this) { this.closed = true; }
+        lock (this.syncLock) { this.closed = true; }
     }
 
     public void WakeAll() {
         int n = 0;
-        lock (this) { n = this.waiting; }
+        lock (this.syncLock) { n = this.waiting; }
         for (int k = 0; k < n; k = k + 1) { this.gate.Signal(); }
     }
 
@@ -255,7 +257,7 @@ public class PoolCore<T> {
     public async bool WaitForRelease(PoolWait w) {
         if (w == null) { return false; }
         if (w.gated < PoolWait.MaxGateWaits) {
-            lock (this) {
+            lock (this.syncLock) {
                 if (this.closed || this.idle.Count > 0 || this.liveCount < this.maxSize) {
                     return true;
                 }

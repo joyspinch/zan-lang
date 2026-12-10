@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Interop;
+using System.Net.Buffers;
 using System.Net.Sockets;
 using System.Net.Tls;
 using System.Security.Cryptography;
@@ -24,9 +25,11 @@ public partial class MySqlConnection : IDbConnection {
     Queue<string> stmtOrder;
     TlsStream tls;
     public bool tlsVerify = true;
+    object syncLock;
     bool busy;
     Queue<AsyncGate> waiters;
     byte[] hdrBuf;
+    IoPipe readPipe;
 
     public MySqlConnection() {
         this.sock = -1;
@@ -39,12 +42,14 @@ public partial class MySqlConnection : IDbConnection {
         this.stmtBySql = new Dictionary<string, int>();
         this.stmtOrder = new Queue<string>();
         this.tls = null;
+        this.syncLock = new object();
         this.hdrBuf = new byte[5];
+        this.readPipe = null;
     }
 
     private async bool AcquireLock() {
         AsyncGate g = null;
-        lock (this) {
+        lock (this.syncLock) {
             if (!this.busy) {
                 this.busy = true;
                 return true;
@@ -62,7 +67,7 @@ public partial class MySqlConnection : IDbConnection {
             g.Close();
             if (!acquired) {
                 bool foundInQueue = false;
-                lock (this) {
+                lock (this.syncLock) {
                     if (this.waiters != null) {
                         int n = this.waiters.Count();
                         for (int i = 0; i < n; i = i + 1) {
@@ -78,7 +83,7 @@ public partial class MySqlConnection : IDbConnection {
     }
 
     private void ReleaseLock() {
-        lock (this) {
+        lock (this.syncLock) {
             if (this.waiters != null && this.waiters.Count() > 0) {
                 AsyncGate g = this.waiters.Dequeue();
                 g.Signal();
@@ -86,6 +91,12 @@ public partial class MySqlConnection : IDbConnection {
                 this.busy = false;
             }
         }
+    }
+
+    private void DisposeReadPipe() {
+        IoPipe rp = this.readPipe;
+        this.readPipe = null;
+        if (rp != null) { rp.Dispose(); }
     }
 
     private async int recvExact(byte[] dst, int off, int need) {
@@ -99,21 +110,24 @@ public partial class MySqlConnection : IDbConnection {
             }
             return have;
         }
+        if (this.readPipe == null) {
+            this.readPipe = new IoPipe();
+        }
+        IoPipe pipe = this.readPipe;
         int got = 0;
-        byte[] tmp = null;
         while (got < need) {
-            if (off == 0 && got == 0) {
-                int n = await Socket.RecvOv(this.sock, dst, need);
-                if (n <= 0) { return got; }
-                got = got + n;
-            } else {
-                int remain = need - got;
-                if (tmp == null || tmp.Length < remain) { tmp = new byte[remain + 1]; }
-                int n = await Socket.RecvOv(this.sock, tmp, remain);
-                if (n <= 0) { return got; }
-                NativeMemory.Copy((nint)dst + (nint)(off + got), (nint)tmp, n);
-                got = got + n;
+            int avail = pipe.ReadableBytes();
+            if (avail > 0) {
+                int take = need - got;
+                if (take > avail) { take = avail; }
+                got = got + pipe.Read(dst, off + got, take);
+                if (got >= need) { break; }
             }
+            int cap = pipe.ContiguousWritable();
+            if (cap <= 0) { return got; }
+            int n = await Socket.RecvPtrAsync(this.sock, pipe.WritePtr(), cap);
+            if (n <= 0) { return got; }
+            pipe.AdvanceWriter(n);
         }
         return got;
     }
@@ -371,6 +385,7 @@ public partial class MySqlConnection : IDbConnection {
             this.lastError = "TLS CA bundle unreadable: " + sslCa;
             return false;
         }
+        this.DisposeReadPipe();
         this.tls = await TlsStream.ConnectAsync(tlsCtx, this.sock, host, 15000);
         if (this.tls == null) {
             this.lastError = "TLS handshake failed: " + TlsStream.LastError();

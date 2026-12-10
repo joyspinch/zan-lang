@@ -20,6 +20,7 @@ public partial class RedisClient {
     private const int MaxProtocolArrayDepth = 64;
     int maxReplyPayloadBytes;
     int maxReplyNodes;
+    object syncLock;
     bool busy;
     Queue<AsyncGate> waiters;
 
@@ -80,6 +81,7 @@ public partial class RedisClient {
         this.tmp = null;
         this.tmpcap = 16384;
         this.tls = null;
+        this.syncLock = new object();
         this.busy = false;
         this.waiters = new Queue<AsyncGate>();
         this.pool = null;
@@ -221,7 +223,7 @@ public partial class RedisClient {
 
     async bool AcquireLock() {
         AsyncGate g = null;
-        lock (this) {
+        lock (this.syncLock) {
             if (!this.busy) {
                 this.busy = true;
                 return true;
@@ -239,7 +241,7 @@ public partial class RedisClient {
             g.Close();
             if (!acquired) {
                 bool handoff = false;
-                lock (this) {
+                lock (this.syncLock) {
                     if (this.waiters != null) {
                         int n = this.waiters.Count();
                         bool removed = false;
@@ -263,7 +265,7 @@ public partial class RedisClient {
 
     void ReleaseLock() {
         AsyncGate g = null;
-        lock (this) {
+        lock (this.syncLock) {
             if (this.waiters != null && this.waiters.Count() > 0) {
                 g = this.waiters.Dequeue();
             } else {
@@ -277,7 +279,7 @@ public partial class RedisClient {
         RedisPool p = null;
         TlsStream t = null;
         nint s = -1;
-        lock (this) {
+        lock (this.syncLock) {
             p = this.pool;
             this.pool = null;
             t = this.tls;
@@ -358,19 +360,31 @@ public partial class RedisClient {
     }
 
     async int fillMore(int maxBytes) {
-        if (!this.connected || maxBytes <= 0 || this.tmp == null) { return 0; }
+        if (!this.connected || maxBytes <= 0) { return 0; }
         int take = maxBytes < this.tmpcap ? maxBytes : this.tmpcap;
-        int n = this.tls != null
-            ? await this.tls.RecvBytesAsync(this.tmp, 0, take)
-            : await Socket.RecvIntoAsync(this.sock, this.tmp, take);
-        if (n <= 0) {
+        if (this.tls == null) {
+            if (!this.ensureRoom(take)) { return 0; }
+            byte[] buf = this.inbuf;
+            if (buf == null) { return 0; }
+            int n = await Socket.RecvPtrAsync(this.sock, (nint)buf + (nint)this.intail, take);
+            if (!this.connected || this.inbuf != buf) { return 0; }
+            if (n <= 0) {
+                this.failProtocol("truncated RESP reply");
+                return 0;
+            }
+            this.intail = this.intail + n;
+            return n;
+        }
+        if (this.tmp == null) { return 0; }
+        int tn = await this.tls.RecvBytesAsync(this.tmp, 0, take);
+        if (tn <= 0) {
             this.failProtocol("truncated RESP reply");
             return 0;
         }
-        if (!this.ensureRoom(n)) { return 0; }
-        NativeMemory.Copy((nint)this.inbuf + (nint)this.intail, (nint)this.tmp, n);
-        this.intail = this.intail + n;
-        return n;
+        if (!this.ensureRoom(tn)) { return 0; }
+        NativeMemory.Copy((nint)this.inbuf + (nint)this.intail, (nint)this.tmp, tn);
+        this.intail = this.intail + tn;
+        return tn;
     }
 
     async bool ensureAvailable(int need) {

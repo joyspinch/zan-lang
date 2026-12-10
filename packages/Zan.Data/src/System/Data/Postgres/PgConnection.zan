@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Net.Buffers;
 using System.Net.Sockets;
 using System.Net.Tls;
 using System.Text;
@@ -55,8 +56,11 @@ public partial class PgConnection : IDbConnection {
     // 消息构造器（单连接内串行使用）
     byte[] bb;
     int bp;
+    object syncLock;
     bool busy;
     Queue<AsyncGate> waiters;
+    byte[] hdrBuf;
+    IoPipe readPipe;
 
     internal bool HasAsyncTls() {
         return this.tls != null && this.syncTls == null;
@@ -64,7 +68,7 @@ public partial class PgConnection : IDbConnection {
 
     async bool AcquireLock() {
         AsyncGate g = null;
-        lock (this) {
+        lock (this.syncLock) {
             if (!this.busy) {
                 this.busy = true;
                 return true;
@@ -82,7 +86,7 @@ public partial class PgConnection : IDbConnection {
             g.Close();
             if (!acquired) {
                 bool foundInQueue = false;
-                lock (this) {
+                lock (this.syncLock) {
                     if (this.waiters != null) {
                         int n = this.waiters.Count();
                         for (int i = 0; i < n; i = i + 1) {
@@ -99,7 +103,7 @@ public partial class PgConnection : IDbConnection {
 
     void ReleaseLock() {
         AsyncGate g = null;
-        lock (this) {
+        lock (this.syncLock) {
             if (this.waiters != null && this.waiters.Count() > 0) {
                 g = this.waiters.Dequeue();
             } else {
@@ -152,6 +156,15 @@ public partial class PgConnection : IDbConnection {
         this.backendSecret = 0;
         this.bb = null;
         this.bp = 0;
+        this.syncLock = new object();
+        this.hdrBuf = new byte[6];
+        this.readPipe = null;
+    }
+
+    internal void DisposeReadPipe() {
+        IoPipe rp = this.readPipe;
+        this.readPipe = null;
+        if (rp != null) { rp.Dispose(); }
     }
 
     // 消息构造器
@@ -320,7 +333,8 @@ public partial class PgConnection : IDbConnection {
     // 收一条后端消息：类型字节 + 大端长度。负载存入 pay，
     // 长度记入 msgLen（含长度域自身）。连接关闭返回 null。
     byte[] recvMessageSync() {
-        byte[] hdr = new byte[6];
+        byte[] hdr = this.hdrBuf;
+        if (hdr == null) { hdr = new byte[6]; this.hdrBuf = hdr; }
         int got = this.recvExactSync(hdr, 0, 5);
         if (got < 5) { return null; }
         this.msgType = hdr[0] & 255;
@@ -355,13 +369,24 @@ public partial class PgConnection : IDbConnection {
             }
             return have;
         }
+        if (this.readPipe == null) {
+            this.readPipe = new IoPipe();
+        }
+        IoPipe pipe = this.readPipe;
         int got = 0;
-        byte[] tmp = new byte[need + 1];
         while (got < need) {
-            int n = await Socket.RecvOv(this.sock, tmp, need - got);
+            int avail = pipe.ReadableBytes();
+            if (avail > 0) {
+                int take = need - got;
+                if (take > avail) { take = avail; }
+                got = got + pipe.Read(dst, off + got, take);
+                if (got >= need) { break; }
+            }
+            int cap = pipe.ContiguousWritable();
+            if (cap <= 0) { return got; }
+            int n = await Socket.RecvPtrAsync(this.sock, pipe.WritePtr(), cap);
             if (n <= 0) { return got; }
-            NativeMemory.Copy((nint)dst + (nint)(off + got), (nint)tmp, n);
-            got = got + n;
+            pipe.AdvanceWriter(n);
         }
         return got;
     }
@@ -395,7 +420,8 @@ public partial class PgConnection : IDbConnection {
     }
 
     async byte[] recvMessageAsync() {
-        byte[] hdr = new byte[6];
+        byte[] hdr = this.hdrBuf;
+        if (hdr == null) { hdr = new byte[6]; this.hdrBuf = hdr; }
         int got = await this.recvExactAsync(hdr, 0, 5);
         if (got < 5) { return null; }
         this.msgType = hdr[0] & 255;
@@ -669,6 +695,7 @@ public partial class PgConnection : IDbConnection {
                     this.lastError = "sslrootcert could not be read: " + this.sslRootCert;
                     return false;
                 }
+                this.DisposeReadPipe();
                 this.tls = await TlsStream.ConnectAsync(ctx, this.sock, this.host, 15000);
                 if (this.tls == null) {
                     this.lastError = "TLS handshake failed: " + TlsStream.LastError();
