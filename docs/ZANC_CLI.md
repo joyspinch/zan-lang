@@ -822,6 +822,7 @@ Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认�
 | `--emit-api-json <path>` | — | 输出确定性 JSON API 与依赖图（`-` 输出到 stdout） |
 | `--emit-deps <path>` | — | 语义检查通过后写出拉入过滤后实际加载的源文件，每行一个绝对路径，跳过合成源。支持 `--check-only`，常规编译继续生成产物。无法写入时向 stderr 报错，编译继续 |
 | `--strict-ai` | 关 | 开启编译期 AI 代码质量与架构门禁（`A9001`–`A9006`） |
+| `--check-capabilities` | `--publish`/`--release` 自动启用 | 静态推导包与工程调用图能力（`Net`/`File`/`Process`/`Registry`/`Clipboard`/`Native`）并校验「推导 ⊆ 清单声明」（`zan.proj`/`zan.pkg`/`zan.json` `capabilities`），越权报 `S0133`（S7） |
 | `--strict-bounds` | 关 | 把**编译期可证明**的数组越界从告警升级为错误：默认发 `S0204`（告警，编译照常产出，运行期边界检查仍在），加此旗标改发 `S0205`（错误，编译直接失败）。只报"可证明"的：常量下标落在编译期已知长度的数组之外（含负下标）；窄化转型后的下标（`(byte)300` 运行期是 44）、非常量下标、传给调用的数组、多维数组一律不报——宁可漏报不可误报 |
 | `--cache-dir <dir>` | — | 在 `<dir>` 启用基于内容哈希的增量目标文件缓存 |
 | `--codegen-units <n>` | `0`（自动） | 可执行文件的并行 LLVM 代码生成单元数：`0` 按 MIR 规模自动（约每 4 万条 MIR 指令一个单元，最多 8 个；小程序仍为单单元），`1` 关闭，`N` 固定 N 个（≤64）。所有函数声明完成后 fork N 个子进程，各自完整降级但只保留自己的函数体，独立跑优化与出码，最后一起链接。产物只取决于程序和单元数，与核数无关（可复现）。仅限 POSIX 宿主、非 Windows/WASM 目标的可执行文件；`-g`、`--emit-ll/bc`、`-c`、`--cache-dir`、`--embed` 及带 `[Alias]` 的程序自动退回单单元 |

@@ -629,6 +629,173 @@ public class PackageDiscovery {
         return end == full.Length ? full : full.Substring(0, end);
     }
 
+    /// <summary>Locates the nearest zan.pkg / zan.proj / zan.json manifest for a source file.</summary>
+    public static string FindManifestForFile(string filePath) {
+        if (filePath == null || filePath.Length == 0 || filePath.StartsWith("<")) { return ""; }
+        string full = Path.GetFullPath(filePath);
+        string dir = Path.GetDirectoryName(full);
+        int depth = 0;
+        while (dir != null && dir.Length > 0 && depth < 16) {
+            // Stop before calling Path.GetFullPath("D:"), which Windows resolves to CWD on drive D:.
+            if (dir.Length == 2 && (dir[1] & 255) == 58) { break; }
+            string clean = PackageDiscovery.NormalizeCleanDir(dir);
+            if (clean.Length == 0) { break; }
+            string pkgPath = clean + "/zan.pkg";
+            if (File.Exists(pkgPath)) { return pkgPath; }
+            string projPath = clean + "/zan.proj";
+            if (File.Exists(projPath)) { return projPath; }
+            string jsonPath = clean + "/zan.json";
+            if (File.Exists(jsonPath)) { return jsonPath; }
+            if (clean == "/" || (clean.Length == 3 && (clean[1] & 255) == 58 && (clean[2] & 255) == 47)) {
+                break;
+            }
+            string parent = Path.GetDirectoryName(clean);
+            if (parent == null || parent.Length == 0) { break; }
+            if (parent.Length == 2 && (parent[1] & 255) == 58) { break; }
+            string cleanParent = PackageDiscovery.NormalizeCleanDir(parent);
+            if (cleanParent == clean) { break; }
+            dir = cleanParent;
+            depth = depth + 1;
+        }
+        return "";
+    }
+
+    /// <summary>
+    /// Reads declared capability names (`capabilities = [...]` / `[capabilities]` in
+    /// zan.proj / zan.pkg, or `"capabilities": [...]` in zan.json). Sets
+    /// <paramref name="hasCapabilities"/> to true when the manifest explicitly declares a
+    /// capabilities field/section (even if the list is empty `[]`).
+    /// </summary>
+    public static bool TryReadManifestCapabilities(
+        string manifestPath,
+        out bool hasCapabilities,
+        List<string> declaredCaps
+    ) {
+        hasCapabilities = false;
+        if (manifestPath == null || manifestPath.Length == 0 || !File.Exists(manifestPath)) {
+            return false;
+        }
+        string text = File.ReadAllText(manifestPath);
+        if (text == null || text.Length == 0) { return true; }
+
+        if (manifestPath.EndsWith(".json")) {
+            return PackageDiscovery.ParseJsonCapabilities(text, out hasCapabilities, declaredCaps);
+        }
+
+        string section = "";
+        bool inArray = false;
+        StringBuilder arrayBuf = new StringBuilder();
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && (text[i] & 255) != 10) { continue; }
+            string rawLine = text.Substring(start, i - start);
+            start = i + 1;
+            string line = PackageDiscovery.StripLineComment(rawLine).Trim();
+            if (line.Length == 0) { continue; }
+
+            if (inArray) {
+                arrayBuf.Append(" ");
+                arrayBuf.Append(line);
+                if (line.IndexOf("]") >= 0) {
+                    PackageDiscovery.ExtractBracketItems(arrayBuf.ToString(), declaredCaps);
+                    arrayBuf.Clear();
+                    inArray = false;
+                }
+                continue;
+            }
+
+            if (line.StartsWith("[") && line.EndsWith("]")) {
+                section = line.Substring(1, line.Length - 2).Trim().ToLower();
+                if (section == "capabilities") {
+                    hasCapabilities = true;
+                }
+                continue;
+            }
+
+            if (section == "capabilities") {
+                string item = PackageDiscovery.UnquoteItem(line);
+                if (item.Length > 0) { declaredCaps.Add(item); }
+                continue;
+            }
+
+            int eq = line.IndexOf("=");
+            if (eq <= 0) { continue; }
+            string key = line.Substring(0, eq).Trim().ToLower();
+            if (key != "capabilities") { continue; }
+            hasCapabilities = true;
+            string val = line.Substring(eq + 1, line.Length - eq - 1).Trim();
+            if (val.StartsWith("[")) {
+                if (val.IndexOf("]") >= 0) {
+                    PackageDiscovery.ExtractBracketItems(val, declaredCaps);
+                } else {
+                    arrayBuf.Clear();
+                    arrayBuf.Append(val);
+                    inArray = true;
+                }
+            } else {
+                PackageDiscovery.SplitCsvCapabilities(val, declaredCaps);
+            }
+        }
+        return true;
+    }
+
+    private static bool ParseJsonCapabilities(string json, out bool hasCapabilities, List<string> declaredCaps) {
+        hasCapabilities = false;
+        int idx = json.IndexOf("\"capabilities\"");
+        if (idx < 0) { return true; }
+        int pos = idx + 14;
+        while (pos < json.Length && ((json[pos] & 255) <= 32 || (json[pos] & 255) == 58)) {
+            pos = pos + 1;
+        }
+        if (pos >= json.Length || (json[pos] & 255) != 91) { return true; } // '['
+        hasCapabilities = true;
+        int end = json.IndexOf("]", pos + 1);
+        if (end < 0) { end = json.Length; }
+        PackageDiscovery.ExtractBracketItems(json.Substring(pos, end - pos + (end < json.Length ? 1 : 0)), declaredCaps);
+        return true;
+    }
+
+    private static string StripLineComment(string line) {
+        bool inStr = false;
+        for (int i = 0; i < line.Length; i = i + 1) {
+            int ch = line[i] & 255;
+            if (ch == 34 && (i == 0 || (line[i - 1] & 255) != 92)) {
+                inStr = !inStr;
+            } else if (ch == 35 && !inStr) {
+                return line.Substring(0, i);
+            }
+        }
+        return line;
+    }
+
+    private static void ExtractBracketItems(string text, List<string> outCaps) {
+        int l = text.IndexOf("[");
+        int r = text.LastIndexOf("]");
+        string inner = (l >= 0 && r > l) ? text.Substring(l + 1, r - l - 1) : text;
+        PackageDiscovery.SplitCsvCapabilities(inner, outCaps);
+    }
+
+    private static void SplitCsvCapabilities(string text, List<string> outCaps) {
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && (text[i] & 255) != 44) { continue; }
+            string item = PackageDiscovery.UnquoteItem(text.Substring(start, i - start).Trim());
+            if (item.Length > 0) { outCaps.Add(item); }
+            start = i + 1;
+        }
+    }
+
+    private static string UnquoteItem(string s) {
+        if (s == null) { return ""; }
+        string t = s.Trim();
+        if (t.EndsWith(",")) { t = t.Substring(0, t.Length - 1).Trim(); }
+        if (t.Length >= 2 && ((t[0] & 255) == 34 || (t[0] & 255) == 39) &&
+            (t[t.Length - 1] & 255) == (t[0] & 255)) {
+            t = t.Substring(1, t.Length - 2).Trim();
+        }
+        return t;
+    }
+
     private static int LastDotIndex(string s) {
         if (s == null) { return -1; }
         for (int i = s.Length - 1; i >= 0; i = i - 1) {

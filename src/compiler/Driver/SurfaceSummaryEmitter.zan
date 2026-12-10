@@ -448,6 +448,12 @@ public class SurfaceSummaryEmitter {
                     this.AddCallEdge(methodIdx, calleeIdx, line, caughtStack, virtTargets);
                 }
             }
+            if (calleeSym > 0 && !this.mIsStdlib[methodIdx]) {
+                int directCap = this.DetectDirectCallSymCapability(calleeSym);
+                if (directCap >= 0 && this.mCapKind[methodIdx] < 0) {
+                    this.mCapKind[methodIdx] = directCap;
+                }
+            }
             // Scan receiver (not callee method itself as value ref) and arguments.
             if (n.A >= 0 && n.A < this.arena.NodeCount()) {
                 AstNode cal = this.arena.GetNode(n.A);
@@ -455,6 +461,29 @@ public class SurfaceSummaryEmitter {
                     this.ScanBody(methodIdx, cal.A, caughtStack, insideLambda, virtTargets);
                 } else if (cal.Kind != AstKind.Ident) {
                     this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets);
+                }
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                this.ScanBody(methodIdx, this.arena.GetChild(nodeId, i), caughtStack, insideLambda, virtTargets);
+            }
+            return;
+        }
+
+        if (n.Kind == AstKind.NewObj) {
+            int ctorSym = this.sema.GetNodeSymbol(nodeId);
+            int calleeIdx = -1;
+            if (ctorSym > 0 && this.symToMethodIdx.TryGetValue(ctorSym, out calleeIdx)) {
+                int line = this.GetLine(n.Span);
+                if (insideLambda) {
+                    this.mValRefs[methodIdx].Add(calleeIdx);
+                } else {
+                    this.AddCallEdge(methodIdx, calleeIdx, line, caughtStack, virtTargets);
+                }
+            }
+            if (ctorSym > 0 && !this.mIsStdlib[methodIdx]) {
+                int directCap = this.DetectDirectCallSymCapability(ctorSym);
+                if (directCap >= 0 && this.mCapKind[methodIdx] < 0) {
+                    this.mCapKind[methodIdx] = directCap;
                 }
             }
             for (int i = 0; i < n.ListLen; i = i + 1) {
@@ -535,17 +564,45 @@ public class SurfaceSummaryEmitter {
         return 0;
     }
 
+    private int DetectDirectCallSymCapability(int symId) {
+        if (symId <= 0 || this.sema == null || this.sema.Symbols == null) { return -1; }
+        Symbol cs = this.sema.Symbols.GetSymbol(symId);
+        if (!cs.IsValid()) { return -1; }
+        if (cs.ParentSymId > 0) {
+            Symbol own = this.sema.Symbols.GetSymbol(cs.ParentSymId);
+            if (own.IsValid() && own.FullNameId > 0) {
+                string ownFull = this.interner.Get(own.FullNameId);
+                if (ownFull.StartsWith("System.Net") || ownFull.StartsWith("Zan.Net")) { return 0; }
+                if (ownFull == "System.IO.File" || ownFull == "System.IO.Directory" ||
+                    ownFull == "System.IO.FileStream" || ownFull == "System.IO.StreamReader" ||
+                    ownFull == "System.IO.StreamWriter" || ownFull == "System.IO.FileInfo" ||
+                    ownFull == "System.IO.DirectoryInfo" || ownFull == "System.IO.FileSystemWatcher") {
+                    return 1;
+                }
+                if (ownFull == "System.Diagnostics.Process") { return 2; }
+                if (ownFull == "System.Interop.NativeMemory" || ownFull == "System.Interop.Marshal" ||
+                    ownFull == "System.Interop.InlineAsm" || ownFull == "System.NativeMemory" ||
+                    ownFull == "System.Marshal" || ownFull == "System.Interop" ||
+                    ownFull == "System.InlineAsm") {
+                    return 5;
+                }
+            }
+        }
+        return -1;
+    }
+
     private int DetectCapability(int declNodeId, string ownerName, string ownerNs, bool isStdlib) {
         AstNode md = this.arena.GetNode(declNodeId);
         if (md.Kind == AstKind.MethodDecl && md.B < 0 && !isStdlib && ((md.Flags & AstFlags.Extern()) != 0)) {
             return 5; // Native
         }
-        if (ownerNs.StartsWith("System.Net")) { return 0; }
+        if (ownerNs.StartsWith("System.Net") || ownerNs.StartsWith("Zan.Net")) { return 0; }
         if (ownerName == "File" || ownerName == "Directory" || ownerName == "FileStream" ||
+            ownerName == "StreamReader" || ownerName == "StreamWriter" ||
             ownerName == "FileInfo" || ownerName == "DirectoryInfo" || ownerName == "FileSystemWatcher") {
             return 1;
         }
-        if (ownerName == "Process") { return 2; }
+        if (ownerName == "Process" || ownerNs.StartsWith("Pal.Process")) { return 2; }
         if (ownerName == "Registry" || ownerName == "RegistryKey") { return 3; }
         if (ownerName == "Clipboard") { return 4; }
         return -1;
@@ -563,7 +620,8 @@ public class SurfaceSummaryEmitter {
         if (sp.FileId < this.explicitFileCount) { return false; }
         SourceFile sf = this.sourceMap.GetFile(sp.FileId);
         if (sf == null || sf.Path == null) { return false; }
-        return sf.Path.Contains("/stdlib/") || sf.Path.StartsWith("<builtin");
+        string np = sf.Path.Replace("\\", "/");
+        return np.Contains("/stdlib/") || np.Contains("/src/runtime/") || np.StartsWith("<builtin");
     }
 
     private string GetOwnerNamespace(int typeSymId) {
@@ -1217,6 +1275,108 @@ public class SurfaceSummaryEmitter {
         for (int i = 0; i < n.ListLen; i = i + 1) {
             this.ScanLambdaCaptures(this.arena.GetChild(nodeId, i), outerLocals, ref capThis, capLocals, seenLocals);
         }
+    }
+
+    /// <summary>
+    /// S7 capability verification (--publish / --check-capabilities): for every loaded
+    /// zan.proj / zan.pkg / zan.json manifest that declares a `capabilities` field, verifies
+    /// that all transitively inferred capabilities (`Net`, `File`, `Process`, `Registry`,
+    /// `Clipboard`, `Native`) of functions defined under that manifest are declared.
+    /// </summary>
+    public static bool CheckCapabilities(
+        AstArena arena,
+        StringInterner interner,
+        SemaResult sema,
+        SourceMap sourceMap,
+        List<int> unitRoots,
+        int explicitFileCount,
+        DiagEngine diag
+    ) {
+        if (arena == null || sema == null || sourceMap == null || diag == null) { return true; }
+
+        int fileCount = sourceMap.FileCount();
+        Dictionary<string, bool> manifestHasCaps = new Dictionary<string, bool>();
+        Dictionary<string, HashSet<string>> manifestDeclared = new Dictionary<string, HashSet<string>>();
+        string[] fileToManifest = new string[fileCount];
+        bool anyManifestWithCaps = false;
+
+        for (int f = 0; f < fileCount; f = f + 1) {
+            SourceFile sf = sourceMap.GetFile(f);
+            if (sf == null || sf.Path == null || sf.Path.StartsWith("<")) {
+                fileToManifest[f] = "";
+                continue;
+            }
+            string np = sf.Path.Replace("\\", "/");
+            if (f >= explicitFileCount && (np.Contains("/stdlib/") || np.Contains("/src/runtime/"))) {
+                fileToManifest[f] = "";
+                continue;
+            }
+            string mPath = PackageDiscovery.FindManifestForFile(sf.Path);
+            fileToManifest[f] = mPath;
+            if (mPath.Length == 0) { continue; }
+            if (!manifestHasCaps.ContainsKey(mPath)) {
+                bool hasCaps = false;
+                List<string> rawCaps = new List<string>();
+                PackageDiscovery.TryReadManifestCapabilities(mPath, out hasCaps, rawCaps);
+                manifestHasCaps[mPath] = hasCaps;
+                HashSet<string> capSet = new HashSet<string>();
+                for (int k = 0; k < rawCaps.Count; k = k + 1) {
+                    capSet.Add(rawCaps[k].ToLower());
+                }
+                manifestDeclared[mPath] = capSet;
+            }
+            if (manifestHasCaps[mPath]) {
+                anyManifestWithCaps = true;
+            }
+        }
+        if (!anyManifestWithCaps) { return true; }
+
+        SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
+        em.AnalyzeProgram(unitRoots);
+
+        bool allOk = true;
+        HashSet<string> reported = new HashSet<string>();
+        for (int i = 0; i < em.mDeclIds.Count; i = i + 1) {
+            List<int> capKeys = em.mCapKeys[i];
+            if (capKeys.Count == 0) { continue; }
+
+            AstNode md = arena.GetNode(em.mDeclIds[i]);
+            SourceSpan sp = md.Span;
+            if (!sp.IsValid() || sp.FileId < 0 || sp.FileId >= fileCount) { continue; }
+            string mPath = fileToManifest[sp.FileId];
+            if (mPath == null || mPath.Length == 0) { continue; }
+            if (!manifestHasCaps.ContainsKey(mPath) || !manifestHasCaps[mPath]) { continue; }
+
+            HashSet<string> declared = manifestDeclared[mPath];
+            Dictionary<int, string> capChains = em.mCaps[i];
+            for (int k = 0; k < capKeys.Count; k = k + 1) {
+                int capId = capKeys[k];
+                string capName = SurfaceSummaryEmitter.CapName(capId);
+                if (capName.Length == 0) { continue; }
+                string capLow = capName.ToLower();
+                if (declared.Contains(capLow)) { continue; }
+
+                string dedupKey = mPath + "|" + capLow;
+                if (!reported.Add(dedupKey)) { continue; }
+
+                string chain = capChains.ContainsKey(capId) ? capChains[capId] : em.mLabels[i];
+                string msg = "undeclared capability '" + capName + "' used by '" + em.mLabels[i] +
+                             "' (via " + chain + "), not permitted by '" + mPath + "'";
+                string fix = "add \"" + capName + "\" to capabilities in " + mPath;
+                diag.ReportRich(
+                    DiagSeverity.Error,
+                    "S0133",
+                    "capabilities",
+                    msg,
+                    sp,
+                    fix,
+                    null,
+                    null
+                );
+                allOk = false;
+            }
+        }
+        return allOk;
     }
 
     private static void SortStrings(List<string> items) {

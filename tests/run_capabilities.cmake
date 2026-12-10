@@ -1,0 +1,97 @@
+# S7 Package/project capability manifest inference & --publish / --check-capabilities gate (S0133).
+if(NOT DEFINED ZANC2 OR NOT DEFINED CAP_DIR OR NOT DEFINED OUT_DIR)
+  message(FATAL_ERROR "ZANC2, CAP_DIR and OUT_DIR are required")
+endif()
+
+file(MAKE_DIRECTORY "${OUT_DIR}")
+
+function(zanc2_cap_run mode_flag work_dir src_file out_exe rc_var log_var)
+  if("${out_exe}" STREQUAL "")
+    execute_process(
+      COMMAND "${ZANC2}" "${src_file}" --auto-stdlib "${mode_flag}" --check-only
+      WORKING_DIRECTORY "${work_dir}"
+      RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+  else()
+    execute_process(
+      COMMAND "${ZANC2}" "${src_file}" --auto-stdlib "${mode_flag}" -O2 -o "${out_exe}"
+      WORKING_DIRECTORY "${work_dir}"
+      RESULT_VARIABLE rc OUTPUT_VARIABLE outp ERROR_VARIABLE errp TIMEOUT 300)
+  endif()
+  set(${rc_var} "${rc}" PARENT_SCOPE)
+  set(${log_var} "${outp}\n${errp}" PARENT_SCOPE)
+endfunction()
+
+# 1. Clean project declaring capabilities = ["File"] must pass --check-capabilities and --publish.
+set(_ok_dir "${CAP_DIR}/ok_proj")
+zanc2_cap_run("--check-capabilities" "${_ok_dir}" "${_ok_dir}/Main.zan" "" rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] ok_proj --check-capabilities --check-only failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] ok_proj must not emit S0133:\n${log}")
+endif()
+
+set(_ok_exe "${OUT_DIR}/capabilities_ok.exe")
+zanc2_cap_run("--publish" "${_ok_dir}" "${_ok_dir}/Main.zan" "${_ok_exe}" rc log)
+if(NOT "${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] ok_proj --publish failed (rc=${rc}):\n${log}")
+endif()
+if("${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] ok_proj --publish must not emit S0133:\n${log}")
+endif()
+
+execute_process(
+  COMMAND "${_ok_exe}"
+  WORKING_DIRECTORY "${_ok_dir}"
+  RESULT_VARIABLE run_rc OUTPUT_VARIABLE run_out ERROR_VARIABLE run_err TIMEOUT 60)
+if(NOT "${run_rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] ok_proj runtime failed (rc=${run_rc}):\n${run_out}\n${run_err}")
+endif()
+if(NOT "${run_out}" MATCHES "CAP_OK 1")
+  message(FATAL_ERROR "[S7] unexpected output from ok_proj:\n${run_out}\n${run_err}")
+endif()
+
+# 2. Entry project declaring only ["File"] while calling Process.Run transitively must fail with S0133.
+set(_err_proj_dir "${CAP_DIR}/err_proj")
+zanc2_cap_run("--check-capabilities" "${_err_proj_dir}" "${_err_proj_dir}/Main.zan" "" rc log)
+if("${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] err_proj --check-capabilities must fail with S0133:\n${log}")
+endif()
+foreach(_pat "S0133" "Process" "zan\\.proj")
+  if(NOT "${log}" MATCHES "${_pat}")
+    message(FATAL_ERROR "[S7] err_proj --check-capabilities missing '${_pat}':\n${log}")
+  endif()
+endforeach()
+
+set(_err_proj_exe "${OUT_DIR}/capabilities_err_proj.exe")
+zanc2_cap_run("--publish" "${_err_proj_dir}" "${_err_proj_dir}/Main.zan" "${_err_proj_exe}" rc log)
+if("${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] err_proj --publish must fail with S0133:\n${log}")
+endif()
+if(NOT "${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] err_proj --publish missing S0133:\n${log}")
+endif()
+
+# 3. Dependency package declaring capabilities = [] while sneaking NativeMemory must fail with S0133
+#    even when root zan.proj declares ["Process", "Native"].
+set(_err_pkg_dir "${CAP_DIR}/err_pkg")
+zanc2_cap_run("--check-capabilities" "${_err_pkg_dir}" "${_err_pkg_dir}/Main.zan" "" rc log)
+if("${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] err_pkg --check-capabilities must fail with S0133:\n${log}")
+endif()
+foreach(_pat "S0133" "Native" "PkgEvil" "zan\\.pkg")
+  if(NOT "${log}" MATCHES "${_pat}")
+    message(FATAL_ERROR "[S7] err_pkg --check-capabilities missing '${_pat}':\n${log}")
+  endif()
+endforeach()
+
+set(_err_pkg_exe "${OUT_DIR}/capabilities_err_pkg.exe")
+zanc2_cap_run("--publish" "${_err_pkg_dir}" "${_err_pkg_dir}/Main.zan" "${_err_pkg_exe}" rc log)
+if("${rc}" STREQUAL "0")
+  message(FATAL_ERROR "[S7] err_pkg --publish must fail with S0133:\n${log}")
+endif()
+if(NOT "${log}" MATCHES "S0133")
+  message(FATAL_ERROR "[S7] err_pkg --publish missing S0133:\n${log}")
+endif()
+
+message(STATUS "S7 capability manifest inference & --publish gate verified")
