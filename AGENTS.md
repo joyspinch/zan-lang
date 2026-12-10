@@ -12,7 +12,6 @@ Guidance for humans and AI agents working in this repo. **本文件只是一行�
 | Path | Contents |
 |---|---|
 | `src/compiler` `src/runtime` `src/drivers` `src/lsp` `src/dap` `src/pm` | 纯 Zan 正式主干：编译器前后端 / 核心语言微运行时（ARC、IO、调度、同步）/ 平台原生驱动 / 语言服务器 / 调试适配器 / 包管理 |
-| `src/*_c`（`compiler_c` `runtime_c` `drivers_c` `accel_c` `embed_c` `common_c` `third_party_c` `lsp_c` `dap_c` `pm_c`） | 冻结的 Stage0 C 归档（pre-commit 硬锁，仅自举致命维护用 `ZAN_ALLOW_STAGE0_C=1` 放行） |
 | `src/fmt` `src/doc` `src/check` | 格式化 / 文档生成 / 静态检查 |
 | `stdlib` `packages` | 标准库（.zan + 原生驱动束）/ 可复用包 Zan.* |
 | `examples` `templates` `tests` `docs` | 示例 / 项目模板 / 测试 / 文档 |
@@ -52,7 +51,8 @@ git hooks（`core.hooksPath`，`cmake -B build` 自动配置）每次 commit/mer
 - Windows 固定 clang + mozbuild LLVM 配置，别让 CMake 抓到 PATH 里的 TDM-GCC
   （链不上 zanc，失败的链接会删掉 `build\zanc.exe`）——见
   [`docs/BUILD_TOOLCHAIN.md`](docs/BUILD_TOOLCHAIN.md)。
-- `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`；并发构建/测试一律走
+- `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZAN_BOOTSTRAP_SEED=<纯 Zan 编译器>`
+  （Stage0 C 与全部 `src/*_c` 已删除，种子必填；来源见 BUILD_TOOLCHAIN「自举与交叉链接」）；并发构建/测试一律走
   `scripts/build.ps1` / `scripts/test.ps1`（规则 8a 串行闸）。
 - 单程序：`build/zanc <file.zan> --auto-stdlib -o out.exe`（发布加 `--publish`）。
   全部旗标/交叉目标/测试配方见 [`docs/ZANC_CLI.md`](docs/ZANC_CLI.md)，

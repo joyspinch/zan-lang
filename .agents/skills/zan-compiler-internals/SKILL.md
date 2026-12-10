@@ -1,11 +1,11 @@
 ---
 name: zan-compiler-internals
-description: Zan 编译器内部（纯 Zan 主干 src/compiler/、src/runtime/、冻结 Stage0 src/compiler_c/ 与 parser/checker/mir/codegen/ABI）设计契约与底层不变量规范。修改 src/compiler/*、src/runtime/*、交叉目标、模块裁剪或 conformance 测试时使用。
+description: Zan 编译器内部（纯 Zan 主干 src/compiler/、src/runtime/与 parser/checker/mir/codegen/ABI）设计契约与底层不变量规范。修改 src/compiler/*、src/runtime/*、交叉目标、模块裁剪或 conformance 测试时使用。
 ---
 
 # Zan 编译器内部设计契约与底层不变量
 
-定位：纯 Zan 正式编译器主干（`src/compiler/` → `zanc2` / `zanc2_stage2`）、纯 Zan 运行时（`src/runtime/`）与冻结 Stage0 C 归档（`src/compiler_c/`，仅自举维护）开发和维护的架构规范与底层契约总索引。按改动子系统按需加载对应参考文档：
+定位：纯 Zan 正式编译器主干（`src/compiler/` → `zanc2` / `zanc2_stage2`）、纯 Zan 运行时（`src/runtime/`）开发和维护（Stage0 C 归档已删除，自举只走纯 Zan 种子 `ZAN_BOOTSTRAP_SEED`）的架构规范与底层契约总索引。按改动子系统按需加载对应参考文档：
 
 ## 一、专题参考索引
 

@@ -293,9 +293,10 @@ one.
 - 当年的根因是 exe 配了过期的提交版 C 驱动 `zan_gui.dll`。GUI/图像/音频
   现已全部是 `packages/` 里的纯 Zan 源码、随程序一同编译，**不再有任何
   驱动 dll/静态库可以错配**；同类问题如今只剩一处来源：交叉目标的预编译
-  运行时对象 `toolchain/<target>/*.o` 落后于 `src/runtime_c`（运行时帧布局/
-  协程约定的改动会进对象 ABI）。先跑 `python3 scripts/check_toolchain_stale.py`
-  排除这一环，再怀疑用户代码或 stdlib/包布局。
+  运行时对象 `toolchain/<target>/*.o`（C 时代遗留，已无重建配方）被用作
+  兜底。有运行时源码时交叉目标优先从 `src/runtime/*.zan` 现编（需 PATH 上能
+  找到 `llvm-ar`，否则静默退回这些旧对象）；先确认链接回显（`ZAN_LINK_ECHO=1`）
+  用的是 `rt_cache/<target>/` 而非 `toolchain/`，再怀疑用户代码或 stdlib/包布局。
 
 ## 协议双端联调挂死：服务器先证伪、客户端文件级打点、警惕僵尸监听进程（协议驱动联调实测）
 

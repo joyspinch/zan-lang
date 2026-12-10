@@ -23,7 +23,7 @@ the symbol index exist to replace — and reading the same window twice is worse
 still: a tool result stays true until you change it, so use the one you have
 instead of asking again.
 
-* **搜不到 ≠ 不存在（Stage0 C 归档提示）**：冻结的 Stage0 C 代码中 `src/compiler_c/irgen.c` 通过 `#include` 引入多份 `irgen_*.c` 同翻译单元，部分文件如含非 UTF-8/NUL 字节会被 ripgrep 跳过；搜 Stage0 C 归档时可用 `Select-String` 或 `grep -a`。正式纯 Zan 编译器主干在 `src/compiler/`，可直接常规搜索。
+* **自举只走纯 Zan 种子**：Stage0 C 编译器与全部 `src/*_c/` 已于 2026-12-10 删除；配置构建必须给 `ZAN_BOOTSTRAP_SEED`（或复用上次的 `build/zanc`，CMake 会自动拷出来当种子），种子来源见 `docs/BUILD_TOOLCHAIN.md`「自举与交叉链接」。编译器主干在 `src/compiler/`。
 
 * **事务持久化需按依赖顺序同步，重命名可见不等于屏障成功**：写并关闭临时文件
   → 文件同步 → 重命名 → 父目录同步；跨目录重命名同步源/目标目录。恢复快照、

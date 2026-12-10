@@ -158,37 +158,6 @@ gate_check_code_standards() {
     return 0
 }
 
-# ---- check: composite-include (unity) splice order -------------------------
-# WORKSPACE_CONVENTIONS.md §10 / scripts/unity_order_check.py: composite
-# dispatcher TUs carry order-bearing splices (e.g. rt_io_co_pool.c must be
-# spliced before rt_io_co_sched.c so its pthread->Win32 shim is in scope).
-# Natural-language comments stating such constraints have rotted twice
-# already (irgen_call_async.c A550, reflect_thunks.c); machine-readable
-# UNITY-ORDER: markers keep them checked.
-gate_check_unity_order() {
-    _guo_py=""
-    if command -v python3 >/dev/null 2>&1; then
-        _guo_py="python3"
-    elif command -v python >/dev/null 2>&1; then
-        _guo_py="python"
-    fi
-    if [ -z "$_guo_py" ]; then
-        return 0
-    fi
-    _guo_top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0
-    _guo_script="$_guo_top/scripts/unity_order_check.py"
-    if [ ! -f "$_guo_script" ]; then
-        return 0
-    fi
-    # 只有触及编译器/运行时 .c 的提交才值得全树扫一遍拼接图。
-    if ! git diff --cached --name-only -- src/compiler_c src/runtime_c 2>/dev/null |
-         grep -q '\.c$'; then
-        return 0
-    fi
-    "$_guo_py" "$_guo_script" --root "$_guo_top" >&2 || return 1
-    return 0
-}
-
 gate_check_package_deps() {
     _gpd_py=""
     if command -v python3 >/dev/null 2>&1; then
@@ -213,21 +182,16 @@ gate_check_package_deps() {
     return 0
 }
 
-gate_check_stage0_c_freeze() {
-    # 2026-12-01 工程宪法：全部旧 C 目录（src/*_c/）正式冻结，新能力与架构重建均落地
-    # 正式纯 Zan 目录（src/compiler/、src/runtime/、src/drivers/、src/lsp/、src/dap/、src/pm/ 等）。
-    # 仅阻断 gen0->gen1 自举的致命维护允许 ZAN_ALLOW_STAGE0_C=1 显式放行。
-    if [ "${ZAN_ALLOW_STAGE0_C:-0}" = "1" ]; then
-        return 0
-    fi
-    _gsf_hits="$(git diff --cached --name-only -- \
-        src/compiler_c src/runtime_c src/lsp_c src/dap_c src/pm_c \
-        src/drivers_c src/accel_c src/embed_c src/common_c src/third_party_c 2>/dev/null |
-        grep -E '^src/(compiler_c|runtime_c|lsp_c|dap_c|pm_c|drivers_c|accel_c|embed_c|common_c|third_party_c)/' || true)"
-    if [ -n "$_gsf_hits" ]; then
-        printf '[gate] BLOCKED: 冻结的 C stage0 目录（src/*_c/）已锁。\n' >&2
-        printf '[gate] 请在纯 Zan 主干（src/compiler/、src/runtime/、src/drivers/ 等）落地；仅自举致命维护可设 ZAN_ALLOW_STAGE0_C=1 放行。\n' >&2
-        printf '%s\n' "$_gsf_hits" | sed 's/^/  - /' >&2
+gate_check_retired_c_trees() {
+    # 2026-12-10：冻结的 C 归档（src/*_c/、Stage0 C 编译器、C 运行时/驱动）已整体删除，
+    # 编译器只由纯 Zan 种子自举（ZAN_BOOTSTRAP_SEED / GitHub release bootstrap-seed）。
+    # 删除放行；任何新增或改动 src/*_c/ 下文件都拦截——新能力一律落在纯 Zan 主干。
+    _grc_hits="$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null |
+        grep -E '^src/[A-Za-z0-9_]+_c/' || true)"
+    if [ -n "$_grc_hits" ]; then
+        printf '[gate] BLOCKED: src/*_c/ 冻结 C 归档已退役删除，不允许重新加回。\n' >&2
+        printf '[gate] 请在纯 Zan 主干（src/compiler/、src/runtime/、src/drivers/ 等）落地。\n' >&2
+        printf '%s\n' "$_grc_hits" | sed 's/^/  - /' >&2
         return 1
     fi
     return 0

@@ -178,7 +178,7 @@ description: Zan 开发规范总纲——开发工作流闭环、代码规范（
   `RemoveAt`/`Clear`/`Contains`/`IndexOf`/`LastIndexOf`/`Reverse`/
   `ToArray`）——要删一段就循环 `RemoveAt(i)`。`List.Count` 是**属性**不是
   方法（`list.Count()` 编译不过，报 "is a property, not a method"）。
-  成员表在 `src/compiler/Sema/TypeChecker.Builtins.zan`（Stage0 归档 `src/compiler_c/builtin_api.c`）。
+  成员表在 `src/compiler/Sema/TypeChecker.Builtins.zan`。
 
 - **一条消息/一条记录有两个字段时，用实体不用 `List<string[]>`**：
   `List<string[]>` 就是"靠下标对齐的平行数组"——谁也不知道 `[0]` 是角色
