@@ -1587,11 +1587,20 @@ public static partial class BuiltinPrelude {
         "    }\n" +
         "    public T Current { get { return this.cur; } }\n" +
         "}\n" +
+        "// Hash, key and value of one entry sit together, so a hit touches the bucket word and one\n" +
+        "// entry instead of three parallel arrays. Hash < 0 marks a removed entry.\n" +
+        "public struct DictionarySlot<TKey, TValue> {\n" +
+        "    public int Hash;\n" +
+        "    public TKey Key;\n" +
+        "    public TValue Value;\n" +
+        "}\n" +
         "public class Dictionary<TKey, TValue> {\n" +
-        "    private int[] buckets;\n" +
-        "    private int[] hashes;\n" +
-        "    private TKey[] keys;\n" +
-        "    private TValue[] vals;\n" +
+        "    // Open-addressed bucket table: 0 = empty, -1 = tombstone, otherwise (hash << 32) | (i + 1)\n" +
+        "    // for entries[i]. Keeping the hash in the bucket word rejects absent keys and collisions\n" +
+        "    // without loading the entry. Entries stay in insertion order. Hot paths index the fields\n" +
+        "    // directly: copying an array field into a local retains and later releases it.\n" +
+        "    private long[] buckets;\n" +
+        "    private DictionarySlot<TKey, TValue>[] entries;\n" +
         "    private int count;\n" +
         "    private int entryEnd;\n" +
         "    private int tombstones;\n" +
@@ -1599,12 +1608,11 @@ public static partial class BuiltinPrelude {
         "    private int version;\n" +
         "    private bool mixed;\n" +
         "    private int maxProbe;\n" +
+        "    private long probeSum;\n" +
         "    public Dictionary() {\n" +
         "        this.bucketCap = 16;\n" +
-        "        this.buckets = new int[16];\n" +
-        "        this.hashes = new int[8];\n" +
-        "        this.keys = new TKey[8];\n" +
-        "        this.vals = new TValue[8];\n" +
+        "        this.buckets = new long[16];\n" +
+        "        this.entries = new DictionarySlot<TKey, TValue>[8];\n" +
         "        this.count = 0;\n" +
         "        this.entryEnd = 0;\n" +
         "        this.tombstones = 0;\n" +
@@ -1616,10 +1624,8 @@ public static partial class BuiltinPrelude {
         "        while (c < target && c < 1073741824L) { c = c * 2L; }\n" +
         "        int ec = capacity > 8 ? capacity : 8;\n" +
         "        this.bucketCap = (int)c;\n" +
-        "        this.buckets = new int[(int)c];\n" +
-        "        this.hashes = new int[ec];\n" +
-        "        this.keys = new TKey[ec];\n" +
-        "        this.vals = new TValue[ec];\n" +
+        "        this.buckets = new long[(int)c];\n" +
+        "        this.entries = new DictionarySlot<TKey, TValue>[ec];\n" +
         "        this.count = 0;\n" +
         "        this.entryEnd = 0;\n" +
         "        this.tombstones = 0;\n" +
@@ -1632,33 +1638,35 @@ public static partial class BuiltinPrelude {
         "    public TValue this[TKey key] {\n" +
         "        get {\n" +
         "            int idx = this.FindEntry(key);\n" +
-        "            if (idx >= 0) { return ZanCoreRt.ArrAt<TValue>(this.vals, idx); }\n" +
+        "            if (idx >= 0) { return this.entries[idx].Value; }\n" +
         "            return default(TValue);\n" +
         "        }\n" +
         "        set {\n" +
         "            this.SetValue(key, value);\n" +
         "        }\n" +
         "    }\n" +
-        "    // Integer keys hash to themselves, so neighbouring keys share cache lines; an insert\n" +
-        "    // displaced more than 32 slots switches this table to the mixed hash for good.\n" +
+        "    // Integer keys hash to themselves, so neighbouring keys share cache lines. Linear probing\n" +
+        "    // has a long displacement tail on any hash near the load limit, so a single long run says\n" +
+        "    // little; an average displacement above 8 (or one run over 1024) means the keys collide\n" +
+        "    // systematically (e.g. multiples of a power of two) and switches to the mixed hash for good.\n" +
+        "    private bool IdentityHashDegraded(long sum, int n, int disp) {\n" +
+        "        return !this.mixed && (disp > 1024 || (n >= 64 && sum > (long)n * 8L));\n" +
+        "    }\n" +
         "    private int HomeHash(TKey key) {\n" +
         "        ulong h = this.mixed ? ZanCoreRt.HashKey<TKey>(key) : ZanCoreRt.HashKeyFast<TKey>(key);\n" +
         "        return (int)(h & 0x7FFFFFFFUL);\n" +
         "    }\n" +
         "    private int FindEntry(TKey key) {\n" +
         "        int h = this.HomeHash(key);\n" +
-        "        int[] bkts = this.buckets;\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        TKey[] ks = this.keys;\n" +
         "        int mask = this.bucketCap - 1;\n" +
         "        int b = h & mask;\n" +
         "        int lim = this.maxProbe;\n" +
         "        for (int step = 0; step <= lim; step = step + 1) {\n" +
-        "            int slot = ZanCoreRt.ArrAt<int>(bkts, b);\n" +
-        "            if (slot == 0) { return -1; }\n" +
-        "            if (slot > 0) {\n" +
-        "                int idx = slot - 1;\n" +
-        "                if (ZanCoreRt.ArrAt<int>(hs, idx) == h && ZanCoreRt.ArrAt<TKey>(ks, idx) == key) { return idx; }\n" +
+        "            long slot = ZanCoreRt.ArrAt<long>(this.buckets, b);\n" +
+        "            if (slot == 0L) { return -1; }\n" +
+        "            if ((int)(slot >> 32) == h) {\n" +
+        "                int idx = (int)(slot & 0xFFFFFFFFL) - 1;\n" +
+        "                if (this.entries[idx].Key == key) { return idx; }\n" +
         "            }\n" +
         "            b = (b + 1) & mask;\n" +
         "        }\n" +
@@ -1666,62 +1674,42 @@ public static partial class BuiltinPrelude {
         "    }\n" +
         "    private int FindBucket(TKey key) {\n" +
         "        int h = this.HomeHash(key);\n" +
-        "        int[] bkts = this.buckets;\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        TKey[] ks = this.keys;\n" +
         "        int mask = this.bucketCap - 1;\n" +
         "        int b = h & mask;\n" +
         "        int lim = this.maxProbe;\n" +
         "        for (int step = 0; step <= lim; step = step + 1) {\n" +
-        "            int slot = ZanCoreRt.ArrAt<int>(bkts, b);\n" +
-        "            if (slot == 0) { return -1; }\n" +
-        "            if (slot > 0) {\n" +
-        "                int idx = slot - 1;\n" +
-        "                if (ZanCoreRt.ArrAt<int>(hs, idx) == h && ZanCoreRt.ArrAt<TKey>(ks, idx) == key) { return b; }\n" +
+        "            long slot = ZanCoreRt.ArrAt<long>(this.buckets, b);\n" +
+        "            if (slot == 0L) { return -1; }\n" +
+        "            if ((int)(slot >> 32) == h) {\n" +
+        "                int idx = (int)(slot & 0xFFFFFFFFL) - 1;\n" +
+        "                if (this.entries[idx].Key == key) { return b; }\n" +
         "            }\n" +
         "            b = (b + 1) & mask;\n" +
         "        }\n" +
         "        return -1;\n" +
         "    }\n" +
         "    private void GrowEntries(int minCap) {\n" +
-        "        long capL = this.keys.Length > 0 ? (long)this.keys.Length * 2L : 8L;\n" +
+        "        long capL = this.entries.Length > 0 ? (long)this.entries.Length * 2L : 8L;\n" +
         "        long minL = (long)minCap;\n" +
         "        while (capL < minL && capL < 1073741824L) { capL = capL * 2L; }\n" +
         "        if (capL < minL) { capL = minL <= 2147483647L ? minL : 2147483647L; }\n" +
-        "        int newCap = (int)capL;\n" +
-        "        int[] nh = new int[newCap];\n" +
-        "        TKey[] nk = new TKey[newCap];\n" +
-        "        TValue[] nv = new TValue[newCap];\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        TKey[] ks = this.keys;\n" +
-        "        TValue[] vs = this.vals;\n" +
+        "        DictionarySlot<TKey, TValue>[] ne = new DictionarySlot<TKey, TValue>[(int)capL];\n" +
         "        int n = this.entryEnd;\n" +
         "        for (int i = 0; i < n; i = i + 1) {\n" +
-        "            ZanCoreRt.ArrSet<int>(nh, i, ZanCoreRt.ArrAt<int>(hs, i));\n" +
-        "            ZanCoreRt.ArrSet<TKey>(nk, i, ZanCoreRt.ArrAt<TKey>(ks, i));\n" +
-        "            ZanCoreRt.ArrSet<TValue>(nv, i, ZanCoreRt.ArrAt<TValue>(vs, i));\n" +
+        "            ne[i] = this.entries[i];\n" +
         "        }\n" +
-        "        this.hashes = nh;\n" +
-        "        this.keys = nk;\n" +
-        "        this.vals = nv;\n" +
+        "        this.entries = ne;\n" +
         "    }\n" +
         "    private void CompactEntries() {\n" +
         "        if (this.entryEnd == this.count) { return; }\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        TKey[] ks = this.keys;\n" +
-        "        TValue[] vs = this.vals;\n" +
         "        int end = this.entryEnd;\n" +
         "        int w = 0;\n" +
         "        for (int i = 0; i < end; i = i + 1) {\n" +
-        "            int h = ZanCoreRt.ArrAt<int>(hs, i);\n" +
-        "            if (h < 0) { continue; }\n" +
+        "            if (this.entries[i].Hash < 0) { continue; }\n" +
         "            if (w != i) {\n" +
-        "                ZanCoreRt.ArrSet<int>(hs, w, h);\n" +
-        "                ZanCoreRt.ArrSet<TKey>(ks, w, ZanCoreRt.ArrAt<TKey>(ks, i));\n" +
-        "                ZanCoreRt.ArrSet<TValue>(vs, w, ZanCoreRt.ArrAt<TValue>(vs, i));\n" +
-        "                ZanCoreRt.ArrSet<int>(hs, i, -1);\n" +
-        "                ZanCoreRt.ArrSet<TKey>(ks, i, default(TKey));\n" +
-        "                ZanCoreRt.ArrSet<TValue>(vs, i, default(TValue));\n" +
+        "                this.entries[w] = this.entries[i];\n" +
+        "                this.entries[i] = default(DictionarySlot<TKey, TValue>);\n" +
+        "                this.entries[i].Hash = -1;\n" +
         "            }\n" +
         "            w = w + 1;\n" +
         "        }\n" +
@@ -1729,27 +1717,34 @@ public static partial class BuiltinPrelude {
         "    }\n" +
         "    private void RebuildBuckets(int newBucketCap, bool rehash) {\n" +
         "        this.CompactEntries();\n" +
-        "        int[] nb = new int[newBucketCap];\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        TKey[] ks = this.keys;\n" +
+        "        long[] nb = new long[newBucketCap];\n" +
         "        int mask = newBucketCap - 1;\n" +
         "        int mp = 0;\n" +
+        "        long sum = 0L;\n" +
         "        int n = this.count;\n" +
         "        for (int i = 0; i < n; i = i + 1) {\n" +
-        "            int h = rehash ? this.HomeHash(ZanCoreRt.ArrAt<TKey>(ks, i)) : ZanCoreRt.ArrAt<int>(hs, i);\n" +
-        "            if (rehash) { ZanCoreRt.ArrSet<int>(hs, i, h); }\n" +
+        "            ref DictionarySlot<TKey, TValue> e = ref this.entries[i];\n" +
+        "            int h = rehash ? this.HomeHash(e.Key) : e.Hash;\n" +
+        "            if (rehash) { e.Hash = h; }\n" +
         "            int b = h & mask;\n" +
         "            int d = 0;\n" +
-        "            while (ZanCoreRt.ArrAt<int>(nb, b) != 0) { b = (b + 1) & mask; d = d + 1; }\n" +
-        "            if (d > 32 && !this.mixed) {\n" +
+        "            while (ZanCoreRt.ArrAt<long>(nb, b) != 0L) { b = (b + 1) & mask; d = d + 1; }\n" +
+        "            if (this.IdentityHashDegraded(0L, 0, d)) {\n" +
         "                this.mixed = true;\n" +
         "                this.RebuildBuckets(newBucketCap, true);\n" +
         "                return;\n" +
         "            }\n" +
-        "            ZanCoreRt.ArrSet<int>(nb, b, i + 1);\n" +
+        "            sum = sum + (long)d;\n" +
+        "            ZanCoreRt.ArrSet<long>(nb, b, ((long)h << 32) | (long)(i + 1));\n" +
         "            if (d > mp) { mp = d; }\n" +
         "        }\n" +
+        "        if (this.IdentityHashDegraded(sum, n, 0)) {\n" +
+        "            this.mixed = true;\n" +
+        "            this.RebuildBuckets(newBucketCap, true);\n" +
+        "            return;\n" +
+        "        }\n" +
         "        this.buckets = nb;\n" +
+        "        this.probeSum = sum;\n" +
         "        this.maxProbe = mp;\n" +
         "        this.bucketCap = newBucketCap;\n" +
         "        this.tombstones = 0;\n" +
@@ -1759,54 +1754,52 @@ public static partial class BuiltinPrelude {
         "            long nextCapL = (long)(this.count + 1) * 10L >= (long)this.bucketCap * 7L && this.bucketCap < 1073741824 ? ((long)this.bucketCap * 2L) : (long)this.bucketCap;\n" +
         "            this.RebuildBuckets((int)nextCapL, false);\n" +
         "        }\n" +
-        "        if (this.entryEnd >= this.keys.Length) {\n" +
-        "            if (this.count * 2 <= this.keys.Length) {\n" +
+        "        if (this.entryEnd >= this.entries.Length) {\n" +
+        "            if (this.count * 2 <= this.entries.Length) {\n" +
         "                this.RebuildBuckets(this.bucketCap, false);\n" +
         "            } else {\n" +
         "                this.GrowEntries(this.entryEnd + 1);\n" +
         "            }\n" +
         "        }\n" +
         "        int h = this.HomeHash(key);\n" +
-        "        int[] bkts = this.buckets;\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        TKey[] ks = this.keys;\n" +
-        "        TValue[] vs = this.vals;\n" +
         "        int bCap = this.bucketCap;\n" +
         "        int mask = bCap - 1;\n" +
         "        int b = h & mask;\n" +
         "        int firstTomb = -1;\n" +
         "        int tombStep = 0;\n" +
         "        for (int step = 0; step < bCap; step = step + 1) {\n" +
-        "            int slot = ZanCoreRt.ArrAt<int>(bkts, b);\n" +
-        "            if (slot == 0) {\n" +
+        "            long slot = ZanCoreRt.ArrAt<long>(this.buckets, b);\n" +
+        "            if (slot == 0L) {\n" +
         "                int disp = firstTomb >= 0 ? tombStep : step;\n" +
-        "                if (disp > 32 && !this.mixed) {\n" +
+        "                if (this.IdentityHashDegraded(this.probeSum + (long)disp, this.count + 1, disp)) {\n" +
         "                    this.mixed = true;\n" +
         "                    this.RebuildBuckets(bCap, true);\n" +
         "                    this.SetValue(key, val);\n" +
         "                    return;\n" +
         "                }\n" +
         "                if (disp > this.maxProbe) { this.maxProbe = disp; }\n" +
+        "                this.probeSum = this.probeSum + (long)disp;\n" +
         "                int dstB = firstTomb >= 0 ? firstTomb : b;\n" +
         "                if (firstTomb >= 0) { this.tombstones = this.tombstones - 1; }\n" +
         "                int idx = this.entryEnd;\n" +
-        "                ZanCoreRt.ArrSet<int>(hs, idx, h);\n" +
-        "                ZanCoreRt.ArrSet<TKey>(ks, idx, key);\n" +
-        "                ZanCoreRt.ArrSet<TValue>(vs, idx, val);\n" +
+        "                ref DictionarySlot<TKey, TValue> ne = ref this.entries[idx];\n" +
+        "                ne.Hash = h;\n" +
+        "                ne.Key = key;\n" +
+        "                ne.Value = val;\n" +
         "                this.entryEnd = idx + 1;\n" +
         "                this.count = this.count + 1;\n" +
-        "                ZanCoreRt.ArrSet<int>(bkts, dstB, idx + 1);\n" +
+        "                ZanCoreRt.ArrSet<long>(this.buckets, dstB, ((long)h << 32) | (long)(idx + 1));\n" +
         "                this.version = this.version + 1;\n" +
         "                return;\n" +
         "            }\n" +
-        "            if (slot > 0) {\n" +
-        "                int idx = slot - 1;\n" +
-        "                if (ZanCoreRt.ArrAt<int>(hs, idx) == h && ZanCoreRt.ArrAt<TKey>(ks, idx) == key) {\n" +
-        "                    ZanCoreRt.ArrSet<TValue>(vs, idx, val);\n" +
+        "            if ((int)(slot >> 32) == h) {\n" +
+        "                ref DictionarySlot<TKey, TValue> e = ref this.entries[(int)(slot & 0xFFFFFFFFL) - 1];\n" +
+        "                if (e.Key == key) {\n" +
+        "                    e.Value = val;\n" +
         "                    return;\n" +
         "                }\n" +
         "            }\n" +
-        "            if (slot == -1 && firstTomb < 0) { firstTomb = b; tombStep = step; }\n" +
+        "            if (slot == -1L && firstTomb < 0) { firstTomb = b; tombStep = step; }\n" +
         "            b = (b + 1) & mask;\n" +
         "        }\n" +
         "    }\n" +
@@ -1820,7 +1813,7 @@ public static partial class BuiltinPrelude {
         "    public bool TryGetValue(TKey key, out TValue value) {\n" +
         "        int idx = this.FindEntry(key);\n" +
         "        if (idx >= 0) {\n" +
-        "            value = ZanCoreRt.ArrAt<TValue>(this.vals, idx);\n" +
+        "            value = this.entries[idx].Value;\n" +
         "            return true;\n" +
         "        }\n" +
         "        value = default(TValue);\n" +
@@ -1829,36 +1822,30 @@ public static partial class BuiltinPrelude {
         "    public bool Remove(TKey key) {\n" +
         "        int b = this.FindBucket(key);\n" +
         "        if (b < 0) { return false; }\n" +
-        "        int[] bkts = this.buckets;\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        int idx = ZanCoreRt.ArrAt<int>(bkts, b) - 1;\n" +
-        "        ZanCoreRt.ArrSet<int>(bkts, b, -1);\n" +
+        "        int idx = (int)(ZanCoreRt.ArrAt<long>(this.buckets, b) & 0xFFFFFFFFL) - 1;\n" +
+        "        ZanCoreRt.ArrSet<long>(this.buckets, b, -1L);\n" +
         "        this.tombstones = this.tombstones + 1;\n" +
-        "        ZanCoreRt.ArrSet<int>(hs, idx, -1);\n" +
-        "        ZanCoreRt.ArrSet<TKey>(this.keys, idx, default(TKey));\n" +
-        "        ZanCoreRt.ArrSet<TValue>(this.vals, idx, default(TValue));\n" +
+        "        ref DictionarySlot<TKey, TValue> e = ref this.entries[idx];\n" +
+        "        e.Hash = -1;\n" +
+        "        e.Key = default(TKey);\n" +
+        "        e.Value = default(TValue);\n" +
         "        this.count = this.count - 1;\n" +
         "        int end = this.entryEnd;\n" +
-        "        while (end > 0 && ZanCoreRt.ArrAt<int>(hs, end - 1) < 0) { end = end - 1; }\n" +
+        "        while (end > 0 && this.entries[end - 1].Hash < 0) { end = end - 1; }\n" +
         "        this.entryEnd = end;\n" +
         "        this.version = this.version + 1;\n" +
         "        return true;\n" +
         "    }\n" +
         "    public void Clear() {\n" +
-        "        int[] bkts = this.buckets;\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        TKey[] ks = this.keys;\n" +
-        "        TValue[] vs = this.vals;\n" +
-        "        for (int i = 0; i < this.bucketCap; i = i + 1) { ZanCoreRt.ArrSet<int>(bkts, i, 0); }\n" +
+        "        for (int i = 0; i < this.bucketCap; i = i + 1) { ZanCoreRt.ArrSet<long>(this.buckets, i, 0L); }\n" +
         "        for (int i = 0; i < this.entryEnd; i = i + 1) {\n" +
-        "            ZanCoreRt.ArrSet<int>(hs, i, 0);\n" +
-        "            ZanCoreRt.ArrSet<TKey>(ks, i, default(TKey));\n" +
-        "            ZanCoreRt.ArrSet<TValue>(vs, i, default(TValue));\n" +
+        "            this.entries[i] = default(DictionarySlot<TKey, TValue>);\n" +
         "        }\n" +
         "        this.count = 0;\n" +
         "        this.entryEnd = 0;\n" +
         "        this.tombstones = 0;\n" +
         "        this.maxProbe = 0;\n" +
+        "        this.probeSum = 0L;\n" +
         "        this.version = this.version + 1;\n" +
         "    }\n" +
         "    public void Compact() {\n" +
@@ -1866,33 +1853,33 @@ public static partial class BuiltinPrelude {
         "    }\n" +
         "    public TKey KeyAt(int index) {\n" +
         "        if (index < 0 || index >= this.count) { return default(TKey); }\n" +
-        "        if (this.entryEnd == this.count) { return this.keys[index]; }\n" +
+        "        if (this.entryEnd == this.count) { return this.entries[index].Key; }\n" +
         "        int seen = 0;\n" +
         "        for (int i = 0; i < this.entryEnd; i = i + 1) {\n" +
-        "            if (this.hashes[i] < 0) { continue; }\n" +
-        "            if (seen == index) { return this.keys[i]; }\n" +
+        "            if (this.entries[i].Hash < 0) { continue; }\n" +
+        "            if (seen == index) { return this.entries[i].Key; }\n" +
         "            seen = seen + 1;\n" +
         "        }\n" +
         "        return default(TKey);\n" +
         "    }\n" +
         "    public int NextLiveIndex(int afterRaw) {\n" +
         "        for (int i = afterRaw + 1; i < this.entryEnd; i = i + 1) {\n" +
-        "            if (this.hashes[i] >= 0) { return i; }\n" +
+        "            if (this.entries[i].Hash >= 0) { return i; }\n" +
         "        }\n" +
         "        return -1;\n" +
         "    }\n" +
-        "    public TKey RawKeyAt(int rawIdx) { return this.keys[rawIdx]; }\n" +
+        "    public TKey RawKeyAt(int rawIdx) { return this.entries[rawIdx].Key; }\n" +
         "    public List<TKey> Keys {\n" +
         "        get {\n" +
         "            List<TKey> res = new List<TKey>(this.count);\n" +
-        "            for (int i = 0; i < this.entryEnd; i = i + 1) { if (this.hashes[i] >= 0) { res.Add(this.keys[i]); } }\n" +
+        "            for (int i = 0; i < this.entryEnd; i = i + 1) { if (this.entries[i].Hash >= 0) { res.Add(this.entries[i].Key); } }\n" +
         "            return res;\n" +
         "        }\n" +
         "    }\n" +
         "    public List<TValue> Values {\n" +
         "        get {\n" +
         "            List<TValue> res = new List<TValue>(this.count);\n" +
-        "            for (int i = 0; i < this.entryEnd; i = i + 1) { if (this.hashes[i] >= 0) { res.Add(this.vals[i]); } }\n" +
+        "            for (int i = 0; i < this.entryEnd; i = i + 1) { if (this.entries[i].Hash >= 0) { res.Add(this.entries[i].Value); } }\n" +
         "            return res;\n" +
         "        }\n" +
         "    }\n" +
@@ -1931,7 +1918,11 @@ public static partial class BuiltinPrelude {
         "using System;\n" +
         "namespace System.Collections.Generic;\n" +
         "public class HashSet<T> {\n" +
-        "    private int[] buckets;\n" +
+        "    // Open-addressed bucket table: 0 = empty, -1 = tombstone, otherwise (hash << 32) | (i + 1)\n" +
+        "    // for keys[i]; the hash in the bucket word rejects absent keys without loading the entry.\n" +
+        "    // Entries stay in insertion order (hashes[i] < 0 marks a removed one). Hot paths index the\n" +
+        "    // fields directly: copying an array field into a local retains and later releases it.\n" +
+        "    private long[] buckets;\n" +
         "    private int[] hashes;\n" +
         "    private T[] keys;\n" +
         "    private int count;\n" +
@@ -1941,9 +1932,10 @@ public static partial class BuiltinPrelude {
         "    private int version;\n" +
         "    private bool mixed;\n" +
         "    private int maxProbe;\n" +
+        "    private long probeSum;\n" +
         "    public HashSet() {\n" +
         "        this.bucketCap = 16;\n" +
-        "        this.buckets = new int[16];\n" +
+        "        this.buckets = new long[16];\n" +
         "        this.hashes = new int[8];\n" +
         "        this.keys = new T[8];\n" +
         "        this.count = 0;\n" +
@@ -1954,26 +1946,28 @@ public static partial class BuiltinPrelude {
         "    public int Count { get { return this.count; } }\n" +
         "    public bool IsEmpty() { return this.count == 0; }\n" +
         "    public int GetVersion() { return this.version; }\n" +
-        "    // Integer keys hash to themselves, so neighbouring keys share cache lines; an insert\n" +
-        "    // displaced more than 32 slots switches this table to the mixed hash for good.\n" +
+        "    // Integer keys hash to themselves, so neighbouring keys share cache lines. Linear probing\n" +
+        "    // has a long displacement tail on any hash near the load limit, so a single long run says\n" +
+        "    // little; an average displacement above 8 (or one run over 1024) means the keys collide\n" +
+        "    // systematically (e.g. multiples of a power of two) and switches to the mixed hash for good.\n" +
+        "    private bool IdentityHashDegraded(long sum, int n, int disp) {\n" +
+        "        return !this.mixed && (disp > 1024 || (n >= 64 && sum > (long)n * 8L));\n" +
+        "    }\n" +
         "    private int HomeHash(T key) {\n" +
         "        ulong h = this.mixed ? ZanCoreRt.HashKey<T>(key) : ZanCoreRt.HashKeyFast<T>(key);\n" +
         "        return (int)(h & 0x7FFFFFFFUL);\n" +
         "    }\n" +
         "    private int FindBucket(T key) {\n" +
         "        int h = this.HomeHash(key);\n" +
-        "        int[] bkts = this.buckets;\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        T[] ks = this.keys;\n" +
         "        int mask = this.bucketCap - 1;\n" +
         "        int b = h & mask;\n" +
         "        int lim = this.maxProbe;\n" +
         "        for (int step = 0; step <= lim; step = step + 1) {\n" +
-        "            int slot = ZanCoreRt.ArrAt<int>(bkts, b);\n" +
-        "            if (slot == 0) { return -1; }\n" +
-        "            if (slot > 0) {\n" +
-        "                int idx = slot - 1;\n" +
-        "                if (ZanCoreRt.ArrAt<int>(hs, idx) == h && ZanCoreRt.ArrAt<T>(ks, idx) == key) { return b; }\n" +
+        "            long slot = ZanCoreRt.ArrAt<long>(this.buckets, b);\n" +
+        "            if (slot == 0L) { return -1; }\n" +
+        "            if ((int)(slot >> 32) == h) {\n" +
+        "                int idx = (int)(slot & 0xFFFFFFFFL) - 1;\n" +
+        "                if (ZanCoreRt.ArrAt<T>(this.keys, idx) == key) { return b; }\n" +
         "            }\n" +
         "            b = (b + 1) & mask;\n" +
         "        }\n" +
@@ -2018,27 +2012,35 @@ public static partial class BuiltinPrelude {
         "    }\n" +
         "    private void RebuildBuckets(int newBucketCap, bool rehash) {\n" +
         "        this.CompactEntries();\n" +
-        "        int[] nb = new int[newBucketCap];\n" +
+        "        long[] nb = new long[newBucketCap];\n" +
         "        int[] hs = this.hashes;\n" +
         "        T[] ks = this.keys;\n" +
         "        int mask = newBucketCap - 1;\n" +
         "        int mp = 0;\n" +
+        "        long sum = 0L;\n" +
         "        int n = this.count;\n" +
         "        for (int i = 0; i < n; i = i + 1) {\n" +
         "            int h = rehash ? this.HomeHash(ZanCoreRt.ArrAt<T>(ks, i)) : ZanCoreRt.ArrAt<int>(hs, i);\n" +
         "            if (rehash) { ZanCoreRt.ArrSet<int>(hs, i, h); }\n" +
         "            int b = h & mask;\n" +
         "            int d = 0;\n" +
-        "            while (ZanCoreRt.ArrAt<int>(nb, b) != 0) { b = (b + 1) & mask; d = d + 1; }\n" +
-        "            if (d > 32 && !this.mixed) {\n" +
+        "            while (ZanCoreRt.ArrAt<long>(nb, b) != 0L) { b = (b + 1) & mask; d = d + 1; }\n" +
+        "            if (this.IdentityHashDegraded(0L, 0, d)) {\n" +
         "                this.mixed = true;\n" +
         "                this.RebuildBuckets(newBucketCap, true);\n" +
         "                return;\n" +
         "            }\n" +
-        "            ZanCoreRt.ArrSet<int>(nb, b, i + 1);\n" +
+        "            sum = sum + (long)d;\n" +
+        "            ZanCoreRt.ArrSet<long>(nb, b, ((long)h << 32) | (long)(i + 1));\n" +
         "            if (d > mp) { mp = d; }\n" +
         "        }\n" +
+        "        if (this.IdentityHashDegraded(sum, n, 0)) {\n" +
+        "            this.mixed = true;\n" +
+        "            this.RebuildBuckets(newBucketCap, true);\n" +
+        "            return;\n" +
+        "        }\n" +
         "        this.buckets = nb;\n" +
+        "        this.probeSum = sum;\n" +
         "        this.maxProbe = mp;\n" +
         "        this.bucketCap = newBucketCap;\n" +
         "        this.tombstones = 0;\n" +
@@ -2056,40 +2058,37 @@ public static partial class BuiltinPrelude {
         "            }\n" +
         "        }\n" +
         "        int h = this.HomeHash(key);\n" +
-        "        int[] bkts = this.buckets;\n" +
-        "        int[] hs = this.hashes;\n" +
-        "        T[] ks = this.keys;\n" +
         "        int bCap = this.bucketCap;\n" +
         "        int mask = bCap - 1;\n" +
         "        int b = h & mask;\n" +
         "        int firstTomb = -1;\n" +
         "        int tombStep = 0;\n" +
         "        for (int step = 0; step < bCap; step = step + 1) {\n" +
-        "            int slot = ZanCoreRt.ArrAt<int>(bkts, b);\n" +
-        "            if (slot == 0) {\n" +
+        "            long slot = ZanCoreRt.ArrAt<long>(this.buckets, b);\n" +
+        "            if (slot == 0L) {\n" +
         "                int disp = firstTomb >= 0 ? tombStep : step;\n" +
-        "                if (disp > 32 && !this.mixed) {\n" +
+        "                if (this.IdentityHashDegraded(this.probeSum + (long)disp, this.count + 1, disp)) {\n" +
         "                    this.mixed = true;\n" +
         "                    this.RebuildBuckets(bCap, true);\n" +
         "                    return this.Add(key);\n" +
         "                }\n" +
         "                if (disp > this.maxProbe) { this.maxProbe = disp; }\n" +
+        "                this.probeSum = this.probeSum + (long)disp;\n" +
         "                int dstB = firstTomb >= 0 ? firstTomb : b;\n" +
         "                if (firstTomb >= 0) { this.tombstones = this.tombstones - 1; }\n" +
         "                int idx = this.entryEnd;\n" +
-        "                ZanCoreRt.ArrSet<int>(hs, idx, h);\n" +
-        "                ZanCoreRt.ArrSet<T>(ks, idx, key);\n" +
+        "                ZanCoreRt.ArrSet<int>(this.hashes, idx, h);\n" +
+        "                ZanCoreRt.ArrSet<T>(this.keys, idx, key);\n" +
         "                this.entryEnd = idx + 1;\n" +
         "                this.count = this.count + 1;\n" +
-        "                ZanCoreRt.ArrSet<int>(bkts, dstB, idx + 1);\n" +
+        "                ZanCoreRt.ArrSet<long>(this.buckets, dstB, ((long)h << 32) | (long)(idx + 1));\n" +
         "                this.version = this.version + 1;\n" +
         "                return true;\n" +
         "            }\n" +
-        "            if (slot > 0) {\n" +
-        "                int idx = slot - 1;\n" +
-        "                if (ZanCoreRt.ArrAt<int>(hs, idx) == h && ZanCoreRt.ArrAt<T>(ks, idx) == key) { return false; }\n" +
+        "            if ((int)(slot >> 32) == h) {\n" +
+        "                if (ZanCoreRt.ArrAt<T>(this.keys, (int)(slot & 0xFFFFFFFFL) - 1) == key) { return false; }\n" +
         "            }\n" +
-        "            if (slot == -1 && firstTomb < 0) { firstTomb = b; tombStep = step; }\n" +
+        "            if (slot == -1L && firstTomb < 0) { firstTomb = b; tombStep = step; }\n" +
         "            b = (b + 1) & mask;\n" +
         "        }\n" +
         "        return false;\n" +
@@ -2098,10 +2097,9 @@ public static partial class BuiltinPrelude {
         "    public bool Remove(T key) {\n" +
         "        int b = this.FindBucket(key);\n" +
         "        if (b < 0) { return false; }\n" +
-        "        int[] bkts = this.buckets;\n" +
         "        int[] hs = this.hashes;\n" +
-        "        int idx = ZanCoreRt.ArrAt<int>(bkts, b) - 1;\n" +
-        "        ZanCoreRt.ArrSet<int>(bkts, b, -1);\n" +
+        "        int idx = (int)(ZanCoreRt.ArrAt<long>(this.buckets, b) & 0xFFFFFFFFL) - 1;\n" +
+        "        ZanCoreRt.ArrSet<long>(this.buckets, b, -1L);\n" +
         "        this.tombstones = this.tombstones + 1;\n" +
         "        ZanCoreRt.ArrSet<int>(hs, idx, -1);\n" +
         "        ZanCoreRt.ArrSet<T>(this.keys, idx, default(T));\n" +
@@ -2113,10 +2111,10 @@ public static partial class BuiltinPrelude {
         "        return true;\n" +
         "    }\n" +
         "    public void Clear() {\n" +
-        "        int[] bkts = this.buckets;\n" +
+        "        long[] bkts = this.buckets;\n" +
         "        int[] hs = this.hashes;\n" +
         "        T[] ks = this.keys;\n" +
-        "        for (int i = 0; i < this.bucketCap; i = i + 1) { ZanCoreRt.ArrSet<int>(bkts, i, 0); }\n" +
+        "        for (int i = 0; i < this.bucketCap; i = i + 1) { ZanCoreRt.ArrSet<long>(bkts, i, 0L); }\n" +
         "        for (int i = 0; i < this.entryEnd; i = i + 1) {\n" +
         "            ZanCoreRt.ArrSet<int>(hs, i, 0);\n" +
         "            ZanCoreRt.ArrSet<T>(ks, i, default(T));\n" +
@@ -2125,6 +2123,7 @@ public static partial class BuiltinPrelude {
         "        this.entryEnd = 0;\n" +
         "        this.tombstones = 0;\n" +
         "        this.maxProbe = 0;\n" +
+        "        this.probeSum = 0L;\n" +
         "        this.version = this.version + 1;\n" +
         "    }\n" +
         "    public T ElementAt(int index) {\n" +
