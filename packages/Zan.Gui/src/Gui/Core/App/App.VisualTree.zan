@@ -145,6 +145,8 @@ public partial class App {
             this.MarkClickHandled();
         }
         if (kind == 4 || kind == 5 || kind == 6) { this.MarkKeyHandled(); }
+        // 滚动容器消费了滚轮：内容在静止指针下移动，帧末要重新命中悬停（否则悬停/光标/提示停在滚走的控件上）。
+        if (kind == 13) { this.scrollHoverDirty = true; }
         this.SyncRoutedPointerState(kind);
         lastInputMs = BackendWindow.GetTickMs();
         return true;
@@ -308,7 +310,7 @@ public partial class App {
     int touchDownX;
     int touchDownY;
     bool touchSlopExceeded;
-    const int TOUCH_SLOP_PX = 8; // 8px 触控手势防抖阈值
+    const int TOUCH_SLOP_PX = 8; // 8 逻辑像素触控手势防抖阈值（经 GesturePx 按 DPI 换算）
     public void SetPointerDeviceType(int type) { this.currentPointerType = type; }
     public int GetPointerDeviceType() { return this.currentPointerType; }
     public void CapturePointer(Control ctl) { this.CapturePointer(ctl, false); }
@@ -442,7 +444,8 @@ public partial class App {
         if (this.pointerDownTarget == null || this.touchSlopExceeded) { return false; }
         int dx = x - this.touchDownX;
         int dy = y - this.touchDownY;
-        if (dx * dx + dy * dy < TOUCH_SLOP_PX * TOUCH_SLOP_PX) { return false; }
+        int slop = this.GesturePx(TOUCH_SLOP_PX);
+        if (dx * dx + dy * dy < slop * slop) { return false; }
         this.touchSlopExceeded = true;
         clickHistorySuppressed = true;
         this.RetireRetainedLongPress();
@@ -530,7 +533,8 @@ public partial class App {
                                         int x, int y, int pointerType, int dispatchTicket) {
         int dragDx = x - pressStartX;
         int dragDy = y - pressStartY;
-        if (dragDx * dragDx + dragDy * dragDy < TOUCH_SLOP_PX * TOUCH_SLOP_PX
+        int dragSlop = this.GesturePx(TOUCH_SLOP_PX);
+        if (dragDx * dragDx + dragDy * dragDy < dragSlop * dragSlop
                 || !this.PointerEndpointCurrent(routedDragSource, inputRoot)) {
             return false;
         }
@@ -553,9 +557,19 @@ public partial class App {
         }
         return false;
     }
+    static bool DisabledInChain(Control c, Control stop) {
+        while (c != null) {
+            if (c.IsDisabled()) { return true; }
+            if (c == stop) { break; }
+            c = c.parent;
+        }
+        return false;
+    }
     private void DispatchPointerUpGestures(Control target, Control captureOwner, Control inputRoot, Control routeStop,
                                            RoutedEventArgs e, int x, int y, int pointerType, int dispatchTicket) {
         Control clickTarget = this.ResolvePointerClickTarget(target, captureOwner, inputRoot, x, y, pointerType);
+        // 禁用控件（或位于禁用子树内）吞掉点击：既不触发自身 Click，也不冒泡到可点击的父卡片/行。
+        if (clickTarget != null && App.DisabledInChain(clickTarget, inputRoot)) { clickTarget = null; }
         if (window.EventButton() == 0) {
             // A flagged touch release still closes the gesture, but cannot activate its target.
             bool allowClick = window.EventFlag() != 1 && !this.HasLongPressFired();
@@ -645,12 +659,38 @@ public partial class App {
             }
         }
     }
+    bool StepPopupFocus(int eventKind, int keyCode) {
+        if (eventKind != 4 || keyCode != 9 || focus == null) { return false; }
+        focus.FocusStep(Modifiers.HasShift(window.EventMods()) ? -1 : 1);
+        needsRedraw = true;
+        return true;
+    }
+    Control blurredFocus;
+    void RestoreBlurredFocus() {
+        Control c = this.blurredFocus;
+        this.blurredFocus = null;
+        if (c == null || focus == null || focus.focusedId >= 0) { return; }
+        if (c.App != this || c.IsDisabled() || !c.StyleVisible()) { return; }
+        Control inputRoot = overlayHost != null && overlayHost.ActiveRoot() != null ? overlayHost.ActiveRoot() : rootControl;
+        if (!this.BelongsToInputTree(c, inputRoot)) { return; }
+        c.Focus(this);
+    }
     public bool DispatchVisualTree(int eventKind, int x, int y, int keyCode, int delta, int pointerType) {
         this.currentPointerType = pointerType;
         if (eventKind == 2) { overlayPressBlocked = false; }
+        if (eventKind == 2) { this.blurredFocus = null; }
+        if ((eventKind == 4 || eventKind == 5 || eventKind == 6) && this.blurredFocus != null) {
+            this.RestoreBlurredFocus();
+        }
         if (eventKind == 9) {
             this.CancelRoutedPointer();
-            if (focus != null) { focus.ClearFocus(); }
+            // 窗口失焦：清焦点（控件收 Blur、复位按键/IME 状态），但记住它——切回窗口后第一次键盘输入
+            // 还给原控件（否则 Alt-Tab 回来光标消失、Tab 从头开始）。拖放文件也走 kind 9，不动焦点。
+            if (focus != null && !window.DropPending()) {
+                Control was = focus.focusedControl;
+                focus.ClearFocus();
+                if (was != null) { this.blurredFocus = was; }
+            }
             overlayPressBlocked = false;
             if (window.DropPending()) {
                 Control dropPopup = overlayHost != null ? overlayHost.ActiveRoot() : null;
@@ -728,6 +768,8 @@ public partial class App {
                 this.routedDragStarted = false;
                 pointerDown = false;
             }
+            // 弹层内尚无焦点：Tab 把焦点送进弹层（模态框打开后第一次 Tab 落到框内第一个控件）。
+            if (popup != null && this.StepPopupFocus(eventKind, keyCode)) { return true; }
             return popup != null;
         }
         string evtName = "";
@@ -804,6 +846,9 @@ public partial class App {
                 if (dispatchTicket != pointerGestureTicket) { return true; }
             }
         }
+        // 弹层（模态框、抽屉、气泡）吞掉全部键：未被控件消费的 Tab 在弹层内循环焦点
+        // （FocusStep 经 CurrentInputRoot 自动限定在弹层子树内），否则对话框里的表单无法用键盘切换。
+        if (popup != null && !e.handled && this.StepPopupFocus(eventKind, keyCode)) { return true; }
         if (popup != null && (eventKind == 1 || eventKind == 2 || eventKind == 3 || eventKind == 4 || eventKind == 5 || eventKind == 6 || eventKind == 13)) {
             return true;
         }

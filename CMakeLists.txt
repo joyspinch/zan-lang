@@ -8078,7 +8078,8 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
       control_input_host_reentry browser_hosted_lifecycle
       app_loop_participant browser_native_lifecycle overlay_escape_input
       routed_click_doubleclick scroll_geometry_input caption_feedback_and_events
-      gui_overlay_layout_encapsulation visual_transitions overlay_motion blur_tolerance form_every_phase shadow_gaussian)
+      gui_overlay_layout_encapsulation visual_transitions overlay_motion blur_tolerance form_every_phase shadow_gaussian
+      interaction_feedback_input)
     add_test(NAME conformance_gui_${_routing_case}
       COMMAND ${CMAKE_COMMAND}
         -DZANC=${_conformance_compiler}
