@@ -10020,13 +10020,19 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(lsp_diag_fixit_quickfix PROPERTIES TIMEOUT 150)
 endif()
 
-# ---- zanfmt (code formatter, written in Zan) ----
+# ---- zanfmt (lexer-backed code formatter reusing Zan.Compiler.{Base,Frontend}) ----
+file(GLOB _zanfmt_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/fmt/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
+)
+list(SORT _zanfmt_srcs)
 set(_zanfmt_exe ${CMAKE_BINARY_DIR}/zanfmt${_exe_ext})
 add_custom_command(OUTPUT ${_zanfmt_exe}
-    COMMAND "${_zanc2_tool_compiler}" ${CMAKE_SOURCE_DIR}/src/fmt/ZanFmt.zan
-            --auto-stdlib ${_zanc2_tool_rt_flags} -o ${_zanfmt_exe}
-    DEPENDS ${_zanc2_tool_rt_deps} ${CMAKE_SOURCE_DIR}/src/fmt/ZanFmt.zan
-    COMMENT "Building zanfmt from Zan source")
+    COMMAND "${_zanc2_tool_compiler}" ${_zanfmt_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zanfmt_exe}
+    DEPENDS ${_zanc2_tool_rt_deps} ${_zanfmt_srcs}
+    COMMENT "Building lexer-backed zanfmt from Zan source")
 # The target cannot be called `zanfmt`: on platforms with no executable suffix
 # that is also the name of the file the custom command writes, and Ninja then
 # has two rules generating `zanfmt` ("multiple rules generate zanfmt", which
@@ -10042,6 +10048,14 @@ add_test(NAME tool_zanfmt
     -DSRC=${CMAKE_SOURCE_DIR}/tests/fmt/messy.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/fmt/messy.expected
     -DWORKFILE=${CMAKE_BINARY_DIR}/zanfmt_work.zan
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanfmt.cmake)
+
+add_test(NAME tool_zanfmt_tokens
+  COMMAND ${CMAKE_COMMAND}
+    -DZANFMT=${_zanfmt_exe}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/fmt/tokens.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/fmt/tokens.expected
+    -DWORKFILE=${CMAKE_BINARY_DIR}/zanfmt_tokens_work.zan
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanfmt.cmake)
 
 # ---- zandoc (AST-backed documentation generator reusing Zan.Compiler.{Base,Frontend}) ----
@@ -10062,15 +10076,21 @@ if(_zanc2_tool_target_deps)
   add_dependencies(zandoc_tool ${_zanc2_tool_target_deps})
 endif()
 
-# ---- zan-check (S5 one-command check report, written in Zan) ----
+# ---- zan-check (S5 one-command check report reusing Zan.Compiler.{Base,Frontend}) ----
 # 编译诊断（--diag=json）+ 运行期泄漏门禁合成单份 JSON 报告；随工具链发布，
 # 不依赖 Python。契约用例 zan_check_report（tests/test_zan_check.py）。
+file(GLOB _zancheck_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/check/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
+)
+list(SORT _zancheck_srcs)
 set(_zancheck_exe ${CMAKE_BINARY_DIR}/zan-check${_exe_ext})
 add_custom_command(OUTPUT ${_zancheck_exe}
-    COMMAND "${_zanc2_tool_compiler}" ${CMAKE_SOURCE_DIR}/src/check/ZanCheck.zan
-            --auto-stdlib --package-project ${CMAKE_SOURCE_DIR} ${_zanc2_tool_rt_flags} -o ${_zancheck_exe}
-    DEPENDS ${_zanc2_tool_rt_deps} ${CMAKE_SOURCE_DIR}/src/check/ZanCheck.zan
-    COMMENT "Building zan-check from Zan source")
+    COMMAND "${_zanc2_tool_compiler}" ${_zancheck_srcs}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" --package-project ${CMAKE_SOURCE_DIR} ${_zanc2_tool_rt_flags} -O2 -o ${_zancheck_exe}
+    DEPENDS ${_zanc2_tool_rt_deps} ${_zancheck_srcs}
+    COMMENT "Building AST-backed zan-check from Zan source")
 add_custom_target(zancheck_tool ALL DEPENDS ${_zancheck_exe})
 if(_zanc2_tool_target_deps)
   add_dependencies(zancheck_tool ${_zanc2_tool_target_deps})

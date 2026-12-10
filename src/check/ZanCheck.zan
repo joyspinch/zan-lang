@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Diagnostics;
 using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
 
 // zan-check：S5（docs/ZAN_STANDARD.md §1）的原生命令——一条命令跑完，输出单份
 // JSON 报告。用 Zan 写、随工具链发布，不依赖 Python。
@@ -178,9 +180,134 @@ public class ZanCheck {
         return s + ",\"status\":" + (ok ? "\"pass\"" : "\"fail\"") + "}";
     }
 
+    // ---- AST helpers (Zan.Compiler.{Base,Frontend}) ----
+
+    static int ParseUnit(string path, string text, out StringInterner interner, out AstArena arena) {
+        SourceMap sm = new SourceMap();
+        interner = new StringInterner();
+        DiagEngine diag = new DiagEngine(100);
+        arena = new AstArena();
+        if (text == null || text.Length == 0) { return -1; }
+        int fileId = sm.AddFile(path, text);
+        Lexer lexer = new Lexer(fileId, text, interner, diag, TargetSpec.Host());
+        List<Token> tokens = lexer.Tokenize();
+        Parser parser = new Parser(arena, interner, diag);
+        return parser.ParseUnit(fileId, tokens);
+    }
+
+    static string TypeSimpleName(AstArena arena, StringInterner interner, int typeId) {
+        if (typeId < 0) { return ""; }
+        AstNode tn = arena.GetNode(typeId);
+        if (tn.Kind != AstKind.TypeNamed || tn.NameId <= 0) { return ""; }
+        string name = interner.Get(tn.NameId);
+        int dot = name.LastIndexOf(".");
+        if (dot >= 0 && dot + 1 < name.Length) {
+            return name.Substring(dot + 1, name.Length - dot - 1);
+        }
+        return name;
+    }
+
+    static bool ClassInheritsForm(AstArena arena, StringInterner interner, AstNode cls) {
+        if (cls.B < 0) { return false; }
+        AstNode bases = arena.GetNode(cls.B);
+        for (int i = 0; i < bases.ListLen; i = i + 1) {
+            int bId = arena.GetChild(cls.B, i);
+            if (ZanCheck.TypeSimpleName(arena, interner, bId) == "Form") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool ClassHasBotMethod(AstArena arena, StringInterner interner, int classId, AstNode cls) {
+        for (int i = 0; i < cls.ListLen; i = i + 1) {
+            int memId = arena.GetChild(classId, i);
+            if (memId < 0) { continue; }
+            AstNode mem = arena.GetNode(memId);
+            if (mem.Kind != AstKind.MethodDecl) { continue; }
+            if ((mem.Flags & AstFlags.Static()) == 0) { continue; }
+            if (mem.NameId <= 0 || interner.Get(mem.NameId) != "Bot") { continue; }
+            if (ZanCheck.TypeSimpleName(arena, interner, mem.A) != "int") { continue; }
+            if (mem.ListLen < 1) { continue; }
+            int p0Id = arena.GetChild(memId, 0);
+            if (p0Id < 0) { continue; }
+            AstNode p0 = arena.GetNode(p0Id);
+            if (ZanCheck.TypeSimpleName(arena, interner, p0.A) == "DeterministicRandom") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void CollectFormsInContainer(AstArena arena, StringInterner interner, int containerId,
+                                        string curNs, string dir, List<string> names,
+                                        List<string> nss, List<string> htmls) {
+        if (containerId < 0) { return; }
+        AstNode container = arena.GetNode(containerId);
+        string activeNs = curNs;
+        for (int i = 0; i < container.ListLen; i = i + 1) {
+            int cid = arena.GetChild(containerId, i);
+            if (cid < 0) { continue; }
+            AstNode child = arena.GetNode(cid);
+            if (child.Kind == AstKind.Namespace) {
+                string nsText = child.NameId > 0 ? interner.Get(child.NameId) : "";
+                string nextNs = activeNs == "" ? nsText : (nsText == "" ? activeNs : activeNs + "." + nsText);
+                if (child.ListLen > 0) {
+                    ZanCheck.CollectFormsInContainer(arena, interner, cid, nextNs, dir, names, nss, htmls);
+                } else {
+                    activeNs = nextNs;
+                }
+                continue;
+            }
+            if (child.Kind == AstKind.ClassDecl && child.A < 0 && child.NameId > 0 &&
+                ZanCheck.ClassInheritsForm(arena, interner, child)) {
+                string name = interner.Get(child.NameId);
+                string html = Path.Combine(dir, name + ".html");
+                if (File.Exists(html) && !names.Contains(name)) {
+                    names.Add(name);
+                    nss.Add(activeNs);
+                    htmls.Add(html);
+                }
+            }
+        }
+    }
+
+    static bool FindSimInContainer(AstArena arena, StringInterner interner, int containerId,
+                                   string curNs, string targetName, out string ns, out bool bot) {
+        ns = "";
+        bot = false;
+        if (containerId < 0) { return false; }
+        AstNode container = arena.GetNode(containerId);
+        string activeNs = curNs;
+        for (int i = 0; i < container.ListLen; i = i + 1) {
+            int cid = arena.GetChild(containerId, i);
+            if (cid < 0) { continue; }
+            AstNode child = arena.GetNode(cid);
+            if (child.Kind == AstKind.Namespace) {
+                string nsText = child.NameId > 0 ? interner.Get(child.NameId) : "";
+                string nextNs = activeNs == "" ? nsText : (nsText == "" ? activeNs : activeNs + "." + nsText);
+                if (child.ListLen > 0) {
+                    if (ZanCheck.FindSimInContainer(arena, interner, cid, nextNs, targetName, out ns, out bot)) {
+                        return true;
+                    }
+                } else {
+                    activeNs = nextNs;
+                }
+                continue;
+            }
+            if (child.Kind == AstKind.ClassDecl && child.NameId > 0 &&
+                interner.Get(child.NameId) == targetName) {
+                ns = activeNs;
+                bot = ZanCheck.ClassHasBotMethod(arena, interner, cid, child);
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ---- ui 步（S22）----
 
-    // 输入里的窗体：(类名, 命名空间, 标记路径)，类声明形如 `[partial] class X : Form`
+    // 输入里的窗体：(类名, 命名空间, 标记路径)，由编译器前端 AST 解析 `[partial] class X : Form`
     static void FindForms(List<string> inputs, List<string> names, List<string> nss,
                           List<string> htmls) {
         List<string> files = new List<string>();
@@ -198,30 +325,12 @@ public class ZanCheck {
             // 自己装载标记的窗体（Form.Create + Html.Load / HtmlDocs.Read，处理器经
             // binder.Handle 按名登记）不走声明式装配，new X() 装不出它的界面
             if (text.Contains("Html.Load(") || text.Contains("HtmlDocs.Read(")) { continue; }
-            List<string> lines = text.Replace("\r", "").Split("\n");
-            string ns = "";
-            for (int k = 0; k < lines.Count; k = k + 1) {
-                string l = lines[k].Trim();
-                if (l.StartsWith("namespace ")) {
-                    ns = l.Substring(10, l.Length - 10).Replace(";", "").Replace("{", "").Trim();
-                }
-                int at = l.IndexOf("class ");
-                int colon = l.IndexOf(":");
-                if (at < 0 || colon < at) { continue; }
-                string after = l.Substring(colon + 1, l.Length - colon - 1).Trim();
-                if (!(after == "Form" || after.StartsWith("Form ") || after.StartsWith("Form{")
-                      || after.StartsWith("Form,"))) {
-                    continue;
-                }
-                string name = l.Substring(at + 6, colon - at - 6).Trim();
-                if (name == "" || name.Contains(" ") || name.Contains("<")) { continue; }
-                string html = Path.Combine(Path.GetDirectoryName(files[i]), name + ".html");
-                if (File.Exists(html) && !names.Contains(name)) {
-                    names.Add(name);
-                    nss.Add(ns);
-                    htmls.Add(html);
-                }
-            }
+            StringInterner interner = null;
+            AstArena arena = null;
+            int unitId = ZanCheck.ParseUnit(files[i], text, out interner, out arena);
+            if (unitId < 0) { continue; }
+            ZanCheck.CollectFormsInContainer(arena, interner, unitId, "", Path.GetDirectoryName(files[i]),
+                                             names, nss, htmls);
         }
     }
 
@@ -323,7 +432,7 @@ public class ZanCheck {
         return files;
     }
 
-    // 输入源里找类 name 的命名空间与它是否带机器人（static int Bot(DeterministicRandom, int)）；
+    // 输入源里通过编译器前端 AST 找类 name 的命名空间与它是否带机器人（static int Bot(DeterministicRandom, int)）；
     // 找不到类返回 false
     static bool FindSim(List<string> inputs, string name, out string ns, out bool bot) {
         ns = "";
@@ -337,22 +446,11 @@ public class ZanCheck {
         }
         for (int i = 0; i < files.Count; i = i + 1) {
             string text = File.ReadAllText(files[i]);
-            List<string> lines = text.Replace("\r", "").Split("\n");
-            string cur = "";
-            bool found = false;
-            for (int k = 0; k < lines.Count; k = k + 1) {
-                string l = lines[k].Trim();
-                if (l.StartsWith("namespace ")) {
-                    cur = l.Substring(10, l.Length - 10).Replace(";", "").Replace("{", "").Trim();
-                }
-                if (!found && (l.Contains("class " + name + " ") || l.Contains("class " + name + ":")
-                               || l.EndsWith("class " + name))) {
-                    found = true;
-                    ns = cur;
-                }
-            }
-            if (found) {
-                bot = text.Contains("static int Bot(DeterministicRandom");
+            StringInterner interner = null;
+            AstArena arena = null;
+            int unitId = ZanCheck.ParseUnit(files[i], text, out interner, out arena);
+            if (unitId < 0) { continue; }
+            if (ZanCheck.FindSimInContainer(arena, interner, unitId, "", name, out ns, out bot)) {
                 return true;
             }
         }
