@@ -4,7 +4,7 @@
 根按**逆序**读取（**后添加的生效/覆盖**），每个 provider 实现
 `TryGet(key) / Set(key, value) / Load() / GetKeys()`。
 
-`using System.Configuration;` 按需拉入——命名空间由本包独立提供。
+`using Zan.Configuration;` 按需拉入——命名空间由本包独立提供。
 
 ## 文件结构
 
@@ -27,7 +27,7 @@
 
 ```zan
 using System;
-using System.Configuration;
+using Zan.Configuration;
 
 IConfiguration cfg = new ConfigurationBuilder()
     .AddJsonFile("appsettings.json", true)

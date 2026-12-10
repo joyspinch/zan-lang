@@ -1,6 +1,6 @@
-# Data.Mapping
+# Zan.Mapping
 
-`Data.Mapping` 是**对象映射**：把一个对象按成员拷到另一个对象上。
+`Zan.Mapping` 是**对象映射**：把一个对象按成员拷到另一个对象上。
 
 它对标 AutoMapper（10,188★）/ Mapster（5,182★）那一档，但只做**显式映射**：
 运行期用 `MapProfile<TSource, TTarget>` 逐成员规则映，生成期用 `GenData.Mapping` 读
@@ -53,7 +53,7 @@
 
 ```zan
 using System;
-using Data.Mapping;
+using Zan.Mapping;
 
 class Order {
     public string code;
@@ -164,5 +164,5 @@ ARC 守卫（`run_case_modes.cmake`）干净，`--check-leaks` 无泄漏。
 
 ## 放置
 
-包约定：`packages/Zan.Data.Mapping/src/Data.Mapping/*.zan`。
+包约定：`packages/Zan.Zan.Mapping/src/Zan.Mapping/*.zan`。
 非游戏领域能力走独立包并单独版本化，不进 stdlib。

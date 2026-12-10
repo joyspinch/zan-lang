@@ -2,7 +2,7 @@
 
 应用生命周期编排：把"常驻进程里那些跑在后台、要能干净收摊的东西"统一成
 可组合的托管服务。纯 Zan 实现，无原生依赖、无反射、无 codegen。
-`using System.Hosting;` 即可。
+`using Zan.Hosting;` 即可。
 
 ## 内容
 
@@ -19,7 +19,7 @@
 
 ```zan
 using System;
-using System.Hosting;
+using Zan.Hosting;
 
 class OutboxFlusher : BackgroundService {
     public OutboxFlusher() {
@@ -104,7 +104,7 @@ if (!host.AddFrom(sp, "svc.outbox")) { Log.Warn("outbox service missing"); }
 再用 `Upsert(id, expression, name)` 注册任务。`TriggerNow(id)` 使任务在下一轮可执行，
 `Snapshot()` 返回定义及状态，`Remove(id)` 删除定义和参数。启动时重复注册同一份定义会保留执行状态。回调参数保持原样；未存参数时传空串。
 
-- cron 按 UTC 分钟匹配。日与星期都受限时取并集，与旧 `System.Hosting.Cron` 一致。
+- cron 按 UTC 分钟匹配。日与星期都受限时取并集，与旧 `Zan.Hosting.Cron` 一致。
   轮询间隔只决定检查频率。停机时错过的多个触发合并为一次；完成后从当前时间找下次。
 - `maxRetries` 是每次触发首次执行之外的重试次数，`retryDelayMs` 是固定等待毫秒。
   回调返回 `false` 或抛异常均记失败；重试耗尽后恢复 cron。`runs` / `fails`

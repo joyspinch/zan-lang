@@ -1,13 +1,13 @@
 # Zan.Xml
 
 XML DOM for Zan：递归下降解析器 + 树导航 + 紧凑/缩进序列化，纯 Zan 实现，
-无原生依赖。命名空间 `System.Xml`，对标 .NET 的 `System.Xml` 但只保留
+无原生依赖。命名空间 `Zan.Xml`，对标 .NET 的 `Zan.Xml` 但只保留
 DOM 与读写——XPath / XSLT / Schema 校验 / DTD 校验不做。
 
 ## 快速上手
 
 ```zan
-using System.Xml;
+using Zan.Xml;
 
 // 解析
 XmlDocument doc = XmlDocument.Parse(xmlText);     // 非法抛 XmlException（带行列号）

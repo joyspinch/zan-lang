@@ -14,7 +14,7 @@ Pure Zan asynchronous Apache Kafka wire protocol client.
 
 ```zan
 using System;
-using Messaging.Kafka;
+using Zan.Kafka;
 
 class Program {
     static async void Main() {

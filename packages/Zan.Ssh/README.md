@@ -54,7 +54,7 @@
 
 ```zan
 using System;
-using Net.Ssh;
+using Zan.Ssh;
 
 SshClient client = new SshClient("example.com", 22, "alice");
 client.options.pinnedFingerprint = "SHA256:...";   // 或给 knownHostsContent

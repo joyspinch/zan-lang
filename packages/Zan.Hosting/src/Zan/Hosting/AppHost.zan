@@ -1,0 +1,240 @@
+using System;
+using System.Collections.Generic;
+using System.DependencyInjection;
+using System.Threading;
+
+namespace Zan.Hosting;
+
+// 应用宿主：按注册顺序 StartAsync、逆序带独立超时 StopAsync，单服务失败只记账不阻断其余服务。
+public class AppHost : IDisposable {
+    public string name = "app";
+    public List<IHostedService> services = new List<IHostedService>();
+    public CancellationTokenSource shutdown = new CancellationTokenSource();
+    public Gate gate = new Gate();
+    public long stopTimeoutMs = 5000;
+    public bool started = false;
+    public int startFailures = 0;
+    public int stopFailures = 0;
+    public int stoppedCount = 0;
+    private bool disposed = false;
+    private int gateWaiters = 0;
+
+    public AppHost() { }
+
+    public AppHost(string name) { this.name = name; }
+
+    public void Add(IHostedService svc) {
+        if (svc != null) { this.services.Add(svc); }
+    }
+
+    // 从 DI 容器按服务名取实例登记。取不到、或注册的不是托管服务时返回
+    // false——宿主要的是"明确登记"，不在错误类型上静默跳过。
+    public bool AddFrom(IServiceProvider sp, string serviceType) {
+        if (sp == null || serviceType == null || serviceType.Length == 0) { return false; }
+        object o = sp.GetService(serviceType);
+        if (o == null) { return false; }
+        if (!(o is IHostedService)) { return false; }
+        this.Add((IHostedService)o);
+        return true;
+    }
+
+    public int Count() { return this.services.Count; }
+    public void SetStopTimeout(long ms) { this.stopTimeoutMs = ms < 0L ? 0L : ms; }
+    public CancellationToken Token() { return this.shutdown != null ? this.shutdown.Token : CancellationToken.None; }
+    public bool IsRunning() { return !this.disposed && this.started && this.shutdown != null && !this.shutdown.Token.IsCancellationRequested; }
+
+    public async bool StartAsync() {
+        if (this.disposed || this.shutdown == null) { return false; }
+        if (this.started) { return true; }
+        this.started = true;
+        int n = this.services.Count;
+        int i = 0;
+        while (i < n) {
+            IHostedService s = this.services[i];
+            try {
+                bool ok = await s.StartAsync(this.shutdown.Token);
+                if (!ok) { this.startFailures = this.startFailures + 1; }
+            } catch (Exception _e) {
+                this.startFailures = this.startFailures + 1;
+            } catch {
+                // 捕获非 Exception 异常抛出
+                this.startFailures = this.startFailures + 1;
+            }
+            i = i + 1;
+        }
+        return this.startFailures == 0;
+    }
+
+    // 逆序停止；每个服务独立超时（悬挂的服务不会拖住整个进程收尾）。
+    public async bool StopAsync() {
+        if (!this.started) { return true; }
+        if (this.shutdown != null) { this.shutdown.Cancel(); }
+        int i = this.services.Count - 1;
+        while (i >= 0) {
+            IHostedService s = this.services[i];
+            if (await this.StopOne(s)) { this.stoppedCount = this.stoppedCount + 1; }
+            else { this.stopFailures = this.stopFailures + 1; }
+            i = i - 1;
+        }
+        this.started = false;
+        return this.stopFailures == 0;
+    }
+
+    // 请求关闭。Cancel 先置位、再放行等待者，两者顺序不能反——先 Signal
+    // 后 Cancel 会让 Run 醒来时仍看到"未取消"而重新挂起。
+    public void RequestStop() {
+        CancellationTokenSource cts = null;
+        Gate g = null;
+        lock (this) {
+            if (this.disposed) { return; }
+            cts = this.shutdown;
+            g = this.gate;
+        }
+        if (cts != null) { cts.Cancel(); }
+        if (g != null) { g.SignalAll(); }
+    }
+
+    // 阻塞式运行：启动 → 等关闭请求 → 停止。常规 main 的最后一句。
+    public async void Run() {
+        if (this.disposed) { return; }
+        await this.StartAsync();
+        while (true) {
+            Gate g = null;
+            lock (this) {
+                if (this.disposed || this.shutdown == null || this.shutdown.Token.IsCancellationRequested) {
+                    break;
+                }
+                g = this.gate;
+                if (g == null) { break; }
+                this.gateWaiters = this.gateWaiters + 1;
+            }
+            try {
+                await g.Wait();
+            } finally {
+                Gate closeNow = null;
+                lock (this) {
+                    this.gateWaiters = this.gateWaiters - 1;
+                    if (this.disposed && this.gateWaiters == 0 && this.gate == g) {
+                        closeNow = this.gate;
+                        this.gate = null;
+                    }
+                }
+                if (closeNow != null) { closeNow.Close(); }
+            }
+        }
+        await this.StopAsync();
+    }
+
+    public HostStatus Status() {
+        HostStatus s = new HostStatus();
+        s.name = this.name;
+        s.running = this.IsRunning();
+        s.services = this.services.Count;
+        s.startFailures = this.startFailures;
+        s.stopFailures = this.stopFailures;
+        s.stopped = this.stoppedCount;
+        return s;
+    }
+
+    private static async void RunStopOne(IHostedService s, CancellationToken ct, Gate doneGate, int[] state) {
+        try {
+            await s.StopAsync(ct);
+        } catch (Exception _e) {
+            // 忽略：调用方以完成/超时为准
+        } catch {
+            // 忽略非 Exception 异常抛出
+        } finally {
+            bool shouldClose = false;
+            lock (doneGate) {
+                state[1] = 1;
+                doneGate.SignalAll();
+                state[0] = state[0] - 1;
+                shouldClose = state[0] == 0;
+            }
+            if (shouldClose) {
+                doneGate.Close();
+            }
+        }
+    }
+
+    // 单个服务的带超时停止：事件驱动 Gate + 单调时钟截止，超时就放弃等待
+    //（进程退出前不会为它再等下去）；state[0] 双引用计数保证 Gate 只在双方退出后关闭。
+    private async bool StopOne(IHostedService s) {
+        CancellationTokenSource cts = null;
+        lock (this) { cts = this.shutdown; }
+        CancellationToken ct = cts != null ? cts.Token : CancellationToken.None;
+        Gate doneGate = new Gate();
+        int[] state = new int[2];
+        state[0] = 2;
+        state[1] = 0;
+        long h = 0;
+        try {
+            h = Task.Spawn(AppHost.RunStopOne(s, ct, doneGate, state));
+        } catch (Exception _e) {
+            doneGate.Close();
+            return false;
+        } catch {
+            // 捕获非 Exception 异常抛出
+            doneGate.Close();
+            return false;
+        }
+        long deadline = Stopwatch.GetMilliseconds() + this.stopTimeoutMs;
+        bool finished = false;
+        try {
+            while (true) {
+                lock (doneGate) {
+                    if (state[1] != 0) {
+                        finished = true;
+                        break;
+                    }
+                }
+                if (Task.IsDone(h) != 0) {
+                    finished = true;
+                    break;
+                }
+                long rem = deadline - Stopwatch.GetMilliseconds();
+                if (rem <= 0L) { break; }
+                int chunk = rem > 60000L ? 60000 : (int)rem;
+                await doneGate.Wait(chunk);
+            }
+        } finally {
+            bool shouldClose = false;
+            lock (doneGate) {
+                if (state[1] != 0) { finished = true; }
+                state[0] = state[0] - 1;
+                shouldClose = state[0] == 0;
+            }
+            if (shouldClose) {
+                doneGate.Close();
+            }
+        }
+        return finished || Task.IsDone(h) != 0;
+    }
+
+    public void Dispose() {
+        CancellationTokenSource cts = null;
+        Gate signalGate = null;
+        Gate closeGate = null;
+        lock (this) {
+            if (this.disposed) { return; }
+            this.disposed = true;
+            cts = this.shutdown;
+            this.shutdown = null;
+            signalGate = this.gate;
+            if (this.gate != null && this.gateWaiters == 0) {
+                closeGate = this.gate;
+                this.gate = null;
+            }
+        }
+        if (cts != null) {
+            cts.Cancel();
+            cts.Dispose();
+        }
+        if (signalGate != null) {
+            signalGate.SignalAll();
+        }
+        if (closeGate != null) {
+            closeGate.Close();
+        }
+    }
+}

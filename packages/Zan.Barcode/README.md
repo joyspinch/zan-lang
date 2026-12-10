@@ -1,4 +1,4 @@
-# System.Barcode
+# Zan.Barcode
 
 二维码编解码：完整的 QR Code 模型 1-40 编解码器（ISO/IEC 18004）+ 能从图片里
 把码读回来的扫描器。纯 Zan，无反射，无原生依赖。
@@ -12,7 +12,7 @@
 ### 1. 编码器只有一份，放在包里，Gui 侧只留薄适配
 
 原来的 QR 编码器在 `Zan.Gui`（`Gui.Widget.QrEncoder`，799 行）。现在实现搬到
-`System.Barcode`，Gui 侧只剩几十行类型转换（`Gui.Widget.QrEncoder`）。
+`Zan.Barcode`，Gui 侧只剩几十行类型转换（`Gui.Widget.QrEncoder`）。
 
 两份编码器迟早会分叉——掩码罚分、版本选择、容量表这些细节最容易被改坏一边，
 而症状是"同样的内容编出不同的码"，极难排查。规则是"公共机制进包"：编码是
@@ -122,7 +122,7 @@
 
 ```zan
 using System;
-using System.Barcode;
+using Zan.Barcode;
 
 QrMatrix mx = QrEncoder.Encode("https://zan-lang.dev", QrEcl.M);
 Console.WriteLine("v" + mx.version + " size=" + mx.size);
@@ -210,5 +210,5 @@ conformance `barcode_qr`（42 条断言）：
 
 ## 放置
 
-`packages/Zan.Barcode` —— 命名空间 `System.Barcode`，**不依赖任何其它包**
+`packages/Zan.Barcode` —— 命名空间 `Zan.Barcode`，**不依赖任何其它包**
 （图像格式转换由调用方做：图像库给 ARGB，本包收亮度平面）。

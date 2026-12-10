@@ -1,0 +1,318 @@
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using System.Net.Buffers;
+using System.Net.Sockets;
+using System.Threading;
+
+namespace Zan.Kafka;
+
+// Kafka 底层物理连接管理器 (管理套接字 I/O、二进制封包解包与关联 ID 多路复用)
+public class KafkaConnection {
+    public string host;
+    public int port;
+    public string clientId;
+    public int timeoutMs;
+    private nint sock;
+    private bool connected;
+    private int nextCorrelationId;
+    // 协程安全 I/O 门锁（私有 syncLock + Queue<AsyncGate>，零 OS Mutex 销毁竞态与泄漏）。
+    private object syncLock;
+    private bool ioBusy;
+    private Queue<AsyncGate> ioWaiters;
+    private IoPipe readPipe;
+    private byte[] lenScratch;
+
+    public KafkaConnection(string host, int port) {
+        this.host = host;
+        this.port = port;
+        this.clientId = "zan-kafka-client";
+        this.timeoutMs = 30000;
+        this.sock = -1;
+        this.connected = false;
+        this.nextCorrelationId = 1;
+        this.syncLock = new object();
+        this.ioBusy = false;
+        this.ioWaiters = new Queue<AsyncGate>();
+        this.readPipe = null;
+        this.lenScratch = new byte[4];
+    }
+
+    public static async KafkaConnection ConnectAsync(string host, int port) {
+        KafkaConnection conn = new KafkaConnection(host, port);
+        Socket.Initialize();
+        TcpClient client = await TcpClient.ConnectAsync(host, port);
+        if (client == null) {
+            return null;
+        }
+        nint s = client.GetSocket();
+        if (s < 0) {
+            return null;
+        }
+        Socket.SetNoDelay(s);
+        conn.sock = s;
+        conn.connected = true;
+        return conn;
+    }
+
+    public bool IsConnected() {
+        return this.connected && this.sock >= 0;
+    }
+
+    private async bool AcquireIoLockAsync() {
+        while (true) {
+            AsyncGate gate = null;
+            lock (this.syncLock) {
+                if (!this.connected || this.sock < 0) { return false; }
+                if (!this.ioBusy) {
+                    this.ioBusy = true;
+                    return true;
+                }
+                gate = new AsyncGate();
+                this.ioWaiters.Enqueue(gate);
+            }
+            try {
+                await gate.Wait();
+            } finally {
+                gate.Close();
+            }
+        }
+    }
+
+    private void ReleaseIoLock() {
+        AsyncGate next = null;
+        nint closeSock = -1;
+        IoPipe closePipe = null;
+        lock (this.syncLock) {
+            this.ioBusy = false;
+            if (!this.connected) {
+                if (this.sock >= 0) {
+                    closeSock = this.sock;
+                    this.sock = -1;
+                }
+                if (this.readPipe != null) {
+                    closePipe = this.readPipe;
+                    this.readPipe = null;
+                }
+            }
+            if (this.ioWaiters != null && this.ioWaiters.Count() > 0) {
+                next = this.ioWaiters.Dequeue();
+            }
+        }
+        if (closeSock >= 0) {
+            Socket.Close(closeSock);
+        }
+        if (closePipe != null) {
+            closePipe.Dispose();
+        }
+        if (next != null) { next.Signal(); }
+    }
+
+    // 仅发送请求帧不等待响应（用于 Produce acks=0）
+    public async bool SendOnlyAsync(int apiKey, int apiVersion, byte[] bodyPayload) {
+        if (!this.connected || this.sock < 0) { return false; }
+        if (!await this.AcquireIoLockAsync()) { return false; }
+        try {
+            nint s = -1;
+            lock (this.syncLock) {
+                if (!this.connected || this.sock < 0) { return false; }
+                s = this.sock;
+            }
+            int cid = this.nextCorrelationId;
+            this.nextCorrelationId = this.nextCorrelationId + 1;
+
+            KafkaWriter hw = new KafkaWriter(32);
+            hw.WriteInt16(apiKey);
+            hw.WriteInt16(apiVersion);
+            hw.WriteInt32(cid);
+            hw.WriteString(this.clientId);
+            byte[] hdrBytes = hw.ToBytes();
+
+            int bodyLen = bodyPayload != null ? bodyPayload.Length : 0;
+            if (bodyLen < 0 || (long)hdrBytes.Length + (long)bodyLen > 67108864L) {
+                return false;
+            }
+            int totalMsgLen = hdrBytes.Length + bodyLen;
+
+            KafkaWriter pkt = new KafkaWriter(4 + totalMsgLen);
+            pkt.WriteInt32(totalMsgLen);
+            pkt.WriteRaw(hdrBytes, hdrBytes.Length);
+            if (bodyLen > 0) {
+                pkt.WriteRaw(bodyPayload, bodyLen);
+            }
+            byte[] rawPkt = pkt.ToBytes();
+            int sent = await Socket.SendAsync(s, rawPkt, rawPkt.Length);
+            if (sent < rawPkt.Length) {
+                this.Shutdown();
+                return false;
+            }
+            return true;
+        } finally {
+            this.ReleaseIoLock();
+        }
+    }
+
+    // 发送标准 Kafka 请求并同步等待响应
+    public async KafkaReader SendRequestAsync(int apiKey, int apiVersion, byte[] bodyPayload) {
+        if (!this.connected || this.sock < 0) { return null; }
+        if (!await this.AcquireIoLockAsync()) { return null; }
+        try {
+            nint s = -1;
+            lock (this.syncLock) {
+                if (!this.connected || this.sock < 0) { return null; }
+                s = this.sock;
+            }
+            int cid = this.nextCorrelationId;
+            this.nextCorrelationId = this.nextCorrelationId + 1;
+
+            // 1. 构造请求头 (Request Header v1)
+            KafkaWriter hw = new KafkaWriter(32);
+            hw.WriteInt16(apiKey);
+            hw.WriteInt16(apiVersion);
+            hw.WriteInt32(cid);
+            hw.WriteString(this.clientId);
+            byte[] hdrBytes = hw.ToBytes();
+
+            int bodyLen = bodyPayload != null ? bodyPayload.Length : 0;
+            if (bodyLen < 0 || (long)hdrBytes.Length + (long)bodyLen > 67108864L) {
+                return null;
+            }
+            int totalMsgLen = hdrBytes.Length + bodyLen;
+
+            // 2. 发送 4 字节大端总长度 + Header + Body
+            KafkaWriter pkt = new KafkaWriter(4 + totalMsgLen);
+            pkt.WriteInt32(totalMsgLen);
+            pkt.WriteRaw(hdrBytes, hdrBytes.Length);
+            if (bodyLen > 0) {
+                pkt.WriteRaw(bodyPayload, bodyLen);
+            }
+            byte[] rawPkt = pkt.ToBytes();
+            int sent = await Socket.SendAsync(s, rawPkt, rawPkt.Length);
+            if (sent < rawPkt.Length) {
+                this.Shutdown();
+                return null;
+            }
+
+            // 3. 读取 4 字节响应总长度（复用 lenScratch + IoPipe，零临时缓冲分配）
+            byte[] lenBuf = this.lenScratch;
+            int rLen = await this.ReadExactAsync(s, lenBuf, 4);
+            if (rLen < 4) {
+                this.Shutdown();
+                return null;
+            }
+            int respLen = ((int)lenBuf[0] << 24) | (((int)lenBuf[1] & 255) << 16) |
+                          (((int)lenBuf[2] & 255) << 8) | ((int)lenBuf[3] & 255);
+            if (respLen < 4 || respLen > 67108864) { // 至少含 4 字节 correlation_id，防御性上限 64MB
+                this.Shutdown();
+                return null;
+            }
+
+            // 4. 读取完整的响应内容体
+            byte[] respBuf = new byte[respLen];
+            int rBody = await this.ReadExactAsync(s, respBuf, respLen);
+            if (rBody < respLen) {
+                this.Shutdown();
+                return null;
+            }
+
+            // 5. 解析 Response Header (读取 correlation_id 并校验匹配)
+            KafkaReader r = new KafkaReader(respBuf);
+            int respCid = r.ReadInt32();
+            if (respCid != cid) {
+                // 关联 ID 不匹配说明连接流已失步，必须主动断开重建。
+                this.Shutdown();
+                return null;
+            }
+
+            return r;
+        } finally {
+            this.ReleaseIoLock();
+        }
+    }
+
+    private async int ReadExactAsync(nint s, byte[] outBuf, int count) {
+        if (s < 0 || outBuf == null || count <= 0) { return 0; }
+        if (this.readPipe == null) {
+            this.readPipe = new IoPipe();
+        }
+        IoPipe pipe = this.readPipe;
+        int received = 0;
+        long startMs = Stopwatch.GetMilliseconds();
+        while (received < count) {
+            int avail = pipe.ReadableBytes();
+            if (avail > 0) {
+                int take = count - received;
+                if (take > avail) { take = avail; }
+                int got = pipe.Read(outBuf, received, take);
+                received = received + got;
+                if (received >= count) { break; }
+            }
+            bool alive = false;
+            lock (this.syncLock) { alive = this.connected; }
+            if (!alive) { return -1; }
+            int cap = pipe.ContiguousWritable();
+            if (cap <= 0) { return -1; }
+            int n = 0;
+            if (this.timeoutMs > 0) {
+                int rem = this.timeoutMs - (int)(Stopwatch.GetMilliseconds() - startMs);
+                if (rem <= 0) { return -1; }
+                n = await Socket.RecvPtrAsync(s, pipe.WritePtr(), cap, rem);
+            } else {
+                n = await Socket.RecvPtrAsync(s, pipe.WritePtr(), cap);
+            }
+            if (n <= 0) { return -1; }
+            pipe.AdvanceWriter(n);
+        }
+        return received;
+    }
+
+    void Shutdown() {
+        // 统一走 Close() 以唤醒所有排队在 ioWaiters 上的协程，防止永久挂起。
+        this.Close();
+    }
+
+    public void Close() {
+        nint shutdownSock = -1;
+        nint closeSock = -1;
+        IoPipe closePipe = null;
+        List<AsyncGate> toWake = null;
+        lock (this.syncLock) {
+            this.connected = false;
+            if (this.sock >= 0) {
+                shutdownSock = this.sock;
+                if (!this.ioBusy) {
+                    closeSock = this.sock;
+                    this.sock = -1;
+                }
+            }
+            if (!this.ioBusy && this.readPipe != null) {
+                closePipe = this.readPipe;
+                this.readPipe = null;
+            }
+            if (this.ioWaiters != null && this.ioWaiters.Count() > 0) {
+                toWake = new List<AsyncGate>();
+                while (this.ioWaiters.Count() > 0) {
+                    toWake.Add(this.ioWaiters.Dequeue());
+                }
+            }
+        }
+        if (shutdownSock >= 0) {
+            Socket.ShutdownBoth(shutdownSock);
+        }
+        if (closeSock >= 0) {
+            Socket.Close(closeSock);
+        }
+        if (closePipe != null) {
+            closePipe.Dispose();
+        }
+        if (toWake != null) {
+            for (int i = 0; i < toWake.Count; i = i + 1) {
+                toWake[i].Signal();
+            }
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}

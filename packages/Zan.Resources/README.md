@@ -1,6 +1,6 @@
 # Zan.Resources
 
-资源包打包与读取（纯 Zan，无原生依赖）。`using System.Resources;`
+资源包打包与读取（纯 Zan，无原生依赖）。`using Zan.Resources;`
 按需拉入，命名空间保留零破坏。
 
 ## 内容（stdlib/System/Resources 整目录迁入）

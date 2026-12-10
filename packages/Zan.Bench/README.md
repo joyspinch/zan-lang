@@ -1,4 +1,4 @@
-# Tools.Bench
+# Zan.Bench
 
 微基准测试：预热 + 重复测量（单调时钟）+ 中位数主导的统计 + 参数化用例 +
 文本/JSON 报告 + 基线对比。纯 Zan，无反射，无原生依赖。
@@ -97,7 +97,7 @@
 
 ```zan
 using System;
-using Tools.Bench;
+using Zan.Bench;
 
 Tools.BenchSuite suite = new Tools.BenchSuite();
 suite.SetOptions(Tools.BenchOptions.Default());     // 预热 3 / 至少 10 轮 / 目标 200ms / 最多 1000 轮
@@ -183,6 +183,6 @@ conformance `bench_suite`（74 条断言）：统计原语（中位数奇偶取�
 
 ## 放置
 
-`packages/Zan.Tools.Bench` —— 命名空间 `Tools.Bench`，不依赖任何其它包
+`packages/Zan.Zan.Bench` —— 命名空间 `Zan.Bench`，不依赖任何其它包
 （只用到 `System` / `System.Collections.Generic` / `System.Json` / `System.Text`
 这些 stdlib 既有能力）。

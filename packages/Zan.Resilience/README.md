@@ -1,7 +1,7 @@
 # Zan.Resilience
 
 服务治理与弹性容错策略包（纯 Zan，无原生依赖）：
-`using System.Resilience;` 按需引入。
+`using Zan.Resilience;` 按需引入。
 
 ## 内容
 

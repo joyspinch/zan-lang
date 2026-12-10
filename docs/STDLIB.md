@@ -736,10 +736,10 @@ Windows: one readiness/completion reactor (`src/runtime_c/rt_io.c`) with `epoll`
 backends; `Socket.*Async` / `AsyncSocket` / `TcpClient` / `TcpListener` /
 `UdpClient` suspend on it.
 
-### 3.8 System.Configuration — 配置 provider 体系
+### 3.8 Zan.Configuration — 配置 provider 体系
 
-`System.Configuration` lives in `packages/Zan.Configuration/src/System/Configuration/`
-(package `Zan.Configuration`, providing `namespace System.Configuration`). A
+`Zan.Configuration` lives in `packages/Zan.Configuration/src/Zan/Configuration/`
+(package `Zan.Configuration`, providing `namespace Zan.Configuration`). A
 configuration is a **chain of providers**; the root reads them in reverse
 order (the **last added wins**) and every provider answers
 `TryGet(key) / Set(key, value) / Load() / GetKeys()`.

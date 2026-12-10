@@ -1,6 +1,6 @@
 # Zan.Cli
 
-终端输出工具箱（纯 Zan，无原生依赖）。`using System.Cli;` 按需拉入。
+终端输出工具箱（纯 Zan，无原生依赖）。`using Zan.Cli;` 按需拉入。
 
 C# 参考 Spectre.Console / Terminal.Gui：ANSI 颜色、表格、进度条、交互提示，
 外加**宽字符对齐**（中文表格在等宽终端里必须对齐）。

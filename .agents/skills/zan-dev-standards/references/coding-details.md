@@ -138,7 +138,7 @@
   失败），diag_virtual_hides_inherited_virtual 用例锁定，合法重载与
   真 override 不误报。
 - **语言事实第五则（XML DOM 包首日踩出）**：① 包命名空间按
-  using 拉取：`packages/*` 里的类型必须先 `using System.Xml;`（对应的
+  using 拉取：`packages/*` 里的类型必须先 `using Zan.Xml;`（对应的
   包命名空间）才入编，漏 using 直接报 `undefined type 'XmlNode'` 且不
   指向缺 using——新包首次使用先补 using 再排查别的（与 stdlib 按需拉入
   同一门槛，包从 packages/ 发现根扫描）；② 可空返回值不得链式解引用：

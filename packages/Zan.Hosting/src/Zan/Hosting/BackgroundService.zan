@@ -1,0 +1,230 @@
+using System;
+using System.Threading;
+
+namespace Zan.Hosting;
+
+// 周期循环型后台服务的基类。子类只写 ExecuteAsync（一次循环体），
+// 取消请求到来时循环自然退出——不要在里面写死循环，循环由基类管。
+//
+// 规矩：
+//   * ExecuteAsync 抛异常**不会**杀死循环：记 errors/lastError 后继续下一轮
+//     （后台循环因一轮失败而死是线上最常见的静默失效）。
+//   * ExecuteAsync 返回 false 表示"我干完了"，循环主动结束（一次性任务）。
+//   * 每轮之间等 intervalMs；intervalMs == 0 表示让出执行权后立刻下一轮
+//     （适合靠 await 挂起等待的队列消费型任务），不要用它做忙等轮询。
+//   * ticks/errors/lastError/lastTickUs 是本服务的健康状态，宿主状态行与
+//     管理页直接读它。
+public class BackgroundService : IHostedService, IDisposable {
+    public string name = "";
+    public long intervalMs = 1000;
+    public long handle = 0;
+    public bool started = false;
+    public bool stopped = false;
+    public int ticks = 0;
+    public int errors = 0;
+    public string lastError = "";
+    // 上一轮循环体的耗时（微秒，不含间隔等待）。
+    public long lastTickUs = 0;
+    public CancellationTokenSource cts = null;
+    private Gate sleepGate = null;
+    private List<Gate> joinWaiters = null;
+    private bool loopRunning = false;
+
+    public BackgroundService() { }
+
+    public BackgroundService(string name) { this.name = name; }
+
+    // 子类实现一次循环体；返回 false 结束本服务。
+    public virtual async bool ExecuteAsync(CancellationToken ct) { return true; }
+
+    public void SetInterval(long ms) {
+        if (ms < 0) { ms = 0; }
+        this.intervalMs = ms;
+    }
+
+    public CancellationToken Token() {
+        if (this.cts == null) { return CancellationToken.None; }
+        return this.cts.Token;
+    }
+
+    // 关闭请求是否已经到达（循环体内做长任务时用它分段检查）。
+    public bool StopRequested() {
+        if (this.cts == null) { return false; }
+        return this.cts.Token.IsCancellationRequested;
+    }
+
+    // 循环是否已经干净退出（已启动且 RunLoop 已返回）。宿主状态行与健康检查
+    // 用它区分"还在跑"与"已经收摊"，不必自己看 stopped 字段。
+    public bool StoppedCleanly() { return this.started && this.stopped; }
+
+    public async bool StartAsync(CancellationToken ct) {
+        CancellationTokenSource runCts = null;
+        Gate runGate = null;
+        lock (this) {
+            if (this.started) { return true; }
+            this.started = true;
+            this.stopped = false;
+            this.loopRunning = true;
+            if (this.cts != null) { this.cts.Dispose(); }
+            if (this.sleepGate != null) { this.sleepGate.Close(); }
+            runCts = new CancellationTokenSource();
+            runGate = new Gate();
+            this.cts = runCts;
+            this.sleepGate = runGate;
+        }
+        this.handle = Task.Spawn(this.RunLoopWith(runCts, runGate));
+        return true;
+    }
+
+    public async bool StopAsync(CancellationToken ct) {
+        if (!this.started) { return true; }
+        CancellationTokenSource c = null;
+        Gate g = null;
+        lock (this) {
+            c = this.cts;
+            g = this.sleepGate;
+        }
+        if (c != null) { c.Cancel(); }
+        if (g != null) { g.SignalAll(); }
+        return await this.Join(3000);
+    }
+
+    public virtual void Dispose() {
+        CancellationTokenSource toCancel = null;
+        CancellationTokenSource toDispose = null;
+        Gate toSignal = null;
+        Gate toClose = null;
+        lock (this) {
+            toCancel = this.cts;
+            this.cts = null;
+            toSignal = this.sleepGate;
+            this.sleepGate = null;
+            if (!this.loopRunning) {
+                toDispose = toCancel;
+                toClose = toSignal;
+            }
+        }
+        if (toCancel != null) { toCancel.Cancel(); }
+        if (toSignal != null) { toSignal.SignalAll(); }
+        if (toDispose != null) { toDispose.Dispose(); }
+        if (toClose != null) { toClose.Close(); }
+    }
+
+    // 有界等待循环退出（事件驱动 Gate + 单调时钟截止，零固定轮询）。
+    // 返回是否真的退出了（false = 超时，循环体里可能有长任务不响应取消）。
+    public async bool Join(long timeoutMs) {
+        if (timeoutMs < 0L) { timeoutMs = 0L; }
+        if (this.handle == 0) { return false; }
+        if (Task.IsDone(this.handle) != 0) { return true; }
+        if (timeoutMs == 0L) { return false; }
+
+        long deadline = Stopwatch.GetMilliseconds() + timeoutMs;
+        Gate waitGate = null;
+        lock (this) {
+            if (this.loopRunning) {
+                waitGate = new Gate();
+                if (this.joinWaiters == null) { this.joinWaiters = new List<Gate>(); }
+                this.joinWaiters.Add(waitGate);
+            }
+        }
+        if (waitGate != null) {
+            try {
+                while (true) {
+                    bool stillRunning = false;
+                    lock (this) { stillRunning = this.loopRunning; }
+                    if (!stillRunning || Task.IsDone(this.handle) != 0) { break; }
+                    long rem = deadline - Stopwatch.GetMilliseconds();
+                    if (rem <= 0L) { break; }
+                    int chunk = rem > 60000L ? 60000 : (int)rem;
+                    await waitGate.Wait(chunk);
+                }
+            } finally {
+                lock (this) {
+                    if (this.joinWaiters != null) {
+                        for (int i = this.joinWaiters.Count - 1; i >= 0; i = i - 1) {
+                            if (this.joinWaiters[i] == waitGate) {
+                                this.joinWaiters.RemoveAt(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                waitGate.Close();
+            }
+        }
+        // RunLoopWith 已在 finally 置 loopRunning = false；仅剩协程尾声返回并置 Task.IsDone。
+        while (Task.IsDone(this.handle) == 0 && Stopwatch.GetMilliseconds() < deadline) {
+            await Task.Yield();
+        }
+        return Task.IsDone(this.handle) != 0;
+    }
+
+    public async void RunLoop() {
+        CancellationTokenSource localCts = null;
+        Gate localGate = null;
+        lock (this) {
+            localCts = this.cts;
+            localGate = this.sleepGate;
+            this.loopRunning = true;
+        }
+        await this.RunLoopWith(localCts, localGate);
+    }
+
+    private async void RunLoopWith(CancellationTokenSource localCts, Gate localGate) {
+        try {
+            while (localCts != null && !localCts.Token.IsCancellationRequested) {
+                long t0 = Stopwatch.GetMicroseconds();
+                bool more = true;
+                try {
+                    more = await this.ExecuteAsync(localCts.Token);
+                } catch (Exception e) {
+                    this.errors = this.errors + 1;
+                    this.lastError = e.Message == null ? "threw" : e.Message;
+                } catch {
+                    this.errors = this.errors + 1;
+                    this.lastError = "threw non-exception";
+                }
+                /* 循环体已经跑了一轮就计数——抛异常的那轮也算，健康状态里
+                   "tick 在涨但任务从不成功"是比"循环停了"更早可见的信号。 */
+                this.ticks = this.ticks + 1;
+                this.lastTickUs = Stopwatch.GetMicroseconds() - t0;
+                if (!more) { break; }
+                if (localCts.Token.IsCancellationRequested) { break; }
+                long rem = this.intervalMs;
+                if (rem > 0L) {
+                    if (localGate != null) {
+                        while (rem > 0L && !localCts.Token.IsCancellationRequested) {
+                            int chunk = rem > 60000L ? 60000 : (int)rem;
+                            await localGate.Wait(chunk);
+                            rem = rem - (long)chunk;
+                        }
+                    } else {
+                        await Task.Delay(rem);
+                    }
+                } else {
+                    await Task.Yield();
+                }
+            }
+        } finally {
+            CancellationTokenSource deferredDispose = null;
+            Gate deferredClose = null;
+            lock (this) {
+                this.loopRunning = false;
+                this.stopped = true;
+                if (this.joinWaiters != null) {
+                    for (int i = 0; i < this.joinWaiters.Count; i = i + 1) {
+                        this.joinWaiters[i].SignalAll();
+                    }
+                }
+                if (this.cts == null && localCts != null) {
+                    deferredDispose = localCts;
+                }
+                if (this.sleepGate == null && localGate != null) {
+                    deferredClose = localGate;
+                }
+            }
+            if (deferredDispose != null) { deferredDispose.Dispose(); }
+            if (deferredClose != null) { deferredClose.Close(); }
+        }
+    }
+}

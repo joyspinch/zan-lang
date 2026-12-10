@@ -1,6 +1,6 @@
-# Zan.Data.Validation
+# Zan.Zan.Validation
 
-声明式校验（纯 Zan，无原生依赖）。`using Data.Validation;` 按需拉入，
+声明式校验（纯 Zan，无原生依赖）。`using Zan.Validation;` 按需拉入，
 命名空间保留零破坏。
 
 C# 参考 FluentData.Validation：规则链 + 错误聚合。**取值器在编译期绑定，
@@ -16,7 +16,7 @@ C# 参考 FluentData.Validation：规则链 + 错误聚合。**取值器在编�
 | `Data.ValidationContext.zan` | 上下文：`Data.ValidationContext`（首错即停、属性名前缀） |
 | `Data.ValidationException.zan` | 失败即抛：`Data.ValidationException`（携带原始结果） |
 | `Data.ValidationText.zan` | 文本原语：`Data.ValidationText`（空/空白判定、通配符匹配） |
-| `Data.Validation.zan` | 门面：`Data.Validation.Ok/Ensure/Validate` |
+| `Zan.Validation.zan` | 门面：`Zan.Validation.Ok/Ensure/Validate` |
 
 ## 用法
 
@@ -24,7 +24,7 @@ C# 参考 FluentData.Validation：规则链 + 错误聚合。**取值器在编�
 
 ```zan
 using System;
-using Data.Validation;
+using Zan.Validation;
 
 public class Signup {
     public string userName;
@@ -54,7 +54,7 @@ if (!r.IsValid) {
 ```zan
 Data.ValidationPlan<Signup> plan = new Data.ValidationPlan<Signup>();
 plan.NotEmpty("userName", s => s.userName, "is required");
-Data.ValidationResult r = Data.Validation.Validate(plan, signup);
+Data.ValidationResult r = Zan.Validation.Validate(plan, signup);
 ```
 
 ## 规则一览

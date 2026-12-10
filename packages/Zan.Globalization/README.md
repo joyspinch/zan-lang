@@ -1,7 +1,7 @@
 # Zan.Globalization
 
 键式多语言查找与农历历法（纯 Zan，无原生依赖）。
-`using System.Globalization;` 按需拉入，命名空间保留零破坏。
+`using Zan.Globalization;` 按需拉入，命名空间保留零破坏。
 
 ## 内容（stdlib/System/Globalization 整目录迁入）
 

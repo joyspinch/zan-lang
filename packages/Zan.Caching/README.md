@@ -1,6 +1,6 @@
-# Zan.Data.Caching
+# Zan.Zan.Caching
 
-进程内 + 二层缓存，纯 Zan 实现，无原生依赖。`using Data.Caching;` 即可。
+进程内 + 二层缓存，纯 Zan 实现，无原生依赖。`using Zan.Caching;` 即可。
 
 ## 内容
 
@@ -14,7 +14,7 @@
 ## 用法
 
 ```zan
-using Data.Caching;
+using Zan.Caching;
 
 MemoryCache<string> tokens = MemoryCache<string>.Synchronized(4096, 60000);
 tokens.Set("user:42", "token-abc");            // 按默认 TTL 写入

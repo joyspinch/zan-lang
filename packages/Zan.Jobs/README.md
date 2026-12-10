@@ -1,4 +1,4 @@
-# Tasks.Jobs
+# Zan.Jobs
 
 后台任务队列：持久化任务存储 + 显式处理器注册 + 重试退避 + 延迟/周期调度 +
 死信与人工重试 + 状态统计。纯 Zan，无反射，无原生依赖。
@@ -93,7 +93,7 @@ worker 捡起来才变成死信。接线错误越早暴露越好。
 
 ```zan
 using System;
-using Tasks.Jobs;
+using Zan.Jobs;
 
 // 1) 建存储（文件持久化 / 内存）
 FileJobStorage store = new FileJobStorage("data/jobs.jsonl");
@@ -190,4 +190,4 @@ conformance `jobs_scheduler`：成功路径 / 未注册任务名在入队时拒�
 
 ## 放置
 
-`packages/Zan.Jobs` —— 命名空间 `Tasks.Jobs`。不依赖 `Zan.Hosting` 或 `Zan.Data`。
+`packages/Zan.Jobs` —— 命名空间 `Zan.Jobs`。不依赖 `Zan.Hosting` 或 `Zan.Data`。

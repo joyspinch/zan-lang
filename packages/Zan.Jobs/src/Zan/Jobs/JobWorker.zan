@@ -1,0 +1,363 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+namespace Zan.Jobs;
+
+// 任务执行器（消费者侧）：从存储取任务、执行、写回终态。
+//
+// **为什么核心逻辑是同步方法 `ProcessOnce` 而不是只有后台线程**：后台线程
+// 的执行时刻不确定，判定器没法稳定复现"重试了几次""退避多久"。把
+// "处理一轮"做成同步方法，测试可以精确驱动；后台线程只是它的薄包装
+// （`Start()` 起了个循环，反复调 `ProcessOnce`）。
+//
+// **一次失败不会拖垮 worker**：处理器抛异常会被捕获，按"可重试失败"
+// 处理，而不是让 worker 线程死掉。
+public class JobWorker {
+    JobStorage storage;
+    JobRegistry registry;
+    RetryPolicy policy;
+    JobQueue queue;
+    string workerId;
+    int pollMs;
+    bool running;
+    int loopGeneration;
+    Semaphore stopWake;
+    bool stopSignaled;
+
+    public JobWorker(JobStorage storage, JobRegistry registry, RetryPolicy policy) {
+        if (registry == null) {
+            throw new JobException(JobError.InvalidArgs, "job registry is null");
+        }
+        this.storage = storage;
+        this.registry = registry;
+        this.policy = policy != null ? policy : RetryPolicy.Default();
+        this.queue = new JobQueue(storage);
+        this.workerId = "w1";
+        this.pollMs = 200;
+        this.running = false;
+        this.loopGeneration = 0;
+        this.stopWake = null;
+        this.stopSignaled = false;
+    }
+
+    private static long AddSaturating(long baseTs, long delta) {
+        if (delta <= 0L) { return baseTs; }
+        if (baseTs > 9223372036854775807L - delta) { return 9223372036854775807L; }
+        return baseTs + delta;
+    }
+
+    // 换掉用于生成周期任务下一次 id 的队列（让 worker 与调度器共用
+    // 同一个队列，前缀一致）。
+    public void SetQueue(JobQueue q) {
+        if (q != null) { this.queue = q; }
+    }
+
+    // worker 标识（写进任务记录，便于知道是谁跑的）。
+    public void SetWorkerId(string id) {
+        if (id != null && id.Length > 0) { this.workerId = id; }
+    }
+
+    public string WorkerId() {
+        return this.workerId;
+    }
+
+    // 轮询间隔（毫秒）。
+    public void SetPollMs(int ms) {
+        if (ms > 0) {
+            lock (this) {
+                this.pollMs = ms;
+            }
+        }
+    }
+
+    // 是否在跑。
+    public bool IsRunning() {
+        lock (this) {
+            return this.running;
+        }
+    }
+
+    // 起后台线程执行任务。已经在跑或线程启动失败返回 false。
+    public bool Start() {
+        int myGen = 0;
+        Semaphore wake = new Semaphore(0, 1);
+        bool alreadyRunning = false;
+        lock (this) {
+            if (this.running) {
+                alreadyRunning = true;
+            } else {
+                this.running = true;
+                this.loopGeneration = this.loopGeneration + 1;
+                myGen = this.loopGeneration;
+                this.stopWake = wake;
+                this.stopSignaled = false;
+            }
+        }
+        if (alreadyRunning) {
+            wake.Dispose();
+            return false;
+        }
+        bool started = Thread.Start(() => {
+            this.Loop(myGen, wake);
+        });
+        if (!started) {
+            lock (this) {
+                if (this.loopGeneration == myGen) {
+                    this.running = false;
+                }
+                if (this.stopWake == wake) {
+                    this.stopWake = null;
+                    this.stopSignaled = false;
+                }
+            }
+            wake.Dispose();
+            return false;
+        }
+        return true;
+    }
+
+    // 请求停止（通过信号量立即唤醒休眠中的后台线程，推进代际避免 Stop+Start 双线程并发）。
+    public void Stop() {
+        lock (this) {
+            this.running = false;
+            this.loopGeneration = this.loopGeneration + 1;
+            if (this.stopWake != null && !this.stopSignaled) {
+                this.stopSignaled = true;
+                this.stopWake.Release();
+            }
+        }
+    }
+
+    // 后台循环。
+    void Loop(int myGen, Semaphore wake) {
+        try {
+            while (true) {
+                int sleepMs = 200;
+                lock (this) {
+                    if (!this.running || this.loopGeneration != myGen) { break; }
+                    sleepMs = this.pollMs;
+                }
+                try {
+                    this.ProcessOnce();
+                } catch (Exception e) {
+                    // 单轮失败不能让 worker 死掉：记一笔，继续下一轮。
+                    // 这里刻意不写存储（写存储也可能失败），只保证线程活着。
+                }
+                lock (this) {
+                    if (!this.running || this.loopGeneration != myGen) { break; }
+                    sleepMs = this.pollMs;
+                }
+                wake.WaitOne(sleepMs);
+            }
+        } finally {
+            lock (this) {
+                if (this.stopWake == wake) {
+                    this.stopWake = null;
+                    this.stopSignaled = false;
+                }
+            }
+            wake.Dispose();
+        }
+    }
+
+    // 处理一轮：把当前到期的任务跑一遍，返回处理条数。
+    public int ProcessOnce() {
+        long now = DateTime.GetCurrentUnixMilliseconds();
+        List<JobRecord> all = this.storage.Snapshot();
+        int handled = 0;
+        for (int i = 0; i < all.Count; i++) {
+            JobRecord r = all[i];
+            if (!JobWorker.IsRunnable(r, now)) { continue; }
+            this.ProcessJob(r);
+            handled = handled + 1;
+        }
+        return handled;
+    }
+
+    // 这条任务现在该不该被执行。
+    static bool IsRunnable(JobRecord r, long now) {
+        if (r == null) { return false; }
+        return r.IsRunnableAt(now);
+    }
+
+    // 执行一个任务，返回写回存储后的终态记录。
+    public JobRecord ProcessJob(JobRecord source) {
+        if (source == null) { return null; }
+        long now = DateTime.GetCurrentUnixMilliseconds();
+        // 原子领取：可执行校验与置 Processing 在存储同一把锁内一次完成。
+        // 旧的 Find→校验→Append 三步跨锁，两个 worker 可同时通过校验
+        // 重复执行同一任务；Claim 收口后先到者领取，后到者拿 null。
+        JobRecord rec = this.storage.Claim(source.id, now, this.workerId);
+        if (rec == null) {
+            return null;
+        }
+
+        JobHandler handler = this.registry.Find(rec.name);
+        if (handler == null) {
+            // 名字没注册：重试也没用（注册表不会自己变出处理器），
+            // 直接进死信，把原因写清楚。
+            rec.state = JobState.Dead;
+            rec.endAt = DateTime.GetCurrentUnixMilliseconds();
+            rec.error = "no handler registered for job: " + rec.name;
+            this.storage.CompleteUnlessDeleted(rec);
+            return rec;
+        }
+
+        if (handler.IsAsync()) {
+            rec.state = JobState.Dead;
+            rec.endAt = DateTime.GetCurrentUnixMilliseconds();
+            rec.error = "async handler must be executed via ProcessJobAsync";
+            this.storage.CompleteUnlessDeleted(rec);
+            return rec;
+        }
+        JobResult result = JobWorker.InvokeSync(handler, rec.args);
+        if (result == null) {
+            rec.state = JobState.Dead;
+            rec.endAt = DateTime.GetCurrentUnixMilliseconds();
+            rec.error = "handler returned null result";
+            this.storage.CompleteUnlessDeleted(rec);
+            return rec;
+        }
+
+        long finishedAt = DateTime.GetCurrentUnixMilliseconds();
+        if (result.ok) {
+            rec.state = JobState.Succeeded;
+            rec.endAt = finishedAt;
+            rec.error = "";
+            bool committed = this.storage.CompleteUnlessDeleted(rec);
+            if (committed && rec.interval > 0) {
+                this.ScheduleNext(rec, finishedAt);
+            }
+            return rec;
+        }
+
+        rec.endAt = finishedAt;
+        rec.error = result.message;
+        if (result.retryable && rec.attempts < this.policy.maxAttempts) {
+            rec.state = JobState.Failed;
+            rec.retry = rec.attempts;
+            rec.runAt = JobWorker.AddSaturating(finishedAt, this.policy.DelayFor(rec.attempts));
+            this.storage.CompleteUnlessDeleted(rec);
+            return rec;
+        }
+        rec.state = JobState.Dead;
+        rec.retry = rec.attempts;
+        this.storage.CompleteUnlessDeleted(rec);
+        return rec;
+    }
+
+    static JobResult InvokeSync(JobHandler handler, string args) {
+        try {
+            return handler.run(handler.Normalize(args));
+        } catch (Exception e) {
+            return JobResult.Retry(e.Message != null ? e.Message : "handler threw");
+        }
+    }
+
+    internal JobResult RunCronHandler(JobRecord record, Func<JobRecord, JobResult> adapter) {
+        if (adapter != null) {
+            try {
+                return adapter(record);
+            } catch (Exception e) {
+                return JobResult.Retry(e.Message != null ? e.Message : "handler threw");
+            }
+        }
+        JobHandler handler = this.registry.Find(record.name);
+        if (handler == null) { return JobResult.Fail("no handler registered for job: " + record.name); }
+        if (handler.IsAsync()) { return JobResult.Fail("cron dispatch requires a synchronous handler"); }
+        return JobWorker.InvokeSync(handler, record.args);
+    }
+
+    // 异步处理一轮：把当前到期的任务跑一遍，支持同步与异步处理器无缝混跑，返回处理条数。
+    public async int ProcessOnceAsync() {
+        long now = DateTime.GetCurrentUnixMilliseconds();
+        List<JobRecord> all = this.storage.Snapshot();
+        int handled = 0;
+        for (int i = 0; i < all.Count; i = i + 1) {
+            JobRecord r = all[i];
+            if (!JobWorker.IsRunnable(r, now)) { continue; }
+            await this.ProcessJobAsync(r);
+            handled = handled + 1;
+        }
+        return handled;
+    }
+
+    // 异步执行一个任务，返回写回存储后的终态记录。
+    public async JobRecord ProcessJobAsync(JobRecord source) {
+        if (source == null) { return null; }
+        long now = DateTime.GetCurrentUnixMilliseconds();
+        // 原子领取，同 ProcessJob：校验与置 Processing 在存储锁内一次完成。
+        JobRecord rec = this.storage.Claim(source.id, now, this.workerId);
+        if (rec == null) {
+            return null;
+        }
+
+        JobHandler handler = this.registry.Find(rec.name);
+        if (handler == null) {
+            rec.state = JobState.Dead;
+            rec.endAt = DateTime.GetCurrentUnixMilliseconds();
+            rec.error = "no handler registered for job: " + rec.name;
+            this.storage.CompleteUnlessDeleted(rec);
+            return rec;
+        }
+
+        JobResult result = null;
+        try {
+            if (handler.IsAsync()) {
+                result = await handler.runAsync(handler.Normalize(rec.args));
+            } else {
+                result = handler.run(handler.Normalize(rec.args));
+            }
+        } catch (Exception e) {
+            result = JobResult.Retry(e.Message != null ? e.Message : "handler threw");
+        }
+        if (result == null) {
+            rec.state = JobState.Dead;
+            rec.endAt = DateTime.GetCurrentUnixMilliseconds();
+            rec.error = "handler returned null result";
+            this.storage.CompleteUnlessDeleted(rec);
+            return rec;
+        }
+
+        long finishedAt = DateTime.GetCurrentUnixMilliseconds();
+        if (result.ok) {
+            rec.state = JobState.Succeeded;
+            rec.endAt = finishedAt;
+            rec.error = "";
+            bool committed = this.storage.CompleteUnlessDeleted(rec);
+            if (committed && rec.interval > 0) {
+                this.ScheduleNext(rec, finishedAt);
+            }
+            return rec;
+        }
+
+        rec.endAt = finishedAt;
+        rec.error = result.message;
+        if (result.retryable && rec.attempts < this.policy.maxAttempts) {
+            rec.state = JobState.Failed;
+            rec.retry = rec.attempts;
+            rec.runAt = JobWorker.AddSaturating(finishedAt, this.policy.DelayFor(rec.attempts));
+            this.storage.CompleteUnlessDeleted(rec);
+            return rec;
+        }
+        rec.state = JobState.Dead;
+        rec.retry = rec.attempts;
+        this.storage.CompleteUnlessDeleted(rec);
+        return rec;
+    }
+
+    // 周期任务：成功后排下一次。
+    void ScheduleNext(JobRecord rec, long now) {
+        JobRecord next = rec.Copy();
+        next.id = this.queue.NextId();
+        next.state = JobState.Enqueued;
+        next.runAt = JobWorker.AddSaturating(now, rec.interval);
+        next.retry = 0;
+        next.attempts = 0;
+        next.startAt = 0;
+        next.endAt = 0;
+        next.error = "";
+        this.storage.Append(next);
+    }
+}

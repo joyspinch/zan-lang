@@ -1,6 +1,6 @@
 # Zan.Tensor
 
-张量与算子（纯 Zan，无原生依赖）。`using Ai.Tensor;` 按需拉入。
+张量与算子（纯 Zan，无原生依赖）。`using Zan.Tensor;` 按需拉入。
 
 ## 内容
 
@@ -37,11 +37,11 @@
 
 ## 进程内 CPU 字节解码器
 
-`ByteDecoder` 和 `ByteTokenizer` 随 `Ai.Tensor` 引入，模型权重由调用方从本地文件
+`ByteDecoder` 和 `ByteTokenizer` 随 `Zan.Tensor` 引入，模型权重由调用方从本地文件
 或内存提供。解码在当前进程使用包内 CPU 算子执行。
 
 ```zan
-using Ai.Tensor;
+using Zan.Tensor;
 using System;
 
 public class Program {

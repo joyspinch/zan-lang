@@ -261,7 +261,36 @@ def get_staged_new_files() -> List[str]:
     return new_files
 
 
-PREFIX_ALIGNED_PACKAGES = {"Zan.IO", "Zan.Text", "Zan.Diagnostics", "Zan.Mvc", "Zan.Web"}
+PREFIX_ALIGNED_PACKAGES = {
+    "Zan.Barcode",
+    "Zan.Bench",
+    "Zan.Caching",
+    "Zan.Cli",
+    "Zan.Commercial",
+    "Zan.Configuration",
+    "Zan.DataFrame",
+    "Zan.Diagnostics",
+    "Zan.Globalization",
+    "Zan.Hardware",
+    "Zan.Hosting",
+    "Zan.IO",
+    "Zan.Jobs",
+    "Zan.Kafka",
+    "Zan.Mapping",
+    "Zan.Mvc",
+    "Zan.Oss",
+    "Zan.Pdf",
+    "Zan.RabbitMQ",
+    "Zan.Resilience",
+    "Zan.Resources",
+    "Zan.Ssh",
+    "Zan.Tensor",
+    "Zan.Text",
+    "Zan.Validation",
+    "Zan.Web",
+    "Zan.Workflow",
+    "Zan.Xml",
+}
 
 
 def check_new_package_namespace_alignment(rel_path: str, lines: List[str]) -> Optional[str]:
