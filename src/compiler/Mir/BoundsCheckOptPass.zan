@@ -108,16 +108,18 @@ public class BoundsCheckOptPass {
         // Propagate ConstInt, NewArray constant length, and arr.Length relations across single-def locals.
         MirCfgUtil.CollectValueFacts(mod, fn, reachable, defs, hasConstInt, constIntVal, newArrLen, arrLenOf);
 
-        // Identify locals guaranteed >= 0 across all their definitions (unsigned types, non-negative constants,
-        // and canonical monotonic induction variables initialized >= 0 with positive `+ k` steps).
-        bool[] alwaysNonNeg = BoundsCheckOptPass.ComputeNonNegLocals(mod, fn, reachable, defs, hasConstInt, constIntVal);
-
         // Extract dominating branch guards from every reachable conditional branch block.
         List<BoundsGuardFact> guards = BoundsCheckOptPass.CollectBranchGuards(
-            fn, reachable, preds, defs, hasConstInt, constIntVal, arrLenOf
+            mod, fn, reachable, preds, defs, hasConstInt, constIntVal, arrLenOf
         );
         List<BoundsGuardFact> limitLeqGuards = BoundsCheckOptPass.CollectLimitLeqGuards(
-            fn, reachable, preds, defs, addrTaken, arrLenOf
+            mod, fn, reachable, preds, defs, addrTaken, arrLenOf
+        );
+
+        // Identify locals guaranteed >= 0 across all their definitions (unsigned types, non-negative constants,
+        // and overflow-safe canonical monotonic induction variables guarded by a dominating strict upper bound).
+        bool[] alwaysNonNeg = BoundsCheckOptPass.ComputeNonNegLocals(
+            mod, fn, reachable, preds, idom, defs, hasConstInt, constIntVal, guards
         );
 
         // Collect all BoundsCheck sites per block for dominated duplicate check elimination.
@@ -171,8 +173,9 @@ public class BoundsCheckOptPass {
                         }
                     }
 
-                    // 3. Strictly dominated duplicate check (hard BoundsCheck only, single-def arr & idx).
-                    if (!proven && inst.Op == MirOp.BoundsCheck && defs[arr] <= 1 && defs[idx] <= 1) {
+                    // 3. Strictly dominated duplicate check (hard BoundsCheck only, single-def non-addr-taken arr & idx).
+                    if (!proven && inst.Op == MirOp.BoundsCheck &&
+                        defs[arr] <= 1 && defs[idx] <= 1 && !addrTaken[arr] && !addrTaken[idx]) {
                         int d = idom[b];
                         int guardDepth = 0;
                         while (d >= 0 && d != b && guardDepth < nBlocks) {
@@ -192,7 +195,8 @@ public class BoundsCheckOptPass {
 
                     // 4. Loop induction-variable + dominating branch guards (`idx >= 0 && idx < arr.Length`,
                     // or `idx < limit` where `limit <= arr.Length` is dominated/checked).
-                    if (!proven && !redefinedInBlock[arr] && !redefinedInBlock[idx] && defs[arr] <= 1 && !addrTaken[arr]) {
+                    if (!proven && !redefinedInBlock[arr] && !redefinedInBlock[idx] &&
+                        defs[arr] <= 1 && !addrTaken[arr] && !addrTaken[idx]) {
                         bool lowerOk = alwaysNonNeg[idx] || (hasConstInt[idx] && constIntVal[idx] >= 0L);
                         bool upperOk = false;
 
@@ -200,6 +204,9 @@ public class BoundsCheckOptPass {
                             BoundsGuardFact gf = guards[g];
                             if (gf.IdxLocal != idx) { continue; }
                             if (!MirCfgUtil.Dominates(idom, gf.GuardedBlock, b, nBlocks)) { continue; }
+                            if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, preds, defs, gf.GuardedBlock, b, idx)) {
+                                continue;
+                            }
                             if (gf.ProvesNonNeg) {
                                 lowerOk = true;
                             }
@@ -244,6 +251,16 @@ public class BoundsCheckOptPass {
                     }
                 }
 
+                // Calls or indirect stores may mutate any address-taken local.
+                if (MirCfgUtil.OpTakesCallArgs(inst.Op) || inst.Op == MirOp.Store) {
+                    for (int k = localArr.Count - 1; k >= 0; k = k - 1) {
+                        if (addrTaken[localArr[k]] || addrTaken[localIdx[k]]) {
+                            localArr.RemoveAt(k);
+                            localIdx.RemoveAt(k);
+                        }
+                    }
+                }
+
                 // Invalidate same-block facts when a local is written.
                 if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
                     int d = inst.DstLocal;
@@ -259,18 +276,142 @@ public class BoundsCheckOptPass {
         }
     }
 
+    private static bool IsIntegerLocal(MirModule mod, MirFunc fn, int local) {
+        TypeKind tk = MirCfgUtil.LocalTypeKind(mod, fn, local);
+        return tk == TypeKind.I8 || tk == TypeKind.U8 || tk == TypeKind.I16 || tk == TypeKind.U16 ||
+               tk == TypeKind.I32 || tk == TypeKind.U32 || tk == TypeKind.I64 || tk == TypeKind.U64 ||
+               tk == TypeKind.NInt || tk == TypeKind.NUInt || tk == TypeKind.Char;
+    }
+
+    private static bool BlockDefinesLocal(MirFunc fn, int blkIdx, int local) {
+        MirBlock blk = fn.Blocks[blkIdx];
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            if (blk.Insts[i].DstLocal == local) { return true; }
+        }
+        if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal == local) {
+            return true;
+        }
+        return false;
+    }
+
+    private static bool BlockDefinesLocalBefore(MirFunc fn, int blkIdx, int beforeIdx, int local) {
+        MirBlock blk = fn.Blocks[blkIdx];
+        int lim = beforeIdx < blk.Insts.Count ? beforeIdx : blk.Insts.Count;
+        for (int i = 0; i < lim; i = i + 1) {
+            if (blk.Insts[i].DstLocal == local) { return true; }
+        }
+        return false;
+    }
+
+    // Returns true if `local` may be redefined on any path from `guardedBlock` entry to `useBlock` entry.
+    // Precondition: `guardedBlock` dominates `useBlock`.
+    private static bool IsLocalRedefinedBetween(
+        MirFunc fn,
+        List<List<int>> preds,
+        int[] defs,
+        int guardedBlock,
+        int useBlock,
+        int local
+    ) {
+        if (defs[local] <= 1 || useBlock == guardedBlock) { return false; }
+        int nBlocks = fn.Blocks.Count;
+        bool[] vis = new bool[nBlocks];
+        List<int> queue = new List<int>();
+        List<int> usePreds = preds[useBlock];
+        for (int i = 0; i < usePreds.Count; i = i + 1) {
+            int p = usePreds[i];
+            if (p >= 0 && p < nBlocks && !vis[p]) {
+                vis[p] = true;
+                queue.Add(p);
+            }
+        }
+        int head = 0;
+        while (head < queue.Count) {
+            int u = queue[head];
+            head = head + 1;
+            if (BoundsCheckOptPass.BlockDefinesLocal(fn, u, local)) {
+                return true;
+            }
+            if (u == guardedBlock) { continue; }
+            List<int> ps = preds[u];
+            for (int i = 0; i < ps.Count; i = i + 1) {
+                int p = ps[i];
+                if (p >= 0 && p < nBlocks && !vis[p]) {
+                    vis[p] = true;
+                    queue.Add(p);
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool StepCannotOverflowSigned(
+        MirModule mod,
+        MirFunc fn,
+        List<List<int>> preds,
+        int[] idom,
+        int[] defs,
+        List<BoundsGuardFact> guards,
+        int local,
+        TypeKind tk,
+        int stepBlk,
+        int stepInstIdx,
+        long stepVal
+    ) {
+        if (stepVal <= 0L) { return false; }
+        if (tk != TypeKind.I32 && tk != TypeKind.I64 && tk != TypeKind.NInt) { return false; }
+        if (BoundsCheckOptPass.BlockDefinesLocalBefore(fn, stepBlk, stepInstIdx, local)) { return false; }
+
+        int nBlocks = fn.Blocks.Count;
+        int ptrSize = mod != null && mod.Target != null ? mod.Target.PointerSize() : 8;
+        bool is64 = tk == TypeKind.I64 || (tk == TypeKind.NInt && ptrSize == 8);
+
+        for (int g = 0; g < guards.Count; g = g + 1) {
+            BoundsGuardFact gf = guards[g];
+            if (gf.IdxLocal != local) { continue; }
+            if (!MirCfgUtil.Dominates(idom, gf.GuardedBlock, stepBlk, nBlocks)) { continue; }
+            if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, preds, defs, gf.GuardedBlock, stepBlk, local)) {
+                continue;
+            }
+
+            if (gf.UpperArrLocal >= 0) {
+                // Array length fits in signed 32-bit int (<= 2^31 - 1).
+                if (stepVal == 1L) { return true; }
+                if (is64 && stepVal <= 1073741824L) { return true; }
+            } else if (gf.UpperConstLen >= 0L) {
+                if (is64 && stepVal <= 1073741824L && gf.UpperConstLen <= 4611686018427387903L) {
+                    return true;
+                }
+                if (!is64 && stepVal <= 2147483647L && gf.UpperConstLen <= 2147483647L - stepVal) {
+                    return true;
+                }
+            } else if (gf.UpperBoundVar >= 0 && stepVal == 1L) {
+                TypeKind btk = MirCfgUtil.LocalTypeKind(mod, fn, gf.UpperBoundVar);
+                if (btk == tk ||
+                    btk == TypeKind.I8 || btk == TypeKind.U8 || btk == TypeKind.I16 || btk == TypeKind.U16 ||
+                    (is64 && (btk == TypeKind.I32 || btk == TypeKind.U32))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Proves whether a local variable is guaranteed >= 0 across all its definitions:
     // - unsigned integer types
-    // - single-def non-negative constant
-    // - monotonic induction variable: every definition is either a non-negative constant
-    //   or `dst = dst + posConst` (via a single-use temp or direct binary).
+    // - non-negative constant definitions only
+    // - overflow-safe monotonic induction variable: every definition is either a non-negative
+    //   constant or a single `dst = dst + posConst` step guarded by a dominating strict upper bound.
     private static bool[] ComputeNonNegLocals(
         MirModule mod,
         MirFunc fn,
         bool[] reachable,
+        List<List<int>> preds,
+        int[] idom,
         int[] defs,
         bool[] hasConstInt,
-        long[] constIntVal
+        long[] constIntVal,
+        List<BoundsGuardFact> guards
     ) {
         int nLocals = fn.Locals.Count;
         bool[] nonNeg = new bool[nLocals];
@@ -278,9 +419,11 @@ public class BoundsCheckOptPass {
         // Map single-def Copy(x) -> x (needed for `i++`, which emits `saved = Copy(i); upd = saved + 1; i = Copy(upd)`).
         int[] copySrc = new int[nLocals];
         int[] plusStepBase = new int[nLocals];
+        long[] plusStepConst = new long[nLocals];
         for (int l = 0; l < nLocals; l = l + 1) {
             copySrc[l] = -1;
             plusStepBase[l] = -1;
+            plusStepConst[l] = 0L;
         }
 
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
@@ -309,20 +452,28 @@ public class BoundsCheckOptPass {
                     if (hasConstInt[inst.SrcB] && constIntVal[inst.SrcB] > 0L) {
                         int baseL = copySrc[inst.SrcA] >= 0 ? copySrc[inst.SrcA] : inst.SrcA;
                         plusStepBase[inst.DstLocal] = baseL;
+                        plusStepConst[inst.DstLocal] = constIntVal[inst.SrcB];
                     } else if (hasConstInt[inst.SrcA] && constIntVal[inst.SrcA] > 0L) {
                         int baseL = copySrc[inst.SrcB] >= 0 ? copySrc[inst.SrcB] : inst.SrcB;
                         plusStepBase[inst.DstLocal] = baseL;
+                        plusStepConst[inst.DstLocal] = constIntVal[inst.SrcA];
                     }
                 }
             }
         }
 
         // Check every local: start optimistic for non-param locals that have >= 1 def,
-        // disqualify if any def is not (const >= 0) or (monotonic step of self) or if address is taken.
+        // disqualify if any def is not (const >= 0) or (overflow-safe monotonic step of self) or addr-taken.
         bool[] hasAnyDef = new bool[nLocals];
         bool[] ok = new bool[nLocals];
+        int[] stepDefCount = new int[nLocals];
+        int[] stepDefBlk = new int[nLocals];
+        int[] stepDefIdx = new int[nLocals];
+        long[] stepDefVal = new long[nLocals];
         for (int l = 0; l < nLocals; l = l + 1) {
             ok[l] = !fn.Locals[l].IsParam;
+            stepDefBlk[l] = -1;
+            stepDefIdx[l] = -1;
             if (mod.Types != null && fn.Locals[l].TypeId > 0) {
                 TypeKind tk = mod.Types.GetType(fn.Locals[l].TypeId).Kind;
                 if (tk == TypeKind.U8 || tk == TypeKind.U16 || tk == TypeKind.U32 || tk == TypeKind.U64 || tk == TypeKind.NUInt) {
@@ -351,27 +502,48 @@ public class BoundsCheckOptPass {
                         continue;
                     }
                     if (plusStepBase[inst.SrcA] == dst) {
+                        stepDefCount[dst] = stepDefCount[dst] + 1;
+                        stepDefBlk[dst] = b;
+                        stepDefIdx[dst] = i;
+                        stepDefVal[dst] = plusStepConst[inst.SrcA];
                         continue;
                     }
                 }
                 if (inst.Op == MirOp.Binary && inst.TokenOp == TokenKind.Plus &&
                     inst.SrcA == dst && inst.SrcB >= 0 && inst.SrcB < nLocals &&
                     hasConstInt[inst.SrcB] && constIntVal[inst.SrcB] > 0L) {
+                    stepDefCount[dst] = stepDefCount[dst] + 1;
+                    stepDefBlk[dst] = b;
+                    stepDefIdx[dst] = i;
+                    stepDefVal[dst] = constIntVal[inst.SrcB];
                     continue;
                 }
                 ok[dst] = false;
             }
+            if (blk.Term.Kind == MirTermKind.Invoke &&
+                blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {
+                ok[blk.Term.RetLocal] = false;
+            }
         }
 
         for (int l = 0; l < nLocals; l = l + 1) {
-            if (hasAnyDef[l] && ok[l]) {
+            if (nonNeg[l] || !hasAnyDef[l] || !ok[l]) { continue; }
+            if (stepDefCount[l] == 0) {
                 nonNeg[l] = true;
+            } else if (stepDefCount[l] == 1) {
+                TypeKind tk = MirCfgUtil.LocalTypeKind(mod, fn, l);
+                if (BoundsCheckOptPass.StepCannotOverflowSigned(
+                        mod, fn, preds, idom, defs, guards, l, tk,
+                        stepDefBlk[l], stepDefIdx[l], stepDefVal[l])) {
+                    nonNeg[l] = true;
+                }
             }
         }
         return nonNeg;
     }
 
     private static List<BoundsGuardFact> CollectBranchGuards(
+        MirModule mod,
         MirFunc fn,
         bool[] reachable,
         List<List<int>> preds,
@@ -417,6 +589,16 @@ public class BoundsCheckOptPass {
             int lhs = cmp.SrcA;
             int rhs = cmp.SrcB;
             if (lhs < 0 || lhs >= nLocals || rhs < 0 || rhs >= nLocals) { continue; }
+            if (!BoundsCheckOptPass.IsIntegerLocal(mod, fn, lhs) || !BoundsCheckOptPass.IsIntegerLocal(mod, fn, rhs)) {
+                continue;
+            }
+            // Reject if lhs or rhs is modified between the Cmp and the Branch terminator.
+            bool operandClobbered = false;
+            for (int i = cmpIdx + 1; i < blk.Insts.Count; i = i + 1) {
+                int d = blk.Insts[i].DstLocal;
+                if (d == lhs || d == rhs) { operandClobbered = true; break; }
+            }
+            if (operandClobbered) { continue; }
 
             // True branch TargetA is uniquely entered from b when preds[TargetA].Count == 1.
             int trueBB = blk.Term.TargetA;
@@ -454,7 +636,7 @@ public class BoundsCheckOptPass {
                 }
             }
 
-            // Pattern B: `if (idx >= arr.Length) return;` -> false branch proves `idx < arr.Length` (or `idx < limit`)!
+            // Pattern B: `if (idx >= arr.Length) return;` -> false branch proves `idx < arr.Length` (or `idx < limit`).
             if (falseUnique) {
                 if (cmp.TokenOp == TokenKind.GreaterEq) {
                     if (localArrLenOf[rhs] >= 0) {
@@ -462,10 +644,22 @@ public class BoundsCheckOptPass {
                     } else if (defs[rhs] <= 1) {
                         facts.Add(BoundsGuardFact.MakeBoundVar(b, falseBB, lhs, rhs));
                     }
-                } else if (cmp.TokenOp == TokenKind.Less && hasConstInt[rhs] && constIntVal[rhs] <= 0L) {
+                } else if (cmp.TokenOp == TokenKind.Less && hasConstInt[rhs] && constIntVal[rhs] >= 0L) {
+                    // !(lhs < C) => lhs >= C >= 0
                     facts.Add(new BoundsGuardFact(b, falseBB, lhs, -1, -1L, true));
-                } else if (cmp.TokenOp == TokenKind.LessEq && defs[lhs] <= 1) {
-                    facts.Add(BoundsGuardFact.MakeBoundVar(b, falseBB, rhs, lhs));
+                } else if (cmp.TokenOp == TokenKind.LessEq) {
+                    if (localArrLenOf[lhs] >= 0) {
+                        facts.Add(new BoundsGuardFact(b, falseBB, rhs, localArrLenOf[lhs], -1L, false));
+                    } else if (defs[lhs] <= 1) {
+                        facts.Add(BoundsGuardFact.MakeBoundVar(b, falseBB, rhs, lhs));
+                    }
+                    if (hasConstInt[rhs] && constIntVal[rhs] >= -1L) {
+                        // !(lhs <= C) => lhs > C => lhs >= C + 1 >= 0
+                        facts.Add(new BoundsGuardFact(b, falseBB, lhs, -1, -1L, true));
+                    }
+                } else if (cmp.TokenOp == TokenKind.Greater && hasConstInt[lhs] && constIntVal[lhs] >= 0L) {
+                    // !(C > rhs) => rhs >= C >= 0
+                    facts.Add(new BoundsGuardFact(b, falseBB, rhs, -1, -1L, true));
                 }
             }
         }
@@ -473,6 +667,7 @@ public class BoundsCheckOptPass {
     }
 
     private static List<BoundsGuardFact> CollectLimitLeqGuards(
+        MirModule mod,
         MirFunc fn,
         bool[] reachable,
         List<List<int>> preds,
@@ -514,6 +709,15 @@ public class BoundsCheckOptPass {
             int lhs = cmp.SrcA;
             int rhs = cmp.SrcB;
             if (lhs < 0 || lhs >= nLocals || rhs < 0 || rhs >= nLocals) { continue; }
+            if (!BoundsCheckOptPass.IsIntegerLocal(mod, fn, lhs) || !BoundsCheckOptPass.IsIntegerLocal(mod, fn, rhs)) {
+                continue;
+            }
+            bool operandClobbered = false;
+            for (int i = cmpIdx + 1; i < blk.Insts.Count; i = i + 1) {
+                int d = blk.Insts[i].DstLocal;
+                if (d == lhs || d == rhs) { operandClobbered = true; break; }
+            }
+            if (operandClobbered) { continue; }
 
             int trueBB = blk.Term.TargetA;
             int falseBB = blk.Term.TargetB;
