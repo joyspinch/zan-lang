@@ -1,0 +1,571 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+/// <summary>
+/// S15 static resource-leak diagnostic pass (W2203).
+/// Tracks locally constructed `IDisposable` instances (`MirOp.NewObj`) across CFG exit paths
+/// (before async lowering and inlining) and warns with a fix-it hint when a resource can reach
+/// a normal `Return` (or loop-backedge overwrite) without being disposed (`using` / `Dispose` /
+/// `DisposeAsync` / `Close` / `CloseAsync`) and without transferring ownership (return, field/
+/// static/array/pointer store, closure capture, or non-receiver call argument).
+/// </summary>
+public class DisposableLeakPass {
+    public static void Run(MirModule mod, DiagEngine diag) {
+        if (mod == null || mod.Symbols == null || mod.Types == null || mod.Interner == null || diag == null) {
+            return;
+        }
+        if (mod.Funcs.Count == 0) { return; }
+
+        int idispNameId = mod.Interner.Intern("IDisposable");
+        int disposeNameId = mod.Interner.Intern("Dispose");
+        int disposeAsyncNameId = mod.Interner.Intern("DisposeAsync");
+        int closeNameId = mod.Interner.Intern("Close");
+        int closeAsyncNameId = mod.Interner.Intern("CloseAsync");
+
+        Dictionary<int, bool> dispCache = new Dictionary<int, bool>();
+
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
+                continue;
+            }
+            DisposableLeakPass.AnalyzeFunc(
+                mod, fn, diag,
+                idispNameId, disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId,
+                dispCache
+            );
+        }
+    }
+
+    private static bool TypeImplementsIDisposable(
+        MirModule mod,
+        int typeId,
+        int idispNameId,
+        Dictionary<int, bool> cache
+    ) {
+        if (typeId <= 0 || typeId >= mod.Types.TypeCount()) { return false; }
+        SemaType ti = mod.Types.GetType(typeId);
+        if (ti.SymId <= 0) { return false; }
+        return DisposableLeakPass.SymImplementsIDisposable(mod, ti.SymId, idispNameId, cache, 0);
+    }
+
+    private static bool SymImplementsIDisposable(
+        MirModule mod,
+        int symId,
+        int idispNameId,
+        Dictionary<int, bool> cache,
+        int depth
+    ) {
+        if (symId <= 0 || depth > 32) { return false; }
+        bool cached = false;
+        if (cache.TryGetValue(symId, out cached)) {
+            return cached;
+        }
+        // Prevent infinite recursion on cyclic hierarchies during lookup.
+        cache[symId] = false;
+
+        Symbol sym = mod.Symbols.GetSymbol(symId);
+        if (!sym.IsValid()) { return false; }
+        if (sym.Kind == SymbolKind.Interface && sym.NameId == idispNameId) {
+            cache[symId] = true;
+            return true;
+        }
+
+        int ic = mod.Symbols.GetInterfaceCount(symId);
+        for (int i = 0; i < ic; i = i + 1) {
+            int itype = mod.Symbols.GetInterface(symId, i);
+            if (itype <= 0 || itype >= mod.Types.TypeCount()) { continue; }
+            int isym = mod.Types.GetType(itype).SymId;
+            if (isym > 0 && DisposableLeakPass.SymImplementsIDisposable(mod, isym, idispNameId, cache, depth + 1)) {
+                cache[symId] = true;
+                return true;
+            }
+        }
+
+        if (sym.BaseSymId > 0 && sym.BaseSymId != symId) {
+            if (DisposableLeakPass.SymImplementsIDisposable(mod, sym.BaseSymId, idispNameId, cache, depth + 1)) {
+                cache[symId] = true;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AnalyzeFunc(
+        MirModule mod,
+        MirFunc fn,
+        DiagEngine diag,
+        int idispNameId,
+        int disposeNameId,
+        int disposeAsyncNameId,
+        int closeNameId,
+        int closeAsyncNameId,
+        Dictionary<int, bool> dispCache
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+
+        // Fast pre-scan: collect locally constructed IDisposable NewObj sites.
+        List<int> candBlks = null;
+        List<int> candInsts = null;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op != MirOp.NewObj) { continue; }
+                if ((inst.Flags & (MirInstFlags.AdtObj() | MirInstFlags.RawByteOffset())) != 0) { continue; }
+                if (inst.DstLocal < 0 || inst.DstLocal >= nLocals || !inst.Span.IsValid()) { continue; }
+                int tid = inst.TypeId > 0 ? inst.TypeId : fn.Locals[inst.DstLocal].TypeId;
+                if (!DisposableLeakPass.TypeImplementsIDisposable(mod, tid, idispNameId, dispCache)) {
+                    continue;
+                }
+                if (candBlks == null) {
+                    candBlks = new List<int>();
+                    candInsts = new List<int>();
+                }
+                candBlks.Add(b);
+                candInsts.Add(i);
+            }
+        }
+        if (candBlks == null) { return; }
+
+        bool[] reachable = MirCfgUtil.ComputeReachability(fn);
+
+        // Identify ConstNull locals once for branch null-guard pruning (`if (r != null) r.Dispose()`).
+        bool[] isNullConst = new bool[nLocals];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.ConstNull && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                    isNullConst[inst.DstLocal] = true;
+                }
+            }
+        }
+
+        HashSet<string> emitted = new HashSet<string>();
+
+        for (int c = 0; c < candBlks.Count; c = c + 1) {
+            int allocBlk = candBlks[c];
+            int allocIdx = candInsts[c];
+            if (!reachable[allocBlk]) { continue; }
+
+            MirInst allocInst = fn.Blocks[allocBlk].Insts[allocIdx];
+            int seedLocal = allocInst.DstLocal;
+
+            bool[] alias = new bool[nLocals];
+            bool[] addrAlias = new bool[nLocals];
+            DisposableLeakPass.ComputeAliases(fn, seedLocal, alias, addrAlias);
+
+            // Detect null-check boolean locals comparing any alias against null:
+            //   1 => true when alias != null (BangEq)
+            //   2 => true when alias == null (EqEq)
+            int[] nullCondKind = DisposableLeakPass.ComputeNullCondKinds(fn, reachable, alias, isNullConst);
+
+            if (DisposableLeakPass.CanLeakFromAlloc(
+                mod, fn, allocBlk, allocIdx, alias, addrAlias, nullCondKind,
+                disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId
+            )) {
+                string key = Convert.ToString(allocInst.Span.FileId) + ":" + Convert.ToString(allocInst.Span.Start);
+                if (!emitted.Add(key)) { continue; }
+
+                int tid = allocInst.TypeId > 0 ? allocInst.TypeId : fn.Locals[seedLocal].TypeId;
+                string typeName = DisposableLeakPass.TypeDisplayName(mod, tid);
+                string varName = DisposableLeakPass.BestVarName(mod, fn, alias);
+
+                string msg = varName != null
+                    ? "IDisposable local '" + varName + "' of type '" + typeName + "' is not disposed on all exit paths"
+                    : "locally created IDisposable of type '" + typeName + "' is not disposed on all exit paths";
+                string hint = varName != null
+                    ? "wrap in 'using (" + typeName + " " + varName + " = ...)' or call '" + varName + ".Dispose()' in a finally block"
+                    : "bind to a 'using (" + typeName + " res = ...)' declaration or transfer ownership";
+
+                diag.ReportRich(
+                    DiagSeverity.Warning,
+                    "W2203",
+                    "disposable-leak",
+                    msg,
+                    allocInst.Span,
+                    hint,
+                    null,
+                    null
+                );
+            }
+        }
+    }
+
+    private static void ComputeAliases(MirFunc fn, int seedLocal, bool[] alias, bool[] addrAlias) {
+        int nLocals = fn.Locals.Count;
+        if (seedLocal >= 0 && seedLocal < nLocals) {
+            alias[seedLocal] = true;
+        }
+        bool changed = true;
+        int guard = 0;
+        while (changed && guard < 16) {
+            changed = false;
+            guard = guard + 1;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    if (inst.SrcA < 0 || inst.SrcA >= nLocals || inst.DstLocal < 0 || inst.DstLocal >= nLocals) {
+                        continue;
+                    }
+                    if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) {
+                        if (alias[inst.SrcA] && !alias[inst.DstLocal]) {
+                            alias[inst.DstLocal] = true;
+                            changed = true;
+                        }
+                        if (addrAlias[inst.SrcA] && !addrAlias[inst.DstLocal]) {
+                            addrAlias[inst.DstLocal] = true;
+                            changed = true;
+                        }
+                    } else if (inst.Op == MirOp.AddrOfLocal) {
+                        if (alias[inst.SrcA] && !addrAlias[inst.DstLocal]) {
+                            addrAlias[inst.DstLocal] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static int[] ComputeNullCondKinds(MirFunc fn, bool[] reachable, bool[] alias, bool[] isNullConst) {
+        int nLocals = fn.Locals.Count;
+        int[] kind = new int[nLocals];
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.DstLocal < 0 || inst.DstLocal >= nLocals) { continue; }
+                if (inst.Op == MirOp.Cmp && (inst.TokenOp == TokenKind.BangEq || inst.TokenOp == TokenKind.EqEq)) {
+                    bool aAlias = inst.SrcA >= 0 && inst.SrcA < nLocals && alias[inst.SrcA];
+                    bool bNull = inst.SrcB >= 0 && inst.SrcB < nLocals && isNullConst[inst.SrcB];
+                    bool bAlias = inst.SrcB >= 0 && inst.SrcB < nLocals && alias[inst.SrcB];
+                    bool aNull = inst.SrcA >= 0 && inst.SrcA < nLocals && isNullConst[inst.SrcA];
+                    if ((aAlias && bNull) || (bAlias && aNull)) {
+                        kind[inst.DstLocal] = inst.TokenOp == TokenKind.BangEq ? 1 : 2;
+                    }
+                } else if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang &&
+                           inst.SrcA >= 0 && inst.SrcA < nLocals && kind[inst.SrcA] != 0) {
+                    kind[inst.DstLocal] = kind[inst.SrcA] == 1 ? 2 : 1;
+                } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                           inst.SrcA >= 0 && inst.SrcA < nLocals && kind[inst.SrcA] != 0) {
+                    kind[inst.DstLocal] = kind[inst.SrcA];
+                }
+            }
+        }
+        return kind;
+    }
+
+    private static int ResolveCallSymId(MirModule mod, int symId, int flags) {
+        if ((flags & MirInstFlags.DirectFuncId()) != 0) {
+            if (symId >= 0 && symId < mod.Funcs.Count && mod.Funcs[symId] != null && mod.Funcs[symId].SymId > 0) {
+                return mod.Funcs[symId].SymId;
+            }
+            return 0;
+        }
+        return symId > 0 ? symId : 0;
+    }
+
+    private static bool IsDisposeMethodName(
+        int nameId,
+        int disposeNameId,
+        int disposeAsyncNameId,
+        int closeNameId,
+        int closeAsyncNameId
+    ) {
+        return nameId > 0 && (
+            nameId == disposeNameId ||
+            nameId == disposeAsyncNameId ||
+            nameId == closeNameId ||
+            nameId == closeAsyncNameId
+        );
+    }
+
+    // Returns true if the call disposes the tracked resource OR transfers its ownership.
+    private static bool CallDisposesOrTransfers(
+        MirModule mod,
+        MirFunc fn,
+        bool isVirtual,
+        int callSymId,
+        int callFlags,
+        int argStart,
+        int argLen,
+        bool[] alias,
+        bool[] addrAlias,
+        int disposeNameId,
+        int disposeAsyncNameId,
+        int closeNameId,
+        int closeAsyncNameId
+    ) {
+        if (argLen <= 0) { return false; }
+        int nLocals = fn.Locals.Count;
+        int resolvedSymId = DisposableLeakPass.ResolveCallSymId(mod, callSymId, callFlags);
+
+        bool isInstance = isVirtual;
+        bool isDisposeName = false;
+        if (resolvedSymId > 0) {
+            Symbol callee = mod.Symbols.GetSymbol(resolvedSymId);
+            if (callee.IsValid()) {
+                if (callee.Kind == SymbolKind.Ctor) {
+                    isInstance = true;
+                } else if (callee.Kind == SymbolKind.Method && (callee.Flags & AstFlags.Static()) == 0) {
+                    isInstance = true;
+                    isDisposeName = DisposableLeakPass.IsDisposeMethodName(
+                        callee.NameId, disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId
+                    );
+                }
+            }
+        }
+
+        for (int a = 0; a < argLen; a = a + 1) {
+            int al = fn.ArgPool[argStart + a];
+            if (al < 0 || al >= nLocals) { continue; }
+            bool isTracked = alias[al] || addrAlias[al];
+            if (!isTracked) { continue; }
+
+            if (isInstance && a == 0) {
+                // Receiver (`this`) of an instance call:
+                // Dispose/Close resolves the resource; other instance methods just use it.
+                if (isDisposeName) {
+                    return true;
+                }
+            } else {
+                // Non-receiver argument (e.g. `list.Add(r)`, `new StreamReader(fs)`, `Helper(r)`):
+                // conservatively treat as ownership transfer to avoid false positives.
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool InstDisposesOrTransfers(
+        MirModule mod,
+        MirFunc fn,
+        MirInst inst,
+        bool[] alias,
+        bool[] addrAlias,
+        int disposeNameId,
+        int disposeAsyncNameId,
+        int closeNameId,
+        int closeAsyncNameId
+    ) {
+        int nLocals = fn.Locals.Count;
+
+        // Storing into a field, static field, array element, or pointer transfers ownership.
+        if (inst.Op == MirOp.SetField && inst.SrcB >= 0 && inst.SrcB < nLocals && (alias[inst.SrcB] || addrAlias[inst.SrcB])) {
+            return true;
+        }
+        if (inst.Op == MirOp.SetElem && inst.SrcC >= 0 && inst.SrcC < nLocals && (alias[inst.SrcC] || addrAlias[inst.SrcC])) {
+            return true;
+        }
+        if (inst.Op == MirOp.Store && inst.SrcB >= 0 && inst.SrcB < nLocals && (alias[inst.SrcB] || addrAlias[inst.SrcB])) {
+            return true;
+        }
+        if (inst.Op == MirOp.EhSetCurrent && inst.SrcA >= 0 && inst.SrcA < nLocals && alias[inst.SrcA]) {
+            return true;
+        }
+        if (inst.Op == MirOp.MakeClosure || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.BlockingStart) {
+            if (inst.SrcA >= 0 && inst.SrcA < nLocals && (alias[inst.SrcA] || addrAlias[inst.SrcA])) {
+                return true;
+            }
+            for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                int al = fn.ArgPool[inst.ArgStart + a];
+                if (al >= 0 && al < nLocals && (alias[al] || addrAlias[al])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual) {
+            return DisposableLeakPass.CallDisposesOrTransfers(
+                mod, fn, inst.Op == MirOp.CallVirtual,
+                inst.SymId, inst.Flags, inst.ArgStart, inst.ArgLen,
+                alias, addrAlias,
+                disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId
+            );
+        }
+        return false;
+    }
+
+    private static bool CanLeakFromAlloc(
+        MirModule mod,
+        MirFunc fn,
+        int allocBlk,
+        int allocIdx,
+        bool[] alias,
+        bool[] addrAlias,
+        int[] nullCondKind,
+        int disposeNameId,
+        int disposeAsyncNameId,
+        int closeNameId,
+        int closeAsyncNameId
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        bool[] visitedEntry = new bool[nBlocks];
+        List<int> queue = new List<int>();
+
+        // Walk the remainder of the allocation block first.
+        MirBlock startBlk = fn.Blocks[allocBlk];
+        for (int i = allocIdx + 1; i < startBlk.Insts.Count; i = i + 1) {
+            if (DisposableLeakPass.InstDisposesOrTransfers(
+                mod, fn, startBlk.Insts[i], alias, addrAlias,
+                disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId
+            )) {
+                return false;
+            }
+        }
+        int termRes = DisposableLeakPass.StepTerm(
+            mod, fn, startBlk.Term, nBlocks, nLocals, alias, addrAlias, nullCondKind,
+            disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId,
+            visitedEntry, queue
+        );
+        if (termRes == 1) { return true; }
+        if (termRes == 2) { return false; }
+
+        int head = 0;
+        while (head < queue.Count) {
+            int cur = queue[head];
+            head = head + 1;
+            MirBlock blk = fn.Blocks[cur];
+            bool resolved = false;
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                if (cur == allocBlk && i == allocIdx) {
+                    // Loop backedge returned to the same NewObj while previous instance is still live.
+                    return true;
+                }
+                if (DisposableLeakPass.InstDisposesOrTransfers(
+                    mod, fn, blk.Insts[i], alias, addrAlias,
+                    disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId
+                )) {
+                    resolved = true;
+                    break;
+                }
+            }
+            if (resolved) { continue; }
+            int r = DisposableLeakPass.StepTerm(
+                mod, fn, blk.Term, nBlocks, nLocals, alias, addrAlias, nullCondKind,
+                disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId,
+                visitedEntry, queue
+            );
+            if (r == 1) { return true; }
+        }
+
+        return false;
+    }
+
+    // Returns: 0 = continue BFS, 1 = leak confirmed, 2 = resolved/safe on this path.
+    private static int StepTerm(
+        MirModule mod,
+        MirFunc fn,
+        MirTerm t,
+        int nBlocks,
+        int nLocals,
+        bool[] alias,
+        bool[] addrAlias,
+        int[] nullCondKind,
+        int disposeNameId,
+        int disposeAsyncNameId,
+        int closeNameId,
+        int closeAsyncNameId,
+        bool[] visitedEntry,
+        List<int> queue
+    ) {
+        switch (t.Kind) {
+            case MirTermKind.Return:
+                if (t.RetLocal >= 0 && t.RetLocal < nLocals && (alias[t.RetLocal] || addrAlias[t.RetLocal])) {
+                    return 2;
+                }
+                return 1;
+            case MirTermKind.Throw:
+            case MirTermKind.Unreachable:
+                return 2;
+            case MirTermKind.Goto:
+            case MirTermKind.TryEnter:
+                if (t.TargetA >= 0 && t.TargetA < nBlocks && !visitedEntry[t.TargetA]) {
+                    visitedEntry[t.TargetA] = true;
+                    queue.Add(t.TargetA);
+                }
+                return 0;
+            case MirTermKind.Invoke: {
+                bool isVirt = (t.Flags & MirInstFlags.VirtualCall()) != 0;
+                if (DisposableLeakPass.CallDisposesOrTransfers(
+                    mod, fn, isVirt, t.CallSymId, t.Flags, t.ArgStart, t.ArgLen,
+                    alias, addrAlias,
+                    disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId
+                )) {
+                    return 2;
+                }
+                if (t.TargetA >= 0 && t.TargetA < nBlocks && !visitedEntry[t.TargetA]) {
+                    visitedEntry[t.TargetA] = true;
+                    queue.Add(t.TargetA);
+                }
+                return 0;
+            }
+            case MirTermKind.Branch: {
+                int ck = (t.CondLocal >= 0 && t.CondLocal < nLocals) ? nullCondKind[t.CondLocal] : 0;
+                if (ck != 2 && t.TargetA >= 0 && t.TargetA < nBlocks && !visitedEntry[t.TargetA]) {
+                    visitedEntry[t.TargetA] = true;
+                    queue.Add(t.TargetA);
+                }
+                if (ck != 1 && t.TargetB >= 0 && t.TargetB < nBlocks && !visitedEntry[t.TargetB]) {
+                    visitedEntry[t.TargetB] = true;
+                    queue.Add(t.TargetB);
+                }
+                return 0;
+            }
+            case MirTermKind.Switch:
+                if (t.TargetA >= 0 && t.TargetA < nBlocks && !visitedEntry[t.TargetA]) {
+                    visitedEntry[t.TargetA] = true;
+                    queue.Add(t.TargetA);
+                }
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    if (t.CaseStart + c < fn.SwitchCases.Count) {
+                        int tb = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                        if (tb >= 0 && tb < nBlocks && !visitedEntry[tb]) {
+                            visitedEntry[tb] = true;
+                            queue.Add(tb);
+                        }
+                    }
+                }
+                return 0;
+            default:
+                return 0;
+        }
+    }
+
+    private static string TypeDisplayName(MirModule mod, int typeId) {
+        if (typeId > 0 && typeId < mod.Types.TypeCount()) {
+            SemaType ti = mod.Types.GetType(typeId);
+            if (ti.SymId > 0) {
+                Symbol s = mod.Symbols.GetSymbol(ti.SymId);
+                if (s.IsValid() && s.NameId > 0) {
+                    return mod.Interner.Get(s.NameId);
+                }
+            }
+        }
+        return "IDisposable";
+    }
+
+    private static string BestVarName(MirModule mod, MirFunc fn, bool[] alias) {
+        for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+            if (!alias[l]) { continue; }
+            MirLocal loc = fn.Locals[l];
+            if (!loc.IsTemp && loc.NameId > 0) {
+                return mod.Interner.Get(loc.NameId);
+            }
+        }
+        return null;
+    }
+}

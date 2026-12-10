@@ -517,6 +517,8 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | S0205 | E | array index is provably out of bounds (--strict-bounds) |
 | W2201 | W | use of a potentially uninitialized local variable |
 | W2202 | W | definite null dereference |
+| W2203 | W | locally created IDisposable resource is not disposed on all exit paths and does not transfer ownership |
+| W2204 | W | heap allocation or loop-interior ARC retain/release traffic inside a [FrameHot] method |
 | W2209 | W | collection strong-reference cycle through a container edge; mark the container edge weak |
 
 ### 编译期静态越界诊断为什么是两个号（S0204 / S0205）
