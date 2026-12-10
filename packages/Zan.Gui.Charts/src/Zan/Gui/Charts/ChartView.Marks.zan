@@ -1,0 +1,460 @@
+using System;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+// ChartView.Marks.zan - 图表标记子系统（MarkLine 标线、MarkPoint 标点、MarkArea 标域与数值提示）
+public partial class ChartView {
+    // 系列在窗口 [i0,i1]（含端点）内最大值的下标；
+    // 窗口外或空数据返回 -1。markPoint 自动推导共用。
+    public static int SeriesMaxIndex(ChartSeries s, int i0, int i1) {
+        int maxI = 0 - 1;
+        int maxV = 0 - 2147483647 - 1;
+        for (int j = i0; j <= i1 && j < s.Count(); j = j + 1) {
+            if (j < s.data.Count && s.data[j].gap) { continue; }
+            int v = s.Value(j);
+            if (v > maxV) { maxV = v; maxI = j; }
+        }
+        return maxI;
+    }
+    // 同 SeriesMaxIndex，取最小值下标；空窗口返回 -1。
+    public static int SeriesMinIndex(ChartSeries s, int i0, int i1) {
+        int minI = 0 - 1;
+        int minV = 2147483647;
+        for (int j = i0; j <= i1 && j < s.Count(); j = j + 1) {
+            if (j < s.data.Count && s.data[j].gap) { continue; }
+            int v = s.Value(j);
+            if (v < minV) { minV = v; minI = j; }
+        }
+        return minI;
+    }
+
+    // 窗口 [i0,i1] 内系列均值（ECharts markLine type:'average' 的
+    // 纯推导 seam；空窗口返回 0）。
+    public static int SeriesAverage(ChartSeries s, int i0, int i1) {
+        long sum = 0L;
+        int cnt = 0;
+        for (int j = i0; j <= i1 && j < s.Count(); j = j + 1) {
+            if (j < s.data.Count && s.data[j].gap) { continue; }
+            sum = sum + (long)s.Value(j);
+            cnt = cnt + 1;
+        }
+        if (cnt < 1) { return 0; }
+        return (int)(sum / (long)cnt);
+    }
+
+    // 窗口均值，千分固定点（不会像整数均值那样把 85/7 抹成 12）：
+    // sum×1000/cnt（×pointG 定点序列再除 g，原始值均值 = sum/(cnt·g)，
+    // 文本需要 avg_raw×1000 = sum×1000/(cnt·g)），中间量走 long。
+    // 小数数据项（bar1 的 2.6/162.2）从 Number 取 ×1000 参与累计——
+    // 先走 Value() 舍入会把均值砍成整数（41.06 → "41"）。
+    public static int SeriesAvg1000(ChartSeries s, int i0, int i1) {
+        long sum = 0;  // milli 域累计（大值序列逐项 ×1000，int 会溢）
+        int cnt = 0;
+        int g = s.pointG > 1 ? s.pointG : 1;
+        for (int j = i0; j <= i1 && j < s.Count(); j = j + 1) {
+            if (j < s.data.Count && s.data[j].gap) { continue; }
+            if (j < s.data.Count && s.data[j].numberSet
+            && s.data[j].number != (double)s.data[j].val) {
+                double dn = s.data[j].number;
+                sum = sum + (int)(dn >= 0 ? dn * 1000.0 + 0.5
+                : dn * 1000.0 - 0.5);
+            } else {
+                // data 整数道贡献 ×1000；points 道的 Value 已是
+                // ×pointG 定点，按 (1000/g) 折算成 milli 域。
+                sum = sum + (long)s.Value(j) * (1000 / g);
+            }
+            cnt = cnt + 1;
+        }
+        if (cnt < 1) { return 0; }
+        return (int)(sum / (long)cnt);
+    }
+
+    // 均值显示串（ECharts markLine 默认标签是具体数值，不是
+    // "avg" 字样）：千分固定点四舍五入到两位小数，整数均值不加
+    // 小数点（12142 → "12.14"，12000 → "12"）。
+    public static string Avg1000Text(int avg1000) {
+        int whole = avg1000 / 1000;
+        int frac = avg1000 - whole * 1000;
+        if (frac < 0) { frac = 0 - frac; }
+        frac = (frac + 5) / 10;
+        if (frac >= 100) {
+            if (whole < 0) { whole = whole - 1; } else { whole = whole + 1; }
+            frac = frac - 100;
+        }
+        if (frac == 0) { return Convert.ToString(whole); }
+        string fd = Convert.ToString(frac);
+        if (fd.Length < 2) { fd = "0" + fd; }
+        return Convert.ToString(whole) + "." + fd;
+    }
+
+    // 均值线的 y 像素：均值可带小数，落在两个数据刻度之间。
+    // YOf 是仿射（y = B + v*C），因此 y(sum/cnt) = y(0) +
+    // (y(sum) - y(0)) / cnt——把 sum 当横向量外推再除以 cnt，
+    // 不用浮点也能得到亚数据单位的像素位。×pointG 定点序列
+    // 再除 g（sum 本身是定点和）：y(sum/(cnt·g)) =
+    // y(0) + (y(sum)−y(0))/(cnt·g)。
+    public static int AverageY(ChartFrame f, ChartSeries s, int i0, int i1) {
+        long sum = 0L;
+        int cnt = 0;
+        for (int j = i0; j <= i1 && j < s.Count(); j = j + 1) {
+            if (j < s.data.Count && s.data[j].gap) { continue; }
+            sum = sum + (long)s.Value(j);
+            cnt = cnt + 1;
+        }
+        if (cnt < 1) { return f.YOf(0, s.axisIndex); }
+        long den = (long)cnt * (long)(s.pointG > 1 ? s.pointG : 1);
+        return f.YOfFL(sum * 1000L / den, s.axisIndex);
+    }
+
+    // markLine 一条线的实际 y 值（threshold seam）：kind
+    // average/min/max 从窗口推导，显式线用 yValue；窗口无数据
+    // 返回 Auto() 哨兵 = 不画。
+    public static int MarkLineValue(ChartMarkLine m, ChartSeries s, int i0, int i1) {
+        if (m.kind == "average") { return ChartView.SeriesAverage(s, i0, i1); }
+        if (m.kind == "max") {
+            int mi = ChartView.SeriesMaxIndex(s, i0, i1);
+            return mi < 0 ? ChartOption.Auto() : s.Value(mi);
+        }
+        if (m.kind == "min") {
+            int mi = ChartView.SeriesMinIndex(s, i0, i1);
+            return mi < 0 ? ChartOption.Auto() : s.Value(mi);
+        }
+        return m.yValue;
+    }
+
+    // 值对折线的 x 轴标注线（ECharts markLine data 项
+    // valueIndex:0）：对窗口内 points.x 取 max/min/average 画
+    // 竖线 + 顶部标签。线色默认 #1e90ff（ECharts 示例惯例）。
+    public static void DrawValueXMarkLines(App app, ChartFrame f, ChartSeries s,
+    int i0, int i1, int nCat) {
+        if (s.markLines.Count < 1) { return; }
+        Canvas c = app.canvas;
+        for (int mi = 0; mi < s.markLines.Count; mi = mi + 1) {
+            ChartMarkLine m = s.markLines[mi];
+            if (m.valueIndex != 0) { continue; }
+            int n = i1 - i0 + 1;
+            if (n < 1) { n = 1; }
+            long sum = 0L;
+            int cnt = 0;
+            int ext = m.kind == "min" ? 2147483647 : 0 - 2147483647 - 1;
+            for (int j = i0; j <= i1 && j < s.points.Count; j = j + 1) {
+                int xv = s.points[j].x;
+                sum = sum + (long)xv;
+                cnt = cnt + 1;
+                if (m.kind == "min" && xv < ext) { ext = xv; }
+                if (m.kind == "max" && xv > ext) { ext = xv; }
+            }
+            // 类目系列（data 路径）没有 points：{xAxis:n} 竖线落在
+            // 类目槽位上（area-pieces 的区间分隔线）；类目轴无
+            // max/min/average 语义。nCat = 窗口内类目数。
+            if (s.points.Count < 1) {
+                if (m.kind.Length > 0) { continue; }
+                if (nCat < 1) { continue; }
+                int ci = m.xValue - i0;
+                if (ci < 0 || ci >= nCat) { continue; }
+            } else if (cnt < 1) { continue; }
+            int vx = m.kind.Length > 0 ? ext : m.xValue;
+            int lx = 0;
+            if (s.points.Count > 0 && m.kind == "average") {
+                if (sum >= -2000000000L && sum <= 2000000000L) {
+                    int x0v = f.XOfValue(0);
+                    int xSv = f.XOfValue((int)sum);
+                    int diff = xSv - x0v;
+                    int den = cnt * (s.pointG > 1 ? s.pointG : 1);
+                    int q = diff >= 0 ? (diff + den / 2) / den
+                    : 0 - ((0 - diff + den / 2) / den);
+                    lx = x0v + q;
+                } else {
+                    long denL = (long)cnt * (long)(s.pointG > 1 ? s.pointG : 1);
+                    lx = f.XOfValue((int)(sum / denL));
+                }
+            } else if (s.points.Count > 0) {
+                lx = f.XOfValue(Chart.PointV(vx, s.pointG));
+            } else {
+                lx = f.CatX(m.xValue - i0, nCat);
+            }
+            // ECharts markLine 默认跟随系列色（#1e90ff 是旧参考站
+            // 特例，官方画廊一律系列色）。
+            int col = m.color != 0 ? m.color : s.color;
+            string lt = m.lineType.Length > 0 ? m.lineType : "dashed";
+            int dash = app.Scale(6);
+            int gap = app.Scale(6);
+            if (lt == "dotted") { dash = app.Scale(2); gap = app.Scale(2); }
+            int px1 = app.Scale(1);
+            ChartView.PushPlotClip(app, f.plotX, f.plotY, f.plotW, f.plotH);
+            int dy = f.plotY;
+            while (dy < f.plotY + f.plotH) {
+                int seg = dash;
+                if (dy + seg > f.plotY + f.plotH) { seg = f.plotY + f.plotH - dy; }
+                c.FillRect(lx, dy, px1, seg, col);
+                dy = dy + dash + gap;
+            }
+            c.PopClip();
+            if (m.labelShow) {
+                int fs = ChartFonts.SeriesLabel(app);
+                // 标签默认是具体数值（ECharts markLine.label 默认 {c}），
+                // 不是 "max/min/avg" 字样；显式 label 可带 {value} 占位。
+                string lbl = m.label;
+                if (lbl.Length == 0) {
+                    if (m.kind == "average") {
+                        int g = s.pointG > 1 ? s.pointG : 1;
+                        lbl = ChartView.Avg1000Text(
+                        (int)((sum * 1000L) / ((long)cnt * (long)g)));
+                    } else {
+                        lbl = Chart.PointText(vx, s.pointG);
+                    }
+                } else {
+                    lbl = lbl.Replace("{value}", Chart.PointText(vx, s.pointG));
+                }
+                int lw = Canvas.MeasureText(lbl, fs);
+                int tx = lx - lw / 2;
+                if (tx < f.plotX) { tx = f.plotX; }
+                if (tx + lw > f.plotX + f.plotW) { tx = f.plotX + f.plotW - lw; }
+                c.DrawText(tx, f.plotY + app.Scale(1), lbl, col, fs);
+            }
+            if (m.endArrow) {
+                ChartView.DrawMarkArrow(app, c, lx, f.plotY + f.plotH, col, false);
+            }
+        }
+    }
+
+    // ECharts series.markArea 区间带（o.markAreas）：x 类目竖带
+    // 横跨整个绘图区（boundaryGap=false 时贴刻度），y 值横带；
+    // 显式 itemStyle 色原样，缺省走主题 mark-area 低透明底。
+    // name 非空时在带内顶部居中绘制标签（系列色，同 markLine）。
+    public static void DrawMarkAreaBands(App app, ChartFrame f, ChartOption o,
+    int i0, int nCat, int seriesColor) {
+        if (o.markAreas.Count < 1) { return; }
+        Canvas c = app.canvas;
+        int fs = ChartFonts.SeriesLabel(app);
+        ChartSeries maLead = ChartView.LeadSeries(o);
+        int maYAx = maLead != null ? maLead.axisIndex : 0;
+        ChartView.PushPlotClip(app, f.plotX, f.plotY, f.plotW, f.plotH);
+        for (int i = 0; i < o.markAreas.Count; i = i + 1) {
+            ChartMarkArea a = o.markAreas[i];
+            int col = a.color;
+            if (col == 0) {
+                col = ChartColor.WithAlpha(Style.Part(app, "chart", "mark-area",
+                "", "", "", Style.SNormal()).BgOr(0), 28);
+            }
+            int x0; int x1; int y0; int y1;
+            if (a.xMode) {
+                if (nCat < 1) { continue; }
+                x0 = f.CatX(a.v0 - i0, nCat);
+                x1 = f.CatX(a.v1 - i0, nCat);
+                if (x1 < x0) { int tmp = x0; x0 = x1; x1 = tmp; }
+                if (x1 < f.plotX || x0 > f.plotX + f.plotW) { continue; }
+                y0 = f.plotY;
+                y1 = f.plotY + f.plotH;
+            } else {
+                y0 = f.YOf(a.v1, maYAx);
+                y1 = f.YOf(a.v0, maYAx);
+                if (y1 < y0) { int tmp = y0; y0 = y1; y1 = tmp; }
+                x0 = f.plotX;
+                x1 = f.plotX + f.plotW;
+            }
+            c.FillRect(x0, y0, x1 - x0, y1 - y0, col);
+            if (a.name.Length > 0) {
+                int lw = Canvas.MeasureText(a.name, fs);
+                int tx = (x0 + x1) / 2 - lw / 2;
+                if (tx < f.plotX) { tx = f.plotX; }
+                if (tx + lw > f.plotX + f.plotW) { tx = f.plotX + f.plotW - lw; }
+                c.DrawText(tx, f.plotY + app.Scale(2), a.name, seriesColor, fs);
+            }
+        }
+        c.PopClip();
+    }
+
+    // 值对折线（points 系列）的 markPoint（ECharts series.markPoint）：
+    // valueIndex -1（默认纵轴）按 points.y 取 max/min，标签
+    // 上/下（ECharts position top/bottom）；valueIndex 0（横轴）
+    // 按 points.x 取 max/min，标签右/左。符号/颜色逐项覆盖
+    // （参考站 line7：红纵轴 + 蓝横轴空心圆）。
+    public static void DrawPointsMarkPoints(App app, ChartFrame f, ChartSeries s,
+    int i0, int i1) {
+        if (s.marks.Count < 1 || s.points.Count < 1) { return; }
+        Canvas c = app.canvas;
+        for (int mi = 0; mi < s.marks.Count; mi = mi + 1) {
+            ChartMarkPoint m = s.marks[mi];
+            if (m.kind != "max" && m.kind != "min") { continue; }
+            bool onX = m.valueIndex == 0;
+            int ext = m.kind == "min" ? 2147483647 : 0 - 2147483647 - 1;
+            int found = 0 - 1;
+            for (int j = i0; j <= i1 && j < s.points.Count; j = j + 1) {
+                int v = Chart.PointV(onX ? s.points[j].x : s.points[j].y,
+                s.pointG);
+                if ((m.kind == "min" && v < ext) || (m.kind == "max" && v > ext)) {
+                    ext = v;
+                    found = j;
+                }
+            }
+            if (found < 0) { continue; }
+            int lx = f.XOfValue(Chart.PointV(s.points[found].x, s.pointG));
+            int ly = f.YOf(Chart.PointV(s.points[found].y, s.pointG), s.axisIndex);
+            int rad = m.sizeSet && m.size > 0 ? app.Scale(m.size) / 2 : app.Scale(4);
+            if (rad < app.Scale(1)) { rad = app.Scale(1); }
+            int col = m.color != 0 ? m.color : s.color;
+            string sym = m.symbol.Length > 0 ? m.symbol : "";
+            if (sym.Length > 0) {
+                Chart.DrawSymbol(c, lx, ly, rad, sym, col, 0, 0);
+            } else {
+                c.FillCircle(lx, ly, rad, col);
+                ChartView.RingOutline(c, lx, ly, rad, Chart.PanelSurfaceBg());
+            }
+            // 值对/points 系列的标注：默认 "max/min" 字样补上数值
+            // （ECharts markPoint.label 默认 {c}）；显式 label 组合
+            // "name: value"（与类目系 DrawSeriesMarks 同形，bar13
+            // 的"最大值"不能吞掉数值），{value} 占位仍原样替换。
+            string lbl = m.label;
+            if (lbl.Length == 0) {
+                lbl = m.kind + ": " + Chart.PointText(ext, s.pointG);
+            } else if (lbl.IndexOf("{value}") >= 0) {
+                lbl = lbl.Replace("{value}", Chart.PointText(ext, s.pointG));
+            } else {
+                lbl = lbl + ": " + Chart.PointText(ext, s.pointG);
+            }
+            int fs = ChartFonts.SeriesLabel(app);
+            int lw = Canvas.MeasureText(lbl, fs);
+            int tx = lx - lw / 2;
+            int ty = ly - Canvas.FontHeight(fs) - app.Scale(1);
+            if (onX) {
+                // 横轴标注：max 贴右侧、min 贴左侧（ECharts right/left）。
+                if (m.kind == "max") { tx = lx + rad + app.Scale(2); }
+                else { tx = lx - rad - app.Scale(2) - lw; }
+                ty = ly - Canvas.FontHeight(fs) / 2;
+            } else if (m.kind == "min") {
+                ty = ly + rad + app.Scale(2);
+            }
+            if (tx < f.plotX) { tx = f.plotX; }
+            if (tx + lw > f.plotX + f.plotW) { tx = f.plotX + f.plotW - lw; }
+            c.DrawText(tx, ty, lbl,
+            Style.Part(app, "chart", "label", "", "", "", Style.SNormal()).FgOr(0),
+            fs);
+        }
+    }
+
+    // 数据标签文本（柱状/条形族）：data[i].labelText 覆盖（bar10
+    // Forecast 的标签是两系列之和）→ series.labelFmt 模板
+    // （{a}=系列名 {b}=类目 {c}=值）→ 缺省数值字符串。
+    // 模板带富文本壳（bar-label-rotation 的 "{c}  {name|{a}}"）时
+    // 剥壳——壳是样式标记，直接 DrawText 会把花括号画出来；壳内
+    // 样式为空（rich 声明 `{}`）时官方渲染与本引擎 plain 同像素。
+    public static string LabelText(ChartSeries s, int di, string cat, int v) {
+        if (di >= 0 && di < s.data.Count && s.data[di].labelText.Length > 0) {
+            return Chart.RichStrip(s.data[di].labelText);
+        }
+        if (s.labelFmt.Length == 0) { return Convert.ToString(v); }
+        string r = s.labelFmt;
+        r = r.Replace("{a}", s.name);
+        r = r.Replace("{b}", cat);
+        r = r.Replace("{c}", Convert.ToString(v));
+        return Chart.RichStrip(r);
+    }
+
+    // 值对折线（points 系列）的悬停：按距离命中最近点并出
+    // tooltip 卡（line7 formatter："系列 : [ x, y ]"）。双数值轴
+    // 配 axisPointer type:'cross' 时（tooltip.js _showAxisTrigger）
+    // 先画十字虚线（lineStyle dashed width 1），并跟随光标出
+    // "( x , y )" 轴值读数——x/y 反解自两个数值轴（getValueFromCoord
+    // 的 toFixed(2)-0 语义：两位小数去尾零），文本象限按右缘
+    // 100px / 顶缘 50px 阈值择向。
+    public static void PointsHover(App app, ChartFrame f, List<ChartSeries> series,
+    int i0, int i1, int g, bool cross) {
+        int mx = ChartView.PointerX(app);
+        int my = ChartView.PointerY(app);
+        if (mx < f.plotX || mx >= f.plotX + f.plotW
+        || my < f.plotY || my >= f.plotY + f.plotH) { return; }
+        // 指针被上层弹层/抽屉接管时不再命中与出卡（悬停穿透）。
+        if (ChartView.HoverBlocked(app)) { return; }
+        if (cross) {
+            Canvas c = app.canvas;
+            int crossCol = Style.Part(app, "chart", "crosshair", "", "", "",
+            Style.SNormal()).BgOr(0);
+            if (crossCol != 0) {
+                int lineCol = ChartColor.WithAlpha(crossCol, 200);
+                int dash = app.Scale(5);
+                int gp = app.Scale(3);
+                int px1 = app.Scale(1);
+                int cvy = f.plotY;
+                while (cvy < f.plotY + f.plotH) {
+                    int seg = dash;
+                    if (cvy + seg > f.plotY + f.plotH) { seg = f.plotY + f.plotH - cvy; }
+                    c.FillRect(mx, cvy, px1, seg, lineCol);
+                    cvy = cvy + dash + gp;
+                }
+                int cvx = f.plotX;
+                while (cvx < f.plotX + f.plotW) {
+                    int seg = dash;
+                    if (cvx + seg > f.plotX + f.plotW) { seg = f.plotX + f.plotW - cvx; }
+                    c.FillRect(cvx, my, seg, px1, lineCol);
+                    cvx = cvx + dash + gp;
+                }
+                if (f.plotW > 0) {
+                    int fs = ChartFonts.SeriesLabel(app);
+                    int yAx = 0;
+                    for (int asi = 0; asi < series.Count; asi = asi + 1) {
+                        if (!series[asi].hidden) { yAx = series[asi].axisIndex; break; }
+                    }
+                    // x 值反解（×1000 定点中间量）：xLo + (mx-plotX) ×
+                    // span / plotW，FracText 除回（toFixed(2)-0 同形）。
+                    long xvF = (long)f.xLo * 1000L
+                    + (long)(mx - f.plotX) * ((long)f.xHi - (long)f.xLo) * 1000L / (long)f.plotW;
+                    string coord = "( " + Chart.FracText((int)xvF)
+                    + " , " + f.ValueTextAtY(my, yAx) + " )";
+                    int tw = Canvas.MeasureText(coord, fs);
+                    int fh = Canvas.FontHeight(fs);
+                    int tx = mx + app.Scale(10);
+                    if (f.plotX + f.plotW - mx <= app.Scale(100)) { tx = mx - app.Scale(10) - tw; }
+                    if (tx < f.plotX) { tx = f.plotX; }
+                    if (tx + tw > f.plotX + f.plotW) { tx = f.plotX + f.plotW - tw; }
+                    int ty = my + app.Scale(10);
+                    if (my - f.plotY > app.Scale(50)) {
+                        ty = my - app.Scale(10) - fh;
+                    }
+                    if (ty < f.plotY) { ty = f.plotY; }
+                    if (ty + fh > f.plotY + f.plotH) { ty = f.plotY + f.plotH - fh; }
+                    int labelFg = Style.Part(app, "chart", "crosshair-label", "", "",
+                    "", Style.SNormal()).FgOr(0);
+                    c.DrawText(tx, ty, coord, labelFg, fs);
+                }
+            }
+        }
+        if (g <= 0) { return; }
+        ChartHit best = ChartView.PaintHit(app, ChartElementType.ScatterPoint);
+        if (best == null) { best = ChartView.PaintHit(app, ChartElementType.LinePoint); }
+        if (best == null) { return; }
+        List<TooltipRow> rows = new List<TooltipRow>();
+        int swCol = best.seriesIndex >= 0 && best.seriesIndex < series.Count
+            ? ChartColor.SeriesPaintColor(series[best.seriesIndex], app.theme, best.seriesIndex)
+            : ChartColor.Palette(app.theme, 0);
+        string xTxt = best.xValueSet
+            ? Chart.FracText((int)(best.xValue * 1000.0 + (best.xValue >= 0 ? 0.5 : -0.5)))
+            : Chart.Commas((int)best.xValue);
+        string yTxt = best.numberValueSet
+            ? Chart.FracText((int)(best.numberValue * 1000.0 + (best.numberValue >= 0 ? 0.5 : -0.5)))
+            : Chart.Commas(best.value);
+        rows.Add(TooltipRow.KeyVal(swCol, best.seriesName, "( " + xTxt + ", " + yTxt + " )"));
+        ChartView.TooltipCard(app, mx, my, f.plotX + f.plotW, rows);
+    }
+
+    // 该系列折线是否被 visualMap 逐点着色（连续渐变或分段）：
+    // 窗口内任一数据点命中即开——描边切子段插值通道。
+    public static bool VisualStrokeOn(ChartOption o, int seriesIndex, ChartSeries s) {
+        if (o.visualMaps.Count < 1) { return false; }
+        // 的线保持 #5470C6 正是这条规则）。Materialize 会把未声明
+        // 的线色回填成调色板色，因此用解析期标记而非运行期颜色。
+        return s.visBlocked == false;
+    }
+
+    // 系列是否落在 piecewise visualMap 作用域内：分段着色的段
+    // 边界取起点 piece 色（硬切换），不做连续渐变。
+    public static bool VisualPiecewiseOn(ChartOption o, int seriesIndex) {
+        for (int i = 0; i < o.visualMaps.Count; i = i + 1) {
+            ChartVisualMap vm = o.visualMaps[i];
+            if (vm.type == 1 && (vm.seriesIndex == 0 - 1
+            || vm.seriesIndex == seriesIndex)) { return true; }
+        }
+        return false;
+    }
+}

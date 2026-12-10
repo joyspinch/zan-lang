@@ -1,0 +1,584 @@
+// GuiCommandStream.zan: 无锁线性 2D 渲染命令缓冲。
+//
+// 主线程（事件/UI 线程）录制常规 2D 图元时直接写入连续原生内存（48B/条，零锁、零虚派发、
+// 零堆分配）；满批、帧提交或遇到同步/非流式调用时，在单次锁内（或独立渲染线程上）整批回放，
+// 不透明 GPU 目标走 GuiGlBatcher 直写快路径，彻底消除逐图元锁与状态检查开销。
+
+using System;
+using Zan.Gui.Engine;
+using Zan.Gui.Engine.Core;
+#if !ZAN_GUI_CPU_ONLY
+using Zan.Gui.Graphics.Gl;
+#endif
+
+namespace Zan.Gui.Graphics;
+
+internal sealed class GuiCommandStream : IDisposable {
+    public const int Capacity = 4096;
+    public const int StrideInts = 12;
+    public const int StrideBytes = 48;
+
+    public const int OpClear = 1;
+    public const int OpClearRect = 2;
+    public const int OpFillRect = 3;
+    public const int OpFillRound = 4;
+    public const int OpDrawRound = 5;
+    public const int OpSurfaceRound = 6;
+    public const int OpShadowRound = 7;
+    public const int OpFillVGrad = 8;
+    public const int OpFillCircle = 9;
+    public const int OpDrawCircle = 10;
+    public const int OpPushClip = 11;
+    public const int OpPopClip = 12;
+    public const int OpDrawLine = 13;
+    public const int OpDrawText = 14;
+    public const int OpCustomJob = 15;
+
+    public const int StringPoolCap = 1024;
+    public const int JobPoolCap = 64;
+
+    private nint buf;
+    private int count;
+    private string[] strPool;
+    private int strCount;
+    private Action[] jobPool;
+    private int jobCount;
+
+    public GuiCommandStream() {
+        this.buf = (nint)0;
+        this.count = 0;
+        this.strPool = null;
+        this.strCount = 0;
+        this.jobPool = null;
+        this.jobCount = 0;
+    }
+
+    public int Count {
+        get { return this.count; }
+    }
+
+    public bool IsFull {
+        get { return this.count >= Capacity; }
+    }
+
+    public nint BufferPtr {
+        get { return this.buf; }
+    }
+
+    private nint EnsureBuffer() {
+        if (this.buf == (nint)0) {
+            this.buf = NativeMemory.Alloc((nint)(Capacity * StrideBytes));
+        }
+        return this.buf;
+    }
+
+    public void Reset() {
+        this.count = 0;
+        this.ClearManagedPools();
+    }
+
+    private void ClearManagedPools() {
+        if (this.strCount > 0 && this.strPool != null) {
+            int sc = this.strCount;
+            for (int i = 0; i < sc; i = i + 1) { this.strPool[i] = null; }
+            this.strCount = 0;
+        }
+        if (this.jobCount > 0 && this.jobPool != null) {
+            int jc = this.jobCount;
+            for (int i = 0; i < jc; i = i + 1) { this.jobPool[i] = null; }
+            this.jobCount = 0;
+        }
+    }
+
+    public bool TryPushText(int surfaceId, int x, int y, string text, int color, int fontSize,
+                            string fontFamily, bool bold, bool italic, int angleDeg) {
+        if (this.count >= Capacity) { return false; }
+        bool hasFamily = fontFamily != null && fontFamily.Length > 0;
+        int needStr = hasFamily ? 2 : 1;
+        if (this.strCount + needStr > StringPoolCap) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        if (this.strPool == null) { this.strPool = new string[StringPoolCap]; }
+        int textSlot = this.strCount;
+        this.strPool[textSlot] = text;
+        this.strCount = this.strCount + 1;
+        int famSlot = -1;
+        if (hasFamily) {
+            famSlot = this.strCount;
+            this.strPool[famSlot] = fontFamily;
+            this.strCount = this.strCount + 1;
+        }
+        int flags = (bold ? 1 : 0) | (italic ? 2 : 0) | (hasFamily ? 4 : 0);
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = OpDrawText;
+        NativeMemory.At<int>(p, baseIdx + 1L) = surfaceId;
+        NativeMemory.At<int>(p, baseIdx + 2L) = x;
+        NativeMemory.At<int>(p, baseIdx + 3L) = y;
+        NativeMemory.At<int>(p, baseIdx + 4L) = color;
+        NativeMemory.At<int>(p, baseIdx + 5L) = fontSize;
+        NativeMemory.At<int>(p, baseIdx + 6L) = flags;
+        NativeMemory.At<int>(p, baseIdx + 7L) = angleDeg;
+        NativeMemory.At<int>(p, baseIdx + 8L) = textSlot;
+        NativeMemory.At<int>(p, baseIdx + 9L) = famSlot;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool TryPushJob(Action job) {
+        if (job == null || this.count >= Capacity || this.jobCount >= JobPoolCap) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        if (this.jobPool == null) { this.jobPool = new Action[JobPoolCap]; }
+        int slot = this.jobCount;
+        this.jobPool[slot] = job;
+        this.jobCount = this.jobCount + 1;
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = OpCustomJob;
+        NativeMemory.At<int>(p, baseIdx + 1L) = -1;
+        NativeMemory.At<int>(p, baseIdx + 2L) = slot;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool TryPush2(int op, int surfaceId, int a0) {
+        if (this.count >= Capacity) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = op;
+        NativeMemory.At<int>(p, baseIdx + 1L) = surfaceId;
+        NativeMemory.At<int>(p, baseIdx + 2L) = a0;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool TryPush5(int op, int surfaceId, int a0, int a1, int a2, int a3) {
+        if (this.count >= Capacity) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = op;
+        NativeMemory.At<int>(p, baseIdx + 1L) = surfaceId;
+        NativeMemory.At<int>(p, baseIdx + 2L) = a0;
+        NativeMemory.At<int>(p, baseIdx + 3L) = a1;
+        NativeMemory.At<int>(p, baseIdx + 4L) = a2;
+        NativeMemory.At<int>(p, baseIdx + 5L) = a3;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool TryPush6(int op, int surfaceId, int a0, int a1, int a2, int a3, int a4) {
+        if (this.count >= Capacity) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = op;
+        NativeMemory.At<int>(p, baseIdx + 1L) = surfaceId;
+        NativeMemory.At<int>(p, baseIdx + 2L) = a0;
+        NativeMemory.At<int>(p, baseIdx + 3L) = a1;
+        NativeMemory.At<int>(p, baseIdx + 4L) = a2;
+        NativeMemory.At<int>(p, baseIdx + 5L) = a3;
+        NativeMemory.At<int>(p, baseIdx + 6L) = a4;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool TryPush8(int op, int surfaceId, int a0, int a1, int a2, int a3, int a4, int a5, int a6) {
+        if (this.count >= Capacity) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = op;
+        NativeMemory.At<int>(p, baseIdx + 1L) = surfaceId;
+        NativeMemory.At<int>(p, baseIdx + 2L) = a0;
+        NativeMemory.At<int>(p, baseIdx + 3L) = a1;
+        NativeMemory.At<int>(p, baseIdx + 4L) = a2;
+        NativeMemory.At<int>(p, baseIdx + 5L) = a3;
+        NativeMemory.At<int>(p, baseIdx + 6L) = a4;
+        NativeMemory.At<int>(p, baseIdx + 7L) = a5;
+        NativeMemory.At<int>(p, baseIdx + 8L) = a6;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool TryPush9(int op, int surfaceId, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7) {
+        if (this.count >= Capacity) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = op;
+        NativeMemory.At<int>(p, baseIdx + 1L) = surfaceId;
+        NativeMemory.At<int>(p, baseIdx + 2L) = a0;
+        NativeMemory.At<int>(p, baseIdx + 3L) = a1;
+        NativeMemory.At<int>(p, baseIdx + 4L) = a2;
+        NativeMemory.At<int>(p, baseIdx + 5L) = a3;
+        NativeMemory.At<int>(p, baseIdx + 6L) = a4;
+        NativeMemory.At<int>(p, baseIdx + 7L) = a5;
+        NativeMemory.At<int>(p, baseIdx + 8L) = a6;
+        NativeMemory.At<int>(p, baseIdx + 9L) = a7;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    public bool TryPush10(int op, int surfaceId, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8) {
+        if (this.count >= Capacity) { return false; }
+        nint p = this.EnsureBuffer();
+        if (p == (nint)0) { return false; }
+        long baseIdx = (long)this.count * (long)StrideInts;
+        NativeMemory.At<int>(p, baseIdx) = op;
+        NativeMemory.At<int>(p, baseIdx + 1L) = surfaceId;
+        NativeMemory.At<int>(p, baseIdx + 2L) = a0;
+        NativeMemory.At<int>(p, baseIdx + 3L) = a1;
+        NativeMemory.At<int>(p, baseIdx + 4L) = a2;
+        NativeMemory.At<int>(p, baseIdx + 5L) = a3;
+        NativeMemory.At<int>(p, baseIdx + 6L) = a4;
+        NativeMemory.At<int>(p, baseIdx + 7L) = a5;
+        NativeMemory.At<int>(p, baseIdx + 8L) = a6;
+        NativeMemory.At<int>(p, baseIdx + 9L) = a7;
+        NativeMemory.At<int>(p, baseIdx + 10L) = a8;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    // 在持有 GuiRuntime 锁（或渲染线程独占）时回放全部录制命令。
+    public void Execute(GuiHost host) {
+        int n = this.count;
+        if (n <= 0 || this.buf == (nint)0 || host == null || host.IsDisposed) {
+            this.Reset();
+            return;
+        }
+        this.count = 0;
+        nint p = this.buf;
+        try {
+#if !ZAN_GUI_CPU_ONLY
+            if (host.IsGpuActive && host.GpuBackend != null) {
+                GuiCommandStream.ExecuteGpu(host, host.GpuBackend, p, n, this.strPool, this.jobPool);
+            } else {
+                GuiCommandStream.ExecuteGeneric(host, p, n, this.strPool, this.jobPool);
+            }
+#else
+            GuiCommandStream.ExecuteGeneric(host, p, n, this.strPool, this.jobPool);
+#endif
+        } finally {
+            this.ClearManagedPools();
+        }
+    }
+
+#if !ZAN_GUI_CPU_ONLY
+    private static void ExecuteGpu(GuiHost host, GuiGlBackend gpu, nint p, int n, string[] strs, Action[] jobs) {
+        GuiGlBatcher batcher = gpu.Batcher;
+        int cachedSid = -1;
+        GuiSurface cachedSurf = null;
+        bool fastActive = false;
+        float clipX0 = 0.0f;
+        float clipY0 = 0.0f;
+        float clipX1 = 0.0f;
+        float clipY1 = 0.0f;
+        float dirtyX0 = 0.0f;
+        float dirtyY0 = 0.0f;
+        float dirtyX1 = 0.0f;
+        float dirtyY1 = 0.0f;
+        bool anyDirty = false;
+
+        for (int i = 0; i < n; i = i + 1) {
+            long b = (long)i * (long)StrideInts;
+            int op = NativeMemory.At<int>(p, b);
+            int sid = NativeMemory.At<int>(p, b + 1L);
+
+            if (op == OpCustomJob) {
+                if (anyDirty && cachedSurf != null) {
+                    batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+                    anyDirty = false;
+                }
+                fastActive = false;
+                batcher.Flush();
+                int jSlot = NativeMemory.At<int>(p, b + 2L);
+                if (jobs != null && jSlot >= 0 && jSlot < jobs.Length && jobs[jSlot] != null) {
+                    jobs[jSlot]();
+                }
+                cachedSid = -1;
+                cachedSurf = null;
+                continue;
+            }
+
+            if (sid != cachedSid) {
+                if (anyDirty && cachedSurf != null) {
+                    batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+                    anyDirty = false;
+                }
+                cachedSid = sid;
+                cachedSurf = host.GetSurface(sid);
+                fastActive = false;
+            }
+            GuiSurface s = cachedSurf;
+            if (s == null || !s.IsValid()) { continue; }
+
+            if (op == OpFillRect) {
+                int x = NativeMemory.At<int>(p, b + 2L);
+                int y = NativeMemory.At<int>(p, b + 3L);
+                int w = NativeMemory.At<int>(p, b + 4L);
+                int h = NativeMemory.At<int>(p, b + 5L);
+                uint color = (uint)NativeMemory.At<int>(p, b + 6L);
+                if (w <= 0 || h <= 0 || ((color >> 24) & 255U) == 0U) { continue; }
+                bool fullCover = ((color >> 24) & 255U) == 255U && x <= 0 && y <= 0 &&
+                    x + w >= s.Width && y + h >= s.Height &&
+                    s.ClipX0 <= 0 && s.ClipY0 <= 0 && s.ClipX1 >= s.Width && s.ClipY1 >= s.Height;
+                if (!fullCover) {
+                    if (!fastActive) {
+                        if (gpu.TryBeginFastOpaqueBatch(s, out clipX0, out clipY0, out clipX1, out clipY1)) {
+                            fastActive = true;
+                            dirtyX0 = clipX1; dirtyY0 = clipY1; dirtyX1 = clipX0; dirtyY1 = clipY0;
+                        }
+                    }
+                    if (fastActive) {
+                        float qx0; float qy0; float qx1; float qy1;
+                        if (batcher.PushSolidRectOpaqueFast(x, y, w, h, 0, 15, color,
+                                clipX0, clipY0, clipX1, clipY1,
+                                out qx0, out qy0, out qx1, out qy1)) {
+                            if (qx0 < dirtyX0) { dirtyX0 = qx0; }
+                            if (qy0 < dirtyY0) { dirtyY0 = qy0; }
+                            if (qx1 > dirtyX1) { dirtyX1 = qx1; }
+                            if (qy1 > dirtyY1) { dirtyY1 = qy1; }
+                            anyDirty = true;
+                        }
+                        continue;
+                    }
+                }
+                if (anyDirty) {
+                    batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+                    anyDirty = false;
+                }
+                fastActive = false;
+                gpu.FillRect(s, x, y, w, h, color);
+                continue;
+            }
+
+            if (op == OpFillRound) {
+                int x = NativeMemory.At<int>(p, b + 2L);
+                int y = NativeMemory.At<int>(p, b + 3L);
+                int w = NativeMemory.At<int>(p, b + 4L);
+                int h = NativeMemory.At<int>(p, b + 5L);
+                int radius = NativeMemory.At<int>(p, b + 6L);
+                int mask = NativeMemory.At<int>(p, b + 7L);
+                uint color = (uint)NativeMemory.At<int>(p, b + 8L);
+                if (w <= 0 || h <= 0 || ((color >> 24) & 255U) == 0U) { continue; }
+                if (!fastActive) {
+                    if (gpu.TryBeginFastOpaqueBatch(s, out clipX0, out clipY0, out clipX1, out clipY1)) {
+                        fastActive = true;
+                        dirtyX0 = clipX1; dirtyY0 = clipY1; dirtyX1 = clipX0; dirtyY1 = clipY0;
+                    }
+                }
+                if (fastActive) {
+                    float qx0; float qy0; float qx1; float qy1;
+                    if (batcher.PushSolidRectOpaqueFast(x, y, w, h, radius, mask, color,
+                            clipX0, clipY0, clipX1, clipY1,
+                            out qx0, out qy0, out qx1, out qy1)) {
+                        if (qx0 < dirtyX0) { dirtyX0 = qx0; }
+                        if (qy0 < dirtyY0) { dirtyY0 = qy0; }
+                        if (qx1 > dirtyX1) { dirtyX1 = qx1; }
+                        if (qy1 > dirtyY1) { dirtyY1 = qy1; }
+                        anyDirty = true;
+                    }
+                    continue;
+                }
+                gpu.FillRound(s, x, y, w, h, radius, mask, color);
+                continue;
+            }
+
+            // 非常规快速矩形命令：先合并提交累积脏区，关闭快路径状态后走标准后端接口。
+            if (anyDirty) {
+                batcher.MarkTargetDirtyRect(s, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+                anyDirty = false;
+            }
+            fastActive = false;
+
+            if (op == OpClear) {
+                gpu.ClearRect(s, 0, 0, s.Width, s.Height, (uint)NativeMemory.At<int>(p, b + 2L));
+            } else if (op == OpClearRect) {
+                gpu.ClearRect(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    (uint)NativeMemory.At<int>(p, b + 6L));
+            } else if (op == OpDrawRound) {
+                gpu.DrawRound(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L), NativeMemory.At<int>(p, b + 9L));
+            } else if (op == OpSurfaceRound) {
+                gpu.SurfaceRound(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L), (uint)NativeMemory.At<int>(p, b + 9L),
+                    NativeMemory.At<int>(p, b + 10L));
+            } else if (op == OpShadowRound) {
+                gpu.ShadowRound(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L));
+            } else if (op == OpFillVGrad) {
+                gpu.FillVGrad(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L), (uint)NativeMemory.At<int>(p, b + 9L));
+            } else if (op == OpFillCircle) {
+                gpu.FillCircle(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), (uint)NativeMemory.At<int>(p, b + 5L));
+            } else if (op == OpDrawCircle) {
+                gpu.DrawCircle(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), (uint)NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L));
+            } else if (op == OpDrawLine) {
+                gpu.DrawLine(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    (uint)NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
+            } else if (op == OpDrawText) {
+                int tSlot = NativeMemory.At<int>(p, b + 8L);
+                int fSlot = NativeMemory.At<int>(p, b + 9L);
+                string txt = (strs != null && tSlot >= 0 && tSlot < strs.Length) ? strs[tSlot] : null;
+                string fam = (strs != null && fSlot >= 0 && fSlot < strs.Length) ? strs[fSlot] : "";
+                int flags = NativeMemory.At<int>(p, b + 6L);
+                if (txt != null && txt.Length > 0) {
+                    GuiRuntime.ExecuteTextCmdLocked(host, sid,
+                        NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                        txt, NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                        fam, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0,
+                        NativeMemory.At<int>(p, b + 7L));
+                }
+            } else if (op == OpPushClip) {
+                s.PushClip(
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L));
+                gpu.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            } else if (op == OpPopClip) {
+                s.PopClip();
+                gpu.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            }
+        }
+
+        if (anyDirty && cachedSurf != null) {
+            batcher.MarkTargetDirtyRect(cachedSurf, dirtyX0, dirtyY0, dirtyX1, dirtyY1);
+        }
+    }
+#endif
+
+    private static void ExecuteGeneric(GuiHost host, nint p, int n, string[] strs, Action[] jobs) {
+        IGuiBackend be = host.ActiveBackend;
+        int cachedSid = -1;
+        GuiSurface cachedSurf = null;
+        for (int i = 0; i < n; i = i + 1) {
+            long b = (long)i * (long)StrideInts;
+            int op = NativeMemory.At<int>(p, b);
+            if (op == OpCustomJob) {
+                int jSlot = NativeMemory.At<int>(p, b + 2L);
+                if (jobs != null && jSlot >= 0 && jSlot < jobs.Length && jobs[jSlot] != null) {
+                    jobs[jSlot]();
+                }
+                cachedSid = -1;
+                cachedSurf = null;
+                continue;
+            }
+            int sid = NativeMemory.At<int>(p, b + 1L);
+            if (sid != cachedSid) {
+                cachedSid = sid;
+                cachedSurf = host.GetSurface(sid);
+            }
+            GuiSurface s = cachedSurf;
+            if (s == null || !s.IsValid()) { continue; }
+            if (op == OpFillRect) {
+                be.FillRect(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    (uint)NativeMemory.At<int>(p, b + 6L));
+            } else if (op == OpFillRound) {
+                be.FillRound(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L));
+            } else if (op == OpClear) {
+                be.ClearRect(s, 0, 0, s.Width, s.Height, (uint)NativeMemory.At<int>(p, b + 2L));
+            } else if (op == OpClearRect) {
+                be.ClearRect(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    (uint)NativeMemory.At<int>(p, b + 6L));
+            } else if (op == OpDrawRound) {
+                be.DrawRound(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L), NativeMemory.At<int>(p, b + 9L));
+            } else if (op == OpSurfaceRound) {
+                be.SurfaceRound(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L), (uint)NativeMemory.At<int>(p, b + 9L),
+                    NativeMemory.At<int>(p, b + 10L));
+            } else if (op == OpShadowRound) {
+                be.ShadowRound(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L));
+            } else if (op == OpFillVGrad) {
+                be.FillVGrad(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L),
+                    (uint)NativeMemory.At<int>(p, b + 8L), (uint)NativeMemory.At<int>(p, b + 9L));
+            } else if (op == OpFillCircle) {
+                be.FillCircle(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), (uint)NativeMemory.At<int>(p, b + 5L));
+            } else if (op == OpDrawCircle) {
+                be.DrawCircle(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), (uint)NativeMemory.At<int>(p, b + 5L),
+                    NativeMemory.At<int>(p, b + 6L));
+            } else if (op == OpDrawLine) {
+                be.DrawLine(s,
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                    (uint)NativeMemory.At<int>(p, b + 6L), NativeMemory.At<int>(p, b + 7L));
+            } else if (op == OpDrawText) {
+                int tSlot = NativeMemory.At<int>(p, b + 8L);
+                int fSlot = NativeMemory.At<int>(p, b + 9L);
+                string txt = (strs != null && tSlot >= 0 && tSlot < strs.Length) ? strs[tSlot] : null;
+                string fam = (strs != null && fSlot >= 0 && fSlot < strs.Length) ? strs[fSlot] : "";
+                int flags = NativeMemory.At<int>(p, b + 6L);
+                if (txt != null && txt.Length > 0) {
+                    GuiRuntime.ExecuteTextCmdLocked(host, sid,
+                        NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                        txt, NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L),
+                        fam, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0,
+                        NativeMemory.At<int>(p, b + 7L));
+                }
+            } else if (op == OpPushClip) {
+                s.PushClip(
+                    NativeMemory.At<int>(p, b + 2L), NativeMemory.At<int>(p, b + 3L),
+                    NativeMemory.At<int>(p, b + 4L), NativeMemory.At<int>(p, b + 5L));
+                be.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            } else if (op == OpPopClip) {
+                s.PopClip();
+                be.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            }
+        }
+    }
+
+    public void Dispose() {
+        this.ClearManagedPools();
+        if (this.buf != (nint)0) {
+            NativeMemory.Free(this.buf);
+            this.buf = (nint)0;
+        }
+        this.count = 0;
+    }
+}

@@ -1,0 +1,122 @@
+// MtlObjc.zan: Metal 设备用的最小 Objective-C 运行时绑定（libobjc + Metal.framework 动态加载）。
+// 平台层 MacPlatform 的 objc 助手是私有的，且 Graphics 不该反向绑住窗口壳的初始化次序，故自备一份。
+//
+// 传参约定：objc_msgSend 按被调方法的真实 C 签名调用。MTLOrigin / MTLSize（24 字节）等大于 16 字节
+// 的非 HFA 结构，AAPCS64 规定由调用方拷一份到内存、实参换成该副本的指针——本后端只在 arm64 上编译，
+// 调用点直接传副本指针（MtlObjc.Origin / Size 写好的暂存块），与按值传参的机器码逐位相同。
+#if (MACOS || IOS) && ARM64
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace Zan.Gui.Graphics.Metal;
+
+internal static class MtlObjc {
+    private static bool resolved = false;
+    public static nint Send = (nint)0;
+    public static nint FnCreateDevice = (nint)0;
+    private static nint fnGetClass = (nint)0;
+    private static nint fnSelRegister = (nint)0;
+    private static nint fnPoolPush = (nint)0;
+    private static nint fnPoolPop = (nint)0;
+    private static Dictionary<string, nint> sels = new Dictionary<string, nint>();
+    // 结构暂存：每块 24 字节，按调用点固定分块，避免同一调用里两个实参互相覆盖。
+    private static nint structScratch = (nint)0;
+
+    public static bool Load() {
+        if (MtlObjc.resolved) { return MtlObjc.Send != (nint)0 && MtlObjc.FnCreateDevice != (nint)0; }
+        MtlObjc.resolved = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        // 命令行进程里 MTLCreateSystemDefaultDevice 依赖 CoreGraphics 已载入（否则可能返回 nil）。
+        Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        nint mtl = Interop.Load("/System/Library/Frameworks/Metal.framework/Metal");
+        if (objc == (nint)0 || mtl == (nint)0) { return false; }
+        MtlObjc.fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        MtlObjc.fnSelRegister = Interop.Symbol(objc, "sel_registerName");
+        MtlObjc.fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        MtlObjc.fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        nint send = Interop.Symbol(objc, "objc_msgSend");
+        MtlObjc.FnCreateDevice = Interop.Symbol(mtl, "MTLCreateSystemDefaultDevice");
+        if (MtlObjc.fnGetClass == (nint)0 || MtlObjc.fnSelRegister == (nint)0 || MtlObjc.fnPoolPush == (nint)0
+            || MtlObjc.fnPoolPop == (nint)0 || send == (nint)0) {
+            return false;
+        }
+        MtlObjc.structScratch = NativeMemory.Alloc(24 * 8);
+        MtlObjc.Send = send;
+        return MtlObjc.FnCreateDevice != (nint)0;
+    }
+
+    public static nint Sel(string name) {
+        nint cached = (nint)0;
+        if (MtlObjc.sels.TryGetValue(name, out cached)) { return cached; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        nint sel = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.fnSelRegister, p);
+        Marshal.FreeHGlobal(p);
+        MtlObjc.sels[name] = sel;
+        return sel;
+    }
+
+    public static nint Cls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        nint cls = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.fnGetClass, p);
+        Marshal.FreeHGlobal(p);
+        return cls;
+    }
+
+    // 自动释放池只在单个函数内严格成对使用：与平台层的池嵌套关系永远正确。
+    public static nint Push() { return NativeMemory.InvokeWithCC<nint>("c", MtlObjc.fnPoolPush); }
+    public static void Pop(nint pool) { NativeMemory.InvokeWithCC<int>("c", MtlObjc.fnPoolPop, pool); }
+
+    public static nint Msg(nint obj, nint sel) {
+        return NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, obj, sel);
+    }
+
+    public static nint Msg(nint obj, string sel) {
+        return NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, obj, MtlObjc.Sel(sel));
+    }
+
+    public static nint Msg1(nint obj, string sel, nint a) {
+        return NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, obj, MtlObjc.Sel(sel), a);
+    }
+
+    public static void SetLong(nint obj, string sel, long v) {
+        NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, obj, MtlObjc.Sel(sel), v);
+    }
+
+    public static void Retain(nint obj) {
+        if (obj != (nint)0) { MtlObjc.Msg(obj, "retain"); }
+    }
+
+    public static void Release(nint obj) {
+        if (obj != (nint)0) { NativeMemory.InvokeWithCC<int>("c", MtlObjc.Send, obj, MtlObjc.Sel("release")); }
+    }
+
+    // 自动释放的 NSString；调用方须处在自己的池里。
+    public static nint NsString(string text) {
+        nint utf8 = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        nint s = NativeMemory.InvokeWithCC<nint>("c", MtlObjc.Send, MtlObjc.Cls("NSString"),
+                                                 MtlObjc.Sel("stringWithUTF8String:"), utf8);
+        Marshal.FreeHGlobal(utf8);
+        return s;
+    }
+
+    public static string ErrorText(nint err) {
+        if (err == (nint)0) { return ""; }
+        nint desc = MtlObjc.Msg(err, "localizedDescription");
+        if (desc == (nint)0) { return ""; }
+        nint cstr = MtlObjc.Msg(desc, "UTF8String");
+        if (cstr == (nint)0) { return ""; }
+        string s = Marshal.PtrToStringUtf8(cstr);
+        return s != null ? s : "";
+    }
+
+    // MTLOrigin / MTLSize 的 AAPCS64 间接副本：slot 0..7，各 24 字节（三个 NSUInteger）。
+    public static nint Triple(int slot, long a, long b, long c) {
+        nint p = (nint)((long)MtlObjc.structScratch + (long)(slot * 24));
+        Marshal.WriteInt64(p, 0, a);
+        Marshal.WriteInt64(p, 8, b);
+        Marshal.WriteInt64(p, 16, c);
+        return p;
+    }
+}
+#endif

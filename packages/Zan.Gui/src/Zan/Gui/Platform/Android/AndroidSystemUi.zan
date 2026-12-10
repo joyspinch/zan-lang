@@ -1,0 +1,197 @@
+#if ANDROID
+using System;
+using System.Runtime.InteropServices;
+using Zan.Gui.Backend;
+using Zan.Gui.Platform.Abstractions;
+
+namespace Zan.Gui.Platform.Android;
+
+// 应用线程 → Java UI 线程的投递通道：管道读端挂在 UI 线程 ALooper 上（ALooper_addFd 线程安全），
+// 写一个字节即在 UI 线程回调 AndroidGlue.ZanAndroidUiPipe。
+internal static class AndroidUiPost {
+    private static bool installed = false;
+    private static int readFd = -1;
+    private static int writeFd = -1;
+    private static nint writeBuf = (nint)0;
+    private static nint readBuf = (nint)0;
+
+    // 应用线程调用；UI 线程 Looper 尚未记录时返回 false（下次 GAINED_FOCUS 再投）。
+    internal static bool Post() {
+        nint looper = AndroidGlue.uiLooper;
+        if (looper == (nint)0) { return false; }
+        if (!AndroidUiPost.installed) {
+            nint fds = NativeMemory.Alloc(8);
+            if (fds == (nint)0) { return false; }
+            if (AndroidNative.Pipe(fds) != 0) {
+                NativeMemory.Free(fds);
+                return false;
+            }
+            AndroidUiPost.readFd = Marshal.ReadInt32(fds, 0);
+            AndroidUiPost.writeFd = Marshal.ReadInt32(fds, 4);
+            NativeMemory.Free(fds);
+            AndroidUiPost.writeBuf = NativeMemory.Alloc(8);
+            AndroidUiPost.readBuf = NativeMemory.Alloc(64);
+            Marshal.WriteByte(AndroidUiPost.writeBuf, 0, (byte)1);
+            // ident = ALOOPER_POLL_CALLBACK(-2)，events = ALOOPER_EVENT_INPUT(1)
+            AndroidNative.LooperAddFd(looper, AndroidUiPost.readFd, -2, 1,
+                NativeMemory.FunctionPointer(AndroidGlue.ZanAndroidUiPipe), (nint)0);
+            AndroidUiPost.installed = true;
+        }
+        return AndroidNative.Write(AndroidUiPost.writeFd, AndroidUiPost.writeBuf, 1L) == 1L;
+    }
+
+    // UI 线程回调里读空本次唤醒字节（多次投递合并成一次 UI 工作）。
+    internal static void Drain(int fd) {
+        nint b = AndroidUiPost.readBuf;
+        if (b == (nint)0) { return; }
+        AndroidNative.Read(fd, b, 64L);
+    }
+}
+
+// 系统栏与剪贴板（JNI）。
+internal static class AndroidSystemUi {
+    // UI 线程执行：沉浸式（隐藏的栏走 IMMERSIVE_STICKY，内容铺满含刘海区）与状态栏颜色/图标深浅。
+    internal static void Apply(nint activity, bool statusVisible, bool navVisible, int style, int color) {
+        nint env = AndroidJni.AppEnv(activity);
+        nint act = activity != (nint)0 ? Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz) : (nint)0;
+        if (env == (nint)0 || act == (nint)0) { return; }
+        if (!AndroidJni.PushFrame(env, 32)) { return; }
+        nint args = NativeMemory.Alloc(8);
+        nint win = AndroidJni.CallObject(env, act, "getWindow", "()Landroid/view/Window;", (nint)0);
+        if (win != (nint)0 && args != (nint)0) {
+            bool fullImmersive = !statusVisible && !navVisible;
+            // API30：全沉浸时内容不让位系统栏（低版本无此方法，查找失败即跳过）。
+            Marshal.WriteInt64(args, 0, fullImmersive ? 0L : 1L);
+            AndroidJni.CallVoid(env, win, "setDecorFitsSystemWindows", "(Z)V", args);
+            nint lp = AndroidJni.CallObject(env, win, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;", (nint)0);
+            if (lp != (nint)0) {
+                // LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES(1, API28) / DEFAULT(0)
+                AndroidJni.SetIntField(env, lp, "layoutInDisplayCutoutMode", fullImmersive ? 1 : 0);
+                Marshal.WriteInt64(args, 0, (long)lp);
+                AndroidJni.CallVoid(env, win, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V", args);
+            }
+            if (statusVisible) {
+                Marshal.WriteInt64(args, 0, 0x80000000L); // FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+                AndroidJni.CallVoid(env, win, "addFlags", "(I)V", args);
+                Marshal.WriteInt64(args, 0, (long)color & 0xFFFFFFFFL);
+                AndroidJni.CallVoid(env, win, "setStatusBarColor", "(I)V", args);
+            }
+            nint decor = AndroidJni.CallObject(env, win, "getDecorView", "()Landroid/view/View;", (nint)0);
+            if (decor != (nint)0) {
+                int flags = 0x100; // LAYOUT_STABLE
+                if (!statusVisible) { flags = flags | 0x400 | 0x4; }   // LAYOUT_FULLSCREEN | FULLSCREEN
+                if (!navVisible) { flags = flags | 0x200 | 0x2; }      // LAYOUT_HIDE_NAVIGATION | HIDE_NAVIGATION
+                if (!statusVisible || !navVisible) { flags = flags | 0x1000; } // IMMERSIVE_STICKY
+                if (statusVisible && style == 2) { flags = flags | 0x2000; }   // LIGHT_STATUS_BAR（深色图标）
+                Marshal.WriteInt64(args, 0, (long)flags);
+                AndroidJni.CallVoid(env, decor, "setSystemUiVisibility", "(I)V", args);
+            }
+        }
+        if (args != (nint)0) { NativeMemory.Free(args); }
+        AndroidJni.PopFrame(env);
+    }
+
+    private static nint ClipboardManager(nint env, nint act) {
+        nint name = AndroidJni.NewJString(env, "clipboard");
+        if (name == (nint)0) { return (nint)0; }
+        nint args = NativeMemory.Alloc(8);
+        if (args == (nint)0) { return (nint)0; }
+        Marshal.WriteInt64(args, 0, (long)name);
+        nint cm = AndroidJni.CallObject(env, act, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", args);
+        NativeMemory.Free(args);
+        return cm;
+    }
+
+    // 调用线程须已附着 JVM（应用线程或 UI 线程）；否则返回 false 由调用方退回进程内副本。
+    internal static bool ClipboardSet(nint activity, string text) {
+        nint env = AndroidJni.AppEnv(activity);
+        nint act = activity != (nint)0 ? Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz) : (nint)0;
+        if (env == (nint)0 || act == (nint)0) { return false; }
+        if (!AndroidJni.PushFrame(env, 16)) { return false; }
+        bool ok = false;
+        nint cm = AndroidSystemUi.ClipboardManager(env, act);
+        nint jtext = AndroidJni.NewJString(env, text);
+        nint label = AndroidJni.NewJString(env, "zan");
+        nint cd = AndroidJni.FindClass(env, "android/content/ClipData");
+        nint args = NativeMemory.Alloc(16);
+        if (cm != (nint)0 && jtext != (nint)0 && label != (nint)0 && cd != (nint)0 && args != (nint)0) {
+            Marshal.WriteInt64(args, 0, (long)label);
+            Marshal.WriteInt64(args, 8, (long)jtext);
+            nint clip = AndroidJni.CallStaticObject(env, cd, "newPlainText",
+                "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;", args);
+            if (clip != (nint)0) {
+                Marshal.WriteInt64(args, 0, (long)clip);
+                ok = AndroidJni.CallVoid(env, cm, "setPrimaryClip", "(Landroid/content/ClipData;)V", args);
+            }
+        }
+        if (args != (nint)0) { NativeMemory.Free(args); }
+        AndroidJni.PopFrame(env);
+        return ok;
+    }
+
+    // 主剪贴项的文本；拿不到（无 env / 无内容 / Android 10+ 后台读取被拒）返回 null。
+    internal static string ClipboardGet(nint activity) {
+        nint env = AndroidJni.AppEnv(activity);
+        nint act = activity != (nint)0 ? Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz) : (nint)0;
+        if (env == (nint)0 || act == (nint)0) { return null; }
+        if (!AndroidJni.PushFrame(env, 16)) { return null; }
+        string result = null;
+        nint cm = AndroidSystemUi.ClipboardManager(env, act);
+        nint clip = AndroidJni.CallObject(env, cm, "getPrimaryClip", "()Landroid/content/ClipData;", (nint)0);
+        nint args = NativeMemory.Alloc(8);
+        if (clip != (nint)0 && args != (nint)0) {
+            Marshal.WriteInt64(args, 0, 0L);
+            nint item = AndroidJni.CallObject(env, clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", args);
+            nint cs = AndroidJni.CallObject(env, item, "getText", "()Ljava/lang/CharSequence;", (nint)0);
+            nint js = AndroidJni.CallObject(env, cs, "toString", "()Ljava/lang/String;", (nint)0);
+            if (js != (nint)0) { result = AndroidJni.ReadJString(env, js); }
+        }
+        if (args != (nint)0) { NativeMemory.Free(args); }
+        AndroidJni.PopFrame(env);
+        return result;
+    }
+
+    internal static bool ClipboardHasText(nint activity) {
+        nint env = AndroidJni.AppEnv(activity);
+        nint act = activity != (nint)0 ? Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz) : (nint)0;
+        if (env == (nint)0 || act == (nint)0) { return false; }
+        if (!AndroidJni.PushFrame(env, 8)) { return false; }
+        nint cm = AndroidSystemUi.ClipboardManager(env, act);
+        bool has = AndroidJni.CallBool(env, cm, "hasPrimaryClip", "()Z", (nint)0);
+        AndroidJni.PopFrame(env);
+        return has;
+    }
+}
+
+// NativeClipboard（EnginePal）入口：与 AndroidPlatform.ClipboardSet/Get 同一 JNI 通道。
+internal class AndroidClipboard : INativeClipboardPlatform {
+    private string fallback = "";
+
+    private static nint Activity() {
+        nint a = AndroidGlue.app;
+        return a != (nint)0 ? Marshal.ReadIntPtr(a, AndroidNative.AppActivity) : (nint)0;
+    }
+
+    public bool HasText() {
+        nint act = AndroidClipboard.Activity();
+        if (act == (nint)0) { return this.fallback.Length > 0; }
+        return AndroidSystemUi.ClipboardHasText(act);
+    }
+
+    public string GetText() {
+        string s = AndroidSystemUi.ClipboardGet(AndroidClipboard.Activity());
+        return s != null ? s : this.fallback;
+    }
+
+    public bool SetText(string safeText) {
+        this.fallback = safeText != null ? safeText : "";
+        AndroidSystemUi.ClipboardSet(AndroidClipboard.Activity(), this.fallback);
+        return true;
+    }
+
+    public bool Clear() {
+        this.fallback = "";
+        return AndroidSystemUi.ClipboardSet(AndroidClipboard.Activity(), "");
+    }
+}
+#endif

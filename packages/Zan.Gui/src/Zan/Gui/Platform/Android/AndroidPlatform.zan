@@ -1,0 +1,485 @@
+#if ANDROID
+using System;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Backend.Platform.Mobile;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
+
+namespace Zan.Gui.Platform.Android;
+
+// Android 纯 Zan NativeActivity 平台层（零 C 驱动）：android_native_app_glue 线程模型，
+// 应用线程阻塞在 ALooper_pollOnce（glue 命令管道 + 输入队列 + Choreographer + ALooper_wake）。
+// 逻辑窗口句柄恒定（primaryWin），ANativeWindow 随 Surface 附着/销毁更换，只在呈现时使用。
+public partial class AndroidPlatform : MobileBase {
+    internal static AndroidPlatform current = null;
+    private static string appFilesDir = "";
+
+    private nint app = (nint)0;
+    private nint activity = (nint)0;
+    private nint looper = (nint)0;
+    private nint nativeWindow = (nint)0;
+    private nint pollScratch = (nint)0; // events(0..4) data(8..16)
+    private bool closed = false;
+    private bool backAsEscape = false;
+    private AndroidInput input;
+    private bool projectedTouchDown;
+    private int projectedX;
+    private int projectedY;
+    private int uiPending = 0; // 待 UI 线程执行的工作位：1 = 系统栏
+
+    // ANativeActivity*（Gui.Dialogs 等经 JNI 调壳类时用）。
+    internal nint NativeActivityHandle() { return this.activity; }
+
+    public AndroidPlatform() {
+        this.input = new AndroidInput(this);
+        this.focused = false;
+        // 默认沉浸式（与旧 C 壳一致）：状态栏、导航栏都隐藏，首次获得焦点时生效。
+        this.statusBarVisible = false;
+        this.navBarVisible = false;
+        AndroidPlatform.current = this;
+        this.AttachGlue();
+    }
+
+    private void AttachGlue() {
+        nint a = AndroidGlue.app;
+        if (a == (nint)0) { return; }
+        this.app = a;
+        this.activity = Marshal.ReadIntPtr(a, AndroidNative.AppActivity);
+        this.looper = Marshal.ReadIntPtr(a, AndroidNative.AppLooper);
+        this.pollScratch = NativeMemory.Alloc(16);
+        this.backAsEscape = Environment.GetEnvironmentVariable("ZAN_GUI_BACK_AS_ESCAPE") == "1";
+        if (Environment.GetEnvironmentVariable("ZAN_GUI_RAW_TOUCH") == "1") {
+            this.input.mode = 2;
+        } else if (Environment.GetEnvironmentVariable("ZAN_GUI_TOUCH_GAME") == "1") {
+            this.input.mode = 1;
+        }
+        this.touchInputMode = this.input.mode;
+        this.ReadConfiguration();
+        if (this.activity != (nint)0) {
+            AndroidNative.ActivitySetWindowFlags(this.activity, 0x80, 0); // FLAG_KEEP_SCREEN_ON
+            this.keepAwake = true;
+        }
+        Marshal.WriteIntPtr(a, AndroidNative.AppOnAppCmd, NativeMemory.FunctionPointer(AndroidGlue.ZanAndroidOnAppCmd));
+        Marshal.WriteIntPtr(a, AndroidNative.AppOnInputEvent, NativeMemory.FunctionPointer(AndroidGlue.ZanAndroidOnInputEvent));
+        // 回放 Activity 在 Main 之前排队的命令（INIT_WINDOW 等），窗口通常此刻就绪。
+        this.PumpLooper();
+    }
+
+    public static void SetFilesDir(string dir) {
+        AndroidPlatform.appFilesDir = dir != null ? dir : "";
+    }
+
+    public static string FilesDir() {
+        if (AndroidPlatform.appFilesDir != null && AndroidPlatform.appFilesDir.Length > 0) {
+            return AndroidPlatform.appFilesDir;
+        }
+        string env = Environment.GetEnvironmentVariable("ZAN_ANDROID_FILES_DIR");
+        if (env != null && env.Length > 0) { return env; }
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home.Length > 0) { return home; }
+        return "/data/local/tmp";
+    }
+
+    public override string AppFilesDir() { return AndroidPlatform.FilesDir(); }
+
+    internal bool BackAsEscape() { return this.backAsEscape; }
+
+    public override bool SupportsDynamicDpiSync() { return true; }
+
+    // 密度（160 = 1 倍）→ 百分比缩放；夜间模式随配置。
+    private void ReadConfiguration() {
+        nint config = this.app != (nint)0 ? Marshal.ReadIntPtr(this.app, AndroidNative.AppConfig) : (nint)0;
+        if (config == (nint)0) { return; }
+        int d = AndroidNative.ConfigDensity(config);
+        if (d > 0 && d < 0xFF00) {
+            int scale = d * 100 / 160;
+            if (scale != this.dpiScale) {
+                this.dpiScale = scale;
+                this.dpiRevision = this.dpiRevision + 1;
+            }
+        }
+        this.darkMode = AndroidNative.ConfigUiModeNight(config) == 2; // ACONFIGURATION_UI_MODE_NIGHT_YES
+    }
+
+    // 入队（带合并：连续移动/滚轮/多指移动只保留最新坐标，滚轮累加增量）。
+    internal void PushInput(int kind, int x, int y, int button, int code, int mods, int flag) {
+        lock (this.queueLock) {
+            int n = this.eventQueue.Count;
+            bool sample = kind == 1 || kind == 7 || kind == 16;
+            if (n > 0 && (sample || kind == 13) && !(kind == 1 && flag == 2)) {
+                MobileEventEntry last = this.eventQueue[n - 1];
+                if (last.Kind == kind && last.Button == button && last.Mods == mods && last.Flag == flag) {
+                    last.X = x;
+                    last.Y = y;
+                    if (kind == 13) { last.KeyCode = last.KeyCode + code; }
+                    this.eventQueue[n - 1] = last;
+                    return;
+                }
+            }
+            if (sample && kind != 7 && n >= 512) { return; }
+            this.eventQueue.Add(new MobileEventEntry(kind, x, y, button, code, mods, flag, this.primaryWin));
+        }
+    }
+
+    // Java UI 线程（IME）调用：入队后唤醒应用线程。
+    internal void PushImeChar(int cp) {
+        this.PushInput(6, 0, 0, 0, cp, 0, 0);
+        this.Wake();
+    }
+
+    internal void SetImeComposing(string text) {
+        lock (this.queueLock) {
+            this.imeComposingText = text;
+        }
+        this.PushInput(14, 0, 0, 0, 0, 0, 0);
+        this.Wake();
+    }
+
+    public override string ImeComposing() {
+        lock (this.queueLock) { return this.imeComposingText; }
+    }
+
+    public override void ImeSetOpen(bool on) {
+        if (this.activity == (nint)0) { return; }
+        AndroidJni.SetImeOpen(this.activity, on);
+    }
+
+    public override void SetTouchInputMode(int mode) {
+        if (this.input.mode == 0 && mode > 0 && this.projectedTouchDown) { this.CancelInput(); }
+        this.input.SetMode(mode);
+        this.touchInputMode = this.input.mode;
+    }
+
+    public override void ScreenKeepAwake(bool enable) {
+        this.keepAwake = enable;
+        if (this.activity == (nint)0) { return; }
+        if (enable) {
+            AndroidNative.ActivitySetWindowFlags(this.activity, 0x80, 0);
+        } else {
+            AndroidNative.ActivitySetWindowFlags(this.activity, 0, 0x80);
+        }
+    }
+
+    // ---- 系统栏 / 剪贴板（JNI）----
+    private void RequestUiWork(int bits) {
+        if (this.app == (nint)0) { return; }
+        lock (this.queueLock) { this.uiPending = this.uiPending | bits; }
+        AndroidUiPost.Post();
+    }
+
+    // Java UI 线程（AndroidGlue.ZanAndroidUiPipe）。
+    internal void RunUiWork() {
+        int bits = 0;
+        bool sv = false;
+        bool nv = false;
+        int style = 0;
+        int color = 0;
+        lock (this.queueLock) {
+            bits = this.uiPending;
+            this.uiPending = 0;
+            sv = this.statusBarVisible;
+            nv = this.navBarVisible;
+            style = this.statusBarStyle;
+            color = this.statusBarColor;
+        }
+        if ((bits & 1) != 0) { AndroidSystemUi.Apply(this.activity, sv, nv, style, color); }
+    }
+
+    public override void SystemBarSetStatus(bool vis, int style, int color) {
+        lock (this.queueLock) {
+            this.statusBarVisible = vis;
+            this.statusBarStyle = style;
+            this.statusBarColor = color;
+        }
+        this.RequestUiWork(1);
+    }
+
+    public override void SystemBarSetNavVisible(bool vis) {
+        lock (this.queueLock) { this.navBarVisible = vis; }
+        this.RequestUiWork(1);
+    }
+
+    public override bool ClipboardSet(string text) {
+        string t = text != null ? text : "";
+        this.clipboardText = t;
+        if (this.activity == (nint)0) { return true; }
+        AndroidSystemUi.ClipboardSet(this.activity, t);
+        return true;
+    }
+
+    public override string ClipboardGet() {
+        if (this.activity == (nint)0) { return this.clipboardText; }
+        string s = AndroidSystemUi.ClipboardGet(this.activity);
+        return s != null ? s : this.clipboardText;
+    }
+
+    // ---- glue 命令（应用线程，glue 在 pre/post 里已同步 app->window 等字段）----
+    internal void HandleAppCmd(int cmd) {
+        if (cmd == 1) { // INIT_WINDOW
+            this.AttachNativeWindow(Marshal.ReadIntPtr(this.app, AndroidNative.AppWindow), 0, 0);
+        } else if (cmd == 2) { // TERM_WINDOW：返回前必须放掉 EGL 表面
+            this.CancelInput();
+            this.DetachNativeWindow();
+        } else if (cmd == 3) { // WINDOW_RESIZED
+            this.WindowResized();
+        } else if (cmd == 4) { // WINDOW_REDRAW_NEEDED
+            if (this.nativeWindow != (nint)0) {
+                this.cpuFullNext = true;
+                this.PushInput(14, 0, 0, 0, 0, 0, 0);
+            }
+        } else if (cmd == 5) { // CONTENT_RECT_CHANGED
+            this.ContentRectChanged();
+        } else if (cmd == 6) { // GAINED_FOCUS
+            this.focused = true;
+            this.RequestUiWork(1);
+            this.refreshCheckedMs = 0L;
+            this.PushInput(14, 0, 0, 0, 0, 0, 0);
+        } else if (cmd == 7) { // LOST_FOCUS
+            this.focused = false;
+            this.CancelInput();
+            this.PushInput(9, 0, 0, 0, 0, 0, 0);
+        } else if (cmd == 8) { // CONFIG_CHANGED
+            this.ReadConfiguration();
+            this.PushInput(14, 0, 0, 0, 0, 0, 0);
+        } else if (cmd == 11) { // RESUME
+            this.paused = false;
+            this.refreshCheckedMs = 0L;
+            this.cpuFullNext = true;
+            this.PushInput(14, 0, 0, 0, 0, 0, 0); // 回前台整帧重画，不留后台期间的陈旧内容
+        } else if (cmd == 13) { // PAUSE
+            this.paused = true;
+            this.CancelInput();
+        }
+    }
+
+    private void CancelInput() {
+        if (this.projectedTouchDown) {
+            this.PushInput(18, this.projectedX, this.projectedY, 0, 0, 0, 1);
+            this.projectedTouchDown = false;
+        }
+        this.input.Cancel();
+    }
+
+    internal int HandleInputEvent(nint ev) {
+        if (ev == (nint)0) { return 0; }
+        int type = AndroidNative.InputEventType(ev);
+        if (type == 1) { return this.HandleHardwareKey(ev); }
+        if (type == 2 && this.input.mode == 1 && AndroidNative.MotionPointerCount(ev) > 32L) {
+            this.CancelInput();
+            return 1;
+        }
+        if (type == 2 && this.input.mode == 0) {
+            int action = AndroidNative.MotionAction(ev) & 0xFF;
+            if (action == 3 || AndroidNative.MotionPointerCount(ev) == 0L) {
+                this.CancelInput();
+                return 1;
+            }
+            if (action == 0 && this.projectedTouchDown) { this.CancelInput(); }
+            if (action == 0 || action == 2 || action == 1) {
+                this.projectedX = (int)AndroidNative.MotionX(ev, 0L);
+                this.projectedY = (int)AndroidNative.MotionY(ev, 0L);
+                if (action != 2) { this.projectedTouchDown = action == 0; }
+            }
+        }
+        return this.input.Handle(ev);
+    }
+
+    private int HandleHardwareKey(nint ev) {
+        int action = AndroidNative.KeyAction(ev);
+        if (action != 0 && action != 1) { return 0; }
+        int key = AndroidNative.KeyCode(ev);
+        if (key == 4) { return this.input.Handle(ev); } // BACK policy belongs to AndroidInput.
+        int vk = AndroidInput.MapKeyCode(key);
+        if (vk == 0) { return 0; } // Let Android consume unmapped system keys.
+        int meta = AndroidNative.KeyMetaState(ev);
+        int mods = 0;
+        if ((meta & 0x11000) != 0) { mods = mods | 1; }
+        if ((meta & 0x1) != 0) { mods = mods | 2; }
+        if ((meta & 0x2) != 0) { mods = mods | 4; }
+        this.PushInput(action == 0 ? 4 : 5, 0, 0, 0, vk, mods, 0);
+        if (action != 0 || (mods & 5) != 0) { return 1; }
+        int code = 0;
+        if (vk == 8 || vk == 9 || vk == 32 || (vk == 13 && key != 23) || (vk >= 48 && vk <= 57)) {
+            code = vk;
+        } else if (vk >= 65 && vk <= 90) {
+            bool caps = (meta & 0x100000) != 0;
+            code = ((mods & 2) != 0) != caps ? vk : vk + 32;
+        }
+        if (code != 0) { this.PushInput(6, 0, 0, 0, code, mods, 0); }
+        return 1;
+    }
+
+    public void AttachNativeWindow(nint anw, int w, int h) {
+        if (anw == (nint)0) { return; }
+        if (this.nativeWindow != (nint)0 && this.nativeWindow != anw) { this.DropSurface(this.nativeWindow); }
+        this.nativeWindow = anw;
+        if (w <= 0) { w = AndroidNative.WindowWidth(anw); }
+        if (h <= 0) { h = AndroidNative.WindowHeight(anw); }
+        // CPU 呈现：缓冲随窗口尺寸（0,0），格式 RGBA_8888。
+        AndroidNative.WindowSetBuffersGeometry(anw, 0, 0, 1);
+        this.visible = true;
+        this.cpuFullNext = true;
+        this.InvalidateDisplayFrame();
+        this.ResetFrameRate();
+        this.refreshCheckedMs = 0L;
+        if (w > 0 && h > 0) {
+            this.clientWidth = w;
+            this.clientHeight = h;
+            this.PushInput(7, w, h, 0, 0, 0, 0);
+        }
+        this.PushInput(14, 0, 0, 0, 0, 0, 0);
+    }
+
+    public void DetachNativeWindow() {
+        nint anw = this.nativeWindow;
+        this.nativeWindow = (nint)0;
+        this.visible = false;
+        this.InvalidateDisplayFrame();
+        if (anw != (nint)0) { this.DropSurface(anw); }
+    }
+
+    private void DropSurface(nint anw) {
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (bridge != null) { bridge.DropWindow(anw); }
+    }
+
+    private void WindowResized() {
+        nint anw = this.nativeWindow;
+        if (anw == (nint)0) { return; }
+        int w = AndroidNative.WindowWidth(anw);
+        int h = AndroidNative.WindowHeight(anw);
+        if (w <= 0 || h <= 0) { return; }
+        // 原地尺寸变更：重建 EGL 表面以适配新几何。
+        this.DropSurface(anw);
+        this.appliedFrameRate = 0.0;
+        this.cpuFullNext = true;
+        this.clientWidth = w;
+        this.clientHeight = h;
+        // 旋转时 CONTENT_RECT_CHANGED 可能先于 WINDOW_RESIZED 到达，那时安全区是按旧方向算的：按新尺寸重算。
+        this.ContentRectChanged();
+        this.PushInput(7, w, h, 0, 0, 0, 0);
+        this.PushInput(14, 0, 0, 0, 0, 0, 0);
+    }
+
+    // contentRect = 窗口内去掉系统栏/输入法后的可用区 → 安全区。
+    private void ContentRectChanged() {
+        int l = Marshal.ReadInt32(this.app, AndroidNative.AppContentRect);
+        int t = Marshal.ReadInt32(this.app, AndroidNative.AppContentRect + 4);
+        int r = Marshal.ReadInt32(this.app, AndroidNative.AppContentRect + 8);
+        int b = Marshal.ReadInt32(this.app, AndroidNative.AppContentRect + 12);
+        if (r <= l || b <= t) { return; }
+        // 以原生窗口当前尺寸为准（clientWidth/Height 在 WINDOW_RESIZED 之前仍是旧方向）。
+        int cw = this.clientWidth;
+        int ch = this.clientHeight;
+        if (this.nativeWindow != (nint)0) {
+            int nw = AndroidNative.WindowWidth(this.nativeWindow);
+            int nh = AndroidNative.WindowHeight(this.nativeWindow);
+            if (nw > 0 && nh > 0) {
+                cw = nw;
+                ch = nh;
+            }
+        }
+        this.safeLeft = l > 0 ? l : 0;
+        this.safeTop = t > 0 ? t : 0;
+        this.safeRight = cw > r ? cw - r : 0;
+        this.safeBottom = ch > b ? ch - b : 0;
+        this.PushInput(14, 0, 0, 0, 0, 0, 0);
+    }
+
+    public override nint CreateWindowPhysical(string title, int width, int height) {
+        if (this.app == (nint)0) { return base.CreateWindowPhysical(title, width, height); }
+        // 尺寸由 Surface 决定，忽略设计尺寸。
+        while (this.nativeWindow == (nint)0 && !this.closed) {
+            if (this.PollLooper(-1) == -4) { return (nint)0; }
+        }
+        return this.closed ? (nint)0 : this.primaryWin;
+    }
+
+    public override void ResizeClientExact(nint hwnd, int wDev, int hDev) {
+        if (this.app == (nint)0) { base.ResizeClientExact(hwnd, wDev, hDev); }
+    }
+
+    public override bool IsVisible(nint hwnd) {
+        if (this.app == (nint)0) { return base.IsVisible(hwnd); }
+        return this.nativeWindow != (nint)0;
+    }
+
+    public override void Close(nint hwnd) {
+        this.PushInput(8, 0, 0, 0, 0, 0, 0);
+        this.Wake();
+    }
+
+    // ---- 事件循环：ALooper 是唯一的阻塞点 ----
+    private int PollLooper(int timeoutMs) {
+        nint s = this.pollScratch;
+        Marshal.WriteIntPtr(s, 8, (nint)0);
+        int ident = AndroidNative.LooperPollOnce(timeoutMs, (nint)0, s, s + 8);
+        nint source = Marshal.ReadIntPtr(s, 8);
+        if (ident >= 0 && source != (nint)0) {
+            nint process = Marshal.ReadIntPtr(source, AndroidNative.SourceProcess);
+            if (process != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", process, this.app, source);
+            }
+        }
+        if (!this.closed && Marshal.ReadInt32(this.app, AndroidNative.AppDestroyRequested) != 0) {
+            this.closed = true;
+            this.CancelInput();
+            this.DetachNativeWindow();
+            this.PushInput(8, 0, 0, 0, 0, 0, 0);
+        }
+        return ident;
+    }
+
+    // 非阻塞泵干净：命令、输入、Choreographer 回调。
+    private void PumpLooper() {
+        for (int i = 0; i < 64; i = i + 1) {
+            int ident = this.PollLooper(0);
+            if (ident < 0 && ident != -2) { return; } // -2 = 刚执行过回调，可能还有
+        }
+    }
+
+    public override int WaitEvent() {
+        // 未挂 NativeActivity：保持原来的 16 ms 轮询（挂接本身不走唤醒信号量）。
+        if (this.app == (nint)0) { return base.WaitEventTimeout(16); }
+        return this.WaitEventTimeout(-1);
+    }
+
+    public override int PollEvent() {
+        if (this.app == (nint)0) { return base.PollEvent(); }
+        return this.WaitEventTimeout(0);
+    }
+
+    // 0 = 事件/唤醒/帧就绪，1 = 超时或无事件，-1 = Activity 已销毁且队列已空。
+    public override int WaitEventTimeout(int ms) {
+        if (this.app == (nint)0) { return base.WaitEventTimeout(ms); }
+        this.ClearCurrentEvent();
+        if (this.PopNextEvent()) { return 0; }
+        this.PumpLooper();
+        this.input.TickFling();
+        if (this.PopNextEvent()) { return 0; }
+        if (this.closed) { return -1; }
+        if (this.frameReady) { return 0; }
+        if (ms == 0) { return 1; }
+        int wait = ms;
+        if (this.input.FlingActive() && (wait < 0 || wait > 16)) { wait = 16; }
+        wait = this.IdleFrameRate(wait);
+        int ident = this.PollLooper(wait);
+        if (ident != -4) { this.PumpLooper(); }
+        this.input.TickFling();
+        if (this.PopNextEvent()) { return 0; }
+        if (this.closed || ident == -4) { return -1; }
+        return ident == -3 && !this.frameReady ? 1 : 0;
+    }
+
+    public override void Wake() {
+        if (this.looper != (nint)0) {
+            AndroidNative.LooperWake(this.looper);
+            return;
+        }
+        base.Wake();
+    }
+
+}
+#endif

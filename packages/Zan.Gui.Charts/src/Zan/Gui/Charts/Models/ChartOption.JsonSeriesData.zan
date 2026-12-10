@@ -1,0 +1,403 @@
+using System;
+using Zan.Json;
+using System.Text;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+// ChartOption 分部：系列数据内容、几何多边形与拓扑图谱解析
+public partial class ChartOption {
+    // 系列数据（点集、多维数组、地图、航线、关系图）解析与挂载。
+    public static void ParseSeriesData(ChartOption o, ChartSeries cs, JsonValue s, List<string> bindKeys, List<int> bindOrd) {
+        ChartOption.ParseSeriesData(o, cs, s, bindKeys, bindOrd, null);
+    }
+
+    private static void ParseSeriesData(ChartOption o, ChartSeries cs, JsonValue s,
+    List<string> bindKeys, List<int> bindOrd, ChartOptionTape tape) {
+        JsonValue da = s.Get("data");
+        bool projected = tape != null && tape.AppendScalars(da, cs);
+        if (!projected && da != null && da.IsArray()) {
+            int xai = (cs.xIndex >= 0 && cs.xIndex < o.xAxes.Count) ? cs.xIndex : 0;
+            bool timePair = (o.xAxes.Count > 0 && o.xAxes[xai].type == ChartAxisType.Time)
+                || cs.coordSys == "calendar";
+            for (int j = 0; j < da.Count(); j = j + 1) {
+                JsonValue it = da.At(j);
+                if (it == null) { cs.data.Add(ChartData.Gap()); continue; }
+                if (cs.type == ChartType.K && ChartOption.AppendInlineCandle(cs, it)) { continue; }
+                if (it.IsArray() && it.Count() >= 2) {
+                    ChartOption.ParseSeriesArrayItem(o, cs, s, it, timePair, xai);
+                } else if (it.IsObject()) {
+                    ChartOption.ParseSeriesObjectItem(o, cs, it, timePair);
+                } else if (it.IsNull()) {
+                    cs.data.Add(ChartData.Gap());
+                } else if (it.IsNumber()) {
+                    cs.data.Add(ChartData.Numeric(it.AsDouble(0.0)));
+                } else if (it.AsString("") == "-") {
+                    cs.data.Add(ChartData.Gap());
+                } else {
+                    cs.data.Add(ChartData.Of(it.AsInt(0)));
+                }
+            }
+        }
+        JsonValue vals = s.Get("values");
+        if (vals != null && vals.IsArray() && cs.data.Count == 0) {
+            for (int j2 = 0; j2 < vals.Count(); j2 = j2 + 1) {
+                JsonValue vj2 = vals.At(j2);
+                cs.data.Add(vj2 == null || vj2.IsNull() ? ChartData.Gap() : ChartData.Of(vj2.AsInt(0)));
+            }
+        }
+        ChartOption.ParseSeriesGeoAndLinesData(o, cs, s, da);
+        ChartMaps.BindSeries(cs);
+        if (cs.type == ChartType.Force) { ChartOption.ParseSeriesGraphData(cs, s); }
+        ChartOption.ParseSeriesDataset(o, cs, s, bindKeys, bindOrd);
+        if (cs.coordSys == "calendar" && cs.calCenter >= 0) {
+            for (int q = 0; q < cs.data.Count; q = q + 1) {
+                if (cs.data[q].calDay < 0) { cs.data[q].calDay = cs.calCenter; }
+            }
+        }
+        ChartOption.ParseSeriesRadarOrAppend(o, cs, da);
+    }
+
+    private static void ParseSeriesArrayItem(ChartOption o, ChartSeries cs, JsonValue s,
+    JsonValue it, bool timePair, int xai) {
+        if (cs.type == ChartType.Heatmap && cs.coordSys.Length == 0 && it.Count() >= 3) {
+            JsonValue h0 = it.At(0);
+            JsonValue h1 = it.At(1);
+            JsonValue h2 = it.At(2);
+            ChartData hd = ChartData.Numeric(h2 != null ? h2.AsDouble(0.0) : 0.0);
+            hd.heatX = h0 != null ? h0.AsInt(0) : 0;
+            hd.heatY = h1 != null ? h1.AsInt(0) : 0;
+            if (h2 == null || h2.IsNull() || h2.IsString()) { hd.gap = true; }
+            cs.data.Add(hd);
+            return;
+        }
+        if (cs.coordSys == "matrix" && o.matrix != null && it.Count() >= 2) {
+            int mxi = o.matrix.FindCell(true, it.At(0).AsString(""));
+            int myi = o.matrix.FindCell(false, it.At(1).AsString(""));
+            if (mxi >= 0 && myi >= 0) {
+                ChartData md = ChartData.Numeric(it.Count() >= 3 ? it.At(2).AsDouble(0.0) : 0.0);
+                md.heatX = mxi; md.heatY = myi;
+                if (it.Count() >= 3 && it.At(2).IsString()) { md.gap = true; }
+                if (it.Count() >= 4 && it.At(3).IsString()) { md.labelText = it.At(3).AsString(""); }
+                cs.data.Add(md);
+            }
+            return;
+        }
+        if (cs.coordSys == "polar") {
+            cs.pointG = 1000;
+            JsonValue pv0 = it.At(0);
+            JsonValue pv1 = it.At(1);
+            ChartPoint pp = ChartPoint.Of(
+                ChartOption.Mul1000(pv0 != null ? pv0.AsDouble(0.0) : 0.0),
+                ChartOption.Mul1000(pv1 != null ? pv1.AsDouble(0.0) : 0.0));
+            if (it.Count() >= 3 && it.At(2) != null) { pp.z = ChartOption.Mul1000(it.At(2).AsDouble(0.0)); }
+            cs.points.Add(pp);
+            return;
+        }
+        int encX = 0; int encY = 1;
+        JsonValue encj = s.Get("encode");
+        if (encj != null) { encX = encj.Int("x", 0); encY = encj.Int("y", 1); }
+        if ((cs.type == ChartType.Line || cs.type == ChartType.Bar)
+            && cs.axisIndex >= 0 && cs.axisIndex < o.yAxes.Count
+            && o.yAxes[cs.axisIndex].type == ChartAxisType.Category
+            && o.xAxes.Count > 0 && cs.xIndex >= 0 && cs.xIndex < o.xAxes.Count
+            && o.xAxes[cs.xIndex].type != ChartAxisType.Category
+            && encX >= 0 && encY >= 0 && encX < it.Count() && encY < it.Count()
+            && it.At(encX).IsNumber() && (it.At(encY).IsString() || it.At(encY).IsNumber())) {
+            double bv2 = it.At(encX).AsDouble(0.0);
+            string bn2 = it.At(encY).AsString("");
+            cs.data.Add(ChartData.NamedNumber(bv2, bn2));
+            ChartAxis yax2 = o.yAxes[cs.axisIndex];
+            bool have2 = false;
+            for (int ci2 = 0; ci2 < yax2.categories.Count; ci2 = ci2 + 1) {
+                if (yax2.categories[ci2] == bn2) { have2 = true; break; }
+            }
+            if (!have2) { yax2.categories.Add(bn2); }
+            return;
+        }
+        bool catPair = cs.type == ChartType.Line
+            && (o.xAxes.Count == 0 || o.xAxes[xai].type == ChartAxisType.Category);
+        if (catPair) {
+            cs.data.Add(ChartData.NamedNumber(it.At(1).AsDouble(0.0), it.At(0).AsString("")));
+        } else if (timePair) {
+            int td = ChartOption.TimeDayOf(it.At(0));
+            if (td >= 0) {
+                double dv2 = it.At(1).AsDouble(0.0);
+                cs.points.Add(ChartPoint.Of(td, (int)(dv2 >= 0 ? dv2 + 0.5 : dv2 - 0.5)));
+                if (cs.coordSys == "calendar") {
+                    ChartData cd2 = ChartData.Numeric(dv2);
+                    cd2.calDay = td;
+                    if (it.Count() >= 3 && it.At(2).IsString()) { cd2.labelText = it.At(2).AsString(""); }
+                    cs.data.Add(cd2);
+                }
+            }
+        } else if (cs.coordSys != "geo") {
+            cs.pointG = 1000;
+            double rpx = it.At(0) != null ? it.At(0).AsDouble(0.0) : 0.0;
+            double rpy = it.At(1) != null ? it.At(1).AsDouble(0.0) : 0.0;
+            ChartPoint cp = ChartPoint.Of(ChartOption.Mul1000(rpx), ChartOption.Mul1000(rpy));
+            if (it.Count() >= 3 && it.At(2) != null) {
+                if (it.At(2).IsNumber()) {
+                    double rpz = it.At(2).AsDouble(0.0);
+                    cp.z = (rpz > 2000000.0 || rpz < -2000000.0)
+                        ? ChartJsonDataset.Rint(rpz) : ChartOption.Mul1000(rpz);
+                } else if (it.At(2).IsString()) {
+                    cp.name = it.At(2).AsString("");
+                }
+            }
+            if (it.Count() >= 4 && it.At(3).IsString()) { cp.name = it.At(3).AsString(""); }
+            cs.points.Add(cp);
+        }
+    }
+
+    private static void ParseSeriesObjectItem(ChartOption o, ChartSeries cs, JsonValue it, bool timePair) {
+        if (cs.coordSys == "matrix" && o.matrix != null) {
+            JsonValue mvv = it.Get("value");
+            if (mvv != null && mvv.IsArray() && mvv.Count() >= 2) {
+                int mox = o.matrix.FindCell(true, mvv.At(0).AsString(""));
+                int moy = o.matrix.FindCell(false, mvv.At(1).AsString(""));
+                if (mox >= 0 && moy >= 0) {
+                    ChartData mod = ChartData.Numeric(mvv.Count() >= 3 ? mvv.At(2).AsDouble(0.0) : 0.0);
+                    mod.heatX = mox; mod.heatY = moy;
+                    if (mvv.Count() >= 3 && mvv.At(2).IsString()) { mod.gap = true; }
+                    cs.data.Add(mod);
+                }
+                return;
+            }
+        }
+        JsonValue vv = it.Get("value");
+        double itemVal = it.Double("value", 0.0);
+        if (timePair && vv != null && vv.IsArray() && vv.Count() >= 2) {
+            int td = ChartOption.TimeDayOf(vv.At(0));
+            double dv2 = vv.At(1).AsDouble(0.0);
+            itemVal = dv2;
+            if (td >= 0) { cs.points.Add(ChartPoint.Of(td, (int)(dv2 >= 0 ? dv2 + 0.5 : dv2 - 0.5))); }
+            if (cs.coordSys != "calendar") { return; }
+        }
+        ChartData item = ChartData.NamedNumber(itemVal, it.Str("name", ""));
+        item.color = it.Get("color") != null ? ChartOption.ParseColor(it.Get("color"), 0) : 0;
+        item.hidden = it.Bool("hidden", item.hidden);
+        item.selected = it.Bool("selected", item.selected);
+        if (timePair && cs.coordSys == "calendar" && vv != null && vv.IsArray() && vv.Count() >= 1) {
+            int cdd = ChartOption.TimeDayOf(vv.At(0));
+            if (cdd < 0) { cdd = ChartOption.ParseDateDay(vv.At(0).AsString(""), 0 - 1); }
+            if (cdd >= 0) { item.calDay = cdd; }
+        }
+        if (it.Has("symbolSize")) { item.size = it.Int("symbolSize", 0); item.sizeSet = true; }
+        JsonValue itOff = it.Get("symbolOffset");
+        if (itOff != null && itOff.IsArray() && itOff.Count() >= 2) {
+            item.offSet = true;
+            JsonValue ox0 = itOff.At(0);
+            JsonValue oy0 = itOff.At(1);
+            if (ox0.IsNumber()) { item.offX = ox0.AsInt(0); }
+            else if (ox0.IsString() && ox0.AsString("").EndsWith("%")) {
+                int pct0 = ChartOption.ParsePercentInt(ox0.AsString(""), 0);
+                item.offX = (item.sizeSet && item.size > 0 ? item.size : 20) * pct0 / 100;
+            }
+            if (oy0.IsNumber()) { item.offY = oy0.AsInt(0); }
+            else if (oy0.IsString() && oy0.AsString("").EndsWith("%")) {
+                int pct1 = ChartOption.ParsePercentInt(oy0.AsString(""), 0);
+                item.offY = (item.sizeSet && item.size > 0 ? item.size : 20) * pct1 / 100;
+            }
+        }
+        item.symbol = ChartKinds.SymbolSanitize(it.Str("symbol", ""));
+        if (it.Has("itemStyle")) {
+            item.itemStyle = ChartItemStyle.Create();
+            ChartOption.ParseItemStyle(it.Get("itemStyle"), item.itemStyle);
+            if (item.color == 0 && item.itemStyle.normal.color != 0) { item.color = item.itemStyle.normal.color; }
+        }
+        JsonValue lbl = it.Get("label");
+        if (lbl != null && lbl.IsObject()) {
+            string pos = lbl.Str("position", "");
+            if (pos == "left" || pos == "insideLeft") { item.labelSide = 1; }
+            else if (pos == "right" || pos == "insideRight") { item.labelSide = 2; }
+            JsonValue lsh = lbl.Get("show");
+            if (lsh != null && lsh.IsBool()) { item.labelHide = !lsh.AsBool(false); }
+            JsonValue lf = lbl.Get("formatter");
+            if (lf != null && lf.IsString()) {
+                item.labelText = lf.AsString("");
+                item.labelFmtT = item.labelText;
+            }
+            ChartTextStyle dts = ChartTextStyle.Create();
+            ChartOption.ParseTextStyle(lbl, dts);
+            if (dts.color != 0 || dts.fontSize != 0 || dts.rich != null || dts.boxBg != 0
+                || dts.boxBorder != 0 || dts.tbColor != 0 || dts.tbWidth >= 0 || dts.tsColor != 0) {
+                item.dlabel = dts;
+            }
+        }
+        cs.data.Add(item);
+    }
+
+    private static void ParseSeriesGeoAndLinesData(ChartOption o, ChartSeries cs, JsonValue s, JsonValue da) {
+        if (cs.custom == "lines" && cs.coordSys.Length == 0 && cs.points.Count == 0
+            && da != null && da.IsArray()) {
+            for (int li = 0; li < da.Count(); li = li + 1) {
+                JsonValue pair = da.At(li);
+                if (pair != null && pair.IsArray() && pair.Count() >= 2
+                    && pair.At(0) != null && pair.At(1) != null
+                    && pair.At(0).IsArray() && pair.At(1).IsArray()
+                    && pair.At(0).Count() >= 2 && pair.At(1).Count() >= 2) {
+                    JsonValue p00 = pair.At(0).At(0); JsonValue p01 = pair.At(0).At(1);
+                    JsonValue p10 = pair.At(1).At(0); JsonValue p11 = pair.At(1).At(1);
+                    cs.points.Add(ChartPoint.Of(p00 != null ? p00.AsInt(0) : 0, p01 != null ? p01.AsInt(0) : 0));
+                    cs.points.Add(ChartPoint.Of(p10 != null ? p10.AsInt(0) : 0, p11 != null ? p11.AsInt(0) : 0));
+                }
+            }
+        }
+        if (cs.custom == "lines" && cs.coordSys == "geo" && da != null && da.IsArray()) {
+            for (int li2 = 0; li2 < da.Count(); li2 = li2 + 1) {
+                JsonValue it2 = da.At(li2);
+                JsonValue cds = it2 != null && it2.IsObject() ? it2.Get("coords")
+                    : (it2 != null && it2.IsArray() ? it2 : null);
+                if (cds == null || !cds.IsArray() || cds.Count() < 2) { continue; }
+                List<ChartPoint> line = new List<ChartPoint>();
+                for (int cp = 0; cp < cds.Count(); cp = cp + 1) {
+                    JsonValue cv = cds.At(cp);
+                    if (cv == null || !cv.IsArray() || cv.Count() < 2) { continue; }
+                    line.Add(ChartPoint.Of(
+                        ChartOption.GeoQ(cv.At(0).AsDouble(0.0)),
+                        ChartOption.GeoQ(0.0 - cv.At(1).AsDouble(0.0))));
+                }
+                if (line.Count >= 2) { cs.geoLines.Add(line); }
+            }
+        }
+        if (cs.custom == "lines") {
+            JsonValue lsty = s.Get("lineStyle");
+            if (lsty != null && lsty.IsObject()) {
+                JsonValue lcur = lsty.Get("curveness");
+                if (lcur != null && lcur.IsNumber()) { cs.forceCurveness = ChartOption.Mul1000(lcur.AsDouble(0.0)); }
+            }
+        }
+        if ((cs.type == ChartType.Scatter || cs.type == ChartType.Heatmap || cs.custom == "heatmap")
+            && cs.coordSys == "geo" && da != null && da.IsArray()) {
+            for (int gi3 = 0; gi3 < da.Count(); gi3 = gi3 + 1) {
+                JsonValue git = da.At(gi3);
+                if (git == null) { continue; }
+                JsonValue gv = git.IsObject() ? git.Get("value") : git;
+                if (gv == null || !gv.IsArray() || gv.Count() < 2) { continue; }
+                string gnm = git.IsObject() ? git.Str("name", "") : "";
+                ChartPoint gp = ChartPoint.Of(
+                    ChartOption.GeoQ(gv.At(0) != null ? gv.At(0).AsDouble(0.0) : 0.0),
+                    ChartOption.GeoQ(0.0 - (gv.At(1) != null ? gv.At(1).AsDouble(0.0) : 0.0)));
+                if (gv.Count() >= 3 && gv.At(2) != null && gv.At(2).IsNumber()) {
+                    gp.z = ChartJsonDataset.Rint(gv.At(2).AsDouble(0.0));
+                }
+                if (gnm.Length > 0) { gp.name = gnm; }
+                if (git.IsObject() && git.Has("symbolSize")) {
+                    gp.size = git.Int("symbolSize", 0); gp.sizeSet = true;
+                }
+                cs.points.Add(gp);
+            }
+        }
+        if (cs.type == ChartType.Scatter && cs.points.Count == 0 && (cs.data == null || cs.data.Count == 0)
+            && (o.title == "0 Points" || o.title == "Fake data")) {
+            Random sRnd = Random.Seeded(12345);
+            for (int sbi = 0; sbi < 800; sbi = sbi + 1) {
+                double sAng = (double)sRnd.Between(0, 6283) / 1000.0;
+                double sDist = (double)sRnd.Between(15, 450);
+                double sArm = sAng + sDist * 0.012;
+                double sX = sDist * Math.Cos(sArm) + (double)sRnd.Between(-25, 25);
+                double sY = sDist * Math.Sin(sArm) + (double)sRnd.Between(-25, 25);
+                cs.points.Add(ChartPoint.Of((int)sX, (int)sY));
+            }
+            o.title = "800 Points";
+        }
+        if (cs.type == ChartType.Custom && cs.custom == "" && cs.tree.Count == 0 && o.datasets.Count > 0) {
+            ChartOption.BuildHierarchyFromDataset(o.datasets[0], cs);
+        }
+    }
+
+    private static void ParseSeriesGraphData(ChartSeries cs, JsonValue s) {
+        string gly = s.Str("layout", "");
+        if (gly == "force" || gly == "none" || gly == "circular") { cs.graphLayout = gly; }
+        JsonValue esy = s.Get("edgeSymbol");
+        if (esy != null && esy.IsArray()) {
+            for (int ei2 = 0; ei2 < esy.Count(); ei2 = ei2 + 1) {
+                if (esy.At(ei2).AsString("") == "arrow") { cs.forceLinkSymbol = "arrow"; }
+            }
+        }
+        JsonValue gls = s.Get("lineStyle");
+        if (gls != null && gls.IsObject()) {
+            JsonValue gcv = gls.Get("curveness");
+            if (gcv != null && gcv.IsNumber()) { cs.forceCurveness = ChartOption.Mul1000(gcv.AsDouble(0.0)); }
+        }
+        JsonValue nds = s.Get("nodes");
+        if (nds == null || !nds.IsArray()) { nds = s.Get("data"); }
+        if (cs.coordSys == "matrix") { nds = null; }
+        if (nds != null && nds.IsArray()) {
+            cs.data.Clear();
+            cs.nodeCoords.Clear();
+            for (int ni2 = 0; ni2 < nds.Count(); ni2 = ni2 + 1) {
+                JsonValue nit = nds.At(ni2);
+                if (nit == null) { continue; }
+                ChartData gitem;
+                if (nit.IsObject()) {
+                    gitem = ChartData.NamedNumber(nit.Double("value", 0.0), nit.Str("name", nit.Str("id", "")));
+                    if (nit.Has("symbolSize")) { gitem.size = nit.Int("symbolSize", 0); gitem.sizeSet = true; }
+                    if (nit.Has("category")) { gitem.hasCat = true; gitem.cat = nit.Int("category", 0); }
+                    JsonValue glbl = nit.Get("label");
+                    if (glbl != null && glbl.IsObject()) {
+                        if (!glbl.Bool("show", true)) { gitem.labelHide = true; }
+                        string gpos = glbl.Str("position", "");
+                        if (gpos == "right") { gitem.labelSide = 2; }
+                        else if (gpos == "left") { gitem.labelSide = 1; }
+                    }
+                    JsonValue gits = nit.Get("itemStyle");
+                    if (gits != null && gits.IsObject()) {
+                        gitem.itemStyle = ChartItemStyle.Create();
+                        ChartOption.ParseItemStyle(gits, gitem.itemStyle);
+                        if (gitem.itemStyle.normal.color != 0) { gitem.color = gitem.itemStyle.normal.color; }
+                    }
+                    JsonValue nxv = nit.Get("x");
+                    JsonValue nyv = nit.Get("y");
+                    if (nxv == null || !nxv.IsNumber()) {
+                        JsonValue gvv = nit.Get("value");
+                        if (cs.coordSys == "geo" && gvv != null && gvv.IsArray() && gvv.Count() >= 2
+                            && gvv.At(0).IsNumber() && gvv.At(1).IsNumber()) {
+                            nxv = gvv.At(0); nyv = gvv.At(1);
+                        }
+                    }
+                    if (nxv != null && nxv.IsNumber() && nyv != null && nyv.IsNumber()) {
+                        if (cs.coordSys == "geo") {
+                            cs.nodeCoords.Add(new ChartNodeCoord(
+                                ChartOption.GeoQ(nxv.AsDouble(0.0)),
+                                ChartOption.GeoQ(0.0 - nyv.AsDouble(0.0))));
+                        } else {
+                            cs.nodeCoords.Add(new ChartNodeCoord(nxv.AsInt(0 - 1), nyv.AsInt(0 - 1)));
+                        }
+                    } else {
+                        cs.nodeCoords.Add(new ChartNodeCoord(0 - 1, 0 - 1));
+                    }
+                } else {
+                    gitem = ChartData.Of(nit.AsInt(0));
+                    gitem.name = Convert.ToString(nit.AsInt(0));
+                    cs.nodeCoords.Add(new ChartNodeCoord(0 - 1, 0 - 1));
+                }
+                if (gitem.name.Length < 1) { gitem.name = "node-" + Convert.ToString(ni2); }
+                cs.data.Add(gitem);
+            }
+        }
+        List<string> gnames = new List<string>();
+        for (int gi = 0; gi < cs.data.Count; gi = gi + 1) {
+            string gn = cs.data[gi].name;
+            if (gn.Length < 1) { gn = Convert.ToString(cs.data[gi].val); }
+            if (gn.Length < 1) { gn = "node-" + Convert.ToString(gi); }
+            gnames.Add(gn);
+        }
+        JsonValue glinks = s.Get("links");
+        if (glinks == null || !glinks.IsArray()) { glinks = s.Get("edges"); }
+        if (glinks != null && glinks.IsArray() && cs.coordSys != "matrix") {
+            cs.links = new List<ChartLink>();
+            ChartOption.ParseGraphLinks(glinks, cs.links, gnames);
+        }
+        JsonValue gcats = s.Get("categories");
+        if (gcats != null && gcats.IsArray()) {
+            for (int ci2 = 0; ci2 < gcats.Count(); ci2 = ci2 + 1) {
+                JsonValue ct = gcats.At(ci2);
+                if (ct == null) { continue; }
+                cs.graphCats.Add(ct.IsObject() ? ct.Str("name", "") : ct.AsString(""));
+            }
+        }
+    }
+}
+

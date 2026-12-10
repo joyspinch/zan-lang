@@ -1,0 +1,276 @@
+#if ANDROID
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
+
+namespace Zan.Gui.Platform.Android;
+
+// 呈现与显示节拍：CPU 路径按脏矩形锁 ANativeWindow；GPU 路径把 ANativeWindow 交给 EGL；
+// vsync 帧信号来自应用线程 Looper 上的 AChoreographer，刷新率来自 API30 回调或 JNI Display。
+public partial class AndroidPlatform {
+    // CPU 呈现常驻暂存：ANativeWindow_Buffer(64) 与 ARect(16)，不逐帧分配。
+    private static nint lockBuffer = (nint)0;
+    private static nint lockRect = (nint)0;
+
+    private bool hasDirty = false;
+    private int dirtyX0 = 0;
+    private int dirtyY0 = 0;
+    private int dirtyX1 = 0;
+    private int dirtyY1 = 0;
+    internal bool cpuFullNext = true;
+    internal bool paused = false;
+
+    // Choreographer（API24 getInstance/postFrameCallback，API29 postFrameCallback64，API30 刷新率回调）
+    private static bool choreoResolved = false;
+    private static nint fnChoreoGetInstance = (nint)0;
+    private static nint fnChoreoPost = (nint)0;
+    private static nint fnChoreoPost64 = (nint)0;
+    private static nint fnChoreoRegisterRefresh = (nint)0;
+    private nint choreographer = (nint)0;
+    private bool framePending = false;
+    internal bool frameReady = false;
+    private long frameToken = 0L;
+    private long pendingToken = 0L;
+
+    // ANativeWindow_setFrameRate（API30）：动画期间请求面板最高刷新率，空闲约 1 s 后回落 60 Hz 省电。
+    private static nint fnSetFrameRate = (nint)0;
+    private double maxPanelHz = -1.0;        // <0 未查询
+    private double appliedFrameRate = 0.0;   // 当前 Surface 上已请求的帧率（0 = 未设置）
+    private long lastFrameRequestMs = 0L;
+    private const long IdleFrameRateMs = 1000L;
+
+    internal long refreshCheckedMs = 0L;
+    private double refreshHz = 60.0;
+    private double refreshCallbackHz = 0.0;
+
+    private static void ResolveChoreographer() {
+        if (AndroidPlatform.choreoResolved) { return; }
+        AndroidPlatform.choreoResolved = true;
+        nint lib = Interop.Load("libandroid.so");
+        if (lib == (nint)0) { return; }
+        AndroidPlatform.fnChoreoGetInstance = Interop.Symbol(lib, "AChoreographer_getInstance");
+        AndroidPlatform.fnChoreoPost = Interop.Symbol(lib, "AChoreographer_postFrameCallback");
+        AndroidPlatform.fnChoreoPost64 = Interop.Symbol(lib, "AChoreographer_postFrameCallback64");
+        AndroidPlatform.fnChoreoRegisterRefresh = Interop.Symbol(lib, "AChoreographer_registerRefreshRateCallback");
+        AndroidPlatform.fnSetFrameRate = Interop.Symbol(lib, "ANativeWindow_setFrameRate");
+    }
+
+    // 必须在应用线程（有 Looper）调用：实例绑定到调用线程的 Looper。
+    private bool EnsureChoreographer() {
+        if (this.choreographer != (nint)0) { return true; }
+        if (this.app == (nint)0) { return false; }
+        AndroidPlatform.ResolveChoreographer();
+        if (AndroidPlatform.fnChoreoGetInstance == (nint)0) { return false; }
+        this.choreographer = NativeMemory.InvokeWithCC<nint>("c", AndroidPlatform.fnChoreoGetInstance);
+        if (this.choreographer == (nint)0) { return false; }
+        if (AndroidPlatform.fnChoreoRegisterRefresh != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", AndroidPlatform.fnChoreoRegisterRefresh, this.choreographer,
+                NativeMemory.FunctionPointer(AndroidGlue.ZanAndroidOnRefreshRateChanged), (nint)0);
+        }
+        return true;
+    }
+
+    internal void InvalidateDisplayFrame() {
+        this.framePending = false;
+        this.frameReady = false;
+    }
+
+    // 新 Surface（附着/重建）上的帧率偏好需重新设置。
+    internal void ResetFrameRate() {
+        this.appliedFrameRate = 0.0;
+        this.maxPanelHz = -1.0;
+    }
+
+    private void ApplyFrameRate(double hz) {
+        nint anw = this.nativeWindow;
+        if (anw == (nint)0 || AndroidPlatform.fnSetFrameRate == (nint)0) { return; }
+        float f = (float)hz;
+        // compatibility = ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT(0)
+        if (NativeMemory.InvokeWithCC<int>("c", AndroidPlatform.fnSetFrameRate, anw, f, 0) == 0) {
+            this.appliedFrameRate = hz;
+        }
+    }
+
+    // 动画在跑（请求了显示帧）：把 Surface 帧率抬到面板最高档（仅 >60 Hz 面板）。
+    private void BoostFrameRate() {
+        this.lastFrameRequestMs = Stopwatch.GetMilliseconds();
+        AndroidPlatform.ResolveChoreographer();
+        if (AndroidPlatform.fnSetFrameRate == (nint)0) { return; }
+        if (this.maxPanelHz < 0.0) {
+            this.maxPanelHz = AndroidJni.DisplayMaxRefreshRate(this.activity);
+        }
+        if (this.maxPanelHz <= 60.5) { return; }
+        if (this.appliedFrameRate < this.maxPanelHz - 0.5) { this.ApplyFrameRate(this.maxPanelHz); }
+    }
+
+    // 等待循环在阻塞前调用：返回值为允许阻塞的上限（毫秒，-1 = 不限）。
+    // 高帧率空闲满 1 s 回落 60 Hz；未满则把阻塞截到到期点，保证能按时回落。
+    internal int IdleFrameRate(int wait) {
+        if (this.appliedFrameRate <= 60.5) { return wait; }
+        long idle = Stopwatch.GetMilliseconds() - this.lastFrameRequestMs;
+        if (idle >= IdleFrameRateMs) {
+            this.ApplyFrameRate(60.0);
+            return wait;
+        }
+        int left = (int)(IdleFrameRateMs - idle) + 1;
+        if (wait < 0 || wait > left) { return left; }
+        return wait;
+    }
+
+    public override bool RequestDisplayFrame(nint hwnd) {
+        if (this.app == (nint)0 || this.nativeWindow == (nint)0 || this.closed || this.paused) { return false; }
+        if (this.framePending || this.frameReady) { return true; }
+        if (!this.EnsureChoreographer()) { return false; }
+        this.BoostFrameRate();
+        nint post = AndroidPlatform.fnChoreoPost64 != (nint)0 ? AndroidPlatform.fnChoreoPost64 : AndroidPlatform.fnChoreoPost;
+        if (post == (nint)0) { return false; }
+        this.frameToken = this.frameToken + 1L;
+        this.pendingToken = this.frameToken;
+        this.framePending = true;
+        NativeMemory.InvokeWithCC<int>("c", post, this.choreographer,
+            NativeMemory.FunctionPointer(AndroidGlue.ZanAndroidOnDisplayFrame), (nint)this.pendingToken);
+        return true;
+    }
+
+    public override bool TakeDisplayFrame(nint hwnd) {
+        if (!this.frameReady) { return false; }
+        this.frameReady = false;
+        return true;
+    }
+
+    // Looper 回调里执行（应用线程，正处于 pollOnce 内，返回后等待自然结束）。
+    internal void DisplayFrameArrived(long token) {
+        if (!this.framePending || token != this.pendingToken) { return; }
+        this.framePending = false;
+        if (this.nativeWindow != (nint)0 && !this.closed) { this.frameReady = true; }
+    }
+
+    internal void RefreshPeriodChanged(long vsyncPeriodNanos) {
+        double hz = 1000000000.0 / (double)vsyncPeriodNanos;
+        if (hz > 1.0 && hz <= 1000.0) { this.refreshCallbackHz = hz; }
+    }
+
+    public override double RefreshRate(nint hwnd) {
+        if (this.app == (nint)0) { return 60.0; }
+        this.EnsureChoreographer();
+        if (this.refreshCallbackHz > 0.0) { return this.refreshCallbackHz; }
+        long now = Stopwatch.GetMilliseconds();
+        if (this.refreshCheckedMs != 0L && now - this.refreshCheckedMs < 1000L) { return this.refreshHz; }
+        this.refreshCheckedMs = now != 0L ? now : 1L;
+        double hz = AndroidJni.DisplayRefreshRate(this.activity);
+        this.refreshHz = hz > 0.0 ? hz : 60.0;
+        return this.refreshHz;
+    }
+
+    public override void PresentDirty(nint hwnd, int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0) { return; }
+        if (!this.hasDirty) {
+            this.dirtyX0 = x;
+            this.dirtyY0 = y;
+            this.dirtyX1 = x + w;
+            this.dirtyY1 = y + h;
+            this.hasDirty = true;
+            return;
+        }
+        if (x < this.dirtyX0) { this.dirtyX0 = x; }
+        if (y < this.dirtyY0) { this.dirtyY0 = y; }
+        if (x + w > this.dirtyX1) { this.dirtyX1 = x + w; }
+        if (y + h > this.dirtyY1) { this.dirtyY1 = y + h; }
+    }
+
+    public override void PresentFull(nint hwnd) { this.hasDirty = false; }
+
+    public override void Present(nint hwnd, int surfaceId) {
+        if (surfaceId <= 0) { return; }
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        nint anw = this.nativeWindow;
+        if (bridge == null || anw == (nint)0) { return; }
+        if (bridge.TryPresentGpu(surfaceId, anw)) {
+            this.hasDirty = false;
+            return;
+        }
+        nint srcPixels = bridge.GetSurfacePixelsPtr(surfaceId);
+        int sw = bridge.SurfaceWidth(surfaceId);
+        int sh = bridge.SurfaceHeight(surfaceId);
+        if (srcPixels == (nint)0 || sw <= 0 || sh <= 0) { return; }
+        this.PresentCpu(anw, srcPixels, sw, sh);
+    }
+
+    private void PresentCpu(nint anw, nint srcPixels, int sw, int sh) {
+        if (AndroidPlatform.lockBuffer == (nint)0) {
+            AndroidPlatform.lockBuffer = NativeMemory.Alloc(64);
+            AndroidPlatform.lockRect = NativeMemory.Alloc(16);
+            if (AndroidPlatform.lockBuffer == (nint)0 || AndroidPlatform.lockRect == (nint)0) { return; }
+        }
+        nint buf = AndroidPlatform.lockBuffer;
+        nint rect = AndroidPlatform.lockRect;
+        bool partial = this.hasDirty && !this.cpuFullNext;
+        if (partial) {
+            int l = this.dirtyX0 > 0 ? this.dirtyX0 : 0;
+            int t = this.dirtyY0 > 0 ? this.dirtyY0 : 0;
+            int r = this.dirtyX1 < sw ? this.dirtyX1 : sw;
+            int b = this.dirtyY1 < sh ? this.dirtyY1 : sh;
+            if (r <= l || b <= t) {
+                this.hasDirty = false;
+                return;
+            }
+            Marshal.WriteInt32(rect, 0, l);
+            Marshal.WriteInt32(rect, 4, t);
+            Marshal.WriteInt32(rect, 8, r);
+            Marshal.WriteInt32(rect, 12, b);
+        }
+        this.hasDirty = false;
+        // ANativeWindow_Buffer（64 位）：width(0) height(4) stride(8) format(12) bits(16)
+        if (AndroidNative.WindowLock(anw, buf, partial ? rect : (nint)0) != 0) {
+            this.cpuFullNext = true; // 本帧脏区已清，锁失败就下帧整帧补上
+            return;
+        }
+        int bw = Marshal.ReadInt32(buf, 0);
+        int bh = Marshal.ReadInt32(buf, 4);
+        int stride = Marshal.ReadInt32(buf, 8);
+        nint dstBits = Marshal.ReadIntPtr(buf, 16);
+        if (dstBits != (nint)0 && bw > 0 && bh > 0 && stride > 0) {
+            int x0 = 0;
+            int y0 = 0;
+            int x1 = bw;
+            int y1 = bh;
+            if (partial) {
+                // 系统可能因缓冲年龄把脏区扩大（直至整屏）：按回写的边界复制。
+                x0 = Marshal.ReadInt32(rect, 0);
+                y0 = Marshal.ReadInt32(rect, 4);
+                x1 = Marshal.ReadInt32(rect, 8);
+                y1 = Marshal.ReadInt32(rect, 12);
+                if (x0 < 0) { x0 = 0; }
+                if (y0 < 0) { y0 = 0; }
+            }
+            if (x1 > bw) { x1 = bw; }
+            if (y1 > bh) { y1 = bh; }
+            if (x1 > sw) { x1 = sw; }
+            if (y1 > sh) { y1 = sh; }
+            if (x1 > x0 && y1 > y0) {
+                AndroidPlatform.CopySwizzled(srcPixels, sw, dstBits, stride, x0, y0, x1, y1);
+            }
+            this.cpuFullNext = false;
+        }
+        AndroidNative.WindowUnlockAndPost(anw);
+    }
+
+    // 0xAARRGGBB → RGBA_8888 小端（0xAABBGGRR）：只交换 R/B 两字节。
+    private static void CopySwizzled(nint src, int srcStride, nint dst, int dstStride, int x0, int y0, int x1, int y1) {
+        Span<uint> s = new Span<uint>(src, srcStride * y1);
+        Span<uint> d = new Span<uint>(dst, dstStride * y1);
+        for (int y = y0; y < y1; y = y + 1) {
+            int sRow = y * srcStride;
+            int dRow = y * dstStride;
+            for (int x = x0; x < x1; x = x + 1) {
+                uint p = s[sRow + x];
+                d[dRow + x] = (p & 0xFF00FF00U) | ((p >> 16) & 0xFFU) | ((p & 0xFFU) << 16);
+            }
+        }
+    }
+}
+#endif

@@ -36,7 +36,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE_REL = "scripts/gui_layers_baseline.json"
-GUI_ROOT = "packages/Zan.Gui/src/Gui/"
+GUI_ROOT = "packages/Zan.Gui/src/Zan/Gui/"
 SKIP_TOP = {"_scratch", "build", "dist", ".git", "node_modules", ".zan-packages"}
 DOC = "TASKS.md B-ID171～179"
 
@@ -106,7 +106,7 @@ DELEGATE_RE = re.compile(
     r"^\s*(?:(?:public|internal|private|protected|static)\s+)*delegate\s+[\w<>\[\],.? ]+?\s+([A-Z][A-Za-z0-9_]*)\s*[<(]",
     re.M)
 IDENT_RE = re.compile(r"(?<![\w.])([A-Z][A-Za-z0-9_]*)")
-QREF_RE = re.compile(r"(?<![\w.])Gui((?:\s*\.\s*[A-Z][A-Za-z0-9_]*)+)")
+QREF_RE = re.compile(r"(?<![\w.])Zan\s*\.\s*Gui((?:\s*\.\s*[A-Z][A-Za-z0-9_]*)+)")
 # 非 Gui 包文件只需仲裁与 Signal 两类计数：原文不含这些记号就不必逐字剥离注释与字符串。
 PREFILTER_RE = re.compile(r"Signal|Ui\s*\.\s*Activate|" + "|".join(ARBITRATION_APIS))
 # 出现在这些关键字之后的大写标识符仍是类型用法；出现在普通标识符之后则是声明名
@@ -268,8 +268,8 @@ class TypeTable:
         ns_external: Set[str] = set()
         packages = os.path.join(REPO_ROOT, "packages")
         for pkg in sorted(os.listdir(packages)):
-            # Gui.* 命名空间按约定住在 src/Gui/ 下；只扫这一棵，pre-commit 才快得起来。
-            src = os.path.join(packages, pkg, "src", "Gui")
+            # Zan.Gui.* 命名空间按约定住在 src/Zan/Gui/ 下；只扫这一棵，pre-commit 才快得起来。
+            src = os.path.join(packages, pkg, "src", "Zan", "Gui")
             if not os.path.isdir(src):
                 continue
             own = pkg == "Zan.Gui"
@@ -290,7 +290,7 @@ class TypeTable:
                             ns_internal.setdefault(ns, set()).add(layer)
                         for name in DECL_RE.findall(text) + DELEGATE_RE.findall(text):
                             internal.setdefault(name, set()).add(layer)
-                    elif ns and (ns == "Gui" or ns.startswith("Gui.")):
+                    elif ns and (ns == "Zan.Gui" or ns.startswith("Zan.Gui.")):
                         ns_external.add(ns)
                         external.update(DECL_RE.findall(text))
                         external.update(DELEGATE_RE.findall(text))
@@ -365,7 +365,7 @@ def file_metrics(rel: str, text: str, table: Optional[TypeTable]) -> Dict[str, C
                 layering["using %s -> %s" % (um.group(1), dst)] += 1
             continue
         for qm in QREF_RE.finditer(line):
-            parts = ["Gui"] + [p.strip() for p in qm.group(1).split(".") if p.strip()]
+            parts = ["Zan", "Gui"] + [p.strip() for p in qm.group(1).split(".") if p.strip()]
             for k in range(len(parts), 0, -1):
                 ns = ".".join(parts[:k])
                 dst = table.resolve_namespace(ns)

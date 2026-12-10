@@ -22,21 +22,21 @@ cmake_policy(SET CMP0007 NEW)
 # self-checks; these reads are not drawing paths. When adding exported fields,
 # keep ThemeDoc, ThemeJson, and this note in sync.
 set(_budget
-  "packages/Zan.Gui.Testing/src/Gui/Testing/UiDriver.zan=12"
+  "packages/Zan.Gui.Testing/src/Zan/Gui/Testing/UiDriver.zan=12"
 )
 
 set(_members "primary|primaryHover|primaryPressed|info|infoHover|infoPressed|success|successHover|successPressed|warning|warningHover|warningPressed|error|errorHover|errorPressed|textPrimary|textSecondary|textTertiary|textDisabled|textInverse|bgPrimary|bgSecondary|bgTertiary|bgHover|bgActive|bgDisabled|borderPrimary|borderSecondary|borderHover|borderFocus|divider|shadowColor|scrollbar|scrollbarHover|tooltipBg|tooltipBorder|tooltipText|glassTint|glassChromeTint")
 
-file(GLOB_RECURSE _sources "${ROOT}/packages/Zan.Gui*/src/Gui/*.zan")
+file(GLOB_RECURSE _sources "${ROOT}/packages/Zan.Gui*/src/Zan/Gui/*.zan")
 
 set(_fail "")
 foreach(_f ${_sources})
   file(RELATIVE_PATH _rel "${ROOT}" "${_f}")
-  if(_rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Theme.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.Defaults.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/StyleBox/StyleBox.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Graphics/Fx.zan")
+  if(_rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/Theme.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/Style/Style.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/Style/Style.Defaults.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/StyleBox/StyleBox.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Graphics/Fx.zan")
     continue()
   endif()
   file(STRINGS "${_f}" _lines ENCODING UTF-8)

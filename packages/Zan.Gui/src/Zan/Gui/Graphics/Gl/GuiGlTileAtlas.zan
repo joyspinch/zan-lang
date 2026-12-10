@@ -1,0 +1,109 @@
+// GuiGlTileAtlas.zan: 矢量图块的共享上传图集。
+//
+// 矢量绘制在 CPU 上产出直通 alpha 图块（Gui.Graphics.Vector），GL 后端原先每个图块
+// 单独 Flush + 上传 + 再 Flush。这里把连续多个图块按行架（shelf）摆进一张 CPU 暂存图集，
+// 只在批次真正提交（GuiGlBatcher.Flush）前把脏区一次性上传，于是许多图块共用一次
+// 上传、一次绘制调用。暂存按 GL 纹理行序（自下而上）存放：图块像素 (ix, iy) 位于
+// 纹理 (ox + ix, Size - 1 - (oy + iy))，与 KindLayer 精确取texel 的寻址一致。
+// 批次里已无引用图集的四边形时（无待画四边形或绑定了别的纹理）即可整张复位重摆。
+
+using System;
+using Zan.Gui.Graphics.Cpu;
+using Zan.Gui.Graphics.Gpu;
+
+namespace Zan.Gui.Graphics.Gl;
+
+public class GuiGlTileAtlas {
+    public const int Size = 1024;
+
+    private uint tex;
+    private uint[] staging;
+    private int shelfX;
+    private int shelfY;
+    private int shelfH;
+    private bool dirty;
+    private int dx0;
+    private int dy0;
+    private int dx1;
+    private int dy1;
+
+    public uint Texture { get { return this.tex; } }
+
+    public bool Ensure(IGpuDevice dev) {
+        if (this.tex != 0U) { return true; }
+        uint t = dev.CreateTexture(Size, Size, GpuFormat.Color, GpuFilter.Nearest, GpuFilter.Nearest);
+        if (t == 0U) { return false; }
+        this.tex = t;
+        if (this.staging == null) { this.staging = new uint[Size * Size]; }
+        this.Reset();
+        this.dirty = false;
+        return true;
+    }
+
+    // 图集内容全部作废（调用方保证批次里已没有引用它的四边形）。
+    public void Reset() {
+        this.shelfX = 0;
+        this.shelfY = 0;
+        this.shelfH = 0;
+    }
+
+    // 把 w×h 图块摆进图集，返回其左上角 (ox, oy)；放不下返回 false（调用方 Flush 后 Reset 重试）。
+    public bool TryPlace(uint[] pixels, int w, int h, out int ox, out int oy) {
+        ox = 0;
+        oy = 0;
+        if (this.tex == 0U || w <= 0 || h <= 0 || w > Size || h > Size) { return false; }
+        if (this.shelfX + w > Size) {
+            this.shelfY = this.shelfY + this.shelfH;
+            this.shelfX = 0;
+            this.shelfH = 0;
+        }
+        if (this.shelfY + h > Size) { return false; }
+        ox = this.shelfX;
+        oy = this.shelfY;
+        this.shelfX = this.shelfX + w;
+        if (h > this.shelfH) { this.shelfH = h; }
+
+        uint[] st = this.staging;
+        for (int r = 0; r < h; r = r + 1) {
+            int src = r * w;
+            int dst = (Size - 1 - (oy + r)) * Size + ox;
+            GuiColorOps.CopyPx(pixels, src, st, dst, w);
+        }
+        int gx0 = ox;
+        int gx1 = ox + w;
+        int gy0 = Size - (oy + h);
+        int gy1 = Size - oy;
+        if (!this.dirty) {
+            this.dirty = true;
+            this.dx0 = gx0; this.dy0 = gy0; this.dx1 = gx1; this.dy1 = gy1;
+        } else {
+            if (gx0 < this.dx0) { this.dx0 = gx0; }
+            if (gy0 < this.dy0) { this.dy0 = gy0; }
+            if (gx1 > this.dx1) { this.dx1 = gx1; }
+            if (gy1 > this.dy1) { this.dy1 = gy1; }
+        }
+        return true;
+    }
+
+    // 图集里 (ox, oy) 起 w×h 图块在局部 (i, j) 处的 alpha（暂存按 GL 行序）。
+    public uint AlphaAt(int ox, int oy, int i, int j) {
+        return this.staging[(Size - 1 - (oy + j)) * Size + ox + i] >> 24;
+    }
+
+    // 批次提交前调用：把自上次上传以来摆入的图块（脏区并集）一次传上去。
+    public void UploadDirty(IGpuDevice dev) {
+        if (!this.dirty || this.tex == 0U) { return; }
+        this.dirty = false;
+        int w = this.dx1 - this.dx0;
+        int h = this.dy1 - this.dy0;
+        if (w <= 0 || h <= 0) { return; }
+        nint first = (nint)this.staging + (nint)(((long)this.dy0 * (long)Size + (long)this.dx0) * 4L);
+        dev.UploadTexture(this.tex, this.dx0, this.dy0, w, h, first, Size);
+    }
+
+    public void Dispose(IGpuDevice dev) {
+        if (this.tex != 0U) { dev.DestroyTexture(this.tex); this.tex = 0U; }
+        this.staging = null;
+        this.dirty = false;
+    }
+}

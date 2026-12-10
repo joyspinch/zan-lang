@@ -1,0 +1,375 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
+
+namespace Zan.Gui.Platform.Windows;
+
+internal class WindowsGdiPresenter : IGuiPresenterPlatform {
+    private const int DibRgbColors = 0;
+    private const int Srccopy = 0x00CC0020;
+    private const int SimpleRegion = 2;
+
+    private static List<WindowsGdiShadow> gdiShadows = null;
+    private static int tileDiffChecked = -1;
+    private static nint scratchClipBuf = (nint)0;
+    private static nint scratchDibHeader = (nint)0;
+
+    private static nint EnsureScratchClipBuf() {
+        if (WindowsGdiPresenter.scratchClipBuf == (nint)0) {
+            WindowsGdiPresenter.scratchClipBuf = NativeMemory.Alloc(16);
+        }
+        return WindowsGdiPresenter.scratchClipBuf;
+    }
+
+    private static nint EnsureScratchDibHeader() {
+        if (WindowsGdiPresenter.scratchDibHeader == (nint)0) {
+            WindowsGdiPresenter.scratchDibHeader = NativeMemory.Alloc(40);
+        }
+        return WindowsGdiPresenter.scratchDibHeader;
+    }
+
+    [DllImport("user32")]
+    private static extern nint GetDC(nint hWnd);
+
+    [DllImport("user32")]
+    private static extern int ReleaseDC(nint hWnd, nint hDC);
+
+    [DllImport("gdi32")]
+    private static extern int StretchDIBits(
+        nint hdc,
+        int xDest,
+        int yDest,
+        int destWidth,
+        int destHeight,
+        int xSrc,
+        int ySrc,
+        int srcWidth,
+        int srcHeight,
+        nint lpBits,
+        nint lpbmi,
+        int iUsage,
+        int rop
+    );
+
+    [DllImport("gdi32")]
+    private static extern nint CreateCompatibleDC(nint hdc);
+
+    [DllImport("gdi32")]
+    private static extern nint CreateDIBSection(nint hdc, nint pbmi, int usage, ref nint ppvBits, nint hSection, int offset);
+
+    [DllImport("gdi32")]
+    private static extern nint SelectObject(nint hdc, nint h);
+
+    [DllImport("gdi32")]
+    private static extern int DeleteObject(nint ho);
+
+    [DllImport("gdi32")]
+    private static extern int DeleteDC(nint hdc);
+
+    [DllImport("gdi32")]
+    private static extern int BitBlt(nint hdc, int x, int y, int cx, int cy, nint hdcSrc, int x1, int y1, int rop);
+
+    [DllImport("gdi32")]
+    private static extern int GdiFlush();
+
+    [DllImport("gdi32")]
+    private static extern int GetClipBox(nint hdc, nint lprect);
+
+    private static void ReleaseGdiShadowResources(WindowsGdiShadow sh) {
+        if (sh == null) { return; }
+        if (sh.MemDc != (nint)0 && sh.OldObj != (nint)0) {
+            WindowsGdiPresenter.SelectObject(sh.MemDc, sh.OldObj);
+        }
+        if (sh.Dib != (nint)0) {
+            WindowsGdiPresenter.DeleteObject(sh.Dib);
+        }
+        if (sh.MemDc != (nint)0) {
+            WindowsGdiPresenter.DeleteDC(sh.MemDc);
+        }
+        sh.MemDc = (nint)0;
+        sh.Dib = (nint)0;
+        sh.OldObj = (nint)0;
+        sh.Bits = (nint)0;
+        sh.Width = 0;
+        sh.Height = 0;
+        sh.SurfaceId = -1;
+        sh.Valid = false;
+    }
+
+    private static WindowsGdiShadow EnsureGdiShadowLocked(nint hwnd, nint dc, int w, int h) {
+        if (WindowsGdiPresenter.gdiShadows == null) {
+            WindowsGdiPresenter.gdiShadows = new List<WindowsGdiShadow>();
+        }
+        WindowsGdiShadow sh = null;
+        for (int i = 0; i < WindowsGdiPresenter.gdiShadows.Count; i = i + 1) {
+            if (WindowsGdiPresenter.gdiShadows[i].Hwnd == hwnd) {
+                sh = WindowsGdiPresenter.gdiShadows[i];
+                break;
+            }
+        }
+        if (sh == null) {
+            sh = new WindowsGdiShadow(hwnd);
+            WindowsGdiPresenter.gdiShadows.Add(sh);
+        }
+        if (sh.MemDc != (nint)0 && sh.Dib != (nint)0 && sh.Bits != (nint)0 && sh.Width == w && sh.Height == h) {
+            return sh;
+        }
+        WindowsGdiPresenter.ReleaseGdiShadowResources(sh);
+        nint memDc = WindowsGdiPresenter.CreateCompatibleDC(dc);
+        if (memDc == (nint)0) { return null; }
+        nint bmi = WindowsGdiPresenter.EnsureScratchDibHeader();
+        if (bmi == (nint)0) {
+            WindowsGdiPresenter.DeleteDC(memDc);
+            return null;
+        }
+        nint bits = (nint)0;
+        NativeMemory.Fill(bmi, 0, 40);
+        Marshal.WriteInt32(bmi, 0, 40);
+        Marshal.WriteInt32(bmi, 4, w);
+        Marshal.WriteInt32(bmi, 8, -h);
+        Marshal.WriteInt16(bmi, 12, (short)1);
+        Marshal.WriteInt16(bmi, 14, (short)32);
+        nint dib = WindowsGdiPresenter.CreateDIBSection(memDc, bmi, WindowsGdiPresenter.DibRgbColors, ref bits, (nint)0, 0);
+        if (dib == (nint)0 || bits == (nint)0) {
+            if (dib != (nint)0) { WindowsGdiPresenter.DeleteObject(dib); }
+            WindowsGdiPresenter.DeleteDC(memDc);
+            return null;
+        }
+        sh.OldObj = WindowsGdiPresenter.SelectObject(memDc, dib);
+        sh.MemDc = memDc;
+        sh.Dib = dib;
+        sh.Bits = bits;
+        sh.Width = w;
+        sh.Height = h;
+        sh.SurfaceId = -1;
+        sh.Valid = false;
+        return sh;
+    }
+
+    private static void CopySurfaceRectToShadow(int srcStride, uint[] src, WindowsGdiShadow sh, int x0, int y0, int x1, int y1) {
+        if (src == null || sh == null || sh.Bits == (nint)0 || srcStride <= 0 || sh.Width <= 0 || sh.Height <= 0) { return; }
+        if (x0 < 0) { x0 = 0; }
+        if (y0 < 0) { y0 = 0; }
+        if (x1 > srcStride) { x1 = srcStride; }
+        if (x1 > sh.Width) { x1 = sh.Width; }
+        if (y1 > sh.Height) { y1 = sh.Height; }
+        int rw = x1 - x0;
+        int rh = y1 - y0;
+        if (rw <= 0 || rh <= 0) { return; }
+        if ((long)(y1 - 1) * (long)srcStride + (long)x1 > (long)src.Length) { return; }
+        nint sBase = (nint)src + ((nint)y0 * (nint)srcStride + (nint)x0) * 4;
+        nint dBase = sh.Bits + ((nint)y0 * (nint)sh.Width + (nint)x0) * 4;
+        if (x0 == 0 && rw == srcStride && rw == sh.Width) {
+            NativeMemory.Copy(dBase, sBase, rh * rw * 4);
+        } else {
+            NativeMemory.Copy2D(dBase, sh.Width * 4, sBase, srcStride * 4, rw * 4, rh);
+        }
+    }
+
+    private static bool FindDiffBounds(int w, int h, int srcStride, uint[] cur, WindowsGdiShadow sh, out int outL, out int outT, out int outR, out int outB) {
+        if (w <= 0 || h <= 0 || cur == null || sh == null || sh.Bits == (nint)0 || srcStride < w || sh.Width < w || sh.Height < h
+            || (long)(h - 1) * (long)srcStride + (long)w > (long)cur.Length) {
+            outL = 0;
+            outT = 0;
+            outR = 0;
+            outB = 0;
+            return false;
+        }
+        int left = w;
+        int top = h;
+        int right = 0;
+        int bottom = 0;
+        nint curBase = (nint)cur;
+        nint prevBase = sh.Bits;
+        int rowBytes = w * 4;
+        for (int py = 0; py < h; py = py + 1) {
+            nint sRow = curBase + (nint)(py * srcStride) * 4;
+            nint dRow = prevBase + (nint)(py * sh.Width) * 4;
+            if (NativeMemory.Compare(sRow, dRow, rowBytes) == 0) { continue; }
+            if (py < top) { top = py; }
+            bottom = py + 1;
+            if (left > 0 && NativeMemory.Compare(sRow, dRow, left * 4) != 0) {
+                int px = 0;
+                while (px + 2 <= left) {
+                    if (Marshal.ReadInt64(sRow, px * 4) != Marshal.ReadInt64(dRow, px * 4)) { break; }
+                    px = px + 2;
+                }
+                while (px < left && Marshal.ReadInt32(sRow, px * 4) == Marshal.ReadInt32(dRow, px * 4)) {
+                    px = px + 1;
+                }
+                if (px < left) { left = px; }
+            }
+            if (right < w && (right == 0 || NativeMemory.Compare(sRow + (nint)right * 4, dRow + (nint)right * 4, (w - right) * 4) != 0)) {
+                int px = w - 1;
+                while (px - 1 >= right) {
+                    if (Marshal.ReadInt64(sRow, (px - 1) * 4) != Marshal.ReadInt64(dRow, (px - 1) * 4)) { break; }
+                    px = px - 2;
+                }
+                while (px >= right && Marshal.ReadInt32(sRow, px * 4) == Marshal.ReadInt32(dRow, px * 4)) {
+                    px = px - 1;
+                }
+                if (px + 1 > right) { right = px + 1; }
+            }
+        }
+        outL = left;
+        outT = top;
+        outR = right;
+        outB = bottom;
+        return top < bottom && left < right;
+    }
+
+    public int GdiPresent(nint hwnd, int surfaceId, nint rectsPtr, int rectCount) {
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (hwnd == (nint)0 || bridge == null) { return -1; }
+        int w = 0;
+        int h = 0;
+        int stride = 0;
+        uint[] pixels = null;
+        if (!bridge.TryGetSurfaceCpuPixels(surfaceId, out w, out h, out stride, out pixels) ||
+            w <= 0 || h <= 0 || pixels == null || (rectCount > 0 && rectsPtr == (nint)0)) {
+            return -1;
+        }
+        if (WindowsGdiPresenter.tileDiffChecked < 0) {
+            string env = Environment.GetEnvironmentVariable("ZAN_TILE_DIFF");
+            WindowsGdiPresenter.tileDiffChecked = (env != null && env.Length > 0 && env != "0") ? 1 : 0;
+        }
+        bool diffEnabled = WindowsGdiPresenter.tileDiffChecked != 0;
+        nint dc = WindowsGdiPresenter.GetDC(hwnd);
+        if (dc == (nint)0) { return -1; }
+        try {
+            WindowsGdiShadow sh = WindowsGdiPresenter.EnsureGdiShadowLocked(hwnd, dc, w, h);
+            nint clipBuf = WindowsGdiPresenter.EnsureScratchClipBuf();
+            bool visible = false;
+            if (clipBuf != (nint)0) {
+                NativeMemory.Fill(clipBuf, 0, 16);
+                int rgn = WindowsGdiPresenter.GetClipBox(dc, clipBuf);
+                int cl = Marshal.ReadInt32(clipBuf, 0);
+                int ct = Marshal.ReadInt32(clipBuf, 4);
+                int cr = Marshal.ReadInt32(clipBuf, 8);
+                int cb = Marshal.ReadInt32(clipBuf, 12);
+                visible = rgn == WindowsGdiPresenter.SimpleRegion && cl <= 0 && ct <= 0 && cr >= w && cb >= h;
+            }
+            bool forceFull = rectCount < 0 || (rectCount == 0 && !diffEnabled) || !visible ||
+                             sh == null || !sh.Valid || sh.SurfaceId != surfaceId;
+            int calls = 0;
+            if (sh != null) {
+                if (forceFull) {
+                    WindowsGdiPresenter.CopySurfaceRectToShadow(stride, pixels, sh, 0, 0, w, h);
+                    if (WindowsGdiPresenter.BitBlt(dc, 0, 0, w, h, sh.MemDc, 0, 0, WindowsGdiPresenter.Srccopy) == 0 ||
+                        WindowsGdiPresenter.GdiFlush() == 0) {
+                        calls = -1;
+                    } else {
+                        calls = 1;
+                    }
+                } else if (rectCount == 0) {
+                    int dl = 0;
+                    int dt = 0;
+                    int dr = 0;
+                    int db = 0;
+                    if (WindowsGdiPresenter.FindDiffBounds(w, h, stride, pixels, sh, out dl, out dt, out dr, out db)) {
+                        WindowsGdiPresenter.CopySurfaceRectToShadow(stride, pixels, sh, dl, dt, dr, db);
+                        if (WindowsGdiPresenter.BitBlt(dc, dl, dt, dr - dl, db - dt, sh.MemDc, dl, dt, WindowsGdiPresenter.Srccopy) == 0 ||
+                            WindowsGdiPresenter.GdiFlush() == 0) {
+                            calls = -1;
+                        } else {
+                            calls = 1;
+                        }
+                    }
+                } else {
+                    Span<int> rects = new Span<int>(rectsPtr, rectCount * 4);
+                    for (int i = 0; i < rectCount; i = i + 1) {
+                        int rx = rects[i * 4];
+                        int ry = rects[i * 4 + 1];
+                        int rw = rects[i * 4 + 2];
+                        int rh = rects[i * 4 + 3];
+                        if (rw <= 0 || rh <= 0) { continue; }
+                        int x0 = rx > 0 ? rx : 0;
+                        int y0 = ry > 0 ? ry : 0;
+                        int x1 = rx + rw < w ? rx + rw : w;
+                        int y1 = ry + rh < h ? ry + rh : h;
+                        if (x0 >= x1 || y0 >= y1) { continue; }
+                        WindowsGdiPresenter.CopySurfaceRectToShadow(stride, pixels, sh, x0, y0, x1, y1);
+                    }
+                    for (int i = 0; i < rectCount; i = i + 1) {
+                        int rx = rects[i * 4];
+                        int ry = rects[i * 4 + 1];
+                        int rw = rects[i * 4 + 2];
+                        int rh = rects[i * 4 + 3];
+                        if (rw <= 0 || rh <= 0) { continue; }
+                        int x0 = rx > 0 ? rx : 0;
+                        int y0 = ry > 0 ? ry : 0;
+                        int x1 = rx + rw < w ? rx + rw : w;
+                        int y1 = ry + rh < h ? ry + rh : h;
+                        if (x0 >= x1 || y0 >= y1) { continue; }
+                        if (WindowsGdiPresenter.BitBlt(dc, x0, y0, x1 - x0, y1 - y0, sh.MemDc, x0, y0, WindowsGdiPresenter.Srccopy) == 0) {
+                            calls = -1;
+                            break;
+                        }
+                        calls = calls + 1;
+                    }
+                    if (calls > 0 && WindowsGdiPresenter.GdiFlush() == 0) {
+                        calls = -1;
+                    }
+                }
+                sh.SurfaceId = surfaceId;
+                sh.Valid = visible && calls >= 0;
+            } else {
+                if (bridge.TryPresentGpu(surfaceId, hwnd)) {
+                    calls = 1;
+                } else {
+                    calls = this.PresentSurfaceSoftware(hwnd, surfaceId) > 0 ? 1 : -1;
+                }
+            }
+            return calls;
+        } finally {
+            WindowsGdiPresenter.ReleaseDC(hwnd, dc);
+        }
+    }
+
+    public void DropGdiShadows(nint hwnd) {
+        if (WindowsGdiPresenter.gdiShadows == null) { return; }
+        for (int i = WindowsGdiPresenter.gdiShadows.Count - 1; i >= 0; i = i - 1) {
+            if (WindowsGdiPresenter.gdiShadows[i].Hwnd == hwnd) {
+                WindowsGdiPresenter.ReleaseGdiShadowResources(WindowsGdiPresenter.gdiShadows[i]);
+                WindowsGdiPresenter.gdiShadows.RemoveAt(i);
+            }
+        }
+    }
+
+    public int PresentSurfaceSoftware(nint hwnd, int surfaceId) {
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (hwnd == (nint)0 || bridge == null) { return 0; }
+        int sw = bridge.SurfaceWidth(surfaceId);
+        int sh = bridge.SurfaceHeight(surfaceId);
+        nint pixelPtr = bridge.GetSurfacePixelsPtr(surfaceId);
+        if (sw <= 0 || sh <= 0 || pixelPtr == (nint)0) {
+            return 0;
+        }
+        nint dibHeader = WindowsGdiPresenter.EnsureScratchDibHeader();
+        if (dibHeader == (nint)0) {
+            return 0;
+        }
+        int copied = 0;
+        NativeMemory.Fill(dibHeader, 0, 40);
+        Marshal.WriteInt32(dibHeader, 0, 40);
+        Marshal.WriteInt32(dibHeader, 4, sw);
+        Marshal.WriteInt32(dibHeader, 8, -sh);
+        Marshal.WriteInt16(dibHeader, 12, (short)1);
+        Marshal.WriteInt16(dibHeader, 14, (short)32);
+        nint hdc = WindowsGdiPresenter.GetDC(hwnd);
+        if (hdc != (nint)0) {
+            copied = WindowsGdiPresenter.StretchDIBits(
+                hdc, 0, 0, sw, sh,
+                0, 0, sw, sh,
+                pixelPtr, dibHeader,
+                WindowsGdiPresenter.DibRgbColors, WindowsGdiPresenter.Srccopy
+            );
+            WindowsGdiPresenter.GdiFlush();
+            WindowsGdiPresenter.ReleaseDC(hwnd, hdc);
+        }
+        return copied > 0 ? 1 : 0;
+    }
+}
+#endif

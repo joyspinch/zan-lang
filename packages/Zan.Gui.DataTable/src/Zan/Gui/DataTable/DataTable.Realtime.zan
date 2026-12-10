@@ -1,0 +1,83 @@
+using System;
+using Zan.Json;
+
+namespace Zan.Gui.DataTable;
+
+// 实时增量分部：把一批 DeltaOp 按 RowKey 合并进数据源。
+// 能力探测走虚拟 sentinel：DataSource 上的 `virtual DeltaResult
+// ApplyDeltas(DeltaBatch)` 默认返回 null（不支持），LocalDataSource /
+// ServerDataSource 重写它实现真正的合并。Zan 的 `x is Interface`
+// 目前只做非空检查（编译期已定型），不能用于运行时能力判别，
+// 所以不用接口探测。
+public partial class DataTable {
+    // 为支持 cell 增量的源安装列 Field 名查找：委托把列索引解析为
+    // `DataColumn.Field` 稳定名，cell 操作按名寻址，与列重排无关。
+    // 支持的源类型各自提供 SetCellFieldLookup；不支持的源静默跳过。
+    public static void SetCellFieldLookup(DataSource src, CellFieldLookup lookup) {
+        if (src == null) { return; }
+        LocalDataSource local = src as LocalDataSource;
+        if (local != null) { local.SetCellFieldLookup(lookup); return; }
+        ServerDataSource server = src as ServerDataSource;
+        if (server != null) { server.SetCellFieldLookup(lookup); }
+    }
+
+    // 把列列表包装成 cell 增量的 Field 名查找委托：
+    // 命名列返回其 Field，未命名/越界列返回空串（cell 视为 missing）。
+    public static CellFieldLookup FieldLookupOf(List<DataColumn> cols) {
+        return delegate(int col) {
+            if (col < 0 || col >= cols.Count) { return ""; }
+            return cols[col].field;
+        };
+    }
+
+    // 把一批增量应用到支持按键合并的数据源，并让表格状态
+    // 与新数据对齐：键快照重建、已删行的选择/展开状态剔除、
+    // 新键行的选择投影——稳定键选择与详情展开都按 RowKey
+    // 对齐，行重排/插删不漂移。显示模型的脏标记已置位，
+    // 下一帧 Recompute（渲染路径每帧调用）会自动重排。
+    // 源不支持合并（sentinel null）时返回 null，表格不动。
+    public static DeltaResult ApplyDeltas(DataTableState st, List<DataColumn> cols,
+                                   DataSource src, DeltaBatch batch) {
+        if (src == null || batch == null) { return null; }
+        // cell 增量按稳定 Field 名寻址：列列表在手时自动安装
+        // 查找委托，调用方无需手动配置。
+        if (cols != null && cols.Count > 0) {
+            DataTable.SetCellFieldLookup(src, DataTable.FieldLookupOf(cols));
+        }
+        DeltaResult result = src.ApplyDeltas(batch);
+        if (result == null) { return null; }
+        // 源已刷新：键快照、选择模型、显示模型与新数据对齐。
+        // st 为 null（纯源级测试）时只应用数据，不做表格侧对齐。
+        if (st != null) {
+            // 已删行的选择键先剔除（同 DeleteRow 的 ForgetKey 语义），
+            // 再同步投影——避免同步循环又把幽灵键写回。
+            List<string> gone = new List<string>();
+            SelectionModel sel = st.selectionModel != null
+                ? st.selectionModel : DataTable.Selection(st);
+            List<string> held = sel.Keys();
+            if (cols != null) { DataTable.EnsureInit(st, cols, src); }
+            DataTable.RebuildRowKeys(st, src);
+            for (int i = 0; i < held.Count; i = i + 1) {
+                if (DataTable.RowIndexOfKey(st, src, RowKey.Of(held[i])) < 0) {
+                    gone.Add(held[i]);
+                }
+            }
+            for (int i = 0; i < gone.Count; i = i + 1) { sel.ForgetKey(gone[i]); }
+            DataTable.InvalidateData(st);
+            DataTable.PruneExpandedKeys(st, src);
+            DataTable.SyncSelectionModel(st, src);
+        }
+        return result;
+    }
+
+    // 便捷入口：直接用 op 列表构造并应用一批，顺序即应用顺序。
+    public static DeltaResult ApplyDeltas(DataTableState st, List<DataColumn> cols,
+                                   DataSource src, List<DeltaOp> ops) {
+        if (ops == null) { return null; }
+        DeltaBatch batch = DeltaBatch.Create();
+        for (int i = 0; i < ops.Count; i = i + 1) {
+            batch.Add(ops[i]);
+        }
+        return DataTable.ApplyDeltas(st, cols, src, batch);
+    }
+}

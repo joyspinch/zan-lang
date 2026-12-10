@@ -1,0 +1,124 @@
+#if IOS
+using System;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Zan.Gui.Platform.Ios;
+
+// ZanView（UIView 子类）：触摸、布局（旋转/分屏/安全区变化）回报。
+//   触摸默认模式（0/1）：单指按下 = 左键按下，越过拖动阈值后竖向位移折成滚轮（kind 13，带惯性），抬起 = 左键抬起；
+//   原始模式（2，ZAN_GUI_RAW_TOUCH=1 或 SetTouchInputMode(2)）：每个手指一个槽位，发 15/16/17/18（按下/移动/抬起/取消），button = 槽位号。
+public partial class IosPlatform {
+    private static nint superLayoutSubviews = (nint)0;
+    private static nint superSafeAreaChanged = (nint)0;
+    private static nint superTraitChanged = (nint)0;
+
+    private static void RegisterViewClass() {
+        IosPlatform.superLayoutSubviews = IosPlatform.SuperImp("UIView", "layoutSubviews");
+        IosPlatform.superSafeAreaChanged = IosPlatform.SuperImp("UIView", "safeAreaInsetsDidChange");
+        IosPlatform.superTraitChanged = IosPlatform.SuperImp("UIView", "traitCollectionDidChange:");
+        nint vc = IosPlatform.AllocateClass("UIView", "ZanView");
+        if (vc == (nint)0) { return; }
+        IosPlatform.AddMethod(vc, "touchesBegan:withEvent:", NativeMemory.FunctionPointer(IosPlatform.ViewTouchesBegan), "v@:@@");
+        IosPlatform.AddMethod(vc, "touchesMoved:withEvent:", NativeMemory.FunctionPointer(IosPlatform.ViewTouchesMoved), "v@:@@");
+        IosPlatform.AddMethod(vc, "touchesEnded:withEvent:", NativeMemory.FunctionPointer(IosPlatform.ViewTouchesEnded), "v@:@@");
+        IosPlatform.AddMethod(vc, "touchesCancelled:withEvent:", NativeMemory.FunctionPointer(IosPlatform.ViewTouchesCancelled), "v@:@@");
+        IosPlatform.AddMethod(vc, "layoutSubviews", NativeMemory.FunctionPointer(IosPlatform.ViewLayoutSubviews), "v@:");
+        IosPlatform.AddMethod(vc, "safeAreaInsetsDidChange", NativeMemory.FunctionPointer(IosPlatform.ViewSafeAreaChanged), "v@:");
+        IosPlatform.AddMethod(vc, "traitCollectionDidChange:", NativeMemory.FunctionPointer(IosPlatform.ViewTraitChanged), "v@:@");
+        IosPlatform.RegisterClassPair(vc);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void ViewLayoutSubviews(nint self, nint cmd) {
+        if (IosPlatform.superLayoutSubviews != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", IosPlatform.superLayoutSubviews, self, cmd);
+        }
+        if (self == IosPlatform.uiView) {
+            IosPlatform.RefreshGeometry();
+            IosPlatform.MainImePosition();
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void ViewSafeAreaChanged(nint self, nint cmd) {
+        if (IosPlatform.superSafeAreaChanged != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", IosPlatform.superSafeAreaChanged, self, cmd);
+        }
+        if (self == IosPlatform.uiView) { IosPlatform.RefreshGeometry(); }
+    }
+
+    // 深浅色切换：整帧重绘（kind 14），应用经 IsDarkMode 读新外观。
+    [UnmanagedCallersOnly]
+    private static void ViewTraitChanged(nint self, nint cmd, nint prev) {
+        if (IosPlatform.superTraitChanged != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", IosPlatform.superTraitChanged, self, cmd, prev);
+        }
+        IosPlatform p = IosPlatform.shared;
+        if (p != null && self == IosPlatform.uiView) {
+            p.darkMode = IosPlatform.MainDarkMode();
+            p.PushEvent(14, 0, 0, 0, 0, 0, 0, p.primaryWin);
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void ViewTouchesBegan(nint self, nint cmd, nint touches, nint ev) {
+        IosPlatform.HandleTouches(self, touches, 0);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void ViewTouchesMoved(nint self, nint cmd, nint touches, nint ev) {
+        IosPlatform.HandleTouches(self, touches, 1);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void ViewTouchesEnded(nint self, nint cmd, nint touches, nint ev) {
+        IosPlatform.HandleTouches(self, touches, 2);
+    }
+
+    [UnmanagedCallersOnly]
+    private static void ViewTouchesCancelled(nint self, nint cmd, nint touches, nint ev) {
+        IosPlatform.HandleTouches(self, touches, 3);
+    }
+
+    // action：0 按下，1 移动，2 抬起，3 取消。坐标 = locationInView: 点 × contentScaleFactor。
+    private static void HandleTouches(nint view, nint touches, int action) {
+        IosPlatform p = IosPlatform.shared;
+        if (p == null || touches == (nint)0) { return; }
+        double scale = IosPlatform.GetDouble(view, "contentScaleFactor");
+        if (scale < 1.0) { scale = 1.0; }
+        nint selLoc = IosPlatform.Sel("locationInView:");
+        if (IosPlatform.TouchMode() == 2) {
+            nint arr = IosPlatform.Send(touches, "allObjects");
+            long n = IosPlatform.GetLong(arr, "count");
+            int kind = action == 0 ? 15 : (action == 1 ? 16 : (action == 2 ? 17 : 18));
+            for (long i = 0L; i < n; i = i + 1L) {
+                nint touch = NativeMemory.InvokeWithCC<nint>("c", IosPlatform.fnObjcMsgSend, arr, IosPlatform.Sel("objectAtIndex:"), i);
+                if (touch == (nint)0) { continue; }
+                IosPoint pt = NativeMemory.InvokeWithCC<IosPoint>("c", IosPlatform.fnObjcMsgSend, touch, selLoc, view);
+                IosPlatform.RawTouch(touch, kind, action, (int)(pt.X * scale), (int)(pt.Y * scale));
+            }
+            return;
+        }
+        // 模拟鼠标只跟第一根手指；其余手指的事件不打断它。
+        nint touch = (nint)0;
+        if (action == 0) {
+            if (IosPlatform.primaryTouch != (nint)0) { return; }
+            touch = IosPlatform.Send(touches, "anyObject");
+            IosPlatform.primaryTouch = touch;
+        } else {
+            touch = IosPlatform.primaryTouch;
+            if (touch == (nint)0 || !IosPlatform.Contains(touches, touch)) { return; }
+            if (action >= 2) { IosPlatform.primaryTouch = (nint)0; }
+        }
+        if (touch == (nint)0) { return; }
+        IosPoint ap = NativeMemory.InvokeWithCC<IosPoint>("c", IosPlatform.fnObjcMsgSend, touch, selLoc, view);
+        IosPlatform.TouchAction(action, (int)(ap.X * scale), (int)(ap.Y * scale));
+    }
+
+    private static bool Contains(nint touchSet, nint obj) {
+        return (NativeMemory.InvokeWithCC<int>("c", IosPlatform.fnObjcMsgSend, touchSet, IosPlatform.Sel("containsObject:"), obj) & 255) != 0;
+    }
+}
+#endif

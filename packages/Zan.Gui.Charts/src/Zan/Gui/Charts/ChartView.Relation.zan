@@ -1,0 +1,661 @@
+using System;
+using Zan.Json;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+public partial class ChartView {
+    // ---- 弦图（ECharts type 'chord'；外环节点弧 + 连接 ribbon） ----
+
+    // 力导向布局的逐帧记忆化：布局是数据与几何的纯函数（局部
+    // 坐标，与卡片在屏幕上的位置无关），即时模式调用方每帧重建
+    // option，按内容指纹复用同一次弹簧模拟，滚动/悬停帧不再
+    // 重算 O(n²) 迭代。小容量即可——同屏一般只有一两个力导向图。
+    static List<ForceLayoutCache> forceCache;
+
+    // 力导向布局的内容指纹：几何参数与全部 link 的 (from, to, val)
+    // 依次折叠进一个 < 2^31 的整数，供 ForceLayoutCache 复用比对。
+    public static int ForceFingerprint(List<ChartLink> links, int r, int w, int h,
+    int scaling, int gravity) {
+        long fp = ((long)r * 17L + (long)w * 19L + (long)h * 23L + (long)scaling * 29L + (long)gravity * 31L) % 2000000000L;
+        for (int i = 0; i < links.Count; i = i + 1) {
+            ChartLink lk = links[i];
+            int fpi = ChartView.FoldStr((int)fp, lk.from, 21);
+            fpi = ChartView.FoldStr(fpi, lk.to, 22);
+            fp = ((long)fpi * 31L + (long)lk.val) % 2000000000L;
+        }
+        return (int)fp;
+    }
+
+    // repulsion/edgeLength 全参缓存形态；指纹把两参折进去，
+    // 声明不同的 demo 不共享缓存。
+    public static ForceLayout CachedForceLayoutK(List<ChartLink> links,
+    int r, int w, int h,
+    int scaling, int gravity,
+    int repulsion, int edgeLength) {
+        return ChartView.CachedForceLayoutKNamed(links, null, r, w, h, scaling, gravity, repulsion, edgeLength);
+    }
+
+    public static ForceLayout CachedForceLayoutKNamed(List<ChartLink> links,
+    List<string> nodeNames,
+    int r, int w, int h,
+    int scaling, int gravity,
+    int repulsion, int edgeLength) {
+        if (links.Count < 1) { return ForceLayout.OfKNamed(links, nodeNames, r, w, h, scaling, gravity, repulsion, edgeLength); }
+        long fp = ChartView.ForceFingerprint(links, r, w, h, scaling, gravity);
+        fp = (fp * 31L + (long)repulsion) % 2000000000L;
+        fp = (fp * 31L + (long)edgeLength) % 2000000000L;
+        if (nodeNames != null) {
+            fp = (fp * 31L + (long)nodeNames.Count * 7L) % 2000000000L;
+            for (int ni = 0; ni < nodeNames.Count; ni = ni + 1) {
+                fp = (long)ChartView.FoldStr((int)fp, nodeNames[ni], 29);
+            }
+        }
+        if (ChartView.forceCache == null) {
+            ChartView.forceCache = new List<ForceLayoutCache>();
+        }
+        ForceLayout hit = ForceLayoutCache.Lookup(ChartView.forceCache, (int)fp);
+        if (hit != null) { return hit; }
+        ForceLayout layout = ForceLayout.OfKNamed(links, nodeNames, r, w, h, scaling, gravity, repulsion, edgeLength);
+        ForceLayoutCache.Store(ChartView.forceCache, (int)fp, layout, 4);
+        return layout;
+    }
+
+    // 弦图渲染入口：ChordLayout 输出的节点弧与 ribbon；图例为
+    // 节点色块（LegendSliceKey 持久化隐藏，悬停图例即高亮对应
+    // 弧）。节点弧随 g 扫入（sweepMax）；悬停优先命中外环带内
+    // 的节点弧，其次按贝塞尔折线逐段测距命中 ribbon，命中节点
+    // 时相关 ribbon/弧加亮。命中为 Node（value = 权重）或 Link
+    // （dataName = "from -> to"，value = 流量）事件 + tooltip；
+    // markPoint 画在权重最大节点弧外侧（"max N"）。
+    public static void DrawChord(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        ChartPreparedPanel panel = ChartView.PaintPanel(o, x, y, w, h);
+        ChartChordGeometry geometry = panel != null ? panel.chordGeometry : null;
+        if (geometry == null) { return; }
+        if (geometry.lead == null) { return; }
+        ChartView.PanelHead(app, x, y, w, h, o.title);
+        int pad = geometry.pad;
+        int top = geometry.top;
+        ChartSeries lead = geometry.lead;
+        ChordLayout layout = geometry.layout;
+        if (layout == null) { return; }
+        List<ChartLink> links = geometry.links;
+        int nn = geometry.nn;
+        int nr = geometry.nr;
+        List<bool> nodeHid = geometry.nodeHid;
+        int hoverNode = geometry.hoverNode;
+        int dataNode = geometry.dataNode;
+        int dataRibbon = geometry.dataRibbon;
+        int bodyY = geometry.bodyY;
+        int areaW = geometry.areaW;
+        int areaH = geometry.areaH;
+        int r = geometry.r;
+        int cx = geometry.cx;
+        int cy = geometry.cy;
+        int boxX = geometry.boxX;
+        int boxY = geometry.boxY;
+        int boxW = geometry.boxW;
+        int boxH = geometry.boxH;
+        int maxVal = geometry.maxVal;
+        int ribbonR = geometry.ribbonR;
+        bool thin = geometry.thin;
+        int ringW = geometry.ringW;
+        int rInner0 = geometry.rInner0;
+        for (int i = 0; i < geometry.legends.Count; i = i + 1) {
+            ChartLegendEntry entry = geometry.legends[i];
+            Chart.DrawLegendChip(app, entry.x, entry.y, entry.w, entry.h,
+            ChartView.ChordNodeColor(lead, t, i, entry.text), entry.text,
+            i < nodeHid.Count && nodeHid[i], entry.index);
+        }
+        int mxH = ChartView.PointerX(app);
+        int myH = ChartView.PointerY(app);
+        int sweepMax = 360 * g / 1000;
+        ChartHit nodeHit = ChartView.PaintHit(app, ChartElementType.Node);
+        ChartHit ribbonHit = ChartView.PaintHit(app, ChartElementType.Link);
+        dataNode = nodeHit != null ? nodeHit.dataIndex : -1;
+        dataRibbon = ribbonHit != null ? ribbonHit.dataIndex : -1;
+        if (dataNode >= 0) { hoverNode = dataNode; }
+        int hoverRibbon = dataRibbon;
+
+        // 先画 ribbon：端点落在对应节点子弧上（FillSector 角）。
+        for (int i = 0; i < nr; i = i + 1) {
+            ChordRibbon rb = layout.ribbons[i];
+            if (rb.from < nodeHid.Count && nodeHid[rb.from]) { continue; }
+            if (rb.to < nodeHid.Count && nodeHid[rb.to]) { continue; }
+            int col = ChartView.ChordNodeColor(lead, t, rb.from,
+            layout.nodes[rb.from].name);
+            bool related = i == hoverRibbon
+            || rb.from == hoverNode || rb.to == hoverNode;
+            int alpha = 90;
+            if (related) { alpha = 175; }
+            else if (hoverNode >= 0 || hoverRibbon >= 0) { alpha = 36; }
+            if (thin) {
+                int x1 = ChartView.FillX(cx, ribbonR, rb.srcAngle);
+                int y1 = ChartView.FillY(cy, ribbonR, rb.srcAngle);
+                int x2 = ChartView.FillX(cx, ribbonR, rb.dstAngle);
+                int y2 = ChartView.FillY(cy, ribbonR, rb.dstAngle);
+                int th = app.Scale(2);
+                if (related) { th = app.Scale(3); }
+                ChartView.StrokeQuad(c, x1, y1, cx, cy, x2, y2,
+                ChartColor.WithAlpha(col, alpha + 40), th);
+            } else {
+                ChartView.FillChordRibbon(c, cx, cy, ribbonR,
+                rb.srcA0, rb.srcA1, rb.dstA0, rb.dstA1, col, alpha);
+            }
+        }
+
+        // 节点弧：外环上按权重分的扇区，随 g 扫入。
+        int rInner = rInner0;
+        int chordDefaultLblCol = lead.label != null && lead.label.color != 0 ? lead.label.color
+            : Style.Part(app, "chart", "label", "", "", "", Style.SNormal()).FgOr(0);
+        bool chordDark = app.HostIsDark();
+        for (int i = 0; i < nn; i = i + 1) {
+            if (i < nodeHid.Count && nodeHid[i]) { continue; }
+            ChordNodeArc na = layout.nodes[i];
+            int a0 = na.a0;
+            int a1 = na.a1;
+            if (a1 > a0 + sweepMax) { a1 = a0 + sweepMax; }
+            if (a1 > a0) {
+                int ncol = ChartView.ChordNodeColor(lead, t, i, na.name);
+                bool arcFocused = i == hoverNode || (hoverRibbon >= 0 && hoverRibbon < nr
+                    && (layout.ribbons[hoverRibbon].from == i
+                    || layout.ribbons[hoverRibbon].to == i));
+                if (arcFocused) {
+                    int hcol = ChartColor.HoverTint(ncol, chordDark);
+                    c.FillSector(cx, cy, rInner, r + app.Scale(2), a0, a1, hcol);
+                } else if (hoverNode >= 0 || hoverRibbon >= 0) {
+                    c.FillSector(cx, cy, rInner, r, a0, a1, ChartColor.WithAlpha(ncol, 90));
+                } else {
+                    c.FillSector(cx, cy, rInner, r, a0, a1, ncol);
+                }
+            }
+            string nm = na.name;
+            int mid = (na.a0 + na.a1) / 2;
+            int gapL = app.Scale(6);
+            int fsN = ChartFonts.SeriesLabel(app);
+            int twN = Canvas.MeasureText(nm, fsN);
+            int lxN = ChartView.FillX(cx, r + gapL, mid);
+            int lyN = Canvas.CenterTextYAt(ChartView.FillY(cy, r + gapL, mid), fsN);
+            if (ChartView.FillDx(mid) < 0) { lxN = lxN - twN; }
+            // 节点标签色：系列 label.color 显式时优先
+            // （ECharts itemStyle.normal.label.color），否则主题（已在循环外取好避免逐点查 CSS）。
+            int lblCol = chordDefaultLblCol;
+            ChartView.DrawTextClamped(c, lxN, lyN, nm,
+            lblCol, fsN, boxX, boxY, boxW, boxH);
+        }
+
+        // markPoint：权重最大节点弧的外侧标 pin（绘制在 tooltip 之前，
+        // 避免悬停节点/弦带或指针在标题区时提前返回导致 markPoint 消失）。
+        if (o.markPoint) {
+            int bestN = 0 - 1;
+            int bestW = 0 - 1;
+            for (int mi = 0; mi < nn; mi = mi + 1) {
+                if (mi < nodeHid.Count && nodeHid[mi]) { continue; }
+                if (layout.nodes[mi].weight > bestW) {
+                    bestW = layout.nodes[mi].weight; bestN = mi;
+                }
+            }
+            if (bestN >= 0) {
+                ChordNodeArc nb = layout.nodes[bestN];
+                int midM = (nb.a0 + nb.a1) / 2;
+                int pxM = ChartView.FillX(cx, r, midM);
+                int pyM = ChartView.FillY(cy, r, midM);
+                int offM = app.Scale(10);
+                int exM = ChartView.FillX(cx, r + offM, midM);
+                int eyM = ChartView.FillY(cy, r + offM, midM);
+                int fgM = Style.Part(app, "chart", "value", "", "", "", Style.SNormal()).FgOr(0);
+                int fsM = ChartFonts.SeriesLabel(app);
+                c.DrawLine(pxM, pyM, exM, eyM, fgM, app.Scale(1));
+                c.FillCircle(exM, eyM, app.Scale(2), fgM);
+                string txtM = "max " + Convert.ToString(nb.weight);
+                int twM = Canvas.MeasureText(txtM, fsM);
+                int thM = Canvas.FontHeight(fsM);
+                int txM = exM;
+                if (ChartView.FillDx(midM) < 0) { txM = exM - twM; }
+                int tyM = eyM - thM;
+                if (tyM < boxY) { tyM = boxY; }
+                if (txM < boxX) { txM = boxX; }
+                if (txM + twM > boxX + boxW) { txM = boxX + boxW - twM; }
+                c.DrawText(txM, tyM, txtM, fgM, fsM);
+            }
+        }
+
+        if (o.showTooltip && !ChartView.HoverBlocked(app)) {
+            int mx = ChartView.PointerX(app);
+            int my = ChartView.PointerY(app);
+            if (dataNode >= 0 && dataNode < nn) {
+                ChordNodeArc na = layout.nodes[dataNode];
+                List<TooltipRow> rows = new List<TooltipRow>{
+                    TooltipRow.Of(0, o.title),
+                    TooltipRow.KeyVal(ChartView.ChordNodeColor(lead, t, dataNode, na.name),
+                        na.name, Chart.Commas(na.weight)) };
+                ChartView.TooltipCard(app, mx, my, x + w, rows);
+                return;
+            }
+            if (dataRibbon >= 0 && dataRibbon < nr) {
+                ChordRibbon rb = layout.ribbons[dataRibbon];
+                if (rb.from >= 0 && rb.from < nn && rb.to >= 0 && rb.to < nn) {
+                    string fn = layout.nodes[rb.from].name;
+                    string tn = layout.nodes[rb.to].name;
+                    List<TooltipRow> rows = new List<TooltipRow>{
+                        TooltipRow.Of(0, o.title),
+                        TooltipRow.KeyVal(ChartView.ChordNodeColor(lead, t, rb.from, fn),
+                            fn + " → " + tn, Chart.Commas(rb.val)) };
+                    ChartView.TooltipCard(app, mx, my, x + w, rows);
+                    return;
+                }
+            }
+        }
+            }
+
+            // 把 [a0,a1] 弧离散成像素点列追加进 px/py；步数约 span/2，
+            // 钳在 4..48。
+            public static void AppendArcPts(List<int> px, List<int> py,
+            int cx, int cy, int r, int a0, int a1) {
+                int span = a1 - a0;
+                if (span < 1) { span = 1; }
+                int steps = span / 2;
+                if (steps < 4) { steps = 4; }
+                if (steps > 48) { steps = 48; }
+                for (int i = 0; i <= steps; i = i + 1) {
+                    int a = a0 + span * i / steps;
+                    px.Add(ChartView.FillX(cx, r, a));
+                    py.Add(ChartView.FillY(cy, r, a));
+                }
+            }
+
+            // 弦图节点 i 的颜色：data 中同名项的 color 显式优先
+            // （ECharts chord.data[i].itemStyle.normal.color），否则调色板。
+            public static int ChordNodeColor(ChartSeries s, Theme t, int i, string name) {
+                for (int di = 0; di < s.data.Count; di = di + 1) {
+                    if (s.data[di].color != 0 && s.data[di].name == name) {
+                        return s.data[di].color;
+                    }
+                }
+                return ChartColor.Palette(t, i);
+            }
+
+            // graph 节点 i 的颜色：显式 itemStyle.color 优先，其次类别
+            // 调色板（ECharts category 着色，同类别同色），无类别回退
+            // 节点序调色板。
+            public static int GraphNodeColor(ChartSeries s, Theme t, int i) {
+                if (i < s.data.Count) {
+                    ChartData d = s.data[i];
+                    if (d.color != 0) { return d.color; }
+                    if (d.hasCat) { return ChartColor.Palette(t, d.cat); }
+                }
+                return ChartColor.Palette(t, i);
+            }
+
+            // 力导向边的目标端箭头（ECharts force.linkSymbol 'arrow'）：
+            // 由 a→b 流向在 b 节点圆周外画实心三角，尖指向圆心。
+            public static void DrawForceArrow(Canvas c, int ax, int ay, int bx, int by,
+            int nodeR, int col) {
+                int dx = ax - bx;
+                int dy = ay - by;
+                int len = ChartView.ISqrt(dx * dx + dy * dy);
+                if (len < 1) { return; }
+                int ux = dx * 1000 / len;
+                int uy = dy * 1000 / len;
+                int ah = nodeR + 5;
+                int hw = ah * 2 / 3;
+                // 尖端落在节点圆周上（u 由 b 指向 a），底边在外侧。
+                int tipX = bx + ux * nodeR / 1000;
+                int tipY = by + uy * nodeR / 1000;
+                int bsX = bx + ux * (nodeR + ah) / 1000;
+                int bsY = by + uy * (nodeR + ah) / 1000;
+                if (Chart.renderContext == null) { Chart.renderContext = new ChartRenderContext(); }
+                Chart.renderContext.EnsureScratch();
+                List<int> xs = Chart.renderContext.pooledPx; xs.Clear();
+                List<int> ys = Chart.renderContext.pooledPy; ys.Clear();
+                xs.Add(tipX); ys.Add(tipY);
+                xs.Add(bsX + (0 - uy) * hw / 1000); ys.Add(bsY + ux * hw / 1000);
+                xs.Add(bsX + uy * hw / 1000); ys.Add(bsY + (0 - ux) * hw / 1000);
+                ChartView.FillPolyAlpha(c, xs, ys, col, 1000);
+            }
+
+            // 把以 (cx,cy) 为控制点的二次贝塞尔（(x1,y1)→(x2,y2)）按
+            // 16 段离散追加进 px/py（不含起点）。
+            public static void AppendQuadPts(List<int> px, List<int> py,
+            int x1, int y1, int cx, int cy, int x2, int y2) {
+                int segs = 16;
+                for (int si = 1; si <= segs; si = si + 1) {
+                    int tq = si * 100 / segs;
+                    int it = 100 - tq;
+                    px.Add((it * it * x1 + 2 * it * tq * cx + tq * tq * x2) / 10000);
+                    py.Add((it * it * y1 + 2 * it * tq * cy + tq * tq * y2) / 10000);
+                }
+            }
+
+            // 以 (cx,cy) 为控制点描 (x1,y1)→(x2,y2) 的二次贝塞尔
+            // （24 段折线，1/256 定点输出）。
+            public static void StrokeQuad(Canvas c, int x1, int y1, int cx, int cy,
+            int x2, int y2, int color, int th) {
+                if (Chart.renderContext == null) { Chart.renderContext = new ChartRenderContext(); }
+                Chart.renderContext.EnsureScratch();
+                List<int> fx = Chart.renderContext.scratchI5; fx.Clear();
+                List<int> fy = Chart.renderContext.scratchI6; fy.Clear();
+                fx.Add(x1 * 256);
+                fy.Add(y1 * 256);
+                int segs = 24;
+                for (int si = 1; si <= segs; si = si + 1) {
+                    int tq = si * 100 / segs;
+                    int it = 100 - tq;
+                    int bx = (it * it * x1 + 2 * it * tq * cx + tq * tq * x2) / 10000;
+                    int by = (it * it * y1 + 2 * it * tq * cy + tq * tq * y2) / 10000;
+                    fx.Add(bx * 256);
+                    fy.Add(by * 256);
+                }
+                c.DrawPolylineFx(fx, fy, color, th);
+            }
+
+            // 填充一条弦图 ribbon：源/目标子弧加两条贝塞尔边围成的闭合
+            // 区域（winding 填充 + 半透明描边）；空子弧钳到 1 度。
+            public static void FillChordRibbon(Canvas c, int cx, int cy, int r,
+            int sa0, int sa1, int da0, int da1,
+            int color, int alpha) {
+                if (sa1 <= sa0) { sa1 = sa0 + 1; }
+                if (da1 <= da0) { da1 = da0 + 1; }
+                if (Chart.renderContext == null) { Chart.renderContext = new ChartRenderContext(); }
+                Chart.renderContext.EnsureScratch();
+                List<int> px = Chart.renderContext.pooledPx; px.Clear();
+                List<int> py = Chart.renderContext.pooledPy; py.Clear();
+                ChartView.AppendArcPts(px, py, cx, cy, r, sa0, sa1);
+                int xS1 = ChartView.FillX(cx, r, sa1);
+                int yS1 = ChartView.FillY(cy, r, sa1);
+                int xD0 = ChartView.FillX(cx, r, da0);
+                int yD0 = ChartView.FillY(cy, r, da0);
+                ChartView.AppendQuadPts(px, py, xS1, yS1, cx, cy, xD0, yD0);
+                ChartView.AppendArcPts(px, py, cx, cy, r, da0, da1);
+                int xD1 = ChartView.FillX(cx, r, da1);
+                int yD1 = ChartView.FillY(cy, r, da1);
+                int xS0 = ChartView.FillX(cx, r, sa0);
+                int yS0 = ChartView.FillY(cy, r, sa0);
+                ChartView.AppendQuadPts(px, py, xD1, yD1, cx, cy, xS0, yS0);
+                ChartView.FillPolyWinding(c, px, py, color, alpha);
+                ChartView.StrokePolyFx(c, px, py, ChartColor.WithAlpha(color, alpha + 50), 1);
+            }
+
+            // 角度（FillSector 约定，0 = 12 点）是否落在 [a0,a1)（含跨 0 回绕）。
+            public static bool InSweep(int ang, int a0, int a1) {
+                if (a1 > a0) { return ang >= a0 && ang < a1; }
+                return ang >= a0 || ang < a1;
+            }
+
+            // ---- 力导向图（ECharts type 'force'；边 + 节点 + 标签） ----
+
+            // 力导向图渲染入口：CachedForceLayout 在局部坐标里布局，
+            // 绘制与命中统一平移回屏幕；g<1000 时节点位取圆周初值→
+            // 终态的线性补间。边宽 ∝ 流量，悬停节点相邻边高亮；节点
+            // 形状/尺寸经 ApplyShapes 按 series.tree 逐节点匹配。右侧
+            // 图例每节点一行（LegendSliceKey 持久化隐藏）。命中为 Node
+            // 事件（value = 节点权重，半径含 2px 容差）+ tooltip。
+            public static void DrawForce(App app, int x, int y, int w, int h,
+            ChartOption o, int g) {
+                Canvas c = app.canvas;
+                Theme t = app.theme;
+                ChartPreparedPanel panel = ChartView.PaintPanel(o, x, y, w, h);
+                ChartForceGeometry geometry = panel != null ? panel.forceGeometry : null;
+                if (geometry == null) { return; }
+                if (geometry.lead == null) { return; }
+                ChartView.PanelHead(app, x, y, w, h, o.title);
+                int pad = geometry.pad;
+                int top = geometry.top;
+                ChartSeries lead = geometry.lead;
+                int legendW = geometry.legendW;
+                int areaW = geometry.areaW;
+                int areaH = geometry.areaH;
+                int r = geometry.r;
+                int ox = geometry.ox;
+                int oy = geometry.oy;
+                List<string> nodeNames = geometry.nodeNames;
+                ForceLayout layout = geometry.layout;
+                int tweenN = geometry.tweenN;
+                List<int> twX = geometry.twX;
+                List<int> twY = geometry.twY;
+                int nn = geometry.nn;
+                List<int> px = geometry.px;
+                List<int> py = geometry.py;
+                List<bool> nodeHid = geometry.nodeHid;
+                int maxVal = geometry.maxVal;
+                int linkCol0 = geometry.linkCol0;
+                int nodeCol0 = geometry.nodeCol0;
+                // 悬停节点（若有）：相邻边高亮。命中半径与实际节点
+                // symbol 半径一致，并保留少量边缘容差；不依赖 tooltip 开关。
+                // 系列级 symbolSize（graph-simple 的 50）= 默认节点直径。
+                int nodeR = app.Scale(5);
+                if (lead.symbolSize > 0) { nodeR = app.Scale(lead.symbolSize) / 2; }
+                int mx = ChartView.PointerX(app);
+                int my = ChartView.PointerY(app);
+                ChartHit hit = ChartView.PaintHit(app, ChartElementType.Node);
+                int hoverNode = hit != null ? hit.dataIndex : -1;
+
+                // 边：先画普通边，再盖悬停高亮；linkSymbol 'arrow' 在
+                // 目标端画箭头（ECharts force.linkSymbol）。curveness > 0
+                // 时画二次贝塞尔弯曲连线（控制点取弦中点垂直偏移
+                // curveness×弦长），箭头沿曲线末端切向。
+                ChartView.PushPlotClip(app, ox, oy, areaW, areaH);
+                int alpha = (hoverNode >= 0 ? 40 : 120) * g / 1000;
+                for (int i = 0; i < layout.edges.Count; i = i + 1) {
+                    ForceEdge e = layout.edges[i];
+                    if (e.a < nodeHid.Count && nodeHid[e.a]) { continue; }
+                    if (e.b < nodeHid.Count && nodeHid[e.b]) { continue; }
+                    // 边随源端节点色——GraphNodeColor 无显式色时按类别/序
+                    // 调色板取源端，语义一致。
+                    int col = linkCol0;
+                    if (col == 0) { col = ChartView.GraphNodeColor(lead, t, e.a); }
+                    int w2 = 1 + app.Scale(2) * e.val / maxVal;
+                    int dxe = px[e.b] - px[e.a];
+                    int dye = py[e.b] - py[e.a];
+                    int lene = ChartView.ISqrt(dxe * dxe + dye * dye);
+                    if (lead.forceCurveness > 0 && lene > 1) {
+                        int cxq = (px[e.a] + px[e.b]) / 2 + (0 - dye) * lead.forceCurveness / 1000;
+                        int cyq = (py[e.a] + py[e.b]) / 2 + dxe * lead.forceCurveness / 1000;
+                        ChartView.StrokeQuad(c, px[e.a], py[e.a], cxq, cyq,
+                        px[e.b], py[e.b], ChartColor.WithAlpha(col, alpha), w2);
+                        if (lead.forceLinkSymbol == "arrow" && g > 100) {
+                            ChartView.DrawForceArrow(c, cxq, cyq, px[e.b], py[e.b],
+                            nodeR, col);
+                        }
+                    } else {
+                        c.DrawLine(px[e.a], py[e.a],
+                        px[e.b], py[e.b],
+                        ChartColor.WithAlpha(col, alpha), w2);
+                        if (lead.forceLinkSymbol == "arrow" && g > 100) {
+                            ChartView.DrawForceArrow(c, px[e.a], py[e.a], px[e.b], py[e.b],
+                            nodeR, col);
+                        }
+                    }
+                }
+                if (hoverNode >= 0) {
+                    for (int i = 0; i < layout.edges.Count; i = i + 1) {
+                        ForceEdge e = layout.edges[i];
+                        if (e.a != hoverNode && e.b != hoverNode) { continue; }
+                        if ((e.a < nodeHid.Count && nodeHid[e.a])
+                        || (e.b < nodeHid.Count && nodeHid[e.b])) { continue; }
+                        int col = linkCol0;
+                        if (col == 0) { col = ChartView.GraphNodeColor(lead, t, e.a); }
+                        int dxe = px[e.b] - px[e.a];
+                        int dye = py[e.b] - py[e.a];
+                        int lene = ChartView.ISqrt(dxe * dxe + dye * dye);
+                        if (lead.forceCurveness > 0 && lene > 1) {
+                            int cxq = (px[e.a] + px[e.b]) / 2 + (0 - dye) * lead.forceCurveness / 1000;
+                            int cyq = (py[e.a] + py[e.b]) / 2 + dxe * lead.forceCurveness / 1000;
+                            ChartView.StrokeQuad(c, px[e.a], py[e.a], cxq, cyq,
+                            px[e.b], py[e.b], col, app.Scale(3));
+                        } else {
+                            c.DrawLine(px[e.a], py[e.a],
+                            px[e.b], py[e.b],
+                            col, app.Scale(3));
+                        }
+                    }
+                }
+
+                // 节点 + 标签。显式形状经 series.tree 的 ChartNode.Shaped
+                // 叶按名匹配（ECharts force 的逐节点 symbol/symbolSize）。
+                // 77 节点仅 5 个枢纽显标，全画必然层层叠字）；label.position
+                // 'right'/'left' 挂左右；circular 沿半径向外（上半圆右对齐、
+                // 下半圆左对齐），与官方 rotateLabel 版式等价。
+                int scx = ox + areaW / 2;
+                int scy = oy + areaH / 2;
+                int lblCol = Style.Part(app, "chart", "label", "", "", "",
+                Style.SNormal()).FgOr(0);
+                int fs = ChartFonts.SeriesLabel(app);
+                // labelLayout.hideOverlap（graph-label-overlap）：节点标签先
+                // 收集再统一放位——与已保留盒相交的后到者隐藏（官方
+                // hideOverlap 语义）；未声明的系列维持即画即走。Zero-Alloc 池化复用。
+                if (Chart.renderContext == null) { Chart.renderContext = new ChartRenderContext(); }
+                Chart.renderContext.EnsureScratch();
+                List<int> ghX = Chart.renderContext.scratchI1; ghX.Clear();
+                List<int> ghY = Chart.renderContext.scratchI2; ghY.Clear();
+                List<int> ghW = Chart.renderContext.scratchI5; ghW.Clear();
+                List<string> ghT = Chart.renderContext.scratchS1; ghT.Clear();
+                int nodeStrokeBg = Chart.PanelSurfaceBg();
+                bool forceDark = app.HostIsDark();
+                for (int i = 0; i < nn; i = i + 1) {
+                    if (i < nodeHid.Count && nodeHid[i]) { continue; }
+                    ForceNode nd = layout.nodes[i];
+                    int col = ChartView.GraphNodeColor(lead, t, i);
+                    if (col == ChartColor.Palette(t, i) && nodeCol0 != 0) { col = nodeCol0; }
+                    int nr = nodeR;
+                    if (nd.size > 0) { nr = app.Scale(nd.size) / 2; }
+                    bool nodeFocused = hoverNode < 0 || i == hoverNode;
+                    if (!nodeFocused) {
+                        for (int ei = 0; ei < layout.edges.Count; ei = ei + 1) {
+                            ForceEdge fe = layout.edges[ei];
+                            if ((fe.a == hoverNode && fe.b == i) || (fe.b == hoverNode && fe.a == i)) {
+                                nodeFocused = true; break;
+                            }
+                        }
+                    }
+                    int drawCol = i == hoverNode ? ChartColor.HoverTint(col, forceDark)
+                        : (nodeFocused ? col : ChartColor.WithAlpha(col, 95));
+                    int drawNr = i == hoverNode ? nr + app.Scale(2) : nr;
+                    if (i == hoverNode) {
+                        c.FillCircle(px[i], py[i], drawNr + app.Scale(3), ChartColor.WithAlpha(col, 55));
+                    }
+                    Chart.DrawSymbol(c, px[i], py[i], drawNr, nd.symbol, drawCol,
+                    nodeStrokeBg, app.Scale(1));
+                    bool showLbl = true;
+                    int side = 0;
+                    if (i < lead.data.Count) {
+                        if (lead.data[i].labelHide) { showLbl = false; }
+                        side = lead.data[i].labelSide;
+                    }
+                    if (!showLbl) { continue; }
+                    string nm = nd.name;
+                    int tw = Canvas.MeasureText(nm, fs);
+                    if (lead.llHideOverlap) {
+                        int ghx; int ghy;
+                        if (lead.graphLayout == "circular") {
+                            int dxn = px[i] - scx;
+                            int dyn = py[i] - scy;
+                            int dist = ChartView.ISqrt(dxn * dxn + dyn * dyn);
+                            int angN = ChartView.AngleOf(dxn, dyn);
+                            ghx = ChartView.FillX(scx, dist + nr + app.Scale(5), angN);
+                            ghy = Canvas.CenterTextYAt(
+                            ChartView.FillY(scy, dist + nr + app.Scale(5), angN), fs);
+                            if (ChartView.FillDx(angN) < 0) { ghx = ghx - tw; }
+                        } else if (side == 2) {
+                            ghx = px[i] + nr + app.Scale(4);
+                            ghy = Canvas.CenterTextYAt(py[i], fs);
+                        } else if (side == 1) {
+                            ghx = px[i] - nr - app.Scale(4) - tw;
+                            ghy = Canvas.CenterTextYAt(py[i], fs);
+                        } else {
+                            ghx = px[i] - tw / 2;
+                            ghy = py[i] + nr + app.Scale(3);
+                        }
+                        bool overlaid = false;
+                        int ghk = Canvas.FontHeight(fs);
+                        for (int lk = 0; lk < ghT.Count; lk = lk + 1) {
+                            if (ghX[lk] < ghx + tw && ghx < ghX[lk] + ghW[lk]
+                            && ghY[lk] < ghy + ghk && ghy < ghY[lk] + ghk) {
+                                overlaid = true; break;
+                            }
+                        }
+                        if (!overlaid) {
+                            ghX.Add(ghx); ghY.Add(ghy); ghW.Add(tw); ghT.Add(nm);
+                        }
+                        continue;
+                    }
+                    if (lead.graphLayout == "circular") {
+                        // 径向：节点在外环上，标签沿半径向外推。
+                        int dxn = px[i] - scx;
+                        int dyn = py[i] - scy;
+                        int dist = ChartView.ISqrt(dxn * dxn + dyn * dyn);
+                        int angN = ChartView.AngleOf(dxn, dyn);
+                        int lxN = ChartView.FillX(scx, dist + nr + app.Scale(5), angN);
+                        int lyN = Canvas.CenterTextYAt(
+                        ChartView.FillY(scy, dist + nr + app.Scale(5), angN), fs);
+                        if (ChartView.FillDx(angN) < 0) { lxN = lxN - tw; }
+                        ChartView.DrawTextClamped(c, lxN, lyN, nm, lblCol, fs,
+                        ox, oy, areaW, areaH);
+                    } else if (side == 2) {
+                        ChartView.DrawTextClamped(c, px[i] + nr + app.Scale(4),
+                        Canvas.CenterTextYAt(py[i], fs), nm, lblCol, fs,
+                        ox, oy, areaW, areaH);
+                    } else if (side == 1) {
+                        ChartView.DrawTextClamped(c, px[i] - nr - app.Scale(4) - tw,
+                        Canvas.CenterTextYAt(py[i], fs), nm, lblCol, fs,
+                        ox, oy, areaW, areaH);
+                    } else {
+                        ChartView.DrawTextClamped(c, px[i] - tw / 2,
+                        py[i] + nr + app.Scale(3), nm, lblCol, fs,
+                        ox, oy, areaW, areaH);
+                    }
+                }
+
+                // hideOverlap 收集的标签放行绘制（保留者全画）。
+                for (int i = 0; i < ghT.Count; i = i + 1) {
+                    ChartView.DrawTextClamped(c, ghX[i], ghY[i], ghT[i], lblCol, fs,
+                    ox, oy, areaW, areaH);
+                }
+                c.PopClip();
+
+                // 图例：graph categories 有名表时按类别画（点 chip 隐整类，
+                // 节点色 = 类别调色板，与官方 legend.data=categories 一致）；
+                // 否则逐节点一行——节点多（les-miserables 77）放不下就停画。
+                if (o.showLegend && lead.graphCats.Count > 0) {
+                    int lx2 = x + w - pad - legendW;
+                    int ly2 = Chart.LegendStartY(app, y, top);
+                    int lh2 = Canvas.FontHeight(ChartFonts.Legend(app)) + app.Scale(6);
+                    for (int i = 0; i < lead.graphCats.Count; i = i + 1) {
+                        string cn = lead.graphCats[i];
+                        if (cn.Length < 1) { cn = "cat-" + Convert.ToString(i); }
+                        int key = 0;
+                        if (o.iwid != 0) { key = Chart.LegendSliceKey(o.iwid, 0, i); }
+                        bool hid = app.StateGet(key, 0) == 1;
+                        Chart.DrawLegendChip(app, lx2, ly2, legendW, lh2,
+                        ChartColor.Palette(t, i), cn, hid, key);
+                        ly2 = ly2 + lh2;
+                    }
+                } else if (o.showLegend && nn <= 16) {
+                    int lx2 = x + w - pad - legendW;
+                    int ly2 = Chart.LegendStartY(app, y, top);
+                    int lh2 = Canvas.FontHeight(ChartFonts.Legend(app)) + app.Scale(6);
+                    for (int i = 0; i < nn; i = i + 1) {
+                        ForceNode nd = layout.nodes[i];
+                        int key = 0;
+                        if (o.iwid != 0) { key = Chart.LegendSliceKey(o.iwid, 0, i); }
+                        bool hid = false;
+                        if (i < nodeHid.Count) { hid = nodeHid[i]; }
+                        Chart.DrawLegendChip(app, lx2, ly2, legendW, lh2,
+                        ChartView.GraphNodeColor(lead, t, i), nd.name, hid, key);
+                        ly2 = ly2 + lh2;
+                    }
+                }
+
+                if (o.showTooltip && g > 0 && hoverNode >= 0 && hoverNode < nn) {
+                    ForceNode nd = layout.nodes[hoverNode];
+                    List<TooltipRow> rows = new List<TooltipRow>{
+                        TooltipRow.Of(0, o.title),
+                        TooltipRow.KeyVal(ChartView.GraphNodeColor(lead, t, hoverNode),
+                            nd.name, Chart.Commas(nd.weight)) };
+                    ChartView.TooltipCard(app, ChartView.PointerX(app), ChartView.PointerY(app), x + w, rows);
+                }
+                }
+            }

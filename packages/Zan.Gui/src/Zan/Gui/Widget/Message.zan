@@ -1,0 +1,244 @@
+using System;
+using Zan.Gui;
+namespace Zan.Gui.Widget;
+
+// 顶部居中的轻提示：外观全部来自样式层（base.css 的 message 规则与语调类），
+// 入场/离场走 CSS @keyframes（message / message.leaving），离场结束后才撤下浮层。
+// 支持可选动作按钮（如「撤销」）与悬停暂停自动关闭，不打断当前操作流。
+internal class MessageToast : Control, AppLoopParticipant {
+    public override string Kind() { return "MessageToast"; }
+    weak App ownerApp;
+    weak AppLoopRegistration registration;
+    string text;
+    string actionText;
+    Action onAction;
+    Button actionBtn;
+    int kind;
+    int closeAtMs;
+    int leaveAtMs;
+    bool open;
+    bool leaving;
+
+    internal MessageToast(string message, int tone) : this(message, tone, "", null) { }
+
+    internal MessageToast(string message, int tone, string actionLabel, Action actionHandler) : base("message") {
+        text = message == null ? "" : message;
+        actionText = actionLabel == null ? "" : actionLabel;
+        onAction = actionHandler;
+        actionBtn = null;
+        kind = tone;
+        closeAtMs = 0;
+        leaveAtMs = 0;
+        open = false;
+        leaving = false;
+        this.ClassName = MessageToast.ToneClass(tone);
+        if (actionText != "" && onAction != null) {
+            actionBtn = new Button(actionText) { ClassName = "ghost small" };
+            MessageToastAction relay = new MessageToastAction();
+            relay.toast = this;
+            actionBtn.Click.Add(relay.Invoke);
+            base.Add(actionBtn);
+        }
+    }
+
+    public override string StyleType() { return "message"; }
+
+    static string ToneClass(int tone) {
+        if (tone == 2) { return "info"; }
+        if (tone == 3) { return "success"; }
+        if (tone == 4) { return "warning"; }
+        if (tone == 5) { return "error"; }
+        return "";
+    }
+
+    internal static int VisibleMs() { return 2600; }
+    internal static int ActionVisibleMs() { return 4200; }
+    internal static int LeaveMs() { return 180; }
+
+    StyleBox ToastStyle(App app) {
+        return Style.OfRef(app, "message", this.EffectiveClass(), Style.SNormal());
+    }
+
+    internal void TriggerAction() {
+        Action fn = onAction;
+        onAction = null;
+        if (fn != null) { fn(); }
+        this.BeginLeave();
+    }
+
+    internal void Open(App app) {
+        if (app == null || text == "") { return; }
+        ownerApp = app;
+        open = true;
+        leaving = false;
+        this.SwitchClass("leaving", false);
+        int stay = actionBtn != null ? MessageToast.ActionVisibleMs() : MessageToast.VisibleMs();
+        closeAtMs = app.HostNowMs() + stay;
+        this.UseApp(app);
+        this.SetShown(true);
+        registration = app.RegisterLoopParticipant(app, this);
+        int cw = 0;
+        int ch = 0;
+        int cx = 0;
+        int cy = 0;
+        app.ContentBounds(out cx, out cy, out cw, out ch);
+        StyleBox s = this.ToastStyle(app);
+        int fs = s.FontOr(Style.FontFallback(app, "medium"));
+        int padL = s.PadLOr(app.Scale(16));
+        int padR = s.PadROr(app.Scale(16));
+        int padT = s.PadTOr(app.Scale(10));
+        int padB = s.PadBOr(app.Scale(10));
+        int tw = Canvas.MeasureText(text, fs);
+        int fh = Canvas.FontHeight(fs);
+        int btnW = 0;
+        int btnH = 0;
+        int gap = 0;
+        if (actionBtn != null) {
+            actionBtn.MeasureTree(app);
+            btnW = actionBtn.prefW > 0 ? actionBtn.prefW : app.Scale(56);
+            btnH = actionBtn.prefH > 0 ? actionBtn.prefH : app.Scale(26);
+            gap = app.Scale(10);
+        }
+        int contentH = btnH > fh ? btnH : fh;
+        int w = tw + padL + padR + gap + btnW;
+        int h = contentH + padT + padB;
+        if (w > cw - app.Scale(32) && cw > app.Scale(64)) { w = cw - app.Scale(32); }
+        int px = cx + (cw - w) / 2;
+        int py = cy + app.Scale(16);
+        this.Prefer(w, h);
+        app.overlayHost.ShowAt(app, this, px, py);
+        app.RequestRedraw();
+    }
+
+    public override void Arrange(int x, int y, int w, int h) {
+        bx = x; by = y; bw = w; bh = h;
+        if (actionBtn != null) {
+            App app = ownerApp != null ? ownerApp : Zan.Gui.App.Current;
+            int padR = app != null ? this.ToastStyle(app).PadROr(app.Scale(12)) : 12;
+            int btnW = actionBtn.prefW > 0 ? actionBtn.prefW : (app != null ? app.Scale(56) : 56);
+            int btnH = actionBtn.prefH > 0 ? actionBtn.prefH : (app != null ? app.Scale(26) : 26);
+            int ay = y + (h - btnH) / 2;
+            actionBtn.Arrange(x + w - padR - btnW, ay, btnW, btnH);
+        }
+    }
+
+    // 到时先播离场动画（message.leaving），结束后再真正撤下。
+    void BeginLeave() {
+        if (!open || leaving) { return; }
+        App app = ownerApp;
+        if (app == null || app.reducedMotion) { this.Close(); return; }
+        leaving = true;
+        leaveAtMs = app.nowMs + MessageToast.LeaveMs();
+        this.SwitchClass("leaving", true);
+        app.RequestRedraw();
+    }
+
+    void Close() {
+        if (!open) { return; }
+        open = false;
+        leaving = false;
+        closeAtMs = 0;
+        leaveAtMs = 0;
+        onAction = null;
+        AppLoopRegistration old = registration;
+        registration = null;
+        if (old != null) { old.Invalidate(); }
+        App app = ownerApp;
+        ownerApp = null;
+        if (app != null && app.overlayHost.ActiveRoot() == this) {
+            app.overlayHost.Hide(this);
+        }
+        this.SetShown(false);
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public override void OnPopupDismissed() {
+        open = false;
+        leaving = false;
+        closeAtMs = 0;
+        leaveAtMs = 0;
+        onAction = null;
+        AppLoopRegistration old = registration;
+        registration = null;
+        if (old != null) { old.Invalidate(); }
+        ownerApp = null;
+        this.SetShown(false);
+    }
+
+    bool IsPointerInside(App app) {
+        return app != null && bw > 0 && bh > 0
+            && app.mouseX >= bx && app.mouseX < bx + bw
+            && app.mouseY >= by && app.mouseY < by + bh;
+    }
+
+    public void Tick(App app, int now) {
+        if (!open) { return; }
+        if (leaving) {
+            if (now >= leaveAtMs) { this.Close(); }
+            return;
+        }
+        if (this.IsPointerInside(app)) {
+            if (closeAtMs > 0 && now + 600 > closeAtMs) {
+                closeAtMs = now + 600;
+            }
+            return;
+        }
+        if (closeAtMs > 0 && now >= closeAtMs) {
+            this.BeginLeave();
+        }
+    }
+
+    public int NextDeadline() {
+        if (!open) { return 0; }
+        return leaving ? leaveAtMs : closeAtMs;
+    }
+
+    internal bool IsLeaving() { return leaving; }
+
+    public override void OnPaint(App app) {
+        if (app == null || app.canvas == null) { return; }
+        StyleBox s = paintedStyle != null ? paintedStyle : this.ToastStyle(app);
+        int fs = s.FontOr(Style.FontFallback(app, "medium"));
+        int pl = s.PadLOr(app.Scale(16));
+        int pr = s.PadROr(app.Scale(16));
+        int pt = s.PadTOr(app.Scale(10));
+        int pb = s.PadBOr(app.Scale(10));
+        if (actionBtn != null) {
+            int btnArea = actionBtn.bw + app.Scale(10);
+            int ty = Canvas.CenterTextY(by + pt, bh - pt - pb, fs);
+            app.canvas.DrawText(bx + pl, ty, text, s.FgOr(0), fs);
+            if (btnArea > 0) { }
+        } else {
+            app.canvas.DrawTextCentered(bx + pl, by + pt, bw - pl - pr, bh - pt - pb, text, s.FgOr(0), fs);
+        }
+    }
+}
+
+public class Message {
+    static void Dispatch(App app, string text, int tone) {
+        App host = app != null ? app : App.Current;
+        if (host == null || text == null || text == "") { return; }
+        MessageToast toast = new MessageToast(text, tone);
+        toast.Open(host);
+    }
+    static void DispatchAction(App app, string text, int tone, string actionText, Action onAction) {
+        App host = app != null ? app : App.Current;
+        if (host == null || text == null || text == "") { return; }
+        MessageToast toast = new MessageToast(text, tone, actionText, onAction);
+        toast.Open(host);
+    }
+    public static void Show(string text) { Message.Show(null, text); }
+    public static void Show(App app, string text) { Message.Dispatch(app, text, 1); }
+    public static void Info(string text) { Message.Info(null, text); }
+    public static void Info(App app, string text) { Message.Dispatch(app, text, 2); }
+    public static void Success(string text) { Message.Success(null, text); }
+    public static void Success(App app, string text) { Message.Dispatch(app, text, 3); }
+    public static void Warning(string text) { Message.Warning(null, text); }
+    public static void Warning(App app, string text) { Message.Dispatch(app, text, 4); }
+    public static void Error(string text) { Message.Error(null, text); }
+    public static void Error(App app, string text) { Message.Dispatch(app, text, 5); }
+    public static void Action(string text, string actionText, Action onAction) { Message.Action(null, text, actionText, onAction); }
+    public static void Action(App app, string text, string actionText, Action onAction) { Message.DispatchAction(app, text, 1, actionText, onAction); }
+    public static void Undo(string text, Action onUndo) { Message.Undo(null, text, onUndo); }
+    public static void Undo(App app, string text, Action onUndo) { Message.DispatchAction(app, text, 3, "撤销", onUndo); }
+}

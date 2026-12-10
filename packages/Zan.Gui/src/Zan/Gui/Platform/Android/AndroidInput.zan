@@ -1,0 +1,460 @@
+#if ANDROID
+using System;
+using System.Numerics;
+using Zan.Gui.Backend;
+
+namespace Zan.Gui.Platform.Android;
+
+// AInputEvent → Gui 事件种类（与 App 约定一致）：1 移动 2 按下 3 抬起 4/5 键按下/抬起 6 字符
+// 8 关闭 13 滚轮（keycode=增量，/120 刻度）15..18 原始多指按下/移动/抬起/取消（button=指针 id）。
+// 触摸模式：0 = 传统 UI（单指拖动映射为滚轮 + 惯性），1 = 游戏（单指拖拽 + 双指捏合→Ctrl 滚轮），2 = 原始多指透传。
+// 全部在应用线程（ALooper 轮询内）执行。
+internal class AndroidInput {
+    private const float TouchSlop2 = 64.0f;
+    private const float FlingStartPxS = 250.0f;
+    private const float FlingStopPxS = 120.0f;
+    private const float FlingTauMs = 400.0f;
+    private const int History = 8;
+
+    private AndroidPlatform plat;
+    internal int mode = 0;
+
+    // 模式 0：拖动滚动
+    private bool down = false;
+    private bool drag = false;
+    private float ax = 0.0f;
+    private float ay = 0.0f;
+    private float tx = 0.0f;
+    private float ty = 0.0f;
+    private float acc = 0.0f;
+    private long[] histT;
+    private float[] histY;
+    private int histN = 0;
+    private int histI = 0;
+
+    // 惯性：由等待循环按 16 ms 节拍推进，不另开线程。
+    private bool flingActive = false;
+    private float flingV = 0.0f;
+    private float flingAcc = 0.0f;
+    private int flingX = 0;
+    private int flingY = 0;
+    private long flingLast = 0L;
+
+    // 模式 1：游戏手势
+    private int gPhase = 0; // 0 空闲 1 单指 2 双指 3 抑制
+    private int gFirst = 0;
+    private int gSecond = 0;
+    private bool gDragging = false;
+    private float gAx = 0.0f;
+    private float gAy = 0.0f;
+    private float gX = 0.0f;
+    private float gY = 0.0f;
+    private float gDist = 0.0f;
+    private float gWheel = 0.0f;
+
+    internal AndroidInput(AndroidPlatform plat) {
+        this.plat = plat;
+        this.histT = new long[8];
+        this.histY = new float[8];
+    }
+
+    internal bool FlingActive() { return this.flingActive; }
+
+    // 指尖位移 → 滚轮刻度：288/dpi，dpi 以 96 为 1 倍（density*96/160）。
+    private float WheelScale() {
+        int dpi = this.plat.DpiScale() * 96 / 100;
+        if (dpi <= 0) { dpi = 96; }
+        return 288.0f / (float)dpi;
+    }
+
+    internal void SetMode(int next) {
+        if (next < 0) { next = 0; }
+        if (next > 2) { next = 2; }
+        if (next == this.mode) { return; }
+        this.Cancel();
+        this.mode = next;
+    }
+
+    // 失焦 / 表面销毁 / 切模式：收尾进行中的手势。
+    internal void Cancel() {
+        bool wasDown = this.down;
+        this.flingActive = false;
+        this.down = false;
+        this.drag = false;
+        if (this.mode == 1) {
+            this.GameCancel(0);
+        } else if (this.mode == 2) {
+            this.plat.PushInput(18, 0, 0, -1, 0, 0, 0);
+        } else if (wasDown) {
+            this.plat.PushInput(18, (int)this.tx, (int)this.ty, 0, 0, 0, 1);
+        }
+    }
+
+    internal int Handle(nint ev) {
+        int type = AndroidNative.InputEventType(ev);
+        if (type == 2) { return this.HandleMotion(ev); }
+        if (type == 1) { return this.HandleKey(ev); }
+        return 0;
+    }
+
+    private int HandleMotion(nint ev) {
+        int raw = AndroidNative.MotionAction(ev);
+        int action = raw & 0xFF;
+        int changed = (raw & 0xFF00) >> 8;
+        if (action == 8) { // ACTION_SCROLL：鼠标滚轮 / 触控板
+            float v = AndroidNative.MotionAxisValue(ev, 9, 0L); // AXIS_VSCROLL
+            int sx = (int)AndroidNative.MotionX(ev, 0L);
+            int sy = (int)AndroidNative.MotionY(ev, 0L);
+            int delta = (int)(v * 120.0f);
+            if (delta != 0) { this.plat.PushInput(13, sx, sy, 0, delta, 0, 0); }
+            return 1;
+        }
+        if (action == 7) { // ACTION_HOVER_MOVE：鼠标悬停
+            this.plat.PushInput(1, (int)AndroidNative.MotionX(ev, 0L), (int)AndroidNative.MotionY(ev, 0L), 0, 0, 0, 0);
+            return 1;
+        }
+        if (this.mode == 2) {
+            this.flingActive = false;
+            this.RawTouch(ev, action, changed);
+            return 1;
+        }
+        if (this.mode == 1) {
+            this.flingActive = false;
+            this.GameTouch(ev, action, changed);
+            return 1;
+        }
+        int x = (int)AndroidNative.MotionX(ev, 0L);
+        int y = (int)AndroidNative.MotionY(ev, 0L);
+        if (action == 0) {
+            this.TouchDown(x, y);
+        } else if (action == 2) {
+            this.TouchMove(x, y);
+        } else if (action == 1) {
+            this.TouchUp();
+        } else if (action == 3) {
+            this.TouchCancel();
+        } else if (this.down) {
+            // 多指按下/抬起：持续跟踪主触点，拖拽手势不断。
+            this.TouchMove(x, y);
+        }
+        return 1;
+    }
+
+    private void TouchDown(int x, int y) {
+        this.flingActive = false;
+        this.down = true;
+        this.drag = false;
+        this.acc = 0.0f;
+        this.ax = (float)x;
+        this.ay = (float)y;
+        this.tx = this.ax;
+        this.ty = this.ay;
+        this.histN = 1;
+        this.histI = 1;
+        this.histT[0] = (long)Environment.TickCount64;
+        this.histY[0] = this.ty;
+        this.plat.PushInput(2, x, y, 0, 0, 0, 0);
+    }
+
+    private void TouchMove(int x, int y) {
+        if (!this.down) { return; }
+        float fx = (float)x;
+        float fy = (float)y;
+        if (!this.drag) {
+            float dx = fx - this.ax;
+            float dy = fy - this.ay;
+            if (dx * dx + dy * dy < TouchSlop2) { return; }
+            this.drag = true;
+        }
+        // 手指位移映射为滚轮步长：方向与手指拖拽自然反向。
+        this.acc = this.acc + (fy - this.ty) * this.WheelScale();
+        int delta = (int)this.acc;
+        if (delta != 0) {
+            this.acc = this.acc - (float)delta;
+            this.plat.PushInput(13, x, y, 0, delta, 0, 0);
+        }
+        this.histT[this.histI] = (long)Environment.TickCount64;
+        this.histY[this.histI] = fy;
+        this.histI = (this.histI + 1) % History;
+        if (this.histN < History) { this.histN = this.histN + 1; }
+        this.tx = fx;
+        this.ty = fy;
+        if (delta == 0) { this.plat.PushInput(1, x, y, 0, 0, 0, 1); }
+    }
+
+    private void TouchUp() {
+        if (!this.down) { return; }
+        this.down = false;
+        if (!this.drag) {
+            this.plat.PushInput(3, (int)this.ax, (int)this.ay, 0, 0, 0, 0);
+            return;
+        }
+        this.plat.PushInput(3, (int)this.tx, (int)this.ty, 0, 0, 0, 1);
+        int last = (this.histI + History - 1) % History;
+        int old = last;
+        for (int k = 0; k < this.histN; k = k + 1) {
+            int idx = (last - k + History) % History;
+            if (this.histT[idx] + 120L < this.histT[last]) { break; }
+            old = idx;
+        }
+        long span = this.histT[last] - this.histT[old];
+        if (span > 0L && this.histN >= 2) {
+            float v = (this.histY[last] - this.histY[old]) * 1000.0f / (float)span;
+            if (Math.Abs(v) >= FlingStartPxS) {
+                this.flingV = v;
+                this.flingAcc = 0.0f;
+                this.flingX = (int)this.tx;
+                this.flingY = (int)this.ty;
+                this.flingLast = (long)Environment.TickCount64;
+                this.flingActive = true;
+            }
+        }
+    }
+
+    // ACTION_CANCEL：退回按压与指针捕获，绝不合成点击释放。
+    private void TouchCancel() {
+        if (!this.down) { return; }
+        this.down = false;
+        this.drag = false;
+        this.flingActive = false;
+        this.plat.PushInput(18, (int)this.tx, (int)this.ty, 0, 0, 0, 1);
+    }
+
+    // 惯性推进：指数衰减，按经过时间积分成滚轮增量。
+    internal void TickFling() {
+        if (!this.flingActive) { return; }
+        long now = (long)Environment.TickCount64;
+        float dt = (float)(now - this.flingLast) / 1000.0f;
+        if (dt <= 0.0f) { return; }
+        this.flingLast = now;
+        this.flingV = this.flingV * (float)MathUtil.Exp((double)(0.0f - dt * 1000.0f / FlingTauMs));
+        this.flingAcc = this.flingAcc + this.flingV * dt * this.WheelScale();
+        int delta = (int)this.flingAcc;
+        if (delta != 0) {
+            this.flingAcc = this.flingAcc - (float)delta;
+            this.plat.PushInput(13, this.flingX, this.flingY, 0, delta, 0, 0);
+        }
+        if (Math.Abs(this.flingV) < FlingStopPxS) { this.flingActive = false; }
+    }
+
+    private void RawTouch(nint ev, int action, int changed) {
+        long count = AndroidNative.MotionPointerCount(ev);
+        if (count > 32L) { count = 32L; }
+        if (action == 0 || action == 5 || action == 1 || action == 6) {
+            if ((long)changed < count) {
+                int pid = AndroidNative.MotionPointerId(ev, (long)changed);
+                int x = (int)AndroidNative.MotionX(ev, (long)changed);
+                int y = (int)AndroidNative.MotionY(ev, (long)changed);
+                this.plat.PushInput((action == 0 || action == 5) ? 15 : 17, x, y, pid, 0, 0, 0);
+            }
+        } else if (action == 2 || action == 3) {
+            if (action == 3 && count == 0L) {
+                this.plat.PushInput(18, 0, 0, -1, 0, 0, 0);
+                return;
+            }
+            for (long i = 0L; i < count; i = i + 1L) {
+                int pid = AndroidNative.MotionPointerId(ev, i);
+                int x = (int)AndroidNative.MotionX(ev, i);
+                int y = (int)AndroidNative.MotionY(ev, i);
+                this.plat.PushInput(action == 2 ? 16 : 18, x, y, pid, 0, 0, 0);
+            }
+        }
+    }
+
+    // ---- 模式 1：游戏手势（单指拖拽，双指中点 + 捏合 → Ctrl 滚轮）----
+    private int FindPointer(nint ev, long count, int id) {
+        for (long i = 0L; i < count; i = i + 1L) {
+            if (AndroidNative.MotionPointerId(ev, i) == id) { return (int)i; }
+        }
+        return -1;
+    }
+
+    private void GameCancel(int phase) {
+        if (this.gPhase == 1 || this.gPhase == 2) {
+            this.plat.PushInput(3, (int)this.gX, (int)this.gY, 0, 0, 0, 1);
+        }
+        this.gPhase = phase;
+        this.gDragging = false;
+        this.gDist = 0.0f;
+        this.gWheel = 0.0f;
+    }
+
+    private void GameSingleMove(float x, float y) {
+        float dx = x - this.gAx;
+        float dy = y - this.gAy;
+        this.gX = x;
+        this.gY = y;
+        if (dx * dx + dy * dy >= TouchSlop2) { this.gDragging = true; }
+        if (this.gDragging) { this.plat.PushInput(1, (int)x, (int)y, 0, 0, 0, 1); }
+    }
+
+    private void GamePair(nint ev, int ia, int ib) {
+        float x0 = AndroidNative.MotionX(ev, (long)ia);
+        float y0 = AndroidNative.MotionY(ev, (long)ia);
+        float x1 = AndroidNative.MotionX(ev, (long)ib);
+        float y1 = AndroidNative.MotionY(ev, (long)ib);
+        this.gX = (x0 + x1) * 0.5f;
+        this.gY = (y0 + y1) * 0.5f;
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        this.gDist = Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    private void GameTouch(nint ev, int action, int changed) {
+        long count = AndroidNative.MotionPointerCount(ev);
+        int changedId = (long)changed < count ? AndroidNative.MotionPointerId(ev, (long)changed) : -1;
+        if (action == 3) { this.GameCancel(0); return; }
+        if (action == 0) {
+            this.GameCancel(0);
+            if (count != 1L) { this.gPhase = 3; return; }
+            this.gPhase = 1;
+            this.gFirst = changedId;
+            this.gDragging = false;
+            this.gX = AndroidNative.MotionX(ev, 0L);
+            this.gY = AndroidNative.MotionY(ev, 0L);
+            this.gAx = this.gX;
+            this.gAy = this.gY;
+            this.plat.PushInput(1, (int)this.gX, (int)this.gY, 0, 0, 0, 0);
+            this.plat.PushInput(2, (int)this.gX, (int)this.gY, 0, 0, 0, 0);
+            return;
+        }
+        if (this.gPhase == 0) { return; }
+        if (this.gPhase == 3) {
+            if (action == 1 || count == 0L || (action == 6 && count == 1L)) { this.gPhase = 0; }
+            return;
+        }
+        int ia = this.FindPointer(ev, count, this.gFirst);
+        if (ia < 0) { this.GameCancel(count > 0L ? 3 : 0); return; }
+        if (this.gPhase == 1) {
+            float x = AndroidNative.MotionX(ev, (long)ia);
+            float y = AndroidNative.MotionY(ev, (long)ia);
+            if (action == 5) {
+                int ib0 = this.FindPointer(ev, count, changedId);
+                if (ib0 < 0 || changedId == this.gFirst) { this.GameCancel(3); return; }
+                this.plat.PushInput(3, (int)x, (int)y, 0, 0, 0, 1);
+                this.gPhase = 2;
+                this.gSecond = changedId;
+                this.gWheel = 0.0f;
+                this.GamePair(ev, ia, ib0);
+                this.plat.PushInput(1, (int)this.gX, (int)this.gY, 0, 0, 0, 2);
+            } else if (action == 1 && changedId == this.gFirst) {
+                this.GameSingleMove(x, y);
+                bool dragged = this.gDragging;
+                this.plat.PushInput(3, (int)(dragged ? this.gX : this.gAx), (int)(dragged ? this.gY : this.gAy),
+                    0, 0, 0, dragged ? 1 : 0);
+                this.gPhase = 0;
+                this.gDragging = false;
+            } else if (action == 2 && count == 1L) {
+                this.GameSingleMove(x, y);
+            } else {
+                this.GameCancel(3);
+            }
+            return;
+        }
+        int ib = this.FindPointer(ev, count, this.gSecond);
+        if (ib < 0) { this.GameCancel(count > 0L ? 3 : 0); return; }
+        if (action == 1 || (action == 6 && (changedId == this.gFirst || changedId == this.gSecond))) {
+            this.GamePair(ev, ia, ib);
+            this.GameCancel(action == 1 ? 0 : 3);
+        } else if (action == 2) {
+            float previous = this.gDist;
+            this.GamePair(ev, ia, ib);
+            this.plat.PushInput(1, (int)this.gX, (int)this.gY, 0, 0, 0, 2);
+            if (previous > 0.0f && this.gDist > 0.0f) {
+                this.gWheel = this.gWheel + (float)(120.0 * MathUtil.Log((double)(this.gDist / previous)) / MathUtil.Log(2.0));
+                int delta = (int)this.gWheel;
+                if (delta != 0) {
+                    this.gWheel = this.gWheel - (float)delta;
+                    this.plat.PushInput(13, (int)this.gX, (int)this.gY, 0, delta, 1, 0);
+                }
+            } else {
+                this.gWheel = 0.0f;
+            }
+        }
+    }
+
+    // ---- 按键：返回键 → 关闭（ZAN_GUI_BACK_AS_ESCAPE=1 时当 Esc）；其余键与桌面一致：
+    // 映射到 Win32 VK 码发 4（按下，含自动重复）/ 5（抬起），可打印字符与退格/Tab/回车另发 6。
+    private int HandleKey(nint ev) {
+        int kc = AndroidNative.KeyCode(ev);
+        int act = AndroidNative.KeyAction(ev);
+        if (kc == 4) { // AKEYCODE_BACK
+            if (this.plat.BackAsEscape()) {
+                if (act == 1 || (act == 0 && AndroidNative.KeyRepeatCount(ev) == 0)) {
+                    this.plat.PushInput(act == 0 ? 4 : 5, 0, 0, 0, 27, 0, 0);
+                }
+            } else if (act == 0 && AndroidNative.KeyRepeatCount(ev) == 0) {
+                this.plat.PushInput(8, 0, 0, 0, 0, 0, 0);
+            }
+            return 1;
+        }
+        if (act != 0 && act != 1) { return 1; } // ACTION_MULTIPLE：文本由 IME 通道送达
+        int meta = AndroidNative.KeyMetaState(ev);
+        int mods = 0;
+        if ((meta & 0x1000) != 0 || (meta & 0x10000) != 0) { mods = mods | 1; } // CTRL_ON / META_ON → Ctrl
+        if ((meta & 0x1) != 0) { mods = mods | 2; }    // SHIFT_ON
+        if ((meta & 0x2) != 0) { mods = mods | 4; }    // ALT_ON
+        int vk = AndroidInput.MapKeyCode(kc);
+        if (vk != 0) { this.plat.PushInput(act == 0 ? 4 : 5, 0, 0, 0, vk, mods, 0); }
+        if (act != 0) { return 1; }
+        if ((mods & 5) != 0) { return 1; } // Ctrl/Alt 组合只走按键事件
+        int ch = 0;
+        if (kc == 67 || kc == 112) {           // DEL / FORWARD_DEL（与旧壳一致都当退格字符）
+            ch = 8;
+        } else if (kc == 66 || kc == 160) {    // ENTER / NUMPAD_ENTER
+            ch = 13;
+        } else if (kc == 61) {                 // TAB
+            ch = 9;
+        } else if (kc == 62) {
+            ch = 32;
+        } else if (kc >= 7 && kc <= 16) {
+            ch = 48 + (kc - 7);
+        } else if (kc >= 29 && kc <= 54) {
+            ch = ((mods & 2) != 0 ? 65 : 97) + (kc - 29);
+        }
+        if (ch != 0) { this.plat.PushInput(6, 0, 0, 0, ch, mods, 0); }
+        return 1;
+    }
+
+    // AKEYCODE_* → Win32 VK（App/控件按 VK 处理导航、编辑与快捷键）；不认识的返回 0。
+    internal static int MapKeyCode(int kc) {
+        if (kc >= 29 && kc <= 54) { return 0x41 + (kc - 29); }   // A..Z
+        if (kc >= 7 && kc <= 16) { return 0x30 + (kc - 7); }     // 0..9
+        if (kc >= 131 && kc <= 142) { return 0x70 + (kc - 131); } // F1..F12
+        if (kc >= 144 && kc <= 153) { return 0x60 + (kc - 144); } // NUMPAD_0..9
+        if (kc == 19) { return 0x26; }   // DPAD_UP
+        if (kc == 20) { return 0x28; }   // DPAD_DOWN
+        if (kc == 21) { return 0x25; }   // DPAD_LEFT
+        if (kc == 22) { return 0x27; }   // DPAD_RIGHT
+        if (kc == 23) { return 0x0D; }   // DPAD_CENTER
+        if (kc == 66 || kc == 160) { return 0x0D; } // ENTER
+        if (kc == 67) { return 0x08; }   // DEL（退格）
+        if (kc == 112) { return 0x2E; }  // FORWARD_DEL
+        if (kc == 61) { return 0x09; }   // TAB
+        if (kc == 62) { return 0x20; }   // SPACE
+        if (kc == 111) { return 0x1B; }  // ESCAPE
+        if (kc == 92) { return 0x21; }   // PAGE_UP
+        if (kc == 93) { return 0x22; }   // PAGE_DOWN
+        if (kc == 122) { return 0x24; }  // MOVE_HOME
+        if (kc == 123) { return 0x23; }  // MOVE_END
+        if (kc == 124) { return 0x2D; }  // INSERT
+        if (kc == 59 || kc == 60) { return 0x10; }   // SHIFT
+        if (kc == 113 || kc == 114) { return 0x11; } // CTRL
+        if (kc == 57 || kc == 58) { return 0x12; }   // ALT
+        if (kc == 117 || kc == 118) { return 0x5B; } // META → LWIN
+        if (kc == 115) { return 0x14; }  // CAPS_LOCK
+        if (kc == 55) { return 0xBC; }   // COMMA
+        if (kc == 56) { return 0xBE; }   // PERIOD
+        if (kc == 69) { return 0xBD; }   // MINUS
+        if (kc == 70) { return 0xBB; }   // EQUALS
+        if (kc == 71) { return 0xDB; }   // LEFT_BRACKET
+        if (kc == 72) { return 0xDD; }   // RIGHT_BRACKET
+        if (kc == 73) { return 0xDC; }   // BACKSLASH
+        if (kc == 74) { return 0xBA; }   // SEMICOLON
+        if (kc == 75) { return 0xDE; }   // APOSTROPHE
+        if (kc == 76) { return 0xBF; }   // SLASH
+        if (kc == 68) { return 0xC0; }   // GRAVE
+        return 0;
+    }
+}
+#endif

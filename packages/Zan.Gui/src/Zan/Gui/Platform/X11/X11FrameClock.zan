@@ -1,0 +1,219 @@
+using System;
+
+namespace Zan.Gui.Platform.X11;
+
+// X11 帧时钟的纯逻辑部分；不碰 X11/GLX 符号，任意宿主可编译与单测（tests/gui/x11_frame_clock_test.zan）。
+//
+// 两种节拍源：
+//   合成器同步（EWMH _NET_WM_SYNC_REQUEST 扩展计数器 + _NET_WM_FRAME_DRAWN）：帧开始把扩展计数器置奇数、
+//     帧结束置偶数；合成器画完这一帧回 _NET_WM_FRAME_DRAWN（带同一计数值），收到即可开下一帧——
+//     与 GTK/Qt 的帧时钟同一协议。合成器 3 个刷新周期不回（窗口被遮挡/合成器不支持）就退回预测，
+//     连续 MaxMisses 帧不回则本窗口停用同步。
+//   预测 vblank：按当前 CRTC 刷新周期（可为分数，如 59.94 Hz）从相位锚点推下一个 vblank；锚点来自
+//     FRAME_DRAWN 到达时刻或 GLX_OML_sync_control 的 UST（最近一次 vblank 时间）。没有锚点时相位任意，
+//     实际上屏仍由 GLX 交换间隔 1 对齐。
+// 所有时间都是 Stopwatch 微秒。
+public class X11FrameClock {
+    long intervalUs = 16667L;
+    long anchorUs = -1L;
+    long lastSlotUs = -1L;
+    bool armed;
+    long targetUs;
+
+    bool sync;
+    long counter;
+    bool awaitingDrawn;
+    bool drawnSinceEnd;
+    long endedAtUs;
+    long endedValue = -1L;
+    long pendingExt = -1L;
+    long pendingBasic = -1L;
+    int misses;
+    // 宣告了 _NET_WM_FRAME_DRAWN 却连续这么多帧不回（部分窗口管理器只宣告不发送）：本窗口停用同步、改走预测，
+    // 免得被 3 个周期的兜底超时拖成 1/3 帧率。
+    public const int MaxMisses = 3;
+
+    public long IntervalUs { get { return intervalUs; } }
+    public bool Armed { get { return armed; } }
+    public bool Sync { get { return sync; } }
+    public long Counter { get { return counter; } }
+    public bool AwaitingDrawn { get { return awaitingDrawn; } }
+
+    public void SetRefreshHz(double hz) {
+        if (hz >= 1.0 && hz <= 1000.0) { intervalUs = (long)(1000000.0 / hz + 0.5); }
+    }
+
+    // _NET_WM_FRAME_TIMINGS 的刷新周期（微秒，0 = 未知）。
+    public void SetIntervalUs(long us) {
+        if (us >= 1000L && us <= 1000000L) { intervalUs = us; }
+    }
+
+    public void NoteVblank(long tUs) { anchorUs = tUs; }
+
+    public void EnableSync(bool on) {
+        sync = on;
+        misses = 0;
+        awaitingDrawn = false;
+        drawnSinceEnd = false;
+    }
+
+    // 下一个未发放过的预测 vblank（≥ nowUs）。
+    public long NextVblank(long nowUs) {
+        long iv = intervalUs;
+        long anchor = anchorUs >= 0L ? anchorUs : nowUs;
+        long d = nowUs - anchor;
+        long k = d >= 0L ? (d + iv - 1L) / iv : 0L - ((0L - d) / iv);
+        long next = anchor + k * iv;
+        while (lastSlotUs >= 0L && next <= lastSlotUs + iv / 2L) { next = next + iv; }
+        return next;
+    }
+
+    // 主线程 RequestDisplayFrame：武装一次。已武装时不挪目标。
+    public void Arm(long nowUs) {
+        if (armed) { return; }
+        armed = true;
+        if (sync && awaitingDrawn) {
+            long giveUp = endedAtUs + 3L * intervalUs;
+            targetUs = giveUp > nowUs ? giveUp : this.NextVblank(nowUs);
+        } else if (sync && drawnSinceEnd) {
+            targetUs = nowUs;
+        } else {
+            targetUs = this.NextVblank(nowUs);
+        }
+    }
+
+    // poll 超时用：-1 = 未武装（不限）。
+    public long DeadlineUs() { return armed ? targetUs : -1L; }
+
+    public bool Take(long nowUs) {
+        if (!armed || nowUs < targetUs) { return false; }
+        if (sync && awaitingDrawn) {
+            misses = misses + 1;
+            if (misses >= MaxMisses) {
+                sync = false;
+                awaitingDrawn = false;
+            }
+        }
+        armed = false;
+        lastSlotUs = targetUs;
+        drawnSinceEnd = false;
+        return true;
+    }
+
+    // ---- 合成器同步 ----
+
+    // 帧开始：扩展计数器置奇数。-1 = 未启用同步。
+    public long FrameBegin() {
+        if (!sync) { return -1L; }
+        if (counter % 2L == 0L) { counter = counter + 1L; }
+        return counter;
+    }
+
+    // 帧结束：扩展计数器置偶数（窗口管理器在 _NET_WM_SYNC_REQUEST 里给了更大的值就用它）。
+    public long FrameEnd(long nowUs) {
+        if (!sync) { return -1L; }
+        if (counter % 2L != 0L) { counter = counter + 1L; } else { counter = counter + 2L; }
+        if (pendingExt > counter) {
+            counter = pendingExt % 2L == 0L ? pendingExt : pendingExt + 1L;
+        }
+        pendingExt = -1L;
+        awaitingDrawn = true;
+        drawnSinceEnd = false;
+        endedAtUs = nowUs;
+        endedValue = counter;
+        return counter;
+    }
+
+    public void NoteSyncRequest(long value, bool extended) {
+        if (extended) { pendingExt = value; } else { pendingBasic = value; }
+    }
+
+    // 帧结束后应写入基本计数器的值（窗口管理器调整大小时的同步请求），-1 = 无。取一次即清。
+    public long TakePendingBasic() {
+        long v = pendingBasic;
+        pendingBasic = -1L;
+        return v;
+    }
+
+    // _NET_WM_FRAME_DRAWN：值不早于最近结束的帧才算数（旧帧的迟到回执忽略）。
+    public bool NoteFrameDrawn(long value, long nowUs) {
+        if (!sync || endedValue < 0L || value < endedValue) { return false; }
+        awaitingDrawn = false;
+        drawnSinceEnd = true;
+        misses = 0;
+        anchorUs = nowUs;
+        if (armed && targetUs > nowUs) { targetUs = nowUs; }
+        return true;
+    }
+}
+
+// XRandR 与 XSync 的纯计算。
+public static class X11Randr {
+    public const long ModeInterlace = 0x10L;
+    public const long ModeDoubleScan = 0x20L;
+
+    // 模式刷新率（Hz，保留小数）：dotClock / (hTotal × vTotal)，隔行 ×2、倍扫 ÷2。0 = 无效。
+    public static double ModeRateHz(long dotClock, int hTotal, int vTotal, long flags) {
+        if (dotClock <= 0L || hTotal <= 0 || vTotal <= 0) { return 0.0; }
+        double v = (double)vTotal;
+        if ((flags & ModeDoubleScan) != 0L) { v = v * 2.0; }
+        if ((flags & ModeInterlace) != 0L) { v = v / 2.0; }
+        double hz = (double)dotClock / ((double)hTotal * v);
+        if (hz < 1.0 || hz > 1000.0) { return 0.0; }
+        return hz;
+    }
+
+    // 与窗口矩形重叠面积最大的 CRTC 下标；都不重叠则取窗口中心最近的；没有可用 CRTC 返回 -1。
+    // rects = [x, y, w, h] × count，w/h ≤ 0 表示未启用。
+    public static int PickCrtc(int[] rects, int count, int wx, int wy, int ww, int wh) {
+        int best = -1;
+        long bestArea = 0L;
+        long bestDist = -1L;
+        int cx = wx + ww / 2;
+        int cy = wy + wh / 2;
+        for (int i = 0; i < count; i = i + 1) {
+            int x = rects[i * 4];
+            int y = rects[i * 4 + 1];
+            int w = rects[i * 4 + 2];
+            int h = rects[i * 4 + 3];
+            if (w <= 0 || h <= 0) { continue; }
+            int ix = x > wx ? x : wx;
+            int iy = y > wy ? y : wy;
+            int ax = x + w < wx + ww ? x + w : wx + ww;
+            int ay = y + h < wy + wh ? y + h : wy + wh;
+            long area = (ax > ix && ay > iy) ? (long)(ax - ix) * (long)(ay - iy) : 0L;
+            long dx = (long)(cx - (x + w / 2));
+            long dy = (long)(cy - (y + h / 2));
+            long dist = dx * dx + dy * dy;
+            bool take = area > bestArea || (bestArea == 0L && area == 0L && (best < 0 || dist < bestDist));
+            if (take) {
+                best = i;
+                bestArea = area;
+                bestDist = dist;
+            }
+        }
+        return best;
+    }
+
+    // XSyncValue {int hi; unsigned lo} 按值传参时打包成一个 64 位整数寄存器（小端：hi 在低 32 位）。
+    public static long PackSyncValue(long value) {
+        long hi = (value >> 32) & 0xFFFFFFFFL;
+        long lo = value & 0xFFFFFFFFL;
+        return hi | (lo << 32);
+    }
+
+    // 客户端消息里的 64 位计数值：data.l[lowIdx] 低 32 位、data.l[lowIdx+1] 高 32 位。
+    public static long JoinLongs(long low, long high) {
+        return (low & 0xFFFFFFFFL) | ((high & 0xFFFFFFFFL) << 32);
+    }
+
+    // EWMH _NET_SUPPORTED 原子表里是否含某原子。
+    public static bool AtomListHas(long[] atoms, int count, long atom) {
+        if (atoms == null || atom == 0L) { return false; }
+        int n = count < atoms.Length ? count : atoms.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            if (atoms[i] == atom) { return true; }
+        }
+        return false;
+    }
+}

@@ -1,0 +1,516 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Backend.Platform.Abstractions;
+
+using Zan.Gui.Platform.Abstractions;
+namespace Zan.Gui.Platform.MacOS;
+
+// NSAccessibility 桥：内容视图（ZanMacView）补上 accessibilityChildren / FocusedUIElement / HitTest，
+// 无障碍树每个节点对应一个 ZanAXElement（NSAccessibilityElement 子类）实例，属性全部按节点 id 实时回查
+// IAccessibilitySource（帧矩形、值、焦点随时最新）。元素按（挂接序号, 节点 id）缓存，保持身份稳定。
+public class MacAccessibility : IPlatformAccessibility {
+    public bool AxAttach(nint window, IAccessibilitySource source) { return MacPlatform.AxAttach(window, source); }
+    public bool AxOffer(nint window, IAccessibilityActivator activator) { return MacPlatform.AxOffer(window, activator); }
+    public void AxDetach(nint window) { MacPlatform.AxDetach(window); }
+    public void AxNotify(nint window, int kind, int id) { MacPlatform.AxNotify(window, kind, id); }
+    public bool AxClientActive(nint window) { return MacPlatform.AxClientActive(window); }
+}
+
+internal class MacAxWindow {
+    public nint Window;
+    public nint View;
+    public IAccessibilitySource Source;   // null：只登记了激活者，尚未被查询
+    public weak IAccessibilityActivator Activator;
+    public long Serial;
+    public int LastQueryMs;
+    public bool Queried;
+}
+
+public partial class MacPlatform {
+    private static List<MacAxWindow> axWindows;
+    private static Dictionary<long, long> axElemByKey;
+    private static Dictionary<long, long> axKeyByElem;
+    private static nint axElemClass = (nint)0;
+    private static bool axViewHooked = false;
+    private static long axSerial = 0L;
+    private static nint fnAxPost = (nint)0;
+    private static nint fnAxRoleDesc = (nint)0;
+
+    internal static bool AxAttach(nint hwnd, IAccessibilitySource src) {
+        if (!MacPlatform.EnsureInit() || src == null) { return false; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || rec.ContentView == (nint)0) { return false; }
+        if (!MacPlatform.AxEnsureClasses()) { return false; }
+        MacPlatform.AxDetach(hwnd);
+        MacAxWindow w = new MacAxWindow();
+        w.Window = hwnd;
+        w.View = rec.ContentView;
+        w.Source = src;
+        MacPlatform.axSerial = MacPlatform.axSerial + 1L;
+        w.Serial = MacPlatform.axSerial;
+        w.LastQueryMs = 0;
+        w.Queried = false;
+        MacPlatform.axWindows.Add(w);
+        return true;
+    }
+
+    // 默认开启的登记：装好内容视图的查询入口（类级，一次），记下激活者；首次查询时 AxLive 才建树。
+    internal static bool AxOffer(nint hwnd, IAccessibilityActivator activator) {
+        if (!MacPlatform.EnsureInit() || activator == null) { return false; }
+        if (MacPlatform.AxByWindow(hwnd) != null) { return true; }
+        MacWinRecord rec = MacPlatform.FindWin(hwnd);
+        if (rec == null || rec.ContentView == (nint)0) { return false; }
+        if (!MacPlatform.AxEnsureClasses()) { return false; }
+        MacAxWindow w = new MacAxWindow();
+        w.Window = hwnd;
+        w.View = rec.ContentView;
+        w.Source = null;
+        w.Activator = activator;
+        w.Serial = 0L;
+        w.LastQueryMs = 0;
+        w.Queried = false;
+        MacPlatform.axWindows.Add(w);
+        return true;
+    }
+    // 内容视图的查询入口：已有数据源直接用；只有激活者的先激活（激活者通常会 AxAttach 换掉登记）。
+    private static MacAxWindow AxLive(nint view) {
+        MacAxWindow w = MacPlatform.AxByView(view);
+        if (w == null || w.Source != null) { return w; }
+        IAccessibilityActivator act = w.Activator;
+        if (act == null) { return null; }
+        IAccessibilitySource src = act.AxActivate(w.Window);
+        if (src == null) { return null; }
+        MacAxWindow now = MacPlatform.AxByView(view);
+        if (now != null && now.Source != null) { return now; }
+        if (!MacPlatform.AxAttach(w.Window, src)) { return null; }
+        return MacPlatform.AxByView(view);
+    }
+
+    internal static void AxDetach(nint hwnd) {
+        if (MacPlatform.axWindows == null) { return; }
+        for (int i = MacPlatform.axWindows.Count - 1; i >= 0; i = i - 1) {
+            MacAxWindow w = MacPlatform.axWindows[i];
+            if (w.Window != hwnd) { continue; }
+            MacPlatform.AxDropElements(w.Serial, null);
+            MacPlatform.axWindows.RemoveAt(i);
+        }
+    }
+
+    internal static bool AxClientActive(nint hwnd) {
+        MacAxWindow w = MacPlatform.AxByWindow(hwnd);
+        if (w == null || w.Source == null || !w.Queried) { return false; }
+        int age = BackendWindow.GetTickMs() - w.LastQueryMs;
+        return age >= 0 && age < 30000;
+    }
+
+    internal static void AxNotify(nint hwnd, int kind, int id) {
+        MacAxWindow w = MacPlatform.AxByWindow(hwnd);
+        if (w == null || w.Source == null || MacPlatform.fnAxPost == (nint)0) { return; }
+        string name = "";
+        nint target = (nint)0;
+        if (kind == 1) {
+            name = "NSAccessibilityFocusedUIElementChangedNotification";
+            target = id >= 0 ? MacPlatform.AxElementFor(w, id) : w.View;
+        } else if (kind == 2) {
+            name = "NSAccessibilityValueChangedNotification";
+            target = MacPlatform.AxElementFor(w, id);
+        } else if (kind == 3) {
+            name = "NSAccessibilityLayoutChangedNotification";
+            target = w.View;
+            MacPlatform.AxPrune(w);
+        } else if (kind == 4) {
+            name = "NSAccessibilitySelectedChildrenChangedNotification";
+            target = MacPlatform.AxElementFor(w, id);
+        } else if (kind == 5) {
+            name = "NSAccessibilityTitleChangedNotification";
+            target = MacPlatform.AxElementFor(w, id);
+        }
+        nint note = MacPlatform.AxConstString(name);
+        if (target == (nint)0 || note == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacPlatform.fnAxPost, target, note);
+    }
+
+    private static nint AxConstString(string symbol) {
+        nint slot = Interop.Symbol(MacPlatform.appKitLib, symbol);
+        return slot != (nint)0 ? Marshal.ReadIntPtr(slot, 0) : (nint)0;
+    }
+
+    private static bool AxEnsureClasses() {
+        if (MacPlatform.axElemClass != (nint)0 && MacPlatform.axViewHooked) { return true; }
+        if (!MacPlatform.EnsureClasses()) { return false; }
+        if (MacPlatform.axWindows == null) {
+            MacPlatform.axWindows = new List<MacAxWindow>();
+            MacPlatform.axElemByKey = new Dictionary<long, long>();
+            MacPlatform.axKeyByElem = new Dictionary<long, long>();
+        }
+        MacPlatform.fnAxPost = Interop.Symbol(MacPlatform.appKitLib, "NSAccessibilityPostNotification");
+        MacPlatform.fnAxRoleDesc = Interop.Symbol(MacPlatform.appKitLib, "NSAccessibilityRoleDescription");
+        string rect = "{CGRect={CGPoint=dd}{CGSize=dd}}";
+        if (MacPlatform.axElemClass == (nint)0) {
+            nint cls = MacPlatform.AllocateClass("NSAccessibilityElement", "ZanAXElement");
+            if (cls != (nint)0) {
+                MacPlatform.AddMethod(cls, "accessibilityRole", NativeMemory.FunctionPointer(MacPlatform.AxElemRole), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilitySubrole", NativeMemory.FunctionPointer(MacPlatform.AxElemSubrole), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityRoleDescription", NativeMemory.FunctionPointer(MacPlatform.AxElemRoleDescription), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityLabel", NativeMemory.FunctionPointer(MacPlatform.AxElemLabel), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityTitle", NativeMemory.FunctionPointer(MacPlatform.AxElemTitle), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityValue", NativeMemory.FunctionPointer(MacPlatform.AxElemValue), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityPlaceholderValue", NativeMemory.FunctionPointer(MacPlatform.AxElemPlaceholder), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityFrame", NativeMemory.FunctionPointer(MacPlatform.AxElemFrame), rect + "@:");
+                MacPlatform.AddMethod(cls, "accessibilityParent", NativeMemory.FunctionPointer(MacPlatform.AxElemParent), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityChildren", NativeMemory.FunctionPointer(MacPlatform.AxElemChildren), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityWindow", NativeMemory.FunctionPointer(MacPlatform.AxElemWindow), "@@:");
+                MacPlatform.AddMethod(cls, "accessibilityTopLevelUIElement", NativeMemory.FunctionPointer(MacPlatform.AxElemWindow), "@@:");
+                MacPlatform.AddMethod(cls, "isAccessibilityElement", NativeMemory.FunctionPointer(MacPlatform.ImpYes), "c@:");
+                MacPlatform.AddMethod(cls, "isAccessibilityEnabled", NativeMemory.FunctionPointer(MacPlatform.AxElemEnabled), "c@:");
+                MacPlatform.AddMethod(cls, "isAccessibilityFocused", NativeMemory.FunctionPointer(MacPlatform.AxElemFocused), "c@:");
+                MacPlatform.AddMethod(cls, "isAccessibilitySelected", NativeMemory.FunctionPointer(MacPlatform.AxElemSelected), "c@:");
+                MacPlatform.AddMethod(cls, "accessibilityPerformPress", NativeMemory.FunctionPointer(MacPlatform.AxElemPress), "c@:");
+                MacPlatform.AddMethod(cls, "accessibilityPerformIncrement", NativeMemory.FunctionPointer(MacPlatform.AxElemIncrement), "c@:");
+                MacPlatform.AddMethod(cls, "accessibilityPerformDecrement", NativeMemory.FunctionPointer(MacPlatform.AxElemDecrement), "c@:");
+                MacPlatform.AddMethod(cls, "setAccessibilityFocused:", NativeMemory.FunctionPointer(MacPlatform.AxElemSetFocused), "v@:c");
+                MacPlatform.AddMethod(cls, "setAccessibilitySelected:", NativeMemory.FunctionPointer(MacPlatform.AxElemSetSelected), "v@:c");
+                MacPlatform.AddMethod(cls, "setAccessibilityValue:", NativeMemory.FunctionPointer(MacPlatform.AxElemSetValue), "v@:@");
+                MacPlatform.RegisterClass(cls);
+            }
+            MacPlatform.axElemClass = MacPlatform.MacClass("ZanAXElement");
+        }
+        if (!MacPlatform.axViewHooked && MacPlatform.viewClass != (nint)0) {
+            nint vc = MacPlatform.viewClass;
+            MacPlatform.AddMethod(vc, "accessibilityChildren", NativeMemory.FunctionPointer(MacPlatform.AxViewChildren), "@@:");
+            MacPlatform.AddMethod(vc, "accessibilityFocusedUIElement", NativeMemory.FunctionPointer(MacPlatform.AxViewFocused), "@@:");
+            MacPlatform.AddMethod(vc, "accessibilityHitTest:", NativeMemory.FunctionPointer(MacPlatform.AxViewHitTest), "@@:{CGPoint=dd}");
+            MacPlatform.AddMethod(vc, "isAccessibilityElement", NativeMemory.FunctionPointer(MacPlatform.ImpYes), "c@:");
+            MacPlatform.AddMethod(vc, "accessibilityRole", NativeMemory.FunctionPointer(MacPlatform.AxViewRole), "@@:");
+            MacPlatform.axViewHooked = true;
+        }
+        return MacPlatform.axElemClass != (nint)0 && MacPlatform.axViewHooked;
+    }
+
+    // ---- 查找 -------------------------------------------------------------
+    private static MacAxWindow AxByWindow(nint hwnd) {
+        if (MacPlatform.axWindows == null) { return null; }
+        for (int i = 0; i < MacPlatform.axWindows.Count; i = i + 1) {
+            if (MacPlatform.axWindows[i].Window == hwnd) { return MacPlatform.axWindows[i]; }
+        }
+        return null;
+    }
+    private static MacAxWindow AxByView(nint view) {
+        if (MacPlatform.axWindows == null) { return null; }
+        for (int i = 0; i < MacPlatform.axWindows.Count; i = i + 1) {
+            if (MacPlatform.axWindows[i].View == view) { return MacPlatform.axWindows[i]; }
+        }
+        return null;
+    }
+    private static MacAxWindow AxBySerial(long serial) {
+        if (MacPlatform.axWindows == null) { return null; }
+        for (int i = 0; i < MacPlatform.axWindows.Count; i = i + 1) {
+            if (MacPlatform.axWindows[i].Serial == serial) { return MacPlatform.axWindows[i]; }
+        }
+        return null;
+    }
+    private static void AxTouch(MacAxWindow w) {
+        w.Queried = true;
+        w.LastQueryMs = BackendWindow.GetTickMs();
+    }
+    private static long AxKey(long serial, int id) { return (serial << 32) | ((long)id & 0xFFFFFFFFL); }
+
+    // 节点 id → 元素（按需创建并缓存）；id 不存在返回 0。
+    private static nint AxElementFor(MacAxWindow w, int id) {
+        if (w == null || id < 0) { return (nint)0; }
+        if (id == w.Source.AxRoot()) { return w.View; }
+        long key = MacPlatform.AxKey(w.Serial, id);
+        long found = 0L;
+        if (MacPlatform.axElemByKey.TryGetValue(key, out found)) { return (nint)found; }
+        if (w.Source.AxBounds(id) == null) { return (nint)0; }
+        nint el = MacPlatform.ObjcSend(MacPlatform.ObjcSend(MacPlatform.axElemClass, "alloc"), "init");
+        if (el == (nint)0) { return (nint)0; }
+        MacPlatform.axElemByKey[key] = (long)el;
+        MacPlatform.axKeyByElem[(long)el] = key;
+        return el;
+    }
+    // 元素 → （窗口, 节点 id）；失效返回 null。
+    private static MacAxWindow AxResolve(nint el, out int id) {
+        id = 0 - 1;
+        if (MacPlatform.axKeyByElem == null) { return null; }
+        long key = 0L;
+        if (!MacPlatform.axKeyByElem.TryGetValue((long)el, out key)) { return null; }
+        MacAxWindow w = MacPlatform.AxBySerial(key >> 32);
+        if (w == null) { return null; }
+        id = (int)(key & 0xFFFFFFFFL);
+        MacPlatform.AxTouch(w);
+        return w;
+    }
+    // 结构变化后释放已不在树里的元素。
+    private static void AxPrune(MacAxWindow w) {
+        MacPlatform.AxDropElements(w.Serial, w.Source);
+    }
+    private static void AxDropElements(long serial, IAccessibilitySource keepFrom) {
+        if (MacPlatform.axKeyByElem == null) { return; }
+        List<long> drop = new List<long>();
+        foreach (long el in MacPlatform.axKeyByElem.Keys) {
+            long key = MacPlatform.axKeyByElem[el];
+            if ((key >> 32) != serial) { continue; }
+            if (keepFrom != null && keepFrom.AxBounds((int)(key & 0xFFFFFFFFL)) != null) { continue; }
+            drop.Add(el);
+        }
+        for (int i = 0; i < drop.Count; i = i + 1) {
+            long el = drop[i];
+            long key = MacPlatform.axKeyByElem[el];
+            MacPlatform.axKeyByElem.Remove(el);
+            MacPlatform.axElemByKey.Remove(key);
+            MacPlatform.ObjcRelease((nint)el);
+        }
+    }
+    private static nint AxChildArray(MacAxWindow w, int id) {
+        nint arr = MacPlatform.ObjcSend(MacPlatform.MacClass("NSMutableArray"), "array");
+        if (arr == (nint)0) { return (nint)0; }
+        int n = w.Source.AxChildCount(id);
+        for (int i = 0; i < n; i = i + 1) {
+            nint el = MacPlatform.AxElementFor(w, w.Source.AxChildAt(id, i));
+            if (el != (nint)0) { MacPlatform.ObjcSend1(arr, "addObject:", el); }
+        }
+        return arr;
+    }
+    private static string AxMacRole(string role) {
+        if (role == "button") { return "AXButton"; }
+        if (role == "text") { return "AXStaticText"; }
+        if (role == "textfield") { return "AXTextField"; }
+        if (role == "textarea") { return "AXTextArea"; }
+        if (role == "checkbox") { return "AXCheckBox"; }
+        if (role == "list") { return "AXList"; }
+        if (role == "listitem") { return "AXGroup"; }
+        if (role == "tabgroup") { return "AXTabGroup"; }
+        if (role == "tab") { return "AXRadioButton"; }
+        if (role == "switch") { return "AXCheckBox"; }
+        if (role == "radiogroup") { return "AXRadioGroup"; }
+        if (role == "radio") { return "AXRadioButton"; }
+        if (role == "slider") { return "AXSlider"; }
+        if (role == "combobox") { return "AXPopUpButton"; }
+        return "AXGroup";
+    }
+    private static nint AxNsNumber(int v) {
+        return NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnObjcMsgSend, MacPlatform.MacClass("NSNumber"), MacPlatform.MacSel("numberWithInt:"), v);
+    }
+    private static bool AxHas(MacAxWindow w, int id, int state) { return (w.Source.AxStates(id) & state) != 0; }
+
+    // 客户区像素矩形 → 屏幕点坐标（AppKit 左下原点）。
+    private static MacNsRect AxScreenRect(MacAxWindow w, int x, int y, int width, int height) {
+        MacNsRect r = MacNsRect.Of(0.0, 0.0, 0.0, 0.0);
+        MacWinRecord rec = MacPlatform.FindWin(w.Window);
+        if (rec == null) { return r; }
+        int scale = rec.Scale > 0 ? rec.Scale : 100;
+        double hPt = MacPlatform.PixelsToPoints(rec.Height, scale);
+        double hgt = MacPlatform.PixelsToPoints(height, scale);
+        r = MacNsRect.Of(MacPlatform.PixelsToPoints(x, scale), hPt - MacPlatform.PixelsToPoints(y, scale) - hgt,
+            MacPlatform.PixelsToPoints(width, scale), hgt);
+        MacNsRect inWin = NativeMemory.InvokeWithCC<MacNsRect>("c", MacPlatform.fnObjcMsgSendStret, w.View, MacPlatform.MacSel("convertRect:toView:"), r, (nint)0);
+        return NativeMemory.InvokeWithCC<MacNsRect>("c", MacPlatform.fnObjcMsgSendStret, rec.NsWindow, MacPlatform.MacSel("convertRectToScreen:"), inWin);
+    }
+
+    // ---- 内容视图 -----------------------------------------------------------
+    [UnmanagedCallersOnly]
+    private static nint AxViewChildren(nint self, nint cmd) {
+        MacAxWindow w = MacPlatform.AxLive(self);
+        if (w == null) { return (nint)0; }
+        MacPlatform.AxTouch(w);
+        return MacPlatform.AxChildArray(w, w.Source.AxRoot());
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxViewFocused(nint self, nint cmd) {
+        MacAxWindow w = MacPlatform.AxLive(self);
+        if (w == null) { return self; }
+        MacPlatform.AxTouch(w);
+        int f = w.Source.AxFocus();
+        nint el = f >= 0 ? MacPlatform.AxElementFor(w, f) : (nint)0;
+        return el != (nint)0 ? el : self;
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxViewHitTest(nint self, nint cmd, double x, double y) {
+        MacAxWindow w = MacPlatform.AxLive(self);
+        if (w == null) { return self; }
+        MacPlatform.AxTouch(w);
+        MacWinRecord rec = MacPlatform.FindWin(w.Window);
+        if (rec == null) { return self; }
+        MacNsRect sr = MacNsRect.Of(x, y, 0.0, 0.0);
+        MacNsRect inWin = NativeMemory.InvokeWithCC<MacNsRect>("c", MacPlatform.fnObjcMsgSendStret, rec.NsWindow, MacPlatform.MacSel("convertRectFromScreen:"), sr);
+        MacNsRect inView = NativeMemory.InvokeWithCC<MacNsRect>("c", MacPlatform.fnObjcMsgSendStret, self, MacPlatform.MacSel("convertRect:fromView:"), inWin, (nint)0);
+        int scale = rec.Scale > 0 ? rec.Scale : 100;
+        double hPt = MacPlatform.PixelsToPoints(rec.Height, scale);
+        int px = (int)(inView.X * (double)scale / 100.0);
+        int py = (int)((hPt - inView.Y) * (double)scale / 100.0);
+        int id = w.Source.AxHitTest(px, py);
+        nint el = MacPlatform.AxElementFor(w, id);
+        return el != (nint)0 ? el : self;
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxViewRole(nint self, nint cmd) { return MacPlatform.MacNsString("AXGroup"); }
+
+    // ---- ZanAXElement -------------------------------------------------------
+    [UnmanagedCallersOnly]
+    private static nint AxElemRole(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return MacPlatform.MacNsString("AXUnknown"); }
+        return MacPlatform.MacNsString(MacPlatform.AxMacRole(w.Source.AxRole(id)));
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemSubrole(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return (nint)0; }
+        string role = w.Source.AxRole(id);
+        if (role == "tab") { return MacPlatform.MacNsString("AXTabButton"); }
+        if (role == "switch") { return MacPlatform.MacNsString("AXSwitch"); }
+        if (role == "textfield" && MacPlatform.AxHas(w, id, 256)) { return MacPlatform.MacNsString("AXSecureTextField"); }
+        return (nint)0;
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemRoleDescription(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null || MacPlatform.fnAxRoleDesc == (nint)0) { return (nint)0; }
+        string role = w.Source.AxRole(id);
+        nint sub = (nint)0;
+        if (role == "tab") { sub = MacPlatform.MacNsString("AXTabButton"); }
+        if (role == "switch") { sub = MacPlatform.MacNsString("AXSwitch"); }
+        if (role == "listitem") { return MacPlatform.MacNsString("list item"); }
+        return NativeMemory.InvokeWithCC<nint>("c", MacPlatform.fnAxRoleDesc, MacPlatform.MacNsString(MacPlatform.AxMacRole(role)), sub);
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemLabel(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return (nint)0; }
+        string name = w.Source.AxName(id);
+        return name.Length > 0 ? MacPlatform.MacNsString(name) : (nint)0;
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemTitle(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return (nint)0; }
+        string role = w.Source.AxRole(id);
+        if (role != "button" && role != "checkbox" && role != "tab" && role != "radio") { return (nint)0; }
+        return MacPlatform.MacNsString(w.Source.AxName(id));
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemValue(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return (nint)0; }
+        string role = w.Source.AxRole(id);
+        string v = w.Source.AxValue(id);
+        if (role == "slider") { return MacPlatform.AxNsNumber(Convert.ToInt32(v.Length > 0 ? v : "0")); }
+        if (role == "checkbox" || role == "tab" || role == "switch" || role == "radio") {
+            int n = v == "1" ? 1 : (v == "2" ? 2 : 0);
+            return MacPlatform.AxNsNumber(n);
+        }
+        if (role == "text") { return MacPlatform.MacNsString(w.Source.AxName(id)); }
+        if (role == "textfield" || role == "textarea") {
+            if (MacPlatform.AxHas(w, id, 256)) { return (nint)0; }
+            return MacPlatform.MacNsString(v);
+        }
+        return v.Length > 0 ? MacPlatform.MacNsString(v) : (nint)0;
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemPlaceholder(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return (nint)0; }
+        string d = w.Source.AxDescription(id);
+        return d.Length > 0 ? MacPlatform.MacNsString(d) : (nint)0;
+    }
+    [UnmanagedCallersOnly]
+    private static MacNsRect AxElemFrame(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return MacNsRect.Of(0.0, 0.0, 0.0, 0.0); }
+        int[] b = w.Source.AxBounds(id);
+        if (b == null) { return MacNsRect.Of(0.0, 0.0, 0.0, 0.0); }
+        return MacPlatform.AxScreenRect(w, b[0], b[1], b[2], b[3]);
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemParent(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return (nint)0; }
+        int p = w.Source.AxParent(id);
+        nint el = p >= 0 ? MacPlatform.AxElementFor(w, p) : (nint)0;
+        return el != (nint)0 ? el : w.View;
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemChildren(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null) { return (nint)0; }
+        return MacPlatform.AxChildArray(w, id);
+    }
+    [UnmanagedCallersOnly]
+    private static nint AxElemWindow(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        return w != null ? w.Window : (nint)0;
+    }
+    [UnmanagedCallersOnly]
+    private static int AxElemEnabled(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        return w != null && !MacPlatform.AxHas(w, id, 4) ? 1 : 0;
+    }
+    [UnmanagedCallersOnly]
+    private static int AxElemFocused(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        return w != null && MacPlatform.AxHas(w, id, 2) ? 1 : 0;
+    }
+    [UnmanagedCallersOnly]
+    private static int AxElemSelected(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        return w != null && MacPlatform.AxHas(w, id, 32) ? 1 : 0;
+    }
+    [UnmanagedCallersOnly]
+    private static int AxElemIncrement(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        return w != null && w.Source.AxPerform(id, "increment") ? 1 : 0;
+    }
+    [UnmanagedCallersOnly]
+    private static int AxElemDecrement(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        return w != null && w.Source.AxPerform(id, "decrement") ? 1 : 0;
+    }
+    [UnmanagedCallersOnly]
+    private static int AxElemPress(nint self, nint cmd) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        return w != null && w.Source.AxPerform(id, "press") ? 1 : 0;
+    }
+    [UnmanagedCallersOnly]
+    private static void AxElemSetFocused(nint self, nint cmd, int on) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w != null && (on & 255) != 0) { w.Source.AxPerform(id, "focus"); }
+    }
+    [UnmanagedCallersOnly]
+    private static void AxElemSetSelected(nint self, nint cmd, int on) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w != null && (on & 255) != 0) { w.Source.AxPerform(id, "select"); }
+    }
+    [UnmanagedCallersOnly]
+    private static void AxElemSetValue(nint self, nint cmd, nint value) {
+        int id = 0;
+        MacAxWindow w = MacPlatform.AxResolve(self, out id);
+        if (w == null || value == (nint)0) { return; }
+        if (!MacPlatform.ObjcResponds(value, "UTF8String")) { return; }
+        w.Source.AxSetValue(id, MacPlatform.ReadNsString(value));
+    }
+}
+#endif

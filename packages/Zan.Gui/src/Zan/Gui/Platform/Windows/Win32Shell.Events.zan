@@ -1,0 +1,455 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+namespace Zan.Gui.Backend;
+public partial class Win32Shell {
+    static int ModsNow() {
+        int mods = 0;
+        if ((Win32Shell.GetKeyState(17) & 0x8000) != 0) { mods = mods | 1; }
+        if ((Win32Shell.GetKeyState(16) & 0x8000) != 0) { mods = mods | 2; }
+        if ((Win32Shell.GetKeyState(18) & 0x8000) != 0) { mods = mods | 4; }
+        return mods;
+    }
+    static int LoWord(nint v) {
+        int raw = ((int)v) & 65535;
+        if (raw >= 32768) { return raw - 65536; }
+        return raw;
+    }
+    static int HiWord(nint v) {
+        int raw = (((int)v) >> 16) & 65535;
+        if (raw >= 32768) { return raw - 65536; }
+        return raw;
+    }
+    static void EnsureMouseLeaveTrack(nint hwnd) {
+        WindowLifetime lifetime = Win32Shell.FindWindowLifetime(hwnd);
+        if (lifetime == null || lifetime.trackingMouseLeave) { return; }
+        nint tme = Win32Shell.trackMouse;
+        if (tme == 0) { return; }
+        new Span<int>(tme, 1)[0] = 24;
+        new Span<int>(tme + 4, 1)[0] = 2; // TME_LEAVE
+        new Span<long>(tme + 8, 1)[0] = hwnd;
+        new Span<int>(tme + 16, 1)[0] = 0;
+        if (Win32Shell.TrackMouseEvent(tme) != 0) {
+            lifetime.trackingMouseLeave = true;
+        }
+    }
+    static bool ClearMouseLeaveTrack(nint hwnd) {
+        WindowLifetime lifetime = Win32Shell.FindWindowLifetime(hwnd);
+        if (lifetime == null || !lifetime.trackingMouseLeave) { return false; }
+        lifetime.trackingMouseLeave = false;
+        return true;
+    }
+    static void Post(nint hwnd, int kind, int x, int y, int button, int keycode,
+                     int mods) {
+        if (Win32Shell.postEvents == null) { Win32Shell.postEvents = new List<Win32QueuedEvent>(); }
+        WindowLifetime lifetime = Win32Shell.FindWindowLifetime(hwnd);
+        int n = Win32Shell.postEvents.Count;
+        if (kind == 1 && n > 0) {
+            Win32QueuedEvent last = Win32Shell.postEvents[n - 1];
+            if (last.kind == 1 && last.hwnd == hwnd && last.lifetime == lifetime) {
+                last.x = x;
+                last.y = y;
+                last.button = button;
+                last.keycode = keycode;
+                last.mods = mods;
+                return;
+            }
+        }
+        if (kind == 13 && n > 0) {
+            Win32QueuedEvent last = Win32Shell.postEvents[n - 1];
+            if (last.kind == 13 && last.hwnd == hwnd && last.lifetime == lifetime && last.mods == mods) {
+                last.x = x;
+                last.y = y;
+                last.keycode = last.keycode + keycode;
+                return;
+            }
+        }
+        if (n >= 512) { Win32Shell.postEvents.RemoveAt(0); }
+        Win32QueuedEvent queued = new Win32QueuedEvent(hwnd, kind, x, y, button, keycode, mods);
+        queued.lifetime = lifetime;
+        Win32Shell.postEvents.Add(queued);
+    }
+    static void OnDropFiles(nint hwnd, nint hdrop) {
+        if (Win32Shell.dropped == null) { Win32Shell.dropped = new List<string>(); }
+        int n = Win32Shell.DragQueryFileW(hdrop, 0 - 1, 0, 0);
+        for (int i = 0; i < n; i = i + 1) {
+            // 先问长度再按需分配（\\?\ 长路径可超 MAX_PATH，固定缓冲会截断）。
+            int need = Win32Shell.DragQueryFileW(hdrop, i, 0, 0);
+            if (need <= 0) { continue; }
+            nint buf = NativeMemory.Alloc((need + 1) * 2);
+            if (buf == 0) { continue; }
+            int len = Win32Shell.DragQueryFileW(hdrop, i, buf, need + 1);
+            if (len > 0) { Win32Shell.dropped.Add(Wide.Read(buf)); }
+            NativeMemory.Free(buf);
+        }
+        nint pt = Win32Shell.scratchRect;
+        int px = 0;
+        int py = 0;
+        if (pt != 0) {
+            new Span<int>(pt, 1)[0] = 0;
+            new Span<int>(pt + 4, 1)[0] = 0;
+            int fClient = Win32Shell.DragQueryPoint(hdrop, pt);
+            if (fClient == 0) { Win32Shell.ScreenToClient(hwnd, pt); }
+            px = Win32Shell.S32(pt, 0);
+            py = Win32Shell.S32(pt, 4);
+        }
+        Win32Shell.DragFinish(hdrop);
+        Win32Shell.Post(hwnd, 9, px, py, 0, 0, 0);
+    }
+    static bool DropPending() { return Win32Shell.dropped != null && Win32Shell.dropped.Count > 0; }
+    static List<string> TakeDropped() {
+        List<string> outp = new List<string>();
+        if (Win32Shell.dropped == null) { return outp; }
+        for (int i = 0; i < Win32Shell.dropped.Count; i = i + 1) {
+            outp.Add(Win32Shell.dropped[i]);
+        }
+        Win32Shell.dropped = new List<string>();
+        return outp;
+    }
+    static SizePaintBody sizePaint;
+    static bool inSizeMove;
+    static void SetSizePaint(SizePaintBody body) { Win32Shell.sizePaint = body; }
+    static void ClearEvent() {
+        Win32Shell.hasEvent = false;
+        Win32Shell.evHwnd = 0;
+        Win32Shell.evKind = 0;
+        Win32Shell.evX = 0;
+        Win32Shell.evY = 0;
+        Win32Shell.evButton = 0;
+        Win32Shell.evKeyCode = 0;
+        Win32Shell.evMods = 0;
+    }
+    static bool DrainInjected() {
+        bool got = false;
+        Win32Shell.EnterCriticalSection(Win32Shell.injectCs);
+        if (Win32Shell.injectEvents != null && Win32Shell.injectEvents.Count > 0) {
+            Win32QueuedEvent ev = Win32Shell.injectEvents[0];
+            Win32Shell.injectEvents.RemoveAt(0);
+            Win32Shell.evKind = ev.kind;
+            Win32Shell.evX = ev.x;
+            Win32Shell.evY = ev.y;
+            Win32Shell.evButton = ev.button;
+            Win32Shell.evKeyCode = ev.keycode;
+            Win32Shell.evMods = ev.mods;
+            nint target = ev.hwnd;
+            if (target == 0) { target = Win32Shell.mainHwnd; }
+            Win32Shell.evHwnd = target;
+            Win32Shell.hasEvent = true;
+            Win32Shell.evSeq = Win32Shell.evSeq + 1;
+            got = true;
+        }
+        Win32Shell.LeaveCriticalSection(Win32Shell.injectCs);
+        return got;
+    }
+    static bool DrainPosted() {
+        if (Win32Shell.postEvents == null || Win32Shell.postEvents.Count == 0) { return false; }
+        while (Win32Shell.postEvents.Count > 0
+        && !Win32Shell.PostedLifetimeCurrent(Win32Shell.postEvents[0])) {
+            Win32Shell.postEvents.RemoveAt(0);
+        }
+        if (Win32Shell.postEvents.Count == 0) { return false; }
+        Win32QueuedEvent ev = Win32Shell.postEvents[0];
+        Win32Shell.postEvents.RemoveAt(0);
+        Win32Shell.evKind = ev.kind;
+        Win32Shell.evX = ev.x;
+        Win32Shell.evY = ev.y;
+        Win32Shell.evButton = ev.button;
+        Win32Shell.evKeyCode = ev.keycode;
+        Win32Shell.evMods = ev.mods;
+        Win32Shell.evHwnd = ev.hwnd;
+        Win32Shell.hasEvent = true;
+        Win32Shell.evSeq = Win32Shell.evSeq + 1;
+        return true;
+    }
+    // 每次轮询/等待前无条件以非阻塞方式泵取有限数量的 Win32 消息，
+    // 确保即便内部 postEvents 或 VSync 标志持续就绪也不会饿死 PeekMessageW 触发“(未响应)”。
+    // 返回值：-1 = 收到 WM_QUIT；1 = 收到 WM_NULL 唤醒信号；0 = 正常。
+    static int PumpPendingMessages() {
+        nint msg = Win32Shell.scratchMsg;
+        int woke = 0;
+        int count = 0;
+        while (count < 64 && Win32Shell.PeekMessageW(msg, 0, 0, 0, 1) != 0) {
+            count = count + 1;
+            int message = Win32Shell.S32(msg, 8);
+            if (message == 18) { return 0 - 1; }  // WM_QUIT
+            if (message == 0) {
+                woke = 1;
+                continue;
+            }
+            Win32Shell.TranslateMessage(msg);
+            Win32Shell.DispatchMessageW(msg);
+        }
+        return woke;
+    }
+    static int PollEvent() {
+        Win32Shell.Init();
+        Win32Shell.ClearEvent();
+        int pumped = Win32Shell.PumpPendingMessages();
+        if (pumped < 0) { return 0 - 1; }
+        if (Win32Shell.DrainInjected()) { return 0; }
+        if (Win32Shell.DrainPosted()) { return 0; }
+        return pumped > 0 ? 0 : 1;
+    }
+    static int WaitEvent() {
+        Win32Shell.Init();
+        Win32Shell.ClearEvent();
+        int pumped = Win32Shell.PumpPendingMessages();
+        if (pumped < 0) { return 0 - 1; }
+        if (Win32Shell.DrainInjected()) { return 0; }
+        if (Win32Shell.DrainPosted()) { return 0; }
+        if (pumped > 0) { return 0; }
+        nint msg = Win32Shell.scratchMsg;
+        if (Win32Shell.GetMessageW(msg, 0, 0, 0) <= 0) { return 0 - 1; }
+        Win32Shell.TranslateMessage(msg);
+        Win32Shell.DispatchMessageW(msg);
+        Win32Shell.DrainPosted();
+        return 0;
+    }
+    static int WaitEventTimeout(int ms) {
+        Win32Shell.Init();
+        Win32Shell.ClearEvent();
+        int pumped = Win32Shell.PumpPendingMessages();
+        if (pumped < 0) { return 0 - 1; }
+        if (Win32Shell.DrainInjected()) { return 0; }
+        if (Win32Shell.DrainPosted()) { return 0; }
+        if (pumped > 0 || Win32Shell.HasDisplayFrameReady()) { return 0; }
+        if (ms < 0) { ms = 0; }
+        int start = Win32Shell.TickMs();
+        while (true) {
+            int inner = Win32Shell.PumpPendingMessages();
+            if (inner < 0) { return 0 - 1; }
+            if (Win32Shell.DrainInjected()) { return 0; }
+            if (Win32Shell.DrainPosted()) { return 0; }
+            if (inner > 0 || Win32Shell.HasDisplayFrameReady()) { return 0; }
+            int elapsed = Win32Shell.TickMs() - start;
+            if (elapsed >= ms) { return 1; }
+            int wr = Win32Shell.MsgWaitForMultipleObjects(0, 0, 0,
+                ms - elapsed, 0x04FF);
+            if (wr == 258) { return 1; }
+        }
+        return 1;
+    }
+    static void Wake() {
+        Win32Shell.Init();
+        if (Win32Shell.mainHwnd != 0) { Win32Shell.PostMessageW(Win32Shell.mainHwnd, 0, 0, 0); }
+    }
+    static void InjectEvent(nint hwnd, int kind, int x, int y, int button,
+                            int keycode, int mods) {
+        Win32Shell.Init();
+        Win32Shell.EnterCriticalSection(Win32Shell.injectCs);
+        if (Win32Shell.injectEvents == null) { Win32Shell.injectEvents = new List<Win32QueuedEvent>(); }
+        Win32Shell.injectEvents.Add(new Win32QueuedEvent(hwnd, kind, x, y, button, keycode, mods));
+        Win32Shell.LeaveCriticalSection(Win32Shell.injectCs);
+        Win32Shell.Wake();
+    }
+    static int InjectPending() {
+        Win32Shell.Init();
+        Win32Shell.EnterCriticalSection(Win32Shell.injectCs);
+        int n = 0;
+        if (Win32Shell.injectEvents != null) { n = Win32Shell.injectEvents.Count; }
+        Win32Shell.LeaveCriticalSection(Win32Shell.injectCs);
+        return n;
+    }
+    static int EventKindValue() { return Win32Shell.evKind; }
+    static long EventSeqValue() { return Win32Shell.evSeq; }
+    static int EventXValue() { return Win32Shell.evX; }
+    static int EventYValue() { return Win32Shell.evY; }
+    static int EventButtonValue() { return Win32Shell.evButton; }
+    static int EventKeyCodeValue() { return Win32Shell.evKeyCode; }
+    static int EventModsValue() { return Win32Shell.evMods; }
+    static nint EventWindow() { return Win32Shell.evHwnd; }
+    static nint WndProcWindow() { return Win32Shell.eventHwnd; }
+    static int TickMs() {
+        Win32Shell.Init();
+        long freq = Win32Shell.qpcFreq;
+        if (freq <= 0 || Win32Shell.scratchQpc == 0) { return Win32Shell.GetTickCount(); }
+        Win32Shell.QueryPerformanceCounter(Win32Shell.scratchQpc);
+        long now = new Span<long>(Win32Shell.scratchQpc, 1)[0];
+        return (int)(now * 1000 / freq);
+    }
+    // 指定 QPC 槽版本（vsync 工作线程用自己的槽，不与主线程共用 scratchQpc）。
+    static int TickUsAt(nint slot) {
+        long freq = Win32Shell.qpcFreq;
+        if (freq <= 0 || slot == 0) { return Win32Shell.GetTickCount() * 1000; }
+        Win32Shell.QueryPerformanceCounter(slot);
+        long now = new Span<long>(slot, 1)[0];
+        long secs = now / freq;
+        long rem = now % freq;
+        long us = secs * 1000000 + rem * 1000000 / freq;
+        return (int)us;
+    }
+    static int TickUs() {
+        Win32Shell.Init();
+        long freq = Win32Shell.qpcFreq;
+        if (freq <= 0 || Win32Shell.scratchQpc == 0) { return Win32Shell.GetTickCount() * 1000; }
+        Win32Shell.QueryPerformanceCounter(Win32Shell.scratchQpc);
+        long now = new Span<long>(Win32Shell.scratchQpc, 1)[0];
+        long secs = now / freq;
+        long rem = now % freq;
+        long us = secs * 1000000 + rem * 1000000 / freq;
+        return (int)us;
+    }
+    static void Sleep(int ms) {
+        if (ms > 0) { Win32Shell.SleepW(ms); }
+    }
+    static nint ClipboardOwnerHwnd() {
+        if (Win32Shell.mainHwnd != 0) { return Win32Shell.mainHwnd; }
+        if (Win32Shell.eventHwnd != 0) { return Win32Shell.eventHwnd; }
+        if (Win32Shell.clipHwnd == 0) {
+            // MSDN: EmptyClipboard() after OpenClipboard(NULL) leaves owner NULL and causes SetClipboardData to fail.
+            // Use a lightweight message-only STATIC window (HWND_MESSAGE = -3) as owner when no GUI window exists yet.
+            nint cls = Wide.Of("STATIC");
+            nint empty = Wide.Of("");
+            if (cls != 0 && empty != 0) {
+                Win32Shell.clipHwnd = Win32Shell.CreateWindowExW(0, cls, empty, 0, 0, 0, 0, 0, (nint)(0 - 3), 0, 0, 0);
+            }
+            if (cls != 0) { Wide.Free(cls); }
+            if (empty != 0) { Wide.Free(empty); }
+        }
+        return Win32Shell.clipHwnd;
+    }
+    static bool OpenClipboardRetry() {
+        nint owner = Win32Shell.ClipboardOwnerHwnd();
+        int tries = 0;
+        while (tries < 12) {
+            if (Win32Shell.OpenClipboard(owner) != 0) { return true; }
+            Win32Shell.SleepW(10);
+            tries = tries + 1;
+        }
+        return false;
+    }
+    static bool SetClipboard(string text) {
+        Win32Shell.Init();
+        nint wide = Wide.Of(text);
+        int units = Wide.Length(wide);
+        nint mem = Win32Shell.GlobalAlloc(2, (units + 1) * 2);
+        if (mem == 0) { Wide.Free(wide); return false; }
+        nint dst = Win32Shell.GlobalLock(mem);
+        if (dst == 0) {
+            Win32Shell.GlobalFree(mem);
+            Wide.Free(wide);
+            return false;
+        }
+        NativeMemory.Copy(dst, wide, (units + 1) * 2);
+        Win32Shell.GlobalUnlock(mem);
+        Wide.Free(wide);
+        if (!Win32Shell.OpenClipboardRetry()) {
+            Win32Shell.GlobalFree(mem);
+            return false;
+        }
+        Win32Shell.EmptyClipboard();
+        nint ok = Win32Shell.SetClipboardData(13, mem);   // CF_UNICODETEXT
+        Win32Shell.CloseClipboard();
+        if (ok == 0) {
+            Win32Shell.GlobalFree(mem);
+            return false;
+        }
+        return true;
+    }
+    static string GetClipboard() {
+        Win32Shell.Init();
+        if (Win32Shell.IsClipboardFormatAvailable(13) == 0) { return ""; }
+        if (!Win32Shell.OpenClipboardRetry()) { return ""; }
+        nint handle = Win32Shell.GetClipboardData(13);
+        if (handle == 0) {
+            Win32Shell.CloseClipboard();
+            return "";
+        }
+        nint text = Win32Shell.GlobalLock(handle);
+        string text2 = "";
+        if (text != 0) {
+            text2 = Wide.Read(text);
+            Win32Shell.GlobalUnlock(handle);
+        }
+        Win32Shell.CloseClipboard();
+        return text2;
+    }
+    static int EnsureCfHtmlFormat() {
+        if (Win32Shell.cfHtmlFormat > 0) { return Win32Shell.cfHtmlFormat; }
+        nint w = Wide.Of("HTML Format");
+        if (w == 0) { return 0; }
+        int fmt = Win32Shell.RegisterClipboardFormatW(w);
+        Wide.Free(w);
+        if (fmt > 0) { Win32Shell.cfHtmlFormat = fmt; }
+        return fmt;
+    }
+    static bool SetClipboardHtml(string plainText, string cfHtmlPayload) {
+        Win32Shell.Init();
+        string plain = plainText != null ? plainText : "";
+        string html = cfHtmlPayload != null ? cfHtmlPayload : "";
+        if (html == "") { return Win32Shell.SetClipboard(plain); }
+        int fmtHtml = Win32Shell.EnsureCfHtmlFormat();
+        if (fmtHtml <= 0) { return Win32Shell.SetClipboard(plain); }
+        nint wide = Wide.Of(plain);
+        int units = Wide.Length(wide);
+        nint memW = Win32Shell.GlobalAlloc(2, (units + 1) * 2);
+        if (memW == 0) { Wide.Free(wide); return Win32Shell.SetClipboard(plain); }
+        nint dstW = Win32Shell.GlobalLock(memW);
+        if (dstW == 0) {
+            Win32Shell.GlobalFree(memW);
+            Wide.Free(wide);
+            return Win32Shell.SetClipboard(plain);
+        }
+        NativeMemory.Copy(dstW, wide, (units + 1) * 2);
+        Win32Shell.GlobalUnlock(memW);
+        Wide.Free(wide);
+
+        int htmlLen = html.Length;
+        nint memH = Win32Shell.GlobalAlloc(2, htmlLen + 1);
+        if (memH == 0) {
+            Win32Shell.GlobalFree(memW);
+            return Win32Shell.SetClipboard(plain);
+        }
+        nint dstH = Win32Shell.GlobalLock(memH);
+        if (dstH == 0) {
+            Win32Shell.GlobalFree(memH);
+            Win32Shell.GlobalFree(memW);
+            return Win32Shell.SetClipboard(plain);
+        }
+        NativeMemory.PutString(dstH, 0, html, htmlLen);
+        NativeMemory.Fill(dstH + (nint)htmlLen, 0, 1);
+        Win32Shell.GlobalUnlock(memH);
+
+        if (!Win32Shell.OpenClipboardRetry()) {
+            Win32Shell.GlobalFree(memH);
+            Win32Shell.GlobalFree(memW);
+            return false;
+        }
+        Win32Shell.EmptyClipboard();
+        nint okW = Win32Shell.SetClipboardData(13, memW);
+        nint okH = Win32Shell.SetClipboardData(fmtHtml, memH);
+        Win32Shell.CloseClipboard();
+        if (okW == 0) { Win32Shell.GlobalFree(memW); }
+        if (okH == 0) { Win32Shell.GlobalFree(memH); }
+        return okW != 0 && okH != 0;
+    }
+    static string GetClipboardHtml() {
+        Win32Shell.Init();
+        int fmtHtml = Win32Shell.EnsureCfHtmlFormat();
+        if (fmtHtml <= 0 || Win32Shell.IsClipboardFormatAvailable(fmtHtml) == 0) { return ""; }
+        if (!Win32Shell.OpenClipboardRetry()) { return ""; }
+        nint handle = Win32Shell.GetClipboardData(fmtHtml);
+        if (handle == 0) {
+            Win32Shell.CloseClipboard();
+            return "";
+        }
+        long gsz = Win32Shell.GlobalSize(handle);
+        if (gsz <= 0L || gsz > 16777216L) {
+            Win32Shell.CloseClipboard();
+            return "";
+        }
+        int maxBytes = (int)gsz;
+        nint ptr = Win32Shell.GlobalLock(handle);
+        string raw = "";
+        if (ptr != 0) {
+            int nul = NativeMemory.Find(ptr, 0, 0, maxBytes);
+            int len = nul >= 0 ? nul : maxBytes;
+            if (len > 0) { raw = NativeMemory.GetString(ptr, 0, len); }
+            Win32Shell.GlobalUnlock(handle);
+        }
+        Win32Shell.CloseClipboard();
+        return raw;
+    }
+}
+#endif

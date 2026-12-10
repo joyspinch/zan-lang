@@ -1,0 +1,859 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Backend;
+namespace Zan.Gui;
+public partial class Control : StyleNode, AppLoopOwner {
+    string name;
+    bool grow;
+    int prefW;
+    int prefH;
+    int mx;
+    int my;
+    int padL;
+    int padT;
+    int padR;
+    int padB;
+    bool padSet;
+    int marL;
+    int marT;
+    int marR;
+    int marB;
+    bool marSet;
+    bool prefSet;
+    bool fillW;
+    bool fillH;
+    int gap;
+    List<Control> childSnapCache;
+    ControlExtra extra;
+    internal static int BindingStructureRevision() { return GuiHostState.BindingStructureRevision(); }
+    static void NoteBindingStructureChanged() {
+        GuiHostState.NextBindingStructureRevision();
+        GuiHostState.NoteLayoutMutation();
+        Style.InvalidateChainCache();
+    }
+    // 公开改动接口改了布局输入：推进布局纪元，作废已提交的整树布局（App.HostLayoutCommitted）。
+    // 宿主排版进行中由排版代码自己做的改动属于这次布局本身，不计。
+    internal void NoteLayoutChange() { this.NoteLayoutChange(true); }
+    // subtree：改动会经样式继承/后代选择器波及子孙（类名、内联样式、字号、文字色），整棵子树重测；
+    // 否则只有自己的布局输入变了（文本、可见性、尺寸、内边距……），子孙按各自缓存判断。
+    internal void NoteLayoutChange(bool subtree) {
+        App host = this.app;
+        if (host != null && host.hostLayoutRunning) { return; }
+        GuiHostState.NoteAttributedLayoutMutation();
+        this.MarkLayoutDirty(subtree);
+        if (subtree && parent != null) { parent.MarkContextDependentChildren(4); }
+    }
+    // 子节点表变了：自己重测（其余子节点按缓存），新挂上的子树在新祖先下样式可能不同，整棵重测。
+    private void NoteStructureChange(Control added) {
+        GuiHostState.NextBindingStructureRevision();
+        Style.InvalidateChainCache();
+        App host = this.app;
+        if (host != null && host.hostLayoutRunning) { GuiHostState.NoteLayoutMutation(); return; }
+        GuiHostState.NoteAttributedLayoutMutation();
+        this.MarkLayoutDirty(false);
+        if (added != null) { added.MarkLayoutDirty(true); }
+        this.MarkContextDependentChildren(2);
+    }
+    // 样式依赖兄弟位置（:nth-child/:last-child……，级别 2）或兄弟组合子（+ ~，级别 4）的子节点：
+    // 兄弟表或兄弟类名变了，它们的样式可能变，整棵标脏。
+    internal void MarkContextDependentChildren(int level) {
+        int count = childNodes.Count;
+        for (int i = 0; i < count; i = i + 1) {
+            Control c = childNodes[i];
+            if (c.computedStyleDep >= level && !c.layoutForceSubtree) { c.MarkLayoutDirty(true); }
+        }
+    }
+    ControlExtra EnsureExtra() {
+        if (this.extra == null) { this.extra = new ControlExtra(); }
+        return this.extra;
+    }
+    internal bool HasExtra() { return this.extra != null; }
+    public bool layoutFlow {
+        get { return this.extra != null ? this.extra.layoutFlow : false; }
+        set { if (!value && this.extra == null) { return; } this.EnsureExtra().layoutFlow = value; }
+    }
+    public int flexWrapMain {
+        get { return this.extra != null ? this.extra.flexWrapMain : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().flexWrapMain = value; }
+    }
+    public int flexMeasMain {
+        get { return this.extra != null ? this.extra.flexMeasMain : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().flexMeasMain = value; }
+    }
+    public int hintWrapW {
+        get { return this.extra != null ? this.extra.hintWrapW : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().hintWrapW = value; }
+    }
+    public List<FloatIntrusion> hostFloats {
+        get { return this.extra != null ? this.extra.hostFloats : null; }
+        set { if (value == null && this.extra == null) { return; } this.EnsureExtra().hostFloats = value; }
+    }
+    bool visible;
+    int bx;
+    int by;
+    int bw;
+    int bh;
+    int scrollY;
+    int scrollExtent;
+    int scrollX;
+    int scrollExtentX;
+    ScrollState scroll;
+    weak Control parent;
+    weak App app;
+    bool explicitApp;
+    public App App {
+        get { return this.ResolveApp(null); }
+        set { this.UseApp(value); }
+    }
+    private List<Control> childNodes;
+    public ControlChildren Children {
+        get {
+            ControlExtra state = this.EnsureExtra();
+            if (state.childrenView == null) { state.childrenView = new ControlChildren(this); }
+            return state.childrenView;
+        }
+    }
+    private static List<EventBinding> emptyEvents = new List<EventBinding>();
+    public List<EventBinding> events {
+        get {
+            if (this.extra != null && this.extra.events != null) { return this.extra.events; }
+            return Control.emptyEvents;
+        }
+        set { this.EnsureExtra().events = value; }
+    }
+    WidgetEvents On;
+    int commonId;
+    bool wiresOwnEvents;
+    public UiEvent Paint {
+        get {
+            ControlExtra e = this.EnsureExtra();
+            if (e.Paint == null) { e.Paint = new UiEvent(); }
+            return e.Paint;
+        }
+        set { this.EnsureExtra().Paint = value; }
+    }
+    public UiEvent Resize {
+        get {
+            ControlExtra e = this.EnsureExtra();
+            if (e.Resize == null) { e.Resize = new UiEvent(); }
+            return e.Resize;
+        }
+        set { this.EnsureExtra().Resize = value; }
+    }
+    public UiEvent Show {
+        get {
+            ControlExtra e = this.EnsureExtra();
+            if (e.Show == null) { e.Show = new UiEvent(); }
+            return e.Show;
+        }
+        set { this.EnsureExtra().Show = value; }
+    }
+    public UiEvent Hide {
+        get {
+            ControlExtra e = this.EnsureExtra();
+            if (e.Hide == null) { e.Hide = new UiEvent(); }
+            return e.Hide;
+        }
+        set { this.EnsureExtra().Hide = value; }
+    }
+    public UiEvent Click {
+        get {
+            ControlExtra e = this.EnsureExtra();
+            if (e.Click == null) { e.Click = new UiEvent(); }
+            return e.Click;
+        }
+        set { this.EnsureExtra().Click = value; }
+    }
+    public bool Visible {
+        get { return visible; }
+        set {
+            if (visible == value) { return; }
+            visible = value;
+            this.NoteLayoutChange(value);
+            App host = this.app != null ? this.app : this.FindApp();
+            if (host != null) { host.layoutEventsDirty = true; }
+        }
+    }
+    int lastBw;
+    int lastBh;
+    bool lastVisible;
+    bool everLaidOut;
+    internal List<ModelBindingDeclaration> bindings {
+        get { return this.extra != null ? this.extra.bindings : null; }
+    }
+    public string handlerArg {
+        get { return this.extra != null ? this.extra.handlerArg : ""; }
+        set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().handlerArg = value; }
+    }
+    public string slotName {
+        get { return this.extra != null ? this.extra.slotName : ""; }
+        set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().slotName = value; }
+    }
+    public string bindMount {
+        get { return this.extra != null ? this.extra.bindMount : ""; }
+        set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().bindMount = value; }
+    }
+    public object item;
+    public string itemAlias;
+    public object DataContext {
+        get { return this.ResolveDataContext(); }
+        set { this.item = value; }
+    }
+    public object ResolveDataContext() {
+        Control cur = this;
+        while (cur != null) {
+            if (cur.item != null) { return cur.item; }
+            cur = cur.parent;
+        }
+        return null;
+    }
+    public string baseClass {
+        get { return this.extra != null ? this.extra.baseClass : ""; }
+        set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().baseClass = value; }
+    }
+    public string ControlId {
+        get { return this.name; }
+        set { this.Named(value); }
+    }
+    public int GapPx {
+        get { return this.gap; }
+        set { this.Gap(value); }
+    }
+    public bool GrowFill {
+        get { return this.grow; }
+        set {
+            this.grow = value;
+            this.computedStyle = null;
+            this.NoteLayoutChange();
+            this.Invalidate();
+        }
+    }
+    public int PreferredWidth {
+        get { return this.prefW; }
+        set { this.Width(value); }
+    }
+    public int PreferredHeight {
+        get { return this.prefH; }
+        set { this.Height(value); }
+    }
+    public string InlineCss {
+        get { return this.inlineStyleCss; }
+        set { this.InlineStyle(value); }
+    }
+    public string A11yRole {
+        get { return this.a11yRole; }
+        set { this.a11yRole = value; }
+    }
+    public string A11yLabel {
+        get { return this.a11yLabel; }
+        set { this.a11yLabel = value; }
+    }
+    public string A11yValue {
+        get { return this.a11yValue; }
+        set { this.a11yValue = value; }
+    }
+    public int HintWrapPx {
+        get { return this.hintWrapW; }
+        set { this.HintWrapWidth(value); }
+    }
+    public string a11yRole {
+        get { return this.extra != null ? this.extra.a11yRole : ""; }
+        set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().a11yRole = value; }
+    }
+    public string a11yLabel {
+        get { return this.extra != null ? this.extra.a11yLabel : ""; }
+        set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().a11yLabel = value; }
+    }
+    public string a11yValue {
+        get { return this.extra != null ? this.extra.a11yValue : ""; }
+        set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().a11yValue = value; }
+    }
+    public void A11y(string role, string label) {
+        this.a11yRole = role;
+        this.a11yLabel = label;
+    }
+
+    // 请求宿主整帧重绘（控件未挂到宿主时空操作）。控件不必自己 FindApp 再判空。
+    public void RequestRedraw() {
+        App owner = this.FindApp();
+        if (owner != null) { owner.RequestRedraw(); }
+    }
+
+    public int ShadowDamagePadX(App app) {
+        if (app == null) { return 0; }
+        int pad = 0;
+        if (computedStyle != null) {
+            int p = computedStyle.LayerPadX(app);
+            if (p > pad) { pad = p; }
+        }
+        if (surfaceNormal != null) {
+            int p = surfaceNormal.LayerPadX(app);
+            if (p > pad) { pad = p; }
+        }
+        if (surfaceTarget != null) {
+            int p = surfaceTarget.LayerPadX(app);
+            if (p > pad) { pad = p; }
+        }
+        if (surfaceFrom != null) {
+            int p = surfaceFrom.LayerPadX(app);
+            if (p > pad) { pad = p; }
+        }
+        return pad;
+    }
+    public int ShadowDamagePadY(App app) {
+        if (app == null) { return 0; }
+        int pad = 0;
+        if (computedStyle != null) {
+            int p = computedStyle.LayerPadY(app);
+            if (p > pad) { pad = p; }
+        }
+        if (surfaceNormal != null) {
+            int p = surfaceNormal.LayerPadY(app);
+            if (p > pad) { pad = p; }
+        }
+        if (surfaceTarget != null) {
+            int p = surfaceTarget.LayerPadY(app);
+            if (p > pad) { pad = p; }
+        }
+        if (surfaceFrom != null) {
+            int p = surfaceFrom.LayerPadY(app);
+            if (p > pad) { pad = p; }
+        }
+        return pad;
+    }
+
+    // 精细化局部失效：仅将本控件当前占用的屏幕绝对矩形登记为脏区，
+    // 激活局部帧条带管线（partialFrame），避免 3K/折叠大屏整窗无效重绘。
+    public void Invalidate() {
+        if (!visible || bw <= 0 || bh <= 0) { return; }
+        App app = App.FrameApp();
+        if (app == null) { return; }
+        int baseOut = (this.extra != null && this.extra.styleShadow > 0) ? 8 : 2;
+        int padX = this.ShadowDamagePadX(app);
+        int padY = this.ShadowDamagePadY(app);
+        if (padX < baseOut) { padX = baseOut; }
+        if (padY < baseOut) { padY = baseOut; }
+        app.Damage.NoteDamage(bx - padX, by - padY, bw + padX * 2, bh + padY * 2);
+    }
+    public void InvalidateRect(int rx, int ry, int rw, int rh) {
+        if (!visible || rw <= 0 || rh <= 0) { return; }
+        App app = App.FrameApp();
+        if (app == null) { return; }
+        int x = bx + rx;
+        int y = by + ry;
+        app.Damage.NoteDamage(x - 2, y - 2, rw + 4, rh + 4);
+    }
+    public string EffectiveA11yRole(string fallback) {
+        if (this.extra != null && this.extra.a11yRole.Length > 0) { return this.extra.a11yRole; }
+        return fallback;
+    }
+    public string EffectiveA11yLabel(string fallback) {
+        if (this.extra != null && this.extra.a11yLabel.Length > 0) { return this.extra.a11yLabel; }
+        return fallback;
+    }
+    string Class;
+    public string ClassName { get { return Class; } set { Class = value; } }
+    public string Tip;
+    public string TipSide;
+    public virtual string TipText() { return this.Tip; }
+    Binding<bool> Disabled;
+    StyleBox computedStyle;
+    bool computedStyleShared;
+    int computedStyleGen;
+    int computedStyleScale;
+    string computedStyleType;
+    string computedStyleClass;
+    string computedStyleCls;
+    string computedStyleId;
+    int computedStyleState;
+    int computedStyleDep;
+    int computedStyleRuleSig;
+    long computedStyleCtxHash;
+    long computedSelfHash;
+    internal int childIndex;
+    string styleTypeLower;
+    bool styleSurfaceOwned;
+    public int styleBg {
+        get { return this.extra != null ? this.extra.styleBg : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleBg = value; }
+    }
+    public int styleBgTo {
+        get { return this.extra != null ? this.extra.styleBgTo : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleBgTo = value; }
+    }
+    public int styleRadius {
+        get { return this.extra != null ? this.extra.styleRadius : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleRadius = value; }
+    }
+    public int styleCorners {
+        get { return this.extra != null ? this.extra.styleCorners : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleCorners = value; }
+    }
+    public int styleBorderColor {
+        get { return this.extra != null ? this.extra.styleBorderColor : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleBorderColor = value; }
+    }
+    public int styleBorderWidth {
+        get { return this.extra != null ? this.extra.styleBorderWidth : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleBorderWidth = value; }
+    }
+    public int styleShadow {
+        get { return this.extra != null ? this.extra.styleShadow : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleShadow = value; }
+    }
+    public int styleShadowDy {
+        get { return this.extra != null ? this.extra.styleShadowDy : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleShadowDy = value; }
+    }
+    public int styleColor {
+        get { return this.extra != null ? this.extra.styleColor : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleColor = value; }
+    }
+    public int styleFontPx {
+        get { return this.extra != null ? this.extra.styleFontPx : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleFontPx = value; }
+    }
+    public int styleTransitionMs {
+        get { return this.extra != null ? this.extra.styleTransitionMs : 0; }
+        set { if (value == 0 && this.extra == null) { return; } this.EnsureExtra().styleTransitionMs = value; }
+    }
+    public string inlineStyleCss {
+        get { return this.extra != null ? this.extra.inlineStyleCss : ""; }
+        set { if ((value == null || value == "") && this.extra == null) { return; } this.EnsureExtra().inlineStyleCss = value; }
+    }
+    void InitControl(string n) {
+        name = n;
+        Class = "";
+        prefW = 0;
+        prefH = 0;
+        mx = 0;
+        my = 0;
+        padL = 0;
+        padT = 0;
+        padR = 0;
+        padB = 0;
+        padSet = false;
+        marL = 0;
+        marT = 0;
+        marR = 0;
+        marB = 0;
+        marSet = false;
+        prefSet = false;
+        gap = 0;
+        visible = true;
+        bx = 0;
+        by = 0;
+        bw = 0;
+        bh = 0;
+        parent = null;
+        childNodes = new List<Control>();
+        On = new WidgetEvents();
+        commonId = 0;
+        wiresOwnEvents = false;
+        Tip = "";
+        TipSide = "";
+        lastBw = 0;
+        lastBh = 0;
+        lastVisible = false;
+        everLaidOut = false;
+        grow = false;
+        Class = "";
+        Disabled = false;
+        computedStyle = null;
+        computedStyleGen = 0 - 1;
+        computedStyleScale = 0 - 1;
+        computedStyleType = "";
+        computedStyleClass = "";
+        computedStyleCls = "";
+        computedStyleId = "";
+        computedStyleState = 0 - 1;
+        computedStyleDep = 0;
+        computedStyleRuleSig = 0 - 1;
+        computedStyleCtxHash = 0L;
+        childIndex = 0 - 1;
+        styleTypeLower = "";
+        styleSurfaceOwned = false;
+    }
+    public Control() { this.InitControl(""); }
+    public Control(string n) { this.InitControl(n); }
+    public virtual Control Add(Control c) {
+        if (c != null && c.parent == this && this.IndexOf(c) >= 0) { return c; }
+        if (!this.Adoptable(c)) { return c; }
+        if (!this.Adopt(c)) { return c; }
+        c.childIndex = childNodes.Count;
+        childNodes.Add(c);
+        childSnapCache = null;
+        this.NoteStructureChange(c);
+        this.Invalidate();
+        return c;
+    }
+    Control With(Control c) { this.Add(c); return this; }
+    Control AddChildren(List<Control> list) {
+        if (list == null) { return this; }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            this.With(list[i]);
+        }
+        return this;
+    }
+    Control Width(int w) { return this.Prefer(w, prefH); }
+    Control Height(int h) { return this.Prefer(prefW, h); }
+    bool Adoptable(Control c) {
+        if (c == null || c == this) { return false; }
+        /* c 是本节点的祖先：挂进去就成环 */
+        Control up = parent;
+        for (int guard = 0; up != null && guard < 4096; guard = guard + 1) {
+            if (up == c) { return false; }
+            up = up.parent;
+        }
+        return true;
+    }
+    bool Adopt(Control c) {
+        if (c.parent == this) { return true; }
+        if (c.parent != null) { c.parent.Remove(c); }
+        if (c.parent != null || !this.Adoptable(c)) { return false; }
+        c.parent = this;
+        c.InheritApp(this.FindApp());
+        c.SpreadHostForm(this.HostForm());
+        this.SpreadScopeTo(c);
+        return true;
+    }
+    public virtual bool OwnsInnerScope() { return false; }
+    public virtual string OwnScopeClass() { return ""; }
+    string ScopeClass() {
+        Control cur = this;
+        while (cur != null) {
+            if (cur.OwnsInnerScope()) { return cur.OwnScopeClass(); }
+            if (cur.Class != "") {
+                List<string> parts = Style.Classes(cur.Class);
+                for (int i = 0; i < parts.Count; i = i + 1) {
+                    string p = parts[i];
+                    if (p.Length >= 3 && p[0] == 122 && p[1] == 115 && p[2] == 45) { return p; }
+                }
+            }
+            cur = cur.parent;
+        }
+        return "";
+    }
+    void SpreadScopeTo(Control c) {
+        if (c == null) { return; }
+        string zs = this.ScopeClass();
+        if (zs == "") { return; }
+        c.InheritScope(zs);
+    }
+    void InheritScope(string zs) {
+        if (this.Class != "" && Style.Has(this.Class, zs)) { return; }
+        bool hasOtherScope = false;
+        if (this.Class != "") {
+            List<string> parts = Style.Classes(this.Class);
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                string p = parts[i];
+                if (p.Length >= 3 && p[0] == 122 && p[1] == 115 && p[2] == 45) {
+                    hasOtherScope = true;
+                    break;
+                }
+            }
+        }
+        if (!hasOtherScope) { this.AddClass(zs); }
+        if (this.OwnsInnerScope()) { return; }
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            childNodes[i].InheritScope(zs);
+        }
+    }
+    // 本节点所在的窗口，尚未挂到任何窗口下时为 null。
+    WindowRoot HostForm() {
+        Control up = this;
+        for (int guard = 0; up != null && guard < 4096; guard = guard + 1) {
+            if (up is WindowRoot) { return (WindowRoot)up; }
+            up = up.parent;
+        }
+        return null;
+    }
+
+    // 类 C# WinForms / WPF 风格的窗口与应用上下文上溯：挂树控件直接通过
+    // this.FindForm() / this.FindApp() 访问宿主，无需外界手动 UseApp(app) 传递。
+    WindowRoot FindForm() {
+        return this.HostForm();
+    }
+    App FindApp() {
+        if (this.app != null) { return this.app; }
+        Control up = this.parent;
+        for (int guard = 0; up != null && guard < 4096; guard = guard + 1) {
+            if (up.app != null) { return up.app; }
+            if (up is WindowRoot) {
+                WindowRoot f = (WindowRoot)up;
+                if (f.GetApp() != null) { return f.GetApp(); }
+            }
+            up = up.parent;
+        }
+        return null;
+    }
+    public App ResolveApp(App fallback) {
+        if (fallback != null) { return fallback; }
+        if (this.app != null) { return this.app; }
+        App a = this.FindApp();
+        if (a != null) { return a; }
+        return App.FrameApp();
+    }
+    public Control UseApp(App host) {
+        this.explicitApp = host != null;
+        App inherited = host;
+        if (inherited == null && this.parent != null) { inherited = this.parent.FindApp(); }
+        this.SetHostApp(inherited);
+        return this;
+    }
+    void SetHostApp(App host) {
+        if (this.app != host) {
+            this.app = host;
+            this.computedStyle = null;
+            this.paintedStyle = null;
+            this.surfaceNormal = null;
+            this.surfaceTarget = null;
+            this.surfaceFrom = null;
+            this.surfaceBlend = null;
+            this.surfaceState = 0;
+        }
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            childNodes[i].InheritApp(host);
+        }
+    }
+    void InheritApp(App host) {
+        if (this.explicitApp) { return; }
+        if (this.parent != null) {
+            App parentHost = this.parent.FindApp();
+            if (parentHost != null || host == null) { host = parentHost; }
+        }
+        this.SetHostApp(host);
+    }
+    // 挂到窗口树上时同步自动继承的上下文；显式覆盖由 UseApp 管理。
+    public virtual void OnHostForm(WindowRoot f) {
+        if (f != null && this.app == null) {
+            this.InheritApp(f.GetApp());
+        }
+    }
+
+    // 把宿主窗口沿子树发下去（收养时自动调用，一棵先建好的子树在
+    // 挂上来的那一刻整棵都收到宿主）。
+    void SpreadHostForm(WindowRoot f) {
+        if (f == null) { return; }
+        this.OnHostForm(f);
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            childNodes[i].SpreadHostForm(f);
+        }
+    }
+    Control Grow() {
+        grow = true;
+        computedStyle = null;
+        this.Invalidate();
+        return this;
+    }
+    Control Float(int left, int top) { return this.Place(left, top); }
+    Control Named(string n) {
+        name = n;
+        computedStyle = null;
+        Style.InvalidateChainCache();
+        return this;
+    }
+    int IndexOf(Control c) {
+        if (c == null) { return -1; }
+        int hint = c.childIndex;
+        if (hint >= 0 && hint < childNodes.Count && childNodes[hint] == c) {
+            return hint;
+        }
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            if (childNodes[i] == c) {
+                c.childIndex = i;
+                return i;
+            }
+        }
+        return -1;
+    }
+    private bool DetachChildIfOwned(Control c) {
+        int idx = IndexOf(c);
+        if (idx < 0 || c.parent != this) { return false; }
+        childNodes.RemoveAt(idx);
+        childSnapCache = null;
+        c.parent = null;
+        c.InheritApp(null);
+        this.NoteStructureChange(null);
+        this.Invalidate();
+        return true;
+    }
+    void Remove(Control c) {
+        if (c == null || c.parent != this || IndexOf(c) < 0) { return; }
+        App host = this.FindApp();
+        List<InputRetirementToken> retiring = host != null
+            ? host.SnapshotInputRetirements(c, null, false) : null;
+        if (host != null) { host.CancelInputSubtree(c); }
+        if (!this.DetachChildIfOwned(c)) { return; }
+        if (host != null) {
+            if (host.focus != null) { host.focus.ReconcileFocus(c); }
+            host.NotifyInputRetirements(retiring, 0, false);
+        }
+    }
+    public void RemoveChildren(List<Control> selected, Func<bool> canCommit) {
+        List<Control> previous = new List<Control>();
+        List<List<InputRetirementToken>> snapshots = new List<List<InputRetirementToken>>();
+        App host = this.FindApp();
+        for (int i = 0; i < selected.Count; i = i + 1) {
+            Control child = selected[i];
+            if (child == null || child.parent != this || IndexOf(child) < 0 || previous.Contains(child)) { continue; }
+            previous.Add(child);
+            if (host != null) { snapshots.Add(host.SnapshotInputRetirements(child, null, false)); }
+        }
+        for (int i = 0; i < previous.Count; i = i + 1) {
+            if (canCommit != null && !canCommit()) { return; }
+            Control child = previous[i];
+            if (host != null && child.parent == this && IndexOf(child) >= 0) { host.CancelInputSubtree(child); }
+            if (canCommit != null && !canCommit()) { return; }
+        }
+        List<InputRetirementToken> retiring = new List<InputRetirementToken>();
+        for (int i = 0; i < previous.Count; i = i + 1) {
+            if (this.DetachChildIfOwned(previous[i]) && host != null) { retiring.AddRange(snapshots[i]); }
+        }
+        if (host != null) {
+            if (host.focus != null) { host.focus.ReconcileFocus(previous); }
+            host.NotifyInputRetirements(retiring, 0, false);
+        }
+    }
+    void RemoveAll() { this.RemoveChildren(childNodes, null); }
+    void InsertAt(int idx, Control c) {
+        if (c != null && c.parent == this && this.IndexOf(c) >= 0) {
+            this.MoveChild(c, idx);
+            return;
+        }
+        if (!this.Adoptable(c)) { return; }
+        if (!this.Adopt(c)) { return; }
+        int at = idx;
+        if (at < 0) { at = 0; }
+        if (at > childNodes.Count) { at = childNodes.Count; }
+        childNodes.Insert(at, c);
+        childSnapCache = null;
+        this.NoteStructureChange(c);
+        this.Invalidate();
+    }
+    void MoveChild(Control c, int to) {
+        int idx = IndexOf(c);
+        if (idx < 0) { return; }
+        childNodes.RemoveAt(idx);
+        int at = to;
+        if (at < 0) { at = 0; }
+        if (at > childNodes.Count) { at = childNodes.Count; }
+        childNodes.Insert(at, c);
+        childSnapCache = null;
+        this.NoteStructureChange(null);
+        this.Invalidate();
+    }
+    public void ReorderChildren(List<Control> ordered) {
+        if (ordered == null || ordered.Count != childNodes.Count) {
+            throw new ArgumentException("Child order must contain every current child once.");
+        }
+        bool changed = false;
+        for (int i = 0; i < ordered.Count; i = i + 1) {
+            if (childNodes[i] != ordered[i]) { changed = true; break; }
+        }
+        if (!changed) { return; }
+        Dict<Control, bool> remaining = new Dict<Control, bool>();
+        for (int i = 0; i < childNodes.Count; i = i + 1) { remaining.Add(childNodes[i], true); }
+        for (int i = 0; i < ordered.Count; i = i + 1) {
+            Control child = ordered[i];
+            if (child == null || child.parent != this || !remaining.ContainsKey(child)) {
+                throw new ArgumentException("Child order must contain every current child once.");
+            }
+            remaining.Remove(child);
+        }
+        for (int i = 0; i < ordered.Count; i = i + 1) {
+            childNodes[i] = ordered[i];
+            ordered[i].childIndex = i;
+        }
+        childSnapCache = null;
+        this.NoteStructureChange(null);
+        this.Invalidate();
+    }
+    public virtual bool ChildInViewport(Control child) { return true; }
+    public Control HitTest(int x, int y) { return this.HitTest(x, y, 0, null); }
+    public Control HitTest(int x, int y, int pointerType) { return this.HitTest(x, y, pointerType, null); }
+    public Control HitTest(int x, int y, List<Control> excludedSubtrees) {
+        return this.HitTest(x, y, 0, excludedSubtrees);
+    }
+    public Control HitTest(int x, int y, int pointerType, List<Control> excludedSubtrees) {
+        if (Control.HitTestExcluded(this, excludedSubtrees)) { return null; }
+        Control hit = this.HitTestCore(x, y, pointerType, excludedSubtrees);
+        return Control.HitTestExcluded(hit, excludedSubtrees) ? null : hit;
+    }
+    protected static bool HitTestExcluded(Control control, List<Control> excludedSubtrees) {
+        if (control == null || excludedSubtrees == null || excludedSubtrees.Count == 0) { return false; }
+        Control node = control;
+        while (node != null) {
+            if (excludedSubtrees.Contains(node)) { return true; }
+            node = node.parent;
+        }
+        return false;
+    }
+    protected virtual Control HitTestCore(int x, int y, int pointerType, List<Control> excludedSubtrees) {
+        if (!this.StyleVisible()) { return null; }
+        if (!this.ContainsPoint(x, y, pointerType)) { return null; }
+        if (this.ScrollBarHit(x, y) != 0) { return this; }
+        int count = childNodes.Count;
+        Control onlyChild = count == 1 ? childNodes[0] : null;
+        List<Control> ordered = count > 1 ? this.PaintChildrenFast() : null;
+        for (int i = count - 1; i >= 0; i = i - 1) {
+            Control child = ordered != null ? ordered[i] : onlyChild;
+            if (!this.ChildInViewport(child)) { continue; }
+            Control hit = child.HitTest(x, y, pointerType, excludedSubtrees);
+            if (hit != null) { return hit; }
+        }
+        return this;
+    }
+    public Control FindByName(string n) {
+        if (n == "" || n == null) { return null; }
+        if (name == n) { return this; }
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            Control r = childNodes[i].FindByName(n);
+            if (r != null) { return r; }
+        }
+        return null;
+    }
+    public Control Find(string n) {
+        if (n == "" || n == null) { return null; }
+        Control byName = this.FindByName(n);
+        if (byName != null) { return byName; }
+        return this.FindByText(n);
+    }
+    Control FindByText(string t) {
+        if (this.GetProp("text") == t) { return this; }
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            Control r = childNodes[i].FindByText(t);
+            if (r != null) { return r; }
+        }
+        return null;
+    }
+    public int ChildCount() { return childNodes.Count; }
+    public Control ChildAt(int index) { return childNodes[index]; }
+    public List<Control> SnapshotChildren() {
+        List<Control> snapshot = new List<Control>();
+        snapshot.AddRange(childNodes);
+        return snapshot;
+    }
+    internal List<Control> SnapshotChildrenCached() {
+        if (childSnapCache == null) {
+            List<Control> snapshot = new List<Control>();
+            snapshot.AddRange(childNodes);
+            childSnapCache = snapshot;
+        }
+        return childSnapCache;
+    }
+    public Control Parent() { return parent; }
+    public virtual void OnPaint() { this.OnPaint(this.App); }
+    public virtual void OnPaint(App app) {
+    }
+    public virtual bool OnPopupEscape(App app) { return false; }
+    public virtual void OnPopupDismissed() {
+    }
+    public virtual bool DismissOnOutsideClick() { return true; }
+    public virtual bool IsPopupTrigger() { return false; }
+    public virtual bool NativePopupSelfOccludes() { return false; }
+    public virtual void OnMeasure() { this.OnMeasure(this.App); }
+    public virtual void OnMeasure(App app) {
+    }
+}

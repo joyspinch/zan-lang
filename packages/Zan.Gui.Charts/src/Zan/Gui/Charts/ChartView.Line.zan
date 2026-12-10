@@ -1,0 +1,794 @@
+using System;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+// ChartView.Line.zan - 折线图与多网格面板视图渲染器
+public partial class ChartView {
+    static List<int> scratchPxs;
+    static List<int> scratchPys;
+    static List<bool> scratchGaps;
+
+    static List<long> scratchBarStackAcc;
+    static List<string> scratchBarStackNames;
+
+    static List<int> scratchSymX;
+    static List<int> scratchSymY;
+    static List<int> scratchSymR;
+    static List<string> scratchSymShape;
+    static List<int> scratchSymCol;
+    static List<int> scratchSymBorderCol;
+    static List<int> scratchSymBorderW;
+
+    static List<int> scratchRxs;
+    static List<int> scratchRys;
+    static List<int> scratchPathX;
+    static List<int> scratchPathY;
+    static List<int> scratchFxX;
+    static List<int> scratchFxY;
+    static List<int> scratchSx;
+    static List<int> scratchSy;
+    static List<int> scratchGx;
+    static List<int> scratchGy;
+    static List<int> scratchPolyOx;
+    static List<int> scratchPolyOy;
+    static List<LineEndLabelItem> scratchEndLabels;
+    static List<LineEndLabelItem> scratchEndLabelPool;
+    static List<int> scratchLlPart;
+    static List<int> scratchLlPos;
+    static List<int> scratchLlSz;
+
+    static LineEndLabelItem AllocEndLabel(int x, int y, int color, string text, ChartSeries series) {
+        if (ChartView.scratchEndLabelPool == null) {
+            ChartView.scratchEndLabelPool = new List<LineEndLabelItem>();
+        }
+        int cur = ChartView.scratchEndLabels.Count;
+        if (cur < ChartView.scratchEndLabelPool.Count) {
+            LineEndLabelItem it = ChartView.scratchEndLabelPool[cur];
+            it.x = x; it.y = y; it.color = color; it.text = text; it.series = series;
+            return it;
+        }
+        LineEndLabelItem nit = new LineEndLabelItem(x, y, color, text, series);
+        ChartView.scratchEndLabelPool.Add(nit);
+        return nit;
+    }
+
+    public static void EnsureLineScratch() {
+        if (ChartView.scratchPxs == null) {
+            ChartView.scratchPxs = new List<int>();
+            ChartView.scratchPys = new List<int>();
+            ChartView.scratchGaps = new List<bool>();
+            ChartView.scratchBarStackAcc = new List<long>();
+            ChartView.scratchBarStackNames = new List<string>();
+            ChartView.scratchSymX = new List<int>();
+            ChartView.scratchSymY = new List<int>();
+            ChartView.scratchSymR = new List<int>();
+            ChartView.scratchSymShape = new List<string>();
+            ChartView.scratchSymCol = new List<int>();
+            ChartView.scratchSymBorderCol = new List<int>();
+            ChartView.scratchSymBorderW = new List<int>();
+            ChartView.scratchRxs = new List<int>();
+            ChartView.scratchRys = new List<int>();
+            ChartView.scratchPathX = new List<int>();
+            ChartView.scratchPathY = new List<int>();
+            ChartView.scratchFxX = new List<int>();
+            ChartView.scratchFxY = new List<int>();
+            ChartView.scratchSx = new List<int>();
+            ChartView.scratchSy = new List<int>();
+            ChartView.scratchGx = new List<int>();
+            ChartView.scratchGy = new List<int>();
+            ChartView.scratchPolyOx = new List<int>();
+            ChartView.scratchPolyOy = new List<int>();
+            ChartView.scratchEndLabels = new List<LineEndLabelItem>();
+            ChartView.scratchEndLabelPool = new List<LineEndLabelItem>();
+            ChartView.scratchLlPart = new List<int>();
+            ChartView.scratchLlPos = new List<int>();
+            ChartView.scratchLlSz = new List<int>();
+        }
+    }
+
+    public static void PolyLine(Canvas c, List<int> px, List<int> py,
+    bool smooth, int color, int th) {
+        ChartView.EnsureLineScratch();
+        List<int> ox = ChartView.scratchPolyOx;
+        List<int> oy = ChartView.scratchPolyOy;
+        ox.Clear();
+        oy.Clear();
+        ChartView.BuildPathFx(px, py, smooth, ox, oy);
+        c.DrawPolylineFx(ox, oy, color, th);
+    }
+
+    // ECharts `chart/line/LineView.ts:367-401 getIsIgnoreFunc` 的决策部分：
+    // 本系列的拐点符号是否要按"显示标签的主刻度"抽稀。
+    // `symTicks` 为空（非类目 X / 无抽稀基准）时源码提前 return，不抽稀；
+    // `showAllSymbol:true` 直接不去重；`'auto'` 交给
+    // CanShowAllSymbolForCategory（能放下就全放）。
+    public static bool ThinSymbolsFor(ChartOption o, ChartSeries s, ChartFrame f,
+    List<int> symTicks, int n, int i0, App app) {
+        if (symTicks == null) { return false; }
+        if (s.showAllSymbol > 0) { return false; }
+        if (s.showAllSymbol < 0 && o.XAxis0().type == ChartAxisType.Category) {
+            return !Chart.CanShowAllSymbolForCategory(f.plotW, n,
+            app.Scale(s.symbolSize), s.data, i0, app.dpiScale);
+        }
+        return true;
+    }
+
+    // ---- 折线 / 面积 / 阶梯线（可叠加柱状 + 散点） ----
+
+    // 多 grid 布局（grid[] ≥ 2）全 kind 通用拆分，由 DispatchRender
+    // 拦截进入：按 series.xAxisIndex 分组，每组在自己的 grid 矩形
+    // 里重入分发链 RenderOnce（组内系列重算 kind——蜡烛+成交量、
+    // 行/列布局混排各归各位）。grid.top/bottom 百分比按面板高定
+    // 位，width/height 形态（scatter-matrix 宫格）同理；标题数组
+    // （位置为面板百分比）与图例全图各画一次，子调用不再画。
+    public static void DrawMultiGridPanels(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        ChartPreparedPanel panel = ChartView.PaintPanel(o, x, y, w, h);
+        if (panel != null) { ChartView.PaintMultiPanels(app, panel); }
+    }
+
+    // 面板前景色（标题用，与 DrawPanelI 同源）。
+    internal static int PanelForeground(App app) {
+        StyleBox sp = Style.Full(app, "chart", "", "", Style.SNormal());
+        return sp.FgOr(0);
+    }
+
+    // 折线/面积/阶梯线渲染入口：折线族可平滑/渐变/虚线，可
+    // 混入柱状与散点覆盖层；带 dataZoom 窗口、markPoint/markLine、
+    // typed 命中与笛卡尔十字线 tooltip。
+    public static void DrawLines(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        Canvas c = app.canvas;
+        if (o.grids.Count > 1) {
+            ChartView.DrawMultiGridPanels(app, x, y, w, h, o, g);
+            return;
+        }
+        List<ChartSeries> series = o.series;
+        ChartCartesianGeometry geometry = ChartCartesianGeometry.For(app, o, x, y, w, h);
+        if (geometry == null) { return; }
+        int axisN = geometry.axisCount;
+        int zoomH = geometry.zoomHeight;
+        int fullN = geometry.fullCount;
+        int i0 = geometry.first;
+        int i1 = geometry.last;
+        List<string> winLabels = geometry.labels;
+        int maxV = geometry.maximum;
+        Chart.zoomBandReserve = Chart.zoomBarHidden ? 0 : Chart.ZoomBandH(app, o, h);
+        Chart.DrawPanelI(app, x, y, w, h, o.legendTextColor, o.title, series, o.iwid, o.showLegend);
+        ChartFrame f = geometry.frame;
+        Chart.DrawAxes(app, f, o, winLabels);
+        if (zoomH > 0) {
+            Chart.DrawZoomBar(app, o, f.plotX, f.plotW, x, y, w, h, o.iwid, fullN);
+        }
+        Chart.DrawMarkArea(app, f, o);
+
+        int n = winLabels.Count;
+        if (n < 1 && axisN > 0) { n = i1 - i0 + 1; }
+        if (n < 1) { return; }
+        ChartView.DrawMarkAreaBands(app, f, o, i0, n,
+        series.Count > 0 ? series[0].color : 0);
+        int step = f.plotW / n;
+        int half = step / 2;
+        int th = app.Scale(2);
+        int rad = app.Scale(3);
+        // 拐点符号抽稀（ECharts `chart/line/LineView.ts:367-401 getIsIgnoreFunc`）：
+        // showAllSymbol=true  → 不抽稀（全显）
+        // 'auto'（缺省）      → CanShowAllSymbolForCategory 通过则不抽稀，
+        // 放不下才退回"按显示标签的主刻度"（源码注释：
+        // false               → 一律按标签间隔
+        // 无类目 X（数值轴）   → 不抽稀（源码 categoryAxis 不存在时提前 return）
+        // 仅类目 X 有标签时才有抽稀基准，雨量图这类 3079 点密集线走抽稀分支。
+        // showSymbol=1 全显、=0 隐藏。
+        List<int> symTicks = null;
+        if (n == winLabels.Count && o.XAxis0().type == ChartAxisType.Category) {
+            symTicks = Chart.CategoryTicks(f, winLabels,
+            ChartFonts.SeriesLabel(app), f.plotX, app.Scale(6),
+            o.XAxis0());
+        }
+
+        ChartView.PushPlotClip(app, f.plotX, f.plotY, f.plotW, f.plotH);
+        ChartView.EnsureLineScratch();
+        // 折线面板里柱状族系列的堆叠累计（ECharts stack 分组）：
+        // 共享 stackName 的柱系列同槽叠置，transparent 底 + 变化顶的
+        // 浮动柱（mix6 销售数据）靠它成立。下标 = 类目槽位。
+        List<long> barStackAcc = ChartView.scratchBarStackAcc;
+        barStackAcc.Clear();
+        List<string> barStackNames = ChartView.scratchBarStackNames;
+        barStackNames.Clear();
+        // endLabel 帧内收集：绘图区 clip 会裁掉 plot 外的线尾标注
+        // （ECharts endLabel 画在 grid 右侧预留带），PopClip 后补画（以 LineEndLabelItem 承载）。
+        List<LineEndLabelItem> endLabels = ChartView.scratchEndLabels;
+        endLabels.Clear();
+        // 数据点符号帧内收集：绘图区 clip 只该裁折线路径本体
+        // （ECharts clip 语义），顶/底轨道上的符号（bump 排名图的
+        // #1/#9 圆环）要完整圆——PopClip 后统一补画，保系列顺序。
+        List<int> symX = ChartView.scratchSymX; symX.Clear();
+        List<int> symY = ChartView.scratchSymY; symY.Clear();
+        List<int> symR = ChartView.scratchSymR; symR.Clear();
+        List<string> symShape = ChartView.scratchSymShape; symShape.Clear();
+        List<int> symCol = ChartView.scratchSymCol; symCol.Clear();
+        List<int> symBorderCol = ChartView.scratchSymBorderCol; symBorderCol.Clear();
+        List<int> symBorderW = ChartView.scratchSymBorderW; symBorderW.Clear();
+        for (int si = 0; si < series.Count; si = si + 1) {
+            ChartSeries s = series[si];
+            if (s.hidden) { continue; }
+            int ax = s.axisIndex;
+            int drawColor = s.itemStyle.normal.lineStyle.color != 0
+                ? s.itemStyle.normal.lineStyle.color : s.color;
+            drawColor = ChartColor.FadeFocusColor(si, drawColor);
+            int drawWidth = s.itemStyle.normal.lineStyle.width > 0
+                ? app.Scale(s.itemStyle.normal.lineStyle.width) : app.Scale(2);
+
+            if (ChartView.IsBarFamily(s.type)) {
+                ChartView.DrawLineBarOverlay(app, c, f, o, s, si, i0, n, g, barStackNames, barStackAcc);
+            } else if (s.type == ChartType.Scatter) {
+                for (int sp = 0; sp < n; sp = sp + 1) {
+                    int oi = i0 + sp;
+                    if (oi >= s.Count()) { continue; }
+                    int v = (int)((long)s.Value(oi) * g / 1000L);
+                    int scol = (oi < s.data.Count && s.data[oi].color != 0) ? s.data[oi].color : drawColor;
+                    scol = ChartColor.FadeFocusColor(si, scol);
+                    int ovR = s.symbolSize > 0 ? app.Scale(Chart.SymbolRadius(s.symbolSize, 0)) : rad;
+                    Chart.DrawSymbol(c, f.CatX(sp, n), f.YOf(v, ax), ovR, s.symbol,
+                        scol, s.itemStyle.normal.borderColor, s.itemStyle.normal.borderWidth);
+                }
+            } else if (ChartView.IsLineFamily(s.type)) {
+                int geoMode = s.points.Count > 0 ? 1 : (f.catY ? 2 : 0);
+                List<int> pxs = ChartView.scratchPxs; pxs.Clear();
+                List<int> pys = ChartView.scratchPys; pys.Clear();
+                List<bool> gaps = ChartView.scratchGaps; gaps.Clear();
+                for (int j = 0; j < n; j = j + 1) {
+                    int oi = i0 + j;
+                    if (geoMode == 1) {
+                        if (oi >= s.points.Count) { continue; }
+                        pxs.Add(f.isTime
+                            ? f.XOfTime(Chart.PointV(s.points[oi].x, s.pointG))
+                            : Chart.ValueXF(f.plotX, f.plotW, f.xLo, f.xHi, s.points[oi].x, s.pointG));
+                        pys.Add(f.YOfFL((long)s.points[oi].y * 1000L / (long)s.pointG, ax));
+                        gaps.Add(false);
+                        continue;
+                    }
+                    if (oi >= s.Count()) { continue; }
+                    if (geoMode == 2) {
+                        pxs.Add(f.XOfValue((int)((long)s.Value(oi) * g / 1000L)));
+                        pys.Add(f.CatMidY(j, n));
+                    } else {
+                        pxs.Add(f.CatX(j, n));
+                        double dv = s.Number(oi);
+                        long vFL = (long)(dv * 1000.0 + (dv >= 0.0 ? 0.5 : -0.5));
+                        pys.Add(f.YOfFL(vFL * (long)g / 1000L, ax));
+                    }
+                    gaps.Add(oi < s.data.Count && s.data[oi].gap);
+                }
+                // series.sampling / progressive 大数据：点比绘图区像素列还多时按像素列抽稀
+                // （每列保留首/最低/最高/末点，'min'/'max' 只留该列极值），折线、符号、标签都只处理抽稀后的点。
+                List<int> pidx = null;
+                if (geoMode == 0 && f.plotW > 8 && pxs.Count > f.plotW && ChartView.SamplingOn(s, pxs.Count)) {
+                    if (s.sampleIdx == null) { s.sampleIdx = new List<int>(); }
+                    pidx = s.sampleIdx;
+                    ChartView.DecimateColumns(s.sampling, pxs, pys, gaps, pidx);
+                }
+                ChartView.DrawLineSeriesSegments(app, c, f, o, s, si, i0, geoMode,
+                    drawColor, drawWidth, pxs, pys, gaps, pidx);
+                ChartView.CollectLineSeriesSymbolsAndLabels(app, c, f, o, s, i0, n, geoMode,
+                    drawColor, rad, symTicks, pxs, pys, gaps, pidx,
+                    symX, symY, symR, symShape, symCol, symBorderCol, symBorderW, endLabels);
+            }
+        }
+        c.PopClip();
+        ChartView.DrawLinesPostClipOverlays(app, c, f, o, series, winLabels, x, w,
+            i0, i1, n, g, axisN, maxV, step, half,
+            symX, symY, symR, symShape, symCol, symBorderCol, symBorderW, endLabels);
+    }
+
+    private static void DrawLineBarOverlay(App app, Canvas c, ChartFrame f, ChartOption o,
+    ChartSeries s, int si, int i0, int n, int g,
+    List<string> barStackNames, List<long> barStackAcc) {
+        int ax = s.axisIndex;
+        int gi = -1;
+        string stackKey = s.stackName.Length > 0 ? s.stackName
+            : (s.stack != 0 ? ("#" + Convert.ToString(s.stack)) : "");
+        if (stackKey.Length > 0) {
+            gi = ChartView.GroupIndex(barStackNames, stackKey);
+            if (gi < 0) {
+                barStackNames.Add(stackKey);
+                gi = barStackNames.Count - 1;
+                for (int bz = 0; bz < n; bz = bz + 1) { barStackAcc.Add(0L); }
+            }
+        }
+        int minBarH = s.barMinHeight > 0 ? app.Scale(s.barMinHeight) : 0;
+        for (int bi = 0; bi < n; bi = bi + 1) {
+            int cellW = f.CatWidth(bi, n);
+            int bw = cellW / 2;
+            if (s.barWidth > 0) {
+                bw = app.Scale(s.barWidth);
+                if (bw > cellW) { bw = cellW; }
+            }
+            int bx0 = (cellW - bw) / 2;
+            int oi = i0 + bi;
+            if (oi >= s.Count()) { continue; }
+            if (oi < s.data.Count && s.data[oi].gap) { continue; }
+            int v = (int)((long)s.Value(oi) * g / 1000L);
+            int col = (oi < s.data.Count && s.data[oi].color != 0) ? s.data[oi].color : s.color;
+            col = ChartColor.FadeFocusColor(si, col);
+            int by = 0;
+            int bbot = 0;
+            if (gi < 0) {
+                by = f.YOf(v, ax);
+                bbot = f.ZeroBase(ax);
+            } else {
+                int slotIdx = gi * n + bi;
+                long baseV = barStackAcc[slotIdx];
+                barStackAcc[slotIdx] = baseV + (long)v;
+                by = f.YOfFL((baseV + (long)v) * 1000L, ax);
+                bbot = f.YOfFL(baseV * 1000L, ax);
+            }
+            int topY = by < bbot ? by : bbot;
+            int botY = by < bbot ? bbot : by;
+            int bh = botY - topY;
+            if (v != 0 && minBarH > 0 && bh < minBarH) {
+                bh = minBarH;
+                topY = by <= bbot ? botY - bh : topY;
+            }
+            if (bh > 0) {
+                ChartView.BarCell(c, f.CatLeft(bi, n) + bx0, topY, bw, bh, app.Scale(2), col, o.gradient);
+            }
+        }
+    }
+
+    // 抽稀后第 k 个点在窗口里的原下标（未抽稀时即 k）。
+    static int SourceIndex(List<int> pidx, int k) {
+        if (pidx == null || k < 0 || k >= pidx.Count) { return k; }
+        return pidx[k];
+    }
+
+    // sampling 写了任何算法名（'none' 除外），或开了 progressive 且点数超过
+    // progressiveThreshold（缺省 3000，ECharts 同值）时启用像素列抽稀。
+    static bool SamplingOn(ChartSeries s, int count) {
+        if (s.sampling != null && s.sampling.Length > 0 && s.sampling != "none") { return true; }
+        if (s.progressive > 0) {
+            int threshold = s.progressiveThreshold > 0 ? s.progressiveThreshold : 3000;
+            return count > threshold;
+        }
+        return false;
+    }
+
+    // 按像素列原地压缩 pxs/pys/gaps：同一列的点合成首/最低/最高/末（保持原顺序、去重；
+    // 'min'/'max' 只留该列最低/最高值点——像素 y 越大值越小），断点单独保留。
+    // `pidx` 收每个保留点的原下标。像素列折线包络与逐点画完全一致。
+    static void DecimateColumns(string mode, List<int> pxs, List<int> pys, List<bool> gaps, List<int> pidx) {
+        pidx.Clear();
+        int count = pxs.Count;
+        int write = 0;
+        int k = 0;
+        bool onlyMin = mode == "min";
+        bool onlyMax = mode == "max";
+        while (k < count) {
+            if (gaps[k]) {
+                pxs[write] = pxs[k]; pys[write] = pys[k]; gaps[write] = true; pidx.Add(k);
+                write = write + 1;
+                k = k + 1;
+                continue;
+            }
+            int col = pxs[k];
+            int first = k;
+            int lowV = k;
+            int highV = k;
+            int last = k;
+            int e = k + 1;
+            while (e < count && !gaps[e] && pxs[e] == col) {
+                if (pys[e] > pys[lowV]) { lowV = e; }
+                if (pys[e] < pys[highV]) { highV = e; }
+                last = e;
+                e = e + 1;
+            }
+            int a = first; int b = lowV; int c = highV; int d = last;
+            if (onlyMin) { a = lowV; b = lowV; c = lowV; d = lowV; }
+            else if (onlyMax) { a = highV; b = highV; c = highV; d = highV; }
+            // 四个下标升序去重后依次写回（都 >= first >= write，原地安全）。
+            int m1 = b < c ? b : c;
+            int m2 = b < c ? c : b;
+            int prev = -1;
+            int[] order = new int[] { a, m1, m2, d };
+            for (int q = 0; q < 4; q = q + 1) {
+                int src = order[q];
+                if (src == prev) { continue; }
+                pxs[write] = pxs[src]; pys[write] = pys[src]; gaps[write] = false; pidx.Add(src);
+                write = write + 1;
+                prev = src;
+            }
+            k = e;
+        }
+        while (pxs.Count > write) { pxs.RemoveAt(pxs.Count - 1); }
+        while (pys.Count > write) { pys.RemoveAt(pys.Count - 1); }
+        while (gaps.Count > write) { gaps.RemoveAt(gaps.Count - 1); }
+    }
+
+    private static void DrawLineSeriesSegments(App app, Canvas c, ChartFrame f, ChartOption o,
+    ChartSeries s, int si, int i0, int geoMode, int drawColor, int drawWidth,
+    List<int> pxs, List<int> pys, List<bool> gaps, List<int> pidx) {
+        int ax = s.axisIndex;
+        bool smooth = s.smooth == 1 ? true : (s.smooth == 0 ? false : o.smooth);
+        bool area = s.areaStyle;
+        bool stepped = s.step.Length > 0;
+        string ltype = s.itemStyle.normal.lineStyle.type;
+        if (ltype.Length == 0) { ltype = "solid"; }
+        bool dashed = ltype != "solid";
+        int dashLen = ltype == "dotted" ? app.Scale(2) : app.Scale(5);
+        int gapLen = ltype == "dotted" ? app.Scale(2) : app.Scale(3);
+        int fillBase = geoMode == 2 ? f.plotX : f.ZeroBase(ax);
+
+        int r0 = 0;
+        bool visStroke = ChartView.VisualStrokeOn(o, si, s);
+        bool needIntPath = (area && geoMode != 2) || dashed;
+        bool needFxPath = !s.itemStyle.normal.lineStyle.transparent && !stepped && !dashed;
+        while (r0 < pxs.Count) {
+            if (gaps[r0]) { r0 = r0 + 1; continue; }
+            int r1 = r0;
+            while (r1 + 1 < pxs.Count && !gaps[r1 + 1]) { r1 = r1 + 1; }
+            List<int> rxs = ChartView.scratchRxs; rxs.Clear();
+            List<int> rys = ChartView.scratchRys; rys.Clear();
+            int segLen = r1 - r0 + 1;
+            if (geoMode != 2 && !smooth && !stepped && !visStroke
+                && f.plotW > 8 && segLen > f.plotW * 2) {
+                int curX = pxs[r0];
+                int firstY = pys[r0];
+                int minY = firstY;
+                int maxY = firstY;
+                int lastY = firstY;
+                for (int rm = r0 + 1; rm <= r1; rm = rm + 1) {
+                    int cx = pxs[rm];
+                    int cy = pys[rm];
+                    if (cx == curX) {
+                        if (cy < minY) { minY = cy; }
+                        if (cy > maxY) { maxY = cy; }
+                        lastY = cy;
+                    } else {
+                        rxs.Add(curX); rys.Add(firstY);
+                        if (minY != firstY && minY != lastY) { rxs.Add(curX); rys.Add(minY); }
+                        if (maxY != firstY && maxY != lastY && maxY != minY) { rxs.Add(curX); rys.Add(maxY); }
+                        if (lastY != firstY) { rxs.Add(curX); rys.Add(lastY); }
+                        curX = cx; firstY = cy; minY = cy; maxY = cy; lastY = cy;
+                    }
+                }
+                rxs.Add(curX); rys.Add(firstY);
+                if (minY != firstY && minY != lastY) { rxs.Add(curX); rys.Add(minY); }
+                if (maxY != firstY && maxY != lastY && maxY != minY) { rxs.Add(curX); rys.Add(maxY); }
+                if (lastY != firstY) { rxs.Add(curX); rys.Add(lastY); }
+            } else {
+                for (int rm = r0; rm <= r1; rm = rm + 1) { rxs.Add(pxs[rm]); rys.Add(pys[rm]); }
+            }
+            List<int> pathX = ChartView.scratchPathX; pathX.Clear();
+            List<int> pathY = ChartView.scratchPathY; pathY.Clear();
+            if (needIntPath) { ChartView.BuildPath(rxs, rys, smooth, pathX, pathY); }
+            List<int> fxX = ChartView.scratchFxX; fxX.Clear();
+            List<int> fxY = ChartView.scratchFxY; fxY.Clear();
+            if (needFxPath) { ChartView.BuildPathFx(rxs, rys, smooth, fxX, fxY); }
+
+            if (area && geoMode != 2) {
+                int areaA = s.itemStyle.normal.areaStyle.alpha;
+                if (areaA == 0) { areaA = 179; }
+                List<int> areaGrad = s.itemStyle.normal.areaStyle.gradStops;
+                if (areaGrad != null && areaGrad.Count >= 2) {
+                    int topY = pathY[0];
+                    for (int gyi = 1; gyi < pathY.Count; gyi = gyi + 1) {
+                        if (pathY[gyi] < topY) { topY = pathY[gyi]; }
+                    }
+                    int spanY = fillBase - topY;
+                    if (spanY < 1) { spanY = 1; }
+                    int x0g = pathX[0];
+                    int wG = pathX[pathX.Count - 1] - x0g;
+                    for (int b = 0; b < 32; b = b + 1) {
+                        int by0 = topY + spanY * b / 32;
+                        int by1 = topY + spanY * (b + 1) / 32;
+                        int bh = by1 - by0;
+                        if (bh <= 0) { continue; }
+                        int tt = (by0 + bh / 2 - topY) * 1000 / spanY;
+                        c.PushClip(x0g, by0, wG, bh);
+                        ChartView.FillUnder(c, pathX, pathY, fillBase,
+                            ChartColor.RampAt(areaGrad, tt), false, areaA, areaA);
+                        c.PopClip();
+                    }
+                } else {
+                    int areaCol = s.itemStyle.normal.areaStyle.color;
+                    ChartView.FillUnder(c, pathX, pathY, fillBase,
+                        areaCol != 0 ? areaCol : drawColor, o.gradient, areaA, areaA);
+                }
+                int dpi = 0;
+                for (int vk = r0; vk < r1; vk = vk + 1) {
+                    int absK = i0 + ChartView.SourceIndex(pidx, vk);
+                    int colK = ChartOption.VisualSegmentColorAt(o, si, absK, i0 + ChartView.SourceIndex(pidx, vk + 1));
+                    int xLo = pxs[vk];
+                    int xHi2 = pxs[vk + 1];
+                    while (dpi < pathX.Count && pathX[dpi] < xLo) { dpi = dpi + 1; }
+                    if (colK == 0) {
+                        while (dpi < pathX.Count && pathX[dpi] <= xHi2) { dpi = dpi + 1; }
+                        continue;
+                    }
+                    List<int> gx = ChartView.scratchGx; gx.Clear();
+                    List<int> gy = ChartView.scratchGy; gy.Clear();
+                    gx.Add(xLo); gy.Add(pys[vk]);
+                    while (dpi < pathX.Count && pathX[dpi] <= xHi2) {
+                        if (pathX[dpi] > xLo && pathX[dpi] < xHi2) {
+                            gx.Add(pathX[dpi]); gy.Add(pathY[dpi]);
+                        }
+                        dpi = dpi + 1;
+                    }
+                    gx.Add(xHi2); gy.Add(pys[vk + 1]);
+                    if (gx.Count < 2) { continue; }
+                    ChartView.FillUnder(c, gx, gy, fillBase, colK, false, areaA, areaA);
+                }
+            }
+
+            if (s.itemStyle.normal.lineStyle.transparent) {
+            } else if (stepped) {
+                List<int> sx = ChartView.scratchSx; sx.Clear();
+                List<int> sy = ChartView.scratchSy; sy.Clear();
+                for (int sp = 0; sp + 1 < rxs.Count; sp = sp + 1) {
+                    sx.Add(rxs[sp]); sy.Add(rys[sp]);
+                    sx.Add(rxs[sp + 1]); sy.Add(rys[sp]);
+                }
+                if (rxs.Count > 0) {
+                    sx.Add(rxs[rxs.Count - 1]); sy.Add(rys[rys.Count - 1]);
+                }
+                if (dashed) { ChartView.DrawDashed(c, sx, sy, drawColor, drawWidth, dashLen, gapLen); }
+                else { c.DrawPolyline(sx, sy, drawColor, drawWidth); }
+            } else if (dashed) {
+                ChartView.DrawDashed(c, pathX, pathY, drawColor, drawWidth, dashLen, gapLen);
+            } else if (visStroke) {
+                bool pwSeg = ChartView.VisualPiecewiseOn(o, si);
+                int fxi = 0;
+                List<int> sgx = ChartView.scratchGx;
+                List<int> sgy = ChartView.scratchGy;
+                for (int vk4 = r0; vk4 < r1; vk4 = vk4 + 1) {
+                    int absA = i0 + ChartView.SourceIndex(pidx, vk4);
+                    int absB = i0 + ChartView.SourceIndex(pidx, vk4 + 1);
+                    int valA = (geoMode == 1 && absA >= 0 && absA < s.points.Count)
+                        ? s.points[absA].y : s.Value(absA);
+                    int valB = (geoMode == 1 && absB >= 0 && absB < s.points.Count)
+                        ? s.points[absB].y : s.Value(absB);
+                    int rawA = s.pointG > 1 ? valA / s.pointG : valA;
+                    int rawB = s.pointG > 1 ? valB / s.pointG : valB;
+                    int cA = ChartOption.VisualColorAt(o, si, absA, rawA);
+                    int cB = ChartOption.VisualColorAt(o, si, absB, rawB);
+                    if (cA == 0) { cA = drawColor; }
+                    if (cB == 0) { cB = drawColor; }
+                    int cm = pwSeg ? cA : ChartOption.Lerp2(cA, cB, 500);
+                    int xA = rxs[vk4 - r0] * 256;
+                    int xB = rxs[vk4 - r0 + 1] * 256;
+                    sgx.Clear(); sgy.Clear();
+                    if (xB >= xA && fxX.Count >= 2) {
+                        while (fxi < fxX.Count && fxX[fxi] < xA) { fxi = fxi + 1; }
+                        sgx.Add(xA); sgy.Add(rys[vk4 - r0] * 256);
+                        while (fxi < fxX.Count && fxX[fxi] <= xB) {
+                            if (fxX[fxi] > xA && fxX[fxi] < xB) {
+                                sgx.Add(fxX[fxi]); sgy.Add(fxY[fxi]);
+                            }
+                            fxi = fxi + 1;
+                        }
+                        sgx.Add(xB); sgy.Add(rys[vk4 - r0 + 1] * 256);
+                    } else {
+                        sgx.Add(xA); sgy.Add(rys[vk4 - r0] * 256);
+                        sgx.Add(xB); sgy.Add(rys[vk4 - r0 + 1] * 256);
+                    }
+                    c.DrawPolylineFx(sgx, sgy, cm, drawWidth);
+                }
+            } else {
+                c.DrawPolylineFx(fxX, fxY, drawColor, drawWidth);
+            }
+            r0 = r1 + 1;
+        }
+    }
+
+    private static void CollectLineSeriesSymbolsAndLabels(App app, Canvas c, ChartFrame f, ChartOption o,
+    ChartSeries s, int i0, int n, int geoMode, int drawColor, int rad, List<int> symTicks,
+    List<int> pxs, List<int> pys, List<bool> gaps, List<int> pidx,
+    List<int> symX, List<int> symY, List<int> symR, List<string> symShape,
+    List<int> symCol, List<int> symBorderCol, List<int> symBorderW, List<LineEndLabelItem> endLabels) {
+        bool showSeriesValues = o.showValues || s.labelShow;
+        int labelColor = s.label.color != 0
+            ? s.label.color : Style.Part(app, "chart", "label", "", "", "", Style.SNormal()).FgOr(0);
+        int labelFs = s.label.fontSize > 0 ? app.Scale(s.label.fontSize) : Style.FontFallback(app, "medium");
+
+        int nr = s.symbolSize > 0 ? app.Scale(Chart.SymbolRadius(s.symbolSize, 0)) : rad;
+        bool thinSym2 = ChartView.ThinSymbolsFor(o, s, f, symTicks, n, i0, app);
+        int tickCur2 = 0;
+        for (int m2 = 0; m2 < pxs.Count; m2 = m2 + 1) {
+            if (gaps[m2]) { continue; }
+            int jN = ChartView.SourceIndex(pidx, m2);
+            int oiN = i0 + jN;
+            int ncol = drawColor;
+            string sym2 = s.symbol.Length > 0 ? s.symbol : "emptyCircle";
+            int pr = nr;
+            if (oiN < s.data.Count) {
+                if (s.data[oiN].color != 0) { ncol = s.data[oiN].color; }
+                if (s.data[oiN].symbol.Length > 0) { sym2 = s.data[oiN].symbol; }
+                if (s.data[oiN].sizeSet && s.data[oiN].size > 0) { pr = app.Scale(s.data[oiN].size); }
+            }
+            bool dataSym = oiN < s.data.Count && s.data[oiN].symbol.Length > 0;
+            bool showSym = sym2 != "none" && sym2 != "pass"
+                && (s.symbol.Length > 0 || s.showSymbol != 0 || dataSym);
+            if (showSym && thinSym2 && s.symbol.Length == 0 && s.showSymbol < 0 && !dataSym) {
+                while (tickCur2 < symTicks.Count && symTicks[tickCur2] < jN) { tickCur2 = tickCur2 + 1; }
+                showSym = tickCur2 < symTicks.Count && symTicks[tickCur2] == jN;
+            }
+            if (showSym) {
+                int curX = pxs[m2];
+                int curY = pys[m2];
+                if (curX >= f.plotX - pr && curX <= f.plotX + f.plotW + pr
+                    && curY >= f.plotY - pr && curY <= f.plotY + f.plotH + pr) {
+                    symX.Add(curX); symY.Add(curY); symR.Add(pr); symShape.Add(sym2);
+                    symCol.Add(ncol); symBorderCol.Add(s.itemStyle.normal.borderColor);
+                    symBorderW.Add(s.itemStyle.normal.borderWidth);
+                }
+            }
+            if (showSeriesValues) {
+                // 标签文本与宽度按点缓存（键 = 该点取值，字号/精度变了整份作废），
+                // 稳定帧不再逐点拼字符串、量宽。
+                ChartLabelCache lc = s.labelCache;
+                if (lc == null) { lc = new ChartLabelCache(); s.labelCache = lc; }
+                lc.Begin(labelFs, s.pointG);
+                long lkey = 0L;
+                if (geoMode == 1) {
+                    lkey = ((long)s.points[oiN].y << 2) | 3L;
+                } else if (s.SeriesFrac(oiN)) {
+                    double dk = s.Number(oiN);
+                    lkey = ((long)(dk * 1000 + (dk >= 0 ? 0.5 : 0 - 0.5)) << 2) | 1L;
+                } else {
+                    lkey = ((long)s.Value(oiN) << 2) | 2L;
+                }
+                string lbl = lc.Text(oiN, lkey);
+                int lw = 0;
+                if (lbl != null) {
+                    lw = lc.Width(oiN);
+                } else {
+                    if (geoMode == 1) {
+                        int pyVal = s.points[oiN].y;
+                        lbl = s.pointG > 1
+                            ? Chart.FracText((int)((long)pyVal * 1000L / s.pointG))
+                            : Chart.Commas(pyVal);
+                    } else {
+                        lbl = Chart.SeriesNumText(s, oiN);
+                    }
+                    lw = Canvas.MeasureText(lbl, labelFs);
+                    lc.Store(oiN, lkey, lbl, lw);
+                }
+                int lx = pxs[m2] - lw / 2 + app.Scale(s.llDx);
+                if (lx < f.plotX) { lx = f.plotX; }
+                if (lx + lw > f.plotX + f.plotW) { lx = f.plotX + f.plotW - lw; }
+                int ly = pys[m2] - Canvas.FontHeight(labelFs) - app.Scale(2) + app.Scale(s.llDy);
+                if (ly < f.plotY) { ly = pys[m2] + app.Scale(2); }
+                ChartView.DrawTextStyled(c, lx, ly, lbl, labelColor, labelFs, s.label);
+            }
+        }
+        if (s.endLabelShow && geoMode != 2 && pxs.Count > 0) {
+            int lei = pxs.Count - 1;
+            while (lei > 0 && gaps[lei]) { lei = lei - 1; }
+            if (!gaps[lei]) {
+                string elTxt = s.endLabelFormatter.Replace("{a}", s.name);
+                if (elTxt.Length == 0) { elTxt = s.name; }
+                endLabels.Add(ChartView.AllocEndLabel(
+                    pxs[lei] + app.Scale(s.endLabelDistance), pys[lei], drawColor, elTxt, s));
+            }
+        }
+    }
+
+    private static void DrawLinesPostClipOverlays(App app, Canvas c, ChartFrame f, ChartOption o,
+    List<ChartSeries> series, List<string> winLabels, int x, int w, int i0, int i1, int n, int g,
+    int axisN, int maxV, int step, int half,
+    List<int> symX, List<int> symY, List<int> symR, List<string> symShape,
+    List<int> symCol, List<int> symBorderCol, List<int> symBorderW, List<LineEndLabelItem> endLabels) {
+        for (int spi = 0; spi < symX.Count; spi = spi + 1) {
+            Chart.DrawSymbol(c, symX[spi], symY[spi], symR[spi], symShape[spi],
+                symCol[spi], symBorderCol[spi], symBorderW[spi]);
+        }
+        if (!ChartView.HoverBlocked(app) && ChartView.activeEventView != null
+            && ChartView.activeEventView.axisHoverIndex >= 0
+            && ChartView.activeEventView.axisHoverIndex < n) {
+            int hIdx = ChartView.activeEventView.axisHoverIndex;
+            int hAbs = i0 + hIdx;
+            int surfBg = Chart.PanelSurfaceBg();
+            int haloR = app.Scale(8);
+            int dotR = app.Scale(4);
+            int ringW = app.Scale(2);
+            for (int hsi = 0; hsi < series.Count; hsi = hsi + 1) {
+                ChartSeries hs = series[hsi];
+                if (hs.hidden || !ChartView.IsLineFamily(hs.type) || hs.points.Count > 0) { continue; }
+                if (hAbs < 0 || hAbs >= hs.Count()) { continue; }
+                if (hAbs < hs.data.Count && hs.data[hAbs].gap) { continue; }
+                int hx = f.CatX(hIdx, n);
+                double dvH = hs.Number(hAbs);
+                long vFH = (long)(dvH * 1000.0 + (dvH >= 0 ? 0.5 : 0 - 0.5));
+                int hy = f.YOfFL(vFH * (long)g / 1000L, hs.axisIndex);
+                if (hx < f.plotX || hx > f.plotX + f.plotW || hy < f.plotY || hy > f.plotY + f.plotH) { continue; }
+                int hcol = ChartColor.FadeFocusColor(hsi, ChartColor.SeriesPaintColor(hs, app.theme, hsi));
+                c.FillCircle(hx, hy, haloR, ChartColor.WithAlpha(hcol, 56));
+                Chart.DrawSymbol(c, hx, hy, dotR, "circle", surfBg, hcol, ringW);
+            }
+        }
+        if (endLabels.Count > 0) {
+            int elFs = ChartFonts.SeriesLabel(app);
+            List<int> llPart = ChartView.scratchLlPart; llPart.Clear();
+            for (int eli = 0; eli < endLabels.Count; eli = eli + 1) {
+                if (endLabels[eli].series.llMove == "shiftY") { llPart.Add(eli); }
+            }
+            if (llPart.Count > 1) {
+                int elh = Canvas.FontHeight(elFs);
+                List<int> llPos = ChartView.scratchLlPos; llPos.Clear();
+                List<int> llSz = ChartView.scratchLlSz; llSz.Clear();
+                for (int pi = 0; pi < llPart.Count; pi = pi + 1) {
+                    llPos.Add(endLabels[llPart[pi]].y - elh / 2); llSz.Add(elh);
+                }
+                for (int pi = 1; pi < llPart.Count; pi = pi + 1) {
+                    int pj = pi;
+                    while (pj > 0 && llPos[pj] < llPos[pj - 1]) {
+                        int tp = llPos[pj]; llPos[pj] = llPos[pj - 1]; llPos[pj - 1] = tp;
+                        int tz = llSz[pj]; llSz[pj] = llSz[pj - 1]; llSz[pj - 1] = tz;
+                        int ti = llPart[pj]; llPart[pj] = llPart[pj - 1]; llPart[pj - 1] = ti;
+                        pj = pj - 1;
+                    }
+                }
+                Chart.LlShift1DInPlace(llPos, llSz, app.Scale(2));
+                for (int pi = 0; pi < llPart.Count; pi = pi + 1) {
+                    endLabels[llPart[pi]].y = llPos[pi] + elh / 2;
+                }
+            }
+            int elMaxRight = x + w - app.theme.paddingMedium;
+            for (int eli = 0; eli < endLabels.Count; eli = eli + 1) {
+                int elx = endLabels[eli].x;
+                int elw = Canvas.MeasureText(endLabels[eli].text, elFs);
+                if (elx + elw > elMaxRight) { elx = elMaxRight - elw; }
+                if (elx < x + app.theme.paddingMedium) { elx = x + app.theme.paddingMedium; }
+                c.DrawText(elx, Canvas.CenterTextYAt(endLabels[eli].y, elFs),
+                    endLabels[eli].text, endLabels[eli].color, elFs);
+            }
+            for (int eli = 0; eli < endLabels.Count; eli = eli + 1) {
+                endLabels[eli].series = null;
+                endLabels[eli].text = "";
+            }
+            endLabels.Clear();
+        }
+        ChartView.scratchBarStackNames.Clear();
+        ChartView.scratchSymShape.Clear();
+
+        for (int msi = 0; msi < series.Count; msi = msi + 1) {
+            ChartSeries ms = series[msi];
+            if (!ms.hidden && ms.points.Count < 1 && !ChartView.IsBarFamily(ms.type)) {
+                ChartView.DrawSeriesMarks(app, f, ms, i0, i1, 0.0, 0, o);
+            }
+        }
+        ChartView.PushPlotClip(app, f.plotX, f.plotY, f.plotW, f.plotH);
+        for (int mli = 0; mli < series.Count; mli = mli + 1) {
+            ChartSeries ml = series[mli];
+            if (!ml.hidden) { ChartView.DrawSeriesMarkLines(app, f, ml, i0, i1, o); }
+        }
+        for (int mxl = 0; mxl < series.Count; mxl = mxl + 1) {
+            ChartSeries mxs = series[mxl];
+            if (!mxs.hidden) {
+                ChartView.DrawValueXMarkLines(app, f, mxs, i0, i1, n);
+                if (mxs.points.Count > 0) { ChartView.DrawPointsMarkPoints(app, f, mxs, i0, i1); }
+            }
+        }
+        c.PopClip();
+        Chart.DrawMarkLine(app, f, o);
+        if (axisN > 0) {
+            ChartView.PointsHover(app, f, series, i0, i1, g, o.pointerCross);
+        } else {
+            ChartView.DrawCategoryItemTooltip(app, f, o);
+            Chart.DrawBreakAreas(c, f, o.YAxis0(), 0);
+            Chart.DrawBreakAreas(c, f, o.YAxis1(), 1);
+            Chart.DrawBreakAreas(c, f, o.XAxis0(), 2);
+            if (o.showTooltip) {
+                ChartView.CartesianTooltip(app, f, winLabels, series, maxV, step, half, i0);
+            }
+        }
+    }
+
+    // ---- 柱状图（分组 / 堆叠 / 水平） ----
+    // ---- 堆叠面积图（按 stackName 分组的累计填充带） ----
+
+    // 堆叠面积的可视点位位于累计 top/bottom 带上，而不是原始值
+    // 的 Y。命中沿用绘制时相同的组/序列累加顺序，避免指针落在
+    // 色带上却把事件坐标解析到带外；事件 value 仍保留源项值。
+}

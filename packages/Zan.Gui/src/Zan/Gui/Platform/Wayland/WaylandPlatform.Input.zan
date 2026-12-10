@@ -1,0 +1,399 @@
+#if LINUX && !ANDROID && !OHOS
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Zan.Gui.Backend;
+using Zan.Gui.Math;
+using Zan.Gui.Platform.Linux;
+
+namespace Zan.Gui.Platform.Wayland;
+
+// wl_seat：指针（XCursor 主题光标）、键盘（xkbcommon 键位 / 文本 / 修饰键，客户端按键重复）。
+public partial class WaylandPlatform {
+    static int seatCaps;
+    static int enterSerial;
+    static int buttonSerial;
+    static int pointerX, pointerY;
+    static bool pointerInside;
+
+    static int cursorType;
+    static bool cursorHidden;
+    static nint cursorTheme;
+    static int cursorThemeScale;
+    static nint cursorSurface;
+
+    static nint xkbContext, xkbKeymap, xkbState;
+    static int modShift = -1;
+    static int modCtrl = -1;
+    static int modAlt = -1;
+    static int mods;
+    static int repeatRate = 25;
+    static int repeatDelay = 600;
+    static int repeatKey = -1;
+    static long repeatStartUs;
+    static int repeatCount;
+    static List<int> charScratch = new List<int>();
+
+    [UnmanagedCallersOnly]
+    static void SeatCapabilities(nint data, nint s, int caps) {
+        WaylandPlatform.seatCaps = caps;
+        bool wantPointer = (caps & 1) != 0;
+        bool wantKeyboard = (caps & 2) != 0;
+        if (wantPointer && WaylandPlatform.pointer == (nint)0) {
+            WaylandPlatform.pointer = WaylandNative.NewId(s, 0, WaylandNative.IfPointer);
+            WaylandNative.Listen(WaylandPlatform.pointer, new nint[] {
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerEnter),
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerLeave),
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerMotion),
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerButton),
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerAxis),
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerFrame),
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerAxisSource),
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerAxisStop),
+                NativeMemory.FunctionPointer(WaylandPlatform.PointerAxisDiscrete) }, (nint)0);
+        } else if (!wantPointer && WaylandPlatform.pointer != (nint)0) {
+            WaylandNative.Destroy(WaylandPlatform.pointer, WaylandNative.ProxyVersion(WaylandPlatform.pointer) >= 3 ? 1 : -1);
+            WaylandPlatform.pointer = (nint)0;
+        }
+        if (wantKeyboard && WaylandPlatform.keyboard == (nint)0) {
+            WaylandPlatform.keyboard = WaylandNative.NewId(s, 1, WaylandNative.IfKeyboard);
+            WaylandNative.Listen(WaylandPlatform.keyboard, new nint[] {
+                NativeMemory.FunctionPointer(WaylandPlatform.KeyboardKeymap),
+                NativeMemory.FunctionPointer(WaylandPlatform.KeyboardEnter),
+                NativeMemory.FunctionPointer(WaylandPlatform.KeyboardLeave),
+                NativeMemory.FunctionPointer(WaylandPlatform.KeyboardKey),
+                NativeMemory.FunctionPointer(WaylandPlatform.KeyboardModifiers),
+                NativeMemory.FunctionPointer(WaylandPlatform.KeyboardRepeatInfo) }, (nint)0);
+        } else if (!wantKeyboard && WaylandPlatform.keyboard != (nint)0) {
+            WaylandNative.Destroy(WaylandPlatform.keyboard, WaylandNative.ProxyVersion(WaylandPlatform.keyboard) >= 3 ? 0 : -1);
+            WaylandPlatform.keyboard = (nint)0;
+            WaylandPlatform.repeatKey = -1;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    static void SeatName(nint data, nint s, nint name) { }
+
+    // ---- 指针 ----
+
+    static void PushPointer(int kind, int button) {
+        WaylandPlatform p = WaylandPlatform.current;
+        if (p == null) { return; }
+        p.PushEvent(kind, WaylandPlatform.pointerX, WaylandPlatform.pointerY, button, 0, WaylandPlatform.mods, 0, p.primaryWin);
+    }
+
+    [UnmanagedCallersOnly]
+    static void PointerEnter(nint data, nint ptr, int serial, nint surf, int sx, int sy) {
+        WaylandPlatform.enterSerial = serial;
+        WaylandPlatform.pointerInside = true;
+        WaylandPlatform.pointerX = WaylandLogic.FixedToDevice(sx, WaylandPlatform.scale);
+        WaylandPlatform.pointerY = WaylandLogic.FixedToDevice(sy, WaylandPlatform.scale);
+        WaylandPlatform.ApplyCursor();
+        WaylandPlatform.PushPointer(1, 0);
+    }
+
+    [UnmanagedCallersOnly]
+    static void PointerLeave(nint data, nint ptr, int serial, nint surf) {
+        WaylandPlatform.pointerInside = false;
+        WaylandPlatform p = WaylandPlatform.current;
+        if (p != null) { p.PushEvent(1, X11Input.PointerOutside, X11Input.PointerOutside, 0, 0, WaylandPlatform.mods, 0, p.primaryWin); }
+    }
+
+    [UnmanagedCallersOnly]
+    static void PointerMotion(nint data, nint ptr, int time, int sx, int sy) {
+        WaylandPlatform.pointerX = WaylandLogic.FixedToDevice(sx, WaylandPlatform.scale);
+        WaylandPlatform.pointerY = WaylandLogic.FixedToDevice(sy, WaylandPlatform.scale);
+        WaylandPlatform.PushPointer(1, 0);
+    }
+
+    [UnmanagedCallersOnly]
+    static void PointerButton(nint data, nint ptr, int serial, int time, int button, int state) {
+        WaylandPlatform.buttonSerial = serial;
+        int b = WaylandLogic.AbiButton(button);
+        if (b < 0) { return; }
+        if (state == 1 && b == 0) {
+            WaylandPlatform p = WaylandPlatform.current;
+            if (p != null && WaylandPlatform.chromeMode != WindowChromeMode.Native) {
+                int px = WaylandPlatform.pointerX;
+                int py = WaylandPlatform.pointerY;
+                int hit = WaylandPlatform.chromeHitTest != null
+                    ? WaylandPlatform.chromeHitTest(p.primaryWin, px, py)
+                    : WindowHitRegion.Default;
+                int th = p.TitlebarHeight(p.primaryWin);
+                int devW = WaylandLogic.ToDevice(WaylandPlatform.logicalW, WaylandPlatform.scale);
+                bool defaultCaption = hit == WindowHitRegion.Default
+                    && WaylandPlatform.chromeMode == WindowChromeMode.Custom
+                    && py >= 0 && py < th && px >= 0 && px < devW - WaylandPlatform.captionZone;
+                if (hit == WindowHitRegion.Caption || defaultCaption) {
+                    p.StartWindowDrag(p.primaryWin);
+                    return;
+                }
+            }
+        }
+        WaylandPlatform.PushPointer(state == 1 ? 2 : 3, b);
+    }
+
+    [UnmanagedCallersOnly]
+    static void PointerAxis(nint data, nint ptr, int time, int axis, int value) {
+        int units = WaylandLogic.WheelUnits(value);
+        if (units == 0) { return; }
+        WaylandPlatform p = WaylandPlatform.current;
+        if (p == null) { return; }
+        int m = axis == 1 ? (WaylandPlatform.mods | 2) : WaylandPlatform.mods; // 横向滚动带 Shift 位
+        p.PushEvent(13, WaylandPlatform.pointerX, WaylandPlatform.pointerY, 0, units, m, 0, p.primaryWin);
+    }
+
+    [UnmanagedCallersOnly]
+    static void PointerFrame(nint data, nint ptr) { }
+
+    [UnmanagedCallersOnly]
+    static void PointerAxisSource(nint data, nint ptr, int source) { }
+
+    [UnmanagedCallersOnly]
+    static void PointerAxisStop(nint data, nint ptr, int time, int axis) { }
+
+    [UnmanagedCallersOnly]
+    static void PointerAxisDiscrete(nint data, nint ptr, int axis, int discrete) { }
+
+    // ---- 光标 ----
+
+    public override void SetCursor(int type) {
+        if (type == WaylandPlatform.cursorType) { return; }
+        WaylandPlatform.cursorType = type;
+        WaylandPlatform.ApplyCursor();
+        WaylandPlatform.Flush();
+    }
+
+    public override void SetCursorVisible(bool visible) {
+        this.cursorVisible = visible;
+        WaylandPlatform.cursorHidden = !visible;
+        WaylandPlatform.ApplyCursor();
+        WaylandPlatform.Flush();
+    }
+
+    static void ReloadCursorTheme() {
+        if (WaylandPlatform.cursorTheme != (nint)0 && WaylandPlatform.cursorThemeScale != WaylandPlatform.scale) {
+            // 旧主题的缓冲可能仍挂在光标表面上：不销毁（量小），换新主题即可。
+            WaylandPlatform.cursorTheme = (nint)0;
+        }
+        if (WaylandPlatform.pointerInside) { WaylandPlatform.ApplyCursor(); }
+    }
+
+    static nint LoadCursor(string name) {
+        if (WaylandPlatform.cursorTheme == (nint)0) {
+            if (WaylandNative.fnCursorThemeLoad == (nint)0 || WaylandPlatform.shm == (nint)0) { return (nint)0; }
+            int size = 24;
+            string env = Environment.GetEnvironmentVariable("XCURSOR_SIZE");
+            if (env != null && env.Length > 0) {
+                int v = 0;
+                if (int.TryParse(env, out v) && v >= 8 && v <= 256) { size = v; }
+            }
+            string theme = Environment.GetEnvironmentVariable("XCURSOR_THEME");
+            nint tn = theme != null && theme.Length > 0 ? Marshal.StringToHGlobalUtf8(theme) : (nint)0;
+            WaylandPlatform.cursorTheme = NativeMemory.InvokeWithCC<nint>("c", WaylandNative.fnCursorThemeLoad, tn,
+                size * WaylandPlatform.scale, WaylandPlatform.shm);
+            if (tn != (nint)0) { Marshal.FreeHGlobal(tn); }
+            WaylandPlatform.cursorThemeScale = WaylandPlatform.scale;
+            if (WaylandPlatform.cursorTheme == (nint)0) { return (nint)0; }
+        }
+        nint n = Marshal.StringToHGlobalUtf8(name);
+        nint c = NativeMemory.InvokeWithCC<nint>("c", WaylandNative.fnCursorThemeGetCursor, WaylandPlatform.cursorTheme, n);
+        Marshal.FreeHGlobal(n);
+        return c;
+    }
+
+    static void ApplyCursor() {
+        if (WaylandPlatform.pointer == (nint)0 || WaylandPlatform.enterSerial == 0) { return; }
+        if (WaylandPlatform.cursorHidden) {
+            WaylandNative.Request(WaylandPlatform.pointer, 0, (nint)0, 0, (long)WaylandPlatform.enterSerial, 0L, 0L, 0L, 0L, 0L);
+            return;
+        }
+        nint cursor = WaylandPlatform.LoadCursor(WaylandLogic.CursorName(WaylandPlatform.cursorType));
+        if (cursor == (nint)0) { cursor = WaylandPlatform.LoadCursor(WaylandLogic.CursorFallbackName(WaylandPlatform.cursorType)); }
+        if (cursor == (nint)0 && WaylandPlatform.cursorType != 0) { cursor = WaylandPlatform.LoadCursor("left_ptr"); }
+        if (cursor == (nint)0 || Marshal.ReadInt32(cursor, 0) == 0) { return; }
+        // struct wl_cursor { unsigned image_count; wl_cursor_image** images; char* name; }
+        nint image = Marshal.ReadIntPtr(Marshal.ReadIntPtr(cursor, 8), 0);
+        nint buffer = NativeMemory.InvokeWithCC<nint>("c", WaylandNative.fnCursorImageGetBuffer, image);
+        if (buffer == (nint)0) { return; }
+        if (WaylandPlatform.cursorSurface == (nint)0) {
+            WaylandPlatform.cursorSurface = WaylandNative.NewId(WaylandPlatform.compositor, 0, WaylandNative.IfSurface);
+            if (WaylandPlatform.cursorSurface == (nint)0) { return; }
+        }
+        int s = WaylandPlatform.cursorThemeScale > 0 ? WaylandPlatform.cursorThemeScale : 1;
+        // struct wl_cursor_image { uint width, height, hotspot_x, hotspot_y, delay; }
+        int hx = Marshal.ReadInt32(image, 8) / s;
+        int hy = Marshal.ReadInt32(image, 12) / s;
+        nint cs = WaylandPlatform.cursorSurface;
+        if (WaylandPlatform.compositorVersion >= 3) {
+            WaylandNative.Request(cs, 8, (nint)0, 0, (long)s, 0L, 0L, 0L, 0L, 0L);
+        }
+        WaylandNative.Request(cs, 1, (nint)0, 0, (long)buffer, 0L, 0L, 0L, 0L, 0L);
+        WaylandNative.Request(cs, 2, (nint)0, 0, 0L, 0L, (long)Marshal.ReadInt32(image, 0), (long)Marshal.ReadInt32(image, 4), 0L, 0L);
+        WaylandNative.Request0(cs, 6);
+        WaylandNative.Request(WaylandPlatform.pointer, 0, (nint)0, 0, (long)WaylandPlatform.enterSerial, (long)cs, (long)hx, (long)hy, 0L, 0L);
+    }
+
+    // ---- 键盘 ----
+
+    [UnmanagedCallersOnly]
+    static void KeyboardKeymap(nint data, nint kb, int format, int fd, int size) {
+        if (format != 1 || !WaylandNative.HasXkb || size <= 0) {
+            WaylandNative.Close(fd);
+            return;
+        }
+        nint map = WaylandNative.Mmap((long)size, 1 /* PROT_READ */, 2 /* MAP_PRIVATE */, fd);
+        WaylandNative.Close(fd);
+        if (map == (nint)0 || map == (nint)(-1)) { return; }
+        if (WaylandPlatform.xkbContext == (nint)0) {
+            WaylandPlatform.xkbContext = NativeMemory.InvokeWithCC<nint>("c", WaylandNative.fnXkbContextNew, 0);
+        }
+        nint keymap = WaylandPlatform.xkbContext != (nint)0
+            ? NativeMemory.InvokeWithCC<nint>("c", WaylandNative.fnXkbKeymapNewFromString, WaylandPlatform.xkbContext, map, 1, 0)
+            : (nint)0;
+        WaylandNative.Munmap(map, (long)size);
+        if (keymap == (nint)0) { return; }
+        nint state = NativeMemory.InvokeWithCC<nint>("c", WaylandNative.fnXkbStateNew, keymap);
+        if (state == (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbKeymapUnref, keymap);
+            return;
+        }
+        if (WaylandPlatform.xkbState != (nint)0) { NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbStateUnref, WaylandPlatform.xkbState); }
+        if (WaylandPlatform.xkbKeymap != (nint)0) { NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbKeymapUnref, WaylandPlatform.xkbKeymap); }
+        WaylandPlatform.xkbKeymap = keymap;
+        WaylandPlatform.xkbState = state;
+        WaylandPlatform.modShift = WaylandPlatform.ModIndex("Shift");
+        WaylandPlatform.modCtrl = WaylandPlatform.ModIndex("Control");
+        WaylandPlatform.modAlt = WaylandPlatform.ModIndex("Mod1");
+    }
+
+    static int ModIndex(string name) {
+        nint n = Marshal.StringToHGlobalUtf8(name);
+        int idx = NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbKeymapModGetIndex, WaylandPlatform.xkbKeymap, n);
+        Marshal.FreeHGlobal(n);
+        return idx;
+    }
+
+    [UnmanagedCallersOnly]
+    static void KeyboardEnter(nint data, nint kb, int serial, nint surf, nint keys) {
+        WaylandPlatform p = WaylandPlatform.current;
+        if (p != null) { p.focused = true; }
+    }
+
+    [UnmanagedCallersOnly]
+    static void KeyboardLeave(nint data, nint kb, int serial, nint surf) {
+        WaylandPlatform.repeatKey = -1;
+        WaylandPlatform p = WaylandPlatform.current;
+        if (p != null && p.focused) {
+            p.focused = false;
+            p.PushEvent(9, 0, 0, 0, 0, 0, 0, p.primaryWin);
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    static void KeyboardKey(nint data, nint kb, int serial, int time, int key, int state) {
+        WaylandPlatform p = WaylandPlatform.current;
+        if (p == null) { return; }
+        int vk = WaylandPlatform.KeyVk(key);
+        if (state == 0) {
+            if (key == WaylandPlatform.repeatKey) { WaylandPlatform.repeatKey = -1; }
+            if (vk != 0) { p.PushEvent(5, 0, 0, 0, vk, WaylandPlatform.mods, 0, p.primaryWin); }
+            return;
+        }
+        WaylandPlatform.EmitKey(p, key, vk);
+        if (WaylandPlatform.KeyRepeats(key) && WaylandPlatform.repeatRate > 0) {
+            WaylandPlatform.repeatKey = key;
+            WaylandPlatform.repeatStartUs = Stopwatch.GetMicroseconds();
+            WaylandPlatform.repeatCount = 0;
+        } else if (key != WaylandPlatform.repeatKey) {
+            WaylandPlatform.repeatKey = -1;
+        }
+    }
+
+    static void EmitKey(WaylandPlatform p, int key, int vk) {
+        if (vk != 0) { p.PushEvent(4, 0, 0, 0, vk, WaylandPlatform.mods, 0, p.primaryWin); }
+        string text = WaylandPlatform.KeyText(key);
+        List<int> codes = WaylandPlatform.charScratch;
+        codes.Clear();
+        X11Input.AppendKeyChars(vk, WaylandPlatform.mods, text, codes);
+        for (int i = 0; i < codes.Count; i = i + 1) {
+            p.PushEvent(6, 0, 0, 0, codes[i], WaylandPlatform.mods, 0, p.primaryWin);
+        }
+    }
+
+    // 虚拟键用未加 Shift 的 keysym（第 0 级），与 X11 后端 XLookupKeysym(…, 0) 同口径；无 xkb 时按 evdev 码查表。
+    static int KeyVk(int key) {
+        if (WaylandPlatform.xkbKeymap != (nint)0 && WaylandPlatform.xkbState != (nint)0) {
+            int kc = key + 8;
+            int layout = NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbStateKeyGetLayout, WaylandPlatform.xkbState, kc);
+            if (layout < 0) { layout = 0; }
+            nint box = WaylandPlatform.scratch;
+            Marshal.WriteIntPtr(box, 0, (nint)0);
+            int n = NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbKeymapKeyGetSymsByLevel, WaylandPlatform.xkbKeymap, kc, layout, 0, box);
+            nint syms = Marshal.ReadIntPtr(box, 0);
+            if (n > 0 && syms != (nint)0) {
+                long ks = (long)(uint)Marshal.ReadInt32(syms, 0);
+                if (ks != 0L) { return X11Input.MapKeysymToVk(ks); }
+            }
+        }
+        return WaylandLogic.EvdevToVk(key);
+    }
+
+    static string KeyText(int key) {
+        if (WaylandPlatform.xkbState == (nint)0) { return ""; }
+        nint buf = WaylandPlatform.scratch;
+        int n = NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbStateKeyGetUtf8, WaylandPlatform.xkbState, key + 8, buf, (long)32);
+        if (n <= 0 || n >= 32) { return ""; }
+        return Marshal.PtrToStringUtf8(buf);
+    }
+
+    static bool KeyRepeats(int key) {
+        if (WaylandPlatform.xkbKeymap == (nint)0 || WaylandNative.fnXkbKeymapKeyRepeats == (nint)0) {
+            int vk = WaylandLogic.EvdevToVk(key);
+            return vk != 16 && vk != 17 && vk != 18 && vk != 20 && vk != 91 && vk != 92 && vk != 0;
+        }
+        return NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbKeymapKeyRepeats, WaylandPlatform.xkbKeymap, key + 8) != 0;
+    }
+
+    [UnmanagedCallersOnly]
+    static void KeyboardModifiers(nint data, nint kb, int serial, int depressed, int latched, int locked, int group) {
+        if (WaylandPlatform.xkbState != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", WaylandNative.fnXkbStateUpdateMask, WaylandPlatform.xkbState,
+                depressed, latched, locked, 0, 0, group);
+        }
+        WaylandPlatform.mods = WaylandLogic.Mods(depressed | latched, WaylandPlatform.modShift, WaylandPlatform.modCtrl, WaylandPlatform.modAlt);
+    }
+
+    [UnmanagedCallersOnly]
+    static void KeyboardRepeatInfo(nint data, nint kb, int rate, int delay) {
+        WaylandPlatform.repeatRate = rate;
+        WaylandPlatform.repeatDelay = delay;
+        if (rate <= 0) { WaylandPlatform.repeatKey = -1; }
+    }
+
+    // 下一次重复的绝对时刻（微秒）；没有按住的可重复键返回 -1。
+    static long RepeatDueUs() {
+        if (WaylandPlatform.repeatKey < 0) { return -1L; }
+        long off = WaylandLogic.RepeatOffsetUs(WaylandPlatform.repeatRate, WaylandPlatform.repeatDelay, WaylandPlatform.repeatCount + 1);
+        return off < 0L ? -1L : WaylandPlatform.repeatStartUs + off;
+    }
+
+    // 每轮最多补发一次；主线程卡顿落下的重复直接跳过（不攒成一串连发）。
+    static void RepeatTick(long nowUs) {
+        WaylandPlatform p = WaylandPlatform.current;
+        if (p == null || !p.focused) { return; }
+        long due = WaylandPlatform.RepeatDueUs();
+        if (due < 0L || nowUs < due) { return; }
+        WaylandPlatform.repeatCount = WaylandPlatform.repeatCount + 1;
+        WaylandPlatform.EmitKey(p, WaylandPlatform.repeatKey, WaylandPlatform.KeyVk(WaylandPlatform.repeatKey));
+        int guard = 0;
+        while (guard < 100000) {
+            long next = WaylandPlatform.RepeatDueUs();
+            if (next < 0L || next > nowUs) { return; }
+            WaylandPlatform.repeatCount = WaylandPlatform.repeatCount + 1;
+            guard = guard + 1;
+        }
+    }
+}
+#endif

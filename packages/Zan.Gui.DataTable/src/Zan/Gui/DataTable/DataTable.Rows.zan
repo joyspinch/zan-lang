@@ -1,0 +1,605 @@
+using System;
+using Zan.Gui;
+
+namespace Zan.Gui.DataTable;
+
+// DataTable 分部：行生命周期——状态初始化、插入/追加/删除、
+// 焦点与撤销日志。
+public partial class DataTable {
+    // ---------- 状态维护 ----------
+
+    // 补齐所有按列对齐的状态列表。列可以在网格首帧之后
+    // 动态增加；因此不能只补 selected/hidden/freeze，
+    // 否则筛选、宽度、聚合或条件格式会访问过短列表。
+    public static void EnsureColumnSlots(DataTableState st, List<DataColumn> cols) {
+        int i = st.colWidths.Count;
+        while (i < cols.Count) {
+            st.colWidths.Add(cols[i].width);
+            if (cols[i].summary > 0) { st.showSummary = true; }
+            i = i + 1;
+        }
+        while (st.filters.Count < cols.Count) { st.filters.Add(new ColFilter()); }
+        int a = st.aggMode.Count;
+        while (a < cols.Count) {
+            st.aggMode.Add(cols[a].summary);
+            a = a + 1;
+        }
+        while (st.summaryText.Count < cols.Count) { st.summaryText.Add(""); }
+        while (st.aggValue.Count < cols.Count) { st.aggValue.Add(0); }
+        while (st.aggReal.Count < cols.Count) { st.aggReal.Add(0.0); }
+        while (st.aggSumR.Count < cols.Count) { st.aggSumR.Add(0.0); }
+        while (st.aggMinR.Count < cols.Count) { st.aggMinR.Add(0.0); }
+        while (st.aggMaxR.Count < cols.Count) { st.aggMaxR.Add(0.0); }
+        while (st.cfMin.Count < cols.Count) { st.cfMin.Add(0); }
+        while (st.cfMax.Count < cols.Count) { st.cfMax.Add(0); }
+        while (st.cfMinR.Count < cols.Count) { st.cfMinR.Add(0.0); }
+        while (st.cfMaxR.Count < cols.Count) { st.cfMaxR.Add(0.0); }
+        while (st.cfRules.Count < cols.Count) {
+            st.cfRules.Add(ColumnCfRule.Create());
+        }
+        // 菜单应用的规则回写到当前列集：列对象可能每帧都被调用方
+        // 重建（新实例），落在实例上的状态会丢，槽位才是持久层。
+        // 槽位只在用户通过菜单设置/清除时变化；mode 0 = 未用菜单，
+        // 列上工厂预设的规则不受影响——除非用户在清除弹窗里显式
+        // 清除过（rule.off）：置位时把规则压成 0，工厂预设不再
+        // 生效。回写使某列的 cfMode 从无到有时置脏——min/max 名次
+        // 缓存按旧规则算的会过期，而 dispatch 帧的 Recompute 早于
+        // 本回写，扫到的还是旧列。
+        for (int mc = 0; mc < cols.Count; mc = mc + 1) {
+            ColumnCfRule rule = st.cfRules[mc];
+            if (rule.off) {
+                if (cols[mc].cfMode != 0) { st.dirty = true; }
+                cols[mc].cfMode = 0;
+            } else if (rule.mode != 0) {
+                if (cols[mc].cfMode != rule.mode) { st.dirty = true; }
+                cols[mc].cfMode = rule.mode;
+                cols[mc].cfColor = rule.color;
+                cols[mc].cfColor2 = rule.color2;
+                cols[mc].cfThreshold = rule.threshold;
+                cols[mc].cfRankPct = rule.rankPct;
+            }
+        }
+        while (st.colHidden.Count < cols.Count) { st.colHidden.Add(false); }
+        int fz = st.colFreeze.Count;
+        while (fz < cols.Count) {
+            st.colFreeze.Add(cols[fz].freeze);
+            fz = fz + 1;
+        }
+        while (st.filterRowText.Count < cols.Count) { st.filterRowText.Add(""); }
+        // 保留用户顺序，按原始索引追加尚未登记的列。
+        bool[] registered = new bool[cols.Count];
+        for (int pos = 0; pos < st.colOrder.Count; pos = pos + 1) {
+            int col = st.colOrder[pos];
+            if (col >= 0 && col < registered.Length) { registered[col] = true; }
+        }
+        for (int col = 0; col < registered.Length; col = col + 1) {
+            if (!registered[col]) { st.colOrder.Add(col); }
+        }
+    }
+
+    // 首帧/每次重绑定前的状态对齐：初始化选择列表、按当前列集
+    // 补齐各状态槽位、列数变化时失效查询、作废公式缓存，并把
+    // 键快照、详情展开键与选择模型同步到当前源。
+    public static void EnsureInit(DataTableState st, List<DataColumn> cols, DataSource src) {
+        if (!st.inited) {
+            int nrows = src.RowCount();
+            int i = 0;
+            while (i < nrows) {
+                st.selected.Add(false); st.selectedRev = st.selectedRev + 1;
+                i = i + 1;
+            }
+            st.inited = true;
+            st.dirty = true;
+        }
+        bool colsChanged = st.columnCount != cols.Count;
+        DataTable.EnsureColumnSlots(st, cols);
+        if (colsChanged) {
+            st.columnCount = cols.Count;
+            // 首次建表只建立初始快照；后续 schema 变化会使查询
+            // 结果失效，不能依赖下一次偶然重绘。
+            if (st.columnCount >= 0 && st.inited && st.rowKeysRevision >= 0) {
+                DataTable.InvalidateQuery(st);
+            } else {
+                st.dirty = true;
+            }
+        }
+        while (st.selected.Count < src.RowCount()) { st.selected.Add(false); st.selectedRev = st.selectedRev + 1; }
+        // 公式编译缓存只在公式面变化时作废（列数或任一公式串
+        // 变了）。EnsureInit 每帧执行，此前每帧无条件作废让持
+        // 稳定列集的应用每帧重编译全部表达式。指针/列数变化本就
+        // 由 FormulaExprOf 的命中条件兜住，这里逐列比对补上
+        // "同列表原地改写公式"的最后一种变化。
+        bool fdirty = st.formulaSeen == null || st.formulaSeen.Count != cols.Count;
+        if (!fdirty) {
+            for (int fc = 0; fc < cols.Count; fc = fc + 1) {
+                if (cols[fc].formula != st.formulaSeen[fc]) { fdirty = true; fc = cols.Count; }
+            }
+        }
+        if (fdirty) {
+            if (st.formulaSeen == null) { st.formulaSeen = new List<string>(); }
+            st.formulaSeen.Clear();
+            for (int fc = 0; fc < cols.Count; fc = fc + 1) { st.formulaSeen.Add(cols[fc].formula); }
+            DataTable.InvalidateFormulaCache();
+        }
+        // 新绑定或外部刷新后，键快照必须与当前源重新对齐。
+        if (st.rowKeys.Count != src.RowCount()) {
+            DataTable.InvalidateData(st);
+            DataTable.RebuildRowKeys(st, src);
+            DataTable.PruneExpandedKeys(st, src);
+        } else if (st.rowKeysRevision != st.dataRevision) {
+            DataTable.RebuildRowKeys(st, src);
+            DataTable.PruneExpandedKeys(st, src);
+        }
+        // 稳定键源：把旧 bool 选择投影进 SelectionModel（首次），
+        // 之后反向投影回来——同 key 重排/过滤不丢选择。
+        DataTable.SyncSelectionModel(st, src);
+    }
+
+    // ---------- 行添加/删除 + 撤销 ----------
+
+    // 源行插入/删除会改变后续的兼容索引；在 RowKey
+    // 完成迁移前，至少保持旧 expandedRows 的索引语义一致。
+    public static void ShiftExpandedOnInsert(DataTableState st, int at) {
+        for (int i = 0; i < st.expandedRows.Count; i = i + 1) {
+            if (st.expandedRows[i] >= at) { st.expandedRows[i] = st.expandedRows[i] + 1; }
+        }
+    }
+
+    // 源行删除后收缩后续兼容索引；正好位于 `at` 的展开详情移除。
+    public static void ShiftExpandedOnDelete(DataTableState st, int at) {
+        int i = 0;
+        while (i < st.expandedRows.Count) {
+            int row = st.expandedRows[i];
+            if (row == at) { st.expandedRows.RemoveAt(i); }
+            else {
+                if (row > at) { st.expandedRows[i] = row - 1; }
+                i = i + 1;
+            }
+        }
+    }
+
+    // 将可逆更改压入日志；达到上限时丢弃最旧的条目
+    // 。撤销本身产生的写入不会被记录——
+    // 否则撤销会立刻变成自己的重做。
+    // 新编辑会清空 redoLog：从分支点开始，旧的重做路径作废
+    // （与 Excel/主流编辑器一致）。
+    public static void Journal(DataTableState st, RowEdit e) {
+        if (st.undoing) { return; }
+        e.group = st.undoGroup;
+        st.undoLog.Add(e);
+        if (st.redoLog.Count > 0) { st.redoLog.Clear(); }
+        // 按完整撤销组淘汰最旧历史，避免多单元格粘贴/批量删除超出 undoLimit 时
+        // 被截断为半成品组；且绝不淘汰当前正在写入的活动组。
+        while (st.undoLimit > 0 && DataTable.UndoDepth(st) > st.undoLimit && st.undoLog.Count > 0) {
+            int oldestG = st.undoLog[0].group;
+            if (st.undoGroup != 0 && oldestG == st.undoGroup) { break; }
+            if (oldestG == 0) {
+                st.undoLog.RemoveAt(0);
+            } else {
+                while (st.undoLog.Count > 0 && st.undoLog[0].group == oldestG) {
+                    st.undoLog.RemoveAt(0);
+                }
+            }
+        }
+    }
+
+    // 开始一次复合更改：到 EndUndoGroup 为止记录的所有内容
+    // 在单次撤销中一起回退。用于粘贴、范围内删除和
+    // 删除选中行等一次操作涉及多单元格/多行的情况。
+    public static void BeginUndoGroup(DataTableState st) {
+        st.undoGroupSeq = st.undoGroupSeq + 1;
+        st.undoGroup = st.undoGroupSeq;
+    }
+
+    // 结束复合更改；后续更改恢复为逐条记录撤销。
+    public static void EndUndoGroup(DataTableState st) { st.undoGroup = 0; }
+
+    // 日志还能承受的 Ctrl+Z 次数。分组条目
+    // 只计一次，因为它们会一起回退。
+    public static int UndoDepth(DataTableState st) {
+        int n = 0;
+        int lastG = 0;
+        for (int i = 0; i < st.undoLog.Count; i = i + 1) {
+            int g = st.undoLog[i].group;
+            if (g == 0 || g != lastG) { n = n + 1; }
+            lastG = g;
+        }
+        return n;
+    }
+
+    // 清空日志（例如保存后）。重做历史随保存快照一并作废
+    // ——保存后的重放可能把已持久化的状态再次改掉。
+    public static void ClearUndo(DataTableState st) {
+        st.undoLog.Clear();
+        st.redoLog.Clear();
+    }
+
+    // 在数据索引 `at` 处插入空行并选中它。返回新行的索引，
+    // 源拒绝时返回 -1。
+    // `st.selected` 以数据行为索引，因此插入点及其后的
+    // 所有标记都要随之后移——否则新行会继承
+    // 原来在该索引上的行的选中状态。
+    public static int InsertRow(DataTableState st, List<DataColumn> cols, DataSource src, int at) {
+        if (!src.CanInsert()) { return -1; }
+        int n = src.RowCount();
+        if (at < 0) { at = 0; }
+        if (at > n) { at = n; }
+        if (!src.InsertRow(at)) { return -1; }
+
+        DataTable.ShiftExpandedOnInsert(st, at);
+        while (st.selected.Count < at) { st.selected.Add(false); st.selectedRev = st.selectedRev + 1; }
+        st.selected.Insert(at, false); st.selectedRev = st.selectedRev + 1;
+        DataTable.InvalidateData(st);
+
+        // 新行初始为空，但 bool 列没有空白：给它
+        // 该列自身的 false 文本，使其读回为有效值。
+        for (int c = 0; c < cols.Count; c = c + 1) {
+            if (cols[c].isBool) { src.SetCell(at, c, cols[c].boolFalse); }
+        }
+
+        DataTable.Journal(st, RowEdit.Insert(at));
+        st.lastAddedRow = at;
+        st.hitRow = at;
+        st.dirty = true;
+        st.RowInserted.Raise(st.host);
+        return at;
+    }
+
+    // 在最后一行之后追加空行。
+    public static int AppendRow(DataTableState st, List<DataColumn> cols, DataSource src) {
+        return DataTable.InsertRow(st, cols, src, src.RowCount());
+    }
+
+    // 快照一行的所有单元格，使删除在源
+    // 忘记该行后仍可撤销。计算列取源数据
+    // （公式列不可写，恢复时 SetCell 对它无效，
+    // 但快照仍保持与列数对齐）。
+    public static List<string> RowCells(DataSource src, List<DataColumn> cols, int row) {
+        List<string> out2 = new List<string>();
+        for (int c = 0; c < cols.Count; c = c + 1) {
+            out2.Add(src.CellText(row, c));
+        }
+        return out2;
+    }
+
+    // 删除数据索引 `at` 处的行。成功删除时返回 true。
+    public static bool DeleteRow(DataTableState st, List<DataColumn> cols, DataSource src, int at) {
+        if (!src.CanInsert()) { return false; }
+        if (at < 0 || at >= src.RowCount()) { return false; }
+        RowKey deletedKey = DataTable.RowKeyAt(st, src, at);
+        return DataTable.DeleteRowCore(st, cols, src, at, deletedKey, true);
+    }
+
+    private static bool DeleteRowCore(DataTableState st, List<DataColumn> cols, DataSource src,
+                                      int at, RowKey deletedKey, bool invalidateNow) {
+        if (!src.CanInsert()) { return false; }
+        if (at < 0 || at >= src.RowCount()) { return false; }
+
+        // 在源丢弃行之前快照——RemoveRow 之后单元格
+        // 已不存在，这是让删除可撤销的唯一机会。
+        List<string> cells = DataTable.RowCells(src, cols, at);
+        if (!src.RemoveRow(at)) { return false; }
+
+        // 已删除的业务键从选择模型中移除；全选模式不新增排除项
+        // （删除的行不应在未来同键行上复活为排除状态）。
+        if (deletedKey != null && st.selectionModel != null) {
+            st.selectionModel.ForgetKey(deletedKey.Canonical());
+        }
+        DataTable.ShiftExpandedOnDelete(st, at);
+        if (at < st.selected.Count) { st.selected.RemoveAt(at); st.selectedRev = st.selectedRev + 1; }
+        if (invalidateNow) { DataTable.InvalidateData(st); }
+
+        // 被删行上打开的编辑器现在指向已不存在的行
+        // （更糟的是指向后继行）；将其关闭，而不是让
+        // 提交写入错误的位置。
+        if (st.editing && st.editRow == at) { DataTable.CancelEdit(st); }
+        else if (st.editing && st.editRow > at) { st.editRow = st.editRow - 1; }
+
+        if (st.lastAddedRow == at) { st.lastAddedRow = -1; }
+        else if (st.lastAddedRow > at) { st.lastAddedRow = st.lastAddedRow - 1; }
+
+        DataTable.Journal(st, RowEdit.Delete(at, cells));
+        int remaining = src.RowCount();
+        st.hitRow = remaining > 0 ? (at < remaining ? at : remaining - 1) : -1;
+        st.hitOrder = -1;
+        st.selAnchor = -1;
+        DataTable.ClearRange(st);
+        st.dirty = true;
+        st.RowDeleted.Raise(st.host);
+        return true;
+    }
+
+    // 删除所有选中的行。返回删除的数量。
+    // 先单遍快照选中行索引与行键，再从后往前批量删除，最后统一
+    // InvalidateData，避免每删一行触发 O(N) RebuildRowKeys 导致 O(K*N)。
+    public static int DeleteSelectedRows(DataTableState st, List<DataColumn> cols, DataSource src) {
+        if (!src.CanInsert()) { return 0; }
+        int total = src.RowCount();
+        if (total <= 0) { return 0; }
+        List<int> toDelete = new List<int>();
+        List<RowKey> toDeleteKeys = new List<RowKey>();
+        for (int i = 0; i < total; i = i + 1) {
+            if (DataTable.IsSelected(st, src, i)) {
+                toDelete.Add(i);
+                toDeleteKeys.Add(DataTable.RowKeyAt(st, src, i));
+            }
+        }
+        if (toDelete.Count == 0) { return 0; }
+        DataTable.BeginUndoGroup(st);
+        int gone = 0;
+        for (int j = toDelete.Count - 1; j >= 0; j = j - 1) {
+            if (DataTable.DeleteRowCore(st, cols, src, toDelete[j], toDeleteKeys[j], false)) {
+                gone = gone + 1;
+            }
+        }
+        if (gone > 0) { DataTable.InvalidateData(st); }
+        DataTable.EndUndoGroup(st);
+        return gone;
+    }
+
+    // 显示数据行 `row` 的槽位；没有时为 -1——该行
+    // 被过滤掉，或位于折叠的分组内。数据行索引
+    // 不是槽位索引，因此所有滚动或停靠光标的地方都必须
+    // 经过这里。
+    public static int SlotOfRow(DataTableState st, int row) {
+        for (int i = 0; i < DataTable.DispCount(st); i = i + 1) {
+            if (DataTable.DispKind(st, i) == 0 && DataTable.DispRowOf(st, i) == row) { return i; }
+        }
+        return -1;
+    }
+
+    // 将单元格光标停靠在 `row` 上并打开其第一个可编辑列，
+    // 这样新添加的行无需二次点击即可使用。
+    // 当行当前未显示时不执行任何操作。
+    public static void FocusRow(DataTableState st, List<DataColumn> cols, DataSource src, int row) {
+        int slot = DataTable.SlotOfRow(st, row);
+        if (slot < 0) { return; }
+        st.hitOrder = slot;
+        st.hitRow = row;
+        DataTable.ClearRange(st);
+        for (int c = 0; c < cols.Count; c = c + 1) {
+            // 隐藏列无法被编辑：跳过它，而不是
+            // 打开用户看不到的编辑器。
+            if (cols[c].editable && !cols[c].isBool
+                && (c >= st.colHidden.Count || !st.colHidden[c])) {
+                st.hitCol = c;
+                DataTable.BeginEdit(st, cols, src, row, c);
+                return;
+            }
+        }
+    }
+
+    // 回退最近一次记录的更改；有回退时返回 true
+    // 。
+    public static bool Undo(DataTableState st, List<DataColumn> cols, DataSource src) {
+        if (st.undoLog.Count == 0) { return false; }
+
+        // 以下所有写入都走相同的公开操作，
+        // 这些操作会自我记录，导致撤销永远可撤销；
+        // 此标志在此过程中抑制该行为。
+        st.undoing = true;
+
+        // 弹出末尾条目；若它属于某个分组，则连同
+        // 该组的所有条目一起弹出——从最新开始，每次回退都作用于
+        // 前一次回退留下的行索引上。弹出的条目按弹出顺序压入
+        // redoLog，组的末尾因此是最旧条目——重做时从末尾
+        // 逐个弹出即恢复原始写入顺序。
+        int grp = st.undoLog[st.undoLog.Count - 1].group;
+        bool more = true;
+        bool needsRecompute = false;
+        while (more && st.undoLog.Count > 0) {
+            RowEdit e = st.undoLog[st.undoLog.Count - 1];
+            st.undoLog.RemoveAt(st.undoLog.Count - 1);
+            st.redoLog.Add(e);
+            if (e.kind != 3) { needsRecompute = true; }
+            DataTable.UndoOne(st, cols, src, e);
+            more = grp != 0 && st.undoLog.Count > 0
+                   && st.undoLog[st.undoLog.Count - 1].group == grp;
+        }
+
+        st.undoing = false;
+        if (needsRecompute) { st.dirty = true; }
+        else { DataTable.InvalidateDisplay(st); }
+        return true;
+    }
+
+    // 重放最近一次被撤销的更改；有可重做内容时返回 true。
+    public static bool Redo(DataTableState st, List<DataColumn> cols, DataSource src) {
+        if (st.redoLog.Count == 0) { return false; }
+
+        // 重放走公开操作会自我记录；与 Undo 相同，用
+        // undoing 抑制。弹出的条目按重放顺序（即原始写入序）
+        // 压回 undoLog——重做过的操作必须保持可撤销。
+        st.undoing = true;
+
+        // 从 redoLog 末尾取一组（组内最旧在末尾，弹出顺序
+        // 即原始写入顺序），逐条重新应用。
+        int grp = st.redoLog[st.redoLog.Count - 1].group;
+        bool more = true;
+        bool needsRecompute = false;
+        while (more && st.redoLog.Count > 0) {
+            RowEdit e = st.redoLog[st.redoLog.Count - 1];
+            st.redoLog.RemoveAt(st.redoLog.Count - 1);
+            st.undoLog.Add(e);
+            if (e.kind != 3) { needsRecompute = true; }
+            DataTable.RedoOne(st, cols, src, e);
+            more = grp != 0 && st.redoLog.Count > 0
+                   && st.redoLog[st.redoLog.Count - 1].group == grp;
+        }
+
+        st.undoing = false;
+        if (needsRecompute) { st.dirty = true; }
+        else { DataTable.InvalidateDisplay(st); }
+        return true;
+    }
+
+    // 重放一条日志条目。假定 st.undoing 已设置。
+    public static void RedoOne(DataTableState st, List<DataColumn> cols, DataSource src, RowEdit e) {
+        if (e.kind == 0) {
+            if (e.row >= 0 && e.row < src.RowCount() && e.col >= 0 && e.col < cols.Count) {
+                src.SetCell(e.row, e.col, e.after);
+                st.hitRow = e.row;
+                st.hitCol = e.col;
+            }
+        } else if (e.kind == 1) {
+            // 重做插入 = 再插一次空行
+            DataTable.InsertRow(st, cols, src, e.row);
+        } else if (e.kind == 2) {
+            // 重做删除 = 再次删除该行
+            DataTable.DeleteRow(st, cols, src, e.row);
+        } else if (e.kind == 3) {
+            // 重做行重排 = 再次把 from 移到 to
+            DataTable.MoveOrder(st, e.row, e.col);
+        }
+    }
+
+    // 回退一条日志条目。假定 st.undoing 已设置。
+    public static void UndoOne(DataTableState st, List<DataColumn> cols, DataSource src, RowEdit e) {
+        if (e.kind == 0) {
+            if (e.row >= 0 && e.row < src.RowCount() && e.col >= 0 && e.col < cols.Count) {
+                src.SetCell(e.row, e.col, e.before);
+                st.hitRow = e.row;
+                st.hitCol = e.col;
+            }
+        } else if (e.kind == 1) {
+            // 撤销插入 = 再次删除
+            DataTable.DeleteRow(st, cols, src, e.row);
+        } else if (e.kind == 2) {
+            // 撤销删除 = 逐单元格恢复该行
+            int at = DataTable.InsertRow(st, cols, src, e.row);
+            if (at >= 0) {
+                for (int c = 0; c < cols.Count && c < e.cells.Count; c = c + 1) {
+                    src.SetCell(at, c, e.cells[c]);
+                }
+            }
+        } else if (e.kind == 3) {
+            // 撤销行重排 = 把 to 移回 from
+            DataTable.MoveOrder(st, e.col, e.row);
+        }
+    }
+
+    // ---------- 置顶/置底固定行 (Pinned Rows / Floating Rows) ----------
+
+    // 设置置顶固定行集合（悬浮在表头下方，不随垂直滚动滚动）：
+    public static void SetPinnedTopRows(DataTableState st, List<DataRow> rows) {
+        if (rows == null) { st.pinnedTopRows.Clear(); }
+        else { st.pinnedTopRows = rows; }
+        DataTable.InvalidateView(st);
+    }
+
+    // 设置置底固定行集合（悬浮在表体底部，不随垂直滚动滚动）：
+    public static void SetPinnedBottomRows(DataTableState st, List<DataRow> rows) {
+        if (rows == null) { st.pinnedBottomRows.Clear(); }
+        else { st.pinnedBottomRows = rows; }
+        DataTable.InvalidateView(st);
+    }
+
+    // 清除全部置顶与置底固定行：
+    public static void ClearPinnedRows(DataTableState st) {
+        st.pinnedTopRows.Clear();
+        st.pinnedBottomRows.Clear();
+        DataTable.InvalidateView(st);
+    }
+
+    // 获取置顶固定行数量：
+    public static int PinnedTopRowCount(DataTableState st) {
+        return st.pinnedTopRows != null ? st.pinnedTopRows.Count : 0;
+    }
+
+    // 获取置底固定行数量：
+    public static int PinnedBottomRowCount(DataTableState st) {
+        return st.pinnedBottomRows != null ? st.pinnedBottomRows.Count : 0;
+    }
+
+    // ---------- 业务级动态单元格跨列与跨行合并 (Cell Span & Merge) ----------
+
+    public static void SetCellSpanProvider(DataTableState st, CellSpanProvider provider) {
+        st.spanProvider = provider;
+        DataTable.InvalidateView(st);
+    }
+
+    public static CellSpanProvider GetCellSpanProvider(DataTableState st) {
+        return st.spanProvider;
+    }
+
+    public static void AddCellSpan(DataTableState st, int row, int col, int rowSpan, int colSpan) {
+        if (st.spanProvider == null || !(st.spanProvider is TableSpanModel)) {
+            st.spanProvider = new TableSpanModel();
+        }
+        TableSpanModel model = (TableSpanModel)st.spanProvider;
+        model.AddSpan(row, col, rowSpan, colSpan);
+        DataTable.InvalidateView(st);
+    }
+
+    public static void ClearCellSpans(DataTableState st) {
+        if (st.spanProvider != null && st.spanProvider is TableSpanModel) {
+            TableSpanModel model = (TableSpanModel)st.spanProvider;
+            model.Clear();
+            DataTable.InvalidateView(st);
+        }
+    }
+
+    // ---------- 自定义汇总计算器 (Custom Summary Calculation) ----------
+
+    public static void SetCustomSummaryProvider(DataTableState st, CustomSummaryProvider provider) {
+        st.customSummaryProvider = provider;
+        DataTable.InvalidateQuery(st);
+    }
+
+    public static CustomSummaryProvider GetCustomSummaryProvider(DataTableState st) {
+        return st.customSummaryProvider;
+    }
+
+    // ---------- 空状态与加载状态插槽控件 (Empty & Loading Overlay Widgets) ----------
+
+    public static void SetEmptyWidget(DataTableState st, Control widget) {
+        st.emptyWidget = widget;
+        DataTable.InvalidateView(st);
+    }
+
+    public static Control GetEmptyWidget(DataTableState st) {
+        return st.emptyWidget;
+    }
+
+    public static void SetLoadingWidget(DataTableState st, Control widget) {
+        st.loadingWidget = widget;
+        DataTable.InvalidateView(st);
+    }
+
+    public static Control GetLoadingWidget(DataTableState st) {
+        return st.loadingWidget;
+    }
+
+    // ---------- 选区单元格一键批量清空 (Clear Selection Cells) ----------
+
+    public static int ClearSelection(DataTableState st, List<DataColumn> cols, DataSource src) {
+        return DataTable.ClearRangeCells(st, cols, src);
+    }
+
+    // ---------- 分组行标题自定义格式化器 (GroupDisplayFormatter) ----------
+
+    public static void SetGroupFormatter(DataTableState st, GroupDisplayFormatter fmt) {
+        st.groupFormatter = fmt;
+        DataTable.InvalidateView(st);
+    }
+
+    public static void SetGroupFormatFunc(DataTableState st, GroupDisplayFunc fn) {
+        st.groupFormatter = new CustomGroupDisplayFormatter(fn);
+        DataTable.InvalidateView(st);
+    }
+
+    public static GroupDisplayFormatter GetGroupFormatter(DataTableState st) {
+        return st.groupFormatter;
+    }
+
+    // ---------- 整行业务样式条件规则 (RowStyleFunc & RowStyle) ----------
+
+    public static void SetRowStyleFunc(DataTableState st, RowStyleFunc fn) {
+        st.rowStyleFunc = fn;
+        DataTable.InvalidateView(st);
+    }
+
+    public static RowStyleFunc GetRowStyleFunc(DataTableState st) {
+        return st.rowStyleFunc;
+    }
+}

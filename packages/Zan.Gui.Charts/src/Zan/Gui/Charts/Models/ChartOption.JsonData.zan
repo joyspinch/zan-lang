@@ -1,0 +1,514 @@
+using System;
+using Zan.Json;
+using System.Text;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+// ChartOption 分部：专用数据形状（树/拓扑/K线/气泡/箱线/坐标轴/标记线）解析
+public partial class ChartOption {
+    // ---- 专用数据列表解析（ECharts series.data 的多种形状） ----
+    // 这些专用列表此前完全未从 JSON 填充：一个 candlestick/
+    // boxplot/scatter-points 系列虽能设对 type/custom，但专用列表
+    // 留空，渲染器拿不到数据。
+
+    // 把 ECharts 字符串 stack 组名映射为稳定正 int id
+    // （字符散列 + 1；空名返回 1；0 保留表示"无堆叠"）。
+    public static int StackIdFor(string name) {
+        // ECharts stack 是字符串分组；ChartSeries.stack 是整数 id。
+        // 用名称字符和分配稳定正 id（0 仍表示"无堆叠"）。
+        if (name.Length == 0) { return 1; }
+        int h = 0;
+        for (int i = 0; i < name.Length; i = i + 1) {
+            h = (h * 31 + name[i]) % 1000000000;
+            if (h < 0) { h = 0 - h; }
+        }
+        if (h == 0) { h = 1; }
+        return h + 1;
+    }
+
+    // 解析 links 数组：source/from + target/to + value/val
+    // （缺省 1，负值归 0）；端点名为空的项跳过。
+    public static void ParseLinks(JsonValue v, List<ChartLink> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue lk = v.At(i);
+            if (lk == null || !lk.IsObject()) { continue; }
+            // 官方端点语义：数字 = 节点序号、串 = 名字/id。数字端点
+            // 此前被 Str() 丢成空串、整条边被弃（matrix-graph 全靠
+            // 序号连线），统一转成十进制串，渲染端按「纯数字 → 序
+            // 号，否则名字」解析。
+            JsonValue jf = lk.Get("source");
+            if (jf == null) { jf = lk.Get("from"); }
+            JsonValue jt = lk.Get("target");
+            if (jt == null) { jt = lk.Get("to"); }
+            string from = jf == null ? "" : (jf.IsNumber()
+                ? Convert.ToString(jf.AsInt(0)) : jf.AsString(""));
+            string to = jt == null ? "" : (jt.IsNumber()
+                ? Convert.ToString(jt.AsInt(0)) : jt.AsString(""));
+            if (from.Length == 0 || to.Length == 0) { continue; }
+            int val = lk.Int("value", lk.Int("val", 1));
+            if (val < 0) { val = 0; }
+            into.Add(ChartLink.Of(from, to, val));
+        }
+    }
+
+    // series.data 的层级数据通道（tree/treemap/sunburst 官方形态）：
+    // [{name, value, children:[...]}...] 递归。value 缺省 0（组节点
+    // 由渲染器按子树累计）。此通道此前缺失，JSON 声明的三类层级
+    // 系列拿到空 tree → 空板。
+    public static void ParseTree(JsonValue v, List<ChartNode> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it == null || !it.IsObject()) { continue; }
+            string name = it.Str("name", "");
+            JsonValue ch = it.Get("children");
+            List<ChartNode> kids = new List<ChartNode>();
+            if (ch != null && ch.IsArray()) { ChartOption.ParseTree(ch, kids); }
+            JsonValue vi = it.Get("value");
+            int v0 = 0;
+            List<int> vals = null;
+            if (vi != null && vi.IsArray() && vi.Count() > 0) {
+                // obama 形多维 value：visualDimension 取对应维。
+                vals = new List<int>();
+                for (int k = 0; k < vi.Count(); k = k + 1) {
+                    vals.Add(vi.At(k).AsInt(0));
+                }
+                v0 = vals[0];
+            } else {
+                v0 = it.Int("value", 0);
+            }
+            ChartNode n = kids.Count > 0
+                ? ChartNode.GroupVal(name, v0, kids)
+                : ChartNode.Leaf(name, v0);
+            n.vals = vals;
+            n.id = it.Str("id", "");
+            JsonValue nis = it.Get("itemStyle");
+            if (nis != null && nis.IsObject()) {
+                n.color = ChartOption.ParseColor(nis.Get("color"), 0);
+            }
+            // 官方 TreeSeries.ts:189-191：item.collapsed != null 时
+            // isExpand = !collapsed（逐项折叠优先于全局深度）。
+            n.collapsed = it.Bool("collapsed", false);
+            into.Add(n);
+        }
+    }
+
+    // graph 系列的 links 解析：端点可以是节点名、id 字符串
+    // （les-miserables 的 "1"）或数字序号（graph-grid source:0）。
+    // 名字精确命中优先；否则按 gnames 序号解析；解析失败跳过。
+    public static void ParseGraphLinks(JsonValue v, List<ChartLink> into,
+                                List<string> gnames) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue lk = v.At(i);
+            if (lk == null || !lk.IsObject()) { continue; }
+            string from = ChartOption.GraphNodeName(lk.Get("source"),
+                lk.Get("from"), gnames);
+            string to = ChartOption.GraphNodeName(lk.Get("target"),
+                lk.Get("to"), gnames);
+            if (from.Length == 0 || to.Length == 0) { continue; }
+            int val = lk.Int("value", lk.Int("val", 1));
+            if (val < 0) { val = 0; }
+            into.Add(ChartLink.Of(from, to, val));
+        }
+    }
+
+    // graph link 端点解析（见 ParseGraphLinks）：JsonValue 取
+    // source/from 与 target/to 中第一个存在的；名字精确命中优先，
+    // 其次全数字串/数字按序号落到 gnames。
+    public static string GraphNodeName(JsonValue a, JsonValue b,
+                                List<string> gnames) {
+        JsonValue ep = a != null ? a : b;
+        if (ep == null) { return ""; }
+        if (ep.IsNumber()) {
+            int idx = ep.AsInt(0 - 1);
+            if (idx >= 0 && idx < gnames.Count) { return gnames[idx]; }
+            return "";
+        }
+        string nm = ep.AsString("");
+        if (nm.Length == 0) { return ""; }
+        for (int i = 0; i < gnames.Count; i = i + 1) {
+            if (gnames[i] == nm) { return nm; }
+        }
+        // id/序号字符串（"1"）：数字且在范围内按序号落。
+        bool digits = nm.Length > 0;
+        for (int ci = 0; ci < nm.Length; ci = ci + 1) {
+            if (nm[ci] < '0' || nm[ci] > '9') { digits = false; break; }
+        }
+        if (digits) {
+            int idx = Convert.ToInt(nm);
+            if (idx >= 0 && idx < gnames.Count) { return gnames[idx]; }
+        }
+        return "";
+    }
+
+    // boundaryGap 数组单项 → span 千分比。数字 = 小数分数
+    // （官方 parsePercent 对数值原样取用：0.1 = 10%）；字符串
+    // 'N%' 走 PercentPerMille。非法/缺省 0。
+    public static int AxisGapPerMille(JsonValue x) {
+        if (x == null) { return 0; }
+        if (x.IsNumber()) {
+            double d = x.AsDouble(0.0);
+            return (int)(d * 1000.0 + (d >= 0 ? 0.5 : 0 - 0.5));
+        }
+        int pm = ChartOption.PercentPerMille(x.AsString(""));
+        return pm > 0 ? pm : 0;
+    }
+
+    // N3：levels[] 逐级样式解析（TreemapSeriesLevelOption /
+    // upperLabel/label.rotate/r0/r）。
+    // "15%" / "12.5%" → 千分值 150 / 125（非 % 结尾或非数字返回
+    // -1）。sunburst levels r0/r 的百分比半径用（官方 parsePercent
+    // 对 size/2，绘制期折算）。
+    public static int PercentPerMille(string s) {
+        if (s == null || !s.EndsWith("%")) { return 0 - 1; }
+        string num = s.Substring(0, s.Length - 1);
+        int i = 0;
+        bool neg = false;
+        if (i < num.Length && (num[i] == '+' || num[i] == '-')) {
+            neg = num[i] == '-';
+            i = i + 1;
+        }
+        long whole = 0;
+        long frac = 0;
+        int fracDigits = 0;
+        bool dot = false;
+        bool any = false;
+        for (; i < num.Length; i = i + 1) {
+            char ch = num[i];
+            if (ch == '.') {
+                if (dot) { return 0 - 1; }
+                dot = true;
+                continue;
+            }
+            if (ch < '0' || ch > '9') { return 0 - 1; }
+            any = true;
+            if (!dot) {
+                whole = whole * 10 + (ch - '0');
+                if (whole > 1000000) { return 0 - 1; }
+            } else {
+                if (fracDigits < 3) {
+                    frac = frac * 10 + (ch - '0');
+                    fracDigits = fracDigits + 1;
+                }
+            }
+        }
+        if (!any) { return 0 - 1; }
+        while (fracDigits < 3) { frac = frac * 10; fracDigits = fracDigits + 1; }
+        long perMille = whole * 10 + frac / 100;
+        if (neg) { perMille = 0 - perMille; }
+        return (int)perMille;
+    }
+
+    public static void ParseLevels(JsonValue v, List<ChartLevel> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it == null || !it.IsObject()) { continue; }
+            ChartLevel lv = ChartLevel.Of();
+            JsonValue col = it.Get("color");
+            if (col != null && col.IsArray() && col.Count() > 0) {
+                lv.color = new List<int>();
+                for (int k = 0; k < col.Count(); k = k + 1) {
+                    lv.color.Add(ChartOption.ParseColor(col.At(k), 0));
+                }
+            }
+            JsonValue csat = it.Get("colorSaturation");
+            if (csat != null && csat.IsArray() && csat.Count() >= 2) {
+                lv.hasColorSat = 1;
+                lv.satLo = (int)(csat.At(0).AsDouble(0) * 1000);
+                lv.satHi = (int)(csat.At(1).AsDouble(0) * 1000);
+            }
+            string cmb = it.Str("colorMappingBy", "");
+            if (cmb == "value") { lv.colorMappingBy = 1; }
+            else if (cmb == "id") { lv.colorMappingBy = 2; }
+            JsonValue isv = it.Get("itemStyle");
+            if (isv != null && isv.IsObject()) {
+                if (isv.Has("borderWidth")) { lv.borderWidth = isv.Int("borderWidth", 0); }
+                if (isv.Has("gapWidth")) { lv.gapWidth = isv.Int("gapWidth", 0); }
+                lv.borderColor = ChartOption.ParseColor(isv.Get("borderColor"), 0);
+                // 级单色（sunburst-label-rotate 的级环纯色）。
+                lv.colorOne = ChartOption.ParseColor(isv.Get("color"), 0);
+                JsonValue bcs = isv.Get("borderColorSaturation");
+                if (bcs != null && bcs.IsNumber()) {
+                    lv.borderColorSat = (int)(bcs.AsDouble(0) * 1000);
+                }
+            }
+            JsonValue ul = it.Get("upperLabel");
+            if (ul != null && ul.IsObject()) {
+                lv.upperShow = ul.Bool("show", false) ? 1 : 0;
+                if (ul.Has("height")) { lv.upperHeight = ul.Int("height", 20); }
+            }
+            JsonValue lbl = it.Get("label");
+            if (lbl != null && lbl.IsObject()) {
+                JsonValue rot = lbl.Get("rotate");
+                if (rot != null && rot.IsString()) {
+                    string rs = rot.AsString("");
+                    if (rs == "radial") { lv.labelMode = 1; }
+                    else if (rs == "tangential") { lv.labelMode = 2; }
+                } else if (rot != null) {
+                    lv.labelMode = 3;
+                    lv.labelRotate = rot.AsInt(0);
+                }
+                lv.labelColor = ChartOption.ParseColor(lbl.Get("color"), 0);
+            }
+            // r0/r：数字 = px，字符串 = 百分比（官方 parsePercent 对
+            // size/2，绘制时按 rMax 折算）。字段落两套，避免歧义。
+            JsonValue r0v = it.Get("r0");
+            if (r0v != null) {
+                if (r0v.IsNumber()) {
+                    lv.r0 = r0v.AsInt(0 - 1);
+                } else if (r0v.IsString()) {
+                    string rs0 = r0v.AsString("");
+                    if (rs0.EndsWith("%")) {
+                        lv.r0Pct = ChartOption.PercentPerMille(rs0);
+                    }
+                }
+            }
+            JsonValue rvv = it.Get("r");
+            if (rvv != null) {
+                if (rvv.IsNumber()) {
+                    lv.r = rvv.AsInt(0 - 1);
+                } else if (rvv.IsString()) {
+                    string rs1 = rvv.AsString("");
+                    if (rs1.EndsWith("%")) {
+                        lv.rPct = ChartOption.PercentPerMille(rs1);
+                    }
+                }
+            }
+            into.Add(lv);
+        }
+    }
+
+    private static Candle ParseCandleTuple(JsonValue tuple, bool echartsOrder = false) {
+        int high = echartsOrder ? 3 : 1;
+        int close = echartsOrder ? 1 : 3;
+        return Candle.Of(tuple.At(0).AsInt(0), tuple.At(high).AsInt(0),
+            tuple.At(2).AsInt(0), tuple.At(close).AsInt(0));
+    }
+
+    private static bool AppendInlineCandle(ChartSeries series, JsonValue item) {
+        JsonValue tuple = item.IsObject() ? item.Get("value") : item;
+        if (tuple == null || !tuple.IsArray() || tuple.Count() < 4
+            || !tuple.At(0).IsNumber() || !tuple.At(1).IsNumber()) { return false; }
+        // ECharts candlestick 的 data 顺序为 [open,close,low,high]。
+        Candle candle = ChartOption.ParseCandleTuple(tuple, series.typeName == "candlestick");
+        JsonValue style = item.IsObject() ? item.Get("itemStyle") : null;
+        if (style == null && tuple.Count() > 4 && tuple.At(4).IsObject()) {
+            style = tuple.At(4).Get("itemStyle");
+            if (style == null) { style = tuple.At(4); }
+        }
+        if (style != null && style.IsObject()) {
+            candle.itemStyle = ChartItemStyle.Create();
+            ChartOption.ParseItemStyle(style, candle.itemStyle);
+        }
+        series.candles.Add(candle);
+        return true;
+    }
+
+    private static int CandleDatasetColumn(ChartJsonDataset dataset, JsonValue dims, int index) {
+        int column = dims != null && dims.IsArray() && dims.Count() >= 4
+            ? dataset.ColumnOf(dims.At(index)) : -1;
+        return column >= 0 ? column : index + 1;
+    }
+
+    // 解析蜡烛数据：[open,high,low,close] 数组或同名键对象。
+    public static void ParseCandles(JsonValue v, List<Candle> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it == null) { continue; }
+            if (it.IsArray() && it.Count() >= 4) {
+                into.Add(ChartOption.ParseCandleTuple(it));
+            } else if (it.IsObject()) {
+                into.Add(Candle.Of(it.Int("open", 0), it.Int("high", 0),
+                    it.Int("low", 0), it.Int("close", 0)));
+            }
+        }
+    }
+
+    // 解析气泡数据：[x,y,weight] 数组（weight 缺省 1）或
+    // {x,y,value|weight} 对象。
+    public static void ParseBubbles(JsonValue v, List<Bubble> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it == null) { continue; }
+            if (it.IsArray() && it.Count() >= 3) {
+                JsonValue b0 = it.At(0);
+                JsonValue b1 = it.At(1);
+                JsonValue b2 = it.At(2);
+                into.Add(Bubble.Of(b0 != null ? b0.AsInt(0) : 0, b1 != null ? b1.AsInt(0) : 0, b2 != null ? b2.AsInt(1) : 1));
+            } else if (it.IsObject()) {
+                into.Add(Bubble.Of(it.Int("x", 0), it.Int("y", 0), it.Int("value", it.Int("weight", 1))));
+            }
+        }
+    }
+
+    // 解析箱线数据：[lo,q1,med,q3,hi] 数组（标签空）或
+    // {name,value:[...]} 对象（不足五值跳过）。
+    public static void ParseBoxes(JsonValue v, List<BoxItem> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it == null) { continue; }
+            if (it.IsArray() && it.Count() >= 5) {
+                into.Add(BoxItem.Of("", it.At(0).AsInt(0), it.At(1).AsInt(0),
+                    it.At(2).AsInt(0), it.At(3).AsInt(0), it.At(4).AsInt(0)));
+            } else if (it.IsObject()) {
+                string nm = it.Str("name", "");
+                JsonValue vs = it.Get("value");
+                if (vs != null && vs.IsArray() && vs.Count() >= 5) {
+                    into.Add(BoxItem.Of(nm, vs.At(0).AsInt(0), vs.At(1).AsInt(0),
+                        vs.At(2).AsInt(0), vs.At(3).AsInt(0), vs.At(4).AsInt(0)));
+                }
+            }
+        }
+    }
+
+    // 解析误差条数据：{value,err|y±err} 对象（err 取绝对值）。
+    public static void ParseErrors(JsonValue v, List<ErrorItem> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it != null && it.IsObject()) {
+                int y = it.Int("value", 0);
+                int err = it.Int("err", 0);
+                if (err < 0) { err = 0 - err; }
+                into.Add(ErrorItem.Of(it.Str("name", ""), y, err));
+            }
+        }
+    }
+
+    // 度 → 0.01° 定点整数（半值远离零，与 ChartGeoJson 量化
+    // 一致）；geo 系列坐标（lines/scatter/graph）统一走这里。
+    public static int GeoQ(double d) {
+        if (d >= 0.0) { return (int)(d * 100.0 + 0.5); }
+        return 0 - (int)((0.0 - d) * 100.0 + 0.5);
+    }
+
+    // 解析散点数据：[x,y] 数组或 {x,y,symbolSize?,color?} 对象。
+    // 坐标按 ×1000 定点存（ECharts 值是浮点：[8.07,6.95]）；调用方
+    // 必须同时把 cs.pointG 置 1000，否则渲染端不除回。
+    public static void ParsePoints(JsonValue v, List<ChartPoint> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it == null) { continue; }
+            if (it.IsArray() && it.Count() >= 2) {
+                into.Add(ChartPoint.Of(
+                    ChartOption.Mul1000(it.At(0) != null ? it.At(0).AsDouble(0.0) : 0.0),
+                    ChartOption.Mul1000(it.At(1) != null ? it.At(1).AsDouble(0.0) : 0.0)));
+            } else if (it.IsObject()) {
+                ChartPoint p = ChartPoint.Of(
+                    ChartOption.Mul1000(it.Double("x", 0.0)),
+                    ChartOption.Mul1000(it.Double("y", 0.0)));
+                if (it.Has("symbolSize")) {
+                    p.size = it.Int("symbolSize", 0);
+                    p.sizeSet = true;
+                }
+                if (it.Has("color")) {
+                    p.color = ChartOption.ParseColor(it.Get("color"), 0);
+                }
+                into.Add(p);
+            }
+        }
+    }
+
+    // double → ×1000 定点（四舍五入，负数向下）。
+    public static int Mul1000(double d) {
+        double scaled = d >= 0.0 ? d * 1000.0 + 0.5 : d * 1000.0 - 0.5;
+        if (scaled >= 2147483647.0) { return int.MaxValue; }
+        if (scaled <= -2147483648.0) { return int.MinValue; }
+        return (int)scaled;
+    }
+
+    // 解析事件数据：{name,start,end,value?}（end < start 交换、
+    // value 缺省 1 且负值归 0，color 可选）。
+    public static void ParseEvents(JsonValue v, List<ChartEvent> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it == null || !it.IsObject()) { continue; }
+            string nm = it.Str("name", "");
+            int st = it.Int("start", 0);
+            int en = it.Int("end", st);
+            if (en < st) { int t = st; st = en; en = t; }
+            int val = it.Int("value", 1);
+            if (val < 0) { val = 0; }
+            ChartEvent e = ChartEvent.Of(nm, st, en, val);
+            if (it.Has("color")) { e.color = ChartOption.ParseColor(it.Get("color"), 0); }
+            into.Add(e);
+        }
+    }
+
+    // 解析顶点数组：[x,y] 或 {x,y}；非数组输入返回空表。
+    public static List<ChartMapPoint> ParseMapPoints(JsonValue arr) {
+        List<ChartMapPoint> pts = new List<ChartMapPoint>();
+        if (arr == null || !arr.IsArray()) { return pts; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue p = arr.At(i);
+            if (p == null) { continue; }
+            if (p.IsArray() && p.Count() >= 2) {
+                pts.Add(ChartMapPoint.Of(p.At(0).AsInt(0), p.At(1).AsInt(0)));
+            } else if (p.IsObject()) {
+                pts.Add(ChartMapPoint.Of(p.Int("x", 0), p.Int("y", 0)));
+            }
+        }
+        return pts;
+    }
+
+    // 解析地图区域：{name,value,color?,rings:[{points,hole?}]}，
+    // 或单环快捷形式 {points:[...]}；环不足 3 点或区域无环则跳过。
+    public static void ParseRegions(JsonValue v, List<ChartMapRegion> into) {
+        if (v == null || !v.IsArray()) { return; }
+        for (int i = 0; i < v.Count(); i = i + 1) {
+            JsonValue it = v.At(i);
+            if (it == null || !it.IsObject()) { continue; }
+            string nm = it.Str("name", "");
+            int val = it.Int("value", 0);
+            int col = 0;
+            if (it.Has("color")) { col = ChartOption.ParseColor(it.Get("color"), 0); }
+            List<ChartMapRing> rings = new List<ChartMapRing>();
+            JsonValue rg = it.Get("rings");
+            if (rg == null || !rg.IsArray()) {
+                // 单环快捷形式：直接 region.geoCoord 坐标数组
+                JsonValue single = it.Get("points");
+                List<ChartMapPoint> pts = ChartOption.ParseMapPoints(single);
+                if (pts.Count >= 3) { rings.Add(ChartMapRing.Of(pts, false)); }
+            } else {
+                for (int r = 0; r < rg.Count(); r = r + 1) {
+                    JsonValue ring = rg.At(r);
+                    if (ring == null || !ring.IsObject()) { continue; }
+                    List<ChartMapPoint> pts = ChartOption.ParseMapPoints(ring.Get("points"));
+                    if (pts.Count < 3) { continue; }
+                    bool hole = ring.Bool("hole", false);
+                    rings.Add(ChartMapRing.Of(pts, hole));
+                }
+            }
+            if (rings.Count == 0 && nm.Length == 0) { continue; }
+            // 无环项是注册表地图的按名覆盖 stub（值/显式色），由
+            // ChartMaps.BindSeries 并进克隆几何；直接消费方遇空环
+            // 自然跳过（不进布局/填充）。
+            if (col == 0) {
+                into.Add(ChartMapRegion.Of(nm, val, rings));
+            } else {
+                into.Add(ChartMapRegion.Colored(nm, val, col, rings));
+            }
+        }
+    }
+
+    // ECharts geo 组件（对象或数组）。
+    public static void ParseGeo(JsonValue v, ChartOption o) {
+        if (v == null) { return; }
+        if (v.IsArray()) {
+            for (int i = 0; i < v.Count(); i = i + 1) {
+                ChartOption.ParseGeoOne(v.At(i), o, i);
+            }
+        } else {
+            ChartOption.ParseGeoOne(v, o, 0);
+        }
+    }
+}

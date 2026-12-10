@@ -1,0 +1,509 @@
+using System;
+
+namespace Zan.Gui.DataTable;
+
+// 本地内存查询源：持有行快照，按 QueryViewport 同步交付一页，
+// 支持筛选/排序/分组/聚合/分页/编辑/插入/删除全量能力。
+public class LocalDataSource : QueryDataSource {
+    List<DataRow> rows;
+    RowKeyProvider keyProvider;
+    // 可选的列 Field 名查找委托（应用 cell 增量时按名寻址）。
+    // 由 DataTable.EnsureInit 在绑定列列表时安装；
+    // null 时 cell 增量按"列索引即 Field 数字"解释。
+    CellFieldLookup cellFieldOf;
+
+    // 以行快照构造本地源；null 行归一化为空 DataRow。
+    LocalDataSource(List<DataRow> values) {
+        this.Setup();
+        this.rows = new List<DataRow>();
+        this.keyProvider = null;
+        this.ReplaceRows(values);
+    }
+
+    // 覆写：本地内存源宣称支持筛选/排序/分组/聚合/分页/稳定键/
+    // 编辑/插入/删除全量能力。
+    override QueryCapabilities Capabilities() {
+        return QueryCapabilities.Of(QueryCapabilities.Filter
+            + QueryCapabilities.Sort + QueryCapabilities.Group
+            + QueryCapabilities.Aggregate + QueryCapabilities.Page
+            + QueryCapabilities.StableKeys + QueryCapabilities.Edit
+            + QueryCapabilities.Insert + QueryCapabilities.Delete);
+    }
+
+    // 查询门面基类默认宣称行序由"服务器"掌控，但网格并不自动
+    // 把排序/筛选下推为 QueryDescriptor——不驱动 RequestQuery 时
+    // 本地源按 RowCount/CellText 交出的是全量内存数据，行序即
+    // 内存快照的原始次序。本地排序/筛选/分组必须照常生效，
+    // 否则表头排序与列筛选对全内存数据静默失效。
+    override bool ServerControlled() { return false; }
+
+    // 列数取 schema 宽度与各行宽度的最大值。
+    public int ColumnCount() {
+        int width = this.DescribeSchema().Count;
+        for (int i = 0; i < this.rows.Count; i = i + 1) {
+            if (this.rows[i] != null && this.rows[i].Count() > width) {
+                width = this.rows[i].Count();
+            }
+        }
+        return width;
+    }
+
+    // 深复制替换内存行，并 Refresh 使页缓存与查询失效。
+    public void ReplaceRows(List<DataRow> values) {
+        this.rows = new List<DataRow>();
+        if (values != null) {
+            for (int i = 0; i < values.Count; i = i + 1) {
+                if (values[i] == null) { this.rows.Add(new DataRow()); }
+                else { this.rows.Add(values[i].Copy()); }
+            }
+        }
+        this.Refresh();
+    }
+
+    // 安装行键提供者并 Refresh；null 恢复 legacy 位置键。
+    public void SetKeyProvider(RowKeyProvider provider) {
+        this.keyProvider = provider;
+        this.Refresh();
+    }
+
+    // 安装列 Field 名查找（cell 增量按稳定名寻址）。
+    public void SetCellFieldLookup(CellFieldLookup lookup) {
+        this.cellFieldOf = lookup;
+    }
+
+    // 全部内存行的深拷贝列表。
+    public List<DataRow> Snapshot() {
+        List<DataRow> result = new List<DataRow>();
+        for (int i = 0; i < this.rows.Count; i = i + 1) {
+            result.Add(this.rows[i].Copy());
+        }
+        return result;
+    }
+
+    // 当前结果 total 已知时为过滤后的总行数，否则为内存行数。
+    override int RowCount() {
+        QueryResult current = this.CurrentResult();
+        if (current != null && current.TotalKnown()) { return current.Total(); }
+        return this.rows.Count;
+    }
+
+    // 第 row 行的原始行键：keyProvider 优先，否则 legacy 位置键；越界返回 null。
+    public RowKey RawKey(int row) {
+        if (row < 0 || row >= this.rows.Count) { return null; }
+        if (this.keyProvider != null) { return this.keyProvider.Key(this, row); }
+        return RowKey.Legacy(row);
+    }
+
+    // 显示行索引 -> 内存行索引。当前页/缓存未覆盖该行时原样返回
+    // row（冷启动直读内存）；否则按键匹配内存行，匹配不到返回 -1。
+    public int SourceRowFor(int row) {
+        QueryResult current = this.CurrentResult();
+        if (current == null || !current.Covers(row)) {
+            current = this.CachedRow(row);
+        }
+        if (current == null || !current.Covers(row)) { return row; }
+        QueryRow queryRow = current.RowAt(row);
+        if (queryRow == null || queryRow.Key() == null) { return -1; }
+        for (int i = 0; i < this.rows.Count; i = i + 1) {
+            RowKey candidate = this.RawKey(i);
+            if (candidate != null && candidate.Same(queryRow.Key())) { return i; }
+        }
+        return -1;
+    }
+
+    // 当前页或缓存覆盖该行时为 true；二者皆无时仅当尚无当前结果
+    // 且 row 在内存范围内为 true（冷启动直读内存）。
+    override bool CellReady(int row, int col) {
+        QueryResult current = this.CurrentResult();
+        if (current != null && current.Covers(row)) { return true; }
+        if (this.CachedRow(row) != null) { return true; }
+        return current == null && row >= 0 && row < this.rows.Count;
+    }
+
+    // 行业务身份：当前页/缓存中的键优先，否则回退 RawKey。
+    override RowKey GetRowKey(int row) {
+        QueryResult current = this.CurrentResult();
+        if (current != null && current.Covers(row)) {
+            QueryRow value = current.RowAt(row);
+            if (value != null) { return value.Key(); }
+        }
+        QueryResult cached = this.CachedRow(row);
+        if (cached != null) {
+            QueryRow value = cached.RowAt(row);
+            if (value != null) { return value.Key(); }
+        }
+        return this.RawKey(row);
+    }
+
+    // 单元格文本：当前页/缓存优先，冷启动（无当前结果）直读内存行；
+    // 其余情况为空串。
+    override string CellText(int row, int col) {
+        QueryResult current = this.CurrentResult();
+        if (current != null && current.Covers(row)) {
+            return current.CellText(row, col);
+        }
+        QueryResult cached = this.CachedRow(row);
+        if (cached != null) { return cached.CellText(row, col); }
+        if (current != null || row < 0 || row >= this.rows.Count) { return ""; }
+        return this.rows[row].At(col);
+    }
+
+    // 写单元格：把显示行解析为内存行后写值并 Refresh；无法解析时忽略。
+    override void SetCell(int row, int col, string value) {
+        int sourceRow = this.SourceRowFor(row);
+        if (sourceRow < 0 || sourceRow >= this.rows.Count) { return; }
+        this.rows[sourceRow].Set(col, value);
+        this.Refresh();
+    }
+
+    // 本地源支持插行。
+    override bool CanInsert() { return true; }
+
+    // 当前内存行里键为 `canonical` 的行索引；找不到返回 -1。
+    // 键来源与 Execute 投页一致：显式 keyProvider 优先，
+    // 否则 legacy 位置键。
+    public int RowOfKey(string canonical) {
+        if (canonical.Length == 0) { return -1; }
+        for (int i = 0; i < this.rows.Count; i = i + 1) {
+            RowKey key = null;
+            if (this.keyProvider != null) { key = this.keyProvider.Key(this, i); }
+            else { key = RowKey.Legacy(i); }
+            if (key != null && key.Canonical() == canonical) { return i; }
+        }
+        return -1;
+    }
+
+    // 按键合并一批增量到内存列表。upsert 覆盖已存在的键并追加
+    // 缺失的键（整行值与列对齐，短行右侧补空）；remove 幂等；
+    // cell 用稳定 Field 名寻址单列，未知 Field 计入 missing。
+    // 应用完成即 Refresh——页缓存与查询 revision 一起失效，
+    // 网格在下一帧 Poll 到并重算显示模型。
+    protected override int ResolveDeltaRow(List<DataRow> list, string canonical) {
+        return this.RowOfKey(canonical);
+    }
+
+    override DeltaResult ApplyDeltas(DeltaBatch batch) {
+        DeltaResult result = this.ApplyDeltasToRows(this.rows, batch, this.cellFieldOf, false);
+        if (result != null && result.inserted + result.updated + result.removed + result.cells > 0) {
+            this.Refresh();
+        }
+        return result;
+    }
+
+    // 在内存位置 at 插入空行并 Refresh；位置越界返回 false。
+    override bool InsertRow(int at) {
+        if (at < 0 || at > this.rows.Count) { return false; }
+        this.rows.Insert(at, new DataRow());
+        this.Refresh();
+        return true;
+    }
+
+    // 删除内存位置 at 的行并 Refresh；位置越界返回 false。
+    override bool RemoveRow(int at) {
+        if (at < 0 || at >= this.rows.Count) { return false; }
+        this.rows.RemoveAt(at);
+        this.Refresh();
+        return true;
+    }
+
+    // 按 kind（1 整数、2 实数、3 bool、其余文本）比较两个单元格文本，
+    // 返回 -1/0/1。
+    public int CompareValue(string leftText, string rightText, int kind) {
+        if (leftText == null) { leftText = ""; }
+        if (rightText == null) { rightText = ""; }
+        if (kind == 1) {
+            int left = DataTable.ParseInt(leftText);
+            int right = DataTable.ParseInt(rightText);
+            return left < right ? -1 : (left > right ? 1 : 0);
+        }
+        if (kind == 2) {
+            double left = DataTable.ParseReal(leftText);
+            double right = DataTable.ParseReal(rightText);
+            return left < right ? -1 : (left > right ? 1 : 0);
+        }
+        if (kind == 3) {
+            bool left = DataTable.ParseBool(leftText);
+            bool right = DataTable.ParseBool(rightText);
+            return left == right ? 0 : (left ? 1 : -1);
+        }
+        return DataTable.CompareStr(leftText, rightText);
+    }
+
+    // 以给定模式/值类型判断单元格文本是否通过过滤：Between 为闭
+    // 区间，Empty/NotEmpty 按文本长度，未识别的模式放行。
+    public bool FilterPassValues(string value, int mode, string a, string b, int kind) {
+        if (value == null) { value = ""; }
+        if (a == null) { a = ""; }
+        if (b == null) { b = ""; }
+        int cmp = this.CompareValue(value, a, kind);
+        if (mode == QueryFilterMode.Equals) { return cmp == 0; }
+        if (mode == QueryFilterMode.Contains) {
+            if (a.Length == 0) { return true; }
+            for (int i = 0; i + a.Length <= value.Length; i = i + 1) {
+                if (value.Substring(i, a.Length) == a) { return true; }
+            }
+            return false;
+        }
+        if (mode == QueryFilterMode.StartsWith) {
+            return value.Length >= a.Length && value.Substring(0, a.Length) == a;
+        }
+        if (mode == QueryFilterMode.EndsWith) {
+            return value.Length >= a.Length
+                && value.Substring(value.Length - a.Length, a.Length) == a;
+        }
+        if (mode == QueryFilterMode.Greater) { return cmp > 0; }
+        if (mode == QueryFilterMode.GreaterOrEqual) { return cmp >= 0; }
+        if (mode == QueryFilterMode.Less) { return cmp < 0; }
+        if (mode == QueryFilterMode.LessOrEqual) { return cmp <= 0; }
+        if (mode == QueryFilterMode.Between) {
+            int hi = this.CompareValue(value, b, kind);
+            return cmp >= 0 && hi <= 0;
+        }
+        if (mode == QueryFilterMode.Empty) { return value.Length == 0; }
+        if (mode == QueryFilterMode.NotEmpty) { return value.Length > 0; }
+        return true;
+    }
+
+    // FilterPassValues 的子句形式；clause 为 null 时一律不通过。
+    public bool FilterPass(string value, QueryFilterClause clause) {
+        if (clause == null) { return false; }
+        return this.FilterPassValues(value, clause.Mode(), clause.Value(),
+            clause.Value2(), clause.Kind());
+    }
+
+    // 为计划的每个过滤子句预解析全部内存行，构造查询内过滤缓存。
+    public List<LocalFilterColumn> BuildFilterColumns(QueryPlan plan) {
+        List<LocalFilterColumn> columns = new List<LocalFilterColumn>();
+        for (int i = 0; i < plan.FilterCount(); i = i + 1) {
+            LocalFilterColumn column = new LocalFilterColumn(plan.FilterKindAt(i),
+                plan.FilterModeAt(i), plan.FilterValueAt(i), plan.FilterValue2At(i));
+            for (int row = 0; row < this.rows.Count; row = row + 1) {
+                column.Add(this.rows[row].At(plan.FilterColumnAt(i)));
+            }
+            columns.Add(column);
+        }
+        return columns;
+    }
+
+    // 第 row 行是否通过计划的全部过滤子句。
+    public bool RowPasses(int row, QueryPlan plan, List<LocalFilterColumn> columns) {
+        for (int i = 0; i < plan.FilterCount(); i = i + 1) {
+            if (!columns[i].Pass(this.rows[row].At(plan.FilterColumnAt(i)), row)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 为计划的每个排序键预解析全部内存行。
+    public List<LocalSortColumn> BuildSortColumns(QueryPlan plan) {
+        List<LocalSortColumn> columns = new List<LocalSortColumn>();
+        for (int i = 0; i < plan.SortCount(); i = i + 1) {
+            LocalSortColumn column = new LocalSortColumn(plan.SortKindAt(i));
+            for (int row = 0; row < this.rows.Count; row = row + 1) {
+                column.Add(this.rows[row].At(plan.SortColumnAt(i)));
+            }
+            columns.Add(column);
+        }
+        return columns;
+    }
+
+    // 按计划的排序键字典序比较两行：类型化键比较预解析值，dir=2
+    // 反转该键；全键相等时按内存行序保持稳定。
+    int CompareRows(int left, int right, QueryPlan plan,
+                    List<LocalSortColumn> columns) {
+        for (int i = 0; i < plan.SortCount(); i = i + 1) {
+            int kind = plan.SortKindAt(i);
+            int cmp = 0;
+            if (kind == 1) {
+                int a = columns[i].IntAt(left);
+                int b = columns[i].IntAt(right);
+                cmp = a < b ? -1 : (a > b ? 1 : 0);
+            } else if (kind == 2) {
+                double a = columns[i].RealAt(left);
+                double b = columns[i].RealAt(right);
+                cmp = a < b ? -1 : (a > b ? 1 : 0);
+            } else if (kind == 3) {
+                bool a = columns[i].BoolAt(left);
+                bool b = columns[i].BoolAt(right);
+                cmp = a == b ? 0 : (a ? 1 : -1);
+            } else {
+                cmp = DataTable.CompareStr(this.rows[left].At(plan.SortColumnAt(i)),
+                    this.rows[right].At(plan.SortColumnAt(i)));
+            }
+            if (cmp != 0) {
+                if (plan.SortDirectionAt(i) == 2) { cmp = 0 - cmp; }
+                return cmp;
+            }
+        }
+        return left < right ? -1 : (left > right ? 1 : 0);
+    }
+
+    // 对 order 做稳定归并排序（比较走 CompareRows）；无排序键时不变。
+    void SortOrder(List<int> order, QueryPlan plan,
+                   List<LocalSortColumn> columns) {
+        int n = order.Count;
+        if (n < 2 || plan.SortCount() == 0) { return; }
+        List<int> work = new List<int>();
+        for (int i = 0; i < n; i = i + 1) { work.Add(0); }
+        int width = 1;
+        while (width < n) {
+            int left = 0;
+            while (left < n) {
+                int mid = left + width;
+                int right = mid + width;
+                if (mid > n) { mid = n; }
+                if (right > n) { right = n; }
+                int a = left; int b = mid; int outp = left;
+                while (a < mid || b < right) {
+                    if (b >= right || (a < mid && this.CompareRows(order[a], order[b], plan, columns) <= 0)) {
+                        work[outp] = order[a]; a = a + 1;
+                    } else {
+                        work[outp] = order[b]; b = b + 1;
+                    }
+                    outp = outp + 1;
+                }
+                left = right;
+            }
+            for (int i = 0; i < n; i = i + 1) { order[i] = work[i]; }
+            if (width > 1073741823) { width = n; }
+            else { width = width * 2; }
+        }
+    }
+
+    // 单个分组列的规范化分组原子：整数/实数/bool 按解析值转文本，
+    // 其余原样。
+    public string GroupAtom(string value, int kind) {
+        if (value == null) { value = ""; }
+        if (kind == 1) { return Convert.ToString(DataTable.ParseInt(value)); }
+        if (kind == 2) { return Convert.ToString(DataTable.ParseReal(value)); }
+        if (kind == 3) {
+            if (DataTable.ParseBool(value)) { return "true"; }
+            return "false";
+        }
+        return value;
+    }
+
+    // 一行在全部分组列下的组合键；原子带长度前缀，避免相邻值粘连歧义。
+    public string GroupKey(int row, QueryPlan plan) {
+        string key = "";
+        for (int i = 0; i < plan.GroupCount(); i = i + 1) {
+            string atom = this.GroupAtom(this.rows[row].At(plan.GroupColumnAt(i)),
+                plan.GroupKindAt(i));
+            key = key + Convert.ToString(atom.Length) + ":" + atom + ";";
+        }
+        return key;
+    }
+
+    // 累加 key 的行计数；不存在则新建计数为 1 的桶。
+    public void AddGroupBucket(List<QueryGroupBucket> buckets, string key) {
+        for (int i = 0; i < buckets.Count; i = i + 1) {
+            if (buckets[i].Key() == key) {
+                QueryGroupBucket old = buckets[i];
+                buckets[i] = new QueryGroupBucket(old.Key(), old.Count() + 1);
+                return;
+            }
+        }
+        buckets.Add(new QueryGroupBucket(key, 1));
+    }
+
+    // 按给定行序构建分组桶（组合键 -> 行数）。
+    public List<QueryGroupBucket> BuildGroups(List<int> order, QueryPlan plan) {
+        List<QueryGroupBucket> buckets = new List<QueryGroupBucket>();
+        for (int i = 0; i < order.Count; i = i + 1) {
+            this.AddGroupBucket(buckets, this.GroupKey(order[i], plan));
+        }
+        return buckets;
+    }
+
+    // 把单元格文本按 kind 转为聚合用实数：bool 视为 1/0，其余走 ParseReal。
+    public double AggregateNumber(string value, int kind) {
+        if (kind == 1) { return (double)DataTable.ParseInt(value); }
+        if (kind == 2) { return DataTable.ParseReal(value); }
+        if (kind == 3) {
+            if (DataTable.ParseBool(value)) { return 1.0; }
+            return 0.0;
+        }
+        return DataTable.ParseReal(value);
+    }
+
+    // 计算计划的全部聚合：count（mode 5）为行数；kind=0 的 min/max
+    // 按字典序选原始文本；数值聚合经 AggregateNumber，空集得 0。
+    public List<QueryAggregateValue> BuildAggregates(List<int> order, QueryPlan plan) {
+        List<QueryAggregateValue> values = new List<QueryAggregateValue>();
+        for (int ai = 0; ai < plan.AggregateCount(); ai = ai + 1) {
+            int col = plan.AggregateColumnAt(ai);
+            int mode = plan.AggregateModeAt(ai);
+            int kind = plan.AggregateKindAt(ai);
+            if (mode == 5) {
+                values.Add(new QueryAggregateValue(col, mode, kind, "",
+                    (double)order.Count));
+            } else if (order.Count == 0) {
+                values.Add(new QueryAggregateValue(col, mode, kind, "", 0.0));
+            } else if (kind == 0 && (mode == 3 || mode == 4)) {
+                string selected = this.rows[order[0]].At(col);
+                for (int ri = 1; ri < order.Count; ri = ri + 1) {
+                    string candidate = this.rows[order[ri]].At(col);
+                    int cmp = DataTable.CompareStr(candidate, selected);
+                    if ((mode == 3 && cmp < 0) || (mode == 4 && cmp > 0)) {
+                        selected = candidate;
+                    }
+                }
+                values.Add(new QueryAggregateValue(col, mode, kind, selected, 0.0));
+            } else {
+                double sum = 0.0;
+                double selected = this.AggregateNumber(this.rows[order[0]].At(col), kind);
+                for (int ri = 0; ri < order.Count; ri = ri + 1) {
+                    double number = this.AggregateNumber(this.rows[order[ri]].At(col), kind);
+                    sum = sum + number;
+                    if (mode == 3 && number < selected) { selected = number; }
+                    if (mode == 4 && number > selected) { selected = number; }
+                }
+                double output = selected;
+                if (mode == 1) { output = sum; }
+                if (mode == 2) { output = sum / (double)order.Count; }
+                values.Add(new QueryAggregateValue(col, mode, kind, "", output));
+            }
+        }
+        return values;
+    }
+
+    // 同步执行一页查询：校验计划 -> 过滤 -> 排序 -> 视口切片，
+    // total 为过滤后行数，行 revision 恒为 0；带分组/聚合时附带
+    // 形状结果。token/viewport/query 任一为 null 返回 null。
+    override QueryResult Execute(QueryDescriptor query,
+                                  QueryViewport viewport,
+                                  QueryRequestToken token) {
+        if (token == null || viewport == null || query == null) { return null; }
+        QueryPlan plan = query.BuildPlan(this.ColumnCount(), this.Capabilities());
+        if (!plan.IsValid()) { return QueryResult.Failure(token, viewport, plan.Error()); }
+        List<LocalFilterColumn> filterColumns = this.BuildFilterColumns(plan);
+        List<int> order = new List<int>();
+        for (int row = 0; row < this.rows.Count; row = row + 1) {
+            if (this.RowPasses(row, plan, filterColumns)) { order.Add(row); }
+        }
+        List<LocalSortColumn> sortColumns = this.BuildSortColumns(plan);
+        this.SortOrder(order, plan, sortColumns);
+        int start = viewport.Start();
+        int requested = viewport.Count();
+        List<QueryRow> resultRows = new List<QueryRow>();
+        int end = start + requested;
+        if (end > order.Count) { end = order.Count; }
+        for (int pos = start; pos < end; pos = pos + 1) {
+            int row = order[pos];
+            RowKey key = this.RawKey(row);
+            if (key == null) { key = RowKey.Legacy(row); }
+            resultRows.Add(new QueryRow(key, 0, this.rows[row].Copy()));
+        }
+        bool more = end < order.Count;
+        QueryResult result = new QueryResult(token.RequestId(), token.Generation(),
+            token.QueryText(), token.QueryHash(), token.SchemaVersion(), token.ServerRevision(),
+            start, requested, viewport.Cursor(), resultRows,
+            order.Count, true, more, "", "");
+        if (plan.GroupCount() > 0 || plan.AggregateCount() > 0) {
+            result = result.WithShape(this.BuildGroups(order, plan),
+                this.BuildAggregates(order, plan));
+        }
+        return result;
+    }
+}

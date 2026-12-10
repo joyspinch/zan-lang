@@ -1,0 +1,114 @@
+#if !WINDOWS && !LINUX && !MACOS && !ANDROID && !OHOS && !IOS
+using System;
+using System.Collections.Generic;
+using Zan.Gui.Backend.Platform.Mobile;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
+
+namespace Zan.Gui.Platform.Wasm;
+
+// CPU 表面 → 画布：App 先用 PresentDirty 宣告本帧损伤矩形（或 PresentFull 宣告整帧），再 Present。
+// 每个矩形在线性内存里转成 RGBA 暂存块，经 fd_write 交给宿主；宿主在 OpPresentCommit 时把
+// 本帧全部矩形一次 putImageData 到画布（同一帧不撕裂）。尺寸变化、矩形过多或首帧一律整帧。
+public partial class WasmPlatform {
+    private const int MaxDirtyRects = 64;
+    private List<int> dirtyRects = new List<int>();
+    private bool fullPending = true;
+    private int lastPresentW = 0;
+    private int lastPresentH = 0;
+    private nint staging = (nint)0;
+    private int stagingBytes = 0;
+
+    public override void PresentDirty(nint hwnd, int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0 || this.fullPending) { return; }
+        if (this.dirtyRects.Count >= WasmPlatform.MaxDirtyRects * 4) {
+            this.fullPending = true;
+            this.dirtyRects.Clear();
+            return;
+        }
+        this.dirtyRects.Add(x);
+        this.dirtyRects.Add(y);
+        this.dirtyRects.Add(w);
+        this.dirtyRects.Add(h);
+    }
+
+    public override void PresentFull(nint hwnd) {
+        this.fullPending = true;
+        this.dirtyRects.Clear();
+    }
+
+    public override void Present(nint hwnd, int surfaceId) {
+        ISurfaceHostBridge bridge = SurfaceBridgeRegistry.Current;
+        if (bridge == null || surfaceId <= 0) { return; }
+        if (bridge.TryPresentGpu(surfaceId, hwnd)) {
+            this.ResetDamage();
+            return;
+        }
+        if (!this.EnsureHost()) {
+            this.ResetDamage();
+            return;
+        }
+        int sw = 0;
+        int sh = 0;
+        int stride = 0;
+        uint[] pixels = null;
+        if (!bridge.TryGetSurfaceCpuPixels(surfaceId, out sw, out sh, out stride, out pixels)
+            || pixels == null || sw <= 0 || sh <= 0 || stride < sw) {
+            return;
+        }
+        bool full = this.fullPending || this.dirtyRects.Count == 0
+            || sw != this.lastPresentW || sh != this.lastPresentH;
+        int sent = 0;
+        if (full) {
+            if (this.SendRect(pixels, stride, sw, sh, 0, 0, sw, sh)) { sent = 1; }
+        } else {
+            for (int i = 0; i + 3 < this.dirtyRects.Count; i = i + 4) {
+                if (this.SendRect(pixels, stride, sw, sh, this.dirtyRects[i], this.dirtyRects[i + 1],
+                        this.dirtyRects[i + 2], this.dirtyRects[i + 3])) {
+                    sent = sent + 1;
+                }
+            }
+        }
+        WasiGuiDevice.Send(WasmHostProtocol.OpPresentCommit, sw, sh, sent, 0, 0, 0, (nint)0, 0);
+        this.lastPresentW = sw;
+        this.lastPresentH = sh;
+        this.ResetDamage();
+    }
+
+    private void ResetDamage() {
+        this.fullPending = false;
+        this.dirtyRects.Clear();
+    }
+
+    // 裁到表面内，把 ARGB(0xAARRGGBB) 转成画布要的 RGBA 字节序（小端 int 0xAABBGGRR），alpha 置满：
+    // 顶层窗口不透明，半透明像素直接贴会被页面背景透出来。
+    private bool SendRect(uint[] pixels, int stride, int sw, int sh, int x, int y, int w, int h) {
+        if (x < 0) { w = w + x; x = 0; }
+        if (y < 0) { h = h + y; y = 0; }
+        if (x + w > sw) { w = sw - x; }
+        if (y + h > sh) { h = sh - y; }
+        if (w <= 0 || h <= 0) { return false; }
+        int bytes = w * h * 4;
+        if (!this.EnsureStaging(bytes)) { return false; }
+        Span<int> dst = new Span<int>(this.staging, w * h);
+        int d = 0;
+        for (int row = 0; row < h; row = row + 1) {
+            int s = (y + row) * stride + x;
+            for (int col = 0; col < w; col = col + 1) {
+                int p = (int)pixels[s + col];
+                dst[d] = (int)0xFF000000 | ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF);
+                d = d + 1;
+            }
+        }
+        return WasiGuiDevice.Send(WasmHostProtocol.OpPresentRect, x, y, w, h, sw, sh, this.staging, bytes);
+    }
+
+    private bool EnsureStaging(int bytes) {
+        if (this.staging != (nint)0 && this.stagingBytes >= bytes) { return true; }
+        if (this.staging != (nint)0) { NativeMemory.Free(this.staging); }
+        this.staging = NativeMemory.Alloc(bytes);
+        this.stagingBytes = this.staging != (nint)0 ? bytes : 0;
+        return this.staging != (nint)0;
+    }
+}
+#endif

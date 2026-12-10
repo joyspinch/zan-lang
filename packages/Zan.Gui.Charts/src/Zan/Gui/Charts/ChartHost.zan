@@ -1,0 +1,408 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace Zan.Gui.Charts;
+
+// 保留式图表宿主控件：把立即模式的 ChartView 包进控件树，
+// 设计器生成的窗体与运行期 JSON 装载因此能像普通控件一样
+// 持有图表（此前 Chart 只能被宿主逐帧 Render，生成代码只发
+// Panel 占位）。
+// ch.SetProp("type", "pie");     // ChartKinds 注册表字符串
+// ch.SetProp("title", "访问来源");
+// `type` 收 ECharts type 字符串（line/bar/pie/scatter/gauge/
+// funnel/radar/wordCloud/...）与设计器别名（area/stacked/hbar/
+// hstacked/donut）；切换或构建时按类型现拼一份示例 option
+// （SampleOf），宿主接手真数据走 SetOption。依赖结构化数据的
+// 图型（地图/关系图/事件河流图等）示例先以分类图呈现，类型
+// 字符串原样保留，等 SetOption 换真数据。
+[ControlKind(Name = "Chart", Factory = "CreateChart")]
+public class ChartHost : Control {
+    ChartView view;
+    ChartOption opt;
+    string chartType;
+    bool widgetToolbox;
+    ButtonGroup toolboxGroup;
+    List<Button> toolboxButtons;
+    int lastToolboxActionsHash;
+    int typeSchemaGeneration;
+
+    public static Control CreateChart() { return new ChartHost(); }
+    public override string Kind() { return "Chart"; }
+    public override bool PaintWithinBounds() { return true; }
+    public override Control CreateCloneShell() { return new ChartHost(); }
+
+    // 默认柱状图示例。
+    public ChartHost() : this(null) { }
+
+    // 显式指定 ChartOption 构建
+    public ChartHost(ChartOption o) {
+        this.InitControl("chartHost");
+        opt = o != null ? o : ChartHost.SampleOf("bar");
+        chartType = opt.series.Count > 0 ? ChartKinds.TypeName(opt.series[0].type) : "bar";
+        view = ChartView.Of(opt);
+        view.Grow();
+        this.Add(view);
+        widgetToolbox = false;
+        toolboxGroup = null;
+        toolboxButtons = null;
+        lastToolboxActionsHash = -1;
+    }
+
+    // 绑定访问器而非当前 opt 字段：切型/SetOption 换配置后，已发布的
+    // PropSpec 仍读取当前配置，写入也经过宿主的语义 setter。
+    public string Type {
+        get { return chartType; }
+        set { this.SetChartType(value); }
+    }
+
+    public string Title {
+        get { return opt != null ? opt.title : ""; }
+        set { if (opt != null) { opt.title = value; } this.Invalidate(); }
+    }
+
+    public ChartOption Option {
+        get { return opt; }
+        set { this.SetOption(value); }
+    }
+
+    public ChartView View {
+        get { return view; }
+    }
+
+    public string ThemeName {
+        set { this.SetTheme(value); }
+    }
+
+    public bool StaticFrame {
+        get { return view != null && view.StaticFrame; }
+        set { if (view != null) { view.StaticFrame = value; } }
+    }
+
+    public bool WidgetToolbox {
+        get { return widgetToolbox; }
+        set { this.SetWidgetToolbox(value); }
+    }
+
+    protected override int PropertySchemaKey() { return typeSchemaGeneration; }
+
+    protected override List<PropSpec> DefineProps() {
+        List<PropSpec> ps = new List<PropSpec>();
+        PropSpec type = new PropSpec("type", "Type", 3).Default("bar");
+        type.Field("Type");
+        for (int i = (int)ChartType.Line; i <= (int)ChartType.Custom; i = i + 1) {
+            type.options.Add(ChartKinds.TypeName((ChartType)i));
+        }
+        type.options.Add("area");
+        type.options.Add("stacked");
+        type.options.Add("hbar");
+        type.options.Add("hstacked");
+        type.options.Add("donut");
+        // 自定义渲染器标签和别名仍是合法类型，当前值也能枚举导出。
+        if (!type.options.Contains(chartType)) { type.options.Add(chartType); }
+        ps.Add(type);
+        PropSpec title = new PropSpec("title", "Title", 0).Default("");
+        title.Field("Title");
+        ps.Add(title);
+        PropSpec toolbox = new PropSpec("widgetToolbox", "Widget toolbox", 2).Default("false");
+        toolbox.Field("WidgetToolbox");
+        ps.Add(toolbox);
+        return ps;
+    }
+
+    // 启用/禁用外挂控件模式工具箱（ButtonGroup/Button 挂载）
+    public void SetWidgetToolbox(bool enable) {
+        widgetToolbox = enable;
+        if (!enable && toolboxGroup != null) {
+            toolboxGroup.Visible = false;
+        }
+        this.Invalidate();
+    }
+
+    public bool IsWidgetToolbox() { return widgetToolbox; }
+
+    private void EnsureToolboxGroup() {
+        if (toolboxGroup == null) {
+            toolboxGroup = new ButtonGroup("chart-toolbox-bar row");
+            toolboxButtons = new List<Button>();
+            this.Add(toolboxGroup);
+        }
+    }
+
+    private void RefreshToolboxButtons() {
+        if (toolboxGroup != null) {
+            toolboxGroup.ClearSegs();
+            if (toolboxButtons != null) { toolboxButtons.Clear(); }
+            lastToolboxActionsHash = 0;
+        }
+    }
+
+    private void SyncToolboxWidget(App app) {
+        if (opt == null || !opt.toolboxShow) {
+            if (toolboxGroup != null) { toolboxGroup.Visible = false; }
+            return;
+        }
+        this.EnsureToolboxGroup();
+        List<int> ids = ChartToolbox.Actions(opt);
+        if (ids.Count < 1) {
+            toolboxGroup.Visible = false;
+            return;
+        }
+
+        int h = 17;
+        for (int i = 0; i < ids.Count; i = i + 1) {
+            h = h * 31 + (ids[i] + 1);
+        }
+        if (h != lastToolboxActionsHash) {
+            toolboxGroup.ClearSegs();
+            toolboxButtons.Clear();
+            string[] icons = new string[]{
+                "table", "chart-line", "chart-bar", "undo", "save", "search" };
+                string[] tips = new string[]{
+                    "数据视图", "切换为折线", "切换为柱状", "还原", "保存为图片", "区域缩放" };
+                    for (int k = 0; k < ids.Count; k = k + 1) {
+                        int act = ids[k];
+                        Button b = new Button(new IconView(icons[act], 14));
+                        b.Tip = tips[act];
+                        b.Class = "toolbox-btn ghost small";
+                        WeakReference<ChartHost> owner = new WeakReference<ChartHost>(this);
+                        b.Click.Add(() => {
+                            ChartHost host = owner.Target;
+                            if (host != null) { host.OnToolboxAction(act); }
+                        });
+                        toolboxButtons.Add(b);
+                        toolboxGroup.AddButton(b);
+                    }
+                    lastToolboxActionsHash = h;
+                }
+
+                int wid = view.Wid();
+                int magic = app.StateGet(Chart.TbMagicKey(wid), 0);
+                int zOn = app.StateGet(Chart.TbZoomKey(wid), 0);
+                for (int k = 0; k < ids.Count; k = k + 1) {
+                    int act = ids[k];
+                    bool on = (act == 1 && magic == 1) || (act == 2 && magic == 2)
+                    || (act == 5 && zOn != 0);
+                    if (k < toolboxButtons.Count) {
+                        toolboxButtons[k].Checked = on;
+                    }
+                }
+
+                int btn = ChartToolbox.Btn(app);
+                int gap = ChartToolbox.Gap(app);
+                int pad = ChartToolbox.Pad(app);
+                int n = ids.Count;
+                int rowW = n * btn + (n - 1) * gap;
+                int baseX = bx + bw - pad - rowW;
+                int baseY = by + pad;
+
+                toolboxGroup.Visible = true;
+                toolboxGroup.Arrange(baseX, baseY, rowW, btn);
+            }
+
+            private void OnToolboxAction(int action) {
+                App app = this.FindApp();
+                if (app == null || opt == null || view == null) { return; }
+                int wid = view.Wid();
+                int magic = app.StateGet(Chart.TbMagicKey(wid), 0);
+                int zOn = app.StateGet(Chart.TbZoomKey(wid), 0);
+                ChartToolbox.Click(app, action, wid, opt, bx, by, bw, bh, magic, zOn);
+                app.RequestRedraw();
+            }
+
+            // 同类型重放保持配置与视图；实际切型重拼示例数据，保留宿主标题。
+            // 真数据的类型与内容仍由 SetOption 一起接管。
+            public void SetChartType(string s) {
+                if (s == null || s == "") { s = "bar"; }
+                if (s == chartType) { return; }
+                string title = opt != null ? opt.title : "";
+                chartType = s;
+                typeSchemaGeneration = typeSchemaGeneration + 1;
+                opt = ChartHost.SampleOf(s);
+                opt.title = title;
+                view.SetOption(opt);
+                this.RefreshToolboxButtons();
+                this.Invalidate();
+            }
+
+            // 整体替换 option（类型、图例、系列全由调用方定）；null
+            // 忽略。ChartView 重建，入场动画重放一次。
+            public void SetOption(ChartOption o) {
+                if (o == null) { return; }
+                opt = o;
+                string nextType = opt.series.Count > 0 ? ChartKinds.TypeName(opt.series[0].type) : "bar";
+                if (chartType != nextType) {
+                    chartType = nextType;
+                    typeSchemaGeneration = typeSchemaGeneration + 1;
+                }
+                view.SetOption(o);
+                this.RefreshToolboxButtons();
+                this.Invalidate();
+            }
+
+            // 获取当前配置选项
+            public ChartOption GetOption() {
+                return opt;
+            }
+
+            // 设置预设主题（如 "macarons", "dark", "shine", "blue", "default" 等）
+            public void SetTheme(string name) {
+                if (name == null || name.Length == 0) { return; }
+                if (name == "default" || ChartSkin.IndexOf(name) >= 0) {
+                    ChartSkin.SetCurrent(name);
+                } else {
+                    ChartSkin.SetCurrent("default");
+                }
+                App app = this.App;
+                if (app != null) { ChartTheme.Use(app, name); }
+                this.Invalidate();
+            }
+
+            // 释放宿主及其持有的 ChartView 与工具箱引用。
+            public void Dispose() {
+                if (view != null) { view.Dispose(); }
+                if (toolboxButtons != null) {
+                    for (int i = 0; i < toolboxButtons.Count; i = i + 1) {
+                        toolboxButtons[i].Click.Clear();
+                    }
+                    toolboxButtons.Clear();
+                    toolboxButtons = null;
+                }
+                if (toolboxGroup != null) {
+                    this.Remove(toolboxGroup);
+                    toolboxGroup = null;
+                }
+                lastToolboxActionsHash = -1;
+            }
+
+            // 示例尺寸（自由画布/流式布局都可再覆写宽高）。
+            public override void OnMeasure(App app) {
+                app = this.ResolveApp(app);
+                // 基线图表主题懒装载与明暗皮肤同步（App 不再构造即装载，见 ChartTheme）。
+                if (app != null) { ChartTheme.EnsureDefault(app); }
+                prefW = app != null ? app.Scale(320) : 320;
+                prefH = app != null ? app.Scale(200) : 200;
+            }
+
+            public override void Arrange(int x, int y, int w, int h) {
+                this.ArrangeBounds(x, y, w, h);
+                int padL = this.StyleInsetL();
+                int padT = this.StyleInsetT();
+                int padR = this.StyleInsetR();
+                int padB = this.StyleInsetB();
+                int cx = bx + padL;
+                int cy = by + padT;
+                int cw = bw - padL - padR;
+                int ch = bh - padT - padB;
+                if (cw < 0) { cw = 0; }
+                if (ch < 0) { ch = 0; }
+                App app = this.App;
+                if (widgetToolbox && opt != null && opt.toolboxShow && app != null) {
+                    view.suppressCanvasToolbox = true;
+                    this.SyncToolboxWidget(app);
+                } else {
+                    view.suppressCanvasToolbox = false;
+                    if (toolboxGroup != null) { toolboxGroup.Visible = false; }
+                }
+                view.Arrange(cx, cy, cw, ch);
+            }
+
+            // 按图型字符串现拼示例 option——设计器画布预览与 `type`
+            // 切换共用同一份，保证"设计器所见 = 生成窗体初见"。别名
+            // （area/stacked/hbar/hstacked/donut）映射到对应系列风格；
+            // line/bar 之外的注册表类型配各自的示例系列；依赖结构化
+            // 数据的图型先以分类示例呈现（类型串留在 chartType 上，
+            // 真数据由 SetOption 接管）。
+            public static ChartOption SampleOf(string type) {
+                List<string> cats = new List<string>{
+                    "Mon", "Tue", "Wed", "Thu", "Fri" };
+                    List<int> a = new List<int>{ 24, 52, 38, 66, 45 };
+                    List<int> b = new List<int>{ 30, 20, 50, 40, 60 };
+                    string t = type;
+                    if (t == null || t == "") { t = "bar"; }
+
+                    if (t == "pie" || t == "donut") {
+                        ChartOption o = ChartOption.With(ChartType.Pie, "", cats);
+                        ChartSeries s = ChartSeries.Pie("Series A", a);
+                        if (t == "donut") { s.innerPct = 55; }
+                        o.showLegend = true;
+                        o.Add(s);
+                        return o;
+                    }
+                    if (t == "scatter") {
+                        ChartOption o = ChartOption.Scatter("");
+                        List<ChartPoint> pts = new List<ChartPoint>{
+                            ChartPoint.Of(12, 24), ChartPoint.Of(28, 52),
+                            ChartPoint.Of(40, 38), ChartPoint.Of(55, 66),
+                            ChartPoint.Of(70, 45) };
+                            o.Add(ChartSeries.OfPoints("Series A", pts));
+                            return o;
+                        }
+                        if (t == "gauge") {
+                            ChartOption o = ChartOption.With(ChartType.Gauge, "", cats);
+                            o.Add(ChartSeries.Gauge("Series A", 66));
+                            return o;
+                        }
+                        if (t == "funnel") {
+                            ChartOption o = ChartOption.With(ChartType.Funnel, "", cats);
+                            o.Add(ChartSeries.Funnel("Series A", a));
+                            return o;
+                        }
+                        if (t == "radar") {
+                            ChartOption o = ChartOption.With(ChartType.Radar, "", cats);
+                            o.Add(ChartSeries.Polar("Series A", a));
+                            o.Add(ChartSeries.Polar("Series B", b));
+                            return o;
+                        }
+                        if (t == "wordcloud") {
+                            ChartOption o = ChartOption.With(ChartType.WordCloud, "", cats);
+                            List<ChartData> words = new List<ChartData>{
+                                ChartData.Named(72, "Zan"), ChartData.Named(58, "Gui"),
+                                ChartData.Named(46, "Chart"), ChartData.Named(35, "LLVM"),
+                                ChartData.Named(27, "ARC"), ChartData.Named(19, "Wasm") };
+                                o.Add(ChartSeries.WordCloud("Words", words));
+                                return o;
+                            }
+                            if (t == "area") {
+                                ChartOption o = ChartOption.With(ChartType.Line, "", cats);
+                                o.Add(ChartSeries.Area("Series A", a));
+                                o.Add(ChartSeries.Area("Series B", b));
+                                return o;
+                            }
+                            if (t == "stacked") {
+                                ChartOption o = ChartOption.With(ChartType.Bar, "", cats);
+                                o.Add(ChartSeries.StackedBar("Series A", a));
+                                o.Add(ChartSeries.StackedBar("Series B", b));
+                                return o;
+                            }
+                            if (t == "hbar") {
+                                ChartOption o = ChartOption.With(ChartType.Bar, "", cats);
+                                o.Add(ChartSeries.HBar("Series A", a));
+                                o.Add(ChartSeries.HBar("Series B", b));
+                                return o;
+                            }
+                            if (t == "hstacked") {
+                                ChartOption o = ChartOption.With(ChartType.Bar, "", cats);
+                                o.Add(ChartSeries.HStacked("Series A", a));
+                                o.Add(ChartSeries.HStacked("Series B", b));
+                                return o;
+                            }
+                            if (t == "line" || t == "bar") {
+                                ChartType ct = ChartType.Bar;
+                                if (t == "line") { ct = ChartType.Line; }
+                                ChartOption o = ChartOption.With(ct, "", cats);
+                                o.Add("Series A", ct, a);
+                                o.Add("Series B", ct, b);
+                                return o;
+                            }
+                            /* 其余注册表类型（k/map/graph/chord/force/eventRiver/
+                            * treemap/tree/heatmap 及扩展渲染器标签）依赖结构化数据，
+                            * 示例先以分类柱状呈现；类型字符串留在 chartType，宿主
+                            * SetOption 接管后按真数据渲染。 */
+                            ChartOption fb = ChartOption.With(ChartType.Bar, "", cats);
+                            fb.Add("Series A", a);
+                            fb.Add("Series B", b);
+                            return fb;
+                        }
+                    }

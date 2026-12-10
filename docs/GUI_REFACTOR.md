@@ -39,7 +39,7 @@ Control/PropSpec 基类，并行必冲突）。
 | 4a ✅ | `Control.RequestRedraw()` 收拢 23 处「找宿主再判空重绘」样板；主题设置抽屉从 App 拆为 `ThemeMenuService`（`App.ThemeMenu`），App 去掉 6 个方法与 1 个字段。Automation 已是可插拔会话，无需拆 | — |
 | 4b ✅ | Diagnostics 拆分：60 个帧统计字段与 11 个统计方法移入 `FrameStats`（`App.Stats`，GuiFrameProfiler/UiDriver 改读 `app.Stats.*`）；绘制指纹全局累加器移入静态类 `PaintHash`（`App.PaintHash*` → `PaintHash.Op/Text/BeginScope/Restore…`，App 只留按控件比较的 `CommitPaintHash`；删除无调用方的旧栈式 `PaintHashBegin`）。App.Glass 实为渲染脏区跟踪、Skinning 为主题核心，与主循环强耦合，暂不拆 | ~100 个 App 成员 |
 | B-ID172 ① ✅ | 控件目录编译期合成：`__ZanControlCatalog`（继承 Gui.Control、public、可无参构造的类按类名入目录）、`[ControlKind(Name/Factory/Of)]`、zan.pkg `catalog` 声明式拉入（只认被 `using` 的命名空间、只拉声明包自己的文件）；删除三个 Bootstrap 注册梯子与仓内全部 `Install()` 调用；`ControlFactory.Require` | 3 个注册类、~60 处调用 |
-| B-ID172 ② ✅ | 按层摆目录（命名空间不变）：几何/窗口形状基元 → `packages/Zan.Gui/src/Gui` 根；`Form`/`ChildWindow`/`Nav*` → `Forms/`；`ModelBinder`/`DocWire`/`UiViewScope` 族与绑定记录 → `Binding/`；`UiDriver`/`UiProbe` → `Testing/`。先倒置下行依赖：Core 新增 `WindowRoot`（Form 继承，Control 的 `FindForm`/`HostForm`/`OnHostForm` 与 Panel 只认它）与 `ChildWindowBase`（`ChildWindows` 注册表只经它驱动）；`Form.ReadDoc`/`FindDoc` 迁为 Markup 层 `HtmlDocs.Read`/`Find`（仓内调用方全部改）；`NavEnterHandler` 随 NavWindow。层级机检零新增违规，超基线项 62→51 | 36 个文件移动 |
+| B-ID172 ② ✅ | 按层摆目录（命名空间不变）：几何/窗口形状基元 → `packages/Zan.Gui/src/Zan/Gui` 根；`Form`/`ChildWindow`/`Nav*` → `Forms/`；`ModelBinder`/`DocWire`/`UiViewScope` 族与绑定记录 → `Binding/`；`UiDriver`/`UiProbe` → `Testing/`。先倒置下行依赖：Core 新增 `WindowRoot`（Form 继承，Control 的 `FindForm`/`HostForm`/`OnHostForm` 与 Panel 只认它）与 `ChildWindowBase`（`ChildWindows` 注册表只经它驱动）；`Form.ReadDoc`/`FindDoc` 迁为 Markup 层 `HtmlDocs.Read`/`Find`（仓内调用方全部改）；`NavEnterHandler` 随 NavWindow。层级机检零新增违规，超基线项 62→51 | 36 个文件移动 |
 | B-ID173 ① ✅ | 绑定取值收敛：`ModelAccessor`（Binding 层）一处按模型种类分派 JsonValue / JsonDoc 与游标 / 标量字典 / 异构字典 / POCO 反射，无状态单例零分配；ModelBinder 的取值、值种类、写回、双向可写校验与 DocWire 字段校验只经它（删 30 余处 `is X` 梯子），行作用域取不到统一回落根模型完整路径。默认绑定属性（`PropSpec.DefaultBinding`）与 ChildWindow 绑定泵并入 ModelHosts 已在先前阶段落地。 | ModelBinder ~180 行 |
 | B-ID174 ① ✅ | 背景绘制服务化：皮肤壁纸、用户壁纸图淡入、异形窗口投影/底色铺满与按槽背景快照（原 App.Markup 中 ~410 行、14 个方法、14 个缓存字段）移入 `BackdropPainter`（`App.Backdrop`）；App 只留 `RenderBackground` 门面与通用 `ISqrt`；`PaintContentMask` 调用方改经 `app.Backdrop` | App.Markup 674→~290 行 |
 | B-ID174 ② ✅ | 损伤帧服务化：脏区条带（partial*/dmg*/present*）、玻璃面板登记与跨条带扩展、滚动串玻璃延迟刷新、模糊 miss 计数共 21 个字段与 12 个方法（NoteDamage/NoteScrollDamage/FrameDamageContains/RequireFullFrame/CancelPartialFrame…）移入 `DamageTracker`（`App.Damage`，构造时建）；帧循环及控件、Workplace、测试等调用方改经 `app.Damage` | App.Glass 557→175 行 |
@@ -81,6 +81,6 @@ Control/PropSpec 基类，并行必冲突）。
 
 ## 后续遗留（对齐 `TASKS.md` B-ID244）
 
-- 合并 `packages/Zan.Gui/src/Gui/Widget/` 与 `packages/Zan.Gui/src/Gui/Widgets/` 目录并推进 Stage 3 分包。
+- 合并 `packages/Zan.Gui/src/Zan/Gui/Widget/` 与 `packages/Zan.Gui/src/Zan/Gui/Widgets/` 目录并推进 Stage 3 分包。
 - 完成 `App` 与 `Control` 剩余巨石拆解与 `Control.Kind()` 编译期静态化。
 - 随存量模板全面切齐 `zan-gui-aot`（`B-ID244`），退役运行期 `PropSpec`/`DocWire` 反射、`ShowWith`/`ShowStaticWith`、`SetLocalAnimation` 等过渡入口及 `StyleBox.display = 0` legacy 布局分支。

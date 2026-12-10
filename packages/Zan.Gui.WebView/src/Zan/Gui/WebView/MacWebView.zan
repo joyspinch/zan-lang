@@ -1,0 +1,530 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace Zan.Gui.WebView;
+
+internal delegate void MacWkMsgImpFn(nint self, nint cmd, nint controller, nint message);
+
+internal class MacWebViewInstance {
+    public int Handle;
+    public nint ParentWindow;
+    public nint ContentView;
+    public nint WebView;
+    public nint UserContent;
+    public nint MsgHandlerObj;
+    public string LastRequestUrl;
+    public int NavSeq;
+    public int LastStatus;
+    public List<string> MsgQueue;
+    public int DroppedCount;
+    public List<string> HandlerNames;
+
+    public MacWebViewInstance(int handle, nint parentWindow, nint contentView, nint webView, nint userContent) {
+        this.Handle = handle;
+        this.ParentWindow = parentWindow;
+        this.ContentView = contentView;
+        this.WebView = webView;
+        this.UserContent = userContent;
+        this.MsgHandlerObj = (nint)0;
+        this.LastRequestUrl = "";
+        this.NavSeq = 0;
+        this.LastStatus = 0;
+        this.MsgQueue = new List<string>();
+        this.DroppedCount = 0;
+        this.HandlerNames = new List<string>();
+    }
+}
+
+// macOS 纯 Zan WKWebView 后端（动态加载 libobjc / AppKit / WebKit / Foundation，零 C 驱动依赖）。
+internal static class MacWebView {
+    private static bool loaded = false;
+    private static nint objcLib = (nint)0;
+    private static nint appKitLib = (nint)0;
+    private static nint webKitLib = (nint)0;
+    private static nint foundationLib = (nint)0;
+
+    private static nint fnObjcGetClass = (nint)0;
+    private static nint fnSelRegisterName = (nint)0;
+    private static nint fnObjcMsgSend = (nint)0;
+    private static nint fnObjcAllocateClassPair = (nint)0;
+    private static nint fnClassAddMethod = (nint)0;
+    private static nint fnObjcRegisterClassPair = (nint)0;
+
+    private static int nextHandle = 1;
+    private static Dict<int, MacWebViewInstance> instances;
+    private static Dict<nint, int> controllerToHandle;
+    private static MacWkMsgImpFn msgHandlerDelegate;
+    private static nint sharedHandlerObj = (nint)0;
+    private static nint scratchRect = (nint)0;
+
+    private static nint MacClass(string name) {
+        if (MacWebView.fnObjcGetClass == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MacSel(string name) {
+        if (MacWebView.fnSelRegisterName == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnSelRegisterName, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static nint MacNsString(string text) {
+        nint cls = MacWebView.MacClass("NSString");
+        nint sel = MacWebView.MacSel("stringWithUTF8String:");
+        if (cls == (nint)0 || sel == (nint)0) { return (nint)0; }
+        nint utf8 = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        if (utf8 == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, cls, sel, utf8);
+        } finally {
+            Marshal.FreeHGlobal(utf8);
+        }
+    }
+
+    private static string ReadNsString(nint nsStr) {
+        if (nsStr == (nint)0 || MacWebView.fnObjcMsgSend == (nint)0) { return ""; }
+        nint cstr = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, nsStr, MacWebView.MacSel("UTF8String"));
+        if (cstr == (nint)0) { return ""; }
+        string s = Marshal.PtrToStringUtf8(cstr);
+        return s != null ? s : "";
+    }
+
+    private static bool EnsureLoaded() {
+        if (MacWebView.loaded) { return MacWebView.fnObjcMsgSend != (nint)0 && MacWebView.webKitLib != (nint)0; }
+        MacWebView.loaded = true;
+        MacWebView.instances = new Dict<int, MacWebViewInstance>();
+        MacWebView.controllerToHandle = new Dict<nint, int>();
+        MacWebView.scratchRect = NativeMemory.Alloc(32);
+
+        MacWebView.objcLib = Interop.Load("/usr/lib/libobjc.A.dylib");
+        MacWebView.foundationLib = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        MacWebView.appKitLib = Interop.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
+        MacWebView.webKitLib = Interop.Load("/System/Library/Frameworks/WebKit.framework/WebKit");
+        if (MacWebView.objcLib == (nint)0 || MacWebView.webKitLib == (nint)0) { return false; }
+
+        MacWebView.fnObjcGetClass = Interop.Symbol(MacWebView.objcLib, "objc_getClass");
+        MacWebView.fnSelRegisterName = Interop.Symbol(MacWebView.objcLib, "sel_registerName");
+        MacWebView.fnObjcMsgSend = Interop.Symbol(MacWebView.objcLib, "objc_msgSend");
+        MacWebView.fnObjcAllocateClassPair = Interop.Symbol(MacWebView.objcLib, "objc_allocateClassPair");
+        MacWebView.fnClassAddMethod = Interop.Symbol(MacWebView.objcLib, "class_addMethod");
+        MacWebView.fnObjcRegisterClassPair = Interop.Symbol(MacWebView.objcLib, "objc_registerClassPair");
+        return MacWebView.fnObjcMsgSend != (nint)0;
+    }
+
+    private static void OnScriptMessage(nint self, nint cmd, nint controller, nint message) {
+        if (controller == (nint)0 || message == (nint)0 || MacWebView.controllerToHandle == null) { return; }
+        if (!MacWebView.controllerToHandle.ContainsKey(controller)) { return; }
+        int h = MacWebView.controllerToHandle[controller];
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null) { return; }
+        nint nameObj = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, message, MacWebView.MacSel("name"));
+        nint bodyObj = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, message, MacWebView.MacSel("body"));
+        string name = MacWebView.ReadNsString(nameObj);
+        string body = "";
+        if (bodyObj != (nint)0) {
+            nint desc = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, bodyObj, MacWebView.MacSel("description"));
+            body = MacWebView.ReadNsString(desc);
+        }
+        if (inst.MsgQueue.Count >= 256) {
+            inst.DroppedCount = inst.DroppedCount + 1;
+            return;
+        }
+        inst.MsgQueue.Add(name + "\t" + body);
+    }
+
+    private static nint EnsureMsgHandler() {
+        if (MacWebView.sharedHandlerObj != (nint)0) { return MacWebView.sharedHandlerObj; }
+        if (MacWebView.fnObjcAllocateClassPair == (nint)0 || MacWebView.fnClassAddMethod == (nint)0 || MacWebView.fnObjcRegisterClassPair == (nint)0) {
+            return (nint)0;
+        }
+        nint cls = MacWebView.MacClass("ZanPureMacWkMsgHandler");
+        if (cls == (nint)0) {
+            nint nsObj = MacWebView.MacClass("NSObject");
+            if (nsObj == (nint)0) { return (nint)0; }
+            nint namePtr = Marshal.StringToHGlobalUtf8("ZanPureMacWkMsgHandler");
+            nint typesPtr = Marshal.StringToHGlobalUtf8("v@:@@");
+            try {
+                cls = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcAllocateClassPair, nsObj, namePtr, 0L);
+                if (cls != (nint)0) {
+                    MacWebView.msgHandlerDelegate = MacWebView.OnScriptMessage;
+                    NativeMemory.InvokeWithCC<int>("c", MacWebView.fnClassAddMethod, cls, MacWebView.MacSel("userContentController:didReceiveScriptMessage:"), (nint)MacWebView.msgHandlerDelegate, typesPtr);
+                    NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcRegisterClassPair, cls);
+                }
+            } finally {
+                if (namePtr != (nint)0) { Marshal.FreeHGlobal(namePtr); }
+                if (typesPtr != (nint)0) { Marshal.FreeHGlobal(typesPtr); }
+            }
+        }
+        if (cls == (nint)0) { return (nint)0; }
+        nint alloc = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, cls, MacWebView.MacSel("alloc"));
+        if (alloc == (nint)0) { return (nint)0; }
+        MacWebView.sharedHandlerObj = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, alloc, MacWebView.MacSel("init"));
+        return MacWebView.sharedHandlerObj;
+    }
+
+    private static MacWebViewInstance Get(int h) {
+        if (h <= 0 || MacWebView.instances == null) { return null; }
+        if (!MacWebView.instances.ContainsKey(h)) { return null; }
+        return MacWebView.instances[h];
+    }
+
+    private static double ContentHeight(nint contentView) {
+        if (contentView == (nint)0 || MacWebView.scratchRect == (nint)0) { return 0.0; }
+        nint nsVal = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, contentView, MacWebView.MacSel("valueForKey:"), MacWebView.MacNsString("bounds"));
+        if (nsVal == (nint)0) { return 0.0; }
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, nsVal, MacWebView.MacSel("getValue:size:"), MacWebView.scratchRect, 32L);
+        Span<double> d = new Span<double>(MacWebView.scratchRect, 4);
+        return d[3];
+    }
+
+    public static int Create(nint hwnd, string profileId) {
+        if (!MacWebView.EnsureLoaded() || hwnd == (nint)0) { return 0; }
+        nint contentView = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, hwnd, MacWebView.MacSel("contentView"));
+        if (contentView == (nint)0) { return 0; }
+
+        nint cfgCls = MacWebView.MacClass("WKWebViewConfiguration");
+        nint wkCls = MacWebView.MacClass("WKWebView");
+        if (cfgCls == (nint)0 || wkCls == (nint)0) { return 0; }
+
+        nint cfg = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend,
+            NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, cfgCls, MacWebView.MacSel("alloc")),
+            MacWebView.MacSel("init"));
+        if (cfg == (nint)0) { return 0; }
+
+        nint ucc = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, cfg, MacWebView.MacSel("userContentController"));
+        nint allocWk = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, wkCls, MacWebView.MacSel("alloc"));
+        nint wv = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, allocWk,
+            MacWebView.MacSel("initWithFrame:configuration:"), 0.0, 0.0, 400.0, 300.0, cfg);
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, cfg, MacWebView.MacSel("release"));
+        if (wv == (nint)0) { return 0; }
+
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, contentView, MacWebView.MacSel("addSubview:"), wv);
+
+        int h = MacWebView.nextHandle;
+        MacWebView.nextHandle = MacWebView.nextHandle + 1;
+        MacWebViewInstance inst = new MacWebViewInstance(h, hwnd, contentView, wv, ucc);
+        MacWebView.instances[h] = inst;
+        if (ucc != (nint)0) {
+            MacWebView.controllerToHandle[ucc] = h;
+        }
+        return h;
+    }
+
+    public static void Destroy(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null) { return; }
+        if (inst.UserContent != (nint)0) {
+            for (int i = 0; i < inst.HandlerNames.Count; i = i + 1) {
+                NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.UserContent,
+                    MacWebView.MacSel("removeScriptMessageHandlerForName:"), MacWebView.MacNsString(inst.HandlerNames[i]));
+            }
+            MacWebView.controllerToHandle.Remove(inst.UserContent);
+        }
+        if (inst.WebView != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("removeFromSuperview"));
+            NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("release"));
+            inst.WebView = (nint)0;
+        }
+        MacWebView.instances.Remove(h);
+    }
+
+    public static void SetFrame(int h, int x, int y, int w, int hh) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return; }
+        double ch = MacWebView.ContentHeight(inst.ContentView);
+        double flippedY = ch > 0.0 ? (ch - (double)(y + hh)) : (double)y;
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView,
+            MacWebView.MacSel("setFrame:"), (double)x, flippedY, (double)w, (double)hh);
+    }
+
+    public static void SetVisible(int h, bool visible) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("setHidden:"), visible ? 0 : 1);
+    }
+
+    public static void ApplyClip(int h, string spec) { }
+
+    public static void Navigate(int h, string url) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0 || url == null) { return; }
+        inst.LastRequestUrl = url;
+        inst.NavSeq = inst.NavSeq + 1;
+        nint urlCls = MacWebView.MacClass("NSURL");
+        nint reqCls = MacWebView.MacClass("NSURLRequest");
+        if (urlCls == (nint)0 || reqCls == (nint)0) { return; }
+        nint nsUrl = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, urlCls, MacWebView.MacSel("URLWithString:"), MacWebView.MacNsString(url));
+        if (nsUrl == (nint)0) { return; }
+        nint req = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, reqCls, MacWebView.MacSel("requestWithURL:"), nsUrl);
+        if (req != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("loadRequest:"), req);
+        }
+    }
+
+    public static void LoadHtml(int h, string html, string baseUrl) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return; }
+        inst.NavSeq = inst.NavSeq + 1;
+        nint nsBase = (nint)0;
+        if (baseUrl != null && baseUrl.Length > 0) {
+            nint urlCls = MacWebView.MacClass("NSURL");
+            if (urlCls != (nint)0) {
+                nsBase = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, urlCls, MacWebView.MacSel("URLWithString:"), MacWebView.MacNsString(baseUrl));
+            }
+        }
+        NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, inst.WebView,
+            MacWebView.MacSel("loadHTMLString:baseURL:"), MacWebView.MacNsString(html != null ? html : ""), nsBase);
+    }
+
+    public static void Back(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst != null && inst.WebView != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("goBack"));
+        }
+    }
+
+    public static void Forward(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst != null && inst.WebView != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("goForward"));
+        }
+    }
+
+    public static void Reload(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst != null && inst.WebView != (nint)0) {
+            NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("reload"));
+        }
+    }
+
+    public static void Stop(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst != null && inst.WebView != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("stopLoading"));
+        }
+    }
+
+    public static bool CanGoBack(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return false; }
+        return (NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("canGoBack")) & 0xFF) != 0;
+    }
+
+    public static bool CanGoForward(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return false; }
+        return (NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("canGoForward")) & 0xFF) != 0;
+    }
+
+    public static bool IsLoading(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return false; }
+        return (NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("isLoading")) & 0xFF) != 0;
+    }
+
+    public static int NavSeq(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        return inst != null ? inst.NavSeq : 0;
+    }
+
+    public static int LastStatus(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        return inst != null ? inst.LastStatus : 0;
+    }
+
+    public static string GetUrl(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return ""; }
+        nint nsUrl = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("URL"));
+        if (nsUrl == (nint)0) { return ""; }
+        nint absStr = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, nsUrl, MacWebView.MacSel("absoluteString"));
+        return MacWebView.ReadNsString(absStr);
+    }
+
+    public static string GetTitle(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return ""; }
+        nint t = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("title"));
+        return MacWebView.ReadNsString(t);
+    }
+
+    public static string LastRequest(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        return inst != null ? inst.LastRequestUrl : "";
+    }
+
+    public static void EvalAsync(int h, string js) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0 || js == null) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView,
+            MacWebView.MacSel("evaluateJavaScript:completionHandler:"), MacWebView.MacNsString(js), (nint)0);
+    }
+
+    public static string Eval(int h, string js) {
+        MacWebView.EvalAsync(h, js);
+        return "";
+    }
+
+    public static string GetCookies(int h, string url) {
+        if (!MacWebView.EnsureLoaded()) { return ""; }
+        nint storeCls = MacWebView.MacClass("NSHTTPCookieStorage");
+        nint urlCls = MacWebView.MacClass("NSURL");
+        if (storeCls == (nint)0 || urlCls == (nint)0 || url == null || url.Length == 0) { return ""; }
+        nint store = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, storeCls, MacWebView.MacSel("sharedHTTPCookieStorage"));
+        nint nsUrl = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, urlCls, MacWebView.MacSel("URLWithString:"), MacWebView.MacNsString(url));
+        if (store == (nint)0 || nsUrl == (nint)0) { return ""; }
+        nint arr = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, store, MacWebView.MacSel("cookiesForURL:"), nsUrl);
+        if (arr == (nint)0) { return ""; }
+        long count = NativeMemory.InvokeWithCC<long>("c", MacWebView.fnObjcMsgSend, arr, MacWebView.MacSel("count"));
+        string result = "";
+        nint selObjAt = MacWebView.MacSel("objectAtIndex:");
+        nint selName = MacWebView.MacSel("name");
+        nint selVal = MacWebView.MacSel("value");
+        for (long i = 0L; i < count; i = i + 1L) {
+            nint ck = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, arr, selObjAt, i);
+            if (ck == (nint)0) { continue; }
+            string k = MacWebView.ReadNsString(NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, ck, selName));
+            string v = MacWebView.ReadNsString(NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, ck, selVal));
+            if (result.Length > 0) { result = result + "; "; }
+            result = result + k + "=" + v;
+        }
+        return result;
+    }
+
+    public static void SetCookie(int h, string url, string cookieName, string cookieValue) {
+        if (cookieName == null || cookieName.Length == 0) { return; }
+        string v = cookieValue != null ? cookieValue : "";
+        MacWebView.EvalAsync(h, "document.cookie = " + "\"" + cookieName + "=" + v + "; path=/\";");
+    }
+
+    public static void ClearCookies(int h) {
+        if (!MacWebView.EnsureLoaded()) { return; }
+        nint storeCls = MacWebView.MacClass("NSHTTPCookieStorage");
+        if (storeCls == (nint)0) { return; }
+        nint store = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, storeCls, MacWebView.MacSel("sharedHTTPCookieStorage"));
+        if (store == (nint)0) { return; }
+        nint arr = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, store, MacWebView.MacSel("cookies"));
+        if (arr == (nint)0) { return; }
+        long count = NativeMemory.InvokeWithCC<long>("c", MacWebView.fnObjcMsgSend, arr, MacWebView.MacSel("count"));
+        nint selObjAt = MacWebView.MacSel("objectAtIndex:");
+        nint selDel = MacWebView.MacSel("deleteCookie:");
+        for (long i = count - 1L; i >= 0L; i = i - 1L) {
+            nint ck = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, arr, selObjAt, i);
+            if (ck != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, store, selDel, ck);
+            }
+        }
+    }
+
+    public static void ClearData(int h) {
+        MacWebView.ClearCookies(h);
+    }
+
+    public static bool HasBridge() { return MacWebView.EnsureLoaded(); }
+
+    public static bool AddHandler(int h, string handlerName) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.UserContent == (nint)0 || handlerName == null || handlerName.Length == 0) { return false; }
+        nint handlerObj = MacWebView.EnsureMsgHandler();
+        if (handlerObj == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.UserContent,
+            MacWebView.MacSel("addScriptMessageHandler:name:"), handlerObj, MacWebView.MacNsString(handlerName));
+        inst.HandlerNames.Add(handlerName);
+        return true;
+    }
+
+    public static void RemoveHandler(int h, string handlerName) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.UserContent == (nint)0 || handlerName == null) { return; }
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.UserContent,
+            MacWebView.MacSel("removeScriptMessageHandlerForName:"), MacWebView.MacNsString(handlerName));
+    }
+
+    public static string TakeMessage(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.MsgQueue.Count == 0) { return ""; }
+        string s = inst.MsgQueue[0];
+        inst.MsgQueue.RemoveAt(0);
+        return s;
+    }
+
+    public static int PendingMessages(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        return inst != null ? inst.MsgQueue.Count : 0;
+    }
+
+    public static int DroppedMessages(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        return inst != null ? inst.DroppedCount : 0;
+    }
+
+    public static bool AddScript(int h, string js, bool atEnd) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.UserContent == (nint)0 || js == null) { return false; }
+        nint usCls = MacWebView.MacClass("WKUserScript");
+        if (usCls == (nint)0) { return false; }
+        nint alloc = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, usCls, MacWebView.MacSel("alloc"));
+        // WKUserScriptInjectionTimeAtDocumentStart = 0, AtDocumentEnd = 1
+        nint script = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, alloc,
+            MacWebView.MacSel("initWithSource:injectionTime:forMainFrameOnly:"), MacWebView.MacNsString(js), atEnd ? 1L : 0L, 1);
+        if (script == (nint)0) { return false; }
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.UserContent, MacWebView.MacSel("addUserScript:"), script);
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, script, MacWebView.MacSel("release"));
+        return true;
+    }
+
+    public static bool AddStyle(int h, string css) {
+        if (css == null) { return false; }
+        string escaped = css.Replace("\\", "\\\\").Replace("`", "\\`");
+        string js = "(function(){var s=document.createElement('style');s.textContent=`" + escaped + "`;(document.head||document.documentElement).appendChild(s);})();";
+        return MacWebView.AddScript(h, js, true);
+    }
+
+    public static void RemoveScripts(int h) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst != null && inst.UserContent != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.UserContent, MacWebView.MacSel("removeAllUserScripts"));
+        }
+    }
+
+    public static void SetZoom(int h, int percent) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return; }
+        int p = percent < 25 ? 25 : (percent > 500 ? 500 : percent);
+        NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("setPageZoom:"), (double)p / 100.0);
+    }
+
+    public static void SetDevToolsEnabled(int h, bool enabled) {
+        MacWebViewInstance inst = MacWebView.Get(h);
+        if (inst == null || inst.WebView == (nint)0) { return; }
+        nint cfg = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, inst.WebView, MacWebView.MacSel("configuration"));
+        if (cfg == (nint)0) { return; }
+        nint prefs = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, cfg, MacWebView.MacSel("preferences"));
+        nint numCls = MacWebView.MacClass("NSNumber");
+        if (prefs == (nint)0 || numCls == (nint)0) { return; }
+        nint val = NativeMemory.InvokeWithCC<nint>("c", MacWebView.fnObjcMsgSend, numCls, MacWebView.MacSel("numberWithBool:"), enabled ? 1 : 0);
+        if (val != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MacWebView.fnObjcMsgSend, prefs, MacWebView.MacSel("setValue:forKey:"), val, MacWebView.MacNsString("developerExtrasEnabled"));
+        }
+    }
+
+    public static void SetContextMenuEnabled(int h, bool enabled) {
+        if (!enabled) {
+            MacWebView.AddScript(h, "window.addEventListener('contextmenu', function(e){ e.preventDefault(); }, true);", false);
+        }
+    }
+}
+#endif

@@ -1,0 +1,235 @@
+#if ANDROID
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Zan.Gui.Backend;
+
+namespace Zan.Gui.Platform.Android;
+
+// NativeActivity 宿主入口。--emit-apk 链入 NDK android_native_app_glue.o：它导出
+// ANativeActivity_onCreate、建应用线程（ALooper 已 prepare、输入队列挂 LOOPER_ID_INPUT、
+// 命令管道挂 LOOPER_ID_MAIN），再在该线程调 android_main。这里接住 android_main，
+// 把 android_app 指针存进无初始化器的静态字段，然后调用编译器生成的 main（静态初始化 + 用户 Main）。
+// Zan 侧所有 Java UI 线程回调都由 glue 转成命令，在应用线程的 ALooper 轮询里回到 OnAppCmd / OnInputEvent。
+internal static class AndroidGlue {
+    // 以下两字段在 Zan 静态初始化之前写入：不得带初始化器，否则 main 里的静态初始化会把它们清零。
+    internal static nint app;
+    internal static nint scratch;
+    internal static nint appThread;
+    // Java UI 线程的 ALooper 与被包住的 glue 原回调（UI 线程写，同样不得带初始化器）。
+    internal static nint uiLooper;
+    internal static nint origFocusChanged;
+    internal static int mainDone;
+
+    // 应用线程入口（Zan 运行时尚未初始化）：只做原生调用，不碰托管对象与字符串。
+    // 生成的 main 经 dladdr(本库) + dlopen(NOLOAD) + dlsym 取得：同模块里声明名为 main 的
+    // extern 会让编译器跳过生成入口（见提交说明），宿主进程的 main 也不能误取。
+    [UnmanagedCallersOnly(EntryPoint = "android_main")]
+    public static void AndroidMain(nint appPtr) {
+        AndroidGlue.app = appPtr;
+        AndroidGlue.appThread = AndroidNative.PthreadSelf();
+        AndroidGlue.HookUiThread(appPtr);
+        // scratch：argv[2](0..16) "zan\0"(16..20) "main\0"(20..25) pollOnce 出参 events(32..36) data(40..48) Dl_info(48..80)
+        nint block = AndroidNative.Malloc(96L);
+        if (block == (nint)0) { return; }
+        AndroidGlue.scratch = block;
+        Marshal.WriteIntPtr(block, 0, block + 16);
+        Marshal.WriteIntPtr(block, 8, (nint)0);
+        Marshal.WriteInt32(block, 16, 0x6E617A);   // "zan\0"
+        Marshal.WriteInt32(block, 20, 0x6E69616D); // "main"
+        Marshal.WriteInt32(block, 24, 0);
+        nint entry = (nint)0;
+        if (AndroidNative.Dladdr(NativeMemory.FunctionPointer(AndroidGlue.ZanAndroidOnAppCmd), block + 48) != 0) {
+            nint self = AndroidNative.Dlopen(Marshal.ReadIntPtr(block, 48), 6); // RTLD_NOW | RTLD_NOLOAD
+            if (self != (nint)0) { entry = AndroidNative.Dlsym(self, block + 20); }
+        }
+        if (entry != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", entry, 1, block);
+        }
+        AndroidGlue.DrainUntilDestroyed(appPtr, block);
+    }
+
+    // 包住 glue 的 onWindowFocusChanged：它在 Java UI 线程执行，借机记下 UI 线程 ALooper，
+    // 之后应用线程经管道把 View/Window 操作投递过去（这些 API 只认 UI 线程）。
+    // 焦点变化总在 glue 发 GAINED_FOCUS 之前经过这里，所以 GAINED_FOCUS 处理时 uiLooper 必已就绪。
+    private static void HookUiThread(nint appPtr) {
+        nint activity = Marshal.ReadIntPtr(appPtr, AndroidNative.AppActivity);
+        if (activity == (nint)0) { return; }
+        nint callbacks = Marshal.ReadIntPtr(activity, 0);
+        if (callbacks == (nint)0) { return; }
+        AndroidGlue.origFocusChanged = Marshal.ReadIntPtr(callbacks, AndroidNative.CallbacksOnWindowFocusChanged);
+        Marshal.WriteIntPtr(callbacks, AndroidNative.CallbacksOnWindowFocusChanged,
+            NativeMemory.FunctionPointer(AndroidGlue.ZanAndroidUiFocusChanged));
+    }
+
+    // UI 线程；可能早于 Zan 静态初始化：只做原生调用。
+    [UnmanagedCallersOnly]
+    public static void ZanAndroidUiFocusChanged(nint activity, int focused) {
+        if (AndroidGlue.uiLooper == (nint)0) {
+            nint l = AndroidNative.LooperForThread();
+            if (l != (nint)0) {
+                AndroidNative.LooperAcquire(l);
+                AndroidGlue.uiLooper = l;
+            }
+        }
+        nint orig = AndroidGlue.origFocusChanged;
+        if (orig != (nint)0) { NativeMemory.InvokeWithCC<int>("c", orig, activity, focused); }
+    }
+
+    // UI 线程 ALooper 的管道回调：执行应用线程投递的 UI 工作。返回 1 保持注册。
+    [UnmanagedCallersOnly]
+    public static int ZanAndroidUiPipe(int fd, int events, nint data) {
+        AndroidUiPost.Drain(fd);
+        if (AndroidGlue.mainDone != 0) { return 1; }
+        AndroidPlatform p = AndroidPlatform.current;
+        if (p != null) { p.RunUiWork(); }
+        return 1;
+    }
+
+    // main 返回后静态字段可能已释放：只用原生调用。先摘掉 Zan 回调，再请求结束并把
+    // glue 命令泵到 destroyRequested，glue 才会在本线程返回后回收 android_app。
+    private static void DrainUntilDestroyed(nint appPtr, nint block) {
+        AndroidGlue.mainDone = 1;
+        Marshal.WriteIntPtr(appPtr, AndroidNative.AppOnAppCmd, (nint)0);
+        Marshal.WriteIntPtr(appPtr, AndroidNative.AppOnInputEvent, (nint)0);
+        AndroidJni.DetachAppThread(appPtr);
+        if (Marshal.ReadInt32(appPtr, AndroidNative.AppDestroyRequested) == 0) {
+            AndroidNative.ActivityFinish(Marshal.ReadIntPtr(appPtr, AndroidNative.AppActivity));
+        }
+        while (Marshal.ReadInt32(appPtr, AndroidNative.AppDestroyRequested) == 0) {
+            Marshal.WriteIntPtr(block, 40, (nint)0);
+            int ident = AndroidNative.LooperPollOnce(-1, (nint)0, block + 32, block + 40);
+            if (ident == -4) { break; }
+            nint source = Marshal.ReadIntPtr(block, 40);
+            if (ident >= 0 && source != (nint)0) {
+                nint process = Marshal.ReadIntPtr(source, AndroidNative.SourceProcess);
+                if (process != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", process, appPtr, source);
+                }
+            }
+        }
+    }
+
+    // 静态初始化尾声、用户 Main 之前：工作目录切到应用私有目录并展开 APK assets。
+    [ModuleInitializer]
+    internal static void PrepareProcess() {
+        nint a = AndroidGlue.app;
+        if (a == (nint)0) { return; }
+        nint activity = Marshal.ReadIntPtr(a, AndroidNative.AppActivity);
+        if (activity == (nint)0) { return; }
+        nint dataPath = Marshal.ReadIntPtr(activity, AndroidNative.ActivityInternalDataPath);
+        if (dataPath != (nint)0) {
+            string dir = Marshal.PtrToStringUtf8(dataPath);
+            if (dir != null && dir.Length > 0) {
+                AndroidPlatform.SetFilesDir(dir);
+                Directory.CreateDirectory(dir);
+                Directory.SetCurrentDirectory(dir);
+            }
+        }
+        AndroidAssets.ExtractIfStale(Marshal.ReadIntPtr(activity, AndroidNative.ActivityAssetManager));
+    }
+
+    // glue 在应用线程的 ALooper 轮询里回调；Zan 运行时已就绪。
+    [UnmanagedCallersOnly]
+    public static void ZanAndroidOnAppCmd(nint appPtr, int cmd) {
+        AndroidPlatform p = AndroidPlatform.current;
+        if (p != null) { p.HandleAppCmd(cmd); }
+    }
+
+    [UnmanagedCallersOnly]
+    public static int ZanAndroidOnInputEvent(nint appPtr, nint ev) {
+        AndroidPlatform p = AndroidPlatform.current;
+        if (p == null) { return 0; }
+        return p.HandleInputEvent(ev);
+    }
+
+    // Choreographer 帧回调（API24 long 与 API29 int64 同形）：只置位，不造输入事件。
+    [UnmanagedCallersOnly]
+    public static void ZanAndroidOnDisplayFrame(long frameTimeNanos, nint data) {
+        AndroidPlatform p = AndroidPlatform.current;
+        if (p != null) { p.DisplayFrameArrived((long)data); }
+    }
+
+    // API30 刷新率变化回调：参数是 vsync 周期（纳秒）。
+    [UnmanagedCallersOnly]
+    public static void ZanAndroidOnRefreshRateChanged(long vsyncPeriodNanos, nint data) {
+        AndroidPlatform p = AndroidPlatform.current;
+        if (p != null && vsyncPeriodNanos > 0L) {
+            p.RefreshPeriodChanged(vsyncPeriodNanos);
+        }
+    }
+}
+
+// APK assets 展开（与旧 C 壳同约定）：.zan_apk_stamp 与磁盘 assets/.zan_apk_stamp 不同才按
+// .zan_apk_assets.lst 逐个解到 <files>/assets/，最后写戳。
+internal static class AndroidAssets {
+    internal static void ExtractIfStale(nint mgr) {
+        if (mgr == (nint)0) { return; }
+        byte[] stamp = AndroidAssets.ReadAsset(mgr, ".zan_apk_stamp");
+        if (stamp == null || stamp.Length == 0) { return; }
+        string stampPath = "assets/.zan_apk_stamp";
+        if (File.Exists(stampPath)) {
+            byte[] disk = File.ReadAllBytes(stampPath);
+            if (AndroidAssets.SameBytes(stamp, disk)) { return; }
+        }
+        byte[] list = AndroidAssets.ReadAsset(mgr, ".zan_apk_assets.lst");
+        if (list == null) { return; }
+        string text = System.Text.Encoding.GetString(list);
+        List<string> names = text.Split("\n");
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string name = names[i].Trim();
+            if (name.Length == 0) { continue; }
+            byte[] data = AndroidAssets.ReadAsset(mgr, name);
+            if (data == null) { continue; }
+            string outPath = "assets/" + name;
+            int slash = outPath.LastIndexOf('/');
+            if (slash > 0) { Directory.CreateDirectory(outPath.Substring(0, slash)); }
+            File.WriteAllBytes(outPath, data);
+        }
+        Directory.CreateDirectory("assets");
+        File.WriteAllBytes(stampPath, stamp);
+    }
+
+    private static bool SameBytes(byte[] a, byte[] b) {
+        if (a == null || b == null || a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    // AASSET_MODE_BUFFER = 3：一次读全。
+    private static byte[] ReadAsset(nint mgr, string name) {
+        nint cname = Marshal.StringToHGlobalUtf8(name);
+        if (cname == (nint)0) { return null; }
+        nint asset = AndroidNative.AssetOpen(mgr, cname, 3);
+        Marshal.FreeHGlobal(cname);
+        if (asset == (nint)0) { return null; }
+        byte[] result = null;
+        long len = AndroidNative.AssetLength(asset);
+        if (len >= 0L && len < 2147483647L) {
+            int n = (int)len;
+            result = new byte[n];
+            if (n > 0) {
+                nint buf = NativeMemory.Alloc(n);
+                if (buf == (nint)0) {
+                    result = null;
+                } else {
+                    int got = 0;
+                    while (got < n) {
+                        int r = AndroidNative.AssetRead(asset, buf + got, (long)(n - got));
+                        if (r <= 0) { break; }
+                        got = got + r;
+                    }
+                    Marshal.Copy(buf, result, 0, got);
+                    NativeMemory.Free(buf);
+                }
+            }
+        }
+        AndroidNative.AssetClose(asset);
+        return result;
+    }
+}
+#endif

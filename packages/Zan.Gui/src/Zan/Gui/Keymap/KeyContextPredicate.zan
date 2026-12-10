@@ -1,0 +1,177 @@
+using System;
+using System.Collections.Generic;
+namespace Zan.Gui.Keymap;
+
+// 键位的上下文谓词（与 GPUI 同语法）：标识 `Editor`、`a == b`、`a != b`、`!x`、`x && y`、`x || y`、括号，
+// 以及 `Parent > Child`（Child 在当前上下文、Parent 在焦点链上紧邻的上一层上下文）。
+// 求值对象是焦点链上非空上下文组成的栈（根 → 焦点）的某个前缀，前缀末项为“当前”上下文。
+public class KeyContextPredicate {
+    // 0 标识，1 ==，2 !=，3 !，4 &&，5 ||，6 >
+    public int Kind;
+    public string Left;
+    public string Right;
+    public KeyContextPredicate A;
+    public KeyContextPredicate B;
+    KeyContextPredicate(int kind) { this.Kind = kind; }
+
+    // 解析失败返回 null（ParseError 给出原因）。
+    public static string ParseError;
+    public static KeyContextPredicate Parse(string text) {
+        KeyContextPredicate.ParseError = "";
+        if (text == null || text.Trim().Length == 0) { return null; }
+        PredicateLexer lx = new PredicateLexer(text);
+        KeyContextPredicate p = KeyContextPredicate.ParseOr(lx);
+        if (p == null || lx.error != "") {
+            KeyContextPredicate.ParseError = lx.error != "" ? lx.error : "empty predicate";
+            return null;
+        }
+        if (lx.Peek() != "") {
+            KeyContextPredicate.ParseError = "unexpected '" + lx.Peek() + "'";
+            return null;
+        }
+        return p;
+    }
+    static KeyContextPredicate ParseOr(PredicateLexer lx) {
+        KeyContextPredicate left = KeyContextPredicate.ParseAnd(lx);
+        while (left != null && lx.Peek() == "||") {
+            lx.Next();
+            KeyContextPredicate right = KeyContextPredicate.ParseAnd(lx);
+            if (right == null) { return null; }
+            KeyContextPredicate n = new KeyContextPredicate(5);
+            n.A = left; n.B = right;
+            left = n;
+        }
+        return left;
+    }
+    static KeyContextPredicate ParseAnd(PredicateLexer lx) {
+        KeyContextPredicate left = KeyContextPredicate.ParseChild(lx);
+        while (left != null && lx.Peek() == "&&") {
+            lx.Next();
+            KeyContextPredicate right = KeyContextPredicate.ParseChild(lx);
+            if (right == null) { return null; }
+            KeyContextPredicate n = new KeyContextPredicate(4);
+            n.A = left; n.B = right;
+            left = n;
+        }
+        return left;
+    }
+    static KeyContextPredicate ParseChild(PredicateLexer lx) {
+        KeyContextPredicate left = KeyContextPredicate.ParseUnary(lx);
+        while (left != null && lx.Peek() == ">") {
+            lx.Next();
+            KeyContextPredicate right = KeyContextPredicate.ParseUnary(lx);
+            if (right == null) { return null; }
+            KeyContextPredicate n = new KeyContextPredicate(6);
+            n.A = left; n.B = right;
+            left = n;
+        }
+        return left;
+    }
+    static KeyContextPredicate ParseUnary(PredicateLexer lx) {
+        string t = lx.Peek();
+        if (t == "!") {
+            lx.Next();
+            KeyContextPredicate inner = KeyContextPredicate.ParseUnary(lx);
+            if (inner == null) { return null; }
+            KeyContextPredicate n = new KeyContextPredicate(3);
+            n.A = inner;
+            return n;
+        }
+        if (t == "(") {
+            lx.Next();
+            KeyContextPredicate inner = KeyContextPredicate.ParseOr(lx);
+            if (inner == null) { return null; }
+            if (lx.Peek() != ")") { lx.Fail("missing ')'"); return null; }
+            lx.Next();
+            return inner;
+        }
+        if (!lx.PeekIsIdent()) { lx.Fail(t == "" ? "unexpected end" : "unexpected '" + t + "'"); return null; }
+        string id = lx.Next();
+        string op = lx.Peek();
+        if (op == "==" || op == "!=") {
+            lx.Next();
+            if (!lx.PeekIsIdent()) { lx.Fail("expected value after " + op); return null; }
+            KeyContextPredicate cmp = new KeyContextPredicate(op == "==" ? 1 : 2);
+            cmp.Left = id;
+            cmp.Right = lx.Next();
+            return cmp;
+        }
+        KeyContextPredicate leaf = new KeyContextPredicate(0);
+        leaf.Left = id;
+        return leaf;
+    }
+
+    // 以 stack[0..depth]（含）为上下文前缀求值；depth < 0 表示空前缀（一律为假，除 ! 外）。
+    public bool Eval(List<KeyContext> stack, int depth) {
+        if (this.Kind == 3) { return !this.A.Eval(stack, depth); }
+        if (this.Kind == 4) { return this.A.Eval(stack, depth) && this.B.Eval(stack, depth); }
+        if (this.Kind == 5) { return this.A.Eval(stack, depth) || this.B.Eval(stack, depth); }
+        if (this.Kind == 6) { return this.B.Eval(stack, depth) && this.A.Eval(stack, depth - 1); }
+        if (depth < 0 || depth >= stack.Count) { return false; }
+        KeyContext cur = stack[depth];
+        if (this.Kind == 0) { return cur.Has(this.Left); }
+        string v = cur.Get(this.Left);
+        if (this.Kind == 1) { return v != null && v == this.Right; }
+        return v == null || v != this.Right;
+    }
+}
+
+internal class PredicateLexer {
+    string src;
+    int pos;
+    string peeked;
+    bool hasPeek;
+    public string error;
+    public PredicateLexer(string text) {
+        this.src = text;
+        this.pos = 0;
+        this.peeked = "";
+        this.hasPeek = false;
+        this.error = "";
+    }
+    public void Fail(string msg) { if (this.error == "") { this.error = msg; } }
+    static bool IdentChar(char c) {
+        int u = (int)c;
+        return (u >= 97 && u <= 122) || (u >= 65 && u <= 90) || (u >= 48 && u <= 57)
+            || c == '_' || c == '-' || c == '.' || c == ':' || u >= 128;
+    }
+    string Lex() {
+        int n = this.src.Length;
+        while (this.pos < n && (this.src[this.pos] == ' ' || this.src[this.pos] == '\t')) { this.pos = this.pos + 1; }
+        if (this.pos >= n) { return ""; }
+        char c = this.src[this.pos];
+        if (this.pos + 1 < n) {
+            string two = this.src.Substring(this.pos, 2);
+            if (two == "&&" || two == "||" || two == "==" || two == "!=") {
+                this.pos = this.pos + 2;
+                return two;
+            }
+        }
+        if (c == '!' || c == '(' || c == ')' || c == '>') {
+            this.pos = this.pos + 1;
+            return this.src.Substring(this.pos - 1, 1);
+        }
+        int s = this.pos;
+        while (this.pos < n && PredicateLexer.IdentChar(this.src[this.pos])) { this.pos = this.pos + 1; }
+        if (this.pos == s) {
+            this.Fail("bad character '" + this.src.Substring(s, 1) + "'");
+            this.pos = n;
+            return "";
+        }
+        return this.src.Substring(s, this.pos - s);
+    }
+    public string Peek() {
+        if (!this.hasPeek) { this.peeked = this.Lex(); this.hasPeek = true; }
+        return this.peeked;
+    }
+    public string Next() {
+        string t = this.Peek();
+        this.hasPeek = false;
+        return t;
+    }
+    public bool PeekIsIdent() {
+        string t = this.Peek();
+        if (t == "" || t == "&&" || t == "||" || t == "==" || t == "!=" || t == "!" || t == "(" || t == ")" || t == ">") { return false; }
+        return true;
+    }
+}

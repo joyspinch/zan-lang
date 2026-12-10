@@ -1,0 +1,272 @@
+using System;
+using Zan.Gui;
+
+namespace Zan.Gui.DataTable;
+
+// 服务端/无限/视口数据源：网格以
+// 固定大小的块从底层服务拉取行，只缓存已获取的数据，
+// 总数未知，随用户滚动而增长。
+// 继承它并实现 FillBlock——实际的数据获取。两种交付模式：
+// - 同步（默认）：网格请求块时 FillBlock 在 UI 线程运行。
+// 适合快速本地源（文件、计算视图、进程内查询）：
+// 网格每帧的 Poll() 会
+// 把刚填充的块并入，因此可见块最多延迟一帧。
+// - 异步：重写 FetchBlock 启动自己的后台获取
+// （Thread 工作线程、异步 I/O 调用），并在结果返回处
+// （例如 App.Post 的处理器）调用 FinishBlock(rows, count)。
+// Poll() 只在 FinishBlock 执行后才并入数据块，UI 线程从不
+// 等待远端。获取进行中时 RequestBlock 保持合并，
+// 慢服务器无法堆积无界的工作。
+// 行索引由服务器排序：ServerControlled() 返回 true，
+// 网格跳过本地排序/过滤，按源提供的顺序原样渲染
+// 。分组和聚合仍在本地运行，作用于已加载的
+// 前缀（这是部分数据集的固有属性，不是 bug）。
+// 总数模式：
+// - 未知（默认）：RowCount() 报告已获取前缀，HasMore() 保持 true，
+// 直到一个短块（少于 blockSize 行）宣告
+// 结束——或由 SetKnownTotal 显式固定。
+// - 已知：Create 后立即 SetKnownTotal(n) 让网格从一开始就有精确的
+// 滚动条；数据块按需在其后流入。
+public class ServerDataSource : DataSource {
+    private int blockSize;  // 每个获取块的行数（默认 100）
+    private List<DataRow> cache;  // 已获取的行，按索引对齐（0..RowCount）
+    private int knownTotal;  // 服务器声明的总行数，-1 = 未知
+    bool loading;  // 获取进行中（合并 RequestBlock）；子类 HttpTableSource 轮询读取
+    private int fetchStart;  // 进行中获取的首行
+    private bool blockDone;  // 进行中的获取已产生结果
+    private List<DataRow> blockRows;  // 进行中的获取结果缓冲区
+    private int blockCount;  // 获取产生的行数（短块 = 数据结束）
+    private int nextFetchId;  // 单调请求 nonce
+    private int activeFetchId;  // 当前 in-flight 请求 nonce
+    // 可选的列 Field 名查找（cell 增量按名寻址）。
+    // null 时 cell 的 Field 按"纯数字 = 列索引"解释。
+    private CellFieldLookup cellFieldOf;
+
+    // 默认构造：块大小 100。
+    public ServerDataSource() {
+        this.Setup(100);
+    }
+
+    // 以给定块大小创建服务端数据源。
+    // 之后调用 SetKnownTotal 固定总行数；不调用则保持未知并持续增长。
+    public ServerDataSource(int blockSize) {
+        this.Setup(blockSize);
+    }
+
+    // 初始化数据源。自行构建实例的子类（如
+    // RowListSource.Create 之类的静态工厂）在使用前调用它。
+    public void Setup(int blockSize) {
+        this.blockSize = blockSize;
+        if (this.blockSize < 1) { this.blockSize = 1; }
+        this.cache = new List<DataRow>();
+        this.knownTotal = -1;
+        this.loading = false;
+        this.fetchStart = 0;
+        this.blockDone = false;
+        this.blockRows = new List<DataRow>();
+        this.blockCount = 0;
+        this.nextFetchId = 0;
+        this.activeFetchId = 0;
+    }
+
+    // 固定总行数。传 -1 回到未知/增长模式。
+    // 数据源可随时调用——例如计数查询返回后——
+    // 网格会在下一次 Poll() 时获取。
+    public void SetKnownTotal(int total) {
+        if (total < 0) { this.knownTotal = -1; return; }
+        if (total < this.cache.Count) { total = this.cache.Count; }
+        this.knownTotal = total;
+    }
+
+    // 安装列 Field 名查找（cell 增量按稳定名寻址）。
+    public void SetCellFieldLookup(CellFieldLookup lookup) {
+        this.cellFieldOf = lookup;
+    }
+
+    // 当前已知行数：服务器已声明时为其总数，
+    // 否则为已获取前缀（网格随数据到达而增长）。
+    public override int RowCount() {
+        if (this.knownTotal >= 0) { return this.knownTotal; }
+        return this.cache.Count;
+    }
+
+    // 顺序由服务器掌控：网格不得在本地重新排序或过滤。
+    public override bool ServerControlled() { return true; }
+
+    // 只有已获取的行可读；其余渲染为加载
+    // 占位符并触发数据块请求。
+    public override bool CellReady(int row, int col) {
+        return row >= 0 && row < this.cache.Count;
+    }
+
+    // 总数已知且已全部获取，或出现短块
+    // 宣告结束时（未知模式），数据源即已耗尽。
+    public override bool HasMore() {
+        if (this.knownTotal >= 0) { return this.cache.Count < this.knownTotal; }
+        return true;
+    }
+
+    // 请求包含 row 的块。连续前缀模型：row 落在已加载前缀内时为
+    // 空操作，只从当前前缀末端继续；获取进行中或数据已耗尽时忽略。
+    public override void RequestBlock(int row) {
+        if (this.loading) { return; }
+        if (row < 0) { return; }
+        if (!this.HasMore()) { return; }
+        // 旧源明确是连续前缀模型：随机落入未加载中间位置时，
+        // 只能从当前前缀末端继续，不能把该页追加到错误的索引。
+        if (row < this.cache.Count) { return; }
+        this.StartFetch(this.cache.Count);
+    }
+
+    // 获取已加载前缀之后的下一块。网格在
+    // 用户滚动到底部时调用：它覆盖参差边界的情况（
+    // 前缀在块中间结束，下一次获取补全该块）以及
+    // 块对齐的情况（前缀正好在边界结束，下一次
+    // 获取从新块开始）。
+    public override void RequestNextBlock() {
+        if (this.loading) { return; }
+        if (!this.HasMore()) { return; }
+        this.StartFetch(this.cache.Count);
+    }
+
+    // 从 start（钳制到当前前缀末端）发起一次块获取，并登记请求 nonce。
+    public void StartFetch(int start) {
+        if (start < this.cache.Count) { start = this.cache.Count; }
+        this.fetchStart = start;
+        this.loading = true;
+        this.blockDone = false;
+        this.blockRows = new List<DataRow>();
+        this.blockCount = 0;
+        this.nextFetchId = this.nextFetchId + 1;
+        this.activeFetchId = this.nextFetchId;
+        this.FetchBlock(start, this.blockSize);
+    }
+
+    // 将完成的获取并入缓存。网格每帧调用；
+    // 在 FetchBlock 完成（同步）或调用 FinishBlock（异步）之前不做事。
+    // 有变化时返回 true，网格
+    // 据此标记自身为脏并用新行重绘。
+    public override bool Poll() {
+        if (!this.loading) { return false; }
+        if (!this.blockDone) { return false; }
+        this.loading = false;
+        this.blockDone = false;
+        int n = this.blockCount;
+        if (this.fetchStart != this.cache.Count) { n = -1; }
+        if (n < 0 || n > this.blockRows.Count || n > this.blockSize) {
+            this.blockRows = new List<DataRow>();
+            this.blockCount = 0;
+            return false;
+        }
+        if (n > 0) {
+            for (int i = 0; i < n; i = i + 1) { this.cache.Add(this.blockRows[i]); }
+        }
+        if (this.knownTotal >= 0 && this.cache.Count > this.knownTotal) {
+            this.knownTotal = this.cache.Count;
+        }
+        if (this.knownTotal < 0 && n < this.blockSize) {
+            // 短块表示服务器在说“这是最后一块”。
+            this.knownTotal = this.cache.Count;
+        }
+        this.blockRows = new List<DataRow>();
+        this.blockCount = 0;
+        return true;
+    }
+
+    // 开始将行 [start, start+count) 取入块缓冲区。
+    // 默认在调用方（UI）线程上同步运行 FillBlock，
+    // 适合快速本地源。重写以真正异步交付，
+    // 并在完成路径中调用 FinishBlock。
+    public virtual void FetchBlock(int start, int count) {
+        int n = this.FillBlock(start, count, this.blockRows);
+        this.FinishBlock(this.blockRows, n);
+    }
+
+    // 保存进行中获取的结果。Poll() 在下一帧
+    // 将其并入缓存。
+    public void FinishBlock(List<DataRow> rows, int count) {
+        this.FinishBlock(rows, count, this.activeFetchId);
+    }
+
+    // 带 nonce 的底层完成入口：nonce 不匹配当前请求时丢弃；
+    // rows 为 null 或 count 越界视为失败块（Poll 将丢弃）。
+    public void FinishBlock(List<DataRow> rows, int count, int fetchId) {
+        if (!this.loading || this.blockDone || fetchId != this.activeFetchId) { return; }
+        if (rows == null || count < 0 || count > rows.Count
+            || count > this.blockSize) {
+            this.blockRows = new List<DataRow>();
+            this.blockCount = -1;
+            this.blockDone = true;
+            return;
+        }
+        this.blockRows = rows;
+        this.blockCount = count;
+        this.blockDone = true;
+    }
+
+    // 从 `start` 开始取最多 `count` 行，每行追加一个 DataRow
+    // 到 `dst`。返回追加的数量；少于 `count` 表示
+    // 服务器没有更多行了（此时固定总数）。同步
+    // 数据源只需实现这一个方法。
+    public virtual int FillBlock(int start, int count, List<DataRow> dst) { return 0; }
+
+    // ---- 基于缓存的单元格读取 ----
+    // 缓存前缀内的单元格文本；未加载行为空串。
+    public override string CellText(int row, int col) {
+        if (row < 0 || row >= this.cache.Count) { return ""; }
+        return this.cache[row].At(col);
+    }
+
+    // 缓存前缀内的整数解读（ParseInt）；未加载行为 0。
+    public override int CellNum(int row, int col) {
+        if (row < 0 || row >= this.cache.Count) { return 0; }
+        return DataTable.ParseInt(this.cache[row].At(col));
+    }
+
+    // 缓存前缀内的实数解读（ParseReal）；未加载行为 0.0。
+    public override double CellReal(int row, int col) {
+        if (row < 0 || row >= this.cache.Count) { return 0.0; }
+        return DataTable.ParseReal(this.cache[row].At(col));
+    }
+
+    // 缓存前缀内的日期解读（ParseDate）；未加载行为 NoDate。
+    public override int CellDay(int row, int col, int order) {
+        if (row < 0 || row >= this.cache.Count) { return DataTable.NoDate(); }
+        return DataTable.ParseDate(this.cache[row].At(col), order);
+    }
+
+    // 缓存前缀内的布尔解读（ParseBool）；未加载行为 false。
+    public override bool CellBool(int row, int col) {
+        if (row < 0 || row >= this.cache.Count) { return false; }
+        return DataTable.ParseBool(this.cache[row].At(col));
+    }
+
+    // 写缓存前缀内的单元格；越界为空操作。
+    public override void SetCell(int row, int col, string v) {
+        if (row < 0 || row >= this.cache.Count) { return; }
+        this.cache[row].Set(col, v);
+    }
+
+    // 稳定行键入口：缓存前缀的行没有业务键，增量按
+    // legacy:<row> 位置键匹配。持有业务键的服务端源应
+    // 重写 GetRowKey 返回业务键，让 delta 以键身份合并。
+    public override RowKey GetRowKey(int row) {
+        if (row < 0 || row >= this.cache.Count) { return RowKey.Legacy(row); }
+        return RowKey.Legacy(row);
+    }
+
+    // 把一批按键增量合并进已获取缓存：upsert 覆盖/追加，
+    // remove 幂等，cell 按列 Field 名（可选查找）或列索引寻址。
+    // 应用后使缓存语义与新行数一致——knownTotal 未知时前缀
+    // 行数即 RowCount；已知时按需抬高。行键为 legacy 前缀源
+    // 用 legacy:<row> 匹配。
+    public override DeltaResult ApplyDeltas(DeltaBatch batch) {
+        DeltaResult result = this.ApplyDeltasToRows(this.cache, batch, this.cellFieldOf, true);
+        if (result != null && this.knownTotal >= 0) {
+            int nextTotal = this.knownTotal + result.inserted - result.removed;
+            if (nextTotal < this.cache.Count) { nextTotal = this.cache.Count; }
+            this.knownTotal = nextTotal;
+        }
+        return result;
+    }
+}

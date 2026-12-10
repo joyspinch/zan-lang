@@ -1,0 +1,479 @@
+using System;
+using Zan.Json;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+public partial class ChartView {
+    // ---- 柱状图（分组 / 堆叠 / 水平） ----
+    static List<string> scratchBarStackIds;
+    static List<int> scratchBarSi;
+    static List<string> scratchGrp;
+    static List<int> scratchTopSi;
+    static List<int> scratchLpx;
+    static List<int> scratchLpy;
+
+    public static void EnsureBarScratch() {
+        if (ChartView.scratchBarStackIds == null) {
+            ChartView.scratchBarStackIds = new List<string>();
+            ChartView.scratchBarSi = new List<int>();
+            ChartView.scratchGrp = new List<string>();
+            ChartView.scratchTopSi = new List<int>();
+            ChartView.scratchLpx = new List<int>();
+            ChartView.scratchLpy = new List<int>();
+        }
+    }
+
+    // 柱状图渲染入口：分组 / 堆叠（stacked）/ 水平（horizontal，
+    // 委托 HBarCore）三种形态，可混入折线与散点覆盖层；含
+    // dataZoom 窗口、barWidth/barGapPct/showBackground、负值柱、
+    // markPoint/markLine、typed 命中与笛卡尔 tooltip。
+    public static void DrawBars(App app, int x, int y, int w, int h,
+    ChartOption o, int g, bool stacked, bool horizontal) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        List<ChartSeries> series = o.series;
+        List<string> labels = o.XCategories();
+        // 横排（yAxis category）：行标签取 y 轴类目（ECharts 行序
+        // = 类目序 = 数据序），XCategories 的系列名回填兜底。
+        if (horizontal && o.yAxes.Count > 0 && o.yAxes[0].categories.Count > 0) {
+            labels = o.yAxes[0].categories;
+        }
+
+        if (horizontal) {
+            // 水平布局委托给 HBar 渲染器。直接传原系列 + 动画因子 g
+            // （柱长在消费点乘 g），轴范围因此天然按未缩放最终值定标，
+            // 且样式字段（barWidth/stackName/itemStyle/marks...）不再
+            // 被克隆过程丢弃。传 o.iwid 使图例色块可点击切换系列显隐。
+            bool hstack = false;
+            for (int hsi = 0; hsi < series.Count; hsi = hsi + 1) {
+                if (series[hsi].stackName.Length > 0) { hstack = true; }
+            }
+            // dataZoom：与纵向柱同一窗口 seam——锁 [i0,i1] 并预留滑块条带。
+            int hzoomH = 0;
+            int hFullN = labels.Count;
+            int hi0 = 0;
+            int hi1 = hFullN - 1;
+            if (o.zoom && o.iwid != 0 && hFullN > 1) {
+                hi0 = Chart.ZoomI0(app, o, o.iwid, hFullN);
+                hi1 = Chart.ZoomI1(app, o, o.iwid, hFullN);
+                hzoomH = Chart.zoomBarHidden ? 0 : Chart.ZoomBandH(app, o, h);
+            }
+            List<string> hWin = Chart.WindowLabels(labels, hi0, hi1);
+            ChartFrame hf = ChartView.HBarCore(app, x, y, w, h - hzoomH, o,
+            hWin, series, hstack, g, hi0);
+            if (hzoomH > 0 && hf != null) {
+                Chart.DrawZoomBar(app, o, hf.plotX, hf.plotW, x, y, w, h, o.iwid, hFullN);
+            }
+            return;
+        }
+
+        ChartCartesianGeometry geometry = ChartCartesianGeometry.For(app, o, x, y, w, h);
+        if (geometry == null) { return; }
+        int zoomH = geometry.zoomHeight;
+        int fullN = geometry.fullCount;
+        int i0 = geometry.first;
+        int i1 = geometry.last;
+        List<string> winLabels = geometry.labels;
+        int n = winLabels.Count;
+        int ns = series.Count;
+        bool xValBars = o.xAxes.Count > 0 && o.xAxes[0].type == ChartAxisType.Value;
+        if (xValBars) { n = 1; }
+        Chart.zoomBandReserve = Chart.zoomBarHidden ? 0 : Chart.ZoomBandH(app, o, h);
+        Chart.DrawPanelI(app, x, y, w, h, o.legendTextColor, o.title, series, o.iwid, o.showLegend);
+        ChartFrame f = geometry.frame;
+        Chart.DrawAxes(app, f, o, winLabels);
+        if (zoomH > 0) {
+            Chart.DrawZoomBar(app, o, f.plotX, f.plotW, x, y, w, h, o.iwid, fullN);
+        }
+        Chart.DrawMarkArea(app, f, o);
+        ChartView.DrawMarkAreaBands(app, f, o, i0, n,
+        series.Count > 0 ? series[0].color : 0);
+        int maxV = f.leftMax;
+        if (ns < 1) { return; }
+
+        // 柱布局：`ChartBarLayout.zan` 照抄 ECharts 6.1
+        // 不再先截断成 int step），每条柱系列取自己 stack 的列
+        // {offset, width}；柱左缘 = 带中心 + offset。
+        double band = geometry.barBand;
+        ChartView.EnsureBarScratch();
+        List<ChartBarCol> colOf = geometry.barColumns;
+        int rad = app.Scale(3);
+        if (!o.rounded) { rad = app.Scale(1); }
+        ChartHit barHit = ChartView.PaintHit(app, ChartElementType.Bar);
+        ChartView.PushPlotClip(app, f.plotX, f.plotY, f.plotW, f.plotH);
+
+        if (stacked) {
+            ChartView.DrawBarsStacked(app, c, f, o, series, winLabels, colOf, band, i0, n, g, rad, barHit);
+        } else {
+            ChartView.DrawBarsGrouped(app, c, f, o, series, winLabels, colOf, band, i0, i1, n, g, rad, xValBars, barHit);
+        }
+        c.PopClip();
+
+        ChartView.DrawBarsPostOverlays(app, c, f, o, series, winLabels, colOf, band, i0, i1, n, g, maxV, xValBars);
+    }
+
+    private static void DrawBarsStacked(App app, Canvas c, ChartFrame f, ChartOption o,
+    List<ChartSeries> series, List<string> winLabels, List<ChartBarCol> colOf, double band,
+    int i0, int n, int g, int rad, ChartHit barHit) {
+        int ns = series.Count;
+        List<string> grp = ChartView.scratchGrp; grp.Clear();
+        for (int gsi = 0; gsi < ns; gsi = gsi + 1) {
+            ChartSeries sc = series[gsi];
+            if (!sc.hidden && ChartView.IsBarFamily(sc.type)) {
+                if (ChartView.GroupIndex(grp, sc.stackName) < 0) { grp.Add(sc.stackName); }
+            }
+        }
+        int ng = grp.Count < 1 ? 1 : grp.Count;
+        List<int> topSi = ChartView.scratchTopSi; topSi.Clear();
+        for (int ti = 0; ti < ng; ti = ti + 1) { topSi.Add(0 - 1); }
+        for (int ts = 0; ts < ns; ts = ts + 1) {
+            ChartSeries tc = series[ts];
+            if (!tc.hidden && ChartView.IsBarFamily(tc.type)) {
+                int g2 = ChartView.GroupIndex(grp, tc.stackName);
+                if (g2 < 0) { g2 = 0; }
+                topSi[g2] = ts;
+            }
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            int oi = i0 + i;
+            for (int si = 0; si < ns; si = si + 1) {
+                ChartSeries sc = series[si];
+                if (sc.hidden || !ChartView.IsBarFamily(sc.type)) { continue; }
+                int gi = ChartView.GroupIndex(grp, sc.stackName);
+                if (gi < 0) { gi = 0; }
+                long vF = 0;
+                if (oi < sc.Count()) {
+                    double dvK = sc.Number(oi);
+                    vF = (long)(dvK * 1000.0 + (dvK >= 0 ? 0.5 : 0 - 0.5));
+                }
+                ChartBarCol bc = colOf[si];
+                int bx = ChartView.BarX0(f, i, band, bc.offset);
+                int bxE = ChartView.RoundPx((double)f.plotX + ((double)i + 0.5) * band + bc.offset + bc.width);
+                int barW = 0;
+                if (bc.width > 0.0) {
+                    barW = bxE - bx;
+                    if (barW < 1) { barW = 1; }
+                }
+                long segBase = (long)(ChartView.StackBaseAt(series, si, oi) * 1000.0 + (vF >= 0 ? 0.5 : 0 - 0.5));
+                int yTop = f.YOfFL((segBase + vF) * (long)g / 1000L, sc.axisIndex);
+                int yBot = f.YOfFL(segBase * (long)g / 1000L, sc.axisIndex);
+                int segY0 = yTop < yBot ? yTop : yBot;
+                int segY1 = yTop < yBot ? yBot : yTop;
+                bool overSeg = barHit != null && barHit.seriesIndex == si && barHit.dataIndex == oi;
+                int drawTop = segY0;
+                int drawH = segY1 - segY0;
+                if (vF != 0 && sc.barMinHeight > 0) {
+                    int mhS = app.Scale(sc.barMinHeight);
+                    if (drawH < mhS) {
+                        drawH = mhS;
+                        if (yTop <= yBot) { drawTop = segY1 - drawH; }
+                    }
+                }
+                int segRad = si != topSi[gi] ? 0 : rad;
+                bool segGrad = o.gradient && si == topSi[gi];
+                List<int> segR4 = null;
+                if (oi < sc.data.Count && sc.data[oi].itemStyle != null
+                    && sc.data[oi].itemStyle.normal.borderRadius.Count > 0) {
+                    segR4 = sc.data[oi].itemStyle.normal.borderRadius;
+                }
+                List<int> segGradStops = sc.itemStyle.normal.gradStops;
+                if (oi < sc.data.Count && sc.data[oi].itemStyle != null
+                    && sc.data[oi].itemStyle.normal.gradStops != null
+                    && sc.data[oi].itemStyle.normal.gradStops.Count >= 2) {
+                    segGradStops = sc.data[oi].itemStyle.normal.gradStops;
+                }
+                int segFill = ChartColor.FadeFocusColor(si, sc.color);
+                if (overSeg) {
+                    segFill = sc.itemStyle.emphasis.color != 0
+                        ? sc.itemStyle.emphasis.color : ChartColor.HoverTint(segFill, app.HostIsDark());
+                }
+                ChartView.BarCellR4Grad(c, bx, drawTop, barW, drawH, segR4,
+                    segRad, segFill, segGrad, segGradStops, false);
+                int sBcol = overSeg && sc.itemStyle.emphasis.borderColor != 0
+                    ? sc.itemStyle.emphasis.borderColor : sc.itemStyle.normal.borderColor;
+                int sBwid = overSeg && sc.itemStyle.emphasis.borderWidth > 0
+                    ? sc.itemStyle.emphasis.borderWidth : sc.itemStyle.normal.borderWidth;
+                if (sBwid > 0 && drawH > 0) {
+                    int sbPx = app.Scale(sBwid);
+                    if (segRad > 0 && segR4 == null) { c.DrawRoundRect(bx, drawTop, barW, drawH, segRad, sBcol, sbPx); }
+                    else { ChartView.StrokeRect(c, bx, drawTop, barW, drawH, sBcol, sbPx); }
+                }
+                if (o.showValues || sc.labelShow) {
+                    int sgFs = sc.label.fontSize > 0 ? app.Scale(sc.label.fontSize) : Style.FontFallback(app, "medium");
+                    int sgFh = Canvas.FontHeight(sgFs);
+                    int sgH = segY1 - segY0;
+                    if (sgH >= sgFh + app.Scale(4)) {
+                        string lbl = ChartView.LabelText(sc, oi, winLabels[i], sc.Value(oi));
+                        int lw = Canvas.MeasureText(lbl, sgFs);
+                        int lx = bx + (barW - lw) / 2;
+                        if (lx < bx) { lx = bx; }
+                        if (lx + lw > bx + barW) { lx = bx + barW - lw; }
+                        string sgPos = sc.labelPos;
+                        if (sgPos == "top") {
+                            int oInk = sc.label.color != 0
+                                ? sc.label.color : Style.Part(app, "chart", "label", "", "", "", Style.SNormal()).FgOr(0);
+                            int oly = segY0 - sgFh - app.Scale(2);
+                            if (oly < f.plotY) { oly = segY0 + app.Scale(2); oInk = ChartColor.ContrastFg(sc.color); }
+                            c.DrawText(lx, oly, lbl, oInk, sgFs);
+                        } else if (sgPos == "bottom") {
+                            int oInk2 = sc.label.color != 0
+                                ? sc.label.color : Style.Part(app, "chart", "label", "", "", "", Style.SNormal()).FgOr(0);
+                            int bly = segY1 + app.Scale(2);
+                            if (bly + sgFh > f.plotY + f.plotH) { bly = segY1 - sgFh - app.Scale(2); oInk2 = ChartColor.ContrastFg(sc.color); }
+                            c.DrawText(lx, bly, lbl, oInk2, sgFs);
+                        } else if (sgPos == "insideTop") {
+                            int iInk = sc.label.color != 0 ? sc.label.color : ChartColor.ContrastFg(sc.color);
+                            c.DrawText(lx, segY0 + app.Scale(2), lbl, iInk, sgFs);
+                        } else {
+                            int sgCol = sc.label.color != 0 ? sc.label.color : ChartColor.ContrastFg(sc.color);
+                            c.DrawText(lx, segY0 + (sgH - sgFh) / 2, lbl, sgCol, sgFs);
+                        }
+                    }
+                }
+            }
+        }
+        List<int> lpx = ChartView.scratchLpx;
+        List<int> lpy = ChartView.scratchLpy;
+        for (int ov = 0; ov < ns; ov = ov + 1) {
+            ChartSeries s = series[ov];
+            if (s.hidden || !ChartView.IsLineFamily(s.type)) { continue; }
+            lpx.Clear(); lpy.Clear();
+            for (int oi2 = 0; oi2 < n; oi2 = oi2 + 1) {
+                int oi3 = i0 + oi2;
+                if (oi3 >= s.Count()) { continue; }
+                lpx.Add(f.CatMid(oi2, n));
+                double dvO = s.Number(oi3);
+                long vFo = (long)(dvO * 1000.0 + (dvO >= 0 ? 0.5 : 0 - 0.5));
+                lpy.Add(f.YOfFL(vFo * (long)g / 1000L, s.axisIndex));
+            }
+            bool smooth = s.smooth == 1 ? true : (s.smooth == 0 ? false : o.smooth);
+            ChartView.PolyLine(c, lpx, lpy, smooth, s.color, app.Scale(2));
+            if (s.showSymbol != 0) {
+                for (int d2 = 0; d2 < lpx.Count; d2 = d2 + 1) {
+                    Chart.DrawSymbol(c, lpx[d2], lpy[d2],
+                        s.symbolSize > 0 ? app.Scale(Chart.SymbolRadius(s.symbolSize, 0)) : app.Scale(3),
+                        s.symbol, s.color, s.itemStyle.normal.borderColor, s.itemStyle.normal.borderWidth);
+                }
+            }
+        }
+    }
+
+    private static void DrawBarsGrouped(App app, Canvas c, ChartFrame f, ChartOption o,
+    List<ChartSeries> series, List<string> winLabels, List<ChartBarCol> colOf, double band,
+    int i0, int i1, int n, int g, int rad, bool xValBars, ChartHit barHit) {
+        int ns = series.Count;
+        bool showBg = false;
+        int bgCol = 0;
+        List<int> barRad = null;
+        for (int ps = 0; ps < ns; ps = ps + 1) {
+            ChartSeries pc = series[ps];
+            if (!pc.hidden && !ChartView.IsLineFamily(pc.type) && pc.type != ChartType.Scatter) {
+                showBg = pc.showBackground;
+                bgCol = pc.backgroundColor;
+                if (pc.itemStyle.normal.borderRadius.Count > 0) { barRad = pc.itemStyle.normal.borderRadius; }
+                break;
+            }
+        }
+        int bgInk = (showBg && bgCol == 0)
+            ? Style.Part(app, "chart", "grid", "", "", "", Style.SNormal()).BgOr(0) : 0;
+
+        List<int> lpx2 = ChartView.scratchLpx;
+        List<int> lpy2 = ChartView.scratchLpy;
+        for (int si = 0; si < ns; si = si + 1) {
+            ChartSeries s = series[si];
+            if (s.hidden) { continue; }
+            int ax = s.axisIndex;
+            int valFs = s.label.fontSize > 0 ? s.label.fontSize : Style.FontFallback(app, "medium");
+            int valFh = Canvas.FontHeight(valFs);
+            int valCol = s.label.color != 0
+                ? s.label.color : Style.Part(app, "chart", "label", "", "", "", Style.SNormal()).FgOr(0);
+            if (ChartView.IsLineFamily(s.type)) {
+                lpx2.Clear(); lpy2.Clear();
+                for (int li = 0; li < n; li = li + 1) {
+                    int oiL = i0 + li;
+                    if (oiL >= s.Count()) { continue; }
+                    lpx2.Add(f.CatMid(li, n));
+                    double dvL = s.Number(oiL);
+                    long vFL = (long)(dvL * 1000.0 + (dvL >= 0 ? 0.5 : 0 - 0.5));
+                    lpy2.Add(f.YOfFL(vFL * (long)g / 1000L, ax));
+                }
+                bool smooth = s.smooth == 1 ? true : (s.smooth == 0 ? false : o.smooth);
+                ChartView.PolyLine(c, lpx2, lpy2, smooth, s.color, app.Scale(2));
+                if (s.showSymbol != 0) {
+                    for (int di = 0; di < lpx2.Count; di = di + 1) {
+                        Chart.DrawSymbol(c, lpx2[di], lpy2[di],
+                            s.symbolSize > 0 ? app.Scale(Chart.SymbolRadius(s.symbolSize, 0)) : app.Scale(3),
+                            s.symbol, s.color, s.itemStyle.normal.borderColor, s.itemStyle.normal.borderWidth);
+                    }
+                }
+            } else if (s.type == ChartType.Scatter) {
+                for (int sp = 0; sp < n; sp = sp + 1) {
+                    int oiS = i0 + sp;
+                    if (oiS >= s.Count()) { continue; }
+                    double dvS2 = s.Number(oiS);
+                    long vFS = (long)(dvS2 * 1000.0 + (dvS2 >= 0 ? 0.5 : 0 - 0.5));
+                    int scol = (oiS < s.data.Count && s.data[oiS].color != 0) ? s.data[oiS].color : s.color;
+                    Chart.DrawSymbol(c, f.CatMid(sp, n), f.YOfFL(vFS * (long)g / 1000L, ax),
+                        s.symbolSize > 0 ? app.Scale(Chart.SymbolRadius(s.symbolSize, 0)) : app.Scale(3),
+                        s.symbol, scol, s.itemStyle.normal.borderColor, s.itemStyle.normal.borderWidth);
+                }
+            } else if (xValBars && s.points.Count > 0) {
+                ChartView.DrawValueXBars(app, f, s, si, i0, i1, g, o);
+            } else if (ChartView.IsBarFamily(s.type) && colOf[si] != null) {
+                ChartBarCol bc = colOf[si];
+                int zeroY = f.YOfF(0, ax);
+                for (int i = 0; i < n; i = i + 1) {
+                    int oi = i0 + i;
+                    long vF = 0;
+                    if (oi < s.Count()) {
+                        double dvB = s.Number(oi);
+                        vF = (long)(dvB * 1000.0 + (dvB >= 0 ? 0.5 : 0 - 0.5));
+                    }
+                    int col = (oi < s.data.Count && s.data[oi].color != 0) ? s.data[oi].color : s.color;
+                    col = ChartColor.FadeFocusColor(si, col);
+                    int by = f.YOfFL(vF * (long)g / 1000L, ax);
+                    int bx = ChartView.BarX0(f, i, band, bc.offset);
+                    int bxE = ChartView.RoundPx((double)f.plotX + ((double)i + 0.5) * band + bc.offset + bc.width);
+                    int barW = 0;
+                    if (bc.width > 0.0) {
+                        barW = bxE - bx;
+                        if (barW < 1) { barW = 1; }
+                    }
+                    if (showBg) {
+                        int bgY2 = vF < 0 ? zeroY : f.plotY;
+                        int bgH2 = vF < 0 ? (f.plotY + f.plotH - zeroY) : (zeroY - f.plotY);
+                        if (bgH2 > 0) {
+                            c.FillRoundRect(bx, bgY2, barW, bgH2,
+                                rad < 1 ? 1 : (rad > 3 ? 3 : rad), bgCol != 0 ? bgCol : bgInk);
+                        }
+                    }
+                    int bh = zeroY - by;
+                    if (bh < 0) { bh = 0 - bh; }
+                    bool growsDown = by > zeroY;
+                    if (s.barMinHeight > 0) {
+                        int mh = app.Scale(s.barMinHeight);
+                        if (bh < mh) {
+                            bh = mh;
+                            if (vF >= 0 && !growsDown) { by = zeroY - mh; }
+                        }
+                    }
+                    int cellTop = vF < 0 ? (by < zeroY ? zeroY - bh : zeroY) : (growsDown ? zeroY : by);
+                    bool hovB = barHit != null && barHit.seriesIndex == si && barHit.dataIndex == oi;
+                    int fillC = hovB
+                        ? (s.itemStyle.emphasis.color != 0 ? s.itemStyle.emphasis.color : ChartColor.HoverTint(col, app.HostIsDark()))
+                        : col;
+                    List<int> cellR4 = barRad;
+                    if (oi < s.data.Count && s.data[oi].itemStyle != null
+                        && s.data[oi].itemStyle.normal.borderRadius.Count > 0) {
+                        cellR4 = s.data[oi].itemStyle.normal.borderRadius;
+                    }
+                    List<int> cellGrad = s.itemStyle.normal.gradStops;
+                    if (oi < s.data.Count && s.data[oi].itemStyle != null
+                        && s.data[oi].itemStyle.normal.gradStops != null
+                        && s.data[oi].itemStyle.normal.gradStops.Count >= 2) {
+                        cellGrad = s.data[oi].itemStyle.normal.gradStops;
+                    }
+                    if (hovB && s.itemStyle.emphasis.gradStops != null
+                        && s.itemStyle.emphasis.gradStops.Count >= 2) {
+                        cellGrad = s.itemStyle.emphasis.gradStops;
+                    }
+                    ChartView.BarCellR4Grad(c, bx, cellTop, barW, bh, cellR4, rad, fillC, o.gradient, cellGrad, false);
+                    int bcol = hovB && s.itemStyle.emphasis.borderColor != 0
+                        ? s.itemStyle.emphasis.borderColor : s.itemStyle.normal.borderColor;
+                    int bwid = hovB && s.itemStyle.emphasis.borderWidth > 0
+                        ? s.itemStyle.emphasis.borderWidth : s.itemStyle.normal.borderWidth;
+                    if (bwid > 0) {
+                        int bpx = app.Scale(bwid);
+                        if (rad > 0 && cellR4 == null) { c.DrawRoundRect(bx, cellTop, barW, bh, rad, bcol, bpx); }
+                        else { ChartView.StrokeRect(c, bx, cellTop, barW, bh, bcol, bpx); }
+                    }
+                    if (vF < 0 && (o.showValues || s.labelShow)) {
+                        string lbl = ChartView.LabelText(s, oi, winLabels[i], s.Value(oi));
+                        int lw = Canvas.MeasureText(lbl, valFs);
+                        int lx = bx + (barW - lw) / 2;
+                        if (lx < f.plotX) { lx = f.plotX; }
+                        if (lx + lw > f.plotX + f.plotW) { lx = f.plotX + f.plotW - lw; }
+                        int ly = by + app.Scale(4);
+                        int nInk = valCol;
+                        if (ly + valFh > f.plotY + f.plotH) {
+                            ly = by - valFh - app.Scale(2);
+                            nInk = ChartColor.ContrastFg(fillC);
+                        }
+                        ChartView.DrawTextStyled(c, lx, ly, lbl, nInk, valFs, s.label);
+                    } else if (vF > 0 && (o.showValues || s.labelShow)) {
+                        string lbl = ChartView.LabelText(s, oi, winLabels[i], s.Value(oi));
+                        if (s.labelRotate != 0) {
+                            int rlw = Canvas.MeasureText(lbl, valFs);
+                            int rfh = Canvas.FontHeight(valFs);
+                            if (rlw + app.Scale(6) <= bh && rfh <= barW) {
+                                c.DrawTextRot(bx + (barW - rfh) / 2, by + bh - app.Scale(4),
+                                    lbl, valCol, valFs, 0 - s.labelRotate);
+                            }
+                        } else {
+                            int lw = Canvas.MeasureText(lbl, valFs);
+                            int lx = bx + (barW - lw) / 2;
+                            if (lx < f.plotX) { lx = f.plotX; }
+                            if (lx + lw > f.plotX + f.plotW) { lx = f.plotX + f.plotW - lw; }
+                            int ly = by - valFh - app.Scale(2);
+                            int pInk = valCol;
+                            if (ly < f.plotY) {
+                                ly = by + app.Scale(2);
+                                pInk = ChartColor.ContrastFg(fillC);
+                            }
+                            ChartView.DrawTextStyled(c, lx, ly, lbl, pInk, valFs, s.label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void DrawBarsPostOverlays(App app, Canvas c, ChartFrame f, ChartOption o,
+    List<ChartSeries> series, List<string> winLabels, List<ChartBarCol> colOf, double band,
+    int i0, int i1, int n, int g, int maxV, bool xValBars) {
+        int ns = series.Count;
+        ChartView.DrawCategoryItemTooltip(app, f, o);
+        Chart.DrawMarkLine(app, f, o);
+        ChartView.PushPlotClip(app, f.plotX, f.plotY, f.plotW, f.plotH);
+        for (int mli = 0; mli < ns; mli = mli + 1) {
+            ChartSeries ml = series[mli];
+            if (!ml.hidden) { ChartView.DrawSeriesMarkLines(app, f, ml, i0, i1, o); }
+        }
+        c.PopClip();
+        for (int msi = 0; msi < ns; msi = msi + 1) {
+            ChartSeries ms = series[msi];
+            if (xValBars && ms.points.Count > 0) { continue; }
+            if (ms.hidden || ChartView.IsLineFamily(ms.type) || colOf[msi] == null) { continue; }
+            ChartBarCol mbc = colOf[msi];
+            int markX = ChartView.BarX0(f, 0, band, mbc.offset) + ChartView.RoundPx(mbc.width) / 2;
+            ChartView.DrawSeriesMarks(app, f, ms, i0, i1, band, markX, o);
+        }
+        bool anyPts = false;
+        for (int pchk = 0; pchk < ns; pchk = pchk + 1) {
+            if (!series[pchk].hidden && series[pchk].points.Count > 0) { anyPts = true; }
+        }
+        if (xValBars && anyPts) {
+            ChartView.PushPlotClip(app, f.plotX, f.plotY, f.plotW, f.plotH);
+            for (int pm = 0; pm < ns; pm = pm + 1) {
+                ChartSeries ps = series[pm];
+                if (!ps.hidden && ps.points.Count > 0) {
+                    ChartView.DrawValueXMarkLines(app, f, ps, i0, i1, n);
+                    ChartView.DrawPointsMarkPoints(app, f, ps, i0, i1);
+                }
+            }
+            c.PopClip();
+        }
+        Chart.DrawBreakAreas(c, f, o.YAxis0(), 0);
+        Chart.DrawBreakAreas(c, f, o.YAxis1(), 1);
+        Chart.DrawBreakAreas(c, f, o.XAxis0(), 2);
+        if (o.showTooltip) {
+            if (xValBars && anyPts) {
+                ChartView.PointsHover(app, f, series, i0, i1, g, o.pointerCross);
+            } else {
+                ChartView.CartesianTooltip(app, f, winLabels, series, maxV,
+                    ChartView.RoundPx(band), ChartView.RoundPx(band) / 2, i0);
+            }
+        }
+    }
+}

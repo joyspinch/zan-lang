@@ -5,8 +5,8 @@ file(TO_CMAKE_PATH "${ROOT}" ROOT)
 
 # Legacy bootstrap files and Html.Standard must stay deleted.
 foreach(legacy IN ITEMS
-    "${ROOT}/packages/Zan.Gui/src/Gui/Core/Control/ControlBootstrap.zan"
-    "${ROOT}/packages/Zan.Gui.Markup/src/Gui/Markup/Html/Html.Standard.zan")
+    "${ROOT}/packages/Zan.Gui/src/Zan/Gui/Core/Control/ControlBootstrap.zan"
+    "${ROOT}/packages/Zan.Gui.Markup/src/Zan/Gui/Markup/Html.Standard.zan")
   if(EXISTS "${legacy}")
     message(FATAL_ERROR "Legacy bootstrap artifact still exists: ${legacy}")
   endif()
@@ -17,7 +17,7 @@ endforeach()
 # 编译图；名单要么来自编译器合成的控件目录（docs/GUI_CONTROL_CATALOG.md），
 # 要么来自运行期 Register。目录本身的正确性由 GUI 用例 control_catalog /
 # control_factory_equivalence 覆盖，这里只守 ControlFactory 源码形态。
-set(factory "${ROOT}/packages/Zan.Gui/src/Gui/Core/Control/ControlFactory.zan")
+set(factory "${ROOT}/packages/Zan.Gui/src/Zan/Gui/Core/Control/ControlFactory.zan")
 if(NOT EXISTS "${factory}")
   message(FATAL_ERROR "control factory is missing: ${factory}")
 endif()
