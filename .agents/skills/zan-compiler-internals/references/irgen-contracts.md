@@ -427,3 +427,14 @@
      stderr 逐字节相同）；`ZAN_NO_GUARD_VERSION=1` A/B，
      `ZAN_GUARD_VERSION_STATS=1/2` 看版本化了哪些环。
 
+36. **按 `new` 站点内联的默认构造链必须断环——不能让降级随源码里的分配环无限递归**：
+   - 无显式构造函数的类没有 ctor 函数，每个 `new C()` 都在分配点内联 C 的字段/属性
+     初始化器与无参基类链（`EmitDefaultCtorChain`）。初始化器里只要有一条
+     `new` 能绕回正在展开的类（`Node Req = new Node2()` 且 `Node2 : Node`；
+     `Func<Node> F = () => new Node()`；泛型 `Box<T>? R = new Box<T>()`），旧实现
+     就在 MIR 降级里无限递归，编译器栈溢出（rc=139，种子同样）。
+   - 这些程序合法（条件/惰性分配可正常结束，真无限的按 C# 语义在运行期栈溢出），
+     所以修在降级而不是加编译错误：`MirLowerer.DefaultCtor` 维护内联栈，重入的类改为
+     调用离线合成的默认 ctor（与反射共用 `zan_def_ctor_<sym>` / `zan_def_gctor_<spec>`，
+     体在顶层 `DrainPendingLowering` 延后降级）；反射路径见已存在即复用，不重复合成。
+   - 判定器：`tests/conformance/default_ctor_init_cycle.zan`（`--check-leaks` 零泄漏）。

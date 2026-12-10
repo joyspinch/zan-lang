@@ -1314,6 +1314,13 @@ public partial class MirLowerer {
 
     private void EmitDefaultCtorChain(int objLocal, int clsSymId, int ownerGenericTypeId, SourceSpan span) {
         if (objLocal < 0 || clsSymId <= 0) { return; }
+        if (this.TryCallOutOfLineDefaultCtor(objLocal, clsSymId, ownerGenericTypeId, span)) { return; }
+        this.PushInlineDefaultCtor(clsSymId, ownerGenericTypeId);
+        this.EmitDefaultCtorChainInline(objLocal, clsSymId, ownerGenericTypeId, span);
+        this.PopInlineDefaultCtor();
+    }
+
+    private void EmitDefaultCtorChainInline(int objLocal, int clsSymId, int ownerGenericTypeId, SourceSpan span) {
         this.EmitInstanceFieldInitializersOnTarget(objLocal, clsSymId, ownerGenericTypeId, span, false);
         Symbol clsSym = this.Sema.Symbols.GetSymbol(clsSymId);
         if (clsSym.Kind == SymbolKind.Class && clsSym.BaseSymId > 0) {
@@ -2882,11 +2889,14 @@ public partial class MirLowerer {
     }
 
     private int SynthesizeDefaultCtorFunc(int typeSymId, int ownerGenericTypeId, int specId) {
-        Symbol ts = this.Sema.Symbols.GetSymbol(typeSymId);
-        int selfType = ownerGenericTypeId > 0 ? ownerGenericTypeId : ts.TypeId;
-        bool isStruct = ts.Kind == SymbolKind.Struct;
-        int thisType = isStruct ? this.Sema.Types.MakeRef(selfType) : selfType;
+        MirFunc fn = this.NewDefaultCtorFunc(typeSymId, ownerGenericTypeId, specId);
+        this.LowerDefaultCtorFuncBody(fn, typeSymId, ownerGenericTypeId);
+        return fn.FuncId;
+    }
 
+    // Declares (adds to the module, body still empty) the default-init ctor of a class/struct
+    // without explicit ctors: `zan_def_ctor_<sym>` / `zan_def_gctor_<spec>`.
+    private MirFunc NewDefaultCtorFunc(int typeSymId, int ownerGenericTypeId, int specId) {
         string fnNameStr = ownerGenericTypeId > 0
             ? ("zan_def_gctor_" + Convert.ToString(specId))
             : ("zan_def_ctor_" + Convert.ToString(typeSymId));
@@ -2897,8 +2907,17 @@ public partial class MirLowerer {
             fn.IsSpecialized = true;
             fn.SpecTag = "defgctor_" + Convert.ToString(specId);
         }
-        int fid = this.module.AddFunc(fn);
+        this.module.AddFunc(fn);
+        return fn;
+    }
 
+    // Body of a synthesized default-init ctor: `this`, then the inlined default ctor chain
+    // (field/property initializers plus parameterless base ctors). Runs at top level only
+    // (no enclosing function being lowered): it resets the per-function lowering state.
+    private void LowerDefaultCtorFuncBody(MirFunc fn, int typeSymId, int ownerGenericTypeId) {
+        Symbol ts = this.Sema.Symbols.GetSymbol(typeSymId);
+        int selfType = ownerGenericTypeId > 0 ? ownerGenericTypeId : ts.TypeId;
+        int thisType = ts.Kind == SymbolKind.Struct ? this.Sema.Types.MakeRef(selfType) : selfType;
         this.curFunc = fn;
         this.curOwnerTypeSymId = typeSymId;
         this.curOwnerGenericTypeId = ownerGenericTypeId;
@@ -2946,7 +2965,6 @@ public partial class MirLowerer {
         this.curOwnerGenericTypeId = 0;
         this.curTpSyms = null;
         this.curTpArgs = null;
-        return fid;
     }
 
     private bool IsBuiltinGenericListTemplate(int templateSymId) {
@@ -2970,6 +2988,7 @@ public partial class MirLowerer {
             if (MirGenericBuilder.IsGenericTemplate(this.Sema.Symbols, sid, 0)) { continue; }
             if (this.TypeHasExplicitCtor(sid)) { continue; }
             if (!this.TypeNeedsDefaultInit(sid)) { continue; }
+            if (this.module.FindDefaultCtorFunc(sid) >= 0) { continue; }
             int dfid = this.SynthesizeDefaultCtorFunc(sid, 0, 0);
             this.module.SetDefaultCtorFunc(sid, dfid);
         }
@@ -3016,7 +3035,7 @@ public partial class MirLowerer {
                     if (cfid >= 0) { spec.CtorFuncs[mid] = cfid; }
                 }
             }
-            if (!hasCtor && this.TypeNeedsDefaultInit(spec.TemplateSymId)) {
+            if (!hasCtor && spec.DefaultCtorFuncId < 0 && this.TypeNeedsDefaultInit(spec.TemplateSymId)) {
                 spec.DefaultCtorFuncId = this.SynthesizeDefaultCtorFunc(spec.TemplateSymId, spec.GenericTypeId, spec.SpecId);
             }
 
