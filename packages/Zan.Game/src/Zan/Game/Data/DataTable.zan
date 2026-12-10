@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Generic;
+using Zan.Formats.Csv;
+using System.IO;
+
+namespace Zan.Game.Data;
+
+// 一张数值表：CSV 文本 → 行集合 + id 索引。
+//
+// 包只做"表结构"这一层：读文件、去 BOM、按 CSV 切列、给每行建 id 索引、
+// 校验列数与 id 唯一性。**表里有哪些列、每列什么含义、取值范围多大，
+// 是游戏自己的事**——那部分留在项目里（用 TableSchema 描述）。
+//
+// 换游戏还成立吗？成立：任何"策划用 Excel 改数值、游戏读表"的玩法都
+// 需要同一套加载与校验，所以它进包而不是留在某个项目里。
+public class DataTable {
+    // 表来源（文件路径或逻辑名）：错误信息靠它定位。
+    string name = "";
+    // 表头列名（校验表结构用）。
+    List<string> header = new List<string>();
+    // 全部行（公开：调用方要能遍历，也能改一列再跑一遍）。
+    public List<DataRow> rows = new List<DataRow>();
+    Dictionary<string, DataRow> index = new Dictionary<string, DataRow>();
+    Dictionary<int, DataRow> intIndex = new Dictionary<int, DataRow>();
+
+    public string Name { get { return name; } }
+    // 表头列名。
+    public List<string> Header() { return this.header; }
+    // 行数。
+    public int Count() { return this.rows.Count; }
+    // 第 index 行（按文件顺序）。
+    public DataRow RowAt(int index) { return this.rows[index]; }
+    // 全部行（只读语义：调用方别改顺序）。
+    public List<DataRow> Rows() { return this.rows; }
+
+    // 按 id 找行：找不到返回 null。
+    public DataRow Find(string id) {
+        DataRow row;
+        if (id == null || !this.index.TryGetValue(id, out row)) { return null; }
+        return row;
+    }
+
+    // 按 id 找行：找不到抛异常（关键 id 建议用这个）。
+    public DataRow Get(string id) {
+        DataRow row = this.Find(id);
+        if (row == null) { throw new Exception(this.name + ": unknown id " + id); }
+        return row;
+    }
+
+    // 按十进制 id 找行（优先 O(1) 整型索引，避免 Convert.ToString 临时字符串分配）。
+    public DataRow At(int id) {
+        DataRow row;
+        if (this.intIndex.TryGetValue(id, out row)) { return row; }
+        return this.Get(Convert.ToString(id));
+    }
+
+    // 全部行的 name 列。
+    public string[] Names() {
+        string[] result = new string[this.rows.Count];
+        for (int i = 0; i < this.rows.Count; i = i + 1) {
+            result[i] = this.rows[i].Name;
+        }
+        return result;
+    }
+
+    // 从文件读表（UTF-8 CSV，首行是表头）。
+    public static DataTable Load(string path) {
+        if (!File.Exists(path)) { throw new Exception("Table file missing: " + path); }
+        return DataTable.Parse(File.ReadAllText(path), path);
+    }
+
+    // 解析 CSV 文本成表。source 是错误信息里的来源名。
+    //
+    // 校验口径：表头不能有重复/空列名；每行列数必须与表头一致；
+    // 有 "id" 列时 id 不能为空且不能重复。
+    public static DataTable Parse(string text, string source) {
+        if (text == null) { throw new Exception(source + ": empty table"); }
+        // 去 UTF-8 BOM（3 字节 0xEF 0xBB 0xBF）：Zan 字符串按字节索引，用 Substring(0, 1)
+        // 只取 1 字节永远匹配不到 3 字节 BOM，且会使带引号首列被 ValidateQuotes 误判。
+        if (text.Length >= 3 && (text[0] & 255) == 239 && (text[1] & 255) == 187 && (text[2] & 255) == 191) {
+            text = text.Substring(3, text.Length - 3);
+        }
+        DataTable.ValidateQuotes(text, source);
+        CsvTable parsed;
+        try { parsed = Csv.Parse(text); }
+        catch (Exception error) { throw new Exception(source + ": malformed CSV (" + error.Message + ")"); }
+        if (parsed.RowCount() < 1) { throw new Exception(source + ": empty table"); }
+        List<string> header = parsed.Header();
+        for (int i = 0; i < header.Count; i = i + 1) {
+            if (header[i] == "") { throw new Exception(source + ": empty header column " + Convert.ToString(i + 1)); }
+            for (int j = i + 1; j < header.Count; j = j + 1) {
+                if (header[i] == header[j]) {
+                    throw new Exception(source + ": duplicate header column " + header[i]);
+                }
+            }
+        }
+
+        DataTable table = new DataTable();
+        table.name = source;
+        table.header = header;
+        int headerCount = header.Count;
+        int rowCount = parsed.RowCount();
+        for (int r = 0; r < rowCount; r = r + 1) {
+            string place = source + ": row " + Convert.ToString(r + 2);
+            if (parsed.RowFieldCount(r) != headerCount) {
+                throw new Exception(place + ": column count mismatch");
+            }
+            DataRow row = new DataRow();
+            row.SetLocation(place);
+            for (int c = 0; c < headerCount; c = c + 1) { row.Set(header[c], parsed.Cell(r, c)); }
+            if (row.Has("id")) {
+                string id = row.Text("id");
+                if (id == "") { throw new Exception(place + ": empty id"); }
+                if (table.index.ContainsKey(id)) { throw new Exception(place + ": duplicate id " + id); }
+                row.SetId(id);
+                table.index.Add(id, row);
+                int parsedId = 0;
+                if (int.TryParse(id, out parsedId) && Convert.ToString(parsedId) == id) {
+                    table.intIndex[parsedId] = row;
+                }
+            }
+            if (row.Has("name")) { row.SetName(row.Text("name")); }
+            table.rows.Add(row);
+        }
+        return table;
+    }
+
+    // CSV 引号体检：解析器对未闭合/错位的引号是宽容的（把剩余文本并进
+    // 最后一个字段就完事），但策划表一旦被 Excel 截断，症状是"某几列
+    // 整列读成空"，回头查极难。这里先扫一遍引号配对，把坏文件在加载期
+    // 顶掉。
+    public static void ValidateQuotes(string text, string source) {
+        bool quoted = false;
+        bool closed = false;
+        bool atStart = true;
+        int n = text.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            int ch = text[i] & 255;
+            if (quoted) {
+                if (ch == 34) {
+                    if (i + 1 < n && (text[i + 1] & 255) == 34) { i = i + 1; }
+                    else { quoted = false; closed = true; }
+                }
+                continue;
+            }
+            if (ch == 44 || ch == 10 || ch == 13) {
+                atStart = true;
+                closed = false;
+                continue;
+            }
+            if (ch == 34 && atStart && !closed) {
+                quoted = true;
+                atStart = false;
+                continue;
+            }
+            if (closed || ch == 34) {
+                throw new Exception(source + ": malformed CSV quotes");
+            }
+            atStart = false;
+        }
+        if (quoted) { throw new Exception(source + ": unclosed CSV quote"); }
+    }
+}

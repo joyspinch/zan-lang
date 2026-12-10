@@ -205,13 +205,13 @@ ui.Snapshot("login_ok");   // 语义树快照为主（文本、可 diff），像
 
 ### 6.1 当前实现
 
-- `Game.Foundation` 提供固定步长时钟与确定性随机
-  （`packages/Zan.Game/src/Game/Foundation/FixedStepClock.zan`、
+- `Zan.Game.Foundation` 提供固定步长时钟与确定性随机
+  （`packages/Zan.Game/src/Zan/Game/Foundation/FixedStepClock.zan`、
   `DeterministicRandom.zan`）。
 - `Netcode` 提供回滚会话、快照与校验和
-  （`packages/Zan.Game/src/Game/Netcode/RollbackSession.zan`、`Snapshot.zan`、
+  （`packages/Zan.Game/src/Zan/Game/Netcode/RollbackSession.zan`、`Snapshot.zan`、
   `Checksum.zan`）。
-- 游戏模块约定平台中立，窗口/输入/渲染在 `Gui`（见 `packages/Zan.Game/src/Game/README.md`）。
+- 游戏模块约定平台中立，窗口/输入/渲染在 `Gui`（见 `packages/Zan.Game/src/Zan/Game/README.md`）。
 
 问题：确定性与逻辑/表现分离目前是**库的约定**，违反时不会被发现。
 
@@ -226,7 +226,7 @@ ui.Snapshot("login_ok");   // 语义树快照为主（文本、可 diff），像
 借助效果推导（跨接口/`.zmod` 边界须显式标注 `[Deterministic]`），在该命名空间内禁止：`DateTime.Now`、未注入种子的随机数、依赖哈希迭代序的写法（运行时使用 siphash，需核实字典迭代序是否受种子影响）、线程与 IO、引用 `Gui`/渲染模块。浮点切换到严格模式（禁止 FMA 收缩等），**且禁止直调平台 `libm` 超越函数**（`Sin`/`Cos`/`Tan`/`Pow`/`Exp`/`Log` 等在 Windows UCRT / glibc / Apple libSystem 间存在 1–2 ULP 差异，会破坏 S33 跨平台回放校验和一致）；确定性仿真仅允许 IEEE-754 精确舍入运算（`+ - * / sqrt`）及纯 Zan 确定性软实现数学库（`DetMath`）。
 **逻辑/表现分离与跨平台逐字节可重放从约定变成编译保证。**
 
-**S26 回放即测试。**（已落地：`Game.Foundation` 的 `IReplaySim` / `ReplayLog` / `Replay.Record·Verify·Fuzz`，`zan-check` replay 步按 `replays/*.replay` 重放；全部 `templates/game` 带 `<名字>Sim` 与 `replays/bot.replay`，钉 `case_game_replay`、`zan_check_report` 与 full 档 `template_game_replay`；跨平台逐字节一致归 S33） 每次试玩记录种子 + 输入流；bug 报告即回放文件；CI 重放并逐帧
+**S26 回放即测试。**（已落地：`Zan.Game.Foundation` 的 `IReplaySim` / `ReplayLog` / `Replay.Record·Verify·Fuzz`，`zan-check` replay 步按 `replays/*.replay` 重放；全部 `templates/game` 带 `<名字>Sim` 与 `replays/bot.replay`，钉 `case_game_replay`、`zan_check_report` 与 full 档 `template_game_replay`；跨平台逐字节一致归 S33） 每次试玩记录种子 + 输入流；bug 报告即回放文件；CI 重放并逐帧
 比对 `Checksum`；回放文件自动成为回归用例。复用 `RollbackSession` / `Snapshot`。
 
 **S27 规则即不变量：**（已落地为运行期反射：`[Invariant]` 的 public 无参 bool 方法由 `Invariants.Check` 每帧调用——回放校验与机器人模糊都查；机器人是仿真类的 `static int Bot(DeterministicRandom, int)`，`Replay.Fuzz` 报规则违反/崩溃/卡死并产出可提交的回放。普通 debug 运行里的每帧检查未接入游戏循环）
@@ -243,7 +243,7 @@ debug 下每帧检查。配合**机器人模糊测试**：无头仿真以千倍�
 
 - 任务、AI、技能状态机以 `enum` + `switch` 表达；确定性模式下强制 `switch`
   穷尽，编译器报告不可达状态与死状态。
-- 配置表（`Game.Data`）构建期对照类型校验；表间引用（物品/技能 ID）构建期验证。
+- 配置表（`Zan.Game.Data`）构建期对照类型校验；表间引用（物品/技能 ID）构建期验证。
 
 **S29 帧预算静态检查。** `Update` / `FixedUpdate` 等每帧路径上的对象分配与高频
 引用计数增减 → 告警；可用 `[FrameHot]` 显式标注其他热路径。
@@ -265,7 +265,7 @@ debug 下每帧检查。配合**机器人模糊测试**：无头仿真以千倍�
 
 按依赖与收益排序；每阶段落地即按 WC 附录 §7 把对应小节改写为当前实现。
 
-- **P3 游戏已落地主干**：S25 `[Deterministic]` 命名空间/类型/方法效果检查（`S0132`，禁墙钟/未加种随机/平台 `libm`/FMA/IO/线程/`Gui`/跨边界未标注调用 + 代码生成禁用 `--fp-contract`）与纯 Zan 确定性软实现数学库 `System.DetMath` 已落地；S26–S27 已落地；S28 枚举/ADT/布尔穷尽 `switch` 检查 `W2205` 与确定性返回推导已落地（仅余 `Game.Data` 配置表构建期校验）；S29 `[FrameHot]`/`[ZeroAlloc]` 已落地。
+- **P3 游戏已落地主干**：S25 `[Deterministic]` 命名空间/类型/方法效果检查（`S0132`，禁墙钟/未加种随机/平台 `libm`/FMA/IO/线程/`Gui`/跨边界未标注调用 + 代码生成禁用 `--fp-contract`）与纯 Zan 确定性软实现数学库 `System.DetMath` 已落地；S26–S27 已落地；S28 枚举/ADT/布尔穷尽 `switch` 检查 `W2205` 与确定性返回推导已落地（仅余 `Zan.Game.Data` 配置表构建期校验）；S29 `[FrameHot]`/`[ZeroAlloc]` 已落地。
 
 | 阶段 | 状态与台账映射 | 内容 |
 |---|---|---|

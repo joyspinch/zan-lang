@@ -1,7 +1,7 @@
 # Zan.Game.Idle
 
 放置 / 增量类游戏机制：大数显示、数值曲线、建筑产出、多资源账本、离线收益
-与打击感动效。`using Game.Idle;` 即可；依赖 Zan.Game（`Game.Core`），飘字与
+与打击感动效。`using Zan.Game.Idle;` 即可；依赖 Zan.Game（`Zan.Game.Core`），飘字与
 动效部分依赖 Zan.Gui。
 
 ## 内容

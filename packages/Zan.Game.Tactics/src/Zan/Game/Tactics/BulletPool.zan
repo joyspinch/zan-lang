@@ -1,0 +1,175 @@
+using System;
+
+namespace Zan.Game.Tactics;
+
+// 子弹弹药类型。
+public class BulletPool {
+    public int capacity;
+    public int activeCount;
+
+    public bool[] active;
+    public int[] bulletType;
+    public double[] posX;
+    public double[] posY;
+    public double[] velX;
+    public double[] velY;
+    public int[] targetId;
+    public double[] targetX;
+    public double[] targetY;
+    public double[] damage;
+    public double[] splashRadius;
+    public double[] lifeTime;
+
+    // 空闲槽位栈 + 活跃槽位紧凑表：Spawn O(1) 弹栈、Kill O(1) 归还，
+    // Update 只遍历活跃段——替换"Spawn 线性扫全容量、Update 空转全容量"的
+    // 每帧固定开销（容量 512、活跃 10 颗时原先每帧仍检查 512 槽）
+    public int[] freeStack;  // [capacity] 空闲槽位号栈
+    public int freeTop;  // 栈内元素数
+    public int[] activeList;  // [activeCount] 活跃槽位紧凑表
+    public int[] activePos;  // [capacity] 槽位在 activeList 中的下标，-1=不活跃
+
+    public BulletPool(int cap) {
+        this.capacity = cap > 0 ? cap : 512;
+        this.activeCount = 0;
+
+        this.active = new bool[capacity];
+        this.bulletType = new int[capacity];
+        this.posX = new double[capacity];
+        this.posY = new double[capacity];
+        this.velX = new double[capacity];
+        this.velY = new double[capacity];
+        this.targetId = new int[capacity];
+        this.targetX = new double[capacity];
+        this.targetY = new double[capacity];
+        this.damage = new double[capacity];
+        this.splashRadius = new double[capacity];
+        this.lifeTime = new double[capacity];
+
+        this.freeStack = new int[capacity];
+        for (int i = 0; i < capacity; i = i + 1) {
+            this.freeStack[i] = capacity - 1 - i;
+        }
+        this.freeTop = capacity;
+        this.activeList = new int[capacity];
+        this.activePos = new int[capacity];
+        for (int i = 0; i < capacity; i = i + 1) {
+            this.activePos[i] = -1;
+        }
+    }
+
+    public static BulletPool Create(int capacity) {
+        return new BulletPool(capacity);
+    }
+
+    public int Capacity { get { return capacity; } }
+    public int ActiveCount { get { return activeCount; } }
+
+    public bool IsActive(int idx) { return idx >= 0 && idx < capacity && active[idx]; }
+    public int GetType(int idx) { return (idx >= 0 && idx < capacity) ? bulletType[idx] : 0; }
+    public double GetX(int idx) { return (idx >= 0 && idx < capacity) ? posX[idx] : 0.0; }
+    public double GetY(int idx) { return (idx >= 0 && idx < capacity) ? posY[idx] : 0.0; }
+    public double GetDamage(int idx) { return (idx >= 0 && idx < capacity) ? damage[idx] : 0.0; }
+    public double GetSplash(int idx) { return (idx >= 0 && idx < capacity) ? splashRadius[idx] : 0.0; }
+
+    // 发射一枚直线或追踪子弹。
+    public int Spawn(BulletType type, double spawnX, double spawnY, int tgtId, double tgtX, double tgtY, double speed, double dmg, double splashR, double maxLife) {
+        // 从空闲栈弹出槽位（O(1)，替换线性扫描）
+        if (freeTop <= 0) { return -1; }
+        freeTop = freeTop - 1;
+        int slot = freeStack[freeTop];
+
+        active[slot] = true;
+        bulletType[slot] = (int)type;
+        posX[slot] = spawnX;
+        posY[slot] = spawnY;
+        targetId[slot] = tgtId;
+        targetX[slot] = tgtX;
+        targetY[slot] = tgtY;
+        damage[slot] = dmg;
+        splashRadius[slot] = splashR;
+        lifeTime[slot] = maxLife;
+
+        double dx = tgtX - spawnX;
+        double dy = tgtY - spawnY;
+        double distSq = dx * dx + dy * dy;
+        if (distSq > 0.000001) {
+            double invLen = 1.0 / Math.Sqrt(distSq);
+            double s = speed * invLen;
+            velX[slot] = dx * s;
+            velY[slot] = dy * s;
+        } else {
+            velX[slot] = speed;
+            velY[slot] = 0.0;
+        }
+
+        activePos[slot] = activeCount;
+        activeList[activeCount] = slot;
+        activeCount = activeCount + 1;
+        return slot;
+    }
+
+    // 逐物理步长更新所有活动子弹位置，命中目标时回调。
+    // 只遍历活跃段（activeList），消亡槽位 swap-with-last 移出，
+    // 换上来的槽位当帧继续处理。
+    public void Update(double dt, BulletHitFn onHitCallback) {
+        if (activeCount == 0) { return; }
+        int ai = 0;
+        while (ai < activeCount) {
+            int i = activeList[ai];
+
+            lifeTime[i] = lifeTime[i] - dt;
+            if (lifeTime[i] <= 0.0) {
+                // 超时消亡
+                DespawnAt(ai);
+                continue;
+            }
+
+            // 移动
+            posX[i] = posX[i] + velX[i] * dt;
+            posY[i] = posY[i] + velY[i] * dt;
+
+            // 检测是否到达目标点（20 像素以内判定命中，分离轴 1D 预判短路）
+            double dtx = posX[i] - targetX[i];
+            double dtx2 = dtx * dtx;
+            if (dtx2 <= 400.0) {
+                double dty = posY[i] - targetY[i];
+                double dist2 = dtx2 + dty * dty;
+                if (dist2 <= 400.0) {
+                    double hx = posX[i];
+                    double hy = posY[i];
+                    double hd = damage[i];
+                    double hs = splashRadius[i];
+                    DespawnAt(ai);
+                    if (onHitCallback != null) {
+                        onHitCallback(i, hx, hy, hd, hs);
+                    }
+                    continue;
+                }
+            }
+            ai = ai + 1;
+        }
+    }
+
+    // 把 activeList[ai] 的槽位归还空闲栈（swap-with-last，O(1)）。
+    public void DespawnAt(int ai) {
+        if (ai < 0 || ai >= activeCount) { return; }
+        int slot = activeList[ai];
+        int last = activeCount - 1;
+        int moving = activeList[last];
+        activeList[ai] = moving;
+        activePos[moving] = ai;
+        activeCount = last;
+        active[slot] = false;
+        activePos[slot] = -1;
+        if (freeTop < capacity) {
+            freeStack[freeTop] = slot;
+            freeTop = freeTop + 1;
+        }
+    }
+
+    public void Kill(int idx) {
+        if (idx >= 0 && idx < capacity && active[idx]) {
+            DespawnAt(activePos[idx]);
+        }
+    }
+}

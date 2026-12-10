@@ -1,0 +1,1196 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.Intrinsics;
+using Gui;
+using Gui.Graphics;
+using Zan.Game.Graphics;
+using Zan.Game.Graphics.Gpu;
+using Zan.Render3D.Quality;
+
+namespace Zan.Game.Render3D;
+
+// 绘制层：把渲染计划提交到画布。
+//
+// **这一层只有一件事**——把 RenderPlan 里的绘制项按商业级多 Pass 管线提交到 GPU：
+// - 常规全不透明静态场景（无阴影/无蒙皮/无透明层）：直通实例化 MeshBatch 极速合批；
+// - 含 ShadowMap 阴影 / GPU 蒙皮角色 / Alpha 混合透明层（Layer == 1）：
+//   Pass 1 方向光 ShadowMap 投射（静态 + 蒙皮动态阴影）→
+//   Pass 2 统一 24-bit 深度缓冲下绘制不透明静态与蒙皮网格（3x3 PCF 软阴影接收）→
+//   Pass 3 按视深从远到近开启 Alpha Blend（depthWrite=false）绘制透明层并恢复状态。
+public class Renderer3D {
+    MeshBatch batch;
+    Mat4 scratch;
+    Mat4 frameVp;
+    Mat4 taaUnjitteredVp;
+    Mat4 taaInvCurrVp;
+    Mat4 taaPrevVp;
+    int taaFrameIndex;
+    bool taaHasPrevVp;
+    Mat4 shadowView;
+    Mat4 shadowProj;
+    Mat4 shadowVp;
+    Mat4 csmVp0;
+    Mat4 csmVp1;
+    Mat4 csmVp2;
+    Frustum shadowFrustum;
+    bool shadowCacheValid;
+    int cachedShadowSize;
+    bool cachedShadowCsm;
+    float[] pointPosHi;
+    float[] pointColHi;
+    float[] lightAmbient;
+    float[] dirs1;
+    float[] dirs2;
+    float[] dirs3;
+    float[] dirs4;
+    float[] colors1;
+    float[] colors2;
+    float[] colors3;
+    float[] colors4;
+    float[] pointPos1;
+    float[] pointPos2;
+    float[] pointPos3;
+    float[] pointPos4;
+    float[] pointCol1;
+    float[] pointCol2;
+    float[] pointCol3;
+    float[] pointCol4;
+    float[] spotPos1;
+    float[] spotPos2;
+    float[] spotPos3;
+    float[] spotPos4;
+    float[] spotDir1;
+    float[] spotDir2;
+    float[] spotDir3;
+    float[] spotDir4;
+    float[] spotCol1;
+    float[] spotCol2;
+    float[] spotCol3;
+    float[] spotCol4;
+
+    // 是否强制使用 CPU 侧光照着色（传入 it.Tint 而非 it.Albedo）；缺省 false（GPU 档着色）。
+    public bool UseCpuLighting;
+    // 是否启用主方向光 ShadowMap（3x3 PCF 软阴影）；缺省 false（保持旧合批零开销）。
+    public bool EnableShadows;
+    // 是否启用 3 级联阴影（CSM，近/中/远三档自适配正交视锥 + 纹素对齐抗闪烁）；需配合 EnableShadows=true。
+    public bool EnableCascadedShadows;
+    // CSM 最大阴影覆盖距离（世界单位，默认 120.0f）与对数/线性混合系数（默认 0.65f）。
+    public float CsmMaxDistance;
+    public float CsmLambda;
+    // 是否启用深度预通道（Z-Prepass，硬件 Early-Z 消除复杂 PBR/多光场景片元过绘）；缺省 false。
+    public bool EnableDepthPrePass;
+    // 是否启用 TAA 时域抗锯齿（Halton(2,3) 亚像素抖动 + 深度膨胀重投影 + YCoCg 方差裁剪）；缺省 false。
+    public bool EnableTaa;
+    public float TaaBlendAlpha;
+    // 是否启用屏幕空间反射（SSR：IGN 抖动光线步进 + 5 次二分精化 + 菲涅尔衰减）；缺省 false。
+    public bool EnableSsr;
+    public float SsrStrength;
+    public float SsrMaxDistance;
+    public float SsrThickness;
+    public float SsrFresnelF0;
+    // 静态阴影贴图缓存：开启后复用已生成的 ShadowMap 跳过每帧 Pass 1，光源或场景变动时调用 InvalidateShadowCache()。
+    public bool CacheStaticShadows;
+    // ShadowMap 分辨率（256..4096，默认 1024）。
+    public int ShadowMapSize;
+    // 自动计算方向光正交投影时的半边长（世界单位，默认 12.0f）。
+    public float ShadowBounds;
+    // 自动计算方向光时的目标中心点（默认原点）。
+    public Vector3 ShadowFocus;
+    // 自动计算方向光时光源相对目标点的回退距离（默认 20.0f）。
+    public float ShadowDistance;
+    // 可选显式光源 ViewProjection 矩阵（非 null 时优先使用，否则由 plan.Lights 主方向光自动构建）。
+    public Mat4 ShadowLightVp;
+    // GPU 线性大气距离雾参数（EnableFog=false 时零开销）。
+    public bool EnableFog;
+    public float FogRed;
+    public float FogGreen;
+    public float FogBlue;
+    public float FogStart;
+    public float FogEnd;
+    // 可选 GPU 屏幕空间后处理管线（Exposure / Reinhard / ACES / Vignette / Bloom）；null 时零开销。
+    public PostProcess PostProcess;
+    // 可选 GPU 程序化大气天空盒（在 3D 几何体之前绘制，禁写深度）；null 时零开销。
+    public Skybox3D Skybox;
+    // 可选 GPU 半球天空/地面环境光 IBL（按 N.y 混合天顶与地面反弹色，默认关闭保持向后兼容）。
+    public bool EnableHemisphereAmbient;
+    public float HemiSkyRed;
+    public float HemiSkyGreen;
+    public float HemiSkyBlue;
+    public float HemiGroundRed;
+    public float HemiGroundGreen;
+    public float HemiGroundBlue;
+    // 可选 GPU 世界空间裁剪平面（dot(worldPos, normal) + d < 0 裁切；用于水面反射/传送门/剖面视图）。
+    public bool EnableClipPlane;
+    public float ClipPlaneNormalX;
+    public float ClipPlaneNormalY;
+    public float ClipPlaneNormalZ;
+    public float ClipPlaneDistance;
+    // 可选 GPU 指数高度大气雾（山谷薄雾/云海/地底毒雾；按世界 Y 高度指数衰减）。
+    public bool EnableHeightFog;
+    public float HeightFogBaseY;
+    public float HeightFogFalloff;
+    public float HeightFogMaxDensity;
+    public float HeightFogRed;
+    public float HeightFogGreen;
+    public float HeightFogBlue;
+    // 逐像素动态光源上限（点光 + 聚光合计，各自硬上限 4；画质分级经 ApplyQuality 设置，默认 8 = 不限）。
+    public int MaxDynamicLights;
+
+    // 合批缓冲下限（= 单次 GL 实例化绘制上限）。capacity 只是提示：每次批满冲刷都要一次实例缓冲上传
+    // 和一次绘制，Apple GL-on-Metal 上每次上传还会打断渲染通道（重开 render pass + 附件读写），
+    // 批小于一个实例化块会把同一段实例拆成多次上传。下限的代价是每个渲染器约 320 KB 原生缓冲。
+    public const int MinBatchInstances = 16384;
+
+    public Renderer3D(int capacity) {
+        this.scaleCtl = new RenderScaleController3D();
+        this.batch = MeshBatch.Create(capacity < MinBatchInstances ? MinBatchInstances : capacity);
+        this.scratch = new Mat4();
+        this.frameVp = new Mat4();
+        this.taaUnjitteredVp = new Mat4();
+        this.taaInvCurrVp = new Mat4();
+        this.taaPrevVp = new Mat4();
+        this.taaFrameIndex = 0;
+        this.taaHasPrevVp = false;
+        this.shadowView = new Mat4();
+        this.shadowProj = Mat4.Identity();
+        this.shadowVp = new Mat4();
+        this.csmVp0 = new Mat4();
+        this.csmVp1 = new Mat4();
+        this.csmVp2 = new Mat4();
+        this.shadowFrustum = new Frustum();
+        this.shadowCacheValid = false;
+        this.cachedShadowSize = 0;
+        this.cachedShadowCsm = false;
+        this.EnableCascadedShadows = false;
+        this.CsmMaxDistance = 120.0f;
+        this.CsmLambda = 0.65f;
+        this.EnableDepthPrePass = false;
+        this.EnableTaa = false;
+        this.TaaBlendAlpha = 0.88f;
+        this.EnableSsr = false;
+        this.SsrStrength = 0.55f;
+        this.SsrMaxDistance = 24.0f;
+        this.SsrThickness = 0.6f;
+        this.SsrFresnelF0 = 0.12f;
+        this.CacheStaticShadows = false;
+        this.MaxDynamicLights = 512;
+        this.lightAmbient = new float[3];
+        this.dirs1 = new float[3];
+        this.dirs2 = new float[6];
+        this.dirs3 = new float[9];
+        this.dirs4 = new float[12];
+        this.colors1 = new float[3];
+        this.colors2 = new float[6];
+        this.colors3 = new float[9];
+        this.colors4 = new float[12];
+        this.pointPos1 = new float[4];
+        this.pointPos2 = new float[8];
+        this.pointPos3 = new float[12];
+        this.pointPos4 = new float[16];
+        this.pointCol1 = new float[3];
+        this.pointCol2 = new float[6];
+        this.pointCol3 = new float[9];
+        this.pointCol4 = new float[12];
+        this.spotPos1 = new float[4];
+        this.spotPos2 = new float[8];
+        this.spotPos3 = new float[12];
+        this.spotPos4 = new float[16];
+        this.spotDir1 = new float[4];
+        this.spotDir2 = new float[8];
+        this.spotDir3 = new float[12];
+        this.spotDir4 = new float[16];
+        this.spotCol1 = new float[4];
+        this.spotCol2 = new float[8];
+        this.spotCol3 = new float[12];
+        this.spotCol4 = new float[16];
+        this.UseCpuLighting = false;
+        this.EnableShadows = false;
+        this.ShadowMapSize = 1024;
+        this.ShadowBounds = 12.0f;
+        this.ShadowFocus = Vector3.Zero;
+        this.ShadowDistance = 20.0f;
+        this.ShadowLightVp = null;
+        this.EnableFog = false;
+        this.FogRed = 0.6f;
+        this.FogGreen = 0.7f;
+        this.FogBlue = 0.85f;
+        this.FogStart = 10.0f;
+        this.FogEnd = 80.0f;
+        this.PostProcess = null;
+        this.Skybox = null;
+        this.EnableHemisphereAmbient = false;
+        this.HemiSkyRed = 0.32f;
+        this.HemiSkyGreen = 0.48f;
+        this.HemiSkyBlue = 0.72f;
+        this.HemiGroundRed = 0.16f;
+        this.HemiGroundGreen = 0.14f;
+        this.HemiGroundBlue = 0.12f;
+        this.EnableClipPlane = false;
+        this.ClipPlaneNormalX = 0.0f;
+        this.ClipPlaneNormalY = 1.0f;
+        this.ClipPlaneNormalZ = 0.0f;
+        this.ClipPlaneDistance = 0.0f;
+        this.EnableHeightFog = false;
+        this.HeightFogBaseY = 0.0f;
+        this.HeightFogFalloff = 1.0f;
+        this.HeightFogMaxDensity = 0.8f;
+        this.HeightFogRed = 0.6f;
+        this.HeightFogGreen = 0.7f;
+        this.HeightFogBlue = 0.85f;
+    }
+
+    // 应用画质预算（Render3D.Quality）：阴影贴图尺寸 / 开关、动态光源上限、后处理开关、LOD 偏置（写入 plan）、辅助贴图解码上限。
+    public void ApplyQuality(RenderQualityBudget3D budget, RenderPlan plan) {
+        if (budget == null) { return; }
+        if (budget.ShadowMapSize <= 0) {
+            this.EnableShadows = false;
+        } else {
+            this.ShadowMapSize = budget.ShadowMapSize;
+        }
+        this.MaxDynamicLights = budget.MaxDynamicLights < 0 ? 0 : budget.MaxDynamicLights;
+        this.RenderScale = budget.RenderScale > 0.0f ? budget.RenderScale : 1.0f;
+        this.MaxRenderPixels = budget.MaxPixels;
+        if (!budget.PostProcessEnabled) { this.PostProcess = null; }
+        if (plan != null) { plan.LodBias = budget.LodBias > 0.05f ? budget.LodBias : 1.0f; }
+        // 纹理流送预算：辅助贴图（法线 / ORM / 自发光）按档位降采样解码，取 MaxTextureDim/4 ∈ [128, 1024]
+        int aux = budget.MaxTextureDim / 4;
+        if (aux < 128) { aux = 128; }
+        if (aux > 1024) { aux = 1024; }
+        GameGpuResources.AuxTexMaxDim = aux;
+    }
+
+    public void InvalidateShadowCache() {
+        this.shadowCacheValid = false;
+        this.cachedShadowSize = 0;
+        GameGpuRenderer.ShadowClear();
+    }
+
+    public void ResetTaaHistory() {
+        this.taaHasPrevVp = false;
+        this.taaFrameIndex = 0;
+        GameGpuTaa.ResetHistory();
+    }
+
+    // 异步提交 3D 帧到统一独立渲染线程（与 2D 共享同一 GL 上下文、零同步停顿）；未启用渲染线程时原地执行。
+    public bool DrawFrameAsync(Canvas canvas, RenderPlan plan) {
+        if (canvas == null || plan == null) { return false; }
+        if (GuiRuntime.IsRenderThreadActive()) {
+            return GuiRuntime.EnqueueRenderJob(() => { this.Draw(canvas, plan); });
+        }
+        return this.Draw(canvas, plan) != 0;
+    }
+
+    // 便捷：直接从当前 Skybox 同步天顶/地面颜色作为半球 IBL 环境光并开启。
+    public void SyncHemisphereFromSkybox(float intensity) {
+        if (this.Skybox == null) { return; }
+        float s = intensity > 0.0f ? intensity : 0.45f;
+        this.EnableHemisphereAmbient = true;
+        this.HemiSkyRed = this.Skybox.TopRed * s;
+        this.HemiSkyGreen = this.Skybox.TopGreen * s;
+        this.HemiSkyBlue = this.Skybox.TopBlue * s;
+        this.HemiGroundRed = this.Skybox.GroundRed * s;
+        this.HemiGroundGreen = this.Skybox.GroundGreen * s;
+        this.HemiGroundBlue = this.Skybox.GroundBlue * s;
+    }
+
+    private static void BuildOrthoGlInto(Mat4 r, float left, float right, float bottom, float top,
+                                         float nearZ, float farZ) {
+        for (int i = 0; i < 16; i = i + 1) { r.m[i] = 0.0f; }
+        r.m[15] = 1.0f;
+        float invW = 1.0f / (right - left);
+        float invH = 1.0f / (top - bottom);
+        float invD = 1.0f / (farZ - nearZ);
+        r.m[0] = 2.0f * invW;
+        r.m[5] = 2.0f * invH;
+        r.m[10] = -2.0f * invD;
+        r.m[3] = -(right + left) * invW;
+        r.m[7] = -(top + bottom) * invH;
+        r.m[11] = -(farZ + nearZ) * invD;
+    }
+
+    static Vector3 ShadowFallbackDir = new Vector3(0.0f, -1.0f, -0.3f);
+
+    private Mat4 ResolveShadowLightVp(RenderPlan plan) {
+        if (this.ShadowLightVp != null) { return this.ShadowLightVp; }
+        Vector3 lightDir = ShadowFallbackDir;
+        if (plan.Lights != null) {
+            for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+                Light lt = plan.Lights[i];
+                if (lt != null && lt.Enabled && lt.Kind == LightKind.Directional) {
+                    lightDir = lt.Direction;
+                    break;
+                }
+            }
+        }
+        float len = (float)Math.Sqrt((double)(lightDir.X * lightDir.X + lightDir.Y * lightDir.Y + lightDir.Z * lightDir.Z));
+        if (len < 1e-5f) {
+            lightDir = ShadowFallbackDir;
+            len = (float)Math.Sqrt((double)(lightDir.X * lightDir.X + lightDir.Y * lightDir.Y + lightDir.Z * lightDir.Z));
+        }
+        float dx = lightDir.X / len;
+        float dy = lightDir.Y / len;
+        float dz = lightDir.Z / len;
+        float dist = this.ShadowDistance > 1.0f ? this.ShadowDistance : 20.0f;
+        float ex = this.ShadowFocus.X - dx * dist;
+        float ey = this.ShadowFocus.Y - dy * dist;
+        float ez = this.ShadowFocus.Z - dz * dist;
+        float ux = 0.0f;
+        float uy = 1.0f;
+        float uz = 0.0f;
+        float absY = dy < 0.0f ? 0.0f - dy : dy;
+        if (absY > 0.98f) {
+            uy = 0.0f;
+            uz = 1.0f;
+        }
+        // 帧内零分配：光源视图 / 投影 / 乘积全部写进渲染器持有的矩阵
+        Mat4.LookAtInto(this.shadowView, ex, ey, ez, this.ShadowFocus.X, this.ShadowFocus.Y, this.ShadowFocus.Z, ux, uy, uz);
+        float half = this.ShadowBounds > 0.1f ? this.ShadowBounds : 12.0f;
+        BuildOrthoGlInto(this.shadowProj, 0.0f - half, half, 0.0f - half, half, 0.5f, dist * 2.5f);
+        RenderTransform.MulInto(this.shadowVp, this.shadowProj, this.shadowView);
+        return this.shadowVp;
+    }
+
+    private void ApplyLights(Canvas canvas, RenderPlan plan) {
+        this.lightAmbient[0] = plan.AmbientRed;
+        this.lightAmbient[1] = plan.AmbientGreen;
+        this.lightAmbient[2] = plan.AmbientBlue;
+        int count = 0;
+        if (plan.Lights != null) {
+            for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+                Light lt = plan.Lights[i];
+                if (lt != null && lt.Enabled && lt.Kind == LightKind.Directional) {
+                    count = count + 1;
+                    if (count == 4) { break; }
+                }
+            }
+        }
+        if (count == 0) {
+            canvas.SetLights3D(null, null, this.lightAmbient);
+            return;
+        }
+        float[] d = this.dirs1;
+        float[] c = this.colors1;
+        if (count == 2) { d = this.dirs2; c = this.colors2; }
+        else if (count == 3) { d = this.dirs3; c = this.colors3; }
+        else if (count == 4) { d = this.dirs4; c = this.colors4; }
+
+        int idx = 0;
+        for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+            Light lt = plan.Lights[i];
+            if (lt != null && lt.Enabled && lt.Kind == LightKind.Directional) {
+                // Direction 是光线传播方向（从光源射向场景），指向光源的方向取反
+                d[idx * 3 + 0] = 0.0f - lt.Direction.X;
+                d[idx * 3 + 1] = 0.0f - lt.Direction.Y;
+                d[idx * 3 + 2] = 0.0f - lt.Direction.Z;
+                float energy = lt.Intensity;
+                c[idx * 3 + 0] = lt.Red * energy;
+                c[idx * 3 + 1] = lt.Green * energy;
+                c[idx * 3 + 2] = lt.Blue * energy;
+                idx = idx + 1;
+                if (idx == count) { break; }
+            }
+        }
+        canvas.SetLights3D(d, c, this.lightAmbient);
+    }
+
+    private int PointLightCap() {
+        int cap = this.MaxDynamicLights;
+        if (cap > GameGpuState.MaxHighPointLights) { cap = GameGpuState.MaxHighPointLights; }
+        return cap < 0 ? 0 : cap;
+    }
+
+    private int ApplyPointLights(Canvas canvas, RenderPlan plan) {
+        int cap = this.PointLightCap();
+        int pCount = 0;
+        if (plan.Lights != null && cap > 0) {
+            for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+                Light lt = plan.Lights[i];
+                if (lt != null && lt.Enabled && lt.Kind == LightKind.Point) {
+                    pCount = pCount + 1;
+                    if (pCount == cap) { break; }
+                }
+            }
+        }
+        if (pCount == 0) {
+            canvas.SetPointLights3D(null, null);
+            return 0;
+        }
+        float[] posRange;
+        float[] cols;
+        if (pCount <= 4) {
+            posRange = pCount == 1 ? this.pointPos1
+                : (pCount == 2 ? this.pointPos2 : (pCount == 3 ? this.pointPos3 : this.pointPos4));
+            cols = pCount == 1 ? this.pointCol1
+                : (pCount == 2 ? this.pointCol2 : (pCount == 3 ? this.pointCol3 : this.pointCol4));
+        } else {
+            if (this.pointPosHi == null || this.pointPosHi.Length != pCount * 4) {
+                this.pointPosHi = new float[pCount * 4];
+                this.pointColHi = new float[pCount * 3];
+            }
+            posRange = this.pointPosHi;
+            cols = this.pointColHi;
+        }
+        int idx = 0;
+        for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+            Light lt = plan.Lights[i];
+            if (lt != null && lt.Enabled && lt.Kind == LightKind.Point) {
+                posRange[idx * 4 + 0] = lt.Position.X;
+                posRange[idx * 4 + 1] = lt.Position.Y;
+                posRange[idx * 4 + 2] = lt.Position.Z;
+                posRange[idx * 4 + 3] = lt.Range > 0.0f ? lt.Range : 1000.0f;
+                float energy = lt.Intensity;
+                cols[idx * 3 + 0] = lt.Red * energy;
+                cols[idx * 3 + 1] = lt.Green * energy;
+                cols[idx * 3 + 2] = lt.Blue * energy;
+                idx = idx + 1;
+                if (idx == pCount) { break; }
+            }
+        }
+        canvas.SetPointLights3D(posRange, cols);
+        return pCount;
+    }
+
+    private int ApplySpotLights(Canvas canvas, RenderPlan plan, int pointCount) {
+        int sCount = 0;
+        int sCap = this.MaxDynamicLights - pointCount;
+        if (sCap > 4) { sCap = 4; }
+        if (plan.Lights != null && sCap > 0) {
+            for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+                Light lt = plan.Lights[i];
+                if (lt != null && lt.Enabled && lt.Kind == LightKind.Spot) {
+                    sCount = sCount + 1;
+                    if (sCount == sCap) { break; }
+                }
+            }
+        }
+        if (sCount == 0) {
+            canvas.SetSpotLights3D(null, null, null);
+            return 0;
+        }
+        float[] posRange = sCount == 1 ? this.spotPos1
+            : (sCount == 2 ? this.spotPos2 : (sCount == 3 ? this.spotPos3 : this.spotPos4));
+        float[] dirInner = sCount == 1 ? this.spotDir1
+            : (sCount == 2 ? this.spotDir2 : (sCount == 3 ? this.spotDir3 : this.spotDir4));
+        float[] colOuter = sCount == 1 ? this.spotCol1
+            : (sCount == 2 ? this.spotCol2 : (sCount == 3 ? this.spotCol3 : this.spotCol4));
+        int idx = 0;
+        for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+            Light lt = plan.Lights[i];
+            if (lt != null && lt.Enabled && lt.Kind == LightKind.Spot) {
+                posRange[idx * 4 + 0] = lt.Position.X;
+                posRange[idx * 4 + 1] = lt.Position.Y;
+                posRange[idx * 4 + 2] = lt.Position.Z;
+                posRange[idx * 4 + 3] = lt.Range > 0.0f ? lt.Range : 1000.0f;
+                Vector3 d = Vector3.Normalize(lt.Direction);
+                float cosIn = (float)Math.Cos((double)lt.InnerAngle);
+                float cosOut = (float)Math.Cos((double)lt.OuterAngle);
+                if (cosIn < cosOut) {
+                    float tmp = cosIn;
+                    cosIn = cosOut;
+                    cosOut = tmp;
+                }
+                dirInner[idx * 4 + 0] = d.X;
+                dirInner[idx * 4 + 1] = d.Y;
+                dirInner[idx * 4 + 2] = d.Z;
+                dirInner[idx * 4 + 3] = cosIn;
+                float energy = lt.Intensity;
+                colOuter[idx * 4 + 0] = lt.Red * energy;
+                colOuter[idx * 4 + 1] = lt.Green * energy;
+                colOuter[idx * 4 + 2] = lt.Blue * energy;
+                colOuter[idx * 4 + 3] = cosOut;
+                idx = idx + 1;
+                if (idx == sCount) { break; }
+            }
+        }
+        canvas.SetSpotLights3D(posRange, dirInner, colOuter);
+        return sCount;
+    }
+
+    // ---- 内部渲染分辨率（4K / Retina 高刷屏） ----
+    // 规则见 Render3D.Quality.RenderScaleController3D（与 CPU 软光栅回退共用）。
+    RenderScaleController3D scaleCtl;
+
+    // 比例控制器（固定比例 / 像素预算 / 动态分辨率）。
+    public RenderScaleController3D Scale { get { return this.scaleCtl; } }
+    // 固定内部渲染比例（1 = 原生；<0.99 时在缩小的离屏目标里画 3D，上屏时 GPU 双线性放大，2D HUD 仍全分辨率）。
+    public float RenderScale { get { return this.scaleCtl.RenderScale; } set { this.scaleCtl.RenderScale = value; } }
+    // 内部像素预算（0 = 不限）：物理像素超出时自动再降比例（ApplyQuality 按档位写入）。
+    public int MaxRenderPixels { get { return this.scaleCtl.MaxPixels; } set { this.scaleCtl.MaxPixels = value; } }
+    // 最近一帧实际使用的内部比例（1 = 未缩放）。
+    public float LastRenderScale { get { return this.scaleCtl.LastScale; } }
+    // true：Draw 自己开的缩小目标留给随后的 PostProcess3D 一并后处理 + 放大（省一次全屏放大）；
+    // 否则 Draw 结束即放大回画布。
+    public bool KeepScaledTarget;
+
+    // 开启动态分辨率：目标帧时 = 1000 / refreshHz（如 120 → 8.33 ms），先降比例、到底再加 LOD 偏置。
+    public void EnableDynamicResolution(RenderDeviceTier3D tier, float refreshHz) {
+        this.scaleCtl.EnableDynamic(tier, refreshHz);
+    }
+
+    public void DisableDynamicResolution() {
+        this.scaleCtl.DisableDynamic();
+    }
+
+    // 动态分辨率的当前预算（未开启为 null）。
+    public RenderQualityBudget3D DynamicBudget() {
+        return this.scaleCtl.DynamicBudget();
+    }
+
+    // 喂一帧耗时给动态分辨率（未开启时忽略）。Draw 内部按相邻两帧间隔自动调用；
+    // 有 GPU 计时或自定节拍的调用方也可以直接喂。
+    public void SampleFrameMs(float frameMs) {
+        this.scaleCtl.SampleFrameMs(frameMs);
+    }
+
+    // 本帧内部比例：固定比例与像素预算取小，再乘动态比例；下限 0.35。
+    public float EffectiveRenderScale(int width, int height) {
+        return this.scaleCtl.EffectiveScale(width, height);
+    }
+
+    // 提交一帧。内部比例 < 0.99 时整帧 3D（天空盒 / 阴影接收 / 透明层）画进缩小目标，
+    // 由 PostProcess3D（有 GPU 后处理时一并完成放大）或 EndScaled3D 放大回画布。
+    public int Draw(Canvas canvas, RenderPlan plan) {
+        if (canvas == null || plan == null) { return this.DrawFrame(canvas, plan); }
+        if (this.scaleCtl.DynamicEnabled) {
+            this.scaleCtl.TickFrame();
+            plan.LodBias = this.scaleCtl.LodBias(plan.LodBias);
+        }
+        int sid = canvas.SurfaceId();
+        float scale = this.EffectiveRenderScale(canvas.Width(), canvas.Height());
+        bool scaled = false;
+        // 调用方已为后处理开了缩小 / 离屏目标：沿用它，放大交给 PostProcess3D
+        if (scale < 0.99f && !GameGpuRenderer.ScaledTargetActive(sid)) {
+            int began = this.Skybox != null
+                ? GameGpuRenderer.BeginScaled3D(sid, scale)
+                : GameGpuRenderer.BeginScaled3DPreserve(sid, scale);
+            scaled = began == 1;
+        }
+        this.scaleCtl.LastScale = scaled ? scale : 1.0f;
+        int r = this.DrawFrame(canvas, plan);
+        if (scaled && !this.KeepScaledTarget) { GameGpuRenderer.EndScaled3D(sid); }
+        return r;
+    }
+
+    int DrawFrame(Canvas canvas, RenderPlan plan) {
+        if (this.batch == null || canvas == null || plan == null
+            || plan.Camera == null) {
+            return 0;
+        }
+        // GPU 光照时计划里的 CPU 着色结果（Tint）无人读取：下一帧 Build 起跳过逐项 Lighting.Shade
+        plan.CpuShading = this.UseCpuLighting;
+        int n = plan.Count();
+        List<RenderItem> pool = plan.PoolItems();
+        int[] ord = plan.OrderedIndices();
+        if (n <= 0) {
+            if (this.Skybox != null) {
+                int skyOk = canvas.DrawSkybox3D(plan.Camera, this.Skybox);
+                if (skyOk == 1 && this.PostProcess != null && this.PostProcess.HasGpuPassEffect()) {
+                    canvas.PostProcess3D(this.PostProcess);
+                }
+                return skyOk;
+            }
+            return 0;
+        }
+        if (this.Skybox != null) {
+            canvas.DrawSkybox3D(plan.Camera, this.Skybox);
+        }
+        int pointLightCount = 0;
+        int spotLightCount = 0;
+        if (!this.UseCpuLighting) {
+            this.ApplyLights(canvas, plan);
+            pointLightCount = this.ApplyPointLights(canvas, plan);
+            spotLightCount = this.ApplySpotLights(canvas, plan, pointLightCount);
+        }
+
+        // O(1) 检查本帧是否需要高级多 Pass（Build 期间已汇总标志，免 2 万项全量扫描）。
+        bool needMultiPass = this.EnableShadows || this.EnableDepthPrePass || this.EnableTaa || this.EnableSsr
+            || this.EnableFog || this.EnableHeightFog
+            || this.EnableHemisphereAmbient || this.EnableClipPlane
+            || pointLightCount > 0 || spotLightCount > 0
+            || plan.HasAnyMultiPassOrSpecial();
+
+        Mat4 vp;
+        if (this.EnableTaa) {
+            plan.Camera.ViewProjectionInto(this.taaUnjitteredVp);
+            vp = plan.Camera.ViewProjectionJitteredInto(this.frameVp, this.taaFrameIndex, canvas.Width(), canvas.Height());
+            this.taaFrameIndex = this.taaFrameIndex + 1;
+        } else {
+            vp = plan.Camera.ViewProjectionInto(this.frameVp);
+        }
+        if (!needMultiPass) {
+            int cap = this.batch.Capacity();
+            if (cap <= 0) { cap = 1; }
+            if (canvas.BeginFrame3D() == 0) { return 0; }
+            int batchDrawn = 0;
+            int i = 0;
+            while (i < n) {
+                RenderItem it = pool[ord[i]];
+                if (it == null || it.MeshKey <= 0) { i = i + 1; continue; }
+                int j = i + 1;
+                while (j < n) {
+                    RenderItem nxt = pool[ord[j]];
+                    if (nxt == null || nxt.MeshKey != it.MeshKey || nxt.TexGroup != it.TexGroup) { break; }
+                    j = j + 1;
+                }
+                if (this.SubmitLitRun(canvas, vp, pool, ord, i, j, it.MeshKey, it.TextureKey, cap) > 0) {
+                    batchDrawn = batchDrawn + 1;
+                }
+                i = j;
+            }
+            canvas.EndFrame3D();
+            if (batchDrawn > 0 && this.PostProcess != null && this.PostProcess.HasGpuPassEffect()) {
+                canvas.PostProcess3D(this.PostProcess);
+            }
+            return batchDrawn > 0 ? 1 : 0;
+        }
+
+        canvas.SetCamera3D(plan.Camera.Position.X, plan.Camera.Position.Y, plan.Camera.Position.Z);
+        canvas.SetFog3D(this.EnableFog, this.FogRed, this.FogGreen, this.FogBlue,
+                        this.FogStart, this.FogEnd);
+        canvas.SetHemisphereAmbient3D(this.EnableHemisphereAmbient,
+            this.HemiSkyRed, this.HemiSkyGreen, this.HemiSkyBlue,
+            this.HemiGroundRed, this.HemiGroundGreen, this.HemiGroundBlue);
+        canvas.SetClipPlane3D(this.EnableClipPlane,
+            this.ClipPlaneNormalX, this.ClipPlaneNormalY, this.ClipPlaneNormalZ,
+            this.ClipPlaneDistance);
+        canvas.SetHeightFog3D(this.EnableHeightFog,
+            this.HeightFogBaseY, this.HeightFogFalloff, this.HeightFogMaxDensity,
+            this.HeightFogRed, this.HeightFogGreen, this.HeightFogBlue);
+
+        int batchCap = this.batch.Capacity();
+        if (batchCap <= 0) { batchCap = 1; }
+
+        // Pass 1：方向光阴影投射（支持 3 级联 CSM / 经典单张正交阴影、静态缓存与阴影视锥剔除）
+        bool shadowActive = false;
+        if (this.EnableShadows) {
+            int mapSz = this.ShadowMapSize >= 256 ? this.ShadowMapSize : 1024;
+            bool useCsm = this.EnableCascadedShadows && this.ShadowLightVp == null;
+            if (useCsm && mapSz > 1024) { mapSz = 1024; }
+            if (this.CacheStaticShadows && this.shadowCacheValid && this.cachedShadowSize == mapSz
+                && this.cachedShadowCsm == useCsm && GameGpuState.ShadowReady && GameGpuState.ShadowTex != 0u) {
+                shadowActive = true;
+            } else if (useCsm) {
+                this.BuildCsmLightVps(plan, mapSz);
+                if (canvas.CsmBegin(mapSz, this.csmVp0, this.csmVp1, this.csmVp2) == 1) {
+                    for (int c = 0; c < GameGpuState.CsmCascades; c = c + 1) {
+                        canvas.CsmSetCascade(c);
+                        Mat4 cvp = c == 0 ? this.csmVp0 : (c == 1 ? this.csmVp1 : this.csmVp2);
+                        Frustum shFrustum = Frustum.FromViewProjectionInto(cvp, this.shadowFrustum);
+                        this.RenderShadowCasters(canvas, shFrustum, pool, ord, n, batchCap);
+                    }
+                    shadowActive = canvas.ShadowEnd() == 1;
+                    if (this.CacheStaticShadows && shadowActive) {
+                        this.shadowCacheValid = true;
+                        this.cachedShadowSize = mapSz;
+                        this.cachedShadowCsm = true;
+                    }
+                }
+            } else {
+                Mat4 lightVp = this.ResolveShadowLightVp(plan);
+                if (canvas.ShadowBegin(mapSz, lightVp) == 1) {
+                    Frustum shFrustum = Frustum.FromViewProjectionInto(lightVp, this.shadowFrustum);
+                    this.RenderShadowCasters(canvas, shFrustum, pool, ord, n, batchCap);
+                    shadowActive = canvas.ShadowEnd() == 1;
+                    if (this.CacheStaticShadows && shadowActive) {
+                        this.shadowCacheValid = true;
+                        this.cachedShadowSize = mapSz;
+                        this.cachedShadowCsm = false;
+                    }
+                }
+            }
+        }
+
+        // 开启跨 Pass 共享 24-bit 深度缓冲帧（持久持有 GL 上下文，整个 3D 帧零重复 Begin/End）
+        if (canvas.BeginFrame3D() == 0) {
+            if (shadowActive && !this.CacheStaticShadows) { canvas.ShadowClear(); }
+            canvas.SetMaterial3D(0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+            canvas.SetFog3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+            canvas.SetHemisphereAmbient3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            canvas.SetPointLights3D(null, null);
+            canvas.SetSpotLights3D(null, null, null);
+            return 0;
+        }
+
+        // Pass 1.5：可选深度预通道（Z-Prepass），填满 24-bit 深度缓冲后以 DepthFunc=EQUAL 消除主 Pass 片元过绘
+        bool zPrePassActive = false;
+        if (this.EnableDepthPrePass && !plan.HasAnySkinnedOrTransparentSpecialForPrePass()) {
+            zPrePassActive = this.RunDepthPrePass(canvas, vp, pool, ord, n, batchCap);
+        }
+        // Pass 1.8：高密度动态点光（>16 盏）自动启用 GL 4.3 Compute Tiled Forward+ 16×16 屏幕瓦片分簇剔除（最高 512 盏）
+        if (pointLightCount > GameGpuState.MaxPointLights && !plan.Camera.Orthographic && GameGpuTiledLights.IsSupported()) {
+            GpuDrivenBatch3D.CullTiledLights(canvas, plan.Camera, zPrePassActive);
+        }
+
+        int drawn = 0;
+        RenderItem lastMat = null;
+        // Pass 2：不透明层（Layer == 0，同网格同贴图同着色状态连续静态段自动合批真光照实例化）
+        canvas.SetBlend3D(false, true);
+        int oi = 0;
+        while (oi < n) {
+            RenderItem it = pool[ord[oi]];
+            if (it == null || it.MeshKey <= 0 || it.Layer != 0) {
+                oi = oi + 1;
+                continue;
+            }
+            ApplyMaterial(canvas, it, lastMat);
+            lastMat = it;
+            if (!it.IsSkinned && (!shadowActive || it.ReceiveShadow)) {
+                int oj = oi + 1;
+                Material runPrevMat = it.Material;
+                while (oj < n) {
+                    RenderItem nxt = pool[ord[oj]];
+                    if (nxt == null || nxt.MeshKey <= 0 || nxt.Layer != 0 || nxt.IsSkinned) {
+                        break;
+                    }
+                    if (shadowActive && !nxt.ReceiveShadow) { break; }
+                    if (nxt.MeshKey != it.MeshKey || nxt.TexGroup != it.TexGroup) { break; }
+                    if (nxt.Material != runPrevMat) {
+                        if (!SameMaterial(it, nxt)) { break; }
+                        runPrevMat = nxt.Material;
+                    }
+                    oj = oj + 1;
+                }
+                if (oj - oi >= 2) {
+                    int runOk = this.SubmitLitRun(canvas, vp, pool, ord, oi, oj, it.MeshKey, it.TextureKey, batchCap);
+                    drawn = drawn + runOk;
+                    oi = oj;
+                    continue;
+                }
+            }
+            RenderTransform.MulInto(this.scratch, vp, it.Model);
+            int tint = this.UseCpuLighting ? it.Tint : it.Albedo;
+            Mat4 modelMat = (!shadowActive || it.ReceiveShadow) ? it.Model : null;
+            int ok;
+            if (it.IsSkinned) {
+                if (it.Skeleton != null) { canvas.SetBones3D(it.Skeleton); }
+                ok = canvas.DrawMesh3DSkinned(it.MeshKey, this.scratch, modelMat, tint, it.TextureKey);
+            } else {
+                ok = canvas.DrawMesh3DEx(it.MeshKey, this.scratch, modelMat, tint, it.TextureKey);
+            }
+            if (ok == 1) { drawn = drawn + 1; }
+            oi = oi + 1;
+        }
+
+        if (zPrePassActive) {
+            canvas.DepthPrePassRelease();
+        }
+        // Pass 3：透明与加法辉光层（仅当本帧存在透明项时执行，无透明物体时零扫描开销）
+        if (plan.HasTransparentItems()) {
+            bool hasTransparent = false;
+            for (int i = 0; i < n; i = i + 1) {
+                RenderItem it = pool[ord[i]];
+                if (it != null && it.MeshKey > 0 && it.Layer == 1) {
+                    hasTransparent = true;
+                    canvas.SetBlendMode3D(it.Material.AdditiveBlend ? 2 : 1, false);
+                    ApplyMaterial(canvas, it, lastMat);
+                    lastMat = it;
+                    RenderTransform.MulInto(this.scratch, vp, it.Model);
+                    int tint = this.UseCpuLighting ? it.Tint : it.Albedo;
+                    Mat4 modelMat = (!shadowActive || it.ReceiveShadow) ? it.Model : null;
+                    int ok;
+                    if (it.IsSkinned) {
+                        if (it.Skeleton != null) { canvas.SetBones3D(it.Skeleton); }
+                        ok = canvas.DrawMesh3DSkinned(it.MeshKey, this.scratch, modelMat, tint, it.TextureKey);
+                    } else {
+                        ok = canvas.DrawMesh3DEx(it.MeshKey, this.scratch, modelMat, tint, it.TextureKey);
+                    }
+                    if (ok == 1) { drawn = drawn + 1; }
+                }
+            }
+            if (hasTransparent) {
+                canvas.SetBlend3D(false, true);
+            }
+        }
+        canvas.EndFrame3D();
+        if (shadowActive && !this.CacheStaticShadows) { canvas.ShadowClear(); }
+        if (GameGpuState.NormalKey.Length > 0 || GameGpuState.NormalScale != 0.0f) { canvas.SetNormalMap3D("", 0.0f); }
+        if (GameGpuState.OrmKey.Length > 0 || GameGpuState.AoStrength != 1.0f) { canvas.SetPbrMaps3D("", 1.0f); }
+        if (GameGpuState.AlphaCutoff != 0.0f) { canvas.SetAlphaCutoff3D(0.0f); }
+        if (GameGpuState.EmissiveKey.Length > 0) { canvas.SetEmissiveMap3D(""); }
+        if (GameGpuState.UvScaleU != 1.0f || GameGpuState.UvScaleV != 1.0f || GameGpuState.UvOffsetU != 0.0f || GameGpuState.UvOffsetV != 0.0f) {
+            canvas.SetUvTransform3D(1.0f, 1.0f, 0.0f, 0.0f);
+        }
+        if (GameGpuState.WindAmp != 0.0f) { canvas.SetWindSway3D(false, 0.0f, 1.5f, 0.0f, 1.0f); }
+        if (GameGpuState.IsVfxActive()) {
+            this.ResetVfxState(canvas);
+        }
+        if (GameGpuState.CullMode != 0) { canvas.SetCull3D(0); }
+        canvas.SetMaterial3D(0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+        canvas.SetFog3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+        canvas.SetHemisphereAmbient3D(false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        canvas.SetPointLights3D(null, null);
+        canvas.SetSpotLights3D(null, null, null);
+        if (drawn > 0 && this.EnableSsr && this.SsrStrength > 0.001f) {
+            canvas.ScreenReflections3D(plan.Camera, this.SsrStrength, this.SsrMaxDistance, this.SsrThickness, this.SsrFresnelF0);
+        }
+        if (drawn > 0 && this.EnableTaa) {
+            if (!this.taaHasPrevVp) {
+                RenderTransform.Copy(this.taaPrevVp, this.taaUnjitteredVp);
+            }
+            if (Mat4.InvertInto(this.taaInvCurrVp, this.taaUnjitteredVp)) {
+                canvas.TaaResolve3D(this.taaInvCurrVp, this.taaPrevVp, this.TaaBlendAlpha, 1.0f);
+                RenderTransform.Copy(this.taaPrevVp, this.taaUnjitteredVp);
+                this.taaHasPrevVp = true;
+            }
+        }
+        if (drawn > 0 && this.PostProcess != null && this.PostProcess.HasGpuPassEffect()) {
+            canvas.PostProcess3D(this.PostProcess);
+        }
+        return drawn > 0 ? 1 : 0;
+    }
+
+    private void ResetVfxState(Canvas canvas) {
+        canvas.SetRimLight3D(0.0f, 0.0f, 0.0f, 3.0f);
+        canvas.SetToonShading3D(0.0f, 0.35f);
+        canvas.SetDissolve3D(0.0f, 0.08f, 1.0f, 0.4f, 0.05f);
+        canvas.SetClipPlane3D(false, 0.0f, 1.0f, 0.0f, 0.0f);
+        canvas.SetTriplanar3D(false, 1.0f, 4.0f);
+        canvas.SetHitFlash3D(1.0f, 1.0f, 1.0f, 0.0f);
+        canvas.SetHoloScan3D(false, 12.0f, 0.0f, 0.0f, 0.0f, 0.9f, 1.0f);
+        canvas.SetTopCover3D(false, 0.5f, 0.25f, 0.0f, 0.95f, 0.97f, 1.0f);
+        canvas.SetDistanceFade3D(false, 0.5f, 2.0f);
+        canvas.SetWorldGrid3D(false, 1.0f, 0.05f, 0.0f, 0.0f, 0.9f, 1.0f);
+        canvas.SetWaterCaustics3D(false, 1.0f, 0.0f, 0.0f, 0.4f, 0.9f, 1.0f);
+        canvas.SetIceFrost3D(false, 2.0f, 0.0f, 2.5f, 0.65f, 0.92f, 1.0f);
+        canvas.SetLavaCrust3D(false, 1.5f, 0.0f, 0.18f, 0.0f, 1.0f, 0.35f, 0.04f);
+        canvas.SetIridescence3D(false, 2.0f, 0.0f, 0.0f);
+        canvas.SetSonarPulse3D(false, 0.0f, 0.0f, 0.0f, 1.0f, 0.6f, 0.0f, 0.1f, 0.9f, 1.0f);
+        canvas.SetForceFieldHex3D(false, 2.0f, 0.0f, 0.10f, 0.0f, 0.1f, 0.75f, 1.0f);
+        canvas.SetRainRipples3D(false, 2.0f, 0.0f, 0.0f, 0.75f, 0.88f, 1.0f);
+        canvas.SetXraySilhouette3D(false, 2.5f, 0.0f, 0.2f, 0.85f, 1.0f);
+        canvas.SetPortalVortex3D(false, 3.0f, 0.0f, 0.0f, 0.55f, 0.25f, 1.0f);
+        canvas.SetBlueprintWire3D(false, 2.0f, 0.06f, 0.0f, 0.15f, 0.78f, 1.0f);
+        canvas.SetHeatHazeShimmer3D(false, 4.0f, 0.0f, 0.0f, 1.0f, 0.55f, 0.18f);
+        canvas.SetPixelDitherFade3D(false, 1.0f, 1.0f);
+        canvas.SetCrosshatchInk3D(false, 8.0f, 0.0f, 0.05f, 0.05f, 0.08f);
+        canvas.SetAnisoBrushed3D(false, 12.0f, 16.0f, 0.0f, 0.85f, 0.90f, 1.0f);
+        canvas.SetVelvetSheen3D(false, 0.35f, 16.0f, 0.0f, 0.95f, 0.78f, 1.0f);
+        canvas.SetSubsurfaceWrap3D(false, 0.5f, 0.0f, 3.0f, 1.0f, 0.35f, 0.20f);
+        canvas.SetHeightFog3D(false, 0.0f, 1.0f, 0.8f, 0.0f, 0.0f, 0.0f);
+    }
+
+    // 按 Practical Split Scheme（对数/线性混合）构建 3 级联纹素对齐正交光空间矩阵（零相机移动闪烁）。
+    private void BuildCsmLightVps(RenderPlan plan, int cascadeSz) {
+        Vector3 lightDir = ShadowFallbackDir;
+        if (plan.Lights != null) {
+            for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+                Light lt = plan.Lights[i];
+                if (lt != null && lt.Enabled && lt.Kind == LightKind.Directional) {
+                    lightDir = lt.Direction;
+                    break;
+                }
+            }
+        }
+        float len = (float)Math.Sqrt((double)(lightDir.X * lightDir.X + lightDir.Y * lightDir.Y + lightDir.Z * lightDir.Z));
+        if (len < 1e-5f) {
+            lightDir = ShadowFallbackDir;
+            len = (float)Math.Sqrt((double)(lightDir.X * lightDir.X + lightDir.Y * lightDir.Y + lightDir.Z * lightDir.Z));
+        }
+        float lx = lightDir.X / len;
+        float ly = lightDir.Y / len;
+        float lz = lightDir.Z / len;
+        Vector3 up = (ly > 0.95f || ly < -0.95f) ? new Vector3(0.0f, 0.0f, 1.0f) : new Vector3(0.0f, 1.0f, 0.0f);
+
+        Camera3D cam = plan.Camera;
+        Vector3 camPos = cam.Position;
+        Vector3 camFwd = cam.Forward();
+        float nearD = cam.NearPlane > 0.1f ? cam.NearPlane : 0.1f;
+        float maxD = this.CsmMaxDistance > 10.0f ? this.CsmMaxDistance : 120.0f;
+        if (cam.FarPlane > nearD + 1.0f && maxD > cam.FarPlane) { maxD = cam.FarPlane; }
+        float lam = this.CsmLambda;
+        if (lam < 0.0f) { lam = 0.0f; }
+        if (lam > 1.0f) { lam = 1.0f; }
+
+        float prevSplit = nearD;
+        float distBack = this.ShadowDistance > 1.0f ? this.ShadowDistance : 20.0f;
+        for (int c = 0; c < GameGpuState.CsmCascades; c = c + 1) {
+            float p = (float)(c + 1) / (float)GameGpuState.CsmCascades;
+            float logS = nearD * (float)Math.Pow((double)(maxD / nearD), (double)p);
+            float uniS = nearD + (maxD - nearD) * p;
+            float split = lam * logS + (1.0f - lam) * uniS;
+            float sliceMid = (prevSplit + split) * 0.5f;
+            float sliceHalf = (split - prevSplit) * 0.5f;
+            // 覆盖当前视锥切片的保守正交半边长（含水平张角余量）
+            float halfExt = sliceHalf * 1.35f + split * 0.42f;
+            if (halfExt < 4.0f) { halfExt = 4.0f; }
+
+            Vector3 center = new Vector3(
+                camPos.X + camFwd.X * sliceMid,
+                camPos.Y + camFwd.Y * sliceMid,
+                camPos.Z + camFwd.Z * sliceMid);
+            // 纹素对齐（world-space texel snapping），消除相机移动时阴影边缘抖动
+            float texelWorld = (halfExt * 2.0f) / (float)(cascadeSz > 0 ? cascadeSz : 512);
+            if (texelWorld > 1e-5f) {
+                center = new Vector3(
+                    (float)Math.Floor((double)(center.X / texelWorld)) * texelWorld,
+                    (float)Math.Floor((double)(center.Y / texelWorld)) * texelWorld,
+                    (float)Math.Floor((double)(center.Z / texelWorld)) * texelWorld);
+            }
+            float pull = distBack + halfExt * 1.5f;
+            Mat4.LookAtInto(this.shadowView,
+                center.X - lx * pull, center.Y - ly * pull, center.Z - lz * pull,
+                center.X, center.Y, center.Z,
+                up.X, up.Y, up.Z);
+            BuildOrthoGlInto(this.shadowProj, -halfExt, halfExt, -halfExt, halfExt, 0.5f, pull * 2.5f + halfExt * 2.0f);
+            Mat4 dstVp = c == 0 ? this.csmVp0 : (c == 1 ? this.csmVp1 : this.csmVp2);
+            RenderTransform.MulInto(dstVp, this.shadowProj, this.shadowView);
+            prevSplit = split;
+        }
+    }
+
+    private void RenderShadowCasters(Canvas canvas, Frustum shFrustum, List<RenderItem> pool, int[] ord, int n, int batchCap) {
+        RenderItem lastShadowWind = null;
+        int si = 0;
+        while (si < n) {
+            RenderItem it = pool[ord[si]];
+            if (it == null || it.MeshKey <= 0 || !it.CastShadow || it.Layer == 1) {
+                si = si + 1;
+                continue;
+            }
+            if (lastShadowWind == null || !SameWindSway(lastShadowWind, it)) {
+                canvas.SetWindSway3D(it.Material.WindSwayEnabled, it.Material.WindSwayAmplitude,
+                    it.Material.WindSwayFrequency, it.Material.WindSwayPhase, it.Material.WindSwayHeightScale);
+                lastShadowWind = it;
+            }
+            if (it.IsSkinned) {
+                if (it.Skeleton != null) { canvas.SetBones3D(it.Skeleton); }
+                canvas.ShadowDrawSkinned(it.MeshKey, it.Model);
+                si = si + 1;
+                continue;
+            }
+            int sj = si + 1;
+            Material shadowPrevMat = it.Material;
+            while (sj < n) {
+                RenderItem nxt = pool[ord[sj]];
+                if (nxt == null || nxt.MeshKey <= 0 || !nxt.CastShadow || nxt.Layer == 1) { break; }
+                if (nxt.IsSkinned || nxt.MeshKey != it.MeshKey) { break; }
+                if (nxt.Material != shadowPrevMat) {
+                    if (!SameWindSway(it, nxt)) { break; }
+                    shadowPrevMat = nxt.Material;
+                }
+                sj = sj + 1;
+            }
+            if (sj - si >= 2) {
+                this.SubmitShadowRun(canvas, shFrustum, pool, ord, si, sj, it.MeshKey, batchCap);
+            } else {
+                float r = it.BoundsRadius;
+                if (r <= 0.0f || shFrustum.ContainsSphere(it.Model.m[3], it.Model.m[7], it.Model.m[11], r)) {
+                    canvas.ShadowDraw(it.MeshKey, it.Model);
+                }
+            }
+            si = sj;
+        }
+    }
+
+    // 深度预通道：将所有无 AlphaCutoff/无风吹的静态不透明几何先写入深度缓冲，主 Pass 以 EQUAL 免过绘。
+    private bool RunDepthPrePass(Canvas canvas, Mat4 vp, List<RenderItem> pool, int[] ord, int n, int batchCap) {
+        // 含 alpha-cutout / dissolve / dither / wind 的不透明物不能进纯深度预通道，先做快速筛选
+        nint buf = this.batch.RawBuffer();
+        int cap = batchCap < GameGpuState.InstanceCap ? batchCap : GameGpuState.InstanceCap;
+        if (cap <= 0 || buf == (nint)0) { return false; }
+        if (canvas.DepthPrePassBegin(vp) == 0) { return false; }
+        int i = 0;
+        while (i < n) {
+            RenderItem it = pool[ord[i]];
+            if (it == null || it.MeshKey <= 0 || it.Layer != 0 || it.IsSkinned
+                || it.Material.AlphaCutoff > 0.0001f || it.Material.DissolveThreshold > 0.0001f
+                || it.Material.PixelDitherEnabled || it.Material.WindSwayEnabled) {
+                i = i + 1;
+                continue;
+            }
+            int meshKey = it.MeshKey;
+            int outCount = 0;
+            while (i < n) {
+                RenderItem cur = pool[ord[i]];
+                if (cur == null || cur.MeshKey != meshKey || cur.Layer != 0 || cur.IsSkinned
+                    || cur.Material.AlphaCutoff > 0.0001f || cur.Material.DissolveThreshold > 0.0001f
+                    || cur.Material.PixelDitherEnabled || cur.Material.WindSwayEnabled) {
+                    break;
+                }
+                float[] m = cur.Model.m;
+                nint p = buf + (nint)(outCount * 80);
+                Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
+                Vector128.Store(p + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+                Vector128.Store(p + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+                Vector128.Store(p + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+                outCount = outCount + 1;
+                if (outCount == cap) {
+                    canvas.DepthPrePassDrawBatch(meshKey, buf, outCount);
+                    outCount = 0;
+                }
+                i = i + 1;
+            }
+            if (outCount > 0) {
+                canvas.DepthPrePassDrawBatch(meshKey, buf, outCount);
+            }
+        }
+        canvas.DepthPrePassEnd();
+        return true;
+    }
+
+    // 连续同网格阴影段直通填充（带阴影正交视锥剔除，跳过阴影范围外物体）。
+    private void SubmitShadowRun(Canvas canvas, Frustum shFrustum, List<RenderItem> pool, int[] ord,
+                                 int start, int end, int meshKey, int batchCap) {
+        nint buf = this.batch.RawBuffer();
+        int cap = batchCap < GameGpuState.InstanceCap ? batchCap : GameGpuState.InstanceCap;
+        if (cap <= 0 || buf == (nint)0) { return; }
+        int outCount = 0;
+        for (int pos = start; pos < end; pos = pos + 1) {
+            RenderItem cur = pool[ord[pos]];
+            float[] m = cur.Model.m;
+            float r = cur.BoundsRadius;
+            if (r > 0.0f && !shFrustum.ContainsSphere(m[3], m[7], m[11], r)) {
+                continue;
+            }
+            nint p = buf + (nint)(outCount * 80);
+            Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
+            Vector128.Store(p + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+            Vector128.Store(p + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+            Vector128.Store(p + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+            outCount = outCount + 1;
+            if (outCount == cap) {
+                canvas.ShadowDrawBatch(meshKey, buf, outCount);
+                outCount = 0;
+            }
+        }
+        if (outCount > 0) {
+            canvas.ShadowDrawBatch(meshKey, buf, outCount);
+        }
+    }
+
+    // 连续同网格/同贴图/同着色状态不透明段直通填充。
+    private int SubmitLitRun(Canvas canvas, Mat4 vp, List<RenderItem> pool, int[] ord, int start, int end,
+                             int meshKey, string textureKey, int batchCap) {
+        nint buf = this.batch.RawBuffer();
+        int cap = batchCap < GameGpuState.InstanceCap ? batchCap : GameGpuState.InstanceCap;
+        if (cap <= 0 || buf == (nint)0) { return 0; }
+        bool useCpu = this.UseCpuLighting;
+        int drawn = 0;
+        int pos = start;
+        while (pos < end) {
+            int chunk = end - pos;
+            if (chunk > cap) { chunk = cap; }
+            for (int i = 0; i < chunk; i = i + 1) {
+                RenderItem cur = pool[ord[pos + i]];
+                float[] m = cur.Model.m;
+                nint p = buf + (nint)(i * 80);
+                Vector128.Store(p, Vector128.Create(m[0], m[4], m[8], m[12]));
+                Vector128.Store(p + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+                Vector128.Store(p + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+                Vector128.Store(p + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+                int tintArgb = useCpu ? cur.Tint : cur.Albedo;
+                if (tintArgb == -1) {
+                    Vector128.Store(p + (nint)64, Vector128.Create(1.0f));
+                } else {
+                    Vector128.Store(p + (nint)64, Vector128.Create(
+                        (float)((tintArgb >> 16) & 255) * 0.0039215686f,
+                        (float)((tintArgb >> 8) & 255) * 0.0039215686f,
+                        (float)(tintArgb & 255) * 0.0039215686f,
+                        (float)((tintArgb >> 24) & 255) * 0.0039215686f
+                    ));
+                }
+            }
+            if (canvas.DrawMesh3DBatchLit(meshKey, textureKey, vp, buf, chunk) == 1) {
+                drawn = drawn + chunk;
+            }
+            pos = pos + chunk;
+        }
+        return drawn;
+    }
+
+    private static bool SameWindSway(RenderItem a, RenderItem b) {
+        if (a.Material == b.Material) { return true; }
+        return a.Material.SameWindSway(b.Material);
+    }
+
+    private static bool SameMaterial(RenderItem a, RenderItem b) {
+        if (a == b || a.Material == b.Material) { return true; }
+        return a.Material.ShadingEquals(b.Material);
+    }
+
+    private static void ApplyMaterial(Canvas canvas, RenderItem it, RenderItem prev) {
+        if (prev != null && SameMaterial(prev, it)) { return; }
+        GameGpuFrameStats.MaterialApplies = GameGpuFrameStats.MaterialApplies + 1;
+        canvas.SetMaterial3D(it.Material.Metallic, it.Material.Roughness,
+                             it.Material.EmissiveRed, it.Material.EmissiveGreen, it.Material.EmissiveBlue);
+        canvas.SetNormalMap3D(it.Material.NormalMapKey, it.Material.NormalScale);
+        canvas.SetPbrMaps3D(it.Material.OrmMapKey, it.Material.AoStrength);
+        canvas.SetAlphaCutoff3D(it.Material.AlphaCutoff);
+        canvas.SetEmissiveMap3D(it.Material.EmissiveMapKey);
+        canvas.SetUvTransform3D(it.Material.UvScaleU, it.Material.UvScaleV, it.Material.UvOffsetU, it.Material.UvOffsetV);
+        // 仅当当前材质或上一状态启用过 VFX / 顶点微风时才同步 26 项程序化特效状态，纯 PBR 场景零无效调用。
+        if (it.Material.HasAnyVfx() || GameGpuState.IsVfxActive() || GameGpuState.WindAmp != 0.0f) {
+            canvas.SetRimLight3D(it.Material.RimRed, it.Material.RimGreen, it.Material.RimBlue, it.Material.RimPower);
+            canvas.SetToonShading3D(it.Material.ToonBands, it.Material.ToonSpecularStep);
+            canvas.SetDissolve3D(it.Material.DissolveThreshold, it.Material.DissolveEdgeWidth,
+                it.Material.DissolveEdgeRed, it.Material.DissolveEdgeGreen, it.Material.DissolveEdgeBlue);
+            canvas.SetTriplanar3D(it.Material.TriplanarEnabled, it.Material.TriplanarScale, it.Material.TriplanarSharpness);
+            canvas.SetHitFlash3D(it.Material.HitFlashRed, it.Material.HitFlashGreen, it.Material.HitFlashBlue, it.Material.HitFlashAmount);
+            canvas.SetHoloScan3D(it.Material.HoloScanEnabled, it.Material.HoloScanFrequency, it.Material.HoloScanPhase,
+                it.Material.HoloScanStrength, it.Material.HoloScanRed, it.Material.HoloScanGreen, it.Material.HoloScanBlue);
+            canvas.SetTopCover3D(it.Material.TopCoverEnabled, it.Material.TopCoverThreshold, it.Material.TopCoverSharpness,
+                it.Material.TopCoverAmount, it.Material.TopCoverRed, it.Material.TopCoverGreen, it.Material.TopCoverBlue);
+            canvas.SetWindSway3D(it.Material.WindSwayEnabled, it.Material.WindSwayAmplitude,
+                it.Material.WindSwayFrequency, it.Material.WindSwayPhase, it.Material.WindSwayHeightScale);
+            canvas.SetDistanceFade3D(it.Material.DistanceFadeEnabled, it.Material.DistanceFadeStart, it.Material.DistanceFadeEnd);
+            canvas.SetWorldGrid3D(it.Material.WorldGridEnabled, it.Material.WorldGridCellSize, it.Material.WorldGridLineWidth,
+                it.Material.WorldGridStrength, it.Material.WorldGridRed, it.Material.WorldGridGreen, it.Material.WorldGridBlue);
+            canvas.SetWaterCaustics3D(it.Material.WaterCausticsEnabled, it.Material.WaterCausticsScale,
+                it.Material.WaterCausticsPhase, it.Material.WaterCausticsStrength,
+                it.Material.WaterCausticsRed, it.Material.WaterCausticsGreen, it.Material.WaterCausticsBlue);
+            canvas.SetIceFrost3D(it.Material.IceFrostEnabled, it.Material.IceFrostScale,
+                it.Material.IceFrostGlintStrength, it.Material.IceFrostFresnelPower,
+                it.Material.IceFrostRed, it.Material.IceFrostGreen, it.Material.IceFrostBlue);
+            canvas.SetLavaCrust3D(it.Material.LavaCrustEnabled, it.Material.LavaCrustScale,
+                it.Material.LavaCrustPhase, it.Material.LavaCrustCrackWidth, it.Material.LavaCrustStrength,
+                it.Material.LavaCrustRed, it.Material.LavaCrustGreen, it.Material.LavaCrustBlue);
+            canvas.SetIridescence3D(it.Material.IridescenceEnabled, it.Material.IridescenceFilmThickness,
+                it.Material.IridescencePhaseShift, it.Material.IridescenceStrength);
+            canvas.SetSonarPulse3D(it.Material.SonarPulseEnabled,
+                it.Material.SonarOriginX, it.Material.SonarOriginY, it.Material.SonarOriginZ,
+                it.Material.SonarRadius, it.Material.SonarRingWidth, it.Material.SonarStrength,
+                it.Material.SonarRed, it.Material.SonarGreen, it.Material.SonarBlue);
+            canvas.SetForceFieldHex3D(it.Material.ForceFieldEnabled, it.Material.ForceFieldScale,
+                it.Material.ForceFieldPhase, it.Material.ForceFieldEdgeWidth, it.Material.ForceFieldStrength,
+                it.Material.ForceFieldRed, it.Material.ForceFieldGreen, it.Material.ForceFieldBlue);
+            canvas.SetRainRipples3D(it.Material.RainRipplesEnabled, it.Material.RainRipplesScale,
+                it.Material.RainRipplesPhase, it.Material.RainRipplesStrength,
+                it.Material.RainRipplesRed, it.Material.RainRipplesGreen, it.Material.RainRipplesBlue);
+            canvas.SetXraySilhouette3D(it.Material.XraySilhouetteEnabled, it.Material.XraySilhouettePower,
+                it.Material.XraySilhouetteStrength, it.Material.XraySilhouetteRed,
+                it.Material.XraySilhouetteGreen, it.Material.XraySilhouetteBlue);
+            canvas.SetPortalVortex3D(it.Material.PortalVortexEnabled, it.Material.PortalVortexSwirlTurns,
+                it.Material.PortalVortexPhase, it.Material.PortalVortexStrength,
+                it.Material.PortalVortexRed, it.Material.PortalVortexGreen, it.Material.PortalVortexBlue);
+            canvas.SetBlueprintWire3D(it.Material.BlueprintWireEnabled, it.Material.BlueprintWireDensity,
+                it.Material.BlueprintWireLineWidth, it.Material.BlueprintWireStrength,
+                it.Material.BlueprintWireRed, it.Material.BlueprintWireGreen, it.Material.BlueprintWireBlue);
+            canvas.SetHeatHazeShimmer3D(it.Material.HeatHazeEnabled, it.Material.HeatHazeFreq,
+                it.Material.HeatHazePhase, it.Material.HeatHazeStrength,
+                it.Material.HeatHazeRed, it.Material.HeatHazeGreen, it.Material.HeatHazeBlue);
+            canvas.SetPixelDitherFade3D(it.Material.PixelDitherEnabled, it.Material.PixelDitherOpacity,
+                it.Material.PixelDitherScale);
+            canvas.SetCrosshatchInk3D(it.Material.CrosshatchEnabled, it.Material.CrosshatchDensity,
+                it.Material.CrosshatchStrength, it.Material.CrosshatchRed, it.Material.CrosshatchGreen, it.Material.CrosshatchBlue);
+            canvas.SetAnisoBrushed3D(it.Material.AnisoBrushedEnabled, it.Material.AnisoBrushedGrainFreq,
+                it.Material.AnisoBrushedAnisotropy, it.Material.AnisoBrushedStrength,
+                it.Material.AnisoBrushedRed, it.Material.AnisoBrushedGreen, it.Material.AnisoBrushedBlue);
+            canvas.SetVelvetSheen3D(it.Material.VelvetSheenEnabled, it.Material.VelvetSheenRoughness,
+                it.Material.VelvetSheenWeaveFreq, it.Material.VelvetSheenStrength,
+                it.Material.VelvetSheenRed, it.Material.VelvetSheenGreen, it.Material.VelvetSheenBlue);
+            canvas.SetSubsurfaceWrap3D(it.Material.SubsurfaceEnabled, it.Material.SubsurfaceWrap,
+                it.Material.SubsurfaceTranslucency, it.Material.SubsurfacePower,
+                it.Material.SubsurfaceRed, it.Material.SubsurfaceGreen, it.Material.SubsurfaceBlue);
+        }
+        canvas.SetCull3D(it.Material.CullMode);
+    }
+
+    // 释放批次缓冲。此后本对象不可再用。
+    public void Dispose() {
+        if (this.batch != null) {
+            this.batch.Dispose();
+            this.batch = null;
+        }
+    }
+}

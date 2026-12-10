@@ -1,0 +1,268 @@
+// GameGpuIbl.zan: GPU 预过滤八面体环境贴图（Octahedral PMREM IBL）。
+//
+// 将程序化物理大气天空（或自定义等距柱状环境贴图）按 GGX 粗糙度分级预过滤为 6 级 Mipmap（128×128 → 4×4）：
+//   - Mip 0：镜面反射环境（roughness = 0.0）；
+//   - Mip 1..4：GGX 重要性采样预过滤镜面环境（roughness = 0.2..0.8）；
+//   - Mip 5：余弦加权半球漫反射辐照度（Irradiance）；
+// 存储于 RGBA8（0.25× 线性 HDR 范围 0..4.0），绑定至纹理单元 9（IblTextureUnit），
+// 主 PBR 着色器单次 textureLod 即可采样全向环境镜面反射与漫反射，全平台 GL 3.3 / 4.3 / GLES 3.0 通用。
+
+using System;
+using Gui.Graphics.Gl;
+
+namespace Zan.Game.Graphics.Gpu;
+
+internal static class GameGpuIbl {
+    public const int BaseSize = 128;
+    public const int MipLevels = 6; // 128, 64, 32, 16, 8, 4
+    public const float MaxLod = 5.0f;
+
+    public static uint IblTex;
+    public static bool Ready;
+    public static ulong ReadyEpoch;
+
+    private static uint bakeFbo;
+    private static uint bakeProg;
+    private static int uEnvTex = -1;
+    private static int uSunDir = -1;
+    private static int uSunColor = -1;
+    private static int uSkyTop = -1;
+    private static int uSkyHorizon = -1;
+    private static int uGround = -1;
+    private static int uParams = -1; // (roughness, useEnvTex, isIrradiance, intensity)
+
+    public static void Reset(bool deleteGl) {
+        GlApi gl = deleteGl ? GameGpuState.Gl : null;
+        if (gl != null) {
+            if (bakeProg != 0u) { gl.DeleteProgram(bakeProg); }
+            if (bakeFbo != 0u) { GlBridge.DeleteOne(gl.DeleteFramebuffers, bakeFbo); }
+            if (IblTex != 0u) { GlBridge.DeleteOne(gl.DeleteTextures, IblTex); }
+        }
+        bakeProg = 0u;
+        bakeFbo = 0u;
+        IblTex = 0u;
+        Ready = false;
+        ReadyEpoch = 0UL;
+        GameGpuState.IblOn = 0;
+        uEnvTex = -1; uSunDir = -1; uSunColor = -1; uSkyTop = -1; uSkyHorizon = -1; uGround = -1; uParams = -1;
+    }
+
+    private static bool EnsureProgram(GlApi gl) {
+        if (bakeProg != 0u) { return true; }
+        string head = GameGpuShaders.GlslHeader(gl);
+        string fs = head
+            + "uniform sampler2D uEnvTex;\n"
+            + "uniform vec3 uSunDir;\n"
+            + "uniform vec3 uSunColor;\n"
+            + "uniform vec3 uSkyTop;\n"
+            + "uniform vec3 uSkyHorizon;\n"
+            + "uniform vec3 uGround;\n"
+            + "uniform vec4 uParams;\n"
+            + "in vec2 v_uv;\n"
+            + "out vec4 frag;\n"
+            + "vec3 octDecode(vec2 uv) {\n"
+            + "    vec2 f = uv * 2.0 - 1.0;\n"
+            + "    vec3 n = vec3(f.x, 1.0 - abs(f.x) - abs(f.y), f.y);\n"
+            + "    if (n.y < 0.0) {\n"
+            + "        vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.z >= 0.0 ? 1.0 : -1.0);\n"
+            + "        n.xz = (1.0 - abs(n.zx)) * s;\n"
+            + "    }\n"
+            + "    return normalize(n);\n"
+            + "}\n"
+            + "vec3 sampleEnv(vec3 dir) {\n"
+            + "    if (uParams.y > 0.5) {\n"
+            + "        float u = atan(dir.z, dir.x) * 0.15915494 + 0.5;\n"
+            + "        float v = asin(clamp(dir.y, -1.0, 1.0)) * 0.31830989 + 0.5;\n"
+            + "        vec3 c = texture(uEnvTex, vec2(u, v)).rgb;\n"
+            + "        return pow(max(c, vec3(0.0)), vec3(2.2)) * uParams.w;\n"
+            + "    }\n"
+            + "    float y = dir.y;\n"
+            + "    vec3 c = (y >= 0.0)\n"
+            + "        ? mix(uSkyHorizon, uSkyTop, pow(clamp(y, 0.0, 1.0), 0.55))\n"
+            + "        : mix(uSkyHorizon, uGround, pow(clamp(-y, 0.0, 1.0), 0.45));\n"
+            + "    float sd = max(dot(dir, normalize(uSunDir)), 0.0);\n"
+            + "    c += uSunColor * (pow(sd, 24.0) * 0.25 + pow(sd, 256.0) * 2.4);\n"
+            + "    return c * uParams.w;\n"
+            + "}\n"
+            + "vec2 hammersley(int i, int n) {\n"
+            + "    uint bits = uint(i);\n"
+            + "    bits = (bits << 16u) | (bits >> 16u);\n"
+            + "    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);\n"
+            + "    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);\n"
+            + "    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);\n"
+            + "    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);\n"
+            + "    return vec2(float(i) / float(n), float(bits) * 2.3283064365386963e-10);\n"
+            + "}\n"
+            + "void main() {\n"
+            + "    vec3 N = octDecode(v_uv);\n"
+            + "    float rough = clamp(uParams.x, 0.0, 1.0);\n"
+            + "    if (rough < 0.02 && uParams.z < 0.5) {\n"
+            + "        frag = vec4(clamp(sampleEnv(N) * 0.25, vec3(0.0), vec3(1.0)), 1.0);\n"
+            + "        return;\n"
+            + "    }\n"
+            + "    vec3 up = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);\n"
+            + "    vec3 T = normalize(cross(up, N));\n"
+            + "    vec3 B = cross(N, T);\n"
+            + "    vec3 acc = vec3(0.0);\n"
+            + "    float wSum = 0.0;\n"
+            + "    const int SAMPLES = 32;\n"
+            + "    float a = max(rough * rough, 0.02);\n"
+            + "    for (int i = 0; i < SAMPLES; ++i) {\n"
+            + "        vec2 xi = hammersley(i, SAMPLES);\n"
+            + "        float phi = 6.2831853 * xi.x;\n"
+            + "        float cosTheta;\n"
+            + "        if (uParams.z > 0.5) {\n"
+            + "            cosTheta = sqrt(max(1.0 - xi.y, 0.0));\n"
+            + "        } else {\n"
+            + "            cosTheta = sqrt(max((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y), 0.0));\n"
+            + "        }\n"
+            + "        float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));\n"
+            + "        vec3 H = T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + N * cosTheta;\n"
+            + "        vec3 L = (uParams.z > 0.5) ? H : normalize(2.0 * dot(N, H) * H - N);\n"
+            + "        float ndl = max(dot(N, L), 0.0);\n"
+            + "        if (ndl > 0.0) {\n"
+            + "            acc += sampleEnv(L) * ndl;\n"
+            + "            wSum += ndl;\n"
+            + "        }\n"
+            + "    }\n"
+            + "    vec3 prefiltered = acc / max(wSum, 0.0001);\n"
+            + "    frag = vec4(clamp(prefiltered * 0.25, vec3(0.0), vec3(1.0)), 1.0);\n"
+            + "}\n";
+        bakeProg = GlBridge.GpuProgram(head + GameGpuPostShaders.PostVs(), fs);
+        if (bakeProg == 0u) { return false; }
+        uEnvTex = GlBridge.UniformLoc(gl, bakeProg, "uEnvTex");
+        uSunDir = GlBridge.UniformLoc(gl, bakeProg, "uSunDir");
+        uSunColor = GlBridge.UniformLoc(gl, bakeProg, "uSunColor");
+        uSkyTop = GlBridge.UniformLoc(gl, bakeProg, "uSkyTop");
+        uSkyHorizon = GlBridge.UniformLoc(gl, bakeProg, "uSkyHorizon");
+        uGround = GlBridge.UniformLoc(gl, bakeProg, "uGround");
+        uParams = GlBridge.UniformLoc(gl, bakeProg, "uParams");
+        return true;
+    }
+
+    private static bool EnsureTargets(GlApi gl, ulong epoch) {
+        if (IblTex != 0u && bakeFbo != 0u && ReadyEpoch == epoch) { return true; }
+        if (bakeFbo != 0u) { GlBridge.DeleteOne(gl.DeleteFramebuffers, bakeFbo); bakeFbo = 0u; }
+        if (IblTex != 0u) { GlBridge.DeleteOne(gl.DeleteTextures, IblTex); IblTex = 0u; }
+        IblTex = GlBridge.GenOne(gl.GenTextures);
+        if (IblTex == 0u) { return false; }
+        gl.ActiveTexture(GlBridge.TEXTURE0);
+        gl.BindTexture(GlBridge.TEXTURE_2D, IblTex);
+        int sz = BaseSize;
+        for (int lvl = 0; lvl < MipLevels; lvl = lvl + 1) {
+            gl.TexImage2D(GlBridge.TEXTURE_2D, lvl, (int)GlBridge.RGBA8, sz, sz, 0,
+                GlBridge.RGBA, GlBridge.UNSIGNED_BYTE, 0);
+            sz = sz > 1 ? (sz >> 1) : 1;
+        }
+        gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MIN_FILTER, GuiGlBindings.GlLinearMipmapLinear);
+        gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MAG_FILTER, (int)GlBridge.LINEAR);
+        gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_S, (int)GlBridge.CLAMP_TO_EDGE);
+        gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_T, (int)GlBridge.CLAMP_TO_EDGE);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureBaseLevel, 0);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMaxLevel, MipLevels - 1);
+        bakeFbo = GlBridge.GenOne(gl.GenFramebuffers);
+        if (bakeFbo == 0u) { GlBridge.DeleteOne(gl.DeleteTextures, IblTex); IblTex = 0u; return false; }
+        if (GameGpuResources.PostVao == 0u) {
+            GameGpuResources.PostVao = GlBridge.GenOne(gl.GenVertexArrays);
+        }
+        return GameGpuResources.PostVao != 0u;
+    }
+
+    private static void SetVec3(GlApi gl, int loc, float x, float y, float z) {
+        if (loc < 0) { return; }
+        nint p = GameGpuState.FloatBuf + GameGpuState.OffTmpVec;
+        Span<float> v = new Span<float>(p, 3);
+        v[0] = x; v[1] = y; v[2] = z;
+        gl.Uniform3fv(loc, 1, p);
+    }
+
+    // 烘焙程序化天空或自定义等距柱状贴图至 6 级八面体 PMREM IBL 纹理，自动激活 GameGpuState.IblOn = 1。
+    public static bool Bake(int surfaceId, string envImageKey,
+                            float sunX, float sunY, float sunZ,
+                            float sunR, float sunG, float sunB,
+                            float topR, float topG, float topB,
+                            float horR, float horG, float horB,
+                            float gndR, float gndG, float gndB,
+                            float intensity) {
+        GameGpuState.EnsureInit();
+        if (surfaceId < 0 || surfaceId >= GameGpuState.SurfaceCap) { return false; }
+        bool inFrame = GameGpuState.FrameSurface == surfaceId;
+        GpuFrameInfo frame;
+        if (inFrame) {
+            frame = GameGpuState.FrameGpu;
+        } else {
+            if (!GlBridge.GpuBegin(surfaceId, out frame)) { return false; }
+        }
+        bool ok = false;
+        if (GameGpuResources.PrepareFast(frame)) {
+            GlApi gl = GameGpuState.Gl;
+            if (gl != null && EnsureProgram(gl) && EnsureTargets(gl, frame.Epoch)) {
+                uint srcEnvTex = 0u;
+                bool useTex = envImageKey != null && envImageKey.Length > 0;
+                if (useTex) {
+                    srcEnvTex = GameGpuResources.ResolveTex(envImageKey, false);
+                    if (srcEnvTex == 0u) { useTex = false; }
+                }
+
+                gl.Disable(GlBridge.SCISSOR_TEST);
+                gl.Disable(GlBridge.DEPTH_TEST);
+                gl.Disable(GlBridge.BLEND);
+                gl.BindFramebuffer(GlBridge.FRAMEBUFFER, bakeFbo);
+                gl.UseProgram(bakeProg);
+                if (useTex) {
+                    gl.ActiveTexture(GlBridge.TEXTURE0);
+                    gl.BindTexture(GlBridge.TEXTURE_2D, srcEnvTex);
+                    if (uEnvTex >= 0) { gl.Uniform1i(uEnvTex, 0); }
+                }
+                SetVec3(gl, uSunDir, sunX, sunY, sunZ);
+                SetVec3(gl, uSunColor, sunR, sunG, sunB);
+                SetVec3(gl, uSkyTop, topR, topG, topB);
+                SetVec3(gl, uSkyHorizon, horR, horG, horB);
+                SetVec3(gl, uGround, gndR, gndG, gndB);
+                float inten = intensity > 0.0f ? intensity : 1.0f;
+
+                GameGpuResources.BindVao(gl, GameGpuResources.PostVao);
+                int sz = BaseSize;
+                for (int lvl = 0; lvl < MipLevels; lvl = lvl + 1) {
+                    gl.FramebufferTexture2D(GlBridge.FRAMEBUFFER, GlBridge.COLOR_ATTACHMENT0, GlBridge.TEXTURE_2D, IblTex, lvl);
+                    gl.Viewport(0, 0, sz, sz);
+                    float rough = (float)lvl / MaxLod;
+                    float isIrr = (lvl == MipLevels - 1) ? 1.0f : 0.0f;
+                    if (uParams >= 0) { gl.Uniform4f(uParams, rough, useTex ? 1.0f : 0.0f, isIrr, inten); }
+                    GameGpuFrameStats.Draw(1);
+                    gl.DrawArrays(GlBridge.TRIANGLES, 0, 3);
+                    sz = sz > 1 ? (sz >> 1) : 1;
+                }
+                GameGpuResources.BindVao(gl, 0u);
+                gl.BindFramebuffer(GlBridge.FRAMEBUFFER, frame.Framebuffer);
+                if (inFrame) {
+                    gl.Viewport(0, 0, frame.Width, frame.Height);
+                    gl.Enable(GlBridge.SCISSOR_TEST);
+                    gl.Enable(GlBridge.DEPTH_TEST);
+                }
+
+                Ready = true;
+                ReadyEpoch = frame.Epoch;
+                GameGpuState.IblOn = 1;
+                GameGpuState.LightVersion = GameGpuState.LightVersion + 1u;
+                GameGpuState.CurProg = 0u;
+                GameGpuState.CurBlend = 0;
+                GameGpuState.CurTex[0] = -1L;
+                GameGpuState.CurTex[(int)GameGpuResources.IblTextureUnit] = -1L;
+                ok = true;
+            }
+        }
+        if (!inFrame) {
+            GameGpuState.InvalidateGlCache();
+            GlBridge.GpuEnd(surfaceId);
+        }
+        return ok;
+    }
+
+    public static void Disable() {
+        if (GameGpuState.IblOn != 0) {
+            GameGpuState.IblOn = 0;
+            GameGpuState.LightVersion = GameGpuState.LightVersion + 1u;
+        }
+    }
+}

@@ -1,0 +1,279 @@
+// GameGpuTiledLights.zan: OpenGL 4.3 / ES 3.1 Tiled Forward+ 分簇光源剔除（16×16 屏幕瓦片，最高 512 盏动态点光）。
+//
+// 原理：
+//   - 全量点光（最高 512 盏）存于 512×2 RGBA32F 数据纹理（unit 7）；
+//   - Compute Shader 按 16×16 像素瓦片（每工作组 256 线程）并行测试全部点光球体与瓦片视锥体（可选 2.5D 深度范围），
+//     将命中本瓦片的最多 63 盏点光索引紧凑写入 RGBA32F 瓦片网格纹理（unit 8，每瓦片 16 纹素）；
+//   - 主片元着色器保持 GLSL 330 core 全平台兼容，只需 texelFetch 读取本瓦片命中列表即可 O(每瓦片光源数) 着色。
+
+using System;
+using Gui.Graphics.Gl;
+
+namespace Zan.Game.Graphics.Gpu;
+
+internal static class GameGpuTiledLights {
+    public const int TileSize = 16;
+    public const int TexelsPerTile = 16; // 16 * RGBA32F = 64 floats: [count, idx0..idx62]
+    public const int MaxLightsPerTile = 63;
+
+    public static uint TileGridTex;
+    public static int TilesX;
+    public static int TilesY;
+    public static ulong ReadyEpoch;
+    public static bool Ready;
+
+    private static uint cullProg;
+    private static int uPointLightTex = -1;
+    private static int uDepthTex = -1;
+    private static int uPointCount = -1;
+    private static int uView = -1;
+    private static int uInvProj = -1;
+    private static int uViewport = -1;
+    private static int uNearFar = -1;
+    private static int uUseDepth = -1;
+
+    public static bool IsSupported() {
+        return GuiGlBindings.HasComputeIndirect && GuiGlBindings.HasImageLoadStore;
+    }
+
+    public static void Reset(bool deleteGl) {
+        if (deleteGl) {
+            if (TileGridTex != 0U) { GuiGlBindings.DeleteTexture(TileGridTex); }
+            if (cullProg != 0U) { GuiGlBindings.DeleteProgram(cullProg); }
+        }
+        TileGridTex = 0U;
+        TilesX = 0;
+        TilesY = 0;
+        ReadyEpoch = 0UL;
+        Ready = false;
+        cullProg = 0U;
+        uPointLightTex = -1; uDepthTex = -1; uPointCount = -1;
+        uView = -1; uInvProj = -1; uViewport = -1; uNearFar = -1; uUseDepth = -1;
+    }
+
+    private static string ComputeHeader() {
+        if (GuiGlBindings.IsGles) {
+            return "#version 310 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
+        }
+        return "#version 430 core\n";
+    }
+
+    private static bool EnsureProgram() {
+        if (cullProg != 0U) { return true; }
+        if (!IsSupported()) { return false; }
+        string src = ComputeHeader()
+            + "layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;\n"
+            + "uniform sampler2D uPointLightTex;\n"
+            + "uniform sampler2D uDepthTex;\n"
+            + "layout(rgba32f, binding = 0) writeonly uniform highp image2D uTileGrid;\n"
+            + "uniform int uPointCount;\n"
+            + "uniform mat4 uView;\n"
+            + "uniform mat4 uInvProj;\n"
+            + "uniform vec2 uViewport;\n"
+            + "uniform vec2 uNearFar;\n"
+            + "uniform int uUseDepth;\n"
+            + "shared uint sMinDepthBits;\n"
+            + "shared uint sMaxDepthBits;\n"
+            + "shared uint sLightCount;\n"
+            + "shared int sLightIds[63];\n"
+            + "shared vec3 sPlanes[4];\n"
+            + "shared vec2 sZBounds;\n"
+            + "vec3 unprojCorner(vec2 ndc) {\n"
+            + "    vec4 v = uInvProj * vec4(ndc, 0.5, 1.0);\n"
+            + "    return v.xyz / v.w;\n"
+            + "}\n"
+            + "void main() {\n"
+            + "    uint lidx = gl_LocalInvocationIndex;\n"
+            + "    ivec2 tile = ivec2(gl_WorkGroupID.xy);\n"
+            + "    if (lidx == 0u) {\n"
+            + "        sMinDepthBits = 0xFFFFFFFFu;\n"
+            + "        sMaxDepthBits = 0u;\n"
+            + "        sLightCount = 0u;\n"
+            + "        vec2 uv0 = vec2(tile * 16) / uViewport;\n"
+            + "        vec2 uv1 = min(vec2((tile + ivec2(1)) * 16), uViewport) / uViewport;\n"
+            + "        vec2 n0 = uv0 * 2.0 - 1.0;\n"
+            + "        vec2 n1 = uv1 * 2.0 - 1.0;\n"
+            + "        vec3 v00 = unprojCorner(vec2(n0.x, n0.y));\n"
+            + "        vec3 v10 = unprojCorner(vec2(n1.x, n0.y));\n"
+            + "        vec3 v11 = unprojCorner(vec2(n1.x, n1.y));\n"
+            + "        vec3 v01 = unprojCorner(vec2(n0.x, n1.y));\n"
+            + "        sPlanes[0] = normalize(cross(v00, v01));\n"
+            + "        sPlanes[1] = normalize(cross(v01, v11));\n"
+            + "        sPlanes[2] = normalize(cross(v11, v10));\n"
+            + "        sPlanes[3] = normalize(cross(v10, v00));\n"
+            + "    }\n"
+            + "    barrier();\n"
+            + "    if (uUseDepth != 0) {\n"
+            + "        ivec2 px = ivec2(gl_GlobalInvocationID.xy);\n"
+            + "        if (px.x < int(uViewport.x) && px.y < int(uViewport.y)) {\n"
+            + "            float d = texelFetch(uDepthTex, px, 0).r;\n"
+            + "            if (d < 0.99999) {\n"
+            + "                uint db = floatBitsToUint(d);\n"
+            + "                atomicMin(sMinDepthBits, db);\n"
+            + "                atomicMax(sMaxDepthBits, db);\n"
+            + "            }\n"
+            + "        }\n"
+            + "    }\n"
+            + "    barrier();\n"
+            + "    if (lidx == 0u) {\n"
+            + "        if (uUseDepth != 0) {\n"
+            + "            if (sMinDepthBits <= sMaxDepthBits) {\n"
+            + "                float dMin = uintBitsToFloat(sMinDepthBits);\n"
+            + "                float dMax = uintBitsToFloat(sMaxDepthBits);\n"
+            + "                vec4 pn = uInvProj * vec4(0.0, 0.0, dMin * 2.0 - 1.0, 1.0);\n"
+            + "                vec4 pf = uInvProj * vec4(0.0, 0.0, dMax * 2.0 - 1.0, 1.0);\n"
+            + "                sZBounds = vec2(pn.z / pn.w, pf.z / pf.w);\n"
+            + "            } else {\n"
+            + "                sZBounds = vec2(-1.0, 1.0);\n"
+            + "            }\n"
+            + "        } else {\n"
+            + "            sZBounds = vec2(-uNearFar.x, -uNearFar.y);\n"
+            + "        }\n"
+            + "    }\n"
+            + "    barrier();\n"
+            + "    float zNear = sZBounds.x;\n"
+            + "    float zFar = sZBounds.y;\n"
+            + "    if (zNear >= zFar) {\n"
+            + "        for (int i = int(lidx); i < uPointCount; i += 256) {\n"
+            + "            vec4 ppr = texelFetch(uPointLightTex, ivec2(i, 0), 0);\n"
+            + "            float rad = ppr.w;\n"
+            + "            if (rad <= 0.0001) { continue; }\n"
+            + "            vec3 lv = (uView * vec4(ppr.xyz, 1.0)).xyz;\n"
+            + "            if (lv.z - rad > zNear || lv.z + rad < zFar) { continue; }\n"
+            + "            if (dot(sPlanes[0], lv) < -rad) { continue; }\n"
+            + "            if (dot(sPlanes[1], lv) < -rad) { continue; }\n"
+            + "            if (dot(sPlanes[2], lv) < -rad) { continue; }\n"
+            + "            if (dot(sPlanes[3], lv) < -rad) { continue; }\n"
+            + "            uint slot = atomicAdd(sLightCount, 1u);\n"
+            + "            if (slot < 63u) { sLightIds[slot] = i; }\n"
+            + "        }\n"
+            + "    }\n"
+            + "    barrier();\n"
+            + "    if (lidx < 16u) {\n"
+            + "        uint cnt = min(sLightCount, 63u);\n"
+            + "        int baseIdx = int(lidx) * 4;\n"
+            + "        float f0 = (baseIdx == 0) ? float(cnt) : ((baseIdx - 1 < int(cnt)) ? float(sLightIds[baseIdx - 1]) : 0.0);\n"
+            + "        float f1 = (baseIdx < int(cnt)) ? float(sLightIds[baseIdx]) : 0.0;\n"
+            + "        float f2 = (baseIdx + 1 < int(cnt)) ? float(sLightIds[baseIdx + 1]) : 0.0;\n"
+            + "        float f3 = (baseIdx + 2 < int(cnt)) ? float(sLightIds[baseIdx + 2]) : 0.0;\n"
+            + "        imageStore(uTileGrid, ivec2(tile.x * 16 + int(lidx), tile.y), vec4(f0, f1, f2, f3));\n"
+            + "    }\n"
+            + "}\n";
+        cullProg = GuiGlBindings.CompileComputeProgram(src);
+        if (cullProg == 0U) { return false; }
+        uPointLightTex = GuiGlBindings.GetUniformLocation(cullProg, "uPointLightTex");
+        uDepthTex = GuiGlBindings.GetUniformLocation(cullProg, "uDepthTex");
+        uPointCount = GuiGlBindings.GetUniformLocation(cullProg, "uPointCount");
+        uView = GuiGlBindings.GetUniformLocation(cullProg, "uView");
+        uInvProj = GuiGlBindings.GetUniformLocation(cullProg, "uInvProj");
+        uViewport = GuiGlBindings.GetUniformLocation(cullProg, "uViewport");
+        uNearFar = GuiGlBindings.GetUniformLocation(cullProg, "uNearFar");
+        uUseDepth = GuiGlBindings.GetUniformLocation(cullProg, "uUseDepth");
+        return true;
+    }
+
+    private static bool EnsureTileGridTexture(int tx, int ty) {
+        if (TileGridTex != 0U && TilesX == tx && TilesY == ty) { return true; }
+        if (TileGridTex != 0U) {
+            GuiGlBindings.DeleteTexture(TileGridTex);
+            TileGridTex = 0U;
+        }
+        uint tex = GuiGlBindings.GenTexture();
+        if (tex == 0U) { return false; }
+        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, tex);
+        GuiGlBindings.TexImage2D(GuiGlBindings.GlTexture2D, 0, GuiGlBindings.GlRgba32f,
+            tx * TexelsPerTile, ty, 0, GuiGlBindings.GlRgba, GuiGlBindings.GlFloat, (nint)0);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMinFilter, GuiGlBindings.GlNearest);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureMagFilter, GuiGlBindings.GlNearest);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapS, GuiGlBindings.GlClampToEdge);
+        GuiGlBindings.TexParameteri(GuiGlBindings.GlTexture2D, GuiGlBindings.GlTextureWrapT, GuiGlBindings.GlClampToEdge);
+        TileGridTex = tex;
+        TilesX = tx;
+        TilesY = ty;
+        return true;
+    }
+
+    // 透视投影矩阵解析求逆（Mat4.Perspective 行主序：p[0]=fx, p[5]=fy, p[10]=A, p[11]=B, p[14]=-1）
+    public static bool WriteInversePerspectiveColMajor(nint dstColMajor, float m00, float m11, float m22, float m23, float m32) {
+        if (dstColMajor == (nint)0 || m00 == 0.0f || m11 == 0.0f || m23 == 0.0f || m32 == 0.0f) { return false; }
+        Span<float> c = new Span<float>(dstColMajor, 16);
+        for (int i = 0; i < 16; i = i + 1) { c[i] = 0.0f; }
+        c[0] = 1.0f / m00;
+        c[5] = 1.0f / m11;
+        c[11] = 1.0f / m23;
+        c[14] = 1.0f / m32;
+        c[15] = -m22 / (m23 * m32);
+        return true;
+    }
+
+    // 在当前 3D 帧中执行 16×16 瓦片光源剔除（支持最高 512 盏点光）；成功后自动绑定到 unit 8 并置 TiledLightOn = 1。
+    public static bool CullForCurrentFrame(int surfaceId, nint viewColMajor, nint invProjColMajor,
+                                           float nearPlane, float farPlane, bool useDepthBounds) {
+        GameGpuState.EnsureInit();
+        Ready = false;
+        GameGpuState.TiledLightOn = 0;
+        if (!IsSupported() || GameGpuState.PointCount <= 0 || viewColMajor == (nint)0 || invProjColMajor == (nint)0
+            || surfaceId < 0 || surfaceId != GameGpuState.FrameSurface || GameGpuState.FrameClipEmpty) {
+            return false;
+        }
+        GpuFrameInfo frame = GameGpuState.FrameGpu;
+        if (!GameGpuResources.PrepareFast(frame) || frame.Width <= 0 || frame.Height <= 0) { return false; }
+        GlApi gl = GameGpuState.Gl;
+        if (gl == null || !EnsureProgram()) { return false; }
+
+        int tx = (frame.Width + TileSize - 1) / TileSize;
+        int ty = (frame.Height + TileSize - 1) / TileSize;
+        if (!EnsureTileGridTexture(tx, ty)) { return false; }
+
+        // 确保 512×2 点光数据纹理已上传
+        if (!GameGpuResources.BindPointLightTexture(gl)) { return false; }
+
+        bool depthOk = false;
+        if (useDepthBounds && gl.HasBlitFramebuffer && GameGpuResources.PostDepthReady(frame)) {
+            gl.Disable(GlBridge.SCISSOR_TEST);
+            gl.BindFramebuffer(GlBridge.READ_FRAMEBUFFER, frame.Framebuffer);
+            gl.BindFramebuffer(GlBridge.DRAW_FRAMEBUFFER, GameGpuResources.PostDepthFbo);
+            gl.BlitFramebuffer(0, 0, frame.Width, frame.Height, 0, 0, frame.Width, frame.Height,
+                GlBridge.DEPTH_BUFFER_BIT, GlBridge.NEAREST);
+            gl.BindFramebuffer(GlBridge.FRAMEBUFFER, frame.Framebuffer);
+            gl.Enable(GlBridge.SCISSOR_TEST);
+            depthOk = true;
+        }
+
+        GuiGlBindings.UseProgram(cullProg);
+        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, (uint)GameGpuState.CurTex[(int)GameGpuResources.PointLightTextureUnit]);
+        GuiGlBindings.Uniform1i(uPointLightTex, 0);
+        if (depthOk) {
+            GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture1);
+            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, GameGpuResources.PostDepthTex);
+            GuiGlBindings.Uniform1i(uDepthTex, 1);
+            GameGpuState.CurTex[1] = -1L;
+        }
+        GuiGlBindings.BindImageTexture(0U, TileGridTex, 0, (byte)0, 0, GuiGlBindings.GlWriteOnly, (uint)GuiGlBindings.GlRgba32f);
+        GuiGlBindings.Uniform1i(uPointCount, GameGpuState.PointCount);
+        GuiGlBindings.UniformMatrix4fv(uView, 1, (byte)0, viewColMajor);
+        GuiGlBindings.UniformMatrix4fv(uInvProj, 1, (byte)0, invProjColMajor);
+        GuiGlBindings.Uniform2f(uViewport, (float)frame.Width, (float)frame.Height);
+        GuiGlBindings.Uniform2f(uNearFar, nearPlane > 0.001f ? nearPlane : 0.1f, farPlane > nearPlane ? farPlane : 1000.0f);
+        GuiGlBindings.Uniform1i(uUseDepth, depthOk ? 1 : 0);
+
+        GuiGlBindings.DispatchCompute((uint)tx, (uint)ty, 1U);
+        GuiGlBindings.MemoryBarrier(GuiGlBindings.GlShaderImageAccessBarrierBit | GuiGlBindings.GlTextureFetchBarrierBit);
+
+        // 绑定瓦片结果到 unit 8，并恢复状态缓存
+        GuiGlBindings.UseProgram(0U);
+        GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0 + GameGpuResources.TileLightTextureUnit);
+        GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, TileGridTex);
+        GameGpuState.CurTex[(int)GameGpuResources.TileLightTextureUnit] = TileGridTex;
+        GameGpuState.CurTex[0] = -1L;
+        GameGpuState.CurProg = 0u;
+
+        Ready = true;
+        ReadyEpoch = frame.Epoch;
+        GameGpuState.TiledLightOn = 1;
+        GameGpuState.LightVersion = GameGpuState.LightVersion + 1u;
+        return true;
+    }
+}

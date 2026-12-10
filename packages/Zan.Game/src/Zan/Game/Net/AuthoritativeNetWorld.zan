@@ -1,0 +1,207 @@
+using System;
+using System.Collections.Generic;
+using Zan.Net.Sockets;
+using Zan.Game.Server.Aoi;
+
+namespace Zan.Game.Net;
+
+// 商业级 AOI 视野过滤权威多人世界服务器：
+// 串联单端口 KcpUdpServer + AoiGrid 九宫格视野裁剪 + 防加速输入校验 + 定制快照广播。
+// 每名客户端只接收自身及九宫格视野范围内的邻近实体快照，并附带专属 LastAckInputSeq 供客户端和解。
+public class AuthoritativeNetWorld : IDisposable {
+    private KcpUdpServer server;
+    private AoiGrid aoi;
+    private List<AuthWorldEntity> entities;
+    private Dictionary<int, AuthWorldEntity> byEntityId;
+    private Dictionary<int, AuthWorldEntity> byPeerId;
+    private Dictionary<int, AuthWorldEntity> byConv;
+    private List<long> visibleIdsScratch;
+    private List<EntityNetState> broadcastEntitiesScratch;
+    private ClientInputCmd inputCmdScratch;
+    private int nextEntityId;
+    private int serverTick;
+    private float moveSpeed;
+    private float maxDtSec;
+
+    public AuthoritativeNetWorld(KcpUdpServer kcpServer, float minX, float minZ,
+                                 float maxX, float maxZ, float aoiCellSize) {
+        this.server = kcpServer;
+        this.aoi = new AoiGrid(minX, minZ, maxX, maxZ, aoiCellSize);
+        this.entities = new List<AuthWorldEntity>();
+        this.byEntityId = new Dictionary<int, AuthWorldEntity>();
+        this.byPeerId = new Dictionary<int, AuthWorldEntity>();
+        this.byConv = new Dictionary<int, AuthWorldEntity>();
+        this.visibleIdsScratch = new List<long>();
+        this.broadcastEntitiesScratch = new List<EntityNetState>();
+        this.inputCmdScratch = new ClientInputCmd(0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+        this.nextEntityId = 1;
+        this.serverTick = 0;
+        this.moveSpeed = 10.0f;
+        this.maxDtSec = 0.1f;
+    }
+
+    public static AuthoritativeNetWorld Bind(string host, int port, float minX, float minZ,
+                                             float maxX, float maxZ, float aoiCellSize) {
+        KcpUdpServer srv = KcpUdpServer.Bind(host, port);
+        if (srv == null) { return null; }
+        return new AuthoritativeNetWorld(srv, minX, minZ, maxX, maxZ, aoiCellSize);
+    }
+
+    public KcpUdpServer Transport { get { return this.server; } }
+    public AoiGrid Aoi { get { return this.aoi; } }
+    public int ServerTick { get { return this.serverTick; } }
+    public int EntityCount { get { return this.entities.Count; } }
+
+    public void SetMoveSpeed(float speed) {
+        if (speed > 0.0f) { this.moveSpeed = speed; }
+    }
+
+    public AuthWorldEntity FindByPeerId(int peerId) {
+        AuthWorldEntity found;
+        if (this.byPeerId.TryGetValue(peerId, out found)) { return found; }
+        return null;
+    }
+
+    public AuthWorldEntity FindByConv(int conv) {
+        AuthWorldEntity found;
+        if (this.byConv.TryGetValue(conv, out found)) { return found; }
+        return null;
+    }
+
+    public AuthWorldEntity FindByEntityId(int entityId) {
+        AuthWorldEntity found;
+        if (this.byEntityId.TryGetValue(entityId, out found)) { return found; }
+        return null;
+    }
+
+    // 权威瞬移/出生点设置（同步刷新 AoiGrid 所在格）。
+    public bool SetEntityPosition(int conv, float x, float y, float z) {
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z)) { return false; }
+        AuthWorldEntity ent = this.FindByConv(conv);
+        if (ent == null) { return false; }
+        ent.State.X = x;
+        ent.State.Y = y;
+        ent.State.Z = z;
+        this.aoi.MoveQuiet((long)ent.EntityId, x, z);
+        return true;
+    }
+
+    // 驱动网络收包、权威输入验证积分与断线清理。返回本轮处理的有效输入条数。
+    public int Poll(int nowMs) {
+        if (this.server == null) { return 0; }
+        this.server.Poll(nowMs);
+        int processed = 0;
+        for (int iter = 0; iter < 256; iter = iter + 1) {
+            KcpPacket pkt = this.server.Recv();
+            if (pkt == null) { break; }
+            AuthWorldEntity ent = this.EnsureEntity(pkt.PeerId, pkt.Conv);
+            if (ClientInputCodec.DecodeInto(pkt.Payload, this.inputCmdScratch)
+                && this.inputCmdScratch.Seq > ent.LastAckInputSeq) {
+                this.ApplyAuthoritativeInput(ent, this.inputCmdScratch);
+                processed = processed + 1;
+            }
+        }
+        // 清理已超时/断开连接客户端对应的世界实体与 AOI 占位
+        for (int i = this.entities.Count - 1; i >= 0; i = i - 1) {
+            AuthWorldEntity ent = this.entities[i];
+            if (this.server.FindByPeerId(ent.PeerId) == null) {
+                this.aoi.LeaveQuiet((long)ent.EntityId);
+                this.byEntityId.Remove(ent.EntityId);
+                this.byPeerId.Remove(ent.PeerId);
+                this.byConv.Remove(ent.Conv);
+                this.entities.RemoveAt(i);
+            }
+        }
+        return processed;
+    }
+
+    // 向每名在线客户端下发经过 AoiGrid 九宫格过滤的定制 WorldSnapshot。返回发送客户端数。
+    public int BroadcastSnapshots(int serverTimeMs) {
+        if (this.server == null) { return 0; }
+        this.serverTick = this.serverTick + 1;
+        int sent = 0;
+        for (int i = 0; i < this.entities.Count; i = i + 1) {
+            AuthWorldEntity viewer = this.entities[i];
+            int cx = this.aoi.ToCellX(viewer.State.X);
+            int cz = this.aoi.ToCellY(viewer.State.Z);
+            this.aoi.GetSurroundEntitiesInto(cx, cz, 0L, this.visibleIdsScratch);
+
+            this.broadcastEntitiesScratch.Clear();
+            bool sawSelf = false;
+            for (int k = 0; k < this.visibleIdsScratch.Count; k = k + 1) {
+                int eid = (int)this.visibleIdsScratch[k];
+                AuthWorldEntity target = this.FindByEntityId(eid);
+                if (target != null) {
+                    this.broadcastEntitiesScratch.Add(target.State);
+                    if (eid == viewer.EntityId) { sawSelf = true; }
+                }
+            }
+            if (!sawSelf) {
+                this.broadcastEntitiesScratch.Add(viewer.State);
+            }
+            byte[] packet = WorldSnapshot.EncodeEntities(
+                this.serverTick, serverTimeMs, viewer.LastAckInputSeq, this.broadcastEntitiesScratch);
+            if (this.server.SendTo(viewer.PeerId, packet) == 0) {
+                sent = sent + 1;
+            }
+        }
+        return sent;
+    }
+
+    private AuthWorldEntity EnsureEntity(int peerId, int conv) {
+        AuthWorldEntity existing = this.FindByPeerId(peerId);
+        if (existing != null) { return existing; }
+        int eid = this.nextEntityId;
+        this.nextEntityId = this.nextEntityId + 1;
+        AuthWorldEntity ent = new AuthWorldEntity(peerId, conv, eid, 0.0f, 0.0f, 0.0f);
+        this.entities.Add(ent);
+        this.byEntityId[eid] = ent;
+        this.byPeerId[peerId] = ent;
+        this.byConv[conv] = ent;
+        this.aoi.EnterQuiet((long)eid, 0.0f, 0.0f);
+        return ent;
+    }
+
+    private void ApplyAuthoritativeInput(AuthWorldEntity ent, ClientInputCmd cmd) {
+        // 服务端防作弊钳位：过滤非有限浮点，限制单步 dt 与移动输入模长 <= 1.0
+        float dt = float.IsFinite(cmd.DtSec) ? cmd.DtSec : 0.0f;
+        if (dt < 0.0f) { dt = 0.0f; }
+        if (dt > this.maxDtSec) { dt = this.maxDtSec; }
+
+        float mx = float.IsFinite(cmd.MoveX) ? cmd.MoveX : 0.0f;
+        float my = float.IsFinite(cmd.MoveY) ? cmd.MoveY : 0.0f;
+        float mz = float.IsFinite(cmd.MoveZ) ? cmd.MoveZ : 0.0f;
+        float horizLen = (float)Math.Sqrt((double)(mx * mx + mz * mz));
+        if (horizLen > 1.0f) {
+            mx = mx / horizLen;
+            mz = mz / horizLen;
+        }
+        if (my > 1.0f) { my = 1.0f; }
+        if (my < -1.0f) { my = -1.0f; }
+
+        float vx = mx * this.moveSpeed;
+        float vy = my * this.moveSpeed;
+        float vz = mz * this.moveSpeed;
+        ent.State.Vx = vx;
+        ent.State.Vy = vy;
+        ent.State.Vz = vz;
+        ent.State.X = ent.State.X + vx * dt;
+        ent.State.Y = ent.State.Y + vy * dt;
+        ent.State.Z = ent.State.Z + vz * dt;
+        if (float.IsFinite(cmd.Yaw)) { ent.State.Yaw = cmd.Yaw; }
+        ent.State.Flags = cmd.Buttons;
+        ent.LastAckInputSeq = cmd.Seq;
+        this.aoi.MoveQuiet((long)ent.EntityId, ent.State.X, ent.State.Z);
+    }
+
+    public void Dispose() {
+        this.entities.Clear();
+        this.byEntityId.Clear();
+        this.byPeerId.Clear();
+        this.byConv.Clear();
+        if (this.server != null) {
+            this.server.Dispose();
+            this.server = null;
+        }
+    }
+}

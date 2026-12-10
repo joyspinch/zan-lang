@@ -1,0 +1,189 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+
+namespace Zan.Game.Extraction;
+
+public class QuestBook {
+    public List<QuestDef> Quests;
+    public QuestBook() { this.Quests = new List<QuestDef>(); }
+
+    // 从与物品目录同一个 JSON 读 "quests": [{id,trader,title,desc,level,requires:[],obj:[{type,target,item,count,survive,text}],reward:{money,xp,rep,items:[[id,n]]}}]
+    public static QuestBook Load(string json) {
+        QuestBook b = new QuestBook();
+        JsonValue root = JsonValue.Parse(json);
+        if (root == null || !root.IsObject()) { return b; }
+        JsonValue arr = root.Get("quests");
+        if (arr == null || !arr.IsArray()) { return b; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            JsonValue o = arr.At(i);
+            QuestDef q = new QuestDef();
+            q.Id = o.Str("id", ""); q.Trader = o.Str("trader", ""); q.Title = o.Str("title", q.Id); q.Desc = o.Str("desc", "");
+            q.MinLevel = o.Int("level", 1);
+            JsonValue rq = o.Get("requires");
+            if (rq != null && rq.IsArray()) { for (int k = 0; k < rq.Count(); k = k + 1) { q.Requires.Add(rq.At(k).AsString("")); } }
+            JsonValue ob = o.Get("obj");
+            if (ob != null && ob.IsArray()) {
+                for (int k = 0; k < ob.Count(); k = k + 1) {
+                    JsonValue e = ob.At(k);
+                    QuestObjective t = new QuestObjective();
+                    t.Type = e.Str("type", ""); t.Target = e.Str("target", ""); t.ItemId = e.Int("item", 0);
+                    t.Count = Math.Max(1, e.Int("count", 1)); t.Survive = e.Bool("survive", false); t.Text = e.Str("text", "");
+                    q.Objectives.Add(t);
+                }
+            }
+            JsonValue rw = o.Get("reward");
+            if (rw != null && rw.IsObject()) {
+                q.RewardMoney = rw.Int("money", 0); q.RewardXp = rw.Int("xp", 0); q.RewardRep = rw.Int("rep", 0);
+                JsonValue its = rw.Get("items");
+                if (its != null && its.IsArray()) {
+                    for (int k = 0; k < its.Count(); k = k + 1) {
+                        JsonValue p = its.At(k);
+                        if (p.IsArray() && p.Count() >= 1) { q.RewardItems.Add(p.At(0).AsInt(0)); q.RewardCounts.Add(p.Count() > 1 ? p.At(1).AsInt(0) : 0); }
+                    }
+                }
+            }
+            if (q.Id != "") { b.Quests.Add(q); }
+        }
+        return b;
+    }
+
+    public QuestDef Get(string id) {
+        for (int i = 0; i < this.Quests.Count; i = i + 1) { if (this.Quests[i].Id == id) { return this.Quests[i]; } }
+        return null;
+    }
+
+    public int Status(PlayerProfile p, QuestDef q) {
+        QuestState s = p.Quest(q.Id);
+        if (s != null && s.Phase == 2) { return QuestStatus.Done; }
+        if (s != null) { return this.ObjectivesMet(p, q, s) ? QuestStatus.Ready : QuestStatus.Active; }
+        if (Progression.Level(p.Xp) < q.MinLevel) { return QuestStatus.Locked; }
+        for (int i = 0; i < q.Requires.Count; i = i + 1) {
+            QuestState r = p.Quest(q.Requires[i]);
+            if (r == null || r.Phase != 2) { return QuestStatus.Locked; }
+        }
+        return QuestStatus.Available;
+    }
+
+    // 目标 k 的当前进度（交付类按仓库里现有数量算）
+    public int ProgressOf(PlayerProfile p, QuestDef q, int k) {
+        QuestState s = p.Quest(q.Id);
+        if (s == null) { return 0; }
+        QuestObjective o = q.Objectives[k];
+        if (o.Type == "hand") { return Math.Min(o.Count, QuestBook.CountIn(p.Stash, o.ItemId)); }
+        return Math.Min(o.Count, s.Progress[k]);
+    }
+
+    bool ObjectivesMet(PlayerProfile p, QuestDef q, QuestState s) {
+        if (s == null) { return false; }
+        for (int k = 0; k < q.Objectives.Count; k = k + 1) {
+            QuestObjective o = q.Objectives[k];
+            int prog = o.Type == "hand"
+                ? Math.Min(o.Count, QuestBook.CountIn(p.Stash, o.ItemId))
+                : (k < s.Progress.Length ? Math.Min(o.Count, s.Progress[k]) : 0);
+            if (prog < o.Count) { return false; }
+        }
+        return true;
+    }
+
+    public bool Accept(PlayerProfile p, QuestDef q) {
+        if (this.Status(p, q) != QuestStatus.Available) { return false; }
+        p.Quests.Add(new QuestState(q.Id, q.Objectives.Count));
+        return true;
+    }
+
+    // 结算一局：推进进行中的任务，返回有进展的任务 id
+    public List<string> ApplyRaid(PlayerProfile p, RaidRecord r) {
+        List<string> moved = new List<string>();
+        for (int i = 0; i < p.Quests.Count; i = i + 1) {
+            QuestState s = p.Quests[i];
+            if (s.Phase != 1) { continue; }
+            QuestDef q = this.Get(s.Id);
+            if (q == null) { continue; }
+            bool any = false;
+            for (int k = 0; k < q.Objectives.Count && k < s.Progress.Length; k = k + 1) {
+                QuestObjective o = q.Objectives[k];
+                if (s.Progress[k] >= o.Count) { continue; }
+                if (o.Survive && !r.Survived) { continue; }
+                int add = 0;
+                if (o.Type == "kill") {
+                    for (int j = 0; j < r.Kills.Count; j = j + 1) { if (o.Target == "" || r.Kills[j] == o.Target) { add = add + 1; } }
+                } else if (o.Type == "extract") {
+                    if (r.Survived && (o.Target == "" || r.ExtractAt == o.Target)) { add = 1; }
+                } else if (o.Type == "visit") {
+                    if (r.Visited.Contains(o.Target)) { add = 1; }
+                }
+                if (add > 0) { s.Progress[k] = Math.Min(o.Count, s.Progress[k] + add); any = true; }
+            }
+            if (any) { moved.Add(q.Id); }
+        }
+        return moved;
+    }
+
+    // 交任务：目标全部达成、奖励物品放得下才成交；扣交付物、发奖励。
+    public bool Complete(PlayerProfile p, ItemCatalog cat, QuestDef q) {
+        if (this.Status(p, q) != QuestStatus.Ready) { return false; }
+        // 先试放奖励物品（放到临时副本里检查空间）
+        List<ItemStack> give = new List<ItemStack>();
+        for (int i = 0; i < q.RewardItems.Count; i = i + 1) {
+            int id = q.RewardItems[i];
+            if (!cat.Has(id)) { continue; }
+            ItemDef d = cat.Get(id);
+            int n = q.RewardCounts[i] > 0 ? q.RewardCounts[i] : (d.Stack > 1 ? d.Stack : 1);
+            give.Add(cat.Make(id, n));
+        }
+        // 先扣交付物（腾出空间），记下原样以便撤回
+        List<ItemStack> taken = new List<ItemStack>(); List<int> takenCount = new List<int>(); List<bool> takenWhole = new List<bool>();
+        for (int k = 0; k < q.Objectives.Count; k = k + 1) {
+            QuestObjective o = q.Objectives[k];
+            if (o.Type == "hand") { QuestBook.TakeFrom(p.Stash, o.ItemId, o.Count, taken, takenCount, takenWhole); }
+        }
+        // 记录扣交付物前的既有堆叠数量，确保任意奖励放不下时可完整回滚合并增量与新增物品
+        int preExistingCount = p.Stash.Items.Count;
+        int[] savedCounts = new int[preExistingCount];
+        for (int i = 0; i < preExistingCount; i = i + 1) { savedCounts[i] = p.Stash.Items[i].Count; }
+        List<ItemStack> placed = new List<ItemStack>();
+        for (int i = 0; i < give.Count; i = i + 1) {
+            ItemStack item = give[i];
+            if (p.Stash.Insert(item)) {
+                if (item.Count > 0) { placed.Add(item); }
+                continue;
+            }
+            // 放不下：撤回已新增奖励、还原合并前的堆叠数，再把交付物放回原位
+            for (int j = 0; j < placed.Count; j = j + 1) { p.Stash.Remove(placed[j]); }
+            for (int j = 0; j < preExistingCount && j < p.Stash.Items.Count; j = j + 1) {
+                p.Stash.Items[j].Count = savedCounts[j];
+            }
+            for (int j = taken.Count - 1; j >= 0; j = j - 1) {
+                ItemStack it = taken[j];
+                it.Count = takenCount[j];
+                if (takenWhole[j]) { p.Stash.PlaceAt(it, it.X, it.Y, it.Rot); }
+            }
+            return false;
+        }
+        p.Money = p.Money + q.RewardMoney;
+        p.Xp = p.Xp + q.RewardXp;
+        p.AddRep(q.Trader, q.RewardRep);
+        QuestState done = p.Quest(q.Id);
+        if (done != null) { done.Phase = 2; }
+        return true;
+    }
+
+    public static int CountIn(GridInventory g, int itemId) {
+        int n = 0;
+        for (int i = 0; i < g.Items.Count; i = i + 1) { if (g.Items[i].Def.Id == itemId) { n = n + g.Items[i].Count; } }
+        return n;
+    }
+
+    // 扣 count 件；taken/takenCount/takenWhole 记下被动过的堆（原数量、是否整堆拿走）
+    static void TakeFrom(GridInventory g, int itemId, int count, List<ItemStack> taken, List<int> takenCount, List<bool> takenWhole) {
+        int left = count;
+        for (int i = g.Items.Count - 1; i >= 0 && left > 0; i = i - 1) {
+            ItemStack it = g.Items[i];
+            if (it.Def.Id != itemId) { continue; }
+            taken.Add(it); takenCount.Add(it.Count);
+            if (it.Count <= left) { left = left - it.Count; g.Remove(it); takenWhole.Add(true); }
+            else { it.Count = it.Count - left; left = 0; takenWhole.Add(false); }
+        }
+    }
+}

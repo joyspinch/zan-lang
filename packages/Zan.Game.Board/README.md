@@ -1,7 +1,7 @@
 # Zan.Game.Board
 
 棋盘类游戏的通用机制：网格、回合、规则契约、寻路与棋类 AI 搜索。纯 Zan，
-无原生依赖。`using Game.Board;` 即可。
+无原生依赖。`using Zan.Game.Board;` 即可。
 
 ## 内容
 

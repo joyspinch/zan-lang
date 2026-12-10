@@ -1,0 +1,251 @@
+// GameGpuTaa.zan: 商业级 TAA（Temporal Anti-Aliasing）时域抗锯齿后处理通道。
+//
+// 管线：
+//   1. 配合 Camera3D.ViewProjectionJitteredInto（Halton(2,3) 16 相位亚像素抖动）渲染当前帧；
+//   2. 3×3 最近深度膨胀（Closest-Depth Dilation）防止运动边缘拖影，反投影至上一帧 UV；
+//   3. 3×3 YCoCg 邻域均值/方差盒裁剪（Variance Clipping，Playdead 方案）彻底抑制重投影鬼影；
+//   4. 乒乓历史帧缓冲（RGBA8）时域融合后无损回写主帧缓冲。全平台 GL 3.3 / GL 4.3 / GLES 3.0 兼容。
+
+using System;
+
+namespace Zan.Game.Graphics.Gpu;
+
+internal static class GameGpuTaa {
+    private static uint prog;
+    private static int uCurrColor = -1;
+    private static int uHistoryColor = -1;
+    private static int uDepth = -1;
+    private static int uInvCurrVp = -1;
+    private static int uPrevVp = -1;
+    private static int uTexelSize = -1;
+    private static int uParams = -1; // (blendAlpha, varianceGamma, hasHistory, sharpen)
+
+    private static uint[] histFbo = new uint[2];
+    private static uint[] histTex = new uint[2];
+    private static int histW;
+    private static int histH;
+    private static int readIdx;
+    private static bool historyValid;
+    private static ulong historyEpoch;
+
+    public static void ResetHistory() {
+        historyValid = false;
+    }
+
+    public static void Reset(bool deleteGl) {
+        GlApi gl = deleteGl ? GameGpuState.Gl : null;
+        if (gl != null) {
+            if (prog != 0u) { gl.DeleteProgram(prog); }
+            for (int i = 0; i < 2; i = i + 1) {
+                if (histFbo[i] != 0u) { GlBridge.DeleteOne(gl.DeleteFramebuffers, histFbo[i]); }
+                if (histTex[i] != 0u) { GlBridge.DeleteOne(gl.DeleteTextures, histTex[i]); }
+            }
+        }
+        prog = 0u;
+        uCurrColor = -1; uHistoryColor = -1; uDepth = -1;
+        uInvCurrVp = -1; uPrevVp = -1; uTexelSize = -1; uParams = -1;
+        histFbo[0] = 0u; histFbo[1] = 0u;
+        histTex[0] = 0u; histTex[1] = 0u;
+        histW = 0; histH = 0;
+        readIdx = 0;
+        historyValid = false;
+        historyEpoch = 0UL;
+    }
+
+    private static bool EnsureProgram(GlApi gl) {
+        if (prog != 0u) { return true; }
+        string head = GameGpuShaders.GlslHeader(gl);
+        string fs = head
+            + "uniform sampler2D uCurrColor;\n"
+            + "uniform sampler2D uHistoryColor;\n"
+            + "uniform sampler2D uDepth;\n"
+            + "uniform ZAN_HIGHP mat4 uInvCurrVP;\n"
+            + "uniform ZAN_HIGHP mat4 uPrevVP;\n"
+            + "uniform vec2 uTexelSize;\n"
+            + "uniform vec4 uParams;\n"
+            + "in vec2 v_uv;\n"
+            + "out vec4 frag;\n"
+            + "vec3 rgbToYCoCg(vec3 c) {\n"
+            + "    return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b,\n"
+            + "                0.5 * c.r - 0.5 * c.b,\n"
+            + "                -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);\n"
+            + "}\n"
+            + "vec3 yCoCgToRgb(vec3 y) {\n"
+            + "    float tmp = y.x - y.z;\n"
+            + "    return clamp(vec3(tmp + y.y, y.x + y.z, tmp - y.y), vec3(0.0), vec3(1.0));\n"
+            + "}\n"
+            + "void main() {\n"
+            + "    vec4 currSample = texture(uCurrColor, v_uv);\n"
+            + "    vec3 currRgb = currSample.rgb;\n"
+            + "    if (uParams.z < 0.5) {\n"
+            + "        frag = currSample;\n"
+            + "        return;\n"
+            + "    }\n"
+            + "    // 3x3 最近深度膨胀（防止前景边缘重投影拖影）\n"
+            + "    float closestD = 1.0;\n"
+            + "    vec2 closestUv = v_uv;\n"
+            + "    vec3 m1 = vec3(0.0);\n"
+            + "    vec3 m2 = vec3(0.0);\n"
+            + "    for (int oy = -1; oy <= 1; ++oy) {\n"
+            + "        for (int ox = -1; ox <= 1; ++ox) {\n"
+            + "            vec2 suv = clamp(v_uv + vec2(float(ox), float(oy)) * uTexelSize, vec2(0.0), vec2(1.0));\n"
+            + "            float sd = texture(uDepth, suv).r;\n"
+            + "            if (sd < closestD) { closestD = sd; closestUv = suv; }\n"
+            + "            vec3 yc = rgbToYCoCg(texture(uCurrColor, suv).rgb);\n"
+            + "            m1 += yc;\n"
+            + "            m2 += yc * yc;\n"
+            + "        }\n"
+            + "    }\n"
+            + "    vec3 mu = m1 / 9.0;\n"
+            + "    vec3 sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));\n"
+            + "    float gamma = max(uParams.y, 0.5);\n"
+            + "    vec3 boxMin = mu - sigma * gamma;\n"
+            + "    vec3 boxMax = mu + sigma * gamma;\n"
+            + "    // 重投影至上一帧屏幕 UV\n"
+            + "    vec2 prevUv = v_uv;\n"
+            + "    if (closestD < 0.99999) {\n"
+            + "        ZAN_HIGHP vec4 wp = uInvCurrVP * vec4(closestUv * 2.0 - 1.0, closestD * 2.0 - 1.0, 1.0);\n"
+            + "        wp /= max(abs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);\n"
+            + "        ZAN_HIGHP vec4 pClip = uPrevVP * vec4(wp.xyz, 1.0);\n"
+            + "        if (pClip.w > 0.0001) {\n"
+            + "            prevUv = (pClip.xy / pClip.w) * 0.5 + 0.5;\n"
+            + "        }\n"
+            + "    }\n"
+            + "    if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {\n"
+            + "        frag = currSample;\n"
+            + "        return;\n"
+            + "    }\n"
+            + "    vec3 histRgb = texture(uHistoryColor, prevUv).rgb;\n"
+            + "    vec3 histYc = clamp(rgbToYCoCg(histRgb), boxMin, boxMax);\n"
+            + "    vec3 clampedHist = yCoCgToRgb(histYc);\n"
+            + "    float vel = length((prevUv - v_uv) / max(uTexelSize, vec2(1e-5)));\n"
+            + "    float alpha = clamp(uParams.x * (1.0 / (1.0 + vel * 0.08)), 0.0, 0.95);\n"
+            + "    vec3 outRgb = mix(currRgb, clampedHist, alpha);\n"
+            + "    frag = vec4(outRgb, currSample.a);\n"
+            + "}\n";
+        prog = GlBridge.GpuProgram(head + GameGpuPostShaders.PostVs(), fs);
+        if (prog == 0u) { return false; }
+        uCurrColor = GlBridge.UniformLoc(gl, prog, "uCurrColor");
+        uHistoryColor = GlBridge.UniformLoc(gl, prog, "uHistoryColor");
+        uDepth = GlBridge.UniformLoc(gl, prog, "uDepth");
+        uInvCurrVp = GlBridge.UniformLoc(gl, prog, "uInvCurrVP");
+        uPrevVp = GlBridge.UniformLoc(gl, prog, "uPrevVP");
+        uTexelSize = GlBridge.UniformLoc(gl, prog, "uTexelSize");
+        uParams = GlBridge.UniformLoc(gl, prog, "uParams");
+        return true;
+    }
+
+    private static bool EnsureHistoryTargets(GlApi gl, int w, int h, ulong epoch) {
+        if (histFbo[0] != 0u && histW == w && histH == h && historyEpoch == epoch) { return true; }
+        for (int i = 0; i < 2; i = i + 1) {
+            if (histFbo[i] != 0u) { GlBridge.DeleteOne(gl.DeleteFramebuffers, histFbo[i]); histFbo[i] = 0u; }
+            if (histTex[i] != 0u) { GlBridge.DeleteOne(gl.DeleteTextures, histTex[i]); histTex[i] = 0u; }
+        }
+        historyValid = false;
+        readIdx = 0;
+        for (int i = 0; i < 2; i = i + 1) {
+            uint tex = GlBridge.GenOne(gl.GenTextures);
+            if (tex == 0u) { return false; }
+            gl.BindTexture(GlBridge.TEXTURE_2D, tex);
+            gl.TexImage2D(GlBridge.TEXTURE_2D, 0, (int)GlBridge.RGBA8, w, h, 0, GlBridge.RGBA, GlBridge.UNSIGNED_BYTE, 0);
+            gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MIN_FILTER, (int)GlBridge.LINEAR);
+            gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_MAG_FILTER, (int)GlBridge.LINEAR);
+            gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_S, (int)GlBridge.CLAMP_TO_EDGE);
+            gl.TexParameteri(GlBridge.TEXTURE_2D, GlBridge.TEXTURE_WRAP_T, (int)GlBridge.CLAMP_TO_EDGE);
+            uint fbo = GlBridge.GenOne(gl.GenFramebuffers);
+            if (fbo == 0u) { GlBridge.DeleteOne(gl.DeleteTextures, tex); return false; }
+            gl.BindFramebuffer(GlBridge.FRAMEBUFFER, fbo);
+            gl.FramebufferTexture2D(GlBridge.FRAMEBUFFER, GlBridge.COLOR_ATTACHMENT0, GlBridge.TEXTURE_2D, tex, 0);
+            if (gl.CheckFramebufferStatus(GlBridge.FRAMEBUFFER) != GlBridge.FRAMEBUFFER_COMPLETE || gl.GetError() != 0u) {
+                GlBridge.DeleteOne(gl.DeleteFramebuffers, fbo);
+                GlBridge.DeleteOne(gl.DeleteTextures, tex);
+                return false;
+            }
+            histTex[i] = tex;
+            histFbo[i] = fbo;
+        }
+        histW = w;
+        histH = h;
+        historyEpoch = epoch;
+        return true;
+    }
+
+    // 执行 TAA 解析：blendAlpha ∈ [0.5..0.94]（默认 0.88），varianceGamma ≈ 1.0。
+    public static int Resolve(int surfaceId, nint invCurrVpColMajor, nint prevVpColMajor,
+                              float blendAlpha, float varianceGamma) {
+        GameGpuState.EnsureInit();
+        if (surfaceId < 0 || surfaceId >= GameGpuState.SurfaceCap
+            || invCurrVpColMajor == (nint)0 || prevVpColMajor == (nint)0) {
+            return 0;
+        }
+        bool wasInFrame = GameGpuState.FrameSurface == surfaceId;
+        if (wasInFrame) { GameGpuRenderer.EndFrame3D(); }
+        GpuFrameInfo frame;
+        if (!GlBridge.GpuBegin(surfaceId, out frame)) { return 0; }
+        int result = 0;
+        if (GameGpuResources.PrepareFast(frame) && frame.Width > 0 && frame.Height > 0) {
+            GlApi gl = GameGpuState.Gl;
+            gl.BindFramebuffer(GlBridge.FRAMEBUFFER, frame.Framebuffer);
+            bool depthOk = GameGpuResources.DepthReady(surfaceId, frame);
+            if (depthOk && gl.HasBlitFramebuffer
+                && GameGpuResources.PostTargetReady(frame)
+                && GameGpuResources.PostDepthReady(frame)
+                && EnsureProgram(gl)
+                && EnsureHistoryTargets(gl, frame.Width, frame.Height, frame.Epoch)) {
+                int writeIdx = 1 - readIdx;
+                gl.Disable(GlBridge.SCISSOR_TEST);
+                gl.Disable(GlBridge.DEPTH_TEST);
+                gl.Disable(GlBridge.BLEND);
+
+                // 拷贝当前帧颜色与深度至采样纹理
+                gl.BindFramebuffer(GlBridge.READ_FRAMEBUFFER, frame.Framebuffer);
+                gl.BindFramebuffer(GlBridge.DRAW_FRAMEBUFFER, GameGpuResources.PostFbo);
+                gl.BlitFramebuffer(0, 0, frame.Width, frame.Height, 0, 0, frame.Width, frame.Height,
+                    GlBridge.COLOR_BUFFER_BIT, GlBridge.NEAREST);
+                gl.BindFramebuffer(GlBridge.DRAW_FRAMEBUFFER, GameGpuResources.PostDepthFbo);
+                gl.BlitFramebuffer(0, 0, frame.Width, frame.Height, 0, 0, frame.Width, frame.Height,
+                    GlBridge.DEPTH_BUFFER_BIT, GlBridge.NEAREST);
+
+                // 渲染 TAA 解析结果至 histFbo[writeIdx]
+                gl.BindFramebuffer(GlBridge.FRAMEBUFFER, histFbo[writeIdx]);
+                gl.Viewport(0, 0, frame.Width, frame.Height);
+                gl.UseProgram(prog);
+                gl.ActiveTexture(GlBridge.TEXTURE0);
+                gl.BindTexture(GlBridge.TEXTURE_2D, GameGpuResources.PostTex);
+                gl.ActiveTexture(GlBridge.TEXTURE0 + 1u);
+                gl.BindTexture(GlBridge.TEXTURE_2D, histTex[readIdx]);
+                gl.ActiveTexture(GlBridge.TEXTURE0 + 2u);
+                gl.BindTexture(GlBridge.TEXTURE_2D, GameGpuResources.PostDepthTex);
+                if (uCurrColor >= 0) { gl.Uniform1i(uCurrColor, 0); }
+                if (uHistoryColor >= 0) { gl.Uniform1i(uHistoryColor, 1); }
+                if (uDepth >= 0) { gl.Uniform1i(uDepth, 2); }
+                if (uInvCurrVp >= 0) { gl.UniformMatrix4fv(uInvCurrVp, 1, 0, invCurrVpColMajor); }
+                if (uPrevVp >= 0) { gl.UniformMatrix4fv(uPrevVp, 1, 0, prevVpColMajor); }
+                if (uTexelSize >= 0) { gl.Uniform2f(uTexelSize, 1.0f / (float)frame.Width, 1.0f / (float)frame.Height); }
+                float alpha = blendAlpha > 0.0f ? blendAlpha : 0.88f;
+                float gamma = varianceGamma > 0.1f ? varianceGamma : 1.0f;
+                if (uParams >= 0) { gl.Uniform4f(uParams, alpha, gamma, historyValid ? 1.0f : 0.0f, 0.0f); }
+
+                gl.BindVertexArray(GameGpuResources.PostVao);
+                GameGpuFrameStats.Draw(1);
+                gl.DrawArrays(GlBridge.TRIANGLES, 0, 3);
+                gl.BindVertexArray(0u);
+
+                // 将平滑后的历史帧 Blit 回主表面
+                gl.BindFramebuffer(GlBridge.READ_FRAMEBUFFER, histFbo[writeIdx]);
+                gl.BindFramebuffer(GlBridge.DRAW_FRAMEBUFFER, frame.Framebuffer);
+                gl.BlitFramebuffer(0, 0, frame.Width, frame.Height, 0, 0, frame.Width, frame.Height,
+                    GlBridge.COLOR_BUFFER_BIT, GlBridge.NEAREST);
+                gl.BindFramebuffer(GlBridge.FRAMEBUFFER, frame.Framebuffer);
+                gl.ActiveTexture(GlBridge.TEXTURE0);
+
+                readIdx = writeIdx;
+                historyValid = true;
+                result = 1;
+            }
+        }
+        GameGpuState.InvalidateGlCache();
+        GlBridge.GpuEnd(surfaceId);
+        return result;
+    }
+}

@@ -1,0 +1,253 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Game.Audio;
+
+// WAV 读写（纯 Zan，不依赖原生音频栈）。
+//
+// 为什么需要它：原生层（`System.Media.AudioClip`）只给"播出来"，
+// 不给"拿到样本"。而资源处理（响度归一、变调、切片、离线混音）
+// 都要在纯 Zan 侧看到采样数据。
+//
+// 支持：PCM 8/16/24/32 位整数 + 32 位浮点；WAVE_FORMAT_EXTENSIBLE
+// 按其有效位/容器位解析。多声道按交错存放。
+public class Wav {
+    // 读一个 WAV 文件。
+    public static AudioBuffer ReadFile(string path) {
+        byte[] data = System.IO.File.ReadAllBytes(path);
+        return ReadBytes(data);
+    }
+
+    // 从字节读一个 WAV。
+    public static AudioBuffer ReadBytes(byte[] data) {
+        if (data == null || data.Length < 44) { return null; }
+        // RIFF 头
+        if (!Matches(data, 0, "RIFF")) { return null; }
+        if (!Matches(data, 8, "WAVE")) { return null; }
+
+        int sampleRate = 0;
+        int channels = 0;
+        int bitsPerSample = 0;
+        int format = 0;
+        bool isFloat = false;
+        int dataOffset = -1;
+        int dataLength = 0;
+
+        // 遍历 chunk
+        long pos = 12L;
+        long totalLen = (long)data.Length;
+        while (pos + 8L <= totalLen) {
+            int p = (int)pos;
+            string id = Str(data, p, 4);
+            long size = (long)ReadI32(data, p + 4) & 0xFFFFFFFFL;
+            long body = pos + 8L;
+            if (id == "fmt ") {
+                if (size < 16L || body + 16L > totalLen || body + size > totalLen) { return null; }
+                int bp = (int)body;
+                format = ReadU16(data, bp);
+                channels = ReadU16(data, bp + 2);
+                sampleRate = ReadI32(data, bp + 4);
+                bitsPerSample = ReadU16(data, bp + 14);
+                // WAVE_FORMAT_EXTENSIBLE (0xFFFE)：保持容器位宽作为采样步长，仅用子格式判断 IEEE float。
+                if (format == 0xFFFE && body + 26L <= totalLen) {
+                    int sub = ReadU16(data, bp + 24);
+                    if (sub == 3) { isFloat = true; }
+                    else if (sub != 1) { return null; }
+                } else if (format == 3) {
+                    // 标准 IEEE float（wFormatTag == 3）：**不是** EXTENSIBLE。
+                    // 漏掉这一支会把浮点采样当 int32 读——数值全错
+                    // （0.5 读成 0.4921875 那种），且不报错。
+                    isFloat = true;
+                } else if (format != 1) {
+                    // 其余格式（ADPCM、µ-law 等）不支持，明确拒绝。
+                    return null;
+                }
+            } else if (id == "data") {
+                dataOffset = (int)body;
+                long avail = totalLen - body;
+                if (size == 0xFFFFFFFFL || size > avail) {
+                    dataLength = (int)avail;
+                } else {
+                    dataLength = (int)size;
+                }
+            }
+            if (size == 0xFFFFFFFFL) { break; }
+            long nextPos = body + size;
+            // chunk 按偶数字节对齐
+            if ((size & 1L) != 0L) { nextPos = nextPos + 1L; }
+            if (nextPos <= pos || nextPos > totalLen) { break; }
+            pos = nextPos;
+        }
+
+        if (dataOffset < 0 || channels <= 0 || sampleRate <= 0) { return null; }
+        if (dataLength <= 0) { return null; }
+
+        int bytesPerSample = bitsPerSample / 8;
+        if (bytesPerSample < 1 || bytesPerSample > 4 || bytesPerSample * 8 != bitsPerSample) { return null; }
+        if (isFloat && bytesPerSample != 4) { return null; }
+        long frameBytesL = (long)bytesPerSample * (long)channels;
+        if (frameBytesL <= 0L || frameBytesL > 2147483647L) { return null; }
+        int frameBytes = (int)frameBytesL;
+        int frames = dataLength / frameBytes;
+        if (frames <= 0) { return null; }
+
+        AudioBuffer buf = new AudioBuffer(sampleRate, channels, frames);
+        int totalSamples = frames * channels;
+        double[] dst = buf.samples;
+        // 格式分支外提至样本循环外，并以预计算倒数乘法取代逐样本浮点除法
+        if (isFloat && bytesPerSample == 4) {
+            int off = dataOffset;
+            for (int i = 0; i < totalSamples; i = i + 1) {
+                dst[i] = ReadF32(data, off);
+                off = off + 4;
+            }
+        } else if (bytesPerSample == 1) {
+            double inv128 = 1.0 / 128.0;
+            int off = dataOffset;
+            for (int i = 0; i < totalSamples; i = i + 1) {
+                dst[i] = ((double)data[off] - 128.0) * inv128;
+                off = off + 1;
+            }
+        } else if (bytesPerSample == 2) {
+            double inv32768 = 1.0 / 32768.0;
+            int off = dataOffset;
+            for (int i = 0; i < totalSamples; i = i + 1) {
+                dst[i] = (double)ReadI16(data, off) * inv32768;
+                off = off + 2;
+            }
+        } else if (bytesPerSample == 3) {
+            double inv8m = 1.0 / 8388608.0;
+            int off = dataOffset;
+            for (int i = 0; i < totalSamples; i = i + 1) {
+                int val = data[off] | (data[off + 1] << 8) | (data[off + 2] << 16);
+                if ((val & 0x800000) != 0) { val = val - 0x1000000; }
+                dst[i] = (double)val * inv8m;
+                off = off + 3;
+            }
+        } else if (bytesPerSample == 4) {
+            double inv2g = 1.0 / 2147483648.0;
+            int off = dataOffset;
+            for (int i = 0; i < totalSamples; i = i + 1) {
+                dst[i] = (double)ReadI32(data, off) * inv2g;
+                off = off + 4;
+            }
+        }
+        return buf;
+    }
+
+    // 把缓冲导出成 16 位 PCM 的 WAV 字节。
+    public static byte[] WriteBytes16(AudioBuffer buf) {
+        if (buf == null) { return null; }
+        int dataSize = buf.count * 2;
+        int riffSize = 36 + dataSize;
+        byte[] outBytes = new byte[44 + dataSize];
+        // "RIFF"
+        outBytes[0] = 82; outBytes[1] = 73; outBytes[2] = 70; outBytes[3] = 70;
+        WriteI32(outBytes, 4, riffSize);
+        // "WAVE"
+        outBytes[8] = 87; outBytes[9] = 65; outBytes[10] = 86; outBytes[11] = 69;
+        // "fmt "
+        outBytes[12] = 102; outBytes[13] = 109; outBytes[14] = 116; outBytes[15] = 32;
+        WriteI32(outBytes, 16, 16);
+        WriteU16(outBytes, 20, 1);            // PCM
+        WriteU16(outBytes, 22, buf.channels);
+        WriteI32(outBytes, 24, buf.sampleRate);
+        WriteI32(outBytes, 28, buf.sampleRate * buf.channels * 2);  // byte rate
+        WriteU16(outBytes, 32, (int)(buf.channels * 2));          // block align
+        WriteU16(outBytes, 34, 16);           // bits per sample
+        // "data"
+        outBytes[36] = 100; outBytes[37] = 97; outBytes[38] = 116; outBytes[39] = 97;
+        WriteI32(outBytes, 40, dataSize);
+        for (int i = 0; i < buf.count; i = i + 1) {
+            double v = buf.samples[i];
+            if (v > 1.0) { v = 1.0; }
+            if (v < -1.0) { v = -1.0; }
+            int s = (int)(v * 32767.0);
+            WriteI16(outBytes, 44 + i * 2, s);
+        }
+        return outBytes;
+    }
+
+    // 把缓冲导出成 32 位浮点 PCM 的 WAV 字节。
+    public static byte[] WriteBytesFloat32(AudioBuffer buf) {
+        if (buf == null) { return null; }
+        int dataSize = buf.count * 4;
+        int riffSize = 36 + dataSize;
+        byte[] outBytes = new byte[44 + dataSize];
+        outBytes[0] = 82; outBytes[1] = 73; outBytes[2] = 70; outBytes[3] = 70;
+        WriteI32(outBytes, 4, riffSize);
+        outBytes[8] = 87; outBytes[9] = 65; outBytes[10] = 86; outBytes[11] = 69;
+        outBytes[12] = 102; outBytes[13] = 109; outBytes[14] = 116; outBytes[15] = 32;
+        WriteI32(outBytes, 16, 16);
+        WriteU16(outBytes, 20, 3);            // IEEE float
+        WriteU16(outBytes, 22, buf.channels);
+        WriteI32(outBytes, 24, buf.sampleRate);
+        WriteI32(outBytes, 28, buf.sampleRate * buf.channels * 4);
+        WriteU16(outBytes, 32, (int)(buf.channels * 4));
+        WriteU16(outBytes, 34, 32);
+        outBytes[36] = 100; outBytes[37] = 97; outBytes[38] = 116; outBytes[39] = 97;
+        WriteI32(outBytes, 40, dataSize);
+        for (int i = 0; i < buf.count; i = i + 1) {
+            WriteF32(outBytes, 44 + i * 4, buf.samples[i]);
+        }
+        return outBytes;
+    }
+
+    /* ---------- 字节读写小工具 ---------- */
+
+    private static bool Matches(byte[] d, int off, string s) {
+        if (off + s.Length > d.Length) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if (d[off + i] != (byte)s[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static string Str(byte[] d, int off, int len) {
+        if (off < 0 || len <= 0 || off + len > d.Length) { return ""; }
+        return d.ToStr(off, len);
+    }
+
+    private static int ReadU16(byte[] d, int off) {
+        if (off + 1 >= d.Length) { return 0; }
+        return d[off] | (d[off + 1] << 8);
+    }
+
+    private static int ReadI16(byte[] d, int off) {
+        int v = ReadU16(d, off);
+        if ((v & 0x8000) != 0) { return v - 0x10000; }
+        return v;
+    }
+
+    private static int ReadI32(byte[] d, int off) {
+        if (off + 3 >= d.Length) { return 0; }
+        int v = d[off] | (d[off + 1] << 8) | (d[off + 2] << 16) | (d[off + 3] << 24);
+        return v;
+    }
+
+    private static double ReadF32(byte[] d, int off) {
+        if (off + 3 >= d.Length) { return 0.0; }
+        int bits = d[off] | (d[off + 1] << 8) | (d[off + 2] << 16) | (d[off + 3] << 24);
+        return (double)NativeMemory.AsF32(bits);
+    }
+
+    private static void WriteU16(byte[] d, int off, int v) {
+        d[off] = (byte)(v & 0xFF);
+        d[off + 1] = (byte)((v >> 8) & 0xFF);
+    }
+
+    private static void WriteI16(byte[] d, int off, int v) {
+        WriteU16(d, off, v & 0xFFFF);
+    }
+
+    private static void WriteI32(byte[] d, int off, int v) {
+        d[off] = (byte)(v & 0xFF);
+        d[off + 1] = (byte)((v >> 8) & 0xFF);
+        d[off + 2] = (byte)((v >> 16) & 0xFF);
+        d[off + 3] = (byte)((v >> 24) & 0xFF);
+    }
+
+    private static void WriteF32(byte[] d, int off, double v) {
+        WriteI32(d, off, NativeMemory.AsI32((float)v));
+    }
+}

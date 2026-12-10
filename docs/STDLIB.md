@@ -999,8 +999,8 @@ Sources: [Control lifecycle](../packages/Zan.Gui/src/Gui/Core/Control/Control.Li
 [Input](../packages/Zan.Gui/src/Gui/Widget/Input.zan),
 [Pagination](../packages/Zan.Gui/src/Gui/Widget/Pagination.zan),
 [borrowed root adapter](../packages/Zan.Gui/src/Gui/Core/InputRootAdapter.zan),
-[HUD input root](../packages/Zan.Game/src/Game/Foundation/Gui/HudInputRoot.zan),
-[HUD layer](../packages/Zan.Game/src/Game/Foundation/Gui/HudLayer.zan).
+[HUD input root](../packages/Zan.Game/src/Zan/Game/Foundation/Gui/HudInputRoot.zan),
+[HUD layer](../packages/Zan.Game/src/Zan/Game/Foundation/Gui/HudLayer.zan).
 
 ## 4. Module Resolution Rules
 

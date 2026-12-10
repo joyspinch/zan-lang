@@ -1,0 +1,217 @@
+using System;
+
+namespace Zan.Game.Arpg;
+
+// UI 运行时总入口：按 ArpgProject 实例化全部窗口，负责每帧同步
+// 默认数据源（玩家属性模板变量）、驱动窗口更新、指针事件的捕获
+// 与分发（窗口 -> 控件 -> 节点，先到先消费）与焦点管理。业务代码
+// 通过 Runtime 的入口获取实例，每帧调用 Update 与（渲染层的）
+// Render，把宿主指针事件转投给 PointerDown/Up/Move。
+public class ArpgUiRuntime {
+    public ArpgProject project;
+    public ArpgWorld world;
+    public ArpgEvents systemEvents;
+    public ArpgDataSource defaultDataSource;
+    public List<ArpgWindow> windows;
+    public ArpgControl focusedControl;
+    public ArpgControl capturedControl;
+    public ArpgWindow capturedWindow;
+    public int capturedButton;
+    private List<string> customPrefixedKeys;
+    private List<string> customRawNames;
+
+    public ArpgUiRuntime(
+        ArpgProject project,
+        ArpgWorld world,
+        ArpgEvents systemEvents
+    ) {
+        this.project = project;
+        this.world = world;
+        this.systemEvents = systemEvents;
+        this.defaultDataSource = new ArpgDataSource();
+        this.windows = new List<ArpgWindow>();
+        this.customPrefixedKeys = new List<string>();
+        this.customRawNames = new List<string>();
+        this.focusedControl = null;
+        this.capturedControl = null;
+        this.capturedWindow = null;
+        this.capturedButton = -1;
+        this.SyncDefaultDataSource();
+        for (int i = 0; i < project.WindowCount(); i = i + 1) {
+            this.windows.Add(new ArpgWindow(
+                project.WindowAt(i),
+                project,
+                this.defaultDataSource,
+                systemEvents));
+        }
+    }
+
+    // 返回所属项目定义（只读视图）。
+    public ArpgProject Project() { return this.project; }
+    // 返回所属游戏世界（用于同步玩家属性到默认数据源）。
+    public ArpgWorld World() { return this.world; }
+    // 返回系统级事件总线（如富文本链接全局回调）。
+    public ArpgEvents SystemEvents() { return this.systemEvents; }
+    // 返回默认数据源（每帧同步玩家属性的模板变量集合）。
+    public ArpgDataSource DefaultDataSource() {
+        return this.defaultDataSource;
+    }
+    // 返回窗口实例数量（同项目定义的窗口数）。
+    public int WindowCount() { return this.windows.Count; }
+    // 返回第 index 个窗口实例；index 须在 [0, WindowCount) 内。
+    public ArpgWindow WindowAt(int index) { return this.windows[index]; }
+    // 返回当前持有焦点的控件；无焦点时为 null。
+    public ArpgControl FocusedControl() { return this.focusedControl; }
+    // 返回被指针按下捕获的控件（仅按下到抬起之间非 null）。
+    public ArpgControl CapturedControl() { return this.capturedControl; }
+    // 返回捕获的指针按键（ArpgPointerButton 值；未捕获时为 -1）。
+    public int CapturedButton() { return this.capturedButton; }
+
+    // 按 Id 查找窗口；未找到返回 null。
+    public ArpgWindow FindWindow(string id) {
+        for (int i = 0; i < this.windows.Count; i = i + 1) {
+            if (this.windows[i].Id() == id) { return this.windows[i]; }
+        }
+        return null;
+    }
+
+    // 按 窗口 Id + 控件 Id 查找控件；任一级未找到返回 null。
+    public ArpgControl FindControl(string windowId, string controlId) {
+        ArpgWindow window = this.FindWindow(windowId);
+        if (window == null) { return null; }
+        return window.FindControl(controlId);
+    }
+
+    // 把玩家属性同步进默认数据源（id/name/level/hp 等英文与中文键、自定义属性与"属性.*"键）；无玩家时为空操作，框架每帧自动调用。
+    public void SyncDefaultDataSource() {
+        ArpgActor player = this.world.Player();
+        if (player == null) { return; }
+        ArpgAttributes attributes = player.Attributes();
+        this.defaultDataSource.SetTextIfChanged("id", player.Id());
+        this.defaultDataSource.SetTextIfChanged("name", player.DisplayName());
+        this.defaultDataSource.SetTextIfChanged("名称", player.DisplayName());
+        this.defaultDataSource.SetIntegerIfChanged("level", player.Level());
+        this.defaultDataSource.SetIntegerIfChanged("等级", player.Level());
+        this.defaultDataSource.SetIntegerIfChanged("gridX", player.GridX());
+        this.defaultDataSource.SetIntegerIfChanged("gridY", player.GridY());
+        this.defaultDataSource.SetNumberIfChanged("hp", attributes.Hp());
+        this.defaultDataSource.SetNumberIfChanged("maxhp", attributes.MaxHp());
+        this.defaultDataSource.SetNumberIfChanged("mp", attributes.Mp());
+        this.defaultDataSource.SetNumberIfChanged("maxmp", attributes.MaxMp());
+        this.defaultDataSource.SetNumberIfChanged("属性.生命", attributes.Hp());
+        this.defaultDataSource.SetNumberIfChanged("属性.最大生命", attributes.MaxHp());
+        this.defaultDataSource.SetNumberIfChanged("属性.法力", attributes.Mp());
+        this.defaultDataSource.SetNumberIfChanged("属性.最大法力", attributes.MaxMp());
+        this.defaultDataSource.SetNumberIfChanged("属性.命中", attributes.Accuracy());
+        this.defaultDataSource.SetNumberIfChanged("属性.闪避", attributes.Evasion());
+        this.defaultDataSource.SetNumberIfChanged(
+            "属性.暴击率", attributes.CriticalChance());
+        this.defaultDataSource.SetNumberIfChanged(
+            "属性.暴击伤害", attributes.CriticalDamage());
+        for (int i = 0; i < attributes.CustomCount(); i = i + 1) {
+            ArpgCustomAttribute attribute = attributes.CustomAt(i);
+            string attrName = attribute.Name();
+            if (i >= this.customPrefixedKeys.Count) {
+                this.customRawNames.Add(attrName);
+                this.customPrefixedKeys.Add("属性." + attrName);
+            } else if (this.customRawNames[i] != attrName) {
+                this.customRawNames[i] = attrName;
+                this.customPrefixedKeys[i] = "属性." + attrName;
+            }
+            this.defaultDataSource.SetNumberIfChanged(attrName, attribute.Amount());
+            this.defaultDataSource.SetNumberIfChanged(
+                this.customPrefixedKeys[i], attribute.Amount());
+        }
+    }
+
+    // 每帧推进：先同步默认数据源，再更新全部窗口；由框架主循环调用。
+    public void Update(int deltaMilliseconds) {
+        this.SyncDefaultDataSource();
+        for (int i = 0; i < this.windows.Count; i = i + 1) {
+            this.windows[i].Update(deltaMilliseconds);
+        }
+    }
+
+    // 命中测试窗口：x/y 为游戏画面坐标；穿透窗口（ClickThrough）不参与，置顶窗口优先于普通窗口；未命中返回 null。
+    public ArpgWindow HitWindow(double x, double y) {
+        ArpgWindow best = null;
+        for (int i = 0; i < this.windows.Count; i = i + 1) {
+            ArpgWindow window = this.windows[i];
+            if (!window.ClickThrough() && window.HitTest(x, y)) {
+                if (best == null
+                    || window.AlwaysOnTop()
+                    || !best.AlwaysOnTop()) {
+                    best = window;
+                }
+            }
+        }
+        return best;
+    }
+
+    // 焦点管理：把焦点移交给 next（可为 null），原焦点控件在变化时失焦；由指针按下流程内部调用。
+    public void ClearFocus(ArpgControl next) {
+        if (this.focusedControl != null && this.focusedControl != next) {
+            this.focusedControl.SetFocused(false, null);
+        }
+        this.focusedControl = next;
+    }
+
+    // 框架指针按下入口：先分发给命中的控件，未消费再交给窗口 handler；空白处左键按下且 Movable 时进入窗口拖动；返回是否被消费。
+    // 指针按下总入口：命中窗口则捕获窗口/控件并向下分发，未命中任何窗口时清除焦点与捕获状态并返回 false；返回是否被 handler 消费。
+    public bool PointerDown(
+        int button,
+        int modifiers,
+        double x,
+        double y
+    ) {
+        ArpgWindow window = this.HitWindow(x, y);
+        if (window == null) {
+            this.ClearFocus(null);
+            this.capturedWindow = null;
+            this.capturedControl = null;
+            this.capturedButton = -1;
+            return false;
+        }
+        ArpgControl control = window.HitControl(x, y);
+        this.ClearFocus(control);
+        this.capturedWindow = window;
+        this.capturedControl = control;
+        this.capturedButton = button;
+        return window.PointerDown(button, modifiers, x, y);
+    }
+
+    // 指针抬起总入口：把事件投给被捕获窗口（无捕获时按坐标命中），随后清除捕获状态；返回是否被消费。
+    public bool PointerUp(
+        int button,
+        int modifiers,
+        double x,
+        double y
+    ) {
+        ArpgWindow window = this.capturedWindow;
+        if (window == null) { window = this.HitWindow(x, y); }
+        if (window == null) { return false; }
+        bool consumed = window.PointerUp(
+            this.capturedControl, button, modifiers, x, y);
+        this.capturedWindow = null;
+        this.capturedControl = null;
+        this.capturedButton = -1;
+        return consumed;
+    }
+
+    // 指针移动总入口：投给被捕获窗口（无捕获时按坐标命中）；拖拽窗口/控件的位移也在其中处理；返回是否被消费。
+    public bool PointerMove(
+        int button,
+        int modifiers,
+        double x,
+        double y,
+        double deltaX,
+        double deltaY
+    ) {
+        ArpgWindow window = this.capturedWindow;
+        if (window == null) { window = this.HitWindow(x, y); }
+        if (window == null) { return false; }
+        return window.PointerMove(
+            this.capturedControl,
+            button, modifiers, x, y, deltaX, deltaY);
+    }
+}

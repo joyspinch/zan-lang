@@ -1,0 +1,267 @@
+using System;
+
+namespace Zan.Game.Physics3D;
+
+// 刚体：位置、朝向、速度与质量属性。
+//
+// 约定：
+//   - position 永远是**形状质心**的世界坐标（盒与球的质心都在局部原点）。
+//   - orientation 是四元数（单位），表示刚体姿态。
+//   - 静态体（isStatic）质量无穷：invMass / invInertia 都是 0，求解时不会被
+//     推动，但会挡住别人。
+//   - 转动惯量张量在**局部主轴系**下是对角的，存 invInertiaLocal；世界系下
+//     用 ApplyInvInertia 变换（R·I⁻¹·Rᵀ）。
+public class RigidBody {
+    // 世界内唯一 id（由 PhysicsWorld 分配）。
+    public int id;
+    // 形状（局部几何）。
+    public Shape shape;
+    // 质心世界坐标。
+    public Vec3 position;
+    // 姿态（单位四元数）。
+    public Quat orientation;
+    // 线速度（单位/秒）。
+    public Vec3 velocity;
+    // 角速度（弧度/秒，世界系）。
+    public Vec3 angularVelocity;
+    // 本步累积的力与力矩（每步末清零）。
+    public Vec3 force;
+    public Vec3 torque;
+    // 质量属性。
+    public double mass;
+    public double invMass;
+    // 局部主轴系下的逆惯量（对角张量的三个分量）。
+    public Vec3 invInertiaLocal;
+    // 材质。
+    public double restitution;
+    public double friction;
+    // 是否为静态体。
+    public bool isStatic;
+    // 是否锁死旋转（转动惯量按 0 算）。
+    public bool fixedRotation;
+    // 阻尼（每秒比例：v /= 1 + damping·dt）。
+    public double linearDamping;
+    public double angularDamping;
+    // 分离冲量用的伪速度（位置修正阶段专用，不进入真实速度）。
+    public Vec3 pseudoVelocity;
+    public Vec3 pseudoAngularVelocity;
+    private Shape cachedShape;
+    private double cachedPosX;
+    private double cachedPosY;
+    private double cachedPosZ;
+    private double cachedQuatX;
+    private double cachedQuatY;
+    private double cachedQuatZ;
+    private double cachedQuatW;
+    private Aabb cachedAabb;
+    // 世界系对称 3x3 逆惯量张量缓存（姿态与局部逆惯量未变时直接 9 次乘加，省去每次 2 次四元数旋转）。
+    private bool worldInvInertiaValid;
+    private double iiQuatX;
+    private double iiQuatY;
+    private double iiQuatZ;
+    private double iiQuatW;
+    private double iiLocX;
+    private double iiLocY;
+    private double iiLocZ;
+    private double wI00;
+    private double wI01;
+    private double wI02;
+    private double wI11;
+    private double wI12;
+    private double wI22;
+
+    public RigidBody(Shape shape, Vec3 position) {
+        this.id = 0;
+        this.shape = shape;
+        this.position = position;
+        this.orientation = Quat.Identity;
+        this.velocity = Vec3.Zero;
+        this.angularVelocity = Vec3.Zero;
+        this.force = Vec3.Zero;
+        this.torque = Vec3.Zero;
+        this.mass = 0.0;
+        this.invMass = 0.0;
+        this.invInertiaLocal = Vec3.Zero;
+        this.restitution = 0.0;
+        this.friction = 0.2;
+        this.isStatic = true;
+        this.fixedRotation = false;
+        this.linearDamping = 0.0;
+        this.angularDamping = 0.0;
+        this.pseudoVelocity = Vec3.Zero;
+        this.pseudoAngularVelocity = Vec3.Zero;
+        this.cachedShape = shape;
+        this.cachedPosX = position.x;
+        this.cachedPosY = position.y;
+        this.cachedPosZ = position.z;
+        this.cachedQuatX = this.orientation.x;
+        this.cachedQuatY = this.orientation.y;
+        this.cachedQuatZ = this.orientation.z;
+        this.cachedQuatW = this.orientation.w;
+        this.cachedAabb = shape.ComputeAabb(position, this.orientation);
+        this.RecomputeMass();
+    }
+
+    // 动态体：按形状体密度算质量与转动惯量。
+    public static RigidBody Dynamic(Shape shape, Vec3 position, double density) {
+        RigidBody body = new RigidBody(shape, position);
+        body.isStatic = false;
+        body.shape.density = density;
+        body.RecomputeMass();
+        return body;
+    }
+
+    // 动态体：指定姿态。
+    public static RigidBody Dynamic(Shape shape, Vec3 position, Quat rot, double density) {
+        RigidBody body = RigidBody.Dynamic(shape, position, density);
+        body.orientation = rot;
+        return body;
+    }
+
+    // 静态体：不被推动，只挡路。
+    public static RigidBody Static(Shape shape, Vec3 position) {
+        RigidBody body = new RigidBody(shape, position);
+        body.isStatic = true;
+        body.RecomputeMass();
+        return body;
+    }
+
+    // 静态体：指定姿态。
+    public static RigidBody Static(Shape shape, Vec3 position, Quat rot) {
+        RigidBody body = RigidBody.Static(shape, position);
+        body.orientation = rot;
+        return body;
+    }
+
+    // 重新按形状与密度算质量 / 转动惯量（改了 density 或 fixedRotation 后调用）。
+    public void RecomputeMass() {
+        if (this.isStatic) {
+            this.mass = 0.0;
+            this.invMass = 0.0;
+            this.invInertiaLocal = Vec3.Zero;
+            return;
+        }
+        double volume = this.shape.Volume();
+        this.mass = volume * this.shape.density;
+        this.invMass = this.mass > 0.0 ? 1.0 / this.mass : 0.0;
+        Vec3 perMass = this.shape.InertiaPerMass();
+        if (this.fixedRotation) {
+            this.invInertiaLocal = Vec3.Zero;
+            return;
+        }
+        this.invInertiaLocal = new Vec3(
+            perMass.x > 0.0 ? 1.0 / (this.mass * perMass.x) : 0.0,
+            perMass.y > 0.0 ? 1.0 / (this.mass * perMass.y) : 0.0,
+            perMass.z > 0.0 ? 1.0 / (this.mass * perMass.z) : 0.0
+        );
+    }
+
+    // 施加力（累积到本步末）。
+    public void ApplyForce(Vec3 f) {
+        this.force = this.force + f;
+    }
+
+    // 施加力矩（累积到本步末）。
+    public void ApplyTorque(Vec3 t) {
+        this.torque = this.torque + t;
+    }
+
+    // 在世界点施加力（同时产生绕质心的力矩）。
+    public void ApplyForceAtPoint(Vec3 f, Vec3 worldPoint) {
+        this.force = this.force + f;
+        Vec3 r = worldPoint - this.position;
+        this.torque = this.torque + Vec3.Cross(r, f);
+    }
+
+    // 局部点 → 世界点。
+    public Vec3 ToWorld(Vec3 localPoint) {
+        return this.position + this.orientation.Rotate(localPoint);
+    }
+
+    // 世界点 → 局部点。
+    public Vec3 ToLocal(Vec3 worldPoint) {
+        return this.orientation.RotateInverse(worldPoint - this.position);
+    }
+
+    // 世界系下的逆惯量作用：v ↦ R·I⁻¹·Rᵀ·v（缓存对称 3x3 世界逆惯量张量，静态/锁定旋转直接零返回）。
+    public Vec3 ApplyInvInertia(Vec3 v) {
+        if (this.isStatic || this.fixedRotation) {
+            return Vec3.Zero;
+        }
+        double lx = this.invInertiaLocal.x;
+        double ly = this.invInertiaLocal.y;
+        double lz = this.invInertiaLocal.z;
+        if (lx == 0.0 && ly == 0.0 && lz == 0.0) {
+            return Vec3.Zero;
+        }
+        Quat q = this.orientation;
+        if (!this.worldInvInertiaValid ||
+            this.iiQuatX != q.x || this.iiQuatY != q.y || this.iiQuatZ != q.z || this.iiQuatW != q.w ||
+            this.iiLocX != lx || this.iiLocY != ly || this.iiLocZ != lz) {
+            double xx = q.x * q.x; double yy = q.y * q.y; double zz = q.z * q.z;
+            double xy = q.x * q.y; double xz = q.x * q.z; double yz = q.y * q.z;
+            double wx = q.w * q.x; double wy = q.w * q.y; double wz = q.w * q.z;
+            double r00 = 1.0 - 2.0 * (yy + zz); double r01 = 2.0 * (xy - wz); double r02 = 2.0 * (xz + wy);
+            double r10 = 2.0 * (xy + wz);       double r11 = 1.0 - 2.0 * (xx + zz); double r12 = 2.0 * (yz - wx);
+            double r20 = 2.0 * (xz - wy);       double r21 = 2.0 * (yz + wx);       double r22 = 1.0 - 2.0 * (xx + yy);
+            this.wI00 = r00 * r00 * lx + r01 * r01 * ly + r02 * r02 * lz;
+            this.wI01 = r00 * r10 * lx + r01 * r11 * ly + r02 * r12 * lz;
+            this.wI02 = r00 * r20 * lx + r01 * r21 * ly + r02 * r22 * lz;
+            this.wI11 = r10 * r10 * lx + r11 * r11 * ly + r12 * r12 * lz;
+            this.wI12 = r10 * r20 * lx + r11 * r21 * ly + r12 * r22 * lz;
+            this.wI22 = r20 * r20 * lx + r21 * r21 * ly + r22 * r22 * lz;
+            this.iiQuatX = q.x; this.iiQuatY = q.y; this.iiQuatZ = q.z; this.iiQuatW = q.w;
+            this.iiLocX = lx; this.iiLocY = ly; this.iiLocZ = lz;
+            this.worldInvInertiaValid = true;
+        }
+        return new Vec3(
+            this.wI00 * v.x + this.wI01 * v.y + this.wI02 * v.z,
+            this.wI01 * v.x + this.wI11 * v.y + this.wI12 * v.z,
+            this.wI02 * v.x + this.wI12 * v.y + this.wI22 * v.z
+        );
+    }
+
+    // 世界点处的速度（含旋转贡献）。
+    public Vec3 VelocityAt(Vec3 worldPoint) {
+        Vec3 r = worldPoint - this.position;
+        return this.velocity + Vec3.Cross(this.angularVelocity, r);
+    }
+
+    // 世界点处的伪速度（位置修正阶段用）。
+    public Vec3 PseudoVelocityAt(Vec3 worldPoint) {
+        Vec3 r = worldPoint - this.position;
+        return this.pseudoVelocity + Vec3.Cross(this.pseudoAngularVelocity, r);
+    }
+
+    // 当前包围盒（位姿未变时直接命中缓存，避免静态体/静止体重复旋转计算）。
+    public Aabb ComputeAabb() {
+        if (this.cachedShape == this.shape &&
+            this.cachedPosX == this.position.x &&
+            this.cachedPosY == this.position.y &&
+            this.cachedPosZ == this.position.z &&
+            this.cachedQuatX == this.orientation.x &&
+            this.cachedQuatY == this.orientation.y &&
+            this.cachedQuatZ == this.orientation.z &&
+            this.cachedQuatW == this.orientation.w) {
+            return this.cachedAabb;
+        }
+        this.cachedShape = this.shape;
+        this.cachedPosX = this.position.x;
+        this.cachedPosY = this.position.y;
+        this.cachedPosZ = this.position.z;
+        this.cachedQuatX = this.orientation.x;
+        this.cachedQuatY = this.orientation.y;
+        this.cachedQuatZ = this.orientation.z;
+        this.cachedQuatW = this.orientation.w;
+        this.cachedAabb = this.shape.ComputeAabb(this.position, this.orientation);
+        return this.cachedAabb;
+    }
+
+    // 推进姿态（q' = (q + 0.5*h*w*q).Normalized() = (Quat(0.5*h*w, 1) * q).Normalized()）。
+    public void IntegrateOrientation(double h) {
+        Vec3 w = this.angularVelocity;
+        if (w.x == 0.0 && w.y == 0.0 && w.z == 0.0) { return; }
+        Quat delta = new Quat(w.x * 0.5 * h, w.y * 0.5 * h, w.z * 0.5 * h, 1.0);
+        this.orientation = (delta * this.orientation).Normalized();
+    }
+}

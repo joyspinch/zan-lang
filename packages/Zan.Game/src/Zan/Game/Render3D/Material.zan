@@ -1,0 +1,709 @@
+namespace Zan.Game.Render3D;
+
+// 材质参数：一次光照计算所需的全部输入。
+//
+// 颜色分量都是线性 0..1（不是 sRGB 字节值）——光照在线性空间做，
+// 打包成 ARGB 整数是最后一步（见 Lighting.PackArgb）。
+//
+// **透明与否由节点决定**（SceneNode.Layer），材质只管 Alpha 数值，
+// 避免"两层都说了算谁的"这种双份真相。
+public class Material {
+    static int nextId;
+    // 共享只读空材质：场景节点没有材质时渲染计划引用它，避免逐帧 new Material()。不要修改它的字段。
+    public static readonly Material Default = new Material();
+    // 进程内唯一材质 id（构造时分配）：渲染计划的排序键用它把同材质项排在一起以便实例化合批。
+    public readonly int Id;
+    // 派生标志缓存（RequiresMultiPass / Albedo / ShadingKey）：同一帧戳内只算一次。
+    int derivedStamp;
+    bool derivedMultiPass;
+    int derivedAlbedo;
+    int derivedShadingKey;
+    // 反照率（漫反射基色）。
+    public float Red;
+    public float Green;
+    public float Blue;
+    // 不透明度（0..1），写进 tint 的 alpha 通道。
+    public float Alpha;
+    // 金属度（0..1）：越高漫反射越少、高光越强。
+    public float Metallic;
+    // 粗糙度（0..1）：越高高光越散。
+    public float Roughness;
+    // 自发光（线性 0..1），不参与光照计算，直接叠加。
+    public float EmissiveRed;
+    public float EmissiveGreen;
+    public float EmissiveBlue;
+    // 纹理键（图像路径或 "mem:" key）；空串表示无纹理。
+    public string TextureKey;
+    // 切线空间法线贴图键（图像路径或 "mem:" key）；空串表示关闭法线扰动。
+    public string NormalMapKey;
+    // 法线贴图凹凸强度（默认 1.0）。
+    public float NormalScale;
+    // glTF 2.0 ORM 复合贴图键（R=AO, G=Roughness, B=Metallic）；空串表示纯标量 PBR。
+    public string OrmMapKey;
+    // AO 环境光遮蔽强度（0..1，默认 1.0）。
+    public float AoStrength;
+    // Alpha Cutout 裁切阈值（>0 启用 MASK discard，0 关闭）。
+    public float AlphaCutoff;
+    // 硬件面剔除模式：0 = 双面（关闭剔除），1 = 剔除背面（Back），2 = 剔除正面（Front）。
+    public int CullMode;
+    // 加法辉光混合开关（配合透明层 Layer=1 使用，实现火焰/剑光/能量罩线性叠加）。
+    public bool AdditiveBlend;
+    // glTF 2.0 自发光贴图键（纹理单元 4，与 EmissiveRed/Green/Blue 相乘）；空串表示纯标量自发光。
+    public string EmissiveMapKey;
+    // GPU UV 平铺与滚动变换（v_uv = a_uv * (UvScaleU, UvScaleV) + (UvOffsetU, UvOffsetV)）。
+    public float UvScaleU;
+    public float UvScaleV;
+    public float UvOffsetU;
+    public float UvOffsetV;
+    // GPU 菲涅尔轮廓边缘光（Rim Light，RGB 全 0 关闭，RimPower 推荐 2.0..5.0）。
+    public float RimRed;
+    public float RimGreen;
+    public float RimBlue;
+    public float RimPower;
+    // GPU 风格化卡通色阶（>= 2.0 开启二次元/赛璐璐量化着色，0 关闭还原连续 PBR）。
+    public float ToonBands;
+    public float ToonSpecularStep;
+    // GPU 程序化噪声消融（DissolveThreshold <= 0 关闭；>= 1.05 完全消融；Edge* 控制燃烧亮边）。
+    public float DissolveThreshold;
+    public float DissolveEdgeWidth;
+    public float DissolveEdgeRed;
+    public float DissolveEdgeGreen;
+    public float DissolveEdgeBlue;
+    // GPU 世界空间三平面纹理投影（TriplanarEnabled=true 时忽略顶点 UV 拉伸，按世界坐标三轴无缝平铺）。
+    public bool TriplanarEnabled;
+    public float TriplanarScale;
+    public float TriplanarSharpness;
+    // GPU 受击闪白与异常状态覆色（HitFlashAmount 0..1 控制混入强度，0 关闭）。
+    public float HitFlashRed;
+    public float HitFlashGreen;
+    public float HitFlashBlue;
+    public float HitFlashAmount;
+    // GPU 全息扫描线与能量护盾菲涅尔覆层（HoloScanEnabled=true 时沿世界 Y 轴叠加发光带）。
+    public bool HoloScanEnabled;
+    public float HoloScanFrequency;
+    public float HoloScanPhase;
+    public float HoloScanStrength;
+    public float HoloScanRed;
+    public float HoloScanGreen;
+    public float HoloScanBlue;
+    // GPU 世界法线朝上积雪/青苔/落灰材质覆层（TopCoverEnabled=true 时在朝上表面混入覆色）。
+    public bool TopCoverEnabled;
+    public float TopCoverThreshold;
+    public float TopCoverSharpness;
+    public float TopCoverAmount;
+    public float TopCoverRed;
+    public float TopCoverGreen;
+    public float TopCoverBlue;
+    // GPU 顶点微风摇曳动画（WindSwayEnabled=true 且 Amplitude > 0 时按局部高度摆动植被/旗帜）。
+    public bool WindSwayEnabled;
+    public float WindSwayAmplitude;
+    public float WindSwayFrequency;
+    public float WindSwayPhase;
+    public float WindSwayHeightScale;
+    // GPU 屏幕空间 Bayer 4x4 抖动距离淡出（DistanceFadeEnabled=true 时按相机距离有序抖动透明）。
+    public bool DistanceFadeEnabled;
+    public float DistanceFadeStart;
+    public float DistanceFadeEnd;
+    // GPU 世界空间抗锯齿程序化网格（WorldGridEnabled=true 时在 XZ 平面叠加战术/建造网格）。
+    public bool WorldGridEnabled;
+    public float WorldGridCellSize;
+    public float WorldGridLineWidth;
+    public float WorldGridStrength;
+    public float WorldGridRed;
+    public float WorldGridGreen;
+    public float WorldGridBlue;
+    // GPU 世界空间程序化水底焦散光斑（WaterCausticsEnabled=true 时在朝上表面叠加干涉光网）。
+    public bool WaterCausticsEnabled;
+    public float WaterCausticsScale;
+    public float WaterCausticsPhase;
+    public float WaterCausticsStrength;
+    public float WaterCausticsRed;
+    public float WaterCausticsGreen;
+    public float WaterCausticsBlue;
+    // GPU 世界空间冰霜晶面闪烁与菲涅尔冰膜覆层（IceFrostEnabled=true 时叠加冰冻/结晶闪烁）。
+    public bool IceFrostEnabled;
+    public float IceFrostScale;
+    public float IceFrostGlintStrength;
+    public float IceFrostFresnelPower;
+    public float IceFrostRed;
+    public float IceFrostGreen;
+    public float IceFrostBlue;
+    // GPU 世界空间岩浆裂纹发光覆层（LavaCrustEnabled=true 时沿世界空间裂纹透出熔岩自发光）。
+    public bool LavaCrustEnabled;
+    public float LavaCrustScale;
+    public float LavaCrustPhase;
+    public float LavaCrustCrackWidth;
+    public float LavaCrustStrength;
+    public float LavaCrustRed;
+    public float LavaCrustGreen;
+    public float LavaCrustBlue;
+    // GPU 薄膜干涉虹彩珠光涂层（IridescenceEnabled=true 时按视角产生薄膜彩虹干涉色）。
+    public bool IridescenceEnabled;
+    public float IridescenceFilmThickness;
+    public float IridescencePhaseShift;
+    public float IridescenceStrength;
+    // GPU 3D 世界空间球面战术声呐脉冲波前（SonarPulseEnabled=true 时渲染高能扫描环与尾迹）。
+    public bool SonarPulseEnabled;
+    public float SonarOriginX;
+    public float SonarOriginY;
+    public float SonarOriginZ;
+    public float SonarRadius;
+    public float SonarRingWidth;
+    public float SonarStrength;
+    public float SonarRed;
+    public float SonarGreen;
+    public float SonarBlue;
+    // GPU 3D 世界空间科幻六边形能量护盾网格（ForceFieldEnabled=true 时渲染六边形边界发光）。
+    public bool ForceFieldEnabled;
+    public float ForceFieldScale;
+    public float ForceFieldPhase;
+    public float ForceFieldEdgeWidth;
+    public float ForceFieldStrength;
+    public float ForceFieldRed;
+    public float ForceFieldGreen;
+    public float ForceFieldBlue;
+    // GPU 3D 世界空间雨滴水洼同心涟漪（RainRipplesEnabled=true 时在朝上表面生成动态雨滴涟漪）。
+    public bool RainRipplesEnabled;
+    public float RainRipplesScale;
+    public float RainRipplesPhase;
+    public float RainRipplesStrength;
+    public float RainRipplesRed;
+    public float RainRipplesGreen;
+    public float RainRipplesBlue;
+    // GPU 3D 战术透视轮廓光（XraySilhouetteEnabled=true 时按视角 Fresnel 叠加边缘高亮）。
+    public bool XraySilhouetteEnabled;
+    public float XraySilhouettePower;
+    public float XraySilhouetteStrength;
+    public float XraySilhouetteRed;
+    public float XraySilhouetteGreen;
+    public float XraySilhouetteBlue;
+    // GPU 3D 传送门螺旋能量漩涡（PortalVortexEnabled=true 时按 UV 极坐标生成旋转传送门能量环）。
+    public bool PortalVortexEnabled;
+    public float PortalVortexSwirlTurns;
+    public float PortalVortexPhase;
+    public float PortalVortexStrength;
+    public float PortalVortexRed;
+    public float PortalVortexGreen;
+    public float PortalVortexBlue;
+    // GPU 3D 世界空间 CAD 工程蓝图线框网格（BlueprintWireEnabled=true 时按三平面法线加权投射正交蓝图线框）。
+    public bool BlueprintWireEnabled;
+    public float BlueprintWireDensity;
+    public float BlueprintWireLineWidth;
+    public float BlueprintWireStrength;
+    public float BlueprintWireRed;
+    public float BlueprintWireGreen;
+    public float BlueprintWireBlue;
+    // GPU 3D 世界空间热浪对流折射微光（HeatHazeEnabled=true 时生成向上对流热浪波纹）。
+    public bool HeatHazeEnabled;
+    public float HeatHazeFreq;
+    public float HeatHazePhase;
+    public float HeatHazeStrength;
+    public float HeatHazeRed;
+    public float HeatHazeGreen;
+    public float HeatHazeBlue;
+    // GPU 3D 屏幕空间 4x4 Bayer 有序抖动渐隐透明（相机遮挡淡出/LOD 交叉渐变，无半透明排序伪影）。
+    public bool PixelDitherEnabled;
+    public float PixelDitherOpacity;
+    public float PixelDitherScale;
+    // GPU 3D 屏幕空间漫画/钢笔交叉排线着色（按亮度分级叠加 +45/-45 度手绘排线）。
+    public bool CrosshatchEnabled;
+    public float CrosshatchDensity;
+    public float CrosshatchStrength;
+    public float CrosshatchRed;
+    public float CrosshatchGreen;
+    public float CrosshatchBlue;
+    // GPU 3D 跨平台各向异性拉丝金属与微纹理高光（GLSL 330/GLES 3.00 统一）。
+    public bool AnisoBrushedEnabled;
+    public float AnisoBrushedGrainFreq;
+    public float AnisoBrushedAnisotropy;
+    public float AnisoBrushedStrength;
+    public float AnisoBrushedRed;
+    public float AnisoBrushedGreen;
+    public float AnisoBrushedBlue;
+    // GPU 3D 跨平台丝绒织物掠射绒毛高光（Charlie/KHR_materials_sheen，GLSL 330/GLES 3.00 统一）。
+    public bool VelvetSheenEnabled;
+    public float VelvetSheenRoughness;
+    public float VelvetSheenWeaveFreq;
+    public float VelvetSheenStrength;
+    public float VelvetSheenRed;
+    public float VelvetSheenGreen;
+    public float VelvetSheenBlue;
+    // GPU 3D 跨平台次表面散射包裹光照与逆光透射（皮肤/玉石/植被，GLSL 330/GLES 3.00 统一）。
+    public bool SubsurfaceEnabled;
+    public float SubsurfaceWrap;
+    public float SubsurfaceTranslucency;
+    public float SubsurfacePower;
+    public float SubsurfaceRed;
+    public float SubsurfaceGreen;
+    public float SubsurfaceBlue;
+
+    public Material() {
+        Material.nextId = Material.nextId + 1;
+        this.Id = Material.nextId;
+        this.derivedStamp = 0;
+        this.derivedMultiPass = false;
+        this.Red = 0.8f;
+        this.Green = 0.8f;
+        this.Blue = 0.8f;
+        this.Alpha = 1.0f;
+        this.Metallic = 0.0f;
+        this.Roughness = 0.8f;
+        this.EmissiveRed = 0.0f;
+        this.EmissiveGreen = 0.0f;
+        this.EmissiveBlue = 0.0f;
+        this.TextureKey = "";
+        this.NormalMapKey = "";
+        this.NormalScale = 1.0f;
+        this.OrmMapKey = "";
+        this.AoStrength = 1.0f;
+        this.AlphaCutoff = 0.0f;
+        this.CullMode = 0;
+        this.AdditiveBlend = false;
+        this.EmissiveMapKey = "";
+        this.UvScaleU = 1.0f;
+        this.UvScaleV = 1.0f;
+        this.UvOffsetU = 0.0f;
+        this.UvOffsetV = 0.0f;
+        this.RimRed = 0.0f;
+        this.RimGreen = 0.0f;
+        this.RimBlue = 0.0f;
+        this.RimPower = 3.0f;
+        this.ToonBands = 0.0f;
+        this.ToonSpecularStep = 0.35f;
+        this.DissolveThreshold = 0.0f;
+        this.DissolveEdgeWidth = 0.08f;
+        this.DissolveEdgeRed = 1.0f;
+        this.DissolveEdgeGreen = 0.4f;
+        this.DissolveEdgeBlue = 0.05f;
+        this.TriplanarEnabled = false;
+        this.TriplanarScale = 1.0f;
+        this.TriplanarSharpness = 4.0f;
+        this.HitFlashRed = 1.0f;
+        this.HitFlashGreen = 1.0f;
+        this.HitFlashBlue = 1.0f;
+        this.HitFlashAmount = 0.0f;
+        this.HoloScanEnabled = false;
+        this.HoloScanFrequency = 12.0f;
+        this.HoloScanPhase = 0.0f;
+        this.HoloScanStrength = 0.0f;
+        this.HoloScanRed = 0.0f;
+        this.HoloScanGreen = 0.9f;
+        this.HoloScanBlue = 1.0f;
+        this.TopCoverEnabled = false;
+        this.TopCoverThreshold = 0.5f;
+        this.TopCoverSharpness = 0.25f;
+        this.TopCoverAmount = 0.0f;
+        this.TopCoverRed = 0.95f;
+        this.TopCoverGreen = 0.97f;
+        this.TopCoverBlue = 1.0f;
+        this.WindSwayEnabled = false;
+        this.WindSwayAmplitude = 0.0f;
+        this.WindSwayFrequency = 1.5f;
+        this.WindSwayPhase = 0.0f;
+        this.WindSwayHeightScale = 1.0f;
+        this.DistanceFadeEnabled = false;
+        this.DistanceFadeStart = 0.5f;
+        this.DistanceFadeEnd = 2.0f;
+        this.WorldGridEnabled = false;
+        this.WorldGridCellSize = 1.0f;
+        this.WorldGridLineWidth = 0.05f;
+        this.WorldGridStrength = 0.0f;
+        this.WorldGridRed = 0.0f;
+        this.WorldGridGreen = 0.9f;
+        this.WorldGridBlue = 1.0f;
+        this.WaterCausticsEnabled = false;
+        this.WaterCausticsScale = 1.0f;
+        this.WaterCausticsPhase = 0.0f;
+        this.WaterCausticsStrength = 0.0f;
+        this.WaterCausticsRed = 0.4f;
+        this.WaterCausticsGreen = 0.9f;
+        this.WaterCausticsBlue = 1.0f;
+        this.IceFrostEnabled = false;
+        this.IceFrostScale = 2.0f;
+        this.IceFrostGlintStrength = 0.0f;
+        this.IceFrostFresnelPower = 2.5f;
+        this.IceFrostRed = 0.65f;
+        this.IceFrostGreen = 0.92f;
+        this.IceFrostBlue = 1.0f;
+        this.LavaCrustEnabled = false;
+        this.LavaCrustScale = 1.5f;
+        this.LavaCrustPhase = 0.0f;
+        this.LavaCrustCrackWidth = 0.18f;
+        this.LavaCrustStrength = 0.0f;
+        this.LavaCrustRed = 1.0f;
+        this.LavaCrustGreen = 0.35f;
+        this.LavaCrustBlue = 0.04f;
+        this.IridescenceEnabled = false;
+        this.IridescenceFilmThickness = 2.0f;
+        this.IridescencePhaseShift = 0.0f;
+        this.IridescenceStrength = 0.0f;
+        this.SonarPulseEnabled = false;
+        this.SonarOriginX = 0.0f;
+        this.SonarOriginY = 0.0f;
+        this.SonarOriginZ = 0.0f;
+        this.SonarRadius = 1.0f;
+        this.SonarRingWidth = 0.6f;
+        this.SonarStrength = 0.0f;
+        this.SonarRed = 0.1f;
+        this.SonarGreen = 0.9f;
+        this.SonarBlue = 1.0f;
+        this.ForceFieldEnabled = false;
+        this.ForceFieldScale = 2.0f;
+        this.ForceFieldPhase = 0.0f;
+        this.ForceFieldEdgeWidth = 0.10f;
+        this.ForceFieldStrength = 0.0f;
+        this.ForceFieldRed = 0.1f;
+        this.ForceFieldGreen = 0.75f;
+        this.ForceFieldBlue = 1.0f;
+        this.RainRipplesEnabled = false;
+        this.RainRipplesScale = 2.0f;
+        this.RainRipplesPhase = 0.0f;
+        this.RainRipplesStrength = 0.0f;
+        this.RainRipplesRed = 0.75f;
+        this.RainRipplesGreen = 0.88f;
+        this.RainRipplesBlue = 1.0f;
+        this.XraySilhouetteEnabled = false;
+        this.XraySilhouettePower = 2.5f;
+        this.XraySilhouetteStrength = 0.0f;
+        this.XraySilhouetteRed = 0.2f;
+        this.XraySilhouetteGreen = 0.85f;
+        this.XraySilhouetteBlue = 1.0f;
+        this.PortalVortexEnabled = false;
+        this.PortalVortexSwirlTurns = 3.0f;
+        this.PortalVortexPhase = 0.0f;
+        this.PortalVortexStrength = 0.0f;
+        this.PortalVortexRed = 0.55f;
+        this.PortalVortexGreen = 0.25f;
+        this.PortalVortexBlue = 1.0f;
+        this.BlueprintWireEnabled = false;
+        this.BlueprintWireDensity = 2.0f;
+        this.BlueprintWireLineWidth = 0.06f;
+        this.BlueprintWireStrength = 0.0f;
+        this.BlueprintWireRed = 0.15f;
+        this.BlueprintWireGreen = 0.78f;
+        this.BlueprintWireBlue = 1.0f;
+        this.HeatHazeEnabled = false;
+        this.HeatHazeFreq = 4.0f;
+        this.HeatHazePhase = 0.0f;
+        this.HeatHazeStrength = 0.0f;
+        this.HeatHazeRed = 1.0f;
+        this.HeatHazeGreen = 0.55f;
+        this.HeatHazeBlue = 0.18f;
+        this.PixelDitherEnabled = false;
+        this.PixelDitherOpacity = 1.0f;
+        this.PixelDitherScale = 1.0f;
+        this.CrosshatchEnabled = false;
+        this.CrosshatchDensity = 8.0f;
+        this.CrosshatchStrength = 0.0f;
+        this.CrosshatchRed = 0.05f;
+        this.CrosshatchGreen = 0.05f;
+        this.CrosshatchBlue = 0.08f;
+        this.AnisoBrushedEnabled = false;
+        this.AnisoBrushedGrainFreq = 12.0f;
+        this.AnisoBrushedAnisotropy = 16.0f;
+        this.AnisoBrushedStrength = 0.0f;
+        this.AnisoBrushedRed = 0.85f;
+        this.AnisoBrushedGreen = 0.90f;
+        this.AnisoBrushedBlue = 1.0f;
+        this.VelvetSheenEnabled = false;
+        this.VelvetSheenRoughness = 0.35f;
+        this.VelvetSheenWeaveFreq = 16.0f;
+        this.VelvetSheenStrength = 0.0f;
+        this.VelvetSheenRed = 0.95f;
+        this.VelvetSheenGreen = 0.78f;
+        this.VelvetSheenBlue = 1.0f;
+        this.SubsurfaceEnabled = false;
+        this.SubsurfaceWrap = 0.5f;
+        this.SubsurfaceTranslucency = 0.0f;
+        this.SubsurfacePower = 3.0f;
+        this.SubsurfaceRed = 1.0f;
+        this.SubsurfaceGreen = 0.35f;
+        this.SubsurfaceBlue = 0.20f;
+    }
+
+    // 纯色漫反射材质。
+    // 是否需要高级多 Pass（PBR 高光 / 自发光 / 各类贴图 / 程序化特效 / 剔除 / 加法混合）。
+    // stamp 为调用方的帧戳：同一帧戳内结果缓存在材质上（材质字段可在帧间自由修改，下一帧戳自动重算）。
+    public bool RequiresMultiPass(int stamp) {
+        if (stamp != 0 && stamp == this.derivedStamp) { return this.derivedMultiPass; }
+        bool r = this.ComputeRequiresMultiPass();
+        this.derivedStamp = stamp;
+        this.derivedMultiPass = r;
+        this.derivedAlbedo = Lighting.PackArgb(this.Red, this.Green, this.Blue, this.Alpha);
+        this.derivedShadingKey = this.ComputeShadingKey(r);
+        return r;
+    }
+
+    internal int PackedAlbedo(int stamp) {
+        if (stamp != 0 && stamp == this.derivedStamp) { return this.derivedAlbedo; }
+        this.RequiresMultiPass(stamp);
+        return this.derivedAlbedo;
+    }
+
+    // 仅哈希 GPU 着色器 uniform 状态（排除逐实例传入的 Albedo），让仅颜色不同的材质在排序时相邻并合并为单次实例化绘制。
+    internal int ShadingKey(int stamp) {
+        if (stamp != 0 && stamp == this.derivedStamp) { return this.derivedShadingKey; }
+        this.RequiresMultiPass(stamp);
+        return this.derivedShadingKey;
+    }
+
+    private int ComputeShadingKey(bool multiPass) {
+        if (!multiPass) { return 0; }
+        int h = 17;
+        h = h * 31 + (int)(this.Metallic * 1000.0f);
+        h = h * 31 + (int)(this.Roughness * 1000.0f);
+        h = h * 31 + (int)(this.EmissiveRed * 1000.0f);
+        h = h * 31 + (int)(this.EmissiveGreen * 1000.0f);
+        h = h * 31 + (int)(this.EmissiveBlue * 1000.0f);
+        h = h * 31 + this.CullMode;
+        h = h * 31 + (int)(this.AlphaCutoff * 1000.0f);
+        if (this.NormalMapKey != null && this.NormalMapKey.Length > 0) { h = h * 31 + this.NormalMapKey.Length; }
+        if (this.OrmMapKey != null && this.OrmMapKey.Length > 0) { h = h * 31 + this.OrmMapKey.Length * 7; }
+        if (this.EmissiveMapKey != null && this.EmissiveMapKey.Length > 0) { h = h * 31 + this.EmissiveMapKey.Length * 13; }
+        if (this.WindSwayEnabled) { h = h * 31 + 101; }
+        if (this.TriplanarEnabled) { h = h * 31 + 103; }
+        if (this.ToonBands >= 2.0f) { h = h * 31 + 107; }
+        if (this.DissolveThreshold > 0.0001f) { h = h * 31 + 109; }
+        if (this.HitFlashAmount > 0.0001f) { h = h * 31 + 113; }
+        int k = h & 65535;
+        return k == 0 ? 1 : k;
+    }
+
+    bool ComputeRequiresMultiPass() {
+        bool hasNormalMap = this.NormalMapKey != null && this.NormalMapKey != "" && this.NormalScale > 0.001f;
+        bool hasOrmMap = this.OrmMapKey != null && this.OrmMapKey != "";
+        bool hasEmissiveMap = this.EmissiveMapKey != null && this.EmissiveMapKey != "";
+        bool hasAlphaCutoff = this.AlphaCutoff > 0.0001f;
+        bool hasUvTransform = this.UvScaleU != 1.0f || this.UvScaleV != 1.0f
+            || this.UvOffsetU != 0.0f || this.UvOffsetV != 0.0f;
+        bool hasRimLight = this.RimRed > 0.001f || this.RimGreen > 0.001f || this.RimBlue > 0.001f;
+        bool hasToon = this.ToonBands >= 2.0f;
+        bool hasDissolve = this.DissolveThreshold > 0.0001f;
+        bool hasPbrOrEmissive = this.Metallic > 0.01f
+            || this.Roughness < 0.79f
+            || this.EmissiveRed > 0.001f
+            || this.EmissiveGreen > 0.001f
+            || this.EmissiveBlue > 0.001f
+            || hasNormalMap
+            || hasOrmMap
+            || hasEmissiveMap
+            || hasAlphaCutoff
+            || hasUvTransform
+            || hasRimLight
+            || hasToon
+            || hasDissolve
+            || this.TriplanarEnabled
+            || this.HitFlashAmount > 0.0001f
+            || (this.HoloScanEnabled && this.HoloScanStrength > 0.0001f)
+            || (this.TopCoverEnabled && this.TopCoverAmount > 0.0001f)
+            || (this.WindSwayEnabled && this.WindSwayAmplitude > 0.0001f)
+            || this.DistanceFadeEnabled
+            || (this.WorldGridEnabled && this.WorldGridStrength > 0.0005f)
+            || (this.WaterCausticsEnabled && this.WaterCausticsStrength > 0.0005f)
+            || (this.IceFrostEnabled && this.IceFrostGlintStrength > 0.0005f)
+            || (this.LavaCrustEnabled && this.LavaCrustStrength > 0.0005f)
+            || (this.IridescenceEnabled && this.IridescenceStrength > 0.0005f)
+            || (this.SonarPulseEnabled && this.SonarStrength > 0.0005f)
+            || (this.ForceFieldEnabled && this.ForceFieldStrength > 0.0005f)
+            || (this.RainRipplesEnabled && this.RainRipplesStrength > 0.0005f)
+            || (this.XraySilhouetteEnabled && this.XraySilhouetteStrength > 0.0005f)
+            || (this.PortalVortexEnabled && this.PortalVortexStrength > 0.0005f)
+            || (this.BlueprintWireEnabled && this.BlueprintWireStrength > 0.0005f)
+            || (this.HeatHazeEnabled && this.HeatHazeStrength > 0.0005f)
+            || this.PixelDitherEnabled
+            || (this.CrosshatchEnabled && this.CrosshatchStrength > 0.0005f)
+            || (this.AnisoBrushedEnabled && this.AnisoBrushedStrength > 0.0005f)
+            || (this.VelvetSheenEnabled && this.VelvetSheenStrength > 0.0005f)
+            || (this.SubsurfaceEnabled && (this.SubsurfaceWrap > 0.0005f || this.SubsurfaceTranslucency > 0.0005f))
+            || this.CullMode != 0
+            || this.AdditiveBlend;
+        return hasPbrOrEmissive;
+    }
+
+    internal static bool SameKey(string a, string b) {
+        string sa = a == null ? "" : a;
+        string sb = b == null ? "" : b;
+        return sa == sb;
+    }
+
+    // 风摆参数是否一致（阴影 Pass 的合批判据）。
+    public bool SameWindSway(Material other) {
+        if (other == null) { return false; }
+        if (this == other) { return true; }
+        if (this.WindSwayEnabled != other.WindSwayEnabled) { return false; }
+        if (!this.WindSwayEnabled) { return true; }
+        return this.WindSwayAmplitude == other.WindSwayAmplitude
+            && this.WindSwayFrequency == other.WindSwayFrequency
+            && this.WindSwayPhase == other.WindSwayPhase
+            && this.WindSwayHeightScale == other.WindSwayHeightScale;
+    }
+
+    // 两个材质在 GPU 着色上是否等价（不比较反照率色与纹理键——它们走逐实例 tint / 纹理分组）。
+    public bool ShadingEquals(Material other) {
+        if (other == null) { return false; }
+        if (this == other) { return true; }
+        if (this.Metallic != other.Metallic || this.Roughness != other.Roughness
+            || this.EmissiveRed != other.EmissiveRed || this.EmissiveGreen != other.EmissiveGreen
+            || this.EmissiveBlue != other.EmissiveBlue || this.CullMode != other.CullMode
+            || this.AlphaCutoff != other.AlphaCutoff) { return false; }
+        if (!Material.SameKey(this.NormalMapKey, other.NormalMapKey) || this.NormalScale != other.NormalScale) { return false; }
+        if (!Material.SameKey(this.OrmMapKey, other.OrmMapKey) || this.AoStrength != other.AoStrength) { return false; }
+        if (!Material.SameKey(this.EmissiveMapKey, other.EmissiveMapKey)) { return false; }
+        if (this.UvScaleU != other.UvScaleU || this.UvScaleV != other.UvScaleV
+            || this.UvOffsetU != other.UvOffsetU || this.UvOffsetV != other.UvOffsetV) { return false; }
+        if (this.RimRed != other.RimRed || this.RimGreen != other.RimGreen
+            || this.RimBlue != other.RimBlue || this.RimPower != other.RimPower) { return false; }
+        if (this.ToonBands != other.ToonBands || this.ToonSpecularStep != other.ToonSpecularStep) { return false; }
+        if (this.DissolveThreshold != other.DissolveThreshold) { return false; }
+        if (this.DissolveThreshold > 0.0f && (this.DissolveEdgeWidth != other.DissolveEdgeWidth
+            || this.DissolveEdgeRed != other.DissolveEdgeRed || this.DissolveEdgeGreen != other.DissolveEdgeGreen
+            || this.DissolveEdgeBlue != other.DissolveEdgeBlue)) { return false; }
+        if (this.TriplanarEnabled != other.TriplanarEnabled) { return false; }
+        if (this.TriplanarEnabled && (this.TriplanarScale != other.TriplanarScale
+            || this.TriplanarSharpness != other.TriplanarSharpness)) { return false; }
+        if (this.HitFlashAmount != other.HitFlashAmount) { return false; }
+        if (this.HitFlashAmount > 0.0f && (this.HitFlashRed != other.HitFlashRed
+            || this.HitFlashGreen != other.HitFlashGreen || this.HitFlashBlue != other.HitFlashBlue)) { return false; }
+        if (this.HoloScanEnabled != other.HoloScanEnabled) { return false; }
+        if (this.HoloScanEnabled && (this.HoloScanFrequency != other.HoloScanFrequency
+            || this.HoloScanPhase != other.HoloScanPhase || this.HoloScanStrength != other.HoloScanStrength
+            || this.HoloScanRed != other.HoloScanRed || this.HoloScanGreen != other.HoloScanGreen
+            || this.HoloScanBlue != other.HoloScanBlue)) { return false; }
+        if (this.TopCoverEnabled != other.TopCoverEnabled) { return false; }
+        if (this.TopCoverEnabled && (this.TopCoverThreshold != other.TopCoverThreshold
+            || this.TopCoverSharpness != other.TopCoverSharpness || this.TopCoverAmount != other.TopCoverAmount
+            || this.TopCoverRed != other.TopCoverRed || this.TopCoverGreen != other.TopCoverGreen
+            || this.TopCoverBlue != other.TopCoverBlue)) { return false; }
+        if (!this.SameWindSway(other)) { return false; }
+        if (this.DistanceFadeEnabled != other.DistanceFadeEnabled) { return false; }
+        if (this.DistanceFadeEnabled && (this.DistanceFadeStart != other.DistanceFadeStart
+            || this.DistanceFadeEnd != other.DistanceFadeEnd)) { return false; }
+        if (this.WorldGridEnabled != other.WorldGridEnabled) { return false; }
+        if (this.WorldGridEnabled && (this.WorldGridCellSize != other.WorldGridCellSize
+            || this.WorldGridLineWidth != other.WorldGridLineWidth || this.WorldGridStrength != other.WorldGridStrength
+            || this.WorldGridRed != other.WorldGridRed || this.WorldGridGreen != other.WorldGridGreen
+            || this.WorldGridBlue != other.WorldGridBlue)) { return false; }
+        if (this.WaterCausticsEnabled != other.WaterCausticsEnabled) { return false; }
+        if (this.WaterCausticsEnabled && (this.WaterCausticsScale != other.WaterCausticsScale
+            || this.WaterCausticsPhase != other.WaterCausticsPhase || this.WaterCausticsStrength != other.WaterCausticsStrength
+            || this.WaterCausticsRed != other.WaterCausticsRed || this.WaterCausticsGreen != other.WaterCausticsGreen
+            || this.WaterCausticsBlue != other.WaterCausticsBlue)) { return false; }
+        if (this.IceFrostEnabled != other.IceFrostEnabled) { return false; }
+        if (this.IceFrostEnabled && (this.IceFrostScale != other.IceFrostScale
+            || this.IceFrostGlintStrength != other.IceFrostGlintStrength || this.IceFrostFresnelPower != other.IceFrostFresnelPower
+            || this.IceFrostRed != other.IceFrostRed || this.IceFrostGreen != other.IceFrostGreen
+            || this.IceFrostBlue != other.IceFrostBlue)) { return false; }
+        if (this.LavaCrustEnabled != other.LavaCrustEnabled) { return false; }
+        if (this.LavaCrustEnabled && (this.LavaCrustScale != other.LavaCrustScale
+            || this.LavaCrustPhase != other.LavaCrustPhase || this.LavaCrustCrackWidth != other.LavaCrustCrackWidth
+            || this.LavaCrustStrength != other.LavaCrustStrength || this.LavaCrustRed != other.LavaCrustRed
+            || this.LavaCrustGreen != other.LavaCrustGreen || this.LavaCrustBlue != other.LavaCrustBlue)) { return false; }
+        if (this.IridescenceEnabled != other.IridescenceEnabled) { return false; }
+        if (this.IridescenceEnabled && (this.IridescenceFilmThickness != other.IridescenceFilmThickness
+            || this.IridescencePhaseShift != other.IridescencePhaseShift
+            || this.IridescenceStrength != other.IridescenceStrength)) { return false; }
+        if (this.SonarPulseEnabled != other.SonarPulseEnabled) { return false; }
+        if (this.SonarPulseEnabled && (this.SonarOriginX != other.SonarOriginX || this.SonarOriginY != other.SonarOriginY
+            || this.SonarOriginZ != other.SonarOriginZ || this.SonarRadius != other.SonarRadius
+            || this.SonarRingWidth != other.SonarRingWidth || this.SonarStrength != other.SonarStrength
+            || this.SonarRed != other.SonarRed || this.SonarGreen != other.SonarGreen || this.SonarBlue != other.SonarBlue)) { return false; }
+        if (this.ForceFieldEnabled != other.ForceFieldEnabled) { return false; }
+        if (this.ForceFieldEnabled && (this.ForceFieldScale != other.ForceFieldScale
+            || this.ForceFieldPhase != other.ForceFieldPhase || this.ForceFieldEdgeWidth != other.ForceFieldEdgeWidth
+            || this.ForceFieldStrength != other.ForceFieldStrength || this.ForceFieldRed != other.ForceFieldRed
+            || this.ForceFieldGreen != other.ForceFieldGreen || this.ForceFieldBlue != other.ForceFieldBlue)) { return false; }
+        if (this.RainRipplesEnabled != other.RainRipplesEnabled) { return false; }
+        if (this.RainRipplesEnabled && (this.RainRipplesScale != other.RainRipplesScale
+            || this.RainRipplesPhase != other.RainRipplesPhase || this.RainRipplesStrength != other.RainRipplesStrength
+            || this.RainRipplesRed != other.RainRipplesRed || this.RainRipplesGreen != other.RainRipplesGreen
+            || this.RainRipplesBlue != other.RainRipplesBlue)) { return false; }
+        if (this.XraySilhouetteEnabled != other.XraySilhouetteEnabled) { return false; }
+        if (this.XraySilhouetteEnabled && (this.XraySilhouettePower != other.XraySilhouettePower
+            || this.XraySilhouetteStrength != other.XraySilhouetteStrength || this.XraySilhouetteRed != other.XraySilhouetteRed
+            || this.XraySilhouetteGreen != other.XraySilhouetteGreen || this.XraySilhouetteBlue != other.XraySilhouetteBlue)) { return false; }
+        if (this.PortalVortexEnabled != other.PortalVortexEnabled) { return false; }
+        if (this.PortalVortexEnabled && (this.PortalVortexSwirlTurns != other.PortalVortexSwirlTurns
+            || this.PortalVortexPhase != other.PortalVortexPhase || this.PortalVortexStrength != other.PortalVortexStrength
+            || this.PortalVortexRed != other.PortalVortexRed || this.PortalVortexGreen != other.PortalVortexGreen
+            || this.PortalVortexBlue != other.PortalVortexBlue)) { return false; }
+        if (this.BlueprintWireEnabled != other.BlueprintWireEnabled) { return false; }
+        if (this.BlueprintWireEnabled && (this.BlueprintWireDensity != other.BlueprintWireDensity
+            || this.BlueprintWireLineWidth != other.BlueprintWireLineWidth || this.BlueprintWireStrength != other.BlueprintWireStrength
+            || this.BlueprintWireRed != other.BlueprintWireRed || this.BlueprintWireGreen != other.BlueprintWireGreen
+            || this.BlueprintWireBlue != other.BlueprintWireBlue)) { return false; }
+        if (this.HeatHazeEnabled != other.HeatHazeEnabled) { return false; }
+        if (this.HeatHazeEnabled && (this.HeatHazeFreq != other.HeatHazeFreq || this.HeatHazePhase != other.HeatHazePhase
+            || this.HeatHazeStrength != other.HeatHazeStrength || this.HeatHazeRed != other.HeatHazeRed
+            || this.HeatHazeGreen != other.HeatHazeGreen || this.HeatHazeBlue != other.HeatHazeBlue)) { return false; }
+        if (this.PixelDitherEnabled != other.PixelDitherEnabled) { return false; }
+        if (this.PixelDitherEnabled && (this.PixelDitherOpacity != other.PixelDitherOpacity
+            || this.PixelDitherScale != other.PixelDitherScale)) { return false; }
+        if (this.CrosshatchEnabled != other.CrosshatchEnabled) { return false; }
+        if (this.CrosshatchEnabled && (this.CrosshatchDensity != other.CrosshatchDensity
+            || this.CrosshatchStrength != other.CrosshatchStrength || this.CrosshatchRed != other.CrosshatchRed
+            || this.CrosshatchGreen != other.CrosshatchGreen || this.CrosshatchBlue != other.CrosshatchBlue)) { return false; }
+        if (this.AnisoBrushedEnabled != other.AnisoBrushedEnabled) { return false; }
+        if (this.AnisoBrushedEnabled && (this.AnisoBrushedGrainFreq != other.AnisoBrushedGrainFreq
+            || this.AnisoBrushedAnisotropy != other.AnisoBrushedAnisotropy || this.AnisoBrushedStrength != other.AnisoBrushedStrength
+            || this.AnisoBrushedRed != other.AnisoBrushedRed || this.AnisoBrushedGreen != other.AnisoBrushedGreen
+            || this.AnisoBrushedBlue != other.AnisoBrushedBlue)) { return false; }
+        if (this.VelvetSheenEnabled != other.VelvetSheenEnabled) { return false; }
+        if (this.VelvetSheenEnabled && (this.VelvetSheenRoughness != other.VelvetSheenRoughness
+            || this.VelvetSheenWeaveFreq != other.VelvetSheenWeaveFreq || this.VelvetSheenStrength != other.VelvetSheenStrength
+            || this.VelvetSheenRed != other.VelvetSheenRed || this.VelvetSheenGreen != other.VelvetSheenGreen
+            || this.VelvetSheenBlue != other.VelvetSheenBlue)) { return false; }
+        if (this.SubsurfaceEnabled != other.SubsurfaceEnabled) { return false; }
+        if (this.SubsurfaceEnabled && (this.SubsurfaceWrap != other.SubsurfaceWrap
+            || this.SubsurfaceTranslucency != other.SubsurfaceTranslucency || this.SubsurfacePower != other.SubsurfacePower
+            || this.SubsurfaceRed != other.SubsurfaceRed || this.SubsurfaceGreen != other.SubsurfaceGreen
+            || this.SubsurfaceBlue != other.SubsurfaceBlue)) { return false; }
+        return true;
+    }
+
+    // 判断当前材质是否开启了任意一项程序化 VFX 特效，供 Renderer3D.ApplyMaterial 跳过纯 PBR 材质的 26 项 VFX 同步。
+    public bool HasAnyVfx() {
+        return this.RimRed > 0.0f || this.RimGreen > 0.0f || this.RimBlue > 0.0f
+            || this.ToonBands >= 2.0f
+            || this.DissolveThreshold > 0.0f
+            || this.TriplanarEnabled
+            || this.HitFlashAmount > 0.0f
+            || this.HoloScanEnabled
+            || this.TopCoverEnabled
+            || this.WindSwayEnabled
+            || this.DistanceFadeEnabled
+            || this.WorldGridEnabled
+            || this.WaterCausticsEnabled
+            || this.IceFrostEnabled
+            || this.LavaCrustEnabled
+            || this.IridescenceEnabled
+            || this.SonarPulseEnabled
+            || this.ForceFieldEnabled
+            || this.RainRipplesEnabled
+            || this.XraySilhouetteEnabled
+            || this.PortalVortexEnabled
+            || this.BlueprintWireEnabled
+            || this.HeatHazeEnabled
+            || this.PixelDitherEnabled
+            || this.CrosshatchEnabled
+            || this.AnisoBrushedEnabled
+            || this.VelvetSheenEnabled
+            || this.SubsurfaceEnabled;
+    }
+
+    public static Material Solid(float red, float green, float blue) {
+        Material m = new Material();
+        m.Red = red;
+        m.Green = green;
+        m.Blue = blue;
+        return m;
+    }
+
+    // 自发光材质（不受光照影响）。
+    public static Material Emissive(float red, float green, float blue) {
+        Material m = Material.Solid(red, green, blue);
+        m.EmissiveRed = red;
+        m.EmissiveGreen = green;
+        m.EmissiveBlue = blue;
+        return m;
+    }
+}

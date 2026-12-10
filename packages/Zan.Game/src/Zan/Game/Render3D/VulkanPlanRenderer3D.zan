@@ -1,0 +1,338 @@
+// VulkanPlanRenderer3D.zan: 将标准 Game.Render3D.RenderPlan 零改代码直连原生 Vulkan 1.4 硬件 PBR 光栅管线与 Win32 Swapchain。
+//
+// 特性：
+//   - 与 Renderer3D / SoftRenderer3D 共享同一套 RenderPlan / SceneNode / Camera3D / Mesh3D / Material / Light；
+//   - 网格与 2D RGBA8 纹理一次上传常驻 Vulkan VRAM，帧内 DrawItem 池复用（零每帧堆分配）；
+//   - 自动将世界空间光源/视线方向经模型矩阵逆旋转转至物体局部空间，驱动 SPIR-V Cook-Torrance GGX PBR + ACES Filmic；
+//   - 支持离屏 RGBA8 回读（ReadbackRgba8）或零拷贝 GPU Blit 直出 VulkanSwapchain3D 窗口。
+
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Zan.Render3D.Rhi.Vulkan;
+
+namespace Zan.Game.Render3D;
+
+internal sealed class VkPlanMeshEntry {
+    public long VertexBuffer;
+    public long IndexBuffer;
+    public int IndexCount;
+}
+
+public sealed class VulkanPlanRenderer3D {
+    private VulkanDevice3D device;
+    private VulkanRasterPipeline3D pipeline;
+    private bool ownsDevice;
+    private bool ready;
+
+    private Dictionary<int, VkPlanMeshEntry> meshes;
+    private Dictionary<string, long> textures;
+    private List<VulkanDrawItem3D> drawPool;
+    private List<VulkanDrawItem3D> frameItems;
+    private Mat4 vp;
+    private Mat4 mvp;
+    private int nextMeshKey = 1;
+    private int drawnItems;
+
+    public VulkanPlanRenderer3D() {
+        this.meshes = new Dictionary<int, VkPlanMeshEntry>();
+        this.textures = new Dictionary<string, long>();
+        this.drawPool = new List<VulkanDrawItem3D>();
+        this.frameItems = new List<VulkanDrawItem3D>();
+        this.vp = new Mat4();
+        this.mvp = new Mat4();
+    }
+
+    public bool IsReady { get { return this.ready; } }
+    public int DrawnItems { get { return this.drawnItems; } }
+    public VulkanDevice3D Device { get { return this.device; } }
+    public VulkanRasterPipeline3D Pipeline { get { return this.pipeline; } }
+
+    // 使用外部已初始化的 VulkanDevice3D（例如已开启 Surface 扩展的设备）初始化硬件管线。
+    public bool Initialize(VulkanDevice3D existingDevice, int width, int height) {
+        if (existingDevice == null || !existingDevice.IsReady || width <= 0 || height <= 0) { return false; }
+        this.Dispose();
+        this.device = existingDevice;
+        this.ownsDevice = false;
+        this.pipeline = new VulkanRasterPipeline3D(this.device);
+        if (!this.pipeline.Initialize(width, height)) {
+            this.Dispose();
+            return false;
+        }
+        this.ready = true;
+        return true;
+    }
+
+    // 自建原生 Vulkan 设备（可选启用 WSI Surface 扩展）并初始化硬件 PBR 管线。
+    public bool InitializeStandalone(int width, int height, bool enableSurface) {
+        if (width <= 0 || height <= 0) { return false; }
+        this.Dispose();
+        VulkanDevice3D dev = new VulkanDevice3D();
+        bool devOk = enableSurface ? dev.InitializeWithSurface() : dev.Initialize();
+        if (!devOk) { dev.Dispose(); return false; }
+        this.device = dev;
+        this.ownsDevice = true;
+        this.pipeline = new VulkanRasterPipeline3D(this.device);
+        if (!this.pipeline.Initialize(width, height)) {
+            this.Dispose();
+            return false;
+        }
+        this.ready = true;
+        return true;
+    }
+
+    // 登记 Mesh3D 并上传至 Vulkan 显存，返回网格键（供 SceneNode.MeshKey 使用）。
+    public int RegisterMesh(Mesh3D mesh) {
+        int key = this.nextMeshKey;
+        if (!this.SetMesh(key, mesh)) { return 0; }
+        this.nextMeshKey = this.nextMeshKey + 1;
+        return key;
+    }
+
+    // 按指定键上传/替换 Mesh3D（自动适配 8-float 无顶点色与 12-float 顶点色两种布局）。
+    public bool SetMesh(int key, Mesh3D mesh) {
+        if (!this.ready || key <= 0 || mesh == null || mesh.VertexCount() <= 0 || mesh.IndexCount() <= 0) { return false; }
+        this.RemoveMesh(key);
+
+        int vCount = mesh.VertexCount();
+        int iCount = mesh.IndexCount();
+        float[] srcV = mesh.VertexArray();
+        ushort[] srcI = mesh.IndexArray();
+        bool colored = mesh.Colored();
+        int srcStride = colored ? 12 : 8;
+
+        long vBytes = (long)vCount * (long)VulkanRasterPipeline3D.VertexStrideBytes;
+        long iBytes = (long)iCount * 4L;
+        nint pV = NativeMemory.Alloc(vBytes);
+        nint pI = NativeMemory.Alloc(iBytes);
+
+        for (int v = 0; v < vCount; v = v + 1) {
+            int sb = v * srcStride;
+            long db = (long)v * 12L;
+            NativeMemory.At<float>(pV, db + 0L) = srcV[sb + 0];
+            NativeMemory.At<float>(pV, db + 1L) = srcV[sb + 1];
+            NativeMemory.At<float>(pV, db + 2L) = srcV[sb + 2];
+            NativeMemory.At<float>(pV, db + 3L) = srcV[sb + 3];
+            NativeMemory.At<float>(pV, db + 4L) = srcV[sb + 4];
+            NativeMemory.At<float>(pV, db + 5L) = srcV[sb + 5];
+            NativeMemory.At<float>(pV, db + 6L) = srcV[sb + 6];
+            NativeMemory.At<float>(pV, db + 7L) = srcV[sb + 7];
+            if (colored) {
+                NativeMemory.At<float>(pV, db + 8L) = srcV[sb + 8];
+                NativeMemory.At<float>(pV, db + 9L) = srcV[sb + 9];
+                NativeMemory.At<float>(pV, db + 10L) = srcV[sb + 10];
+                NativeMemory.At<float>(pV, db + 11L) = srcV[sb + 11];
+            } else {
+                NativeMemory.At<float>(pV, db + 8L) = 1.0f;
+                NativeMemory.At<float>(pV, db + 9L) = 1.0f;
+                NativeMemory.At<float>(pV, db + 10L) = 1.0f;
+                NativeMemory.At<float>(pV, db + 11L) = 1.0f;
+            }
+        }
+        for (int i = 0; i < iCount; i = i + 1) {
+            NativeMemory.At<uint>(pI, (long)i) = (uint)srcI[i];
+        }
+
+        long vb = this.device.CreateGeometryBuffer(vBytes, false, true);
+        long ib = this.device.CreateGeometryBuffer(iBytes, true, true);
+        bool ok = vb != 0L && ib != 0L
+            && this.device.UploadBuffer(vb, pV, vBytes, 0L)
+            && this.device.UploadBuffer(ib, pI, iBytes, 0L);
+        NativeMemory.Free(pI);
+        NativeMemory.Free(pV);
+        if (!ok) {
+            if (vb != 0L) { this.device.DestroyBuffer(vb); }
+            if (ib != 0L) { this.device.DestroyBuffer(ib); }
+            return false;
+        }
+
+        VkPlanMeshEntry entry = new VkPlanMeshEntry();
+        entry.VertexBuffer = vb;
+        entry.IndexBuffer = ib;
+        entry.IndexCount = iCount;
+        this.meshes[key] = entry;
+        if (key >= this.nextMeshKey) { this.nextMeshKey = key + 1; }
+        return true;
+    }
+
+    public void RemoveMesh(int key) {
+        VkPlanMeshEntry e = null;
+        if (this.meshes != null && this.meshes.TryGetValue(key, out e) && e != null) {
+            this.meshes.Remove(key);
+            if (this.device != null && this.device.IsReady) {
+                if (e.VertexBuffer != 0L) { this.device.DestroyBuffer(e.VertexBuffer); }
+                if (e.IndexBuffer != 0L) { this.device.DestroyBuffer(e.IndexBuffer); }
+            }
+        }
+    }
+
+    // 上传 2D RGBA8 纹理并按 textureKey 绑定（对应 Material.TextureKey）。
+    public bool RegisterTextureRgba8(string textureKey, int texWidth, int texHeight, nint rgbaPixels) {
+        if (!this.ready || textureKey == null || textureKey.Length == 0) { return false; }
+        long oldH;
+        if (this.textures.TryGetValue(textureKey, out oldH) && oldH != 0L) {
+            this.pipeline.DestroyTexture2D(oldH);
+            this.textures.Remove(textureKey);
+        }
+        long h = this.pipeline.CreateTexture2D(texWidth, texHeight, rgbaPixels);
+        if (h == 0L) { return false; }
+        this.textures[textureKey] = h;
+        return true;
+    }
+
+    // 将 RenderPlan 渲染到 Vulkan 1.4 硬件离屏目标（可选 copyToReadback=true 以便随后 ReadbackRgba8）。
+    public bool Render(RenderPlan plan, float clearR, float clearG, float clearB, bool copyToReadback) {
+        this.drawnItems = 0;
+        if (!this.ready || plan == null || plan.Camera == null) { return false; }
+
+        plan.Camera.SetViewport(this.pipeline.Width, this.pipeline.Height);
+        plan.Camera.ViewProjectionInto(this.vp);
+
+        // 提取主方向光（缺省斜上方白光）
+        float wLightX = 0.45f; float wLightY = 0.72f; float wLightZ = 0.53f;
+        float lightR = 1.0f; float lightG = 1.0f; float lightB = 1.0f;
+        if (plan.Lights != null) {
+            for (int i = 0; i < plan.Lights.Count; i = i + 1) {
+                Light lt = plan.Lights[i];
+                if (lt != null && lt.Enabled && lt.Kind == LightKind.Directional) {
+                    wLightX = -lt.Direction.X;
+                    wLightY = -lt.Direction.Y;
+                    wLightZ = -lt.Direction.Z;
+                    lightR = lt.Red * lt.Intensity;
+                    lightG = lt.Green * lt.Intensity;
+                    lightB = lt.Blue * lt.Intensity;
+                    break;
+                }
+            }
+        }
+        Normalize3(ref wLightX, ref wLightY, ref wLightZ);
+        float amb = (plan.AmbientRed + plan.AmbientGreen + plan.AmbientBlue) / 3.0f;
+        Vector3 camPos = plan.Camera.Position;
+
+        this.frameItems.Clear();
+        int n = plan.Count();
+        int poolIdx = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            RenderItem it = plan.ItemAt(i);
+            if (it == null || it.IsSkinned) { continue; }
+            VkPlanMeshEntry me = null;
+            if (!this.meshes.TryGetValue(it.MeshKey, out me) || me == null) { continue; }
+
+            VulkanDrawItem3D di;
+            if (poolIdx < this.drawPool.Count) {
+                di = this.drawPool[poolIdx];
+            } else {
+                di = new VulkanDrawItem3D();
+                di.MvpColMajor = new float[16];
+                this.drawPool.Add(di);
+            }
+            poolIdx = poolIdx + 1;
+
+            RenderTransform.MulInto(this.mvp, this.vp, it.Model);
+            WriteVulkanMvpColMajor(this.mvp.m, di.MvpColMajor);
+
+            // 模型世界位置与局部空间光源/视线方向（经模型 3x3 转置变换，使法线在局部空间精确参与 GGX 计算）
+            float[] mm = it.Model.m;
+            float objX = mm[3]; float objY = mm[7]; float objZ = mm[11];
+            float vx = camPos.X - objX; float vy = camPos.Y - objY; float vz = camPos.Z - objZ;
+            Normalize3(ref vx, ref vy, ref vz);
+
+            float lxLocal = mm[0] * wLightX + mm[4] * wLightY + mm[8] * wLightZ;
+            float lyLocal = mm[1] * wLightX + mm[5] * wLightY + mm[9] * wLightZ;
+            float lzLocal = mm[2] * wLightX + mm[6] * wLightY + mm[10] * wLightZ;
+            Normalize3(ref lxLocal, ref lyLocal, ref lzLocal);
+
+            float vxLocal = mm[0] * vx + mm[4] * vy + mm[8] * vz;
+            float vyLocal = mm[1] * vx + mm[5] * vy + mm[9] * vz;
+            float vzLocal = mm[2] * vx + mm[6] * vy + mm[10] * vz;
+            Normalize3(ref vxLocal, ref vyLocal, ref vzLocal);
+
+            Material mat = it.Material != null ? it.Material : Material.Default;
+            long texH = 0L;
+            if (it.TextureKey != null && it.TextureKey.Length > 0) {
+                this.textures.TryGetValue(it.TextureKey, out texH);
+            } else if (mat.TextureKey != null && mat.TextureKey.Length > 0) {
+                this.textures.TryGetValue(mat.TextureKey, out texH);
+            }
+
+            di.VertexBuffer = me.VertexBuffer;
+            di.IndexBuffer = me.IndexBuffer;
+            di.IndexCount = me.IndexCount;
+            di.LightX = lxLocal; di.LightY = lyLocal; di.LightZ = lzLocal;
+            di.ViewX = vxLocal; di.ViewY = vyLocal; di.ViewZ = vzLocal;
+            di.Roughness = mat.Roughness;
+            di.Metallic = mat.Metallic;
+            di.AlbedoR = mat.Red;
+            di.AlbedoG = mat.Green;
+            di.AlbedoB = mat.Blue;
+            di.Ambient = amb;
+            di.LightR = lightR;
+            di.LightG = lightG;
+            di.LightB = lightB;
+            di.SpecularStrength = 1.0f;
+            di.TextureHandle = texH;
+            this.frameItems.Add(di);
+        }
+
+        bool ok = this.pipeline.RenderFrame(this.frameItems, clearR, clearG, clearB, copyToReadback);
+        if (ok) { this.drawnItems = this.frameItems.Count; }
+        return ok;
+    }
+
+    // 渲染 RenderPlan 并零拷贝 GPU Blit 直出原生 VulkanSwapchain3D 窗口。
+    public bool RenderToSwapchain(RenderPlan plan, VulkanSwapchain3D swapchain, float clearR, float clearG, float clearB) {
+        if (swapchain == null || !swapchain.IsReady) { return false; }
+        if (!this.Render(plan, clearR, clearG, clearB, false)) { return false; }
+        return swapchain.PresentFromPipeline(this.pipeline);
+    }
+
+    public bool ReadbackRgba8(nint dstRgbaPtr) {
+        if (!this.ready || this.pipeline == null) { return false; }
+        return this.pipeline.ReadbackRgba8(dstRgbaPtr);
+    }
+
+    // Row-major Gui.Mat4 -> Vulkan Column-Major MVP（对 Y 轴行取反以对齐 Vulkan 向下裁剪坐标，保证画面正向不倒置）
+    private static void WriteVulkanMvpColMajor(float[] rm, float[] dstColMajor) {
+        for (int col = 0; col < 4; col = col + 1) {
+            dstColMajor[col * 4 + 0] = rm[0 * 4 + col];
+            dstColMajor[col * 4 + 1] = -rm[1 * 4 + col];
+            dstColMajor[col * 4 + 2] = rm[2 * 4 + col];
+            dstColMajor[col * 4 + 3] = rm[3 * 4 + col];
+        }
+    }
+
+    private static void Normalize3(ref float x, ref float y, ref float z) {
+        float len2 = x * x + y * y + z * z;
+        if (len2 > 1e-12f) {
+            float inv = 1.0f / (float)Math.Sqrt((double)len2);
+            x = x * inv; y = y * inv; z = z * inv;
+        }
+    }
+
+    public void Dispose() {
+        if (this.meshes != null) {
+            if (this.device != null && this.device.IsReady) {
+                foreach (int k in this.meshes.Keys) {
+                    VkPlanMeshEntry e = this.meshes[k];
+                    if (e != null) {
+                        if (e.VertexBuffer != 0L) { this.device.DestroyBuffer(e.VertexBuffer); }
+                        if (e.IndexBuffer != 0L) { this.device.DestroyBuffer(e.IndexBuffer); }
+                    }
+                }
+            }
+            this.meshes.Clear();
+        }
+        if (this.textures != null) { this.textures.Clear(); }
+        if (this.pipeline != null) {
+            this.pipeline.Dispose();
+            this.pipeline = null;
+        }
+        if (this.ownsDevice && this.device != null) {
+            this.device.Dispose();
+        }
+        this.device = null;
+        this.ownsDevice = false;
+        this.ready = false;
+    }
+}

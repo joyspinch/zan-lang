@@ -1,5 +1,5 @@
 ﻿# Bakes a high-resolution anti-aliased ASCII glyph atlas (code points 32..126)
-# for the Game.Kit smooth font. The atlas is rendered at M x the design cell size
+# for the Zan.Game.Kit smooth font. The atlas is rendered at M x the design cell size
 # so text stays razor sharp when the scene is rasterized at native 4K.
 #
 # Output:
@@ -91,7 +91,7 @@ $buf = New-Object byte[] $len
 $bmp.UnlockBits($data)
 
 $outPng = "stdlib\Game\Kit\assets\font.png"
-$outTxt = "stdlib\Game\Kit\assets\font.txt"
+$outTxt = "packages\Zan.Game\src\Zan\Game\Kit\assets\font.txt"
 $bmp.Save((Join-Path (Get-Location) $outPng), [System.Drawing.Imaging.ImageFormat]::Png)
 $bmp.Dispose()
 

@@ -1,0 +1,314 @@
+using System;
+using System.Runtime.Intrinsics;
+
+namespace Zan.Game.Render3D;
+
+// 3D 数学：行主序 4x4 矩阵（float[16]，下标 row*4+col）、
+// 右手坐标系（+y 上、+z 朝向观察者、-z 为视线方向）、列向量约定
+// （v' = M * v）。组合顺序与约定一致：Mvp = P * V * M。
+// 这个层是纯 Zan：矩阵只在 CPU 上组合一次再交给运行时的 3D 管线
+// （CanvasGameExtensions.DrawMesh3D），不参与逐顶点运算——后者是后端（GPU 或
+// 未来的 CPU 软光栅）的事。
+public class Mat4 {
+    public float[] m;  // row-major, m[row*4+col]
+
+    public Mat4() { this.m = new float[16]; }
+
+    // 单位矩阵。
+    public static Mat4 Identity() {
+        Mat4 r = new Mat4();
+        r.m[0] = 1; r.m[5] = 1; r.m[10] = 1; r.m[15] = 1;
+        return r;
+    }
+
+    public static Mat4 Translate(float x, float y, float z) {
+        Mat4 r = Mat4.Identity();
+        r.m[3] = x; r.m[7] = y; r.m[11] = z;
+        return r;
+    }
+
+    public static Mat4 Scale(float x, float y, float z) {
+        Mat4 r = new Mat4();
+        r.m[0] = x; r.m[5] = y; r.m[10] = z; r.m[15] = 1;
+        return r;
+    }
+
+    // 绕任意单位轴的旋转（Rodrigues 公式展开），角度弧度。
+    public static Mat4 RotateAxis(float ax, float ay, float az, float rad) {
+        float len = (float)Math.Sqrt(ax * ax + ay * ay + az * az);
+        if (len < 1e-8f) { return Mat4.Identity(); }
+        float invLen = 1.0f / len;
+        ax = ax * invLen; ay = ay * invLen; az = az * invLen;
+        float c = (float)Math.Cos(rad);
+        float s = (float)Math.Sin(rad);
+        float t = 1.0f - c;
+        Mat4 r = new Mat4();
+        r.m[0] = t * ax * ax + c;
+        r.m[1] = t * ax * ay - s * az;
+        r.m[2] = t * ax * az + s * ay;
+        r.m[4] = t * ax * ay + s * az;
+        r.m[5] = t * ay * ay + c;
+        r.m[6] = t * ay * az - s * ax;
+        r.m[8] = t * ax * az - s * ay;
+        r.m[9] = t * ay * az + s * ax;
+        r.m[10] = t * az * az + c;
+        r.m[15] = 1;
+        return r;
+    }
+
+    // 矩阵乘 this * b（先施 b 再施 this，与 v' = M*v 一致）。
+    // 采用 Vector128 FMA 融和乘加向量化流水线加速计算。
+    public static Mat4 Mul(Mat4 a, Mat4 b) {
+        Mat4 r = new Mat4();
+        Mat4.MulInto(r, a, b);
+        return r;
+    }
+
+    // 零分配矩阵乘：r = a * b（支持 r 与 a/b 混叠）。
+    public static void MulInto(Mat4 r, Mat4 a, Mat4 b) {
+        Vector128 b0 = Vector128.Load(b.m, 0);
+        Vector128 b1 = Vector128.Load(b.m, 4);
+        Vector128 b2 = Vector128.Load(b.m, 8);
+        Vector128 b3 = Vector128.Load(b.m, 12);
+
+        for (int i = 0; i < 4; i = i + 1) {
+            int off = i * 4;
+            Vector128 a0 = Vector128.Create(a.m[off + 0]);
+            Vector128 a1 = Vector128.Create(a.m[off + 1]);
+            Vector128 a2 = Vector128.Create(a.m[off + 2]);
+            Vector128 a3 = Vector128.Create(a.m[off + 3]);
+            Vector128 row = Vector128.Multiply(a0, b0);
+            row = Vector128.MultiplyAdd(a1, b1, row);
+            row = Vector128.MultiplyAdd(a2, b2, row);
+            row = Vector128.MultiplyAdd(a3, b3, row);
+            Vector128.Store(r.m, off, row);
+        }
+    }
+
+    public Mat4 Mul(Mat4 b) { return Mat4.Mul(this, b); }
+
+    // 使用当前矩阵对批量 3D 顶点 (x, y, z) 进行批量坐标变换（寄存器级融和乘加流水线）。
+    // inXyz: 输入顶点数组，每顶点占 3 个 float。
+    // outXyz: 输出顶点数组，每顶点占 3 个 float。
+    // count: 顶点数量。
+    public void TransformPoints(float[] inXyz, int inOffset, float[] outXyz, int outOffset, int count) {
+        if (inXyz == null || outXyz == null || count <= 0 || inOffset < 0 || outOffset < 0) return;
+        long needIn = (long)inOffset + (long)count * 3L;
+        long needOut = (long)outOffset + (long)count * 3L;
+        if (needIn > (long)inXyz.Length || needOut > (long)outXyz.Length) return;
+
+        float m0 = this.m[0], m1 = this.m[1], m2 = this.m[2], m3 = this.m[3];
+        float m4 = this.m[4], m5 = this.m[5], m6 = this.m[6], m7 = this.m[7];
+        float m8 = this.m[8], m9 = this.m[9], m10 = this.m[10], m11 = this.m[11];
+
+        int srcIdx = inOffset;
+        int dstIdx = outOffset;
+        for (int i = 0; i < count; i = i + 1) {
+            float x = inXyz[srcIdx + 0];
+            float y = inXyz[srcIdx + 1];
+            float z = inXyz[srcIdx + 2];
+
+            outXyz[dstIdx + 0] = m0 * x + m1 * y + m2 * z + m3;
+            outXyz[dstIdx + 1] = m4 * x + m5 * y + m6 * z + m7;
+            outXyz[dstIdx + 2] = m8 * x + m9 * y + m10 * z + m11;
+
+            srcIdx = srcIdx + 3;
+            dstIdx = dstIdx + 3;
+        }
+    }
+
+    // 使用当前矩阵对批量 4D 齐次坐标 (x, y, z, w) 进行批量变换，单周期 16 字节对齐写出。
+    public void TransformPoints4(float[] inXyzw, int inOffset, float[] outXyzw, int outOffset, int count) {
+        if (inXyzw == null || outXyzw == null || count <= 0 || inOffset < 0 || outOffset < 0) return;
+        long needIn = (long)inOffset + (long)count * 4L;
+        long needOut = (long)outOffset + (long)count * 4L;
+        if (needIn > (long)inXyzw.Length || needOut > (long)outXyzw.Length) return;
+
+        Vector128 c0 = Vector128.Create(this.m[0], this.m[4], this.m[8], this.m[12]);
+        Vector128 c1 = Vector128.Create(this.m[1], this.m[5], this.m[9], this.m[13]);
+        Vector128 c2 = Vector128.Create(this.m[2], this.m[6], this.m[10], this.m[14]);
+        Vector128 c3 = Vector128.Create(this.m[3], this.m[7], this.m[11], this.m[15]);
+
+        for (int i = 0; i < count; i = i + 1) {
+            int srcIdx = inOffset + i * 4;
+            int dstIdx = outOffset + i * 4;
+
+            Vector128 vx = Vector128.Create(inXyzw[srcIdx + 0]);
+            Vector128 vy = Vector128.Create(inXyzw[srcIdx + 1]);
+            Vector128 vz = Vector128.Create(inXyzw[srcIdx + 2]);
+            Vector128 vw = Vector128.Create(inXyzw[srcIdx + 3]);
+
+            Vector128 r = Vector128.Multiply(vx, c0);
+            r = Vector128.MultiplyAdd(vy, c1, r);
+            r = Vector128.MultiplyAdd(vz, c2, r);
+            r = Vector128.MultiplyAdd(vw, c3, r);
+
+            Vector128.Store(outXyzw, dstIdx, r);
+        }
+    }
+
+    // 透视投影（D3D 风格深度 0..1），fovY 弧度，近远必须为正。
+    public static Mat4 Perspective(float fovYRad, float aspect, float nearZ, float farZ) {
+        Mat4 r = new Mat4();
+        Mat4.PerspectiveInto(r, fovYRad, aspect, nearZ, farZ);
+        return r;
+    }
+
+    // 同 Perspective，写进调用方持有的矩阵。
+    public static void PerspectiveInto(Mat4 r, float fovYRad, float aspect, float nearZ, float farZ) {
+        for (int i = 0; i < 16; i = i + 1) { r.m[i] = 0.0f; }
+        float tanHalf = (float)Math.Tan(fovYRad * 0.5f);
+        float dz = nearZ - farZ;
+        if (Math.Abs(tanHalf) < 1e-6f || Math.Abs(dz) < 1e-6f || Math.Abs(aspect) < 1e-6f) {
+            r.m[0] = 1.0f; r.m[5] = 1.0f; r.m[10] = 1.0f; r.m[15] = 1.0f;
+            return;
+        }
+        float f = 1.0f / tanHalf;
+        float invRange = 1.0f / dz;
+        float invAspect = 1.0f / aspect;
+        r.m[0] = f * invAspect;
+        r.m[5] = f;
+        r.m[10] = farZ * invRange;
+        r.m[11] = (nearZ * farZ) * invRange;
+        r.m[14] = -1;
+    }
+
+    // 正交投影（D3D 风格深度 0..1），窗口 3D 视图与 HUD 场景用。
+    public static Mat4 Ortho(float left, float right, float bottom, float top,
+                             float nearZ, float farZ) {
+        Mat4 r = new Mat4();
+        Mat4.OrthoInto(r, left, right, bottom, top, nearZ, farZ);
+        return r;
+    }
+
+    // 同 Ortho，写进调用方持有的矩阵。
+    public static void OrthoInto(Mat4 r, float left, float right, float bottom, float top,
+                                 float nearZ, float farZ) {
+        for (int i = 0; i < 16; i = i + 1) { r.m[i] = 0.0f; }
+        r.m[15] = 1.0f;
+        float dw = right - left;
+        float dh = top - bottom;
+        float dd = nearZ - farZ;
+        if (Math.Abs(dw) < 1e-6f || Math.Abs(dh) < 1e-6f || Math.Abs(dd) < 1e-6f) {
+            r.m[0] = 1.0f; r.m[5] = 1.0f; r.m[10] = 1.0f;
+            return;
+        }
+        float invW = 1.0f / dw;
+        float invH = 1.0f / dh;
+        float invD = 1.0f / dd;
+        r.m[0] = 2.0f * invW;
+        r.m[5] = 2.0f * invH;
+        r.m[10] = invD;
+        r.m[11] = nearZ * invD;
+        r.m[3] = -(left + right) * invW;
+        r.m[7] = -(top + bottom) * invH;
+    }
+
+    // lookAt 视图矩阵（右手系，eye 望向 target，up 任意非零）。
+    public static Mat4 LookAt(float ex, float ey, float ez,
+                              float tx, float ty, float tz,
+                              float ux, float uy, float uz) {
+        Mat4 r = new Mat4();
+        Mat4.LookAtInto(r, ex, ey, ez, tx, ty, tz, ux, uy, uz);
+        return r;
+    }
+
+    // 同 LookAt，写进调用方持有的矩阵（帧内零分配）。
+    public static void LookAtInto(Mat4 r, float ex, float ey, float ez,
+                                  float tx, float ty, float tz,
+                                  float ux, float uy, float uz) {
+        // forward = normalize(eye - target)（右手系：相机看向 -z）
+        float fx = ex - tx, fy = ey - ty, fz = ez - tz;
+        float fl = (float)Math.Sqrt(fx * fx + fy * fy + fz * fz);
+        if (fl < 1e-8f) {
+            fx = 0; fy = 0; fz = -1;
+        } else {
+            float ifl = 1.0f / fl;
+            fx = fx * ifl; fy = fy * ifl; fz = fz * ifl;
+        }
+        // right = normalize(up × forward)
+        float rx = uy * fz - uz * fy;
+        float ry = uz * fx - ux * fz;
+        float rz = ux * fy - uy * fx;
+        float rl = (float)Math.Sqrt(rx * rx + ry * ry + rz * rz);
+        if (rl < 1e-8f) {
+            rx = 1; ry = 0; rz = 0;
+        } else {
+            float irl = 1.0f / rl;
+            rx = rx * irl; ry = ry * irl; rz = rz * irl;
+        }
+        // up' = forward × right
+        float nx = fy * rz - fz * ry;
+        float ny = fz * rx - fx * rz;
+        float nz = fx * ry - fy * rx;
+        for (int i = 0; i < 16; i = i + 1) { r.m[i] = 0.0f; }
+        r.m[0] = rx; r.m[1] = ry; r.m[2] = rz;
+        r.m[4] = nx; r.m[5] = ny; r.m[6] = nz;
+        r.m[8] = fx; r.m[9] = fy; r.m[10] = fz;
+        r.m[3] = -(rx * ex + ry * ey + rz * ez);
+        r.m[7] = -(nx * ex + ny * ey + nz * ez);
+        r.m[11] = -(fx * ex + fy * ey + fz * ez);
+        r.m[15] = 1;
+    }
+
+    // 原位转列主序（GPU 侧 uniformMatrix4fv 的约定），Vector128 向量化单指令批量写出。
+    public void ToColumnMajor(float[] outM, int offset) {
+        if (outM == null || offset < 0 || (long)offset + 16L > (long)outM.Length) { return; }
+        Vector128.Store(outM, offset + 0, Vector128.Create(this.m[0], this.m[4], this.m[8], this.m[12]));
+        Vector128.Store(outM, offset + 4, Vector128.Create(this.m[1], this.m[5], this.m[9], this.m[13]));
+        Vector128.Store(outM, offset + 8, Vector128.Create(this.m[2], this.m[6], this.m[10], this.m[14]));
+        Vector128.Store(outM, offset + 12, Vector128.Create(this.m[3], this.m[7], this.m[11], this.m[15]));
+    }
+
+    // 转列主序 float[16]（GPU 侧 uniformMatrix4fv 的约定）。
+    public float[] ToColumnMajor() {
+        float[] outM = new float[16];
+        this.ToColumnMajor(outM, 0);
+        return outM;
+    }
+
+    // 通用 4×4 矩阵原地求逆（支持透视/正交/任意 VP 矩阵，零堆分配）；奇异矩阵返回 false。
+    public static bool InvertInto(Mat4 dst, Mat4 src) {
+        if (dst == null || src == null || dst.m == null || src.m == null) { return false; }
+        float[] a = src.m;
+        float a00 = a[0],  a01 = a[1],  a02 = a[2],  a03 = a[3];
+        float a10 = a[4],  a11 = a[5],  a12 = a[6],  a13 = a[7];
+        float a20 = a[8],  a21 = a[9],  a22 = a[10], a23 = a[11];
+        float a30 = a[12], a31 = a[13], a32 = a[14], a33 = a[15];
+
+        float b00 = a00 * a11 - a01 * a10;
+        float b01 = a00 * a12 - a02 * a10;
+        float b02 = a00 * a13 - a03 * a10;
+        float b03 = a01 * a12 - a02 * a11;
+        float b04 = a01 * a13 - a03 * a11;
+        float b05 = a02 * a13 - a03 * a12;
+        float b06 = a20 * a31 - a21 * a30;
+        float b07 = a20 * a32 - a22 * a30;
+        float b08 = a20 * a33 - a23 * a30;
+        float b09 = a21 * a32 - a22 * a31;
+        float b10 = a21 * a33 - a23 * a31;
+        float b11 = a22 * a33 - a23 * a32;
+
+        float det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+        if (det > -1e-12f && det < 1e-12f) { return false; }
+        float invDet = 1.0f / det;
+        float[] r = dst.m;
+        r[0]  = ( a11 * b11 - a12 * b10 + a13 * b09) * invDet;
+        r[1]  = (-a01 * b11 + a02 * b10 - a03 * b09) * invDet;
+        r[2]  = ( a31 * b05 - a32 * b04 + a33 * b03) * invDet;
+        r[3]  = (-a21 * b05 + a22 * b04 - a23 * b03) * invDet;
+        r[4]  = (-a10 * b11 + a12 * b08 - a13 * b07) * invDet;
+        r[5]  = ( a00 * b11 - a02 * b08 + a03 * b07) * invDet;
+        r[6]  = (-a30 * b05 + a32 * b02 - a33 * b01) * invDet;
+        r[7]  = ( a20 * b05 - a22 * b02 + a23 * b01) * invDet;
+        r[8]  = ( a10 * b10 - a11 * b08 + a13 * b06) * invDet;
+        r[9]  = (-a00 * b10 + a01 * b08 - a03 * b06) * invDet;
+        r[10] = ( a30 * b04 - a31 * b02 + a33 * b00) * invDet;
+        r[11] = (-a20 * b04 + a21 * b02 - a23 * b00) * invDet;
+        r[12] = (-a10 * b09 + a11 * b07 - a12 * b06) * invDet;
+        r[13] = ( a00 * b09 - a01 * b07 + a02 * b06) * invDet;
+        r[14] = (-a30 * b03 + a31 * b01 - a32 * b00) * invDet;
+        r[15] = ( a20 * b03 - a21 * b01 + a22 * b00) * invDet;
+        return true;
+    }
+}

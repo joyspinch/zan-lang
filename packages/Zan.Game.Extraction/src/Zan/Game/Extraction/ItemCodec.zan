@@ -1,0 +1,133 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+
+namespace Zan.Game.Extraction;
+
+// 局外存档：物品 / 网格 / 配装的 JSON 序列化（递归保存胸挂、背包的内部格子）。
+// 读档时按物品 id 从目录重建定义并分配新 uid；目录里已删除的物品会被丢弃。
+public static class ItemCodec {
+    public static JsonValue Item(ItemStack it) { return ItemCodec.Item(it, false); }
+
+    // withUid：联机同步用，带上权威侧的物品 uid（存档不带）；ReadItem 见到 uid 就沿用。
+    public static JsonValue Item(ItemStack it, bool withUid) {
+        JsonValue o = JsonValue.NewObject();
+        o.PutInt("id", it.Def.Id);
+        if (withUid) { o.PutInt("uid", it.Uid); }
+        if (it.Count != 1) { o.PutInt("n", it.Count); }
+        if (it.Def.Durability > 0) { o.PutDouble("dur", it.Dur); }
+        if (it.Def.Category == ItemCategory.Weapon) { o.PutInt("ld", it.Loaded); o.PutInt("at", it.AmmoTier); }
+        if (it.Def.Uses > 1) { o.PutInt("u", it.UsesLeft); }
+        o.PutInt("x", it.X); o.PutInt("y", it.Y);
+        if (it.Rot) { o.PutBool("r", true); }
+        if (it.Inner != null && it.Inner.Items.Count > 0) { o.Put("in", ItemCodec.Grid(it.Inner, withUid)); }
+        if (it.Mods != null) {
+            JsonValue ms = JsonValue.NewArray(); bool any = false;
+            for (int i = 0; i < it.Mods.Length; i = i + 1) {
+                if (it.Mods[i] == null) { ms.Append(JsonValue.NullVal); } else { ms.Append(ItemCodec.Item(it.Mods[i], withUid)); any = true; }
+            }
+            if (any) { o.Put("mods", ms); }
+        }
+        return o;
+    }
+
+    public static ItemStack ReadItem(ItemCatalog cat, JsonValue o) {
+        return ItemCodec.ReadItemDepth(cat, o, 0);
+    }
+
+    private static ItemStack ReadItemDepth(ItemCatalog cat, JsonValue o, int depth) {
+        if (depth >= 16 || o == null || !o.IsObject()) { return null; }
+        int id = o.Int("id", 0);
+        if (!cat.Has(id)) { return null; }
+        int rawCount = o.Int("n", 1);
+        int maxStack = 10000;
+        ItemStack it = cat.Make(id, 1);
+        if (it.Def.Stack > 0 && it.Def.Stack < maxStack) { maxStack = it.Def.Stack; }
+        if (rawCount < 1) { rawCount = 1; }
+        if (rawCount > maxStack) { rawCount = maxStack; }
+        it.Count = rawCount;
+        if (it.Def.Durability > 0) {
+            double d = o.Double("dur", it.Dur);
+            if (d < 0.0 || !double.IsFinite(d)) { d = 0.0; }
+            if (d > (double)it.Def.Durability) { d = (double)it.Def.Durability; }
+            it.Dur = (float)d;
+        }
+        if (it.Def.Category == ItemCategory.Weapon) {
+            int ld = o.Int("ld", it.Loaded);
+            if (ld < 0) { ld = 0; }
+            if (ld > it.Def.MagSize + 256) { ld = it.Def.MagSize + 256; }
+            it.Loaded = ld;
+            int at = o.Int("at", 0);
+            it.AmmoTier = at < 0 ? 0 : at;
+        }
+        if (it.Def.Uses > 1) {
+            int u = o.Int("u", it.UsesLeft);
+            if (u < 0) { u = 0; }
+            if (u > it.Def.Uses) { u = it.Def.Uses; }
+            it.UsesLeft = u;
+        }
+        it.X = o.Int("x", 0); it.Y = o.Int("y", 0); it.Rot = o.Bool("r", false);
+        int uid = o.Int("uid", 0);
+        if (uid > 0) { it.Uid = uid; }
+        it.Found = true;
+        JsonValue inner = o.Get("in");
+        if (inner != null && it.Inner != null) { ItemCodec.ReadGridIntoDepth(cat, inner, it.Inner, depth + 1); }
+        JsonValue mods = o.Get("mods");
+        if (mods != null && mods.IsArray() && it.Mods != null) {
+            for (int i = 0; i < mods.Count() && i < it.Mods.Length; i = i + 1) {
+                ItemStack m = ItemCodec.ReadItemDepth(cat, mods.At(i), depth + 1);
+                if (m != null && it.AcceptsMod(m.Def) && m.Def.ModInfo.Slot == i) { it.Mods[i] = m; }
+            }
+        }
+        return it;
+    }
+
+    public static JsonValue Grid(GridInventory g) { return ItemCodec.Grid(g, false); }
+    public static JsonValue Grid(GridInventory g, bool withUid) {
+        JsonValue a = JsonValue.NewArray();
+        for (int i = 0; i < g.Items.Count; i = i + 1) { a.Append(ItemCodec.Item(g.Items[i], withUid)); }
+        return a;
+    }
+
+    // 按存档位置摆回；位置失效（格子尺寸变了）时自动找空位，再放不下就丢弃。返回丢弃件数。
+    public static int ReadGridInto(ItemCatalog cat, JsonValue arr, GridInventory g) {
+        return ItemCodec.ReadGridIntoDepth(cat, arr, g, 0);
+    }
+
+    private static int ReadGridIntoDepth(ItemCatalog cat, JsonValue arr, GridInventory g, int depth) {
+        int lost = 0;
+        if (depth >= 16 || arr == null || !arr.IsArray()) { return 0; }
+        for (int i = 0; i < arr.Count(); i = i + 1) {
+            ItemStack it = ItemCodec.ReadItemDepth(cat, arr.At(i), depth + 1);
+            if (it == null) { lost = lost + 1; continue; }
+            if (!g.PlaceAt(it, it.X, it.Y, it.Rot) && !g.Insert(it)) { lost = lost + 1; }
+        }
+        return lost;
+    }
+
+    public static JsonValue LoadoutJson(Loadout v) { return ItemCodec.LoadoutJson(v, false); }
+    public static JsonValue LoadoutJson(Loadout v, bool withUid) {
+        JsonValue o = JsonValue.NewObject();
+        JsonValue eq = JsonValue.NewArray();
+        for (int s = 0; s < EquipSlot.Count; s = s + 1) {
+            if (v.Equip[s] == null) { eq.Append(JsonValue.NullVal); } else { eq.Append(ItemCodec.Item(v.Equip[s], withUid)); }
+        }
+        o.Put("equip", eq);
+        o.Put("pockets", ItemCodec.Grid(v.Pockets, withUid));
+        o.Put("pouch", ItemCodec.Grid(v.Pouch, withUid));
+        return o;
+    }
+
+    public static void ReadLoadoutInto(ItemCatalog cat, JsonValue o, Loadout v) {
+        if (o == null || !o.IsObject()) { return; }
+        JsonValue eq = o.Get("equip");
+        if (eq != null && eq.IsArray()) {
+            for (int s = 0; s < EquipSlot.Count && s < eq.Count(); s = s + 1) {
+                ItemStack it = ItemCodec.ReadItem(cat, eq.At(s));
+                v.Equip[s] = (it != null && Loadout.Accepts(s, it.Def)) ? it : null;
+            }
+        }
+        ItemCodec.ReadGridInto(cat, o.Get("pockets"), v.Pockets);
+        ItemCodec.ReadGridInto(cat, o.Get("pouch"), v.Pouch);
+    }
+}

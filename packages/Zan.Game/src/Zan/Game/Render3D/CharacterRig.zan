@@ -1,0 +1,372 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using Gui;
+using Zan.Game.Graphics;
+using Zan.Game.Assets;
+using Zan.Game.Animation;
+
+namespace Zan.Game.Render3D;
+
+// 蒙皮人物：glTF 片段动画（走/跑按速度切换，相位由调用方按位移推进）+ 程序化叠加层：
+// 脊柱俯仰、蹲伏、双手 IK 持枪。模型空间约定：+y 上、+z 前（glTF），+x 为角色左侧。
+public class CharacterRig {
+    public bool Ok;
+    public int Mesh;
+    public int MeshLod;
+    public PbrMaterial Material;
+    public Skeleton Skeleton;
+    public AnimationClip Walk;
+    public AnimationClip Run;
+    public float RunThreshold = 3.6f;      // 米/秒，超过用跑步片段
+    public float IdleThreshold = 0.25f;
+    public float HandX; public float HandY; public float HandZ;   // 最近一次右手（模型空间，米）
+    private PoseBuffer pose;
+    private Mat4 drawMvpScratch;
+    private GltfModel model;
+    private int iSpineLow; private int iSpineMid; private int iSpineHigh;
+    private int iLUp; private int iLLeg; private int iLFoot; private int iRUp; private int iRLeg; private int iRFoot;
+    private int iLArm; private int iLFore; private int iLHand; private int iRArm; private int iRFore; private int iRHand;
+    private int iHead = -1;
+    private List<float> deadCacheSides;
+    private List<float[]> deadCacheMats;
+    // IK 手位（相对上胸椎，米）
+    public float RightHandFwd = 0.26f; public float RightHandSide = -0.14f; public float RightHandUp = 0.12f;
+    public float FingerCurlR = 1.2f; public float FingerCurlL = 1.0f;   // 持枪时手指弯曲（弧度，绕手骨局部 x）
+    public int FingersR = -1; public int FingersL = -1;               // 拆出的手指骨（没有为 -1）
+    // PoseArms 的手腕朝向（模型空间）：手指方向（手骨局部 +y）与掌心方向（手骨局部 PalmLocal）；方向为零则保留 IK 结果
+    public Vector3 RightFingerDir; public Vector3 RightPalmDir; public Vector3 LeftFingerDir; public Vector3 LeftPalmDir;
+    public Vector3 PalmLocal = new Vector3(0.0f, 0.0f, 1.0f);
+    // 程序化叠加（每次 Pose 读取）：身体侧倾（绕前方轴，正 = 向右）、上身扭转（受击）、
+    // 持枪后坐（0..1，双手后移上抬）、左手额外偏移（胸腔坐标：前/右/上，米，换弹用）
+    public float Lean; public float Twist; public float Recoil;
+    public float LeftExtraFwd; public float LeftExtraSide; public float LeftExtraUp;
+    public float LeftHandFwd = 0.52f; public float LeftHandSide = 0.02f; public float LeftHandUp = 0.14f;
+
+    // 从 GLB 加载（lodPath 可为空）；失败 Ok = false。
+    public bool Load(Canvas c, string path, string lodPath, HumanoidBones names, string walkClip, string runClip) {
+        this.Ok = false;
+        GltfModel m = GltfLoader.LoadFile(path);
+        if (m == null || m.Skeleton == null) { return false; }
+        return this.Init(c, m, lodPath == null || lodPath == "" ? null : GltfLoader.LoadFile(lodPath), names, walkClip, runClip);
+    }
+
+    public bool Init(Canvas c, GltfModel m, GltfModel lod, HumanoidBones names, string walkClip, string runClip) {
+        this.model = m;
+        GltfPrimitive pr = CharacterRig.FirstSkinned(m);
+        if (pr == null) { return false; }
+        HumanoidBones nb = names == null ? new HumanoidBones() : names;
+        if (nb.FingerSplit > 0.0f && m.Skeleton != null) {
+            GltfPrimitive lpr = lod == null ? null : CharacterRig.FirstSkinned(lod);
+            this.FingersR = CharacterRig.SplitHand(m.Skeleton, m.Skeleton.IndexOf(nb.RightHand), "RightFingers", nb.FingerSplit, pr.SkinnedMesh, lpr == null ? null : lpr.SkinnedMesh);
+            this.FingersL = CharacterRig.SplitHand(m.Skeleton, m.Skeleton.IndexOf(nb.LeftHand), "LeftFingers", nb.FingerSplit, pr.SkinnedMesh, lpr == null ? null : lpr.SkinnedMesh);
+        }
+        this.Mesh = c != null ? c.MeshUploadSkinned(pr.SkinnedMesh) : 0;
+        this.MeshLod = this.Mesh;
+        if (lod != null && c != null) {
+            GltfPrimitive lp = CharacterRig.FirstSkinned(lod);
+            if (lp != null) { int id = c.MeshUploadSkinned(lp.SkinnedMesh); if (id > 0) { this.MeshLod = id; } }
+        }
+        this.Material = new PbrMaterial();
+        if (pr.MaterialIndex >= 0 && pr.MaterialIndex < m.Materials.Count) {
+            GltfMaterial gm = m.Materials[pr.MaterialIndex];
+            this.Material.Albedo = this.TextureKey(gm.BaseColorTextureIndex);
+            this.Material.Normal = this.TextureKey(gm.NormalTextureIndex);
+            this.Material.Orm = this.TextureKey(gm.MetallicRoughnessTextureIndex);
+            this.Material.Metallic = 0.0f; this.Material.Roughness = 1.0f;
+        }
+        this.Skeleton = m.Skeleton;
+        this.pose = new PoseBuffer(this.Skeleton.Count());
+        for (int i = 0; i < m.Animations.Count; i = i + 1) {
+            AnimationClip a = m.Animations[i];
+            if (a.Name == walkClip) { this.Walk = a; } else if (a.Name == runClip) { this.Run = a; }
+        }
+        Skeleton s = this.Skeleton;
+        HumanoidBones n = names == null ? new HumanoidBones() : names;
+        this.iSpineLow = s.IndexOf(n.SpineLow); this.iSpineMid = s.IndexOf(n.SpineMid); this.iSpineHigh = s.IndexOf(n.SpineHigh);
+        this.iLUp = s.IndexOf(n.LeftUpLeg); this.iLLeg = s.IndexOf(n.LeftLeg); this.iLFoot = s.IndexOf(n.LeftFoot);
+        this.iRUp = s.IndexOf(n.RightUpLeg); this.iRLeg = s.IndexOf(n.RightLeg); this.iRFoot = s.IndexOf(n.RightFoot);
+        this.iLArm = s.IndexOf(n.LeftArm); this.iLFore = s.IndexOf(n.LeftForeArm); this.iLHand = s.IndexOf(n.LeftHand);
+        this.iRArm = s.IndexOf(n.RightArm); this.iRFore = s.IndexOf(n.RightForeArm); this.iRHand = s.IndexOf(n.RightHand);
+        this.iHead = s.IndexOf("Head");
+        this.deadCacheSides = null;
+        this.deadCacheMats = null;
+        this.Ok = (c == null || this.Mesh > 0) && s.IndexOf(n.Hips) >= 0;
+        return this.Ok;
+    }
+
+    // 在 hand 下新建手指骨（绑定在手长 split 比例处），把更远端的顶点改挂过去；返回新骨索引或 -1。
+    private static int SplitHand(Skeleton s, int hand, string name, float split, SkinnedMesh3D mesh, SkinnedMesh3D lod) {
+        if (hand < 0 || mesh == null || s.Count() >= 64 || s.IndexOf(name) >= 0) { return -1; }
+        Transform3D inv = s.BindInverse(hand);
+        float len = mesh.MaxLocalAlong(hand, inv, 1);
+        if (len <= 0.0f) { return -1; }
+        float cut = len * split;
+        Transform3D local = new Transform3D(new Vector3(0.0f, cut, 0.0f), Quaternion.Identity, new Vector3(1.0f, 1.0f, 1.0f));
+        int id = s.Count();
+        s.AddBone(name, hand, local);
+        s.SetBindInverse(id, Transform3D.Compose(s.BindWorldPose(hand), local).Inverse());
+        mesh.ReassignJoint(hand, id, inv, 1, cut);
+        if (lod != null) { lod.ReassignJoint(hand, id, inv, 1, cut); }
+        return id;
+    }
+
+    // 手骨朝向：局部 +y 指向 finger，局部 PalmLocal 指向 palm（先对 finger 正交化）。
+    private void AimHand(int hand, Vector3 finger, Vector3 palm) {
+        if (hand < 0 || finger.LengthSquared() < 1e-8f || palm.LengthSquared() < 1e-8f) { return; }
+        Vector3 f = Vector3.Normalize(finger);
+        Vector3 p = Vector3.Subtract(palm, Vector3.Multiply(f, Vector3.Dot(palm, f)));
+        if (p.LengthSquared() < 1e-8f) { return; }
+        Vector3 up = new Vector3(0.0f, 1.0f, 0.0f);
+        Vector3 pl = Vector3.Subtract(this.PalmLocal, Vector3.Multiply(up, Vector3.Dot(this.PalmLocal, up)));
+        if (pl.LengthSquared() < 1e-8f) { return; }
+        Quaternion target = Quaternion.LookRotation(Vector3.Normalize(p), f);
+        Quaternion local = Quaternion.LookRotation(Vector3.Normalize(pl), up);
+        Skeleton s = this.Skeleton;
+        Transform3D w = s.WorldPose(hand);
+        w.Rotation = Quaternion.Normalize(Quaternion.Multiply(target, Quaternion.Inverse(local)));
+        s.SetWorldPose(hand, w);
+    }
+
+    private void Curl() {
+        Vector3 ax = new Vector3(1.0f, 0.0f, 0.0f);
+        Skeleton s = this.Skeleton;
+        if (this.FingersR >= 0) {
+            Transform3D t = s.LocalPose(this.FingersR);
+            t.Rotation = Quaternion.FromAxisAngle(ax, this.FingerCurlR); s.SetLocalPose(this.FingersR, t);
+        }
+        if (this.FingersL >= 0) {
+            Transform3D t = s.LocalPose(this.FingersL);
+            t.Rotation = Quaternion.FromAxisAngle(ax, this.FingerCurlL); s.SetLocalPose(this.FingersL, t);
+        }
+    }
+
+    private static GltfPrimitive FirstSkinned(GltfModel m) {
+        for (int i = 0; i < m.Primitives.Count; i = i + 1) { if (m.Primitives[i].IsSkinned) { return m.Primitives[i]; } }
+        return null;
+    }
+
+    private string TextureKey(int texIndex) {
+        GltfModel m = this.model;
+        if (texIndex < 0 || texIndex >= m.Textures.Count) { return ""; }
+        int img = m.Textures[texIndex].ImageIndex;
+        if (img < 0 || img >= m.Images.Count) { return ""; }
+        GltfImageData d = m.Images[img];
+        if (d.RegisteredKey != "") { return d.RegisteredKey; }
+        return d.RegisterAsTexture("rig_" + img.ToString() + "_" + m.Images.Count.ToString());
+    }
+
+    // 在模型空间绕 axis 旋转骨骼 angle（不依赖骨骼本地轴向）。
+    public void RotateWorld(int bone, Vector3 axis, float angle) {
+        if (bone < 0 || angle == 0.0f) { return; }
+        Skeleton s = this.Skeleton;
+        Bone b = s.At(bone);
+        if (b == null) { return; }
+        Quaternion parentW = s.RootTransform.Rotation;
+        int par = b.ParentIndex;
+        if (par >= 0) { parentW = s.WorldPose(par).Rotation; }
+        Transform3D local = s.LocalPose(bone);
+        Quaternion r = Quaternion.FromAxisAngle(axis, angle);
+        Quaternion inv = Quaternion.Inverse(parentW);
+        local.Rotation = Quaternion.Normalize(Quaternion.Multiply(Quaternion.Multiply(Quaternion.Multiply(inv, r), parentW), local.Rotation));
+        s.SetLocalPose(bone, local);
+    }
+
+    // 计算一帧姿态并写入既有骨骼矩阵数组（零托管分配）。
+    public int PoseTo(float phase, float speed, float pitch, bool crouch, bool aimIk, float[] outBones) {
+        Skeleton s = this.Skeleton;
+        s.ResetToBindPose();
+        AnimationClip clip = speed > this.RunThreshold && this.Run != null ? this.Run : this.Walk;
+        if (clip != null) {
+            float t = speed < this.IdleThreshold ? clip.Duration * 0.02f : (phase - MathF.Floor(phase)) * clip.Duration;
+            clip.ApplyTo(s, t, this.pose);
+        }
+        Vector3 right = new Vector3(1.0f, 0.0f, 0.0f);
+        if (crouch) {
+            this.RotateWorld(this.iLUp, right, -1.1f); this.RotateWorld(this.iRUp, right, -1.1f);
+            this.RotateWorld(this.iLLeg, right, 1.9f); this.RotateWorld(this.iRLeg, right, 1.9f);
+            this.RotateWorld(this.iLFoot, right, -0.8f); this.RotateWorld(this.iRFoot, right, -0.8f);
+            this.RotateWorld(this.iSpineLow, right, 0.35f);
+        }
+        float pp = -pitch * 0.3f;
+        this.RotateWorld(this.iSpineLow, right, pp); this.RotateWorld(this.iSpineMid, right, pp); this.RotateWorld(this.iSpineHigh, right, pp);
+        Vector3 fwdAxis = new Vector3(0.0f, 0.0f, 1.0f); Vector3 upAxis = new Vector3(0.0f, 1.0f, 0.0f);
+        if (this.Lean != 0.0f) { float l = this.Lean / 3.0f; this.RotateWorld(this.iSpineLow, fwdAxis, -l); this.RotateWorld(this.iSpineMid, fwdAxis, -l); this.RotateWorld(this.iSpineHigh, fwdAxis, -l); }
+        if (this.Twist != 0.0f) { this.RotateWorld(this.iSpineMid, upAxis, this.Twist * 0.5f); this.RotateWorld(this.iSpineHigh, upAxis, this.Twist * 0.5f); }
+        if (aimIk && this.iSpineHigh >= 0 && this.iRHand >= 0 && this.iLHand >= 0) {
+            Transform3D chest = s.WorldPose(this.iSpineHigh);
+            // 方向向量取刚体部分：世界姿势含根缩放时先归一化
+            Vector3 fwd = Vector3.Normalize(chest.TransformDirection(new Vector3(0.0f, 0.0f, 1.0f)));
+            Vector3 up = Vector3.Normalize(chest.TransformDirection(new Vector3(0.0f, 1.0f, 0.0f)));
+            Vector3 side = Vector3.Normalize(chest.TransformDirection(new Vector3(1.0f, 0.0f, 0.0f)));
+            Vector3 cp = chest.Position;
+            float rk = this.Recoil * 0.05f;
+            Vector3 rh = Vector3.Add(cp, Vector3.Add(Vector3.Multiply(fwd, this.RightHandFwd - rk), Vector3.Add(Vector3.Multiply(side, this.RightHandSide), Vector3.Multiply(up, this.RightHandUp + rk * 0.4f))));
+            Vector3 lh = Vector3.Add(cp, Vector3.Add(Vector3.Multiply(fwd, this.LeftHandFwd - rk + this.LeftExtraFwd), Vector3.Add(Vector3.Multiply(side, this.LeftHandSide + this.LeftExtraSide), Vector3.Multiply(up, this.LeftHandUp + rk * 0.4f + this.LeftExtraUp))));
+            Vector3 down = new Vector3(0.0f, -1.0f, 0.0f);
+            TwoBoneIk.Solve(s, this.iRArm, this.iRFore, this.iRHand, rh, Vector3.Add(rh, Vector3.Add(Vector3.Multiply(side, -0.6f), Vector3.Multiply(down, 0.8f))));
+            TwoBoneIk.Solve(s, this.iLArm, this.iLFore, this.iLHand, lh, Vector3.Add(lh, Vector3.Add(Vector3.Multiply(side, 0.6f), Vector3.Multiply(down, 0.8f))));
+            this.Curl();
+        }
+        if (this.iRHand >= 0) {
+            Vector3 hw = s.WorldPosition(this.iRHand);
+            this.HandX = hw.X; this.HandY = hw.Y; this.HandZ = hw.Z;
+        }
+        return SkinnedMesh3D.BuildBoneMatricesTo(s, outBones);
+    }
+
+    // 计算一帧姿态并返回骨骼矩阵。phase 为步态周期数（小数部分即片段进度），speed 米/秒。
+    public float[] Pose(float phase, float speed, float pitch, bool crouch, bool aimIk) {
+        int count = this.Skeleton.Count();
+        if (count > 64) { count = 64; }
+        float[] mats = new float[count * 16];
+        this.PoseTo(phase, speed, pitch, crouch, aimIk, mats);
+        return mats;
+    }
+
+    // 倒地（完全软塌 t >= 0.5 秒后命中按 side 缓存的共享只读矩阵，零计算、零分配）。
+    public float[] PoseDeadShared(float t, float side, out int boneCount) {
+        int count = this.Skeleton.Count();
+        if (count > 64) { count = 64; }
+        boneCount = count;
+        if (t < 0.5f) { return null; }
+        if (this.deadCacheSides == null) {
+            this.deadCacheSides = new List<float>();
+            this.deadCacheMats = new List<float[]>();
+        }
+        for (int i = 0; i < this.deadCacheSides.Count; i = i + 1) {
+            if (MathF.Abs(this.deadCacheSides[i] - side) < 0.001f) {
+                return this.deadCacheMats[i];
+            }
+        }
+        float[] cached = new float[count * 16];
+        this.ComputeDeadBones(t, side, cached);
+        if (this.deadCacheSides.Count < 12) {
+            this.deadCacheSides.Add(side);
+            this.deadCacheMats.Add(cached);
+        }
+        return cached;
+    }
+
+    public int PoseDeadTo(float t, float side, float[] outBones) {
+        int count = 0;
+        float[] cached = this.PoseDeadShared(t, side, out count);
+        if (cached != null) {
+            int n = Math.Min(cached.Length, outBones.Length);
+            for (int i = 0; i < n; i = i + 1) { outBones[i] = cached[i]; }
+            return count;
+        }
+        return this.ComputeDeadBones(t, side, outBones);
+    }
+
+    private int ComputeDeadBones(float t, float side, float[] outBones) {
+        Skeleton s = this.Skeleton;
+        s.ResetToBindPose();
+        if (this.Walk != null) { this.Walk.ApplyTo(s, this.Walk.Duration * 0.02f, this.pose); }
+        float k = Math.Clamp(t / 0.5f, 0.0f, 1.0f);
+        k = k * k * (3.0f - 2.0f * k);
+        Vector3 right = new Vector3(1.0f, 0.0f, 0.0f); Vector3 fwdAxis = new Vector3(0.0f, 0.0f, 1.0f);
+        this.RotateWorld(this.iLUp, right, -0.9f * k); this.RotateWorld(this.iRUp, right, -0.6f * k);
+        this.RotateWorld(this.iLLeg, right, 1.5f * k); this.RotateWorld(this.iRLeg, right, 1.1f * k);
+        this.RotateWorld(this.iSpineLow, right, 0.35f * k); this.RotateWorld(this.iSpineMid, right, 0.25f * k);
+        this.RotateWorld(this.iSpineHigh, fwdAxis, -0.25f * side * k);
+        // 手臂：从 A 字姿态向下、略向外张开
+        this.RotateWorld(this.iRArm, fwdAxis, 0.7f * k); this.RotateWorld(this.iLArm, fwdAxis, -0.7f * k);
+        this.RotateWorld(this.iRFore, right, -0.6f * k); this.RotateWorld(this.iLFore, right, -0.4f * k);
+        if (this.iHead >= 0) { this.RotateWorld(this.iHead, right, 0.5f * k); this.RotateWorld(this.iHead, fwdAxis, -0.5f * side * k); }
+        return SkinnedMesh3D.BuildBoneMatricesTo(s, outBones);
+    }
+
+    // 倒地：t = 死亡后时间（秒）。0.5 秒内膝盖弯、上身塌、手臂松垂、头垂下（side 决定头和手偏向哪边，-1..1）。
+    // 身体整体如何倒（转到地面）由调用方的模型矩阵处理；这里只负责让躯体"软"下来。
+    public float[] PoseDead(float t, float side) {
+        int count = this.Skeleton.Count();
+        if (count > 64) { count = 64; }
+        float[] mats = new float[count * 16];
+        this.PoseDeadTo(t, side, mats);
+        return mats;
+    }
+
+    // 第一人称手臂：把骨骼矩阵写入调用方缓冲 outBones（零分配），返回写入的骨骼数。
+    public int PoseArmsTo(Vector3 rightTarget, Vector3 rightPole, Vector3 leftTarget, Vector3 leftPole, bool left, Vector3 collapseTo, float[] outBones) {
+        Skeleton s = this.Skeleton;
+        s.ResetToBindPose();
+        if (this.Walk != null) { this.Walk.ApplyTo(s, this.Walk.Duration * 0.02f, this.pose); }
+        if (this.iRArm >= 0 && this.iRFore >= 0 && this.iRHand >= 0) {
+            TwoBoneIk.Solve(s, this.iRArm, this.iRFore, this.iRHand, rightTarget, rightPole);
+        }
+        if (left && this.iLArm >= 0 && this.iLFore >= 0 && this.iLHand >= 0) {
+            TwoBoneIk.Solve(s, this.iLArm, this.iLFore, this.iLHand, leftTarget, leftPole);
+        }
+        this.AimHand(this.iRHand, this.RightFingerDir, this.RightPalmDir);
+        if (left) { this.AimHand(this.iLHand, this.LeftFingerDir, this.LeftPalmDir); }
+        this.Curl();
+        if (this.iRHand >= 0) {
+            Vector3 hw = s.WorldPosition(this.iRHand);
+            this.HandX = hw.X; this.HandY = hw.Y; this.HandZ = hw.Z;
+        }
+        int count = SkinnedMesh3D.BuildBoneMatricesTo(s, outBones);
+        for (int i = 0; i < count; i = i + 1) {
+            bool k = CharacterRig.Under(s, i, this.iRArm) || (left && CharacterRig.Under(s, i, this.iLArm));
+            if (k) { continue; }
+            int o = i * 16;
+            for (int j = 0; j < 16; j = j + 1) { outBones[o + j] = 0.0f; }
+            outBones[o + 12] = collapseTo.X; outBones[o + 13] = collapseTo.Y; outBones[o + 14] = collapseTo.Z; outBones[o + 15] = 1.0f;
+        }
+        return count;
+    }
+
+    // 第一人称手臂：待机姿态上把右手（left 为真时连同左手）IK 到模型空间目标；手臂链以外的骨骼
+    // （头、躯干、腿，left 为假时含左臂）塌缩到模型空间点 collapseTo，近处镜头里只剩手臂。返回骨骼矩阵。
+    public float[] PoseArms(Vector3 rightTarget, Vector3 rightPole, Vector3 leftTarget, Vector3 leftPole, bool left, Vector3 collapseTo) {
+        int count = this.Skeleton.Count();
+        if (count > 64) { count = 64; }
+        float[] mats = new float[count * 16];
+        this.PoseArmsTo(rightTarget, rightPole, leftTarget, leftPole, left, collapseTo, mats);
+        return mats;
+    }
+
+    // bone 是否为 ancestor 本身或其子孙。
+    private static bool Under(Skeleton s, int bone, int ancestor) {
+        if (ancestor < 0) { return false; }
+        int b = bone;
+        while (b >= 0) {
+            if (b == ancestor) { return true; }
+            Bone n = s.At(b);
+            if (n == null) { return false; }
+            b = n.ParentIndex;
+        }
+        return false;
+    }
+
+    // 便捷：生成一次绘制记录（distance 超过 lodDistance 用低模）。
+    public SkinnedDraw MakeDraw(Mat4 model, float[] bones, int tint, float distance, float lodDistance) {
+        SkinnedDraw d = new SkinnedDraw();
+        d.Mesh = distance > lodDistance ? this.MeshLod : this.Mesh;
+        d.Model = model; d.Bones = bones; d.BoneCount = bones.Length / 16; d.Tint = tint; d.ShadowOnly = false;
+        return d;
+    }
+
+    public void DrawShadows(Canvas c, List<SkinnedDraw> draws, int count) {
+        for (int i = 0; i < count; i = i + 1) {
+            SkinnedDraw d = draws[i];
+            c.SetBones3D(d.Bones, d.BoneCount);
+            c.ShadowDrawSkinned(d.Mesh, d.Model);
+        }
+    }
+
+    // 主 Pass（在 BeginFrame3D..EndFrame3D 内调用）。
+    public void Draw(Canvas c, Mat4 vp, List<SkinnedDraw> draws, int count) {
+        if (count == 0) { return; }
+        if (this.drawMvpScratch == null) { this.drawMvpScratch = new Mat4(); }
+        this.Material.Bind(c);
+        for (int i = 0; i < count; i = i + 1) {
+            SkinnedDraw d = draws[i];
+            if (d.ShadowOnly) { continue; }
+            c.SetBones3D(d.Bones, d.BoneCount);
+            Mat4.MulInto(this.drawMvpScratch, vp, d.Model);
+            c.DrawMesh3DSkinned(d.Mesh, this.drawMvpScratch, d.Model, d.Tint, this.Material.Albedo);
+        }
+        PbrMaterial.Unbind(c);
+    }
+}

@@ -1,0 +1,430 @@
+// GpuDrivenBatch3D.zan: S 级 GPU-Driven 10 万+ 实例零 CPU 剔除与间接绘制批。
+//
+// - 支持 OpenGL 4.3 / ES 3.1 的显卡：全量实例驻留 GPU SSBO（96B/实例），每帧仅写 20B 间接命令 +
+//   Compute Shader 视锥/Hi-Z 深度金字塔遮挡剔除 + 单次 glDrawElementsIndirect，彻底消除逐帧 CPU 矩阵上传。
+// - 不支持 Compute/Indirect 的平台（macOS GL 4.1 / WebGL2 / 软件光栅）：自动无缝回退至 4 宽 SIMD 视锥剔除 +
+//   DrawMesh3DBatchLit 分块实例化，上层业务代码零分支。
+
+using System;
+using System.Runtime.Intrinsics;
+using Gui;
+using Gui.Graphics;
+using Gui.Graphics.Gl;
+using Zan.Game.Graphics;
+using Zan.Game.Graphics.Gpu;
+
+namespace Zan.Game.Render3D;
+
+public sealed class GpuDrivenBatch3D {
+    public const int RecordStrideBytes = GameGpuDriven.RecordStrideBytes; // 96 bytes
+
+    private int capacity;
+    private int count;
+    private int meshKey;
+    private uint allSsbo;
+    private uint visibleVbo;
+    private uint indirectBuf;
+    private int gpuCap;
+    private ulong gpuEpoch;
+    private bool hasGpuResident;
+    private int lastCpuVisible;
+
+    // 复用临时原生缓冲（VP 64B + Planes 96B + 单实例更新 96B）
+    private int lastSurfaceId;
+    private nint vpScratch;
+    private nint planesScratch;
+    private nint updateScratch;
+    private Mat4 matScratch;
+    private Frustum frustumScratch;
+
+    // CPU 回退缓冲（仅在非 Compute 平台驻留，桌面 GL 4.3 零额外内存占用）
+    private nint cpuRecords96;
+    private int cpuRecordsCap;
+    private nint cpuVisibleChunk80;
+
+    public Material BatchMaterial;
+
+    public GpuDrivenBatch3D(int initialCapacity) {
+        this.capacity = initialCapacity < 64 ? 64 : initialCapacity;
+        this.count = 0;
+        this.meshKey = 0;
+        this.allSsbo = 0U;
+        this.visibleVbo = 0U;
+        this.indirectBuf = 0U;
+        this.gpuCap = 0;
+        this.gpuEpoch = 0UL;
+        this.hasGpuResident = false;
+        this.lastSurfaceId = -1;
+        this.lastCpuVisible = 0;
+        this.vpScratch = NativeMemory.Alloc(64);
+        this.planesScratch = NativeMemory.Alloc(96);
+        this.updateScratch = NativeMemory.Alloc(RecordStrideBytes);
+        this.matScratch = new Mat4();
+        this.frustumScratch = new Frustum();
+        this.BatchMaterial = Material.Default;
+    }
+
+    public int Count {
+        get { return this.count; }
+    }
+
+    public int Capacity {
+        get { return this.capacity; }
+    }
+
+    public bool IsGpuDrivenActive {
+        get { return this.hasGpuResident && GameGpuDriven.IsSupported(); }
+    }
+
+    public static bool IsGpuDrivenSupported() {
+        return GameGpuDriven.IsSupported();
+    }
+
+    // 在当前 3D 帧中从已绘制的深度缓冲构建 Hi-Z 层次深度金字塔（供后续 Draw(..., useHiZ: true) 做 GPU 遮挡剔除）。
+    public static bool BuildHiZ(Canvas canvas) {
+        if (canvas == null) { return false; }
+        return GameGpuHiZ.BuildFromCurrentFrame(canvas.SurfaceId());
+    }
+
+    private static nint tiledMatBuf;
+    private static Mat4 tiledViewScratch;
+    private static Mat4 tiledProjScratch;
+
+    // 在当前 3D 帧中执行 Tiled Forward+ 16×16 屏幕瓦片动态点光剔除（支持最高 512 盏点光，useDepthBounds 开启 2.5D 深度收紧）。
+    public static bool CullTiledLights(Canvas canvas, Camera3D camera, bool useDepthBounds) {
+        if (canvas == null || camera == null || camera.Orthographic || !GameGpuTiledLights.IsSupported()) {
+            return false;
+        }
+        if (tiledMatBuf == (nint)0) { tiledMatBuf = NativeMemory.Alloc(128); }
+        if (tiledViewScratch == null) {
+            tiledViewScratch = new Mat4();
+            tiledProjScratch = new Mat4();
+        }
+        Mat4.LookAtInto(tiledViewScratch,
+            camera.Position.X, camera.Position.Y, camera.Position.Z,
+            camera.Target.X, camera.Target.Y, camera.Target.Z,
+            camera.Up.X, camera.Up.Y, camera.Up.Z);
+        Mat4.PerspectiveInto(tiledProjScratch, camera.FieldOfView, camera.AspectRatio, camera.NearPlane, camera.FarPlane);
+        float[] vm = tiledViewScratch.m;
+        Vector128.Store(tiledMatBuf, Vector128.Create(vm[0], vm[4], vm[8], vm[12]));
+        Vector128.Store(tiledMatBuf + (nint)16, Vector128.Create(vm[1], vm[5], vm[9], vm[13]));
+        Vector128.Store(tiledMatBuf + (nint)32, Vector128.Create(vm[2], vm[6], vm[10], vm[14]));
+        Vector128.Store(tiledMatBuf + (nint)48, Vector128.Create(vm[3], vm[7], vm[11], vm[15]));
+        float[] pm = tiledProjScratch.m;
+        if (!GameGpuTiledLights.WriteInversePerspectiveColMajor(tiledMatBuf + (nint)64, pm[0], pm[5], pm[10], pm[11], pm[14])) {
+            return false;
+        }
+        return GameGpuTiledLights.CullForCurrentFrame(
+            canvas.SurfaceId(), tiledMatBuf, tiledMatBuf + (nint)64,
+            camera.NearPlane, camera.FarPlane, useDepthBounds);
+    }
+
+    private void EnsureCpuFallbackCap(int need) {
+        if (this.cpuRecordsCap >= need && this.cpuRecords96 != (nint)0) { return; }
+        if (this.cpuRecords96 != (nint)0) { NativeMemory.Free(this.cpuRecords96); }
+        int cap = this.cpuRecordsCap > 0 ? this.cpuRecordsCap : 256;
+        while (cap < need) { cap = cap * 2; }
+        this.cpuRecords96 = NativeMemory.Alloc((long)cap * (long)RecordStrideBytes);
+        this.cpuRecordsCap = cap;
+    }
+
+    // 工具方法：按 96B std430 布局向目标地址写入一条实例记录（mat4 列主序 + RGBA tint + world bounding sphere）。
+    public static void PackRecord96(nint dst, Mat4 modelRowMajor, int tintArgb, float cx, float cy, float cz, float radius) {
+        float[] m = modelRowMajor.m;
+        Vector128.Store(dst, Vector128.Create(m[0], m[4], m[8], m[12]));
+        Vector128.Store(dst + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+        Vector128.Store(dst + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+        Vector128.Store(dst + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+        if (tintArgb == -1) {
+            Vector128.Store(dst + (nint)64, Vector128.Create(1.0f));
+        } else {
+            Vector128.Store(dst + (nint)64, Vector128.Create(
+                (float)((tintArgb >> 16) & 255) * 0.0039215686f,
+                (float)((tintArgb >> 8) & 255) * 0.0039215686f,
+                (float)(tintArgb & 255) * 0.0039215686f,
+                (float)((tintArgb >> 24) & 255) * 0.0039215686f
+            ));
+        }
+        Vector128.Store(dst + (nint)80, Vector128.Create(cx, cy, cz, radius));
+    }
+
+    // 直接上传预打包的 96B/实例原生缓冲到 GPU SSBO（一次上传，跨帧零拷贝绘制）。
+    public bool UploadRaw(Canvas canvas, int mesh, nint records96, int instanceCount, Material material) {
+        if (canvas == null || mesh <= 0 || records96 == (nint)0 || instanceCount <= 0) {
+            this.count = 0;
+            return false;
+        }
+        this.meshKey = mesh;
+        this.count = instanceCount;
+        if (instanceCount > this.capacity) { this.capacity = instanceCount; }
+        this.BatchMaterial = material != null ? material : Material.Default;
+
+        this.lastSurfaceId = canvas.SurfaceId();
+        bool uploadedGpu = GameGpuDriven.UploadRecords(
+            this.lastSurfaceId, records96, instanceCount,
+            ref this.allSsbo, ref this.visibleVbo, ref this.indirectBuf,
+            ref this.gpuCap, ref this.gpuEpoch);
+        this.hasGpuResident = uploadedGpu;
+        if (!uploadedGpu) {
+            this.EnsureCpuFallbackCap(instanceCount);
+            NativeMemory.Copy(this.cpuRecords96, records96, (long)instanceCount * (long)RecordStrideBytes);
+        }
+        return true;
+    }
+
+    // 从 RenderWorldSoA 一次性打包并上传所有匹配网格的可见实例至 GPU SSBO。
+    public bool UploadFromSoA(Canvas canvas, RenderWorldSoA world, int targetMeshKey, Material material) {
+        if (canvas == null || world == null || world.Count <= 0) {
+            this.count = 0;
+            return false;
+        }
+        int wn = world.Count;
+        int chosenMesh = targetMeshKey;
+        if (chosenMesh <= 0) {
+            for (int i = 0; i < wn; i = i + 1) {
+                if (world.MeshKeys[i] > 0) { chosenMesh = world.MeshKeys[i]; break; }
+            }
+        }
+        if (chosenMesh <= 0) { return false; }
+
+        int matched = 0;
+        for (int i = 0; i < wn; i = i + 1) {
+            if (world.MeshKeys[i] == chosenMesh && (world.Flags[i] & RenderWorldSoA.FlagVisible) != 0) {
+                matched = matched + 1;
+            }
+        }
+        if (matched <= 0) {
+            this.count = 0;
+            return false;
+        }
+
+        nint staging = NativeMemory.Alloc((long)matched * (long)RecordStrideBytes);
+        if (staging == (nint)0) { return false; }
+        int outIdx = 0;
+        Mat4 tmp = this.matScratch;
+        for (int i = 0; i < wn; i = i + 1) {
+            if (world.MeshKeys[i] != chosenMesh || (world.Flags[i] & RenderWorldSoA.FlagVisible) == 0) {
+                continue;
+            }
+            float px = world.PosX[i];
+            float py = world.PosY[i];
+            float pz = world.PosZ[i];
+            RenderTransform.WriteModelMatrixRaw(tmp,
+                px, py, pz,
+                world.RotX[i], world.RotY[i], world.RotZ[i], world.RotW[i],
+                world.ScaleX[i], world.ScaleY[i], world.ScaleZ[i]);
+            Material m = world.Materials[i] != null ? world.Materials[i] : Material.Default;
+            int tint = PackMaterialAlbedo(m);
+            float rad = world.EffectiveRadius[i];
+            if (rad <= 0.0f) { rad = 1.0f; }
+            PackRecord96(staging + (nint)((long)outIdx * (long)RecordStrideBytes), tmp, tint, px, py, pz, rad);
+            outIdx = outIdx + 1;
+        }
+        Material chosenMat = material != null ? material : (world.Materials[0] != null ? world.Materials[0] : Material.Default);
+        bool ok = this.UploadRaw(canvas, chosenMesh, staging, matched, chosenMat);
+        NativeMemory.Free(staging);
+        return ok;
+    }
+
+    private static int PackMaterialAlbedo(Material m) {
+        int r = (int)(m.Red * 255.0f + 0.5f);
+        int g = (int)(m.Green * 255.0f + 0.5f);
+        int b = (int)(m.Blue * 255.0f + 0.5f);
+        int a = (int)(m.Alpha * 255.0f + 0.5f);
+        if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
+        if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
+        if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
+        if (a < 0) { a = 0; } else if (a > 255) { a = 255; }
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    // 局部增量更新单个动态实例（仅上传 96 字节，无需重传整批）。
+    public bool UpdateInstance(Canvas canvas, int index, Mat4 model, int tintArgb, float cx, float cy, float cz, float radius) {
+        if (canvas == null || model == null || index < 0 || index >= this.count) { return false; }
+        PackRecord96(this.updateScratch, model, tintArgb, cx, cy, cz, radius);
+        if (this.hasGpuResident) {
+            return GameGpuDriven.UpdateSubRange(canvas.SurfaceId(), this.allSsbo, this.gpuEpoch,
+                (nint)((long)index * (long)RecordStrideBytes), (nint)RecordStrideBytes, this.updateScratch);
+        }
+        if (this.cpuRecords96 != (nint)0 && index < this.cpuRecordsCap) {
+            NativeMemory.Copy(this.cpuRecords96 + (nint)((long)index * (long)RecordStrideBytes),
+                this.updateScratch, RecordStrideBytes);
+            return true;
+        }
+        return false;
+    }
+
+    // 4 字节局部开关实例可见性（bounds.w <= 0 时 GPU Compute 零开销跳过）。
+    public bool SetInstanceVisible(Canvas canvas, int index, bool visible, float radius) {
+        if (canvas == null || index < 0 || index >= this.count) { return false; }
+        float w = visible ? (radius > 0.0f ? radius : 1.0f) : -1.0f;
+        NativeMemory.At<float>(this.updateScratch, 0L) = w;
+        nint off = (nint)((long)index * (long)RecordStrideBytes + 92L);
+        if (this.hasGpuResident) {
+            return GameGpuDriven.UpdateSubRange(canvas.SurfaceId(), this.allSsbo, this.gpuEpoch,
+                off, (nint)4, this.updateScratch);
+        }
+        if (this.cpuRecords96 != (nint)0 && index < this.cpuRecordsCap) {
+            NativeMemory.At<float>(this.cpuRecords96 + off, 0L) = w;
+            return true;
+        }
+        return false;
+    }
+
+    public bool Draw(Canvas canvas, Camera3D camera, bool useHiZ) {
+        if (canvas == null || camera == null || this.count <= 0) { return false; }
+        Mat4 vp = camera.ViewProjectionInto(this.matScratch);
+        Frustum fr = Frustum.FromViewProjectionInto(vp, this.frustumScratch);
+        canvas.SetCamera3D(camera.Position.X, camera.Position.Y, camera.Position.Z);
+        return this.Draw(canvas, vp, fr, useHiZ);
+    }
+
+    public bool Draw(Canvas canvas, Mat4 vp, Frustum frustum, bool useHiZ) {
+        if (canvas == null || vp == null || frustum == null || this.count <= 0 || this.meshKey <= 0) {
+            return false;
+        }
+        Material mat = this.BatchMaterial != null ? this.BatchMaterial : Material.Default;
+        canvas.SetMaterial3D(mat.Metallic, mat.Roughness, mat.EmissiveRed, mat.EmissiveGreen, mat.EmissiveBlue);
+        canvas.SetCull3D(mat.CullMode);
+        if (mat.NormalMapKey != null && mat.NormalMapKey.Length > 0) {
+            canvas.SetNormalMap3D(mat.NormalMapKey, mat.NormalScale);
+        }
+        if (mat.OrmMapKey != null && mat.OrmMapKey.Length > 0) {
+            canvas.SetPbrMaps3D(mat.OrmMapKey, mat.AoStrength);
+        }
+        string texKey = mat.TextureKey != null ? mat.TextureKey : "";
+
+        // 写入列主序 VP 与 6 视锥平面
+        float[] m = vp.m;
+        Vector128.Store(this.vpScratch, Vector128.Create(m[0], m[4], m[8], m[12]));
+        Vector128.Store(this.vpScratch + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+        Vector128.Store(this.vpScratch + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+        Vector128.Store(this.vpScratch + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+        Span<float> pDst = new Span<float>(this.planesScratch, 24);
+        float[] pSrc = frustum.Planes;
+        for (int i = 0; i < 24; i = i + 1) { pDst[i] = pSrc[i]; }
+
+        if (this.hasGpuResident && GameGpuDriven.IsSupported()) {
+            return GameGpuDriven.CullAndDraw(
+                canvas.SurfaceId(), this.meshKey, texKey,
+                this.vpScratch, this.planesScratch,
+                this.allSsbo, this.visibleVbo, this.indirectBuf,
+                this.count, this.gpuCap, this.gpuEpoch, useHiZ);
+        }
+        return this.DrawCpuFallback(canvas, vp, frustum, texKey);
+    }
+
+    // GPU-Driven 阴影通道提交（需在 ShadowBegin / CsmBegin..ShadowEnd 内调用，自动按光空间视锥剔除）
+    public bool DrawShadow(Canvas canvas, Mat4 lightVp) {
+        if (canvas == null || lightVp == null || this.count <= 0 || this.meshKey <= 0) { return false; }
+        Frustum fr = Frustum.FromViewProjectionInto(lightVp, this.frustumScratch);
+        float[] m = lightVp.m;
+        Vector128.Store(this.vpScratch, Vector128.Create(m[0], m[4], m[8], m[12]));
+        Vector128.Store(this.vpScratch + (nint)16, Vector128.Create(m[1], m[5], m[9], m[13]));
+        Vector128.Store(this.vpScratch + (nint)32, Vector128.Create(m[2], m[6], m[10], m[14]));
+        Vector128.Store(this.vpScratch + (nint)48, Vector128.Create(m[3], m[7], m[11], m[15]));
+        Span<float> pDst = new Span<float>(this.planesScratch, 24);
+        float[] pSrc = fr.Planes;
+        for (int i = 0; i < 24; i = i + 1) { pDst[i] = pSrc[i]; }
+
+        if (this.hasGpuResident && GameGpuDriven.IsSupported()) {
+            return GameGpuDriven.CullAndDrawShadow(
+                canvas.SurfaceId(), this.meshKey,
+                this.vpScratch, this.planesScratch,
+                this.allSsbo, this.visibleVbo, this.indirectBuf,
+                this.count, this.gpuCap, this.gpuEpoch);
+        }
+        return this.DrawShadowCpuFallback(canvas, fr);
+    }
+
+    private bool DrawShadowCpuFallback(Canvas canvas, Frustum frustum) {
+        if (this.cpuRecords96 == (nint)0 || this.count <= 0) { return false; }
+        int chunkCap = GameGpuState.InstanceCap;
+        if (this.cpuVisibleChunk80 == (nint)0) {
+            this.cpuVisibleChunk80 = NativeMemory.Alloc((long)chunkCap * (long)GameGpuDriven.VisibleStrideBytes);
+        }
+        int chunkCount = 0;
+        for (int i = 0; i < this.count; i = i + 1) {
+            nint rec = this.cpuRecords96 + (nint)((long)i * (long)RecordStrideBytes);
+            float cx = NativeMemory.At<float>(rec + (nint)80, 0L);
+            float cy = NativeMemory.At<float>(rec + (nint)84, 0L);
+            float cz = NativeMemory.At<float>(rec + (nint)88, 0L);
+            float rad = NativeMemory.At<float>(rec + (nint)92, 0L);
+            if (rad <= 0.0f || !frustum.ContainsSphere(cx, cy, cz, rad)) { continue; }
+            NativeMemory.Copy(
+                this.cpuVisibleChunk80 + (nint)((long)chunkCount * (long)GameGpuDriven.VisibleStrideBytes),
+                rec, GameGpuDriven.VisibleStrideBytes);
+            chunkCount = chunkCount + 1;
+            if (chunkCount >= chunkCap) {
+                canvas.ShadowDrawBatch(this.meshKey, this.cpuVisibleChunk80, chunkCount);
+                chunkCount = 0;
+            }
+        }
+        if (chunkCount > 0) {
+            canvas.ShadowDrawBatch(this.meshKey, this.cpuVisibleChunk80, chunkCount);
+        }
+        return true;
+    }
+
+    private bool DrawCpuFallback(Canvas canvas, Mat4 vp, Frustum frustum, string texKey) {
+        if (this.cpuRecords96 == (nint)0 || this.count <= 0) { return false; }
+        int chunkCap = GameGpuState.InstanceCap;
+        if (this.cpuVisibleChunk80 == (nint)0) {
+            this.cpuVisibleChunk80 = NativeMemory.Alloc((long)chunkCap * (long)GameGpuDriven.VisibleStrideBytes);
+        }
+        bool ownFrame = GameGpuState.FrameSurface != canvas.SurfaceId();
+        if (ownFrame && canvas.BeginFrame3D() == 0) { return false; }
+        int visTotal = 0;
+        int chunkCount = 0;
+        for (int i = 0; i < this.count; i = i + 1) {
+            nint rec = this.cpuRecords96 + (nint)((long)i * (long)RecordStrideBytes);
+            float cx = NativeMemory.At<float>(rec + (nint)80, 0L);
+            float cy = NativeMemory.At<float>(rec + (nint)84, 0L);
+            float cz = NativeMemory.At<float>(rec + (nint)88, 0L);
+            float rad = NativeMemory.At<float>(rec + (nint)92, 0L);
+            if (rad <= 0.0f || !frustum.ContainsSphere(cx, cy, cz, rad)) { continue; }
+            NativeMemory.Copy(
+                this.cpuVisibleChunk80 + (nint)((long)chunkCount * (long)GameGpuDriven.VisibleStrideBytes),
+                rec, GameGpuDriven.VisibleStrideBytes);
+            chunkCount = chunkCount + 1;
+            visTotal = visTotal + 1;
+            if (chunkCount >= chunkCap) {
+                canvas.DrawMesh3DBatchLit(this.meshKey, texKey, vp, this.cpuVisibleChunk80, chunkCount);
+                chunkCount = 0;
+            }
+        }
+        if (chunkCount > 0) {
+            canvas.DrawMesh3DBatchLit(this.meshKey, texKey, vp, this.cpuVisibleChunk80, chunkCount);
+        }
+        if (ownFrame) { canvas.EndFrame3D(); }
+        this.lastCpuVisible = visTotal;
+        return true;
+    }
+
+    // 诊断接口：查询最近一次 Draw 后通过剔除的可见实例数（GPU 路径仅回读 4 字节，非热路径调用）。
+    public int ReadLastVisibleCount(Canvas canvas) {
+        if (this.hasGpuResident && GameGpuDriven.IsSupported()) {
+            if (canvas == null) { return -1; }
+            return GameGpuDriven.ReadVisibleCount(canvas.SurfaceId(), this.indirectBuf, this.gpuEpoch);
+        }
+        return this.lastCpuVisible;
+    }
+
+    public void Dispose(Canvas canvas) {
+        int sid = canvas != null ? canvas.SurfaceId() : (this.lastSurfaceId >= 0 ? this.lastSurfaceId : GameGpuState.FrameSurface);
+        GameGpuDriven.DestroyBuffers(sid, ref this.allSsbo, ref this.visibleVbo, ref this.indirectBuf,
+            ref this.gpuCap, ref this.gpuEpoch);
+        this.lastSurfaceId = -1;
+        this.hasGpuResident = false;
+        this.count = 0;
+        if (this.vpScratch != (nint)0) { NativeMemory.Free(this.vpScratch); this.vpScratch = (nint)0; }
+        if (this.planesScratch != (nint)0) { NativeMemory.Free(this.planesScratch); this.planesScratch = (nint)0; }
+        if (this.updateScratch != (nint)0) { NativeMemory.Free(this.updateScratch); this.updateScratch = (nint)0; }
+        if (this.cpuRecords96 != (nint)0) { NativeMemory.Free(this.cpuRecords96); this.cpuRecords96 = (nint)0; this.cpuRecordsCap = 0; }
+        if (this.cpuVisibleChunk80 != (nint)0) { NativeMemory.Free(this.cpuVisibleChunk80); this.cpuVisibleChunk80 = (nint)0; }
+    }
+
+    public void Dispose() {
+        this.Dispose(null);
+    }
+}

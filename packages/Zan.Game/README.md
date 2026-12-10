@@ -7,13 +7,13 @@
 ## 模块分层与架构
 
 ```text
-Game.Arpg        (ARPG/RPG 专业运行时)
+Zan.Game.Arpg        (ARPG/RPG 专业运行时)
 Game.Zgm         (ZanGameMaker 组件模型运行时)
   ▲
   │
-Game.Board  ----+ (棋盘/战棋/网格/A*寻路/回放日志)
-Game.Cards  ----+ (卡牌/牌库/手牌区/对战结算引擎)  ───► Game.Foundation (固定步长/确定性随机数/输入/场景)
-Game.Arcade2D  -+ (2D碰撞/实体池/补间/几何流形)
+Zan.Game.Board  ----+ (棋盘/战棋/网格/A*寻路/回放日志)
+Zan.Game.Cards  ----+ (卡牌/牌库/手牌区/对战结算引擎)  ───► Zan.Game.Foundation (固定步长/确定性随机数/输入/场景)
+Zan.Game.Arcade2D  -+ (2D碰撞/实体池/补间/几何流形)
 ```
 
 ---

@@ -1,0 +1,168 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace Zan.Game.Idle;
+
+// 多资源容器：放置类"金币/宝石/素材…"的通用账本。
+// 每种资源一个槽（名字→余额+上限），Add/TrySpend 原子增减，
+// 变更走事件（UI 进度条/按钮可用性订阅）。余额 long，钳在
+// [0, cap]——放置数值只涨不缩，溢出停在 cap（与 Curves.ClampLong
+// 同一策略：卡住而不是回绕出负余额）。名字区分大小写，槽序即
+// 插入序（UI 按创建顺序画进度条）。
+public class Wallet {
+    public List<WalletSlot> slots;
+    private Dictionary<string, int> keyIndex;
+
+    // 变更快照：最近一次变动的键与新余额（UI 每帧轮询对账，
+    // 放置结算一秒可触发几百次，内联事件反而烧帧——宿主自己
+    // 节流）。changedKey 为空串表示本帧无变更。
+    public string changedKey;
+    public long changedValue;
+
+    public Wallet() {
+        slots = new List<WalletSlot>();
+        keyIndex = new Dictionary<string, int>();
+        changedKey = "";
+        changedValue = 0;
+    }
+
+    // 注册一个资源槽（重复注册返回 false 不覆盖）。
+    public bool Define(string key, long cap) {
+        if (key == null || this.IndexOf(key) >= 0) { return false; }
+        this.keyIndex[key] = slots.Count;
+        slots.Add(new WalletSlot(key, 0, cap));
+        return true;
+    }
+
+    // 槽下标（O(1) 哈希索引，兼容外部直接修改 slots 后的回退校验）；未注册返回 -1。
+    public int IndexOf(string key) {
+        if (key == null) { return 0 - 1; }
+        int idx = 0;
+        if (this.keyIndex.TryGetValue(key, out idx) && idx >= 0 && idx < slots.Count && slots[idx].key == key) {
+            return idx;
+        }
+        for (int i = 0; i < slots.Count; i = i + 1) {
+            if (slots[i].key == key) {
+                this.keyIndex[key] = i;
+                return i;
+            }
+        }
+        return 0 - 1;
+    }
+
+    public long Amount(string key) {
+        int i = this.IndexOf(key);
+        if (i < 0) { return 0; }
+        return slots[i].amount;
+    }
+
+    public long Cap(string key) {
+        int i = this.IndexOf(key);
+        if (i < 0) { return 0; }
+        return slots[i].cap;
+    }
+
+    // 入账 `v`（可为负），返回实际入账量（被 cap 吃掉的部分不计）。
+    // 未注册的键拒收。v<0 时余额不会穿过 0。
+    public long Add(string key, long v) {
+        int i = this.IndexOf(key);
+        if (i < 0 || v == 0) { return 0; }
+        WalletSlot slot = slots[i];
+        long now = slot.amount;
+        long want = now;
+        if (v > 0L) {
+            long room = slot.cap - now;
+            if (room > 0L) { want = v >= room ? slot.cap : (now + v); }
+            else { want = slot.cap; }
+        } else {
+            want = v <= -now ? 0L : (now + v);
+        }
+        if (want < 0) { want = 0; }
+        if (want > slot.cap) { want = slot.cap; }
+        long real = want - now;
+        if (real == 0) { return 0; }
+        slot.amount = want;
+        this.Fire(key, want);
+        return real;
+    }
+
+    // 消费：余额足够才扣（放置购买的经典形状——不透支），
+    // 成功返回 true。
+    public bool TrySpend(string key, long v) {
+        if (v <= 0) { return false; }
+        int i = this.IndexOf(key);
+        if (i < 0) { return false; }
+        WalletSlot slot = slots[i];
+        if (slot.amount < v) { return false; }
+        slot.amount = slot.amount - v;
+        this.Fire(key, slot.amount);
+        return true;
+    }
+
+    // 强类型实体主方法：按槽汇总需求（支持同键多条重复需求原子校验），全部可负担时一次扣清。
+    public bool TrySpendItems(List<WalletCostItem> items) {
+        if (items == null) { return false; }
+        int slotCount = slots.Count;
+        long[] needed = new long[slotCount];
+        for (int i = 0; i < items.Count; i = i + 1) {
+            WalletCostItem it = items[i];
+            if (it == null || it.cost <= 0L) { return false; }
+            int idx = this.IndexOf(it.key);
+            if (idx < 0) { return false; }
+            long room = 9223372036854775807L - needed[idx];
+            if (it.cost > room) { return false; }
+            needed[idx] = needed[idx] + it.cost;
+            if (slots[idx].amount < needed[idx]) { return false; }
+        }
+        for (int i = 0; i < items.Count; i = i + 1) {
+            WalletCostItem it = items[i];
+            this.TrySpend(it.key, it.cost);
+        }
+        return true;
+    }
+
+    public void Fire(string key, long now) {
+        changedKey = key;
+        changedValue = now;
+    }
+
+    // 最近一次变更（轮询后用 TakeChange 取走并清零）。
+    public string ChangeKey() { return changedKey; }
+    public long ChangeValue() { return changedValue; }
+    public void ClearChange() { changedKey = ""; }
+
+    // 序列化：两行 JSON 兼容的 key|amount|cap 文本（存档用，
+    // 与引擎无关——放置存档里只需要余额，cap 由代码重定义）。
+    public string ToSaveText() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < slots.Count; i = i + 1) {
+            if (i > 0) { sb.Append(";"); }
+            sb.Append(slots[i].key);
+            sb.Append("|");
+            sb.Append(Convert.ToString(slots[i].amount));
+        }
+        return sb.ToString();
+    }
+
+    // 从 ToSaveText 恢复余额；cap 沿用当前 Define 的值（版本迁移
+    // 点：上调 cap 不需要动存档）。未知键忽略（老存档的废弃资源
+    // 自然蒸发），缺失键保持 0。
+    public void LoadSaveText(string s) {
+        if (s == null || s == "") { return; }
+        List<string> rawSlots = s.Split(";");
+        for (int i = 0; i < rawSlots.Count; i = i + 1) {
+            int bar = rawSlots[i].IndexOf("|");
+            if (bar <= 0) { continue; }
+            string k = rawSlots[i].Substring(0, bar);
+            int j = this.IndexOf(k);
+            if (j < 0) { continue; }
+            long v = 0L;
+            string numText = rawSlots[i].Substring(bar + 1);
+            if (!long.TryParse(numText, out v)) { v = 0L; }
+            if (v < 0) { v = 0; }
+            if (v > slots[j].cap) { v = slots[j].cap; }
+            slots[j].amount = v;
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 动作角色扮演（ARPG）运行时：世界与角色、战斗与技能、装备词缀与背包、buff 与
 成长、地图与传送门，以及配套的 UI 定义、富文本、补间、网络与存档。
-`using Game.Arpg;` 即可；依赖 Zan.Gui、Zan.Net、Zan.Data（`ArpgDatabase` 走
+`using Zan.Game.Arpg;` 即可；依赖 Zan.Gui、Zan.Net、Zan.Data（`ArpgDatabase` 走
 Sqlite）、Zan.DataFrame 与 Zan.Text。
 
 ## 内容

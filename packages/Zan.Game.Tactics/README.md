@@ -1,7 +1,7 @@
 # Zan.Game.Tactics
 
 大规模单位与塔防机制：流场寻路、RVO 互斥避障、塔索敌、波次与子弹池。
-`using Game.Tactics;` 即可；依赖 Zan.Game（`Game.Core`）。
+`using Zan.Game.Tactics;` 即可；依赖 Zan.Game（`Zan.Game.Core`）。
 
 ## 内容
 

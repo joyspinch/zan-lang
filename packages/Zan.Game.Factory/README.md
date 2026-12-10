@@ -1,8 +1,8 @@
 # Zan.Game.Factory
 
 自动化工厂 + 塔防的模拟内核（"Forge"）：网格地图、传送带/配方生产、科技、
-敌巢与波次战斗、存档。`using Game.Factory;` 即可；依赖 Zan.Game
-（`Game.Core`、`Game.Pathfinding`）与 Zan.Json（存档）。
+敌巢与波次战斗、存档。`using Zan.Game.Factory;` 即可；依赖 Zan.Game
+（`Zan.Game.Core`、`Zan.Game.Pathfinding`）与 Zan.Json（存档）。
 
 ## 内容
 

@@ -406,7 +406,7 @@ $archiveNote = ''
 if ($movedOut) {
     $tag = (& git -C $repo tag --list "archive/*$templateName*" 2>$null | Select-Object -Last 1)
     $archiveNote = if ($tag) {
-        "`n> 该模板已搬出语言仓库（体量超出示例级模板位），历史版本在 ``$tag`` 标签上。`n> 公共包（Game.Kit / Game.Foundation.Gui / Gui）仍由 zan-lang 仓库提供。"
+        "`n> 该模板已搬出语言仓库（体量超出示例级模板位），历史版本在 ``$tag`` 标签上。`n> 公共包（Zan.Game.Kit / Zan.Game.Foundation.Gui / Gui）仍由 zan-lang 仓库提供。"
     }
     else { "`n> 该模板已搬出语言仓库。" }
 }

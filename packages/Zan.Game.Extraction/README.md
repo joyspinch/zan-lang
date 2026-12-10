@@ -2,7 +2,7 @@
 
 搜打撤（extraction shooter）玩法层：数据驱动的物品目录、网格背包与装备、
 校验过的背包操作、掉落表、护甲穿透、撤离点，以及弹道/肢体/条件撤离区。
-`using Game.Extraction;` 即可；只依赖 Zan.Json。渲染、网络、AI 不在本包。
+`using Zan.Game.Extraction;` 即可；只依赖 Zan.Json。渲染、网络、AI 不在本包。
 
 ## 内容
 
@@ -38,7 +38,7 @@
 
 - `cat`：weapon / ammo / armor / helmet / rig / bag / med / loot / key。
 - `icon` 图标图片路径、`model` 3D 模型名（都可省略，由游戏决定怎么用：常见做法是
-  用 `Game.Render3D.ModelThumbnail` 把模型离线烘成图标）。
+  用 `Zan.Game.Render3D.ModelThumbnail` 把模型离线烘成图标）。
 - 武器 `weapon` 是游戏侧武器表索引；`sidearm` 决定能否进副武器槽。
 - `lootTables` 每项 `[物品 id, 权重]`；`Fill(grid, 容器key, rng, tierBoost)` 中
   `tierBoost` 按稀有度放大权重（高价值区用）。新掉落物 `Found = false`，需要搜索。

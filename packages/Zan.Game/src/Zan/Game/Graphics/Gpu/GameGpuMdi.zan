@@ -1,0 +1,424 @@
+// GameGpuMdi.zan: OpenGL 4.3 Multi-Draw Indirect（MDI）多网格单次合批底层驱动。
+// 将任意数量的不同网格打包入统一 Mega-VBO / Mega-EBO（uint32 索引）与单个 Mega-VAO，
+// 单次 Compute Shader 跨全网格并行视锥 + Hi-Z 遮挡剔除，随后以单次 glMultiDrawElementsIndirect（1 Draw Call）完成绘制与阴影投射。
+
+using System;
+using Gui.Graphics.Gl;
+
+namespace Zan.Game.Graphics.Gpu;
+
+internal static class GameGpuMdi {
+    public const int VertexStrideBytes = 32; // pos(3) + normal(3) + uv(2) = 8 floats
+    public const int RecordStrideBytes = GameGpuDriven.RecordStrideBytes; // 96 bytes
+    public const int VisibleStrideBytes = GameGpuDriven.VisibleStrideBytes; // 80 bytes
+    public const int CmdStrideBytes = 20; // 5 * uint32
+
+    private static uint mdiCullProg;
+    private static int uTotalCount = -1;
+    private static int uMeshCount = -1;
+    private static int uMaxVisible = -1;
+    private static int uPlanes = -1;
+    private static int uVp = -1;
+    private static int uHiZEnabled = -1;
+    private static int uHiZTex = -1;
+    private static int uHiZSize = -1;
+    private static int uHiZMipCount = -1;
+
+    public static bool IsSupported() {
+        return GuiGlBindings.HasComputeIndirect;
+    }
+
+    public static void Reset(bool deleteGl) {
+        if (deleteGl && mdiCullProg != 0U) {
+            GuiGlBindings.DeleteProgram(mdiCullProg);
+        }
+        mdiCullProg = 0U;
+        uTotalCount = -1; uMeshCount = -1; uMaxVisible = -1;
+        uPlanes = -1; uVp = -1; uHiZEnabled = -1; uHiZTex = -1; uHiZSize = -1; uHiZMipCount = -1;
+    }
+
+    private static string ComputeHeader() {
+        if (GuiGlBindings.IsGles) {
+            return "#version 310 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
+        }
+        return "#version 430 core\n";
+    }
+
+    private static bool EnsureCullProgram() {
+        if (mdiCullProg != 0U) { return true; }
+        if (!IsSupported()) { return false; }
+        string src = ComputeHeader()
+            + "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n"
+            + "struct InstanceRecord {\n"
+            + "    mat4 model;\n"
+            + "    vec4 tint;\n"
+            + "    vec4 bounds;\n"
+            + "};\n"
+            + "struct VisibleInstance {\n"
+            + "    mat4 model;\n"
+            + "    vec4 tint;\n"
+            + "};\n"
+            + "struct DrawCmd {\n"
+            + "    uint count;\n"
+            + "    uint instanceCount;\n"
+            + "    uint firstIndex;\n"
+            + "    uint baseVertex;\n"
+            + "    uint baseInstance;\n"
+            + "};\n"
+            + "layout(std430, binding = 0) readonly buffer AllInstancesBuf {\n"
+            + "    InstanceRecord records[];\n"
+            + "} uAll;\n"
+            + "layout(std430, binding = 1) writeonly buffer VisibleInstancesBuf {\n"
+            + "    VisibleInstance visible[];\n"
+            + "} uVis;\n"
+            + "layout(std430, binding = 2) buffer MultiCmdBuf {\n"
+            + "    DrawCmd cmds[];\n"
+            + "} uCmds;\n"
+            + "layout(std430, binding = 3) readonly buffer MeshSlotBuf {\n"
+            + "    uint slots[];\n"
+            + "} uSlots;\n"
+            + "uniform int uTotalCount;\n"
+            + "uniform int uMeshCount;\n"
+            + "uniform int uMaxVisible;\n"
+            + "uniform vec4 uPlanes[6];\n"
+            + "uniform mat4 uVP;\n"
+            + "uniform int uHiZEnabled;\n"
+            + "uniform sampler2D uHiZTex;\n"
+            + "uniform vec2 uHiZSize;\n"
+            + "uniform int uHiZMipCount;\n"
+            + "bool occludedByHiZ(vec3 c, float r) {\n"
+            + "    vec2 minUv = vec2(1e9);\n"
+            + "    vec2 maxUv = vec2(-1e9);\n"
+            + "    float minZ = 1e9;\n"
+            + "    for (int i = 0; i < 8; ++i) {\n"
+            + "        vec3 off = vec3((i & 1) != 0 ? r : -r, (i & 2) != 0 ? r : -r, (i & 4) != 0 ? r : -r);\n"
+            + "        vec4 clip = uVP * vec4(c + off, 1.0);\n"
+            + "        if (clip.w <= 0.0001) { return false; }\n"
+            + "        vec3 ndc = clip.xyz / clip.w;\n"
+            + "        vec2 uv = ndc.xy * 0.5 + 0.5;\n"
+            + "        float z = ndc.z * 0.5 + 0.5;\n"
+            + "        minUv = min(minUv, uv);\n"
+            + "        maxUv = max(maxUv, uv);\n"
+            + "        minZ = min(minZ, z);\n"
+            + "    }\n"
+            + "    if (minZ <= 0.0) { return false; }\n"
+            + "    minUv = clamp(minUv, vec2(0.0), vec2(1.0));\n"
+            + "    maxUv = clamp(maxUv, vec2(0.0), vec2(1.0));\n"
+            + "    vec2 rectPx = (maxUv - minUv) * uHiZSize;\n"
+            + "    float maxDim = max(rectPx.x, rectPx.y);\n"
+            + "    int mip = clamp(int(ceil(log2(max(maxDim, 1.0)))), 0, uHiZMipCount - 1);\n"
+            + "    ivec2 mipSize = max(ivec2(uHiZSize) >> mip, ivec2(1));\n"
+            + "    vec2 fSize = vec2(mipSize);\n"
+            + "    ivec2 p0 = clamp(ivec2(floor(minUv * fSize)), ivec2(0), mipSize - ivec2(1));\n"
+            + "    ivec2 p1 = clamp(ivec2(floor(maxUv * fSize)), ivec2(0), mipSize - ivec2(1));\n"
+            + "    float d00 = texelFetch(uHiZTex, ivec2(p0.x, p0.y), mip).r;\n"
+            + "    float d10 = texelFetch(uHiZTex, ivec2(p1.x, p0.y), mip).r;\n"
+            + "    float d01 = texelFetch(uHiZTex, ivec2(p0.x, p1.y), mip).r;\n"
+            + "    float d11 = texelFetch(uHiZTex, ivec2(p1.x, p1.y), mip).r;\n"
+            + "    float occDepth = max(max(d00, d10), max(d01, d11));\n"
+            + "    return minZ > occDepth + 0.0005;\n"
+            + "}\n"
+            + "void main() {\n"
+            + "    uint gid = gl_GlobalInvocationID.x;\n"
+            + "    if (int(gid) >= uTotalCount) { return; }\n"
+            + "    vec4 b = uAll.records[gid].bounds;\n"
+            + "    if (b.w <= 0.0) { return; }\n"
+            + "    for (int i = 0; i < 6; ++i) {\n"
+            + "        if (dot(uPlanes[i].xyz, b.xyz) + uPlanes[i].w < -b.w) { return; }\n"
+            + "    }\n"
+            + "    if (uHiZEnabled != 0 && occludedByHiZ(b.xyz, b.w)) { return; }\n"
+            + "    uint mIdx = uSlots.slots[gid];\n"
+            + "    if (int(mIdx) >= uMeshCount) { return; }\n"
+            + "    uint localIdx = atomicAdd(uCmds.cmds[mIdx].instanceCount, 1u);\n"
+            + "    uint outIdx = uCmds.cmds[mIdx].baseInstance + localIdx;\n"
+            + "    if (int(outIdx) < uMaxVisible) {\n"
+            + "        uVis.visible[outIdx].model = uAll.records[gid].model;\n"
+            + "        uVis.visible[outIdx].tint = uAll.records[gid].tint;\n"
+            + "    }\n"
+            + "}\n";
+        mdiCullProg = GuiGlBindings.CompileComputeProgram(src);
+        if (mdiCullProg == 0U) { return false; }
+        uTotalCount = GuiGlBindings.GetUniformLocation(mdiCullProg, "uTotalCount");
+        uMeshCount = GuiGlBindings.GetUniformLocation(mdiCullProg, "uMeshCount");
+        uMaxVisible = GuiGlBindings.GetUniformLocation(mdiCullProg, "uMaxVisible");
+        uPlanes = GuiGlBindings.GetUniformLocation(mdiCullProg, "uPlanes");
+        uVp = GuiGlBindings.GetUniformLocation(mdiCullProg, "uVP");
+        uHiZEnabled = GuiGlBindings.GetUniformLocation(mdiCullProg, "uHiZEnabled");
+        uHiZTex = GuiGlBindings.GetUniformLocation(mdiCullProg, "uHiZTex");
+        uHiZSize = GuiGlBindings.GetUniformLocation(mdiCullProg, "uHiZSize");
+        uHiZMipCount = GuiGlBindings.GetUniformLocation(mdiCullProg, "uHiZMipCount");
+        return true;
+    }
+
+    public static bool UploadAll(int surfaceId,
+                                 nint megaVertsPtr, int totalVerts,
+                                 nint megaIdxU32Ptr, int totalIndices,
+                                 nint records96Ptr, nint slotsU32Ptr, int totalInstances,
+                                 nint cmdTemplatePtr, int meshCount,
+                                 ref uint megaVao, ref uint megaVbo, ref uint megaEbo,
+                                 ref uint allSsbo, ref uint slotsSsbo, ref uint visibleVbo, ref uint indirectBuf,
+                                 ref ulong gpuEpoch) {
+        GameGpuState.EnsureInit();
+        if (surfaceId < 0 || surfaceId >= GameGpuState.SurfaceCap
+            || megaVertsPtr == (nint)0 || totalVerts <= 0
+            || megaIdxU32Ptr == (nint)0 || totalIndices <= 0
+            || records96Ptr == (nint)0 || slotsU32Ptr == (nint)0 || totalInstances <= 0
+            || cmdTemplatePtr == (nint)0 || meshCount <= 0) {
+            return false;
+        }
+        bool inFrame = GameGpuState.FrameSurface == surfaceId;
+        GpuFrameInfo frame;
+        if (inFrame) {
+            frame = GameGpuState.FrameGpu;
+        } else {
+            if (!GlBridge.GpuBegin(surfaceId, out frame)) { return false; }
+        }
+        bool ok = false;
+        if (GameGpuResources.PrepareFast(frame) && IsSupported()) {
+            if (gpuEpoch != 0UL && gpuEpoch != frame.Epoch) {
+                megaVao = 0U; megaVbo = 0U; megaEbo = 0U;
+                allSsbo = 0U; slotsSsbo = 0U; visibleVbo = 0U; indirectBuf = 0U;
+            }
+            if (megaVao == 0U) { megaVao = GuiGlBindings.GenVertexArray(); }
+            if (megaVbo == 0U) { megaVbo = GuiGlBindings.GenBuffer(); }
+            if (megaEbo == 0U) { megaEbo = GuiGlBindings.GenBuffer(); }
+            if (allSsbo == 0U) { allSsbo = GuiGlBindings.GenBuffer(); }
+            if (slotsSsbo == 0U) { slotsSsbo = GuiGlBindings.GenBuffer(); }
+            if (visibleVbo == 0U) { visibleVbo = GuiGlBindings.GenBuffer(); }
+            if (indirectBuf == 0U) { indirectBuf = GuiGlBindings.GenBuffer(); }
+
+            if (megaVao != 0U && megaVbo != 0U && megaEbo != 0U
+                && allSsbo != 0U && slotsSsbo != 0U && visibleVbo != 0U && indirectBuf != 0U) {
+                // 1. 上传 Mega-VBO / Mega-EBO 与常驻实例/槽位/可见/间接缓冲
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlArrayBuffer, megaVbo);
+                GuiGlBindings.BufferData(GuiGlBindings.GlArrayBuffer,
+                    (nint)((long)totalVerts * (long)VertexStrideBytes), megaVertsPtr, GuiGlBindings.GlStaticDraw);
+
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlElementArrayBuffer, megaEbo);
+                GuiGlBindings.BufferData(GuiGlBindings.GlElementArrayBuffer,
+                    (nint)((long)totalIndices * 4L), megaIdxU32Ptr, GuiGlBindings.GlStaticDraw);
+
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlShaderStorageBuffer, allSsbo);
+                GuiGlBindings.BufferData(GuiGlBindings.GlShaderStorageBuffer,
+                    (nint)((long)totalInstances * (long)RecordStrideBytes), records96Ptr, GuiGlBindings.GlDynamicDraw);
+
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlShaderStorageBuffer, slotsSsbo);
+                GuiGlBindings.BufferData(GuiGlBindings.GlShaderStorageBuffer,
+                    (nint)((long)totalInstances * 4L), slotsU32Ptr, GuiGlBindings.GlStaticDraw);
+
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlShaderStorageBuffer, visibleVbo);
+                GuiGlBindings.BufferData(GuiGlBindings.GlShaderStorageBuffer,
+                    (nint)((long)totalInstances * (long)VisibleStrideBytes), (nint)0, GuiGlBindings.GlDynamicDraw);
+
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
+                GuiGlBindings.BufferData(GuiGlBindings.GlDrawIndirectBuffer,
+                    (nint)((long)meshCount * (long)CmdStrideBytes), cmdTemplatePtr, GuiGlBindings.GlDynamicDraw);
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlDrawIndirectBuffer, 0U);
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlShaderStorageBuffer, 0U);
+
+                // 2. 一次性永久绑定 Mega-VAO 顶点属性 + 实例化属性（每帧绘制零属性切换）
+                GuiGlBindings.BindVertexArray(megaVao);
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlElementArrayBuffer, megaEbo);
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlArrayBuffer, megaVbo);
+                GuiGlBindings.EnableVertexAttribArray((uint)GameGpuResources.LocPos);
+                GuiGlBindings.VertexAttribPointer((uint)GameGpuResources.LocPos, 3, GuiGlBindings.GlFloat, (byte)0, VertexStrideBytes, (nint)0);
+                GuiGlBindings.EnableVertexAttribArray((uint)GameGpuResources.LocNormal);
+                GuiGlBindings.VertexAttribPointer((uint)GameGpuResources.LocNormal, 3, GuiGlBindings.GlFloat, (byte)0, VertexStrideBytes, (nint)12);
+                GuiGlBindings.EnableVertexAttribArray((uint)GameGpuResources.LocUv);
+                GuiGlBindings.VertexAttribPointer((uint)GameGpuResources.LocUv, 2, GuiGlBindings.GlFloat, (byte)0, VertexStrideBytes, (nint)24);
+
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlArrayBuffer, visibleVbo);
+                for (int i = 0; i < 4; i = i + 1) {
+                    uint loc = (uint)(GameGpuResources.LocIMvp + i);
+                    GuiGlBindings.EnableVertexAttribArray(loc);
+                    GuiGlBindings.VertexAttribDivisor(loc, 1U);
+                    GuiGlBindings.VertexAttribPointer(loc, 4, GuiGlBindings.GlFloat, (byte)0, VisibleStrideBytes, (nint)(i * 16));
+                }
+                GuiGlBindings.EnableVertexAttribArray((uint)GameGpuResources.LocITint);
+                GuiGlBindings.VertexAttribDivisor((uint)GameGpuResources.LocITint, 1U);
+                GuiGlBindings.VertexAttribPointer((uint)GameGpuResources.LocITint, 4, GuiGlBindings.GlFloat, (byte)0, VisibleStrideBytes, (nint)64);
+
+                GuiGlBindings.BindVertexArray(0U);
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlArrayBuffer, 0U);
+                gpuEpoch = frame.Epoch;
+                ok = true;
+            }
+        }
+        if (!inFrame) {
+            GlBridge.GpuEnd(surfaceId);
+            GameGpuState.InvalidateGlCache();
+        }
+        return ok;
+    }
+
+    private static void DispatchMdiCull(GpuFrameInfo frame, nint vpColMajor, nint planes24,
+                                        nint cmdTemplatePtr, int meshCount, int totalInstances,
+                                        uint allSsbo, uint slotsSsbo, uint visibleVbo, uint indirectBuf,
+                                        bool useHiZ) {
+        // 1. 重置全部 meshCount 条 DrawElementsIndirectCommand（每条 20B，instanceCount = 0）
+        GuiGlBindings.BindBuffer(GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
+        GuiGlBindings.BufferSubData(GuiGlBindings.GlDrawIndirectBuffer, (nint)0,
+            (nint)((long)meshCount * (long)CmdStrideBytes), cmdTemplatePtr);
+        GuiGlBindings.BindBuffer(GuiGlBindings.GlDrawIndirectBuffer, 0U);
+
+        // 2. 单次 Compute Dispatch 跨全网格并行视锥 + 可选 Hi-Z 遮挡剔除
+        bool hiZActive = useHiZ && GameGpuHiZ.Ready && GameGpuHiZ.TextureId != 0U && GameGpuHiZ.ReadyEpoch == frame.Epoch;
+        GuiGlBindings.UseProgram(mdiCullProg);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 0U, allSsbo);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 1U, visibleVbo);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 2U, indirectBuf);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 3U, slotsSsbo);
+        GuiGlBindings.Uniform1i(uTotalCount, totalInstances);
+        GuiGlBindings.Uniform1i(uMeshCount, meshCount);
+        GuiGlBindings.Uniform1i(uMaxVisible, totalInstances);
+        GuiGlBindings.Uniform4fv(uPlanes, 6, planes24);
+        GuiGlBindings.UniformMatrix4fv(uVp, 1, (byte)0, vpColMajor);
+        GuiGlBindings.Uniform1i(uHiZEnabled, hiZActive ? 1 : 0);
+        if (hiZActive) {
+            GuiGlBindings.ActiveTexture(GuiGlBindings.GlTexture0);
+            GuiGlBindings.BindTexture(GuiGlBindings.GlTexture2D, GameGpuHiZ.TextureId);
+            GuiGlBindings.Uniform1i(uHiZTex, 0);
+            GuiGlBindings.Uniform2f(uHiZSize, (float)GameGpuHiZ.Width, (float)GameGpuHiZ.Height);
+            GuiGlBindings.Uniform1i(uHiZMipCount, GameGpuHiZ.MipCount);
+            GameGpuState.CurTex[0] = 0u;
+        }
+        uint groups = (uint)((totalInstances + 63) / 64);
+        GuiGlBindings.DispatchCompute(groups, 1U, 1U);
+        GuiGlBindings.MemoryBarrier(
+            GuiGlBindings.GlCommandBarrierBit
+            | GuiGlBindings.GlShaderStorageBarrierBit
+            | GuiGlBindings.GlVertexAttribArrayBarrierBit);
+
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 0U, 0U);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 1U, 0U);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 2U, 0U);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlShaderStorageBuffer, 3U, 0U);
+        GameGpuState.CurProg = 0u;
+        GameGpuState.ShadowCurProg = 0u;
+    }
+
+    public static bool CullAndDraw(int surfaceId, string texture, nint vpColMajor, nint planes24,
+                                   nint cmdTemplatePtr, int meshCount, int totalInstances,
+                                   uint megaVao, uint allSsbo, uint slotsSsbo, uint visibleVbo, uint indirectBuf,
+                                   ulong gpuEpoch, bool useHiZ) {
+        GameGpuState.EnsureInit();
+        if (surfaceId < 0 || surfaceId >= GameGpuState.SurfaceCap || meshCount <= 0 || totalInstances <= 0
+            || megaVao == 0U || allSsbo == 0U || slotsSsbo == 0U || visibleVbo == 0U || indirectBuf == 0U
+            || !IsSupported()) {
+            return false;
+        }
+        bool inFrame = GameGpuState.FrameSurface == surfaceId;
+        bool ownFrame = false;
+        if (!inFrame) {
+            if (GameGpuRenderer.BeginFrame3D(surfaceId) == 0) { return false; }
+            ownFrame = true;
+        }
+        if (GameGpuState.FrameClipEmpty) {
+            if (ownFrame) { GameGpuRenderer.EndFrame3D(); }
+            return true;
+        }
+        GpuFrameInfo frame = GameGpuState.FrameGpu;
+        if (!GameGpuResources.PrepareFast(frame) || frame.Epoch != gpuEpoch || !EnsureCullProgram()) {
+            if (ownFrame) { GameGpuRenderer.EndFrame3D(); }
+            return false;
+        }
+        DispatchMdiCull(frame, vpColMajor, planes24, cmdTemplatePtr, meshCount, totalInstances,
+            allSsbo, slotsSsbo, visibleVbo, indirectBuf, useHiZ);
+        int ok = GameGpuRenderer.Draw3DMultiIndirectLit(surfaceId, megaVao, texture, vpColMajor, indirectBuf, meshCount);
+        if (ownFrame) {
+            GameGpuRenderer.EndFrame3D();
+        }
+        return ok == 1;
+    }
+
+    public static bool CullAndDrawShadow(int surfaceId, nint lightVpColMajor, nint lightPlanes24,
+                                         nint cmdTemplatePtr, int meshCount, int totalInstances,
+                                         uint megaVao, uint allSsbo, uint slotsSsbo, uint visibleVbo, uint indirectBuf,
+                                         ulong gpuEpoch) {
+        GameGpuState.EnsureInit();
+        if (surfaceId < 0 || surfaceId != GameGpuState.ShadowSurface || meshCount <= 0 || totalInstances <= 0
+            || megaVao == 0U || allSsbo == 0U || slotsSsbo == 0U || visibleVbo == 0U || indirectBuf == 0U
+            || !IsSupported()) {
+            return false;
+        }
+        GpuFrameInfo frame = GameGpuState.ShadowFrame;
+        if (!GameGpuResources.PrepareFast(frame) || frame.Epoch != gpuEpoch || !EnsureCullProgram()) {
+            return false;
+        }
+        DispatchMdiCull(frame, lightVpColMajor, lightPlanes24, cmdTemplatePtr, meshCount, totalInstances,
+            allSsbo, slotsSsbo, visibleVbo, indirectBuf, false);
+        return GameGpuRenderer.Draw3DMultiIndirectShadow(surfaceId, megaVao, indirectBuf, meshCount) == 1;
+    }
+
+    public static int ReadTotalVisibleCount(int surfaceId, uint indirectBuf, int meshCount, ulong gpuEpoch) {
+        GameGpuState.EnsureInit();
+        if (indirectBuf == 0U || meshCount <= 0 || !IsSupported()
+            || surfaceId < 0 || surfaceId >= GameGpuState.SurfaceCap) {
+            return -1;
+        }
+        bool inFrame = GameGpuState.FrameSurface == surfaceId;
+        GpuFrameInfo frame;
+        if (inFrame) {
+            frame = GameGpuState.FrameGpu;
+        } else {
+            if (!GlBridge.GpuBegin(surfaceId, out frame)) { return -1; }
+        }
+        int total = -1;
+        if (GameGpuResources.PrepareFast(frame) && frame.Epoch == gpuEpoch) {
+            long bytes = (long)meshCount * (long)CmdStrideBytes;
+            nint tmp = NativeMemory.Alloc(bytes);
+            if (tmp != (nint)0) {
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlDrawIndirectBuffer, indirectBuf);
+                GuiGlBindings.GetBufferSubData(GuiGlBindings.GlDrawIndirectBuffer, (nint)0, (nint)bytes, tmp);
+                GuiGlBindings.BindBuffer(GuiGlBindings.GlDrawIndirectBuffer, 0U);
+                int sum = 0;
+                for (int i = 0; i < meshCount; i = i + 1) {
+                    sum = sum + (int)NativeMemory.At<uint>(tmp, (long)(i * 5 + 1));
+                }
+                NativeMemory.Free(tmp);
+                total = sum;
+            }
+        }
+        if (!inFrame) {
+            GlBridge.GpuEnd(surfaceId);
+            GameGpuState.InvalidateGlCache();
+        }
+        return total;
+    }
+
+    public static void Destroy(int surfaceId,
+                               ref uint megaVao, ref uint megaVbo, ref uint megaEbo,
+                               ref uint allSsbo, ref uint slotsSsbo, ref uint visibleVbo, ref uint indirectBuf,
+                               ref ulong gpuEpoch) {
+        if (megaVao == 0U && megaVbo == 0U && megaEbo == 0U
+            && allSsbo == 0U && slotsSsbo == 0U && visibleVbo == 0U && indirectBuf == 0U) {
+            gpuEpoch = 0UL;
+            return;
+        }
+        bool inFrame = surfaceId >= 0 && GameGpuState.FrameSurface == surfaceId;
+        bool acquired = false;
+        GpuFrameInfo frame = new GpuFrameInfo();
+        if (inFrame) {
+            frame = GameGpuState.FrameGpu;
+            acquired = true;
+        } else if (surfaceId >= 0 && surfaceId < GameGpuState.SurfaceCap) {
+            acquired = GlBridge.GpuBegin(surfaceId, out frame);
+        }
+        if (acquired && frame.Epoch == gpuEpoch) {
+            if (megaVao != 0U) { GuiGlBindings.DeleteVertexArray(megaVao); }
+            if (megaVbo != 0U) { GuiGlBindings.DeleteBuffer(megaVbo); }
+            if (megaEbo != 0U) { GuiGlBindings.DeleteBuffer(megaEbo); }
+            if (allSsbo != 0U) { GuiGlBindings.DeleteBuffer(allSsbo); }
+            if (slotsSsbo != 0U) { GuiGlBindings.DeleteBuffer(slotsSsbo); }
+            if (visibleVbo != 0U) { GuiGlBindings.DeleteBuffer(visibleVbo); }
+            if (indirectBuf != 0U) { GuiGlBindings.DeleteBuffer(indirectBuf); }
+        }
+        if (acquired && !inFrame) {
+            GlBridge.GpuEnd(surfaceId);
+            GameGpuState.InvalidateGlCache();
+        }
+        megaVao = 0U; megaVbo = 0U; megaEbo = 0U;
+        allSsbo = 0U; slotsSsbo = 0U; visibleVbo = 0U; indirectBuf = 0U;
+        gpuEpoch = 0UL;
+    }
+}

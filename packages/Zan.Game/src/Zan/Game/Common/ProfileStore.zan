@@ -1,0 +1,232 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Json;
+
+namespace Zan.Game.Common;
+
+// 键值型 JSON 存档基座（带 zan-profile-1 格式校验与 .tmp -> 校验 -> .bak 原子替换；非线程安全）。
+public class ProfileStore {
+    public static string Format() { return "zan-profile-1"; }
+
+    private string path;
+    private JsonValue values;
+    private string lastError;
+
+    public ProfileStore() {
+        this.path = "zan_profile.json";
+        this.values = JsonValue.NewObject();
+        this.lastError = "";
+    }
+
+    public ProfileStore(string path) {
+        this.path = path != null && path.Length > 0 ? path : "zan_profile.json";
+        this.values = JsonValue.NewObject();
+        this.lastError = "";
+    }
+
+    public ProfileStore WithPath(string p) {
+        if (p != null && p.Length > 0) { this.path = p; }
+        return this;
+    }
+
+    public string Path() { return this.path; }
+    public string LastError() { return this.lastError; }
+    public bool Exists() { return File.Exists(this.path); }
+    public int Count() { return this.values.Count(); }
+
+    public List<string> Keys() {
+        List<string> outList = new List<string>();
+        int n = this.values.Count();
+        for (int i = 0; i < n; i = i + 1) {
+            outList.Add(this.values.KeyAt(i));
+        }
+        return outList;
+    }
+
+    public bool Has(string key) { return this.values.Has(key); }
+    public bool Remove(string key) { return this.values.Remove(key); }
+    public void Clear() { this.values = JsonValue.NewObject(); }
+
+    public string GetString(string key, string dflt) { return this.values.Str(key, dflt); }
+    public int GetInt(string key, int dflt) { return this.values.Int(key, dflt); }
+    public long GetLong(string key, long dflt) { return this.values.Long(key, dflt); }
+    public double GetDouble(string key, double dflt) { return this.values.Double(key, dflt); }
+    public bool GetBool(string key, bool dflt) { return this.values.Bool(key, dflt); }
+
+    // 必须用 Set（覆盖语义）；Put* 是追加成员，读取时首键胜会导致旧值遮蔽新值。
+    public ProfileStore SetString(string key, string v) {
+        this.values.Set(key, JsonValue.NewStr(v));
+        return this;
+    }
+    public ProfileStore SetInt(string key, int v) {
+        this.values.Set(key, JsonValue.NewInt((long)v));
+        return this;
+    }
+    public ProfileStore SetLong(string key, long v) {
+        this.values.Set(key, JsonValue.NewInt(v));
+        return this;
+    }
+    public ProfileStore SetDouble(string key, double v) {
+        this.values.Set(key, JsonValue.NewDouble(v));
+        return this;
+    }
+    public ProfileStore SetBool(string key, bool v) {
+        this.values.Set(key, JsonValue.NewBool(v));
+        return this;
+    }
+
+    // 写盘（.tmp -> JsonDoc 校验 -> .bak -> 原子替换），失败保留原档并返回 false。
+    public bool Save() {
+        this.lastError = "";
+        string text = "";
+        try {
+            JsonValue root = JsonValue.NewObject();
+            root.Set("format", JsonValue.NewStr(ProfileStore.Format()));
+            root.Set("values", this.values);
+            text = root.ToJson();
+        } catch (Exception ex) {
+            this.lastError = "存档序列化失败。";
+            return false;
+        }
+
+        string tmp = this.path + ".tmp";
+        try {
+            File.WriteAllText(tmp, text);
+        } catch (Exception ex) {
+            this.lastError = "存档写入失败：请检查目录权限与路径。";
+            return false;
+        }
+
+        string back = "";
+        try {
+            back = File.ReadAllText(tmp);
+        } catch (Exception ex) {
+            this.DropTmp(tmp);
+            this.lastError = "存档写入后无法读回，已保留原档。";
+            return false;
+        }
+        JsonDoc check = null;
+        try {
+            check = JsonDoc.Parse(back);
+        } catch (Exception ex) {
+            check = null;
+        }
+        if (check == null || check.root < 0 || check.KindAt(check.root) != 5) {
+            this.DropTmp(tmp);
+            this.lastError = "存档写入校验失败，已保留原档。";
+            return false;
+        }
+
+        if (File.Exists(this.path)) {
+            try {
+                File.Move(this.path, this.path + ".bak");
+            } catch (Exception ex) {
+                // 备份失败时原档仍在磁盘，继续尝试替换。
+            }
+        }
+
+        try {
+            File.Move(tmp, this.path);
+        } catch (Exception ex) {
+            if (File.Exists(this.path + ".bak")) {
+                try {
+                    File.Move(this.path + ".bak", this.path);
+                } catch (Exception _bakEx) {
+                    // 备份还原异常忽略
+                }
+            }
+            this.lastError = "存档替换失败：原档已保留。";
+            return false;
+        }
+        return true;
+    }
+
+    // 读档：文件不存在返回 true（新档）；损坏或格式不符返回 false 且不改内存与原档。
+    public bool Load() {
+        this.lastError = "";
+        if (!File.Exists(this.path)) { return true; }
+
+        string text = "";
+        try {
+            text = File.ReadAllText(this.path);
+        } catch (Exception ex) {
+            this.lastError = "存档读取失败：文件被占用或无权限。";
+            return false;
+        }
+        JsonValue vals = this.ParseProfileValues(text, "存档", "：已保留原文件，未做覆盖。");
+        if (vals == null) { return false; }
+        this.values = vals;
+        return true;
+    }
+
+    public async bool LoadAsync() {
+        await Task.Yield();
+        return this.Load();
+    }
+
+    public async bool SaveAsync() {
+        await Task.Yield();
+        return this.Save();
+    }
+
+    // 从 .bak 备份恢复（保留 .bak 副本）。
+    public bool RestoreBackup() {
+        this.lastError = "";
+        string bak = this.path + ".bak";
+        if (!File.Exists(bak)) {
+            this.lastError = "没有可用的备份存档。";
+            return false;
+        }
+        string text = "";
+        try {
+            text = File.ReadAllText(bak);
+        } catch (Exception ex) {
+            this.lastError = "备份存档读取失败。";
+            return false;
+        }
+        JsonValue vals = this.ParseProfileValues(text, "备份存档", "。");
+        if (vals == null) { return false; }
+        this.values = vals;
+        try {
+            File.WriteAllText(this.path, text);
+        } catch (Exception ex) {
+            this.lastError = "备份恢复写回失败：内存已恢复，磁盘未更新。";
+            return false;
+        }
+        return true;
+    }
+
+    private JsonValue ParseProfileValues(string text, string label, string suffix) {
+        JsonValue root = null;
+        try {
+            root = JsonValue.Parse(text);
+        } catch (Exception ex) {
+            root = null;
+        }
+        if (root == null || !root.IsObject()) {
+            this.lastError = label + "内容损坏" + suffix;
+            return null;
+        }
+        JsonValue fmt = root.Get("format");
+        if (fmt == null || !fmt.IsString() || fmt.AsString("") != ProfileStore.Format()) {
+            this.lastError = label + "格式不受支持" + suffix;
+            return null;
+        }
+        JsonValue vals = root.Get("values");
+        if (vals == null || !vals.IsObject()) {
+            this.lastError = label + "内容损坏" + suffix;
+            return null;
+        }
+        return vals;
+    }
+
+    // 删掉半成品 .tmp（失败也不影响主流程）。
+    private void DropTmp(string tmp) {
+        try {
+            if (File.Exists(tmp)) { File.Delete(tmp); }
+        } catch (Exception _delEx) {
+            // 临时文件清理失败不影响主流程
+        }
+    }
+}

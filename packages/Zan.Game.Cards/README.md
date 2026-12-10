@@ -1,7 +1,7 @@
 # Zan.Game.Cards
 
 卡牌游戏机制：牌堆与区域、卡牌定义与效果、构筑战斗、中式牌型识别、手牌
-排布与动作演播。`using Game.Cards;` 即可；依赖 Zan.Game（`Game.Foundation`）。
+排布与动作演播。`using Zan.Game.Cards;` 即可；依赖 Zan.Game（`Zan.Game.Foundation`）。
 
 ## 内容
 

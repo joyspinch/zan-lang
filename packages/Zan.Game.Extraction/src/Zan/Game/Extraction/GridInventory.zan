@@ -1,0 +1,156 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Game.Extraction;
+
+// 网格背包：物品占 W×H 格，可 90° 旋转，同类可堆叠。
+public class GridInventory {
+    public int W;
+    public int H;
+    public List<ItemStack> Items;
+    public int LastTakenTier;    // TakeAmmo 取到的弹种（-1 没取到）
+
+    public GridInventory(int w, int h) { this.W = w; this.H = h; this.Items = new List<ItemStack>(); this.LastTakenTier = -1; }
+
+    public ItemStack At(int x, int y) {
+        for (int i = 0; i < this.Items.Count; i = i + 1) {
+            ItemStack it = this.Items[i];
+            if (x >= it.X && x < it.X + it.W() && y >= it.Y && y < it.Y + it.H()) { return it; }
+        }
+        return null;
+    }
+
+    public bool Fits(int iw, int ih, int x, int y, ItemStack ignore) {
+        if (x < 0 || y < 0 || x + iw > this.W || y + ih > this.H) { return false; }
+        for (int i = 0; i < this.Items.Count; i = i + 1) {
+            ItemStack it = this.Items[i];
+            if (it == ignore) { continue; }
+            if (x < it.X + it.W() && x + iw > it.X && y < it.Y + it.H() && y + ih > it.Y) { return false; }
+        }
+        return true;
+    }
+
+    // 自动放入：原子语义（放不下时绝不部分修改既有堆叠），先计算可堆叠余量与剩余件空位，
+    // 确认可全部放下后再提交堆叠与落位；循环上界钳到 W-iw / H-ih 消除越界空转。
+    public bool Insert(ItemStack it) {
+        if (it == null) { return false; }
+        int mergeRoom = 0;
+        if (it.Def.Stack > 1) {
+            for (int i = 0; i < this.Items.Count; i = i + 1) {
+                ItemStack o = this.Items[i];
+                if (o.Def == it.Def && o.Count < o.Def.Stack) {
+                    mergeRoom = mergeRoom + (o.Def.Stack - o.Count);
+                    if (mergeRoom >= it.Count) { break; }
+                }
+            }
+        }
+        int remain = it.Count - mergeRoom;
+        int placeX = -1;
+        int placeY = -1;
+        bool placeRot = false;
+        if (remain > 0) {
+            bool found = false;
+            for (int pass = 0; pass < 2 && !found; pass = pass + 1) {
+                if (pass == 1 && it.Def.W == it.Def.H) { break; }
+                bool rot = pass == 1;
+                int iw = rot ? it.Def.H : it.Def.W;
+                int ih = rot ? it.Def.W : it.Def.H;
+                int maxY = this.H - ih;
+                int maxX = this.W - iw;
+                if (maxX < 0 || maxY < 0) { continue; }
+                for (int y = 0; y <= maxY && !found; y = y + 1) {
+                    for (int x = 0; x <= maxX; x = x + 1) {
+                        if (this.Fits(iw, ih, x, y, null)) {
+                            placeX = x;
+                            placeY = y;
+                            placeRot = rot;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!found) {
+                it.Rot = false;
+                return false;
+            }
+        }
+        if (it.Def.Stack > 1 && mergeRoom > 0) {
+            for (int i = 0; i < this.Items.Count && it.Count > 0; i = i + 1) {
+                ItemStack o = this.Items[i];
+                if (o.Def == it.Def && o.Count < o.Def.Stack) {
+                    int room = o.Def.Stack - o.Count;
+                    int mv = it.Count < room ? it.Count : room;
+                    o.Count = o.Count + mv;
+                    it.Count = it.Count - mv;
+                }
+            }
+        }
+        if (it.Count <= 0) { return true; }
+        it.Rot = placeRot;
+        it.X = placeX;
+        it.Y = placeY;
+        this.Items.Add(it);
+        return true;
+    }
+
+    public bool PlaceAt(ItemStack it, int x, int y, bool rot) {
+        bool old = it.Rot;
+        it.Rot = rot;
+        if (!this.Fits(it.W(), it.H(), x, y, it)) { it.Rot = old; return false; }
+        it.X = x; it.Y = y;
+        if (!this.Items.Contains(it)) { this.Items.Add(it); }
+        return true;
+    }
+
+    public bool Contains(ItemStack it) { return this.Items.Contains(it); }
+    public void Remove(ItemStack it) { this.Items.Remove(it); }
+
+    public ItemStack Find(int uid) {
+        for (int i = 0; i < this.Items.Count; i = i + 1) {
+            ItemStack it = this.Items[i];
+            if (it.Uid == uid) { return it; }
+            if (it.Inner != null) { ItemStack r = it.Inner.Find(uid); if (r != null) { return r; } }
+        }
+        return null;
+    }
+
+    public int Value() {
+        int v = 0;
+        for (int i = 0; i < this.Items.Count; i = i + 1) { v = v + this.Items[i].TotalValue(); }
+        return v;
+    }
+
+    public int UsedCells() {
+        int n = 0;
+        for (int i = 0; i < this.Items.Count; i = i + 1) { n = n + this.Items[i].W() * this.Items[i].H(); }
+        return n;
+    }
+
+    public int CountAmmo(int caliber) {
+        int n = 0;
+        for (int i = 0; i < this.Items.Count; i = i + 1) {
+            ItemStack it = this.Items[i];
+            if (it.Def.Category == ItemCategory.Ammo && it.Def.Caliber == caliber) { n = n + it.Count; }
+        }
+        return n;
+    }
+
+    // 取 need 发该口径弹药：优先 prefTier；一次只取同一弹种。返回取到数量，弹种写入 LastTakenTier。
+    public int TakeAmmo(int caliber, int need, int prefTier, int lockTier) {
+        this.LastTakenTier = lockTier;
+        int got = 0;
+        for (int pass = 0; pass < 2 && got < need; pass = pass + 1) {
+            for (int i = this.Items.Count - 1; i >= 0 && got < need; i = i - 1) {
+                ItemStack it = this.Items[i];
+                if (it.Def.Category != ItemCategory.Ammo || it.Def.Caliber != caliber) { continue; }
+                if (pass == 0 && it.Def.Tier != prefTier) { continue; }
+                if (this.LastTakenTier >= 0 && it.Def.Tier != this.LastTakenTier) { continue; }
+                int mv = need - got < it.Count ? need - got : it.Count;
+                it.Count = it.Count - mv; got = got + mv; this.LastTakenTier = it.Def.Tier;
+                if (it.Count <= 0) { this.Items.RemoveAt(i); }
+            }
+        }
+        return got;
+    }
+}

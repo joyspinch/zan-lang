@@ -1,0 +1,1231 @@
+using System;
+using System.Numerics;
+using Gui;
+using Zan.Game.Animation;
+using Zan.Game.Graphics.Gpu;
+using Zan.Game.Render3D;
+
+namespace Zan.Game.Graphics;
+
+// 游戏与 3D 图元在 Canvas 上的扩展方法（纯 Zan GPU 渲染引擎，直连 zan_gui OpenGL 通道）。
+// 保持 Zan.Gui 纯净零游戏依赖，同时不再依赖或打包原生 zan_game 动态库；
+// 全平台（Windows / macOS / Linux / Android / OHOS / WASM）共享同一套纯 Zan 3D 渲染管线。
+public static class CanvasGameExtensions {
+    public static string GpuDiagReport() {
+        return GameGpuResources.DiagReport();
+    }
+
+    public static int SpriteHandle(this Canvas c, string key) {
+        if (c == null) { return 0; }
+        return GameGpuState.SpriteHandle(key);
+    }
+
+    public static int BakeSprite(this Canvas c, string key, int x, int y, int w, int h) {
+        if (c == null) { return 0; }
+        return GameGpuState.BakeSprite(key, c.SurfaceId(), x, y, w, h);
+    }
+
+    public static int BakeSprite(this Canvas c, string key) {
+        if (c == null) { return 0; }
+        return GameGpuState.BakeSprite(key, c.SurfaceId(), 0, 0, c.Width(), c.Height());
+    }
+
+    public static void DrawSprites(this Canvas c, int handle, nint quads, int count) {
+        if (c == null || handle <= 0 || count <= 0) { return; }
+        GameGpuState.SpriteBatch(c.SurfaceId(), handle, quads, count);
+    }
+
+    private static nint meshUploadVertBuf;
+    private static int meshUploadVertCap;
+    private static nint meshUploadIdxBuf;
+    private static int meshUploadIdxCap;
+
+    public static int MeshUpload(this Canvas c, Mesh3D mesh) {
+        if (c == null || mesh == null) { return 0; }
+        int nv = mesh.VertexCount();
+        int ni = mesh.IndexCount();
+        if (nv <= 0 || ni <= 0) { return 0; }
+        int stride = mesh.StrideFloats();
+        int totalFloats = nv * stride;
+        int vertBytes = totalFloats * 4;
+        if (vertBytes > meshUploadVertCap) {
+            if (meshUploadVertBuf != 0) {
+                NativeMemory.Free(meshUploadVertBuf);
+            }
+            int newCap = vertBytes < 65536 ? 65536 : vertBytes * 2;
+            meshUploadVertBuf = NativeMemory.Alloc(newCap);
+            meshUploadVertCap = newCap;
+        }
+        mesh.CopyVerticesTo(meshUploadVertBuf);
+
+        int idxBytes = ni * 2;
+        if (idxBytes > meshUploadIdxCap) {
+            if (meshUploadIdxBuf != 0) {
+                NativeMemory.Free(meshUploadIdxBuf);
+            }
+            int newCap = idxBytes < 32768 ? 32768 : idxBytes * 2;
+            meshUploadIdxBuf = NativeMemory.Alloc(newCap);
+            meshUploadIdxCap = newCap;
+        }
+        mesh.CopyIndicesTo(meshUploadIdxBuf);
+
+        return GameGpuResources.CreateMeshEx(c.SurfaceId(), meshUploadVertBuf, nv,
+            meshUploadIdxBuf, ni, mesh.Colored() ? 1 : 0);
+    }
+
+    public static void MeshDelete(this Canvas c, int mesh) {
+        if (c == null || mesh <= 0) { return; }
+        GameGpuResources.DeleteMesh(c.SurfaceId(), mesh);
+    }
+
+    private static nint cachedMvpPtr;
+    private static nint lightDirsBuf;
+    private static int lightDirsCap;
+    private static nint lightColorsBuf;
+    private static int lightColorsCap;
+    private static nint lightAmbientBuf;
+
+    public static int DrawMesh3D(this Canvas c, int mesh, float[] mvpColumnMajor, int color,
+    string texture) {
+        if (c == null || mvpColumnMajor == null || mvpColumnMajor.Length < 16) { return 0; }
+        if (cachedMvpPtr == 0) {
+            cachedMvpPtr = NativeMemory.Alloc(64);
+        }
+        Span<float> ms = new Span<float>(cachedMvpPtr, 16);
+        for (int i = 0; i < 16; i = i + 1) { ms[i] = mvpColumnMajor[i]; }
+        string texKey = texture == null ? "" : texture;
+        return GameGpuRenderer.Draw3D(c.SurfaceId(), mesh, cachedMvpPtr, color, texKey);
+    }
+
+    public static int DrawMesh3D(this Canvas c, int mesh, Mat4 mvp, int color, string texture) {
+        if (c == null || mvp == null || mvp.m == null || mvp.m.Length < 16) { return 0; }
+        if (cachedMvpPtr == 0) {
+            cachedMvpPtr = NativeMemory.Alloc(64);
+        }
+        Span<float> ms = new Span<float>(cachedMvpPtr, 16);
+        float[] m = mvp.m;
+        ms[0] = m[0];  ms[1] = m[4];  ms[2] = m[8];   ms[3] = m[12];
+        ms[4] = m[1];  ms[5] = m[5];  ms[6] = m[9];   ms[7] = m[13];
+        ms[8] = m[2];  ms[9] = m[6];  ms[10] = m[10]; ms[11] = m[14];
+        ms[12] = m[3]; ms[13] = m[7]; ms[14] = m[11]; ms[15] = m[15];
+        string texKey = texture == null ? "" : texture;
+        return GameGpuRenderer.Draw3D(c.SurfaceId(), mesh, cachedMvpPtr, color, texKey);
+    }
+
+    public static int SetLights3D(this Canvas c, float[] dirs, float[] colors, float[] ambient) {
+        if (c == null) { return 0; }
+        int count = dirs == null ? 0 : dirs.Length / 3;
+        if (count > 4) { return 0; }
+        if (count > 0 &&
+        (colors == null || colors.Length < count * 3)) { return 0; }
+        int dirBytes = count * 3 * 4;
+        if (dirBytes > lightDirsCap) {
+            if (lightDirsBuf != 0) {
+                NativeMemory.Free(lightDirsBuf);
+            }
+            lightDirsBuf = NativeMemory.Alloc(dirBytes < 96 ? 96 : dirBytes * 2);
+            lightDirsCap = dirBytes < 96 ? 96 : dirBytes * 2;
+        }
+        if (count > 0) {
+            Span<float> ds = new Span<float>(lightDirsBuf, count * 3);
+            for (int i = 0; i < count * 3; i = i + 1) { ds[i] = dirs[i]; }
+            int colorBytes = colors.Length * 4;
+            if (colorBytes > lightColorsCap) {
+                if (lightColorsBuf != 0) {
+                    NativeMemory.Free(lightColorsBuf);
+                }
+                lightColorsBuf = NativeMemory.Alloc(
+                colorBytes < 96 ? 96 : colorBytes * 2);
+                lightColorsCap = colorBytes < 96 ? 96 : colorBytes * 2;
+            }
+            Span<float> cs = new Span<float>(lightColorsBuf, colors.Length);
+            for (int i = 0; i < colors.Length; i = i + 1) { cs[i] = colors[i]; }
+        }
+        if (lightAmbientBuf == 0) {
+            lightAmbientBuf = NativeMemory.Alloc(12);
+        }
+        nint ambientPtr = 0;
+        if (ambient != null && ambient.Length >= 3) {
+            Span<float> ab = new Span<float>(lightAmbientBuf, 3);
+            ab[0] = ambient[0];
+            ab[1] = ambient[1];
+            ab[2] = ambient[2];
+            ambientPtr = lightAmbientBuf;
+        }
+        return GameGpuState.SetLights3D(count, lightDirsBuf, lightColorsBuf, ambientPtr);
+    }
+
+    public static int DrawMesh3DBatchBegin(this Canvas c) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.Draw3DBatchBegin(c.SurfaceId());
+    }
+
+    public static int DrawMesh3DBatch(this Canvas c, int mesh, string texture, nint instances,
+    int count) {
+        if (c == null || instances == 0 || count <= 0) { return 0; }
+        string texKey = texture == null ? "" : texture;
+        return GameGpuRenderer.Draw3DBatch(c.SurfaceId(), mesh, texKey, instances, count);
+    }
+
+    // 完整光照实例化批次提交：每实例存列主序 Model 矩阵 (16 float) + tint RGBA (4 float)，
+    // 批共享 ViewProjection 矩阵，着色器内按 Model 伴随矩阵变换世界法线并接入完整阴影/雾/点光/聚光/PBR/VFX。
+    public static int DrawMesh3DBatchLit(this Canvas c, int mesh, string texture, Mat4 vp,
+    nint instances, int count) {
+        if (c == null || vp == null || vp.m == null || vp.m.Length < 16 ||
+            instances == 0 || count <= 0) { return 0; }
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedMvpPtr, vp);
+        string texKey = texture == null ? "" : texture;
+        return GameGpuRenderer.Draw3DBatchLit(c.SurfaceId(), mesh, texKey,
+            cachedMvpPtr, instances, count);
+    }
+
+    public static int DrawMesh3DBatchLit(this Canvas c, int mesh, string texture,
+    float[] vpColumnMajor, nint instances, int count) {
+        if (c == null || vpColumnMajor == null || vpColumnMajor.Length < 16 ||
+            instances == 0 || count <= 0) { return 0; }
+        EnsureMatBuffers();
+        Span<float> ms = new Span<float>(cachedMvpPtr, 16);
+        for (int i = 0; i < 16; i = i + 1) { ms[i] = vpColumnMajor[i]; }
+        string texKey = texture == null ? "" : texture;
+        return GameGpuRenderer.Draw3DBatchLit(c.SurfaceId(), mesh, texKey,
+            cachedMvpPtr, instances, count);
+    }
+
+    public static int DrawMesh3DBatchEnd(this Canvas c) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.Draw3DBatchEnd(c.SurfaceId());
+    }
+
+    private static nint cachedModelPtr;
+    private static nint cachedBonesPtr;
+    private static int cachedBonesCap;
+    private static nint pointPosBuf;
+    private static nint pointColBuf;
+
+    // 设置 3D 世界空间相机坐标（驱动 GPU 高光视角向量与线性距离雾）。
+    public static void SetCamera3D(this Canvas c, float x, float y, float z) {
+        if (c == null) { return; }
+        GameGpuState.SetCamera3D(x, y, z);
+    }
+
+    // 设置 3D PBR 材质参数与自发光（metallic 0..1, roughness 0..1, emissive RGB）。
+    public static void SetMaterial3D(this Canvas c, float metallic, float roughness,
+    float emR, float emG, float emB) {
+        if (c == null) { return; }
+        GameGpuState.SetMaterial3D(metallic, roughness, emR, emG, emB);
+    }
+
+    // 设置最多 64 盏动态点光源（≤16 走 uniform 快径，17..64 自动走 RGBA32F 数据纹理）：posRange4 每盏 [x,y,z,radius]，colors3 每盏 [r,g,b]；传 null 清零。
+    public static int SetPointLights3D(this Canvas c, float[] posRange4, float[] colors3) {
+        if (c == null) { return 0; }
+        if (posRange4 == null || colors3 == null || posRange4.Length < 4 || colors3.Length < 3) {
+            return GameGpuState.SetPointLights3D(0, 0, 0);
+        }
+        int count = posRange4.Length / 4;
+        int cCount = colors3.Length / 3;
+        if (cCount < count) { count = cCount; }
+        if (count > GameGpuState.MaxHighPointLights) { count = GameGpuState.MaxHighPointLights; }
+        if (pointPosBuf == 0) { pointPosBuf = NativeMemory.Alloc(GameGpuState.MaxHighPointLights * 4 * 4); }
+        if (pointColBuf == 0) { pointColBuf = NativeMemory.Alloc(GameGpuState.MaxHighPointLights * 3 * 4); }
+        Span<float> ps = new Span<float>(pointPosBuf, count * 4);
+        Span<float> cs = new Span<float>(pointColBuf, count * 3);
+        for (int i = 0; i < count * 4; i = i + 1) { ps[i] = posRange4[i]; }
+        for (int i = 0; i < count * 3; i = i + 1) { cs[i] = colors3[i]; }
+        return GameGpuState.SetPointLights3D(count, pointPosBuf, pointColBuf);
+    }
+
+    // 设置 3D 线性大气距离雾（startDist 到 endDist 之间平滑混入雾色）。
+    public static void SetFog3D(this Canvas c, bool enabled, float r, float g, float b,
+    float startDist, float endDist) {
+        if (c == null) { return; }
+        GameGpuState.SetFog3D(enabled ? 1 : 0, r, g, b, startDist, endDist);
+    }
+
+    private static void WriteMat4ColumnMajor(nint dst, Mat4 mat) {
+        Span<float> ms = new Span<float>(dst, 16);
+        float[] m = mat.m;
+        ms[0] = m[0];  ms[1] = m[4];  ms[2] = m[8];   ms[3] = m[12];
+        ms[4] = m[1];  ms[5] = m[5];  ms[6] = m[9];   ms[7] = m[13];
+        ms[8] = m[2];  ms[9] = m[6];  ms[10] = m[10]; ms[11] = m[14];
+        ms[12] = m[3]; ms[13] = m[7]; ms[14] = m[11]; ms[15] = m[15];
+    }
+
+    private static void EnsureMatBuffers() {
+        if (cachedMvpPtr == 0) { cachedMvpPtr = NativeMemory.Alloc(64); }
+        if (cachedModelPtr == 0) { cachedModelPtr = NativeMemory.Alloc(64); }
+    }
+
+    // 上传 GPU 蒙皮网格（flags bit1 = 2，16 float/顶点）。
+    public static int MeshUploadSkinned(this Canvas c, SkinnedMesh3D mesh) {
+        if (c == null || mesh == null) { return 0; }
+        int nv = mesh.VertexCount();
+        int ni = mesh.IndexCount();
+        if (nv <= 0 || ni <= 0) { return 0; }
+        int vertBytes = nv * mesh.StrideFloats() * 4;
+        if (vertBytes > meshUploadVertCap) {
+            if (meshUploadVertBuf != 0) { NativeMemory.Free(meshUploadVertBuf); }
+            int newCap = vertBytes < 65536 ? 65536 : vertBytes * 2;
+            meshUploadVertBuf = NativeMemory.Alloc(newCap);
+            meshUploadVertCap = newCap;
+        }
+        mesh.CopyVerticesTo(meshUploadVertBuf);
+
+        int idxBytes = ni * 2;
+        if (idxBytes > meshUploadIdxCap) {
+            if (meshUploadIdxBuf != 0) { NativeMemory.Free(meshUploadIdxBuf); }
+            int newCap = idxBytes < 32768 ? 32768 : idxBytes * 2;
+            meshUploadIdxBuf = NativeMemory.Alloc(newCap);
+            meshUploadIdxCap = newCap;
+        }
+        mesh.CopyIndicesTo(meshUploadIdxBuf);
+
+        return GameGpuResources.CreateMeshEx(c.SurfaceId(), meshUploadVertBuf, nv,
+            meshUploadIdxBuf, ni, 2);
+    }
+
+    // 控制 3D Alpha 混合与深度写入（半透明物体设为 enabled=true, depthWrite=false，画完切回 false, true）。
+    public static int SetBlend3D(this Canvas c, bool enabled, bool depthWrite) {
+        if (c == null) { return 0; }
+        return GameGpuState.SetBlend3D(enabled ? 1 : 0, depthWrite ? 1 : 0);
+    }
+
+    // 控制 3D 混合模式（0=不透明, 1=标准 Alpha 混合, 2=加法辉光 Additive 混合）与深度写入。
+    public static int SetBlendMode3D(this Canvas c, int blendMode, bool depthWrite) {
+        if (c == null) { return 0; }
+        return GameGpuState.SetBlend3D(blendMode, depthWrite ? 1 : 0);
+    }
+
+    // 控制 3D 硬件面剔除（0=关闭/双面 DoubleSided, 1=剔除背面 Back, 2=剔除正面 Front）。
+    public static int SetCull3D(this Canvas c, int cullMode) {
+        if (c == null) { return 0; }
+        return GameGpuState.SetCull3D(cullMode);
+    }
+
+    // 开启多 Pass 3D 帧：清一次 24-bit 深度缓冲并跨 DrawMesh3DEx / DrawMesh3DSkinned 共享深度。
+    public static int BeginFrame3D(this Canvas c) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.BeginFrame3D(c.SurfaceId());
+    }
+
+    // 结束多 Pass 3D 帧，恢复单次 DrawMesh3D 自动清深度的默认行为。
+    public static void EndFrame3D(this Canvas c) {
+        if (c == null) { return; }
+        GameGpuRenderer.EndFrame3D();
+    }
+
+    // 结束多 Pass 3D 帧并通知 TBDR 丢弃深度缓冲，避免无效 DRAM 回写。
+    public static void EndFrame3DDiscardDepth(this Canvas c) {
+        if (c == null) { return; }
+        GameGpuState.DiscardDepthOnEnd = true;
+        GameGpuRenderer.EndFrame3D();
+    }
+
+    // 扩展 3D 绘制：显式传 model 矩阵以启用 ShadowMap 3x3 PCF 软阴影接收。
+    public static int DrawMesh3DEx(this Canvas c, int mesh, Mat4 mvp, Mat4 model,
+    int color, string texture) {
+        if (c == null || mvp == null || mvp.m == null || mvp.m.Length < 16) { return 0; }
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedMvpPtr, mvp);
+        nint modelPtr = 0;
+        if (model != null && model.m != null && model.m.Length >= 16) {
+            WriteMat4ColumnMajor(cachedModelPtr, model);
+            modelPtr = cachedModelPtr;
+        }
+        string texKey = texture == null ? "" : texture;
+        return GameGpuRenderer.Draw3DEx(c.SurfaceId(), mesh, cachedMvpPtr, modelPtr, color, texKey);
+    }
+
+    public static int DrawMesh3DEx(this Canvas c, int mesh, float[] mvpColumnMajor,
+    float[] modelColumnMajor, int color, string texture) {
+        if (c == null || mvpColumnMajor == null || mvpColumnMajor.Length < 16) { return 0; }
+        EnsureMatBuffers();
+        Span<float> ms = new Span<float>(cachedMvpPtr, 16);
+        for (int i = 0; i < 16; i = i + 1) { ms[i] = mvpColumnMajor[i]; }
+        nint modelPtr = 0;
+        if (modelColumnMajor != null && modelColumnMajor.Length >= 16) {
+            Span<float> md = new Span<float>(cachedModelPtr, 16);
+            for (int i = 0; i < 16; i = i + 1) { md[i] = modelColumnMajor[i]; }
+            modelPtr = cachedModelPtr;
+        }
+        string texKey = texture == null ? "" : texture;
+        return GameGpuRenderer.Draw3DEx(c.SurfaceId(), mesh, cachedMvpPtr, modelPtr, color, texKey);
+    }
+
+    // 开启单方向光 ShadowMap 深度渲染 Pass（mapSize 256..4096）。
+    private static nint csmVpBuf0;
+    private static nint csmVpBuf1;
+    private static nint csmVpBuf2;
+
+    public static int CsmBegin(this Canvas c, int cascadeSize, Mat4 vp0, Mat4 vp1, Mat4 vp2) {
+        if (c == null || vp0 == null || vp1 == null || vp2 == null) { return 0; }
+        if (csmVpBuf0 == 0) { csmVpBuf0 = NativeMemory.Alloc(64); }
+        if (csmVpBuf1 == 0) { csmVpBuf1 = NativeMemory.Alloc(64); }
+        if (csmVpBuf2 == 0) { csmVpBuf2 = NativeMemory.Alloc(64); }
+        WriteMat4ColumnMajor(csmVpBuf0, vp0);
+        WriteMat4ColumnMajor(csmVpBuf1, vp1);
+        WriteMat4ColumnMajor(csmVpBuf2, vp2);
+        return GameGpuRenderer.CsmBegin(c.SurfaceId(), cascadeSize, csmVpBuf0, csmVpBuf1, csmVpBuf2);
+    }
+
+    public static int CsmSetCascade(this Canvas c, int cascadeIdx) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.CsmSetCascade(c.SurfaceId(), cascadeIdx);
+    }
+
+    public static int DepthPrePassBegin(this Canvas c, Mat4 vp) {
+        if (c == null || vp == null || vp.m == null || vp.m.Length < 16) { return 0; }
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedMvpPtr, vp);
+        return GameGpuRenderer.DepthPrePassBegin(c.SurfaceId(), cachedMvpPtr);
+    }
+
+    public static int DepthPrePassDrawBatch(this Canvas c, int mesh, nint instances, int count) {
+        if (c == null || instances == 0 || count <= 0) { return 0; }
+        return GameGpuRenderer.DepthPrePassDrawBatch(c.SurfaceId(), mesh, instances, count);
+    }
+
+    public static void DepthPrePassEnd(this Canvas c) {
+        if (c == null) { return; }
+        GameGpuRenderer.DepthPrePassEnd(c.SurfaceId());
+    }
+
+    public static void DepthPrePassRelease(this Canvas c) {
+        if (c == null) { return; }
+        GameGpuRenderer.DepthPrePassRelease(c.SurfaceId());
+    }
+
+    public static int ShadowBegin(this Canvas c, int mapSize, Mat4 lightVp) {
+        if (c == null || lightVp == null || lightVp.m == null || lightVp.m.Length < 16) { return 0; }
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedMvpPtr, lightVp);
+        return GameGpuRenderer.ShadowBegin(c.SurfaceId(), mapSize, cachedMvpPtr);
+    }
+
+    public static int ShadowDraw(this Canvas c, int mesh, Mat4 model) {
+        if (c == null || model == null || model.m == null || model.m.Length < 16) { return 0; }
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedModelPtr, model);
+        return GameGpuRenderer.ShadowDraw(c.SurfaceId(), mesh, cachedModelPtr);
+    }
+
+    // 批量实例化阴影投射：每实例 20 float（列主序 Model 16 float + 忽略 4 float），
+    // 在 ShadowBegin..ShadowEnd 间单次提交最多 4096 个静态网格阴影。
+    public static int ShadowDrawBatch(this Canvas c, int mesh, nint instances, int count) {
+        if (c == null || instances == 0 || count <= 0) { return 0; }
+        return GameGpuRenderer.ShadowDrawBatch(c.SurfaceId(), mesh, instances, count);
+    }
+
+    // 蒙皮网格动态阴影投射：先调用 SetBones3D 上传本帧骨骼矩阵，再在 ShadowBegin..ShadowEnd 间调用。
+    public static int ShadowDrawSkinned(this Canvas c, int mesh, Mat4 model) {
+        if (c == null || model == null || model.m == null || model.m.Length < 16) { return 0; }
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedModelPtr, model);
+        return GameGpuRenderer.ShadowDrawSkinned(c.SurfaceId(), mesh, cachedModelPtr);
+    }
+
+    public static int ShadowEnd(this Canvas c) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.ShadowEnd(c.SurfaceId());
+    }
+
+    public static void ShadowClear(this Canvas c) {
+        if (c == null) { return; }
+        GameGpuRenderer.ShadowClear();
+    }
+
+    // 上传当前帧 GPU 骨骼蒙皮矩阵（列主序 float[boneCount * 16]，最多 64 根骨骼）。
+    public static int SetBones3D(this Canvas c, float[] columnMajorMatrices16, int boneCount) {
+        if (c == null || boneCount < 0 || boneCount > 64) { return 0; }
+        if (boneCount == 0) { return GameGpuState.SetBones3D(0, 0); }
+        if (columnMajorMatrices16 == null || columnMajorMatrices16.Length < boneCount * 16) {
+            return 0;
+        }
+        int bytes = boneCount * 16 * 4;
+        if (bytes > cachedBonesCap) {
+            if (cachedBonesPtr != 0) { NativeMemory.Free(cachedBonesPtr); }
+            int newCap = bytes < 4096 ? 4096 : bytes;
+            cachedBonesPtr = NativeMemory.Alloc(newCap);
+            cachedBonesCap = newCap;
+        }
+        Span<float> dst = new Span<float>(cachedBonesPtr, boneCount * 16);
+        int n = boneCount * 16;
+        for (int i = 0; i < n; i = i + 1) { dst[i] = columnMajorMatrices16[i]; }
+        return GameGpuState.SetBones3D(boneCount, cachedBonesPtr);
+    }
+
+    private static float[] cachedSkelMats;
+
+    // 直接从 Game.Animation.Skeleton 计算蒙皮矩阵并上传至 GPU（零托管分配）。
+    public static int SetBones3D(this Canvas c, Skeleton skeleton) {
+        if (c == null || skeleton == null) { return 0; }
+        if (cachedSkelMats == null) { cachedSkelMats = new float[64 * 16]; }
+        int count = SkinnedMesh3D.BuildBoneMatricesTo(skeleton, cachedSkelMats);
+        return c.SetBones3D(cachedSkelMats, count);
+    }
+
+    // 绘制已上传的 GPU 蒙皮网格（MeshUploadSkinned 返回的句柄）。
+    public static int DrawMesh3DSkinned(this Canvas c, int mesh, Mat4 mvp, Mat4 model,
+    int color, string texture) {
+        if (c == null || mvp == null || mvp.m == null || mvp.m.Length < 16) { return 0; }
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedMvpPtr, mvp);
+        nint modelPtr = 0;
+        if (model != null && model.m != null && model.m.Length >= 16) {
+            WriteMat4ColumnMajor(cachedModelPtr, model);
+            modelPtr = cachedModelPtr;
+        }
+        string texKey = texture == null ? "" : texture;
+        return GameGpuRenderer.Draw3DSkinned(c.SurfaceId(), mesh, cachedMvpPtr, modelPtr, color, texKey);
+    }
+
+    // 屏幕空间 GPU 后处理 Pass（Exposure + 13-tap 亮部 Bloom + Reinhard/ACES 色调映射 + Vignette 暗角）。
+    // tonemapMode: 0 = None/Clamp, 1 = Reinhard, 2 = ACES Filmic。
+    public static int PostProcess3D(this Canvas c, float exposure, int tonemapMode,
+    float vignette, float bloomThreshold, float bloomIntensity) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.PostProcess3D(c.SurfaceId(), exposure, tonemapMode, vignette,
+            bloomThreshold, bloomIntensity);
+    }
+
+    public static int PostProcess3D(this Canvas c, PostProcess post) {
+        if (c == null || post == null) { return 0; }
+        int mode = 0;
+        if (post.Tonemap == TonemapKind.Reinhard) { mode = 1; }
+        else if (post.Tonemap == TonemapKind.Aces) { mode = 2; }
+        GameGpuState.SetColorGrade3D(post.Saturation, post.Contrast,
+            post.TintRed, post.TintGreen, post.TintBlue);
+        GameGpuState.SetPostLens3D(post.FxaaStrength, post.ChromaticAberration);
+        GameGpuState.SetPostFilm3D(post.SharpenStrength, post.FilmGrainStrength, post.FilmGrainSeed);
+        GameGpuState.SetPostCinema3D(post.LetterboxRatio, post.WaveDistortAmplitude,
+            post.WaveDistortFrequency, post.WaveDistortPhase);
+        GameGpuState.SetPostRadialBlur3D(post.RadialBlurStrength,
+            post.RadialBlurCenterX, post.RadialBlurCenterY);
+        GameGpuState.SetPostPixelate3D(post.PixelateSize, post.PosterizeLevels);
+        GameGpuState.SetPostDuotone3D(post.DuotoneStrength,
+            post.DuotoneDarkRed, post.DuotoneDarkGreen, post.DuotoneDarkBlue,
+            post.DuotoneLightRed, post.DuotoneLightGreen, post.DuotoneLightBlue);
+        GameGpuState.SetPostCrtScanline3D(post.CrtScanlineIntensity,
+            post.CrtScanlineCount, post.CrtCurvature, post.CrtGlowBoost);
+        GameGpuState.SetPostEdgeOutline3D(post.OutlineStrength, post.OutlineThreshold,
+            post.OutlineRed, post.OutlineGreen, post.OutlineBlue);
+        GameGpuState.SetPostThermalHeat3D(post.ThermalStrength, post.ThermalSensitivity,
+            post.ThermalColdShift);
+        GameGpuState.SetPostScreenTintFlash3D(post.ScreenEdgeTintStrength, post.ScreenFlashStrength,
+            post.ScreenFlashRed, post.ScreenFlashGreen, post.ScreenFlashBlue);
+        GameGpuState.SetPostNightVision3D(post.NightVisionStrength, post.NightVisionGain,
+            post.NightVisionNoise, post.NightVisionSeed);
+        GameGpuState.SetPostHalftoneComic3D(post.HalftoneStrength, post.HalftoneDotScale,
+            post.HalftoneContrast);
+        GameGpuState.SetPostGlitchRgb3D(post.GlitchIntensity, post.GlitchSliceCount,
+            post.GlitchSeed);
+        GameGpuState.SetPostTiltShift3D(post.TiltShiftStrength, post.TiltShiftFocusY,
+            post.TiltShiftFocusBand);
+        GameGpuState.SetPostVignetteFrost3D(post.FrostIntensity, post.FrostRadius,
+            post.FrostRed, post.FrostGreen, post.FrostBlue);
+        GameGpuState.SetPostSepiaVintage3D(post.SepiaStrength, post.SepiaScratchAmount,
+            post.SepiaSeed);
+        GameGpuState.SetPostSunBloomStreak3D(post.SunStreakStrength, post.SunStreakThreshold,
+            post.SunStreakRed, post.SunStreakGreen, post.SunStreakBlue);
+        GameGpuState.SetPostSplitTone3D(post.SplitToneStrength, post.SplitToneBalance,
+            post.SplitShadowRed, post.SplitShadowGreen, post.SplitShadowBlue,
+            post.SplitHighRed, post.SplitHighGreen, post.SplitHighBlue);
+        GameGpuState.SetPostOilPaint3D(post.OilPaintStrength, post.OilPaintRadius);
+        GameGpuState.SetPostScopeEdgeBlur3D(post.ScopeEdgeBlurStrength, post.ScopeEdgeClearRadius);
+        GameGpuState.SetPostDaltonize3D(post.DaltonizeMode, post.DaltonizeStrength);
+        GameGpuState.SetPostLensDistort3D(post.LensDistortK1, post.LensDistortZoom);
+        GameGpuState.SetPostGodRays3D(post.GodRaysStrength, post.GodRaysDecay,
+            post.GodRaysLightX, post.GodRaysLightY);
+        int ok = GameGpuRenderer.PostProcess3D(c.SurfaceId(), post.Exposure, mode,
+            post.VignetteStrength, post.BloomThreshold, post.BloomIntensity);
+        GameGpuState.SetColorGrade3D(1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        GameGpuState.SetPostLens3D(0.0f, 0.0f);
+        GameGpuState.SetPostFilm3D(0.0f, 0.0f, 0.0f);
+        GameGpuState.SetPostCinema3D(0.0f, 0.0f, 16.0f, 0.0f);
+        GameGpuState.SetPostRadialBlur3D(0.0f, 0.5f, 0.5f);
+        GameGpuState.SetPostPixelate3D(0.0f, 0.0f);
+        GameGpuState.SetPostDuotone3D(0.0f, 0.0f, 0.05f, 0.0f, 0.2f, 1.0f, 0.35f);
+        GameGpuState.SetPostCrtScanline3D(0.0f, 64.0f, 0.0f, 1.0f);
+        GameGpuState.SetPostEdgeOutline3D(0.0f, 0.2f, 0.0f, 0.0f, 0.0f);
+        GameGpuState.SetPostThermalHeat3D(0.0f, 1.0f, 0.0f);
+        GameGpuState.SetPostScreenTintFlash3D(0.0f, 0.0f, 1.0f, 0.05f, 0.05f);
+        GameGpuState.SetPostNightVision3D(0.0f, 3.0f, 0.06f, 0.0f);
+        GameGpuState.SetPostHalftoneComic3D(0.0f, 6.0f, 1.0f);
+        GameGpuState.SetPostGlitchRgb3D(0.0f, 24.0f, 0.0f);
+        GameGpuState.SetPostTiltShift3D(0.0f, 0.5f, 0.15f);
+        GameGpuState.SetPostVignetteFrost3D(0.0f, 0.45f, 0.55f, 0.88f, 1.0f);
+        GameGpuState.SetPostSepiaVintage3D(0.0f, 0.0f, 0.0f);
+        GameGpuState.SetPostSunBloomStreak3D(0.0f, 0.75f, 0.25f, 0.78f, 1.0f);
+        GameGpuState.SetPostSplitTone3D(0.0f, 0.0f, 0.05f, 0.35f, 0.95f, 1.0f, 0.58f, 0.15f);
+        GameGpuState.SetPostOilPaint3D(0.0f, 2.0f);
+        GameGpuState.SetPostScopeEdgeBlur3D(0.0f, 0.45f);
+        GameGpuState.SetPostDaltonize3D(0.0f, 0.0f);
+        GameGpuState.SetPostLensDistort3D(0.0f, 1.0f);
+        GameGpuState.SetPostGodRays3D(0.0f, 0.92f, 0.5f, 0.5f);
+        return ok;
+    }
+
+    private static nint skyboxBuf;
+
+    // 设置切线空间法线贴图（textureKey 为空或 scale <= 0 时关闭，零采样开销）。
+    // 声明这块画布的 3D 帧总是画满不透明像素（天空 / 全屏清除）。打开后 3D / 后处理段结束时
+    // 驱动把画布当作不透明，叠加的半透明 HUD 与文字可以合批绘制（否则每个元素一次 GPU flush）。
+    public static void SetOpaque3D(this Canvas c, bool on) {
+        if (c == null) { return; }
+        GlBridge.SetOpaque(c.SurfaceId(), on);
+    }
+
+    // 开启 3D 离屏缩放渲染（renderScale < 0.99 时在缩小 FBO 中光栅化 3D/屏幕光照/泛光，
+    // PostProcess3D 或 EndScaled3D 时硬件双线性上采样回原生画布，2D HUD 仍保持全分辨率锐利）。
+    public static int BeginScaled3D(this Canvas c, float renderScale) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.BeginScaled3D(c.SurfaceId(), renderScale);
+    }
+
+    public static int BeginOffscreen3D(this Canvas c) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.BeginOffscreen3D(c.SurfaceId());
+    }
+
+    public static void EndScaled3D(this Canvas c) {
+        if (c == null) { return; }
+        GameGpuRenderer.EndScaled3D(c.SurfaceId());
+    }
+
+    public static void SetNormalMap3D(this Canvas c, string textureKey, float scale) {
+        if (c == null) { return; }
+        string key = textureKey == null ? "" : textureKey;
+        GameGpuState.SetNormalMap3D(key, scale);
+    }
+
+    // 天空遮挡（室内变暗）：在 [centerX±halfExtent, centerZ±halfExtent] 范围、topY..bottomY 高度间画一张俯视深度图，
+    // 物理着色模式下头顶有遮挡（屋顶、顶棚、桥下）的表面天空环境光降到约 20%、天空反射被挡。
+    // 用法：SkyOcclusionBegin → 对遮挡体 ShadowDraw/ShadowDrawBatch → SkyOcclusionEnd；不要嵌套在阳光阴影通道里。
+    // 静态场景只需画一次（或相机走远时重画）；strength 0..1（默认 0.85）。
+    public static int SkyOcclusionBegin(this Canvas c, int mapSize, float centerX, float centerZ, float halfExtent, float topY, float bottomY) {
+        if (c == null || halfExtent <= 0.0f || topY <= bottomY) { return 0; }
+        Mat4 proj = Mat4.Ortho(-halfExtent, halfExtent, -halfExtent, halfExtent, 0.0f, topY - bottomY);
+        Mat4 view = Mat4.LookAt(centerX, topY, centerZ, centerX, bottomY, centerZ, 0.0f, 0.0f, -1.0f);
+        Mat4 vp = Mat4.Mul(proj, view);
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedMvpPtr, vp);
+        return GameGpuRenderer.SkyOcclusionBegin(c.SurfaceId(), mapSize, cachedMvpPtr);
+    }
+
+    public static int SkyOcclusionEnd(this Canvas c) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.SkyOcclusionEnd(c.SurfaceId());
+    }
+
+    public static void SetSkyOcclusion3D(this Canvas c, bool enabled, float strength) {
+        if (c == null) { return; }
+        if (!enabled) { GameGpuRenderer.SkyOcclusionClear(); return; }
+        GameGpuState.SkyOccStrength = strength;
+        GameGpuState.LightVersion = GameGpuState.LightVersion + 1u;
+    }
+
+    // 多级泛光（降采样金字塔 + 帐篷升采样）：threshold 线性亮度阈值（约 0.6~1.0），knee 软阈值宽度（约 0.2），
+    // intensity 叠加强度（0.3~1.5），radius 扩散（1 左右）。宜在 PostProcess3D 之前、HUD 之前调用。
+    public static int Bloom3D(this Canvas c, float threshold, float knee, float intensity, float radius) {
+        if (c == null) { return 0; }
+        return GameGpuRenderer.Bloom3D(c.SurfaceId(), threshold, knee, intensity, radius);
+    }
+
+    // 屏幕空间光照：SSAO（墙角/接触处变暗）+ 体积光（阳光穿过遮挡物形成光柱）。
+    // 在世界几何画完、第一人称层（会清深度）之前调用；viewProj 与绘制用的相同。
+    // aoRadius 米（0 关）、aoStrength 0..2、aoMaxDist 米；volDensity 每米（0.01~0.05）、volStrength（0 关）、volMaxDist 米、volSteps 8..64。
+    private static Mat4 screenLightInvScratch;
+
+    public static int ScreenLighting3D(this Canvas c, Mat4 viewProj, float camX, float camY, float camZ,
+                                       float aoRadius, float aoStrength, float aoMaxDist,
+                                       float volDensity, float volStrength, float volMaxDist, int volSteps) {
+        if (c == null || viewProj == null || viewProj.m == null) { return 0; }
+        if (screenLightInvScratch == null) { screenLightInvScratch = new Mat4(); }
+        if (!Mat4.InvertInto(screenLightInvScratch, viewProj)) { return 0; }
+        EnsureMatBuffers();
+        WriteMat4ColumnMajor(cachedMvpPtr, viewProj);
+        WriteMat4ColumnMajor(cachedModelPtr, screenLightInvScratch);
+        return GameGpuRenderer.ScreenLighting3DEx(c.SurfaceId(), cachedMvpPtr, cachedModelPtr, camX, camY, camZ,
+            aoRadius, aoStrength, aoMaxDist, volDensity, volStrength, volMaxDist, volSteps < 1 ? 1 : (volSteps > 64 ? 64 : volSteps), ScreenLightingHalfRes);
+    }
+
+    // 屏幕光照在半分辨率计算（约 1/4 开销，按深度双边上采样）；高分辨率屏建议开。
+    public static bool ScreenLightingHalfRes = false;
+
+    // 行主序 4x4 求逆（不可逆返回 null）。
+    public static float[] Invert4x4(float[] a) {
+        float[] inv = new float[16];
+        inv[0] = a[5]*a[10]*a[15] - a[5]*a[11]*a[14] - a[9]*a[6]*a[15] + a[9]*a[7]*a[14] + a[13]*a[6]*a[11] - a[13]*a[7]*a[10];
+        inv[4] = -a[4]*a[10]*a[15] + a[4]*a[11]*a[14] + a[8]*a[6]*a[15] - a[8]*a[7]*a[14] - a[12]*a[6]*a[11] + a[12]*a[7]*a[10];
+        inv[8] = a[4]*a[9]*a[15] - a[4]*a[11]*a[13] - a[8]*a[5]*a[15] + a[8]*a[7]*a[13] + a[12]*a[5]*a[11] - a[12]*a[7]*a[9];
+        inv[12] = -a[4]*a[9]*a[14] + a[4]*a[10]*a[13] + a[8]*a[5]*a[14] - a[8]*a[6]*a[13] - a[12]*a[5]*a[10] + a[12]*a[6]*a[9];
+        inv[1] = -a[1]*a[10]*a[15] + a[1]*a[11]*a[14] + a[9]*a[2]*a[15] - a[9]*a[3]*a[14] - a[13]*a[2]*a[11] + a[13]*a[3]*a[10];
+        inv[5] = a[0]*a[10]*a[15] - a[0]*a[11]*a[14] - a[8]*a[2]*a[15] + a[8]*a[3]*a[14] + a[12]*a[2]*a[11] - a[12]*a[3]*a[10];
+        inv[9] = -a[0]*a[9]*a[15] + a[0]*a[11]*a[13] + a[8]*a[1]*a[15] - a[8]*a[3]*a[13] - a[12]*a[1]*a[11] + a[12]*a[3]*a[9];
+        inv[13] = a[0]*a[9]*a[14] - a[0]*a[10]*a[13] - a[8]*a[1]*a[14] + a[8]*a[2]*a[13] + a[12]*a[1]*a[10] - a[12]*a[2]*a[9];
+        inv[2] = a[1]*a[6]*a[15] - a[1]*a[7]*a[14] - a[5]*a[2]*a[15] + a[5]*a[3]*a[14] + a[13]*a[2]*a[7] - a[13]*a[3]*a[6];
+        inv[6] = -a[0]*a[6]*a[15] + a[0]*a[7]*a[14] + a[4]*a[2]*a[15] - a[4]*a[3]*a[14] - a[12]*a[2]*a[7] + a[12]*a[3]*a[6];
+        inv[10] = a[0]*a[5]*a[15] - a[0]*a[7]*a[13] - a[4]*a[1]*a[15] + a[4]*a[3]*a[13] + a[12]*a[1]*a[7] - a[12]*a[3]*a[5];
+        inv[14] = -a[0]*a[5]*a[14] + a[0]*a[6]*a[13] + a[4]*a[1]*a[14] - a[4]*a[2]*a[13] - a[12]*a[1]*a[6] + a[12]*a[2]*a[5];
+        inv[3] = -a[1]*a[6]*a[11] + a[1]*a[7]*a[10] + a[5]*a[2]*a[11] - a[5]*a[3]*a[10] - a[9]*a[2]*a[7] + a[9]*a[3]*a[6];
+        inv[7] = a[0]*a[6]*a[11] - a[0]*a[7]*a[10] - a[4]*a[2]*a[11] + a[4]*a[3]*a[10] + a[8]*a[2]*a[7] - a[8]*a[3]*a[6];
+        inv[11] = -a[0]*a[5]*a[11] + a[0]*a[7]*a[9] + a[4]*a[1]*a[11] - a[4]*a[3]*a[9] - a[8]*a[1]*a[7] + a[8]*a[3]*a[5];
+        inv[15] = a[0]*a[5]*a[10] - a[0]*a[6]*a[9] - a[4]*a[1]*a[10] + a[4]*a[2]*a[9] + a[8]*a[1]*a[6] - a[8]*a[2]*a[5];
+        float det = a[0]*inv[0] + a[1]*inv[4] + a[2]*inv[8] + a[3]*inv[12];
+        if (det > -1e-12f && det < 1e-12f) { return null; }
+        float id = 1.0f / det;
+        for (int i = 0; i < 16; i = i + 1) { inv[i] = inv[i] * id; }
+        return inv;
+    }
+
+    // 天空盒（自带相机基向量的版本）：right/up/forward 为世界空间单位向量，tanHalfFov 为纵向半角正切。
+    public static int DrawSkyboxBasis3D(this Canvas c, Vector3 right, Vector3 up, Vector3 forward, float tanHalfFov, float aspect, Skybox3D skybox) {
+        if (c == null || skybox == null) { return 0; }
+        if (skyboxBuf == 0) { skyboxBuf = NativeMemory.Alloc(21 * 4); }
+        Span<float> b = new Span<float>(skyboxBuf, 21);
+        b[0] = right.X; b[1] = right.Y; b[2] = right.Z;
+        b[3] = up.X; b[4] = up.Y; b[5] = up.Z;
+        b[6] = forward.X; b[7] = forward.Y; b[8] = forward.Z;
+        b[9] = skybox.SunDirection.X; b[10] = skybox.SunDirection.Y; b[11] = skybox.SunDirection.Z;
+        b[12] = skybox.TopRed; b[13] = skybox.TopGreen; b[14] = skybox.TopBlue;
+        b[15] = skybox.HorizonRed; b[16] = skybox.HorizonGreen; b[17] = skybox.HorizonBlue;
+        b[18] = skybox.GroundRed; b[19] = skybox.GroundGreen; b[20] = skybox.GroundBlue;
+        return GameGpuRenderer.Skybox3D(c.SurfaceId(), skyboxBuf, tanHalfFov, aspect > 0.001f ? aspect : 1.0f,
+            skyboxBuf + 36, skyboxBuf + 48, skyboxBuf + 60, skyboxBuf + 72);
+    }
+
+    // 绘制 GPU 程序化大气天空盒（关闭深度写入，宜在 3D 场景几何体之前调用）。
+    public static int DrawSkybox3D(this Canvas c, Camera3D camera, Skybox3D skybox) {
+        if (c == null || camera == null || skybox == null) { return 0; }
+        if (skyboxBuf == 0) { skyboxBuf = NativeMemory.Alloc(21 * 4); }
+        Vector3 fwd = camera.Forward();
+        Vector3 right = camera.Right();
+        Vector3 camUp = Vector3.Normalize(Vector3.Cross(right, fwd));
+        Span<float> b = new Span<float>(skyboxBuf, 21);
+        // [0..8] = camBasis9 (right, up, forward)
+        b[0] = right.X; b[1] = right.Y; b[2] = right.Z;
+        b[3] = camUp.X; b[4] = camUp.Y; b[5] = camUp.Z;
+        b[6] = fwd.X;   b[7] = fwd.Y;   b[8] = fwd.Z;
+        // [9..11] = sunDir3
+        b[9] = skybox.SunDirection.X; b[10] = skybox.SunDirection.Y; b[11] = skybox.SunDirection.Z;
+        // [12..14] = topRgb3
+        b[12] = skybox.TopRed; b[13] = skybox.TopGreen; b[14] = skybox.TopBlue;
+        // [15..17] = horizonRgb3
+        b[15] = skybox.HorizonRed; b[16] = skybox.HorizonGreen; b[17] = skybox.HorizonBlue;
+        // [18..20] = groundRgb3
+        b[18] = skybox.GroundRed; b[19] = skybox.GroundGreen; b[20] = skybox.GroundBlue;
+        float tanHalf = (float)Math.Tan((double)(camera.FieldOfView * 0.5f));
+        float asp = camera.AspectRatio > 0.001f ? camera.AspectRatio : 1.0f;
+        return GameGpuRenderer.Skybox3D(c.SurfaceId(), skyboxBuf, tanHalf, asp,
+            skyboxBuf + 36, skyboxBuf + 48, skyboxBuf + 60, skyboxBuf + 72);
+    }
+
+    private static nint spotPosBuf;
+    private static nint spotDirBuf;
+    private static nint spotColBuf;
+
+    // 设置最多 4 盏 GPU 动态聚光灯：posRange4=[x,y,z,range], dirInner4=[dx,dy,dz,cosInner], colorOuter4=[r,g,b,cosOuter]。
+    public static int SetSpotLights3D(this Canvas c, float[] posRange4, float[] dirInner4, float[] colorOuter4) {
+        if (c == null) { return 0; }
+        if (posRange4 == null || dirInner4 == null || colorOuter4 == null
+            || posRange4.Length < 4 || dirInner4.Length < 4 || colorOuter4.Length < 4) {
+            return GameGpuState.SetSpotLights3D(0, 0, 0, 0);
+        }
+        int count = posRange4.Length / 4;
+        int dCount = dirInner4.Length / 4;
+        int cCount = colorOuter4.Length / 4;
+        if (dCount < count) { count = dCount; }
+        if (cCount < count) { count = cCount; }
+        if (count > 4) { count = 4; }
+        if (spotPosBuf == 0) { spotPosBuf = NativeMemory.Alloc(4 * 4 * 4); }
+        if (spotDirBuf == 0) { spotDirBuf = NativeMemory.Alloc(4 * 4 * 4); }
+        if (spotColBuf == 0) { spotColBuf = NativeMemory.Alloc(4 * 4 * 4); }
+        Span<float> ps = new Span<float>(spotPosBuf, count * 4);
+        Span<float> ds = new Span<float>(spotDirBuf, count * 4);
+        Span<float> cs = new Span<float>(spotColBuf, count * 4);
+        int n = count * 4;
+        for (int i = 0; i < n; i = i + 1) {
+            ps[i] = posRange4[i];
+            ds[i] = dirInner4[i];
+            cs[i] = colorOuter4[i];
+        }
+        return GameGpuState.SetSpotLights3D(count, spotPosBuf, spotDirBuf, spotColBuf);
+    }
+
+    // 物理着色模式（默认关，旧着色不变）：GGX 镜面 + Lambert 漫反射，环境光与反射来自解析天空
+    // （顶色/地面色 = SetHemisphereAmbient3D，地平线色 = SetSkyHorizon3D，太阳 = 第 0 盏方向光），
+    // 天空/地面/地平线/雾颜色按 sRGB 颜色给（着色器内线性化），灯光颜色按线性强度给；
+    // 未开启半球环境光时环境光退回 SetLights3D 的 ambient（线性）。
+    // 线性空间计算，着色器内曝光 + ACES（tonemap=1）+ sRGB 输出；雾改为指数雾并带太阳方向散射。
+    // 开启后 PostProcess3D 的 tonemapMode 应传 0（已在着色器里做过）。Skybox3D 同步使用同一天空。
+    public static void SetPbrShading3D(this Canvas c, bool enabled, float exposure, int tonemap, float envIntensity) {
+        if (c == null) { return; }
+        GameGpuState.SetPbrShading3D(enabled ? 1 : 0, exposure, tonemap, envIntensity);
+    }
+
+    public static void SetSkyHorizon3D(this Canvas c, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetSkyHorizon3D(r, g, b);
+    }
+
+    // 启用或关闭 GPU 半球天空/地面环境光 IBL（按世界法线 N.y 混合天空顶色与地面反弹色）。
+    public static void SetHemisphereAmbient3D(this Canvas c, bool enabled,
+    float skyR, float skyG, float skyB, float groundR, float groundG, float groundB) {
+        if (c == null) { return; }
+        GameGpuState.SetHemiAmbient3D(enabled ? 1 : 0, skyR, skyG, skyB, groundR, groundG, groundB);
+    }
+
+    // 绑定 glTF 2.0 PBR ORM 复合贴图（纹理单元 3：R=AO, G=Roughness, B=Metallic）；ormTextureKey 为空则关闭。
+    public static void SetPbrMaps3D(this Canvas c, string ormTextureKey, float aoStrength) {
+        if (c == null) { return; }
+        string key = ormTextureKey == null ? "" : ormTextureKey;
+        GameGpuState.SetPbrMaps3D(key, aoStrength);
+    }
+
+    // 设置 Alpha Cutout 裁切阈值（glTF alphaMode="MASK"）：alpha < cutoff 时 discard；cutoff <= 0 关闭。
+    public static void SetAlphaCutoff3D(this Canvas c, float cutoff) {
+        if (c == null) { return; }
+        GameGpuState.SetAlphaCutoff3D(cutoff);
+    }
+
+    // 绑定 glTF 2.0 自发光贴图（纹理单元 4，与材质 Emissive RGB 相乘）；emissiveKey 为空则关闭。
+    public static void SetEmissiveMap3D(this Canvas c, string emissiveKey) {
+        if (c == null) { return; }
+        string key = emissiveKey == null ? "" : emissiveKey;
+        GameGpuState.SetEmissiveMap3D(key);
+    }
+
+    // 设置 GPU 顶点 UV 平铺与滚动变换（v_uv = a_uv * scale + offset）；默认 (1, 1, 0, 0)。
+    public static void SetUvTransform3D(this Canvas c, float scaleU, float scaleV,
+    float offsetU, float offsetV) {
+        if (c == null) { return; }
+        GameGpuState.SetUvTransform3D(scaleU, scaleV, offsetU, offsetV);
+    }
+
+    // 设置 GPU 菲涅尔轮廓边缘光（RGB 全 0 关闭，power 推荐 2.0..5.0）。
+    public static void SetRimLight3D(this Canvas c, float r, float g, float b, float power) {
+        if (c == null) { return; }
+        GameGpuState.SetRimLight3D(r, g, b, power);
+    }
+
+    // 设置 GPU 后处理调色参数（saturation 饱和度、contrast 对比度、tint RGB 色偏）。
+    public static void SetColorGrade3D(this Canvas c, float saturation, float contrast,
+    float tintR, float tintG, float tintB) {
+        if (c == null) { return; }
+        GameGpuState.SetColorGrade3D(saturation, contrast, tintR, tintG, tintB);
+    }
+
+    // 设置 GPU 风格化卡通/二次元色阶量化（bands >= 2 开启，0 关闭还原 PBR）。
+    public static void SetToonShading3D(this Canvas c, float bands, float specularStep) {
+        if (c == null) { return; }
+        GameGpuState.SetToonShading3D(bands, specularStep);
+    }
+
+    // 设置 GPU 后处理 FXAA 抗锯齿（0..1）与径向色差（0..0.1）镜头参数。
+    public static void SetPostLens3D(this Canvas c, float fxaaStrength, float chromaticStrength) {
+        if (c == null) { return; }
+        GameGpuState.SetPostLens3D(fxaaStrength, chromaticStrength);
+    }
+
+    // 设置 GPU 程序化噪声消融特效（threshold <= 0 关闭，edgeWidth/RGB 控制燃烧亮边）。
+    public static void SetDissolve3D(this Canvas c, float threshold, float edgeWidth,
+    float edgeR, float edgeG, float edgeB) {
+        if (c == null) { return; }
+        GameGpuState.SetDissolve3D(threshold, edgeWidth, edgeR, edgeG, edgeB);
+    }
+
+    // 设置 GPU 世界空间任意裁剪平面（dot(worldPos, normal) + d < 0 的片元将被裁切）。
+    public static void SetClipPlane3D(this Canvas c, bool enabled,
+    float nx, float ny, float nz, float d) {
+        if (c == null) { return; }
+        GameGpuState.SetClipPlane3D(enabled ? 1 : 0, nx, ny, nz, d);
+    }
+
+    // 设置 GPU 世界空间三平面纹理投影（消除悬崖/体素/地形 UV 拉伸；scale 控制平铺频率，sharpness 控制混合锐度）。
+    public static void SetTriplanar3D(this Canvas c, bool enabled, float scale, float sharpness) {
+        if (c == null) { return; }
+        GameGpuState.SetTriplanar3D(enabled ? 1 : 0, scale, sharpness);
+    }
+
+    // 设置 GPU 指数高度大气雾（按 exp(-max(worldY - baseY, 0) * falloff) * maxDensity 混入雾色）。
+    public static void SetHeightFog3D(this Canvas c, bool enabled, float baseY,
+    float falloff, float maxDensity, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetHeightFog3D(enabled ? 1 : 0, baseY, falloff, maxDensity, r, g, b);
+    }
+
+    // 设置 GPU 受击闪白/异常状态覆色（amount 0..1 控制混入强度，0 关闭）。
+    public static void SetHitFlash3D(this Canvas c, float r, float g, float b, float amount) {
+        if (c == null) { return; }
+        GameGpuState.SetHitFlash3D(r, g, b, amount);
+    }
+
+    // 设置 GPU 后处理边缘锐化（0..2）与时间胶片颗粒（0..0.5）。
+    public static void SetPostFilm3D(this Canvas c, float sharpenStrength,
+    float grainStrength, float grainSeed) {
+        if (c == null) { return; }
+        GameGpuState.SetPostFilm3D(sharpenStrength, grainStrength, grainSeed);
+    }
+
+    // 设置 GPU 全息扫描线与能量护盾菲涅尔覆层（enabled=true 时沿世界 Y 轴叠加能量扫描带）。
+    public static void SetHoloScan3D(this Canvas c, bool enabled, float freq,
+    float phase, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetHoloScan3D(enabled ? 1 : 0, freq, phase, strength, r, g, b);
+    }
+
+    // 设置 GPU 电影宽银幕黑边（letterboxRatio 0..0.45）与水下/热浪正弦波纹畸变（distortAmp 0..0.08）。
+    public static void SetPostCinema3D(this Canvas c, float letterboxRatio,
+    float distortAmp, float distortFreq, float distortPhase) {
+        if (c == null) { return; }
+        GameGpuState.SetPostCinema3D(letterboxRatio, distortAmp, distortFreq, distortPhase);
+    }
+
+    // 设置 GPU 世界法线朝上积雪/青苔/落灰材质覆层（amount 0..1 控制覆层强度，融入光照与阴影）。
+    public static void SetTopCover3D(this Canvas c, bool enabled, float threshold,
+    float sharpness, float amount, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetTopCover3D(enabled ? 1 : 0, threshold, sharpness, amount, r, g, b);
+    }
+
+    // 设置 GPU 后处理径向冲刺/缩放模糊（strength 0..0.15，centerX/centerY 为屏幕中心 UV 0..1）。
+    public static void SetPostRadialBlur3D(this Canvas c, float strength,
+    float centerX, float centerY) {
+        if (c == null) { return; }
+        GameGpuState.SetPostRadialBlur3D(strength, centerX, centerY);
+    }
+
+    // 设置 GPU 顶点微风摇曳动画（用于植被/旗帜/披风零骨骼顶点摆动，同步阴影 Pass）。
+    public static void SetWindSway3D(this Canvas c, bool enabled, float amplitude,
+    float freq, float phase, float heightScale) {
+        if (c == null) { return; }
+        GameGpuState.SetWindSway3D(enabled ? 1 : 0, amplitude, freq, phase, heightScale);
+    }
+
+    // 设置 GPU 后处理复古像素化马赛克（pixelSize >= 1.5 开启）与色阶量化（posterizeLevels >= 2 开启）。
+    public static void SetPostPixelate3D(this Canvas c, float pixelSize, float posterizeLevels) {
+        if (c == null) { return; }
+        GameGpuState.SetPostPixelate3D(pixelSize, posterizeLevels);
+    }
+
+    // 设置 GPU 屏幕空间 Bayer 4x4 抖动距离淡出（startDist < endDist 近距淡出，startDist > endDist 远距 LOD 淡出）。
+    public static void SetDistanceFade3D(this Canvas c, bool enabled, float startDist, float endDist) {
+        if (c == null) { return; }
+        GameGpuState.SetDistanceFade3D(enabled ? 1 : 0, startDist, endDist);
+    }
+
+    // 设置 GPU 后处理双色调渐变映射（夜视仪/热成像/棕褐复古，strength 0..1 控制混入强度）。
+    public static void SetPostDuotone3D(this Canvas c, float strength,
+    float darkR, float darkG, float darkB,
+    float lightR, float lightG, float lightB) {
+        if (c == null) { return; }
+        GameGpuState.SetPostDuotone3D(strength, darkR, darkG, darkB, lightR, lightG, lightB);
+    }
+
+    // 设置 GPU 世界空间抗锯齿程序化网格（战棋/RTS/模拟建造地表网格，基于 fwidth 屏幕导数抗锯齿）。
+    public static void SetWorldGrid3D(this Canvas c, bool enabled, float cellSize,
+    float lineWidth, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetWorldGrid3D(enabled ? 1 : 0, cellSize, lineWidth, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理复古 CRT 扫描线与曲面桶形畸变（单 Pass，零额外 FBO）。
+    public static void SetPostCrtScanline3D(this Canvas c, float scanlineIntensity,
+    float scanlineCount, float curvature, float glowBoost) {
+        if (c == null) { return; }
+        GameGpuState.SetPostCrtScanline3D(scanlineIntensity, scanlineCount, curvature, glowBoost);
+    }
+
+    // 设置 GPU 世界空间程序化水底焦散光斑（仅投射在朝上表面，零贴图零额外 Pass）。
+    public static void SetWaterCaustics3D(this Canvas c, bool enabled, float scale,
+    float phase, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetWaterCaustics3D(enabled ? 1 : 0, scale, phase, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理屏幕空间 Sobel 边缘描边（二次元/战术轮廓线，单 Pass 零额外 FBO）。
+    public static void SetPostEdgeOutline3D(this Canvas c, float strength,
+    float threshold, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetPostEdgeOutline3D(strength, threshold, r, g, b);
+    }
+
+    // 设置 GPU 世界空间冰霜晶面闪烁与菲涅尔冰膜覆层（零贴图零额外 Pass）。
+    public static void SetIceFrost3D(this Canvas c, bool enabled, float scale,
+    float glintStrength, float fresnelPower, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetIceFrost3D(enabled ? 1 : 0, scale, glintStrength, fresnelPower, r, g, b);
+    }
+
+    // 设置 GPU 后处理红外热成像伪彩视图（五段铁红光谱色带，单 Pass 零额外 FBO）。
+    public static void SetPostThermalHeat3D(this Canvas c, float strength,
+    float sensitivity, float coldShift) {
+        if (c == null) { return; }
+        GameGpuState.SetPostThermalHeat3D(strength, sensitivity, coldShift);
+    }
+
+    // 设置 GPU 世界空间岩浆裂纹发光覆层（零贴图零额外 Pass）。
+    public static void SetLavaCrust3D(this Canvas c, bool enabled, float scale,
+    float phase, float crackWidth, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetLavaCrust3D(enabled ? 1 : 0, scale, phase, crackWidth, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理屏幕边缘受击红晕与全屏闪光弹致盲叠加（单 Pass 零额外 FBO）。
+    public static void SetPostScreenTintFlash3D(this Canvas c, float edgeStrength,
+    float flashStrength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetPostScreenTintFlash3D(edgeStrength, flashStrength, r, g, b);
+    }
+
+    // 设置 GPU 薄膜干涉虹彩珠光涂层（零贴图零额外 Pass）。
+    public static void SetIridescence3D(this Canvas c, bool enabled,
+    float filmThickness, float phaseShift, float strength) {
+        if (c == null) { return; }
+        GameGpuState.SetIridescence3D(enabled ? 1 : 0, filmThickness, phaseShift, strength);
+    }
+
+    // 设置 GPU 后处理战术夜视仪（NVG P43 绿磷增益 + 圆形目镜遮罩，单 Pass 零额外 FBO）。
+    public static void SetPostNightVision3D(this Canvas c, float strength,
+    float gain, float noiseAmount, float seed) {
+        if (c == null) { return; }
+        GameGpuState.SetPostNightVision3D(strength, gain, noiseAmount, seed);
+    }
+
+    // 设置 GPU 3D 世界空间球面战术声呐脉冲波前（零贴图零额外 Pass）。
+    public static void SetSonarPulse3D(this Canvas c, bool enabled,
+    float originX, float originY, float originZ,
+    float radius, float ringWidth, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetSonarPulse3D(enabled ? 1 : 0, originX, originY, originZ,
+            radius, ringWidth, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理 45° 半色调漫画网点滤镜（Ben-Day Print Dots，单 Pass 零额外 FBO）。
+    public static void SetPostHalftoneComic3D(this Canvas c, float strength,
+    float dotScale, float contrast) {
+        if (c == null) { return; }
+        GameGpuState.SetPostHalftoneComic3D(strength, dotScale, contrast);
+    }
+
+    // 设置 GPU 3D 世界空间科幻六边形能量护盾网格（零贴图零额外 Pass）。
+    public static void SetForceFieldHex3D(this Canvas c, bool enabled,
+    float scale, float phase, float edgeWidth, float strength,
+    float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetForceFieldHex3D(enabled ? 1 : 0, scale, phase, edgeWidth, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理赛博故障水平撕裂与 RGB 通道分离（单 Pass 零额外 FBO）。
+    public static void SetPostGlitchRgb3D(this Canvas c, float intensity,
+    float sliceCount, float seed) {
+        if (c == null) { return; }
+        GameGpuState.SetPostGlitchRgb3D(intensity, sliceCount, seed);
+    }
+
+    // 设置 GPU 3D 世界空间雨滴水洼同心涟漪（仅投射在朝上表面，零贴图零额外 Pass）。
+    public static void SetRainRipples3D(this Canvas c, bool enabled, float scale,
+    float phase, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetRainRipples3D(enabled ? 1 : 0, scale, phase, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理微缩移轴景深模糊（Tilt-Shift Diorama，单 Pass 零额外 FBO）。
+    public static void SetPostTiltShift3D(this Canvas c, float strength,
+    float focusY, float focusBand) {
+        if (c == null) { return; }
+        GameGpuState.SetPostTiltShift3D(strength, focusY, focusBand);
+    }
+
+    // 设置 GPU 3D 战术透视轮廓光（X-Ray Silhouette Rim，零贴图零额外 Pass）。
+    public static void SetXraySilhouette3D(this Canvas c, bool enabled, float power,
+    float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetXraySilhouette3D(enabled ? 1 : 0, power, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理屏幕边缘冰晶霜冻（Edge Frost Vignette，单 Pass 零额外 FBO）。
+    public static void SetPostVignetteFrost3D(this Canvas c, float intensity,
+    float radius, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetPostVignetteFrost3D(intensity, radius, r, g, b);
+    }
+
+    // 设置 GPU 3D 传送门螺旋能量漩涡（Portal Vortex Swirl，零贴图零额外 Pass）。
+    public static void SetPortalVortex3D(this Canvas c, bool enabled, float swirlTurns,
+    float phase, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetPortalVortex3D(enabled ? 1 : 0, swirlTurns, phase, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理复古怀旧棕褐色调与胶片划痕（Vintage Sepia Film，单 Pass 零额外 FBO）。
+    public static void SetPostSepiaVintage3D(this Canvas c, float strength,
+    float scratchAmount, float seed) {
+        if (c == null) { return; }
+        GameGpuState.SetPostSepiaVintage3D(strength, scratchAmount, seed);
+    }
+
+    // 设置 GPU 3D 世界空间 CAD 工程蓝图线框网格（Blueprint Wireframe Grid，零贴图零额外 Pass）。
+    public static void SetBlueprintWire3D(this Canvas c, bool enabled, float gridDensity,
+    float lineWidth, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetBlueprintWire3D(enabled ? 1 : 0, gridDensity, lineWidth, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理变形宽银幕水平镜头炫光条纹（Anamorphic Lens Streak，单 Pass 零额外 FBO）。
+    public static void SetPostSunBloomStreak3D(this Canvas c, float strength,
+    float threshold, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetPostSunBloomStreak3D(strength, threshold, r, g, b);
+    }
+
+    // 设置 GPU 3D 世界空间热浪对流折射微光（Heat Haze Shimmer，零贴图零额外 Pass）。
+    public static void SetHeatHazeShimmer3D(this Canvas c, bool enabled, float freq,
+    float phase, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetHeatHazeShimmer3D(enabled ? 1 : 0, freq, phase, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理电影级阴影/高光分离色调（Cinema Split-Toning，单 Pass 零额外 FBO）。
+    public static void SetPostSplitTone3D(this Canvas c, float strength, float balance,
+    float shadowR, float shadowG, float shadowB, float highR, float highG, float highB) {
+        if (c == null) { return; }
+        GameGpuState.SetPostSplitTone3D(strength, balance, shadowR, shadowG, shadowB,
+            highR, highG, highB);
+    }
+
+    // 设置 GPU 3D 屏幕空间 4x4 Bayer 有序抖动渐隐透明（Ordered Dither Alpha Fade，零贴图无透明排序伪影）。
+    public static void SetPixelDitherFade3D(this Canvas c, bool enabled, float opacity,
+    float pixelScale) {
+        if (c == null) { return; }
+        GameGpuState.SetPixelDitherFade3D(enabled ? 1 : 0, opacity, pixelScale);
+    }
+
+    // 设置 GPU 后处理 Kuwahara 保边油画笔触滤镜（Oil-Painting Brushstroke，单 Pass 零额外 FBO）。
+    public static void SetPostOilPaint3D(this Canvas c, float strength, float radius) {
+        if (c == null) { return; }
+        GameGpuState.SetPostOilPaint3D(strength, radius);
+    }
+
+    // 设置 GPU 3D 屏幕空间漫画/钢笔交叉排线着色（Comic Cross-Hatching Ink，零贴图零额外 Pass）。
+    public static void SetCrosshatchInk3D(this Canvas c, bool enabled, float density,
+    float inkStrength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetCrosshatchInk3D(enabled ? 1 : 0, density, inkStrength, r, g, b);
+    }
+
+    // 设置 GPU 后处理瞄准镜/专注外围景深虚化（Peripheral Scope Edge Blur，单 Pass 零额外 FBO）。
+    public static void SetPostScopeEdgeBlur3D(this Canvas c, float strength,
+    float clearRadius) {
+        if (c == null) { return; }
+        GameGpuState.SetPostScopeEdgeBlur3D(strength, clearRadius);
+    }
+
+    // 设置 GPU 3D 跨平台各向异性拉丝金属与微纹理高光（GLSL 330/GLES 3.00 统一）。
+    public static void SetAnisoBrushed3D(this Canvas c, bool enabled, float grainFreq,
+    float anisotropy, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetAnisoBrushed3D(enabled ? 1 : 0, grainFreq, anisotropy, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理跨平台无障碍色盲校正滤镜（mode: 1=红/2=绿/3=蓝，strength 0..1）。
+    public static void SetPostDaltonize3D(this Canvas c, float mode, float strength) {
+        if (c == null) { return; }
+        GameGpuState.SetPostDaltonize3D(mode, strength);
+    }
+
+    // 设置 GPU 3D 跨平台丝绒织物掠射绒毛高光（Charlie/KHR_materials_sheen，GLSL 330/GLES 3.00 统一）。
+    public static void SetVelvetSheen3D(this Canvas c, bool enabled, float roughness,
+    float weaveFreq, float strength, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetVelvetSheen3D(enabled ? 1 : 0, roughness, weaveFreq, strength, r, g, b);
+    }
+
+    // 设置 GPU 后处理跨平台光学桶形/枕形畸变与变焦（k1: -0.6..0.6，zoom: 0.5..1.5）。
+    public static void SetPostLensDistort3D(this Canvas c, float k1, float zoom) {
+        if (c == null) { return; }
+        GameGpuState.SetPostLensDistort3D(k1, zoom);
+    }
+
+    // 设置 GPU 3D 跨平台次表面散射包裹光照与逆光透射（GLSL 330/GLES 3.00 统一）。
+    public static void SetSubsurfaceWrap3D(this Canvas c, bool enabled, float wrap,
+    float translucency, float power, float r, float g, float b) {
+        if (c == null) { return; }
+        GameGpuState.SetSubsurfaceWrap3D(enabled ? 1 : 0, wrap, translucency, power, r, g, b);
+    }
+
+    // 设置 GPU 后处理跨平台屏幕空间径向丁达尔光束（单 Pass 零额外 FBO）。
+    public static void SetPostGodRays3D(this Canvas c, float strength, float decay,
+    float lightX, float lightY) {
+        if (c == null) { return; }
+        GameGpuState.SetPostGodRays3D(strength, decay, lightX, lightY);
+    }
+
+    private static nint taaMatBuf;
+    private static Mat4 ssrVpScratch;
+    private static Mat4 ssrInvVpScratch;
+
+    // 执行商业级 TAA 时域抗锯齿解析（3×3 最近深度膨胀重投影 + YCoCg 方差盒裁剪防鬼影）。
+    public static int TaaResolve3D(this Canvas c, Mat4 invCurrVp, Mat4 prevVp,
+                                   float blendAlpha, float varianceGamma) {
+        if (c == null || invCurrVp == null || prevVp == null) { return 0; }
+        if (taaMatBuf == (nint)0) { taaMatBuf = NativeMemory.Alloc(128); }
+        WriteMat4ColumnMajor(taaMatBuf, invCurrVp);
+        WriteMat4ColumnMajor(taaMatBuf + (nint)64, prevVp);
+        return GameGpuTaa.Resolve(c.SurfaceId(), taaMatBuf, taaMatBuf + (nint)64, blendAlpha, varianceGamma);
+    }
+
+    // 切镜头或场景重载时清空 TAA 历史帧缓存，避免首帧残影。
+    public static void ResetTaaHistory3D(this Canvas c) {
+        GameGpuTaa.ResetHistory();
+    }
+
+    // 执行屏幕空间反射（SSR）：IGN 抖动自适应光线步进 + 5 次二分精化 + 菲涅尔衰减。
+    public static int ScreenReflections3D(this Canvas c, Camera3D camera,
+                                          float strength, float maxDist, float thickness, float fresnelF0) {
+        if (c == null || camera == null || strength <= 0.001f) { return 0; }
+        if (taaMatBuf == (nint)0) { taaMatBuf = NativeMemory.Alloc(128); }
+        if (ssrVpScratch == null) {
+            ssrVpScratch = new Mat4();
+            ssrInvVpScratch = new Mat4();
+        }
+        camera.ViewProjectionInto(ssrVpScratch);
+        if (!Mat4.InvertInto(ssrInvVpScratch, ssrVpScratch)) { return 0; }
+        WriteMat4ColumnMajor(taaMatBuf, ssrVpScratch);
+        WriteMat4ColumnMajor(taaMatBuf + (nint)64, ssrInvVpScratch);
+        return GameGpuSsr.Apply(c.SurfaceId(), taaMatBuf, taaMatBuf + (nint)64,
+            camera.Position.X, camera.Position.Y, camera.Position.Z,
+            strength, maxDist, thickness, fresnelF0);
+    }
+
+    // 烘焙程序化物理天空至 6 级八面体 PMREM IBL 纹理（自动激活 PBR 环境镜面与漫反射采样）。
+    public static bool BakeIblSky3D(this Canvas c, Vector3 sunDir,
+                                    float sunR, float sunG, float sunB,
+                                    float topR, float topG, float topB,
+                                    float horR, float horG, float horB,
+                                    float gndR, float gndG, float gndB,
+                                    float intensity) {
+        if (c == null) { return false; }
+        return GameGpuIbl.Bake(c.SurfaceId(), "",
+            sunDir.X, sunDir.Y, sunDir.Z,
+            sunR, sunG, sunB,
+            topR, topG, topB,
+            horR, horG, horB,
+            gndR, gndG, gndB,
+            intensity);
+    }
+
+    // 烘焙自定义等距柱状环境贴图（HDR/LDR 图片键）至 6 级八面体 PMREM IBL 纹理。
+    public static bool BakeIblImage3D(this Canvas c, string envImageKey, float intensity) {
+        if (c == null || envImageKey == null || envImageKey.Length == 0) { return false; }
+        return GameGpuIbl.Bake(c.SurfaceId(), envImageKey,
+            0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f,
+            0.2f, 0.4f, 0.8f, 0.7f, 0.8f, 0.9f, 0.2f, 0.2f, 0.2f,
+            intensity);
+    }
+
+    // 关闭预过滤 IBL，回退至解析天空环境光。
+    public static void DisableIbl3D(this Canvas c) {
+        GameGpuIbl.Disable();
+    }
+}

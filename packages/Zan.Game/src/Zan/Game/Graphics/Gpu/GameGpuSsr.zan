@@ -1,0 +1,200 @@
+// GameGpuSsr.zan: 屏幕空间反射（Screen-Space Reflections）后处理通道。
+// 基于当前帧颜色与深度缓冲，使用屏幕空间法线重建 + 蓝噪/IGN 抖动自适应光线步进 + 5 次二分精化 + 菲涅尔衰减与边缘柔化，
+// 零 G-Buffer 显存开销，全平台 GL 3.3 / GL 4.3 / GLES 3.0 兼容。
+
+using System;
+
+namespace Zan.Game.Graphics.Gpu;
+
+internal static class GameGpuSsr {
+    private static uint prog;
+    private static int uScene = -1;
+    private static int uDepth = -1;
+    private static int uVp = -1;
+    private static int uInvVp = -1;
+    private static int uCamPos = -1;
+    private static int uParams = -1; // (strength, maxDist, thickness, fresnelF0)
+
+    public static void Reset(bool deleteGl) {
+        GlApi gl = deleteGl ? GameGpuState.Gl : null;
+        if (gl != null && prog != 0u) {
+            gl.DeleteProgram(prog);
+        }
+        prog = 0u;
+        uScene = -1; uDepth = -1; uVp = -1; uInvVp = -1; uCamPos = -1; uParams = -1;
+    }
+
+    private static bool EnsureProgram(GlApi gl) {
+        if (prog != 0u) { return true; }
+        string head = GameGpuShaders.GlslHeader(gl);
+        string fs = head
+            + "uniform sampler2D uScene;\n"
+            + "uniform sampler2D uDepth;\n"
+            + "uniform ZAN_HIGHP mat4 uVP;\n"
+            + "uniform ZAN_HIGHP mat4 uInvVP;\n"
+            + "uniform ZAN_HIGHP vec3 uCamPos;\n"
+            + "uniform vec4 uParams;\n"
+            + "in vec2 v_uv;\n"
+            + "out vec4 frag;\n"
+            + "vec3 wpos(vec2 uv, float d) {\n"
+            + "    ZAN_HIGHP vec4 p = uInvVP * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);\n"
+            + "    return p.xyz / p.w;\n"
+            + "}\n"
+            + "float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }\n"
+            + "void main() {\n"
+            + "    vec4 baseSample = texture(uScene, v_uv);\n"
+            + "    float strength = clamp(uParams.x, 0.0, 1.0);\n"
+            + "    if (strength <= 0.001) { frag = baseSample; return; }\n"
+            + "    float d = texture(uDepth, v_uv).r;\n"
+            + "    if (d >= 0.99999) { frag = baseSample; return; }\n"
+            + "    vec3 P = wpos(v_uv, d);\n"
+            + "    vec3 V = normalize(uCamPos - P);\n"
+            + "    vec3 dpdx = dFdx(P);\n"
+            + "    vec3 dpdy = dFdy(P);\n"
+            + "    vec3 rawN = cross(dpdx, dpdy);\n"
+            + "    if (dot(rawN, rawN) < 1e-12) { frag = baseSample; return; }\n"
+            + "    vec3 N = normalize(rawN);\n"
+            + "    if (dot(N, V) < 0.0) { N = -N; }\n"
+            + "    vec3 R = reflect(-V, N);\n"
+            + "    float maxDist = max(uParams.y, 1.0);\n"
+            + "    float thickness = max(uParams.z, 0.08);\n"
+            + "#if ZAN_MOBILE_GLES == 1\n"
+            + "    const int STEPS = 18;\n"
+            + "#else\n"
+            + "    const int STEPS = 36;\n"
+            + "#endif\n"
+            + "    float dt = maxDist / float(STEPS);\n"
+            + "    float jitter = ign(gl_FragCoord.xy);\n"
+            + "    vec3 origin = P + N * 0.05;\n"
+            + "    float prevT = 0.0;\n"
+            + "    bool hit = false;\n"
+            + "    float hitT = 0.0;\n"
+            + "    vec2 hitUv = vec2(0.0);\n"
+            + "    for (int i = 0; i < STEPS; ++i) {\n"
+            + "        float t = (float(i) + 0.35 + jitter * 0.65) * dt;\n"
+            + "        vec3 sp = origin + R * t;\n"
+            + "        ZAN_HIGHP vec4 clip = uVP * vec4(sp, 1.0);\n"
+            + "        if (clip.w <= 0.0001) break;\n"
+            + "        ZAN_HIGHP vec3 ndc = clip.xyz / clip.w;\n"
+            + "        vec2 suv = ndc.xy * 0.5 + 0.5;\n"
+            + "        float rayZ = ndc.z * 0.5 + 0.5;\n"
+            + "        if (suv.x <= 0.001 || suv.x >= 0.999 || suv.y <= 0.001 || suv.y >= 0.999 || rayZ <= 0.0 || rayZ >= 1.0) break;\n"
+            + "        float sd = texture(uDepth, suv).r;\n"
+            + "        if (sd < 0.99999 && rayZ > sd) {\n"
+            + "            vec3 sceneP = wpos(suv, sd);\n"
+            + "            float rayDist = length(sp - uCamPos);\n"
+            + "            float sceneDist = length(sceneP - uCamPos);\n"
+            + "            float diff = rayDist - sceneDist;\n"
+            + "            if (diff >= -0.02 && diff < thickness) {\n"
+            + "                // 5 次二分精化锁定亚像素反射交点\n"
+            + "                float lo = prevT;\n"
+            + "                float hi = t;\n"
+            + "                vec2 bestUv = suv;\n"
+            + "                for (int b = 0; b < 5; ++b) {\n"
+            + "                    float mid = 0.5 * (lo + hi);\n"
+            + "                    vec3 mp = origin + R * mid;\n"
+            + "                    ZAN_HIGHP vec4 mc = uVP * vec4(mp, 1.0);\n"
+            + "                    if (mc.w <= 0.0001) { hi = mid; continue; }\n"
+            + "                    ZAN_HIGHP vec3 mn = mc.xyz / mc.w;\n"
+            + "                    vec2 muv = mn.xy * 0.5 + 0.5;\n"
+            + "                    float mz = mn.z * 0.5 + 0.5;\n"
+            + "                    float md = texture(uDepth, clamp(muv, vec2(0.0), vec2(1.0))).r;\n"
+            + "                    if (md < 0.99999 && mz > md) { hi = mid; bestUv = muv; } else { lo = mid; }\n"
+            + "                }\n"
+            + "                hit = true;\n"
+            + "                hitT = hi;\n"
+            + "                hitUv = bestUv;\n"
+            + "                break;\n"
+            + "            }\n"
+            + "        }\n"
+            + "        prevT = t;\n"
+            + "    }\n"
+            + "    if (!hit) { frag = baseSample; return; }\n"
+            + "    vec2 edge = min(hitUv, vec2(1.0) - hitUv);\n"
+            + "    float edgeFade = clamp(min(edge.x, edge.y) * 10.0, 0.0, 1.0);\n"
+            + "    float distFade = clamp(1.0 - hitT / maxDist, 0.0, 1.0);\n"
+            + "    float ndv = clamp(dot(N, V), 0.0, 1.0);\n"
+            + "    float f0 = clamp(uParams.w, 0.04, 0.95);\n"
+            + "    float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 4.0);\n"
+            + "    float weight = clamp(strength * fresnel * edgeFade * distFade, 0.0, 0.92);\n"
+            + "    vec3 reflCol = texture(uScene, clamp(hitUv, vec2(0.0), vec2(1.0))).rgb;\n"
+            + "    frag = vec4(mix(baseSample.rgb, reflCol, weight), baseSample.a);\n"
+            + "}\n";
+        prog = GlBridge.GpuProgram(head + GameGpuPostShaders.PostVs(), fs);
+        if (prog == 0u) { return false; }
+        uScene = GlBridge.UniformLoc(gl, prog, "uScene");
+        uDepth = GlBridge.UniformLoc(gl, prog, "uDepth");
+        uVp = GlBridge.UniformLoc(gl, prog, "uVP");
+        uInvVp = GlBridge.UniformLoc(gl, prog, "uInvVP");
+        uCamPos = GlBridge.UniformLoc(gl, prog, "uCamPos");
+        uParams = GlBridge.UniformLoc(gl, prog, "uParams");
+        return true;
+    }
+
+    public static int Apply(int surfaceId, nint vpColMajor, nint invVpColMajor,
+                            float camX, float camY, float camZ,
+                            float strength, float maxDist, float thickness, float fresnelF0) {
+        GameGpuState.EnsureInit();
+        if (surfaceId < 0 || surfaceId >= GameGpuState.SurfaceCap
+            || vpColMajor == (nint)0 || invVpColMajor == (nint)0 || strength <= 0.001f) {
+            return 0;
+        }
+        bool wasInFrame = GameGpuState.FrameSurface == surfaceId;
+        if (wasInFrame) { GameGpuRenderer.EndFrame3D(); }
+        GpuFrameInfo frame;
+        if (!GlBridge.GpuBegin(surfaceId, out frame)) { return 0; }
+        int result = 0;
+        if (GameGpuResources.PrepareFast(frame) && frame.Width > 0 && frame.Height > 0) {
+            GlApi gl = GameGpuState.Gl;
+            gl.BindFramebuffer(GlBridge.FRAMEBUFFER, frame.Framebuffer);
+            bool depthOk = GameGpuResources.DepthReady(surfaceId, frame);
+            if (depthOk && gl.HasBlitFramebuffer
+                && GameGpuResources.PostTargetReady(frame)
+                && GameGpuResources.PostDepthReady(frame)
+                && EnsureProgram(gl)) {
+                gl.Disable(GlBridge.SCISSOR_TEST);
+                gl.Disable(GlBridge.DEPTH_TEST);
+                gl.Disable(GlBridge.BLEND);
+
+                gl.BindFramebuffer(GlBridge.READ_FRAMEBUFFER, frame.Framebuffer);
+                gl.BindFramebuffer(GlBridge.DRAW_FRAMEBUFFER, GameGpuResources.PostFbo);
+                gl.BlitFramebuffer(0, 0, frame.Width, frame.Height, 0, 0, frame.Width, frame.Height,
+                    GlBridge.COLOR_BUFFER_BIT, GlBridge.NEAREST);
+                gl.BindFramebuffer(GlBridge.DRAW_FRAMEBUFFER, GameGpuResources.PostDepthFbo);
+                gl.BlitFramebuffer(0, 0, frame.Width, frame.Height, 0, 0, frame.Width, frame.Height,
+                    GlBridge.DEPTH_BUFFER_BIT, GlBridge.NEAREST);
+
+                gl.BindFramebuffer(GlBridge.FRAMEBUFFER, frame.Framebuffer);
+                gl.Viewport(0, 0, frame.Width, frame.Height);
+                gl.UseProgram(prog);
+                gl.ActiveTexture(GlBridge.TEXTURE0);
+                gl.BindTexture(GlBridge.TEXTURE_2D, GameGpuResources.PostTex);
+                gl.ActiveTexture(GlBridge.TEXTURE0 + 1u);
+                gl.BindTexture(GlBridge.TEXTURE_2D, GameGpuResources.PostDepthTex);
+                if (uScene >= 0) { gl.Uniform1i(uScene, 0); }
+                if (uDepth >= 0) { gl.Uniform1i(uDepth, 1); }
+                if (uVp >= 0) { gl.UniformMatrix4fv(uVp, 1, 0, vpColMajor); }
+                if (uInvVp >= 0) { gl.UniformMatrix4fv(uInvVp, 1, 0, invVpColMajor); }
+                if (uCamPos >= 0) {
+                    nint p = GameGpuState.FloatBuf + GameGpuState.OffTmpVec;
+                    Span<float> v = new Span<float>(p, 3);
+                    v[0] = camX; v[1] = camY; v[2] = camZ;
+                    gl.Uniform3fv(uCamPos, 1, p);
+                }
+                if (uParams >= 0) {
+                    gl.Uniform4f(uParams, strength, maxDist > 1.0f ? maxDist : 24.0f,
+                        thickness > 0.05f ? thickness : 0.6f, fresnelF0 > 0.01f ? fresnelF0 : 0.12f);
+                }
+                gl.BindVertexArray(GameGpuResources.PostVao);
+                GameGpuFrameStats.Draw(1);
+                gl.DrawArrays(GlBridge.TRIANGLES, 0, 3);
+                gl.BindVertexArray(0u);
+                gl.ActiveTexture(GlBridge.TEXTURE0);
+                result = 1;
+            }
+        }
+        GameGpuState.InvalidateGlCache();
+        GlBridge.GpuEnd(surfaceId);
+        return result;
+    }
+}

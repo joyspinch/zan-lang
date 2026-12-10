@@ -1,0 +1,366 @@
+using System;
+using System.Collections.Generic;
+using Gui;
+using Zan.Game.Core;
+using Zan.Game.Foundation;
+using Zan.Game.Kit;
+using Zan.Game.Mobile;
+using Gui.Backend;
+
+namespace Zan.Game.Foundation.Gui;
+
+// GUI 运行时应用主循环回调。宿主在 Run() 里按固定顺序回调：
+// Start → 每帧 { Event* → FixedUpdate×N → Update → Render } → Stop。
+// * Event 对每个输入事件各调一次（kind 1=鼠标移动 2=鼠标按下
+// 3=鼠标释放 4=键按下 5=键抬起——Win32Shell/App 控件分发同一
+// 编码，keycode/按钮见 Event 参数）；FixedUpdate 一帧内可能触发
+// 多次（追帧）也可能零次；Render 的 alpha 是 0..1 的帧间插值系数。
+// 渲染回调给 Gui.Canvas（软件光栅 + 各平台原生 present）——
+// 窗口、事件泵与呈现全部由 packages/Zan.Gui 的原生
+// 外壳承担（Windows GDI / Linux X11 / macOS / OHOS / Android
+// NativeActivity+GL）。
+public class GuiHost {
+    public string title;
+    public int logicalWidth;
+    public int logicalHeight;
+    public int targetFrameMilliseconds;
+    public App app;
+    public InputMap input;
+    public TouchRouter touch;
+    public bool simulateTouchWithMouse;
+    private bool simTouchMouseDown;
+    public FixedStepClock clock;
+    public HudLayer hud;
+    public bool running;
+    public int lastTick;
+    // 挂载的游戏视口：每帧在固定步长逻辑阶段统一步进
+    public List<GameViewport> viewports;
+    Control contentRoot;
+    private int frameMinIntervalMs;
+    private int frameMaxFps;
+    // App 建好、窗口尚未 Show 时回调一次（见 OnAppCreated）。
+    Action<App> appCreated;
+
+    public void SetFrameIntervalMs(int ms) { this.frameMinIntervalMs = ms > 0 ? ms : 0; }
+    public int FrameIntervalMs() { return this.frameMinIntervalMs; }
+    public void SetMaxFps(int fps) {
+        this.frameMaxFps = fps > 0 ? fps : 0;
+        if (this.app != null) { this.app.SetMaxFps((double)this.frameMaxFps); }
+    }
+    public int MaxFps() { return this.frameMaxFps; }
+    private void ScheduleNextFrame() {
+        if (this.frameMaxFps > 0) { this.app.RequestCappedAnimationFrame(); }
+        else if (this.frameMinIntervalMs > 0) { this.app.RequestAnimationFrame(this.frameMinIntervalMs); }
+        else { this.app.RequestAnimationFrame(); }
+    }
+
+    // 在窗口首次显示前拿到 App：UiDriver 自动化（ZAN_UI_SCRIPT /
+    // ZAN_UI_DUMP）在窗口显示时启动会话，loop.Start 已晚于显示，只能在
+    // 这里 Enable。宿主侧：
+    //   host.OnAppCreated((Gui.App a) => Gui.Backend.UiDriver.Enable(a));
+    // 用回调而非 GuiHost 直接调用 UiDriver：Testing 是旁路层，不用的
+    // 程序不该被拉进来。
+    public void OnAppCreated(Action<App> callback) { this.appCreated = callback; }
+
+    // Declare visual ownership explicitly; attaching logic never guesses paint order.
+    public void SetContentRoot(Control root) {
+        if (root is InputRootAdapter) { return; }
+        if (this.app != null && !this.hud.SetContentRoot(this.app, root)) { return; }
+        this.contentRoot = root;
+        if (root != null && this.app != null) { root.InheritApp(this.app); }
+    }
+
+    // fixedStepMilliseconds <= 0 时取 16ms（约 60Hz）。
+    public GuiHost(string title, int logicalWidth, int logicalHeight,
+            int fixedStepMilliseconds) {
+        this.title = title;
+        this.logicalWidth = logicalWidth;
+        this.logicalHeight = logicalHeight;
+        this.targetFrameMilliseconds = fixedStepMilliseconds;
+        if (this.targetFrameMilliseconds <= 0) {
+            this.targetFrameMilliseconds = 16;
+        }
+        this.input = new InputMap();
+        this.touch = new TouchRouter();
+        this.simulateTouchWithMouse = false;
+        this.simTouchMouseDown = false;
+        this.clock =
+            new FixedStepClock(this.targetFrameMilliseconds, 6);
+        this.hud = new HudLayer();
+        this.running = false;
+        this.lastTick = 0;
+        this.viewports = new List<GameViewport>();
+    }
+
+    // 获取 HUD 挂载层，供挂载标准 GUI 组件。
+    public HudLayer Hud() {
+        return this.hud;
+    }
+
+    // 把游戏视口挂到宿主：每帧在固定步长逻辑阶段（FixedUpdate 之后、
+    // Update 之前）统一调用 StepLogic()，渲染帧（OnPaint）不再推进
+    // 逻辑与输入刷新——逻辑帧率与渲染帧率、重绘次数彻底解耦。
+    public void AttachViewport(GameViewport vp) {
+        if (vp == null || this.viewports.Contains(vp)) { return; }
+        this.viewports.Add(vp);
+        vp.MarkHostDriven();
+    }
+
+    // 运行主循环直到退出：轮询事件 → 推进固定步长时钟 →
+    // 依次回调 loop 的 Update/Render（在 App 的 BeginFrame/
+    // PresentFrame 之间）。App 使用当前显示器的刷新节奏；
+    // 关窗（Process 返回 false）结束循环。正常返回 true。
+    public bool Run(IGuiHostLoop loop) {
+        if (loop == null) { return false; }
+        #if ANDROID
+        Environment.SetEnvironmentVariable("ZAN_GUI_BACK_AS_ESCAPE", "1");
+        #endif
+        this.app = App.CreateDarkStage(this.title, this.logicalWidth,
+                                       this.logicalHeight);
+        if (this.app == null) { return false; }
+        if (this.frameMaxFps > 0) { this.app.SetMaxFps((double)this.frameMaxFps); }
+        if (this.appCreated != null) { this.appCreated(this.app); }
+        this.running = true;
+        this.lastTick = BackendWindow.GetTickMs();
+        loop.Start(this);
+        if (this.contentRoot != null) { this.SetContentRoot(this.contentRoot); }
+        this.hud.Bind(this.app);
+        // 窗口在 loop.Start 配置完尺寸/全屏后再 Show，避免先闪现默认尺寸黑屏再切全屏。
+        if (this.running) {
+            this.app.Show();
+            this.app.RequestRedraw();
+        }
+        bool inputConsumed = true;
+        while (this.running) {
+            if (inputConsumed) {
+                this.input.BeginFrame();
+                this.touch.BeginFrame();
+                inputConsumed = false;
+            }
+            // 无输入时等显示帧，有输入时立即派发；排空阶段始终非阻塞。
+            if (!this.app.ProcessEvent()) { this.running = false; break; }
+            int drained = 0;
+
+            if (this.app.lastPollResult == 0) {
+
+                this.DispatchKeyEvent(loop);
+                drained = 1;
+            }
+            // Route every queued input once before advancing the frame.
+            while (drained < 32) {
+                int ev = this.app.PollOneEvent();
+                if (ev < 0) { this.running = false; break; }
+                if (ev == 0) { break; }
+
+                this.DispatchKeyEvent(loop);
+                drained = drained + 1;
+            }
+            if (!this.running) { break; }
+
+            // 窗口最小化/不可见（全平台）：跳过光栅化与上屏，靠 RequestWakeIn(60)
+            // 维持后台逻辑/心跳步进（不与 App.Events 的最小化深度休眠冲突）。
+            if (!this.app.window.IsVisible()) {
+                int nowMin = BackendWindow.GetTickMs();
+                int deltaMin = nowMin - this.lastTick;
+                if (deltaMin < 0) { deltaMin = 0; }
+                this.lastTick = nowMin;
+                this.clock.Advance(deltaMin);
+                while (this.clock.HasStep()) {
+                    loop.FixedUpdate(this, this.clock.ConsumeStep());
+                }
+                for (int i = 0; i < this.viewports.Count; i = i + 1) {
+                    this.viewports[i].StepLogic();
+                }
+                loop.Update(this, deltaMin);
+                inputConsumed = true;
+                this.app.RequestWakeIn(60);
+                continue;
+            }
+
+            // 高频输入（如 1000Hz 游戏鼠标）在 VBlank 到达前只即时派发输入，
+            // 不提前渲染空帧，同时保留本帧累积的按键边沿状态直到下一显示帧。
+            if (!this.app.needsRedraw) {
+                this.ScheduleNextFrame();
+                continue;
+            }
+
+            int now = BackendWindow.GetTickMs();
+            int delta = now - this.lastTick;
+            if (delta < 0) { delta = 0; }
+            this.lastTick = now;
+            this.clock.Advance(delta);
+            while (this.clock.HasStep()) {
+                loop.FixedUpdate(this, this.clock.ConsumeStep());
+            }
+            // 挂载的游戏视口在逻辑阶段统一步进（渲染帧不推进逻辑）
+            for (int i = 0; i < this.viewports.Count; i = i + 1) {
+                this.viewports[i].StepLogic();
+            }
+            loop.Update(this, delta);
+            inputConsumed = true;
+
+            this.app.BeginFrame();
+            // Optional participants own their geometry; SetContentRoot stays layout-neutral.
+            if (!this.app.PrepareStandardHostFrame()) { this.ScheduleNextFrame(); continue; }
+            // 窗口跟随（全平台）：画布 = 客户区/表面（桌面标题栏原生
+            // 通栏固顶、缩放照常重铺），游戏逻辑分辨率经 CDraw 视口
+            // 等比铺满内容区——短轴贴设计、长轴延展，任何窗口满铺：
+            // 零黑边、零变形。模板每帧 Render 开头用 StageWidth/Height
+            // 取延展后的逻辑范围作画。
+            CDraw.StageViewport(this.app.canvas, this.app.ContentTop(),
+                                this.logicalWidth, this.logicalHeight,
+                                CDraw.Argb(255, 24, 24, 28));
+            loop.Render(this, this.app.canvas, this.clock.Alpha());
+            if (!this.app.ContinuePreparedFrame()) { this.ScheduleNextFrame(); continue; }
+            this.hud.Paint(this.app);
+            if (!this.app.ContinuePreparedFrame()) { this.ScheduleNextFrame(); continue; }
+            // 标准 Gui 标题栏画在游戏内容之上（内容区从
+            // ContentTop() 之下开始）；全屏收起标题栏后自然消失。
+            this.app.RenderChrome(this.title);
+            if (!this.app.ContinuePreparedFrame()) { this.ScheduleNextFrame(); continue; }
+
+            // 先向系统预约下一帧刷新（如 Android AChoreographer），再提交当前帧交换缓冲，
+            // 避免 PresentFrame 跨越刷新沿时把下一帧回调推迟整整一个刷新周期。
+            this.ScheduleNextFrame();
+            this.app.PresentFrame();
+
+        }
+        this.ReleaseInput();
+        loop.Stop(this);
+        this.app.StopLoop();
+        this.running = false;
+        return true;
+    }
+
+    // 输入事件转发：键盘喂语义输入映射，键盘与鼠标都回调 loop.Event。
+    public void DispatchKeyEvent(IGuiHostLoop loop) {
+        if (!this.app.EventIsMine()) { return; }
+        int kind = this.app.window.EventKind();
+        if (kind == 9) { this.ReleaseInput(); }
+        if (kind == 4 || kind == 5) {
+            int keycode = this.app.window.EventKeyCode();
+            if (kind == 4) {
+                if (!this.app.IsKeyHandled() && !this.app.HasOverlays()) {
+                    this.input.ProcessKey(keycode, true);
+                }
+            } else {
+                this.input.ProcessKey(keycode, false);
+                for (int i = 0; i < this.viewports.Count; i = i + 1) {
+                    this.viewports[i].Input.OnKeyUp(keycode);
+                }
+            }
+            loop.Event(this, kind, keycode);
+            return;
+        }
+        if (kind == 15 || kind == 16 || kind == 17 || kind == 18) {
+            int pointerId = this.app.window.EventButton();
+            float sx = (float)CDraw.UnmapX(this.app.window.EventX());
+            float sy = (float)CDraw.UnmapY(this.app.window.EventY());
+            if (kind == 15) { this.touch.ProcessTouchDown(pointerId, sx, sy, BackendWindow.GetTickMs()); }
+            else if (kind == 16) { this.touch.ProcessTouchMove(pointerId, sx, sy); }
+            else if (kind == 17) { this.touch.ProcessTouchUp(pointerId, sx, sy); }
+            else { this.touch.ProcessTouchCancel(pointerId); }
+            loop.Event(this, kind, pointerId);
+            return;
+        }
+        if (kind == 1 || kind == 2 || kind == 3) {
+            int btn = this.app.window.EventButton();
+            if (this.simulateTouchWithMouse) {
+                float sx = (float)CDraw.UnmapX(this.app.window.EventX());
+                float sy = (float)CDraw.UnmapY(this.app.window.EventY());
+                if (kind == 2 && btn == 0) {
+                    this.simTouchMouseDown = true;
+                    this.touch.FeedSimulatedMouse(true, true, false, sx, sy, BackendWindow.GetTickMs());
+                } else if (kind == 1 && this.simTouchMouseDown) {
+                    this.touch.FeedSimulatedMouse(false, true, false, sx, sy, BackendWindow.GetTickMs());
+                } else if (kind == 3 && btn == 0 && this.simTouchMouseDown) {
+                    this.simTouchMouseDown = false;
+                    this.touch.FeedSimulatedMouse(false, false, true, sx, sy, BackendWindow.GetTickMs());
+                }
+            }
+            loop.Event(this, kind, btn);
+        }
+        // 竖直滚轮：kind 13，keycode 传滚动量（向上为正；两个平台的后端都把增量放在键码字段，横向滚动用修饰位 2 标出，这里不转发）
+        if (kind == 13 && (this.app.window.EventMods() & 2) == 0) {
+            loop.Event(this, 13, this.app.window.EventKeyCode());
+        }
+    }
+
+    // Fallback release is deliberately idempotent, including controls no longer focused.
+    public void ReleaseInput() {
+        this.input.ReleaseAll();
+        this.touch.CancelAll();
+        this.simTouchMouseDown = false;
+        for (int i = 0; i < this.viewports.Count; i = i + 1) {
+            this.viewports[i].OnInputFocusLost();
+        }
+    }
+
+    // 请求退出主循环（下一圈生效）。
+    public void RequestStop() { this.running = false; }
+    // 主循环是否仍在运行。
+    public bool Running() { return this.running; }
+
+    // 窗口可见且持有输入焦点。实时游戏在 Update 里据此自动暂停：
+    // 最小化时主循环仍在步进逻辑（见 Run），切走窗口不暂停就会让
+    // 玩家"回来已经死了"。移动端驱动恒报有焦点，靠可见性判断。
+    public bool WindowActive() {
+        if (this.app == null || this.app.window == null) { return false; }
+        return this.app.window.IsVisible() && this.app.window.IsFocused();
+    }
+    // 语义输入映射（模板用 BindKey 绑定动作到 Gui 键码）。
+    public InputMap Input() { return this.input; }
+    // 逻辑宽度（创建时请求；实际绘制范围看 canvas.Width()）。
+    public int Width() { return this.logicalWidth; }
+    // 逻辑高度。
+    public int Height() { return this.logicalHeight; }
+    // 宿主的 App（Start 之后有效；一般只在需要控件/皮肤时用）。
+    public App App() { return this.app; }
+    // 内容区顶部。视口契约下舞台坐标 0 基即内容区顶（桌面标题栏的
+    // 偏移已折进 CDraw.vpY；手机全屏无 chrome）——模板的
+    // Origin(0, ContentTop()) 自然退化为 0。
+    public int ContentTop() { return 0; }
+
+    // 延展后的逻辑舞台尺寸：短轴贴设计值、长轴随窗口比例变大
+    // （StageViewport 每帧帧首更新）。模板 Render 开头把它赋给自己
+    // 的 W/H 静态量，布局全部锚定 W/H 即自适应任意窗口。
+    public int StageWidth() { return CDraw.stageW; }
+    public int StageHeight() { return CDraw.stageH; }
+
+    // 指针的舞台（逻辑）坐标：桌面客户区像素经 CDraw 视口反变换；
+    // 手机上驱动交还原表面坐标，由同一视口反变换。
+    // 注意：仅适用于通过 CDraw.* 按 StageWidth/StageHeight 绘制的 2D 舞台；
+    // 若游戏直接用原生 Gui.Canvas（物理画布像素 0..canvas.Width()/Height()）绘制 3D/HUD，
+    // 请改用 CanvasMouseX()/CanvasMouseY() 与 CanvasTouchEventX()/CanvasTouchEventY()，
+    // 避免高 DPI 缩放或窗口缩放时点击热区按 1/vpS 漂移。
+    public int MouseX() { return CDraw.UnmapX(this.app.mouseX); }
+    public int MouseY() { return CDraw.UnmapY(this.app.mouseY); }
+
+    // 指针的原生画布（物理像素）坐标：与 Gui.Canvas (0..canvas.Width()/Height())
+    // 及 app.ContentTop() 1:1 对齐，高 DPI / 缩放窗口 / 手机屏零漂移。
+    public int CanvasMouseX() { return this.app != null ? this.app.mouseX : 0; }
+    public int CanvasMouseY() { return this.app != null ? this.app.mouseY : 0; }
+
+    // 移动端多指触控路由器（每帧自动 BeginFrame 并收集 kind 15..18 或鼠标模拟触摸）。
+    public TouchRouter Touch() { return this.touch; }
+    // 切换原生驱动触摸模式：0=默认UI滚动 1=单指拖拽+双指捏合 2=原始多指透传(kind 15..18)。
+    public void SetTouchInputMode(int mode) {
+        if (this.app != null) { this.app.SetTouchInputMode(mode); }
+    }
+    // 桌面调试用：开启后把鼠标左键按下/拖动/松开同步喂给 TouchRouter（pointerId=0）。
+    public void SetSimulateTouchWithMouse(bool enabled) {
+        this.simulateTouchWithMouse = enabled;
+        if (!enabled) {
+            this.simTouchMouseDown = false;
+            this.touch.CancelAll();
+        }
+    }
+    public bool SimulateTouchWithMouse() { return this.simulateTouchWithMouse; }
+    public int TouchEventX() { return this.app != null && this.app.window != null ? CDraw.UnmapX(this.app.window.EventX()) : 0; }
+    public int TouchEventY() { return this.app != null && this.app.window != null ? CDraw.UnmapY(this.app.window.EventY()) : 0; }
+    public int CanvasTouchEventX() { return this.app != null && this.app.window != null ? this.app.window.EventX() : 0; }
+    public int CanvasTouchEventY() { return this.app != null && this.app.window != null ? this.app.window.EventY() : 0; }
+    // 将 TouchRouter 的逻辑舞台坐标映射回原生画布物理像素坐标（保留浮点精度）。
+    public float StageToCanvasX(float sx) { return (float)CDraw.vpX + sx * ((float)CDraw.vpS / 65536.0f); }
+    public float StageToCanvasY(float sy) { return (float)CDraw.vpY + sy * ((float)CDraw.vpS / 65536.0f); }
+}
