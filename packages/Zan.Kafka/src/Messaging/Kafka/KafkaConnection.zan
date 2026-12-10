@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Interop;
+using System.Net.Buffers;
 using System.Net.Sockets;
 using System.Threading;
 
@@ -15,9 +16,12 @@ public class KafkaConnection {
     private nint sock;
     private bool connected;
     private int nextCorrelationId;
-    // 协程安全 I/O 门锁（lock(this)+Queue<AsyncGate>，零 OS Mutex 销毁竞态与泄漏）。
+    // 协程安全 I/O 门锁（私有 syncLock + Queue<AsyncGate>，零 OS Mutex 销毁竞态与泄漏）。
+    private object syncLock;
     private bool ioBusy;
     private Queue<AsyncGate> ioWaiters;
+    private IoPipe readPipe;
+    private byte[] lenScratch;
 
     public KafkaConnection(string host, int port) {
         this.host = host;
@@ -27,8 +31,11 @@ public class KafkaConnection {
         this.sock = -1;
         this.connected = false;
         this.nextCorrelationId = 1;
+        this.syncLock = new object();
         this.ioBusy = false;
         this.ioWaiters = new Queue<AsyncGate>();
+        this.readPipe = null;
+        this.lenScratch = new byte[4];
     }
 
     public static async KafkaConnection ConnectAsync(string host, int port) {
@@ -55,7 +62,7 @@ public class KafkaConnection {
     private async bool AcquireIoLockAsync() {
         while (true) {
             AsyncGate gate = null;
-            lock (this) {
+            lock (this.syncLock) {
                 if (!this.connected || this.sock < 0) { return false; }
                 if (!this.ioBusy) {
                     this.ioBusy = true;
@@ -75,11 +82,18 @@ public class KafkaConnection {
     private void ReleaseIoLock() {
         AsyncGate next = null;
         nint closeSock = -1;
-        lock (this) {
+        IoPipe closePipe = null;
+        lock (this.syncLock) {
             this.ioBusy = false;
-            if (!this.connected && this.sock >= 0) {
-                closeSock = this.sock;
-                this.sock = -1;
+            if (!this.connected) {
+                if (this.sock >= 0) {
+                    closeSock = this.sock;
+                    this.sock = -1;
+                }
+                if (this.readPipe != null) {
+                    closePipe = this.readPipe;
+                    this.readPipe = null;
+                }
             }
             if (this.ioWaiters != null && this.ioWaiters.Count() > 0) {
                 next = this.ioWaiters.Dequeue();
@@ -87,6 +101,9 @@ public class KafkaConnection {
         }
         if (closeSock >= 0) {
             Socket.Close(closeSock);
+        }
+        if (closePipe != null) {
+            closePipe.Dispose();
         }
         if (next != null) { next.Signal(); }
     }
@@ -97,7 +114,7 @@ public class KafkaConnection {
         if (!await this.AcquireIoLockAsync()) { return false; }
         try {
             nint s = -1;
-            lock (this) {
+            lock (this.syncLock) {
                 if (!this.connected || this.sock < 0) { return false; }
                 s = this.sock;
             }
@@ -141,7 +158,7 @@ public class KafkaConnection {
         if (!await this.AcquireIoLockAsync()) { return null; }
         try {
             nint s = -1;
-            lock (this) {
+            lock (this.syncLock) {
                 if (!this.connected || this.sock < 0) { return null; }
                 s = this.sock;
             }
@@ -176,8 +193,8 @@ public class KafkaConnection {
                 return null;
             }
 
-            // 3. 读取 4 字节响应总长度
-            byte[] lenBuf = new byte[4];
+            // 3. 读取 4 字节响应总长度（复用 lenScratch + IoPipe，零临时缓冲分配）
+            byte[] lenBuf = this.lenScratch;
             int rLen = await this.ReadExactAsync(s, lenBuf, 4);
             if (rLen < 4) {
                 this.Shutdown();
@@ -215,27 +232,36 @@ public class KafkaConnection {
 
     private async int ReadExactAsync(nint s, byte[] outBuf, int count) {
         if (s < 0 || outBuf == null || count <= 0) { return 0; }
+        if (this.readPipe == null) {
+            this.readPipe = new IoPipe();
+        }
+        IoPipe pipe = this.readPipe;
         int received = 0;
         long startMs = Stopwatch.GetMilliseconds();
-        byte[] tmp = this.timeoutMs > 0 ? new byte[count < 65536 ? count : 65536] : null;
         while (received < count) {
+            int avail = pipe.ReadableBytes();
+            if (avail > 0) {
+                int take = count - received;
+                if (take > avail) { take = avail; }
+                int got = pipe.Read(outBuf, received, take);
+                received = received + got;
+                if (received >= count) { break; }
+            }
             bool alive = false;
-            lock (this) { alive = this.connected; }
+            lock (this.syncLock) { alive = this.connected; }
             if (!alive) { return -1; }
+            int cap = pipe.ContiguousWritable();
+            if (cap <= 0) { return -1; }
+            int n = 0;
             if (this.timeoutMs > 0) {
                 int rem = this.timeoutMs - (int)(Stopwatch.GetMilliseconds() - startMs);
                 if (rem <= 0) { return -1; }
-                int want = count - received;
-                if (want > tmp.Length) { want = tmp.Length; }
-                int n = await Socket.RecvBytesAsync(s, tmp, want, rem);
-                if (n <= 0) { return -1; }
-                NativeMemory.Copy((nint)outBuf + (nint)received, (nint)tmp, n);
-                received = received + n;
+                n = await Socket.RecvPtrAsync(s, pipe.WritePtr(), cap, rem);
             } else {
-                int n = await Socket.RecvPtrAsync(s, (nint)outBuf + (nint)received, count - received);
-                if (n <= 0) { return -1; }
-                received = received + n;
+                n = await Socket.RecvPtrAsync(s, pipe.WritePtr(), cap);
             }
+            if (n <= 0) { return -1; }
+            pipe.AdvanceWriter(n);
         }
         return received;
     }
@@ -248,8 +274,9 @@ public class KafkaConnection {
     public void Close() {
         nint shutdownSock = -1;
         nint closeSock = -1;
+        IoPipe closePipe = null;
         List<AsyncGate> toWake = null;
-        lock (this) {
+        lock (this.syncLock) {
             this.connected = false;
             if (this.sock >= 0) {
                 shutdownSock = this.sock;
@@ -257,6 +284,10 @@ public class KafkaConnection {
                     closeSock = this.sock;
                     this.sock = -1;
                 }
+            }
+            if (!this.ioBusy && this.readPipe != null) {
+                closePipe = this.readPipe;
+                this.readPipe = null;
             }
             if (this.ioWaiters != null && this.ioWaiters.Count() > 0) {
                 toWake = new List<AsyncGate>();
@@ -270,6 +301,9 @@ public class KafkaConnection {
         }
         if (closeSock >= 0) {
             Socket.Close(closeSock);
+        }
+        if (closePipe != null) {
+            closePipe.Dispose();
         }
         if (toWake != null) {
             for (int i = 0; i < toWake.Count; i = i + 1) {

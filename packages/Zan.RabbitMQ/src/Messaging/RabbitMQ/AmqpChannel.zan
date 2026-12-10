@@ -33,6 +33,7 @@ public class AmqpChannel : IDisposable {
     private int deliveryBodyRemaining;
     private byte[] deliveryBodyBuf;
     private int deliveryBodyOffset;
+    private object syncLock;
 
     public int ChannelId() { return this.channelId; }
     public bool IsOpen() { return this.open; }
@@ -59,6 +60,7 @@ public class AmqpChannel : IDisposable {
         this.deliveryBodyRemaining = 0;
         this.deliveryBodyBuf = null;
         this.deliveryBodyOffset = 0;
+        this.syncLock = new object();
     }
 
     // 内部完成 Channel.Open / Channel.Open-Ok 握手
@@ -316,13 +318,13 @@ public class AmqpChannel : IDisposable {
 
         if (!await this.AcquireRpcLockAsync()) { return ""; }
         try {
-            lock (this) {
+            lock (this.syncLock) {
                 this.pendingConsumerQueue = queue;
                 this.pendingConsumerAutoAck = autoAck;
                 this.pendingConsumerHandler = handler;
             }
             bool ok = await this.ExecuteRpcLockedAsync(w.ToBytes(), AmqpConstants.CLASS_BASIC, AmqpConstants.METHOD_BASIC_CONSUME_OK);
-            lock (this) {
+            lock (this.syncLock) {
                 this.pendingConsumerQueue = null;
                 this.pendingConsumerHandler = null;
                 if (ok && this.declaredQueue.Length > 0) {
@@ -441,7 +443,7 @@ public class AmqpChannel : IDisposable {
         byte[] pkt = AmqpFrame.Encode(AmqpConstants.FRAME_METHOD, this.channelId, w.ToBytes(), w.Length());
         await c.SendRawAsync(pkt, pkt.Length);
         Gate g = null;
-        lock (this) {
+        lock (this.syncLock) {
             this.open = false;
             this.conn = null;
             g = this.pendingRpcGate;
@@ -457,7 +459,7 @@ public class AmqpChannel : IDisposable {
     public void Dispose() {
         AmqpConnection c = null;
         Gate g = null;
-        lock (this) {
+        lock (this.syncLock) {
             this.open = false;
             c = this.conn;
             this.conn = null;
@@ -482,7 +484,7 @@ public class AmqpChannel : IDisposable {
     private async bool AcquireRpcLockAsync() {
         while (true) {
             AsyncGate gate = null;
-            lock (this) {
+            lock (this.syncLock) {
                 if (!this.open) { return false; }
                 if (!this.rpcBusy) {
                     this.rpcBusy = true;
@@ -501,7 +503,7 @@ public class AmqpChannel : IDisposable {
 
     private void ReleaseRpcLock() {
         AsyncGate next = null;
-        lock (this) {
+        lock (this.syncLock) {
             this.rpcBusy = false;
             if (this.rpcWaiters != null && this.rpcWaiters.Count() > 0) {
                 next = this.rpcWaiters.Dequeue();
@@ -512,7 +514,7 @@ public class AmqpChannel : IDisposable {
 
     private void WakeRpcWaiters() {
         List<AsyncGate> toWake = null;
-        lock (this) {
+        lock (this.syncLock) {
             if (this.rpcWaiters != null && this.rpcWaiters.Count() > 0) {
                 toWake = new List<AsyncGate>();
                 while (this.rpcWaiters.Count() > 0) {
@@ -531,7 +533,7 @@ public class AmqpChannel : IDisposable {
     private async bool ExecuteRpcLockedAsync(byte[] methodPayload, int expectClass, int expectMethod) {
         AmqpConnection c = null;
         Gate g = new Gate();
-        lock (this) {
+        lock (this.syncLock) {
             c = this.conn;
             if (!this.open || c == null) {
                 g.Close();
@@ -553,11 +555,11 @@ public class AmqpChannel : IDisposable {
 
             // 在本次 RPC 专属 Gate 上异步等待事件唤醒（最多 10000ms 超时）
             await g.Wait(10000);
-            lock (this) {
+            lock (this.syncLock) {
                 return this.rpcSuccess;
             }
         } finally {
-            lock (this) {
+            lock (this.syncLock) {
                 if (this.pendingRpcGate == g) {
                     this.pendingRpcGate = null;
                 }
@@ -613,19 +615,19 @@ public class AmqpChannel : IDisposable {
             string qName = r.ReadShortString();
             int msgCnt = r.ReadLong();
             int consCnt = r.ReadLong();
-            lock (this) {
+            lock (this.syncLock) {
                 this.declaredQueue = qName;
                 this.messageCount = msgCnt;
                 this.consumerCount = consCnt;
             }
         } else if (cls == AmqpConstants.CLASS_QUEUE && (mtd == AmqpConstants.METHOD_QUEUE_PURGE_OK || mtd == AmqpConstants.METHOD_QUEUE_DELETE_OK)) {
             int msgCnt = r.ReadLong();
-            lock (this) {
+            lock (this.syncLock) {
                 this.messageCount = msgCnt;
             }
         } else if (cls == AmqpConstants.CLASS_BASIC && mtd == AmqpConstants.METHOD_BASIC_CONSUME_OK) {
             string tag = r.ReadShortString(); // 保存 consumer-tag 并在帧循环继续前立即登记消费者
-            lock (this) {
+            lock (this.syncLock) {
                 this.declaredQueue = tag;
                 if (tag.Length > 0 && this.consumers != null && this.pendingConsumerHandler != null) {
                     AmqpConsumer c = new AmqpConsumer(
@@ -642,7 +644,7 @@ public class AmqpChannel : IDisposable {
         if (cls == AmqpConstants.CLASS_CHANNEL && mtd == AmqpConstants.METHOD_CHANNEL_CLOSE) {
             int code = r.ReadShort();
             string text = r.ReadShortString();
-            lock (this) {
+            lock (this.syncLock) {
                 ackConn = this.conn;
                 this.rpcSuccess = false;
                 this.rpcError = text;
@@ -652,7 +654,7 @@ public class AmqpChannel : IDisposable {
             }
             channelClosedByBroker = true;
         } else {
-            lock (this) {
+            lock (this.syncLock) {
                 if (cls == this.expectedClass && mtd == this.expectedMethod) {
                     this.rpcSuccess = true;
                     toSignal = this.pendingRpcGate;
@@ -728,7 +730,7 @@ public class AmqpChannel : IDisposable {
 
         // 查找消费者并异步调度触发回调
         AmqpConsumer c = null;
-        lock (this) {
+        lock (this.syncLock) {
             if (this.consumers != null) {
                 this.consumers.TryGetValue(msg.consumerTag, out c);
             }
