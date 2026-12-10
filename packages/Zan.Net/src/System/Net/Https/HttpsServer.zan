@@ -2,6 +2,7 @@ using System;
 using System.Net.Sockets;
 using System.Net.Http;
 using System.Net.Tls;
+using System.Threading;
 
 namespace System.Net.Https;
 
@@ -97,20 +98,37 @@ public class HttpsServer : IDisposable {
         while (this.running) {
             nint clientSock = await this.listener.AcceptAsync();
             if (clientSock >= 0) {
-                bool accepted = false;
-                lock (this) {
-                    if (this.activeConnections < this.maxConnections) {
-                        this.activeConnections = this.activeConnections + 1;
-                        accepted = true;
-                    }
-                }
-                if (!accepted) {
+                if (!this.TryAcquireConnectionSlot()) {
                     // 与 HttpServer 同闸：TLS 连接各持 SSL/BIO 与缓冲，
                     // 超限连接直接挂断，不为它做握手/堆协程。
                     Socket.Close(clientSock);
                     continue;
                 }
                 Task.Spawn(HandleConnection(clientSock));
+            }
+        }
+    }
+
+    private bool TryAcquireConnectionSlot() {
+        while (true) {
+            int cur = Atomic.Load(ref this.activeConnections, MemoryOrder.Acquire);
+            if (cur >= this.maxConnections) {
+                return false;
+            }
+            if (Atomic.CompareExchangeBool(ref this.activeConnections, cur, cur + 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return true;
+            }
+        }
+    }
+
+    private void ReleaseConnectionSlot() {
+        while (true) {
+            int cur = Atomic.Load(ref this.activeConnections, MemoryOrder.Acquire);
+            if (cur <= 0) {
+                return;
+            }
+            if (Atomic.CompareExchangeBool(ref this.activeConnections, cur, cur - 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return;
             }
         }
     }
@@ -162,11 +180,7 @@ public class HttpsServer : IDisposable {
             }
         } finally {
             Socket.Close(clientSock);
-            lock (this) {
-                if (this.activeConnections > 0) {
-                    this.activeConnections = this.activeConnections - 1;
-                }
-            }
+            this.ReleaseConnectionSlot();
         }
     }
 }
