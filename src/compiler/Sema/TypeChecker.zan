@@ -44,7 +44,9 @@ public partial class TypeChecker {
     private Dictionary<int, int> exprNullableCallSym;
     private Dictionary<int, int> localNullableOriginSym;
     private Dictionary<int, int> localTernaryGuardSyms;
+    private HashSet<int> unsafeStringLocals;
     private SourceMap sourceMap;
+    private bool publishMode;
     private Dictionary<int, List<int>> nodeTupleElemTypes;
     private Dictionary<int, List<int>> symTupleElemTypes;
 
@@ -73,6 +75,9 @@ public partial class TypeChecker {
     private int symSystemBoolean;
     private int symSystemByteArray;
     private int symSystemArray;
+    private int symSystemSqlInterpolation;
+    private int symSystemHtmlInterpolation;
+    private int symSystemArgvInterpolation;
 
     public TypeChecker(
         AstArena arena,
@@ -113,7 +118,9 @@ public partial class TypeChecker {
         this.exprNullableCallSym = new Dictionary<int, int>();
         this.localNullableOriginSym = new Dictionary<int, int>();
         this.localTernaryGuardSyms = new Dictionary<int, int>();
+        this.unsafeStringLocals = new HashSet<int>();
         this.sourceMap = null;
+        this.publishMode = false;
         this.nodeTupleElemTypes = new Dictionary<int, List<int>>();
         this.symTupleElemTypes = new Dictionary<int, List<int>>();
 
@@ -140,6 +147,9 @@ public partial class TypeChecker {
         this.symSystemBoolean = interner.Intern("System.Boolean");
         this.symSystemByteArray = interner.Intern("System.ByteArray");
         this.symSystemArray = interner.Intern("System.Array");
+        this.symSystemSqlInterpolation = interner.Intern("System.SqlInterpolation");
+        this.symSystemHtmlInterpolation = interner.Intern("System.HtmlInterpolation");
+        this.symSystemArgvInterpolation = interner.Intern("System.ArgvInterpolation");
     }
 
     // Convenience full-pipeline runner: Pass 1 (Binder) -> Pass 2 (Binder) -> Pass 3 (TypeChecker).
@@ -150,7 +160,7 @@ public partial class TypeChecker {
         TargetSpec target,
         List<int> unitRoots
     ) {
-        return TypeChecker.Analyze(arena, interner, diag, target, unitRoots, null);
+        return TypeChecker.Analyze(arena, interner, diag, target, unitRoots, null, false);
     }
 
     public static SemaResult Analyze(
@@ -160,6 +170,18 @@ public partial class TypeChecker {
         TargetSpec target,
         List<int> unitRoots,
         SourceMap sourceMap
+    ) {
+        return TypeChecker.Analyze(arena, interner, diag, target, unitRoots, sourceMap, false);
+    }
+
+    public static SemaResult Analyze(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        List<int> unitRoots,
+        SourceMap sourceMap,
+        bool publishMode
     ) {
         TypeInterner types = new TypeInterner(target);
         SymbolTable symbols = new SymbolTable();
@@ -172,6 +194,7 @@ public partial class TypeChecker {
         types.IReadOnlyCollectionSymId = symbols.LookupFullName(interner.Intern("System.Collections.Generic.IReadOnlyCollection"));
         TypeChecker tc = new TypeChecker(arena, interner, diag, types, symbols, binder);
         tc.sourceMap = sourceMap;
+        tc.publishMode = publishMode;
         return tc.CheckAll(unitRoots);
     }
 
@@ -691,6 +714,7 @@ public partial class TypeChecker {
         this.exprNullableCallSym.Clear();
         this.localNullableOriginSym.Clear();
         this.localTernaryGuardSyms.Clear();
+        this.unsafeStringLocals.Clear();
     }
 
     private void TrackLocal(int symId, bool isAssigned) {
@@ -1118,6 +1142,9 @@ public partial class TypeChecker {
                 this.localNullableOriginSym[symId] = nullCallSym;
             }
             this.RecordTernaryNullDep(symId, n.B);
+            if (this.Types.UnwrapRef(varType) == this.Types.TypeString && this.IsUnsafeStringExpr(n.B)) {
+                this.unsafeStringLocals.Add(symId);
+            }
         }
         this.RecordNode(nodeId, varType, symId);
         if (n.A >= 0 && this.Arena.GetNode(n.A).Kind == AstKind.TypeTuple) {
@@ -1562,7 +1589,9 @@ public partial class TypeChecker {
                 result = this.Types.TypeChar;
                 break;
             case AstKind.LitString:
-                result = this.Types.TypeString;
+                result = this.IsSafeInterpHandlerType(expectedTypeId)
+                    ? this.Types.UnwrapRef(expectedTypeId)
+                    : this.Types.TypeString;
                 break;
             case AstKind.LitNull:
                 result = this.Types.TypeNull;
@@ -1630,7 +1659,9 @@ public partial class TypeChecker {
                 for (int i = 0; i < n.ListLen; i = i + 1) {
                     this.CheckExpr(this.Arena.GetChild(nodeId, i), this.Types.TypeError);
                 }
-                result = this.Types.TypeString;
+                result = this.IsSafeInterpHandlerType(expectedTypeId)
+                    ? this.Types.UnwrapRef(expectedTypeId)
+                    : this.Types.TypeString;
                 break;
             case AstKind.SizeOf: {
                 if (n.A >= 0) {
@@ -2393,7 +2424,10 @@ public partial class TypeChecker {
             this.CollectOwnerGenericBindings(recvType, ownerSymId, out ownerTpSyms, out ownerTpArgs);
 
             List<int> cands = this.Symbols.LookupMembers(ownerSymId, mem.NameId);
-            if (cands.Count > 0 && this.HasCallableMethodCandidate(ownerSymId, mem.NameId)) {
+            bool preferInterpExt = cands.Count > 0 &&
+                !this.HasSafeInterpMemberCandidate(cands, callNode.ListLen) &&
+                this.HasSafeInterpExtensionCandidate(callNodeId, recvType, mem.NameId, callNode);
+            if (cands.Count > 0 && !preferInterpExt && this.HasCallableMethodCandidate(ownerSymId, mem.NameId)) {
                 directResolved = this.TryCheckMethodOverloadCall(
                     callNodeId, ownerSymId, mem.NameId, ownerTpSyms, ownerTpArgs, methodTypeArgs, mem.Span,
                     out retType, out checkedArgs
@@ -2411,6 +2445,7 @@ public partial class TypeChecker {
                         );
                     }
                     this.RecordNode(memberNodeId, calledSym.TypeId, calledSymId);
+                    this.CheckSafeInterpolationBypass(callNodeId, ownerSymId, mem.NameId, calledSymId, cands, recvType);
                     this.CheckSharedTableCallWidth(callNodeId, ownerSymId, mem.NameId);
                     retType = this.ApplyCovariantThisReturn(calledSymId, recvType, retType);
                     this.RecordType(callNodeId, retType);
@@ -2573,6 +2608,11 @@ public partial class TypeChecker {
         int retType = this.Types.TypeError;
         List<int> argTypes = null;
         if (this.TryCheckMethodOverloadCall(callNodeId, ownerSymId, methodNameId, ownerTpSyms, ownerTpArgs, methodTypeArgs, errSpan, out retType, out argTypes)) {
+            int calledSymId = this.NodeSymbols[callNodeId];
+            if (calledSymId > 0) {
+                List<int> cands = this.Symbols.LookupMembers(ownerSymId, methodNameId);
+                this.CheckSafeInterpolationBypass(callNodeId, ownerSymId, methodNameId, calledSymId, cands, 0);
+            }
             return retType;
         }
         if (!this.curIsStatic && ownerSymId > 0) {
@@ -3081,6 +3121,11 @@ public partial class TypeChecker {
                 }
                 this.localTernaryGuardSyms.Remove(assignedTarget);
                 this.RecordTernaryNullDep(assignedTarget, n.B);
+                if (lhsType == this.Types.TypeString && this.IsUnsafeStringExpr(n.B)) {
+                    this.unsafeStringLocals.Add(assignedTarget);
+                } else {
+                    this.unsafeStringLocals.Remove(assignedTarget);
+                }
             }
             bool isOpIndexSet = this.TryCheckOpIndexSet(nodeId, n.A, rhsType);
             if (indexWrite && !isOpIndexSet) {
@@ -3098,6 +3143,9 @@ public partial class TypeChecker {
             }
         } else if (n.Op == TokenKind.PlusEq && lhsType == this.Types.TypeString) {
             // String compound concatenation accepts any value.
+            if (assignedTarget > 0 && !this.IsPureConstStringExpr(n.B)) {
+                this.unsafeStringLocals.Add(assignedTarget);
+            }
         } else if (n.Op == TokenKind.QuestionQuestionEq) {
             int unwrapped = this.Types.UnwrapNullable(lhsType);
             if (!this.Types.IsAssignable(unwrapped, rhsType, this.Symbols)) {
@@ -3630,5 +3678,243 @@ public partial class TypeChecker {
             }
         }
         return 0;
+    }
+
+    // ---- S6 Context-Aware Safe Interpolation Support ----
+
+    private bool IsSafeInterpHandlerType(int typeId) {
+        if (typeId <= 0) { return false; }
+        int unwrapped = this.Types.UnwrapRef(typeId);
+        SemaType ti = this.Types.GetType(unwrapped);
+        if (ti.Kind != TypeKind.Class || ti.SymId <= 0) { return false; }
+        int fn = this.Symbols.GetSymbol(ti.SymId).FullNameId;
+        return fn == this.symSystemSqlInterpolation ||
+               fn == this.symSystemHtmlInterpolation ||
+               fn == this.symSystemArgvInterpolation;
+    }
+
+    private int InferSafeInterpHandlerFromCandidates(
+        List<int> candidates,
+        int paramIdx,
+        List<int> ownerTpSyms,
+        List<int> ownerTpArgs,
+        List<int> methodTypeArgs,
+        List<int> checkedPrefixArgs,
+        bool isExtension
+    ) {
+        if (candidates == null) { return this.Types.TypeError; }
+        int bestHandler = this.Types.TypeError;
+        int bestCost = 1000000;
+        bool hasExplicitMethodTArgs = methodTypeArgs != null && methodTypeArgs.Count > 0;
+        for (int c = 0; c < candidates.Count; c = c + 1) {
+            int cid = candidates[c];
+            int pCount = this.Symbols.GetParamCount(cid);
+            if (paramIdx >= pCount) { continue; }
+            Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, paramIdx));
+            int pTid = isExtension ? ps.TypeId : this.Types.SubstituteType(ps.TypeId, ownerTpSyms, ownerTpArgs);
+            List<int> mtpSyms = null;
+            List<int> mtpArgs = null;
+            int mtpCount = this.Symbols.GetTypeParamCount(cid);
+            if (mtpCount > 0) {
+                mtpSyms = this.Symbols.GetTypeParamList(cid);
+                if (hasExplicitMethodTArgs && methodTypeArgs.Count == mtpCount) {
+                    mtpArgs = methodTypeArgs;
+                } else if (checkedPrefixArgs != null && checkedPrefixArgs.Count > 0) {
+                    mtpArgs = this.Symbols.InferMethodTypeArgsForCall(cid, mtpSyms, checkedPrefixArgs, ownerTpSyms, ownerTpArgs, this.Types);
+                    this.FillMissingInferredTypeArgs(cid, mtpSyms, mtpArgs, checkedPrefixArgs, ownerTpSyms, ownerTpArgs);
+                }
+                if (mtpArgs != null) {
+                    pTid = this.Types.SubstituteType(pTid, mtpSyms, mtpArgs);
+                }
+            }
+            if (!this.IsSafeInterpHandlerType(pTid)) { continue; }
+            int prefixCost = 0;
+            if (checkedPrefixArgs != null && checkedPrefixArgs.Count > 0) {
+                int prefixLimit = checkedPrefixArgs.Count < paramIdx ? checkedPrefixArgs.Count : paramIdx;
+                for (int k = 0; k < prefixLimit; k = k + 1) {
+                    int aTid = this.Types.UnwrapRef(checkedPrefixArgs[k]);
+                    if (this.Types.IsError(aTid)) { prefixCost = prefixCost + 5; continue; }
+                    int pkTid = this.Symbols.GetSymbol(this.Symbols.GetParam(cid, k)).TypeId;
+                    if (!isExtension) { pkTid = this.Types.SubstituteType(pkTid, ownerTpSyms, ownerTpArgs); }
+                    if (mtpSyms != null && mtpArgs != null) { pkTid = this.Types.SubstituteType(pkTid, mtpSyms, mtpArgs); }
+                    pkTid = this.Types.UnwrapRef(pkTid);
+                    if (pkTid == aTid) { }
+                    else if (this.Types.GetType(pkTid).Kind == TypeKind.TypeParam) { prefixCost = prefixCost + 5; }
+                    else if (this.Types.CanImplicitWiden(aTid, pkTid)) { prefixCost = prefixCost + 10; }
+                    else if (this.Types.IsAssignable(pkTid, aTid, this.Symbols)) { prefixCost = prefixCost + 20; }
+                    else { prefixCost = -1; break; }
+                }
+            }
+            if (prefixCost >= 0 && prefixCost < bestCost) {
+                bestCost = prefixCost;
+                bestHandler = this.Types.UnwrapRef(pTid);
+            }
+        }
+        return bestHandler;
+    }
+
+    private bool HasSafeInterpMemberCandidate(List<int> cands, int argCount) {
+        if (cands == null) { return false; }
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            int mid = cands[i];
+            if (this.Symbols.GetParamCount(mid) != argCount) { continue; }
+            for (int p = 0; p < argCount; p = p + 1) {
+                int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, p)).TypeId;
+                if (this.IsSafeInterpHandlerType(pt)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private bool HasSafeInterpExtensionCandidate(int callNodeId, int recvType, int methodNameId, AstNode callNode) {
+        List<int> extCands = this.Symbols.GetExtensionMethods(methodNameId);
+        if (extCands == null || extCands.Count == 0) { return false; }
+        int extArity = callNode.ListLen + 1;
+        for (int i = 0; i < extCands.Count; i = i + 1) {
+            int mid = extCands[i];
+            Symbol ms = this.Symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Method || !ms.IsStatic()) { continue; }
+            if (this.Symbols.GetParamCount(mid) != extArity) { continue; }
+            Symbol p0 = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, 0));
+            if ((p0.Flags & AstFlags.ThisParam()) == 0) { continue; }
+            if (!this.Types.IsAssignable(p0.TypeId, recvType, this.Symbols)) { continue; }
+            for (int a = 0; a < callNode.ListLen; a = a + 1) {
+                int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, a + 1)).TypeId;
+                if (!this.IsSafeInterpHandlerType(pt)) { continue; }
+                // Only divert member-call lookup to an extension overload when the argument is an interpolated string.
+                // Literal or dynamic string arguments keep binding to the instance method (so S0134/S0135 still triggers).
+                int argId = a < callNode.ListLen ? this.Arena.GetChild(callNodeId, a) : -1;
+                if (argId >= 0 && this.Arena.GetNode(argId).Kind == AstKind.InterpString) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool IsPureConstStringExpr(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitString || n.Kind == AstKind.LitNull) { return true; }
+        if (n.Kind == AstKind.Ident || n.Kind == AstKind.MemberAccess) {
+            int sid = nodeId < this.NodeSymbols.Length ? this.NodeSymbols[nodeId] : 0;
+            if (sid > 0) {
+                Symbol s = this.Symbols.GetSymbol(sid);
+                return (s.Flags & AstFlags.Const()) != 0;
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.Binary && n.Op == TokenKind.Plus) {
+            return this.IsPureConstStringExpr(n.A) && this.IsPureConstStringExpr(n.B);
+        }
+        return false;
+    }
+
+    private bool IsUnsafeStringExpr(int nodeId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.InterpString) { return true; }
+        if (n.Kind == AstKind.Binary && n.Op == TokenKind.Plus) {
+            return !this.IsPureConstStringExpr(nodeId);
+        }
+        if (n.Kind == AstKind.Ident) {
+            int sid = nodeId < this.NodeSymbols.Length ? this.NodeSymbols[nodeId] : 0;
+            return sid > 0 && this.unsafeStringLocals.Contains(sid);
+        }
+        if (n.Kind == AstKind.Call) {
+            int cs = nodeId < this.NodeSymbols.Length ? this.NodeSymbols[nodeId] : 0;
+            if (cs > 0) {
+                string mName = this.Symbols.GetSymbol(cs).NameId > 0 ? this.Interner.Get(this.Symbols.GetSymbol(cs).NameId) : "";
+                if (mName == "Concat" || mName == "Format") { return true; }
+            }
+        }
+        return false;
+    }
+
+    private int FindSafeInterpAlternativeForParam(
+        int argIndex,
+        int callArgCount,
+        List<int> memberCands,
+        int methodNameId,
+        int recvType
+    ) {
+        if (memberCands != null) {
+            for (int i = 0; i < memberCands.Count; i = i + 1) {
+                int mid = memberCands[i];
+                if (this.Symbols.GetParamCount(mid) != callArgCount) { continue; }
+                int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, argIndex)).TypeId;
+                if (this.IsSafeInterpHandlerType(pt)) { return this.Types.UnwrapRef(pt); }
+            }
+        }
+        if (recvType > 0 && methodNameId > 0) {
+            List<int> extCands = this.Symbols.GetExtensionMethods(methodNameId);
+            if (extCands != null) {
+                int extArity = callArgCount + 1;
+                for (int i = 0; i < extCands.Count; i = i + 1) {
+                    int mid = extCands[i];
+                    Symbol ms = this.Symbols.GetSymbol(mid);
+                    if (ms.Kind != SymbolKind.Method || !ms.IsStatic()) { continue; }
+                    if (this.Symbols.GetParamCount(mid) != extArity) { continue; }
+                    Symbol p0 = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, 0));
+                    if ((p0.Flags & AstFlags.ThisParam()) == 0) { continue; }
+                    if (!this.Types.IsAssignable(p0.TypeId, recvType, this.Symbols)) { continue; }
+                    int pt = this.Symbols.GetSymbol(this.Symbols.GetParam(mid, argIndex + 1)).TypeId;
+                    if (this.IsSafeInterpHandlerType(pt)) { return this.Types.UnwrapRef(pt); }
+                }
+            }
+        }
+        return 0;
+    }
+
+    private void CheckSafeInterpolationBypass(
+        int callNodeId,
+        int ownerSymId,
+        int methodNameId,
+        int resolvedSymId,
+        List<int> memberCands,
+        int recvType
+    ) {
+        if (resolvedSymId <= 0 || ownerSymId <= 0) { return; }
+        AstNode callNode = this.Arena.GetNode(callNodeId);
+        if (this.IsStdlibOrRuntimeFile(callNode.Span)) { return; }
+        int pCount = this.Symbols.GetParamCount(resolvedSymId);
+        if (callNode.ListLen != pCount) { return; }
+        for (int i = 0; i < pCount; i = i + 1) {
+            int pType = this.Types.UnwrapRef(this.Symbols.GetSymbol(this.Symbols.GetParam(resolvedSymId, i)).TypeId);
+            if (pType != this.Types.TypeString) { continue; }
+            int altHandlerTid = this.FindSafeInterpAlternativeForParam(i, callNode.ListLen, memberCands, methodNameId, recvType);
+            if (altHandlerTid <= 0) { continue; }
+
+            int argId = this.Arena.GetChild(callNodeId, i);
+            if (this.IsPureConstStringExpr(argId)) { continue; }
+
+            SemaType hti = this.Types.GetType(altHandlerTid);
+            int hFull = hti.SymId > 0 ? this.Symbols.GetSymbol(hti.SymId).FullNameId : 0;
+            bool isArgv = hFull == this.symSystemArgvInterpolation;
+            if (!isArgv && !this.IsUnsafeStringExpr(argId)) { continue; }
+
+            string ownerName = this.Symbols.GetSymbol(ownerSymId).NameId > 0 ? this.Interner.Get(this.Symbols.GetSymbol(ownerSymId).NameId) : "?";
+            string methName = this.Interner.Get(methodNameId);
+            string hName = hti.SymId > 0 && this.Symbols.GetSymbol(hti.SymId).NameId > 0
+                ? this.Interner.Get(this.Symbols.GetSymbol(hti.SymId).NameId)
+                : "SqlInterpolation";
+            string msg = "dynamic 'string' passed to '" + ownerName + "." + methName +
+                         "'; pass an interpolated string literal ($\"...\") directly so it uses '" + hName + "'";
+            string fix = "pass $\"...\" directly as '" + hName + "' instead of constructing a plain 'string'";
+            SourceSpan argSpan = this.Arena.GetNode(argId).Span;
+            if (this.publishMode) {
+                this.Diag.ReportRich(DiagSeverity.Error, "S0135", "security", msg, argSpan, fix, null, null);
+            } else {
+                this.Diag.ReportRich(DiagSeverity.Warning, "S0134", "security", msg, argSpan, fix, null, null);
+            }
+        }
+    }
+
+    private bool IsStdlibOrRuntimeFile(SourceSpan sp) {
+        if (!sp.IsValid() || this.sourceMap == null) { return false; }
+        SourceFile sf = this.sourceMap.GetFile(sp.FileId);
+        if (sf == null || sf.Path == null) { return false; }
+        string np = sf.Path.Replace("\\", "/");
+        return np.Contains("/stdlib/") || np.Contains("/src/runtime/") || np.StartsWith("<builtin");
     }
 }

@@ -72,27 +72,13 @@ AI 工作循环收敛为：**改代码 → `zan check` → 应用 fix-it**。
 
 ## 2. 高安全：换语义，不换语法
 
-### 2.1 S6 上下文感知的插值字符串
+### 2.1 S6 上下文感知的插值字符串（已落地）
 
-写法与现在完全相同，语义自动安全（参照 C# InterpolatedStringHandler）：
+**已落地**：见 `stdlib/System/SqlInterpolation.zan`、`stdlib/System/HtmlInterpolation.zan`、`stdlib/System/ArgvInterpolation.zan`、`stdlib/System/Diagnostics/Process.zan`、`packages/Zan.Data/src/System/Data/DbExecutorInterpolationExtensions.zan`、`packages/Zan.Web/src/Zan/Web/HttpContext.Response.zan` 及诊断 `S0134`（默认告警）/ `S0135`（`--publish` 报错）。直接传入 `$"..."` 时自动优先匹配上下文安全处理器重载（SQL 参数化、HTML 自动转义、Argv 拆分不经 shell）；拼接成普通 `string` 再传入时发 `S0134`/`S0135`。
 
-```csharp
-db.Query($"SELECT * FROM u WHERE name = {name}");  // 自动参数化
-html.Write($"<p>{comment}</p>");                    // 自动 HTML 转义
-Process.Run($"git log {branch}");                   // 按 argv 拆分，不经 shell
-```
+### 2.2 S7 包能力清单（已落地）
 
-接收方按参数类型（`SqlInterpolation` / `HtmlInterpolation` / `ArgvInterpolation`）
-决定转义规则；拼接成普通 `string` 再传入时在 `Standard` 档告警、`Production` 档报错。
-AI 生成代码中最常见的注入类漏洞在语言层消失。
-
-### 2.2 S7 包能力清单
-
-- 编译器从调用图推导每个包实际使用的能力：`Net`、`File`、`Process`、`Native`
-  （`DllImport`/`unsafe`）、`Registry`、`Clipboard` 等。
-- `zan.proj` 声明 `Capabilities`；`--publish` 校验「推导 ⊆ 声明」。
-- 三方包或 AI 生成的包「偷偷联网」即编译失败——供应链安全的语言级解法。
-  Zan 源码分发 + AOT 的模型让全程序静态检查天然可行。
+**已落地**：见 `docs/ZANC_CLI.md`（`--check-capabilities` / `--publish`）与诊断 `S0133`。编译器从调用图推导工程/包使用的 `Net`、`File`、`Process`、`Registry`、`Clipboard`、`Native` 能力，在声明了 `capabilities` 的 `zan.proj`/`zan.pkg`/`zan.json` 清单边界执行「推导 ⊆ 声明」门禁校验。
 
 ### 2.3 S8 可空引用流分析
 

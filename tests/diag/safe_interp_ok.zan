@@ -1,0 +1,154 @@
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Diagnostics;
+
+public class MockExecutor : IDbExecutor {
+    public string LastSql;
+    public DbParams LastParams;
+
+    public MockExecutor() {
+        this.LastSql = "";
+        this.LastParams = null;
+    }
+
+    public DbResult Query(string sql, DbParams prms) {
+        this.LastSql = sql;
+        this.LastParams = prms;
+        return DbResult.Empty();
+    }
+
+    public int Execute(string sql, DbParams prms) {
+        this.LastSql = sql;
+        this.LastParams = prms;
+        return prms != null ? prms.Count() : 0;
+    }
+
+    public DbResult Query(string sql) {
+        this.LastSql = "RAW:" + sql;
+        this.LastParams = null;
+        return DbResult.Empty();
+    }
+
+    public int Execute(string sql) {
+        this.LastSql = "RAW:" + sql;
+        this.LastParams = null;
+        return 0;
+    }
+
+    public string ExecuteScalar(string sql) { return ""; }
+    public string ExecuteScalar(string sql, DbParams prms) {
+        this.LastSql = sql;
+        this.LastParams = prms;
+        return "scalar";
+    }
+    public int GetProvider() { return DbProvider.SQLite; }
+
+    public async DbResult QueryAsync(string sql, DbParams prms) { return this.Query(sql, prms); }
+    public async int ExecuteAsync(string sql, DbParams prms) { return this.Execute(sql, prms); }
+    public async DbResult QueryAsync(string sql) { return this.Query(sql); }
+    public async int ExecuteAsync(string sql) { return this.Execute(sql); }
+    public async string ExecuteScalarAsync(string sql) { return this.ExecuteScalar(sql); }
+    public async string ExecuteScalarAsync(string sql, DbParams prms) { return this.ExecuteScalar(sql, prms); }
+}
+
+public class HtmlSink {
+    public string LastMode;
+    public string LastBody;
+
+    public HtmlSink() {
+        this.LastMode = "";
+        this.LastBody = "";
+    }
+
+    public void Write(string raw) {
+        this.LastMode = "raw";
+        this.LastBody = raw;
+    }
+
+    public void Write(HtmlInterpolation safeHtml) {
+        this.LastMode = "safe";
+        this.LastBody = safeHtml.Html;
+    }
+}
+
+public class Program {
+    private static void Fail(string msg) {
+        Console.WriteLine("FAIL: " + msg);
+        Environment.Exit(1);
+    }
+
+    public static int Main(string[] args) {
+        if (args != null && args.Length >= 2 && args[0] == "--child") {
+            Console.WriteLine("CHILD_ARG=" + args[1]);
+            return 0;
+        }
+
+        // 1. SqlInterpolation variable + typed parameter retention.
+        string evilSql = "'; DROP TABLE users; --";
+        int uid = 42;
+        double score = 3.5;
+        bool active = true;
+        SqlInterpolation q1 = $"SELECT * FROM users WHERE name = {evilSql} AND id = {uid} AND score = {score} AND active = {active}";
+        if (q1.Sql != "SELECT * FROM users WHERE name = @p0 AND id = @p1 AND score = @p2 AND active = @p3") {
+            Fail("unexpected q1.Sql: " + q1.Sql);
+        }
+        if (q1.FormatSql("?", -1) != "SELECT * FROM users WHERE name = ? AND id = ? AND score = ? AND active = ?") {
+            Fail("unexpected q1 '?': " + q1.FormatSql("?", -1));
+        }
+        if (q1.ParameterCount != 4) { Fail("expected 4 params"); }
+        if (q1.GetParamKind(0) != SqlInterpolation.KindText || q1.GetParamText(0) != evilSql) { Fail("param 0 text mismatch"); }
+        if (q1.GetParamKind(1) != SqlInterpolation.KindInt || q1.GetParamInt(1) != 42L) { Fail("param 1 int mismatch"); }
+        if (q1.GetParamKind(2) != SqlInterpolation.KindDouble || q1.GetParamDouble(2) < 3.4 || q1.GetParamDouble(2) > 3.6) { Fail("param 2 double mismatch"); }
+        if (q1.GetParamKind(3) != SqlInterpolation.KindInt || q1.GetParamInt(3) != 1L) { Fail("param 3 bool mismatch"); }
+
+        // 2. IDbExecutor extension overload selection prefers SqlInterpolation over Query(string).
+        MockExecutor mock = new MockExecutor();
+        mock.Query($"SELECT * FROM users WHERE name = {evilSql} AND id = {uid}");
+        if (mock.LastSql != "SELECT * FROM users WHERE name = ? AND id = ?") {
+            Fail("mock.Query did not select SqlInterpolation extension: " + mock.LastSql);
+        }
+        if (mock.LastParams == null || mock.LastParams.Count() != 2 || mock.LastParams.TextAt(0) != evilSql || mock.LastParams.IntAt(1) != 42L) {
+            Fail("mock.LastParams mismatch");
+        }
+        // Pure constant string literal stays valid without S0134/S0135.
+        mock.Execute("DELETE FROM temp_cache");
+        if (mock.LastSql != "RAW:DELETE FROM temp_cache") {
+            Fail("constant Execute mismatch: " + mock.LastSql);
+        }
+
+        // 3. HtmlInterpolation overload resolution + escaping of dynamic & string-literal holes.
+        HtmlSink sink = new HtmlSink();
+        string xss = "<script>alert('xss' & \"1\")</script>";
+        sink.Write($"<p class=\"bio\">{xss}</p><span>{uid}</span><i>{"<b>"}</i>");
+        if (sink.LastMode != "safe") { Fail("sink.Write did not choose HtmlInterpolation"); }
+        string expectedHtml = "<p class=\"bio\">&lt;script&gt;alert(&#39;xss&#39; &amp; &quot;1&quot;)&lt;/script&gt;</p><span>42</span><i>&lt;b&gt;</i>";
+        if (sink.LastBody != expectedHtml) {
+            Fail("unexpected HTML output: " + sink.LastBody);
+        }
+
+        // 4. ArgvInterpolation argv splitting without shell + hole isolation.
+        string pattern = "foo; rm -rf /";
+        int limit = 5;
+        string emptyArg = "";
+        ArgvInterpolation cmd = $"git log --grep={pattern} -n {limit} \"sub dir\" {emptyArg}";
+        if (cmd.Executable != "git") { Fail("unexpected executable: " + cmd.Executable); }
+        if (cmd.Count != 7) { Fail("expected 7 argv entries, got " + Convert.ToString(cmd.Count)); }
+        List<string> cmdArgs = cmd.Arguments;
+        if (cmdArgs[0] != "log" || cmdArgs[1] != "--grep=foo; rm -rf /" || cmdArgs[2] != "-n" ||
+            cmdArgs[3] != "5" || cmdArgs[4] != "sub dir" || cmdArgs[5] != "") {
+            Fail("unexpected argv list");
+        }
+
+        // 5. Real child execution via Process.Capture(ArgvInterpolation) bypasses shell metacharacters.
+        string metachars = "hello; echo INJECTED && exit 9";
+        string selfExe = Environment.ProcessPath;
+        ProcessResult pr = Process.Capture($"{selfExe} --child {metachars}");
+        if (pr.exitCode != 0 || pr.lines == null || pr.lines.Count == 0 || pr.lines[0] != "CHILD_ARG=" + metachars) {
+            Fail("Process.Capture(ArgvInterpolation) failed or interpreted shell metacharacters");
+        }
+
+        Console.WriteLine("SAFE_INTERP_OK");
+        return 0;
+    }
+}

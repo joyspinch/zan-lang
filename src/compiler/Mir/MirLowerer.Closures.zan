@@ -8,8 +8,118 @@ namespace Zan.Compiler.Mir;
 
 // Partial extension of MirLowerer: interpolated strings, closures/lambdas, await, and method groups.
 public partial class MirLowerer {
+    private bool IsSafeInterpHandlerType(int typeId) {
+        if (typeId <= 0 || this.Sema == null || this.Sema.Types == null || this.Interner == null) { return false; }
+        int unwrapped = this.Sema.Types.UnwrapRef(typeId);
+        SemaType ti = this.Sema.Types.GetType(unwrapped);
+        if (ti.Kind != TypeKind.Class || ti.SymId <= 0) { return false; }
+        int fnId = this.Sema.Symbols.GetSymbol(ti.SymId).FullNameId;
+        if (fnId <= 0) { return false; }
+        string fn = this.Interner.Get(fnId);
+        return fn == "System.SqlInterpolation" ||
+               fn == "System.HtmlInterpolation" ||
+               fn == "System.ArgvInterpolation";
+    }
+
+    private int LookupExactAppendFormatted(int handlerSym, int argTypeId) {
+        if (handlerSym <= 0 || this.Interner == null) { return 0; }
+        int nameId = this.Interner.Intern("AppendFormatted");
+        List<int> cands = this.Sema.Symbols.LookupMembers(handlerSym, nameId);
+        int unrefArg = this.Sema.Types.UnwrapRef(argTypeId);
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            int mid = cands[i];
+            Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Method || ms.IsStatic() || this.Sema.Symbols.GetParamCount(mid) != 1) { continue; }
+            int pTid = this.Sema.Types.UnwrapRef(this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(mid, 0)).TypeId);
+            if (pTid == unrefArg) { return mid; }
+        }
+        return 0;
+    }
+
+    private int LowerSafeInterpHandler(int nodeId, int handlerTypeId, bool isSingleLit) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        int unwrappedTid = this.Sema.Types.UnwrapRef(handlerTypeId);
+        int handlerSym = this.Sema.Types.GetType(unwrappedTid).SymId;
+        int createSym = handlerSym > 0 ? this.Sema.Symbols.LookupMember(handlerSym, this.Interner.Intern("Create")) : 0;
+        if (createSym <= 0) {
+            int fallback = this.AllocTemp(unwrappedTid, n.Span);
+            this.Emit(MirInst.MakeConstNull(fallback, unwrappedTid, n.Span));
+            return fallback;
+        }
+
+        int hLocal = this.AllocTemp(unwrappedTid, n.Span);
+        List<int> emptyArgs = new List<int>();
+        this.EmitCallOrInvoke(hLocal, unwrappedTid, createSym, emptyArgs, false, false, -1, n.Span);
+        this.TrackOwnedTemp(hLocal);
+
+        int appendLitSym = this.Sema.Symbols.LookupMember(handlerSym, this.Interner.Intern("AppendLiteral"));
+        int strFmtSym = this.LookupExactAppendFormatted(handlerSym, this.Sema.Types.TypeString);
+
+        if (isSingleLit) {
+            this.module.RegisterString(n.NameId);
+            if (appendLitSym > 0) {
+                int litLocal = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
+                this.Emit(MirInst.MakeConstString(litLocal, this.Sema.Types.TypeString, n.NameId, n.Span));
+                List<int> args = new List<int>();
+                args.Add(hLocal);
+                args.Add(litLocal);
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, appendLitSym, args, false, false, -1, n.Span);
+            }
+            return hLocal;
+        }
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int childId = this.Arena.GetChild(nodeId, i);
+            AstNode cn = this.Arena.GetNode(childId);
+            if (cn.Kind == AstKind.LitString && cn.Flags == AstFlags.Const()) {
+                this.module.RegisterString(cn.NameId);
+                if (appendLitSym > 0) {
+                    int litLocal = this.AllocTemp(this.Sema.Types.TypeString, cn.Span);
+                    this.Emit(MirInst.MakeConstString(litLocal, this.Sema.Types.TypeString, cn.NameId, cn.Span));
+                    List<int> args = new List<int>();
+                    args.Add(hLocal);
+                    args.Add(litLocal);
+                    this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, appendLitSym, args, false, false, -1, cn.Span);
+                }
+                continue;
+            }
+
+            int partVal = this.LowerExpr(childId);
+            int partType = partVal >= 0 ? this.curFunc.Locals[partVal].TypeId : this.GetNodeTypeSubst(childId);
+            bool hasFmt = false;
+            if (i + 1 < n.ListLen) {
+                int nextId = this.Arena.GetChild(nodeId, i + 1);
+                AstNode nextNode = this.Arena.GetNode(nextId);
+                if (nextNode.Kind == AstKind.LitString && nextNode.Flags == TokenFlags.HasEscapes()) {
+                    i = i + 1;
+                    partVal = this.FormatInterpPart(partVal, partType, nextNode.NameId, n.Span);
+                    partType = this.Sema.Types.TypeString;
+                    hasFmt = true;
+                }
+            }
+
+            int targetMeth = hasFmt ? strFmtSym : this.LookupExactAppendFormatted(handlerSym, partType);
+            int argVal = partVal;
+            if (targetMeth <= 0) {
+                argVal = this.EnsureStringLocal(partVal, partType, cn.Span);
+                targetMeth = strFmtSym;
+            }
+            if (targetMeth > 0) {
+                List<int> args = new List<int>();
+                args.Add(hLocal);
+                args.Add(argVal);
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, targetMeth, args, false, false, -1, cn.Span);
+            }
+        }
+        return hLocal;
+    }
+
     private int LowerInterpString(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
+        int targetType = this.GetNodeTypeSubst(nodeId);
+        if (this.IsSafeInterpHandlerType(targetType)) {
+            return this.LowerSafeInterpHandler(nodeId, targetType, false);
+        }
         if (n.ListLen == 0) {
             int empty = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
             this.Emit(MirInst.MakeConstString(empty, this.Sema.Types.TypeString, 0, n.Span));
