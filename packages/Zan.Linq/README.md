@@ -1,6 +1,6 @@
 # Zan.Linq
 
-LINQ 风格的序列算子（纯 Zan，无原生依赖）。`using System.Linq;`
+LINQ 风格的序列算子（纯 Zan，无原生依赖）。`using Zan.Linq;`
 按需拉入，命名空间保留零破坏。
 
 ## 内容（stdlib/System/Linq 整目录迁入）
@@ -20,4 +20,4 @@ LINQ 风格的序列算子（纯 Zan，无原生依赖）。`using System.Linq;`
 ## 边界
 
 生成器子编译（`--no-packages`）的闭包不含 Linq——`GenDbEmit.zan` 里的
-`using System.Linq;` 只是生成代码的字符串字面量，不是真实依赖（已核验）。
+`using Zan.Linq;` 只是生成代码的字符串字面量，不是真实依赖（已核验）。

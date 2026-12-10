@@ -293,6 +293,7 @@ PREFIX_ALIGNED_PACKAGES = {
     "Zan.Industrial",
     "Zan.Jobs",
     "Zan.Kafka",
+    "Zan.Linq",
     "Zan.Mapping",
     "Zan.Media",
     "Zan.Messaging",

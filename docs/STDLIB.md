@@ -329,7 +329,7 @@ There is no `Capacity`, `Find`, `FindAll`, `Map`, `Aggregate`, `ToArray` or
 - `System.ListExtensions` (`stdlib/System/Extensions/ListExtensions.zan`):
   `Remove(item)`, `GetRange(start, count)`, and `Sort()` overloads for
   `List<int>`, `List<double>` and `List<string>`.
-- `System.Linq.Enumerable` (`packages/Zan.Linq/src/System/Linq/Enumerable.zan`, see §3.6):
+- `Zan.Linq.Enumerable` (`packages/Zan.Linq/src/Zan/Linq/Enumerable.zan`, see §3.6):
   `Where`, `Select`, `SelectMany`, `Any`, `All`, `Count`, `First(OrDefault)`,
   `Last(OrDefault)`, `Single(OrDefault)`, `Take`, `Skip`, `Reverse`,
   `OrderBy*`, `GroupBy`, `Contains`, `Distinct`, `In`, `Like`, `Aggregate`,
@@ -554,14 +554,14 @@ See the `tests/conformance/http_forwarder_stream.zan` and
 
 ---
 
-### 3.6 System.Linq.Enumerable
+### 3.6 Zan.Linq.Enumerable
 
 Eager, typed LINQ-style operators over `List<T>` (extension methods; the
 static form `Enumerable.Where(list, pred)` also works). Every operator
 materialises its result into a new `List`.
 
 ```csharp
-namespace System.Linq;
+namespace Zan.Linq;
 
 class Enumerable {
     // filtering / projection
