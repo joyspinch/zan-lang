@@ -64,7 +64,7 @@ endif()
 
 # Verify exact .html:line:col compile-time diagnostics (G1001 unknown widget + G1007 missing handler)
 file(WRITE ${stage_dir}/Broken.html "<div>\n  <zan-no-such-widget id=\"x\" />\n  <button @click=\"MissingHandler\">Go</button>\n</div>\n")
-file(WRITE ${stage_dir}/Broken.zan "using System;\nusing Gui;\nusing Gui.Markup;\n[HtmlView(\"Broken.html\")]\npublic partial class BrokenView : Form {\n    public static void Main() {}\n}\n")
+file(WRITE ${stage_dir}/Broken.zan "using System;\nusing Zan.Gui;\nusing Zan.Gui.Markup;\nusing Zan.Gui.Markup.Forms;\n[HtmlView(\"Broken.html\")]\npublic partial class BrokenView : Form {\n    public static void Main() {}\n}\n")
 execute_process(
   COMMAND ${ZANC} ${stage_dir}/Broken.zan --auto-stdlib --package-project ${REPO_ROOT}
     --check-only -D ZAN_GUI_CPU_ONLY -D ZAN_GUI_LEAN

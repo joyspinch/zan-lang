@@ -1,0 +1,181 @@
+#if MACOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace Zan.Gui.Dialogs;
+
+// macOS：NSOpenPanel / NSSavePanel，经 ObjC 运行时（零外部进程）。必须在主线程（UI 线程）调用；
+// runModal 是应用模态的嵌套 run loop，返回即得结果。筛选器走 setAllowedFileTypes:（扩展名数组）。
+// 自动化验证钩子：ZAN_FILEDIALOG_AUTOCLOSE=ok|cancel[:毫秒] 让面板在模态 run loop 里延时自行确认/取消。
+internal static class MacFileDialog {
+    static bool loaded;
+    static nint fnGetClass;
+    static nint fnSel;
+    static nint fnSend;
+    static nint fnPoolPush;
+    static nint fnPoolPop;
+    static bool autoOk;
+
+    static bool Load() {
+        if (MacFileDialog.loaded) { return MacFileDialog.fnSend != (nint)0; }
+        MacFileDialog.loaded = true;
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint appKit = Interop.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
+        if (objc == (nint)0 || appKit == (nint)0) { return false; }
+        MacFileDialog.fnGetClass = Interop.Symbol(objc, "objc_getClass");
+        MacFileDialog.fnSel = Interop.Symbol(objc, "sel_registerName");
+        MacFileDialog.fnPoolPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        MacFileDialog.fnPoolPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        nint send = Interop.Symbol(objc, "objc_msgSend");
+        if (MacFileDialog.fnGetClass == (nint)0 || MacFileDialog.fnSel == (nint)0) { return false; }
+        MacFileDialog.fnSend = send;
+        return send != (nint)0;
+    }
+
+    static nint Cls(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnGetClass, p); } finally { Marshal.FreeHGlobal(p); }
+    }
+
+    static nint Sel(string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        try { return NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnSel, p); } finally { Marshal.FreeHGlobal(p); }
+    }
+
+    static nint Send(nint obj, string sel) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnSend, obj, MacFileDialog.Sel(sel));
+    }
+
+    static nint Send1(nint obj, string sel, nint a) {
+        if (obj == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnSend, obj, MacFileDialog.Sel(sel), a);
+    }
+
+    static void SendBool(nint obj, string sel, bool v) {
+        if (obj == (nint)0) { return; }
+        NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnSend, obj, MacFileDialog.Sel(sel), v ? 1 : 0);
+    }
+
+    // 自动释放的 NSString（调用方处于自动释放池内）。
+    static nint NsStr(string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnSend, MacFileDialog.Cls("NSString"),
+                MacFileDialog.Sel("stringWithUTF8String:"), p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    static string ReadNsString(nint ns) {
+        if (ns == (nint)0) { return null; }
+        nint utf8 = MacFileDialog.Send(ns, "UTF8String");
+        return utf8 != (nint)0 ? Marshal.PtrToStringUtf8(utf8) : null;
+    }
+
+    static string UrlPath(nint url) {
+        return url != (nint)0 ? MacFileDialog.ReadNsString(MacFileDialog.Send(url, "path")) : null;
+    }
+
+    internal static void Run(FileDialogRequest req) {
+        if (!MacFileDialog.Load()) {
+            req.Complete(FileDialogResult.Fail("AppKit unavailable"));
+            return;
+        }
+        nint pool = MacFileDialog.fnPoolPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnPoolPush) : (nint)0;
+        FileDialogResult result;
+        try {
+            result = MacFileDialog.RunPanel(req.Kind, req.Options);
+        } catch (Exception ex) {
+            result = FileDialogResult.Fail(ex.Message);
+        } finally {
+            if (pool != (nint)0 && MacFileDialog.fnPoolPop != (nint)0) { NativeMemory.InvokeWithCC<int>("c", MacFileDialog.fnPoolPop, pool); }
+        }
+        req.Complete(result);
+    }
+
+    static FileDialogResult RunPanel(FileDialogKind kind, FileDialogOptions o) {
+        bool save = kind == FileDialogKind.Save;
+        nint panel = MacFileDialog.Send(MacFileDialog.Cls(save ? "NSSavePanel" : "NSOpenPanel"), save ? "savePanel" : "openPanel");
+        if (panel == (nint)0) { return FileDialogResult.Fail("NSOpenPanel unavailable"); }
+        if (!save) {
+            bool folder = kind == FileDialogKind.Folder;
+            MacFileDialog.SendBool(panel, "setCanChooseFiles:", !folder);
+            MacFileDialog.SendBool(panel, "setCanChooseDirectories:", folder);
+            MacFileDialog.SendBool(panel, "setAllowsMultipleSelection:", !folder && o.AllowMultiple);
+            MacFileDialog.SendBool(panel, "setResolvesAliases:", true);
+            if (folder) { MacFileDialog.SendBool(panel, "setCanCreateDirectories:", true); }
+        } else {
+            MacFileDialog.SendBool(panel, "setCanCreateDirectories:", true);
+            if (o.DefaultName != null && o.DefaultName.Length > 0) {
+                MacFileDialog.Send1(panel, "setNameFieldStringValue:", MacFileDialog.NsStr(o.DefaultName));
+            }
+        }
+        if (o.Title != null && o.Title.Length > 0) {
+            // 现代 macOS 面板不显示标题栏，message 才可见；两者都设。
+            MacFileDialog.Send1(panel, "setTitle:", MacFileDialog.NsStr(o.Title));
+            MacFileDialog.Send1(panel, "setMessage:", MacFileDialog.NsStr(o.Title));
+        }
+        if (o.InitialDirectory != null && o.InitialDirectory.Length > 0) {
+            nint url = NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnSend, MacFileDialog.Cls("NSURL"),
+                MacFileDialog.Sel("fileURLWithPath:isDirectory:"), MacFileDialog.NsStr(o.InitialDirectory), 1);
+            MacFileDialog.Send1(panel, "setDirectoryURL:", url);
+        }
+        if (kind != FileDialogKind.Folder) {
+            List<string> exts = FileDialogText.AllExtensions(o.Filters);
+            if (exts.Count > 0) {
+                nint arr = MacFileDialog.Send(MacFileDialog.Cls("NSMutableArray"), "array");
+                for (int i = 0; i < exts.Count; i = i + 1) { MacFileDialog.Send1(arr, "addObject:", MacFileDialog.NsStr(exts[i])); }
+                MacFileDialog.Send1(panel, "setAllowedFileTypes:", arr);
+            }
+        }
+        MacFileDialog.autoOk = false;
+        MacFileDialog.ArmAutoClose(panel);
+        nint app = MacFileDialog.Send(MacFileDialog.Cls("NSApplication"), "sharedApplication");
+        if (app != (nint)0) { MacFileDialog.SendBool(app, "activateIgnoringOtherApps:", true); }
+        long response = (long)MacFileDialog.Send(panel, "runModal");
+        if (response == -1000L && MacFileDialog.autoOk) { response = 1L; } // 自动化钩子的 stopModal
+        if (response != 1L) { return FileDialogResult.Cancel(); } // NSModalResponseOK = 1
+        List<string> paths = new List<string>();
+        if (save) {
+            string p = MacFileDialog.UrlPath(MacFileDialog.Send(panel, "URL"));
+            if (p != null) { paths.Add(p); }
+        } else {
+            nint urls = MacFileDialog.Send(panel, "URLs");
+            long n = urls != (nint)0 ? (long)MacFileDialog.Send(urls, "count") : 0L;
+            for (long i = 0L; i < n && i < 100000L; i = i + 1L) {
+                nint u = NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnSend, urls, MacFileDialog.Sel("objectAtIndex:"), i);
+                string p = MacFileDialog.UrlPath(u);
+                if (p != null) { paths.Add(p); }
+            }
+        }
+        return FileDialogResult.Of(paths);
+    }
+
+    // ZAN_FILEDIALOG_AUTOCLOSE=ok|cancel[:ms]：performSelector:withObject:afterDelay:inModes:（含模态面板模式）。
+    static void ArmAutoClose(nint panel) {
+        string env = Environment.GetEnvironmentVariable("ZAN_FILEDIALOG_AUTOCLOSE");
+        if (env == null || env.Length == 0) { return; }
+        string action = env;
+        int ms = 800;
+        int colon = env.IndexOf(":");
+        if (colon > 0) {
+            action = env.Substring(0, colon);
+            ms = Convert.ToInt32(env.Substring(colon + 1));
+        }
+        // 面板本体跑在系统的远程面板服务里，向面板发 ok:/cancel: 会断开连接；改为结束应用的模态会话：
+        // ok → [NSApp stopModal]（runModal 返回 NSModalResponseStop，仅在本钩子武装时当作确认；URL 由客户端侧的
+        // 目录 + 文件名得出），cancel → abortModal。
+        nint app = MacFileDialog.Send(MacFileDialog.Cls("NSApplication"), "sharedApplication");
+        nint modes = MacFileDialog.Send(MacFileDialog.Cls("NSMutableArray"), "array");
+        MacFileDialog.Send1(modes, "addObject:", MacFileDialog.NsStr("NSModalPanelRunLoopMode"));
+        MacFileDialog.Send1(modes, "addObject:", MacFileDialog.NsStr("kCFRunLoopDefaultMode"));
+        bool ok = action == "ok";
+        NativeMemory.InvokeWithCC<nint>("c", MacFileDialog.fnSend, app, MacFileDialog.Sel("performSelector:withObject:afterDelay:inModes:"),
+            MacFileDialog.Sel(ok ? "stopModal" : "abortModal"), (nint)0, (double)ms / 1000.0, modes);
+        MacFileDialog.autoOk = ok;
+    }
+}
+#endif

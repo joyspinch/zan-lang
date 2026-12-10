@@ -1,0 +1,607 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace Zan.Gui.DataTable;
+
+public partial class DataTable {
+    // ---------- 透视视图（表格整体切换为交叉表） ----------
+
+    // 表格当前是否处于透视视图。
+    public static bool IsPivotView(DataTableState st) {
+        return st.pivotView;
+    }
+
+    // 把整个表格切换为透视投影：行维度 `rowCol`、列维度
+    // `colDim`（-1 = 无第二维度，退化为按行维度的单值汇总列）、
+    // 值 `valueCol` 按 `agg`（0 Sum，1 Average，2 Count，
+    // 3 Max，4 Min）聚合。聚合范围是“通过当前筛选的行”
+    // ——进入视图前的原始逐列筛选、筛选行与组合树在物化时
+    // 作用于原始列；之后视图层的筛选/排序再作用于交叉结果。
+    // 视图期间强制开启总计行（列总计，语义随 agg），退出时
+    // 恢复原状。返回 false 表示参数无效（维度/值列越界或重合）。
+    public static bool SetPivot(DataTableState st, List<DataColumn> cols, DataSource src,
+    int rowCol, int colDim, int valueCol, int agg) {
+        if (rowCol < 0 || rowCol >= cols.Count) { return false; }
+        if (valueCol < 0 || valueCol >= cols.Count || valueCol == rowCol) { return false; }
+        if (colDim == rowCol || colDim == valueCol || colDim >= cols.Count) { colDim = -1; }
+        if (agg < 0 || agg > 4) { agg = 0; }
+        if (st.transposeView) { DataTable.ExitTranspose(st); }
+        if (!st.pivotView) {
+            // 快照原视图的查询状态，退出时原样恢复。逐列
+            // 筛选/筛选行在视图期间换成全新列表：视图层的
+            // 筛选作用于交叉结果，不污染原始条件。
+            st.pvSavedFilters = st.filters;
+            st.pvSavedFilterRowText = st.filterRowText;
+            st.pvSavedGroupCols = st.groupCols;
+            st.pvSavedSortKeys = st.sortKeys;
+            st.pvSavedSummary = st.showSummary;
+            st.pvOrigCols = cols.Count;
+            st.pvOrigColsList = cols;
+            st.filters = new List<ColFilter>();
+            st.filterRowText = new List<string>();
+            st.groupCols = new List<int>();
+            st.sortKeys = new List<SortKey>();
+        }
+        st.pivotView = true;
+        // 列总计行随视图开启（退出时经 pvSavedSummary 还原）：
+        // 交叉表本身就是聚合结果，总计行是它的自然收尾。
+        st.showSummary = true;
+        st.pvRowCol = rowCol;
+        st.pvColDim = colDim;
+        st.pvValueCol = valueCol;
+        st.pivotAgg = agg;
+        st.pvInner = src;
+        st.pvSource = new PivotDataSource(st, src);
+        st.pvRowTitle = cols[rowCol].title;
+        st.pvColTitle = colDim >= 0 ? cols[colDim].title : "";
+        st.pvValTitle = cols[valueCol].title;
+        st.pvDirty = true;
+        DataTable.PivotEnsure(st, cols, src);
+        DataTable.PivotResetView(st);
+        // 强制下一帧对包装源整体重算（选区/显示模型随
+        // 行列语义变化重建）。
+        DataTable.InvalidateQuery(st);
+        return true;
+    }
+
+    // 切换聚合模式并立即重建交叉表。
+    public static void SetPivotAgg(DataTableState st, List<DataColumn> cols, DataSource src, int agg) {
+        if (agg < 0 || agg > 4) { agg = 0; }
+        st.pivotAgg = agg;
+        if (st.pivotView) {
+            st.pvDirty = true;
+            DataTable.PivotEnsure(st, cols, src);
+        }
+        DataTable.InvalidateQuery(st);
+    }
+
+    // 退出透视视图：恢复进入前的筛选/分组/排序/汇总，
+    // 裁掉生成列在按列状态里追加的槽位。
+    public static void ExitPivot(DataTableState st) {
+        if (!st.pivotView) { return; }
+        st.pivotView = false;
+        st.filters = st.pvSavedFilters != null ? st.pvSavedFilters : new List<ColFilter>();
+        st.filterRowText = st.pvSavedFilterRowText != null ? st.pvSavedFilterRowText : new List<string>();
+        st.groupCols = st.pvSavedGroupCols != null ? st.pvSavedGroupCols : new List<int>();
+        st.sortKeys = st.pvSavedSortKeys != null ? st.pvSavedSortKeys : new List<SortKey>();
+        st.showSummary = st.pvSavedSummary;
+        DataTable.TruncateColumnState(st, st.pvOrigCols);
+        st.pvDirty = false;
+        DataTable.PivotResetView(st);
+        DataTable.InvalidateQuery(st);
+    }
+
+    // 裁掉投影视图（透视/转置）在按列状态数组里追加的槽位。
+    internal static void TruncateColumnState(DataTableState st, int n) {
+        DataTable.TruncListI(st.colWidths, n);
+        DataTable.TruncListI(st.aggMode, n);
+        DataTable.TruncListI(st.aggValue, n);
+        DataTable.TruncListI(st.cfMin, n);
+        DataTable.TruncListI(st.cfMax, n);
+        DataTable.TruncListB(st.colHidden, n);
+        DataTable.TruncListI(st.colFreeze, n);
+        DataTable.TruncListD(st.aggReal, n);
+        DataTable.TruncListD(st.aggSumR, n);
+        DataTable.TruncListD(st.aggMinR, n);
+        DataTable.TruncListD(st.aggMaxR, n);
+        DataTable.TruncListD(st.cfMinR, n);
+        DataTable.TruncListD(st.cfMaxR, n);
+        DataTable.TruncListS(st.summaryText, n);
+        if (st.aggregates != null) {
+            while (st.aggregates.Count > n) { st.aggregates.RemoveAt(st.aggregates.Count - 1); }
+        }
+        if (st.cfExtents != null) {
+            while (st.cfExtents.Count > n) { st.cfExtents.RemoveAt(st.cfExtents.Count - 1); }
+        }
+        for (int k = st.colOrder.Count - 1; k >= 0; k = k - 1) {
+            if (st.colOrder[k] >= n) { st.colOrder.RemoveAt(k); }
+        }
+    }
+
+    // 选区/滚动复位：进入或退出视图后行列语义已变化，
+    // 旧位置一律无效。
+    public static void PivotResetView(DataTableState st) {
+        st.selected = new List<bool>(); st.selectedRev = st.selectedRev + 1;
+        if (st.selectionModel != null) { st.selectionModel.Clear(); }
+        DataTable.ClearMulti(st);
+        DataTable.ClearRange(st);
+        st.scrollRow = 0;
+        st.scrollX = 0;
+    }
+
+    // 下钻钉选：把 `value` 作为批量精确匹配钉到列 `col` 的
+    // 筛选上（清掉该列其它阶段，保证结果就这批行）。
+    public static void DrillPin(DataTableState st, int col, string value) {
+        if (col < 0 || value.Length == 0) { return; }
+        while (st.filters.Count <= col) { st.filters.Add(new ColFilter()); }
+        ColFilter f = st.filters[col];
+        f.Reset();
+        f.batchTerms.Add(value);
+        f.batchExact = true;
+        f.batchKeep = true;
+    }
+
+    // 透视单元格下钻：回到未聚合的底层行集——退出视图，
+    // 把当前格的行维度/列维度值钉成精确筛选，让恢复的
+    // 平面视图只显示交叉格背后的原始行。`r`/`c` 是透视源
+    // 行列索引（c = 0 是行标签列；无第二维度时只钉行维度）。
+    // 行索引越界（总计行/空白处）时不动作。
+    public static void PivotDrill(DataTableState st, int r, int c) {
+        if (!st.pivotView) { return; }
+        string rk = "";
+        if (r >= 0 && r < st.pvRowKeys.Count) { rk = st.pvRowKeys[r]; }
+        string ck = "";
+        if (st.pvColDim >= 0 && c >= 1 && c - 1 < st.pvColKeys.Count) {
+            ck = st.pvColKeys[c - 1];
+        }
+        if (rk.Length == 0) { return; }
+        DataTable.ExitPivot(st);
+        DataTable.DrillPin(st, st.pvRowCol, rk);
+        DataTable.DrillPin(st, st.pvColDim, ck);
+    }
+
+    // 从当前单元格范围推导透视配置并切换视图（右键菜单
+    // “从选区生成透视表”的入口）：行维度 = 范围第一列，
+    // 列维度 = 第一列之外最左的非值列，值 = 最右侧数值列。
+    public static bool PivotFromSelection(DataTableState st, List<DataColumn> cols, DataSource src) {
+        if (!DataTable.HasRange(st)) { return false; }
+        int c0 = DataTable.MinI(st.rangeC0, st.rangeC1);
+        int c1 = DataTable.MaxI(st.rangeC0, st.rangeC1);
+        int valCol = -1;
+        int cc = c1;
+        while (cc >= c0) {
+            if (cc >= 0 && cc < cols.Count && cols[cc].numeric) { valCol = cc; cc = c0 - 1; }
+            else { cc = cc - 1; }
+        }
+        if (valCol < 0) { return false; }
+        int rowCol = c0;
+        if (rowCol < 0 || rowCol >= cols.Count) { return false; }
+        int colDim = -1;
+        int scan = c0 + 1;
+        while (scan <= c1) {
+            if (scan != valCol && scan >= 0 && scan < cols.Count) { colDim = scan; scan = c1 + 1; }
+            else { scan = scan + 1; }
+        }
+        return DataTable.SetPivot(st, cols, src, rowCol, colDim, valCol, st.pivotAgg);
+    }
+
+    // 物化交叉聚合（pvDirty 时）：收集“通过当前筛选”的
+    // 底层行，按行/列键去重保序聚合成 pvRowKeys/pvColKeys/
+    // pvCells，并生成视图列描述 pvViewCols。
+    public static void PivotEnsure(DataTableState st, List<DataColumn> cols, DataSource src) {
+        if (!st.pvDirty) { return; }
+        st.pvDirty = false;
+        int rowCol = st.pvRowCol;
+        int valCol = st.pvValueCol;
+        int colDim = st.pvColDim;
+        if (colDim == rowCol || colDim == valCol || colDim >= cols.Count) { colDim = -1; }
+        if (rowCol < 0 || rowCol >= cols.Count
+        || valCol < 0 || valCol >= cols.Count || valCol == rowCol) {
+            st.pvRowKeys = new List<string>();
+            st.pvColKeys = new List<string>();
+            st.pvCells = new List<double>();
+            st.pvRowTot = new List<double>();
+            st.pvCellSum = new List<double>();
+            st.pvCellCnt = new List<int>();
+            st.pvCellMx = new List<double>();
+            st.pvCellMn = new List<double>();
+            st.pvViewCols = new List<DataColumn>();
+            return;
+        }
+
+        // 幸存行集：进入视图前的原始筛选状态（pvSaved*）
+        // 作用于原始列。服务端控制的源自己掌握行集，
+        // 本地阶段跳过（与 Recompute 的处置一致）。
+        List<ColFilter> of = st.pvSavedFilters;
+        List<string> ofr = st.pvSavedFilterRowText;
+        bool server = src.ServerControlled();
+        int today = DataTable.Today();
+        List<int> rows = new List<int>();
+        int i = 0;
+        while (i < src.RowCount()) {
+            bool pass = true;
+            if (!server) {
+                int cn = cols.Count;
+                if (of != null && of.Count < cn) { cn = of.Count; }
+                for (int fc = 0; fc < cn; fc = fc + 1) {
+                    ColFilter flt = of[fc];
+                    if (flt.Active() && !DataTable.CellPassesCol(flt, cols[fc],
+                    DataTable.CellTextRouted(cols, src, i, fc), today)) {
+                        pass = false;
+                    }
+                }
+                if (pass && ofr != null) {
+                    int rn = ofr.Count;
+                    if (rn > cols.Count) { rn = cols.Count; }
+                    for (int fr = 0; fr < rn; fr = fr + 1) {
+                        string q = ofr[fr];
+                        if (q.Length > 0 && !DataTable.ContainsCI(
+                        DataTable.CellTextRouted(cols, src, i, fr), q)) {
+                            pass = false;
+                        }
+                    }
+                }
+                if (pass && st.filterTree != null && DataTable.HasFilterTree(st)) {
+                    pass = DataTable.RowPassesFilterTree(st, cols, src, i, today);
+                }
+            }
+            if (pass) { rows.Add(i); }
+            i = i + 1;
+        }
+
+        // 键收集（保序去重，O(1) 哈希索引替代 O(R)/O(C) IndexOf）与值聚合。
+        // 无第二维度时列键固定为单个空串（单值汇总列）。
+        List<string> rkeys = new List<string>();
+        List<string> ckeys = new List<string>();
+        Dict<string, int> rkeyMap = new Dict<string, int>();
+        Dict<string, int> ckeyMap = new Dict<string, int>();
+        if (colDim < 0) { ckeys.Add(""); ckeyMap[""] = 0; }
+        int t = 0;
+        List<double> raw = new List<double>();
+        int maxPivotCols = 512;
+        long maxPivotCells = 2000000L;
+        int ri = 0;
+        while (ri < rows.Count) {
+            int row = rows[ri];
+            string rk = DataTable.CellTextRouted(cols, src, row, rowCol);
+            int gi = -1;
+            if (!rkeyMap.TryGetValue(rk, out gi)) {
+                long nextCells = (long)(rkeys.Count + 1) * (long)(ckeys.Count > 0 ? ckeys.Count : 1);
+                if (nextCells > maxPivotCells) { ri = ri + 1; continue; }
+                gi = rkeys.Count;
+                rkeys.Add(rk);
+                rkeyMap[rk] = gi;
+            }
+            int gj = 0;
+            if (colDim >= 0) {
+                string ck = DataTable.CellTextRouted(cols, src, row, colDim);
+                if (!ckeyMap.TryGetValue(ck, out gj)) {
+                    long nextCells = (long)(rkeys.Count > 0 ? rkeys.Count : 1) * (long)(ckeys.Count + 1);
+                    if (ckeys.Count >= maxPivotCols || nextCells > maxPivotCells) { ri = ri + 1; continue; }
+                    gj = ckeys.Count;
+                    ckeys.Add(ck);
+                    ckeyMap[ck] = gj;
+                }
+            }
+            double fv;
+            if (!DataTable.FormulaTryReal(cols, src, row, valCol, out fv)) {
+                fv = DataTable.ParseReal(src.CellText(row, valCol));
+            }
+            raw.Add((double)gi);
+            raw.Add((double)gj);
+            raw.Add(fv);
+            ri = ri + 1;
+        }
+        int nR = rkeys.Count;
+        int nC = ckeys.Count;
+        int nc2 = nR * nC;
+        List<double> sum = new List<double>();
+        List<int> cnt = new List<int>();
+        List<double> mx = new List<double>();
+        List<double> mn = new List<double>();
+        int z = 0;
+        while (z < nc2) {
+            sum.Add(0.0); cnt.Add(0); mx.Add(0.0); mn.Add(0.0);
+            z = z + 1;
+        }
+        while (t + 2 < raw.Count) {
+            int gi2 = (int)raw[t];
+            int gj2 = (int)raw[t + 1];
+            int ix = gi2 * nC + gj2;
+            double v = raw[t + 2];
+            sum[ix] = sum[ix] + v;
+            if (cnt[ix] == 0) { mx[ix] = v; mn[ix] = v; }
+            else {
+                if (v > mx[ix]) { mx[ix] = v; }
+                if (v < mn[ix]) { mn[ix] = v; }
+            }
+            cnt[ix] = cnt[ix] + 1;
+            t = t + 3;
+        }
+        List<double> cells = new List<double>();
+        z = 0;
+        while (z < nc2) {
+            double av = 0.0;
+            if (st.pivotAgg == 2) { av = (double)cnt[z]; }
+            else if (st.pivotAgg == 1) { if (cnt[z] > 0) { av = sum[z] / (double)cnt[z]; } }
+            else if (st.pivotAgg == 3) { if (cnt[z] > 0) { av = mx[z]; } }
+            else if (st.pivotAgg == 4) { if (cnt[z] > 0) { av = mn[z]; } }
+            else { av = sum[z]; }
+            cells.Add(av);
+            z = z + 1;
+        }
+        // 每格基础聚合持久化：列总计行（PivotFinalizeSummary）
+        // 从这里精确算出——含加权平均（Σsum/Σcnt）与跨格
+        // Max/Min，格均值的无权平均会算错加权场景。
+        st.pvCellSum = sum;
+        st.pvCellCnt = cnt;
+        st.pvCellMx = mx;
+        st.pvCellMn = mn;
+        // 行总计在“格间运算与列内一致”的聚合下物化：
+        // Sum 的行合计、Max 的行最大、Min 的行最小都是
+        // 良定义的；Average 的总计权重未知名义，Count 的
+        // 行总计等于该行各键的计数和——两者不物化，保持
+        // “总计”一列语义单一。
+        List<double> rowTot = new List<double>();
+        if (st.pivotAgg == 0 || st.pivotAgg == 3 || st.pivotAgg == 4) {
+            int gi3 = 0;
+            while (gi3 < nR) {
+                // Sum 直接累加；Max/Min 只在非空格上折叠——
+                // 空格聚值恒为 0，混进去会把 Min 拖成 0。
+                double rt = 0.0;
+                bool seen = false;
+                int gj3 = 0;
+                while (gj3 < nC) {
+                    int ix3 = gi3 * nC + gj3;
+                    double v = cells[ix3];
+                    if (st.pivotAgg == 0) { rt = rt + v; }
+                    else if (cnt[ix3] > 0) {
+                        if (!seen) { rt = v; seen = true; }
+                        else if (st.pivotAgg == 3) { if (v > rt) { rt = v; } }
+                        else { if (v < rt) { rt = v; } }
+                    }
+                    gj3 = gj3 + 1;
+                }
+                rowTot.Add(rt);
+                gi3 = gi3 + 1;
+            }
+        }
+        st.pvRowKeys = rkeys;
+        st.pvColKeys = ckeys;
+        st.pvCells = cells;
+        st.pvRowTot = rowTot;
+        st.pvViewCols = DataTable.PivotBuildCols(cols, st, colDim);
+    }
+
+    // 生成透视视图的列描述：行维度列（克隆原列但退化为
+    // 纯文本只读）+ 每个列键一列数值 + Sum/Max/Min 模式的
+    // Total 列。值列的格式化（前缀/后缀/小数位）随原值列。
+    public static List<DataColumn> PivotBuildCols(List<DataColumn> cols, DataTableState st, int colDim) {
+        List<DataColumn> vc = new List<DataColumn>();
+        DataColumn rowc = DataTable.CloneCol(cols[st.pvRowCol]);
+        rowc.field = "";
+        rowc.cellType = 0;
+        rowc.numeric = false;
+        rowc.editable = false;
+        rowc.summary = 0;
+        rowc.isBool = false;
+        rowc.isDate = false;
+        rowc.formula = "";
+        rowc.freeze = 0;
+        rowc.band = "";
+        vc.Add(rowc);
+        DataColumn tmpl = cols[st.pvValueCol];
+        int vsum = tmpl.summary > 0 ? tmpl.summary : 1;
+        if (colDim < 0) {
+            // 无第二维度：单值汇总列直接沿用值列标题。
+            DataColumn vcol = DataTable.CloneCol(tmpl);
+            vcol.field = "";
+            vcol.editable = false;
+            vcol.summary = vsum;
+            vc.Add(vcol);
+        } else {
+            int j = 0;
+            while (j < st.pvColKeys.Count) {
+                DataColumn kcol = DataTable.CloneCol(tmpl);
+                kcol.title = st.pvColKeys[j];
+                kcol.field = "";
+                kcol.numeric = true;
+                kcol.align = 2;
+                kcol.cellType = 0;
+                kcol.editable = false;
+                kcol.summary = vsum;
+                kcol.formula = "";
+                if (kcol.width < 60) { kcol.width = 90; }
+                vc.Add(kcol);
+                j = j + 1;
+            }
+        }
+        if (st.pivotAgg == 0 || st.pivotAgg == 3 || st.pivotAgg == 4) {
+            DataColumn tot = DataTable.CloneCol(tmpl);
+            tot.title = DataTable.T("Total", "总计");
+            tot.field = "";
+            tot.numeric = true;
+            tot.align = 2;
+            tot.cellType = 0;
+            tot.editable = false;
+            tot.summary = vsum;
+            tot.formula = "";
+            if (tot.width < 60) { tot.width = 90; }
+            vc.Add(tot);
+        }
+        return vc;
+    }
+
+    // 视图列描述（进入视图后由渲染管线作为 cols 使用）。
+    public static List<DataColumn> PivotViewCols(DataTableState st) {
+        return st.pvViewCols;
+    }
+
+    // 渲染管线使用的数据源：包装后的交叉表。
+    public static DataSource PivotViewSource(DataTableState st, DataSource src) {
+        if (st.pvSource == null) { st.pvSource = new PivotDataSource(st, src); }
+        return st.pvSource;
+    }
+
+    // 透视视图的总计行：由物化时的每格基础聚合（pvCellSum/
+    // pvCellCnt/pvCellMx/pvCellMn）精确写出，替换常规的
+    // 逐行扫描。常规扫描只看得到交叉格本身——Average 的
+    // 无权平均在格计数不一时是错的，Count 会数成格数；
+    // 这里的 Σsum/Σcnt 与 Σcnt 才是原始数据的真总 aggregate。
+    // FinalizeSummary 在 pivotView 下整体转投到这里。
+    public static void PivotFinalizeSummary(DataTableState st, List<DataColumn> cols) {
+        int nc = cols.Count;
+        int nC = st.pvColKeys.Count;
+        st.aggValue.Clear();
+        st.aggReal.Clear();
+        st.summaryText.Clear();
+        int g = 0;
+        while (g < nc) {
+            st.aggValue.Add(0);
+            st.aggReal.Add(0.0);
+            st.summaryText.Add("");
+            g = g + 1;
+        }
+        if (nc > 0) { st.summaryText[0] = DataTable.T("Total", "总计"); }
+        int nR = st.pvRowKeys.Count;
+        int j = 0;
+        while (j < nC && j + 1 < nc) {
+            double s = 0.0;
+            int c = 0;
+            double mx = 0.0;
+            double mn = 0.0;
+            bool seen = false;
+            int r = 0;
+            while (r < nR) {
+                int ix = r * nC + j;
+                s = s + st.pvCellSum[ix];
+                c = c + st.pvCellCnt[ix];
+                if (st.pvCellCnt[ix] > 0) {
+                    if (!seen) { mx = st.pvCellMx[ix]; mn = st.pvCellMn[ix]; seen = true; }
+                    else {
+                        if (st.pvCellMx[ix] > mx) { mx = st.pvCellMx[ix]; }
+                        if (st.pvCellMn[ix] < mn) { mn = st.pvCellMn[ix]; }
+                    }
+                }
+                r = r + 1;
+            }
+            double v = 0.0;
+            if (st.pivotAgg == 1) { if (c > 0) { v = s / (double)c; } }
+            else if (st.pivotAgg == 2) { v = (double)c; }
+            else if (st.pivotAgg == 3) { if (seen) { v = mx; } }
+            else if (st.pivotAgg == 4) { if (seen) { v = mn; } }
+            else { v = s; }
+            st.aggReal[j + 1] = v;
+            st.aggValue[j + 1] = (int)v;
+            st.summaryText[j + 1] = DataTable.PivotTotalText(cols[j + 1], st.pivotAgg, v, c);
+            j = j + 1;
+        }
+        // Total 列（Sum/Max/Min 模式）：总计的总计。
+        int totCol = nC + 1;
+        if (st.pvRowTot.Count == nR && totCol < nc) {
+            double tv = 0.0;
+            bool tseen = false;
+            int r2 = 0;
+            while (r2 < nR) {
+                double v = st.pvRowTot[r2];
+                if (st.pivotAgg == 0) { tv = tv + v; }
+                else if (!tseen) { tv = v; tseen = true; }
+                else if (st.pivotAgg == 3) { if (v > tv) { tv = v; } }
+                else { if (v < tv) { tv = v; } }
+                r2 = r2 + 1;
+            }
+            st.aggReal[totCol] = tv;
+            st.aggValue[totCol] = (int)tv;
+            st.summaryText[totCol] = DataTable.PivotTotalText(cols[totCol], st.pivotAgg, tv, 0);
+        }
+    }
+
+    // 总计行单元格文本：数值聚合沿用该列的小数位与
+    // 前后缀格式（平均不足两位补足两位），计数显示整数。
+    public static string PivotTotalText(DataColumn col, int agg, double v, int cnt) {
+        if (agg == 2) { return Convert.ToString(cnt); }
+        int dec = col.decimals;
+        if (agg == 1 && dec == 0) { dec = 2; }
+        return DataTable.FormatCell(col, DataTable.FormatReal(v, dec));
+    }
+
+    // 按类型把按列状态列表裁剪回 n 项（退出视图时移除
+    // 生成列追加的槽位；进入只追加，因此裁剪即还原）。
+    public static void TruncListI(List<int> l, int n) {
+        while (l.Count > n) { l.RemoveAt(l.Count - 1); }
+    }
+
+    public static void TruncListB(List<bool> l, int n) {
+        while (l.Count > n) { l.RemoveAt(l.Count - 1); }
+    }
+
+    public static void TruncListD(List<double> l, int n) {
+        while (l.Count > n) { l.RemoveAt(l.Count - 1); }
+    }
+
+    public static void TruncListS(List<string> l, int n) {
+        while (l.Count > n) { l.RemoveAt(l.Count - 1); }
+    }
+
+    // 逐字段克隆列描述（生成列与原列必须互不影响——
+    // 视图里拖宽/隐藏不能写回应用的列对象）。
+    public static DataColumn CloneCol(DataColumn c) {
+        DataColumn r = new DataColumn(c.title, c.width);
+        r.field = c.field;
+        r.cellType = c.cellType;
+        r.align = c.align;
+        r.sortable = c.sortable;
+        r.filterable = c.filterable;
+        r.resizable = c.resizable;
+        r.tagType = c.tagType;
+        r.numeric = c.numeric;
+        r.summary = c.summary;
+        r.deriveOp = c.deriveOp;
+        r.deriveA = c.deriveA;
+        r.deriveB = c.deriveB;
+        r.cfMode = c.cfMode;
+        r.cfColor = c.cfColor;
+        r.cfColor2 = c.cfColor2;
+        r.cfThreshold = c.cfThreshold;
+        r.fmt = c.fmt;
+        r.grouped = c.grouped;
+        r.prefix = c.prefix;
+        r.suffix = c.suffix;
+        r.decimals = c.decimals;
+        r.formula = c.formula;
+        r.isDate = c.isDate;
+        r.dateOrder = c.dateOrder;
+        r.dateFmt = c.dateFmt;
+        r.dateGroup = c.dateGroup;
+        r.isBool = c.isBool;
+        r.boolStyle = c.boolStyle;
+        r.boolTrue = c.boolTrue;
+        r.boolFalse = c.boolFalse;
+        r.editable = c.editable;
+        r.editorKind = c.editorKind;
+        r.btnIcon = c.btnIcon;
+        r.btnClass = c.btnClass;
+        r.sparkArea = c.sparkArea;
+        r.sparkKind = c.sparkKind;
+        r.sparkColor = c.sparkColor;
+        r.sparkNegColor = c.sparkNegColor;
+        r.widgetProvider = c.widgetProvider;
+        r.choices = new List<string>(c.choices);
+        r.choicesStrict = c.choicesStrict;
+        r.editStep = c.editStep;
+        r.required = c.required;
+        r.maxLength = c.maxLength;
+        r.hasMin = c.hasMin;
+        r.hasMax = c.hasMax;
+        r.editMin = c.editMin;
+        r.editMax = c.editMax;
+        r.freeze = c.freeze;
+        r.band = c.band;
+        r.description = c.description;
+        r.mergeSame = c.mergeSame;
+        r.wrapText = c.wrapText;
+        r.wrapLines = c.wrapLines;
+        return r;
+    }
+}

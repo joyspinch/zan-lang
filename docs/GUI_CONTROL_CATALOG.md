@@ -68,7 +68,7 @@ checker 在编译单元里收集**控件类**：非抽象、继承链上有 `Gui
 
 | 选项 | 行为 | 代价 |
 |---|---|---|
-| **A（推荐）声明式目录命名空间** | 包清单声明哪些目录是「控件目录」（如 `packages/Zan.Gui/src/Gui/Widgets`、DataTable 的组件目录）；程序一旦用到按名构造（引用了 `ControlFactory` 或 `Html` 装载入口），这些目录整体拉入编译图 | 与今天 `Form.Show → Install` 的实际效果等价，零行为变化；二进制体积不变 |
+| **A（推荐）声明式目录命名空间** | 包清单声明哪些目录是「控件目录」（如 `packages/Zan.Gui/src/Zan/Gui/Widgets`、DataTable 的组件目录）；程序一旦用到按名构造（引用了 `ControlFactory` 或 `Html` 装载入口），这些目录整体拉入编译图 | 与今天 `Form.Show → Install` 的实际效果等价，零行为变化；二进制体积不变 |
 | B 严格编译图 | 只有程序代码里实际引用过的控件类型才可按名构造；按名构造未编译的 kind 抛异常 | 体积最小；但运行期装载 HTML 的应用要自己引用用到的控件类型，否则运行期报错 |
 
 按名构造未命中：`Create` 保持返回 null（HTML 未知标签回落 `Element` 依赖它），

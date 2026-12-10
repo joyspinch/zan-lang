@@ -10,15 +10,15 @@ Set-Location $root
 #
 # Unlike the gallery there is no custom-component scan step: the example uses
 # only stdlib widgets, and zanc auto-includes the Chart component sources by
-# namespace when the example `using Gui.Component.Chart;`s them.
+# namespace when the example `using Zan.Gui.Charts;`s them.
 
 Write-Output "[1/1] Compiling and linking charts_test.exe..."
 $files = @()
-$files += (Get-ChildItem packages\Zan.Gui\src\Gui\*.zan).FullName
-$files += (Get-ChildItem packages\Zan.Gui\src\Gui\Widget\*.zan).FullName
-$chartDir = "packages\Zan.Gui.Charts\src\Gui\Component\Chart"
+$files += (Get-ChildItem packages\Zan.Gui\src\Zan\Gui\*.zan).FullName
+$files += (Get-ChildItem packages\Zan.Gui\src\Zan\Gui\Widget\*.zan).FullName
+$chartDir = "packages\Zan.Gui.Charts\src\Zan\Gui\Charts"
 if (-not (Test-Path $chartDir)) {
-    $chartDir = "packages\Zan.Gui.Charts\src\Gui\Component\Chart"
+    $chartDir = "packages\Zan.Gui.Charts\src\Zan\Gui\Charts"
 }
 $files += (Get-ChildItem $chartDir\*.zan).FullName
 $files += (Get-ChildItem $chartDir\Models\*.zan).FullName

@@ -1,0 +1,329 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Zan.Gui.DataTable;
+
+// DataTable 主渲染管线：统一度量计算与顶层生命周期调度（表头/主体/页脚/交互/浮层分层解耦）。
+public partial class DataTable {
+    internal static bool PointerEligible(App app, DataTableState st) {
+        if (app == null) { return false; }
+        Control owner = st != null ? (st.ownerControl != null ? st.ownerControl : st.host) : null;
+        if (owner != null) { return app.IsPointerEligible(owner); }
+        return app.HostPointerEligible();
+    }
+
+    // 便捷重载：渲染内存中的 List<DataRow>（包装为 RowListSource）
+
+    // 渲染前奏：把全部每帧布局几何解析到 DataTableFrame
+
+    internal static void RenderPanels(App app, int x, int y, int viewW, DataTableFrame f,
+    List<DataColumn> cols, DataSource src, DataTableState st) {
+        int filterH = f.panelY - y;
+        if (filterH > 0) { DataTable.PaintFilterPanel(app, x, y, viewW, filterH, cols, src, st); }
+        if (!DataTableVisualTree.IsCurrentRender(st)) { return; }
+        if (f.groupPanelH > 0) {
+            DataTable.RenderGroupPanel(app, x, f.panelY, viewW, f.groupPanelH, cols, st,
+            st.dragCol >= 0 && st.dragColMoved);
+        }
+    }
+
+    // Preparation computes geometry before routing and painting.
+    internal static DataTableFrame PrepareFrame(App app, int x, int y, int viewW, int viewH,
+    List<DataColumn> cols, DataSource src, DataTableState st) {
+        Theme t = app.theme;
+
+        // 服务端数据源在帧间交付数据
+        if (src.Poll()) {
+            st.dirty = true;
+            app.RequestRedraw();
+        }
+        if (src.HasMore() && src.RowCount() == 0) { src.RequestBlock(0); }
+
+        DataTable.EnsureInit(st, cols, src);
+        DataTable.SyncBindings(st, src);
+        DataTable.Recompute(st, cols, src);
+
+        int titleRowH = t.heightMedium;
+        int rowH = t.heightMedium;
+        int fs = Style.FontFallback(app, "medium");
+        if (st.rowH > 0) {
+            rowH = app.Scale(st.rowH);
+        }
+
+        bool hasWrap = false;
+        for (int wc = 0; wc < cols.Count; wc = wc + 1) {
+            if (cols[wc].wrapText) { hasWrap = true; wc = cols.Count; }
+        }
+        if (hasWrap && src.RowCount() > 0 && st.colWidths.Count >= cols.Count) {
+            int lineH2 = fs + app.Scale(4);
+            int maxLines = 1;
+            int totalRows = src.RowCount();
+            int stride = (totalRows + 63) / 64;
+            for (int srow = 0; srow < totalRows; srow = srow + stride) {
+                for (int wcol = 0; wcol < cols.Count; wcol = wcol + 1) {
+                    DataColumn wcol2 = cols[wcol];
+                    if (!wcol2.wrapText || wcol >= st.colHidden.Count
+                    || st.colHidden[wcol]) { continue; }
+                    int innerW2 = app.Scale(st.colWidths[wcol]) - app.Scale(12);
+                    if (innerW2 < app.Scale(16)) { continue; }
+                    string txt = DataTable.CellTextRouted(cols, src, srow, wcol);
+                    if (txt.Length == 0) { continue; }
+                    int wlines = (Canvas.MeasureText(txt, fs) + innerW2 - 1) / innerW2;
+                    if (wlines > wcol2.wrapLines) { wlines = wcol2.wrapLines; }
+                    if (wlines > maxLines) { maxLines = wlines; }
+                }
+            }
+            if (maxLines > 1) {
+                int needH = maxLines * lineH2 + app.Scale(8);
+                if (needH > rowH) { rowH = needH; }
+            }
+        }
+
+        int bandRowH = t.heightSmall;
+        int bandLevels = 0;
+        int headerH = titleRowH;
+
+        int filterPanelH = 0;
+        if (st.showFilterPanel || st.pivotView) { filterPanelH = app.Scale(30); }
+        int groupPanelH = 0;
+        if (st.showGroupPanel) { groupPanelH = app.Scale(34); }
+        int hdrY = y + filterPanelH + groupPanelH;
+        int panelY = y + filterPanelH;
+        y = hdrY;
+        viewH = viewH - filterPanelH - groupPanelH;
+
+        int numW = 0;
+        if (st.showRowNum) {
+            numW = app.Scale(46);
+            int needW = Canvas.MeasureText(Convert.ToString(src.RowCount()), Style.FontFallback(app, "small"))
+            + app.Scale(16);
+            if (needW > numW) { numW = needW; }
+        }
+        int selW = 0;
+        if (st.showSelect) { selW = app.Scale(40); }
+
+        int gridColor = Style.Part(app, "datatable", "grid", "", "", "",
+        Style.SNormal()).BgOr(0);
+        int menuIconW = app.Scale(14);
+
+        int sbGutter = app.Scale(12);
+        int clipRight = x + viewW - sbGutter;
+
+        int dataW = 0;
+        for (int ci = 0; ci < st.colWidths.Count; ci = ci + 1) {
+            if (!st.colHidden[ci]) { dataW = dataW + st.colWidths[ci]; }
+        }
+        int totalW = numW + selW + dataW;
+
+        int availData = clipRight - (x + numW + selW);
+        if (availData < app.Scale(80)) { availData = app.Scale(80); }
+        st.dispW.Clear();
+        for (int di = 0; di < st.colWidths.Count; di = di + 1) {
+            if (st.colHidden[di]) { st.dispW.Add(0); }
+            else { st.dispW.Add(st.colWidths[di]); }
+        }
+        int firstDataX = x + numW + selW;
+        int dataViewW = clipRight - firstDataX;
+
+        List<int> vorder = DataTable.VisibleOrder(st, cols);
+        int nLeft = DataTable.LeftFrozenCount(st, vorder);
+        int nRight = DataTable.RightFrozenCount(st, vorder);
+        int pinnedW = DataTable.PinnedWidth(st);
+        int pinnedRW = DataTable.PinnedRightWidth(st);
+        int minBand = app.Scale(80);
+        while (nRight > 0 && dataViewW - pinnedW - pinnedRW < minBand) {
+            pinnedRW = pinnedRW - st.dispW[vorder[vorder.Count - nRight]];
+            nRight = nRight - 1;
+        }
+        while (nLeft > 1 && dataViewW - pinnedW - pinnedRW < minBand) {
+            nLeft = nLeft - 1;
+            pinnedW = pinnedW - st.dispW[vorder[nLeft]];
+        }
+
+        int bandX = firstDataX + pinnedW;
+        int bandW = dataViewW - pinnedW - pinnedRW;
+        if (bandW < 1) { bandW = 1; }
+        int bandNatW = 0;
+        int bi = nLeft;
+        while (bi < vorder.Count - nRight) { bandNatW = bandNatW + st.dispW[vorder[bi]]; bi = bi + 1; }
+        int addColW = 0;
+        if (st.allowAddColumn) {
+            string addLbl = st.addColumnLabel != null && st.addColumnLabel.Length > 0 ? st.addColumnLabel : "+";
+            addColW = Canvas.MeasureText(addLbl, fs) + app.Scale(20);
+            if (addColW < app.Scale(36)) { addColW = app.Scale(36); }
+            bandNatW = bandNatW + addColW;
+        }
+        int maxScrollX = bandNatW - bandW;
+        if (maxScrollX < 0) { maxScrollX = 0; }
+        if (st.scrollX > maxScrollX) { st.scrollX = maxScrollX; }
+        if (st.scrollX < 0) { st.scrollX = 0; }
+        int rightX = firstDataX + dataViewW - pinnedRW;
+
+        bandLevels = DataTable.BandLevels(cols, vorder);
+        headerH = titleRowH + bandLevels * bandRowH;
+        int titleTop = y + bandLevels * bandRowH;
+
+        DataTableFrame f = new DataTableFrame();
+        f.y = y;
+        f.viewH = viewH;
+        f.numW = numW;
+        f.selW = selW;
+        f.gridColor = gridColor;
+        f.menuIconW = menuIconW;
+        f.clipRight = clipRight;
+        f.firstDataX = firstDataX;
+        f.dataViewW = dataViewW;
+        f.titleRowH = titleRowH;
+        f.rowH = rowH;
+        f.fs = fs;
+        f.bandRowH = bandRowH;
+        f.bandLevels = bandLevels;
+        f.headerH = headerH;
+        f.titleTop = titleTop;
+        f.pinnedW = pinnedW;
+        f.pinnedRW = pinnedRW;
+        f.bandX = bandX;
+        f.bandW = bandW;
+        f.bandNatW = bandNatW;
+        f.maxScrollX = maxScrollX;
+        f.rightX = rightX;
+        f.panelY = panelY;
+        f.groupPanelH = groupPanelH;
+        f.addColX = bandX - st.scrollX;
+        f.addColW = addColW;
+        f.columns = new List<FrameColumn>();
+        f.viewportColumns = new List<FrameColumn>();
+        int cxAcc = firstDataX;
+        int midEndX = bandX - st.scrollX;
+        for (int pos = 0; pos < vorder.Count; pos = pos + 1) {
+            if (pos == nLeft) { cxAcc = bandX - st.scrollX; }
+            if (pos == vorder.Count - nRight) { cxAcc = rightX; }
+            int ownerBand = 1;
+            if (pos < nLeft) { ownerBand = 0; }
+            else if (pos >= vorder.Count - nRight) { ownerBand = 2; }
+            int col = vorder[pos];
+            FrameColumn column = new FrameColumn(col, cxAcc, ownerBand);
+            int endX = cxAcc + st.dispW[col];
+            f.columns.Add(column);
+            int left = f.BandClipLeft(ownerBand);
+            int right = f.BandClipRight(ownerBand);
+            if (left < right && endX > left && cxAcc < right) { f.viewportColumns.Add(column); }
+            if (ownerBand == 1) { midEndX = endX; }
+            cxAcc = endX;
+        }
+        f.addColX = midEndX;
+        f.styles = DataTableStyleSnapshot.Create(app);
+        return f;
+    }
+
+    // 核心渲染调度入口
+
+    internal static void RenderPreparedSource(App app, int x, int viewW,
+    DataTableFrame f, DataTableBodyLayout lay,
+    List<DataColumn> cols, DataSource src, DataTableState st) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int numW = f.numW;
+        int selW = f.selW;
+        int headerH = f.headerH;
+        int y = f.y;
+        int viewH = f.viewH;
+
+        // 外边框与表格背景（走 StyleBox.Paint 完整继承皮肤毛玻璃、光泽、描金发丝框与粗野硬影）
+        StyleBox sSurface = f.styles.surface;
+        StyleBox sToast = f.styles.toast;
+        sSurface.Paint(app, x, y, viewW, viewH);
+
+        // 1. 渲染管道阶段：表头区域、Band行与列交互
+        DataTable.RenderHeader(app, x, y, viewW, f, cols, src, st);
+        if (!DataTableVisualTree.IsCurrentRender(st)) { return; }
+
+        // 2. 渲染管道阶段：计算主体布局并渲染数据行虚拟化视口
+        if (lay == null) { return; }
+        if (!DataTableVisualTree.IsCurrentRender(st)) { return; }
+        DataTable.RenderBody(app, x, y, viewW, viewH, f, lay, cols, src, st);
+        if (!DataTableVisualTree.IsCurrentRender(st)) { return; }
+
+        // 页脚与浮条共享本次 Render 的选区快照；下次调用重新读取，
+        // 不依赖 data/view revision 覆盖所有直接字段修改。
+        SelectionStatistics selection = null;
+        if ((DataTable.HasRange(st) || DataTable.HasMulti(st))
+        && (st.showStatusBar || st.showSelectionSummary)) {
+            selection = new SelectionStatistics(st.showStatusBar, st.showSelectionSummary);
+        }
+        // 4. 渲染管道阶段：固定底行、汇总行、分页器与滚动条
+        DataTable.RenderFooter(app, x, y, viewW, viewH, f, lay, cols, src, st, selection);
+        if (!DataTableVisualTree.IsCurrentRender(st)) { return; }
+
+        // 5. 顶层非模态/模态浮层（按 z-order 位于最顶层）
+        if (st.findOpen) {
+            DataTable.PaintFindBar(app, x, y, viewW, cols, src, st, lay.visRows);
+            if (!DataTableVisualTree.IsCurrentRender(st)) { return; }
+        }
+
+        if (st.showSelectionSummary && !st.editing && (DataTable.HasRange(st) || DataTable.HasMulti(st))
+        && !st.ExportUiOpen() && !st.chartOpen && !st.cfClearOpen) {
+            if (selection == null) { selection = new SelectionStatistics(false, true); }
+            selection.Read(st, cols, src);
+            if (!DataTableVisualTree.IsCurrentRender(st)) { return; }
+            SelectionSummary selSum = selection.summary;
+            if (selSum.cellCount > 1) {
+                string sumTxt = selSum.Format();
+                if (sumTxt.Length > 0) {
+                    int pfs = Style.FontFallback(app, "small");
+                    int ptw = Canvas.MeasureText(sumTxt, pfs);
+                    int pw = ptw + app.Scale(24);
+                    int ph = app.Scale(24);
+                    int px = x + viewW - pw - app.Scale(16);
+                    int py = lay.bodyTop + lay.bodyH - ph - app.Scale(12);
+                    if (py < lay.bodyTop + app.Scale(4)) { py = lay.bodyTop + app.Scale(4); }
+                    StyleBox sTip = Style.Of(app, "tooltip", "", Style.SNormal());
+                    sTip.Paint(app, px, py, pw, ph);
+                    c.DrawTextCentered(px, py, pw, ph, sumTxt, sTip.FgOr(0), pfs);
+                }
+            }
+        }
+
+        // 6. 列宽调整实时指引线与像素指示胶囊（对标 ag-Grid & Excel）
+        if (st.resizeCol >= 0 && st.resizeCol < cols.Count) {
+            int rzCol = st.resizeCol;
+            int rzX = -1;
+            for (int rzi = 0; rzi < f.columns.Count; rzi = rzi + 1) {
+                FrameColumn fc = f.columns[rzi];
+                if (fc.column == rzCol) {
+                    rzX = fc.x + st.dispW[rzCol];
+                    break;
+                }
+            }
+            if (rzX >= x && rzX <= x + viewW) {
+                StyleBox sAccent = Style.Part(app, "datatable", "accent", "", "", "", Style.SNormal());
+                int guideColor = sAccent.BgOr(0);
+                c.FillRect(rzX - app.Scale(1), y, app.Scale(2), viewH, guideColor);
+                string wTip = Convert.ToString(st.colWidths[rzCol]) + " px";
+                int tipFs = Style.FontFallback(app, "small");
+                int tipW = Canvas.MeasureText(wTip, tipFs) + app.Scale(12);
+                int tipH = app.Scale(20);
+                int tipX = rzX - tipW / 2;
+                if (tipX < x + app.Scale(4)) { tipX = x + app.Scale(4); }
+                if (tipX + tipW > x + viewW - app.Scale(4)) { tipX = x + viewW - tipW - app.Scale(4); }
+                int tipY = y + app.Scale(4);
+                StyleBox sTip = Style.Of(app, "tooltip", "", Style.SNormal());
+                sTip.Paint(app, tipX, tipY, tipW, tipH);
+                c.DrawTextCentered(tipX, tipY, tipW, tipH, wTip, sTip.FgOr(0), tipFs);
+            }
+        }
+        if (st.toastFrames > 0 && st.toast.Length > 0) {
+            int tfs = Style.FontFallback(app, "small");
+            int tw = Canvas.MeasureText(st.toast, tfs) + app.Scale(24);
+            int th = t.heightMedium;
+            int tx = x + (viewW - tw) / 2;
+            int tyy = y + viewH - th - app.Scale(12);
+            sToast.Paint(app, tx, tyy, tw, th);
+            c.DrawTextCentered(tx, tyy, tw, th, st.toast, sToast.FgOr(0), tfs);
+            st.toastFrames = st.toastFrames - 1;
+            if (st.toastFrames <= 0) { st.toast = ""; }
+        }
+    }
+}

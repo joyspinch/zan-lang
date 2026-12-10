@@ -1,0 +1,122 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+namespace Zan.Gui.Browser;
+
+public class BrowserNativeEntry {
+    public weak BrowserNativeLoop loop;
+    public weak Control box;
+    public bool retired;
+    public bool shown;
+    bool boxOwned;
+    int x;
+    int y;
+    int width;
+    int height;
+    int revision;
+    bool hiddenRequested;
+
+    public static BrowserNativeEntry ReuseFor(App app, Control box,
+                                              BrowserNativeEntry current) {
+        if (app == null || !app.isRunning) { return null; }
+        if (current != null && !current.retired && current.loop != null
+            && current.loop.host == app) {
+            if (box != null) { current.AttachBox(box); }
+            return current;
+        }
+        return null;
+    }
+
+    public static BrowserNativeEntry AttachEntry(App app, Control box,
+                                                 BrowserNativeEntry current,
+                                                 BrowserNativeEntry created) {
+        if (app == null || !app.isRunning || created == null) { return null; }
+        BrowserNativeEntry reused = ReuseFor(app, box, current);
+        if (reused != null) { return reused; }
+        if (current != null && !current.retired) { current.Retire(app); }
+        BrowserNativeLoop service = BrowserNativeLoop.For(app);
+        created.loop = service;
+        if (box != null) { created.AttachBox(box); }
+        service.Add(created);
+        return created;
+    }
+
+    public void SetBounds(int px, int py, int pw, int ph) {
+        bool changed = x != px || y != py || width != pw || height != ph || hiddenRequested;
+        x = px; y = py; width = pw; height = ph;
+        hiddenRequested = false;
+        BrowserNativeLoop service = loop;
+        shown = pw > 0 && ph > 0 && !BoxBlockedByModal(service != null ? service.host : null);
+        if (changed && service != null) { service.Wake(); }
+    }
+
+    public void AttachBox(Control owner) { box = owner; boxOwned = true; }
+
+    bool BoxBlockedByModal(App app) {
+        return app != null && app.overlayHost != null && app.overlayHost.BlocksModalInput(app, box);
+    }
+
+    bool Current(App app) {
+        if (retired || app == null || !app.isRunning) { return false; }
+        Control owner = box;
+        if (!boxOwned) { shown = !hiddenRequested && width > 0 && height > 0; return true; }
+        if (owner == null || owner.app != app) { return false; }
+        // Modal input masks do not remove a hosted native endpoint. Structural
+        // membership still rejects a removed/replaced root with an App binding.
+        if (app.rootControl == null || !app.rootControl.ContainsHostedControl(owner)) { return false; }
+        x = owner.bx; y = owner.by; width = owner.bw; height = owner.bh;
+        shown = !hiddenRequested && width > 0 && height > 0;
+        Control node = owner;
+        while (node != null) {
+            if (!node.StyleVisible() || node.bw <= 0 || node.bh <= 0) { shown = false; }
+            node = node.parent;
+        }
+        // Input exclusion changes native surface eligibility, never ownership.
+        if (!app.rootControl.ContainsInputControl(owner) || BoxBlockedByModal(app)) { shown = false; }
+        return true;
+    }
+
+    public bool IsCurrent(App app) { return Current(app); }
+
+    public virtual bool HasEndpoint() { return false; }
+    public virtual bool NeedsWorkPump() { return false; }
+    public virtual void PrepareEndpoint(App app, int px, int py, int pw, int ph) { }
+    public virtual bool PollEndpoint(App app) { return false; }
+    public virtual void HideEndpoint() { }
+    public virtual void RetireEndpoint(App app) { }
+    public virtual void CaptureHandle() { }
+    public virtual void ForgetHandle() { }
+
+    public bool Prepare(App app) {
+        if (!Current(app) || !HasEndpoint()) { Retire(app); return false; }
+        if (!shown) { Hide(); return true; }
+        Control owner = box;
+        if (owner is BrowserBoxBase) { ((BrowserBoxBase)owner).ConsumeStartUrl(); }
+        PrepareEndpoint(app, x, y, width, height);
+        return !retired;
+    }
+
+    public bool Poll(App app) {
+        if (!Current(app)) { Retire(app); return false; }
+        return PollEndpoint(app);
+    }
+
+    public void RequestHide() { hiddenRequested = true; }
+
+    public void Hide() {
+        bool requested = hiddenRequested;
+        HideEndpoint();
+        hiddenRequested = requested;
+    }
+
+    // Endpoint destruction detaches the handle before dropping this weak entry.
+    // A collected endpoint has no Dispose callback, so subclasses retain only its last handle.
+    public void Retire(App app) {
+        if (retired) { return; }
+        retired = true;
+        revision = revision + 1;
+        RetireEndpoint(app);
+        box = null;
+    }
+}

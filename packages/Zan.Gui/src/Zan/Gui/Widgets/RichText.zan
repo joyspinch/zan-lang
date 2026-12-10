@@ -1,0 +1,500 @@
+using System;
+using Zan.Gui;
+namespace Zan.Gui.Widget;
+
+public class RichText : Control {
+    public override string Kind() { return "RichText"; }
+    public string markup;
+    private RichTextDocument doc;
+    private List<RichTextLine> lines;
+    private string laidMarkup;
+    private int laidW;
+    private int laidFont;
+    public int scroll;
+    public int maxScroll;
+    public bool bottomAnchor;
+    public bool showScrollBar;
+    public int fontPxOverride;
+    public int defaultColor;
+    public int rowH;
+    private List<RichTextLinkActivated> linkHandlers;
+    private string pressedAction;
+    private RichTextLink hoveredLink;
+    private List<int> lineTops;
+    private int contentHeight;
+    private int projectedScroll;
+    private bool projectedBottom;
+    private bool scrollReady;
+    private int maximumPixel;
+    private int maximumLine;
+
+    // 空控件；Markup 赋值后自会解析排版。
+    public RichText() {
+        this.InitControl("richtext");
+        styleSurfaceOwned = true;
+        markup = "";
+        doc = null;
+        lines = null;
+        laidMarkup = null;
+        laidW = 0 - 1;
+        laidFont = 0 - 1;
+        scroll = 0;
+        maxScroll = 0;
+        bottomAnchor = true;
+        showScrollBar = false;
+        fontPxOverride = 0;
+        defaultColor = 0;
+        rowH = 0;
+        linkHandlers = new List<RichTextLinkActivated>();
+        pressedAction = null;
+    }
+    public RichText(string initialMarkup) {
+        this.InitControl("richtext");
+        styleSurfaceOwned = true;
+        markup = initialMarkup != null ? initialMarkup : "";
+        doc = null;
+        lines = null;
+        laidMarkup = null;
+        laidW = 0 - 1;
+        laidFont = 0 - 1;
+        scroll = 0;
+        maxScroll = 0;
+        bottomAnchor = true;
+        showScrollBar = false;
+        fontPxOverride = 0;
+        defaultColor = 0;
+        rowH = 0;
+        linkHandlers = new List<RichTextLinkActivated>();
+        pressedAction = null;
+    }
+    // 设置标记文本（每帧赋同一串是廉价的：相等即跳过）。
+    public void SetMarkup(string newValue) { this.markup = newValue; this.doc = null; }
+    // 当前标记文本。
+    public string Markup() { return this.markup; }
+    public void SetBottomAnchor(bool newValue) { this.bottomAnchor = newValue; }
+    public void SetFontPx(int newValue) { this.fontPxOverride = newValue; }
+    public void SetDefaultColor(int newValue) { this.defaultColor = newValue; }
+    // 注册链接点击处理（可多个，按注册顺序调用）。
+    public void OnLinkActivated(RichTextLinkActivated handler) {
+        this.linkHandlers.Add(handler);
+    }
+
+    protected override List<PropSpec> DefineProps() {
+        List<PropSpec> ps = new List<PropSpec>();
+        ps.Add(PropSpec.Text("markup", "Markup").DefaultBinding()
+            .Field("markup")
+            .Setter("SetMarkup")
+            .Also("text")
+            .Also("value")
+            .Also("data"));
+        ps.Add(this.SizeProp());
+        return ps;
+    }
+
+    // A detached diagnostic snapshot; callers cannot mutate the layout cache.
+    public RichTextLine LineAt(int index) {
+        if (lines == null || index < 0 || index >= lines.Count) { return null; }
+        RichTextLine source = lines[index];
+        RichTextLine result = new RichTextLine(source.alignment);
+        result.width = source.width;
+        result.height = source.height;
+        for (int i = 0; i < source.segments.Count; i = i + 1) {
+            RichTextSegment segment = source.segments[i];
+            RichTextLink link = null;
+            if (segment.link != null) {
+                link = new RichTextLink(segment.link.Raw());
+                link.style = segment.link.Style();
+                link.normalColor = segment.link.NormalColor();
+                link.hoverColor = segment.link.HoverColor();
+                link.pressedColor = segment.link.PressedColor();
+            }
+            RichTextSegment copy = new RichTextSegment(segment.text, segment.color, segment.background, link);
+            copy.x = segment.x;
+            copy.width = segment.width;
+            result.segments.Add(copy);
+        }
+        return result;
+    }
+    public int LineCount() {
+        if (this.lines == null) { return 0 - 1; }
+        return this.lines.Count;
+    }
+    public int ResolveFontPx() { return this.ResolveFontPx(this.App); }
+    public int ResolveFontPx(App app) {
+        if (this.fontPxOverride > 0) { return this.fontPxOverride; }
+        app = this.ResolveApp(app);
+        if (app == null) { return 14; }
+        return this.ResolvePartAs(app, "label", "", "", "small", Style.SNormal())
+            .FontOr(Style.FontFallback(app, "small"));
+    }
+    public int ResolveDefaultColor() { return this.ResolveDefaultColor(this.App); }
+    public int ResolveDefaultColor(App app) {
+        if (this.defaultColor != 0) { return this.defaultColor; }
+        app = this.ResolveApp(app);
+        if (app == null) {
+            return Style.Part(null, "richtext", "", "", "", "",
+                Style.SNormal()).FgOr(0);
+        }
+        if (this.computedStyle != null) {
+            return this.computedStyle.FgOr(0);
+        }
+        StyleBox sb = this.ResolveStyle(app, Style.SNormal());
+        return sb.FgOr(0);
+    }
+    protected override bool IsWidthDependentMeasure() { return true; }
+    public override void OnMeasure(App app) {
+        app = this.ResolveApp(app);
+        StyleBox s = this.computedStyle;
+        if (s == null && app != null) { s = this.ResolveStyle(app, Style.SNormal()); }
+        int cssW = s != null ? s.WidthOr(0 - 1) : (0 - 1);
+        int cssH = s != null ? s.HeightOr(0 - 1) : (0 - 1);
+        int pad = app != null ? app.Scale(4) : 4;
+        int insetX = this.StyleInsetL() + this.StyleInsetR() + pad * 2;
+        int insetY = this.StyleInsetT() + this.StyleInsetB() + pad * 2;
+        int barInset = showScrollBar ? this.BarW(app) : 0;
+        int fp = this.ResolveFontPx(app);
+        int availW = 1000000;
+        if (cssW > 0) {
+            availW = cssW - insetX - barInset;
+        } else if (measureWidth > 0) {
+            availW = measureWidth - insetX - barInset;
+        } else if (hintWrapW > 0) {
+            availW = hintWrapW - insetX - barInset;
+        } else if (bw > 0) {
+            availW = bw - insetX - barInset;
+        }
+        if (availW < fp) { availW = fp; }
+        this.EnsureLayout(app, availW, fp);
+        int maxLineW = 0;
+        int totalH = 0;
+        if (this.lines != null) {
+            for (int i = 0; i < this.lines.Count; i = i + 1) {
+                if (this.lines[i].width > maxLineW) { maxLineW = this.lines[i].width; }
+                totalH = totalH + this.lines[i].height;
+            }
+        }
+        prefW = cssW >= 0 ? cssW : (maxLineW + insetX + barInset);
+        prefH = cssH >= 0 ? cssH : (totalH + insetY);
+    }
+    private RichTextLine NewLine(int alignment) { return new RichTextLine(alignment); }
+    public int RowHeight() { return this.rowH; }
+    public void RebuildLayout(int availW, int fp) { this.RebuildLayout(this.App, availW, fp); }
+    public void RebuildLayout(App app, int availW, int fp) {
+        app = this.ResolveApp(app);
+        int sc3 = app != null ? app.Scale(3) : 3;
+        this.lines = new List<RichTextLine>();
+        this.rowH = Canvas.FontHeight(fp) + sc3;
+        int baseH = this.rowH;
+        RichTextLine line = new RichTextLine(0);
+        int lineW = 0;
+        int lineHeight = baseH;
+        RichTextSegment seg = null;
+        int segStartLineW = 0;
+        if (this.doc == null) {
+            this.doc = RichTextParser.ParseText(this.markup,
+                this.ResolveDefaultColor(app));
+        }
+        int align = 0;
+        for (int i = 0; i < this.doc.RunCount(); i = i + 1) {
+            RichTextRun run = this.doc.RunAt(i);
+            if (run.Kind() == RichTextRunKind.LineBreak()) {
+                if (seg != null) { seg.width = lineW - segStartLineW; }
+                this.lines.Add(line);
+                line = new RichTextLine(0);
+                lineW = 0;
+                segStartLineW = 0;
+                seg = null;
+                lineHeight = baseH;
+                continue;
+            }
+            if (run.Kind() == RichTextRunKind.WrapWidth()) {
+                if (run.Width() > 0) { availW = run.Width(); }
+                continue;
+            }
+            int color = run.Style().Color();
+            int background = run.Style().Background();
+            RichTextLink link = run.Link();
+            if (run.Kind() == RichTextRunKind.Text()) {
+                align = run.Style().Alignment();
+                string text = run.Text();
+                if (text == null || text.Length == 0) { continue; }
+                int fullW = Canvas.MeasureText(text, fp);
+                if (lineW + fullW <= availW) {
+                    if (line.segments.Count == 0) { line.alignment = align; }
+                    if (seg == null || seg.color != color
+                        || seg.background != background
+                        || seg.link != link) {
+                        seg = new RichTextSegment(text, color, background, link);
+                        seg.x = lineW;
+                        segStartLineW = lineW;
+                        line.segments.Add(seg);
+                    } else {
+                        seg.text = seg.text + text;
+                    }
+                    lineW = lineW + fullW;
+                    continue;
+                }
+                int index = 0;
+                int tlen = text.Length;
+                while (index < tlen) {
+                    int b = text[index] & 255;
+                    int next;
+                    int gw;
+                    string glyph;
+                    if (b >= 32 && b <= 126) {
+                        next = index + 1;
+                        gw = Canvas.MeasureChar(b, fp);
+                        glyph = Text.CharStr(b);
+                    } else {
+                        next = Text.NextCharEnd(text, index);
+                        glyph = text.Substring(index, next - index);
+                        gw = Canvas.MeasureText(glyph, fp);
+                    }
+                    if (lineW + gw > availW && lineW > 0) {
+                        if (seg != null) { seg.width = lineW - segStartLineW; }
+                        this.lines.Add(line);
+                        line = new RichTextLine(0);
+                        lineW = 0;
+                        segStartLineW = 0;
+                        seg = null;
+                    }
+                    if (line.segments.Count == 0) { line.alignment = align; }
+                    if (seg == null || seg.color != color
+                        || seg.background != background
+                        || seg.link != link) {
+                        seg = new RichTextSegment(glyph, color, background,
+                            link);
+                        seg.x = lineW;
+                        segStartLineW = lineW;
+                        line.segments.Add(seg);
+                    } else {
+                        seg.text = seg.text + glyph;
+                    }
+                    lineW = lineW + gw;
+                    index = next;
+                }
+            } else {
+                if (seg != null) { seg.width = lineW - segStartLineW; }
+                int w = run.Width();
+                int h = run.Height();
+                if (w <= 0) { w = fp; }
+                if (h <= 0) { h = fp; }
+                if (lineW + w > availW && lineW > 0) {
+                    this.lines.Add(line);
+                    line = new RichTextLine(align);
+                    lineW = 0;
+                    seg = null;
+                    segStartLineW = 0;
+                }
+                if (h > lineHeight) { lineHeight = h; }
+                lineW = lineW + w;
+                seg = null;
+            }
+            if (lineHeight > line.height) { line.height = lineHeight; }
+            if (lineW > line.width) { line.width = lineW; }
+        }
+        if (seg != null) { seg.width = lineW - segStartLineW; }
+        this.lines.Add(line);
+        for (int k = 0; k < this.lines.Count; k = k + 1) {
+            RichTextLine ln = this.lines[k];
+            if (ln.height < baseH) { ln.height = baseH; }
+            for (int j = 0; j < ln.segments.Count; j = j + 1) {
+                RichTextSegment s = ln.segments[j];
+                if (s.x + s.width > ln.width) { ln.width = s.x + s.width; }
+            }
+        }
+    }
+    private void EnsureLayout(App app, int availW, int fp) {
+        if (this.lines == null || this.laidMarkup != this.markup
+            || this.laidW != availW || this.laidFont != fp) {
+            if (this.laidMarkup != this.markup) {
+                this.doc = RichTextParser.ParseText(this.markup,
+                    this.ResolveDefaultColor(app));
+                this.laidMarkup = this.markup;
+            }
+            this.RebuildLayout(app, availW, fp);
+            this.laidW = availW;
+            this.laidFont = fp;
+        }
+    }
+    public override StyleBox ResolveStyle(App app, int state) {
+        StyleBox box = base.ResolveStyle(app, state);
+        if (box.overflowCss == 0 - 1 && (box.overflowY != 2 || box.overflow != 1)) {
+            box = this.EnsureMutableComputedStyle();
+            box.overflowY = 2;
+            box.overflow = 1;
+        }
+        return box;
+    }
+    public override Rect ScrollViewport() {
+        Rect view = base.ScrollViewport();
+        App app = this.App;
+        int pad = app != null ? app.Scale(4) : 4;
+        int w = view.width - pad * 2;
+        int h = view.height - pad * 2;
+        return new Rect(view.x + pad, view.y + pad, w > 0 ? w : 0, h > 0 ? h : 0);
+    }
+    private int LineAtPixel(int pixel) {
+        if (lineTops == null || lineTops.Count == 0) { return 0; }
+        int index = 0;
+        while (index + 1 < lineTops.Count && lineTops[index + 1] <= pixel) { index = index + 1; }
+        return index;
+    }
+    private void ProjectScroll() {
+        if (!scrollReady || lineTops == null) { return; }
+        int line = this.LineAtPixel(this.ScrollTop());
+        int value = bottomAnchor ? maximumLine - line : line;
+        if (value < 0) { value = 0; }
+        if (value > maxScroll) { value = maxScroll; }
+        if (bottomAnchor && this.ScrollTop() >= maximumPixel) { value = 0; }
+        scroll = value;
+        projectedScroll = value;
+        projectedBottom = bottomAnchor;
+    }
+    public override void OnScrollChanged() {
+        this.ProjectScroll();
+        hoveredLink = null;
+    }
+    public override void Arrange(int x, int y, int w, int h) {
+        bx = x; by = y; bw = w > 0 ? w : 0; bh = h > 0 ? h : 0;
+        App app = this.App;
+        if (app == null) { return; }
+        bool external = !scrollReady || scroll != projectedScroll || bottomAnchor != projectedBottom;
+        int requested = scroll;
+        int distanceFromBottom = maximumPixel - this.ScrollTop();
+        Rect view = this.ScrollViewport();
+        int fp = this.ResolveFontPx(app);
+        int inset = showScrollBar ? this.BarW(app) : 0;
+        int availW = view.width - inset;
+        if (availW < fp) { availW = fp; }
+        this.EnsureLayout(app, availW, fp);
+        lineTops = new List<int>();
+        contentHeight = 0;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            lineTops.Add(contentHeight);
+            contentHeight = contentHeight + lines[i].height;
+        }
+        scrollExtent = contentHeight;
+        scrollExtentX = view.width;
+        maximumPixel = contentHeight - view.height;
+        if (maximumPixel < 0) { maximumPixel = 0; }
+        maximumLine = this.LineAtPixel(maximumPixel);
+        if (lineTops.Count > 0 && lineTops[maximumLine] < maximumPixel) { maximumLine = maximumLine + 1; }
+        if (maximumLine >= lines.Count) { maximumLine = lines.Count - 1; }
+        maxScroll = maximumLine;
+        int next = this.ScrollTop();
+        if (external) {
+            if (requested < 0) { requested = 0; }
+            if (requested > maxScroll) { requested = maxScroll; }
+            int index = bottomAnchor ? maximumLine - requested : requested;
+            next = lineTops.Count > 0 ? lineTops[index] : 0;
+            if (bottomAnchor && requested == 0) { next = maximumPixel; }
+        } else if (bottomAnchor) { next = maximumPixel - distanceFromBottom; }
+        if (next > maximumPixel) { next = maximumPixel; }
+        if (next < 0) { next = 0; }
+        scrollReady = true;
+        this.ProjectScroll();
+        this.SetScrollTop(next);
+        this.ProjectScroll();
+    }
+    private RichTextSegment SegmentAt(int x, int y) {
+        Rect view = this.ScrollViewport();
+        if (lines == null || !view.Contains(x, y) || this.ScrollBarHit(x, y) != 0) { return null; }
+        int pixel = y - view.y + this.ScrollTop();
+        int index = this.LineAtPixel(pixel);
+        if (index >= lines.Count || pixel < lineTops[index] || pixel >= lineTops[index] + lines[index].height) { return null; }
+        RichTextLine line = lines[index];
+        int offX = line.alignment == 1 ? (laidW - line.width) / 2 : (line.alignment == 2 ? laidW - line.width : 0);
+        if (offX < 0) { offX = 0; }
+        for (int i = 0; i < line.segments.Count; i = i + 1) {
+            RichTextSegment segment = line.segments[i];
+            int left = view.x + offX + segment.x;
+            if (x >= left && x < left + segment.width) { return segment; }
+        }
+        return null;
+    }
+    public override void OnPointerMove(RoutedEventArgs e) {
+        if (this.IsDisabled() || !this.StyleVisible()) { return; }
+        RichTextSegment segment = this.SegmentAt(e.x, e.y);
+        RichTextLink next = segment != null ? segment.link : null;
+        if (hoveredLink != next) { hoveredLink = next; if (this.App != null) { this.App.RequestRedraw(); } }
+    }
+    public override void OnPointerLeave(RoutedEventArgs e) {
+        base.OnPointerLeave(e);
+        hoveredLink = null;
+        if (this.App != null) { this.App.RequestRedraw(); }
+    }
+    public override int PointerCursor() { return (!this.IsDisabled() && hoveredLink != null) ? 0 : -1; }
+    public override void OnPointerDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (e.originalSource != this || app == null || app.window.EventButton() != 0
+            || this.IsDisabled() || !this.StyleVisible()) { return; }
+        RichTextSegment segment = this.SegmentAt(e.x, e.y);
+        if (segment == null || segment.link == null) { return; }
+        pressedAction = segment.link.Raw();
+        isPressed = true;
+        app.CapturePointer(this);
+        e.Handle();
+    }
+    public override void OnPointerUp(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || app.window.EventButton() != 0 || pressedAction == null) { return; }
+        string action = pressedAction;
+        RichTextSegment segment = this.SegmentAt(e.x, e.y);
+        bool activate = !this.IsDisabled() && this.StyleVisible() && segment != null
+            && segment.link != null && segment.link.Raw() == action;
+        pressedAction = null;
+        isPressed = false;
+        if (app.GetCapturedPointer() == this) { app.ReleasePointerCapture(); }
+        e.Handle();
+        if (activate) {
+            for (int i = 0; i < linkHandlers.Count; i = i + 1) { linkHandlers[i](action); }
+        }
+    }
+    public override void OnPointerCancel(RoutedEventArgs e) {
+        base.OnPointerCancel(e);
+        pressedAction = null;
+        hoveredLink = null;
+    }
+    public override void OnInputFocusLost() {
+        pressedAction = null;
+        hoveredLink = null;
+        isPressed = false;
+        App app = this.App;
+        if (app != null && app.GetCapturedPointer() == this) { app.ReleasePointerCapture(); }
+    }
+    public override void OnPaint(App app) {
+        if (lines == null || lineTops == null) { return; }
+        Canvas c = app.canvas;
+        Rect view = this.ScrollViewport();
+        int fp = this.ResolveFontPx(app);
+        int textDy = (rowH - Canvas.FontHeight(fp)) / 2;
+        if (textDy < 0) { textDy = 0; }
+        c.PushClip(view.x, view.y, view.width, view.height);
+        for (int index = this.LineAtPixel(this.ScrollTop()); index < lines.Count; index = index + 1) {
+            RichTextLine line = lines[index];
+            int y = view.y + lineTops[index] - this.ScrollTop();
+            if (y >= view.y + view.height) { break; }
+            int offX = line.alignment == 1 ? (laidW - line.width) / 2 : (line.alignment == 2 ? laidW - line.width : 0);
+            if (offX < 0) { offX = 0; }
+            for (int j = 0; j < line.segments.Count; j = j + 1) {
+                RichTextSegment segment = line.segments[j];
+                int sx = view.x + offX + segment.x;
+                if (segment.background != 0) { c.FillRect(sx, y, segment.width, line.height, segment.background); }
+                int color = segment.color;
+                if (segment.link != null) {
+                    int normal = segment.link.NormalColor();
+                    int hover = segment.link.HoverColor();
+                    if (((normal >> 24) & 255) == 0) { normal = 0; }
+                    if (((hover >> 24) & 255) == 0) { hover = 0; }
+                    if (hoveredLink == segment.link && hover != 0) { color = hover; }
+                    else if (normal != 0) { color = normal; }
+                }
+                c.DrawText(sx, y + textDy, segment.text, color, fp);
+            }
+        }
+        c.PopClip();
+    }
+    public int BarW() { return this.BarW(this.App); }
+    public int BarW(App app) { app = this.ResolveApp(app); return app != null ? app.Scale(12) : 12; }
+}

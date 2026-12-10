@@ -1,0 +1,657 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Browser;
+
+namespace Zan.Gui.WebView;
+
+// 内嵌的原生 Web 视图（浏览器控件）。
+// 由平台浏览器引擎（WebViewBackend）支撑：Windows 上是 Edge WebView2
+// 控制器，由 Zan 直接通过其 COM 接口驱动，
+// macOS 上是 WKWebView，其他平台为占位符（没有原生引擎的后端
+// 返回无句柄，因此 IsSupported() 为 false，Paint 绘制
+// 画布内提示而不是嵌入实时浏览器）。
+// 原生视图是浮在软件渲染表面之上的兄弟图层，统一由保留式外壳
+// <see cref="WebViewBox"/>（继承 <see cref="BrowserBoxBase"/>）经
+// <see cref="IBrowserView.AttachNative"/> 与 <see cref="IBrowserView.PaintView"/>
+// 驱动边界同步、隐藏与占位绘制。
+// 暴露常用浏览器功能：历史（Back/Forward/Reload/Stop）、
+// URL 和标题监控（Url/Title 绑定 + NavComplete）、
+// 最近一次请求的 URL 和 HTTP 状态、JavaScript 求值（Eval 同步取结果，
+// EvalAsync 发射后不管）、JS↔native 消息桥（AddMessageHandler/
+// TakeMessage，三端页面侧 API 同为 window.webkit.messageHandlers，
+// Windows 由 shim 对齐）、每次导航的脚本/CSS 注入（InjectScript/
+// InjectStyle）、整页缩放（SetZoom）、新窗口就地接管（window.open /
+// target=_blank 不弹窗，落在本视图）、Cookie 与站点数据
+// （GetCookies/SetCookie/ClearCookies/ClearBrowsingData）以及
+// DevTools（OpenDevTools）。
+public class WebView : IBrowserView {
+    public BrowserNativeEntry nativeEntry;
+    List<string> nativeHandlers = new List<string>();
+    List<PendingScriptItem> nativeScripts = new List<PendingScriptItem>();
+    List<string> nativeStyles = new List<string>();
+    string nativeTarget = "";
+    string nativeHtml = "";
+    string nativeBase = "";
+    int nativeRevision;
+    bool nativeDestroyed;
+
+    public BrowserNativeEntry AttachNative(App app, Control box) {
+        if (nativeDestroyed) { return null; }
+        BrowserNativeEntry reused = BrowserNativeEntry.ReuseFor(app, box, nativeEntry);
+        if (reused != null) { return reused; }
+        BrowserNativeEntry entry = BrowserNativeEntry.AttachEntry(
+            app, box, nativeEntry, new WebViewNativeEntry(this));
+        if (entry != null) { nativeEntry = entry; }
+        return entry;
+    }
+    public UiEvent NavStartEvent() { return this.NavStart; }
+    public UiEvent NavCompleteEvent() { return this.NavComplete; }
+    public UiEvent TitleChangedEvent() { return this.TitleChanged; }
+    public UiEvent LoadingChangedEvent() { return this.LoadingChanged; }
+    public void PaintView(App app, int x, int y, int w, int h) { this.Paint(app, x, y, w, h); }
+
+    public void ReleaseNative() {
+        nativeRevision = nativeRevision + 1;
+        if (handle != 0) { NativeLayer.Forget(handle); WebViewBackend.Destroy(handle); }
+        handle = 0; created = false; supported = true;
+        pendingUrl = nativeTarget != "" ? nativeTarget : url.Get();
+        pendingHtml = nativeHtml; pendingBase = nativeBase;
+        pendingHandlers = new List<string>();
+        foreach (string name in nativeHandlers) { pendingHandlers.Add(name); }
+        pendingScripts = new List<PendingScriptItem>();
+        foreach (PendingScriptItem item in nativeScripts) { pendingScripts.Add(item); }
+        pendingStyles = new List<string>();
+        foreach (string style in nativeStyles) { pendingStyles.Add(style); }
+        if (nativeEntry != null) { nativeEntry.ForgetHandle(); }
+    }
+
+    public int handle;  // 原生 webview 句柄（0 = 尚未创建/不支持）
+    public string profileId;  // 隔离配置文件："" = 共享默认存储，否则按账户隔离
+    public bool created;  // 已尝试原生创建
+    public bool supported;  // 原生后端已产出可用的 webview
+    public int lastNavSeq;  // 最近观察到的导航计数器（URL 变化监视器）
+    public string pendingUrl;  // 原生创建前请求的导航
+    public string pendingHtml;
+    public string pendingBase;
+
+    public string lastSeenRequest;
+    public string lastSeenTitle;
+    public bool lastSeenLoading;
+
+    // 原生视图创建前登记的桥接内容，创建时补上（宿主通常在构造后、
+    // 第一帧之前就注册 handler / 注入脚本）。
+    public List<string> pendingHandlers;
+    public List<PendingScriptItem> pendingScripts;
+    public List<string> pendingStyles;
+    // 挂起的 Cookie 写入（原生视图创建前登记，创建后补上）。
+    public List<PendingCookieItem> pendingCookies;
+    public bool pendingDevTools;
+    public bool devToolsEnabled;
+    public bool devToolsExplicit;
+    public bool contextMenuEnabled;
+    public bool contextMenuExplicit;
+
+    public Binding<string> url;
+    public Binding<string> title;
+
+    // 导航完成（或失败）时触发，即当前 URL/标题
+    // 可能已变化。响应式 Url()/Title() 会在其触发前更新。
+    public UiEvent NavComplete;
+    // 请求新导航时触发（LastRequest() 即其 URL）。
+    public UiEvent NavStart;
+    // 文档标题变化时触发，包括页面内的更新。
+    public UiEvent TitleChanged;
+    // 加载开始或结束时触发（IsLoading() 指示是哪种）。
+    public UiEvent LoadingChanged;
+    // 原生拦截到的目标网络响应（url, statusCode, body）
+    public Action<string, int, string> ResourceResponse;
+
+    // 创建绑定到隔离配置文件的 WebView。共享同一
+    // 非空 profileId 的 WebView 共享 Cookie/localStorage/会话（同一
+    // 账户）；不同 profileId 完全隔离，因此多个账户
+    // 可同时保持登录。空的 profileId 使用共享默认
+    // 存储（旧行为）。配置文件在 Windows（每配置文件一个
+    // WebView2 用户数据文件夹）和 macOS 上生效；其他平台接受并忽略
+    // 该 id。
+    public WebView(string profileId) {
+        this.handle = 0;
+        this.profileId = profileId != null ? profileId : "";
+        this.created = false;
+        this.supported = true;
+        this.lastNavSeq = 0;
+        this.pendingUrl = "";
+        this.pendingHtml = "";
+        this.pendingBase = "";
+        this.lastSeenRequest = "";
+        this.lastSeenTitle = "";
+        this.lastSeenLoading = false;
+        this.pendingHandlers = new List<string>();
+        this.pendingScripts = new List<PendingScriptItem>();
+        this.pendingStyles = new List<string>();
+        this.pendingCookies = new List<PendingCookieItem>();
+        this.pendingDevTools = false;
+        this.devToolsEnabled = true;
+        this.devToolsExplicit = false;
+        this.contextMenuEnabled = true;
+        this.contextMenuExplicit = false;
+        this.url = "";
+        this.title = "";
+        this.NavComplete = new UiEvent();
+        this.NavStart = new UiEvent();
+        this.TitleChanged = new UiEvent();
+        this.LoadingChanged = new UiEvent();
+    }
+
+    // 使用共享的默认存储创建 WebView。
+    public WebView() : this("") { }
+
+    // 同构造：绑定到指定隔离配置文件的 WebView（"" = 共享默认存储）。
+    public static WebView CreateWithProfile(string profileId) {
+        return new WebView(profileId);
+    }
+
+    // 此视图创建时使用的隔离配置文件 id（"" = 共享）。
+    public string ProfileId() { return profileId; }
+
+    // 首次 Render 时创建原生视图，并把创建前挂起的内容按序补上：
+    // 消息 handler → 注入脚本 → 注入样式 → 挂起的导航（或 HTML）。
+    // 创建失败则永久回退占位符。
+    public void EnsureCreated() {
+        this.EnsureCreated(App.FrameApp());
+    }
+
+    public void EnsureCreated(App app) {
+        if (nativeDestroyed) { return; }
+        if (app == null) { app = App.FrameApp(); }
+        BrowserNativeEntry creationEntry = this.AttachNative(app, null);
+        if (creationEntry == null) { return; }
+        try {
+        if (created) { return; }
+        if (app == null) { app = App.FrameApp(); }
+        if (app == null || app.window == null) { supported = false; return; }
+        created = true;
+        handle = WebViewBackend.Create(app.window.GetHandle(), profileId);
+        if (handle == 0) {
+            supported = false;
+            return;
+        }
+        supported = true;
+        for (int i = 0; i < pendingHandlers.Count; i = i + 1) {
+            WebViewBackend.AddHandler(handle, pendingHandlers[i]);
+        }
+        pendingHandlers = new List<string>();
+        for (int i = 0; i < pendingScripts.Count; i = i + 1) {
+            PendingScriptItem it = pendingScripts[i];
+            WebViewBackend.AddScript(handle, it.script, it.atDocumentEnd);
+        }
+        pendingScripts = new List<PendingScriptItem>();
+        for (int i = 0; i < pendingStyles.Count; i = i + 1) {
+            WebViewBackend.AddStyle(handle, pendingStyles[i]);
+        }
+        pendingStyles = new List<string>();
+        // 补上创建前登记的 Cookie：必须排在挂起的导航之前，否则首次
+        // 打开的页面拿不到登录态（网页视图这边只有 Cookie 一条认证路）。
+        if (pendingCookies.Count > 0) {
+            for (int i = 0; i < pendingCookies.Count; i = i + 1) {
+                PendingCookieItem pc = pendingCookies[i];
+                WebViewBackend.SetCookie(handle, pc.url, pc.name, pc.value);
+            }
+            pendingCookies = new List<PendingCookieItem>();
+        }
+        if (pendingUrl != "") {
+            WebViewBackend.Navigate(handle, pendingUrl);
+            pendingUrl = "";
+        } else if (pendingHtml != "") {
+            WebViewBackend.LoadHtml(handle, pendingHtml, pendingBase);
+            pendingHtml = "";
+            pendingBase = "";
+        }
+        if (devToolsExplicit) {
+            WebViewBackend.SetDevToolsEnabled(handle, devToolsEnabled);
+        }
+        if (contextMenuExplicit) {
+            WebViewBackend.SetContextMenuEnabled(handle, contextMenuEnabled);
+        }
+        if (pendingDevTools) {
+            pendingDevTools = false;
+            WebViewBackend.OpenDevTools(handle);
+        }
+        if (this.ResourceResponse != null) {
+            WebViewBackend.SetResourceResponseHandler(handle, this.ResourceResponse);
+        }
+            } finally { creationEntry.CaptureHandle(); }
+    }
+
+    // 当前平台有可用的原生 Web 视图时为 true；false 时
+    // Render 画占位符，其余方法皆为安全空操作。
+    public bool IsSupported() { return supported; }
+
+    // 响应式当前 URL/文档标题（每次导航后更新）；非响应式
+    // 快照用 CurrentUrl/CurrentTitle。
+    public Binding<string> Url() { return url; }
+    // 响应式当前文档标题（每次导航后更新）。
+    public Binding<string> Title() { return title; }
+    // 当前 URL 的字符串形式（非响应式快照）。
+    public string CurrentUrl() { return url.Get(); }
+    // 当前文档标题的字符串形式（非响应式快照）。
+    public string CurrentTitle() { return title.Get(); }
+
+    // 映射虚拟域名到本地虚拟资产目录（像 Tauri 一样通过 https://app.local/* 访问，无需开放任何 TCP 端口）。
+    public bool SetVirtualHostNameToFolderMapping(string hostName, string folderPath) {
+        if (!supported || handle == 0) { return false; }
+        return WebViewBackend.SetVirtualHostNameToFolderMapping(handle, hostName, folderPath);
+    }
+
+    // 导航到 URL。无协议的裸主机名视为 https://。原生视图
+    // 创建前调用会把地址挂起，创建时自动消费（后调的 LoadHtml 会
+    // 覆盖挂起的 Navigate，反之亦然）。
+    public void Navigate(string target) {
+        if (nativeDestroyed) { return; }
+        string u = WebView.Normalize(target);
+        if (u == "") { return; }
+        nativeTarget = u;
+        nativeHtml = "";
+        if (!created || !supported) {
+            pendingUrl = u;
+            pendingHtml = "";
+            return;
+        }
+        WebViewBackend.Navigate(handle, u);
+    }
+
+    // 加载内存中的 HTML 字符串（baseUrl 解析相对链接；可为
+    // ""）。原生视图创建前调用同样挂起，创建时消费。
+    public void LoadHtml(string html, string baseUrl) {
+        if (nativeDestroyed) { return; }
+        string safeHtml = html != null ? html : "";
+        string safeBase = baseUrl != null ? baseUrl : "";
+        nativeHtml = safeHtml; nativeBase = safeBase; nativeTarget = "";
+        if (!created || !supported) {
+            pendingHtml = safeHtml;
+            pendingBase = safeBase;
+            pendingUrl = "";
+            return;
+        }
+        WebViewBackend.LoadHtml(handle, safeHtml, safeBase);
+    }
+
+    // 历史后退一页（未创建/不支持为空操作）。
+    public void Back() { if (supported && handle != 0) { WebViewBackend.Back(handle); } }
+    // 历史前进一页。
+    public void Forward() { if (supported && handle != 0) { WebViewBackend.Forward(handle); } }
+    // 重新加载当前页。
+    public void Reload() { if (supported && handle != 0) { WebViewBackend.Reload(handle); } }
+    // 停止当前加载。
+    public void Stop() { if (supported && handle != 0) { WebViewBackend.Stop(handle); } }
+
+    // 能否后退（未创建/不支持为 false）。
+    public bool CanGoBack() {
+        if (!supported || handle == 0) { return false; }
+        return WebViewBackend.CanGoBack(handle);
+    }
+    // 能否前进（未创建/不支持为 false）。
+    public bool CanGoForward() {
+        if (!supported || handle == 0) { return false; }
+        return WebViewBackend.CanGoForward(handle);
+    }
+    // 是否正在加载（未创建/不支持为 false）。
+    public bool IsLoading() {
+        if (!supported || handle == 0) { return false; }
+        return WebViewBackend.IsLoading(handle);
+    }
+
+    // 最近一次响应的 HTTP 状态码（无响应或非 HTTP 时为 0）。
+    public int LastStatus() {
+        if (!supported || handle == 0) { return 0; }
+        return WebViewBackend.LastStatus(handle);
+    }
+    // 视图最近一次看到的导航请求 URL。
+    public string LastRequest() {
+        if (!supported || handle == 0) { return ""; }
+        return WebViewBackend.LastRequest(handle);
+    }
+
+    // 在页面中运行 JavaScript 并返回字符串化的结果（出错/无结果时为
+    // 同步读取 JS 执行结果（非阻塞，禁止在 GUI 线程跑消息泵）。
+    // 如需异步等待计算结果，请优先使用 <see cref="EvalWithResultAsync"/>。
+    public string Eval(string js) {
+        if (!supported || handle == 0) { return ""; }
+        return WebViewBackend.Eval(handle, js);
+    }
+
+    // 异步运行 JavaScript 并等待返回值（协程挂起，零消息泵，不阻塞 GUI 线程）。
+    public async string EvalWithResultAsync(string js, int timeoutMs = 5000) {
+        if (!supported || handle == 0) { return ""; }
+        string res = await WebViewBackend.EvalWithResultAsync(handle, js, timeoutMs);
+        return res;
+    }
+
+    // 异步等待 WebView 引擎完全就绪（零阻塞）。
+    public async bool EnsureReadyAsync(int timeoutMs = 15000) {
+        if (!supported || handle == 0) { return false; }
+        bool ok = await WebViewBackend.EnsureReadyAsync(handle, timeoutMs);
+        return ok;
+    }
+
+    // ---- JS ↔ 原生 -------------------------------------------------------
+
+    // 这个运行时上能不能收页面发来的消息。三端同形：页面侧
+    // 都是 window.webkit.messageHandlers.&lt;name&gt;.postMessage(x)
+    // （Windows 由注入 shim 把 WebView2 的 window.chrome.webview 桥
+    // 包装成同形），消息按 <see cref="TakeMessage"/> 逐条取。
+    public bool SupportsMessages() { return WebViewBackend.HasBridge(); }
+
+    // 让页面可以用
+    // 给宿主发消息；消息按 <see cref="TakeMessage"/> 逐条取（和 CEF 那边的
+    // CDP 队列同一套用法）。可在原生视图创建前调用。
+    public void AddMessageHandler(string handlerName) {
+        if (nativeDestroyed || handlerName == null || handlerName == "") { return; }
+        if (!nativeHandlers.Contains(handlerName)) { nativeHandlers.Add(handlerName); }
+        if (!created || !supported || handle == 0) {
+            pendingHandlers.Add(handlerName);
+            return;
+        }
+        WebViewBackend.AddHandler(handle, handlerName);
+    }
+
+    // 撤掉 AddMessageHandler 注册的消息通道（不支持的后端为空操作）。
+    public void RemoveMessageHandler(string handlerName) {
+        if (handlerName == null || handlerName == "") { return; }
+        for (int i = nativeHandlers.Count - 1; i >= 0; i = i - 1) {
+            if (nativeHandlers[i] == handlerName) { nativeHandlers.RemoveAt(i); }
+        }
+        for (int i = pendingHandlers.Count - 1; i >= 0; i = i - 1) {
+            if (pendingHandlers[i] == handlerName) { pendingHandlers.RemoveAt(i); }
+        }
+        if (supported && handle != 0) {
+            WebViewBackend.RemoveHandler(handle, handlerName);
+        }
+    }
+
+    // 取走一条页面消息，格式 "&lt;handler&gt;\t&lt;body&gt;"（body 是字符串原文，
+    // 其他类型的 postMessage 参数是 JSON）；空队列为 ""。
+    public string TakeMessage() {
+        if (!supported || handle == 0) { return ""; }
+        return WebViewBackend.TakeMessage(handle);
+    }
+
+    // 队列里待取的消息数。
+    public int MessagePending() {
+        if (!supported || handle == 0) { return 0; }
+        return WebViewBackend.PendingMessages(handle);
+    }
+
+    // 因为迟迟没被取走而丢掉的消息数（队列有界，防止跑飞的页面把内存
+    // 吃光）。
+    public int MessageDropped() {
+        if (!supported || handle == 0) { return 0; }
+        return WebViewBackend.DroppedMessages(handle);
+    }
+
+    // 每次导航都注入的脚本：atDocumentEnd=true 在文档解析完后跑（能用
+    // document/window），false 则在页面自己的脚本之前跑（适合装桥）。
+    public void InjectScript(string js, bool atDocumentEnd) {
+        if (nativeDestroyed || js == null || js == "") { return; }
+        nativeScripts.Add(new PendingScriptItem(js, atDocumentEnd));
+        if (!created || !supported || handle == 0) {
+            pendingScripts.Add(new PendingScriptItem(js, atDocumentEnd));
+            return;
+        }
+        WebViewBackend.AddScript(handle, js, atDocumentEnd);
+    }
+
+    // 每次导航都注入的 CSS。
+    public void InjectStyle(string css) {
+        if (nativeDestroyed || css == null || css == "") { return; }
+        nativeStyles.Add(css);
+        if (!created || !supported || handle == 0) {
+            pendingStyles.Add(css);
+            return;
+        }
+        WebViewBackend.AddStyle(handle, css);
+    }
+
+    // 撤掉此前注入的所有脚本/样式（下一次导航起生效）。
+    public void ClearInjected() {
+        nativeScripts = new List<PendingScriptItem>();
+        nativeStyles = new List<string>();
+        pendingScripts = new List<PendingScriptItem>();
+        pendingStyles = new List<string>();
+        if (supported && handle != 0) { WebViewBackend.RemoveScripts(handle); }
+    }
+
+    // Native→JS，但不等结果：<see cref="Eval"/> 要等返回值，会自旋事件
+    // 循环，从绘制/事件回调里调不合适。
+    public void EvalAsync(string js) {
+        if (supported && handle != 0) { WebViewBackend.EvalAsync(handle, js); }
+    }
+
+    // `url` 的 Cookie，序列化为 "name=value; name2=value2"（无则为 ""）。
+    // 读取当前缓存（非阻塞，禁止在 GUI 线程跑消息泵）。
+    public string GetCookies(string forUrl) {
+        if (!supported || handle == 0) { return ""; }
+        return WebViewBackend.GetCookies(handle, forUrl);
+    }
+
+    // 异步获取 `url` 的 Cookie（协程挂起，零消息泵，不阻塞 GUI 线程）。
+    public async string GetCookiesAsync(string forUrl, int timeoutMs = 5000) {
+        if (!supported || handle == 0) { return ""; }
+        string res = await WebViewBackend.GetCookiesAsync(handle, forUrl, timeoutMs);
+        return res;
+    }
+    // 异步获取强类型 Cookie 对象列表（零中间字符串序列化，保留 Name/Value/Domain/Path/HttpOnly/Secure）。
+    public async List<WebCookie> GetCookieListAsync(string forUrl = "", int timeoutMs = 5000) {
+        if (!supported || handle == 0) { return new List<WebCookie>(); }
+        List<WebCookie> res = await WebViewBackend.GetCookieListAsync(handle, forUrl, timeoutMs);
+        return res;
+    }
+    // 异步获取 `url` 的 Cookie 详情列表（name\tvalue\tdomain\tpath\n）。
+    public async string GetCookieDetailsAsync(string forUrl, int timeoutMs = 5000) {
+        if (!supported || handle == 0) { return ""; }
+        string res = await WebViewBackend.GetCookieDetailsAsync(handle, forUrl, timeoutMs);
+        return res;
+    }
+    // 为 `url` 的主机在存储中设置 Cookie（路径默认为 "/"）。
+    //
+    // 原生视图尚未创建时登记到 pendingCookies，创建流程会在首次导航
+    // 之前补上——否则"先把登录态种进网页、再打开页面"这条用法直接失效
+    // （后台网页看不到登录态，落到登录页）。
+    public void SetCookie(string forUrl, string cookieName, string cookieValue) {
+        if (nativeDestroyed || !supported) { return; }
+        string u = forUrl != null ? forUrl : "";
+        string n = cookieName != null ? cookieName : "";
+        string v = cookieValue != null ? cookieValue : "";
+        if (u == "" || n == "") { return; }
+        if (handle == 0) {
+            pendingCookies.Add(new PendingCookieItem(u, n, v));
+            return;
+        }
+        WebViewBackend.SetCookie(handle, u, n, v);
+    }
+    // 清除共享存储中的所有 Cookie。
+    public void ClearCookies() {
+        if (supported && handle != 0) { WebViewBackend.ClearCookies(handle); }
+    }
+
+    // 清掉这个配置文件的全部网站数据：Cookie、缓存、localStorage、
+    // IndexedDB…（“退出登录并忘记我”）。运行时只支持 Cookie 时退化为
+    public void ClearBrowsingData() {
+        if (supported && handle != 0) { WebViewBackend.ClearData(handle); }
+    }
+
+    // 整页缩放，percent 为百分数（100 = 原大），立即生效；
+    // 每次导航后保持。越界取 25..500。后端不支持时为空操作。
+    public void SetZoom(int percent) {
+        if (!supported || handle == 0) { return; }
+        if (percent < 25) { percent = 25; }
+        if (percent > 500) { percent = 500; }
+        WebViewBackend.SetZoom(handle, percent);
+    }
+
+    // 为当前页打开浏览器 DevTools 窗口（调试用）。
+    // 原生视图尚未创建时自动挂起，首帧创建后立即弹出。
+    public void OpenDevTools() {
+        if (!created || handle == 0) {
+            pendingDevTools = true;
+            return;
+        }
+        if (supported && handle != 0) { WebViewBackend.OpenDevTools(handle); }
+    }
+
+    // 设置是否允许开发者工具（F12、快捷键及检查元素）。
+    // 生产发布模式建议设为 false，内核层彻底物理阻断调试。
+    public void SetDevToolsEnabled(bool enabled) {
+        devToolsEnabled = enabled;
+        devToolsExplicit = true;
+        if (created && supported && handle != 0) {
+            WebViewBackend.SetDevToolsEnabled(handle, enabled);
+        }
+    }
+
+    // 设置是否允许默认右键上下文菜单。
+    // 生产发布模式建议设为 false，防止弹出 Chromium / 原生右键菜单。
+    public void SetContextMenuEnabled(bool enabled) {
+        contextMenuEnabled = enabled;
+        contextMenuExplicit = true;
+        if (created && supported && handle != 0) {
+            WebViewBackend.SetContextMenuEnabled(handle, enabled);
+        }
+    }
+
+    // 显示原生视图（切回标签/面板时调用）。
+    public void Show() {
+        if (created && supported && handle != 0) {
+            WebViewBackend.SetVisible(handle, true);
+        }
+    }
+
+    // 隐藏原生视图（对不在屏幕上的标签/面板调用）。
+    public void Hide() {
+        if (nativeEntry != null) { nativeEntry.RequestHide(); }
+        if (created && supported && handle != 0) {
+            WebViewBackend.SetVisible(handle, false);
+        }
+    }
+
+    // 销毁原生视图并释放其资源。销毁后再调用其他方法均为
+    // 空操作；如需重用应新建实例。
+    public void Destroy() {
+        nativeDestroyed = true;
+        this.ResourceResponse = null;
+        BrowserNativeEntry previous = nativeEntry;
+        if (previous != null && !previous.retired) { previous.Retire(null); }
+        else { this.ReleaseNative(); }
+        nativeEntry = null;
+    }
+
+    public void Dispose() {
+        this.Destroy();
+    }
+
+    // 将原生视图放到给定的客户区矩形中并显示，然后
+    // 轮询引擎的变化，更新 Url()/Title() 并触发
+    // NavStart / LoadingChanged / TitleChanged / NavComplete。浏览器运行在
+    // 自己的线程上，因此其事件以这种每帧差异的形式到达 UI。
+    // 在没有原生 Web 视图的平台上，它绘制一个覆盖相同矩形的
+    // 画布内占位符。
+    // 每帧驱动：摆放原生视图、登记裁剪占位并轮询引擎差异
+    // 事件（NavStart/LoadingChanged/TitleChanged/NavComplete）。浏览器
+    // 运行在自己的线程上，事件以这种每帧差异的形式到达 UI，因此
+    // 隐藏的实例必须有人替它调 Hide()（WebViewBox 自动处理）。
+    public int Update(App app, int x, int y, int w, int h) {
+        this.PrepareNative(app, x, y, w, h);
+        this.PollNative(app);
+        return handle;
+    }
+
+    public void PrepareNative(App app, int x, int y, int w, int h) {
+        if (app == null) { app = App.FrameApp(); }
+        if (app == null) { return; }
+        EnsureCreated(app);
+        if (!supported) {
+            return;
+        }
+        WebViewBackend.SetFrame(handle, x, y, w, h);
+    }
+
+    public void PollNative(App app) {
+        if (nativeDestroyed || handle == 0) { return; }
+        int generation = nativeRevision;
+        int expected = handle;
+        // 上一帧被接管的新窗口请求（window.open / target=_blank）就地
+        // 落地为本视图导航——与 macOS 后端"同视图加载"策略一致。
+        string pendingNav = WebViewBackend.DrainWindowNav(handle);
+        if (pendingNav != "") { WebViewBackend.Navigate(handle, pendingNav); }
+
+        bool dirty = false;
+        string request = WebViewBackend.LastRequest(handle);
+        if (request != lastSeenRequest) {
+            lastSeenRequest = request;
+            if (request != "") { NavStart.Raise(); if (nativeRevision != generation || handle != expected || nativeDestroyed || (nativeEntry != null && !nativeEntry.IsCurrent(app))) { return; } }
+            dirty = true;
+        }
+        bool busy = WebViewBackend.IsLoading(handle);
+        if (busy != lastSeenLoading) {
+            lastSeenLoading = busy;
+            LoadingChanged.Raise(); if (nativeRevision != generation || handle != expected || nativeDestroyed || (nativeEntry != null && !nativeEntry.IsCurrent(app))) { return; }
+            dirty = true;
+        }
+
+        int seq = WebViewBackend.NavSeq(handle);
+        if (seq != lastNavSeq) {
+            lastNavSeq = seq;
+            url.Set(WebViewBackend.GetUrl(handle));
+            title.Set(WebViewBackend.GetTitle(handle));
+            NavComplete.Raise(); if (nativeRevision != generation || handle != expected || nativeDestroyed || (nativeEntry != null && !nativeEntry.IsCurrent(app))) { return; }
+            dirty = true;
+        }
+        string docTitle = title.Get();
+        if (docTitle != lastSeenTitle) {
+            lastSeenTitle = docTitle;
+            TitleChanged.Raise(); if (nativeRevision != generation || handle != expected || nativeDestroyed || (nativeEntry != null && !nativeEntry.IsCurrent(app))) { return; }
+            dirty = true;
+        }
+        if (dirty && app != null) { app.RequestRedraw(); }
+
+        }
+
+    public int Paint(App app, int x, int y, int w, int h) {
+        if (nativeEntry != null && !nativeEntry.shown) { return handle; }
+        if (app == null || w <= 0 || h <= 0) { return 0; }
+        if (!supported || handle == 0) {
+            WebView.PaintPlaceholder(app, x, y, w, h);
+            return handle;
+        }
+        NativeLayer.Register(app, handle, x, y, w, h, WebViewBackend.ApplyClip);
+        return handle;
+    }
+
+    // 无原生后端时的画布内占位：图标加一行说明文字。
+    public static void PaintPlaceholder(App app, int x, int y, int w, int h) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        StyleBox s = Style.Part(app, "webview", "placeholder", "", "",
+                                "", Style.SNormal());
+        StyleBox icon = Style.Part(app, "webview", "icon", "", "",
+                                   "", Style.SNormal());
+        StyleBox label = Style.Part(app, "webview", "label", "", "",
+                                    "", Style.SNormal());
+        c.FillRect(x, y, w, h, s.BgOr(0));
+        c.DrawRect(x, y, w, h, s.BorderOr(0), t.borderWidth);
+        c.DrawGlyphIn("globe", x, y - app.Scale(28),
+            w, h, t.iconSizeLarge, icon.FgOr(0));
+        c.DrawTextCentered(x, y + app.Scale(18), w, h,
+            "WebView needs a native backend (Windows WebView2 / macOS WKWebView / Android system WebView)",
+            label.FgOr(0), Style.FontFallback(app, "medium"));
+    }
+
+    // 导航目标补全：没有协议前缀的裸地址加 `https://`。
+    public static string Normalize(string target) {
+        return BrowserUrl.Normalize(target);
+    }
+
+    // 是否带协议前缀（"://"，或 data:/about: 这类无 // 的 scheme）。
+    public static bool HasScheme(string s) {
+        return BrowserUrl.HasScheme(s);
+    }
+}

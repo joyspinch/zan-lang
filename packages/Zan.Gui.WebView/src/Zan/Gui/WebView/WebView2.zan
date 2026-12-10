@@ -1,0 +1,601 @@
+using System;
+using Zan.Gui;
+
+namespace Zan.Gui.WebView;
+
+// Edge WebView2，由 Zan 直接驱动。
+// WebView2 是 COM API：除加载器唯一的扁平导出外，其余都是
+// vtable 分发，其异步调用把结果交给调用方实现的
+// COM 对象。这两者都可用本语言表达——`Com.Call*`
+// 调用 vtable 槽，`ComVtbl` 用 Zan 方法构建回调对象——
+// 因此该后端不需要任何原生垫片。
+// 实例通过小整数句柄寻址：回调必须是静态的
+// （它们必须是普通函数地址），每个回调把句柄放在其 COM 对象的
+// 状态字中，事件正是借此找回它的视图。
+public partial class WebView2 {
+    public static List<WebView2> views;
+    public static nint loader;
+    public static nint createEnv;
+    public static bool comReady;
+    public static List<WvResponseContext> respContexts;
+    public static int nextRespId = 1;
+    public static nint contentVtbl;
+
+    public int handle;
+    public bool disposed;
+    public List<nint> sinkInvokes;
+    public List<nint> sinkObjs;
+    // 本视图独占的宿主子窗口（WebView2 controller 的父窗口）。
+    public nint host;
+    public nint env;
+    public nint ctrl;
+    public nint core;
+    public nint envSink;
+    public nint ctlSink;
+    public nint navSink;
+    public nint startSink;
+    public nint srcSink;
+    public long navToken;
+    public long startToken;
+    public long srcToken;
+    public long msgToken;
+    public long winToken;
+    public nint respSink;
+    public long respToken;
+    public Action<string, int, string> onResourceResponse;
+    public int navSeq;
+    public int lastStatus;
+    public bool loading;
+    public string url;
+    public string title;
+    public string lastRequest;
+    public string evalResult;
+    public string cookieResult;
+    public string cookieDetailsResult;
+    public List<WebCookie> cookieListResult;
+    // JS→native 消息桥：页面 postMessage 进入有界队列，宿主逐帧取走。
+    public List<string> msgQ;
+    public int msgDrops;
+    public List<WebViewHandlerEntry> handlers;
+    // InjectScript/InjectStyle 注册的文档级脚本 id（ClearInjected 撤用）。
+    public List<string> scriptIds;
+    public string pendingScriptId;
+    // 新窗口请求的就地加载目标：事件回调里不导航（避免在回调内重入），
+    // 记下目标由下一帧的轮询消费。
+    public string pendingWindowNav;
+    public nint msgSink;
+    public nint winSink;
+    public bool ready;
+    public bool initFailed;
+    public Gate readyGate;
+    public Gate evalGate;
+    public Gate cookieGate;
+    public string pendingInitUrl;
+    // 引擎就绪前挂起的 Cookie 写入：core 未就绪时 Cookie 罐还没有
+    // 实体可写，先排队，就绪时在首次导航之前落罐（登录态随首屏带过去）。
+    public List<PendingCookieItem> pendingCookies;
+    // 引擎就绪前挂起的 HTML 载荷：控制器是异步创建的，core 未就绪时
+    // 直接 NavigateToString 会被静默丢掉（页面停在 about:blank，正文
+    // 空白且不报任何错）。这里挂起到就绪回调里再导航。
+    public string pendingHtml;
+    public string pendingHtmlBase;
+    // 最近下发的位置/裁剪/可见性。put_Bounds 与 SetWindowRgn 每帧
+    // 重复下发既浪费又会让网页闪烁，因此只在真的变化时才调用。
+    public int fx;
+    public int fy;
+    public int fw;
+    public int fh;
+    public bool frameSet;
+    public string clipSpec;
+    public bool clipSet;
+    public bool visible;
+    public bool visibleSet;
+    public bool devToolsEnabled;
+    public bool contextMenuEnabled;
+    public bool devToolsSet;
+    public bool contextMenuSet;
+
+    // ICoreWebView2 的 vtable 槽。
+    // 槽 3：get_Settings，读取当前环境设置接口 ICoreWebView2Settings。
+    public static int SlotGetSettings() { return 3; }
+    // ICoreWebView2Settings 的 vtable 槽。
+    // 槽 11：get_AreDevToolsEnabled
+    public static int SlotGetAreDevToolsEnabled() { return 11; }
+    // 槽 12：put_AreDevToolsEnabled
+    public static int SlotPutAreDevToolsEnabled() { return 12; }
+    // 槽 13：get_AreDefaultContextMenusEnabled
+    public static int SlotGetAreDefaultContextMenusEnabled() { return 13; }
+    // 槽 14：put_AreDefaultContextMenusEnabled
+    public static int SlotPutAreDefaultContextMenusEnabled() { return 14; }
+    // 槽 4：get_Source，读取当前页面 URI。
+    public static int SlotGetSource() { return 4; }
+    // 槽 5：Navigate，导航到指定 URI。
+    public static int SlotNavigate() { return 5; }
+    // 槽 6：NavigateToString，导航到 HTML 字符串。
+    public static int SlotNavigateToString() { return 6; }
+    // 槽 7：add_NavigationStarting，订阅导航开始事件，返回订阅令牌。
+    public static int SlotAddNavigationStarting() { return 7; }
+    // 槽 8：remove_NavigationStarting，按令牌退订导航开始事件。
+    public static int SlotRemoveNavigationStarting() { return 8; }
+    // 槽 11：add_SourceChanged，订阅源地址变化事件，返回订阅令牌。
+    public static int SlotAddSourceChanged() { return 11; }
+    // 槽 12：remove_SourceChanged，按令牌退订源地址变化事件。
+    public static int SlotRemoveSourceChanged() { return 12; }
+    // 槽 15：add_NavigationCompleted，订阅导航完成事件，返回订阅令牌。
+    public static int SlotAddNavigationCompleted() { return 15; }
+    // 槽 16：remove_NavigationCompleted，按令牌退订导航完成事件。
+    public static int SlotRemoveNavigationCompleted() { return 16; }
+    // 槽 29：ExecuteScript，在页面执行 JavaScript，结果经回调异步返回。
+    public static int SlotExecuteScript() { return 29; }
+    // 槽 31：Reload，重新加载当前页。
+    public static int SlotReload() { return 31; }
+    // 槽 38：CanGoBack，查询历史记录能否后退。
+    public static int SlotCanGoBack() { return 38; }
+    // 槽 39：CanGoForward，查询历史记录能否前进。
+    public static int SlotCanGoForward() { return 39; }
+    // 槽 40：GoBack，后退一条历史记录。
+    public static int SlotGoBack() { return 40; }
+    // 槽 41：GoForward，前进一条历史记录。
+    public static int SlotGoForward() { return 41; }
+    // 槽 43：Stop，停止当前正在进行的导航。
+    public static int SlotStop() { return 43; }
+    // 槽 48：get_DocumentTitle，读取页面标题。
+    public static int SlotGetDocumentTitle() { return 48; }
+    /* ICoreWebView2_2 的自有虚函数槽位。
+     *
+     * 槽位从 61 起算：ICoreWebView2 本体有 58 个方法（vtable 槽 3..60，
+     * 0..2 是 IUnknown），_2 接口的新方法接在后面。这三个槽位原来写成
+     * 66/67/71 —— 比真实位置各多 5，get_CookieManager 直接读到了 vtable
+     * 之外的内存（返回 E_INVALIDARG），于是「往网页视图里种 Cookie」
+     * 这条路从来没通：客户端登录了，后台网页仍落到登录页。槽位以
+     * WebView2.h（NuGet microsoft.web.webview2）为准。
+     */
+    // ICoreWebView2_2 接口虚函数 add_WebResourceResponseReceived（槽位 61）。
+    public static int SlotAddWebResourceResponseReceived() { return 61; }
+    // ICoreWebView2_2 接口虚函数 remove_WebResourceResponseReceived（槽位 62）。
+    public static int SlotRemoveWebResourceResponseReceived() { return 62; }
+    // ICoreWebView2_2 接口虚函数 get_CookieManager（槽位 66）。
+    public static int SlotGetCookieManager() { return 66; }
+    // ICoreWebView2_2 的接口 IID，QueryInterface 取 Cookie 管理器时使用。
+    internal static string IidWebView2_2() {
+        return "9E8F0CF8-E670-4B5E-B2BC-73E061E3184C";
+    }
+    // ICoreWebView2Controller 的 vtable 槽。
+    // 槽 4：put_IsVisible，设置网页视图是否可见。
+    public static int SlotPutIsVisible() { return 4; }
+    // 槽 6：put_Bounds，设置渲染区域矩形。
+    public static int SlotPutBounds() { return 6; }
+    // 槽 24：Close，关闭控制器并拆掉网页宿主窗口。
+    public static int SlotControllerClose() { return 24; }
+    // 槽 25：get_CoreWebView2，取核心 ICoreWebView2 指针。
+    public static int SlotGetCoreWebView2() { return 25; }
+    // ICoreWebView2Environment 的 vtable 槽。
+    // 槽 3：CreateCoreWebView2Controller，为宿主 HWND 异步创建控制器。
+    public static int SlotCreateController() { return 3; }
+    // ICoreWebView2CookieManager 的 vtable 槽。
+    // 槽 3：CreateCookie，按名称/值/域/路径异步构造 Cookie 对象。
+    public static int SlotCreateCookie() { return 3; }
+    // 槽 5：GetCookies，按 URI 异步取 Cookie 列表。
+    public static int SlotGetCookies() { return 5; }
+    // 槽 6：AddOrUpdateCookie，把 Cookie 写入容器（不存在则新增）。
+    public static int SlotAddOrUpdateCookie() { return 6; }
+    // 槽 10：DeleteAllCookies，清空全部 Cookie。
+    public static int SlotDeleteAllCookies() { return 10; }
+    // ICoreWebView2Cookie / CookieList 的 vtable 槽。
+    // ICoreWebView2Cookie 槽 3：get_Name，读 Cookie 名。
+    public static int SlotCookieName() { return 3; }
+    // ICoreWebView2Cookie 槽 4：get_Value，读 Cookie 值。
+    public static int SlotCookieValue() { return 4; }
+    // ICoreWebView2Cookie 槽 6：get_Domain，读所属域名。
+    public static int SlotCookieDomain() { return 6; }
+    // ICoreWebView2Cookie 槽 7：get_Path，读路径。
+    public static int SlotCookiePath() { return 7; }
+    // ICoreWebView2CookieList 槽 3：get_Count，读列表长度。
+    public static int SlotCookieCount() { return 3; }
+    // ICoreWebView2CookieList 槽 4：按下标异步取 Cookie。
+    public static int SlotCookieAt() { return 4; }
+    // ICoreWebView2NavigationCompletedEventArgs 的 vtable 槽。
+    // 槽 3：get_IsSuccess，导航是否成功完成。
+    public static int SlotIsSuccess() { return 3; }
+    // 槽 4：get_WebErrorStatus，读取失败时的错误码。
+    public static int SlotWebErrorStatus() { return 4; }
+    // ICoreWebView2NavigationStartingEventArgs 的 vtable 槽。
+    // 槽 3：get_Uri，读取本次导航的目标 URI。
+    public static int SlotArgsUri() { return 3; }
+
+    // ICoreWebView2 的 vtable 槽（27..51 一段，官方 WebView2.h 实数）。
+    // 槽 27：AddScriptToExecuteOnDocumentCreated，注册每次导航（文档任何
+    // 脚本之前）执行的脚本，完成回调回传脚本 id。
+    public static int SlotAddDocScript() { return 27; }
+    // 槽 28：RemoveScriptToExecuteOnDocumentCreated，按 id 撤掉注入脚本。
+    public static int SlotRemoveDocScript() { return 28; }
+    // 槽 34：add_WebMessageReceived，订阅页面 window.chrome.webview
+    // .postMessage 事件。
+    public static int SlotAddWebMessage() { return 34; }
+    // 槽 35：remove_WebMessageReceived，按令牌退订页面消息事件。
+    public static int SlotRemoveWebMessage() { return 35; }
+    // 槽 44：add_NewWindowRequested，订阅新开窗口/ target=_blank 请求。
+    public static int SlotAddNewWindow() { return 44; }
+    // 槽 45：remove_NewWindowRequested，按令牌退订新开窗口事件。
+    public static int SlotRemoveNewWindow() { return 45; }
+    // 槽 51：OpenDevToolsWindow，为当前页打开 DevTools 窗口。
+    public static int SlotOpenDevTools() { return 51; }
+
+    // ICoreWebView2Controller 的 vtable 槽。
+    // 槽 8：put_ZoomFactor，整页缩放（1.0 = 100%）。
+    public static int SlotPutZoomFactor() { return 8; }
+
+    // ICoreWebView2WebMessageReceivedEventArgs 的 vtable 槽。
+    // 槽 5：TryGetWebMessageAsString，取消息正文（字符串原文或 JSON）。
+    public static int SlotTryGetWebMessage() { return 5; }
+    // ICoreWebView2NewWindowRequestedEventArgs 的 vtable 槽。
+    // 槽 3：get_Uri，读取新窗口要加载的目标 URI。
+    public static int SlotNewWinUri() { return 3; }
+    // 槽 6：put_Handled，声明宿主已接管新窗口请求（阻止弹原生窗口）。
+    public static int SlotNewWinHandled() { return 6; }
+
+    // ICoreWebView2_3 的 IID，取 SetVirtualHostNameToFolderMapping 时用。
+    internal static string IidWebView2_3() {
+        return "A0D69F1C-1943-4B96-8381-E217E64D65F0";
+    }
+    // ICoreWebView2_3 的 vtable 槽 3：SetVirtualHostNameToFolderMapping(hostName, folderPath, accessKind)。
+    public static int SlotSetVirtualHostMapping() { return 3; }
+
+    // ICoreWebView2_13 的 IID，取 ICoreWebView2Profile 时用。
+    internal static string IidWebView2_13() {
+        return "F75F09A8-667E-4983-88D6-C8773F315E84";
+    }
+    // ICoreWebView2_13 的 vtable 槽 3：get_Profile。
+    public static int SlotGetProfile() { return 3; }
+    // ICoreWebView2Profile2 的 IID，取 ClearBrowsingData 时用。
+    public static string IidProfile2() {
+        return "FA740D4B-5EAE-4344-A8AD-74BE31925397";
+    }
+    // ICoreWebView2Profile2 的 vtable 槽 3：ClearBrowsingData(kinds, handler)。
+    public static int SlotClearBrowsingData() { return 3; }
+    // COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE：Cookie、各类 DOM 存储、
+    // 磁盘缓存与 Service Worker（"退出登录并忘记我"的取值）。
+    public static int DataKindsAllSite() { return 0x80; }
+
+    // 全部存活视图的静态表（惰性创建；下标 0 对应句柄 1）。
+    public static List<WebView2> All() {
+        if (WebView2.views == null) { WebView2.views = new List<WebView2>(); }
+        return WebView2.views;
+    }
+
+    // 句柄 1..n 寻址静态视图列表；0、越界或已销毁返回 null。
+    public static WebView2 Get(int h) {
+        List<WebView2> all = WebView2.All();
+        if (h <= 0 || h > all.Count) { return null; }
+        return all[h - 1];
+    }
+
+    // 销毁后从静态表摘除视图并唤醒所有等待门，释放托管对象图与响应上下文；
+    // 槽位置 null 而非缩表，防止句柄号被立刻复用导致在途 COM 回调串台。
+    public static void Remove(int h) {
+        if (WebView2.views == null || h <= 0 || h > WebView2.views.Count) { return; }
+        WebView2 w = WebView2.views[h - 1];
+        WebView2.views[h - 1] = null;
+        if (w != null) {
+            w.disposed = true;
+            w.onResourceResponse = null;
+            if (w.readyGate != null) { w.readyGate.Signal(); }
+            if (w.evalGate != null) { w.evalGate.Signal(); }
+            if (w.cookieGate != null) { w.cookieGate.Signal(); }
+        }
+        if (WebView2.respContexts != null) {
+            for (int i = WebView2.respContexts.Count - 1; i >= 0; i = i - 1) {
+                if (WebView2.respContexts[i].handle == h) {
+                    WebView2.respContexts.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    // 存在 WebView2Loader.dll 和运行时环境时为 true。
+    public static bool IsAvailable() {
+        if (WebView2.createEnv != 0) { return true; }
+        if (WebView2.loader == 0) {
+            WebView2.loader = Interop.Load("WebView2Loader.dll");
+        }
+        if (WebView2.loader == 0) { return false; }
+        WebView2.createEnv = Interop.Symbol(
+            WebView2.loader, "CreateCoreWebView2EnvironmentWithOptions");
+        return WebView2.createEnv != 0;
+    }
+
+    // 系统已安装的 WebView2 运行时版本号；无加载器或无运行时
+    // 为 ""。注意方向：这是同步方法调用的出参（CoTaskMemAlloc），要
+    // 释放——与完成回调参数"只读"的规矩相反。
+    public static string RuntimeVersion() {
+        if (!WebView2.IsAvailable()) { return ""; }
+        nint fn = Interop.Symbol(WebView2.loader,
+            "GetAvailableCoreWebView2BrowserVersionString");
+        if (fn == 0) { return ""; }
+        WvGetVersionFn call = (WvGetVersionFn)fn;
+        nint cell = NativeMemory.Alloc(8);
+        new Span<long>(cell, 1)[0] = 0;
+        int hr = call(0, cell);
+        nint s = new Span<long>(cell, 1)[0];
+        NativeMemory.Free(cell);
+        if (!Com.Ok(hr) || s == 0) { return ""; }
+        string v = Wide.Read(s);
+        Com.Free(s);
+        return v;
+    }
+
+    // 创建以 `hwnd` 为父窗口的视图，按 `profileId` 隔离（共享同一 id 的视图
+    // 共享 Cookie 和存储）。WebView2 缺失或创建失败时返回 0，
+    // 调用方回退到占位符。
+    public static int Create(nint hwnd, string profileId) {
+        if (hwnd == 0) { return 0; }
+        if (!WebView2.IsAvailable()) { return 0; }
+        if (!WebView2.comReady) {
+            Com.Initialize();
+            WebView2.comReady = true;
+        }
+
+        WebView2 w = new WebView2();
+        w.disposed = false;
+        w.sinkInvokes = new List<nint>();
+        w.sinkObjs = new List<nint>();
+        w.host = 0;
+        w.env = 0;
+        w.ctrl = 0;
+        w.core = 0;
+        w.frameSet = false;
+        w.clipSpec = "";
+        w.clipSet = false;
+        w.visible = false;
+        w.visibleSet = false;
+        w.navSeq = 0;
+        w.lastStatus = 0;
+        w.loading = false;
+        w.url = "";
+        w.title = "";
+        w.lastRequest = "";
+        w.evalResult = "";
+        w.cookieResult = "";
+        w.msgQ = new List<string>();
+        w.msgDrops = 0;
+        w.handlers = new List<WebViewHandlerEntry>();
+        w.scriptIds = new List<string>();
+        w.pendingScriptId = "";
+        w.pendingWindowNav = "";
+        w.ready = false;
+        w.initFailed = false;
+        w.readyGate = new Gate();
+        w.evalGate = new Gate();
+        w.cookieGate = new Gate();
+        w.pendingInitUrl = "";
+        w.pendingHtml = "";
+        w.pendingHtmlBase = "";
+        w.pendingCookies = new List<PendingCookieItem>();
+
+        List<WebView2> all = WebView2.All();
+        all.Add(w);
+        w.handle = all.Count;
+
+        if (!w.Start(hwnd, profileId)) {
+            w.Dispose();
+            WebView2.Remove(w.handle);
+            return 0;
+        }
+        return w.handle;
+    }
+
+    // 构建这些 API 所需的四槽 IUnknown+Invoke 回调对象之一，
+    // 并打上本视图句柄的标签。同一视图的同一 invoke 函数复用单一 COM 对象，
+    // 消除 Eval/GetCookies/AddDocScript 每次调用泄漏原生 vtable/对象内存。
+    public nint Sink(nint invoke) {
+        if (sinkInvokes == null) {
+            sinkInvokes = new List<nint>();
+            sinkObjs = new List<nint>();
+        }
+        for (int i = 0; i < sinkInvokes.Count; i = i + 1) {
+            if (sinkInvokes[i] == invoke) { return sinkObjs[i]; }
+        }
+        ComVtbl v = ComVtbl.Create(4);
+        v.Add((nint)WebView2.OnQueryInterface);
+        v.Add((nint)WebView2.OnAddRef);
+        v.Add((nint)WebView2.OnRelease);
+        v.Add(invoke);
+        nint obj = v.Build();
+        v.SetState(handle);
+        sinkInvokes.Add(invoke);
+        sinkObjs.Add(obj);
+        return obj;
+    }
+
+    // 本视图的宿主子窗口：一个不做事的 STATIC 子窗口，WebView2
+    // 的可视层就长在它里。多一层宿主主要为了裁剪：子窗口可以用
+    // SetWindowRgn 按区域露出/遮住，而 put_Bounds 只能给一个矩形；
+    // 同时也让多个标签各自拥有一个能单独寻址的 HWND。
+    // 创建时不带 WS_VISIBLE：第一帧结算出可见区域后才显示。
+    public static nint CreateHost(nint parent) {
+        nint cls = Wide.Of("STATIC");
+        nint text = Wide.Of("");
+        // WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+        int style = 0x40000000 | 0x02000000 | 0x04000000;
+        nint h = WebView2.CreateWindowExW(0, cls, text, style, 0, 0, 0, 0,
+                                         parent, 0, 0, 0);
+        if (h != 0) {
+            // HWND_TOP(0), SWP_NOSIZE(1) | SWP_NOMOVE(2) | SWP_NOACTIVATE(16):
+            // 置于同级子窗口顶层，避免在 ZanGLPresent 之后创建时被 GL 呈现层遮挡成白屏。
+            WebView2.SetWindowPos(h, 0, 0, 0, 0, 0, 1 | 2 | 16);
+        }
+        Wide.Free(cls);
+        Wide.Free(text);
+        return h;
+    }
+
+    // 启动序列：建宿主子窗口 → 异步发起 Environment 创建流水线（非阻塞，零消息泵）→
+    // 待 OnController 回调触发后由主消息循环自然挂载 core 并应用几何。
+    public bool Start(nint hwnd, string profileId) {
+        host = WebView2.CreateHost(hwnd);
+        if (host == 0) {
+            initFailed = true;
+            return false;
+        }
+        envSink = this.Sink((nint)WebView2.OnEnvironment);
+        nint folder = Wide.Of(WebView2.ProfileDir(profileId));
+        WvCreateEnvFn create = (WvCreateEnvFn)WebView2.createEnv;
+        ready = false;
+        initFailed = false;
+        readyGate = new Gate();
+        int hr = create(0, folder, 0, envSink);
+        Wide.Free(folder);
+        if (!Com.Ok(hr)) {
+            initFailed = true;
+            return false;
+        }
+
+        // 以隐藏和空白状态启动；不阻塞等待，待 OnController 回调触发后
+        // 自动完成 AttachCore 并下发控件排队的真实边界和可见性。
+        this.SetFrame(0, 0, 0, 0);
+        this.SetVisible(false);
+        return true;
+    }
+
+    // 在 Controller 回调就绪后挂载事件并应用排队的几何与状态。
+    public void AttachCore() {
+        if (core == 0) { return; }
+        navSink = this.Sink((nint)WebView2.OnNavigationCompleted);
+        navToken = this.Subscribe(WebView2.SlotAddNavigationCompleted(), navSink);
+        startSink = this.Sink((nint)WebView2.OnNavigationStarting);
+        startToken = this.Subscribe(WebView2.SlotAddNavigationStarting(), startSink);
+        srcSink = this.Sink((nint)WebView2.OnSourceChanged);
+        srcToken = this.Subscribe(WebView2.SlotAddSourceChanged(), srcSink);
+        msgSink = this.Sink((nint)WebView2.OnWebMessageReceived);
+        msgToken = this.Subscribe(WebView2.SlotAddWebMessage(), msgSink);
+        winSink = this.Sink((nint)WebView2.OnNewWindowRequested);
+        winToken = this.Subscribe(WebView2.SlotAddNewWindow(), winSink);
+
+        nint c2 = Com.Query(core, WebView2.IidWebView2_2());
+        if (c2 != 0) {
+            respSink = this.Sink((nint)WebView2.OnWebResourceResponseReceived);
+            respToken = this.SubscribeCore2(c2, WebView2.SlotAddWebResourceResponseReceived(), respSink);
+            Com.Release(c2);
+        }
+
+        this.ApplySettings();
+
+        // 应用就绪前由控件排队的几何尺寸和可见性（先复位脏标记，避免被
+        // SetFrame/SetVisible/SetClip 的幂等去重早退跳过首次下发）。
+        if (frameSet) {
+            frameSet = false;
+            this.SetFrame(fx, fy, fw, fh);
+        }
+        if (visibleSet) {
+            visibleSet = false;
+            this.SetVisible(visible);
+        }
+        if (clipSet) {
+            clipSet = false;
+            this.SetClip(clipSpec);
+        }
+
+        // 刷新在就绪前添加的 message handler
+        if (handlers != null && handlers.Count > 0) {
+            for (int i = 0; i < handlers.Count; i = i + 1) {
+                this.AddDocScript(WebView2.ShimScript(handlers[i].name));
+            }
+        }
+
+        // 先把排队的 Cookie 落罐，再消费挂起的导航：首屏必须带着
+        // 登录态（网页视图只能靠 Cookie 认证，没有请求头可继承）。
+        if (pendingCookies != null && pendingCookies.Count > 0) {
+            List<PendingCookieItem> cookies = pendingCookies;
+            pendingCookies = new List<PendingCookieItem>();
+            for (int i = 0; i < cookies.Count; i = i + 1) {
+                PendingCookieItem pc = cookies[i];
+                this.WriteCookie(pc.url, pc.name, pc.value);
+            }
+        }
+
+        // 执行就绪前 pending 的导航
+        if (pendingInitUrl != "") {
+            this.Navigate(pendingInitUrl);
+            pendingInitUrl = "";
+        }
+        // 执行就绪前 pending 的 HTML 载荷（HTML 优先于 URL：两者都挂起
+        // 时以最后挂起的那个为准，HTML 是「就地装载」）。
+        if (pendingHtml != "") {
+            string h = pendingHtml;
+            string b = pendingHtmlBase;
+            pendingHtml = "";
+            pendingHtmlBase = "";
+            this.LoadHtml(h, b);
+        }
+    }
+
+    // 异步等待 WebView2 完全就绪（协程挂起，零消息泵，不阻塞 GUI 线程）。
+    public async bool EnsureReadyAsync(int timeoutMs = 15000) {
+        if (ready) { return true; }
+        if (initFailed) { return false; }
+        await readyGate.Wait(timeoutMs);
+        return ready;
+    }
+
+    // add_* 接受处理器和一个 EventRegistrationToken 输出参数；
+    // 稍后 remove_* 需要的就是这个 token。
+    public long Subscribe(int slot, nint sink) {
+        if (core == 0 || sink == 0) { return 0; }
+        nint token = NativeMemory.Alloc(8);
+        new Span<long>(token, 1)[0] = 0;
+        Com.Call2(core, slot, sink, token);
+        long t = new Span<long>(token, 1)[0];
+        NativeMemory.Free(token);
+        return t;
+    }
+
+    // remove_* 撤销订阅：token 为 8 字节结构体，x64 ABI 按值经寄存器传递。
+    public void Unsubscribe(int slot, long token) {
+        if (core == 0 || token == 0) { return; }
+        Com.Call1(core, slot, (nint)token);
+    }
+
+    public long SubscribeCore2(nint iface, int slot, nint sink) {
+        if (iface == 0 || sink == 0) { return 0; }
+        nint token = NativeMemory.Alloc(8);
+        new Span<long>(token, 1)[0] = 0;
+        Com.Call2(iface, slot, sink, token);
+        long t = new Span<long>(token, 1)[0];
+        NativeMemory.Free(token);
+        return t;
+    }
+
+    public void UnsubscribeCore2(nint iface, int slot, long token) {
+        if (iface == 0 || token == 0) { return; }
+        Com.Call1(iface, slot, (nint)token);
+    }
+
+    // %LOCALAPPDATA%\ZanGui\WebView2\<profile>；WebView2 按此文件夹
+    // 划分 Cookie 和存储，这正是配置文件隔离的原理。
+    public static string ProfileDir(string profileId) {
+        string userEnv = Interop.EnvVar("WEBVIEW2_USER_DATA_FOLDER");
+        if (userEnv != "") { return userEnv; }
+        string id = profileId != null ? profileId : "";
+        if (id == "") { id = "default"; }
+        string safe = "";
+        for (int i = 0; i < id.Length; i = i + 1) {
+            char ch = id[i];
+            if (WebView2.IsSafeChar(ch)) { safe = safe + id.Substring(i, 1); }
+            else { safe = safe + "_"; }
+        }
+        string root = Interop.EnvVar("LOCALAPPDATA");
+        if (root == "") { root = Interop.EnvVar("TEMP"); }
+        if (root == "") { root = "."; }
+        return root + "\\ZanGui\\WebView2\\" + safe;
+    }
+
+    // 保证配置文件文件夹是单个安全的路径段。
+    public static bool IsSafeChar(char ch) {
+        if (ch >= 'a' && ch <= 'z') { return true; }
+        if (ch >= 'A' && ch <= 'Z') { return true; }
+        if (ch >= '0' && ch <= '9') { return true; }
+        if (ch == '-' || ch == '_') { return true; }
+        return false;
+    }
+
+}

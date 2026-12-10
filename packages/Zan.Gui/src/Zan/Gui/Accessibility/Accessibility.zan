@@ -1,0 +1,94 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Backend.Platform.Abstractions;
+using Zan.Gui.Platform.Abstractions;
+using Zan.Gui.Platform.Common;
+namespace Zan.Gui.Accessibility;
+
+// 入口：Accessibility.Attach(app) 为 App 建无障碍树并挂到当前平台的桥（macOS：NSAccessibility）。
+// 有辅助技术客户端在查询时，每个循环回合比对焦点/焦点值/结构，变化即通知平台（VoiceOver 播报、检查器刷新）。
+public class Accessibility : AppLoopParticipant, AppLoopOwner {
+    public AccessibilityTree Tree;
+    weak App app;
+    nint window;
+    IPlatformAccessibility bridge;
+    weak AppLoopRegistration ticket; // 登记反向强持本对象，这里必须弱引用
+    int lastFocus;
+    string lastFocusValue;
+    long lastSignature;
+    int lastStructureMs;
+    public int NotifyCount;
+
+    Accessibility(App app) {
+        this.app = app;
+        this.Tree = new AccessibilityTree(app);
+        this.lastFocus = 0 - 1;
+        this.lastFocusValue = "";
+        this.lastSignature = 0L;
+        this.lastStructureMs = 0;
+        this.NotifyCount = 0;
+    }
+    static List<Accessibility> attached;
+    public static Accessibility For(App app) {
+        if (Accessibility.attached == null) { return null; }
+        for (int i = 0; i < Accessibility.attached.Count; i = i + 1) {
+            if (Accessibility.attached[i].app == app) { return Accessibility.attached[i]; }
+        }
+        return null;
+    }
+    // 建树并挂桥；windowName 为根节点名。平台没有桥时仍返回（树可用于测试与自动化）。
+    public static Accessibility Attach(App app, string windowName) {
+        Accessibility existing = Accessibility.For(app);
+        if (existing != null) { return existing; }
+        Accessibility a = new Accessibility(app);
+        a.Tree.WindowName = windowName != null ? windowName : "";
+        if (Accessibility.attached == null) { Accessibility.attached = new List<Accessibility>(); }
+        Accessibility.attached.Add(a);
+        a.window = app.window.GetHandle();
+        a.bridge = a.window != (nint)0 ? PlatformAccessibility.Get() : null;
+        if (a.bridge != null && !a.bridge.AxAttach(a.window, a.Tree)) { a.bridge = null; }
+        try { a.ticket = app.RegisterLoopParticipant(a, a); } catch (Exception) { a.ticket = null; }
+        return a;
+    }
+    public static Accessibility Attach(App app) { return Accessibility.Attach(app, ""); }
+    public bool HasPlatformBridge() { return this.bridge != null; }
+    public void Detach() {
+        if (this.bridge != null && this.window != (nint)0) { this.bridge.AxDetach(this.window); }
+        this.bridge = null;
+        if (this.ticket != null) { this.ticket.Invalidate(); }
+        this.ticket = null;
+        if (Accessibility.attached != null) { Accessibility.attached.Remove(this); }
+    }
+
+    public void Tick(App host, int now) {
+        if (this.bridge == null || !this.bridge.AxClientActive(this.window)) { return; }
+        this.Tree.Invalidate();
+        int focus = this.Tree.FocusId();
+        if (focus != this.lastFocus) {
+            this.lastFocus = focus;
+            this.lastFocusValue = focus >= 0 ? this.Tree.AxValue(focus) : "";
+            this.Notify(1, focus);
+        } else if (focus >= 0) {
+            string v = this.Tree.AxValue(focus);
+            if (v != this.lastFocusValue) {
+                this.lastFocusValue = v;
+                this.Notify(2, focus);
+            }
+        }
+        if (now - this.lastStructureMs >= 250 || now < this.lastStructureMs) {
+            this.lastStructureMs = now;
+            long sig = this.Tree.Signature();
+            if (sig != this.lastSignature) {
+                this.lastSignature = sig;
+                this.Notify(3, this.Tree.AxRoot());
+            }
+        }
+    }
+    void Notify(int kind, int id) {
+        this.NotifyCount = this.NotifyCount + 1;
+        if (this.bridge != null) { this.bridge.AxNotify(this.window, kind, id); }
+    }
+    public int NextDeadline() { return 0 - 1; }
+}

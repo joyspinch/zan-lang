@@ -1,7 +1,7 @@
 $ErrorActionPreference="Continue"
 Set-Location $PSScriptRoot\..
 $sys = Get-ChildItem -Recurse stdlib\System -Filter *.zan | Where-Object { $_.FullName -notmatch 'Windows\\Forms' } | ForEach-Object { $_.FullName }
-$gui = Get-ChildItem -Recurse packages\Zan.Gui\src\Gui -Filter *.zan | ForEach-Object { $_.FullName }
+$gui = Get-ChildItem -Recurse packages\Zan.Gui\src\Zan\Gui -Filter *.zan | ForEach-Object { $_.FullName }
 $fg=@($sys+$gui)
 $sw=[Diagnostics.Stopwatch]::StartNew()
 & .\build\zanc1.exe build\sw_gui.ll @fg 2>build\sw_gui_e.txt | Out-Null

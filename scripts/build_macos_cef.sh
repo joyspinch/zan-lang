@@ -2,7 +2,7 @@
 # Build the optional standalone macOS CEF subprocess helper from pure Zan source.
 #
 # Zan.Gui.Cef no longer ships any C driver (libzan_cef.dylib) — the CEF C-API
-# engine is pure Zan inside Gui.Component.CefBrowser (CefEngine.zan). On macOS,
+# engine is pure Zan inside Zan.Gui.Cef (CefEngine.zan). On macOS,
 # an app bundle can optionally ship a standalone helper executable compiled from
 # packages/Zan.Gui.Cef/helper/CefHelper.zan so Chromium subprocesses do not
 # bounce in the Dock.

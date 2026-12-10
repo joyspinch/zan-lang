@@ -1,0 +1,180 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+namespace Zan.Gui.Keymap;
+
+// 键位表：按添加顺序保存键位，同一上下文深度上后加的优先（用户键位叠在默认键位之后即可覆盖）。
+// 代码添加：km.Add("mod-k mod-c", "editor.Comment", "Editor && !readonly")。
+// 文件/JSON（与 Zed 同形）：
+//   [ { "context": "TextInput", "bindings": { "cmd-a": "text.SelectAll", "ctrl-k ctrl-u": ["text.Upper", {"n": 1}], "cmd-z": null } } ]
+// 可选 "platform": "apple" | "other" 只在对应平台生效。null 动作即解绑。
+public class Keymap {
+    public List<KeyBinding> Bindings;
+    public List<string> Errors;
+    // 非致命提示：动作名所在命名空间已有 KeyActionDef 定义、但这个名字没定义（多半拼错）。
+    public List<string> Warnings;
+    public bool Apple;
+    public int Revision;
+    public Keymap(bool apple) {
+        this.Bindings = new List<KeyBinding>();
+        this.Errors = new List<string>();
+        this.Warnings = new List<string>();
+        this.Apple = apple;
+        this.Revision = 0;
+    }
+    public Keymap() : this(KeyStroke.HostIsApple()) { }
+
+    public static List<KeyStroke> ParseSequence(string keystrokes, bool apple) {
+        List<KeyStroke> seq = new List<KeyStroke>();
+        if (keystrokes == null) { return null; }
+        int i = 0;
+        int n = keystrokes.Length;
+        while (i < n) {
+            while (i < n && keystrokes[i] == ' ') { i = i + 1; }
+            int s = i;
+            while (i < n && keystrokes[i] != ' ') { i = i + 1; }
+            if (i <= s) { continue; }
+            KeyStroke ks = KeyStroke.Parse(keystrokes.Substring(s, i - s), apple);
+            if (ks == null) { return null; }
+            seq.Add(ks);
+        }
+        return seq.Count > 0 ? seq : null;
+    }
+    public bool Add(string keystrokes, string action, string context) {
+        return this.Add(keystrokes, action, "", context);
+    }
+    public bool Add(string keystrokes, KeyActionDef action, string context) {
+        return this.Add(keystrokes, action != null ? action.Name : "", "", context);
+    }
+    // 解析失败记入 Errors 并返回 false。
+    public bool Add(string keystrokes, string action, string argsJson, string context) {
+        List<KeyStroke> seq = Keymap.ParseSequence(keystrokes, this.Apple);
+        if (seq == null) {
+            this.Errors.Add("bad keystroke '" + (keystrokes != null ? keystrokes : "") + "'");
+            return false;
+        }
+        KeyContextPredicate pred = null;
+        string ctx = context != null ? context.Trim() : "";
+        if (ctx.Length > 0) {
+            pred = KeyContextPredicate.Parse(ctx);
+            if (pred == null) {
+                this.Errors.Add("bad context '" + ctx + "': " + KeyContextPredicate.ParseError);
+                return false;
+            }
+        }
+        this.Bindings.Add(new KeyBinding(seq, action, argsJson, ctx, pred));
+        this.Revision = this.Revision + 1;
+        return true;
+    }
+    public void Unbind(string keystrokes, string context) { this.Add(keystrokes, "", "", context); }
+    public void Clear() {
+        this.Bindings.Clear();
+        this.Errors.Clear();
+        this.Warnings.Clear();
+        this.Revision = this.Revision + 1;
+    }
+    public void AddAll(Keymap other) {
+        if (other == null) { return; }
+        for (int i = 0; i < other.Bindings.Count; i = i + 1) { this.Bindings.Add(other.Bindings[i]); }
+        this.Revision = this.Revision + 1;
+    }
+
+    // 读入 JSON 键位；返回成功添加的条数，错误追加到 Errors。
+    public int AddJson(string json) {
+        JsonValue root = null;
+        try { root = JsonValue.Parse(json); }
+        catch (Exception ex) {
+            this.Errors.Add("keymap json: " + ex.Message);
+            return 0;
+        }
+        if (root == null) { return 0; }
+        int added = 0;
+        if (root.IsObject()) { return this.AddJsonBlock(root); }
+        if (!root.IsArray()) {
+            this.Errors.Add("keymap json: top level must be an array of blocks");
+            return 0;
+        }
+        for (int i = 0; i < root.Count(); i = i + 1) {
+            JsonValue block = root.At(i);
+            if (block == null || !block.IsObject()) {
+                this.Errors.Add("keymap json: block " + Convert.ToString(i) + " is not an object");
+                continue;
+            }
+            added = added + this.AddJsonBlock(block);
+        }
+        return added;
+    }
+    int AddJsonBlock(JsonValue block) {
+        JsonValue plat = block.Get("platform");
+        if (plat != null && plat.IsString()) {
+            string p = plat.AsString("");
+            if (p == "apple" && !this.Apple) { return 0; }
+            if ((p == "other" || p == "!apple") && this.Apple) { return 0; }
+        }
+        JsonValue ctxV = block.Get("context");
+        string ctx = ctxV != null && ctxV.IsString() ? ctxV.AsString("") : "";
+        JsonValue binds = block.Get("bindings");
+        if (binds == null || !binds.IsObject()) {
+            this.Errors.Add("keymap json: block without \"bindings\" object");
+            return 0;
+        }
+        int added = 0;
+        for (int i = 0; i < binds.Count(); i = i + 1) {
+            string keys = binds.KeyAt(i);
+            JsonValue v = binds.Get(keys);
+            string action = "";
+            string args = "";
+            if (v == null || v.IsNull()) {
+                action = "";
+            } else if (v.IsString()) {
+                action = v.AsString("");
+            } else if (v.IsArray() && v.Count() >= 1 && v.At(0).IsString()) {
+                action = v.At(0).AsString("");
+                if (v.Count() >= 2) { args = v.At(1).ToJson(); }
+            } else {
+                this.Errors.Add("keymap json: bad action for '" + keys + "'");
+                continue;
+            }
+            if (action != "" && KeyActionDef.Find(action) == null && KeyActionDef.NamespaceDefined(action)) {
+                this.Warnings.Add("keymap json: unknown action '" + action + "' for '" + keys + "'");
+            }
+            if (this.Add(keys, action, args, ctx)) { added = added + 1; }
+        }
+        return added;
+    }
+    public int LoadFile(string path) {
+        string text = "";
+        try { text = File.ReadAllText(path); }
+        catch (Exception ex) {
+            this.Errors.Add("keymap file '" + path + "': " + ex.Message);
+            return 0;
+        }
+        return this.AddJson(text);
+    }
+
+    // 给定动作在上下文栈下生效的首个键位（菜单显示快捷键用）；无则 null。
+    public KeyBinding BindingFor(string action, List<KeyContext> stack) {
+        for (int i = this.Bindings.Count - 1; i >= 0; i = i - 1) {
+            KeyBinding b = this.Bindings[i];
+            if (b.Action != action) { continue; }
+            if (stack != null && b.Depth(stack) < 0) { continue; }
+            if (this.Shadowed(b, stack)) { continue; }
+            return b;
+        }
+        return null;
+    }
+    // b 是否被同键位、优先级不低于它的其他键位遮蔽。
+    bool Shadowed(KeyBinding b, List<KeyContext> stack) {
+        int bd = stack != null ? b.Depth(stack) : 0;
+        int bi = this.Bindings.IndexOf(b);
+        for (int i = 0; i < this.Bindings.Count; i = i + 1) {
+            KeyBinding o = this.Bindings[i];
+            if (o == b || o.MatchInput(b.Strokes) != 2 || o.Strokes.Count != b.Strokes.Count) { continue; }
+            int od = stack != null ? o.Depth(stack) : 0;
+            if (od < 0) { continue; }
+            if (od > bd || (od == bd && i > bi)) { return true; }
+        }
+        return false;
+    }
+}

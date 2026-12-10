@@ -1,0 +1,384 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Zan.Gui.Charts;
+
+public partial class ChartView {
+
+    // ---- parallel 平行坐标 ----
+
+    // visualMap 类目模式（官方 nutrients "Groups"）：行色 = 该行
+    // dimension 列的字符串类目在 categories 里的下标 → inRange 色。
+    // 列值由数据源以定点编码（字符串 AsInt 恒 0 无意义），所以
+    // 类目查表挂在渲染层，直接查 option 的原始 dataset；没有
+    // dataset 的形态（值列就是下标）按数值查 cats。
+    public static List<int> ParCatLookup(ChartOption o) {
+        ChartVisualMap vm = null;
+        for (int vi = 0; vi < o.visualMaps.Count; vi = vi + 1) {
+            if (o.visualMaps[vi].vmCats.Count > 0) { vm = o.visualMaps[vi]; break; }
+        }
+        if (vm == null) { return null; }
+        int col = vm.dimension >= 0 ? vm.dimension : 1;
+        Dictionary<string, int> catIdx = new Dictionary<string, int>();
+        for (int ci = 0; ci < vm.vmCats.Count; ci = ci + 1) {
+            if (!catIdx.ContainsKey(vm.vmCats[ci])) { catIdx[vm.vmCats[ci]] = ci; }
+        }
+        List<int> rowCats = new List<int>();
+        if (o.datasets.Count > 0) {
+            ChartJsonDataset ds = o.datasets[0];
+            for (int ri = 0; ri < ds.rows.Count; ri = ri + 1) {
+                int matched = 0 - 1;
+                JsonValue row = ds.source != null ? ds.source.At(ds.rows[ri]) : null;
+                if (row != null && row.IsArray() && col >= 0 && col < row.Count()) {
+                    string gv = row.At(col).AsString("");
+                    if (catIdx.ContainsKey(gv)) { matched = catIdx[gv]; }
+                }
+                rowCats.Add(matched);
+            }
+        }
+        return rowCats;
+    }
+
+    // 行色判定：类目模式优先（行号查表，查不到走 outOfRange），
+    // 数值渐变其次（连续 visualMap），否则系列色。
+    public static int ParRowColor(ChartOption o, List<int> catCols, int baseCol,
+    int rowIdx, List<int> row) {
+        ChartVisualMap vm = null;
+        for (int vi = 0; vi < o.visualMaps.Count; vi = vi + 1) {
+            ChartVisualMap v = o.visualMaps[vi];
+            if (v.vmCats.Count > 0) { vm = v; break; }
+        }
+        if (vm != null && catCols != null) {
+            // 类目维：catCols[rowIdx] 存该行匹配到的 vmCats 下标。
+            int hitCi = rowIdx >= 0 && rowIdx < catCols.Count ? catCols[rowIdx] : 0 - 1;
+            if (hitCi >= 0 && hitCi < vm.rangeColors.Count) {
+                return vm.rangeColors[hitCi];
+            }
+            // 无 dataset 的形态：值列直接是类目下标。
+            int vd = vm.dimension >= 0 ? vm.dimension : 0;
+            if (vd >= 0 && vd < row.Count && row[vd] >= 0 && row[vd] < vm.rangeColors.Count) {
+                return vm.rangeColors[row[vd]];
+            }
+            return baseCol != 0 ? baseCol : StyleSheet.ParseColor("#999999");
+        }
+        for (int vi = 0; vi < o.visualMaps.Count; vi = vi + 1) {
+            ChartVisualMap v = o.visualMaps[vi];
+            if (v.rangeColors.Count < 2 || !v.hasMin || !v.hasMax
+            || v.maxV <= v.minV) { continue; }
+            int vd = v.dimension >= 0 ? v.dimension : 0;
+            if (vd >= row.Count) { continue; }
+            int tF = (int)(((long)row[vd] * 1000 - (long)v.minV) * 1000L
+            / (long)(v.maxV - v.minV));
+            if (tF < 0) { tF = 0; }
+            if (tF > 1000) { tF = 1000; }
+            return ChartVisualMap.Lerp(v.rangeColors, tF);
+        }
+        return baseCol;
+    }
+
+    // 大数据渐进渲染状态。行折线的原版语义（官方 nutrients：
+    // lineStyle.width 0.5 + opacity 0.05）是发丝线低透明密度叠加——
+    // 每行一次独立 src-over，CPU 光栅器上 ~0.85ms/行，7637 行一次
+    // 画完必然整窗未响应。按 ECharts progressive 语义分帧流出：
+    // 准备阶段每帧安排 24 行，呈现尾段提交区域快照跨帧持久
+    // （帧首恢复快照 = 接着上一帧的累积画），数据/几何/样式指纹
+    // 一变即重开。未画完时 RequestAnimationFrame 续帧，流完即停，
+    // 空闲回到零 CPU——大数据不阻塞 UI 线程的正解。
+    // FNV-1a 一轮（渐进指纹）。
+    public static int ParHash(int h, int v) {
+        return h * 16777619 ^ v;
+    }
+
+    public static void DrawParallel(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        ChartPreparedPanel panel = ChartView.PaintPanel(o, x, y, w, h);
+        ChartParallelGeometry geometry = panel != null ? panel.parallelGeometry : null;
+        if (geometry == null) { return; }
+        Canvas c = app.canvas; Theme t = app.theme;
+        List<ChartSeries> series = o.series;
+        Chart.DrawPanelI(app, x, y, w, h, o.legendTextColor, o.title, series, o.iwid, o.showLegend);
+        int dims = geometry.dimensions; List<int> lo = geometry.low; List<int> hi = geometry.high;
+        int plotTop = geometry.top; int plotX = geometry.x; int plotY = geometry.y;
+        int plotW = geometry.w; int plotH = geometry.h; int axisFs = geometry.font;
+        int nameH = Canvas.FontHeight(axisFs);
+        StyleBox sAxis = Style.Part(app, "chart", "axis", "", "", "",
+        Style.SNormal());
+        StyleBox sGrid = Style.Part(app, "chart", "grid", "", "", "",
+        Style.SNormal());
+        int axCol = sAxis.FgOr(0);
+
+        // parallel.layout：'vertical' = 轴自上而下堆叠、每根轴横置
+        // （official nutrients 官方图：轴名 nameLocation:'end' 在右
+        // 端）；缺省/'horizontal' = 既有形态，竖轴从左到右排开。
+        bool horizAxes = o.parLayout == "vertical";
+
+        // 刻度文本（axisLabel：缺省沿轴内側，末轴外側避让）。
+        if (horizAxes) {
+            // 横轴自上而下等距：轴 0 贴顶、轴 N-1 贴底。轴名 name
+            // 在右端外側；刻度值画在轴下方（k=0 首轴在上方避让）。
+            int px1 = app.Scale(1);
+            for (int d = 0; d < dims; d = d + 1) {
+                int ay = plotY + (dims == 1 ? 0 : d * plotH / (dims - 1));
+                c.FillRect(plotX, ay, plotW, app.Scale(2), axCol);
+                long span = (long)hi[d] - (long)lo[d];
+                bool invH = d < o.parAxes.Count && o.parAxes[d].inverse;
+                int sideY = ay + app.Scale(4);
+                if (d == 0) { sideY = ay - app.Scale(3) - nameH; }
+                if (sideY < plotY - nameH - app.Scale(3)) {
+                    sideY = ay + app.Scale(4);
+                }
+                for (int k = 0; k <= 4; k = k + 1) {
+                    int gx = plotX + k * plotW / 4;
+                    if (k > 0 && d == 0) {
+                        c.FillRect(gx, plotY, px1, plotH, sGrid.BgOr(0));
+                    }
+                    int val = invH
+                        ? (int)((long)hi[d] - span * (long)k / 4L)
+                        : (int)((long)lo[d] + span * (long)k / 4L);
+                    string vs;
+                    if (d < o.parAxes.Count && o.parAxes[d].cats.Count > 0) {
+                        int ci = val;
+                        if (ci < 0) { ci = 0; }
+                        if (ci >= o.parAxes[d].cats.Count) {
+                            ci = o.parAxes[d].cats.Count - 1;
+                        }
+                        vs = o.parAxes[d].cats[ci];
+                    } else {
+                        vs = Chart.Commas(val);
+                    }
+                    int vw = Canvas.MeasureText(vs, axisFs);
+                    int lx = gx - vw / 2;
+                    if (k == 0) { lx = gx; }
+                    if (k == 4) { lx = gx - vw; }
+                    if (lx < plotX) { lx = plotX; }
+                    c.DrawText(lx, sideY, vs, axCol, axisFs);
+                }
+                // 轴名：右端外側（nameLocation 'end' 语义），超右界夹紧防裁断。
+                if (d < o.parAxes.Count && o.parAxes[d].name.Length > 0) {
+                    ChartView.DrawTextClamped(c, plotX + plotW + app.Scale(8),
+                    ay - nameH / 2 + app.Scale(1), o.parAxes[d].name,
+                    axCol, axisFs, x, y, w, h);
+                }
+            }
+        } else {
+            // N 根垂直轴等距：轴 0 贴左缘、轴 N-1 贴右缘。
+            int px1 = app.Scale(1);
+            for (int d = 0; d < dims; d = d + 1) {
+                int ax = plotX + (dims == 1 ? 0 : d * plotW / (dims - 1));
+                c.FillRect(ax, plotY, app.Scale(2), plotH, axCol);
+                // 每轴 4 格横向网格线 + 刻度值。
+                long span = (long)hi[d] - (long)lo[d];
+                bool invV = d < o.parAxes.Count && o.parAxes[d].inverse;
+                for (int k = 0; k <= 4; k = k + 1) {
+                    int gy = plotY + plotH - k * plotH / 4;
+                    if (k > 0) {
+                        c.FillRect(plotX, gy, plotW, px1, sGrid.BgOr(0));
+                    }
+                    int val = invV
+                        ? (int)((long)hi[d] - span * (long)k / 4L)
+                        : (int)((long)lo[d] + span * (long)k / 4L);
+                    string vs;
+                    if (d < o.parAxes.Count && o.parAxes[d].cats.Count > 0) {
+                        int ci = val;
+                        if (ci < 0) { ci = 0; }
+                        if (ci >= o.parAxes[d].cats.Count) {
+                            ci = o.parAxes[d].cats.Count - 1;
+                        }
+                        vs = o.parAxes[d].cats[ci];
+                    } else {
+                        vs = Chart.Commas(val);
+                    }
+                    int vw = Canvas.MeasureText(vs, axisFs);
+                    int lx = ax + app.Scale(5);
+                    bool rightSide = d == dims - 1 && dims > 1;
+                    if (rightSide) { lx = ax - app.Scale(5) - vw; }
+                    c.DrawText(lx, Canvas.CenterTextYAt(gy, axisFs), vs, axCol, axisFs);
+                }
+                // 轴名：首轴上方、末轴上方（inverse 时对调，aqi demo）。
+                if (d < o.parAxes.Count && o.parAxes[d].name.Length > 0) {
+                    bool inv = o.parAxes[d].inverse;
+                    bool topName = d == 0 ? !inv : inv;
+                    int nw = Canvas.MeasureText(o.parAxes[d].name, axisFs);
+                    int nx = ax - nw / 2;
+                    if (nx < plotX) { nx = plotX; }
+                    if (nx + nw > plotX + plotW) { nx = plotX + plotW - nw; }
+                    if (topName) {
+                        c.DrawText(nx, plotTop, o.parAxes[d].name, axCol, axisFs);
+                    } else {
+                        c.DrawText(nx, plotY + plotH + app.Scale(4),
+                        o.parAxes[d].name, axCol, axisFs);
+                    }
+                }
+            }
+        }
+
+        // visualMap piecewise 类目模式（official nutrients Groups）：
+        // 行色 = 行号 → 该行 dimension 列类目下标 → inRange 色；
+        // 控件面板画在绘图区左缘（top:20 语义，25 项超行数截断）。
+        List<int> catCols = geometry.categoryColumns;
+        int nCats = 0;
+        int catVmIdx = 0 - 1;
+        for (int vi = 0; vi < o.visualMaps.Count; vi = vi + 1) {
+            if (o.visualMaps[vi].vmCats.Count > 0) {
+                nCats = o.visualMaps[vi].vmCats.Count;
+                catVmIdx = vi;
+                break;
+            }
+        }
+        if (nCats > 0 && o.visualMaps[catVmIdx].show) {
+            ChartVisualMap vm = o.visualMaps[catVmIdx];
+            int lgFs = ChartFonts.Legend(app);
+            int rowH = Canvas.FontHeight(lgFs) + app.Scale(4);
+            int headH = Canvas.FontHeight(lgFs) + app.Scale(6);
+            int availH = plotH - app.Scale(16) - headH;
+            int maxRows = availH / rowH;
+            if (maxRows < 1) { maxRows = 1; }
+            if (nCats > maxRows && maxRows > 1) { maxRows = maxRows - 1; }
+            int sw = app.Scale(10);
+            int lgX = plotX + app.Scale(4);
+            int lgY = plotY + app.Scale(16);
+            StyleBox sLegend = Style.Part(app, "chart", "legend", "", "", "",
+            Style.SNormal());
+            int txtCol = sLegend.FgOr(0);
+            c.DrawText(lgX, lgY, "Groups", txtCol, lgFs);
+            lgY = lgY + headH;
+            int shown = nCats < maxRows ? nCats : maxRows;
+            for (int ci = 0; ci < shown; ci = ci + 1) {
+                int cc = ci < vm.rangeColors.Count ? vm.rangeColors[ci]
+                : vm.rangeColors.Count > 0
+                ? vm.rangeColors[vm.rangeColors.Count - 1] : 0;
+                c.FillRoundRect(lgX, lgY + app.Scale(2), sw, sw,
+                t.borderRadiusSmall, cc);
+                string nm = vm.vmCats[ci];
+                if (nm.Length > 22) { nm = nm.Substring(0, 22) + ".."; }
+                c.DrawText(lgX + sw + app.Scale(5), lgY, nm, txtCol, lgFs);
+                lgY = lgY + rowH;
+            }
+            if (shown < nCats) {
+                string more = "+" + Convert.ToString(nCats - shown);
+                c.DrawText(lgX, lgY, more, txtCol, lgFs);
+            }
+        }
+
+        geometry.Draw(app);
+        // 平行坐标悬停折线高亮 + 维度值提示卡（流式渲染完成后叠加，不污染增量快照）。
+        if (!geometry.stream || geometry.committed >= geometry.rows.Count) {
+            ChartHit parHit = ChartView.PaintHit(app, ChartElementType.LinePoint);
+            if (parHit != null) {
+                for (int ri = 0; ri < geometry.rows.Count; ri = ri + 1) {
+                    ChartParallelPath row = geometry.rows[ri];
+                    if (row.seriesIndex != parHit.seriesIndex || row.dataIndex != parHit.dataIndex) { continue; }
+                    int solidCol = ChartColor.WithAlpha(row.color, 255);
+                    int hiCol = ChartColor.HoverTint(solidCol, app.HostIsDark());
+                    ChartView.PushPlotClip(app, plotX, plotY, plotW, plotH);
+                    c.DrawPolyline(row.xs, row.ys, hiCol, row.width + app.Scale(2));
+                    c.PopClip();
+                    if (o.showTooltip && parHit.seriesIndex >= 0 && parHit.seriesIndex < series.Count) {
+                        ChartSeries hs = series[parHit.seriesIndex];
+                        if (parHit.dataIndex >= 0 && parHit.dataIndex < hs.parRows.Count) {
+                            List<int> vals = hs.parRows[parHit.dataIndex];
+                            List<TooltipRow> rows = new List<TooltipRow>();
+                            rows.Add(TooltipRow.Of(0, hs.name.Length > 0 ? hs.name : ("Row #" + Convert.ToString(parHit.dataIndex + 1))));
+                            int showDims = dims < 8 ? dims : 8;
+                            for (int d = 0; d < showDims; d = d + 1) {
+                                int cIdx = d < geometry.columns.Count ? geometry.columns[d] : d;
+                                if (cIdx < 0 || cIdx >= vals.Count) { continue; }
+                                string dName = d < o.parAxes.Count && o.parAxes[d].name.Length > 0
+                                    ? o.parAxes[d].name : ("Dim " + Convert.ToString(d + 1));
+                                string dVal = Chart.Commas(vals[cIdx]);
+                                if (d < o.parAxes.Count && o.parAxes[d].cats.Count > 0
+                                    && vals[cIdx] >= 0 && vals[cIdx] < o.parAxes[d].cats.Count) {
+                                    dVal = o.parAxes[d].cats[vals[cIdx]];
+                                }
+                                rows.Add(TooltipRow.KeyVal(solidCol, dName, dVal));
+                            }
+                            ChartView.TooltipCard(app, ChartView.PointerX(app), ChartView.PointerY(app), plotX + plotW, rows);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // ---- themeRiver 主题河流 ----
+
+    public static void DrawThemeRiver(App app, int x, int y, int w, int h,
+    ChartOption o, int g) {
+        ChartPreparedPanel panel = ChartView.PaintPanel(o, x, y, w, h);
+        ChartThemeRiverGeometry geometry = panel != null ? panel.themeRiverGeometry : null;
+        if (geometry == null || geometry.frame == null) { return; }
+        ChartFrame frame = geometry.frame;
+        Chart.DrawPanelI(app, x, y, w, h, o.legendTextColor, o.title, o.series, o.iwid, o.showLegend);
+        Chart.DrawAxes(app, frame, o, geometry.times);
+        ChartHit trHit = ChartView.PaintHit(app, ChartElementType.EventBand);
+        bool trHasHover = trHit != null && geometry.hoverBand >= 0 && geometry.hoverBand < geometry.bands.Count;
+        bool trDark = app.HostIsDark();
+        ChartView.PushPlotClip(app, frame.plotX, frame.plotY, frame.plotW, frame.plotH);
+        for (int i = 0; i < geometry.bands.Count; i = i + 1) {
+            ChartThemeRiverBand band = geometry.bands[i];
+            bool active = trHasHover && i == geometry.hoverBand;
+            int bCol = active ? ChartColor.HoverTint(band.color, trDark) : band.color;
+            int bAlpha = active ? (geometry.alpha * 9 / 10)
+                : (trHasHover ? (geometry.alpha * 4 / 10) : (geometry.alpha * 7 / 10));
+            ChartView.FillBandFx(app.canvas, geometry.xs, band.top, geometry.xs, band.bottom,
+            ChartColor.WithAlpha(bCol, bAlpha), false, 255, 255, 179);
+        }
+        app.canvas.PopClip();
+        if (o.showTooltip && ChartView.PaintHit(app, ChartElementType.EventBand) != null
+        && geometry.hoverBand >= 0 && geometry.hoverBand < geometry.bands.Count
+        && geometry.hoverTime >= 0 && geometry.hoverTime < geometry.times.Count) {
+            ChartThemeRiverBand band = geometry.bands[geometry.hoverBand];
+            int time = geometry.hoverTime;
+            if (time < band.values.Count) {
+                List<TooltipRow> rows = new List<TooltipRow>{
+                    TooltipRow.Of(0, band.name),
+                    TooltipRow.KeyVal(band.color, geometry.times[time], Chart.Commas(band.values[time])) };
+                ChartView.TooltipCard(app, ChartView.PointerX(app), ChartView.PointerY(app), frame.plotX + frame.plotW, rows);
+            }
+        }
+        }
+
+        // ---- lines 非 geo 兜底 ----
+
+        public static void DrawLinesCustom(App app, int x, int y, int w, int h,
+        ChartOption o, int g) {
+            Canvas c = app.canvas;
+            Theme t = app.theme;
+            List<ChartSeries> series = o.series;
+            int plotTop = Chart.DrawPanelI(app, x, y, w, h, o.legendTextColor, o.title, series,
+            o.iwid, o.showLegend);
+            if (g <= 0) { return; }
+            int bodyH = (y + h - Chart.legendBottomReserve) - plotTop;
+            if (w < 1 || bodyH < 1) { return; }
+            int alpha = 255;
+            if (g < 1000) { alpha = 60 + 195 * g / 1000; }
+            if (alpha > 255) { alpha = 255; }
+            int slot = 0;
+            ChartView.PushPlotClip(app, x, plotTop, w, bodyH);
+            for (int si = 0; si < series.Count; si = si + 1) {
+                ChartSeries s = series[si];
+                if (s.hidden || s.custom != "lines") { continue; }
+                int col = s.color;
+                if (col == 0) { col = ChartColor.Palette(t, slot); }
+                int colA = ChartColor.WithAlpha(col, alpha);
+                // data 里每项 points 对 [ [x,y],[x,y],... ]；
+                // 引擎把坐标对的序列挂在 series.points。
+                if (s.points.Count >= 2) {
+                    int nPts = s.points.Count / 2;
+                    for (int li = 0; li < nPts; li = li + 1) {
+                        int x0 = s.points[li * 2].x;
+                        int y0 = s.points[li * 2].y;
+                        int x1 = s.points[li * 2 + 1].x;
+                        int y1 = s.points[li * 2 + 1].y;
+                        c.DrawLine(x0, y0, x1, y1, colA, app.Scale(1));
+                    }
+                }
+                slot = slot + 1;
+            }
+            c.PopClip();
+        }
+    }

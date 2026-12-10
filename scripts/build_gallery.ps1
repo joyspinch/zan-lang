@@ -28,7 +28,7 @@ try {
     # 子目录，只取根与 Widget\ 会让 Gui/Styling、Gui/Rendering 这些
     # 命名空间解析不到）。画廊另外用到 Chart / CodeEditor / DataTable /
     # Hmi 四个扩展包，一并带上。
-    $files += (Get-ChildItem packages\Zan.Gui\src\Gui -Recurse -Include *.zan).FullName
+    $files += (Get-ChildItem packages\Zan.Gui\src\Zan\Gui -Recurse -Include *.zan).FullName
     foreach ($pkg in @("Zan.Gui.Charts", "Zan.Gui.DataTable",
                        "Zan.Industrial")) {
         $pkgDir = Join-Path $root "packages\$pkg\src"

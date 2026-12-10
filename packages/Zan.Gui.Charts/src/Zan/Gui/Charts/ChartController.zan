@@ -1,0 +1,227 @@
+using System;
+
+namespace Zan.Gui.Charts;
+
+// ChartOption 的可变持有者。用于立即模式 GUI 中的动态数据：
+// 控件可以每帧重新绑定同一个 controller，而不需要重建 ChartView。
+// 数据 API（SetData/AppendData/ClearData）只改系列数据；
+// SetOption 整体替换并重置 Restore 基线；ShowLoading/SetEmptyMessage
+// 等只切状态字。每次变更递增 Version 并抛 DataChanged。
+public class ChartController {
+    public ChartOption option;
+    public ChartOption initialOption;
+    public int version;
+    public string status;
+    public string statusMessage;
+    public bool disposed;
+    public ChartEventHub eventHub;
+
+    // 构造 controller。option 为 null 时用空 ChartOption 兜底；
+    // initialOption 快照作为 Restore() 的基线。
+    public static ChartController Of(ChartOption option) {
+        ChartController c = new ChartController();
+        if (option == null) { option = ChartOption.Create(); }
+        c.option = option;
+        c.initialOption = option.Clone();
+        c.version = 1;
+        c.status = "ready";
+        c.statusMessage = "";
+        c.disposed = false;
+        c.eventHub = new ChartEventHub();
+        return c;
+    }
+
+    // 当前 option（内部引用，勿改写——改数据走 SetData/AppendData，
+    // 整体替换走 SetOption）。
+    public ChartOption Option() { return this.option; }
+    // 返回当前 option 的深复制，调用方不能通过返回值改写 controller。
+    public ChartOption GetOption() {
+        if (this.option != null) { return this.option.Clone(); }
+        return null;
+    }
+    // 每次 mutation（SetOption/SetData/Append/Clear/Restore/状态切换）
+    // 递增；视图按版本号判断是否需要重绘。
+    public int Version() { return this.version; }
+    // 状态字："ready" / "loading" / "empty" / "error" / "disposed"。
+    public string Status() { return this.status; }
+    // 状态附带的消息（ShowLoading/SetEmptyMessage/SetErrorMessage 传入）。
+    public string StatusMessage() { return this.statusMessage; }
+    // controller 是否已 Dispose（disposed 后所有 mutation 与
+    // 事件注册均为 no-op）。
+    public bool IsDisposed() { return this.disposed; }
+
+    // 注册交互事件处理器；disposed 后为 no-op。
+    public void On(ChartEventType type, ChartInteractionHandler handler) {
+        if (!this.disposed) { this.eventHub.On(type, handler); }
+    }
+
+    // 注销一个已注册的处理器（按引用匹配，移除最近一个匹配项）。
+    public void Off(ChartEventType type, ChartInteractionHandler handler) {
+        if (!this.disposed) { this.eventHub.Off(type, handler); }
+    }
+
+    // 注销全部事件处理器；disposed 后为 no-op。
+    public void ClearEvents() {
+        if (!this.disposed) { this.eventHub.Clear(); }
+    }
+
+    // 查询某事件类型当前是否还有订阅（disposed 后恒 false）。
+    public bool HasEvent(ChartEventType type) {
+        return !this.disposed && this.eventHub != null
+            && this.eventHub.Count(type) > 0;
+    }
+
+    // 手动触发一个事件（一般由视图在交互时调用）。
+    public void RaiseEvent(ChartInteractionEvent eventArgs) {
+        if (!this.disposed && this.eventHub != null) {
+            this.eventHub.Raise(eventArgs);
+        }
+    }
+
+    // 触发只带类型的轻量事件（chartWid=0，其余字段为默认载荷）。
+    public void RaiseType(ChartEventType type) {
+        this.RaiseEvent(ChartInteractionEvent.Of(type, 0));
+    }
+
+    // 便捷封装：按事件类型注册（OnClick/OnHover/OnDataZoom/OnRestore
+    // 等一族，语义同 On(type, handler)）。
+    public void OnClick(ChartInteractionHandler handler) {
+        this.On(ChartEventType.Click, handler);
+    }
+    // 注册 DoubleClick 交互事件：双击时派发。
+    public void OnDoubleClick(ChartInteractionHandler handler) {
+        this.On(ChartEventType.DoubleClick, handler);
+    }
+    // 注册 LegendSelected 交互事件：图例项被选中。
+    public void OnLegendSelected(ChartInteractionHandler handler) {
+        this.On(ChartEventType.LegendSelected, handler);
+    }
+    // 注册 Refresh 交互事件。
+    public void OnRefresh(ChartInteractionHandler handler) {
+        this.On(ChartEventType.Refresh, handler);
+    }
+    // 注册 Restore 交互事件：还原初始 option 时派发。
+    public void OnRestore(ChartInteractionHandler handler) {
+        this.On(ChartEventType.Restore, handler);
+    }
+    // 注册 DataChanged 交互事件：option/数据版本变化时派发。
+    public void OnDataChanged(ChartInteractionHandler handler) {
+        this.On(ChartEventType.DataChanged, handler);
+    }
+
+    // 替换整个 option，保留 controller 身份与图表交互键；显式
+    // SetOption 同时成为 Restore() 的新基线。
+    public void SetOption(ChartOption next) {
+        if (this.disposed || next == null) { return; }
+        this.option = next;
+        this.initialOption = next.Clone();
+        this.status = "ready";
+        this.statusMessage = "";
+        this.version = this.version + 1;
+        ChartInteractionEvent e = ChartInteractionEvent.Of(
+            ChartEventType.DataChanged, 0);
+        this.RaiseEvent(e);
+    }
+
+    // 替换一个系列的数据项。data 为 null 表示清空该系列。
+    // 系列下标越界时静默返回。
+    public void SetData(int seriesIndex, List<ChartData> data) {
+        if (this.disposed || this.option == null || this.option.series == null
+        || seriesIndex < 0 || seriesIndex >= this.option.series.Count) { return; }
+        if (data == null) { this.option.series[seriesIndex].data = new List<ChartData>(); }
+        else { this.option.series[seriesIndex].data = data; }
+        this.status = "ready";
+        this.version = this.version + 1;
+        this.RaiseType(ChartEventType.DataChanged);
+    }
+
+    // 追加已命名/着色的数据项，适合实时折线和滚动窗口。
+    // data 为 null 时 no-op（SetData 的 null 才表示清空）。
+    public void AppendData(int seriesIndex, List<ChartData> data) {
+        if (this.disposed || this.option == null || this.option.series == null
+        || seriesIndex < 0 || seriesIndex >= this.option.series.Count || data == null) { return; }
+        ChartSeries s = this.option.series[seriesIndex];
+        if (s.data == null) { s.data = new List<ChartData>(); }
+        for (int i = 0; i < data.Count; i = i + 1) { s.data.Add(data[i]); }
+        this.status = "ready";
+        this.version = this.version + 1;
+        this.RaiseType(ChartEventType.DataChanged);
+    }
+
+    // 追加纯数值数据的快捷形式（等价 AppendData + ChartData.Of）。
+    public void AppendValues(int seriesIndex, List<int> values) {
+        if (values == null) { return; }
+        List<ChartData> data = new List<ChartData>();
+        for (int i = 0; i < values.Count; i = i + 1) { data.Add(ChartData.Of(values[i])); }
+        this.AppendData(seriesIndex, data);
+    }
+
+    // 清空一个系列的数据，保留系列名称、类型、样式和轴绑定。
+    // 仅当全部系列均无数据时将状态切为 "empty"。
+    public void ClearData(int seriesIndex) {
+        if (this.disposed || this.option == null || this.option.series == null
+        || seriesIndex < 0 || seriesIndex >= this.option.series.Count) { return; }
+        this.option.series[seriesIndex].data = new List<ChartData>();
+        bool allEmpty = true;
+        for (int i = 0; i < this.option.series.Count; i = i + 1) {
+            if (this.option.series[i].Count() > 0) { allEmpty = false; break; }
+        }
+        this.status = allEmpty ? "empty" : "ready";
+        this.version = this.version + 1;
+        this.RaiseType(ChartEventType.DataChanged);
+    }
+
+    // 清空所有系列的数据，保留 option 的图表类型、样式和轴配置。
+    public void Clear() {
+        if (this.disposed || this.option == null || this.option.series == null) { return; }
+        for (int i = 0; i < this.option.series.Count; i = i + 1) {
+            this.option.series[i].data = new List<ChartData>();
+        }
+        this.status = "empty";
+        this.statusMessage = "";
+        this.version = this.version + 1;
+        this.RaiseType(ChartEventType.DataChanged);
+    }
+
+    // 恢复到最近一次 SetOption/Of 的 option 快照。数据类的改动
+    // （SetData/Append）不在快照基线内，会被一并丢弃。
+    public void Restore() {
+        if (this.disposed) { return; }
+        this.option = this.initialOption != null ? this.initialOption.Clone() : null;
+        this.status = "ready";
+        this.statusMessage = "";
+        this.version = this.version + 1;
+        this.RaiseType(ChartEventType.Restore);
+        this.RaiseType(ChartEventType.DataChanged);
+    }
+
+    void SetStatus(string nextStatus, string message) {
+        if (this.disposed) { return; }
+        this.status = nextStatus;
+        this.statusMessage = message;
+        this.version = this.version + 1;
+    }
+
+    // 显示加载中状态（视图层据此画 loading 遮罩），message 可为空串。
+    public void ShowLoading(string message) { this.SetStatus("loading", message); }
+
+    // 回到 ready 状态，清除 loading/error/empty 的消息。
+    public void HideLoading() { this.SetStatus("ready", ""); }
+
+    // 设为空数据状态并自定义提示文案。
+    public void SetEmptyMessage(string message) { this.SetStatus("empty", message); }
+
+    // 设为错误状态并自定义错误文案（不抛异常，由视图层渲染）。
+    public void SetErrorMessage(string message) { this.SetStatus("error", message); }
+
+    // 释放 controller 的 option 和快照；后续 mutation 变为 no-op。
+    public void Dispose() {
+        this.option = null;
+        this.initialOption = null;
+        this.status = "disposed";
+        this.statusMessage = "";
+        this.disposed = true;
+        this.version = this.version + 1;
+        if (this.eventHub != null) { this.eventHub.Clear(); }
+    }
+}

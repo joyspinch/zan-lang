@@ -21,48 +21,48 @@
 cmake_policy(SET CMP0007 NEW)
 
 set(_budget
-  "packages/Zan.Gui/src/Gui/Core/FocusManager.zan=1"                   # FNV-1a 32-bit hash offset basis (0x811C9DC5)
-  "packages/Zan.Gui/src/Gui/Core/IdHash.zan=2"                         # FNV-1a 32-bit hash offset basis (0x811C9DC5)
-  "packages/Zan.Gui/src/Gui/Core/WidgetId.zan=1"                       # FNV-1a 32-bit hash offset basis (0x811C9DC5)
-  "packages/Zan.Gui/src/Gui/Graphics/Canvas.zan=1"                   # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Gui/Graphics/Canvas.Text.zan=2"              # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Gui/Graphics/Cpu/CpuGuiBackend.zan=15"       # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Gui/Graphics/Cpu/GuiColorOps.zan=2"          # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Gui/Graphics/Font/TextLayouter.zan=1"        # Unicode max codepoint sentinel (0x10FFFF)
-  "packages/Zan.Gui/src/Gui/Graphics/Font/TrueTypeFont.zan=19"       # SFNT table tags & 31-bit offset limits
-  "packages/Zan.Gui/src/Gui/Graphics/Gl/GuiGlBatcher.zan=1"          # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui/src/Gui/Graphics/Gl/GuiGlBindings.zan=3"         # OpenGL enum/bitmask constants
-  "packages/Zan.Gui/src/Gui/Graphics/Gl/GuiGlContext.zan=2"          # OpenGL bitmask/framebuffer constants
-  "packages/Zan.Gui/src/Gui/Graphics/MacCoreText.zan=1"              # CoreFoundation kCFStringEncodingUTF8 (0x08000100)
-  "packages/Zan.Gui/src/Gui/Graphics/Text/RichTextParser.zan=6"      # inline rich-text #R/#Y/#B/#G/#H/#L shortcut tags
-  "packages/Zan.Gui.Cef/src/Gui/Component/CefBrowser/CefPlatform.zan=2"              # Win32 WS_* window style flags
-  "packages/Zan.Gui.Charts/src/Gui/Component/Chart/ChartColor.zan=1"                 # RGB 24-bit channel mask (0x00FFFFFF)
-  "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/DataTable.Sort.zan=1"       # FNV-1a hash offset basis (0x811C9DC5)
-  "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/Models/QueryDescriptor.zan=2" # FNV-1a hash offset basis (0x811C9DC5)
-  "packages/Zan.Gui.DataTable/src/Gui/Component/DataTable/Models/RowStyle.zan=8"        # RowStyle.Warning/Danger/Success/Muted model presets
+  "packages/Zan.Gui/src/Zan/Gui/Core/FocusManager.zan=1"                   # FNV-1a 32-bit hash offset basis (0x811C9DC5)
+  "packages/Zan.Gui/src/Zan/Gui/Core/IdHash.zan=2"                         # FNV-1a 32-bit hash offset basis (0x811C9DC5)
+  "packages/Zan.Gui/src/Zan/Gui/Core/WidgetId.zan=1"                       # FNV-1a 32-bit hash offset basis (0x811C9DC5)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Canvas.zan=1"                   # RGB 24-bit channel mask (0x00FFFFFF)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Canvas.Text.zan=2"              # RGB 24-bit channel mask (0x00FFFFFF)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Cpu/CpuGuiBackend.zan=15"       # RGB 24-bit channel mask (0x00FFFFFF)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Cpu/GuiColorOps.zan=2"          # RGB 24-bit channel mask (0x00FFFFFF)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/TextLayouter.zan=1"        # Unicode max codepoint sentinel (0x10FFFF)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Font/TrueTypeFont.zan=19"       # SFNT table tags & 31-bit offset limits
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlBatcher.zan=1"          # RGB 24-bit channel mask (0x00FFFFFF)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlBindings.zan=3"         # OpenGL enum/bitmask constants
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Gl/GuiGlContext.zan=2"          # OpenGL bitmask/framebuffer constants
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/MacCoreText.zan=1"              # CoreFoundation kCFStringEncodingUTF8 (0x08000100)
+  "packages/Zan.Gui/src/Zan/Gui/Graphics/Text/RichTextParser.zan=6"      # inline rich-text #R/#Y/#B/#G/#H/#L shortcut tags
+  "packages/Zan.Gui.Cef/src/Zan/Gui/Cef/CefPlatform.zan=2"               # Win32 WS_* window style flags
+  "packages/Zan.Gui.Charts/src/Zan/Gui/Charts/ChartColor.zan=1"          # RGB 24-bit channel mask (0x00FFFFFF)
+  "packages/Zan.Gui.DataTable/src/Zan/Gui/DataTable/DataTable.Sort.zan=1"       # FNV-1a hash offset basis (0x811C9DC5)
+  "packages/Zan.Gui.DataTable/src/Zan/Gui/DataTable/Models/QueryDescriptor.zan=2" # FNV-1a hash offset basis (0x811C9DC5)
+  "packages/Zan.Gui.DataTable/src/Zan/Gui/DataTable/Models/RowStyle.zan=8"        # RowStyle.Warning/Danger/Success/Muted model presets
 )
 
 set(_skip_files
-  "packages/Zan.Gui.WebView/src/Gui/Component/WebView/WebView2.zan"
-  "packages/Zan.Gui.Charts/src/Gui/Component/Chart/ChartSkin.zan"
+  "packages/Zan.Gui.WebView/src/Zan/Gui/WebView/WebView2.zan"
+  "packages/Zan.Gui.Charts/src/Zan/Gui/Charts/ChartSkin.zan"
 )
 
-file(GLOB_RECURSE _sources "${ROOT}/packages/Zan.Gui*/src/Gui/*.zan")
+file(GLOB_RECURSE _sources "${ROOT}/packages/Zan.Gui*/src/Zan/Gui/*.zan")
 
 set(_fail "")
 foreach(_f ${_sources})
   file(RELATIVE_PATH _rel "${ROOT}" "${_f}")
-  if(_rel MATCHES "^packages/Zan.Gui[^/]*/src/Gui/Platform/")
+  if(_rel MATCHES "^packages/Zan.Gui[^/]*/src/Zan/Gui/Platform/")
     continue()
   endif()
   if(_rel IN_LIST _skip_files)
     continue()
   endif()
-  if(_rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Theme.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/Style/Style.Defaults.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Core/Styling/StyleBox/StyleBox.zan"
-     OR _rel STREQUAL "packages/Zan.Gui/src/Gui/Graphics/Fx.zan")
+  if(_rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/Theme.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/Style/Style.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/Style/Style.Defaults.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Core/Styling/StyleBox/StyleBox.zan"
+     OR _rel STREQUAL "packages/Zan.Gui/src/Zan/Gui/Graphics/Fx.zan")
     continue()
   endif()
   file(STRINGS "${_f}" _lines ENCODING UTF-8)

@@ -1,0 +1,404 @@
+using System;
+using Zan.Gui;
+
+namespace Zan.Gui.DataTable;
+
+// 稀疏分页数据源：按页大小向服务端取数，已知总数时允许直接
+// 请求中间/尾部页；每页独立维护 Empty/Loading/Ready/Error 状态。
+// 同步子类实现 FillPage，异步子类重写 FetchPage。
+public class SparseServerDataSource : DataSource {
+    int pageSize;
+    int knownTotal;
+    int generation;
+    List<SparseServerPage> pages;
+    Dict<int, SparseServerPage> pageMap;
+    bool loading;
+    bool pageDone;
+    SparseServerPage pendingPage;
+    List<DataRow> pendingRows;
+    int pendingCount;
+    int pendingTotal;
+    int pendingGeneration;
+    int pendingPageId;
+    int nextPageId;
+    int activePageId;
+    int maxCachedPages;  // LRU 缓存上限（默认 64 页；<=0 表示不限制）
+    int accessClock;
+    int highestRow;
+
+    // 以页大小创建稀疏页数据源；之后可 SetKnownTotal 固定总数。
+    SparseServerDataSource(int size) { this.Setup(size); }
+
+    // 初始化/重置全部状态（供静态工厂式子类使用）；页大小钳制到 >=1。
+    public void Setup(int size) {
+        this.pageSize = size;
+        if (this.pageSize < 1) { this.pageSize = 1; }
+        this.knownTotal = -1;
+        this.generation = 1;
+        this.pages = new List<SparseServerPage>();
+        this.pageMap = new Dict<int, SparseServerPage>();
+        this.loading = false;
+        this.pageDone = false;
+        this.pendingPage = null;
+        this.pendingRows = new List<DataRow>();
+        this.pendingCount = 0;
+        this.pendingTotal = -1;
+        this.pendingGeneration = 0;
+        this.pendingPageId = 0;
+        this.nextPageId = 0;
+        this.activePageId = 0;
+        this.maxCachedPages = 64;
+        this.accessClock = 0;
+        this.highestRow = 0;
+    }
+
+    // 配置最大缓存就绪页数（LRU 淘汰）；传 <=0 表示不设上限。
+    public void SetMaxCachedPages(int limit) {
+        this.maxCachedPages = limit;
+        if (this.maxCachedPages > 0) { this.EvictExcessPages(null); }
+    }
+
+    public int MaxCachedPages() { return this.maxCachedPages; }
+
+    // 当前缓存中处于 Ready (state==2) 且属于本 generation 的页数。
+    public int CachedPageCount() {
+        int n = 0;
+        for (int i = 0; i < this.pages.Count; i = i + 1) {
+            SparseServerPage p = this.pages[i];
+            if (p.state == 2 && p.generation == this.generation) { n = n + 1; }
+        }
+        return n;
+    }
+
+    private void TouchPage(SparseServerPage p) {
+        if (p == null) { return; }
+        this.accessClock = this.accessClock + 1;
+        p.lastAccessSeq = this.accessClock;
+    }
+
+    private void EvictExcessPages(SparseServerPage keepPage) {
+        if (this.maxCachedPages <= 0) { return; }
+        while (true) {
+            int readyCount = 0;
+            int victimIdx = -1;
+            int victimSeq = 0;
+            for (int i = 0; i < this.pages.Count; i = i + 1) {
+                SparseServerPage p = this.pages[i];
+                if (p.state == 2 && p.generation == this.generation) {
+                    readyCount = readyCount + 1;
+                    if (p != keepPage && (victimIdx < 0 || p.lastAccessSeq < victimSeq)) {
+                        victimIdx = i;
+                        victimSeq = p.lastAccessSeq;
+                    }
+                }
+            }
+            if (readyCount <= this.maxCachedPages || victimIdx < 0) { break; }
+            SparseServerPage victim = this.pages[victimIdx];
+            if (this.pageMap != null) { this.pageMap.Remove(victim.start); }
+            this.pages.RemoveAt(victimIdx);
+        }
+    }
+
+    // 服务器总数已知时固定 RowCount，使中部/尾部可直接定位。
+    // 传 -1 恢复未知总数模式；下一次短页会重新固定尾部。
+    public void SetKnownTotal(int total) {
+        if (total < 0) { this.knownTotal = -1; return; }
+        int high = 0;
+        for (int i = 0; i < this.pages.Count; i = i + 1) {
+            SparseServerPage p = this.pages[i];
+            if (p.state == 2 && p.start + p.count > high) {
+                high = p.start + p.count;
+            }
+        }
+        if (total < high) { total = high; }
+        this.knownTotal = total;
+    }
+
+    // 查询、schema 或服务器 revision 变化时调用。旧页和旧响应
+    // 均失效，但不会让旧 generation 的结果污染新查询。
+    public void Invalidate() {
+        this.generation = this.generation + 1;
+        this.knownTotal = -1;
+        this.highestRow = 0;
+        this.pages.Clear();
+        if (this.pageMap != null) { this.pageMap.Clear(); }
+        this.loading = false;
+        this.pageDone = false;
+        this.pendingPage = null;
+        this.pendingRows = new List<DataRow>();
+        this.pendingCount = 0;
+        this.pendingTotal = -1;
+        this.pendingGeneration = 0;
+        this.pendingPageId = 0;
+        this.activePageId = this.activePageId + 1;
+    }
+
+    // 显式允许重试此前处于 Error (state==3) 状态的页，
+    // 而不触发整表 Invalidate；常规每帧视口重绘不自动重试 Error 页以防风暴。
+    public void RetryFailedPages() {
+        for (int i = 0; i < this.pages.Count; i = i + 1) {
+            if (this.pages[i].state == 3) { this.pages[i].state = 0; }
+        }
+    }
+
+    // 当前 generation（Invalidate 递增）。
+    int Generation() { return this.generation; }
+
+    // 总数已知时为其值，否则为已就绪页的历史最大尾部（LRU 淘汰页后不回缩）。
+    override int RowCount() {
+        if (this.knownTotal >= 0) { return this.knownTotal; }
+        int high = this.highestRow;
+        for (int i = 0; i < this.pages.Count; i = i + 1) {
+            SparseServerPage p = this.pages[i];
+            if (p.state == 2 && p.start + p.count > high) { high = p.start + p.count; }
+        }
+        return high;
+    }
+
+    // 行序归服务器掌控：网格不做本地排序/筛选。
+    override bool ServerControlled() { return true; }
+
+    // 起始行为 start 的页；不存在返回 null（O(1) 哈希索引）。
+    public SparseServerPage PageAt(int start) {
+        if (this.pageMap != null) {
+            SparseServerPage found = null;
+            if (this.pageMap.TryGetValue(start, out found)) { return found; }
+            return null;
+        }
+        for (int i = 0; i < this.pages.Count; i = i + 1) {
+            if (this.pages[i].start == start) { return this.pages[i]; }
+        }
+        return null;
+    }
+
+    // row 所属页（按页大小对齐），不存在则创建空页登记。
+    public SparseServerPage PageFor(int row) {
+        int start = (row / this.pageSize) * this.pageSize;
+        SparseServerPage p = this.PageAt(start);
+        if (p == null) {
+            p = new SparseServerPage(start, this.generation);
+            this.pages.Add(p);
+            if (this.pageMap == null) { this.pageMap = new Dict<int, SparseServerPage>(); }
+            this.pageMap[start] = p;
+        }
+        return p;
+    }
+
+    // 该页在本 generation 下已就绪。
+    public bool IsPageReady(int start) {
+        SparseServerPage p = this.PageAt(start);
+        return p != null && p.state == 2 && p.generation == this.generation;
+    }
+
+    // row 所在页已就绪且属于当前 generation。
+    override bool CellReady(int row, int col) {
+        if (row < 0) { return false; }
+        int start = (row / this.pageSize) * this.pageSize;
+        SparseServerPage p = this.PageAt(start);
+        return p != null && p.Covers(row) && p.generation == this.generation;
+    }
+
+    // 总数未知时为 true；已知时只要存在未就绪或过期的页就为
+    // true，全部页就绪为 false。
+    override bool HasMore() {
+        if (this.knownTotal < 0) { return true; }
+        if (this.knownTotal == 0) { return false; }
+        int pageCount = (this.knownTotal + this.pageSize - 1) / this.pageSize;
+        for (int page = 0; page < pageCount; page = page + 1) {
+            int start = page * this.pageSize;
+            SparseServerPage p = this.PageAt(start);
+            if (p == null || p.generation != this.generation || p.state != 2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 请求 row 所属页：页已就绪/加载中/出错、总数已知且越界、或有请求
+    // 在途时忽略；否则启动该页获取（出错页需显式 RetryFailedPages 或 Invalidate）。
+    override void RequestBlock(int row) {
+        if (row < 0) { return; }
+        if (this.knownTotal >= 0 && row >= this.knownTotal) { return; }
+        if (this.loading) { return; }
+        SparseServerPage p = this.PageFor(row);
+        if (p.state == 2 || p.state == 1 || p.state == 3) { return; }
+        this.StartPage(p);
+    }
+
+    // 将页置为 Loading 并发起获取，登记 generation 与页 nonce。
+    public void StartPage(SparseServerPage p) {
+        p.state = 1;
+        p.generation = this.generation;
+        this.loading = true;
+        this.pageDone = false;
+        this.pendingPage = p;
+        this.pendingRows = new List<DataRow>();
+        this.pendingCount = 0;
+        this.pendingTotal = -1;
+        this.pendingGeneration = this.generation;
+        this.nextPageId = this.nextPageId + 1;
+        this.activePageId = this.nextPageId;
+        this.pendingPageId = this.activePageId;
+        this.FetchPage(p.start, this.pageSize, this.generation, this.activePageId);
+    }
+
+    // 找到第一个未就绪/过期的页发起获取：总数已知时按页序扫描，
+    // 未知时从已就绪连续前缀的末端继续；跳过已出错页防重试风暴。
+    override void RequestNextBlock() {
+        if (this.loading) { return; }
+        int start = 0;
+        if (this.knownTotal >= 0) {
+            int pageCount = (this.knownTotal + this.pageSize - 1) / this.pageSize;
+            for (int page = 0; page < pageCount; page = page + 1) {
+                int candidate = page * this.pageSize;
+                SparseServerPage p = this.PageAt(candidate);
+                if (p == null || p.generation != this.generation || p.state == 0) {
+                    start = candidate;
+                    break;
+                }
+                start = this.knownTotal;
+            }
+            if (start >= this.knownTotal) { return; }
+        } else {
+            int high = this.RowCount();
+            start = 0;
+            while (start < high) {
+                SparseServerPage p = this.PageAt(start);
+                if (p == null || p.generation != this.generation || p.state == 0) {
+                    break;
+                }
+                start = start + this.pageSize;
+            }
+        }
+        SparseServerPage next = this.PageFor(start);
+        if (next.state == 0) { this.StartPage(next); }
+    }
+
+    // 每帧并入完成的页结果：nonce/generation 匹配时校验行数
+    // （总数已知时要求恰好填满本页剩余量），合法则入页，非法置
+    // Error；旧代结果被静默丢弃。返回是否处理了当前请求。
+    override bool Poll() {
+        if (!this.loading || !this.pageDone) { return false; }
+        this.loading = false;
+        this.pageDone = false;
+        SparseServerPage p = this.pendingPage;
+        bool current = p != null && this.pendingPageId == this.activePageId
+            && this.pendingGeneration == this.generation
+            && p.generation == this.generation;
+        if (current) {
+            int expected = -1;
+            int resultTotal = this.pendingTotal;
+            if (this.knownTotal >= 0) { resultTotal = this.knownTotal; }
+            if (resultTotal >= 0) {
+                expected = resultTotal - p.start;
+                if (expected > this.pageSize) { expected = this.pageSize; }
+            }
+            bool valid = this.pendingCount >= 0
+                && this.pendingCount <= this.pendingRows.Count
+                && this.pendingCount <= this.pageSize;
+            if (expected >= 0 && this.pendingCount != expected) { valid = false; }
+            if (!valid) { p.state = 3; }
+            else {
+                p.rows = this.pendingRows;
+                p.count = this.pendingCount;
+                p.total = this.pendingTotal;
+                p.state = 2;
+                this.TouchPage(p);
+                if (p.start + p.count > this.highestRow) { this.highestRow = p.start + p.count; }
+                if (p.total >= 0) {
+                    int total = p.total;
+                    if (total < p.start + p.count) { total = p.start + p.count; }
+                    this.SetKnownTotal(total);
+                } else if (this.knownTotal < 0 && p.count < this.pageSize) {
+                    this.SetKnownTotal(p.start + p.count);
+                }
+                this.EvictExcessPages(p);
+            }
+        }
+        this.pendingPage = null;
+        this.pendingRows = new List<DataRow>();
+        this.pendingCount = 0;
+        this.pendingTotal = -1;
+        this.pendingGeneration = 0;
+        return current;
+    }
+
+    // 同步扩展点：调用 FillPage 并立即 FinishPage；异步子类重写
+    // 它启动后台获取。
+    virtual void FetchPage(int start, int count, int gen) {
+        int n = this.FillPage(start, count, this.pendingRows);
+        this.FinishPage(this.pendingRows, n, -1, gen, this.activePageId);
+    }
+
+    // 带 nonce 的重载；基类忽略 nonce 直接委托。
+    virtual void FetchPage(int start, int count, int gen, int pageId) {
+        this.FetchPage(start, count, gen);
+    }
+
+    // 异步完成页请求。pageId 与 generation 都必须匹配当前请求；
+    // 旧的同 generation 回调也因此不能覆盖新页。
+    // FinishPage 的四参便捷重载，nonce 取当前活动请求。
+    public void FinishPage(List<DataRow> rows, int count, int total, int gen) {
+        this.FinishPage(rows, count, total, gen, this.activePageId);
+    }
+
+    // 异步完成入口：nonce/generation 必须匹配当前请求，否则丢弃；
+    // rows 为 null 或 count 越界记为非法（Poll 判为 Error）。
+    public void FinishPage(List<DataRow> rows, int count, int total, int gen, int pageId) {
+        if (!this.loading || this.pageDone || gen != this.generation
+            || pageId != this.activePageId) { return; }
+        if (rows == null) {
+            this.pendingRows = new List<DataRow>();
+            this.pendingCount = -1;
+        } else {
+            this.pendingRows = rows;
+            if (count < 0 || count > rows.Count || count > this.pageSize) {
+                this.pendingCount = -1;
+            } else { this.pendingCount = count; }
+        }
+        this.pendingTotal = total;
+        this.pendingGeneration = gen;
+        this.pendingPageId = pageId;
+        this.pageDone = true;
+    }
+
+    // 从 start 取最多 count 行追加到 dst，返回实际行数；少于 count
+    // 视为尾页（未知总数模式下由此固定总数）。同步子类只需实现此方法。
+    virtual int FillPage(int start, int count, List<DataRow> dst) { return 0; }
+
+    // 覆盖 row 且属于当前 generation 的就绪页；O(1) 页起止索引查找，没有返回 null。
+    public SparseServerPage ReadyPage(int row) {
+        if (row < 0 || this.pageSize <= 0) { return null; }
+        int pageStart = (row / this.pageSize) * this.pageSize;
+        SparseServerPage p = this.PageAt(pageStart);
+        if (p != null && p.Covers(row) && p.generation == this.generation) {
+            this.TouchPage(p);
+            return p;
+        }
+        return null;
+    }
+
+    // 就绪页内的单元格文本；未加载/过期行为空串。
+    override string CellText(int row, int col) {
+        SparseServerPage p = this.ReadyPage(row);
+        if (p == null) { return ""; }
+        return p.rows[row - p.start].At(col);
+    }
+
+    // 就绪页单元格的整数解读（ParseInt）。
+    override int CellNum(int row, int col) { return DataTable.ParseInt(this.CellText(row, col)); }
+    // 就绪页单元格的实数解读（ParseReal）。
+    override double CellReal(int row, int col) { return DataTable.ParseReal(this.CellText(row, col)); }
+    // 就绪页单元格的日期解读（ParseDate，order 为列的日期字段顺序）。
+    override int CellDay(int row, int col, int order) {
+        return DataTable.ParseDate(this.CellText(row, col), order);
+    }
+    // 就绪页单元格的布尔解读（ParseBool）。
+    override bool CellBool(int row, int col) { return DataTable.ParseBool(this.CellText(row, col)); }
+
+    // 写就绪页内的单元格；未就绪为空操作。
+    override void SetCell(int row, int col, string v) {
+        SparseServerPage p = this.ReadyPage(row);
+        if (p != null) { p.rows[row - p.start].Set(col, v); }
+    }
+}

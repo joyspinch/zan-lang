@@ -6,7 +6,7 @@
 base.css 和各皮肤包里手写的裸像素。相邻表面的内边距因此对不齐（同一个"卡片内衬"可能是 8 也可能是
 18），这是"看着不精致"最主要的来源。现在统一到一处：
 
-  * 规范：packages/Zan.Gui/src/Gui/Styling/{Space,Radius,WidgetSize,Motion}.zan
+  * 规范：packages/Zan.Gui/src/Zan/Gui/Styling/{Space,Radius,WidgetSize,Motion}.zan
   * 主题度量：Theme 默认值取自上面四份（padding 4/8/12/16、gap 4/8/12、
     radius 4/8/12、height 24/28/32/40、icon 16/20/24、动效 100/200/300）
   * CSS 令牌：Style.RootFromTheme 导出 --padding-*/--gap-*/--radius-*/

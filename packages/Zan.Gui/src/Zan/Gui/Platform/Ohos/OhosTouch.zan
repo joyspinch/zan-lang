@@ -1,0 +1,273 @@
+#if OHOS
+using System;
+using System.Runtime.InteropServices;
+
+namespace Zan.Gui.Platform.Ohos;
+
+// 触控 → Gui 事件。与原 gui_runtime_ohos.c 同一套编号与手势层：
+//   手势模式（0/1）：按下 = 移动(1)+按下(2)；8px 容差内仍算点击；拖动转滚轮(13)，
+//   抬起按 ~120 ms 窗口测速起惯性；点击抬起只发抬起(3)。
+//   原始模式（2，ZAN_GUI_RAW_TOUCH=1 或 SetTouchInputMode(2)）：15 按下 / 16 移动 /
+//   17 抬起 / 18 取消，button = 指针 id。
+// 宿主侧动作码：0 按下、1 移动、2 抬起、3 取消。
+internal static class OhosTouch {
+    private const float TouchSlop2 = 64.0f;
+    private const int HistCap = 8;
+    private const float FlingStartPxS = 250.0f;
+    private const float FlingStopPxS = 120.0f;
+    private const float FlingTauMs = 400.0f;
+
+    // XComponent 触摸事件类型：DOWN 0 / UP 1 / MOVE 2 / CANCEL 3。
+    internal static int ActionFromXComponent(int t) {
+        if (t == 0) { return 0; }
+        if (t == 1) { return 2; }
+        if (t == 2) { return 1; }
+        if (t == 3) { return 3; }
+        return -1;
+    }
+
+    private static int ModeLocked() {
+        int m = OhosHost.GetI(OhosHost.OffTouchMode);
+        if (m < 0) {
+            if (OhosNative.EnvIs("ZAN_GUI_RAW_TOUCH", "1")) { m = 2; }
+            else if (OhosNative.EnvIs("ZAN_GUI_TOUCH_GAME", "1")) { m = 1; }
+            else { m = 0; }
+            OhosHost.SetI(OhosHost.OffTouchMode, m);
+        }
+        return m;
+    }
+
+    internal static void CancelAll() {
+        if (!OhosHost.Ready()) { return; }
+        OhosHost.Lock();
+        int cur = OhosTouch.ModeLocked();
+        bool hadGestureDown = cur == 0 && OhosHost.GetI(OhosHost.OffGestureDown) != 0;
+        OhosHost.SetI(OhosHost.OffFlingActive, 0);
+        OhosHost.SetI(OhosHost.OffGestureDown, 0);
+        OhosHost.SetI(OhosHost.OffGestureDrag, 0);
+        OhosHost.SetI(OhosHost.OffPrimaryId, -1);
+        if (cur == 2) {
+            OhosHost.PushLocked(18, 0, 0, -1, 0, 0, 0);
+        } else if (hadGestureDown) {
+            OhosHost.PushLocked(18, (int)OhosHost.GetF(OhosHost.OffGestureX), (int)OhosHost.GetF(OhosHost.OffGestureY), 0, 0, 0, 1);
+        }
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    internal static void SetMode(int mode) {
+        if (!OhosHost.Ready()) { return; }
+        int next = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+        OhosHost.Lock();
+        int cur = OhosTouch.ModeLocked();
+        if (cur != next) {
+            bool hadGestureDown = cur == 0 && OhosHost.GetI(OhosHost.OffGestureDown) != 0;
+            OhosHost.SetI(OhosHost.OffFlingActive, 0);
+            OhosHost.SetI(OhosHost.OffGestureDown, 0);
+            OhosHost.SetI(OhosHost.OffGestureDrag, 0);
+            OhosHost.SetI(OhosHost.OffPrimaryId, -1);
+            if (cur == 2) {
+                OhosHost.PushLocked(18, 0, 0, -1, 0, 0, 0);
+            } else if (hadGestureDown) {
+                OhosHost.PushLocked(18, (int)OhosHost.GetF(OhosHost.OffGestureX), (int)OhosHost.GetF(OhosHost.OffGestureY), 0, 0, 0, 1);
+            }
+            OhosHost.SetI(OhosHost.OffTouchMode, next);
+        }
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    private static long NowMs() { return OhosNative.MonoMs(OhosHost.UiScratch + (nint)1000); }
+
+    // 一个指针的一次动作（XComponent 回调与旧式导出共用）。
+    internal static void Pointer(int action, int pointerId, int x, int y) {
+        if (!OhosHost.Ready() || action < 0 || action > 3) { return; }
+        OhosHost.Lock();
+        if (OhosTouch.ModeLocked() == 2) {
+            OhosHost.SetI(OhosHost.OffFlingActive, 0);
+            OhosHost.PushLocked(15 + action, x, y, pointerId, 0, 0, 0);
+            OhosHost.Unlock();
+            OhosHost.Wake();
+            return;
+        }
+        // 手势层只跟第一根落下的手指；其余手指忽略。
+        int primary = OhosHost.GetI(OhosHost.OffPrimaryId);
+        if (action == 0 && primary < 0) {
+            OhosHost.SetI(OhosHost.OffPrimaryId, pointerId);
+            primary = pointerId;
+        }
+        if (pointerId != primary) {
+            OhosHost.Unlock();
+            return;
+        }
+        if (action >= 2) { OhosHost.SetI(OhosHost.OffPrimaryId, -1); }
+        OhosTouch.GestureLocked(action, x, y);
+        OhosHost.Unlock();
+        OhosHost.Wake();
+    }
+
+    private static void GestureLocked(int action, int x, int y) {
+        if (x < 0 && y < 0) {
+            x = OhosHost.GetI(OhosHost.OffLastTouchX);
+            y = OhosHost.GetI(OhosHost.OffLastTouchY);
+        }
+        OhosHost.SetI(OhosHost.OffLastTouchX, x);
+        OhosHost.SetI(OhosHost.OffLastTouchY, y);
+        float fx = (float)x;
+        float fy = (float)y;
+        nint st = OhosHost.St;
+        if (action == 0) {
+            OhosHost.SetI(OhosHost.OffFlingActive, 0);
+            OhosHost.SetI(OhosHost.OffGestureDown, 1);
+            OhosHost.SetI(OhosHost.OffGestureDrag, 0);
+            OhosHost.SetF(OhosHost.OffGestureAcc, 0.0f);
+            OhosHost.SetF(OhosHost.OffGestureAx, fx);
+            OhosHost.SetF(OhosHost.OffGestureAy, fy);
+            OhosHost.SetF(OhosHost.OffGestureX, fx);
+            OhosHost.SetF(OhosHost.OffGestureY, fy);
+            OhosHost.SetI(OhosHost.OffHistCount, 1);
+            OhosHost.SetI(OhosHost.OffHistIndex, 1);
+            Marshal.WriteInt64(st, OhosHost.OffHistTime, OhosTouch.NowMs());
+            OhosHost.SetF(OhosHost.OffHistY, fy);
+            OhosHost.PushLocked(1, x, y, 0, 0, 0, 0);
+            OhosHost.PushLocked(2, x, y, 0, 0, 0, 0);
+            return;
+        }
+        if (OhosHost.GetI(OhosHost.OffGestureDown) == 0) { return; }
+        if (action == 1) {
+            if (OhosHost.GetI(OhosHost.OffGestureDrag) == 0) {
+                float dx = fx - OhosHost.GetF(OhosHost.OffGestureAx);
+                float dy = fy - OhosHost.GetF(OhosHost.OffGestureAy);
+                if (dx * dx + dy * dy < OhosTouch.TouchSlop2) { return; }
+                OhosHost.SetI(OhosHost.OffGestureDrag, 1);
+            }
+            float acc = OhosHost.GetF(OhosHost.OffGestureAcc)
+                + (fy - OhosHost.GetF(OhosHost.OffGestureY)) * 288.0f / OhosHost.WheelDpiLocked();
+            int delta = (int)acc;
+            if (delta != 0) {
+                acc = acc - (float)delta;
+                OhosHost.PushLocked(13, x, y, 0, delta, 0, 0);
+            }
+            OhosHost.SetF(OhosHost.OffGestureAcc, acc);
+            int hi = OhosHost.GetI(OhosHost.OffHistIndex);
+            Marshal.WriteInt64(st, OhosHost.OffHistTime + hi * 8, OhosTouch.NowMs());
+            OhosHost.SetF(OhosHost.OffHistY + hi * 4, fy);
+            OhosHost.SetI(OhosHost.OffHistIndex, (hi + 1) % OhosTouch.HistCap);
+            int hn = OhosHost.GetI(OhosHost.OffHistCount);
+            if (hn < OhosTouch.HistCap) { OhosHost.SetI(OhosHost.OffHistCount, hn + 1); }
+            OhosHost.SetF(OhosHost.OffGestureX, fx);
+            OhosHost.SetF(OhosHost.OffGestureY, fy);
+            // 滚动中同步光标位置（flag=1：仅位置同步，不当作悬停输入）。
+            if (delta == 0) { OhosHost.PushLocked(1, x, y, 0, 0, 0, 1); }
+            return;
+        }
+        if (action == 3) {
+            // CANCEL：退回按压与捕获，绝不合成点击释放。
+            OhosHost.SetI(OhosHost.OffGestureDown, 0);
+            OhosHost.SetI(OhosHost.OffGestureDrag, 0);
+            OhosHost.SetI(OhosHost.OffFlingActive, 0);
+            OhosHost.PushLocked(18, (int)OhosHost.GetF(OhosHost.OffGestureX), (int)OhosHost.GetF(OhosHost.OffGestureY), 0, 0, 0, 1);
+            return;
+        }
+        // 抬起
+        OhosHost.SetI(OhosHost.OffGestureDown, 0);
+        int gx = (int)OhosHost.GetF(OhosHost.OffGestureX);
+        int gy = (int)OhosHost.GetF(OhosHost.OffGestureY);
+        if (OhosHost.GetI(OhosHost.OffGestureDrag) == 0) {
+            OhosHost.PushLocked(3, (int)OhosHost.GetF(OhosHost.OffGestureAx), (int)OhosHost.GetF(OhosHost.OffGestureAy), 0, 0, 0, 0);
+            return;
+        }
+        OhosHost.PushLocked(3, gx, gy, 0, 0, 0, 1);
+        int lastIdx = (OhosHost.GetI(OhosHost.OffHistIndex) + OhosTouch.HistCap - 1) % OhosTouch.HistCap;
+        int count = OhosHost.GetI(OhosHost.OffHistCount);
+        long lastT = Marshal.ReadInt64(st, OhosHost.OffHistTime + lastIdx * 8);
+        int oldIdx = lastIdx;
+        for (int k = 0; k < count; k = k + 1) {
+            int idx = (lastIdx - k + OhosTouch.HistCap) % OhosTouch.HistCap;
+            if (Marshal.ReadInt64(st, OhosHost.OffHistTime + idx * 8) + 120L < lastT) { break; }
+            oldIdx = idx;
+        }
+        long span = lastT - Marshal.ReadInt64(st, OhosHost.OffHistTime + oldIdx * 8);
+        if (span > 0L && count >= 2) {
+            float v = (OhosHost.GetF(OhosHost.OffHistY + lastIdx * 4) - OhosHost.GetF(OhosHost.OffHistY + oldIdx * 4))
+                * 1000.0f / (float)span;
+            float av = v < 0.0f ? -v : v;
+            if (av >= OhosTouch.FlingStartPxS) {
+                OhosHost.SetF(OhosHost.OffFlingV, v);
+                OhosHost.SetF(OhosHost.OffFlingAcc, 0.0f);
+                OhosHost.SetI(OhosHost.OffFlingX, gx);
+                OhosHost.SetI(OhosHost.OffFlingY, gy);
+                Marshal.WriteInt64(st, OhosHost.OffFlingLast, OhosTouch.NowMs());
+                OhosHost.SetI(OhosHost.OffFlingActive, 1);
+            }
+        }
+    }
+
+    // Main 线程：推进惯性滚动（原驱动用 16 ms 线程，这里改由事件等待驱动，
+    // 惯性期间等待上限 16 ms）。返回惯性是否仍在进行。
+    internal static bool StepFling(nint ts) {
+        if (!OhosHost.Ready()) { return false; }
+        OhosHost.Lock();
+        bool live = OhosHost.GetI(OhosHost.OffFlingActive) != 0;
+        if (live) {
+            nint st = OhosHost.St;
+            long now = OhosNative.MonoMs(ts);
+            float dt = (float)(now - Marshal.ReadInt64(st, OhosHost.OffFlingLast)) / 1000.0f;
+            Marshal.WriteInt64(st, OhosHost.OffFlingLast, now);
+            if (dt > 0.0f) {
+                float v = OhosHost.GetF(OhosHost.OffFlingV) * (float)Math.Exp((double)(-dt * 1000.0f / OhosTouch.FlingTauMs));
+                OhosHost.SetF(OhosHost.OffFlingV, v);
+                float acc = OhosHost.GetF(OhosHost.OffFlingAcc) + v * dt * 288.0f / OhosHost.WheelDpiLocked();
+                int delta = (int)acc;
+                if (delta != 0) {
+                    acc = acc - (float)delta;
+                    OhosHost.PushLocked(13, OhosHost.GetI(OhosHost.OffFlingX), OhosHost.GetI(OhosHost.OffFlingY), 0, delta, 0, 0);
+                }
+                OhosHost.SetF(OhosHost.OffFlingAcc, acc);
+                float av = v < 0.0f ? -v : v;
+                if (av < OhosTouch.FlingStopPxS) {
+                    OhosHost.SetI(OhosHost.OffFlingActive, 0);
+                    live = false;
+                }
+            }
+        }
+        OhosHost.Unlock();
+        return live;
+    }
+
+    // OH_NativeXComponent_TouchEvent（SDK native_interface_xcomponent.h；size 是 double，按 8 对齐）：
+    //   id@0 screenX@4 screenY@8 x@12 y@16 type@20 size(double)@24 force@32 deviceId@40 timeStamp@48
+    //   touchPoints[10]@56（每个 56 字节：id@0 screenX@4 screenY@8 x@12 y@16 type@20 size(double)@24
+    //   force@32 timeStamp@40 isPressed@48）numPoints@616，共 624 字节。
+    internal const int TouchEventSize = 624;
+    internal const int TouchPointsOffset = 56;
+    internal const int TouchPointStride = 56;
+    internal const int TouchNumPointsOffset = 616;
+
+    internal static void DispatchXComponent(nint ev) {
+        int changedId = Marshal.ReadInt32(ev, 0);
+        int action = OhosTouch.ActionFromXComponent(Marshal.ReadInt32(ev, 20));
+        if (action < 0) { return; }
+        int n = Marshal.ReadInt32(ev, OhosTouch.TouchNumPointsOffset);
+        if (n > 10) { n = 10; }
+        if (action == 1 && n > 0) {
+            // 移动：所有在屏手指一起报（原始模式按指针合并，手势层只取主指针）。
+            for (int i = 0; i < n; i = i + 1) {
+                nint tp = ev + (nint)(OhosTouch.TouchPointsOffset + i * OhosTouch.TouchPointStride);
+                OhosTouch.Pointer(1, Marshal.ReadInt32(tp, 0),
+                    (int)OhosNative.ReadF32(tp, 12), (int)OhosNative.ReadF32(tp, 16));
+            }
+            return;
+        }
+        if (action == 3 && n > 0) {
+            for (int i = 0; i < n; i = i + 1) {
+                nint tp = ev + (nint)(OhosTouch.TouchPointsOffset + i * OhosTouch.TouchPointStride);
+                OhosTouch.Pointer(3, Marshal.ReadInt32(tp, 0),
+                    (int)OhosNative.ReadF32(tp, 12), (int)OhosNative.ReadF32(tp, 16));
+            }
+            return;
+        }
+        OhosTouch.Pointer(action, changedId, (int)OhosNative.ReadF32(ev, 12), (int)OhosNative.ReadF32(ev, 16));
+    }
+}
+#endif

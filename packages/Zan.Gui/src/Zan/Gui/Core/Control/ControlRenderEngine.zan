@@ -1,0 +1,518 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Core.Styling;
+using Zan.Gui.Graphics;
+
+namespace Zan.Gui.Core.Control;
+
+// Control 渲染树遍历、脏区边界裁剪、离屏图层/滤镜/变换合成引擎（无状态服务，从 Control 拆出，B-ID244 ④）。
+public class ControlRenderEngine {
+    private static bool StyleShifts(StyleBox s) {
+        return s != null && (s.tx != 0 || s.ty != 0 || (s.scale > 0 && s.scale != 1000) || (s.rotate % 360) != 0);
+    }
+
+    private static bool CanBoundsCull(Control host, App app, bool needClippedChildren) {
+        if (app.Damage == null || !app.Damage.partialFrame) { return false; }
+        bool generalPartial = !app.Damage.forceFullNext
+            && !NativeLayer.HasTrackedFor(app)
+            && !app.Damage.FrameDamageIntersects(host.bx, host.by, host.bw, host.bh);
+        if (!generalPartial) { return false; }
+        if (host.app != app || host.Tip != "" || host.surfaceFrom != null
+            || app.paintOffsetX != 0 || app.paintOffsetY != 0 || app.canvas.opacityPm != 1000
+            || host.ChildControlsRenderedByOwner()
+            || (host.extra != null && ((host.extra.Paint != null && host.extra.Paint.Count() > 0)
+                || host.extra.surfaceTransitionKey != 0))
+            || !host.PaintWithinBoundsForRender()) { return false; }
+        StyleBox style = host.computedStyle;
+        if (style == null || !host.ComputedStyleCurrent(app)
+            || host.SurfaceState(app) != host.computedStyleState
+            || style.shadow != 0 || style.shadow2 != 0 || style.blur != 0 || style.filterSpec != null
+            || style.tx != 0 || style.ty != 0
+            || style.scale > 1000 || (style.rotate % 360) != 0 || style.opacity < 1000
+            || style.emboss != 0) { return false; }
+        if (!needClippedChildren) { return true; }
+        return host.RawChildNodes().Count == 0 || host.IsScrollContainer() || style.overflow != 0;
+    }
+
+    private static bool PaintCulled(Control host, App app) {
+        if (app.paintOffsetX != 0 || app.paintOffsetY != 0 || app.nativeLayers.Count > 0
+            || NativeLayer.HasTrackedFor(app)) { return false; }
+        return ControlRenderEngine.SubtreeOutsideClip(host, app, app.canvas, app.Scale(64));
+    }
+
+    private static bool PaintCulledWithMargin(Control host, App app, int margin) {
+        if (app.paintOffsetX != 0 || app.paintOffsetY != 0 || app.nativeLayers.Count > 0
+            || NativeLayer.HasTrackedFor(app)) { return false; }
+        return ControlRenderEngine.SubtreeOutsideClip(host, app, app.canvas, margin);
+    }
+
+    private static bool SubtreeOutsideClip(Control host, App app, Canvas c, int margin) {
+        if (host.Tip != null && host.Tip.Length > 0) { return false; }
+        if (host.extra != null && ((host.extra.Paint != null && host.extra.Paint.Count() > 0) || host.extra.surfaceTransitionKey != 0)) { return false; }
+        if (host.surfaceFrom != null || ControlRenderEngine.StyleShifts(host.computedStyle)
+            || ControlRenderEngine.StyleShifts(host.surfaceNormal)
+            || ControlRenderEngine.StyleShifts(host.surfaceTarget)) { return false; }
+        int padX = margin;
+        int padY = margin;
+        if (host.surfaceNormal != null || host.surfaceTarget != null || (host.computedStyle != null
+            && (host.computedStyle.shadow != 0 || host.computedStyle.shadow2 != 0 || host.computedStyle.blur != 0 || host.computedStyle.emboss != 0
+                || host.computedStyle.filterSpec != null))) {
+            padX = padX + host.ShadowDamagePadX(app);
+            padY = padY + host.ShadowDamagePadY(app);
+        }
+        int w = host.bw > 0 ? host.bw : 0;
+        int h = host.bh > 0 ? host.bh : 0;
+        if (c.IsRectInClip(host.bx - padX, host.by - padY, w + padX * 2, h + padY * 2)) { return false; }
+        StyleBox cs = host.computedStyle;
+        if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0 || cs.overflow != 0)) { return true; }
+        List<Control> kids = host.RawChildNodes();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            if (!ControlRenderEngine.SubtreeOutsideClip(kids[i], app, c, margin)) { return false; }
+        }
+        return true;
+    }
+
+    private static bool SkipBoundedPaint(Control host, App app) {
+        if (!ControlRenderEngine.CanBoundsCull(host, app, true)) { return false; }
+        app.culledControlPaints = app.culledControlPaints + 1;
+        return true;
+    }
+
+    public static void RenderInside(Control host, App app, Rect area) {
+        if (area == null || area.width <= 0 || area.height <= 0 || area.x <= -1000 || area.y <= -1000) { return; }
+        host.MeasureTree(app, area.width);
+        int escT = 0;
+        StyleBox sbR = host.computedStyle;
+        if (sbR != null && sbR.display == 3 && !host.FlowSepT()) {
+            escT = host.FlowMarT(host);
+            if (escT < 0) { escT = 0; }
+            if (escT > area.height) { escT = area.height; }
+        }
+        host.Arrange(area.x, area.y + escT, area.width, area.height - escT);
+        ControlRenderEngine.RenderTree(host, app);
+    }
+
+    public static void RenderTree(Control host, App app) {
+        if (!app.ContinuePreparedFrame()) { return; }
+        bool ownChainPass = Style.chainPassDepth == 0 || Style.chainApp != app;
+        if (ownChainPass) { Style.BeginChainPass(app); }
+        Control prevCtx = app.styleCtx;
+        bool ancestorDisabled = host.parent != null && host.parent.IsDisabled();
+        bool partialFrame = app.Damage != null && app.Damage.partialFrame;
+        Control frameRoot = app.rootControl;
+        int frameGen = app.inputRootGeneration;
+        long frameSeq = app.window.EventSeq();
+        int framePhase = app.inputPreparationTicket;
+        int frameNum = app.frameSeq;
+        int frameStructRev = Control.BindingRevForRender();
+        int passRuleSig = app.CurrentStyleRuleSig();
+        bool passAnyMedia = (passRuleSig & 1) != 0;
+        long passMediaHash = passAnyMedia ? Style.PassMediaHash(app) : 0L;
+        int passChainSeq = Style.chainApp == app ? Style.chainActiveSeq : 0;
+        try {
+            ControlRenderEngine.RenderTreeNode(host, app, ancestorDisabled, partialFrame,
+                frameRoot, frameGen, frameSeq, framePhase, frameNum, frameStructRev,
+                passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
+        } finally {
+            if (ownChainPass) { Style.EndChainPass(); }
+            host.paintedStyle = null;
+            app.styleCtx = prevCtx;
+        }
+    }
+
+    private static bool PaintNodeCurrent(Control node, App host, Control ownerParent, int revision, int structRev,
+                                         Control root, int generation, long sequence, int phase, int frame) {
+        if (host.preparationFrameAborted || !host.isRunning) { return false; }
+        if (host.preparedHostFrameValid && !host.ContinuePreparedFrame()) { return false; }
+        if (host.rootControl != root || host.inputRootGeneration != generation
+            || host.inputPreparationTicket != phase || host.frameSeq != frame) { return false; }
+        if (node.parent == ownerParent && node.app == host && node.preparingLayoutOwner == null
+            && Control.BindingRevForRender() == structRev
+            && node.LayoutRevisionForRender() == revision && node.StyleVisible()) {
+            return host.window.EventSeq() == sequence;
+        }
+        return node.LayoutPhaseCurrent(host, root, generation, sequence, phase, frame)
+            && node.LayoutNodeCurrent(host, ownerParent, revision) && node.StyleVisible()
+            && (ownerParent == null || ownerParent.OwnsLayoutChildForRender(node));
+    }
+
+    private static void RenderTreeNode(Control node, App app, bool ancestorDisabled, bool partialFrame,
+                                       Control frameRoot, int frameGen, long frameEventSeq,
+                                       int framePhase, int frameNum, int frameStructRev,
+                                       int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
+        if (app.preparationFrameAborted) { return; }
+        if (app.preparedHostFrameValid && !app.ContinuePreparedFrame()) { return; }
+        if (partialFrame && node.app == app && ControlRenderEngine.SkipBoundedPaint(node, app)) { return; }
+        Control prevCtx = app.styleCtx;
+        app.styleCtx = node;
+        if (node.app != app) { node.InheritApp(app); }
+        bool styleOk = (passChainSeq != 0 && Style.chainActiveSeq == passChainSeq)
+            ? node.ComputedStyleCurrentPass(app, passRuleSig, passAnyMedia, passMediaHash, passChainSeq)
+            : node.ComputedStyleCurrent(app);
+        if (!styleOk) { node.ResolveStyle(app, 0); }
+        if (!node.StyleVisible()) {
+            app.styleCtx = prevCtx;
+            return;
+        }
+        bool selfDisabled = ancestorDisabled || node.SelfDisabled();
+        bool prevCompositing = node.treeCompositing;
+        node.treeCompositing = true;
+        StyleBox surface = node.ResolvePaintedSurfaceKnown(app, selfDisabled);
+        bool simpleNode = !partialFrame
+            && app.paintOffsetX == 0 && app.paintOffsetY == 0
+            && app.canvas.opacityPm == 1000
+            && (surface == null || (surface.tx == 0 && surface.ty == 0
+                && surface.opacity >= 1000
+                && (surface.scale == 1000 || surface.scale <= 0)
+                && (surface.rotate % 360) == 0
+                && surface.filterSpec == null));
+        if (simpleNode) {
+            ControlRenderEngine.RenderTreeNodeSimple(node, app, surface, selfDisabled, prevCompositing, prevCtx,
+                frameRoot, frameGen, frameEventSeq, framePhase, frameNum, frameStructRev,
+                passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
+            return;
+        }
+        try {
+            ControlRenderEngine.RenderTreeInner(node, app, surface, selfDisabled, partialFrame,
+                frameRoot, frameGen, frameEventSeq, framePhase, frameNum, frameStructRev,
+                passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
+        } finally {
+            node.treeCompositing = prevCompositing;
+            node.paintedStyle = null;
+            app.styleCtx = prevCtx;
+        }
+    }
+
+    private static void RenderTreeNodeSimple(Control node, App app, StyleBox surface, bool selfDisabled,
+                                             bool prevCompositing, Control prevCtx,
+                                             Control root, int generation, long sequence,
+                                             int phase, int frame, int structRev,
+                                             int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
+        List<Control> kids = node.RawChildNodes();
+        int count = kids.Count;
+        StyleBox cs = node.computedStyle;
+        bool scrollC = cs != null && (cs.overflowX != 0 || cs.overflowY != 0);
+        if (count == 0 && !scrollC && (node.Tip == null || node.Tip.Length == 0)
+            && (node.extra == null || node.extra.Paint == null)) {
+            if (!node.wiresOwnEvents && !node.styleSurfaceOwned && surface != null) {
+                surface.PaintFast(app, app.canvas, app.nativeLayers.Count > 0, node.bx, node.by, node.bw, node.bh);
+            }
+            node.InvokeOnPaint(app);
+            if (surface != null) {
+                surface.treeComposite = false;
+                surface.layerTransformOwned = false;
+            }
+            if (node.paintedStyle != null) {
+                node.paintedStyle.treeComposite = false;
+                node.paintedStyle.layerTransformOwned = false;
+            }
+            node.paintedStyle = null;
+            node.treeCompositing = prevCompositing;
+            app.styleCtx = prevCtx;
+            return;
+        }
+        Control ownerParent = node.parent;
+        int revision = node.LayoutRevisionForRender();
+        if (!node.wiresOwnEvents && !node.styleSurfaceOwned && surface != null) {
+            surface.PaintFast(app, app.canvas, app.nativeLayers.Count > 0, node.bx, node.by, node.bw, node.bh);
+        }
+        node.InvokeOnPaint(app);
+        if (!ControlRenderEngine.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) {
+            if (surface != null) { surface.treeComposite = false; surface.layerTransformOwned = false; }
+            if (node.paintedStyle != null) { node.paintedStyle.treeComposite = false; node.paintedStyle.layerTransformOwned = false; }
+            node.paintedStyle = null;
+            node.treeCompositing = prevCompositing;
+            app.styleCtx = prevCtx;
+            return;
+        }
+        if (node.Tip != null && node.Tip.Length > 0 && (app.ShouldShowTip(node, node.bx, node.by, node.bw, node.bh)
+            || app.HoldTip(node))) {
+            int place = Widget.Tooltip.Bottom();
+            if (node.TipSide == "top") { place = Widget.Tooltip.Top(); }
+            else if (node.TipSide == "left") { place = Widget.Tooltip.Left(); }
+            else if (node.TipSide == "right") { place = Widget.Tooltip.Right(); }
+            Widget.Tooltip.RequestBox(app, node.bx, node.by, node.bw, node.bh, node.TipText(), place, app.Scale(260));
+        }
+        if (node.extra != null && node.extra.Paint != null && node.extra.Paint.Count() > 0) {
+            node.extra.Paint.Raise(node);
+            if (!ControlRenderEngine.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) {
+                if (surface != null) { surface.treeComposite = false; surface.layerTransformOwned = false; }
+                if (node.paintedStyle != null) { node.paintedStyle.treeComposite = false; node.paintedStyle.layerTransformOwned = false; }
+                node.paintedStyle = null;
+                node.treeCompositing = prevCompositing;
+                app.styleCtx = prevCtx;
+                return;
+            }
+        }
+        count = kids.Count;
+        cs = node.computedStyle;
+        scrollC = cs != null && (cs.overflowX != 0 || cs.overflowY != 0);
+        if (count > 0 && !node.ChildControlsRenderedByOwner()) {
+            bool clipKids = scrollC || cs == null || cs.overflow != 0;
+            if (clipKids) {
+                bool roundClip = false;
+                if (scrollC) {
+                    Rect viewport = node.ScrollViewport();
+                    app.canvas.PushClip(viewport.x, viewport.y, viewport.width, viewport.height);
+                    app.PushNativeClip(viewport.x, viewport.y, viewport.width, viewport.height);
+                } else {
+                    int cx = node.bx; int cy = node.by; int cw = node.bw; int ch = node.bh;
+                    int innerR = 0;
+                    if (cs != null && cs.overflowCss == 1 && cs.radius > 0) {
+                        int bdr = cs.borderW > 0 ? cs.borderW : 0;
+                        if (bdr > 0 && cw > bdr * 2 && ch > bdr * 2) {
+                            cx = cx + bdr; cy = cy + bdr; cw = cw - bdr * 2; ch = ch - bdr * 2;
+                        }
+                        innerR = cs.radius - bdr;
+                        if (innerR < 0) { innerR = 0; }
+                    }
+                    if (innerR > 0 && cs != null) {
+                        app.canvas.PushClipRoundCorners(cx, cy, cw, ch, innerR, cs.Corners());
+                        roundClip = true;
+                    } else {
+                        app.canvas.PushClip(cx, cy, cw, ch);
+                    }
+                    app.PushNativeClip(cx, cy, cw, ch);
+                }
+                try {
+                    ControlRenderEngine.RenderSimpleChildren(node, app, count, selfDisabled, ownerParent, revision, structRev,
+                        root, generation, sequence, phase, frame,
+                        passRuleSig, passAnyMedia, passMediaHash, passChainSeq, true);
+                } finally {
+                    app.PopNativeClip();
+                    if (roundClip) { app.canvas.PopClipRoundCorners(); }
+                    else { app.canvas.PopClip(); }
+                }
+            } else {
+                ControlRenderEngine.RenderSimpleChildren(node, app, count, selfDisabled, ownerParent, revision, structRev,
+                    root, generation, sequence, phase, frame,
+                    passRuleSig, passAnyMedia, passMediaHash, passChainSeq, false);
+            }
+        }
+        if (scrollC) { node.PaintScrollBars(app); }
+        if (surface != null) {
+            surface.treeComposite = false;
+            surface.layerTransformOwned = false;
+        }
+        if (node.paintedStyle != null) {
+            node.paintedStyle.treeComposite = false;
+            node.paintedStyle.layerTransformOwned = false;
+        }
+        node.paintedStyle = null;
+        node.treeCompositing = prevCompositing;
+        app.styleCtx = prevCtx;
+    }
+
+    private static void RenderSimpleChildren(Control node, App app, int count, bool selfDisabled, Control ownerParent,
+                                             int revision, int structRev, Control root, int generation,
+                                             long sequence, int phase, int frame,
+                                             int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq,
+                                             bool cullClipped) {
+        List<Control> kids = node.RawChildNodes();
+        if (count == 1) {
+            Control child = kids[0];
+            if (node.OwnsLayoutChildForRender(child) && node.ChildInViewport(child)) {
+                ControlRenderEngine.RenderTreeNode(child, app, selfDisabled, false,
+                    root, generation, sequence, phase, frame, structRev,
+                    passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
+            }
+            return;
+        }
+        List<Control> ordered = node.PaintChildrenFast();
+        bool liveList = ordered == kids;
+        int cullMargin = cullClipped ? app.Scale(64) : 0;
+        int i = 0;
+        while (i < count) {
+            if (liveList && i >= ordered.Count) { break; }
+            Control child = ordered[i];
+            if (!node.OwnsLayoutChildForRender(child) || !node.ChildInViewport(child)
+                || (cullClipped && ControlRenderEngine.PaintCulledWithMargin(child, app, cullMargin))) { i = i + 1; continue; }
+            ControlRenderEngine.RenderTreeNode(child, app, selfDisabled, false,
+                root, generation, sequence, phase, frame, structRev,
+                passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
+            if (!ControlRenderEngine.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) { return; }
+            if (liveList && (i >= ordered.Count || ordered[i] != child)) {
+                if (child.parent != node) { count = count - 1; continue; }
+            }
+            i = i + 1;
+        }
+    }
+
+    private static void RenderTreeInner(Control node, App app, StyleBox surface, bool selfDisabled,
+                                        bool partialFrame,
+                                        Control frameRoot, int frameGen, long frameEventSeq,
+                                        int framePhase, int frameNum, int frameStructRev,
+                                        int passRuleSig, bool passAnyMedia, long passMediaHash, int passChainSeq) {
+        List<Control> kids = node.RawChildNodes();
+        int origX = node.bx;
+        int origY = node.by;
+        int prevOffX = app.paintOffsetX;
+        int prevOffY = app.paintOffsetY;
+        int prevOpacity = app.canvas.opacityPm;
+        int localDx = surface != null ? surface.tx : 0;
+        int localDy = surface != null ? surface.ty : 0;
+        int offX = prevOffX + localDx;
+        int offY = prevOffY + localDy;
+        int localOpacity = surface != null ? surface.opacity : 1000;
+        int localScale = surface != null && surface.scale > 0 ? surface.scale : 1000;
+        int localRotate = surface != null ? surface.rotate : 0;
+        bool hasTransform = localScale != 1000 || (localRotate % 360) != 0;
+        bool hasBackdropBlur = surface != null && surface.blur > 0;
+        bool wantGroupOpacity = localOpacity < 1000 && localOpacity > 0 && kids.Count > 0 && !hasBackdropBlur;
+        CanvasFilter layerFilter = surface != null && surface.filterSpec != null && !hasBackdropBlur
+            ? CssFilter.Resolve(surface.filterSpec, app) : null;
+        bool pushedLayer = false;
+        int layerPadX = 0;
+        int layerPadY = 0;
+        if ((hasTransform || wantGroupOpacity || layerFilter != null) && node.bw > 0 && node.bh > 0 && prevOpacity > 0) {
+            if (surface != null) {
+                layerPadX = surface.LayerPadX(app);
+                layerPadY = surface.LayerPadY(app);
+            }
+            pushedLayer = app.canvas.PushLayer(
+                origX + offX - layerPadX, origY + offY - layerPadY,
+                node.bw + layerPadX * 2, node.bh + layerPadY * 2,
+                localOpacity, localScale, localRotate);
+            if (pushedLayer && layerFilter != null) { app.canvas.SetTopLayerFilter(layerFilter); }
+        }
+        int effOpacity = pushedLayer
+            ? 1000
+            : (localOpacity >= 1000 ? prevOpacity : (prevOpacity * localOpacity) / 1000);
+        if (pushedLayer) {
+            if (surface != null) { surface.layerTransformOwned = true; }
+            app.paintOffsetX = layerPadX - origX;
+            app.paintOffsetY = layerPadY - origY;
+            app.canvas.opacityPm = 1000;
+            node.bx = layerPadX;
+            node.by = layerPadY;
+        } else {
+            app.paintOffsetX = offX;
+            app.paintOffsetY = offY;
+            app.canvas.opacityPm = effOpacity;
+            node.bx = origX + offX;
+            node.by = origY + offY;
+        }
+        try {
+            if (effOpacity <= 0) { return; }
+            Control ownerParent = node.parent;
+            int revision = node.LayoutRevisionForRender();
+            int structRev = frameStructRev;
+            Control root = frameRoot;
+            int generation = frameGen;
+            long sequence = frameEventSeq;
+            int phase = framePhase;
+            int frame = frameNum;
+            bool skipSelf = partialFrame && !pushedLayer && ControlRenderEngine.CanBoundsCull(node, app, false);
+            if (skipSelf) {
+                app.culledControlPaints = app.culledControlPaints + 1;
+            } else {
+                if (!node.wiresOwnEvents && !node.styleSurfaceOwned && surface != null) {
+                    surface.PaintFast(app, app.canvas, app.nativeLayers.Count > 0, node.bx, node.by, node.bw, node.bh);
+                }
+                node.InvokeOnPaint(app);
+                if (!ControlRenderEngine.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) { return; }
+                if (node.Tip != null && node.Tip.Length > 0 && (app.ShouldShowTip(node, origX, origY, node.bw, node.bh)
+                    || app.HoldTip(node))) {
+                    int place = Widget.Tooltip.Bottom();
+                    if (node.TipSide == "top") { place = Widget.Tooltip.Top(); }
+                    else if (node.TipSide == "left") { place = Widget.Tooltip.Left(); }
+                    else if (node.TipSide == "right") { place = Widget.Tooltip.Right(); }
+                    Widget.Tooltip.RequestBox(app, origX, origY, node.bw, node.bh, node.TipText(), place, app.Scale(260));
+                }
+                if (node.extra != null && node.extra.Paint != null && node.extra.Paint.Count() > 0) {
+                    node.extra.Paint.Raise(node);
+                    if (!ControlRenderEngine.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) { return; }
+                }
+            }
+            bool scrollC = node.IsScrollContainer();
+            if (kids.Count > 0 && !node.ChildControlsRenderedByOwner()) {
+                bool clipKids = scrollC || node.computedStyle == null || node.computedStyle.overflow != 0;
+                bool roundClip = false;
+                if (clipKids) {
+                    if (scrollC) {
+                        Rect viewport = node.ScrollViewport();
+                        app.canvas.PushClip(viewport.x, viewport.y, viewport.width, viewport.height);
+                        app.PushNativeClip(viewport.x, viewport.y, viewport.width, viewport.height);
+                    } else {
+                        int cx = node.bx; int cy = node.by; int cw = node.bw; int ch = node.bh;
+                        int innerR = 0;
+                        StyleBox clipStyle = surface != null ? surface : node.computedStyle;
+                        if (clipStyle != null && clipStyle.overflowCss == 1 && clipStyle.radius > 0) {
+                            int bdr = clipStyle.borderW > 0 ? clipStyle.borderW : 0;
+                            if (bdr > 0 && cw > bdr * 2 && ch > bdr * 2) {
+                                cx = cx + bdr; cy = cy + bdr; cw = cw - bdr * 2; ch = ch - bdr * 2;
+                            }
+                            innerR = clipStyle.radius - bdr;
+                            if (innerR < 0) { innerR = 0; }
+                        }
+                        if (innerR > 0 && clipStyle != null) {
+                            app.canvas.PushClipRoundCorners(cx, cy, cw, ch, innerR, clipStyle.Corners());
+                            roundClip = true;
+                        } else {
+                            app.canvas.PushClip(cx, cy, cw, ch);
+                        }
+                        app.PushNativeClip(cx, cy, cw, ch);
+                    }
+                }
+                try {
+                    int count = kids.Count;
+                    Control onlyChild = count == 1 ? kids[0] : null;
+                    List<Control> ordered = count > 1 ? node.PaintChildrenFast() : null;
+                    bool restoreBounds = pushedLayer || offX != 0 || offY != 0;
+                    int paintX = pushedLayer ? layerPadX : origX + offX;
+                    int paintY = pushedLayer ? layerPadY : origY + offY;
+                    bool liveList = ordered != null && ordered == kids;
+                    int i = 0;
+                    while (i < count) {
+                        if (liveList && i >= ordered.Count) { break; }
+                        Control child = ordered != null ? ordered[i] : onlyChild;
+                        if (!node.OwnsLayoutChildForRender(child)) { i = i + 1; continue; }
+                        bool inView;
+                        if (restoreBounds) {
+                            node.bx = origX;
+                            node.by = origY;
+                            inView = node.ChildInViewport(child);
+                            node.bx = paintX;
+                            node.by = paintY;
+                        } else {
+                            inView = node.ChildInViewport(child);
+                        }
+                        if (!inView || (clipKids && !restoreBounds && ControlRenderEngine.PaintCulled(child, app))) { i = i + 1; continue; }
+                        ControlRenderEngine.RenderTreeNode(child, app, selfDisabled, partialFrame,
+                            root, generation, sequence, phase, frame, structRev,
+                            passRuleSig, passAnyMedia, passMediaHash, passChainSeq);
+                        if (!ControlRenderEngine.PaintNodeCurrent(node, app, ownerParent, revision, structRev, root, generation, sequence, phase, frame)) { return; }
+                        if (liveList && (i >= ordered.Count || ordered[i] != child)) {
+                            if (child.parent != node) { count = count - 1; continue; }
+                        }
+                        i = i + 1;
+                    }
+                } finally {
+                    if (clipKids) {
+                        app.PopNativeClip();
+                        if (roundClip) { app.canvas.PopClipRoundCorners(); }
+                        else { app.canvas.PopClip(); }
+                    }
+                }
+            }
+            if (scrollC) { node.PaintScrollBars(app); }
+        } finally {
+            if (surface != null) {
+                surface.treeComposite = false;
+                surface.layerTransformOwned = false;
+            }
+            if (node.paintedStyle != null) {
+                node.paintedStyle.treeComposite = false;
+                node.paintedStyle.layerTransformOwned = false;
+            }
+            if (pushedLayer) { app.canvas.PopLayer(); }
+            node.bx = origX;
+            node.by = origY;
+            app.paintOffsetX = prevOffX;
+            app.paintOffsetY = prevOffY;
+            app.canvas.opacityPm = prevOpacity;
+        }
+    }
+}

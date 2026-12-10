@@ -1,0 +1,636 @@
+using System;
+using System.IO;
+using Zan.IO.Compression;
+using Zan.Json;
+using Zan.Diagnostics;
+using Zan.Desktop.Management;
+using Zan.Net.Http.Client;
+using Zan.Net.External;
+using Zan.Security.Cryptography;
+using Zan.Net.Http.Download;
+
+namespace Zan.Gui.Cef;
+
+// 本地 CEF 运行时的自举：探测平台与应当使用的 CEF 主版本、
+// 优先按内置钉版本表选择归档，必要时从官方或镜像索引兜底、
+// 下载（可断点续传）并按官方 SHA-1 校验归档、
+// 解压到本地缓存并打上就绪标记，最后给出稳定的运行时目录，供原生
+// zan_cef driver 加载 libcef。
+// 版本策略：Windows 7/8/8.1 只能用 CEF 109（最后一个支持它们的分支），
+// 其他系统用当前绑定的 stable。运行时二进制不入库，只落在用户缓存目录。
+// 用法：
+// <code>
+// </code>
+public partial class CefRuntime {
+    // 官方构建索引所在主机。
+    public static string IndexHost() { return "cef-builds.spotifycdn.com"; }
+
+    // 索引路径。
+    public static string IndexPath() { return "/index.json"; }
+
+    // 使用的归档类型：包含 include/、libcef_dll/、Release/、
+    // Resources/，但不含调试符号与静态库，足够构建
+    // libcef_dll_wrapper 并运行。
+    public static string ArchiveType() { return "minimal"; }
+
+    // 就绪标记文件名，内容为已安装的 CEF 版本（与只依赖
+    // Interop 的 CefHost 共用同一个名字）。
+    public static string ReadyMarker() { return CefHost.ReadyMarker(); }
+
+    public static string lastError;
+
+    // 最近一次失败的原因，成功时为 ""。
+    public static string Error() {
+        if (CefRuntime.lastError == null) { return ""; }
+        return CefRuntime.lastError;
+    }
+
+    // 记录失败原因（随后经 <see cref="Error"/> 汇报给调用方）。
+    public static void Fail(string msg) {
+        CefRuntime.lastError = msg;
+    }
+
+    // ---------------------------------------------------------------- 平台
+
+    // 官方平台标识（"windows64" / "linux64" / "macosarm64" …），
+    // 无法映射时返回 ""。
+    public static string Platform() {
+        #if WINDOWS
+        #if ARM64
+        return "windowsarm64";
+        #else
+        return "windows64";
+        #endif
+        #elif LINUX
+        #if ARM64
+        return "linuxarm64";
+        #else
+        return "linux64";
+        #endif
+        #elif MACOS
+        #if ARM64
+        return "macosarm64";
+        #else
+        return "macosx64";
+        #endif
+        #else
+        return "";
+        #endif
+    }
+
+    // 当前系统是否只能用 CEF 109：Windows 7 / 8 / 8.1
+    // （内核 6.0—6.3）。
+    public static bool LegacyWindows() {
+        #if WINDOWS
+        string kernel = SystemInfo.KernelVersion();
+        int dot = kernel.IndexOf(".");
+        if (dot <= 0) { return false; }
+        int major = CefRuntime.ParseInt(kernel.Substring(0, dot));
+        if (major <= 0) { return false; }
+        // 0 < major < 10 —— Vista/2008 (6.x) 走这条，Win10/11 (>=10) 走新分支。
+        return major < 10;
+        #else
+        return false;
+        #endif
+    }
+
+    // 当前分支的 CEF 主版本前缀。
+    // 这里必须钉死而不是「取最新 stable」：CEF 的 C API 结构体布局按版本
+    // 绑定，纯 Zan 引擎的 <see cref="CefAbiLayout"/> 针对钉死分支维护精确布局，
+    // 运行时加载 libcef 时还会强校验 cef_api_hash 并拒绝错位版本。
+    // 升级流程是：改这里的前缀、下面的钉版本表与 <see cref="CefAbiLayout"/>
+    // 中的布局偏移及平台 API 哈希。
+    public static string CurrentBranch() { return "151."; }
+
+    // 旧 Windows（7/8/8.1）能用的最后一个 CEF 分支。
+    public static string LegacyBranch() { return "109."; }
+
+    // 需要的版本前缀："109."（旧 Windows）或当前分支。
+    public static string VersionPrefix() {
+        if (CefRuntime.LegacyWindows()) { return CefRuntime.LegacyBranch(); }
+        return CefRuntime.CurrentBranch();
+    }
+
+    // ---------------------------------------------------------------- 钉版本
+
+    // 内置 stable + minimal 归档表。它跟 CurrentBranch() /
+    // LegacyBranch() 以及原生 driver 的 CEF 版本绑定在一起，升级 CEF
+    // 必须同时修改这张表、分支前缀和 driver。数据来自官方 index.json
+    // 的 stable + minimal 条目。
+    public static CefArchive Pinned(string version, string chromium, string platform,
+            string sha1, long size) {
+        CefArchive a = new CefArchive();
+        a.cefVersion = version;
+        a.chromiumVersion = chromium;
+        a.platform = platform;
+        a.fileName = "cef_binary_" + version + "_" + platform + "_"
+            + CefRuntime.ArchiveType() + ".tar.bz2";
+        a.sha1 = sha1;
+        a.size = size;
+        return a;
+    }
+
+    // 按平台和版本前缀查找内置归档，未命中返回 null。
+    public static CefArchive FindPinned(string platform, string versionPrefix) {
+        CefArchive[] all = new CefArchive[8];
+        all[0] = CefRuntime.Pinned(
+            "151.3.23+gd211df0+chromium-151.0.7922.170",
+            "151.0.7922.170", "windows64",
+            "d8ec9eb5021852e33cd9dfeb3915971a6709e783", 170771122);
+        all[1] = CefRuntime.Pinned(
+            "151.3.23+gd211df0+chromium-151.0.7922.170",
+            "151.0.7922.170", "windowsarm64",
+            "e96d8e64472adfe0a2efeb67c3b92a5661271631", 165945014);
+        all[2] = CefRuntime.Pinned(
+            "151.3.23+gd211df0+chromium-151.0.7922.170",
+            "151.0.7922.170", "linux64",
+            "8c221485ef83ff4263a4170a215c05b48214391c", 321810032);
+        all[3] = CefRuntime.Pinned(
+            "151.3.23+gd211df0+chromium-151.0.7922.170",
+            "151.0.7922.170", "linuxarm64",
+            "50d5f193e41955b5a2dd59b6dcddbd159b95991b", 412699442);
+        all[4] = CefRuntime.Pinned(
+            "151.3.23+gd211df0+chromium-151.0.7922.170",
+            "151.0.7922.170", "macosarm64",
+            "94b409659401b34bf8616f9592ba5daeb9ee82d4", 130993494);
+        all[5] = CefRuntime.Pinned(
+            "151.3.23+gd211df0+chromium-151.0.7922.170",
+            "151.0.7922.170", "macosx64",
+            "e493896c0633b7630696d5d72bc17ef948be94b6", 136761682);
+        all[6] = CefRuntime.Pinned(
+            "109.1.18+gf1c41e4+chromium-109.0.5414.120",
+            "109.0.5414.120", "windows64",
+            "338ea5ebea4045405c1fe144d6ac82629120b8aa", 168318857);
+        all[7] = CefRuntime.Pinned(
+            "109.1.18+gf1c41e4+chromium-109.0.5414.120",
+            "109.0.5414.120", "windowsarm64",
+            "083f2e7821620c36b82336f4724b7852151d3ad6", 153534158);
+        for (int i = 0; i < all.Length; i = i + 1) {
+            if (all[i].platform != platform) { continue; }
+            if (versionPrefix == "" || all[i].cefVersion.StartsWith(versionPrefix)) {
+                return all[i];
+            }
+        }
+        return null;
+    }
+
+    // 按平台和完整版本查找内置归档，未命中返回 null。
+    public static CefArchive FindPinnedExact(string platform, string version) {
+        CefArchive a = CefRuntime.FindPinned(platform, version);
+        if (a == null || a.cefVersion != version) { return null; }
+        return a;
+    }
+
+    // ---------------------------------------------------------------- 缓存
+
+    // 本地缓存根目录（可用 <see cref="CefOptions.cacheRoot"/> /
+    // ZAN_CEF_CACHE 覆盖）。
+    public static string CacheRoot() {
+        string custom = CefOptions.CacheRoot();
+        if (custom != "") { return CefRuntime.Slashes(custom); }
+        #if WINDOWS
+        string local = ProcessHost.Env("LOCALAPPDATA");
+        if (local == "") { local = ProcessHost.Env("TEMP"); }
+        if (local == "") { local = ProcessHost.Env("TMP"); }
+        if (local == "") { local = ProcessHost.Env("USERPROFILE"); }
+        if (local == "") {
+            string sysRoot = ProcessHost.Env("SystemRoot");
+            if (sysRoot != "") { local = sysRoot + "/Temp"; }
+        }
+        if (local == "") { local = "."; }
+        return CefRuntime.Slashes(local) + "/Zan/cef";
+        #elif MACOS
+        string home = ProcessHost.Env("HOME");
+        if (home == "") { home = "/tmp"; }
+        return CefRuntime.Slashes(home) + "/Library/Caches/Zan/cef";
+        #else
+        string xdg = ProcessHost.Env("XDG_CACHE_HOME");
+        if (xdg == "") {
+            string home2 = ProcessHost.Env("HOME");
+            if (home2 == "") { home2 = "/tmp"; }
+            xdg = CefRuntime.Slashes(home2) + "/.cache";
+        }
+        return CefRuntime.Slashes(xdg) + "/zan/cef";
+        #endif
+    }
+
+    // 下载目录（归档与进度文件）。
+    public static string DownloadDir() {
+        return CefRuntime.CacheRoot() + "/download";
+    }
+
+    // 某个 CEF 版本解包后的运行时目录。
+    public static string RuntimeDir(string cefVersion) {
+        return CefRuntime.CacheRoot() + "/" + CefRuntime.Platform()
+            + "-" + CefRuntime.SafeVersion(cefVersion);
+    }
+
+    // 运行时目录里 CEF 框架所在的子路径：Windows/Linux 是
+    // Release/ 里的 libcef，macOS 是 Release/ 里的 framework 目录（与
+    // native 侧 CefSettings.framework_dir_path 用的是同一个路径）。
+    public static string FrameworkSubdir() {
+        return "Release/Chromium Embedded Framework.framework";
+    }
+
+    // 解包后的目录里资源（.pak/icudtl.dat）所在的位置。官方 mac
+    // 包没有顶层 Resources/，资源在 framework 内部，所以两边的校验路径
+    // 不同。
+    public static string ResourcesDir(string dir) {
+        #if MACOS
+        return dir + "/" + CefRuntime.FrameworkSubdir() + "/Resources";
+        #else
+        return dir + "/Resources";
+        #endif
+    }
+
+    // 该目录是否已完整安装（存在就绪标记与资源）。
+    public static bool IsReady(string dir) {
+        if (dir == null || dir == "") { return false; }
+        if (!File.Exists(dir + "/" + CefRuntime.ReadyMarker())) { return false; }
+        if (!Directory.Exists(CefRuntime.ResourcesDir(dir))) { return false; }
+        #if MACOS
+        if (!File.Exists(dir + "/" + CefRuntime.FrameworkSubdir()
+            + "/Chromium Embedded Framework")) { return false; }
+        #else
+        // StageResources 把资源搓到了 libcef 旁边，没搓到就不能算就绪。
+        if (!File.Exists(dir + "/Release/icudtl.dat")) { return false; }
+        #endif
+        return true;
+    }
+
+    // 本地已安装且符合当前版本策略的运行时目录，没有则 ""。
+    // 不联网。
+    public static string Installed() {
+        string root = CefRuntime.CacheRoot();
+        if (!Directory.Exists(root)) { return ""; }
+        string plat = CefRuntime.Platform();
+        if (plat == "") { return ""; }
+        string want = CefRuntime.VersionPrefix();
+        string best = "";
+        string bestVer = "";
+        List<string> subs = Directory.GetDirectories(root);
+        for (int i = 0; i < subs.Count; i = i + 1) {
+            string name = subs[i];
+            if (!name.StartsWith(plat + "-")) { continue; }
+            string ver = name.Substring(plat.Length + 1,
+                name.Length - plat.Length - 1);
+            if (want != "" && !ver.StartsWith(CefRuntime.SafeVersion(want))) {
+                continue;
+            }
+            string dir = root + "/" + name;
+            if (!CefRuntime.IsReady(dir)) { continue; }
+            if (best == "" || CefRuntime.VersionNewer(ver, bestVer)) {
+                best = dir;
+                bestVer = ver;
+            }
+        }
+        return best;
+    }
+
+    // 删除整个 CEF 缓存（运行时与已下载归档）。
+    public static bool CleanCache() {
+        return Directory.DeleteRecursive(CefRuntime.CacheRoot());
+    }
+
+    // ---------------------------------------------------------------- 地址
+
+    // 当前 CEF 服务基址。镜像配置会去掉末尾斜杠。
+    public static string BaseUrl() {
+        string custom = CefOptions.MirrorBase();
+        if (custom == "") { return "https://" + CefRuntime.IndexHost(); }
+        return CefRuntime.Slashes(custom);
+    }
+
+    // 把镜像路径前缀与请求路径拼成单个 HTTP 路径。
+    public static string BasePath(string path) {
+        CefHttpEndpoint endpoint = CefRuntime.Endpoint();
+        if (endpoint == null) { return path; }
+        string prefix = endpoint.prefix;
+        if (prefix == "") { return path; }
+        if (path == "") { return prefix; }
+        if (prefix.EndsWith("/") && path.StartsWith("/")) {
+            return prefix.Substring(0, prefix.Length - 1) + path;
+        }
+        if (!prefix.EndsWith("/") && !path.StartsWith("/")) {
+            return prefix + "/" + path;
+        }
+        return prefix + path;
+    }
+
+    // 解析镜像的 scheme、主机、端口与路径前缀。
+    public static CefHttpEndpoint Endpoint() {
+        string baseUrl = CefRuntime.BaseUrl();
+        int schemeAt = baseUrl.IndexOf("://");
+        if (schemeAt <= 0) {
+            CefRuntime.Fail("CEF 镜像地址必须是 http:// 或 https://：" + baseUrl);
+            return null;
+        }
+        string scheme = baseUrl.Substring(0, schemeAt);
+        bool tls = false;
+        int port = 0;
+        if (scheme == "https") {
+            tls = true;
+            port = 443;
+        } else if (scheme == "http") {
+            port = 80;
+        } else {
+            CefRuntime.Fail("CEF 镜像地址只支持 http:// 或 https://：" + baseUrl);
+            return null;
+        }
+        string rest = baseUrl.Substring(schemeAt + 3,
+            baseUrl.Length - schemeAt - 3);
+        int slash = rest.IndexOf("/");
+        string authority = rest;
+        string prefix = "";
+        if (slash >= 0) {
+            authority = rest.Substring(0, slash);
+            prefix = rest.Substring(slash, rest.Length - slash);
+        }
+        if (authority == "") {
+            CefRuntime.Fail("CEF 镜像地址缺少主机名：" + baseUrl);
+            return null;
+        }
+        int colon = authority.LastIndexOf(":");
+        string host = authority;
+        if (colon > 0) {
+            host = authority.Substring(0, colon);
+            int parsed = CefRuntime.ParseInt(
+                authority.Substring(colon + 1, authority.Length - colon - 1));
+            if (parsed <= 0 || parsed > 65535) {
+                CefRuntime.Fail("CEF 镜像地址端口无效：" + baseUrl);
+                return null;
+            }
+            port = parsed;
+        }
+        CefHttpEndpoint e = new CefHttpEndpoint();
+        e.host = host;
+        e.port = port;
+        e.tls = tls;
+        e.prefix = prefix;
+        if (!CefRuntime.IsSecureEndpoint(e)) {
+            CefRuntime.Fail("CEF 镜像地址必须使用 https://：" + baseUrl);
+            return null;
+        }
+        return e;
+    }
+
+    // 归档完整 URL（文件名中的 "+" 继续按 URL 规则转义）。
+    public static string ArchiveUrl(CefArchive a) {
+        return CefRuntime.BaseUrl() + a.Path();
+    }
+
+    // CEF 自举的网络预算：仅 HTTPS，限制响应体与总耗时，且不
+    // 自动跟随重定向或重试。镜像即使来自配置也不能放宽传输边界。
+    public static ExternalCallPolicy NetworkPolicy(int responseBytes, int totalMs) {
+        return ExternalCallPolicy.Default()
+            .TotalTimeout(totalMs)
+            .ResponseLimit(responseBytes)
+            .StreamLimit(responseBytes)
+            .Redirects(0)
+            .RetryNetwork(false)
+            .RetryAttempts(0);
+    }
+
+    // 索引下载的预算：响应体上限 16 MiB、总超时 60s。
+    public static ExternalCallPolicy IndexPolicy() {
+        return CefRuntime.NetworkPolicy(16 * 1024 * 1024, 60000);
+    }
+
+    // 归档下载的预算：响应体上限 512 MiB、总超时 120s。
+    public static ExternalCallPolicy ArchivePolicy() {
+        // 当前 pinned 归档最大约 394 MiB；保留余量但仍拒绝无界响应。
+        return CefRuntime.NetworkPolicy(512 * 1024 * 1024, 120000);
+    }
+
+    // 按 CEF 的官方/镜像地址检查策略。CEF 自举没有本地明文
+    // 下载例外，因此这里始终只接受 HTTPS。
+    public static bool IsSecureEndpoint(CefHttpEndpoint endpoint) {
+        if (endpoint == null || !endpoint.tls) { return false; }
+        ExternalCallPolicy policy = CefRuntime.NetworkPolicy(1, 1);
+        return ExternalTargetPolicy.IsClientAllowed(endpoint.host, endpoint.port,
+            endpoint.tls, policy.AllowsLoopback(), policy.AllowsHttp(),
+            policy.LocalHttpOnly());
+    }
+
+    // 下载失败错误信息末尾追加的补救提示（镜像 / 本地归档）。
+    public static string DownloadEscapeHint() {
+        return "；无法直连时可设 ZAN_CEF_MIRROR 指向镜像，或设 "
+            + "ZAN_CEF_ARCHIVE 指向本机已下好的归档";
+    }
+
+    // SHA-1 校验失败错误信息末尾追加的提示（提醒核对镜像文件）。
+    public static string Sha1EscapeHint() {
+        return "；若使用了 ZAN_CEF_MIRROR，请确认镜像上的文件与官方一致";
+    }
+
+    // ---------------------------------------------------------------- 索引
+
+    // 把官方构建索引下载到 <paramref name="destPath"/>，
+    // 成功返回 true。索引每次都重新拉取（不做断点续传，避免续到
+    // 过期的半截文件上）。
+    public static async bool FetchIndexAsync(string destPath) {
+        Directory.CreateDirectoryRecursive(CefRuntime.ParentDir(destPath));
+        CefHttpEndpoint endpoint = CefRuntime.Endpoint();
+        if (endpoint == null) { return false; }
+        HttpClient client = endpoint.tls
+            ? HttpClient.CreateHttps(endpoint.host, endpoint.port)
+            : new HttpClient(endpoint.host, endpoint.port);
+        client.SetCallPolicy(CefRuntime.IndexPolicy());
+        client.SetTimeout(60000);
+        long n = 0;
+        // 索引是 10 MB 量级的单次传输，一次连接抖动就够让整个自举失败，
+        // 而用户看到的只是「下载索引失败」；重试一次，并把传输返回值带进
+        // 错误里（-1=连接/握手/响应不完整）。
+        for (int attempt = 0; attempt < 2; attempt = attempt + 1) {
+            if (File.Exists(destPath)) { File.Delete(destPath); }
+            n = await client.DownloadBinaryToFileAsync(
+                CefRuntime.BasePath(CefRuntime.IndexPath()),
+                destPath, destPath + ".progress");
+            if (n > 0) {
+                File.Delete(destPath + ".progress");
+                return true;
+            }
+        }
+        CefRuntime.Fail("下载 CEF 构建索引失败（传输返回 "
+            + Convert.ToString(n) + "，检查网络与代理）："
+            + CefRuntime.BaseUrl() + CefRuntime.IndexPath()
+            + "；下载阶段：" + client.LastDownloadError());
+        return false;
+    }
+
+    // 从索引文本里挑出该平台上符合前缀的最新 stable 归档。
+    // 纯函数，便于离线测试。失败返回 null。
+    public static CefArchive SelectArchive(string index, string platform,
+            string versionPrefix) {
+        if (index == null || index == "" || platform == null || platform == "") {
+            CefRuntime.Fail("CEF 索引或平台为空");
+            return null;
+        }
+        string prefix = versionPrefix != null ? versionPrefix : "";
+        int region = index.IndexOf("\"" + platform + "\"");
+        if (region < 0) {
+            CefRuntime.Fail("CEF 索引里没有平台 " + platform);
+            return null;
+        }
+        int at = region;
+        while (true) {
+            int key = index.IndexOf("\"cef_version\"", at);
+            if (key < 0) { break; }
+            // 索引有 10 MB 量级，逐字符扫描整串代价太高：只在
+            // "cef_version" 附近开一个足够放下整个版本对象的窗口。
+            int winStart = key - 64;
+            if (winStart < 0) { winStart = 0; }
+            int winLen = 65536;
+            if (winStart + winLen > index.Length) {
+                winLen = index.Length - winStart;
+            }
+            string win = index.Substring(winStart, winLen);
+            int open = CefRuntime.PrevBrace(win, key - winStart);
+            if (open < 0) { at = key + 13; continue; }
+            int close = CefRuntime.MatchBrace(win, open);
+            if (close < 0) { at = key + 13; continue; }
+            at = winStart + close;
+            string text = win.Substring(open, close - open + 1);
+            CefArchive found = CefRuntime.ReadVersion(text, platform,
+                prefix);
+            if (found != null) { return found; }
+            // 已经越过本平台的区段（版本对象里的文件名属于别的平台）。
+            if (CefRuntime.OtherPlatform(text, platform)) { break; }
+        }
+        CefRuntime.Fail("CEF 索引里找不到 " + platform + " 的 stable 版本"
+            + CefRuntime.PrefixNote(prefix));
+        return null;
+    }
+
+    // 解析单个版本对象，符合条件时返回归档，否则 null。
+    public static CefArchive ReadVersion(string text, string platform,
+            string versionPrefix) {
+        if (text == null || text == "" || platform == null || platform == "") { return null; }
+        string prefix = versionPrefix != null ? versionPrefix : "";
+        JsonValue v = null;
+        try {
+            v = JsonValue.Parse(text);
+        } catch (Exception) {
+            return null;
+        }
+        if (v == null || !v.IsObject()) { return null; }
+        if (v.Str("channel", "") != "stable") { return null; }
+        string ver = v.Str("cef_version", "");
+        if (ver == "") { return null; }
+        if (prefix != "" && !ver.StartsWith(prefix)) { return null; }
+        JsonValue files = v.Get("files");
+        if (files == null || !files.IsArray()) { return null; }
+        for (int i = 0; i < files.Count(); i = i + 1) {
+            JsonValue f = files.At(i);
+            if (f == null || !f.IsObject()) { continue; }
+            if (f.Str("type", "") != CefRuntime.ArchiveType()) { continue; }
+            string name = f.Str("name", "");
+            if (name.IndexOf("_" + platform) < 0) { return null; }
+            if (!name.EndsWith(".tar.bz2")) { return null; }
+            CefArchive a = new CefArchive();
+            a.cefVersion = ver;
+            a.chromiumVersion = v.Str("chromium_version", "");
+            a.platform = platform;
+            a.fileName = name;
+            a.sha1 = f.Str("sha1", "").ToLower();
+            a.size = f.Long("size", 0);
+            if (a.sha1.Length != 40) { return null; }
+            return a;
+        }
+        return null;
+    }
+
+    // 版本对象里的文件名是否属于别的平台。
+    public static bool OtherPlatform(string text, string platform) {
+        int at = text.IndexOf("\"name\"");
+        if (at < 0) { return false; }
+        return text.IndexOf("_" + platform, at) < 0;
+    }
+
+    // 失败提示的后缀：给出未满足的版本前缀要求（空前缀返回 ""）。
+    public static string PrefixNote(string versionPrefix) {
+        if (versionPrefix == "") { return ""; }
+        return "（要求前缀 " + versionPrefix + "）";
+    }
+
+    // 读取本机归档并校验其平台、版本和已知摘要。
+    public static CefArchive ReadLocalArchive(string path) {
+        if (path == null || path == "") {
+            CefRuntime.Fail("CEF 本机归档路径为空");
+            return null;
+        }
+        if (!File.Exists(path)) {
+            CefRuntime.Fail("CEF 本机归档不存在：" + path);
+            return null;
+        }
+        string name = Path.GetFileName(path);
+        string head = "cef_binary_";
+        string marker = "_" + CefRuntime.Platform() + "_";
+        int start = head.Length;
+        int at = name.IndexOf(marker);
+        if (!name.StartsWith(head) || at <= start || !name.EndsWith(".tar.bz2")) {
+            CefRuntime.Fail("CEF 本机归档命名必须是 cef_binary_<版本>_"
+                + CefRuntime.Platform() + "_...tar.bz2，当前文件名：" + name);
+            return null;
+        }
+        string version = name.Substring(start, at - start);
+        string prefix = CefRuntime.VersionPrefix();
+        if (prefix != "" && !version.StartsWith(prefix)) {
+            CefRuntime.Fail("原生 driver 绑定 CEF " + prefix + "，这个归档是 "
+                + version + "，ABI 不兼容");
+            return null;
+        }
+        CefArchive pinned = CefRuntime.FindPinnedExact(
+            CefRuntime.Platform(), version);
+        if (pinned != null && !Sha1.VerifyFile(path, pinned.sha1)) {
+            CefRuntime.Fail("CEF 本机归档 SHA-1 校验失败，文件可能损坏或版本不对："
+                + path);
+            return null;
+        }
+        CefArchive a = new CefArchive();
+        a.cefVersion = version;
+        a.chromiumVersion = "";
+        a.platform = CefRuntime.Platform();
+        a.fileName = name;
+        if (pinned != null) {
+            a.chromiumVersion = pinned.chromiumVersion;
+            a.sha1 = pinned.sha1;
+            a.size = pinned.size;
+        }
+        return a;
+    }
+
+    // 联网确定当前系统该用哪个 CEF 归档。优先使用内置表，
+    // 只有新平台或未登记分支才下载索引兜底。
+    public static async CefArchive ResolveAsync() {
+        string plat = CefRuntime.Platform();
+        if (plat == "") {
+            CefRuntime.Fail("当前平台没有官方 CEF 构建");
+            return null;
+        }
+        string prefix = CefRuntime.VersionPrefix();
+        CefArchive pinned = CefRuntime.FindPinned(plat, prefix);
+        if (pinned != null) { return pinned; }
+        string indexPath = CefRuntime.CacheRoot() + "/index.json";
+        bool ok = await CefRuntime.FetchIndexAsync(indexPath);
+        if (!ok) {
+            string detail = CefRuntime.Error();
+            CefRuntime.Fail("内置表里没有 " + plat + "/" + prefix
+                + "，且索引兜底也失败：" + detail);
+            return null;
+        }
+        string text = File.ReadAllText(indexPath);
+        if (text.Length == 0) {
+            CefRuntime.Fail("内置表里没有 " + plat + "/" + prefix
+                + "，且索引兜底也失败：CEF 构建索引为空");
+            return null;
+        }
+        CefArchive selected = CefRuntime.SelectArchive(text, plat, prefix);
+        if (selected == null) {
+            string detail2 = CefRuntime.Error();
+            CefRuntime.Fail("内置表里没有 " + plat + "/" + prefix
+                + "，且索引兜底也失败：" + detail2);
+        }
+        return selected;
+    }
+}

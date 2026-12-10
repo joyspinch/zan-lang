@@ -1,0 +1,257 @@
+// GuiRenderThread.zan: 独立渲染线程（事件/UI 线程与 GPU 渲染/上屏线程解耦）。
+//
+// 采用双缓冲无锁命令流（GuiCommandStream × 2）+ 跨平台 OS 信号量（Semaphore）：
+// - 主线程（事件/布局/逻辑）无锁录制第 N+1 帧命令，调用 SubmitPresent 后立即返回处理输入事件；
+// - 独立渲染线程独占 GPU 上下文，回放第 N 帧命令并执行 Present/SwapBuffers（VSync 阻塞不卡 UI）；
+// - 遇到同步操作（ReadPixel / Resize / Destroy / BeginGpuFrame）时自动栅栏同步并安全移交 GL 上下文；
+// - WASM32 等单线程平台自动回退为同线程就地回放。
+
+using System;
+using System.Threading;
+using Zan.Gui.Engine;
+using Zan.Gui.Engine.Core;
+#if !ZAN_GUI_CPU_ONLY
+using Zan.Gui.Graphics.Gl;
+#endif
+
+namespace Zan.Gui.Graphics;
+
+internal sealed class GuiRenderThread {
+    private const int JobNone = 0;
+    private const int JobDrain = 1;
+    private const int JobPresent = 2;
+    private const int JobSync = 3;
+    private const int JobStop = 4;
+
+    private GuiHost host;
+    private GuiCommandStream bufA;
+    private GuiCommandStream bufB;
+    private int recIdx;
+    private bool running;
+    private long renderTid;
+    private bool contextOwnedByRender;
+
+    // 投递给渲染线程的作业字段（由 slotSem / workSem 严格配对保证内存可见性）
+    private int jobKind;
+    private int jobBufIdx;
+    private int jobSurfaceId;
+    private nint jobWindow;
+    private int lastPresentOk;
+
+    private Semaphore slotSem;
+    private Semaphore workSem;
+    private Semaphore doneSem;
+
+    public GuiRenderThread() {
+        this.bufA = new GuiCommandStream();
+        this.bufB = new GuiCommandStream();
+        this.recIdx = 0;
+        this.running = false;
+        this.renderTid = 0L;
+        this.contextOwnedByRender = false;
+        this.jobKind = JobNone;
+        this.jobBufIdx = 0;
+        this.jobSurfaceId = 0;
+        this.jobWindow = (nint)0;
+        this.lastPresentOk = 1;
+    }
+
+    public bool IsRunning {
+        get { return this.running; }
+    }
+
+    public bool IsCurrentThread() {
+        return this.running && this.renderTid != 0L && Thread.CurrentId() == this.renderTid;
+    }
+
+    public GuiCommandStream RecordingStream {
+        get { return this.recIdx == 0 ? this.bufA : this.bufB; }
+    }
+
+    public bool Start(GuiHost targetHost) {
+#if WASM32
+        return false;
+#else
+        if (this.running) { return true; }
+        if (targetHost == null || targetHost.IsDisposed) { return false; }
+        this.host = targetHost;
+        if (this.slotSem == null) { this.slotSem = new Semaphore(1, 2); }
+        if (this.workSem == null) { this.workSem = new Semaphore(0, 4); }
+        if (this.doneSem == null) { this.doneSem = new Semaphore(0, 2); }
+        // 移交前先在主线程解绑 GL 上下文，避免渲染线程首次 MakeCurrent 触发 WGL/EGL ERROR_BUSY。
+        this.ReleaseMainContext();
+        this.running = true;
+        this.contextOwnedByRender = false;
+        if (!Thread.Start(this.WorkerLoop)) {
+            this.running = false;
+            return false;
+        }
+        return true;
+#endif
+    }
+
+    public void Stop() {
+        if (!this.running) { return; }
+        this.slotSem.WaitOne();
+        int idx = this.recIdx;
+        this.recIdx = 1 - idx;
+        this.jobBufIdx = idx;
+        this.jobKind = JobStop;
+        this.jobSurfaceId = 0;
+        this.jobWindow = (nint)0;
+        this.workSem.Release();
+        this.doneSem.WaitOne();
+        this.running = false;
+        this.renderTid = 0L;
+        this.contextOwnedByRender = false;
+    }
+
+    private void ReleaseMainContext() {
+#if !ZAN_GUI_CPU_ONLY
+        GuiHost h = this.host;
+        if (h != null && h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null) {
+            h.GpuBackend.Context.ReleaseCurrent();
+        }
+#endif
+    }
+
+    // 异步提交当前录制缓冲（满批时使用，双缓冲不阻塞当前录制）。
+    public void SubmitDrainAsync() {
+        if (!this.running) { return; }
+        this.slotSem.WaitOne();
+        if (!this.contextOwnedByRender) {
+            this.ReleaseMainContext();
+        }
+        int idx = this.recIdx;
+        this.recIdx = 1 - idx;
+        this.jobBufIdx = idx;
+        this.jobKind = JobDrain;
+        this.jobSurfaceId = 0;
+        this.jobWindow = (nint)0;
+        this.workSem.Release();
+    }
+
+    // 异步提交本帧命令并在独立渲染线程执行 Present/SwapBuffers，主线程立刻返回处理下一帧事件。
+    public int SubmitPresentAsync(int surfaceId, nint nativeWindow) {
+        if (!this.running) { return 0; }
+        this.slotSem.WaitOne();
+        if (!this.contextOwnedByRender) {
+            this.ReleaseMainContext();
+        }
+        int idx = this.recIdx;
+        this.recIdx = 1 - idx;
+        this.jobBufIdx = idx;
+        this.jobKind = JobPresent;
+        this.jobSurfaceId = surfaceId;
+        this.jobWindow = nativeWindow;
+        this.workSem.Release();
+        return this.lastPresentOk;
+    }
+
+    // 栅栏同步：等渲染线程排空全部已提交与待提交命令，并将 GL 上下文安全移交回主线程。
+    public void SyncForMainThread() {
+        if (!this.running) { return; }
+        if (Thread.CurrentId() == this.renderTid) { return; }
+        this.slotSem.WaitOne();
+        GuiCommandStream rec = this.RecordingStream;
+        // 拿到 slotSem 后若渲染线程不持有 GL 上下文且本地无待回放命令，说明渲染线程已空闲且主线程可安全继续，
+        // 不得无故解绑主线程可能正处于 GpuBegin..GpuEnd 内的 GL 上下文。
+        if (!this.contextOwnedByRender && rec.Count == 0) {
+            this.slotSem.Release();
+            return;
+        }
+        if (!this.contextOwnedByRender) {
+            this.ReleaseMainContext();
+        }
+        int idx = this.recIdx;
+        this.recIdx = 1 - idx;
+        this.jobBufIdx = idx;
+        this.jobKind = JobSync;
+        this.jobSurfaceId = 0;
+        this.jobWindow = (nint)0;
+        this.workSem.Release();
+        this.doneSem.WaitOne();
+    }
+
+    private void WorkerLoop() {
+        this.renderTid = Thread.CurrentId();
+        while (true) {
+            this.workSem.WaitOne();
+            int kind = this.jobKind;
+            int idx = this.jobBufIdx;
+            int sid = this.jobSurfaceId;
+            nint win = this.jobWindow;
+            GuiCommandStream stream = idx == 0 ? this.bufA : this.bufB;
+            GuiHost h = this.host;
+
+            if (kind == JobDrain || kind == JobPresent || kind == JobSync) {
+                if (h != null && !h.IsDisposed) {
+#if !ZAN_GUI_CPU_ONLY
+                    if (h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null && !this.contextOwnedByRender) {
+                        h.GpuBackend.Context.MakeCurrent();
+                        this.contextOwnedByRender = true;
+                    }
+#endif
+                    if (stream.Count > 0) {
+                        stream.Execute(h);
+                    }
+#if !ZAN_GUI_CPU_ONLY
+                    if (kind == JobPresent && win != (nint)0 && h.IsGpuActive && h.GpuBackend != null) {
+                        GuiSurface s = h.GetSurface(sid);
+                        if (s != null && s.IsValid()) {
+                            this.lastPresentOk = h.GpuBackend.Present(s, win) ? 1 : 0;
+                        } else {
+                            this.lastPresentOk = 0;
+                        }
+                    } else if (kind == JobSync) {
+                        if (h.IsGpuActive && h.GpuBackend != null) {
+                            h.GpuBackend.Batcher.Flush();
+                            if (h.GpuBackend.Context != null) {
+                                h.GpuBackend.Context.ReleaseCurrent();
+                            }
+                            this.contextOwnedByRender = false;
+                        }
+                    }
+#endif
+                } else {
+                    stream.Reset();
+                }
+                if (kind == JobSync) {
+                    this.slotSem.Release();
+                    this.doneSem.Release();
+                } else {
+                    this.slotSem.Release();
+                }
+                continue;
+            }
+
+            if (kind == JobStop) {
+                if (h != null && !h.IsDisposed) {
+                    if (stream.Count > 0) {
+#if !ZAN_GUI_CPU_ONLY
+                        if (h.IsGpuActive && h.GpuBackend != null && h.GpuBackend.Context != null && !this.contextOwnedByRender) {
+                            h.GpuBackend.Context.MakeCurrent();
+                            this.contextOwnedByRender = true;
+                        }
+#endif
+                        stream.Execute(h);
+                    }
+#if !ZAN_GUI_CPU_ONLY
+                    if (h.IsGpuActive && h.GpuBackend != null) {
+                        h.GpuBackend.Batcher.Flush();
+                        if (h.GpuBackend.Context != null) {
+                            h.GpuBackend.Context.ReleaseCurrent();
+                        }
+                        this.contextOwnedByRender = false;
+                    }
+#endif
+                } else {
+                    stream.Reset();
+                }
+                this.slotSem.Release();
+                this.doneSem.Release();
+                break;
+            }
+        }
+    }
+}

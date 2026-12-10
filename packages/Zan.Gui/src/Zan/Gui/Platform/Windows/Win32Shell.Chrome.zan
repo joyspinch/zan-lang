@@ -1,0 +1,341 @@
+#if WINDOWS
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Math;
+namespace Zan.Gui.Backend;
+public partial class Win32Shell {
+    static nint fnDwmSetWindowAttr;
+    static bool dwmSetAttrInit;
+    static nint fnDwmIsComp;
+    static bool dwmIsCompInit;
+    static List<long> noLayerHosts;
+
+    static void ApplyDwmIntAttr(nint hwnd, int attr, int val) {
+        if (hwnd == 0) { return; }
+        if (!Win32Shell.dwmSetAttrInit) {
+            Win32Shell.fnDwmSetWindowAttr = Interop.Entry("dwmapi.dll", "DwmSetWindowAttribute");
+            Win32Shell.dwmSetAttrInit = true;
+        }
+        nint fn = Win32Shell.fnDwmSetWindowAttr;
+        if (fn == 0 || Win32Shell.scratchDwm == 0) { return; }
+        new Span<int>(Win32Shell.scratchDwm, 1)[0] = val;
+        DwmSetWindowAttrFn call = (DwmSetWindowAttrFn)fn;
+        call(hwnd, attr, Win32Shell.scratchDwm, 4);
+    }
+    static void ApplyDwmBottomMargin(nint hwnd, int bottom) {
+        if (hwnd == 0 || Win32Shell.scratchDwm == 0) { return; }
+        nint margins = Win32Shell.scratchDwm;
+        new Span<int>(margins, 1)[0] = 0;
+        new Span<int>(margins + 4, 1)[0] = 0;
+        new Span<int>(margins + 8, 1)[0] = 0;
+        new Span<int>(margins + 12, 1)[0] = bottom;
+        Win32Shell.DwmExtendFrameIntoClientArea(hwnd, margins);
+    }
+    static void ApplyDwmRound(nint hwnd, bool on) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        int want = on ? 1 : 0;
+        if (cfg.appliedDwmRound == want) { return; }
+        cfg.appliedDwmRound = want;
+        Win32Shell.ApplyDwmIntAttr(hwnd, 33, on ? 3 : 1);
+        if (on && cfg.chromeMode != WindowChromeMode.Native) {
+            Win32Shell.ApplyDwmBottomMargin(hwnd, 1);
+        }
+        Win32Shell.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0020 | 2 | 1 | 4 | 16);
+    }
+    static bool DwmComposited() {
+        if (!Win32Shell.dwmIsCompInit) {
+            Win32Shell.fnDwmIsComp = Interop.Entry("dwmapi.dll", "DwmIsCompositionEnabled");
+            Win32Shell.dwmIsCompInit = true;
+        }
+        nint fn = Win32Shell.fnDwmIsComp;
+        if (fn == 0 || Win32Shell.scratchDwm == 0) { return true; }
+        new Span<int>(Win32Shell.scratchDwm, 1)[0] = 0;
+        DwmIsCompFn call = (DwmIsCompFn)fn;
+        call(Win32Shell.scratchDwm);
+        return new Span<int>(Win32Shell.scratchDwm, 1)[0] != 0;
+    }
+    static void SetChromeMode(nint hwnd, int mode) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        if (mode < WindowChromeMode.Custom || mode > WindowChromeMode.Borderless) {
+            mode = WindowChromeMode.Custom;
+        }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        if (cfg.chromeMode == mode) { return; }
+        cfg.chromeMode = mode;
+        if (mode == WindowChromeMode.Native) {
+            Win32Shell.ApplyDwmBottomMargin(hwnd, 0);
+            if (cfg.appliedDarkMode >= 0) {
+                Win32Shell.ApplyDwmIntAttr(hwnd, 20, cfg.appliedDarkMode);
+            }
+        } else if (cfg.roundCorner && !Win32Shell.IsMaximized(hwnd)) {
+            Win32Shell.ApplyDwmBottomMargin(hwnd, 1);
+        }
+        Win32Shell.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0020 | 2 | 1 | 4 | 16);
+    }
+    static void SetWindowDarkMode(nint hwnd, bool dark) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        int want = dark ? 1 : 0;
+        if (cfg.appliedDarkMode == want) { return; }
+        cfg.appliedDarkMode = want;
+        Win32Shell.ApplyDwmIntAttr(hwnd, 20, want); // DWMWA_USE_IMMERSIVE_DARK_MODE
+    }
+    static void SetRoundCorners(nint hwnd, bool on) {
+        if (hwnd == 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        cfg.roundCorner = on;
+        if (Win32Shell.IsMaximized(hwnd)) {
+            Win32Shell.ApplyDwmRound(hwnd, false);
+        } else {
+            Win32Shell.ApplyDwmRound(hwnd, on);
+        }
+    }
+    static void SetCaptionButtons(nint hwnd, int count) {
+        Win32Shell.Init();
+        if (count < 0 || count > 8) { return; }
+        Win32Shell.DpiConfigOf(hwnd).capCount = count;
+    }
+    static int CaptionButtonsOf(nint hwnd) {
+        Win32Shell.Init();
+        if (Win32Shell.captionConfigs != null) {
+            for (int i = 0; i < Win32Shell.captionConfigs.Count; i = i + 1) {
+                if (Win32Shell.captionConfigs[i].hwnd == hwnd) {
+                    return Win32Shell.captionConfigs[i].capCount;
+                }
+            }
+        }
+        return 5;
+    }
+    static void SetCaptionZone(nint hwnd, int width) {
+        Win32Shell.Init();
+        if (width < 0) { width = 0; }
+        Win32Shell.DpiConfigOf(hwnd).zoneWidth = width;
+    }
+    static int CaptionZoneOf(nint hwnd) {
+        Win32Shell.Init();
+        if (Win32Shell.captionConfigs != null) {
+            for (int i = 0; i < Win32Shell.captionConfigs.Count; i = i + 1) {
+                if (Win32Shell.captionConfigs[i].hwnd == hwnd) {
+                    return Win32Shell.captionConfigs[i].zoneWidth;
+                }
+            }
+        }
+        return 0;
+    }
+    static void SetChromeHitTest(nint hwnd, ChromeHitTestBody body) {
+        Win32Shell.DpiConfigOf(hwnd).chromeHitTest = body;
+    }
+    static void ForgetCaptionButtons(nint hwnd) {
+        Win32Shell.Init();
+        if (Win32Shell.captionConfigs != null) {
+            for (int i = Win32Shell.captionConfigs.Count - 1; i >= 0; i = i - 1) {
+                if (Win32Shell.captionConfigs[i].hwnd == hwnd) {
+                    Win32Shell.captionConfigs[i].chromeHitTest = null;
+                    Win32Shell.ReleaseLayeredResources(Win32Shell.captionConfigs[i]);
+                    Win32Shell.captionConfigs.RemoveAt(i);
+                }
+            }
+        }
+        if (Win32Shell.toolHwnd != null) {
+            for (int i = Win32Shell.toolHwnd.Count - 1; i >= 0; i = i - 1) {
+                if (Win32Shell.toolHwnd[i] == hwnd) { Win32Shell.toolHwnd.RemoveAt(i); }
+            }
+        }
+        if (Win32Shell.surfaceBindings != null) {
+            for (int i = Win32Shell.surfaceBindings.Count - 1; i >= 0; i = i - 1) {
+                if (Win32Shell.surfaceBindings[i].hwnd == hwnd) { Win32Shell.surfaceBindings.RemoveAt(i); }
+            }
+        }
+        if (Win32Shell.fixedHwnd != null) {
+            for (int i = Win32Shell.fixedHwnd.Count - 1; i >= 0; i = i - 1) {
+                if (Win32Shell.fixedHwnd[i] == hwnd) { Win32Shell.fixedHwnd.RemoveAt(i); }
+            }
+        }
+        if (Win32Shell.noMaxHwnd != null) {
+            for (int i = Win32Shell.noMaxHwnd.Count - 1; i >= 0; i = i - 1) {
+                if (Win32Shell.noMaxHwnd[i] == hwnd) { Win32Shell.noMaxHwnd.RemoveAt(i); }
+            }
+        }
+        if (Win32Shell.dirtyLost != null) {
+            for (int i = Win32Shell.dirtyLost.Count - 1; i >= 0; i = i - 1) {
+                if (Win32Shell.dirtyLost[i] == hwnd) { Win32Shell.dirtyLost.RemoveAt(i); }
+            }
+        }
+        if (Win32Shell.dirtyHwnd == hwnd) { Win32Shell.dirtyHwnd = 0; }
+        if (Win32Shell.forceFullHwnd == hwnd) { Win32Shell.forceFullHwnd = 0; }
+    }
+    static int TitlebarHeight() { return Win32Shell.TitlebarHeight(Win32Shell.mainHwnd); }
+    static int TitlebarHeight(nint hwnd) { return Win32Shell.DpiConfigOf(hwnd).titlebarH; }
+    static void SetTitlebarHeight(int devicePx) {
+        Win32Shell.SetTitlebarHeight(Win32Shell.mainHwnd, devicePx);
+    }
+    static void SetTitlebarHeight(nint hwnd, int devicePx) {
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        if (devicePx <= cfg.titlebarH) { return; }
+        int scale = Win32Shell.DpiPercent(cfg.dpi);
+        cfg.titlebarLogical = (devicePx * 100 + scale - 1) / scale;
+        cfg.titlebarH = devicePx;
+        if (hwnd == Win32Shell.mainHwnd) { Win32Shell.titlebarH = devicePx; }
+    }
+    static int CaptionButtonWidth() { return Win32Shell.CaptionButtonWidth(Win32Shell.mainHwnd); }
+    static int CaptionButtonWidth(nint hwnd) { return Win32Shell.DpiConfigOf(hwnd).buttonW; }
+    static bool IsLayerHost(nint hwnd) {
+        if (hwnd == 0 || Win32Shell.noLayerHosts == null) { return false; }
+        long key = (long)hwnd;
+        for (int i = 0; i < Win32Shell.noLayerHosts.Count; i = i + 1) {
+            if (Win32Shell.noLayerHosts[i] == key) { return true; }
+        }
+        return false;
+    }
+    static void ForbidLayered(nint hwnd) {
+        Win32Shell.Init();
+        if (hwnd == 0 || Win32Shell.IsLayerHost(hwnd)) { return; }
+        if (Win32Shell.noLayerHosts == null) { Win32Shell.noLayerHosts = new List<long>(); }
+        Win32Shell.noLayerHosts.Add((long)hwnd);
+        Win32Shell.StripLayered(hwnd);
+    }
+    static bool StripLayered(nint hwnd) {
+        nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+        if ((ex & 0x00080000) == 0) { return false; }
+        Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex & ~0x00080000);
+        return true;
+    }
+    static bool SweepLayered() {
+        if (Win32Shell.noLayerHosts == null) { return false; }
+        bool cleaned = false;
+        for (int i = 0; i < Win32Shell.noLayerHosts.Count; i = i + 1) {
+            if (Win32Shell.StripLayered((nint)Win32Shell.noLayerHosts[i])) { cleaned = true; }
+        }
+        return cleaned;
+    }
+    static void EnableGlass(nint hwnd, int tintArgb) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        if (Win32Shell.IsLayerHost(hwnd)) {
+            cfg.glassTint = tintArgb;
+            Win32Shell.AcrylicApply(hwnd, 4, tintArgb);
+            cfg.glassOn = true;
+            return;
+        }
+        nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+        if ((ex & 0x00080000) == 0) {              // WS_EX_LAYERED
+            Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex | 0x00080000);
+        }
+        cfg.glassTint = tintArgb;
+        Win32Shell.AcrylicApply(hwnd, 4, tintArgb);
+        cfg.glassOn = true;
+        int own = Win32Shell.SurfaceOf(hwnd);
+        if (own >= 0) { Win32Shell.PresentLayered(hwnd, own); }
+    }
+    static bool NeedsLayered(Win32CaptionConfig cfg) {
+        if (cfg == null) { return false; }
+        int op = cfg.winOpacityPercent;
+        if (op <= 0) { op = 100; }
+        return cfg.glassOn || cfg.transparentOn || cfg.shapeMode != 0
+            || cfg.clickThroughOn || op < 100;
+    }
+    static void SetTransparent(nint hwnd, bool on) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        if (Win32Shell.IsLayerHost(hwnd)) {
+            cfg.transparentOn = on;
+            return;
+        }
+        cfg.transparentOn = on;
+        nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+        if (on) {
+            if ((ex & 0x00080000) == 0) {              // WS_EX_LAYERED
+                Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex | 0x00080000);
+            }
+            int own = Win32Shell.SurfaceOf(hwnd);
+            if (own >= 0) { Win32Shell.PresentLayered(hwnd, own); }
+        } else if (!Win32Shell.NeedsLayered(cfg) && (ex & 0x00080000) != 0) {
+            Win32Shell.SetLayeredWindowAttributes(hwnd, 0, 255, 2);
+            Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex & ~0x00080000);
+        }
+    }
+    static void SetClickThrough(nint hwnd, bool on) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        cfg.clickThroughOn = on;
+        nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+        if (on) {
+            nint nextEx = ex | 0x00000020;             // WS_EX_TRANSPARENT
+            if (!Win32Shell.IsLayerHost(hwnd)) {
+                nextEx = nextEx | 0x00080000;          // WS_EX_LAYERED（跨进程穿透所需）
+            }
+            if (nextEx != ex) {
+                Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, nextEx);
+            }
+            if (!Win32Shell.IsLayerHost(hwnd) && !cfg.glassOn
+                && !cfg.transparentOn && cfg.shapeMode == 0) {
+                int op = cfg.winOpacityPercent;
+                if (op <= 0 || op > 100) { op = 100; }
+                Win32Shell.SetLayeredWindowAttributes(hwnd, 0,
+                    (byte)(op * 255 / 100), 2);
+            }
+        } else {
+            nint nextEx = ex & ~0x00000020;
+            if (!Win32Shell.NeedsLayered(cfg) && (nextEx & 0x00080000) != 0) {
+                Win32Shell.SetLayeredWindowAttributes(hwnd, 0, 255, 2);
+                nextEx = nextEx & ~0x00080000;
+            }
+            if (nextEx != ex) {
+                Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, nextEx);
+            }
+        }
+    }
+    static void StartWindowDrag(nint hwnd) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        Win32Shell.ReleaseCapture();
+        Win32Shell.SendMessageW(hwnd, 0x00A1, 2, 0);   // WM_NCLBUTTONDOWN + HTCAPTION
+    }
+    static void DisableGlass(nint hwnd) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        Win32Shell.AcrylicApply(hwnd, 0, 0);
+        cfg.glassOn = false;
+        nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+        if (!Win32Shell.NeedsLayered(cfg) && (ex & 0x00080000) != 0) {
+            Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex & ~0x00080000);
+        }
+    }
+    static void SetOpacity(nint hwnd, int percent) {
+        Win32Shell.Init();
+        if (hwnd == 0) { return; }
+        if (Win32Shell.IsLayerHost(hwnd)) { return; }
+        if (percent < 10) { percent = 10; }
+        if (percent > 100) { percent = 100; }
+        Win32CaptionConfig cfg = Win32Shell.DpiConfigOf(hwnd);
+        cfg.winOpacityPercent = percent;
+        if (cfg.shapeMode != 0 || cfg.glassOn || cfg.transparentOn) {
+            int own = Win32Shell.SurfaceOf(hwnd);
+            if (own >= 0) { Win32Shell.PresentLayered(hwnd, own); }
+            return;
+        }
+        nint ex = Win32Shell.GetWindowLongPtrW(hwnd, 0 - 20);
+        if (percent >= 100) {
+            if (!Win32Shell.NeedsLayered(cfg) && (ex & 0x00080000) != 0) {
+                Win32Shell.SetLayeredWindowAttributes(hwnd, 0, 255, 2);
+                Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex & ~0x00080000);
+            } else if ((ex & 0x00080000) != 0) {
+                Win32Shell.SetLayeredWindowAttributes(hwnd, 0, 255, 2);
+            }
+            return;
+        }
+        if ((ex & 0x00080000) == 0) { Win32Shell.SetWindowLongPtrW(hwnd, 0 - 20, ex | 0x00080000); }
+        Win32Shell.SetLayeredWindowAttributes(hwnd, 0,
+            (byte)(percent * 255 / 100), 2);
+    }
+}
+#endif

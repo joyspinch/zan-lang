@@ -213,7 +213,7 @@ zan run app.zan --ui-dump json   # 输出当前窗口语义树快照
 
 **S23 强类型 UI 测试 API**（已落地为 `Gui.Testing.UiTest`，与 S24 同一套：S20 定为只做
 编译期检查、不生成类型化字段，所以按名操作、在用到时对照真实控件树校验，写错给
-"did you mean"；用法见 `packages/Zan.Gui/src/Gui/README.md`「脱窗 UI 测试」）（由 S20 生成的类型驱动，替代字符串脚本）：
+"did you mean"；用法见 `packages/Zan.Gui/src/Zan/Gui/README.md`「脱窗 UI 测试」）（由 S20 生成的类型驱动，替代字符串脚本）：
 
 ```csharp
 var f = ui.Open<LoginForm>();

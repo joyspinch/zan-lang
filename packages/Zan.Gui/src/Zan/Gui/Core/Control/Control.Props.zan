@@ -1,0 +1,473 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Gui;
+namespace Zan.Gui;
+public partial class Control {
+    // --- 设计器/序列化模型（通过虚方法统一、免强转）---
+
+    // 用于重建此节点的稳定类型标签（见 ControlFactory），默认即类名（泛型去掉
+    // 类型实参）。只有标签与类名不同的控件（别名、按父类种类上报的内部件）
+    // 才重写它。
+    private string cachedKind;
+    public virtual string Kind() {
+        if (cachedKind != null) { return cachedKind; }
+        string name = this.GetType().Name;
+        int lt = name.IndexOf("<");
+        cachedKind = lt > 0 ? name.Substring(0, lt) : name;
+        return cachedKind;
+    }
+
+    public virtual Control CreateCloneShell() { return null; }
+
+    // Copy business content only; composite widgets rebuild their generated parts.
+    public virtual void CloneContentTo(Control target, CloneTreeFn clone) {
+        if (target == null || clone == null || childNodes == null) { return; }
+        for (int i = 0; i < childNodes.Count; i = i + 1) {
+            Control child = clone(childNodes[i]);
+            if (child == null) { continue; }
+            if (child.slotName != "" && target.MountSlot(child.slotName, child)) { continue; }
+            target.Add(child);
+        }
+    }
+    private List<PropSpec> propertySpecs;
+    private int propertySchemaKey;
+    public List<PropSpec> Props() {
+        int schemaKey = this.PropertySchemaKey();
+        if (this.propertySpecs != null && this.propertySchemaKey == schemaKey) { return this.propertySpecs; }
+        if (schemaKey == 0 && this.SharePropertySchema()) {
+            string schemaId = this.PropertySchemaId();
+            if (schemaId != "") {
+                List<PropSpec> cached = PropSpec.FindCachedSchema(schemaId);
+                if (cached == null) {
+                    cached = this.DefineProps();
+                    for (int i = 0; i < cached.Count; i = i + 1) { cached[i].Resolve(this); }
+                    if (!PropSpec.HasInstanceForward(cached)) {
+                        PropSpec.StoreCachedSchema(schemaId, cached);
+                    }
+                }
+                this.propertySpecs = cached;
+                this.propertySchemaKey = 0;
+                return cached;
+            }
+        }
+        List<PropSpec> specs = this.DefineProps();
+        for (int i = 0; i < specs.Count; i = i + 1) { specs[i].Resolve(this); }
+        this.propertySpecs = specs;
+        this.propertySchemaKey = schemaKey;
+        return specs;
+    }
+    protected virtual string PropertySchemaId() {
+        string k = this.Kind();
+        return k != null && k != "Control" ? k : "";
+    }
+    protected virtual bool SharePropertySchema() { return true; }
+    protected virtual int PropertySchemaKey() { return 0; }
+    protected virtual List<PropSpec> DefineProps() { return new List<PropSpec>(); }
+    public PropSpec BindingSpec(string prop, bool numeric) {
+        List<PropSpec> ps = this.Props();
+        if (prop != null && prop != "") {
+            for (int i = 0; i < ps.Count; i = i + 1) {
+                if (ps[i].Answers(prop)) { return ps[i]; }
+            }
+            return null;
+        }
+        PropSpec first = null;
+        for (int i = 0; i < ps.Count; i = i + 1) {
+            PropSpec p = ps[i];
+            if (!p.defaultBinding) { continue; }
+            if (first == null) { first = p; }
+            if ((p.ValueKind() == PropValueKind.Int) == numeric) { return p; }
+        }
+        return first;
+    }
+    // 设计里放进容器某个“位”的子控件（标签页的页、分栏的
+    // 窗格）真正的父节点。容器重写它，把设计文档的 `childTab`
+    // 映射到自己的内部容器；普通容器直接收下子节点。
+    public virtual Control SlotHost(int slot) {
+        return this;
+    }
+
+    // 具名插槽宿主容器：复合组件（Tabs/SplitPanel/Card/Dialog 等）根据 slot 名字
+    // 映射到具体的内部容器（如 "header"、"footer"、"left"、"right" 或数字页码）。
+    public virtual Control NamedSlotHost(string slot) {
+        if (slot == null || slot == "" || slot == "default") { return this; }
+        if (Control.IsNumericSlot(slot)) {
+            int slotIdx = 0;
+            if (int.TryParse(slot, out slotIdx)) { return this.SlotHost(slotIdx); }
+            return null;
+        }
+        return null;
+    }
+    public virtual bool MountSlot(string slot, Control c) {
+        if (c == null) { return false; }
+        Control host = this.NamedSlotHost(slot);
+        if (host != null && host != this) {
+            host.Add(c);
+            return true;
+        }
+        return false;
+    }
+    public void SetDocumentFactory(ControlFactoryFn factory, string kind) {
+        if (factory == null) { return; }
+        ControlExtra state = this.EnsureExtra();
+        state.documentFactory = factory;
+        state.documentFactoryKind = kind != null ? kind : "";
+    }
+    internal ControlFactoryFn DocumentFactory() {
+        return this.extra != null ? this.extra.documentFactory : null;
+    }
+    internal string DocumentFactoryKind() { return this.extra != null ? this.extra.documentFactoryKind : ""; }
+    internal virtual bool MountDocumentPane(Control child, string title) { return false; }
+    internal virtual void SetDocumentText(string text, string placeholder) {
+        this.SetProp("text", text);
+        if (placeholder != null && placeholder != "") { this.SetProp("placeholder", placeholder); }
+    }
+    internal virtual void SetDocumentBody(string text) { this.SetProp("body", text); }
+    public static bool IsNumericSlot(string s) {
+        if (s == null || s == "") { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int ch = (int)s[i];
+            if (ch < 48 || ch > 57) { return false; }
+        }
+        return true;
+    }
+    private PropSpec ResolveProperty(string key) { return PropSpec.Find(this.Props(), key, false); }
+    public virtual string GetProp(string key) {
+        if (key == null || key == "") { return ""; }
+        if (key == "class") { return Class; }
+        if (key == "visible") {
+            PropSpec vp = this.ResolveProperty(key);
+            if (vp != null && vp.IsBound()) { return vp.ReadFrom(this); }
+            return PropSpec.Flag(this.Visible);
+        }
+        if (key == "name") {
+            PropSpec np = this.PropOf(key);
+            if (np != null && np.IsBound()) { return np.ReadFrom(this); }
+            return name;
+        }
+        PropSpec p = this.ResolveProperty(key);
+        if (p != null && p.IsBound()) { return p.ReadFrom(this); }
+        if (key == "disabled") { return PropSpec.Flag(this.Disabled.Get()); }
+        if (p != null) { return p.ReadFrom(this); }
+        return "";
+    }
+    // 从文本按键写入属性（GetProp 的逆操作）。未知的
+    // 键改指样式类，要么是标志（`"round": true`），要么是
+    // 变体名（`"size": "small"`），文档正是借此设置
+    // 控件没有字段对应的视觉变体。
+    // 属性经通用协议（设计器、HTML、模型绑定）写入之后的回调。属性变化后需要
+    // 重建内部结构的控件覆写它；不按 spec.key 分派——单个属性的副作用写在
+    // 该属性的 setter 里。
+    protected virtual void OnPropertyChanged(PropSpec spec) {
+    }
+
+    public override void SetProp(string key, string val) {
+        if (key == null || key == "") { return; }
+        if (val == null) { val = ""; }
+        this.NoteLayoutChange(key != "text");
+        if (key == "class") { Class = val; this.Invalidate(); return; }
+        if (key == "visible") {
+            PropSpec vp = this.ResolveProperty(key);
+            if (vp != null && vp.IsBound()) {
+                vp.WriteTo(this, val);
+                this.Invalidate();
+                this.OnPropertyChanged(vp);
+                return;
+            }
+            this.Visible = PropSpec.IsOn(val);
+            this.Invalidate();
+            return;
+        }
+        if (key == "style") {
+            if (val != "" && !val.Contains(":")) {
+                PropSpec sp = this.ResolveProperty(key);
+                if (sp != null && sp.IsBound()) {
+                    sp.WriteTo(this, val);
+                    this.Invalidate();
+                    this.OnPropertyChanged(sp);
+                    return;
+                }
+            }
+            StyleSheet.ApplyInline(this, val);
+            computedStyle = null;
+            this.Invalidate();
+            return;
+        }
+        if (key == "name") {
+            PropSpec np = this.PropOf(key);
+            if (np != null && np.IsBound()) {
+                np.WriteTo(this, val);
+                this.Invalidate();
+                this.OnPropertyChanged(np);
+                return;
+            }
+            name = val;
+            this.Invalidate();
+            return;
+        }
+        PropSpec p = this.ResolveProperty(key);
+        if (p != null && p.IsBound()) {
+            p.WriteTo(this, val);
+            this.Invalidate();
+            this.OnPropertyChanged(p);
+            return;
+        }
+        if (p != null) {
+            p.WriteTo(this, val);
+            this.Invalidate();
+            return;
+        }
+        if (key == "disabled") {
+            this.Disabled.Set(PropSpec.IsOn(val));
+            this.Invalidate();
+            return;
+        }
+        if (val == "true") { this.AddClass(key); this.Invalidate(); }
+        else if (val != "" && val != "false") { this.AddClass(val); this.Invalidate(); }
+    }
+    void SetDesignText(string txt) {
+        if (txt == null || txt == "") { return; }
+        PropSpec p = this.PropOf("text");
+        if (p == null) { return; }
+        this.SetProp(p.key, txt);
+    }
+    internal ModelBindingDeclaration DeclareBinding(string path, string property, bool twoWay) {
+        if (path == null || !ModelBindingDeclaration.ValidPath(path)) {
+            throw new ArgumentException("Binding path must be a dotted identifier path");
+        }
+        if (property == null) { property = ""; }
+        if (property != "" && (property.IndexOf(".") >= 0 || !ModelBindingDeclaration.ValidPath(property))) {
+            throw new ArgumentException("Binding property must be an identifier");
+        }
+        ControlExtra e = this.EnsureExtra();
+        if (e.bindings == null) { e.bindings = new List<ModelBindingDeclaration>(); }
+        for (int i = 0; i < e.bindings.Count; i = i + 1) {
+            ModelBindingDeclaration existing = e.bindings[i];
+            if (existing.property == property) {
+                throw new InvalidOperationException("Duplicate binding for property '" + property + "'");
+            }
+        }
+        ModelBindingDeclaration declaration = new ModelBindingDeclaration(path, property, twoWay);
+        e.bindings.Add(declaration);
+        Control.NoteBindingStructureChanged();
+        return declaration;
+    }
+    public void BindPath(string path) { this.DeclareBinding(path, "", true); }
+    public void BindPath(string path, string property) {
+        if (property == null || property == "") { throw new ArgumentException("Binding property cannot be empty"); }
+        this.DeclareBinding(path, property, true);
+    }
+    public void BindOneWay(string path, string property) {
+        if (property == null || property == "") { throw new ArgumentException("Binding property cannot be empty"); }
+        this.DeclareBinding(path, property, false);
+    }
+    public int BindingCount {
+        get { return this.bindings != null ? this.bindings.Count : 0; }
+    }
+    public ModelBindingDeclaration BindingAt(int index) {
+        if (this.bindings == null || index < 0 || index >= this.bindings.Count) {
+            throw new ArgumentException("Binding index out of range");
+        }
+        return this.bindings[index];
+    }
+    public void SetBindingPath(int index, string path) {
+        if (!ModelBindingDeclaration.ValidPath(path)) {
+            throw new ArgumentException("Binding path must be a dotted identifier path");
+        }
+        ModelBindingDeclaration declaration = this.BindingAt(index);
+        if (declaration.path == path) { return; }
+        declaration.path = path;
+        Control.NoteBindingStructureChanged();
+    }
+    public void SetBindingProperty(int index, string property) {
+        if (property == null) { property = ""; }
+        if (property != "" && (property.IndexOf(".") >= 0 || !ModelBindingDeclaration.ValidPath(property))) {
+            throw new ArgumentException("Binding property must be an identifier");
+        }
+        ModelBindingDeclaration declaration = this.BindingAt(index);
+        if (!declaration.twoWay && property == "") {
+            throw new ArgumentException("One-way binding requires a component property");
+        }
+        for (int i = 0; i < this.bindings.Count; i = i + 1) {
+            if (i != index && this.bindings[i].property == property) {
+                throw new InvalidOperationException("Duplicate binding for property '" + property + "'");
+            }
+        }
+        if (declaration.property == property) { return; }
+        declaration.property = property;
+        Control.NoteBindingStructureChanged();
+    }
+    public void RemoveBindingAt(int index) {
+        this.BindingAt(index);
+        this.bindings.RemoveAt(index);
+        Control.NoteBindingStructureChanged();
+    }
+    public void ClearBindings() {
+        if (this.bindings != null && this.bindings.Count > 0) {
+            this.bindings.Clear();
+            Control.NoteBindingStructureChanged();
+        }
+    }
+    public JsonValue BindingsJson() {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < this.BindingCount; i = i + 1) {
+            ModelBindingDeclaration binding = this.BindingAt(i);
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("path", binding.Path);
+            item.PutStr("property", binding.Property);
+            item.PutBool("twoWay", binding.TwoWay);
+            result.Append(item);
+        }
+        return result;
+    }
+    public void ReadBindingsJson(JsonValue source) {
+        this.ClearBindings();
+        if (source == null) { return; }
+        if (!source.IsArray()) { throw new ArgumentException("Bindings must be an array"); }
+        for (int i = 0; i < source.Count(); i = i + 1) {
+            JsonValue item = source.At(i);
+            if (item == null || !item.IsObject()) {
+                throw new ArgumentException("Binding declaration must be an object");
+            }
+            string path = item.Str("path", "");
+            string property = item.Str("property", "");
+            bool twoWay = item.Bool("twoWay", true);
+            if (!twoWay && property == "") {
+                throw new ArgumentException("One-way binding requires a component property");
+            }
+            this.DeclareBinding(path, property, twoWay);
+        }
+    }
+    public void CopyBindingsTo(Control target) {
+        if (target == null) { throw new ArgumentException("Binding copy target is required"); }
+        target.ClearBindings();
+        for (int i = 0; i < this.BindingCount; i = i + 1) {
+            ModelBindingDeclaration binding = this.BindingAt(i);
+            target.DeclareBinding(binding.Path, binding.Property, binding.TwoWay);
+        }
+    }
+    public bool BindingsEqual(Control other) {
+        if (other == null || this.BindingCount != other.BindingCount) { return false; }
+        for (int i = 0; i < this.BindingCount; i = i + 1) {
+            ModelBindingDeclaration a = this.BindingAt(i);
+            ModelBindingDeclaration b = other.BindingAt(i);
+            if (a.Path != b.Path || a.Property != b.Property || a.TwoWay != b.TwoWay) { return false; }
+        }
+        return true;
+    }
+    static string ClassWith(string source, string cls) {
+        if (source == null) { source = ""; }
+        if (cls == null || cls == "" || Style.Has(source, cls)) { return source; }
+        return source == "" ? cls : source + " " + cls;
+    }
+    void AddClass(string cls) {
+        string next = Control.ClassWith(Class, cls);
+        if (next != Class) { Class = next; computedStyle = null; Style.InvalidateChainCache(); this.NoteLayoutChange(); }
+    }
+    void RemoveClass(string cls) {
+        if (cls == null || cls == "" || Class == null || Class == "") { return; }
+        if (cls.IndexOf(" ") < 0 && !Style.Has(Class, cls)) { return; }
+        List<string> drop = Style.Classes(cls);
+        List<string> cur = Style.Classes(Class);
+        string kept = "";
+        for (int i = 0; i < cur.Count; i = i + 1) {
+            bool hit = false;
+            for (int j = 0; j < drop.Count; j = j + 1) {
+                if (cur[i] == drop[j]) { hit = true; }
+            }
+            if (hit) { continue; }
+            if (kept == "") { kept = cur[i]; } else { kept = kept + " " + cur[i]; }
+        }
+        if (kept != Class) { Class = kept; computedStyle = null; Style.InvalidateChainCache(); this.NoteLayoutChange(); }
+    }
+    bool HasClass(string cls) {
+        if (cls == null || cls == "" || Class == null || Class == "") { return false; }
+        return Style.Has(Class, cls);
+    }
+    public void WithClass(string cls) { this.AddClass(cls); }
+    public void WithoutClass(string cls) { this.RemoveClass(cls); }
+    public void ToggleClass(string cls) {
+        if (this.HasClass(cls)) { this.RemoveClass(cls); } else { this.AddClass(cls); }
+    }
+    public void SwitchClass(string cls, bool on) {
+        if (on) { this.AddClass(cls); } else { this.RemoveClass(cls); }
+    }
+    void SetClassIn(string group, string cls) {
+        string next = Control.ClassIn(Class, group, cls);
+        if (next != Class) { Class = next; computedStyle = null; Style.InvalidateChainCache(); this.NoteLayoutChange(); }
+    }
+    static string ClassIn(string source, string group, string cls) {
+        if (source == null) { source = ""; }
+        if (cls == null) { cls = ""; }
+        if (source == "") { return cls; }
+        // Fast path: if cls is already present (or empty) and no other token from group is in source, return source with zero allocations.
+        if (group != null && group != "" && (cls == "" || Style.Has(source, cls))) {
+            bool hasOther = false;
+            int glen = group.Length;
+            int i = 0;
+            while (i < glen) {
+                while (i < glen && group[i] == ' ') { i = i + 1; }
+                int s = i;
+                while (i < glen && group[i] != ' ') { i = i + 1; }
+                if (i > s) {
+                    string tok = group.Substring(s, i - s);
+                    if (tok != cls && Style.Has(source, tok)) {
+                        hasOther = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasOther) { return source; }
+        }
+        List<string> drop = Style.Classes(group);
+        List<string> cur = Style.Classes(source);
+        string kept = "";
+        for (int i = 0; i < cur.Count; i = i + 1) {
+            bool inGroup = false;
+            for (int j = 0; j < drop.Count; j = j + 1) {
+                if (cur[i] == drop[j]) { inGroup = true; }
+            }
+            if (inGroup) { continue; }
+            if (kept == "") { kept = cur[i]; } else { kept = kept + " " + cur[i]; }
+        }
+        return Control.ClassWith(kept, cls);
+    }
+    static string SizeClass(string size) {
+        if (size == "tiny" || size == "small" || size == "medium"
+            || size == "large") {
+            return size;
+        }
+        return "";
+    }
+    string SizeCls() {
+        Binding<string> sz = this.SizeOf();
+        if (sz == null) { return ""; }
+        return Control.SizeClass(sz.Get());
+    }
+    void ApplySizeClass() { Class = this.SizeClassIn(Class); }
+    string SizeClassIn(string source) {
+        Binding<string> sz = this.SizeOf();
+        if (sz == null) { return source; }
+        string raw = sz.Get();
+        if (raw == null || raw == "" || raw == "medium") { return source; }
+        string cls = Control.SizeClass(raw);
+        if (cls == "" || cls == "medium") { return source; }
+        return Control.ClassIn(source, "tiny small medium large", cls);
+    }
+    PropSpec SizeProp() {
+        PropSpec sz = PropSpec.Enum("size", "Size", PropSpec.Sizes());
+        if (this.SizeOf() != null) { sz.Field("Size"); }
+        return sz;
+    }
+    static string StatusSuccess() { return "success"; }
+    static string StatusWarning() { return "warning"; }
+    static string StatusError() { return "error"; }
+    static string StatusSanitize(string v) {
+        if (v == Control.StatusSuccess() || v == Control.StatusWarning()
+            || v == Control.StatusError()) { return v; }
+        return "";
+    }
+    public virtual Binding<string> SizeOf() { return null; }
+    public virtual void SyncBinding() { }
+}

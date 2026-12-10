@@ -18,7 +18,7 @@ Usage:
     python scripts/chart_gap_audit.py --markdown out.md
 
 Requires no ECharts checkout: it compares the corpus already committed under
-``examples/gui_charts/options`` against ``packages/Zan.Gui.Charts/src/Gui/Component/Chart``.
+``examples/gui_charts/options`` against ``packages/Zan.Gui.Charts/src/Zan/Gui/Charts``.
 """
 import argparse
 import collections
@@ -30,7 +30,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OPTIONS = os.path.join(ROOT, 'examples', 'gui_charts', 'options')
-ENGINE = os.path.join(ROOT, 'packages', 'Zan.Gui.Charts', 'src', 'Gui', 'Component', 'Chart')
+ENGINE = os.path.join(ROOT, 'packages', 'Zan.Gui.Charts', 'src', 'Zan', 'Gui', 'Charts')
 if not os.path.exists(ENGINE):
     ENGINE = os.path.join(ROOT, 'stdlib', 'Gui', 'Component', 'Chart')
 

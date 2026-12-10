@@ -1,0 +1,303 @@
+#if LINUX && !ANDROID && !OHOS
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Zan.Gui.Platform.Linux;
+
+internal static class LinuxLocaleNative {
+    [DllImport("crt", EntryPoint = "setlocale")]
+    public static extern nint SetLocale(int category, nint locale);
+}
+
+// Linux/X11 输入法（XIM）：每窗一个 XIC，字符经 Xutf8LookupString 以 UTF-8 拿到；
+// PreeditPosition 风格下候选窗跟随 ImeSetCaret 给的光标位置（XNSpotLocation）。
+public partial class LinuxPlatform {
+    private const int LcCtype = 0; // glibc / musl 的 LC_CTYPE
+
+    private static nint fnXSetLocaleModifiers = (nint)0;
+    private static nint fnXOpenIM = (nint)0;
+    private static nint fnXCloseIM = (nint)0;
+    private static nint fnXCreateIC = (nint)0;
+    private static nint fnXDestroyIC = (nint)0;
+    private static nint fnXGetIMValues = (nint)0;
+    private static nint fnXGetICValues = (nint)0;
+    private static nint fnXSetICValues = (nint)0;
+    private static nint fnXSetICFocus = (nint)0;
+    private static nint fnXUnsetICFocus = (nint)0;
+    private static nint fnXutf8LookupString = (nint)0;
+    private static nint fnXVaCreateNestedList = (nint)0;
+    private static nint fnXCreateFontSet = (nint)0;
+    private static nint fnXFreeStringList = (nint)0;
+    private static nint fnXFree = (nint)0;
+    private static nint fnXFilterEvent = (nint)0;
+
+    private static nint xim = (nint)0;
+    private static nint imeFontSet = (nint)0;
+    private static bool imeFontSetTried = false;
+    private static bool imeOpen = true;
+    private static int imeSpotX = 0;
+    private static int imeSpotY = 0;
+    // 0: XPoint 光标位置；8/16/24/32: 出参指针；40: Status。
+    private static nint imeScratch = (nint)0;
+
+    private static nint xnInputStyle = (nint)0;
+    private static nint xnClientWindow = (nint)0;
+    private static nint xnFocusWindow = (nint)0;
+    private static nint xnPreeditAttributes = (nint)0;
+    private static nint xnSpotLocation = (nint)0;
+    private static nint xnFontSet = (nint)0;
+    private static nint xnQueryInputStyle = (nint)0;
+    private static nint xnFilterEvents = (nint)0;
+
+    private static void LoadImeSymbols(nint lib) {
+        LinuxPlatform.fnXSetLocaleModifiers = Interop.Symbol(lib, "XSetLocaleModifiers");
+        LinuxPlatform.fnXOpenIM = Interop.Symbol(lib, "XOpenIM");
+        LinuxPlatform.fnXCloseIM = Interop.Symbol(lib, "XCloseIM");
+        LinuxPlatform.fnXCreateIC = Interop.Symbol(lib, "XCreateIC");
+        LinuxPlatform.fnXDestroyIC = Interop.Symbol(lib, "XDestroyIC");
+        LinuxPlatform.fnXGetIMValues = Interop.Symbol(lib, "XGetIMValues");
+        LinuxPlatform.fnXGetICValues = Interop.Symbol(lib, "XGetICValues");
+        LinuxPlatform.fnXSetICValues = Interop.Symbol(lib, "XSetICValues");
+        LinuxPlatform.fnXSetICFocus = Interop.Symbol(lib, "XSetICFocus");
+        LinuxPlatform.fnXUnsetICFocus = Interop.Symbol(lib, "XUnsetICFocus");
+        LinuxPlatform.fnXutf8LookupString = Interop.Symbol(lib, "Xutf8LookupString");
+        LinuxPlatform.fnXVaCreateNestedList = Interop.Symbol(lib, "XVaCreateNestedList");
+        LinuxPlatform.fnXCreateFontSet = Interop.Symbol(lib, "XCreateFontSet");
+        LinuxPlatform.fnXFreeStringList = Interop.Symbol(lib, "XFreeStringList");
+        LinuxPlatform.fnXFree = Interop.Symbol(lib, "XFree");
+        LinuxPlatform.fnXFilterEvent = Interop.Symbol(lib, "XFilterEvent");
+    }
+
+    private static void ImeSetupLocale() {
+        nint empty = Marshal.StringToHGlobalUtf8("");
+        if (empty == (nint)0) { return; }
+        try {
+            LinuxLocaleNative.SetLocale(LinuxPlatform.LcCtype, empty);
+            if (LinuxPlatform.fnXSetLocaleModifiers != (nint)0) {
+                NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXSetLocaleModifiers, empty);
+            }
+        } finally {
+            Marshal.FreeHGlobal(empty);
+        }
+    }
+
+    private static void ImeOpenIm() {
+        if (LinuxPlatform.dpy == (nint)0 || LinuxPlatform.fnXOpenIM == (nint)0 || LinuxPlatform.fnXCreateIC == (nint)0 ||
+            LinuxPlatform.fnXGetIMValues == (nint)0 || LinuxPlatform.fnXutf8LookupString == (nint)0) {
+            return;
+        }
+        if (LinuxPlatform.imeScratch == (nint)0) {
+            LinuxPlatform.imeScratch = NativeMemory.Alloc(64);
+            if (LinuxPlatform.imeScratch == (nint)0) { return; }
+            NativeMemory.Fill(LinuxPlatform.imeScratch, 0, 64);
+        }
+        LinuxPlatform.xnInputStyle = Marshal.StringToHGlobalUtf8("inputStyle");
+        LinuxPlatform.xnClientWindow = Marshal.StringToHGlobalUtf8("clientWindow");
+        LinuxPlatform.xnFocusWindow = Marshal.StringToHGlobalUtf8("focusWindow");
+        LinuxPlatform.xnPreeditAttributes = Marshal.StringToHGlobalUtf8("preeditAttributes");
+        LinuxPlatform.xnSpotLocation = Marshal.StringToHGlobalUtf8("spotLocation");
+        LinuxPlatform.xnFontSet = Marshal.StringToHGlobalUtf8("fontSet");
+        LinuxPlatform.xnQueryInputStyle = Marshal.StringToHGlobalUtf8("queryInputStyle");
+        LinuxPlatform.xnFilterEvents = Marshal.StringToHGlobalUtf8("filterEvents");
+        LinuxPlatform.xim = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXOpenIM, LinuxPlatform.dpy, (nint)0, (nint)0, (nint)0);
+    }
+
+    private static void XFreeIf(nint p) {
+        if (p != (nint)0 && LinuxPlatform.fnXFree != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXFree, p);
+        }
+    }
+
+    private static long ImeQueryStyle() {
+        nint outp = LinuxPlatform.imeScratch + (nint)8;
+        Marshal.WriteIntPtr(outp, 0, (nint)0);
+        nint failed = NativeMemory.InvokeVariadic<nint>(LinuxPlatform.fnXGetIMValues, 1,
+            LinuxPlatform.xim, LinuxPlatform.xnQueryInputStyle, outp, (nint)0);
+        nint styles = Marshal.ReadIntPtr(outp, 0);
+        if (failed != (nint)0 || styles == (nint)0) { return 0L; }
+        // XIMStyles { unsigned short count_styles; XIMStyle *supported_styles; }
+        int count = Marshal.ReadInt16(styles, 0) & 0xFFFF;
+        nint arr = Marshal.ReadIntPtr(styles, 8);
+        long chosen = 0L;
+        if (arr != (nint)0 && count > 0) {
+            long[] supported = new long[count];
+            for (int i = 0; i < count; i = i + 1) { supported[i] = Marshal.ReadInt64(arr, i * 8); }
+            chosen = X11Input.ChooseImStyle(supported, count);
+        }
+        LinuxPlatform.XFreeIf(styles);
+        return chosen;
+    }
+
+    private static nint ImeEnsureFontSet() {
+        if (LinuxPlatform.imeFontSetTried) { return LinuxPlatform.imeFontSet; }
+        LinuxPlatform.imeFontSetTried = true;
+        if (LinuxPlatform.fnXCreateFontSet == (nint)0) { return (nint)0; }
+        nint name = Marshal.StringToHGlobalUtf8("-*-*-medium-r-normal--*-*-*-*-*-*-*-*,fixed");
+        if (name == (nint)0) { return (nint)0; }
+        nint missing = LinuxPlatform.imeScratch + (nint)16;
+        nint missingCount = LinuxPlatform.imeScratch + (nint)24;
+        nint defString = LinuxPlatform.imeScratch + (nint)32;
+        Marshal.WriteIntPtr(missing, 0, (nint)0);
+        Marshal.WriteInt64(missingCount, 0, 0L);
+        Marshal.WriteIntPtr(defString, 0, (nint)0);
+        LinuxPlatform.imeFontSet = NativeMemory.InvokeWithCC<nint>("c", LinuxPlatform.fnXCreateFontSet,
+            LinuxPlatform.dpy, name, missing, missingCount, defString);
+        Marshal.FreeHGlobal(name);
+        nint missingList = Marshal.ReadIntPtr(missing, 0);
+        if (missingList != (nint)0 && LinuxPlatform.fnXFreeStringList != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXFreeStringList, missingList);
+        }
+        return LinuxPlatform.imeFontSet;
+    }
+
+    private static nint ImeSpotList(int x, int y) {
+        if (LinuxPlatform.fnXVaCreateNestedList == (nint)0) { return (nint)0; }
+        nint spot = LinuxPlatform.imeScratch;
+        Marshal.WriteInt16(spot, 0, (short)(x < -32768 ? -32768 : (x > 32767 ? 32767 : x)));
+        Marshal.WriteInt16(spot, 2, (short)(y < -32768 ? -32768 : (y > 32767 ? 32767 : y)));
+        nint fs = LinuxPlatform.ImeEnsureFontSet();
+        if (fs == (nint)0) { return (nint)0; }
+        return NativeMemory.InvokeVariadic<nint>(LinuxPlatform.fnXVaCreateNestedList, 1,
+            0, LinuxPlatform.xnSpotLocation, spot, LinuxPlatform.xnFontSet, fs, (nint)0);
+    }
+
+    // 为新窗口建 XIC；返回输入法要求额外订阅的事件掩码（XNFilterEvents）。
+    private static long ImeCreateIc(LinuxWinRecord rec) {
+        if (rec == null || LinuxPlatform.xim == (nint)0 || LinuxPlatform.imeScratch == (nint)0) { return 0L; }
+        long style = LinuxPlatform.ImeQueryStyle();
+        if (style == 0L) { return 0L; }
+        nint xic = (nint)0;
+        if ((style & X11Input.ImPreeditPosition) != 0L) {
+            nint attrs = LinuxPlatform.ImeSpotList(0, 0);
+            if (attrs != (nint)0) {
+                xic = NativeMemory.InvokeVariadic<nint>(LinuxPlatform.fnXCreateIC, 1,
+                    LinuxPlatform.xim, LinuxPlatform.xnInputStyle, style,
+                    LinuxPlatform.xnClientWindow, rec.Win, LinuxPlatform.xnFocusWindow, rec.Win,
+                    LinuxPlatform.xnPreeditAttributes, attrs, (nint)0);
+                LinuxPlatform.XFreeIf(attrs);
+            }
+            if (xic != (nint)0) {
+                rec.ImePosition = true;
+            } else {
+                style = X11Input.ImPreeditNothing | X11Input.ImStatusNothing;
+            }
+        }
+        if (xic == (nint)0) {
+            xic = NativeMemory.InvokeVariadic<nint>(LinuxPlatform.fnXCreateIC, 1,
+                LinuxPlatform.xim, LinuxPlatform.xnInputStyle, style,
+                LinuxPlatform.xnClientWindow, rec.Win, LinuxPlatform.xnFocusWindow, rec.Win, (nint)0);
+        }
+        if (xic == (nint)0) { return 0L; }
+        rec.Xic = xic;
+        long filter = 0L;
+        if (LinuxPlatform.fnXGetICValues != (nint)0) {
+            nint outp = LinuxPlatform.imeScratch + (nint)8;
+            Marshal.WriteInt64(outp, 0, 0L);
+            nint failed = NativeMemory.InvokeVariadic<nint>(LinuxPlatform.fnXGetICValues, 1,
+                xic, LinuxPlatform.xnFilterEvents, outp, (nint)0);
+            if (failed == (nint)0) { filter = Marshal.ReadInt64(outp, 0); }
+        }
+        return filter;
+    }
+
+    private static void ImeDestroyIc(LinuxWinRecord rec) {
+        if (rec == null || rec.Xic == (nint)0) { return; }
+        if (LinuxPlatform.fnXDestroyIC != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXDestroyIC, rec.Xic);
+        }
+        rec.Xic = (nint)0;
+    }
+
+    private static void ImeApplySpot(LinuxWinRecord rec) {
+        if (rec == null || rec.Xic == (nint)0 || !rec.ImePosition || LinuxPlatform.fnXSetICValues == (nint)0) { return; }
+        nint attrs = LinuxPlatform.ImeSpotList(LinuxPlatform.imeSpotX, LinuxPlatform.imeSpotY);
+        if (attrs == (nint)0) { return; }
+        NativeMemory.InvokeVariadic<nint>(LinuxPlatform.fnXSetICValues, 1,
+            rec.Xic, LinuxPlatform.xnPreeditAttributes, attrs, (nint)0);
+        LinuxPlatform.XFreeIf(attrs);
+    }
+
+    // 输入法只在“窗口有键盘焦点且应用打开了 IME”时接管按键。
+    private static void ImeSyncFocus(LinuxWinRecord rec) {
+        if (rec == null || rec.Xic == (nint)0) { return; }
+        if (rec.Focused && LinuxPlatform.imeOpen) {
+            if (LinuxPlatform.fnXSetICFocus != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXSetICFocus, rec.Xic);
+            }
+            LinuxPlatform.ImeApplySpot(rec);
+        } else if (LinuxPlatform.fnXUnsetICFocus != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXUnsetICFocus, rec.Xic);
+        }
+    }
+
+    private static LinuxWinRecord ImeTargetWindow() {
+        if (LinuxPlatform.windows == null) { return null; }
+        for (int i = 0; i < LinuxPlatform.windows.Count; i = i + 1) {
+            if (LinuxPlatform.windows[i].Focused) { return LinuxPlatform.windows[i]; }
+        }
+        return LinuxPlatform.FindWin(LinuxPlatform.primaryWin);
+    }
+
+    private static void ImeMoveSpot(int x, int y) {
+        LinuxPlatform.imeSpotX = x;
+        LinuxPlatform.imeSpotY = y;
+        LinuxWinRecord rec = LinuxPlatform.ImeTargetWindow();
+        if (rec != null && rec.Focused && LinuxPlatform.imeOpen) {
+            LinuxPlatform.ImeApplySpot(rec);
+            LinuxPlatform.Flush();
+        }
+    }
+
+    private static void ImeOpen(bool on) {
+        if (LinuxPlatform.imeOpen == on) { return; }
+        LinuxPlatform.imeOpen = on;
+        if (LinuxPlatform.windows == null) { return; }
+        for (int i = 0; i < LinuxPlatform.windows.Count; i = i + 1) {
+            LinuxPlatform.ImeSyncFocus(LinuxPlatform.windows[i]);
+        }
+        LinuxPlatform.Flush();
+    }
+
+    // KeyPress 的文本：有 XIC 走 Xutf8LookupString（UTF-8，含输入法提交串）；
+    // 没有则退回 XLookupString（Latin-1 字节逐个当码点）。
+    private static string LookupKeyText(nint ev, nint win) {
+        nint cbuf = LinuxPlatform.keyStrBuf;
+        nint ksOut = LinuxPlatform.keySymBuf;
+        if (cbuf == (nint)0 || ksOut == (nint)0) { return ""; }
+        LinuxWinRecord rec = LinuxPlatform.FindWin(win);
+        if (rec != null && rec.Xic != (nint)0 && LinuxPlatform.imeScratch != (nint)0) {
+            nint st = LinuxPlatform.imeScratch + (nint)40;
+            Marshal.WriteInt32(st, 0, 0);
+            int n = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXutf8LookupString, rec.Xic, ev, cbuf, 255, ksOut, st);
+            int status = Marshal.ReadInt32(st, 0);
+            if (status == -1) { // XBufferOverflow：n 是所需字节数
+                if (n <= 0 || n > 1048576) { return ""; }
+                nint big = NativeMemory.Alloc(n + 1);
+                if (big == (nint)0) { return ""; }
+                string longText = "";
+                try {
+                    int m = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXutf8LookupString, rec.Xic, ev, big, n, ksOut, st);
+                    int st2 = Marshal.ReadInt32(st, 0);
+                    if ((st2 == 2 || st2 == 4) && m > 0 && m <= n) { longText = Marshal.PtrToStringUtf8(big, m); }
+                } finally {
+                    NativeMemory.Free(big);
+                }
+                return longText;
+            }
+            // XLookupChars = 2 / XLookupBoth = 4 才带文本。
+            if ((status == 2 || status == 4) && n > 0 && n <= 255) { return Marshal.PtrToStringUtf8(cbuf, n); }
+            return "";
+        }
+        if (LinuxPlatform.fnXLookupString == (nint)0) { return ""; }
+        int len = NativeMemory.InvokeWithCC<int>("c", LinuxPlatform.fnXLookupString, ev, cbuf, 255, ksOut, (nint)0);
+        if (len <= 0 || len > 255) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < len; i = i + 1) {
+            sb.Append(Encoding.Utf8FromCodePoint(Marshal.ReadByte(cbuf, i) & 255));
+        }
+        return sb.ToString();
+    }
+}
+#endif

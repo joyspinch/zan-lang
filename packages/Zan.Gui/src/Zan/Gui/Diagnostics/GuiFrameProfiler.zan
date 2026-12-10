@@ -1,0 +1,148 @@
+// GuiFrameProfiler.zan: 默认帧剖析器。按帧累计 渲染（布局+绘制）/ 上屏 微秒耗时、局部帧占比、
+// 超预算帧（预算 = 1 / 显示刷新率，120 Hz 即 8.3 ms）与 CPU 光栅像素量；字段可直接读出供基准
+// 与测试断言，设置 LogPath 时每 LogEvery 帧向日志追加一行汇总。
+//   GuiFrameProfiler.Enable(app);                 // 显式安装
+//   GuiFrameProfiler.EnableFromEnvironment(app);  // ZAN_FRAME_PROF=1 时安装并写 zan_frame_perf.log
+using System;
+using System.IO;
+using Zan.Gui.Backend;
+using Zan.Gui;
+namespace Zan.Gui.Diagnostics;
+
+public class GuiFrameProfiler : AppFrameDiagnostics {
+    public static void EnableFromEnvironment(App app) {
+        if (Interop.EnvVar("ZAN_FRAME_PROF") != "1") { return; }
+        GuiFrameProfiler p = GuiFrameProfiler.Enable(app);
+        if (p != null && p.LogPath == null) { p.LogPath = "zan_frame_perf.log"; }
+    }
+
+    // 已装别的接收端时不覆盖，返回 null。
+    public static GuiFrameProfiler Enable(App app) {
+        if (app == null) { return null; }
+        GuiFrameProfiler cur = app.FrameDiagnostics() as GuiFrameProfiler;
+        if (cur != null) { return cur; }
+        if (app.FrameDiagnostics() != null) { return null; }
+        GuiFrameProfiler p = new GuiFrameProfiler();
+        app.SetFrameDiagnostics(p);
+        return p;
+    }
+
+    public string LogPath;
+    public int LogEvery = 60;
+
+    // 累计（自安装或上次 Reset 起）。
+    public long Frames;
+    public long PartialFrames;
+    public long SlowFrames;
+    public long RenderUs;
+    public long PresentUs;
+    public long WorstUs;
+    // 最近一帧。
+    public long LastRenderUs;
+    public long LastPresentUs;
+    public long LastFrameUs;
+    public long BudgetUs;
+    public int LastPartialX;
+    public int LastPartialY;
+    public int LastPartialW;
+    public int LastPartialH;
+    public int BlurMisses;
+
+    // 日志窗口。
+    long winFrames;
+    long winPartial;
+    long winSlow;
+    long winRenderUs;
+    long winPresentUs;
+    long winWorstUs;
+    int pxFillAt;
+    int pxBlendAt;
+    int pxBlurAt;
+    int pxImgAt;
+    int pxGlyphAt;
+
+    public void Reset() {
+        Frames = 0L; PartialFrames = 0L; SlowFrames = 0L; RenderUs = 0L; PresentUs = 0L; WorstUs = 0L;
+        BlurMisses = 0;
+        this.ResetWindow();
+    }
+
+    public double AvgFrameMs() { return Frames > 0L ? (double)(RenderUs + PresentUs) / (double)Frames / 1000.0 : 0.0; }
+    public double AvgRenderMs() { return Frames > 0L ? (double)RenderUs / (double)Frames / 1000.0 : 0.0; }
+    public double AvgPresentMs() { return Frames > 0L ? (double)PresentUs / (double)Frames / 1000.0 : 0.0; }
+
+    public void RecordFrame(App app, long beginUs, long presentUs, long endUs, bool partial) {
+        long render = presentUs - beginUs;
+        long present = endUs - presentUs;
+        if (render < 0L) { render = 0L; }
+        if (present < 0L) { present = 0L; }
+        long whole = render + present;
+        double rate = app != null ? app.RefreshRate() : 60.0;
+        if (rate <= 1.0) { rate = 60.0; }
+        BudgetUs = (long)(1000000.0 / rate);
+        LastRenderUs = render;
+        LastPresentUs = present;
+        LastFrameUs = whole;
+        Frames = Frames + 1L;
+        RenderUs = RenderUs + render;
+        PresentUs = PresentUs + present;
+        if (whole > WorstUs) { WorstUs = whole; }
+        bool slow = whole > BudgetUs;
+        if (slow) { SlowFrames = SlowFrames + 1L; }
+        if (partial) { PartialFrames = PartialFrames + 1L; }
+        winFrames = winFrames + 1L;
+        winRenderUs = winRenderUs + render;
+        winPresentUs = winPresentUs + present;
+        if (whole > winWorstUs) { winWorstUs = whole; }
+        if (slow) { winSlow = winSlow + 1L; }
+        if (partial) { winPartial = winPartial + 1L; }
+        if (LogPath != null && LogPath != "" && winFrames >= (long)(LogEvery > 0 ? LogEvery : 60)) {
+            this.FlushWindow(app);
+        }
+    }
+
+    public void Partial(int x, int y, int w, int h, int blurMiss) {
+        LastPartialX = x; LastPartialY = y; LastPartialW = w; LastPartialH = h;
+        BlurMisses = BlurMisses + blurMiss;
+    }
+
+    static string Ms(long us, long n) {
+        if (n <= 0L) { return "0"; }
+        long t = us * 10L / n / 1000L;
+        return Convert.ToString(t / 10L) + "." + Convert.ToString(t % 10L);
+    }
+
+    void FlushWindow(App app) {
+        int pxFill = Canvas.RasterStat(0, 2);
+        int pxBlend = Canvas.RasterStat(1, 2);
+        int pxBlur = Canvas.RasterStat(5, 2);
+        int pxImg = Canvas.RasterStat(7, 2);
+        int pxGlyph = Canvas.RasterStat(10, 2);
+        string surface = "";
+        if (app != null && app.canvas != null) {
+            surface = Convert.ToString(app.canvas.Width()) + "x" + Convert.ToString(app.canvas.Height());
+        }
+        string line = "frames=" + Convert.ToString(winFrames)
+            + " partial=" + Convert.ToString(winPartial)
+            + " render_ms=" + GuiFrameProfiler.Ms(winRenderUs, winFrames)
+            + " present_ms=" + GuiFrameProfiler.Ms(winPresentUs, winFrames)
+            + " worst_ms=" + GuiFrameProfiler.Ms(winWorstUs, 1L)
+            + " budget_ms=" + GuiFrameProfiler.Ms(BudgetUs, 1L)
+            + " over_budget=" + Convert.ToString(winSlow)
+            + " surface=" + surface
+            + " backend=" + Canvas.Backend()
+            + " cpu_kpx fill=" + Convert.ToString(pxFill - pxFillAt)
+            + " blend=" + Convert.ToString(pxBlend - pxBlendAt)
+            + " blur=" + Convert.ToString(pxBlur - pxBlurAt)
+            + " img=" + Convert.ToString(pxImg - pxImgAt)
+            + " glyph=" + Convert.ToString(pxGlyph - pxGlyphAt)
+            + "\n";
+        try { File.AppendAllText(LogPath, line); } catch (Exception) { }
+        pxFillAt = pxFill; pxBlendAt = pxBlend; pxBlurAt = pxBlur; pxImgAt = pxImg; pxGlyphAt = pxGlyph;
+        this.ResetWindow();
+    }
+
+    void ResetWindow() {
+        winFrames = 0L; winPartial = 0L; winSlow = 0L; winRenderUs = 0L; winPresentUs = 0L; winWorstUs = 0L;
+    }
+}

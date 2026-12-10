@@ -1,0 +1,152 @@
+// IGpuDevice.zan: 2D GPU 后端的设备接缝（RHI）。GuiGlBackend / GuiGlBatcher / GuiGlContext
+// 只经这个接口碰 GPU：OpenGL 实现是 GlGpuDevice，macOS 原生实现是 MtlGpuDevice。
+//
+// 约定（两个实现必须逐字遵守，CPU 侧的全部坐标计算才不必分叉）：
+// - 句柄都是 uint，0 表示无效。纹理与渲染目标是两类句柄；目标包住一张颜色纹理。
+// - 行号沿用 GL 约定：纹理/目标第 r 行就是内存第 r 行，上传、回读、Blit、清除矩形、视口
+//   都用这个行号（GL 下即自底向上）。Metal 实现只在顶点着色器里翻转 NDC 的 y，
+//   于是片元坐标与 GL 的 gl_FragCoord 相同、采样 v 相同。
+// - 颜色像素是 ARGB uint32（小端内存即 B,G,R,A 字节）；唯一例外：SwapsRedBlue(format) 为真时
+//   （GLES 上的 Target 纹理），调用方在上传前、回读后自行交换红蓝——拷贝循环里顺手做，省一遍。
+// - 所有 Blit 都是等尺寸最近邻拷贝。
+// - 绘制状态（目标、视口、纹理单元、混合）是粘滞的；设备自行缓存，调用方不必去重。
+namespace Zan.Gui.Graphics.Gpu;
+
+public static class GpuFormat {
+    // 渲染目标 / 快照 / 模糊等中间纹理：RGBA8。
+    public const int Target = 1;
+    // 外部彩色图像（位图、彩色字形图集、路径瓦片）：RGBA8，GLES 下按平台能力决定 BGRA 上传方式。
+    public const int Color = 2;
+    // 单通道覆盖率（灰度字形图集、路径覆盖率目标、视频 Y/U/V 单平面）：R8。
+    public const int R8 = 3;
+    // 双通道纹理（NV12 交错 UV 平面）：RG8。
+    public const int Rg8 = 4;
+}
+
+public static class GpuFilter {
+    public const int Nearest = 0;
+    public const int Linear = 1;
+    // 仅缩小过滤：三线性（需先 GenerateMipmaps）。
+    public const int LinearMipmapLinear = 2;
+}
+
+public static class GpuBlend {
+    // 不混合，直接写入（Replace / shader-over / 模糊各遍）。
+    public const int Off = 1;
+    // 预乘覆盖率混合：桌面 GL 与 Metal 用双源（SRC1_COLOR），GLES 退回 SRC_ALPHA。
+    public const int Premul = 2;
+    // 覆盖率并集：MAX(ONE, ONE)。
+    public const int Max = 4;
+    // 直通 alpha：SRC_ALPHA, ONE_MINUS_SRC_ALPHA（模糊贴回）。
+    public const int SrcAlpha = 5;
+}
+
+// 模糊下采样 / Kawase 一遍的参数（uMode 0 = 下采样，1 = Kawase 上采样）。
+public struct GpuBlurPass {
+    public int Mode;
+    public float U0;
+    public float V0;
+    public float U1;
+    public float V1;
+    public float StepX;
+    public float StepY;
+    public float ClampU0;
+    public float ClampV0;
+    public float ClampU1;
+    public float ClampV1;
+}
+
+// 模糊贴回一遍的参数：rect/clip 用表面像素坐标（自顶向下），uv 用纹理坐标。
+public struct GpuBlurComposite {
+    public float VpW;
+    public float VpH;
+    public float X;
+    public float Y;
+    public float W;
+    public float H;
+    public float U0;
+    public float V0;
+    public float U1;
+    public float V1;
+    public float CornerRadius;
+    public float CornerMask;
+    // 采样 uv 上限（夹到结果区最后一个纹素中心）：0 = 不夹。半分辨率结果放大贴回时，边缘一行
+    // 的双线性采样否则会混进结果区外的纹素（乒乓纹理里是上次残留或未初始化内容）。
+    public float UvMaxU;
+    public float UvMaxV;
+    public float ClipX0;
+    public float ClipY0;
+    public float ClipX1;
+    public float ClipY1;
+}
+
+public interface IGpuDevice {
+    string Name();
+    // 建上下文/设备、编译三套程序；失败时 LastError 说明原因，调用方退回 CPU。
+    bool Initialize();
+    string LastError();
+    // 模糊下采样/Kawase/贴回程序可用（不可用时模糊走 CPU 后备）。
+    bool SupportsBlur();
+    // 只影响着色器方言与上传通道顺序；Metal 恒为 false。
+    bool IsGles();
+    int MaxTextureSize();
+    // 上下文切到当前线程（GL）；Metal 恒为 true。
+    bool MakeCurrent();
+    // 从当前线程解绑上下文（供跨线程移交独立渲染线程使用）；Metal 为空操作。
+    void ReleaseCurrent();
+    bool SupportsBlit();
+    bool SupportsMaxBlend();
+    bool SwapsRedBlue(int format);
+
+    // ---- 纹理 ----
+    uint CreateTexture(int width, int height, int format, int minFilter, int magFilter);
+    // 原地重建存储（内容作废），句柄不变。
+    bool ResizeTexture(uint tex, int width, int height);
+    // 写 [x, x+w) × [y, y+h)：pixels 指向首行首像素，rowLength 是源行跨度（像素，0 = w）。
+    // Color/Target 纹理取 ARGB uint32，R8 纹理取字节。
+    void UploadTexture(uint tex, int x, int y, int w, int h, nint pixels, int rowLength);
+    // 建完整 mip 链并把缩小过滤切到 LinearMipmapLinear；不支持时返回 false。
+    bool GenerateMipmaps(uint tex);
+    void SetTextureFilter(uint tex, int minFilter, int magFilter);
+    // 上一串纹理操作是否出错（GL：glGetError）；出错时调用方作废刚建的纹理。
+    bool TakeError();
+    void DestroyTexture(uint tex);
+
+    // ---- 渲染目标 ----
+    uint CreateTarget(uint colorTex);
+    void DestroyTarget(uint target);
+    // 清除目标：scissored 时只清 [x0, x1) × [y0, y1)（GL 行号）。
+    void Clear(uint target, bool scissored, int x0, int y0, int x1, int y1, float r, float g, float b, float a);
+    // 等尺寸最近邻拷贝：源 [sx, sx+w) × [sy, sy+h) → 目标 (dx, dy)。
+    void Blit(uint srcTarget, int sx, int sy, uint dstTarget, int dx, int dy, int w, int h);
+    // 回读 [x, x+w) × [y, y+h) 到 dst（ARGB uint32，按 GL 行号自 y 行起逐行）。
+    void ReadPixels(uint target, int x, int y, int w, int h, nint dst);
+
+    // ---- 绘制状态与绘制 ----
+    void BindTarget(uint target, int vpX, int vpY, int vpW, int vpH);
+    // 单元：0 覆盖率、1 目标快照、2 位图/瓦片/模糊源、3 灰度图集、4 彩色图集。
+    void BindTexture(int unit, uint tex);
+    void SetBlend(int blend);
+    // uber 着色器实例化绘制：instances 指向 quadCount 个 38-float 实例。
+    void DrawShapes(nint instances, int quadCount, float vpW, float vpH, bool straightOver);
+    // 模糊下采样 / Kawase：源纹理在单元 0，画满当前视口。
+    void DrawBlurPass(GpuBlurPass p);
+    // 模糊贴回：源纹理在单元 0，画进当前目标。
+    void DrawBlurComposite(GpuBlurComposite c);
+    // CSS filter 颜色矩阵：源纹理在单元 0，按 p 的 uv 矩形（Mode/Step/Clamp 不用）一对一画满当前视口。
+    // m 是 20 个 float 的行主序 4×5 矩阵（第 5 列是偏移），作用于直通 alpha 的 0..1 RGBA。
+    void DrawColorMatrix(GpuBlurPass p, float[] m);
+
+    // 外部（嵌入的 GL 渲染、平台上屏）改了设备状态之后调用：下一次绘制全量重设。
+    void InvalidateState();
+    void Flush();
+    void Finish();
+
+    // ---- 上屏 ----
+    // 把目标整幅送到原生窗口（平台双缓冲 IOSurface / 默认帧缓冲）。
+    bool Present(uint target, nint hostWindow, int width, int height);
+    // 局部脏矩形上屏：仅将 GL 坐标系下 [dx0, dx1) × [dy0, dy1) 的变化区域 Blit 到窗口帧缓冲。
+    bool PresentRegion(uint target, nint hostWindow, int width, int height, int dx0, int dy0, int dx1, int dy1);
+    void DropWindow(nint hostWindow);
+    void Dispose();
+}

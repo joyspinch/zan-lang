@@ -1,0 +1,2644 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using Zan.Gui.Engine;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Engine.Font;
+using Zan.Gui.Graphics.Font;
+#if !ZAN_GUI_CPU_ONLY
+using Zan.Gui.Graphics.Gl;
+#endif
+using Zan.Gui.Platform.Common;
+using Zan.Gui.Platform.Abstractions;
+
+namespace Zan.Gui.Graphics;
+
+internal class GuiSurfaceBitmapSlot {
+    public nint BitmapPtr;
+    public nint PixelMirrorPtr;
+    public int PixelCapBytes;
+    public int Width;
+    public int Height;
+    public int Stride;
+    public ulong Serial;
+
+    public GuiSurfaceBitmapSlot() {
+        this.BitmapPtr = (nint)0;
+        this.PixelMirrorPtr = (nint)0;
+        this.PixelCapBytes = 0;
+        this.Width = 0;
+        this.Height = 0;
+        this.Stride = 0;
+        this.Serial = 0UL;
+    }
+
+    public bool EnsureCapacity(int bitmapStructBytes, int pixelBytes) {
+        if (this.BitmapPtr == (nint)0) {
+            this.BitmapPtr = NativeMemory.Alloc(bitmapStructBytes);
+            if (this.BitmapPtr == (nint)0) { return false; }
+            NativeMemory.Fill(this.BitmapPtr, 0, bitmapStructBytes);
+        }
+        if (pixelBytes > this.PixelCapBytes || this.PixelMirrorPtr == (nint)0) {
+            if (this.PixelMirrorPtr != (nint)0) {
+                NativeMemory.Free(this.PixelMirrorPtr);
+                this.PixelMirrorPtr = (nint)0;
+                this.PixelCapBytes = 0;
+            }
+            nint buf = NativeMemory.Alloc(pixelBytes);
+            if (buf == (nint)0) { return false; }
+            this.PixelMirrorPtr = buf;
+            this.PixelCapBytes = pixelBytes;
+        }
+        return true;
+    }
+
+    public void Release() {
+        if (this.PixelMirrorPtr != (nint)0) {
+            NativeMemory.Free(this.PixelMirrorPtr);
+            this.PixelMirrorPtr = (nint)0;
+        }
+        if (this.BitmapPtr != (nint)0) {
+            NativeMemory.Free(this.BitmapPtr);
+            this.BitmapPtr = (nint)0;
+        }
+        this.PixelCapBytes = 0;
+        this.Width = 0;
+        this.Height = 0;
+        this.Stride = 0;
+        this.Serial = 0UL;
+    }
+}
+
+internal class GuiNativeBitmapEntry {
+    public nint PixelsPtr;
+    public int Width;
+    public int Height;
+    public int Stride;
+    public GuiBitmap Bitmap;
+}
+
+internal class GuiTextAtlasEntry {
+    public string Key;
+    public int Bytes;
+    public long Stamp;
+
+    public GuiTextAtlasEntry(string key, int bytes, long stamp) {
+        this.Key = key;
+        this.Bytes = bytes;
+        this.Stamp = stamp;
+    }
+}
+
+internal class GuiResolvedFont {
+    public int FontId;
+    public bool NeedFauxBold;
+    public bool NeedOblique;
+
+    public GuiResolvedFont(int fontId, bool needFauxBold, bool needOblique) {
+        this.FontId = fontId;
+        this.NeedFauxBold = needFauxBold;
+        this.NeedOblique = needOblique;
+    }
+}
+
+internal class GuiRuntimeSurfaceBridge : ISurfaceHostBridge {
+    public bool TryPresentGpu(int surfaceId, nint hwnd) {
+        return GuiRuntime.PresentWindow(surfaceId, hwnd) != 0;
+    }
+
+    public void DropWindow(nint hwnd) {
+        GuiRuntime.ReleaseWindow(hwnd);
+    }
+
+    public int SurfaceWidth(int surfaceId) {
+        return GuiRuntime.SurfaceWidth(surfaceId);
+    }
+
+    public int SurfaceHeight(int surfaceId) {
+        return GuiRuntime.SurfaceHeight(surfaceId);
+    }
+
+    public bool SurfacePainted(int surfaceId) {
+        return GuiRuntime.SurfacePainted(surfaceId) != 0;
+    }
+
+    public nint GetSurfacePixelsPtr(int surfaceId) {
+        return GuiRuntime.GetPixels(surfaceId);
+    }
+
+    public bool TryGetSurfaceCpuPixels(int surfaceId, out int width, out int height, out int stride, out uint[] pixels) {
+        return GuiRuntime.TryGetSurfaceCpuPixels(surfaceId, out width, out height, out stride, out pixels);
+    }
+}
+
+public static class GuiRuntime {
+    private const int MaxBatchCount = 131072;
+    private const int MaxBatchQuads = 65536;
+    private const int MaxPolyPoints = 262144;
+    private const int MaxCleanupCallbacks = 8;
+    private const int MaxTextAtlasEntries = 128;
+    private const int TextAtlasKeepEntries = 64;
+    private const long MaxTextAtlasBytes = 2097152L;
+
+    private static int stateLock = 0;
+    private static GuiHost host = null;
+    private static Dictionary<int, GuiSurfaceBitmapSlot> bitmapSlots = null;
+    private static List<nint> cleanupCallbacks = null;
+    private static List<Action<int>> managedCleanupCallbacks = null;
+    private static bool gpuCleanupHookBound = false;
+    private static ulong serialCounter = 0UL;
+
+    private static int defaultFontId = 0;
+#if MACOS
+    private static bool useNativeDefaultFont = true;
+#endif
+    private static bool defaultFontTried = false;
+    private static Dictionary<string, GuiResolvedFont> styledFonts = null;
+    private static Dictionary<string, int> pathFontIds = null;
+    private static int textStatEnabled = 0;
+    private static long[] textStats = null;
+    private static Dictionary<string, GuiTextAtlasEntry> textAtlas = null;
+    private static long textAtlasBytes = 0L;
+    private static long textAtlasStores = 0L;
+    private static long textAtlasSwept = 0L;
+    private static long textAtlasTick = 0L;
+
+    private static int blurPartialMissCount = 0;
+    private static int[] polyPtsScratch = null;
+    private static int[] polyCountsScratch = null;
+    private static float[] quadBatchScratch = null;
+    private static GuiCommandStream inlineStream = null;
+    private static GuiRenderThread renderThread = null;
+    private static long streamOwnerTid = 0L;
+    private static bool streamEnabled = false;
+    private static int streamHasPending = 0;
+    private static long renderThreadSyncCount = 0L;
+
+    private static int[] EnsurePolyPtsScratchLocked(int needed) {
+        if (GuiRuntime.polyPtsScratch == null || GuiRuntime.polyPtsScratch.Length < needed) {
+            int cap = GuiRuntime.polyPtsScratch != null && GuiRuntime.polyPtsScratch.Length > 0
+                ? GuiRuntime.polyPtsScratch.Length : 256;
+            while (cap < needed) { cap = cap * 2; }
+            GuiRuntime.polyPtsScratch = new int[cap];
+        }
+        return GuiRuntime.polyPtsScratch;
+    }
+
+    private static int[] EnsurePolyCountsScratchLocked(int needed) {
+        if (GuiRuntime.polyCountsScratch == null || GuiRuntime.polyCountsScratch.Length < needed) {
+            int cap = GuiRuntime.polyCountsScratch != null && GuiRuntime.polyCountsScratch.Length > 0
+                ? GuiRuntime.polyCountsScratch.Length : 64;
+            while (cap < needed) { cap = cap * 2; }
+            GuiRuntime.polyCountsScratch = new int[cap];
+        }
+        return GuiRuntime.polyCountsScratch;
+    }
+
+    private static void AcquireLock() {
+        while (true) {
+            if (Atomic.Load(ref GuiRuntime.stateLock, MemoryOrder.Relaxed) == 0 &&
+                Atomic.CompareExchangeBool(ref GuiRuntime.stateLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+            Atomic.Pause();
+        }
+    }
+
+    private static void ReleaseLock() {
+        Atomic.Store(ref GuiRuntime.stateLock, 0, MemoryOrder.Release);
+    }
+
+    private static GuiCommandStream ActiveRecordStream() {
+        GuiRenderThread rt = GuiRuntime.renderThread;
+        if (rt != null && rt.IsRunning) {
+            return rt.RecordingStream;
+        }
+        if (GuiRuntime.inlineStream == null) {
+            GuiRuntime.inlineStream = new GuiCommandStream();
+        }
+        return GuiRuntime.inlineStream;
+    }
+
+    private static bool CanRecordStreamFast() {
+        return GuiRuntime.streamEnabled && Thread.CurrentId() == GuiRuntime.streamOwnerTid;
+    }
+
+    // 刷新当前线程录制的命令缓冲：独立渲染线程开启时异步投递，否则单次持锁就地回放。
+    public static void FlushCommandStream() {
+        GuiRenderThread rt = GuiRuntime.renderThread;
+        if (rt != null && rt.IsRunning && Thread.CurrentId() == GuiRuntime.streamOwnerTid) {
+            GuiRuntime.streamHasPending = 0;
+            rt.SubmitDrainAsync();
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked();
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // 开启/关闭独立渲染线程（事件/UI 线程与 GPU 渲染/上屏线程解耦；WASM 等单线程目标返回 false）。
+    public static bool SetRenderThreadEnabled(bool enabled) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            if (enabled) {
+                if (GuiRuntime.renderThread == null) {
+                    GuiRuntime.renderThread = new GuiRenderThread();
+                }
+                GuiRuntime.streamOwnerTid = Thread.CurrentId();
+                GuiRuntime.streamEnabled = true;
+                return GuiRuntime.renderThread.Start(h);
+            }
+            if (GuiRuntime.renderThread != null && GuiRuntime.renderThread.IsRunning) {
+                GuiRuntime.renderThread.Stop();
+            }
+            return true;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static bool IsRenderThreadActive() {
+        return GuiRuntime.renderThread != null && GuiRuntime.renderThread.IsRunning;
+    }
+
+    public static long RenderThreadSyncCount() {
+        return GuiRuntime.renderThreadSyncCount;
+    }
+
+    public static void ResetRenderThreadSyncCount() {
+        GuiRuntime.renderThreadSyncCount = 0L;
+    }
+
+    // 把自定义渲染作业（如 3D 帧绘制）按提交顺序排入独立渲染线程，共享同一 GL 上下文且零同步停顿。
+    public static bool EnqueueRenderJob(Action job) {
+        if (job == null) { return false; }
+        GuiRenderThread rt = GuiRuntime.renderThread;
+        if (rt != null && rt.IsRunning && Thread.CurrentId() == GuiRuntime.streamOwnerTid) {
+            GuiCommandStream st = rt.RecordingStream;
+            if (!st.TryPushJob(job)) {
+                GuiRuntime.streamHasPending = 0;
+                rt.SubmitDrainAsync();
+                st = rt.RecordingStream;
+                if (!st.TryPushJob(job)) {
+                    GuiRuntime.SyncRenderThread();
+                    job();
+                    return true;
+                }
+            }
+            GuiRuntime.streamHasPending = 1;
+            return true;
+        }
+        GuiRuntime.FlushCommandStream();
+        job();
+        return true;
+    }
+
+    public static void SyncRenderThread() {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked();
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    private static GuiHost EnsureHostLocked() {
+        GuiHost h = GuiRuntime.host;
+        if (h != null && !h.IsDisposed) {
+            GuiRenderThread rt = GuiRuntime.renderThread;
+            if (rt != null && rt.IsRunning) {
+                if (!rt.IsCurrentThread()) {
+                    GuiRuntime.streamHasPending = 0;
+                    GuiRuntime.renderThreadSyncCount = GuiRuntime.renderThreadSyncCount + 1L;
+                    // 阻塞等待渲染线程前先释放自旋锁，避免渲染线程内的自定义作业（如 3D 帧）回调 GuiRuntime 时发生 AB-BA 死锁。
+                    GuiRuntime.ReleaseLock();
+                    try {
+                        rt.SyncForMainThread();
+                    } finally {
+                        GuiRuntime.AcquireLock();
+                    }
+                    h = GuiRuntime.host;
+                }
+            } else if (GuiRuntime.streamHasPending != 0 && GuiRuntime.inlineStream != null && GuiRuntime.inlineStream.Count > 0) {
+                GuiRuntime.streamHasPending = 0;
+                GuiRuntime.inlineStream.Execute(h);
+            }
+            return h;
+        }
+        GuiRuntime.host = new GuiHost(false);
+        GuiRuntime.streamOwnerTid = Thread.CurrentId();
+        GuiRuntime.streamEnabled = true;
+        GuiRuntime.gpuCleanupHookBound = false;
+        GuiRuntime.defaultFontId = 0;
+        GuiRuntime.defaultFontTried = false;
+#if MACOS
+        GuiRuntime.useNativeDefaultFont = true;
+#endif
+        if (GuiRuntime.bitmapSlots == null) {
+            GuiRuntime.bitmapSlots = new Dictionary<int, GuiSurfaceBitmapSlot>();
+        }
+        if (GuiRuntime.cleanupCallbacks == null) {
+            GuiRuntime.cleanupCallbacks = new List<nint>();
+        }
+        if (GuiRuntime.managedCleanupCallbacks == null) {
+            GuiRuntime.managedCleanupCallbacks = new List<Action<int>>();
+        }
+        if (SurfaceBridgeRegistry.Current == null) {
+            SurfaceBridgeRegistry.Register(new GuiRuntimeSurfaceBridge());
+        }
+        return GuiRuntime.host;
+    }
+
+    private static void BindGpuCleanupHookLocked(GuiHost h) {
+        if (GuiRuntime.gpuCleanupHookBound || h == null || !h.IsGpuActive) { return; }
+        if (h.RegisterGpuCleanup((int surfaceId) => GuiRuntime.InvokeNativeCleanupCallbacks(surfaceId))) {
+            GuiRuntime.gpuCleanupHookBound = true;
+        }
+    }
+
+    private static void InvokeNativeCleanupCallbacks(int surfaceId) {
+        List<Action<int>> managed = GuiRuntime.managedCleanupCallbacks;
+        if (managed != null) {
+            for (int i = 0; i < managed.Count; i = i + 1) {
+                Action<int> cb = managed[i];
+                if (cb != null) { cb(surfaceId); }
+            }
+        }
+        List<nint> cbs = GuiRuntime.cleanupCallbacks;
+        if (cbs == null || cbs.Count == 0) { return; }
+        for (int i = 0; i < cbs.Count; i = i + 1) {
+            nint fn = cbs[i];
+            if (fn != (nint)0) { NativeMemory.InvokeVoid(fn, surfaceId); }
+        }
+    }
+
+    private static int BitmapStructSize() { return sizeof(nint) == 8 ? 32 : 24; }
+    private static int BitmapOffWidth() { return sizeof(nint); }
+    private static int BitmapOffHeight() { return sizeof(nint) + 4; }
+    private static int BitmapOffStride() { return sizeof(nint) + 8; }
+    private static int BitmapOffSerial() { return sizeof(nint) == 8 ? 24 : 16; }
+    private static int GpuFrameOffEpoch() { return sizeof(nint) == 8 ? 40 : 32; }
+
+    private static nint EnsureSurfacePixelMirrorLocked(GuiHost h, int surfaceId) {
+        GuiSurface surface = h.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) { return (nint)0; }
+        h.SyncSurfaceToCpu(surface);
+        int pixelCount = surface.Stride * surface.Height;
+        long byteLenL = (long)pixelCount * 4L;
+        if (pixelCount <= 0 || byteLenL <= 0L || byteLenL > 1073741824L) { return (nint)0; }
+        int byteLen = (int)byteLenL;
+        GuiSurfaceBitmapSlot slot = null;
+        if (!GuiRuntime.bitmapSlots.TryGetValue(surfaceId, out slot) || slot == null) {
+            slot = new GuiSurfaceBitmapSlot();
+            GuiRuntime.bitmapSlots[surfaceId] = slot;
+        }
+        if (!slot.EnsureCapacity(GuiRuntime.BitmapStructSize(), byteLen)) { return (nint)0; }
+        Span<uint> mirror = new Span<uint>(slot.PixelMirrorPtr, pixelCount);
+        uint[] srcPixels = surface.Pixels;
+        for (int i = 0; i < pixelCount; i = i + 1) { mirror[i] = srcPixels[i]; }
+        GuiRuntime.serialCounter = GuiRuntime.serialCounter + 1UL;
+        slot.Width = surface.Width;
+        slot.Height = surface.Height;
+        slot.Stride = surface.Stride;
+        slot.Serial = GuiRuntime.serialCounter;
+        Marshal.WriteIntPtr(slot.BitmapPtr, 0, slot.PixelMirrorPtr);
+        Marshal.WriteInt32(slot.BitmapPtr, GuiRuntime.BitmapOffWidth(), slot.Width);
+        Marshal.WriteInt32(slot.BitmapPtr, GuiRuntime.BitmapOffHeight(), slot.Height);
+        Marshal.WriteInt32(slot.BitmapPtr, GuiRuntime.BitmapOffStride(), slot.Stride);
+        Marshal.WriteInt64(slot.BitmapPtr, GuiRuntime.BitmapOffSerial(), (long)slot.Serial);
+        return slot.PixelMirrorPtr;
+    }
+
+    private static void DropBitmapSlotLocked(int surfaceId) {
+        if (GuiRuntime.bitmapSlots == null) { return; }
+        GuiSurfaceBitmapSlot slot = null;
+        if (GuiRuntime.bitmapSlots.TryGetValue(surfaceId, out slot)) {
+            if (slot != null) { slot.Release(); }
+            GuiRuntime.bitmapSlots.Remove(surfaceId);
+        }
+    }
+
+    private static bool TryParseNativeBitmapHeader(
+        nint bitmapPtr,
+        out nint pixelsPtr,
+        out int width,
+        out int height,
+        out int stridePx,
+        out ulong serial
+    ) {
+        pixelsPtr = (nint)0;
+        width = 0;
+        height = 0;
+        stridePx = 0;
+        serial = 0UL;
+        if (bitmapPtr == (nint)0) { return false; }
+        pixelsPtr = Marshal.ReadIntPtr(bitmapPtr, 0);
+        width = Marshal.ReadInt32(bitmapPtr, GuiRuntime.BitmapOffWidth());
+        height = Marshal.ReadInt32(bitmapPtr, GuiRuntime.BitmapOffHeight());
+        stridePx = Marshal.ReadInt32(bitmapPtr, GuiRuntime.BitmapOffStride());
+        serial = (ulong)Marshal.ReadInt64(bitmapPtr, GuiRuntime.BitmapOffSerial());
+        if (pixelsPtr == (nint)0 || !GuiBitmap.CheckDimensions(width, height) || stridePx < width) { return false; }
+        long spanPx = (long)(height - 1) * (long)stridePx + (long)width;
+        return spanPx > 0L && spanPx <= 268435456L;
+    }
+
+    // CPU 后端的原生图像副本缓存：旧路径每次 BlitImage 都把整张图拷成新 GuiBitmap（逐帧
+    // w*h*4 字节分配），缩放结果也就无从缓存。序号（ImageCacheEngine / 像素镜像）全局唯一且
+    // 像素变化必换序号，按序号 + 指针/尺寸核对取用。
+    private const long MaxNativeBitmapCacheBytes = 128L * 1024L * 1024L;
+    private static Dictionary<ulong, GuiNativeBitmapEntry> nativeBitmapCache = null;
+    private static long nativeBitmapCacheBytes = 0L;
+
+    // 流式位图（同一位图头每次换序号，如软光栅逐帧输出）只在本次调用里用一次：复用一块暂存副本，
+    // 不逐帧分配整帧、也不把每一帧塞进副本缓存（否则缓存被帧挤爆，真正的静态图被一起清掉）。
+    private static Dictionary<long, ulong> nativeHeaderSerials = null;
+    private static GuiBitmap streamBitmap = null;
+    private static uint streamSerial = 0x80000000U;
+
+    private static GuiBitmap TransientNativeBitmapLocked(nint bitmapPtr, nint pixelsPtr, int width, int height, int stridePx, ulong serial,
+                                                         int sx, int sy, int sw, int sh) {
+        if (GuiRuntime.nativeHeaderSerials == null) { GuiRuntime.nativeHeaderSerials = new Dictionary<long, ulong>(); }
+        long key = (long)bitmapPtr;
+        ulong prev = 0UL;
+        bool seen = GuiRuntime.nativeHeaderSerials.TryGetValue(key, out prev);
+        bool streaming = serial == 0UL || (seen && prev != serial)
+            || (long)width * (long)height * 4L > GuiRuntime.MaxNativeBitmapCacheBytes / 4L;
+        if (!seen && GuiRuntime.nativeHeaderSerials.Count >= 1024) { GuiRuntime.nativeHeaderSerials.Clear(); }
+        GuiRuntime.nativeHeaderSerials[key] = serial;
+        if (!streaming) { return GuiRuntime.CachedNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial); }
+        GuiBitmap bmp = GuiRuntime.streamBitmap;
+        if (bmp == null || bmp.Width != width || bmp.Height != height) {
+            bmp = new GuiBitmap(width, height);
+            if (!bmp.IsValid()) { return null; }
+            GuiRuntime.streamBitmap = bmp;
+        }
+        // 只复制本次要采样的源矩形（缩放核心只在该矩形内取样/夹取），矩形外的旧内容不会被读到。
+        int rx0 = 0; int ry0 = 0; int rx1 = width; int ry1 = height;
+        if (sw > 0) { rx0 = sx < 0 ? 0 : sx; long e = (long)sx + (long)sw; rx1 = e < (long)width ? (int)e : width; }
+        if (sh > 0) { ry0 = sy < 0 ? 0 : sy; long e = (long)sy + (long)sh; ry1 = e < (long)height ? (int)e : height; }
+        nint dBase = (nint)bmp.Pixels;
+        if (rx1 > rx0) {
+            for (int y = ry0; y < ry1; y = y + 1) {
+                NativeMemory.Copy(dBase + (nint)(((long)y * (long)width + (long)rx0) * 4L),
+                                  pixelsPtr + (nint)(((long)y * (long)stridePx + (long)rx0) * 4L), (rx1 - rx0) * 4);
+            }
+        }
+        // 像素每次都变：序号逐次递增，GPU 纹理缓存按（指针, 序号）失效；不可缓存缩放结果。
+        GuiRuntime.streamSerial = GuiRuntime.streamSerial == 0xFFFFFFFFU ? 0x80000000U : GuiRuntime.streamSerial + 1U;
+        bmp.Serial = GuiRuntime.streamSerial;
+        bmp.ScaleCacheable = false;
+        return bmp;
+    }
+
+    private static GuiBitmap CachedNativeBitmapLocked(nint bitmapPtr, nint pixelsPtr, int width, int height, int stridePx, ulong serial) {
+        if (serial == 0UL) { return GuiRuntime.ReadNativeBitmap(bitmapPtr); }
+        if (GuiRuntime.nativeBitmapCache == null) { GuiRuntime.nativeBitmapCache = new Dictionary<ulong, GuiNativeBitmapEntry>(); }
+        GuiNativeBitmapEntry e = null;
+        if (GuiRuntime.nativeBitmapCache.TryGetValue(serial, out e) && e != null && e.PixelsPtr == pixelsPtr
+            && e.Width == width && e.Height == height && e.Stride == stridePx && e.Bitmap != null) {
+            return e.Bitmap;
+        }
+        GuiBitmap bmp = GuiRuntime.ReadNativeBitmap(bitmapPtr);
+        if (bmp == null) { return null; }
+        long bytes = (long)width * (long)height * 4L;
+        if (bytes > GuiRuntime.MaxNativeBitmapCacheBytes / 4L) { return bmp; }
+        if (GuiRuntime.nativeBitmapCacheBytes + bytes > GuiRuntime.MaxNativeBitmapCacheBytes) {
+            GuiRuntime.nativeBitmapCache.Clear();
+            GuiRuntime.nativeBitmapCacheBytes = 0L;
+        }
+        bmp.ScaleCacheable = true;
+        GuiNativeBitmapEntry ne = new GuiNativeBitmapEntry();
+        ne.PixelsPtr = pixelsPtr;
+        ne.Width = width;
+        ne.Height = height;
+        ne.Stride = stridePx;
+        ne.Bitmap = bmp;
+        GuiRuntime.nativeBitmapCache[serial] = ne;
+        GuiRuntime.nativeBitmapCacheBytes = GuiRuntime.nativeBitmapCacheBytes + bytes;
+        return bmp;
+    }
+
+    private static GuiBitmap ReadNativeBitmap(nint bitmapPtr) {
+        nint pixelsPtr;
+        int width;
+        int height;
+        int stridePx;
+        ulong serial;
+        if (!GuiRuntime.TryParseNativeBitmapHeader(bitmapPtr, out pixelsPtr, out width, out height, out stridePx, out serial)) {
+            return null;
+        }
+        long spanPx = (long)(height - 1) * (long)stridePx + (long)width;
+        GuiBitmap bmp = new GuiBitmap(width, height);
+        if (!bmp.IsValid()) { return null; }
+        Span<uint> src = new Span<uint>(pixelsPtr, (int)spanPx);
+        uint[] dst = bmp.Pixels;
+        for (int y = 0; y < height; y = y + 1) {
+            int sRow = y * stridePx;
+            int dRow = y * width;
+            for (int x = 0; x < width; x = x + 1) { dst[dRow + x] = src[sRow + x]; }
+        }
+        uint s32 = (uint)(serial & 0xFFFFFFFFUL);
+        bmp.Serial = s32 != 0U ? s32 : 1U;
+        return bmp;
+    }
+
+    // 图像像素（直通 alpha ARGB，行宽 = width）供矢量图像着色采样；带序号的图像走副本缓存。
+    public static uint[] ImagePixels(nint bitmapPtr, out int width, out int height) {
+        width = 0;
+        height = 0;
+        nint pixelsPtr;
+        int w;
+        int h;
+        int stridePx;
+        ulong serial;
+        if (!GuiRuntime.TryParseNativeBitmapHeader(bitmapPtr, out pixelsPtr, out w, out h, out stridePx, out serial)) {
+            return null;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiBitmap bmp = GuiRuntime.CachedNativeBitmapLocked(bitmapPtr, pixelsPtr, w, h, stridePx, serial);
+            if (bmp == null || !bmp.IsValid()) { return null; }
+            width = bmp.Width;
+            height = bmp.Height;
+            return bmp.Pixels;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // ---- Surface Lifecycle & Backend ----
+
+    public static int CreateSurface(int width, int height) {
+        GuiRuntime.AcquireLock();
+        try {
+            return GuiRuntime.EnsureHostLocked().CreateSurface(width, height);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int DestroySurface(int id) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            bool invokeCpuCleanup = !h.IsGpuActive;
+            GuiRuntime.DropBitmapSlotLocked(id);
+            bool destroyed = h.DestroySurface(id);
+            if (destroyed && invokeCpuCleanup) { GuiRuntime.InvokeNativeCleanupCallbacks(id); }
+            return destroyed ? 1 : 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int SurfaceWidth(int id) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiSurface s = GuiRuntime.EnsureHostLocked().GetSurface(id);
+            return s != null && s.IsValid() ? s.Width : 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int SurfaceHeight(int id) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiSurface s = GuiRuntime.EnsureHostLocked().GetSurface(id);
+            return s != null && s.IsValid() ? s.Height : 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int SurfacePainted(int id) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiSurface s = GuiRuntime.EnsureHostLocked().GetSurface(id);
+            return s != null && s.IsValid() && s.Painted ? 1 : 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void SurfaceRelease(int surfaceId, int slot) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiSurface s = GuiRuntime.EnsureHostLocked().GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { s.ReleaseSnapshot(slot); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static nint GetPixels(int surfaceId) {
+        GuiRuntime.AcquireLock();
+        try {
+            return GuiRuntime.EnsureSurfacePixelMirrorLocked(GuiRuntime.EnsureHostLocked(), surfaceId);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static bool TryGetSurfaceCpuPixels(int surfaceId, out int width, out int height, out int stride, out uint[] pixels) {
+        width = 0;
+        height = 0;
+        stride = 0;
+        pixels = null;
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = h.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return false; }
+            h.SyncSurfaceToCpu(s);
+            width = s.Width;
+            height = s.Height;
+            stride = s.Stride;
+            pixels = s.Pixels;
+            return true;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static nint SurfaceBitmap(int surfaceId) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            if (GuiRuntime.EnsureSurfacePixelMirrorLocked(h, surfaceId) == (nint)0) { return (nint)0; }
+            GuiSurfaceBitmapSlot slot = null;
+            return GuiRuntime.bitmapSlots.TryGetValue(surfaceId, out slot) && slot != null ? slot.BitmapPtr : (nint)0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static bool TryGetSurfaceSize(int surfaceId, out int width, out int height) {
+        width = 0;
+        height = 0;
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = h.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return false; }
+            width = s.Width;
+            height = s.Height;
+            return width > 0 && height > 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int ReadPixel(int surfaceId, int x, int y) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = h.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return 0; }
+            // 越界读返回 -1（Canvas.GetPixel 的公开契约，与旧原生驱动一致）。
+            if (x < 0 || y < 0 || x >= s.Width || y >= s.Height) { return -1; }
+            h.SyncSurfaceToCpu(s);
+            return (int)s.GetPixel(x, y);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void PushClip(int surfaceId, int x, int y, int w, int h) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush5(GuiCommandStream.OpPushClip, surfaceId, x, y, w, h)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush5(GuiCommandStream.OpPushClip, surfaceId, x, y, w, h);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                s.PushClip(x, y, w, h);
+                hostInst.ActiveBackend.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void PopClip(int surfaceId) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush2(GuiCommandStream.OpPopClip, surfaceId, 0)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush2(GuiCommandStream.OpPopClip, surfaceId, 0);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                s.PopClip();
+                hostInst.ActiveBackend.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void ResetClip(int surfaceId) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                s.ResetClip();
+                hostInst.ActiveBackend.SetClip(s, s.ClipX0, s.ClipY0, s.ClipX1, s.ClipY1);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static string RenderBackend() {
+        GuiRuntime.AcquireLock();
+        try {
+            return GuiRuntime.EnsureHostLocked().IsGpuActive ? "gl" : "cpu";
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int SetRenderBackend(int mode) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            if (mode == 1 || mode == 2) {
+                if (h.EnableGpu()) {
+                    GuiRuntime.BindGpuCleanupHookLocked(h);
+                    return 1;
+                }
+                return 0;
+            }
+            h.DisableGpu();
+            GuiRuntime.gpuCleanupHookBound = false;
+            return 1;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void TrimIdleMemory() {
+        GuiRuntime.AcquireLock();
+        try {
+            if (GuiRuntime.host == null || GuiRuntime.host.IsDisposed) { return; }
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            if (h == null || h.IsDisposed) { return; }
+#if !ZAN_GUI_CPU_ONLY
+            if (h.IsGpuActive && h.GpuBackend != null) {
+                h.GpuBackend.TrimIdleMemory();
+            }
+#endif
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+            if (h.CpuBackend != null) {
+                h.CpuBackend.TrimIdleMemory();
+            }
+#endif
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // ---- GPU Interop ----
+
+#if !ZAN_GUI_CPU_ONLY
+    public static bool TryGpuBegin(int surfaceId, out GuiGpuFrame frame) {
+        frame = new GuiGpuFrame((nint)0, 0U, 0, 0, 0, 0, 0, 0, 0UL);
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            if (!h.BeginGpuFrame(surfaceId, out frame) || frame.ApiTable == (nint)0) {
+                return false;
+            }
+            GuiRuntime.BindGpuCleanupHookLocked(h);
+            return true;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+#endif
+
+    public static bool GpuIsGles() {
+#if !ZAN_GUI_CPU_ONLY
+        return GuiGlBindings.IsGles;
+#else
+        return false;
+#endif
+    }
+
+    public static int GpuBegin(int surfaceId, nint framePtr) {
+#if ZAN_GUI_CPU_ONLY
+        return 0;
+#else
+        if (framePtr == (nint)0) { return 0; }
+        GuiGpuFrame frame = new GuiGpuFrame((nint)0, 0U, 0, 0, 0, 0, 0, 0, 0UL);
+        if (!GuiRuntime.TryGpuBegin(surfaceId, out frame)) { return 0; }
+        int ptrSize = sizeof(nint);
+        Marshal.WriteIntPtr(framePtr, 0, frame.ApiTable);
+        Marshal.WriteInt32(framePtr, ptrSize, (int)frame.Framebuffer);
+        Marshal.WriteInt32(framePtr, ptrSize + 4, frame.Width);
+        Marshal.WriteInt32(framePtr, ptrSize + 8, frame.Height);
+        Marshal.WriteInt32(framePtr, ptrSize + 12, frame.ClipX);
+        Marshal.WriteInt32(framePtr, ptrSize + 16, frame.ClipY);
+        Marshal.WriteInt32(framePtr, ptrSize + 20, frame.ClipWidth);
+        Marshal.WriteInt32(framePtr, ptrSize + 24, frame.ClipHeight);
+        Marshal.WriteInt64(framePtr, GuiRuntime.GpuFrameOffEpoch(), (long)frame.Epoch);
+        return 1;
+#endif
+    }
+
+    public static void GpuEnd(int surfaceId) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked().EndGpuFrame(surfaceId);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void GpuEndOpaque(int surfaceId) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked().EndGpuFrameOpaque(surfaceId);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static uint GpuProgram(string vert, string frag) {
+        if (vert == null || frag == null || vert.Length == 0 || frag.Length == 0) { return 0U; }
+        GuiRuntime.AcquireLock();
+        try {
+            return GuiRuntime.EnsureHostLocked().GetOrCompileGpuProgram(vert, frag);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static uint GpuTexture(nint bitmapPtr) {
+        nint pixelsPtr;
+        int width;
+        int height;
+        int stridePx;
+        ulong serial;
+        if (!GuiRuntime.TryParseNativeBitmapHeader(bitmapPtr, out pixelsPtr, out width, out height, out stridePx, out serial)) {
+            return 0U;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            return GuiRuntime.EnsureHostLocked().GetOrUploadNativeGpuTexture(pixelsPtr, width, height, stridePx, serial);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static bool GpuRegisterCleanup(Action<int> cleanup) {
+        if (cleanup == null) { return false; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            for (int i = 0; i < GuiRuntime.managedCleanupCallbacks.Count; i = i + 1) {
+                if (GuiRuntime.managedCleanupCallbacks[i] == cleanup) {
+                    GuiRuntime.BindGpuCleanupHookLocked(h);
+                    return true;
+                }
+            }
+            if (GuiRuntime.managedCleanupCallbacks.Count >= GuiRuntime.MaxCleanupCallbacks) { return false; }
+            GuiRuntime.managedCleanupCallbacks.Add(cleanup);
+            GuiRuntime.BindGpuCleanupHookLocked(h);
+            return true;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int GpuRegisterCleanup(nint cleanupFn) {
+        if (cleanupFn == (nint)0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            for (int i = 0; i < GuiRuntime.cleanupCallbacks.Count; i = i + 1) {
+                if (GuiRuntime.cleanupCallbacks[i] == cleanupFn) {
+                    GuiRuntime.BindGpuCleanupHookLocked(h);
+                    return 1;
+                }
+            }
+            if (GuiRuntime.cleanupCallbacks.Count >= GuiRuntime.MaxCleanupCallbacks) { return 0; }
+            GuiRuntime.cleanupCallbacks.Add(cleanupFn);
+            GuiRuntime.BindGpuCleanupHookLocked(h);
+            return 1;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // ---- 2D Drawing Primitives ----
+
+    public static void Clear(int surfaceId, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush2(GuiCommandStream.OpClear, surfaceId, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush2(GuiCommandStream.OpClear, surfaceId, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked().Clear(surfaceId, (uint)color);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void ClearRect(int surfaceId, int x, int y, int w, int h, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush6(GuiCommandStream.OpClearRect, surfaceId, x, y, w, h, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush6(GuiCommandStream.OpClearRect, surfaceId, x, y, w, h, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.ClearRect(s, x, y, w, h, (uint)color); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillRect(int surfaceId, int x, int y, int w, int h, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush6(GuiCommandStream.OpFillRect, surfaceId, x, y, w, h, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush6(GuiCommandStream.OpFillRect, surfaceId, x, y, w, h, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked().FillRect(surfaceId, x, y, w, h, (uint)color);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // 矢量绘制的出口：已着色、已乘覆盖率的直通 alpha 图块按 Source-Over 叠到表面。
+    public static void BlendTile(int surfaceId, uint[] pixels, int x, int y, int w, int h) {
+        if (pixels == null || w <= 0 || h <= 0) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            hostInst.ActiveBackend.BlendTile(s, pixels, x, y, w, h);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static GuiSavedRegion SaveRegion(int surfaceId, int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0) { return null; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return null; }
+            return hostInst.ActiveBackend.SaveRegion(s, x, y, w, h);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void RestoreMasked(int surfaceId, GuiSavedRegion saved, byte[] mask, int x, int y, int w, int h) {
+        if (saved == null || mask == null || w <= 0 || h <= 0) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            hostInst.ActiveBackend.RestoreMasked(s, saved, mask, x, y, w, h);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillRects(int surfaceId, nint dataPtr, int count) {
+        if (dataPtr == (nint)0 || count < 1 || count > GuiRuntime.MaxBatchCount) { return; }
+        Span<int> data = new Span<int>(dataPtr, count * 5);
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            IGuiBackend be = hostInst.ActiveBackend;
+            for (int i = 0; i < count; i = i + 1) {
+                int b = i * 5;
+                be.FillRect(s, data[b], data[b + 1], data[b + 2], data[b + 3], (uint)data[b + 4]);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawRect(int surfaceId, int x, int y, int w, int h, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, 0, 15, color, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, 0, 15, color, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.DrawRound(s, x, y, w, h, 0, 15, (uint)color, thickness); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush8(GuiCommandStream.OpFillRound, surfaceId, x, y, w, h, radius, 15, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush8(GuiCommandStream.OpFillRound, surfaceId, x, y, w, h, radius, 15, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.FillRound(s, x, y, w, h, radius, 15, (uint)color); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillRoundedRectMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush8(GuiCommandStream.OpFillRound, surfaceId, x, y, w, h, radius, mask, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush8(GuiCommandStream.OpFillRound, surfaceId, x, y, w, h, radius, mask, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.FillRound(s, x, y, w, h, radius, mask, (uint)color); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillInitialShape(int surfaceId, int x, int y, int w, int h, int radius, int color) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked().FillInitialShape(surfaceId, x, y, w, h, radius, (uint)color);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, radius, 15, color, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, radius, 15, color, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.DrawRound(s, x, y, w, h, radius, 15, (uint)color, thickness); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawRoundedRectMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, radius, mask, color, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush9(GuiCommandStream.OpDrawRound, surfaceId, x, y, w, h, radius, mask, color, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.DrawRound(s, x, y, w, h, radius, mask, (uint)color, thickness); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void SurfaceRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int fill, int border, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush10(GuiCommandStream.OpSurfaceRound, surfaceId, x, y, w, h, radius, 15, fill, border, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush10(GuiCommandStream.OpSurfaceRound, surfaceId, x, y, w, h, radius, 15, fill, border, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.SurfaceRound(s, x, y, w, h, radius, 15, (uint)fill, (uint)border, thickness); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void SurfaceRoundedRectMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int fill, int border, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush10(GuiCommandStream.OpSurfaceRound, surfaceId, x, y, w, h, radius, mask, fill, border, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush10(GuiCommandStream.OpSurfaceRound, surfaceId, x, y, w, h, radius, mask, fill, border, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.SurfaceRound(s, x, y, w, h, radius, mask, (uint)fill, (uint)border, thickness); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void ShadowRoundedRect(int surfaceId, int x, int y, int w, int h, int radius, int blur, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush8(GuiCommandStream.OpShadowRound, surfaceId, x, y, w, h, radius, blur, color)) {
+                GuiRuntime.FlushCommandStream();
+                GuiRuntime.ActiveRecordStream().TryPush8(GuiCommandStream.OpShadowRound, surfaceId, x, y, w, h, radius, blur, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.ShadowRound(s, x, y, w, h, radius, blur, (uint)color); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void ShadowInsetRect(int surfaceId, int bx, int by, int bw, int bh, int br,
+                                       int hx, int hy, int hw, int hh, int hr, int blur, int color) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                hostInst.ActiveBackend.ShadowInset(s, bx, by, bw, bh, br, hx, hy, hw, hh, hr, blur, (uint)color);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillVGrad(int surfaceId, int x, int y, int w, int h, int colorTop, int colorBottom) {
+        GuiRuntime.FillVGradMask(surfaceId, x, y, w, h, 0, 15, colorTop, colorBottom);
+    }
+
+    public static void FillVGradMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int colorTop, int colorBottom) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush9(GuiCommandStream.OpFillVGrad, surfaceId, x, y, w, h, radius, mask, colorTop, colorBottom)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush9(GuiCommandStream.OpFillVGrad, surfaceId, x, y, w, h, radius, mask, colorTop, colorBottom);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.FillVGrad(s, x, y, w, h, radius, mask, (uint)colorTop, (uint)colorBottom); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillGradMask(int surfaceId, int x, int y, int w, int h, int radius, int mask, int dir, int colorFrom, int colorVia, int colorTo) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                hostInst.ActiveBackend.FillGrad(s, x, y, w, h, radius, mask, dir, (uint)colorFrom, (uint)colorVia, (uint)colorTo);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillCircle(int surfaceId, int cx, int cy, int radius, int color) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush5(GuiCommandStream.OpFillCircle, surfaceId, cx, cy, radius, color)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush5(GuiCommandStream.OpFillCircle, surfaceId, cx, cy, radius, color);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.FillCircle(s, cx, cy, radius, (uint)color); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillCircles(int surfaceId, nint dataPtr, int count) {
+        if (dataPtr == (nint)0 || count < 1 || count > GuiRuntime.MaxBatchCount) { return; }
+        Span<int> data = new Span<int>(dataPtr, count * 4);
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            IGuiBackend be = hostInst.ActiveBackend;
+            for (int i = 0; i < count; i = i + 1) {
+                int b = i * 4;
+                be.FillCircle(s, data[b], data[b + 1], data[b + 2], (uint)data[b + 3]);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawCircle(int surfaceId, int cx, int cy, int radius, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush6(GuiCommandStream.OpDrawCircle, surfaceId, cx, cy, radius, color, thickness)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush6(GuiCommandStream.OpDrawCircle, surfaceId, cx, cy, radius, color, thickness);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.DrawCircle(s, cx, cy, radius, (uint)color, thickness); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillRadial(int surfaceId, int cx, int cy, int radius, int color, int innerAlpha) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.FillRadial(s, cx, cy, radius, (uint)color, innerAlpha); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillRadials(int surfaceId, nint dataPtr, int count) {
+        if (dataPtr == (nint)0 || count < 1 || count > GuiRuntime.MaxBatchCount) { return; }
+        Span<int> data = new Span<int>(dataPtr, count * 5);
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            IGuiBackend be = hostInst.ActiveBackend;
+            for (int i = 0; i < count; i = i + 1) {
+                int b = i * 5;
+                be.FillRadial(s, data[b], data[b + 1], data[b + 2], (uint)data[b + 3], data[b + 4]);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void FillSector(int surfaceId, int cx, int cy, int rInner, int rOuter, int a0Deg, int a1Deg, int color) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.FillSector(s, cx, cy, rInner, rOuter, a0Deg, a1Deg, (uint)color); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawLine(int surfaceId, int x0, int y0, int x1, int y1, int color, int thickness) {
+        if (GuiRuntime.CanRecordStreamFast()) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPush6(GuiCommandStream.OpDrawLine, surfaceId, x0, y0, x1, y1, color)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPush6(GuiCommandStream.OpDrawLine, surfaceId, x0, y0, x1, y1, color);
+            }
+            // thickness 存放在槽位 7（紧随 color 之后）
+            long idx = (long)(st.Count - 1) * (long)GuiCommandStream.StrideInts;
+            if (idx >= 0L && st.BufferPtr != (nint)0) {
+                NativeMemory.At<int>(st.BufferPtr, idx + 7L) = thickness;
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.DrawLine(s, x0, y0, x1, y1, (uint)color, thickness); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawLineFxDirect(int surfaceId, int x0, int y0, int x1, int y1, int color, int thickness) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            int[] pts = GuiRuntime.EnsurePolyPtsScratchLocked(4);
+            pts[0] = x0;
+            pts[1] = y0;
+            pts[2] = x1;
+            pts[3] = y1;
+            hostInst.ActiveBackend.Polyline(s, pts, 2, (uint)color, thickness, 1);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawPolylinePoints(int surfaceId, List<int> xs, List<int> ys, int n, int color, int thickness, int fx) {
+        if (xs == null || ys == null || n < 2 || n > GuiRuntime.MaxPolyPoints) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            int[] pts = GuiRuntime.EnsurePolyPtsScratchLocked(n * 2);
+            for (int i = 0; i < n; i = i + 1) {
+                pts[i * 2] = xs[i];
+                pts[i * 2 + 1] = ys[i];
+            }
+            hostInst.ActiveBackend.Polyline(s, pts, n, (uint)color, thickness, fx);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawPolybatchLists(
+        int surfaceId,
+        List<int> ptsList,
+        List<int> countsList,
+        int totalPts,
+        int color,
+        int thickness,
+        int fx
+    ) {
+        if (ptsList == null || countsList == null) { return; }
+        int pathCount = countsList.Count;
+        if (pathCount < 1 || pathCount > GuiRuntime.MaxBatchCount || totalPts < 2 || totalPts > GuiRuntime.MaxPolyPoints) {
+            return;
+        }
+        int totalInts = totalPts * 2;
+        if (ptsList.Count < totalInts) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            int[] counts = GuiRuntime.EnsurePolyCountsScratchLocked(pathCount);
+            for (int i = 0; i < pathCount; i = i + 1) { counts[i] = countsList[i]; }
+            int[] pts = GuiRuntime.EnsurePolyPtsScratchLocked(totalInts);
+            for (int i = 0; i < totalInts; i = i + 1) { pts[i] = ptsList[i]; }
+            hostInst.ActiveBackend.Polybatch(s, pts, counts, pathCount, (uint)color, thickness, fx);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    private static void DispatchPolyline(int surfaceId, nint ptsPtr, int n, int color, int thickness, int fx) {
+        if (ptsPtr == (nint)0 || n < 2 || n > GuiRuntime.MaxPolyPoints) { return; }
+        int totalInts = n * 2;
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            int[] pts = GuiRuntime.EnsurePolyPtsScratchLocked(totalInts);
+            Span<int> src = new Span<int>(ptsPtr, totalInts);
+            for (int i = 0; i < totalInts; i = i + 1) { pts[i] = src[i]; }
+            hostInst.ActiveBackend.Polyline(s, pts, n, (uint)color, thickness, fx);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawPolyline(int surfaceId, nint ptsPtr, int n, int color, int thickness) {
+        GuiRuntime.DispatchPolyline(surfaceId, ptsPtr, n, color, thickness, 0);
+    }
+
+    public static void DrawPolylineFx(int surfaceId, nint ptsPtr, int n, int color, int thickness) {
+        GuiRuntime.DispatchPolyline(surfaceId, ptsPtr, n, color, thickness, 1);
+    }
+
+    private static void DispatchPolybatch(int surfaceId, nint ptsPtr, nint countsPtr, int pathCount, int color, int thickness, int fx) {
+        if (ptsPtr == (nint)0 || countsPtr == (nint)0 || pathCount < 1 || pathCount > GuiRuntime.MaxBatchCount) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return; }
+            int[] counts = GuiRuntime.EnsurePolyCountsScratchLocked(pathCount);
+            Span<int> cSpan = new Span<int>(countsPtr, pathCount);
+            int totalPts = 0;
+            for (int i = 0; i < pathCount; i = i + 1) {
+                int c = cSpan[i];
+                if (c < 0 || totalPts + c > GuiRuntime.MaxPolyPoints) { return; }
+                counts[i] = c;
+                totalPts = totalPts + c;
+            }
+            int totalInts = totalPts * 2;
+            int[] pts = GuiRuntime.EnsurePolyPtsScratchLocked(totalInts > 0 ? totalInts : 2);
+            if (totalInts > 0) {
+                Span<int> pSpan = new Span<int>(ptsPtr, totalInts);
+                for (int i = 0; i < totalInts; i = i + 1) { pts[i] = pSpan[i]; }
+            }
+            hostInst.ActiveBackend.Polybatch(s, pts, counts, pathCount, (uint)color, thickness, fx);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawPolybatch(int surfaceId, nint ptsPtr, nint countsPtr, int pathCount, int color, int thickness) {
+        GuiRuntime.DispatchPolybatch(surfaceId, ptsPtr, countsPtr, pathCount, color, thickness, 0);
+    }
+
+    public static void DrawPolybatchFx(int surfaceId, nint ptsPtr, nint countsPtr, int pathCount, int color, int thickness) {
+        GuiRuntime.DispatchPolybatch(surfaceId, ptsPtr, countsPtr, pathCount, color, thickness, 1);
+    }
+
+    // ---- Surface Blit, Pixels & Dump ----
+
+    public static void BlitPixels(int surfaceId, nint bitmapPtr, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
+        nint pixelsPtr;
+        int width;
+        int height;
+        int stridePx;
+        ulong serial;
+        if (!GuiRuntime.TryParseNativeBitmapHeader(bitmapPtr, out pixelsPtr, out width, out height, out stridePx, out serial)) {
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            if (hostInst.TryBlitNativePixels(surfaceId, pixelsPtr, width, height, stridePx, serial, dx, dy, dw, dh, sx, sy, sw, sh)) {
+                return;
+            }
+            GuiBitmap bmp = GuiRuntime.TransientNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial, sx, sy, sw, sh);
+            if (bmp != null) {
+                hostInst.BlitPixels(surfaceId, bmp, dx, dy, dw, dh, sx, sy, sw, sh);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void EvictYuvStream(ulong streamId) {
+        if (streamId == 0UL) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            if (GuiRuntime.host != null) {
+                GuiRuntime.host.EvictYuvStream(streamId);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static bool BlitYuv(
+        int surfaceId,
+        int format,
+        int colorSpace,
+        nint yPtr, int yStride,
+        nint uPtr, int uStride,
+        nint vPtr, int vStride,
+        int width, int height,
+        ulong streamId, ulong serial,
+        int dx, int dy, int dw, int dh,
+        int sx, int sy, int sw, int sh
+    ) {
+        return GuiRuntime.BlitYuvRounded(
+            surfaceId, format, colorSpace,
+            yPtr, yStride, uPtr, uStride, vPtr, vStride,
+            width, height, streamId, serial,
+            dx, dy, dw, dh, sx, sy, sw, sh, 0, 15
+        );
+    }
+
+    public static bool BlitYuvRounded(
+        int surfaceId,
+        int format,
+        int colorSpace,
+        nint yPtr, int yStride,
+        nint uPtr, int uStride,
+        nint vPtr, int vStride,
+        int width, int height,
+        ulong streamId, ulong serial,
+        int dx, int dy, int dw, int dh,
+        int sx, int sy, int sw, int sh,
+        int radius, int cornerMask
+    ) {
+        if (yPtr == (nint)0 || uPtr == (nint)0 || width <= 0 || height <= 0) { return false; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            return hostInst.TryBlitYuvRounded(
+                surfaceId, format, colorSpace,
+                yPtr, yStride, uPtr, uStride, vPtr, vStride,
+                width, height, streamId, serial,
+                dx, dy, dw, dh, sx, sy, sw, sh, radius, cornerMask
+            );
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void BlitPixelsBatch(int surfaceId, nint bitmapPtr, nint quadsPtr, int count) {
+        if (quadsPtr == (nint)0 || count <= 0 || count > GuiRuntime.MaxBatchQuads) { return; }
+        nint pixelsPtr;
+        int width;
+        int height;
+        int stridePx;
+        ulong serial;
+        if (!GuiRuntime.TryParseNativeBitmapHeader(bitmapPtr, out pixelsPtr, out width, out height, out stridePx, out serial)) {
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            if (hostInst.TryBlitNativePixelsBatch(surfaceId, pixelsPtr, width, height, stridePx, serial, quadsPtr, count)) {
+                return;
+            }
+            GuiBitmap bmp = GuiRuntime.TransientNativeBitmapLocked(bitmapPtr, pixelsPtr, width, height, stridePx, serial, 0, 0, 0, 0);
+            if (bmp == null) { return; }
+            int floatCount = count * 10;
+            float[] quads = GuiRuntime.quadBatchScratch;
+            if (quads == null || quads.Length < floatCount) {
+                int cap = quads != null && quads.Length > 0 ? quads.Length : 1024;
+                while (cap < floatCount) { cap = cap * 2; }
+                quads = new float[cap];
+                GuiRuntime.quadBatchScratch = quads;
+            }
+            NativeMemory.Copy((nint)quads, quadsPtr, (nint)(floatCount * 4));
+            hostInst.BlitPixelsBatch(surfaceId, bmp, quads, count);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void BlitSurface(int dstId, int srcId, int dstX, int dstY, int srcX, int srcY, int w, int h) {
+        if (w <= 0 || h <= 0) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface dst = hostInst.GetSurface(dstId);
+            GuiSurface src = hostInst.GetSurface(srcId);
+            if (dst == null || src == null || !dst.IsValid() || !src.IsValid()) { return; }
+#if !ZAN_GUI_CPU_ONLY
+            if (dstId != srcId && hostInst.IsGpuActive && hostInst.GpuBackend != null &&
+                hostInst.GpuBackend.BlitSurface(dst, src, dstX, dstY, srcX, srcY, w, h)) {
+                return;
+            }
+#endif
+            hostInst.SyncSurfaceToCpu(src);
+            hostInst.SyncSurfaceToCpu(dst);
+            int sx = srcX;
+            int sy = srcY;
+            int dx = dstX;
+            int dy = dstY;
+            int cw = w;
+            int ch = h;
+            if (sx < 0) { dx = dx - sx; cw = cw + sx; sx = 0; }
+            if (sy < 0) { dy = dy - sy; ch = ch + sy; sy = 0; }
+            if (sx + cw > src.Width) { cw = src.Width - sx; }
+            if (sy + ch > src.Height) { ch = src.Height - sy; }
+            if (dx < dst.ClipX0) { int cut = dst.ClipX0 - dx; dx = dx + cut; sx = sx + cut; cw = cw - cut; }
+            if (dy < dst.ClipY0) { int cut = dst.ClipY0 - dy; dy = dy + cut; sy = sy + cut; ch = ch - cut; }
+            if (dx + cw > dst.ClipX1) { cw = dst.ClipX1 - dx; }
+            if (dy + ch > dst.ClipY1) { ch = dst.ClipY1 - dy; }
+            if (cw <= 0 || ch <= 0) { return; }
+            uint[] sp = src.Pixels;
+            uint[] dp = dst.Pixels;
+            if (dstId == srcId && dy > sy) {
+                for (int row = ch - 1; row >= 0; row = row - 1) {
+                    int sRow = (sy + row) * src.Stride + sx;
+                    int dRow = (dy + row) * dst.Stride + dx;
+                    for (int col = 0; col < cw; col = col + 1) { dp[dRow + col] = sp[sRow + col]; }
+                }
+            } else if (dstId == srcId && dy == sy && dx > sx) {
+                for (int row = 0; row < ch; row = row + 1) {
+                    int sRow = (sy + row) * src.Stride + sx;
+                    int dRow = (dy + row) * dst.Stride + dx;
+                    for (int col = cw - 1; col >= 0; col = col - 1) { dp[dRow + col] = sp[sRow + col]; }
+                }
+            } else {
+                for (int row = 0; row < ch; row = row + 1) {
+                    int sRow = (sy + row) * src.Stride + sx;
+                    int dRow = (dy + row) * dst.Stride + dx;
+                    for (int col = 0; col < cw; col = col + 1) { dp[dRow + col] = sp[sRow + col]; }
+                }
+            }
+            dst.MarkDirty(dx, dy, dx + cw, dy + ch);
+#if !ZAN_GUI_CPU_ONLY
+            if (hostInst.IsGpuActive && hostInst.GpuBackend != null) { hostInst.GpuBackend.SyncFromCpu(dst); }
+#endif
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void BlitSurfaceScaled(int dstId, int srcId, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.EnsureHostLocked().BlitSurfaceScaled(dstId, srcId, dx, dy, dw, dh, sx, sy, sw, sh);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void CompositeSurface(int dstId, int srcId, int x, int y, int w, int h, int scalePm, int degTenths, int opacityPm) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface dst = hostInst.GetSurface(dstId);
+            GuiSurface src = hostInst.GetSurface(srcId);
+            if (dst != null && src != null && dst.IsValid() && src.IsValid()) {
+                hostInst.ActiveBackend.CompositeSurface(dst, src, x, y, w, h, scalePm, degTenths, opacityPm);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // CSS filter 颜色矩阵（m：20 个 float 行主序 4×5），原地作用于表面区域。
+    public static void ColorMatrix(int surfaceId, int x, int y, int w, int h, float[] m) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) {
+                hostInst.ActiveBackend.ColorMatrix(s, x, y, w, h, m);
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    private static void WriteLe32(byte[] buf, int offset, uint val) {
+        buf[offset] = (byte)(val & 255U);
+        buf[offset + 1] = (byte)((val >> 8) & 255U);
+        buf[offset + 2] = (byte)((val >> 16) & 255U);
+        buf[offset + 3] = (byte)((val >> 24) & 255U);
+    }
+
+    private static void WriteLe16(byte[] buf, int offset, uint val) {
+        buf[offset] = (byte)(val & 255U);
+        buf[offset + 1] = (byte)((val >> 8) & 255U);
+    }
+
+    public static int SurfaceDump(int surfaceId, string path) {
+        if (path == null || path.Length == 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return 0; }
+            hostInst.SyncSurfaceToCpu(s);
+            int w = s.Width;
+            int h = s.Height;
+            int strideOut = (w * 3 + 3) & ~3;
+            uint dataSize = (uint)(strideOut * h);
+            uint fileSize = 54U + dataSize;
+            byte[] bmp = new byte[(int)fileSize];
+            bmp[0] = (byte)66;
+            bmp[1] = (byte)77;
+            GuiRuntime.WriteLe32(bmp, 2, fileSize);
+            GuiRuntime.WriteLe32(bmp, 10, 54U);
+            GuiRuntime.WriteLe32(bmp, 14, 40U);
+            GuiRuntime.WriteLe32(bmp, 18, (uint)w);
+            GuiRuntime.WriteLe32(bmp, 22, (uint)h);
+            GuiRuntime.WriteLe16(bmp, 26, 1U);
+            GuiRuntime.WriteLe16(bmp, 28, 24U);
+            GuiRuntime.WriteLe32(bmp, 34, dataSize);
+            uint[] px = s.Pixels;
+            for (int y = 0; y < h; y = y + 1) {
+                int srcRow = (h - 1 - y) * s.Stride;
+                int dstRow = 54 + y * strideOut;
+                for (int x = 0; x < w; x = x + 1) {
+                    uint argb = px[srcRow + x];
+                    bmp[dstRow + x * 3] = (byte)(argb & 255U);
+                    bmp[dstRow + x * 3 + 1] = (byte)((argb >> 8) & 255U);
+                    bmp[dstRow + x * 3 + 2] = (byte)((argb >> 16) & 255U);
+                }
+            }
+            try { File.WriteAllBytes(path, bmp); return 1; } catch (Exception) { return 0; }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int WritePixels(int surfaceId, string path, int x, int y, int width, int height) {
+        if (path == null || path.Length == 0) { return -1; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return -1; }
+            hostInst.SyncSurfaceToCpu(s);
+            if (x < 0 || y < 0 || width <= 0 || height <= 0 || x > s.Width - width || y > s.Height - height) { return -1; }
+            long totalBytesL = 24L + (long)width * (long)height * 4L;
+            if (totalBytesL <= 0L || totalBytesL > 536870912L) { return -1; }
+            int totalBytes = (int)totalBytesL;
+            byte[] buf = new byte[totalBytes];
+            buf[0] = (byte)90;
+            buf[1] = (byte)80;
+            buf[2] = (byte)88;
+            buf[3] = (byte)49;
+            GuiRuntime.WriteLe32(buf, 4, (uint)x);
+            GuiRuntime.WriteLe32(buf, 8, (uint)y);
+            GuiRuntime.WriteLe32(buf, 12, (uint)width);
+            GuiRuntime.WriteLe32(buf, 16, (uint)height);
+            GuiRuntime.WriteLe32(buf, 20, 4U);
+            int off = 24;
+            uint[] px = s.Pixels;
+            for (int row = 0; row < height; row = row + 1) {
+                int sRow = (y + row) * s.Stride + x;
+                for (int col = 0; col < width; col = col + 1) {
+                    GuiRuntime.WriteLe32(buf, off, px[sRow + col]);
+                    off = off + 4;
+                }
+            }
+            try { File.WriteAllBytes(path, buf); return totalBytes; } catch (Exception) { return -2; }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // ---- Blur, Snapshot, Glass Cache & Form Paint Region ----
+
+    public static void BlurRect(int surfaceId, int x, int y, int w, int h, int radius) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.Blur(s, x, y, w, h, radius, -1, 1, 0, 0); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void BlurRectCached(int surfaceId, int x, int y, int w, int h, int radius, int slot, int dirty) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.Blur(s, x, y, w, h, radius, slot, dirty, 0, 0); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void BlurRoundCached(int surfaceId, int x, int y, int w, int h, int radius, int slot, int dirty, int cornerRadius, int cornerMask) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.Blur(s, x, y, w, h, radius, slot, dirty, cornerRadius, cornerMask); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int BlurPartialMissTake() {
+        GuiRuntime.AcquireLock();
+        try {
+#if !ZAN_GUI_CPU_ONLY && !ZAN_GUI_NO_CPU
+            int n = GuiRuntime.blurPartialMissCount + CpuGuiBackend.BlurPartialMisses + GuiGlBackend.TakeBlurPartialMisses();
+#elif !ZAN_GUI_CPU_ONLY
+            int n = GuiRuntime.blurPartialMissCount + GuiGlBackend.TakeBlurPartialMisses();
+#else
+            int n = GuiRuntime.blurPartialMissCount + CpuGuiBackend.BlurPartialMisses;
+#endif
+            GuiRuntime.blurPartialMissCount = 0;
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+            CpuGuiBackend.BlurPartialMisses = 0;
+#endif
+            return n;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void SnapshotRect(int surfaceId, int x, int y, int w, int h, int slot) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.Snapshot(s, x, y, w, h, slot); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void SnapshotPatchRect(int surfaceId, int x, int y, int w, int h, int slot) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s != null && s.IsValid()) { hostInst.ActiveBackend.SnapshotPatch(s, x, y, w, h, slot); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int RestoreRect(int surfaceId, int x, int y, int w, int h, int slot) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return 0; }
+            return hostInst.ActiveBackend.Restore(s, x, y, w, h, slot, false) ? 1 : 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int RestoreSubRect(int surfaceId, int x, int y, int w, int h, int slot) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return 0; }
+            return hostInst.ActiveBackend.Restore(s, x, y, w, h, slot, true) ? 1 : 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    // ---- Text, Font & Stats ----
+
+    private static int EnsureDefaultFontLocked(GuiHost hostInst) {
+        if (GuiRuntime.defaultFontId > 0 && hostInst.GetFont(GuiRuntime.defaultFontId) != null) {
+            return GuiRuntime.defaultFontId;
+        }
+        if (GuiRuntime.defaultFontTried) { return 0; }
+        GuiRuntime.defaultFontTried = true;
+        // 各平台主字体候选与回退链（CJK / emoji / 符号，含系统字体目录发现）见 SystemFontCatalog。
+        if (FontFallbackChain.CandidateCount == 0) { SystemFontCatalog.InstallDefaultFallbacks(); }
+        string[] candidates = SystemFontCatalog.PrimaryCandidates();
+        for (int i = 0; i < candidates.Length; i = i + 1) {
+            if (File.Exists(candidates[i])) {
+                int id = hostInst.LoadFont(candidates[i], 0);
+                TrueTypeFont loaded = id > 0 ? hostInst.GetFont(id) : null;
+                // 只接受有轮廓（glyf 或 CFF/CFF2）的字体。
+                if (loaded != null && loaded.HasOutlines) {
+                    GuiRuntime.defaultFontId = id;
+                    return id;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // 按字族名（name 表字族/全名，大小写不敏感）+ 字重 + 斜体选系统字体作默认文字字体；
+    // 空串恢复平台默认。找不到返回 0 且保持当前字体。
+    private static Dictionary<string, int> familyFontIds = null;
+
+    public static int SetTextFamily(string family) {
+        return GuiRuntime.SetTextFamily(family, 400, false);
+    }
+
+    public static int SetTextFamily(string family, int weight, bool italic) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            if (family == null || family.Length == 0) {
+                GuiRuntime.defaultFontId = 0;
+                GuiRuntime.defaultFontTried = false;
+#if MACOS
+                GuiRuntime.useNativeDefaultFont = true;
+#endif
+                return GuiRuntime.EnsureDefaultFontLocked(hostInst) > 0 ? 1 : 0;
+            }
+            int id = GuiRuntime.LoadFamilyFontLocked(hostInst, family, weight, italic);
+            if (id <= 0) { return 0; }
+            GuiRuntime.defaultFontId = id;
+            GuiRuntime.defaultFontTried = true;
+#if MACOS
+            GuiRuntime.useNativeDefaultFont = false;
+#endif
+            return 1;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    private static int LoadFamilyFontLocked(GuiHost hostInst, string family, int weight, bool italic) {
+        if (FontFallbackChain.CandidateCount == 0) { SystemFontCatalog.InstallDefaultFallbacks(); }
+        string path = "";
+        int faceIndex = -1;
+        if (!SystemFontCatalog.FindFace(family, weight, italic, out path, out faceIndex)) { return 0; }
+        string faceKey = path + "#" + Convert.ToString(faceIndex);
+        if (GuiRuntime.familyFontIds == null) { GuiRuntime.familyFontIds = new Dictionary<string, int>(); }
+        int id = 0;
+        if (!GuiRuntime.familyFontIds.TryGetValue(faceKey, out id) || hostInst.GetFont(id) == null) {
+            id = hostInst.LoadFont(path, faceIndex);
+            GuiRuntime.familyFontIds[faceKey] = id;
+        }
+        TrueTypeFont loaded = id > 0 ? hostInst.GetFont(id) : null;
+        if (loaded == null || !loaded.HasOutlines) { return 0; }
+        return id;
+    }
+
+    // 系统里是否有该字族（name 表字族/全名精确匹配，大小写不敏感）。
+    public static int FontFaceMatches(string family) {
+        GuiRuntime.AcquireLock();
+        try {
+            return SystemFontCatalog.HasFamily(family) ? 1 : 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    private static void RecordTextAtlasLocked(string text, int fontSize, bool bold) {
+        if (GuiRuntime.textAtlas == null) { GuiRuntime.textAtlas = new Dictionary<string, GuiTextAtlasEntry>(); }
+        GuiRuntime.textAtlasTick = GuiRuntime.textAtlasTick + 1L;
+        string key = Convert.ToString(fontSize) + (bold ? ":B:" : ":R:") + text;
+        GuiTextAtlasEntry existing = null;
+        if (GuiRuntime.textAtlas.TryGetValue(key, out existing) && existing != null) {
+            existing.Stamp = GuiRuntime.textAtlasTick;
+            return;
+        }
+        int estW = text.Length * (fontSize > 4 ? fontSize : 4);
+        int estH = fontSize > 4 ? fontSize : 4;
+        int bytes = estW * estH;
+        if (bytes < 64) { bytes = 64; }
+        GuiRuntime.textAtlas[key] = new GuiTextAtlasEntry(key, bytes, GuiRuntime.textAtlasTick);
+        GuiRuntime.textAtlasBytes = GuiRuntime.textAtlasBytes + (long)bytes;
+        GuiRuntime.textAtlasStores = GuiRuntime.textAtlasStores + 1L;
+        if (GuiRuntime.textAtlas.Count > GuiRuntime.MaxTextAtlasEntries ||
+            GuiRuntime.textAtlasBytes > GuiRuntime.MaxTextAtlasBytes) {
+            long cutoff = GuiRuntime.textAtlasTick - (long)GuiRuntime.TextAtlasKeepEntries;
+            List<string> evict = new List<string>();
+            foreach (string k in GuiRuntime.textAtlas.Keys) {
+                GuiTextAtlasEntry e = GuiRuntime.textAtlas[k];
+                if (e == null || e.Stamp <= cutoff) { evict.Add(k); }
+            }
+            for (int i = 0; i < evict.Count; i = i + 1) {
+                string ek = evict[i];
+                GuiTextAtlasEntry e = null;
+                if (GuiRuntime.textAtlas.TryGetValue(ek, out e) && e != null) {
+                    GuiRuntime.textAtlasBytes = GuiRuntime.textAtlasBytes - (long)e.Bytes;
+                    if (GuiRuntime.textAtlasBytes < 0L) { GuiRuntime.textAtlasBytes = 0L; }
+                }
+                GuiRuntime.textAtlas.Remove(ek);
+                GuiRuntime.textAtlasSwept = GuiRuntime.textAtlasSwept + 1L;
+            }
+        }
+    }
+
+#if MACOS
+    private static bool DrawNativeTextLocked(GuiHost host, int surfaceId, int x, int y, string text, uint color, int size, bool bold) {
+        GuiSurface surface = host.GetSurface(surfaceId);
+        if (surface == null || !surface.IsValid()) { return false; }
+        GuiGlyphTile mask = MacCoreText.Rasterize(text, size, bold);
+        if (mask == null || !mask.IsValid()) { return false; }
+        // 2048 = GuiGlGlyphAtlas.Dim; spelled out because ZAN_GUI_CPU_ONLY builds (zan-gui-aot)
+        // do not import Gui.Graphics.Gl, yet still compile this macOS path.
+        if (mask.Width > 2048 - 2 || mask.Height > 2048 - 2) { return false; }
+        // The cached mask is zero-bearing with a stable id, so the GPU atlas keeps it resident.
+        int pad = MacCoreText.Padding(size);
+        host.DrawSingleGlyphTile(surface, mask, x - pad, y - pad, color);
+        return true;
+    }
+#endif
+
+    internal static void ExecuteTextCmdLocked(GuiHost hostInst, int surfaceId, int x, int y, string text,
+                                              int color, int fontSize, string fontFamily,
+                                              bool bold, bool italic, bool hasFamily, int angleDeg) {
+        if (hasFamily) {
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            if (rf == null || rf.FontId <= 0) { return; }
+            hostInst.DrawTextStyled(surfaceId, rf.FontId, x, y, text, (uint)color, (float)fontSize, rf.NeedFauxBold, rf.NeedOblique, angleDeg);
+        } else {
+            bool drawn = false;
+#if MACOS
+            if (GuiRuntime.useNativeDefaultFont && angleDeg % 360 == 0) {
+                drawn = GuiRuntime.DrawNativeTextLocked(hostInst, surfaceId, x, y, text, (uint)color, fontSize, bold);
+            }
+#endif
+            if (!drawn) {
+                if (bold) {
+                    GuiResolvedFont rfBold = GuiRuntime.ResolveFontLocked(hostInst, "", true, false);
+                    if (rfBold != null && rfBold.FontId > 0) {
+                        hostInst.DrawTextStyled(surfaceId, rfBold.FontId, x, y, text, (uint)color, (float)fontSize, rfBold.NeedFauxBold, false, angleDeg);
+                        drawn = true;
+                    }
+                }
+                if (!drawn) {
+                    int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
+                    if (fontId <= 0) { return; }
+                    hostInst.DrawTextStyled(surfaceId, fontId, x, y, text, (uint)color, (float)fontSize, bold, false, angleDeg);
+                }
+            }
+        }
+        if (GuiRuntime.textStatEnabled != 0) {
+            GuiRuntime.RecordTextAtlasLocked(text, fontSize, bold);
+            if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
+            GuiRuntime.textStats[0] = GuiRuntime.textStats[0] + 1L;
+            GuiRuntime.textStats[1] = GuiRuntime.textStats[1] + (long)text.Length;
+        }
+    }
+
+    private static void DrawTextStyled(int surfaceId, int x, int y, string text, int color, int fontSize, bool bold, int angleDeg) {
+        if (text == null || text.Length == 0 || fontSize <= 0) { return; }
+        if (GuiRuntime.CanRecordStreamFast() && GuiRuntime.textStatEnabled == 0) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            if (!st.TryPushText(surfaceId, x, y, text, color, fontSize, "", bold, false, angleDeg)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPushText(surfaceId, x, y, text, color, fontSize, "", bold, false, angleDeg);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiRuntime.ExecuteTextCmdLocked(hostInst, surfaceId, x, y, text, color, fontSize, "", bold, false, false, angleDeg);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    private static string NormalizeFontFamily(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s == "") { return ""; }
+        if (s == "微软雅黑" || s == "微软雅黑 Light") { return "msyh"; }
+        if (s == "宋体" || s == "新宋体") { return "simsun"; }
+        if (s == "黑体") { return "simhei"; }
+        if (s == "楷体" || s == "楷体_GB2312") { return "simkai"; }
+        if (s == "仿宋" || s == "仿宋_GB2312") { return "simfang"; }
+        if (s == "等线" || s == "等线 Light") { return "dengxian"; }
+        if (s == "华文宋体") { return "stsong"; }
+        if (s == "华文楷体") { return "stkaiti"; }
+        if (s == "华文仿宋") { return "stfangsong"; }
+        if (s == "华文中宋") { return "stzhongsong"; }
+        if (s == "隶书") { return "simli"; }
+        if (s == "幼圆") { return "simyou"; }
+        string low = s.ToLower();
+        if (low == "microsoft yahei" || low == "microsoft yahei ui" || low == "msyh"
+            || low == "pingfang sc" || low == "noto sans sc" || low == "noto sans cjk sc") { return "msyh"; }
+        if (low == "simsun" || low == "nsimsun" || low == "songti sc" || low == "songti tc"
+            || low == "noto serif sc" || low == "noto serif cjk sc") { return "simsun"; }
+        if (low == "simhei" || low == "heiti sc" || low == "heiti tc") { return "simhei"; }
+        if (low == "simkai" || low == "kaiti" || low == "kaiti sc") { return "simkai"; }
+        if (low == "simfang" || low == "fangsong") { return "simfang"; }
+        if (low == "dengxian" || low == "dengxian light") { return "dengxian"; }
+        if (low == "stsong") { return "stsong"; }
+        if (low == "stkaiti") { return "stkaiti"; }
+        if (low == "stfangsong") { return "stfangsong"; }
+        if (low == "stzhongsong") { return "stzhongsong"; }
+        if (low == "simli" || low == "lisu") { return "simli"; }
+        if (low == "simyou" || low == "youyuan") { return "simyou"; }
+        if (low == "times new roman" || low == "times" || low == "liberation serif") { return "times"; }
+        if (low == "calibri" || low == "calibri light") { return "calibri"; }
+        if (low == "cambria" || low == "cambria math") { return "cambria"; }
+        if (low == "consolas") { return "consolas"; }
+        if (low == "cascadia code" || low == "cascadia mono") { return "cascadia"; }
+        if (low == "courier new" || low == "courier" || low == "liberation mono" || low == "dejavu sans mono") { return "courier"; }
+        if (low == "georgia") { return "georgia"; }
+        if (low == "segoe ui" || low == "segoe ui light" || low == "segoe ui semibold") { return "segoeui"; }
+        if (low == "arial" || low == "helvetica" || low == "liberation sans" || low == "dejavu sans") { return "arial"; }
+        if (low == "tahoma") { return "tahoma"; }
+        if (low == "verdana") { return "verdana"; }
+        return "";
+    }
+
+    private static int LoadFontByPathLocked(GuiHost hostInst, string path) {
+        if (hostInst == null || path == null || path == "") { return 0; }
+        if (GuiRuntime.pathFontIds == null) {
+            GuiRuntime.pathFontIds = new Dictionary<string, int>();
+        }
+        int existingId = 0;
+        if (GuiRuntime.pathFontIds.TryGetValue(path, out existingId) && existingId > 0) {
+            if (hostInst.GetFont(existingId) != null) { return existingId; }
+        }
+        if (!File.Exists(path)) {
+            GuiRuntime.pathFontIds[path] = 0;
+            return 0;
+        }
+        int id = hostInst.LoadFont(path, 0);
+        TrueTypeFont loaded = id > 0 ? hostInst.GetFont(id) : null;
+        if (loaded != null && loaded.HasOutlines) {
+            GuiRuntime.pathFontIds[path] = id;
+            return id;
+        }
+        GuiRuntime.pathFontIds[path] = 0;
+        return 0;
+    }
+
+    private static string ResolveStyledFontPath(string normFam, bool bold, bool italic,
+        out bool gotBold, out bool gotItalic) {
+        gotBold = false;
+        gotItalic = false;
+#if WINDOWS
+        if (normFam == "msyh") {
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\msyhbd.ttc"; }
+            return "C:\\Windows\\Fonts\\msyh.ttc";
+        }
+        if (normFam == "simsun") { return "C:\\Windows\\Fonts\\simsun.ttc"; }
+        if (normFam == "simhei") { return "C:\\Windows\\Fonts\\simhei.ttf"; }
+        if (normFam == "simkai") { return "C:\\Windows\\Fonts\\simkai.ttf"; }
+        if (normFam == "simfang") { return "C:\\Windows\\Fonts\\simfang.ttf"; }
+        if (normFam == "dengxian") {
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\Dengb.ttf"; }
+            return "C:\\Windows\\Fonts\\Deng.ttf";
+        }
+        if (normFam == "stsong") { return "C:\\Windows\\Fonts\\STSONG.TTF"; }
+        if (normFam == "stkaiti") { return "C:\\Windows\\Fonts\\STKAITI.TTF"; }
+        if (normFam == "stfangsong") { return "C:\\Windows\\Fonts\\STFANGSO.TTF"; }
+        if (normFam == "stzhongsong") { return "C:\\Windows\\Fonts\\STZHONGS.TTF"; }
+        if (normFam == "simli") { return "C:\\Windows\\Fonts\\SIMLI.TTF"; }
+        if (normFam == "simyou") { return "C:\\Windows\\Fonts\\SIMYOU.TTF"; }
+        if (normFam == "times") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\timesbi.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\timesbd.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\timesi.ttf"; }
+            return "C:\\Windows\\Fonts\\times.ttf";
+        }
+        if (normFam == "calibri") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\calibriz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\calibrib.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\calibrii.ttf"; }
+            return "C:\\Windows\\Fonts\\calibri.ttf";
+        }
+        if (normFam == "cambria") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\cambriaz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\cambriab.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\cambriai.ttf"; }
+            return "C:\\Windows\\Fonts\\cambria.ttc";
+        }
+        if (normFam == "consolas") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\consolaz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\consolab.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\consolai.ttf"; }
+            return "C:\\Windows\\Fonts\\consola.ttf";
+        }
+        if (normFam == "cascadia") {
+            return "C:\\Windows\\Fonts\\CascadiaMono.ttf";
+        }
+        if (normFam == "courier") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\courbi.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\courbd.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\couri.ttf"; }
+            return "C:\\Windows\\Fonts\\cour.ttf";
+        }
+        if (normFam == "georgia") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\georgiaz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\georgiab.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\georgiai.ttf"; }
+            return "C:\\Windows\\Fonts\\georgia.ttf";
+        }
+        if (normFam == "segoeui") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\segoeuiz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\segoeuib.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\segoeuii.ttf"; }
+            return "C:\\Windows\\Fonts\\segoeui.ttf";
+        }
+        if (normFam == "arial") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\arialbi.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\arialbd.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\ariali.ttf"; }
+            return "C:\\Windows\\Fonts\\arial.ttf";
+        }
+        if (normFam == "tahoma") {
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\tahomabd.ttf"; }
+            return "C:\\Windows\\Fonts\\tahoma.ttf";
+        }
+        if (normFam == "verdana") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "C:\\Windows\\Fonts\\verdanaz.ttf"; }
+            if (bold) { gotBold = true; return "C:\\Windows\\Fonts\\verdanab.ttf"; }
+            if (italic) { gotItalic = true; return "C:\\Windows\\Fonts\\verdanai.ttf"; }
+            return "C:\\Windows\\Fonts\\verdana.ttf";
+        }
+#elif MACOS
+        if (normFam == "simsun" || normFam == "stsong") { return "/System/Library/Fonts/Supplemental/Songti.ttc"; }
+        if (normFam == "simkai" || normFam == "stkaiti") { return "/System/Library/Fonts/Supplemental/Kaiti.ttc"; }
+        if (normFam == "times") {
+            if (bold && italic) { gotBold = true; gotItalic = true; return "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf"; }
+            if (bold) { gotBold = true; return "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf"; }
+            if (italic) { gotItalic = true; return "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf"; }
+            return "/System/Library/Fonts/Supplemental/Times New Roman.ttf";
+        }
+        if (normFam == "georgia") { return "/System/Library/Fonts/Supplemental/Georgia.ttf"; }
+        if (normFam == "courier" || normFam == "consolas") { return "/System/Library/Fonts/Supplemental/Courier New.ttf"; }
+        if (normFam == "arial") { return "/System/Library/Fonts/Supplemental/Arial.ttf"; }
+#elif LINUX
+        if (normFam == "times" || normFam == "georgia") { return "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"; }
+        if (normFam == "consolas" || normFam == "courier") { return "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"; }
+        if (normFam == "arial") { return "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"; }
+#endif
+        return "";
+    }
+
+    private static GuiResolvedFont ResolveFontLocked(GuiHost hostInst, string fontFamily, bool bold, bool italic) {
+        string norm = GuiRuntime.NormalizeFontFamily(fontFamily);
+        string key = norm + (bold ? ":B" : ":R") + (italic ? "I" : "");
+        if (GuiRuntime.styledFonts == null) {
+            GuiRuntime.styledFonts = new Dictionary<string, GuiResolvedFont>();
+        }
+        GuiResolvedFont cached = null;
+        if (GuiRuntime.styledFonts.TryGetValue(key, out cached) && cached != null) {
+            if (cached.FontId > 0 && hostInst.GetFont(cached.FontId) != null) {
+                return cached;
+            }
+        }
+        string effNorm = norm;
+#if WINDOWS
+        if (effNorm == "") { effNorm = "msyh"; }
+#endif
+        int resolvedId = 0;
+        bool needFauxBold = bold;
+        bool needOblique = italic;
+        if (norm != "") {
+            resolvedId = GuiRuntime.LoadFamilyFontLocked(hostInst, fontFamily.Trim(), bold ? 700 : 400, italic);
+            TrueTypeFont face = resolvedId > 0 ? hostInst.GetFont(resolvedId) : null;
+            if (face != null) {
+                needFauxBold = bold && face.Weight < 600;
+                needOblique = italic && !face.IsItalic;
+            }
+        }
+        if (resolvedId <= 0 && effNorm != "") {
+            bool gotB = false;
+            bool gotI = false;
+            string p1 = GuiRuntime.ResolveStyledFontPath(effNorm, bold, italic, out gotB, out gotI);
+            resolvedId = GuiRuntime.LoadFontByPathLocked(hostInst, p1);
+            if (resolvedId <= 0 && (bold || italic)) {
+                string p2 = GuiRuntime.ResolveStyledFontPath(effNorm, false, false, out gotB, out gotI);
+                resolvedId = GuiRuntime.LoadFontByPathLocked(hostInst, p2);
+                gotB = false;
+                gotI = false;
+            }
+            if (resolvedId > 0) {
+                needFauxBold = bold && !gotB;
+                needOblique = italic && !gotI;
+            }
+        }
+        if (resolvedId <= 0) {
+            resolvedId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
+            needFauxBold = bold;
+            needOblique = italic;
+        }
+        GuiResolvedFont res = new GuiResolvedFont(resolvedId, needFauxBold, needOblique);
+        if (resolvedId > 0) {
+            GuiRuntime.styledFonts[key] = res;
+        }
+        return res;
+    }
+
+    public static void DrawTextEx(int surfaceId, int x, int y, string text, int color,
+        int fontSize, string fontFamily, bool bold, bool italic, int angleDeg) {
+        if (text == null || text.Length == 0 || fontSize <= 0) { return; }
+        if (GuiRuntime.CanRecordStreamFast() && GuiRuntime.textStatEnabled == 0) {
+            GuiCommandStream st = GuiRuntime.ActiveRecordStream();
+            string fam = fontFamily != null ? fontFamily : "";
+            if (!st.TryPushText(surfaceId, x, y, text, color, fontSize, fam, bold, italic, angleDeg)) {
+                GuiRuntime.FlushCommandStream();
+                st = GuiRuntime.ActiveRecordStream();
+                st.TryPushText(surfaceId, x, y, text, color, fontSize, fam, bold, italic, angleDeg);
+            }
+            GuiRuntime.streamHasPending = 1;
+            return;
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiRuntime.ExecuteTextCmdLocked(hostInst, surfaceId, x, y, text, color, fontSize,
+                fontFamily != null ? fontFamily : "", bold, italic, true, angleDeg);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int MeasureTextEx(string text, int fontSize, string fontFamily, bool bold, bool italic) {
+        if (text == null || text.Length == 0 || fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            if (rf != null && rf.FontId > 0) {
+                float w = 0.0f;
+                float h = 0.0f;
+                hostInst.MeasureText(rf.FontId, text, (float)fontSize, out w, out h);
+                if (w > 0.0f) { return (int)(w + 0.5f); }
+            }
+            return (text.Length * fontSize * 6 + 5) / 10;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int FontHeightEx(int fontSize, string fontFamily, bool bold, bool italic) {
+        if (fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            TrueTypeFont font = (rf != null && rf.FontId > 0) ? hostInst.GetFont(rf.FontId) : null;
+            if (font != null) {
+                FontMetrics m = font.GetMetrics((float)fontSize);
+                if (m.IsValid && m.LineHeight > 0.0f) { return (int)(m.LineHeight + 0.5f); }
+            }
+            return (fontSize * 12 + 5) / 10;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int FontAscentEx(int fontSize, string fontFamily, bool bold, bool italic) {
+        if (fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            GuiResolvedFont rf = GuiRuntime.ResolveFontLocked(hostInst, fontFamily, bold, italic);
+            TrueTypeFont font = (rf != null && rf.FontId > 0) ? hostInst.GetFont(rf.FontId) : null;
+            if (font != null) {
+                FontMetrics m = font.GetMetrics((float)fontSize);
+                if (m.IsValid && m.Ascent > 0.0f) { return (int)(m.Ascent + 0.5f); }
+            }
+            return (fontSize * 8 + 5) / 10;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void DrawText(int surfaceId, int x, int y, string text, int color, int fontSize) {
+        GuiRuntime.DrawTextStyled(surfaceId, x, y, text, color, fontSize, false, 0);
+    }
+
+    public static void DrawTextBold(int surfaceId, int x, int y, string text, int color, int fontSize) {
+        GuiRuntime.DrawTextStyled(surfaceId, x, y, text, color, fontSize, true, 0);
+    }
+
+    public static void DrawTextRot(int surfaceId, int x, int y, string text, int color, int fontSize, int angleDeg) {
+        GuiRuntime.DrawTextStyled(surfaceId, x, y, text, color, fontSize, false, angleDeg);
+    }
+
+    public static int MeasureText(string text, int fontSize) {
+        if (text == null || text.Length == 0 || fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+#if MACOS
+            if (GuiRuntime.useNativeDefaultFont) {
+                int nativeMetric = MacCoreText.Measure(text, fontSize);
+                if (nativeMetric > 0) { return nativeMetric; }
+            }
+#endif
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
+            if (fontId > 0) {
+                float w = 0.0f;
+                float h = 0.0f;
+                hostInst.MeasureText(fontId, text, (float)fontSize, out w, out h);
+                if (w > 0.0f) { return (int)(w + 0.5f); }
+            }
+            return (text.Length * fontSize * 6 + 5) / 10;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int FontHeight(int fontSize) {
+        if (fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+#if MACOS
+            if (GuiRuntime.useNativeDefaultFont) {
+                int nativeMetric = MacCoreText.FontMetric(fontSize, true);
+                if (nativeMetric > 0) { return nativeMetric; }
+            }
+#endif
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
+            TrueTypeFont font = fontId > 0 ? hostInst.GetFont(fontId) : null;
+            if (font != null) {
+                FontMetrics m = font.GetMetrics((float)fontSize);
+                if (m.IsValid && m.LineHeight > 0.0f) { return (int)(m.LineHeight + 0.5f); }
+            }
+            return (fontSize * 12 + 5) / 10;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int FontAscent(int fontSize) {
+        if (fontSize <= 0) { return 0; }
+        GuiRuntime.AcquireLock();
+        try {
+#if MACOS
+            if (GuiRuntime.useNativeDefaultFont) {
+                int nativeMetric = MacCoreText.FontMetric(fontSize, false);
+                if (nativeMetric > 0) { return nativeMetric; }
+            }
+#endif
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            int fontId = GuiRuntime.EnsureDefaultFontLocked(hostInst);
+            TrueTypeFont font = fontId > 0 ? hostInst.GetFont(fontId) : null;
+            if (font != null) {
+                FontMetrics m = font.GetMetrics((float)fontSize);
+                if (m.IsValid && m.Ascent > 0.0f) { return (int)(m.Ascent + 0.5f); }
+            }
+            return (fontSize * 8 + 5) / 10;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static void TextStatEnable(int enabled) {
+        GuiRuntime.AcquireLock();
+        try {
+            GuiRuntime.textStatEnabled = enabled != 0 ? 1 : 0;
+            if (GuiRuntime.textStats == null) { GuiRuntime.textStats = new long[16]; }
+            if (enabled != 0) {
+                for (int i = 0; i < GuiRuntime.textStats.Length; i = i + 1) { GuiRuntime.textStats[i] = 0L; }
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static long TextStatRead(int idx) {
+        GuiRuntime.AcquireLock();
+        try {
+            if (idx == 76) { return GuiRuntime.textAtlasBytes; }
+            if (idx == 77) { return GuiRuntime.textAtlasStores; }
+            if (idx == 78) { return GuiRuntime.textAtlasSwept; }
+            if (GuiRuntime.textStats == null || idx < 0 || idx >= GuiRuntime.textStats.Length) { return 0L; }
+            return GuiRuntime.textStats[idx];
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+    }
+
+    public static int StatRead(int idx, int kind) {
+        if (GuiRuntime.streamHasPending != 0) {
+            GuiRuntime.FlushCommandStream();
+        }
+#if !ZAN_GUI_NO_CPU || ZAN_GUI_CPU_ONLY
+        return CpuGuiBackend.ReadStat(idx, kind);
+#else
+        return 0;
+#endif
+    }
+
+    // ---- Present Bridge ----
+
+    // 开启/关闭 2D 局部脏矩形上屏（Partial Present）：静态帧零重绘、小脏区仅 Blit 变化子矩形。
+    public static void SetPartialPresentEnabled(bool enabled) {
+#if !ZAN_GUI_CPU_ONLY
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            if (hostInst.GpuBackend != null) {
+                hostInst.GpuBackend.PartialPresentEnabled = enabled;
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+#endif
+    }
+
+    public static bool HasPresentDamage(int surfaceId) {
+#if ZAN_GUI_CPU_ONLY
+        return true;
+#else
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            if (!hostInst.IsGpuActive || hostInst.GpuBackend == null) { return true; }
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return false; }
+            return hostInst.GpuBackend.HasPresentDamage(s);
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+#endif
+    }
+
+    public static int PresentWindow(int surfaceId, nint nativeWindow) {
+#if ZAN_GUI_CPU_ONLY
+        return 0;
+#else
+        if (nativeWindow == (nint)0) { return 0; }
+        GuiRenderThread rt = GuiRuntime.renderThread;
+        if (rt != null && rt.IsRunning && Thread.CurrentId() == GuiRuntime.streamOwnerTid) {
+            GuiRuntime.streamHasPending = 0;
+            return rt.SubmitPresentAsync(surfaceId, nativeWindow);
+        }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            if (!hostInst.IsGpuActive || hostInst.GpuBackend == null) { return 0; }
+            GuiSurface s = hostInst.GetSurface(surfaceId);
+            if (s == null || !s.IsValid()) { return 0; }
+            return hostInst.GpuBackend.Present(s, nativeWindow) ? 1 : 0;
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+#endif
+    }
+
+    public static void ReleaseWindow(nint nativeWindow) {
+#if !ZAN_GUI_CPU_ONLY
+        if (nativeWindow == (nint)0) { return; }
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost hostInst = GuiRuntime.EnsureHostLocked();
+            if (hostInst.GpuBackend != null) { hostInst.GpuBackend.DropWindow(nativeWindow); }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+#endif
+    }
+
+    public static int GdiPresent(nint hwnd, int surfaceId, nint rectsPtr, int rectCount) {
+        GuiRuntime.EnsureHostLocked();
+        return EnginePal.Presenter.GdiPresent(hwnd, surfaceId, rectsPtr, rectCount);
+    }
+}

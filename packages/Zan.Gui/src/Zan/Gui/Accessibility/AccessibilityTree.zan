@@ -1,0 +1,484 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+using Zan.Gui.Backend.Platform.Abstractions;
+using Zan.Gui.Platform.Abstractions;
+namespace Zan.Gui.Accessibility;
+
+// App 控件树的无障碍快照（按需重建）：只暴露有语义的控件——Button、Label、Input、TextArea、Checkbox、
+// 列表（RowListBase 及其行）、Tabs（页签与当前页内容）；容器默认透明（子节点上提），
+// 设置了 A11yRole 的任意控件按该角色暴露（A11yRole = "none" 连同子树隐藏）。
+public class AccessibilityTree : IAccessibilitySource {
+    weak App app;
+    public string WindowName;
+    List<AccessibilityNode> nodes;
+    Dictionary<int, int> index;
+    Dictionary<long, int> virtualIds;
+    int rootId;
+    int builtAtMs;
+    bool dirty;
+    public int BuildCount;
+    // 快照有效期：辅助技术一次查询会连发大量属性读取，期内复用同一快照。
+    public int MaxAgeMs;
+
+    public AccessibilityTree(App app) {
+        this.app = app;
+        this.WindowName = "";
+        this.nodes = new List<AccessibilityNode>();
+        this.index = new Dictionary<int, int>();
+        this.virtualIds = new Dictionary<long, int>();
+        this.rootId = Zan.Gui.WidgetId.Next();
+        this.builtAtMs = 0;
+        this.dirty = true;
+        this.BuildCount = 0;
+        this.MaxAgeMs = 100;
+    }
+    public App Host() { return this.app; }
+    // 默认开启路径：标准控件的 AccessibilitySourceHint 经此取（必要时建立）App 的无障碍树并挂上平台桥。
+    public static IAccessibilitySource Activate(App app) {
+        if (app == null) { return null; }
+        return Accessibility.Attach(app).Tree;
+    }
+    public void Invalidate() { this.dirty = true; }
+
+    // 确保快照新鲜（过期或被标脏则重建）。
+    public void Refresh() {
+        int now = BackendWindow.GetTickMs();
+        if (!this.dirty && now - this.builtAtMs >= 0 && now - this.builtAtMs < this.MaxAgeMs) { return; }
+        this.Build();
+        this.builtAtMs = now;
+        this.dirty = false;
+    }
+    public List<AccessibilityNode> Nodes() {
+        this.Refresh();
+        return this.nodes;
+    }
+    public AccessibilityNode Node(int id) {
+        this.Refresh();
+        return this.Lookup(id);
+    }
+    AccessibilityNode Lookup(int id) {
+        int at = 0;
+        if (!this.index.TryGetValue(id, out at)) { return null; }
+        return this.nodes[at];
+    }
+
+    void Build() {
+        this.BuildCount = this.BuildCount + 1;
+        this.nodes.Clear();
+        this.index.Clear();
+        App a = this.app;
+        AccessibilityNode root = new AccessibilityNode(this.rootId, AccessibilityRole.Window);
+        root.Name = this.WindowName;
+        this.Add(root, null);
+        if (a == null) { return; }
+        root.Bounds(0, 0, a.window.ClientWidth(), a.window.ClientHeight());
+        this.Walk(a.rootControl, root);
+        Control popup = a.overlayHost != null ? a.overlayHost.ActiveRoot() : null;
+        if (popup != null && popup != a.rootControl) { this.Walk(popup, root); }
+    }
+    void Add(AccessibilityNode n, AccessibilityNode parent) {
+        if (this.index.ContainsKey(n.Id)) { return; }
+        this.index[n.Id] = this.nodes.Count;
+        this.nodes.Add(n);
+        if (parent != null) {
+            n.ParentId = parent.Id;
+            parent.Children.Add(n.Id);
+        }
+    }
+    void WalkChildren(Control c, AccessibilityNode parent) {
+        int n = c.ChildCount();
+        for (int i = 0; i < n; i = i + 1) { this.Walk(c.ChildAt(i), parent); }
+    }
+    void Walk(Control c, AccessibilityNode parent) {
+        if (c == null || !c.Visible) { return; }
+        string explicitRole = c.a11yRole;
+        if (explicitRole == "none") { return; }
+        AccessibilityNode n = this.Describe(c, explicitRole);
+        if (n == null) {
+            this.WalkChildren(c, parent);
+            // 输入根适配器（ControlInputHost 等）把真正的根包成 content 而不是子控件。
+            if (c is InputRootAdapter) {
+                Control inner = ((InputRootAdapter)c).ContentRoot();
+                if (inner != null && inner.parent != c) { this.Walk(inner, parent); }
+            }
+            return;
+        }
+        this.Add(n, parent);
+        if (n.Role == AccessibilityRole.TabGroup && c is Tabs) {
+            this.WalkTabs((Tabs)c, n);
+        } else if (n.Role == AccessibilityRole.List && c is RowListBase) {
+            this.WalkRows((RowListBase)c, n);
+        } else if (!AccessibilityTree.IsLeafRole(n.Role)) {
+            this.WalkChildren(c, n);
+        }
+    }
+    static bool IsLeafRole(string role) {
+        return role == AccessibilityRole.Button || role == AccessibilityRole.Text
+            || role == AccessibilityRole.TextField || role == AccessibilityRole.TextArea
+            || role == AccessibilityRole.CheckBox || role == AccessibilityRole.Tab
+            || role == AccessibilityRole.Switch || role == AccessibilityRole.Radio
+            || role == AccessibilityRole.Slider || role == AccessibilityRole.ComboBox;
+    }
+    static string DefaultRole(Control c) {
+        if (c is Tabs) { return AccessibilityRole.TabGroup; }
+        if (c is RowListBase) { return AccessibilityRole.List; }
+        if (c is TextArea) { return AccessibilityRole.TextArea; }
+        if (c is TextInputBase) { return AccessibilityRole.TextField; }
+        if (c is Checkbox) { return AccessibilityRole.CheckBox; }
+        if (c is Switch) { return AccessibilityRole.Switch; }
+        if (c is RadioGroup) { return AccessibilityRole.RadioGroup; }
+        if (c is Radio) { return AccessibilityRole.Radio; }
+        if (c is Slider) { return AccessibilityRole.Slider; }
+        if (c is SelectBox) { return AccessibilityRole.ComboBox; }
+        if (c is Button) { return AccessibilityRole.Button; }
+        if (c is Label) { return ((Label)c).GetText().Length > 0 ? AccessibilityRole.Text : ""; }
+        return "";
+    }
+    AccessibilityNode Describe(Control c, string explicitRole) {
+        string role = explicitRole != null && explicitRole.Length > 0 ? explicitRole : AccessibilityTree.DefaultRole(c);
+        if (role == "") { return null; }
+        AccessibilityNode n = new AccessibilityNode(c.CommonId(), role);
+        n.Source = c;
+        n.Bounds(c.bx, c.by, c.bw, c.bh);
+        App a = this.app;
+        if (c.InputFocusCapabilities() != 0) {
+            n.States = n.States | AccessibilityRole.StateFocusable;
+            if (a != null && c.IsFocused(a)) { n.States = n.States | AccessibilityRole.StateFocused; }
+        }
+        if (c.IsDisabled()) { n.States = n.States | AccessibilityRole.StateDisabled; }
+        string name = "";
+        if (c is Checkbox) {
+            Checkbox cb = (Checkbox)c;
+            name = cb.Str();
+            n.States = n.States | AccessibilityRole.StateCheckable;
+            if (cb.IsIndeterminate()) { n.States = n.States | AccessibilityRole.StateMixed; n.Value = "2"; }
+            else if (cb.IsChecked()) { n.States = n.States | AccessibilityRole.StateChecked; n.Value = "1"; }
+            else { n.Value = "0"; }
+            n.Actions.Add(AccessibilityRole.ActionPress);
+        } else if (c is Switch) {
+            n.States = n.States | AccessibilityRole.StateCheckable;
+            if (((Switch)c).IsChecked()) { n.States = n.States | AccessibilityRole.StateChecked; n.Value = "1"; }
+            else { n.Value = "0"; }
+            n.Actions.Add(AccessibilityRole.ActionPress);
+        } else if (c is Radio) {
+            Radio r = (Radio)c;
+            name = r.label != null ? r.label : "";
+            n.States = n.States | AccessibilityRole.StateSelectable;
+            if (r.IsSelected()) { n.States = n.States | AccessibilityRole.StateChecked | AccessibilityRole.StateSelected; n.Value = "1"; }
+            else { n.Value = "0"; }
+            n.Actions.Add(AccessibilityRole.ActionPress);
+        } else if (c is Slider) {
+            Slider s = (Slider)c;
+            n.Value = Convert.ToString(s.Low());
+            n.Description = Convert.ToString(s.minVal) + ".." + Convert.ToString(s.maxVal);
+            n.Actions.Add(AccessibilityRole.ActionIncrement);
+            n.Actions.Add(AccessibilityRole.ActionDecrement);
+        } else if (c is SelectBox) {
+            n.Value = ((SelectBox)c).SelectedLabel();
+            n.Actions.Add(AccessibilityRole.ActionPress);
+        } else if (c is Button) {
+            name = ((Button)c).Label();
+            if (name.Length == 0) { name = AccessibilityTree.CollectText(c); }
+            n.Actions.Add(AccessibilityRole.ActionPress);
+        } else if (c is TextInputBase) {
+            TextInputBase t = (TextInputBase)c;
+            bool secret = c is Input && ((Input)c).password;
+            if (secret) { n.States = n.States | AccessibilityRole.StateProtected; }
+            else { n.Value = t.GetText(); }
+            n.Description = t.hint != null ? t.hint : "";
+            if (c is TextArea && ((TextArea)c).IsReadOnly()) { n.States = n.States | AccessibilityRole.StateReadOnly; }
+        } else if (c is Label) {
+            name = ((Label)c).GetText();
+        } else if (c is RowListBase) {
+            RowListBase list = (RowListBase)c;
+            if (list.IsMultiSelect) { n.States = n.States | AccessibilityRole.StateMultiSelectable; }
+        }
+        if ((n.States & AccessibilityRole.StateFocusable) != 0) { n.Actions.Add(AccessibilityRole.ActionFocus); }
+        string label = c.a11yLabel;
+        n.Name = label != null && label.Length > 0 ? label : name;
+        string explicitVal = c.a11yValue;
+        if (explicitVal != null && explicitVal.Length > 0) { n.Value = explicitVal; }
+        if (n.Name.Length == 0 && AccessibilityTree.TakesCaption(role)) { n.Name = AccessibilityTree.CaptionBefore(c); }
+        if (n.Name.Length == 0 && c.Tip != null) { n.Name = c.Tip; }
+        return n;
+    }
+    // 输入类控件没有自身名称时取表单里紧挨在前面的标签（"昵称" + 输入框）——与 HTML 的 <label for> 同义。
+    static bool TakesCaption(string role) {
+        return role == AccessibilityRole.TextField || role == AccessibilityRole.TextArea
+            || role == AccessibilityRole.Switch || role == AccessibilityRole.Slider
+            || role == AccessibilityRole.ComboBox || role == AccessibilityRole.RadioGroup
+            || role == AccessibilityRole.List;
+    }
+    static string CaptionBefore(Control c) {
+        Control cur = c;
+        for (int depth = 0; depth < 3 && cur != null; depth = depth + 1) {
+            Control p = cur.Parent();
+            if (p == null) { return ""; }
+            int idx = -1;
+            int n = p.ChildCount();
+            for (int i = 0; i < n; i = i + 1) { if (p.ChildAt(i) == cur) { idx = i; break; } }
+            if (idx > 0) {
+                Control prev = p.ChildAt(idx - 1);
+                if (prev is Label && prev.Visible) { return ((Label)prev).GetText(); }
+                return "";
+            }
+            if (idx < 0) { return ""; }
+            cur = p; // 是容器的第一个子控件：看容器前面的标签（"标签 + 包了一层的输入"）
+        }
+        return "";
+    }
+    // 控件子树里 Label/Button 的文字（模板行、内容为控件的按钮取名用）。
+    public static string CollectText(Control c) {
+        if (c == null || !c.Visible) { return ""; }
+        if (c is Label) { return ((Label)c).GetText(); }
+        if (c is Button && ((Button)c).Label().Length > 0) { return ((Button)c).Label(); }
+        string s = "";
+        int n = c.ChildCount();
+        for (int i = 0; i < n; i = i + 1) {
+            string t = AccessibilityTree.CollectText(c.ChildAt(i));
+            if (t.Length == 0) { continue; }
+            s = s.Length > 0 ? s + " " + t : t;
+        }
+        return s;
+    }
+    void WalkTabs(Tabs tabs, AccessibilityNode group) {
+        Control strip = tabs.navStrip;
+        int active = tabs.Active();
+        if (strip != null && tabs.tabs != null) {
+            int count = strip.ChildCount();
+            for (int i = 0; i < count && i < tabs.tabs.Count; i = i + 1) {
+                Control head = strip.ChildAt(i);
+                if (head == null || !head.Visible || !(head is Button)) { continue; }
+                AccessibilityNode t = new AccessibilityNode(this.VirtualId(tabs.CommonId(), i), AccessibilityRole.Tab);
+                // 页签头按钮随 Select 重建，id 取 (Tabs, 序号) 才能跨切换保持元素身份。
+                t.Source = tabs;
+                t.ItemIndex = i;
+                string label = tabs.tabs[i].label;
+                t.Name = label != null && label.Length > 0 ? label : ((Button)head).Label();
+                t.Bounds(head.bx, head.by, head.bw, head.bh);
+                t.States = AccessibilityRole.StateSelectable;
+                if (i == active) {
+                    t.States = t.States | AccessibilityRole.StateSelected;
+                    t.Value = "1";
+                } else {
+                    t.Value = "0";
+                }
+                t.Actions.Add(AccessibilityRole.ActionPress);
+                t.Actions.Add(AccessibilityRole.ActionSelect);
+                this.Add(t, group);
+            }
+        }
+        if (tabs.contentBox != null) { this.Walk(tabs.contentBox, group); }
+    }
+    void WalkRows(RowListBase list, AccessibilityNode node) {
+        int count = list.RowCount();
+        int listTop = list.by;
+        int listBottom = list.by + list.bh;
+        for (int r = 0; r < count; r = r + 1) {
+            Rect rr = list.RowAccessibleRect(r);
+            // 只暴露与列表可见区相交的行（长列表随滚动刷新）。
+            if (rr.y + rr.height <= listTop) { continue; }
+            if (rr.y >= listBottom) { break; }
+            Control rowCtl = list.RowControl(r);
+            int id = this.VirtualId(list.CommonId(), r); // 行控件会被虚拟化回收，id 跟行号走
+            AccessibilityNode item = new AccessibilityNode(id, AccessibilityRole.ListItem);
+            item.Source = list;
+            item.ItemIndex = r;
+            item.Bounds(rr.x, rr.y, rr.width, rr.height);
+            string text = list.RowAccessibleText(r);
+            if (text.Length == 0 && rowCtl != null) { text = AccessibilityTree.CollectText(rowCtl); }
+            item.Name = text;
+            item.States = AccessibilityRole.StateSelectable;
+            if (list.IsRowSelected(r)) { item.States = item.States | AccessibilityRole.StateSelected; }
+            item.Actions.Add(AccessibilityRole.ActionSelect);
+            item.Actions.Add(AccessibilityRole.ActionPress);
+            this.Add(item, node);
+            if (rowCtl != null) { this.WalkChildren(rowCtl, item); }
+        }
+    }
+    int VirtualId(int hostId, int row) {
+        long key = ((long)hostId << 24) | (long)(row & 0xFFFFFF);
+        int id = 0;
+        if (this.virtualIds.TryGetValue(key, out id)) { return id; }
+        id = Zan.Gui.WidgetId.Next();
+        this.virtualIds[key] = id;
+        return id;
+    }
+
+    // ---- 动作 --------------------------------------------------------------
+    public bool Perform(int id, string action) {
+        AccessibilityNode n = this.Node(id);
+        App a = this.app;
+        if (n == null || a == null || n.Source == null || n.Has(AccessibilityRole.StateDisabled)) { return false; }
+        Control c = n.Source;
+        bool ok = false;
+        if (n.Role == AccessibilityRole.Tab && c is Tabs) {
+            if (action == AccessibilityRole.ActionPress || action == AccessibilityRole.ActionSelect) {
+                ((Tabs)c).Select(n.ItemIndex);
+                ok = true;
+            }
+        } else if (n.Role == AccessibilityRole.ListItem && c is RowListBase) {
+            if (action == AccessibilityRole.ActionPress || action == AccessibilityRole.ActionSelect) {
+                ok = ((RowListBase)c).SelectRowForAccessibility(n.ItemIndex);
+            }
+        } else if (c is Slider && (action == AccessibilityRole.ActionIncrement || action == AccessibilityRole.ActionDecrement)) {
+            ok = ((Slider)c).StepForAccessibility(a, action == AccessibilityRole.ActionIncrement);
+        } else if (c is Radio && action == AccessibilityRole.ActionPress) {
+            ((Radio)c).Select();
+            ok = true;
+        } else if (action == AccessibilityRole.ActionFocus) {
+            if (c.InputFocusCapabilities() != 0 && a.focus != null) {
+                a.focus.SetFocused(c.WidgetId(), c);
+                ok = c.IsFocused(a);
+            }
+        } else if (action == AccessibilityRole.ActionPress) {
+            // 与键盘激活同一路径：路由一次 Click（按钮触发 Click、复选框切换）。
+            RoutedEventArgs click = new RoutedEventArgs("Click", c, c.bx + c.bw / 2, c.by + c.bh / 2, 0);
+            Control.RouteEvent(c, click);
+            ok = true;
+        }
+        if (ok) {
+            this.dirty = true;
+            a.RequestRedraw();
+        }
+        return ok;
+    }
+    public bool SetValue(int id, string value) {
+        AccessibilityNode n = this.Node(id);
+        App a = this.app;
+        if (n == null || a == null || n.Source == null || n.Has(AccessibilityRole.StateDisabled)) { return false; }
+        if (n.Source is Slider) {
+            int v = 0;
+            if (!int.TryParse(value != null ? value.Trim() : "", out v)) { return false; }
+            ((Slider)n.Source).SetValueForAccessibility(a, v);
+            this.dirty = true;
+            a.RequestRedraw();
+            return true;
+        }
+        if (!(n.Source is TextInputBase) || n.Has(AccessibilityRole.StateReadOnly)) { return false; }
+        TextInputBase t = (TextInputBase)n.Source;
+        t.SetText(value != null ? value : "");
+        this.dirty = true;
+        a.RequestRedraw();
+        return true;
+    }
+    public int FocusId() {
+        this.Refresh();
+        for (int i = 0; i < this.nodes.Count; i = i + 1) {
+            if (this.nodes[i].Has(AccessibilityRole.StateFocused)) { return this.nodes[i].Id; }
+        }
+        return 0 - 1;
+    }
+    public int HitTest(int x, int y) {
+        this.Refresh();
+        int best = 0 - 1;
+        AccessibilityNode root = this.Lookup(this.rootId);
+        if (root == null) { return best; }
+        AccessibilityNode cur = root;
+        bool descended = true;
+        while (descended) {
+            descended = false;
+            for (int i = cur.Children.Count - 1; i >= 0; i = i - 1) {
+                AccessibilityNode ch = this.Lookup(cur.Children[i]);
+                if (ch == null) { continue; }
+                if (x >= ch.X && y >= ch.Y && x < ch.X + ch.W && y < ch.Y + ch.H) {
+                    cur = ch;
+                    descended = true;
+                    break;
+                }
+            }
+        }
+        return cur.Id;
+    }
+    // 结构签名（节点 id 序列的散列）：桥据此判断是否要发结构变化通知。
+    public long Signature() {
+        this.Refresh();
+        long h = 1469598103934665603L;
+        for (int i = 0; i < this.nodes.Count; i = i + 1) {
+            h = (h ^ (long)this.nodes[i].Id) * 1099511628211L;
+        }
+        return h;
+    }
+    // 调试/测试：缩进文本形式的整棵树。
+    public string Dump() {
+        this.Refresh();
+        return this.DumpNode(this.rootId, 0);
+    }
+    string DumpNode(int id, int depth) {
+        AccessibilityNode n = this.Lookup(id);
+        if (n == null) { return ""; }
+        string pad = "";
+        for (int i = 0; i < depth; i = i + 1) { pad = pad + "  "; }
+        string line = pad + n.Role;
+        if (n.Name.Length > 0) { line = line + " \"" + n.Name + "\""; }
+        if (n.Value.Length > 0 && n.Role != AccessibilityRole.CheckBox && n.Role != AccessibilityRole.Tab) { line = line + " value=\"" + n.Value + "\""; }
+        if (n.Has(AccessibilityRole.StateChecked)) { line = line + " checked"; }
+        if (n.Has(AccessibilityRole.StateMixed)) { line = line + " mixed"; }
+        if (n.Has(AccessibilityRole.StateSelected)) { line = line + " selected"; }
+        if (n.Has(AccessibilityRole.StateFocused)) { line = line + " focused"; }
+        if (n.Has(AccessibilityRole.StateDisabled)) { line = line + " disabled"; }
+        if (n.Has(AccessibilityRole.StateProtected)) { line = line + " protected"; }
+        string s = line + "\n";
+        for (int i = 0; i < n.Children.Count; i = i + 1) { s = s + this.DumpNode(n.Children[i], depth + 1); }
+        return s;
+    }
+
+    // ---- IAccessibilitySource ---------------------------------------------
+    public int AxRoot() { return this.rootId; }
+    public int AxParent(int id) {
+        AccessibilityNode n = this.Node(id);
+        return n != null ? n.ParentId : 0 - 1;
+    }
+    public int AxChildCount(int id) {
+        AccessibilityNode n = this.Node(id);
+        return n != null ? n.Children.Count : 0;
+    }
+    public int AxChildAt(int id, int i) {
+        AccessibilityNode n = this.Node(id);
+        if (n == null || i < 0 || i >= n.Children.Count) { return 0 - 1; }
+        return n.Children[i];
+    }
+    public string AxRole(int id) {
+        AccessibilityNode n = this.Node(id);
+        return n != null ? n.Role : "";
+    }
+    public string AxName(int id) {
+        AccessibilityNode n = this.Node(id);
+        return n != null ? n.Name : "";
+    }
+    public string AxValue(int id) {
+        AccessibilityNode n = this.Node(id);
+        return n != null ? n.Value : "";
+    }
+    public string AxDescription(int id) {
+        AccessibilityNode n = this.Node(id);
+        return n != null ? n.Description : "";
+    }
+    public int AxStates(int id) {
+        AccessibilityNode n = this.Node(id);
+        return n != null ? n.States : 0;
+    }
+    public int[] AxBounds(int id) {
+        AccessibilityNode n = this.Node(id);
+        if (n == null) { return null; }
+        int[] b = new int[4];
+        b[0] = n.X; b[1] = n.Y; b[2] = n.W; b[3] = n.H;
+        return b;
+    }
+    public int AxActionCount(int id) {
+        AccessibilityNode n = this.Node(id);
+        return n != null ? n.Actions.Count : 0;
+    }
+    public string AxActionAt(int id, int i) {
+        AccessibilityNode n = this.Node(id);
+        if (n == null || i < 0 || i >= n.Actions.Count) { return ""; }
+        return n.Actions[i];
+    }
+    public bool AxPerform(int id, string action) { return this.Perform(id, action); }
+    public bool AxSetValue(int id, string value) { return this.SetValue(id, value); }
+    public int AxFocus() { return this.FocusId(); }
+    public int AxHitTest(int x, int y) { return this.HitTest(x, y); }
+}

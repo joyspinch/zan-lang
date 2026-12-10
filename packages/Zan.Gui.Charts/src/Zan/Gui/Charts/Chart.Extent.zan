@@ -1,0 +1,579 @@
+// Chart.Extent.zan - 系列数据量程（轴 min/max 极值扫描、堆叠和、×1000 定点对偶、零锚定）
+using System;
+using Zan.Json;
+using Zan.Gui;
+
+namespace Zan.Gui.Charts;
+
+public partial class Chart {
+    // 系列是否归属指定目标轴：若整个图表/子网格只有单 Y 轴（!hasRight），
+    // 则无论是何 axisIndex（如多 grid 默认按原全局下标 1 传入），均统一归属该单轴（axisIndex 0）；
+    // 存在双 Y 轴时严格按 series.axisIndex 匹配。
+    public static bool SeriesMatchesAxis(ChartSeries s, int axisIndex, bool hasRight) {
+        if (s.hidden) { return false; }
+        if (!hasRight) { return axisIndex == 0; }
+        return s.axisIndex == axisIndex;
+    }
+
+    private static void ClampWindow(int count, int i0, int i1, out int lo, out int hi) {
+        lo = 0;
+        hi = count - 1;
+        if (i0 >= 0 && i1 >= 0) {
+            lo = i0;
+            hi = i1;
+            if (lo > count - 1) { lo = count - 1; }
+            if (hi > count - 1) { hi = count - 1; }
+            if (hi < lo) { hi = lo; }
+        }
+    }
+
+    private static int AxisExtentCore(List<ChartSeries> series, int axisIndex, int i0, int i1,
+                                      bool scale, bool hasRight, bool wantMax, bool fixed1000) {
+        int acc = 0;
+        bool any = !scale;
+        for (int i = 0; i < series.Count; i = i + 1) {
+            ChartSeries s = series[i];
+            if (!Chart.SeriesMatchesAxis(s, axisIndex, hasRight)) { continue; }
+            int cnt = s.Count();
+            if (cnt > 0 && (fixed1000 || s.data.Count > 0)) {
+                int j0 = 0; int j1 = 0;
+                Chart.ClampWindow(cnt, i0, i1, out j0, out j1);
+                for (int j = j0; j <= j1; j = j + 1) {
+                    int v;
+                    if (fixed1000) {
+                        double dv = s.Number(j);
+                        v = (int)(dv * 1000 + (dv >= 0 ? 0.5 : 0 - 0.5));
+                    } else {
+                        v = s.Value(j);
+                    }
+                    if (!any || (wantMax ? v > acc : v < acc)) { acc = v; any = true; }
+                }
+            }
+            if (s.points.Count < 1) { continue; }
+            int p0 = 0; int p1 = 0;
+            Chart.ClampWindow(s.points.Count, i0, i1, out p0, out p1);
+            for (int j2 = p0; j2 <= p1; j2 = j2 + 1) {
+                int py = Chart.PointV(s.points[j2].y, s.pointG);
+                if (fixed1000) { py = py * 1000; }
+                if (!any || (wantMax ? py > acc : py < acc)) { acc = py; any = true; }
+            }
+        }
+        return acc;
+    }
+
+    // AxisMinFor 的 1/1000 定点对偶：与 AxisMaxForF 成对——原始
+    // 数据下界直传（不许钳零），小数轴量程专用。i0/i1 窗口语义
+    // 同 AxisMaxFor。
+    public static int AxisMinForF(List<ChartSeries> series, int axisIndex, int i0, int i1, bool scale) {
+        return Chart.AxisMinForF(series, axisIndex, i0, i1, scale, true);
+    }
+
+    public static int AxisMinForF(List<ChartSeries> series, int axisIndex, int i0, int i1, bool scale, bool hasRight) {
+        return Chart.AxisExtentCore(series, axisIndex, i0, i1, scale, hasRight, false, true);
+    }
+
+    // 轴上是否存在共享 stackName 的柱族系列（堆叠柱）。小数堆叠柱
+    // 的量程须按类目堆叠和推导，逐项极值会低估堆叠顶
+    // （normalization 各项 ≤0.57、堆叠顶达 1.0）。
+    public static bool HasStackedBarsF(List<ChartSeries> series, int axisIndex) {
+        return Chart.HasStackedBarsF(series, axisIndex, true);
+    }
+
+    public static bool HasStackedBarsF(List<ChartSeries> series, int axisIndex, bool hasRight) {
+        List<string> grp = new List<string>();
+        for (int i = 0; i < series.Count; i = i + 1) {
+            ChartSeries s = series[i];
+            if (!Chart.SeriesMatchesAxis(s, axisIndex, hasRight)) { continue; }
+            if (!ChartView.IsBarFamily(s.type)) { continue; }
+            // 默认空 stackName 不是堆叠组：分组柱状图（各系列独立
+            // 并排）的量程必须按单值上限，不能按堆叠和——否则凡
+            // ≥2 系列的分组柱轴都虚高 2-4 倍（ECharts stack 缺省
+            // 即无堆叠）。
+            if (s.stackName.Length == 0 && s.stack == 0) { continue; }
+            if (ChartView.GroupIndex(grp, s.stackName) >= 0) { return true; }
+            grp.Add(s.stackName);
+        }
+        // 堆叠面积折线（confidence-band L/U）同样抬升定点量程。
+        for (int i2 = 0; i2 < series.Count; i2 = i2 + 1) {
+            ChartSeries s2 = series[i2];
+            if (!Chart.SeriesMatchesAxis(s2, axisIndex, hasRight)) { continue; }
+            if (!ChartView.IsLineFamily(s2.type)) { continue; }
+            if (s2.stackName.Length == 0 && s2.stack == 0) { continue; }
+            return true;
+        }
+        return false;
+    }
+
+    // 堆叠柱（共享 stackName 的柱族）逐类目正/负堆叠和（×1000
+    // 定点）：hi = 正累加器最大值，lo = 负累加器最小值。正负独立
+    // 累计与渲染路径同一语义（负段不与正段相加）。
+    // i0/i1 窗口语义同 AxisMaxFor：限制各类目逐组累加到可见段
+    // （与 ECharts filterMode:'weakFilter' Y 重定一致）。
+    public static ChartSpan StackExtentF(List<ChartSeries> series, int axisIndex, int i0, int i1) {
+        return Chart.StackExtentF(series, axisIndex, i0, i1, true);
+    }
+
+    public static ChartSpan StackExtentF(List<ChartSeries> series, int axisIndex, int i0, int i1, bool hasRight) {
+        List<string> grp = new List<string>();
+        for (int g = 0; g < series.Count; g = g + 1) {
+            ChartSeries cs = series[g];
+            if (!Chart.SeriesMatchesAxis(cs, axisIndex, hasRight)) { continue; }
+            if (!ChartView.IsBarFamily(cs.type)) { continue; }
+            if (ChartView.GroupIndex(grp, cs.stackName) < 0) { grp.Add(cs.stackName); }
+        }
+        int ng = grp.Count;
+        if (ng < 1) { ng = 1; }
+        int n = 0;
+        for (int c = 0; c < series.Count; c = c + 1) {
+            ChartSeries cs2 = series[c];
+            if (!cs2.hidden && Chart.SeriesMatchesAxis(cs2, axisIndex, hasRight)
+                && ChartView.IsBarFamily(cs2.type)) {
+                if (cs2.Count() > n) { n = cs2.Count(); }
+            }
+        }
+        int loI = (i0 >= 0 && i1 >= 0) ? i0 : 0;
+        int hiI = (i0 >= 0 && i1 >= 0) ? i1 : n - 1;
+        if (loI > n - 1) { loI = n - 1; }
+        if (hiI > n - 1) { hiI = n - 1; }
+        if (hiI < loI) { hiI = loI; }
+        int hi = 0;
+        int lo = 0;
+        // A9：组内顶端值走 processor/dataStack.ts 的
+        // stackStrategy 链（逐系列取各自声明的策略）。
+        // 旧的“正负双累加器”在“负值后跟 0”时与官方
+        // 分岔（[10,-8,0] 官方给 -8/-8，旧给 10/10）。
+        List<double> tops = new List<double>();
+        for (int i = loI; i <= hiI; i = i + 1) {
+            tops.Clear();
+            ChartView.StackTopAll(series, i, tops);
+            for (int s2 = 0; s2 < series.Count; s2 = s2 + 1) {
+                ChartSeries cs3 = series[s2];
+                if (cs3.hidden || !Chart.SeriesMatchesAxis(cs3, axisIndex, hasRight)
+                    || !ChartView.IsBarFamily(cs3.type)) { continue; }
+                int gi = ChartView.GroupIndex(grp, cs3.stackName);
+                if (gi < 0) { gi = 0; }
+                if (i >= cs3.Count()) { continue; }
+                double dv = cs3.Number(i);
+                int vF = (int)(dv * 1000.0 + (dv >= 0 ? 0.5 : 0 - 0.5));
+                double topD = s2 < tops.Count ? tops[s2] : 0.0;
+                int topF = (int)(topD * 1000.0 + (topD >= 0 ? 0.5 : 0 - 0.5));
+                if (topF > hi) { hi = topF; }
+                if (topF - vF < lo) { lo = topF - vF; }
+            }
+        }
+        // 堆叠面积折线（confidence-band L/U 带、stream-graph）：与
+        // 柱族不同，渲染按原始值逐类累计（prev+val 链），极值取
+        // 各类目全体堆叠折线之和（正负不分组）。
+        int ln = 0;
+        for (int c2 = 0; c2 < series.Count; c2 = c2 + 1) {
+            ChartSeries cs4 = series[c2];
+            if (!cs4.hidden && Chart.SeriesMatchesAxis(cs4, axisIndex, hasRight)
+                && ChartView.IsLineFamily(cs4.type)
+                && (cs4.stackName.Length > 0 || cs4.stack != 0)) {
+                if (cs4.Count() > ln) { ln = cs4.Count(); }
+            }
+        }
+        int loI3 = (i0 >= 0 && i1 >= 0) ? i0 : 0;
+        int hiI3 = (i0 >= 0 && i1 >= 0) ? i1 : ln - 1;
+        if (loI3 > ln - 1) { loI3 = ln - 1; }
+        if (hiI3 > ln - 1) { hiI3 = ln - 1; }
+        if (hiI3 < loI3) { hiI3 = loI3; }
+        for (int i3 = loI3; i3 <= hiI3; i3 = i3 + 1) {
+            int accL = 0;
+            for (int s4 = 0; s4 < series.Count; s4 = s4 + 1) {
+                ChartSeries cs5 = series[s4];
+                if (cs5.hidden || !Chart.SeriesMatchesAxis(cs5, axisIndex, hasRight)
+                    || !ChartView.IsLineFamily(cs5.type)
+                    || (cs5.stackName.Length == 0 && cs5.stack == 0)) {
+                    continue;
+                }
+                if (i3 >= cs5.Count()) { continue; }
+                double dv2 = cs5.Number(i3);
+                accL = accL + (int)(dv2 * 1000.0 + (dv2 >= 0 ? 0.5 : 0 - 0.5));
+            }
+            if (accL > hi) { hi = accL; }
+            if (accL < lo) { lo = accL; }
+        }
+        ChartSpan sp = new ChartSpan();
+        sp.lo = lo;
+        sp.hi = hi;
+        sp.ticks = 5;
+        return sp;
+    }
+
+    // 小数轴 extent 下界（×1000 定点）：固定 min 直接生效，否则
+    // 原始数据下界直传（不预设 nice——向下取整是 smartSteps 的
+    // 职责，valueAxis._calculateValue 语义）。堆叠柱并入类目堆叠
+    // 和的负向极值。i0/i1 窗口语义同 AxisMaxFor。
+    public static int FracAxisLoF(int fixedLo, List<ChartSeries> series, int axisIndex, int i0, int i1,
+                           bool scale) {
+        return Chart.FracAxisLoF(fixedLo, series, axisIndex, i0, i1, scale, true);
+    }
+
+    public static int FracAxisLoF(int fixedLo, List<ChartSeries> series, int axisIndex, int i0, int i1,
+                           bool scale, bool hasRight) {
+        if (fixedLo != ChartOption.Auto()) { return fixedLo * 1000; }
+        int lo = Chart.AxisMinForF(series, axisIndex, i0, i1, scale, hasRight);
+        if (Chart.HasStackedBarsF(series, axisIndex, hasRight)) {
+            ChartSpan se = Chart.StackExtentF(series, axisIndex, i0, i1, hasRight);
+            if (se.lo < lo) { lo = se.lo; }
+        }
+        return lo;
+    }
+
+    // 小数轴 extent 上界（×1000 定点）：固定 max 直接生效，否则
+    // 原始数据上界直传。堆叠柱并入类目堆叠和的正向极值。
+    // i0/i1 窗口语义同 AxisMaxFor。
+    public static int FracAxisHiF(int fixedHi, List<ChartSeries> series, int axisIndex, int i0, int i1,
+                           bool scale) {
+        return Chart.FracAxisHiF(fixedHi, series, axisIndex, i0, i1, scale, true);
+    }
+
+    public static int FracAxisHiF(int fixedHi, List<ChartSeries> series, int axisIndex, int i0, int i1,
+                           bool scale, bool hasRight) {
+        if (fixedHi != ChartOption.Auto()) { return fixedHi * 1000; }
+        int hi = Chart.AxisMaxForF(series, axisIndex, i0, i1, scale, hasRight);
+        if (Chart.HasStackedBarsF(series, axisIndex, hasRight)) {
+            ChartSpan se = Chart.StackExtentF(series, axisIndex, i0, i1, hasRight);
+            if (se.hi > hi) { hi = se.hi; }
+        }
+        return hi;
+    }
+
+    // 系列中的最小值（无负数时为 0，隐藏系列不计）。水平条 / 旋风图用
+    // 它把轴下界扩到 0 以下，而不是把负值裁成空柱。
+    public static int MinOf(List<ChartSeries> series) {
+        int mn = 0;
+        for (int i = 0; i < series.Count; i = i + 1) {
+            ChartSeries s = series[i];
+            if (!s.hidden) {
+                for (int j = 0; j < s.Count(); j = j + 1) {
+                    if (s.Value(j) < mn) { mn = s.Value(j); }
+                }
+            }
+        }
+        return mn;
+    }
+
+    // 仅索引窗口 [i0,i1]（含端点）内的最大值（隐藏系列不计），供 dataZoom
+    // 的索引视图使用（渲染循环直接读原系列，不做有损克隆）。
+    public static int MaxOfWindow(List<ChartSeries> series, int i0, int i1) {
+        int mx = 0;
+        for (int i = 0; i < series.Count; i = i + 1) {
+            ChartSeries s = series[i];
+            if (s.hidden) { continue; }
+            int j = i0;
+            while (j <= i1 && j < s.Count()) {
+                if (s.Value(j) > mx) { mx = s.Value(j); }
+                j = j + 1;
+            }
+        }
+        return mx;
+    }
+
+    // 各分类在索引窗口 [i0, i0+n) 内的最大堆叠总量（用于堆叠柱状图）。
+    // 共享 stackName 的系列堆叠在一起；轴适配最高的组。
+    public static int MaxStackW(List<ChartSeries> series, int n, int i0) {
+        List<string> grp = new List<string>();
+        for (int g = 0; g < series.Count; g = g + 1) {
+            ChartSeries cs = series[g];
+            if (!cs.hidden && !ChartView.IsLineFamily(cs.type) && ChartView.GroupIndex(grp, cs.stackName) < 0) {
+                grp.Add(cs.stackName);
+            }
+        }
+        int ng = grp.Count;
+        if (ng < 1) { ng = 1; }
+        int mx = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int oi = i0 + i;
+            for (int gi = 0; gi < ng; gi = gi + 1) {
+                int sum = 0;
+                for (int s = 0; s < series.Count; s = s + 1) {
+                    ChartSeries cs = series[s];
+                    if (!cs.hidden && !ChartView.IsLineFamily(cs.type) && cs.stackName == grp[gi]) {
+                        if (oi < cs.Count()) { sum = sum + cs.Value(oi); }
+                    }
+                }
+                if (sum > mx) { mx = sum; }
+            }
+        }
+        return mx;
+    }
+
+    // MaxStackAll 的索引窗口版：仅累计分类 j + i0。
+    public static int MaxStackAllW(List<ChartSeries> series, int n, int i0) {
+        int mx = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int oi = i0 + i;
+            int sum = 0;
+            for (int s = 0; s < series.Count; s = s + 1) {
+                ChartSeries cs = series[s];
+                if (!cs.hidden && oi < cs.Count()) { sum = sum + cs.Value(oi); }
+            }
+            if (sum > mx) { mx = sum; }
+        }
+        return mx;
+    }
+
+    // 堆叠感知的窗口最大值：逐 stackName 组累计组顶，未堆叠
+    // 系列（stack=0）只按绝对值计入（ECharts 轴量程覆盖组顶与
+    // 绝对值的最大者，绝对值不进累加和——多级控制混合图）。
+    public static int MaxStackGroupsW(List<ChartSeries> series, int n, int i0) {
+        return Chart.MaxBarStackGroupsW(series, n, i0);
+    }
+
+    private static int BarStackGroupsExtentW(List<ChartSeries> series, int n, int i0, bool wantMax) {
+        int acc = 0;
+        List<double> tops = new List<double>();
+        for (int i = 0; i < n; i = i + 1) {
+            int oi = i0 + i;
+            tops.Clear();
+            ChartView.StackTopAll(series, oi, tops);
+            for (int s = 0; s < series.Count; s = s + 1) {
+                ChartSeries cs = series[s];
+                if (cs.hidden || oi >= cs.Count()) { continue; }
+                bool stackedOne = cs.stackName.Length > 0 || cs.stack != 0;
+                double top = s < tops.Count ? tops[s] : 0.0;
+                double cand = stackedOne ? top : cs.Number(oi);
+                int cF = (int)(cand >= 0.0 ? cand + 0.5 : cand - 0.5);
+                if (wantMax ? cF > acc : cF < acc) { acc = cF; }
+            }
+        }
+        return acc;
+    }
+
+    // 堆叠柱（含逐系列 stackStrategy）在窗口内的**正侧组顶**最大值。
+    public static int MaxBarStackGroupsW(List<ChartSeries> series, int n, int i0) {
+        return Chart.BarStackGroupsExtentW(series, n, i0, true);
+    }
+
+    // MaxBarStackGroupsW 的负侧对偶：各组堆叠结果的负侧最小值，
+    // 返回值 ≤ 0（原始值单位，与调用方 NiceMin 一致）。
+    public static int MinBarStackGroupsW(List<ChartSeries> series, int n, int i0) {
+        return Chart.BarStackGroupsExtentW(series, n, i0, false);
+    }
+
+    // ---- 坐标系（双轴 + 友好刻度 + 标题）----
+
+    // 散点双 value 轴缺省 scale:true 的紧致 nice 量程：不强制含 0，
+    // 数据域两端对齐到 nice 步长（NiceRange 的零锚定对身高体重这
+    // 类有自然域的散点会把云挤进角落，ECharts 原版贴数据包络）。
+    // 步长候选同 smartSteps：1/2/2.5/5 × 10^k，splitNumber
+    // （5）只是预估——实际分段数取包络/步长。
+    // ECharts 6 单侧并入 0（`coord/scaleRawExtentInfo.ts:302-312`）：
+    // 仅在需要并入 0（!scale）且该端未被显式 min/max 固定时生效。
+    // 调用顺序必须是 lo 再 hi——源码按序读改写后的数组。
+    public static int ZeroAnchorLo(bool scale, bool fixLo, int lo, int hi) {
+        if (scale || fixLo) { return lo; }
+        if (lo > 0 && hi > 0) { return 0; }
+        return lo;
+    }
+
+    // 见 ZeroAnchorLo：全负数据把上界归 0。
+    public static int ZeroAnchorHi(bool scale, bool fixHi, int lo, int hi) {
+        if (scale || fixHi) { return hi; }
+        if (lo < 0 && hi < 0) { return 0; }
+        return hi;
+    }
+
+    public static ChartSpan ScatterAutoRange(int lo, int hi) {
+        if (hi < lo) {
+            int tmp = lo;
+            lo = hi;
+            hi = tmp;
+        }
+        if (lo == hi) {
+            if (lo == 0) {
+                hi = lo + 1;
+            } else if (lo > 0) {
+                lo = 0;
+            } else {
+                hi = 0;
+            }
+        }
+        if (lo == hi) { hi = lo + 1; }
+        int span = hi - lo;
+        if (span < 5) {
+            return Chart.SmartForInteger(lo, hi, 0);
+        }
+        int avg = span / 5;
+        if (span % 5 > 0) { avg = avg + 1; }
+        int step = Chart.NiceStepUp(avg);
+        ChartSpan s = new ChartSpan();
+        s.lo = Chart.FloorDivQ(lo, step) * step;
+        s.hi = Chart.CeilDivQ(hi, step) * step;
+        s.ticks = (s.hi - s.lo) / step;
+        return s;
+    }
+
+    // 绑定到给定数值轴的（可见）系列中的最大值。
+    // 窗口参数 i0/i1 把扫描范围限制到 dataZoom 可见段（ECharts 6
+    // 默认 filterMode:'weakFilter' 即窗口内数据重定 Y 量程；此前
+    // 一律全量扫描，area-time-axis / area-rainfall 这类 65..85%
+    // 窗口图保留 -2000..2000 全域，画面被压到顶端 1% 像素可见）。
+    // i0<0 || i1<0 = 扫描全量（旧默认行为）。
+    public static int AxisMaxFor(List<ChartSeries> series, int axisIndex, int i0, int i1, bool scale) {
+        return Chart.AxisMaxFor(series, axisIndex, i0, i1, scale, true);
+    }
+
+    public static int AxisMaxFor(List<ChartSeries> series, int axisIndex, int i0, int i1, bool scale, bool hasRight) {
+        return Chart.AxisExtentCore(series, axisIndex, i0, i1, scale, hasRight, true, false);
+    }
+
+    // AxisMaxFor 的 1/1000 定点对偶：小数系列按 Number（未取整）
+    // 比较，整数按 Value×1000。i0/i1 窗口语义同 AxisMaxFor。
+    public static int AxisMaxForF(List<ChartSeries> series, int axisIndex, int i0, int i1, bool scale) {
+        return Chart.AxisMaxForF(series, axisIndex, i0, i1, scale, true);
+    }
+
+    public static int AxisMaxForF(List<ChartSeries> series, int axisIndex, int i0, int i1, bool scale, bool hasRight) {
+        return Chart.AxisExtentCore(series, axisIndex, i0, i1, scale, hasRight, true, true);
+    }
+
+    // 绑定到给定轴的可见系列是否存在小数数据（numberSet 且值
+    // 非整数）。小数轴渲染/量程/提示共用的判定开关。
+    public static bool SeriesFracAny(List<ChartSeries> series, int axisIndex) {
+        return Chart.SeriesFracAny(series, axisIndex, true);
+    }
+
+    public static bool SeriesFracAny(List<ChartSeries> series, int axisIndex, bool hasRight) {
+        for (int i = 0; i < series.Count; i = i + 1) {
+            ChartSeries s = series[i];
+            if (!Chart.SeriesMatchesAxis(s, axisIndex, hasRight)) { continue; }
+            for (int j = 0; j < s.Count(); j = j + 1) {
+                if (s.SeriesFrac(j)) { return true; }
+            }
+            // points 系列（[[x,y],...] 数值对）：坐标以 ×pointG 定点
+            // 承载，y 非整倍数即小数坐标（line-easing y 0..1 步长
+            // 1/30、line-function 的 sin 值）——交给小数轴管线
+            // （×1000 定点域）承载；SeriesFrac 只认 data[]，points
+            // 全部漏判会让小数轴被 PointV 取整压扁。
+            if (s.pointG > 1 && s.data.Count == 0) {
+                for (int j = 0; j < s.points.Count; j = j + 1) {
+                    if (s.points[j].y % s.pointG != 0) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    // 散点轴的小数判定（B18）：坐标在 points 以 ×pointG 定点承载，
+    // 非整倍数即小数坐标。xAxis=true 查 x 列（scatter-linear-regression
+    // 的 0.03..0.99），false 查 y 列；data[] 小数判定只对 y 有意义
+    // （SeriesFrac）。类目下标定点（CatIdx1000）恰为整倍数不误报；
+    // 时间对（epoch 天，pointG=1）不进。
+    public static bool ScatterAxisFrac(List<ChartSeries> series, bool xAxis) {
+        for (int i = 0; i < series.Count; i = i + 1) {
+            ChartSeries s = series[i];
+            if (s.hidden || s.points.Count < 1) { continue; }
+            if (s.pointG > 1 && s.data.Count == 0) {
+                for (int j = 0; j < s.points.Count; j = j + 1) {
+                    int v = xAxis ? s.points[j].x : s.points[j].y;
+                    if (v % s.pointG != 0) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    // 绑定到给定数值轴的（可见）系列中的最小值
+    // （无负数时为 0），使轴天然覆盖负数。i0/i1 窗口语义同
+    // AxisMaxFor。
+    public static int AxisMinFor(List<ChartSeries> series, int axisIndex, int i0, int i1, bool scale) {
+        return Chart.AxisMinFor(series, axisIndex, i0, i1, scale, true);
+    }
+
+    public static int AxisMinFor(List<ChartSeries> series, int axisIndex, int i0, int i1, bool scale, bool hasRight) {
+        return Chart.AxisExtentCore(series, axisIndex, i0, i1, scale, hasRight, false, false);
+    }
+
+    private static int XExtentFor(List<ChartSeries> series, bool fromValues, bool scale, bool wantMax) {
+        int acc = 0;
+        bool any = !scale;
+        for (int i = 0; i < series.Count; i = i + 1) {
+            ChartSeries s = series[i];
+            if (s.hidden) { continue; }
+            if (fromValues) {
+                for (int j = 0; j < s.data.Count; j = j + 1) {
+                    if (!s.data[j].gap) {
+                        int v = s.data[j].val;
+                        if (!any || (wantMax ? v > acc : v < acc)) { acc = v; any = true; }
+                    }
+                }
+            } else {
+                for (int j = 0; j < s.points.Count; j = j + 1) {
+                    int px = Chart.PointV(s.points[j].x, s.pointG);
+                    if (!any || (wantMax ? px > acc : px < acc)) { acc = px; any = true; }
+                }
+            }
+        }
+        return acc;
+    }
+
+    // X 数值轴最小值：值对系列取 points.x，轴互换系列取 values（gap 项不计）。
+    public static int XMinFor(List<ChartSeries> series, bool fromValues, bool scale) {
+        return Chart.XExtentFor(series, fromValues, scale, false);
+    }
+    // X 数值轴最大值（XMinFor 的对偶）。
+    public static int XMaxFor(List<ChartSeries> series, bool fromValues, bool scale) {
+        return Chart.XExtentFor(series, fromValues, scale, true);
+    }
+
+    // 是否存在绑定 axisIndex 轴的可见系列。
+    public static bool AnyOnAxis(List<ChartSeries> series, int axisIndex) {
+        for (int i = 0; i < series.Count; i = i + 1) {
+            if (!series[i].hidden && series[i].axisIndex == axisIndex) { return true; }
+        }
+        return false;
+    }
+
+    private static int BarDataRawExtent(List<ChartSeries> series, bool wantMax) {
+        int acc = 0;
+        bool any = false;
+        for (int i = 0; i < series.Count; i = i + 1) {
+            if (series[i].hidden) { continue; }
+            for (int j = 0; j < series[i].Count(); j = j + 1) {
+                int v = series[i].Value(j);
+                if (!any || (wantMax ? v > acc : v < acc)) { acc = v; any = true; }
+            }
+        }
+        return acc;
+    }
+
+    // 横条值轴 'dataMin'/'dataMax' 的原始极值（不零锚、不 nice）。
+    public static int BarDataMinRaw(List<ChartSeries> series) {
+        return Chart.BarDataRawExtent(series, false);
+    }
+
+    public static int BarDataMaxRaw(List<ChartSeries> series) {
+        return Chart.BarDataRawExtent(series, true);
+    }
+
+    public static int AxisLo(int fixedLo, int dataMin) {
+        return Chart.AxisLo(fixedLo, dataMin, false);
+    }
+    // scale 版：axis.scale:true 时不做同号归零（原始数据下界直传，
+    // 取整交给 NiceRange/smartSteps）。出处 ECharts
+    // 才 `_min = 0`。
+    public static int AxisLo(int fixedLo, int dataMin, bool scale) {
+        if (fixedLo != ChartOption.Auto()) { return fixedLo; }
+        if (scale) { return dataMin; }
+        return Chart.NiceMin(dataMin);
+    }
+    // 数值轴上界：固定覆盖优先，否则 NiceMax；保证 hi > lo。
+    // 数据全为非正（dataMax <= 0 且有负值）时上界归 0——雨量图
+    // 这类全负系列的上界不该被 NiceMax(0)=5 顶出一段空白。
+    // 注意这里**不**按 axis.scale 分叉：ECharts 6 的 ECharts 侧
+    // `scaleRawExtentInfo` 在 scale:true 下确实不做单侧并入 0，但本函
+    // 数只服务"整数近似"这条老管道（NiceMax 对负数返回 5 本身就不合
+    // 源），归 0 比 5 更接近源；自动量程那条路（leftDataMax<0 或
+    // y0.scale）由 NiceRange 接管，scale 语义在那里生效。
+    public static int AxisHi(int fixedHi, int dataMax, int lo) {
+        int hi = Chart.NiceMax(dataMax);
+        if (fixedHi != ChartOption.Auto()) { hi = fixedHi; }
+        if (fixedHi == ChartOption.Auto() && dataMax <= 0 && lo < 0) { hi = 0; }
+        if (hi <= lo) { hi = lo + 1; }
+        return hi;
+    }
+
+}

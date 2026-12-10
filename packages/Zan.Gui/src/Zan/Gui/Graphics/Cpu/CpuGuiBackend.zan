@@ -1,0 +1,3015 @@
+// CpuGuiBackend.zan: Complete pure-Zan CPU 2D software rasterizer implementing IGuiBackend.
+
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using Zan.Gui.Graphics.Font;
+
+namespace Zan.Gui.Engine.Core;
+
+internal class GuiBlurCacheSlot {
+    public bool Valid;
+    public int SurfaceId;
+    public int X0;
+    public int Y0;
+    public int Width;
+    public int Height;
+    public int Radius;
+    public int CornerRadius;
+    public int CornerMask;
+    public int ClipX0;
+    public int ClipY0;
+    public int ClipX1;
+    public int ClipY1;
+    public uint SourceHash;
+    public uint[] Pixels;
+
+    public GuiBlurCacheSlot() {
+        this.Valid = false;
+        this.SurfaceId = -1;
+        this.Pixels = new uint[0];
+    }
+}
+
+internal class GuiRoundShadowTile {
+    public int Width;
+    public int Height;
+    public int Radius;
+    public int Blur;
+    public uint Color;
+    public uint[] Pixels;
+}
+
+public class CpuGuiBackend : IGuiBackend {
+    private const double Pi = 3.14159265358979323846;
+    private const int MaxBlurRadius = 64;
+    private const int MaxBlurSlots = 256;
+
+    private Dictionary<int, GuiBlurCacheSlot> blurCache;
+    private byte[] polyCov;
+    private int polyCovW;
+    private int polyCovH;
+    private int[] polyDirty;
+    private int polyDirtyCount;
+    private double[] rowBoundsScratch;
+    private int[] cornerZx;
+    private int[] cornerZy;
+    private double[] cornerCx;
+    private double[] cornerCy;
+    private int[] cornerBits;
+    private int[] spanStartScratch;
+    private int[] spanEndScratch;
+    private double[] arcPtsXScratch;
+    private double[] arcPtsYScratch;
+    private uint[] tapSumsScratch;
+    private uint[] gradLutScratch;
+    private uint[] blurBufAScratch;
+    private uint[] blurBufBScratch;
+    private int[] blurColAScratch;
+    private int[] blurColRScratch;
+    private int[] blurColGScratch;
+    private int[] blurColBScratch;
+
+    private static long[] statCalls = null;
+    private static long[] statPx = null;
+
+    private static void EnsureStats() {
+        if (CpuGuiBackend.statCalls == null) {
+            CpuGuiBackend.statCalls = new long[13];
+            CpuGuiBackend.statPx = new long[13];
+        }
+    }
+
+    public static void RecordStat(int idx, long px) {
+        if (idx < 0 || idx >= 13) { return; }
+        CpuGuiBackend.EnsureStats();
+        CpuGuiBackend.statCalls[idx] = CpuGuiBackend.statCalls[idx] + 1L;
+        CpuGuiBackend.statPx[idx] = CpuGuiBackend.statPx[idx] + px;
+    }
+
+    public static int ReadStat(int idx, int kind) {
+        if (idx < 0 || idx >= 13) { return 0; }
+        CpuGuiBackend.EnsureStats();
+        if (idx == 11 || idx == 12) {
+            if (kind == 0) { return 0; }
+            int kpx2 = (int)(CpuGuiBackend.statPx[idx] / 1000L);
+            CpuGuiBackend.statPx[idx] = 0L;
+            return kpx2;
+        }
+        if (kind == 0) {
+            return (int)CpuGuiBackend.statCalls[idx];
+        }
+        if (kind == 2) {
+            return (int)(CpuGuiBackend.statPx[idx] / 1000L);
+        }
+        int kpx = (int)(CpuGuiBackend.statPx[idx] / 1000L);
+        CpuGuiBackend.statCalls[idx] = 0L;
+        CpuGuiBackend.statPx[idx] = 0L;
+        return kpx;
+    }
+
+    public CpuGuiBackend() {
+        this.blurCache = new Dictionary<int, GuiBlurCacheSlot>();
+        this.polyCov = new byte[0];
+        this.polyCovW = 0;
+        this.polyCovH = 0;
+        this.polyDirty = new int[0];
+        this.polyDirtyCount = 0;
+        this.rowBoundsScratch = new double[2];
+        this.cornerZx = new int[4];
+        this.cornerZy = new int[4];
+        this.cornerCx = new double[4];
+        this.cornerCy = new double[4];
+        this.cornerBits = new int[] {
+            GuiColorOps.CornerTopLeft,
+            GuiColorOps.CornerTopRight,
+            GuiColorOps.CornerBottomLeft,
+            GuiColorOps.CornerBottomRight
+        };
+        this.spanStartScratch = new int[2];
+        this.spanEndScratch = new int[2];
+        this.arcPtsXScratch = new double[14];
+        this.arcPtsYScratch = new double[14];
+        this.tapSumsScratch = new uint[4];
+        this.gradLutScratch = new uint[0];
+        this.blurBufAScratch = new uint[0];
+        this.blurBufBScratch = new uint[0];
+        this.blurColAScratch = new int[0];
+        this.blurColRScratch = new int[0];
+        this.blurColGScratch = new int[0];
+        this.blurColBScratch = new int[0];
+    }
+
+    private uint[] EnsureGradLutScratch(int needed) {
+        if (this.gradLutScratch.Length < needed) {
+            int cap = this.gradLutScratch.Length > 0 ? this.gradLutScratch.Length : 256;
+            while (cap < needed) { cap = cap * 2; }
+            this.gradLutScratch = new uint[cap];
+        }
+        return this.gradLutScratch;
+    }
+
+    private void EnsureBlurScratch(int rw, int rh, bool needBufA) {
+        int pixels = rw * rh;
+        if (needBufA && this.blurBufAScratch.Length < pixels) {
+            int cap = this.blurBufAScratch.Length > 0 ? this.blurBufAScratch.Length : 4096;
+            while (cap < pixels) { cap = cap * 2; }
+            this.blurBufAScratch = new uint[cap];
+        }
+        if (this.blurBufBScratch.Length < pixels) {
+            int cap = this.blurBufBScratch.Length > 0 ? this.blurBufBScratch.Length : 4096;
+            while (cap < pixels) { cap = cap * 2; }
+            this.blurBufBScratch = new uint[cap];
+        }
+        if (this.blurColAScratch.Length < rw) {
+            int cap = this.blurColAScratch.Length > 0 ? this.blurColAScratch.Length : 256;
+            while (cap < rw) { cap = cap * 2; }
+            this.blurColAScratch = new int[cap];
+            this.blurColRScratch = new int[cap];
+            this.blurColGScratch = new int[cap];
+            this.blurColBScratch = new int[cap];
+        }
+    }
+
+    public string Name() { return "cpu"; }
+
+    // ---- Low-level span & pixel helpers ----
+
+    [AlwaysInline]
+    private static void FillRunConst(uint[] pixels, int offset, int count, uint color) {
+        if (count >= 16) { GuiColorOps.FillPx(pixels, offset, count, color); return; }
+        if (count <= 0 || pixels == null || offset < 0 || offset + count > pixels.Length) { return; }
+        nint cur = (nint)pixels + (nint)offset * 4;
+        nint end = cur + (nint)count * 4;
+        int colI = (int)color;
+        while (cur < end) {
+            Marshal.WriteInt32(cur, colI);
+            cur = cur + 4;
+        }
+    }
+
+    private static void BlendRunConst(uint[] pixels, int offset, int count, uint src) {
+        uint sa = (src >> 24) & 255U;
+        if (sa == 0U || count <= 0) { return; }
+        if (sa == 255U) { CpuGuiBackend.FillRunConst(pixels, offset, count, src); return; }
+        if (pixels == null || offset < 0 || offset + count > pixels.Length) { return; }
+        uint sr = (src >> 16) & 255U;
+        uint sg = (src >> 8) & 255U;
+        uint sb = src & 255U;
+        nint cur = (nint)pixels + (nint)offset * 4;
+        nint end = cur + (nint)count * 4;
+        // 常量色叠在大片同色底上（阴影内部、半透明面板压背景）是常态：记住上一个
+        // 目标像素的结果，同值直接复用（逐位相同，只省重复运算）。
+        uint lastD = (uint)Marshal.ReadInt32(cur) ^ 1U;
+        int lastOut = 0;
+        while (cur < end) {
+            uint d = (uint)Marshal.ReadInt32(cur);
+            if (d != lastD) {
+                lastD = d;
+                lastOut = (int)((d >> 24) == 255U
+                    ? GuiColorOps.BlendOverOpaqueFast(d, sr, sg, sb, sa)
+                    : GuiColorOps.BlendOver(d, src));
+            }
+            Marshal.WriteInt32(cur, lastOut);
+            cur = cur + 4;
+        }
+    }
+
+    private static void SetPixelBlend(GuiSurface s, int x, int y, uint color) {
+        if (s.IsClippedOut(x, y)) { return; }
+        int idx = y * s.Stride + x;
+        s.Pixels[idx] = GuiColorOps.BlendOver(s.Pixels[idx], color);
+    }
+
+    [AlwaysInline]
+    private static void SetPixelAa(GuiSurface s, int x, int y, uint color, int coverage) {
+        if (s.IsClippedOut(x, y) || coverage <= 0) { return; }
+        int cov = coverage > 255 ? 255 : coverage;
+        uint a = GuiColorOps.Div255(((color >> 24) & 255U) * (uint)cov);
+        if (a == 0U) { return; }
+        int idx = y * s.Stride + x;
+        s.Pixels[idx] = GuiColorOps.BlendOver(s.Pixels[idx], (a << 24) | (color & 0x00FFFFFFU));
+    }
+
+    [AlwaysInline]
+    private static void InitialFillPixel(GuiSurface s, int x, int y, uint color, int coverage) {
+        if (s.IsClippedOut(x, y) || coverage <= 0) { return; }
+        int cov = coverage > 255 ? 255 : coverage;
+        uint a = GuiColorOps.Div255(((color >> 24) & 255U) * (uint)cov);
+        if (a == 0U) { return; }
+        uint c = (a << 24) | (color & 0x00FFFFFFU);
+        int idx = y * s.Stride + x;
+        if (a == 255U || ((s.Pixels[idx] >> 24) & 255U) == 0U) {
+            s.Pixels[idx] = c;
+        } else {
+            s.Pixels[idx] = GuiColorOps.BlendOver(s.Pixels[idx], c);
+        }
+    }
+
+    private static void InitialFillRect(GuiSurface s, int x, int y, int w, int h, uint color) {
+        int x0 = GuiColorOps.ClampInt(x, s.ClipX0, s.ClipX1);
+        int y0 = GuiColorOps.ClampInt(y, s.ClipY0, s.ClipY1);
+        int x1 = GuiColorOps.ClampInt(x + w, s.ClipX0, s.ClipX1);
+        int y1 = GuiColorOps.ClampInt(y + h, s.ClipY0, s.ClipY1);
+        uint sa = (color >> 24) & 255U;
+        if (x1 <= x0 || y1 <= y0 || sa == 0U) { return; }
+        s.MarkDirty(x0, y0, x1, y1);
+        if (sa == 255U) {
+            int rw = x1 - x0;
+            for (int py = y0; py < y1; py = py + 1) {
+                CpuGuiBackend.FillRunConst(s.Pixels, py * s.Stride + x0, rw, color);
+            }
+            CpuGuiBackend.RecordStat(0, (long)rw * (long)(y1 - y0));
+            return;
+        }
+        long assignedPx = 0L;
+        long blendedPx = 0L;
+        for (int py = y0; py < y1; py = py + 1) {
+            int row = py * s.Stride;
+            int px = x0;
+            while (px < x1) {
+                int start = px;
+                bool replace = sa == 255U || ((s.Pixels[row + px] >> 24) & 255U) == 0U;
+                px = px + 1;
+                while (px < x1 && (sa == 255U || ((s.Pixels[row + px] >> 24) & 255U) == 0U) == replace) {
+                    px = px + 1;
+                }
+                int runLen = px - start;
+                if (replace) {
+                    CpuGuiBackend.FillRunConst(s.Pixels, row + start, runLen, color);
+                    assignedPx = assignedPx + (long)runLen;
+                } else {
+                    CpuGuiBackend.BlendRunConst(s.Pixels, row + start, runLen, color);
+                    blendedPx = blendedPx + (long)runLen;
+                }
+            }
+        }
+        if (assignedPx > 0L) { CpuGuiBackend.RecordStat(0, assignedPx); }
+        if (blendedPx > 0L) { CpuGuiBackend.RecordStat(1, blendedPx); }
+    }
+
+    private void ShapeFillRect(GuiSurface s, int x, int y, int w, int h, uint color, bool initial) {
+        if (initial) { CpuGuiBackend.InitialFillRect(s, x, y, w, h, color); }
+        else { this.FillRect(s, x, y, w, h, color); }
+    }
+
+    private static void BlendClampedRect(GuiSurface s, int rx0, int ry0, int rx1, int ry1, uint color) {
+        if (((color >> 24) & 255U) == 0U) { return; }
+        int x0 = rx0 < s.ClipX0 ? s.ClipX0 : rx0;
+        int y0 = ry0 < s.ClipY0 ? s.ClipY0 : ry0;
+        int x1 = rx1 > s.ClipX1 ? s.ClipX1 : rx1;
+        int y1 = ry1 > s.ClipY1 ? s.ClipY1 : ry1;
+        int rw = x1 - x0;
+        if (rw <= 0 || y1 <= y0) { return; }
+        for (int py = y0; py < y1; py = py + 1) {
+            CpuGuiBackend.BlendRunConst(s.Pixels, py * s.Stride + x0, rw, color);
+        }
+    }
+
+    private static void CopyRows(uint[] src, int srcOff, int srcStride, uint[] dst, int dstOff, int dstStride, int w, int h) {
+        GuiColorOps.CopyPx2D(src, srcOff, srcStride, dst, dstOff, dstStride, w, h);
+    }
+
+    // ---- Rectangles & Rounded Shapes ----
+
+    public void ClearRect(GuiSurface surface, int x, int y, int w, int h, uint color) {
+        if (surface == null || !surface.IsValid()) { return; }
+        int x0 = GuiColorOps.ClampInt(x, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(y, surface.ClipY0, surface.ClipY1);
+        int x1 = GuiColorOps.ClampInt(x + w, surface.ClipX0, surface.ClipX1);
+        int y1 = GuiColorOps.ClampInt(y + h, surface.ClipY0, surface.ClipY1);
+        if (x1 <= x0 || y1 <= y0) { return; }
+        surface.MarkDirty(x0, y0, x1, y1);
+        int rw = x1 - x0;
+        for (int py = y0; py < y1; py = py + 1) {
+            CpuGuiBackend.FillRunConst(surface.Pixels, py * surface.Stride + x0, rw, color);
+        }
+    }
+
+    public void FillRect(GuiSurface surface, int x, int y, int w, int h, uint color) {
+        if (surface == null || !surface.IsValid()) { return; }
+        int x0 = GuiColorOps.ClampInt(x, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(y, surface.ClipY0, surface.ClipY1);
+        int x1 = GuiColorOps.ClampInt(x + w, surface.ClipX0, surface.ClipX1);
+        int y1 = GuiColorOps.ClampInt(y + h, surface.ClipY0, surface.ClipY1);
+        uint sa = (color >> 24) & 255U;
+        if (x1 <= x0 || y1 <= y0 || sa == 0U) { return; }
+        surface.MarkDirty(x0, y0, x1, y1);
+        int rw = x1 - x0;
+        long totalPx = (long)rw * (long)(y1 - y0);
+        if (sa == 255U) {
+            for (int py = y0; py < y1; py = py + 1) { CpuGuiBackend.FillRunConst(surface.Pixels, py * surface.Stride + x0, rw, color); }
+            CpuGuiBackend.RecordStat(0, totalPx);
+        } else {
+            for (int py = y0; py < y1; py = py + 1) { CpuGuiBackend.BlendRunConst(surface.Pixels, py * surface.Stride + x0, rw, color); }
+            CpuGuiBackend.RecordStat(1, totalPx);
+        }
+    }
+
+    public void FillInitialShape(GuiSurface surface, int x, int y, int w, int h, int radius, uint color) {
+        this.FillInitialShape(surface, x, y, w, h, radius, GuiColorOps.CornersAll, color);
+    }
+
+    public void FillInitialShape(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint color) {
+        if (surface == null || !surface.IsValid() || w <= 0 || h <= 0) { return; }
+        this.ShapeFillRound(surface, x, y, w, h, radius, corners, color, true);
+    }
+
+    public void FillRound(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint color) {
+        if (surface == null || !surface.IsValid() || w <= 0 || h <= 0) { return; }
+        this.ShapeFillRound(surface, x, y, w, h, radius, corners, color, false);
+    }
+
+    private void ShapeFillRound(GuiSurface s, int x, int y, int w, int h, int radius, int mask, uint color, bool initial) {
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        if (radius <= 0 || (mask & 15) == 0) { this.ShapeFillRect(s, x, y, w, h, color, initial); return; }
+        int r = radius;
+        if (r > w / 2) { r = w / 2; }
+        if (r > h / 2) { r = h / 2; }
+        if (r <= 0) { this.ShapeFillRect(s, x, y, w, h, color, initial); return; }
+
+        s.MarkDirty(x, y, x + w, y + h);
+        int rx0 = GuiColorOps.ClampInt(x, s.ClipX0, s.ClipX1);
+        int ry0 = GuiColorOps.ClampInt(y, s.ClipY0, s.ClipY1);
+        int rx1 = GuiColorOps.ClampInt(x + w, s.ClipX0, s.ClipX1);
+        int ry1 = GuiColorOps.ClampInt(y + h, s.ClipY0, s.ClipY1);
+        if (rx1 > rx0 && ry1 > ry0) {
+            CpuGuiBackend.RecordStat(3, (long)(rx1 - rx0) * (long)(ry1 - ry0));
+        }
+        int xl = x + r;
+        int xr = x + w - r;
+        int yt = y + r;
+        int yb = y + h - r;
+        this.ShapeFillRect(s, xl, y, w - 2 * r, r, color, initial);
+        this.ShapeFillRect(s, x, yt, w, h - 2 * r, color, initial);
+        this.ShapeFillRect(s, xl, yb, w - 2 * r, r, color, initial);
+
+        int[] zx = this.cornerZx;
+        int[] zy = this.cornerZy;
+        double[] ccxArr = this.cornerCx;
+        double[] ccyArr = this.cornerCy;
+        int[] bits = this.cornerBits;
+        zx[0] = x;  zy[0] = y;  ccxArr[0] = (double)xl; ccyArr[0] = (double)yt;
+        zx[1] = xr; zy[1] = y;  ccxArr[1] = (double)xr; ccyArr[1] = (double)yt;
+        zx[2] = x;  zy[2] = yb; ccxArr[2] = (double)xl; ccyArr[2] = (double)yb;
+        zx[3] = xr; zy[3] = yb; ccxArr[3] = (double)xr; ccyArr[3] = (double)yb;
+
+        double rout = (double)r + 0.5;
+        double rout2 = rout * rout;
+        double rin = (double)r - 0.5;
+        double rin2 = rin > 0.0 ? rin * rin : -1.0;
+        uint rgb = color & 0x00FFFFFFU;
+        bool opaqueSrc = sa == 255U;
+        uint[] dstPx = s.Pixels;
+        int stride = s.Stride;
+
+        for (int ci = 0; ci < 4; ci = ci + 1) {
+            if ((mask & bits[ci]) == 0) { this.ShapeFillRect(s, zx[ci], zy[ci], r, r, color, initial); continue; }
+            int cx0 = GuiColorOps.ClampInt(zx[ci], s.ClipX0, s.ClipX1);
+            int cy0 = GuiColorOps.ClampInt(zy[ci], s.ClipY0, s.ClipY1);
+            int cx1 = GuiColorOps.ClampInt(zx[ci] + r, s.ClipX0, s.ClipX1);
+            int cy1 = GuiColorOps.ClampInt(zy[ci] + r, s.ClipY0, s.ClipY1);
+            if (cx1 <= cx0 || cy1 <= cy0) { continue; }
+            if (cx0 < 0 || cy0 < 0 || (long)(cy1 - 1) * (long)stride + (long)cx1 > (long)dstPx.Length) { continue; }
+            double ccx = ccxArr[ci];
+            double ccy = ccyArr[ci];
+            for (int py = cy0; py < cy1; py = py + 1) {
+                double ddy = (double)py + 0.5 - ccy;
+                double ddy2 = ddy * ddy;
+                if (ddy2 >= rout2) { continue; }
+                int row = py * stride;
+                for (int px = cx0; px < cx1; px = px + 1) {
+                    double ddx = (double)px + 0.5 - ccx;
+                    double d2 = ddx * ddx + ddy2;
+                    if (d2 >= rout2) { continue; }
+                    if (d2 <= rin2) {
+                        int idx = row + px;
+                        if (opaqueSrc || (initial && ((dstPx[idx] >> 24) & 255U) == 0U)) {
+                            dstPx[idx] = color;
+                        } else {
+                            dstPx[idx] = GuiColorOps.BlendOver(dstPx[idx], color);
+                        }
+                        continue;
+                    }
+                    double cov = (double)r - Math.Sqrt(d2) + 0.5;
+                    if (cov >= 1.0) {
+                        int idx = row + px;
+                        if (opaqueSrc || (initial && ((dstPx[idx] >> 24) & 255U) == 0U)) {
+                            dstPx[idx] = color;
+                        } else {
+                            dstPx[idx] = GuiColorOps.BlendOver(dstPx[idx], color);
+                        }
+                    } else if (cov > 0.0) {
+                        int covI = (int)(cov * 255.0);
+                        if (covI > 0) {
+                            uint prod = sa * (uint)covI;
+                            uint a = (prod + 1U + (prod >>> 8)) >>> 8;
+                            if (a > 0U) {
+                                int idx = row + px;
+                                uint ca = (a << 24) | rgb;
+                                if (a == 255U || (initial && ((dstPx[idx] >> 24) & 255U) == 0U)) {
+                                    dstPx[idx] = ca;
+                                } else {
+                                    dstPx[idx] = GuiColorOps.BlendOver(dstPx[idx], ca);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void DrawSquareRect(GuiSurface s, int x, int y, int w, int h, uint color, int thickness) {
+        int t = thickness > 0 ? thickness : 1;
+        this.FillRect(s, x, y, w, t, color);
+        this.FillRect(s, x, y + h - t, w, t, color);
+        if (h > 2 * t) {
+            this.FillRect(s, x, y + t, t, h - 2 * t, color);
+            this.FillRect(s, x + w - t, y + t, t, h - 2 * t, color);
+        }
+    }
+
+    public void DrawRound(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint color, int thickness) {
+        if (surface == null || !surface.IsValid() || w <= 0 || h <= 0) { return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        if (radius <= 0 || (corners & 15) == 0) { this.DrawSquareRect(surface, x, y, w, h, color, thickness); return; }
+        int th = thickness < 1 ? 1 : thickness;
+        int r = radius;
+        if (r > w / 2) { r = w / 2; }
+        if (r > h / 2) { r = h / 2; }
+        if (th > r) { th = r; }
+
+        surface.MarkDirty(x, y, x + w, y + h);
+        int xl = x + r;
+        int xr = x + w - r;
+        int yt = y + r;
+        int yb = y + h - r;
+        this.FillRect(surface, xl, y, w - 2 * r, th, color);
+        this.FillRect(surface, xl, y + h - th, w - 2 * r, th, color);
+        this.FillRect(surface, x, yt, th, h - 2 * r, color);
+        this.FillRect(surface, x + w - th, yt, th, h - 2 * r, color);
+
+        int[] zx = this.cornerZx;
+        int[] zy = this.cornerZy;
+        double[] ccxArr = this.cornerCx;
+        double[] ccyArr = this.cornerCy;
+        int[] bits = this.cornerBits;
+        zx[0] = x;  zy[0] = y;  ccxArr[0] = (double)xl; ccyArr[0] = (double)yt;
+        zx[1] = xr; zy[1] = y;  ccxArr[1] = (double)xr; ccyArr[1] = (double)yt;
+        zx[2] = x;  zy[2] = yb; ccxArr[2] = (double)xl; ccyArr[2] = (double)yb;
+        zx[3] = xr; zy[3] = yb; ccxArr[3] = (double)xr; ccyArr[3] = (double)yb;
+
+        double rin = (double)r - (double)th;
+        double rout = (double)r + 0.5;
+        double rout2 = rout * rout;
+        double rinLo = rin - 0.5;
+        double rinLo2 = rinLo > 0.0 ? rinLo * rinLo : -1.0;
+        double solidHi = (double)r - 0.5;
+        double solidLo = rin + 0.5;
+        double solidHi2 = solidHi > solidLo ? solidHi * solidHi : -1.0;
+        double solidLo2 = solidHi > solidLo ? solidLo * solidLo : 1e30;
+        uint rgb = color & 0x00FFFFFFU;
+
+        for (int ci = 0; ci < 4; ci = ci + 1) {
+            if ((corners & bits[ci]) == 0) {
+                int cyR = ci < 2 ? zy[ci] : zy[ci] + r - th;
+                int cxR = (ci % 2 == 0) ? zx[ci] : zx[ci] + r - th;
+                this.FillRect(surface, zx[ci], cyR, r, th, color);
+                this.FillRect(surface, cxR, zy[ci], th, r, color);
+                continue;
+            }
+            int cx0 = GuiColorOps.ClampInt(zx[ci], surface.ClipX0, surface.ClipX1);
+            int cy0 = GuiColorOps.ClampInt(zy[ci], surface.ClipY0, surface.ClipY1);
+            int cx1 = GuiColorOps.ClampInt(zx[ci] + r, surface.ClipX0, surface.ClipX1);
+            int cy1 = GuiColorOps.ClampInt(zy[ci] + r, surface.ClipY0, surface.ClipY1);
+            if (cx1 <= cx0 || cy1 <= cy0) { continue; }
+            double ccx = ccxArr[ci];
+            double ccy = ccyArr[ci];
+            for (int py = cy0; py < cy1; py = py + 1) {
+                double ddy = (double)py + 0.5 - ccy;
+                double ddy2 = ddy * ddy;
+                if (ddy2 >= rout2) { continue; }
+                int row = py * surface.Stride;
+                for (int px = cx0; px < cx1; px = px + 1) {
+                    double ddx = (double)px + 0.5 - ccx;
+                    double d2 = ddx * ddx + ddy2;
+                    if (d2 >= rout2 || d2 <= rinLo2) { continue; }
+                    if (d2 >= solidLo2 && d2 <= solidHi2) {
+                        surface.Pixels[row + px] = GuiColorOps.BlendOver(surface.Pixels[row + px], color);
+                        continue;
+                    }
+                    double dist = Math.Sqrt(d2);
+                    double outerCov = rout - dist;
+                    double innerCov = dist - rinLo;
+                    double cov = outerCov < innerCov ? outerCov : innerCov;
+                    if (cov <= 0.0) { continue; }
+                    if (cov >= 1.0) {
+                        surface.Pixels[row + px] = GuiColorOps.BlendOver(surface.Pixels[row + px], color);
+                    } else {
+                        int covI = (int)(cov * 255.0);
+                        uint a = covI > 0 ? GuiColorOps.Div255(sa * (uint)covI) : 0U;
+                        if (a > 0U) { surface.Pixels[row + px] = GuiColorOps.BlendOver(surface.Pixels[row + px], (a << 24) | rgb); }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void SurfaceRoundBox(
+        GuiSurface s, int x, int y, int w, int h, int r, int t, int iw, int ih, int ir,
+        int mask, uint fill, uint border, int bx0, int by0, int bx1, int by1
+    ) {
+        if (bx1 <= bx0 || by1 <= by0) { return; }
+        uint fillRgb = fill & 0x00FFFFFFU;
+        uint fillA = (fill >> 24) & 255U;
+        for (int py = by0; py < by1; py = py + 1) {
+            int row = py * s.Stride;
+            int j = py - y;
+            for (int px = bx0; px < bx1; px = px + 1) {
+                int i = px - x;
+                int outer = GuiColorOps.RoundRectCoverage(i, j, w, h, r, mask);
+                if (outer <= 0) { continue; }
+                int inner = 0;
+                if (iw > 0 && ih > 0 && i >= t && j >= t && i - t < iw && j - t < ih) {
+                    inner = GuiColorOps.RoundRectCoverage(i - t, j - t, iw, ih, ir, mask);
+                }
+                if (inner > outer) { inner = outer; }
+                uint c = inner == outer
+                    ? (fillRgb | ((GuiColorOps.Div255(fillA * (uint)outer)) << 24))
+                    : GuiColorOps.SurfaceRoundColor(fill, border, outer, inner);
+                s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], c);
+            }
+        }
+    }
+
+    public void SurfaceRound(
+        GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint fill, uint border, int thickness
+    ) {
+        if (surface == null || !surface.IsValid() || w <= 0 || h <= 0) { return; }
+        if (thickness <= 0 || ((border >> 24) & 255U) == 0U) {
+            this.FillRound(surface, x, y, w, h, radius, corners, fill);
+            return;
+        }
+        int minDim = w < h ? w : h;
+        int r = GuiColorOps.ClampInt(radius, 0, minDim / 2);
+        int t = thickness < minDim ? thickness : minDim;
+        int iw = w - t - t;
+        int ih = h - t - t;
+        int ir = r > t ? r - t : 0;
+
+        int x0 = GuiColorOps.ClampInt(x, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(y, surface.ClipY0, surface.ClipY1);
+        long ex = (long)x + (long)w;
+        long ey = (long)y + (long)h;
+        int x1 = ex < (long)surface.ClipX1 ? (int)ex : surface.ClipX1;
+        int y1 = ey < (long)surface.ClipY1 ? (int)ey : surface.ClipY1;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        surface.MarkDirty(x0, y0, x1, y1);
+
+        int m = r > t ? r : t;
+        if (iw > 0 && ih > 0 && 2 * m < w && 2 * m < h) {
+            uint edgeCol = GuiColorOps.SurfaceRoundColor(fill, border, 255, 0);
+            CpuGuiBackend.BlendClampedRect(surface, x + m, y, x + w - m, y + t, edgeCol);
+            CpuGuiBackend.BlendClampedRect(surface, x + m, y + h - t, x + w - m, y + h, edgeCol);
+            CpuGuiBackend.BlendClampedRect(surface, x, y + m, x + t, y + h - m, edgeCol);
+            CpuGuiBackend.BlendClampedRect(surface, x + w - t, y + m, x + w, y + h - m, edgeCol);
+            if (m > t) {
+                CpuGuiBackend.BlendClampedRect(surface, x + m, y + t, x + w - m, y + m, fill);
+                CpuGuiBackend.BlendClampedRect(surface, x + m, y + h - m, x + w - m, y + h - t, fill);
+            }
+            CpuGuiBackend.BlendClampedRect(surface, x + t, y + m, x + w - t, y + h - m, fill);
+
+            int tlX1 = x + m < x1 ? x + m : x1;
+            int tlY1 = y + m < y1 ? y + m : y1;
+            int trX0 = x + w - m > x0 ? x + w - m : x0;
+            int blY0 = y + h - m > y0 ? y + h - m : y0;
+            CpuGuiBackend.SurfaceRoundBox(surface, x, y, w, h, r, t, iw, ih, ir, corners, fill, border, x0, y0, tlX1, tlY1);
+            CpuGuiBackend.SurfaceRoundBox(surface, x, y, w, h, r, t, iw, ih, ir, corners, fill, border, trX0, y0, x1, tlY1);
+            CpuGuiBackend.SurfaceRoundBox(surface, x, y, w, h, r, t, iw, ih, ir, corners, fill, border, x0, blY0, tlX1, y1);
+            CpuGuiBackend.SurfaceRoundBox(surface, x, y, w, h, r, t, iw, ih, ir, corners, fill, border, trX0, blY0, x1, y1);
+            return;
+        }
+        CpuGuiBackend.SurfaceRoundBox(surface, x, y, w, h, r, t, iw, ih, ir, corners, fill, border, x0, y0, x1, y1);
+    }
+
+    // ---- Gradients ----
+
+    private static void PaintConstCornerSpan(
+        GuiSurface s, int row, int py, int px0, int px1, int x, int j, int w, int h, int r, int corners, uint c, bool opaque
+    ) {
+        for (int px = px0; px < px1; px = px + 1) {
+            int cov = GuiColorOps.RoundRectCoverage(px - x, j, w, h, r, corners);
+            if (cov >= 255) { s.Pixels[row + px] = opaque ? c : GuiColorOps.BlendOver(s.Pixels[row + px], c); }
+            else if (cov > 0) { CpuGuiBackend.SetPixelAa(s, px, py, c, cov); }
+        }
+    }
+
+    public void FillVGrad(GuiSurface surface, int x, int y, int w, int h, int radius, int corners, uint top, uint bottom) {
+        if (surface == null || !surface.IsValid()) { return; }
+        int x0 = GuiColorOps.ClampInt(x, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(y, surface.ClipY0, surface.ClipY1);
+        int x1 = GuiColorOps.ClampInt(x + w, surface.ClipX0, surface.ClipX1);
+        int y1 = GuiColorOps.ClampInt(y + h, surface.ClipY0, surface.ClipY1);
+        int rw = x1 - x0;
+        if (rw <= 0 || y1 <= y0) { return; }
+        surface.MarkDirty(x0, y0, x1, y1);
+
+        int r = radius < 0 ? 0 : radius;
+        if (r > 0 && (corners & 15) == 0) { r = 0; }
+        if (r > w / 2) { r = w / 2; }
+        if (r > h / 2) { r = h / 2; }
+        int rh2 = h < 1 ? 1 : h;
+        int denom = rh2 > 1 ? rh2 - 1 : 1;
+
+        int ta = (int)((top >> 24) & 255U); int tr = (int)((top >> 16) & 255U);
+        int tg = (int)((top >> 8) & 255U);  int tb = (int)(top & 255U);
+        int ba = (int)((bottom >> 24) & 255U); int br = (int)((bottom >> 16) & 255U);
+        int bg = (int)((bottom >> 8) & 255U);  int bb = (int)(bottom & 255U);
+
+        int lx1 = r > 0 ? GuiColorOps.ClampInt(x + r, x0, x1) : x0;
+        int rx0 = r > 0 ? GuiColorOps.ClampInt(x + w - r, lx1, x1) : x1;
+        int midW = rx0 - lx1;
+
+        for (int py = y0; py < y1; py = py + 1) {
+            int num = GuiColorOps.ClampInt(py - y, 0, rh2 - 1);
+            int aa = ta + ((ba - ta) * num) / denom;
+            if (aa == 0) { continue; }
+            int rr = tr + ((br - tr) * num) / denom;
+            int gg = tg + ((bg - tg) * num) / denom;
+            int bl = tb + ((bb - tb) * num) / denom;
+            uint c = ((uint)aa << 24) | ((uint)rr << 16) | ((uint)gg << 8) | (uint)bl;
+            int row = py * surface.Stride;
+            int j = py - y;
+            bool op = aa == 255;
+            if (r <= 0 || (j >= r && j < h - r)) {
+                if (op) { CpuGuiBackend.FillRunConst(surface.Pixels, row + x0, rw, c); }
+                else { CpuGuiBackend.BlendRunConst(surface.Pixels, row + x0, rw, c); }
+                continue;
+            }
+            CpuGuiBackend.PaintConstCornerSpan(surface, row, py, x0, lx1, x, j, w, h, r, corners, c, op);
+            if (midW > 0) {
+                if (op) { CpuGuiBackend.FillRunConst(surface.Pixels, row + lx1, midW, c); }
+                else { CpuGuiBackend.BlendRunConst(surface.Pixels, row + lx1, midW, c); }
+            }
+            CpuGuiBackend.PaintConstCornerSpan(surface, row, py, rx0, x1, x, j, w, h, r, corners, c, op);
+        }
+    }
+
+    public void FillGrad(
+        GuiSurface surface, int x, int y, int w, int h, int radius, int corners, int dir, uint from, uint via, uint to
+    ) {
+        if (surface == null || !surface.IsValid()) { return; }
+        int x0 = GuiColorOps.ClampInt(x, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(y, surface.ClipY0, surface.ClipY1);
+        int x1 = GuiColorOps.ClampInt(x + w, surface.ClipX0, surface.ClipX1);
+        int y1 = GuiColorOps.ClampInt(y + h, surface.ClipY0, surface.ClipY1);
+        if (x1 <= x0 || y1 <= y0) { return; }
+        surface.MarkDirty(x0, y0, x1, y1);
+
+        int r = radius < 0 ? 0 : radius;
+        if (r > 0 && (corners & 15) == 0) { r = 0; }
+        if (r > w / 2) { r = w / 2; }
+        if (r > h / 2) { r = h / 2; }
+
+        int span = dir == GuiColorOps.GradHorizontal ? w : h;
+        if (dir == GuiColorOps.GradToBottomRight || dir == GuiColorOps.GradToBottomLeft) { span = w + h - 1; }
+        if (span < 1) { span = 1; }
+        int denom = span > 1 ? span - 1 : 1;
+
+        int lx1 = r > 0 ? GuiColorOps.ClampInt(x + r, x0, x1) : x0;
+        int rx0 = r > 0 ? GuiColorOps.ClampInt(x + w - r, lx1, x1) : x1;
+        int midW = rx0 - lx1;
+
+        if (dir == GuiColorOps.GradVertical) {
+            for (int py = y0; py < y1; py = py + 1) {
+                int j = py - y;
+                uint c = GuiColorOps.GradientSample(from, via, to, (GuiColorOps.ClampInt(j, 0, denom) * 1000) / denom);
+                if (((c >> 24) & 255U) == 0U) { continue; }
+                int row = py * surface.Stride;
+                if (r <= 0 || (j >= r && j < h - r)) {
+                    CpuGuiBackend.BlendRunConst(surface.Pixels, row + x0, x1 - x0, c);
+                    continue;
+                }
+                CpuGuiBackend.PaintConstCornerSpan(surface, row, py, x0, lx1, x, j, w, h, r, corners, c, false);
+                if (midW > 0) { CpuGuiBackend.BlendRunConst(surface.Pixels, row + lx1, midW, c); }
+                CpuGuiBackend.PaintConstCornerSpan(surface, row, py, rx0, x1, x, j, w, h, r, corners, c, false);
+            }
+            return;
+        }
+
+        uint[] lut = this.EnsureGradLutScratch(span);
+        bool allOpaque = true;
+        for (int pos = 0; pos < span; pos = pos + 1) {
+            uint col = GuiColorOps.GradientSample(from, via, to, (GuiColorOps.ClampInt(pos, 0, denom) * 1000) / denom);
+            lut[pos] = col;
+            if (((col >> 24) & 255U) != 255U) { allOpaque = false; }
+        }
+
+        for (int py = y0; py < y1; py = py + 1) {
+            int row = py * surface.Stride;
+            int j = py - y;
+            bool cornerRow = r > 0 && (j < r || j >= h - r);
+            for (int px = x0; px < x1; px = px + 1) {
+                int idx = dir == GuiColorOps.GradHorizontal ? (px - x)
+                    : (dir == GuiColorOps.GradToBottomRight ? ((px - x) + j) : ((w - 1 - (px - x)) + j));
+                uint c = lut[GuiColorOps.ClampInt(idx, 0, span - 1)];
+                if (cornerRow && (px < lx1 || px >= rx0)) {
+                    int cov = GuiColorOps.RoundRectCoverage(px - x, j, w, h, r, corners);
+                    if (cov >= 255) { surface.Pixels[row + px] = allOpaque ? c : GuiColorOps.BlendOver(surface.Pixels[row + px], c); }
+                    else if (cov > 0) { CpuGuiBackend.SetPixelAa(surface, px, py, c, cov); }
+                } else {
+                    surface.Pixels[row + px] = allOpaque ? c : GuiColorOps.BlendOver(surface.Pixels[row + px], c);
+                }
+            }
+        }
+    }
+
+    // ---- Drop / inset shadow (CSS Gaussian) ----
+    // 模糊半径 B 按 CSS 取 σ = B/2，影响范围 3σ = 1.5B。圆角矩形的高斯卷积按 Evan Wallace 的
+    // 闭式解：x 方向对每条水平切线做 erf 解析积分，y 方向对 [-3σ, 3σ]（夹到矩形）做 8 点中点积分
+    // （4 点在小 σ 大圆角处误差到 12 级，8 点各形状相对精确高斯 ≤4 级）。
+    // GL 着色器（GuiGlShaders zshadow）用同一公式与同一 erf 近似，两端只差 float/double 取整。
+
+    internal static int ShadowReachPx(int blur) { return blur <= 0 ? 0 : (blur * 3 + 1) / 2 + 1; }
+
+    // Abramowitz–Stegun 7.1.27 的有理近似（与着色器 zerf 相同），|误差| < 5e-4。
+    internal static double ShadowErf(double x) {
+        double sgn = x < 0.0 ? -1.0 : 1.0;
+        double a = x < 0.0 ? -x : x;
+        double t = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+        t = t * t;
+        return sgn - sgn / (t * t);
+    }
+
+    // 一行的 8 个积分样本：权重 w[k] 与切线半宽 c[k]；返回 false 表示整行无贡献。
+    // py：像素中心相对矩形中心的 y；hx/hy：半宽高；r：圆角；sigma：标准差。
+    internal static bool ShadowRowSamples(double py, double hx, double hy, double r, double sigma,
+                                          double[] w, double[] c) {
+        double low = py - hy;
+        double high = py + hy;
+        double lim = 3.0 * sigma;
+        double st = -lim < low ? low : (-lim > high ? high : -lim);
+        double en = lim < low ? low : (lim > high ? high : lim);
+        double step = (en - st) * 0.125;
+        if (step <= 0.0) { return false; }
+        double inv2s2 = 1.0 / (2.0 * sigma * sigma);
+        double norm = step / (2.5066282746310002 * sigma);
+        for (int k = 0; k < 8; k = k + 1) {
+            double yk = st + step * ((double)k + 0.5);
+            w[k] = Math.Exp(-(yk * yk) * inv2s2) * norm;
+            double yy = py - yk;
+            double ay = yy < 0.0 ? -yy : yy;
+            double delta = hy - r - ay;
+            if (delta > 0.0) { delta = 0.0; }
+            double q = r * r - delta * delta;
+            c[k] = hx - r + (q > 0.0 ? Math.Sqrt(q) : 0.0);
+        }
+        return true;
+    }
+
+    // ShadowErf 的查表版：[-4, 4] 按 1/256 线性插值（插值误差 < 2e-6，远低于 8 位量化），
+    // 每像素 16 次求值省掉除法与多项式。|x| ≥ 4 时近似值与 ±1 只差 2e-6。
+    private static double[] erfLut;
+    private static double[] ErfLut() {
+        double[] lut = CpuGuiBackend.erfLut;
+        if (lut != null) { return lut; }
+        lut = new double[2050];
+        for (int i = 0; i < 2050; i = i + 1) { lut[i] = CpuGuiBackend.ShadowErf(((double)i - 1024.0) / 256.0); }
+        CpuGuiBackend.erfLut = lut;
+        return lut;
+    }
+
+    internal static double ShadowRowValue(double px, double kk, double[] w, double[] c) {
+        double[] lut = CpuGuiBackend.ErfLut();
+        double kk256 = kk * 256.0;
+        // 矩形直边中段：8 个样本的半宽 c[k] 全等，只需算一次 erf 查表并乘以总权重（8× 提速）。
+        double c0 = c[0];
+        if (c0 == c[7] && c0 == c[1] && c0 == c[6]) {
+            double ta = (px + c0) * kk256 + 1024.0;
+            double tb = (px - c0) * kk256 + 1024.0;
+            double ea;
+            double eb;
+            if (ta <= 0.0) { ea = -1.0; } else if (ta >= 2048.0) { ea = 1.0; }
+            else { int ia = (int)ta; double fa = ta - (double)ia; ea = lut[ia] + (lut[ia + 1] - lut[ia]) * fa; }
+            if (tb <= 0.0) { eb = -1.0; } else if (tb >= 2048.0) { eb = 1.0; }
+            else { int ib = (int)tb; double fb = tb - (double)ib; eb = lut[ib] + (lut[ib + 1] - lut[ib]) * fb; }
+            double wSum = w[0] + w[1] + w[2] + w[3] + w[4] + w[5] + w[6] + w[7];
+            return wSum * 0.5 * (ea - eb);
+        }
+        double v = 0.0;
+        for (int k = 0; k < 8; k = k + 1) {
+            double ta = (px + c[k]) * kk256 + 1024.0;
+            double tb = (px - c[k]) * kk256 + 1024.0;
+            double ea;
+            double eb;
+            if (ta <= 0.0) { ea = -1.0; } else if (ta >= 2048.0) { ea = 1.0; }
+            else { int ia = (int)ta; double fa = ta - (double)ia; ea = lut[ia] + (lut[ia + 1] - lut[ia]) * fa; }
+            if (tb <= 0.0) { eb = -1.0; } else if (tb >= 2048.0) { eb = 1.0; }
+            else { int ib = (int)tb; double fb = tb - (double)ib; eb = lut[ib] + (lut[ib + 1] - lut[ib]) * fb; }
+            v = v + w[k] * 0.5 * (ea - eb);
+        }
+        return v;
+    }
+
+    [AlwaysInline]
+    private static uint ShadowColorOf(double v, uint sa, uint rgb) {
+        int covI = (int)(v * 255.0 + 0.5);
+        if (covI <= 0) { return 0U; }
+        if (covI > 255) { covI = 255; }
+        uint a = GuiColorOps.Div255(sa * (uint)covI);
+        return a == 0U ? 0U : ((a << 24) | rgb);
+    }
+
+    private double[] shadowW = new double[8];
+    private double[] shadowC = new double[8];
+    private double[] shadowPrevW = new double[8];
+    private double[] shadowPrevC = new double[8];
+    private uint[] shadowRow;
+    private const int MaxRoundShadowTilePixels = 262144;
+    private const int RoundShadowTileSlots = 32;
+    private GuiRoundShadowTile[] roundShadowTiles;
+
+    private uint[] EnsureShadowRow(int n) {
+        if (this.shadowRow == null || this.shadowRow.Length < n) { this.shadowRow = new uint[n + 64]; }
+        return this.shadowRow;
+    }
+
+    public void ShadowRound(GuiSurface surface, int x, int y, int w, int h, int radius, int blur, uint color) {
+        if (surface == null || !surface.IsValid() || w <= 0 || h <= 0) { return; }
+        if (blur <= 0) { this.FillRound(surface, x, y, w, h, radius, GuiColorOps.CornersAll, color); return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        int r = GuiColorOps.ClampInt(radius, 0, (w < h ? w : h) / 2);
+        int reach = CpuGuiBackend.ShadowReachPx(blur);
+        int left = x - reach;
+        int top = y - reach;
+        int x0 = GuiColorOps.ClampInt(left, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(top, surface.ClipY0, surface.ClipY1);
+        int x1 = GuiColorOps.ClampInt(x + w + reach, surface.ClipX0, surface.ClipX1);
+        int y1 = GuiColorOps.ClampInt(y + h + reach, surface.ClipY0, surface.ClipY1);
+        if (x0 >= x1 || y0 >= y1) { return; }
+        surface.MarkDirty(x0, y0, x1, y1);
+
+        long tw = (long)w + 2L * reach;
+        long th = (long)h + 2L * reach;
+        // Keep the original clipped path when integer center rounding can differ
+        // from a tile translated to a positive origin.
+        if (reach > 0 && tw <= MaxRoundShadowTilePixels && th <= MaxRoundShadowTilePixels
+            && tw * th <= MaxRoundShadowTilePixels && 2L * x + w > 0 && 2L * y + h > 0) {
+            uint[] src = this.RoundShadowTile(w, h, r, blur, color, reach, (int)tw, (int)th);
+            uint[] dst = surface.Pixels;
+            int count = x1 - x0;
+            int srcX = x0 - left;
+            int twI = (int)tw;
+            if (src != null && dst != null && count > 0
+                && (long)(y1 - 1 - top) * (long)twI + (long)(srcX + count) <= (long)src.Length
+                && (long)(y1 - 1) * (long)surface.Stride + (long)x1 <= (long)dst.Length) {
+                nint srcBase = (nint)src;
+                nint dstBase = (nint)dst;
+                for (int py = y0; py < y1; py = py + 1) {
+                    nint sp = srcBase + ((nint)(py - top) * (nint)twI + (nint)srcX) * 4;
+                    nint dp = dstBase + ((nint)py * (nint)surface.Stride + (nint)x0) * 4;
+                    nint end = sp + (nint)count * 4;
+                    uint lastS = 0U;
+                    uint lastD = 0U;
+                    int lastOut = 0;
+                    bool haveLast = false;
+                    while (sp < end) {
+                        uint pixel = (uint)Marshal.ReadInt32(sp);
+                        if (pixel != 0U) {
+                            if ((pixel >> 24) == 255U) {
+                                Marshal.WriteInt32(dp, (int)pixel);
+                            } else {
+                                uint d = (uint)Marshal.ReadInt32(dp);
+                                if (!haveLast || pixel != lastS || d != lastD) {
+                                    lastS = pixel;
+                                    lastD = d;
+                                    lastOut = (int)GuiColorOps.BlendOver(d, pixel);
+                                    haveLast = true;
+                                }
+                                Marshal.WriteInt32(dp, lastOut);
+                            }
+                        }
+                        sp = sp + 4;
+                        dp = dp + 4;
+                    }
+                }
+            }
+            return;
+        }
+        this.RasterRoundShadow(surface, x, y, w, h, r, blur, color, x0, y0, x1, y1);
+    }
+
+    private uint[] RoundShadowTile(int w, int h, int r, int blur, uint color, int reach, int tw, int th) {
+        if (this.roundShadowTiles == null) { this.roundShadowTiles = new GuiRoundShadowTile[RoundShadowTileSlots]; }
+        uint key = (uint)w * 31U + (uint)h * 73U + (uint)r * 127U + (uint)blur * 151U + color;
+        int index = (int)(key % (uint)RoundShadowTileSlots);
+        GuiRoundShadowTile item = this.roundShadowTiles[index];
+        if (item != null && item.Width == w && item.Height == h && item.Radius == r
+            && item.Blur == blur && item.Color == color) { return item.Pixels; }
+        if (item == null) {
+            item = new GuiRoundShadowTile();
+            this.roundShadowTiles[index] = item;
+        }
+        GuiSurface tile = new GuiSurface(0, tw, th, 0U);
+        // Render straight-alpha source pixels once. The destination and its clip
+        // are applied on each draw so overlapping shadows keep their paint order.
+        this.RasterRoundShadow(tile, reach, reach, w, h, r, blur, color, 0, 0, tw, th);
+        item.Width = w;
+        item.Height = h;
+        item.Radius = r;
+        item.Blur = blur;
+        item.Color = color;
+        item.Pixels = tile.Pixels;
+        return item.Pixels;
+    }
+
+    private void RasterRoundShadow(GuiSurface surface, int x, int y, int w, int h, int r, int blur, uint color,
+                                   int x0, int y0, int x1, int y1) {
+        uint sa = (color >> 24) & 255U;
+        uint rgb = color & 0x00FFFFFFU;
+        double sigma = (double)blur * 0.5;
+        double kk = 0.7071067811865476 / sigma;
+        double hx = (double)w * 0.5;
+        double hy = (double)h * 0.5;
+        double rd = (double)r;
+        // 像素中心相对矩形中心：px + 0.5 - (x + w/2)；2·中心为整数，故关于中心镜像的像素列精确对称。
+        int sum2 = 2 * x + w;
+        double[] ws = this.shadowW;
+        double[] cs = this.shadowC;
+        double[] pw = this.shadowPrevW;
+        double[] pc = this.shadowPrevC;
+        int span = x1 - x0;
+        uint[] row = this.EnsureShadowRow(span);
+        bool havePrev = false;
+        // 行内常量段 [k0, k1)（相对 x0）：|dx| 足够小、颜色等于中心值的像素。
+        int k0 = 0;
+        int k1 = 0;
+        uint mid = 0U;
+        // 剖面关于中心行对称（2·中心为整数）：只算上半（含中心）的“规范行”，同一份颜色叠到它和它的镜像行。
+        int sum2y = 2 * y + h;
+        int ciEnd = (sum2y - 1) / 2;
+        int ciStart = sum2y - y1;
+        if (y0 < ciStart) { ciStart = y0; }
+        for (int ci = ciStart; ci <= ciEnd; ci = ci + 1) {
+            int mi = sum2y - 1 - ci;
+            bool useA = ci >= y0 && ci < y1;
+            bool useB = mi != ci && mi >= y0 && mi < y1;
+            if (!useA && !useB) { continue; }
+            double dy = (double)ci + 0.5 - ((double)y + hy);
+            if (!CpuGuiBackend.ShadowRowSamples(dy, hx, hy, rd, sigma, ws, cs)) { havePrev = false; continue; }
+            bool same = havePrev;
+            if (same) {
+                for (int k = 0; k < 8; k = k + 1) {
+                    if (ws[k] != pw[k] || cs[k] != pc[k]) { same = false; break; }
+                }
+            }
+            if (!same) {
+                for (int k = 0; k < 8; k = k + 1) { pw[k] = ws[k]; pc[k] = cs[k]; }
+                havePrev = true;
+                double cdx = (double)sum2 * 0.5;
+                // 中心列（或最靠近中心的列）的颜色：剖面随 |dx| 单调不增。
+                int cpx = sum2 / 2;
+                mid = CpuGuiBackend.ShadowColorOf(
+                    CpuGuiBackend.ShadowRowValue((double)cpx + 0.5 - cdx, kk, ws, cs), sa, rgb);
+                k0 = span;
+                k1 = span;
+                bool hitMid = false;
+                for (int px = x0; px < x1; px = px + 1) {
+                    int mirror = sum2 - 1 - px;
+                    int i = px - x0;
+                    if (hitMid && px <= mirror) { row[i] = mid; continue; }
+                    if (px > mirror && mirror >= x0 && mirror < x1) { row[i] = row[mirror - x0]; continue; }
+                    uint sc = CpuGuiBackend.ShadowColorOf(
+                        CpuGuiBackend.ShadowRowValue((double)px + 0.5 - cdx, kk, ws, cs), sa, rgb);
+                    row[i] = sc;
+                    if (!hitMid && sc == mid && mid != 0U) {
+                        hitMid = true;
+                        k0 = i;
+                    }
+                }
+                if (hitMid) {
+                    int mEnd = sum2 - 1 - (x0 + k0);
+                    k1 = GuiColorOps.ClampInt(mEnd - x0 + 1, k0, span);
+                } else {
+                    k0 = span;
+                    k1 = span;
+                }
+            }
+            if (useA) { CpuGuiBackend.ShadowBlendRow(surface, ci, x0, span, row, k0, k1, mid); }
+            if (useB) { CpuGuiBackend.ShadowBlendRow(surface, mi, x0, span, row, k0, k1, mid); }
+        }
+    }
+
+    private static void ShadowBlendRow(GuiSurface surface, int py, int x0, int span, uint[] row, int k0, int k1, uint mid) {
+        int rowOff = py * surface.Stride + x0;
+        for (int i = 0; i < k0; i = i + 1) {
+            uint sc = row[i];
+            if (sc != 0U) { surface.Pixels[rowOff + i] = GuiColorOps.BlendOver(surface.Pixels[rowOff + i], sc); }
+        }
+        if (k1 > k0) { CpuGuiBackend.ShadowFillSpan(surface.Pixels, rowOff + k0, k1 - k0, mid); }
+        for (int i = k1; i < span; i = i + 1) {
+            uint sc = row[i];
+            if (sc != 0U) { surface.Pixels[rowOff + i] = GuiColorOps.BlendOver(surface.Pixels[rowOff + i], sc); }
+        }
+    }
+
+    private static void ShadowFillSpan(uint[] pixels, int offset, int count, uint sc) {
+        uint sa = (sc >> 24) & 255U;
+        if (count <= 0 || sa == 0U) { return; }
+        if (sa == 255U) { CpuGuiBackend.FillRunConst(pixels, offset, count, sc); }
+        else { CpuGuiBackend.BlendRunConst(pixels, offset, count, sc); }
+    }
+
+    // 圆角矩形覆盖率（像素中心有符号距离，0.5 抗锯齿带），与着色器 sd_round 同式。
+    internal static double RoundRectCoverage(double px, double py, double hx, double hy, double r) {
+        double qx = (px < 0.0 ? -px : px) - hx + r;
+        double qy = (py < 0.0 ? -py : py) - hy + r;
+        double mx = qx > 0.0 ? qx : 0.0;
+        double my = qy > 0.0 ? qy : 0.0;
+        double inner = qx > qy ? qx : qy;
+        if (inner > 0.0) { inner = 0.0; }
+        double d = Math.Sqrt(mx * mx + my * my) + inner - r;
+        double cov = 0.5 - d;
+        return cov < 0.0 ? 0.0 : (cov > 1.0 ? 1.0 : cov);
+    }
+
+    // 内阴影：盒子（圆角 br）内部，颜色 × (1 − 洞的高斯覆盖) × 盒子覆盖。洞 = 盒子内缩 spread、平移 offset。
+    public void ShadowInset(GuiSurface surface, int bx, int by, int bw, int bh, int br,
+                            int hx0, int hy0, int hw, int hh, int hr, int blur, uint color) {
+        if (surface == null || !surface.IsValid() || bw <= 0 || bh <= 0) { return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        uint rgb = color & 0x00FFFFFFU;
+        int x0 = GuiColorOps.ClampInt(bx, surface.ClipX0, surface.ClipX1);
+        int y0 = GuiColorOps.ClampInt(by, surface.ClipY0, surface.ClipY1);
+        int x1 = GuiColorOps.ClampInt(bx + bw, surface.ClipX0, surface.ClipX1);
+        int y1 = GuiColorOps.ClampInt(by + bh, surface.ClipY0, surface.ClipY1);
+        if (x0 >= x1 || y0 >= y1) { return; }
+        surface.MarkDirty(x0, y0, x1, y1);
+        double bhx = (double)bw * 0.5;
+        double bhy = (double)bh * 0.5;
+        double bcx = (double)bx + bhx;
+        double bcy = (double)by + bhy;
+        double brd = (double)GuiColorOps.ClampInt(br, 0, (bw < bh ? bw : bh) / 2);
+        bool holeEmpty = hw <= 0 || hh <= 0;
+        double hhx = holeEmpty ? 0.0 : (double)hw * 0.5;
+        double hhy = holeEmpty ? 0.0 : (double)hh * 0.5;
+        double hcx = (double)hx0 + hhx;
+        double hcy = (double)hy0 + hhy;
+        double hrd = holeEmpty ? 0.0 : (double)GuiColorOps.ClampInt(hr, 0, (hw < hh ? hw : hh) / 2);
+        double sigma = (double)blur * 0.5;
+        double kk = blur > 0 ? 0.7071067811865476 / sigma : 0.0;
+        double[] ws = this.shadowW;
+        double[] cs = this.shadowC;
+        for (int py = y0; py < y1; py = py + 1) {
+            double pyc = (double)py + 0.5;
+            bool rowOk = !holeEmpty && blur > 0
+                && CpuGuiBackend.ShadowRowSamples(pyc - hcy, hhx, hhy, hrd, sigma, ws, cs);
+            int rowOff = py * surface.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                double pxc = (double)px + 0.5;
+                double boxCov = CpuGuiBackend.RoundRectCoverage(pxc - bcx, pyc - bcy, bhx, bhy, brd);
+                if (boxCov <= 0.0) { continue; }
+                double hole;
+                if (holeEmpty) { hole = 0.0; }
+                else if (blur <= 0) { hole = CpuGuiBackend.RoundRectCoverage(pxc - hcx, pyc - hcy, hhx, hhy, hrd); }
+                else { hole = rowOk ? CpuGuiBackend.ShadowRowValue(pxc - hcx, kk, ws, cs) : 0.0; }
+                uint sc = CpuGuiBackend.ShadowColorOf((1.0 - hole) * boxCov, sa, rgb);
+                if (sc != 0U) { surface.Pixels[rowOff + px] = GuiColorOps.BlendOver(surface.Pixels[rowOff + px], sc); }
+            }
+        }
+    }
+
+    // ---- Circles, Radials & Sectors ----
+
+    private static void BlendCircleEdgeSpan(GuiSurface s, int row, int px0, int px1, int cx, double wy2, double rout, uint color, uint sa, uint rgb) {
+        for (int px = px0; px <= px1; px = px + 1) {
+            double wx = (double)px + 0.5 - (double)cx;
+            double cov = rout - Math.Sqrt(wx * wx + wy2);
+            if (cov <= 0.0) { continue; }
+            if (cov >= 1.0) { s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], color); }
+            else {
+                int covI = (int)(cov * 255.0);
+                uint a = covI > 0 ? GuiColorOps.Div255(sa * (uint)covI) : 0U;
+                if (a > 0U) { s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], (a << 24) | rgb); }
+            }
+        }
+    }
+
+    public void FillCircle(GuiSurface surface, int cx, int cy, int radius, uint color) {
+        if (surface == null || !surface.IsValid() || radius <= 0) { return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        uint rgb = color & 0x00FFFFFFU;
+        double rr = (double)radius;
+        double rin = rr - 0.5;
+        double rout = rr + 0.5;
+        double rin2 = rin > 0.0 ? rin * rin : -1.0;
+        double rout2 = rout * rout;
+
+        int ext = radius + 2;
+        int ylo = cy - ext < surface.ClipY0 ? surface.ClipY0 : cy - ext;
+        int yhi = cy + ext >= surface.ClipY1 ? surface.ClipY1 - 1 : cy + ext;
+        if (ylo > yhi) { return; }
+        surface.MarkDirty(cx - ext, ylo, cx + ext + 1, yhi + 1);
+
+        for (int py = ylo; py <= yhi; py = py + 1) {
+            double wy = (double)py + 0.5 - (double)cy;
+            double wy2 = wy * wy;
+            if (wy2 > rout2) { continue; }
+            int row = py * surface.Stride;
+            double outHs = Math.Sqrt(rout2 - wy2);
+            int xlo = GuiColorOps.ClampInt(cx + (int)Math.Floor(-outHs - 0.5), surface.ClipX0, surface.ClipX1 - 1);
+            int xhi = GuiColorOps.ClampInt(cx + (int)Math.Ceiling(outHs - 0.5), surface.ClipX0, surface.ClipX1 - 1);
+            if (xlo > xhi) { continue; }
+
+            if (rin2 > wy2) {
+                double hs = Math.Sqrt(rin2 - wy2);
+                int sL = cx + (int)Math.Ceiling(-hs - 0.5);
+                int sR = cx + (int)Math.Floor(hs - 0.5);
+                if (sL < xlo) { sL = xlo; }
+                if (sR > xhi) { sR = xhi; }
+                if (sL <= sR) {
+                    CpuGuiBackend.BlendCircleEdgeSpan(surface, row, xlo, sL - 1, cx, wy2, rout, color, sa, rgb);
+                    CpuGuiBackend.ShadowFillSpan(surface.Pixels, row + sL, sR - sL + 1, color);
+                    CpuGuiBackend.BlendCircleEdgeSpan(surface, row, sR + 1, xhi, cx, wy2, rout, color, sa, rgb);
+                    continue;
+                }
+            }
+            CpuGuiBackend.BlendCircleEdgeSpan(surface, row, xlo, xhi, cx, wy2, rout, color, sa, rgb);
+        }
+    }
+
+    public void DrawCircle(GuiSurface surface, int cx, int cy, int radius, uint color, int thickness) {
+        if (surface == null || !surface.IsValid() || radius <= 0) { return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        uint rgb = color & 0x00FFFFFFU;
+        double rr = (double)radius;
+        double half = (double)(thickness > 0 ? thickness : 1) * 0.5;
+        double rout = rr + half + 0.5;
+        double rinOut = rr - half - 0.5;
+        double rout2 = rout * rout;
+        double rinOut2 = rinOut > 0.0 ? rinOut * rinOut : -1.0;
+        double solidHi = rr + half - 0.5;
+        double solidLo = rr - half + 0.5;
+        double solidHi2 = solidHi > 0.0 ? solidHi * solidHi : -1.0;
+        double solidLo2 = solidLo > 0.0 ? solidLo * solidLo : -1.0;
+        bool hasSolid = half >= 0.5;
+        int ext = radius + (int)half + 2;
+
+        int ylo = cy - ext < surface.ClipY0 ? surface.ClipY0 : cy - ext;
+        int yhi = cy + ext >= surface.ClipY1 ? surface.ClipY1 - 1 : cy + ext;
+        if (ylo > yhi) { return; }
+        surface.MarkDirty(cx - ext, ylo, cx + ext + 1, yhi + 1);
+
+        int[] spanStart = this.spanStartScratch;
+        int[] spanEnd = this.spanEndScratch;
+        for (int py = ylo; py <= yhi; py = py + 1) {
+            double wy = (double)py + 0.5 - (double)cy;
+            double wy2 = wy * wy;
+            if (wy2 > rout2) { continue; }
+            double outHs = Math.Sqrt(rout2 - wy2);
+            int xlo = cx + (int)Math.Floor(-outHs - 0.5);
+            int xhi = cx + (int)Math.Ceiling(outHs - 0.5);
+            if (xlo < surface.ClipX0) { xlo = surface.ClipX0; }
+            if (xhi >= surface.ClipX1) { xhi = surface.ClipX1 - 1; }
+            if (xlo > xhi) { continue; }
+
+            int nspan = 0;
+            if (rinOut > 0.0 && wy2 < rinOut2) {
+                double inHs = Math.Sqrt(rinOut2 - wy2);
+                int hx0 = cx + (int)Math.Floor(-inHs - 0.5);
+                int hx1 = cx + (int)Math.Ceiling(inHs - 0.5);
+                if (xlo <= hx0) { spanStart[nspan] = xlo; spanEnd[nspan] = hx0 < xhi ? hx0 : xhi; nspan = nspan + 1; }
+                if (hx1 <= xhi) { spanStart[nspan] = hx1 > xlo ? hx1 : xlo; spanEnd[nspan] = xhi; nspan = nspan + 1; }
+            } else {
+                spanStart[0] = xlo; spanEnd[0] = xhi; nspan = 1;
+            }
+
+            int row = py * surface.Stride;
+            for (int si = 0; si < nspan; si = si + 1) {
+                for (int px = spanStart[si]; px <= spanEnd[si]; px = px + 1) {
+                    double wx = (double)px + 0.5 - (double)cx;
+                    double d2 = wx * wx + wy2;
+                    if (d2 > rout2 || (rinOut > 0.0 && d2 < rinOut2)) { continue; }
+                    if (hasSolid && d2 <= solidHi2 && (solidLo <= 0.0 || d2 >= solidLo2)) {
+                        surface.Pixels[row + px] = sa == 255U ? color : GuiColorOps.BlendOver(surface.Pixels[row + px], color);
+                        continue;
+                    }
+                    double d = Math.Abs(Math.Sqrt(d2) - rr);
+                    if (d <= half - 0.5) {
+                        surface.Pixels[row + px] = sa == 255U ? color : GuiColorOps.BlendOver(surface.Pixels[row + px], color);
+                    } else if (d <= half + 0.5) {
+                        int cov = GuiColorOps.CoverageToByte(half + 0.5 - d);
+                        uint a = cov > 0 ? GuiColorOps.Div255(sa * (uint)cov) : 0U;
+                        if (a > 0U) { surface.Pixels[row + px] = GuiColorOps.BlendOver(surface.Pixels[row + px], (a << 24) | rgb); }
+                    }
+                }
+            }
+        }
+    }
+
+    public void FillRadial(GuiSurface surface, int cx, int cy, int radius, uint color, int innerAlpha) {
+        if (surface == null || !surface.IsValid() || radius <= 0) { return; }
+        int peak = GuiColorOps.ClampInt(innerAlpha, 0, 255);
+        if (peak <= 0) { return; }
+        uint rgb = color & 0x00FFFFFFU;
+        uint sr = (rgb >> 16) & 255U;
+        uint sg = (rgb >> 8) & 255U;
+        uint sb = rgb & 255U;
+        long r2 = (long)radius * (long)radius;
+
+        int yLo = cy - radius < surface.ClipY0 ? surface.ClipY0 : cy - radius;
+        int yHi = cy + radius > surface.ClipY1 - 1 ? surface.ClipY1 - 1 : cy + radius;
+        if (yLo > yHi) { return; }
+        surface.MarkDirty(cx - radius, yLo, cx + radius + 1, yHi + 1);
+
+        for (int py = yLo; py <= yHi; py = py + 1) {
+            long dy = (long)(py - cy);
+            long span = r2 - dy * dy;
+            if (span <= 0L) { continue; }
+            int dxMax = (int)Math.Sqrt((double)span);
+            while (dxMax > 0 && (long)dxMax * (long)dxMax >= span) { dxMax = dxMax - 1; }
+            while ((long)(dxMax + 1) * (long)(dxMax + 1) < span) { dxMax = dxMax + 1; }
+            int xLo = cx - dxMax < surface.ClipX0 ? surface.ClipX0 : cx - dxMax;
+            int xHi = cx + dxMax > surface.ClipX1 - 1 ? surface.ClipX1 - 1 : cx + dxMax;
+            int row = py * surface.Stride;
+            for (int px = xLo; px <= xHi; px = px + 1) {
+                long dx = (long)(px - cx);
+                long t = ((span - dx * dx) << 8) / r2;
+                int a = (int)(((long)peak * t * t) >> 16);
+                if (a <= 0) { continue; }
+                if (a > 255) { a = 255; }
+                uint d = surface.Pixels[row + px];
+                surface.Pixels[row + px] = (d >> 24) == 255U
+                    ? GuiColorOps.BlendOverOpaqueFast(d, sr, sg, sb, (uint)a)
+                    : GuiColorOps.BlendOver(d, ((uint)a << 24) | rgb);
+            }
+        }
+    }
+
+    public void FillSector(GuiSurface surface, int cx, int cy, int rInner, int rOuter, int a0Deg, int a1Deg, uint color) {
+        if (surface == null || !surface.IsValid() || rOuter <= 0) { return; }
+        double a0 = (double)a0Deg;
+        double a1 = (double)a1Deg;
+        if (a1 < a0) { double tmp = a0; a0 = a1; a1 = tmp; }
+        double sweep = a1 - a0;
+        if (sweep <= 0.0) { return; }
+        if (sweep > 360.0) { sweep = 360.0; }
+        a0 = a0 - Math.Floor(a0 / 360.0) * 360.0;
+        a1 = a0 + sweep;
+
+        double ri = rInner < 0 ? 0.0 : (double)rInner;
+        double ro = (double)rOuter;
+        bool hasHole = ri > 0.0;
+        double roOut = ro + 0.5; double roIn = ro - 0.5;
+        double riOut = ri - 0.5 < 0.0 ? 0.0 : ri - 0.5; double riIn = ri + 0.5;
+        double roOut2 = roOut * roOut; double roIn2 = roIn > 0.0 ? roIn * roIn : 0.0;
+        double riOut2 = riOut * riOut; double riIn2 = riIn * riIn;
+        bool full = sweep >= 360.0;
+        bool wide = sweep > 180.0;
+
+        double radScale = CpuGuiBackend.Pi / 180.0;
+        double e0x = Math.Sin(a0 * radScale); double e0y = -Math.Cos(a0 * radScale);
+        double e1x = Math.Sin(a1 * radScale); double e1y = -Math.Cos(a1 * radScale);
+
+        int bx0 = cx - rOuter - 1; int bx1 = cx + rOuter + 1;
+        int by0 = cy - rOuter - 1; int by1 = cy + rOuter + 1;
+        if (!full) {
+            double xmn = e0x * ri; double xmx = xmn;
+            double ymn = e0y * ri; double ymx = ymn;
+            double[] cxPts = this.arcPtsXScratch;
+            double[] cyPts = this.arcPtsYScratch;
+            int n = 0;
+            cxPts[n] = e0x * ro; cyPts[n] = e0y * ro; n = n + 1;
+            cxPts[n] = e1x * ri; cyPts[n] = e1y * ri; n = n + 1;
+            cxPts[n] = e1x * ro; cyPts[n] = e1y * ro; n = n + 1;
+            if (!hasHole) { cxPts[n] = 0.0; cyPts[n] = 0.0; n = n + 1; }
+            for (int k = 0; k <= 8; k = k + 1) {
+                double ca = (double)(k * 90);
+                if (ca >= a0 && ca <= a1) {
+                    cxPts[n] = Math.Sin(ca * radScale) * ro;
+                    cyPts[n] = -Math.Cos(ca * radScale) * ro;
+                    n = n + 1;
+                }
+            }
+            for (int i = 0; i < n; i = i + 1) {
+                if (cxPts[i] < xmn) { xmn = cxPts[i]; } if (cxPts[i] > xmx) { xmx = cxPts[i]; }
+                if (cyPts[i] < ymn) { ymn = cyPts[i]; } if (cyPts[i] > ymx) { ymx = cyPts[i]; }
+            }
+            int nx0 = cx + (int)Math.Floor(xmn) - 1; int nx1 = cx + (int)Math.Ceiling(xmx) + 1;
+            int ny0 = cy + (int)Math.Floor(ymn) - 1; int ny1 = cy + (int)Math.Ceiling(ymx) + 1;
+            if (nx0 > bx0) { bx0 = nx0; } if (nx1 < bx1) { bx1 = nx1; }
+            if (ny0 > by0) { by0 = ny0; } if (ny1 < by1) { by1 = ny1; }
+        }
+        if (bx0 < surface.ClipX0) { bx0 = surface.ClipX0; }
+        if (by0 < surface.ClipY0) { by0 = surface.ClipY0; }
+        if (bx1 > surface.ClipX1 - 1) { bx1 = surface.ClipX1 - 1; }
+        if (by1 > surface.ClipY1 - 1) { by1 = surface.ClipY1 - 1; }
+        if (bx0 > bx1 || by0 > by1) { return; }
+        surface.MarkDirty(bx0, by0, bx1 + 1, by1 + 1);
+
+        int[] spStart = this.spanStartScratch;
+        int[] spEnd = this.spanEndScratch;
+        for (int py = by0; py <= by1; py = py + 1) {
+            double wy = (double)py + 0.5 - (double)cy;
+            double wy2 = wy * wy;
+            if (wy2 > roOut2) { continue; }
+            double half = Math.Sqrt(roOut2 - wy2);
+            int rx0 = (int)Math.Ceiling((double)cx - half - 0.5);
+            int rx1 = (int)Math.Floor((double)cx + half - 0.5);
+            if (rx0 < bx0) { rx0 = bx0; } if (rx1 > bx1) { rx1 = bx1; }
+
+            int nspan = 1;
+            if (hasHole && wy2 < riOut2) {
+                double hi = Math.Sqrt(riOut2 - wy2);
+                int hx0 = (int)Math.Floor((double)cx - hi - 0.5);
+                int hx1 = (int)Math.Ceiling((double)cx + hi - 0.5);
+                spStart[0] = rx0; spEnd[0] = hx0 < rx1 ? hx0 : rx1;
+                spStart[1] = hx1 > rx0 ? hx1 : rx0; spEnd[1] = rx1;
+                nspan = 2;
+            } else {
+                spStart[0] = rx0; spEnd[0] = rx1;
+            }
+
+            for (int sp = 0; sp < nspan; sp = sp + 1) {
+                int x0 = spStart[sp] < bx0 ? bx0 : spStart[sp];
+                int x1 = spEnd[sp] > bx1 ? bx1 : spEnd[sp];
+                for (int px = x0; px <= x1; px = px + 1) {
+                    double wx = (double)px + 0.5 - (double)cx;
+                    double d2 = wx * wx + wy2;
+                    if (d2 > roOut2 || (hasHole && d2 < riOut2)) { continue; }
+                    double radCov = 1.0;
+                    if (d2 > roIn2) { radCov = roOut - Math.Sqrt(d2); }
+                    else if (hasHole && d2 < riIn2) { radCov = Math.Sqrt(d2) - riOut; }
+                    if (radCov <= 0.0) { continue; }
+                    if (radCov > 1.0) { radCov = 1.0; }
+
+                    double angCov = 1.0;
+                    if (!full) {
+                        if (wide) {
+                            double covLo = (e1x * wy - e1y * wx) + 0.5;
+                            double covHi = (wx * e0y - wy * e0x) + 0.5;
+                            if (covLo > 1.0) { covLo = 1.0; } else if (covLo < 0.0) { covLo = 0.0; }
+                            if (covHi > 1.0) { covHi = 1.0; } else if (covHi < 0.0) { covHi = 0.0; }
+                            angCov = 1.0 - covLo * covHi;
+                        } else {
+                            double covLo = (e0x * wy - e0y * wx) + 0.5;
+                            double covHi = (wx * e1y - wy * e1x) + 0.5;
+                            if (covLo <= 0.0 || covHi <= 0.0) { continue; }
+                            if (covLo > 1.0) { covLo = 1.0; }
+                            if (covHi > 1.0) { covHi = 1.0; }
+                            angCov = covLo * covHi;
+                        }
+                        if (angCov <= 0.0) { continue; }
+                    }
+                    int cov = (int)(radCov * angCov * 255.0);
+                    if (cov >= 255) { CpuGuiBackend.SetPixelBlend(surface, px, py, color); }
+                    else if (cov > 0) { CpuGuiBackend.SetPixelAa(surface, px, py, color, cov); }
+                }
+            }
+        }
+    }
+
+    // ---- Lines, Polylines & Polybatch ----
+
+    private static bool ComputeCapsuleRowBounds(
+        double yc, double x0, double y0, double x1, double y1,
+        double seglen, double nx, double ny, double rr2, double[] outBounds
+    ) {
+        double lo = 1e30;
+        double hi = -1e30;
+        for (int e = 0; e < 2; e = e + 1) {
+            double ecx = e == 1 ? x1 : x0;
+            double ecy = e == 1 ? y1 : y0;
+            double dyc = yc - ecy;
+            double dyc2 = dyc * dyc;
+            if (dyc2 <= rr2) {
+                double hw = Math.Sqrt(rr2 - dyc2);
+                if (ecx - hw < lo) { lo = ecx - hw; }
+                if (ecx + hw > hi) { hi = ecx + hw; }
+            }
+        }
+        if (seglen > 0.0001) {
+            for (int e = 0; e < 2; e = e + 1) {
+                double sgn = e == 1 ? -1.0 : 1.0;
+                double ax = x0 + sgn * nx; double ay = y0 + sgn * ny;
+                double bx = x1 + sgn * nx; double by = y1 + sgn * ny;
+                double span = by - ay;
+                if (span > -0.0001 && span < 0.0001) { continue; }
+                double tt = (yc - ay) / span;
+                if (tt >= 0.0 && tt <= 1.0) {
+                    double xs = ax + (bx - ax) * tt;
+                    if (xs < lo) { lo = xs; }
+                    if (xs > hi) { hi = xs; }
+                }
+            }
+        }
+        if (lo > hi) { return false; }
+        outBounds[0] = lo;
+        outBounds[1] = hi;
+        return true;
+    }
+
+    public void DrawLine(GuiSurface surface, int x0, int y0, int x1, int y1, uint color, int thickness) {
+        if (surface == null || !surface.IsValid()) { return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        int pad = (thickness > 1 ? thickness : 1) + 2;
+        surface.MarkDirty((x0 < x1 ? x0 : x1) - pad, (y0 < y1 ? y0 : y1) - pad,
+                          (x0 > x1 ? x0 : x1) + pad, (y0 > y1 ? y0 : y1) + pad);
+        if (thickness <= 1) { this.DrawThinLine(surface, x0, y0, x1, y1, color, sa); }
+        else { this.DrawThickLine(surface, x0, y0, x1, y1, color, sa, thickness); }
+    }
+
+    private void DrawThinLine(GuiSurface s, int x0, int y0, int x1, int y1, uint color, uint sa) {
+        if (y0 == y1) {
+            if (y0 < s.ClipY0 || y0 >= s.ClipY1) { return; }
+            int lx = (x0 < x1 ? x0 : x1); int rx = (x0 > x1 ? x0 : x1);
+            if (lx < s.ClipX0) { lx = s.ClipX0; }
+            if (rx >= s.ClipX1) { rx = s.ClipX1 - 1; }
+            if (lx <= rx) {
+                if (sa == 255U) { CpuGuiBackend.FillRunConst(s.Pixels, y0 * s.Stride + lx, rx - lx + 1, color); }
+                else { CpuGuiBackend.BlendRunConst(s.Pixels, y0 * s.Stride + lx, rx - lx + 1, color); }
+            }
+            return;
+        }
+        if (x0 == x1) {
+            if (x0 < s.ClipX0 || x0 >= s.ClipX1) { return; }
+            int ty = (y0 < y1 ? y0 : y1); int by = (y0 > y1 ? y0 : y1);
+            if (ty < s.ClipY0) { ty = s.ClipY0; }
+            if (by >= s.ClipY1) { by = s.ClipY1 - 1; }
+            for (int py = ty; py <= by; py = py + 1) {
+                int idx = py * s.Stride + x0;
+                s.Pixels[idx] = sa == 255U ? color : GuiColorOps.BlendOver(s.Pixels[idx], color);
+            }
+            return;
+        }
+
+        int dyAbs = y1 >= y0 ? y1 - y0 : y0 - y1;
+        int dxAbs = x1 >= x0 ? x1 - x0 : x0 - x1;
+        bool steep = dyAbs > dxAbs;
+        double fx0 = (double)x0; double fy0 = (double)y0;
+        double fx1 = (double)x1; double fy1 = (double)y1;
+        if (steep) { double t = fx0; fx0 = fy0; fy0 = t; t = fx1; fx1 = fy1; fy1 = t; }
+        if (fx0 > fx1) { double t = fx0; fx0 = fx1; fx1 = t; t = fy0; fy0 = fy1; fy1 = t; }
+        double dx = fx1 - fx0;
+        double gradient = dx == 0.0 ? 1.0 : (fy1 - fy0) / dx;
+        double intery = fy0 + gradient;
+        int xpxl1 = (int)fx0; int xpxl2 = (int)fx1;
+        if (steep) { CpuGuiBackend.SetPixelBlend(s, (int)fy0, xpxl1, color); CpuGuiBackend.SetPixelBlend(s, (int)fy1, xpxl2, color); }
+        else { CpuGuiBackend.SetPixelBlend(s, xpxl1, (int)fy0, color); CpuGuiBackend.SetPixelBlend(s, xpxl2, (int)fy1, color); }
+
+        for (int xi = xpxl1 + 1; xi < xpxl2; xi = xi + 1) {
+            int iy = (int)Math.Floor(intery);
+            double fpart = intery - (double)iy;
+            int c1 = (int)((1.0 - fpart) * 255.0);
+            int c2 = (int)(fpart * 255.0);
+            if (steep) { CpuGuiBackend.SetPixelAa(s, iy, xi, color, c1); CpuGuiBackend.SetPixelAa(s, iy + 1, xi, color, c2); }
+            else { CpuGuiBackend.SetPixelAa(s, xi, iy, color, c1); CpuGuiBackend.SetPixelAa(s, xi, iy + 1, color, c2); }
+            intery = intery + gradient;
+        }
+    }
+
+    private void DrawThickLine(GuiSurface s, int x0, int y0, int x1, int y1, uint color, uint sa, int t) {
+        uint rgb = color & 0x00FFFFFFU;
+        double dx = (double)(x1 - x0); double dy = (double)(y1 - y0);
+        double len2 = dx * dx + dy * dy;
+        double invLen2 = len2 > 0.0001 ? 1.0 / len2 : 0.0;
+        double seglen = Math.Sqrt(len2);
+        double half = (double)t * 0.5;
+        double rr = half + 0.5; double rr2 = rr * rr;
+        double inR = half - 0.5; double inR2 = inR > 0.0 ? inR * inR : -1.0;
+        double nx = seglen > 0.0001 ? (-dy / seglen) * rr : 0.0;
+        double ny = seglen > 0.0001 ? (dx / seglen) * rr : 0.0;
+
+        int minx = (x0 < x1 ? x0 : x1) - t - 1; int maxx = (x0 > x1 ? x0 : x1) + t + 1;
+        int miny = (y0 < y1 ? y0 : y1) - t - 1; int maxy = (y0 > y1 ? y0 : y1) + t + 1;
+        if (minx < s.ClipX0) { minx = s.ClipX0; } if (maxx > s.ClipX1 - 1) { maxx = s.ClipX1 - 1; }
+        if (miny < s.ClipY0) { miny = s.ClipY0; } if (maxy > s.ClipY1 - 1) { maxy = s.ClipY1 - 1; }
+        double[] bounds = this.rowBoundsScratch;
+
+        for (int py = miny; py <= maxy; py = py + 1) {
+            double yc = (double)py + 0.5;
+            if (!CpuGuiBackend.ComputeCapsuleRowBounds(yc, (double)x0, (double)y0, (double)x1, (double)y1, seglen, nx, ny, rr2, bounds)) {
+                continue;
+            }
+            int rowLo = (int)Math.Floor(bounds[0]) - 1;
+            int rowHi = (int)Math.Ceiling(bounds[1]) + 1;
+            if (rowLo < minx) { rowLo = minx; } if (rowHi > maxx) { rowHi = maxx; }
+            int row = py * s.Stride;
+            double pyDy = (yc - (double)y0) * dy;
+            for (int px = rowLo; px <= rowHi; px = px + 1) {
+                double pxc = (double)px + 0.5;
+                double proj = invLen2 > 0.0 ? (((pxc - (double)x0) * dx + pyDy) * invLen2) : 0.0;
+                if (proj < 0.0) { proj = 0.0; } else if (proj > 1.0) { proj = 1.0; }
+                double ddx = pxc - ((double)x0 + proj * dx);
+                double ddy = yc - ((double)y0 + proj * dy);
+                double d2 = ddx * ddx + ddy * ddy;
+                if (d2 >= rr2) { continue; }
+                if (d2 <= inR2) {
+                    s.Pixels[row + px] = sa == 255U ? color : GuiColorOps.BlendOver(s.Pixels[row + px], color);
+                    continue;
+                }
+                int icov = GuiColorOps.CoverageToByte(rr - Math.Sqrt(d2));
+                if (icov >= 255) { s.Pixels[row + px] = sa == 255U ? color : GuiColorOps.BlendOver(s.Pixels[row + px], color); }
+                else if (icov > 0) {
+                    uint a = GuiColorOps.Div255(sa * (uint)icov);
+                    if (a > 0U) { s.Pixels[row + px] = GuiColorOps.BlendOver(s.Pixels[row + px], (a << 24) | rgb); }
+                }
+            }
+        }
+    }
+
+    private void EnsurePolyBuffers(int w, int h) {
+        if (this.polyCovW < w || this.polyCovH < h) {
+            this.polyCov = new byte[w * h];
+            this.polyCovW = w;
+            this.polyCovH = h;
+        }
+        if (this.polyDirty.Length < 1024) { this.polyDirty = new int[1024]; }
+        this.polyDirtyCount = 0;
+    }
+
+    private void RecordPolyCoverage(int idx, int px, int py, int icov) {
+        byte prev = this.polyCov[idx];
+        if (prev == (byte)0) {
+            if (this.polyDirtyCount >= this.polyDirty.Length) {
+                int[] next = new int[this.polyDirty.Length * 2];
+                for (int k = 0; k < this.polyDirtyCount; k = k + 1) { next[k] = this.polyDirty[k]; }
+                this.polyDirty = next;
+            }
+            this.polyDirty[this.polyDirtyCount] = (py << 16) | (px & 0xFFFF);
+            this.polyDirtyCount = this.polyDirtyCount + 1;
+            this.polyCov[idx] = (byte)icov;
+        } else if (icov > (int)(prev & 255)) {
+            this.polyCov[idx] = (byte)icov;
+        }
+    }
+
+    private void PolylineRange(GuiSurface s, int[] pts, int ptOffset, int count, uint color, int thickness, int fx) {
+        if (s == null || !s.IsValid() || pts == null || count < 2) { return; }
+        if (ptOffset < 0 || ptOffset + count * 2 > pts.Length) { return; }
+        uint sa = (color >> 24) & 255U;
+        if (sa == 0U) { return; }
+        int cx0 = s.ClipX0 > 0 ? s.ClipX0 : 0;
+        int cy0 = s.ClipY0 > 0 ? s.ClipY0 : 0;
+        int cx1 = s.ClipX1 < s.Width ? s.ClipX1 - 1 : s.Width - 1;
+        int cy1 = s.ClipY1 < s.Height ? s.ClipY1 - 1 : s.Height - 1;
+        if (cx0 > cx1 || cy0 > cy1) { return; }
+
+        int t = thickness < 1 ? 1 : thickness;
+        uint rgb = color & 0x00FFFFFFU;
+        double scale = fx == 0 ? 1.0 : (1.0 / 256.0);
+        this.EnsurePolyBuffers(s.Width, s.Height);
+
+        double half = (double)t * 0.5;
+        double rr = half + 0.5; double rr2 = rr * rr;
+        double inR = half - 0.5; double inR2 = inR > 0.0 ? inR * inR : -1.0;
+        double[] bounds = this.rowBoundsScratch;
+
+        for (int i = 0; i + 1 < count; i = i + 1) {
+            int bIdx = ptOffset + i * 2;
+            double x0 = (double)pts[bIdx] * scale;     double y0 = (double)pts[bIdx + 1] * scale;
+            double x1 = (double)pts[bIdx + 2] * scale; double y1 = (double)pts[bIdx + 3] * scale;
+            double dx = x1 - x0; double dy = y1 - y0;
+            double len2 = dx * dx + dy * dy;
+            if (len2 < 0.0001) { continue; }
+            double invLen2 = 1.0 / len2;
+            double seglen = Math.Sqrt(len2);
+            double nx = (-dy / seglen) * rr;
+            double ny = (dx / seglen) * rr;
+
+            int minx = (int)Math.Floor(x0 < x1 ? x0 : x1) - t - 2;
+            int maxx = (int)Math.Ceiling(x0 > x1 ? x0 : x1) + t + 2;
+            int miny = (int)Math.Floor(y0 < y1 ? y0 : y1) - t - 2;
+            int maxy = (int)Math.Ceiling(y0 > y1 ? y0 : y1) + t + 2;
+            if (minx < cx0) { minx = cx0; } if (miny < cy0) { miny = cy0; }
+            if (maxx > cx1) { maxx = cx1; } if (maxy > cy1) { maxy = cy1; }
+            if (minx > maxx || miny > maxy) { continue; }
+
+            for (int py = miny; py <= maxy; py = py + 1) {
+                double pyc = (double)py + 0.5;
+                if (!CpuGuiBackend.ComputeCapsuleRowBounds(pyc, x0, y0, x1, y1, seglen, nx, ny, rr2, bounds)) { continue; }
+                int rowLo = (int)Math.Floor(bounds[0]) - 1;
+                int rowHi = (int)Math.Ceiling(bounds[1]) + 1;
+                if (rowLo < minx) { rowLo = minx; } if (rowHi > maxx) { rowHi = maxx; }
+                double pyDy = (pyc - y0) * dy;
+                int rowOff = py * this.polyCovW;
+                for (int px = rowLo; px <= rowHi; px = px + 1) {
+                    double pxc = (double)px + 0.5;
+                    double proj = ((pxc - x0) * dx + pyDy) * invLen2;
+                    if (proj < 0.0) { proj = 0.0; } else if (proj > 1.0) { proj = 1.0; }
+                    double ddx = pxc - (x0 + proj * dx);
+                    double ddy = pyc - (y0 + proj * dy);
+                    double d2 = ddx * ddx + ddy * ddy;
+                    if (d2 >= rr2) { continue; }
+                    int icov = d2 <= inR2 ? 255 : GuiColorOps.CoverageToByte(rr - Math.Sqrt(d2));
+                    if (icov > 0) { this.RecordPolyCoverage(rowOff + px, px, py, icov); }
+                }
+            }
+        }
+
+        if (this.polyDirtyCount > 0) { s.MarkDirty(cx0, cy0, cx1 + 1, cy1 + 1); }
+        for (int d = 0; d < this.polyDirtyCount; d = d + 1) {
+            int packed = this.polyDirty[d];
+            int px = packed & 0xFFFF;
+            int py = (packed >> 16) & 0xFFFF;
+            int cidx = py * this.polyCovW + px;
+            int cov = (int)(this.polyCov[cidx] & 255);
+            this.polyCov[cidx] = (byte)0;
+            int dstIdx = py * s.Stride + px;
+            if (cov >= 255) { s.Pixels[dstIdx] = sa == 255U ? color : GuiColorOps.BlendOver(s.Pixels[dstIdx], color); }
+            else if (cov > 0) {
+                uint a = GuiColorOps.Div255(sa * (uint)cov);
+                if (a > 0U) { s.Pixels[dstIdx] = GuiColorOps.BlendOver(s.Pixels[dstIdx], (a << 24) | rgb); }
+            }
+        }
+    }
+
+    public void Polyline(GuiSurface surface, int[] pts, int count, uint color, int thickness, int fx) {
+        this.PolylineRange(surface, pts, 0, count, color, thickness, fx);
+    }
+
+    public void Polybatch(GuiSurface surface, int[] pts, int[] counts, int pathCount, uint color, int thickness, int fx) {
+        if (surface == null || pts == null || counts == null || pathCount <= 0) { return; }
+        int limit = pathCount < counts.Length ? pathCount : counts.Length;
+        int off = 0;
+        for (int p = 0; p < limit; p = p + 1) {
+            int n = counts[p];
+            if (n >= 2) { this.PolylineRange(surface, pts, off, n, color, thickness, fx); }
+            if (n > 0) { off = off + n * 2; }
+        }
+    }
+
+    // ---- Fast O(N) 3-Pass Sliding-Window Box Blur ----
+
+    private static uint HashBlurSource(GuiSurface s, int x0, int y0, int rw, int rh) {
+        uint sum = 2166136261U;
+        for (int j = 0; j < rh; j = j + 8) {
+            int row = (y0 + j) * s.Stride + x0;
+            for (int i = 0; i < rw; i = i + 8) { sum = (sum ^ s.Pixels[row + i]) * 16777619U; }
+        }
+        return sum ^ (uint)(rw * 31 + rh);
+    }
+
+    // (sum + win/2) / win 的精确定点倒数：m = ceil(2^32 / win)，sum ≤ 255·win 时误差项
+    // n·(m·win − 2^32) < 2^32，floor(n·m / 2^32) 与整除逐位一致。省掉每像素 4 次整除。
+    private static long BlurReciprocal(int win) {
+        return (4294967296L + (long)win - 1L) / (long)win;
+    }
+
+    [AlwaysInline]
+    private static uint BlurPack(int sa, int sr, int sg, int sb, int halfWin, long m) {
+        uint a = (uint)(((long)(sa + halfWin) * m) >>> 32);
+        uint rr = (uint)(((long)(sr + halfWin) * m) >>> 32);
+        uint g = (uint)(((long)(sg + halfWin) * m) >>> 32);
+        uint b = (uint)(((long)(sb + halfWin) * m) >>> 32);
+        return (a << 24) | (rr << 16) | (g << 8) | b;
+    }
+
+    // 模糊各遍按行带 / 列带拆给 Parallel.ForRange：每个输出像素只读源缓冲、只写自己那格，
+    // 带与带之间无共享可写状态（竖向列累加器按列下标切片），结果与串行逐位一致。
+    // 小区域（< BlurParallelMinPx）串行，免线程派发开销。
+    private const int BlurParallelMinPx = 65536;
+
+    private static void BoxBlurHorizontal(uint[] src, uint[] dst, int rw, int rh, int r) {
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && rh > 1) {
+            Parallel.ForRange(0, rh, (int j0, int j1) => {
+                CpuGuiBackend.BoxBlurHorizontalRows(src, dst, rw, r, j0, j1);
+            });
+        } else {
+            CpuGuiBackend.BoxBlurHorizontalRows(src, dst, rw, r, 0, rh);
+        }
+    }
+
+    private static void BoxBlurHorizontalRows(uint[] src, uint[] dst, int rw, int r, int jStart, int jEnd) {
+        if (src == null || dst == null || rw <= 0 || jStart < 0 || jEnd <= jStart) { return; }
+        if ((long)jEnd * (long)rw > (long)src.Length || (long)jEnd * (long)rw > (long)dst.Length) { return; }
+        int win = 2 * r + 1;
+        int halfWin = win >> 1;
+        long m = CpuGuiBackend.BlurReciprocal(win);
+        nint srcBase = (nint)src;
+        nint dstBase = (nint)dst;
+        for (int j = jStart; j < jEnd; j = j + 1) {
+            nint srcRow = srcBase + (nint)(j * rw) * 4;
+            nint dstRow = dstBase + (nint)(j * rw) * 4;
+            int sa = 0; int sr = 0; int sg = 0; int sb = 0;
+            for (int k = -r; k <= r; k = k + 1) {
+                int ck = k < 0 ? 0 : (k >= rw ? rw - 1 : k);
+                uint px = (uint)Marshal.ReadInt32(srcRow, ck * 4);
+                sa = sa + (int)((px >> 24) & 255U); sr = sr + (int)((px >> 16) & 255U);
+                sg = sg + (int)((px >> 8) & 255U);  sb = sb + (int)(px & 255U);
+            }
+            for (int i = 0; i < rw; i = i + 1) {
+                Marshal.WriteInt32(dstRow, i * 4, (int)CpuGuiBackend.BlurPack(sa, sr, sg, sb, halfWin, m));
+                int addIdx = i + r + 1 < rw ? i + r + 1 : rw - 1;
+                int subIdx = i - r > 0 ? i - r : 0;
+                uint pa = (uint)Marshal.ReadInt32(srcRow, addIdx * 4);
+                uint ps = (uint)Marshal.ReadInt32(srcRow, subIdx * 4);
+                sa = sa + (int)((pa >> 24) & 255U) - (int)((ps >> 24) & 255U);
+                sr = sr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U);
+                sg = sg + (int)((pa >> 8) & 255U)  - (int)((ps >> 8) & 255U);
+                sb = sb + (int)(pa & 255U)         - (int)(ps & 255U);
+            }
+        }
+    }
+
+    private static void BoxBlurVertical(
+        uint[] src, uint[] dst, int rw, int rh, int r, int[] colA, int[] colR, int[] colG, int[] colB
+    ) {
+        // 列带边界上取整到 64 列（256 字节，整 cache line）：ForRange 给的相邻块仍首尾相接、
+        // 取整后依旧是 [0, rw) 的划分（块可能变空），带间不共享累加器/输出的 cache line，免伪共享。
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && rw > 64) {
+            Parallel.ForRange(0, rw, (int c0, int c1) => {
+                int i0 = (c0 + 63) & ~63;
+                int i1 = c1 >= rw ? rw : ((c1 + 63) & ~63);
+                if (i1 > rw) { i1 = rw; }
+                if (i1 > i0) {
+                    CpuGuiBackend.BoxBlurVerticalCols(src, dst, rw, rh, r, colA, colR, colG, colB, i0, i1);
+                }
+            });
+        } else {
+            CpuGuiBackend.BoxBlurVerticalCols(src, dst, rw, rh, r, colA, colR, colG, colB, 0, rw);
+        }
+    }
+
+    private static void BoxBlurVerticalCols(
+        uint[] src, uint[] dst, int rw, int rh, int r, int[] colA, int[] colR, int[] colG, int[] colB,
+        int iStart, int iEnd
+    ) {
+        if (src == null || dst == null || colA == null || colR == null || colG == null || colB == null) { return; }
+        if (rw <= 0 || rh <= 0 || iStart < 0 || iEnd <= iStart || iEnd > rw) { return; }
+        if ((long)rh * (long)rw > (long)src.Length || (long)rh * (long)rw > (long)dst.Length) { return; }
+        if (iEnd > colA.Length || iEnd > colR.Length || iEnd > colG.Length || iEnd > colB.Length) { return; }
+        int win = 2 * r + 1;
+        int halfWin = win >> 1;
+        long m = CpuGuiBackend.BlurReciprocal(win);
+        int mult0 = r + 1;
+        nint srcBase = (nint)src;
+        nint dstBase = (nint)dst;
+        nint caPtr = (nint)colA;
+        nint crPtr = (nint)colR;
+        nint cgPtr = (nint)colG;
+        nint cbPtr = (nint)colB;
+        for (int i = iStart; i < iEnd; i = i + 1) {
+            uint px = (uint)Marshal.ReadInt32(srcBase, i * 4);
+            int io = i * 4;
+            Marshal.WriteInt32(caPtr, io, (int)((px >> 24) & 255U) * mult0);
+            Marshal.WriteInt32(crPtr, io, (int)((px >> 16) & 255U) * mult0);
+            Marshal.WriteInt32(cgPtr, io, (int)((px >> 8) & 255U) * mult0);
+            Marshal.WriteInt32(cbPtr, io, (int)(px & 255U) * mult0);
+        }
+        for (int k = 1; k <= r; k = k + 1) {
+            nint rowPtr = srcBase + (nint)((k < rh ? k : rh - 1) * rw) * 4;
+            for (int i = iStart; i < iEnd; i = i + 1) {
+                uint px = (uint)Marshal.ReadInt32(rowPtr, i * 4);
+                int io = i * 4;
+                Marshal.WriteInt32(caPtr, io, Marshal.ReadInt32(caPtr, io) + (int)((px >> 24) & 255U));
+                Marshal.WriteInt32(crPtr, io, Marshal.ReadInt32(crPtr, io) + (int)((px >> 16) & 255U));
+                Marshal.WriteInt32(cgPtr, io, Marshal.ReadInt32(cgPtr, io) + (int)((px >> 8) & 255U));
+                Marshal.WriteInt32(cbPtr, io, Marshal.ReadInt32(cbPtr, io) + (int)(px & 255U));
+            }
+        }
+        for (int j = 0; j < rh; j = j + 1) {
+            nint dstPtr = dstBase + (nint)(j * rw) * 4;
+            nint addPtr = srcBase + (nint)((j + r + 1 < rh ? j + r + 1 : rh - 1) * rw) * 4;
+            nint subPtr = srcBase + (nint)((j - r > 0 ? j - r : 0) * rw) * 4;
+            for (int i = iStart; i < iEnd; i = i + 1) {
+                int io = i * 4;
+                int ca = Marshal.ReadInt32(caPtr, io);
+                int cr = Marshal.ReadInt32(crPtr, io);
+                int cg = Marshal.ReadInt32(cgPtr, io);
+                int cb = Marshal.ReadInt32(cbPtr, io);
+                Marshal.WriteInt32(dstPtr, io, (int)CpuGuiBackend.BlurPack(ca, cr, cg, cb, halfWin, m));
+                uint pa = (uint)Marshal.ReadInt32(addPtr, io);
+                uint ps = (uint)Marshal.ReadInt32(subPtr, io);
+                Marshal.WriteInt32(caPtr, io, ca + (int)((pa >> 24) & 255U) - (int)((ps >> 24) & 255U));
+                Marshal.WriteInt32(crPtr, io, cr + (int)((pa >> 16) & 255U) - (int)((ps >> 16) & 255U));
+                Marshal.WriteInt32(cgPtr, io, cg + (int)((pa >> 8) & 255U)  - (int)((ps >> 8) & 255U));
+                Marshal.WriteInt32(cbPtr, io, cb + (int)(pa & 255U)         - (int)(ps & 255U));
+            }
+        }
+    }
+
+    private static void WriteBlurredRegion(GuiSurface s, uint[] blurred, int x0, int y0, int rw, int rh, int cornerRadius, int cornerMask) {
+        int ci0 = GuiColorOps.ClampInt(s.ClipX0 - x0, 0, rw);
+        int ci1 = GuiColorOps.ClampInt(s.ClipX1 - x0, 0, rw);
+        int cj0 = GuiColorOps.ClampInt(s.ClipY0 - y0, 0, rh);
+        int cj1 = GuiColorOps.ClampInt(s.ClipY1 - y0, 0, rh);
+        int effCr = (cornerMask & 15) == 0 ? 0 : GuiColorOps.ClampInt(cornerRadius, 0, (rw < rh ? rw : rh) / 2);
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx && cj1 - cj0 > 1) {
+            Parallel.ForRange(cj0, cj1, (int ja, int jb) => {
+                CpuGuiBackend.WriteBlurredRows(s, blurred, x0, y0, rw, rh, ci0, ci1, effCr, cornerMask, ja, jb);
+            });
+        } else {
+            CpuGuiBackend.WriteBlurredRows(s, blurred, x0, y0, rw, rh, ci0, ci1, effCr, cornerMask, cj0, cj1);
+        }
+    }
+
+    private static void WriteBlurredRows(GuiSurface s, uint[] blurred, int x0, int y0, int rw, int rh,
+                                         int ci0, int ci1, int effCr, int cornerMask, int jStart, int jEnd) {
+        for (int j = jStart; j < jEnd; j = j + 1) {
+            int srcOff = j * rw;
+            int dstOff = (y0 + j) * s.Stride + x0;
+            bool cornerRow = effCr > 0 && (j < effCr || j >= rh - effCr);
+            if (!cornerRow) {
+                if (ci1 > ci0) { GuiColorOps.CopyPx(blurred, srcOff + ci0, s.Pixels, dstOff + ci0, ci1 - ci0); }
+                continue;
+            }
+            for (int i = ci0; i < ci1; i = i + 1) {
+                uint outPx = blurred[srcOff + i];
+                if (cornerRow && (i < effCr || i >= rw - effCr)) {
+                    int cov = GuiColorOps.RoundRectCoverage(i, j, rw, rh, effCr, cornerMask);
+                    if (cov >= 255) { s.Pixels[dstOff + i] = outPx; }
+                    else if (cov > 0) { CpuGuiBackend.SetPixelAa(s, x0 + i, y0 + j, outPx, cov); }
+                } else {
+                    s.Pixels[dstOff + i] = outPx;
+                }
+            }
+        }
+    }
+
+    public static int BlurPartialMisses;
+    // 降采样倍率：让小图上的盒半径 rs = r/f 不低于 6（三遍盒式 ≈ 高斯 σ≈rs，rs ≥ 6 时
+    // 降采样+双线性放大与整分辨率结果的差异在视觉阈下，见 conformance_gui_blur_tolerance）。
+    // r < 12 走整分辨率，结果逐位不变。
+    internal static int BlurFactor(int radius) {
+        if (radius >= 96) { return 8; }
+        if (radius >= 24) { return 4; }
+        if (radius >= 12) { return 2; }
+        return 1;
+    }
+    private uint[] blurSmallA = new uint[0];
+    private uint[] blurSmallB = new uint[0];
+    private uint[] blurUpRow = new uint[0];
+
+    private static void DownsampleRows(uint[] buf, int srcOff, int srcStride, int rw, int rh, uint[] sa, int sw, int f,
+                                       int jStart, int jEnd) {
+        int shift = f == 8 ? 6 : (f == 4 ? 4 : 2);
+        uint fullCnt = (uint)(f * f);
+        uint roundFull = (fullCnt >> 1) * 0x00010001U;
+        for (int j = jStart; j < jEnd; j = j + 1) {
+            int yy0 = j * f;
+            int yy1 = yy0 + f < rh ? yy0 + f : rh;
+            for (int i = 0; i < sw; i = i + 1) {
+                int xx0 = i * f;
+                int xx1 = xx0 + f < rw ? xx0 + f : rw;
+                uint sumAg = 0U; uint sumRb = 0U;
+                for (int yy = yy0; yy < yy1; yy = yy + 1) {
+                    int row = srcOff + yy * srcStride;
+                    for (int xx = xx0; xx < xx1; xx = xx + 1) {
+                        uint px = buf[row + xx];
+                        sumAg = sumAg + ((px >> 8) & 0x00FF00FFU);
+                        sumRb = sumRb + (px & 0x00FF00FFU);
+                    }
+                }
+                uint cnt = (uint)((yy1 - yy0) * (xx1 - xx0));
+                if (cnt == fullCnt) {
+                    sa[j * sw + i] = ((((sumAg + roundFull) >> shift) & 0x00FF00FFU) << 8) | (((sumRb + roundFull) >> shift) & 0x00FF00FFU);
+                } else {
+                    uint hc = cnt >> 1;
+                    uint ta = ((sumAg >> 16) + hc) / cnt; uint tg = ((sumAg & 0xFFFFU) + hc) / cnt;
+                    uint tr = ((sumRb >> 16) + hc) / cnt; uint tb = ((sumRb & 0xFFFFU) + hc) / cnt;
+                    sa[j * sw + i] = (ta << 24) | (tr << 16) | (tg << 8) | tb;
+                }
+            }
+        }
+    }
+
+    // 放大按小图像素对成段输出（f 为 2 的幂）：输出 x = i·f + f/2 + k 恰落在小图 i 与 i+1 之间、
+    // 权重 (2k+1)·128/f；x < f/2 取首格、x ≥ (sw−1)·f + f/2 取末格（权重 0 的插值即原值）。
+    // 与逐像素查表的 (i0, fx) 逐位一致，省掉三张索引表的读与每像素的拆车道。
+    private static void UpsampleRows(uint[] sa, int sw, int sh, uint[] buf, int rw, int f,
+                                     uint[] vrow, int yStart, int yEnd) {
+        int twoF = 2 * f;
+        int halfF = f >> 1;
+        int lastKey = -1;
+        for (int y = yStart; y < yEnd; y = y + 1) {
+            int pyq = ((2 * y + 1 - f) * 256) / twoF;
+            if (pyq < 0) { pyq = 0; }
+            int j0 = pyq >> 8;
+            int fy = pyq & 255;
+            if (j0 >= sh - 1) { j0 = sh - 1; fy = 0; }
+            int key = j0 * 256 + fy;
+            if (key != lastKey) {
+                lastKey = key;
+                int j1 = j0 + 1 < sh ? j0 + 1 : j0;
+                int r0 = j0 * sw;
+                int r1 = j1 * sw;
+                uint wy1 = (uint)fy;
+                uint wy0 = 256U - wy1;
+                for (int i = 0; i < sw; i = i + 1) {
+                    uint c0 = sa[r0 + i]; uint c1 = sa[r1 + i];
+                    uint ag = ((((c0 >> 8) & 0x00FF00FFU) * wy0 + ((c1 >> 8) & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    uint rb = (((c0 & 0x00FF00FFU) * wy0 + (c1 & 0x00FF00FFU) * wy1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    vrow[i] = (ag << 8) | rb;
+                }
+            }
+            int outRow = y * rw;
+            int x = 0;
+            uint head = vrow[0];
+            int headEnd = halfF < rw ? halfF : rw;
+            while (x < headEnd) { buf[outRow + x] = head; x = x + 1; }
+            for (int i = 0; i < sw - 1 && x < rw; i = i + 1) {
+                uint c0 = vrow[i]; uint c1 = vrow[i + 1];
+                uint ag0 = (c0 >> 8) & 0x00FF00FFU; uint rb0 = c0 & 0x00FF00FFU;
+                uint ag1 = (c1 >> 8) & 0x00FF00FFU; uint rb1 = c1 & 0x00FF00FFU;
+                int segEnd = x + f < rw ? x + f : rw;
+                uint wx1 = (uint)(128 / f);
+                uint step = (uint)(256 / f);
+                while (x < segEnd) {
+                    uint wx0 = 256U - wx1;
+                    uint ag = ((ag0 * wx0 + ag1 * wx1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    uint rb = ((rb0 * wx0 + rb1 * wx1 + 0x00800080U) >> 8) & 0x00FF00FFU;
+                    buf[outRow + x] = (ag << 8) | rb;
+                    wx1 = wx1 + step;
+                    x = x + 1;
+                }
+            }
+            uint tail = vrow[sw - 1];
+            while (x < rw) { buf[outRow + x] = tail; x = x + 1; }
+        }
+    }
+
+    // 源（src 起点 srcOff、行距 srcStride 的 rw×rh 区域，直接读表面像素，免整块拷入）
+    // f×f 块平均缩小 → 小图上三遍盒式模糊（半径 rs）→ 双线性放大写进 buf（rw×rh）。
+    private void BlurDownsampled(uint[] src, int srcOff, int srcStride, uint[] buf, int rw, int rh, int rs, int f) {
+        int sw = (rw + f - 1) / f;
+        int sh = (rh + f - 1) / f;
+        int n = sw * sh;
+        if (this.blurSmallA.Length < n) { this.blurSmallA = new uint[n]; this.blurSmallB = new uint[n]; }
+        uint[] sa = this.blurSmallA;
+        uint[] sb = this.blurSmallB;
+        // 缩小：两通道一字打包求和（AG、RB 各占 16 位车道，f² ≤ 64 时 255·64 不溢出）。
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx) {
+            Parallel.ForRange(0, sh, (int j0, int j1) => {
+                CpuGuiBackend.DownsampleRows(src, srcOff, srcStride, rw, rh, sa, sw, f, j0, j1);
+            });
+        } else {
+            CpuGuiBackend.DownsampleRows(src, srcOff, srcStride, rw, rh, sa, sw, f, 0, sh);
+        }
+        if (this.blurColAScratch.Length < sw) {
+            this.blurColAScratch = new int[sw]; this.blurColRScratch = new int[sw];
+            this.blurColGScratch = new int[sw]; this.blurColBScratch = new int[sw];
+        }
+        for (int pass = 0; pass < 3; pass = pass + 1) {
+            CpuGuiBackend.BoxBlurHorizontal(sa, sb, sw, sh, rs);
+            CpuGuiBackend.BoxBlurVertical(sb, sa, sw, sh, rs, this.blurColAScratch, this.blurColRScratch,
+                                          this.blurColGScratch, this.blurColBScratch);
+        }
+        // 放大（可分离双线性，打包车道）：小图像素 i 的中心在原图 (i + 0.5)·f − 0.5，8 位权重。
+        // 每个输出行先在小图分辨率上竖直插值成一行（同一 (j0, fy) 复用），再按像素对成段水平插值。
+        if (this.blurUpRow.Length < sw) { this.blurUpRow = new uint[sw]; }
+        if (rw * rh >= CpuGuiBackend.BlurParallelMinPx) {
+            Parallel.ForRange(0, rh, (int y0, int y1) => {
+                CpuGuiBackend.UpsampleRows(sa, sw, sh, buf, rw, f, new uint[sw], y0, y1);
+            });
+        } else {
+            CpuGuiBackend.UpsampleRows(sa, sw, sh, buf, rw, f, this.blurUpRow, 0, rh);
+        }
+    }
+
+    public void Blur(
+        GuiSurface surface, int x, int y, int w, int h, int radius, int slot, int dirty, int cornerRadius, int cornerMask
+    ) {
+        if (surface == null || !surface.IsValid() || radius < 1) { return; }
+        int x0 = GuiColorOps.ClampInt(x, 0, surface.Width);
+        int y0 = GuiColorOps.ClampInt(y, 0, surface.Height);
+        int x1 = GuiColorOps.ClampInt(x + w, 0, surface.Width);
+        int y1 = GuiColorOps.ClampInt(y + h, 0, surface.Height);
+        int rw = x1 - x0; int rh = y1 - y0;
+        if (rw <= 0 || rh <= 0 || !surface.ClipHits(x0, y0, x1, y1)) { return; }
+        // 大半径（高 DPI 下的背景/毛玻璃，半径随缩放翻倍）按 1/f 分辨率模糊再双线性放大：
+        // 工作量降到 1/f²，且不再被 MaxBlurRadius 截断（2× 下的 72px 毛玻璃原先被截成 64）。
+        // 1× 常用半径（< 48）走原整分辨率路径，结果逐位不变。
+        int factor = CpuGuiBackend.BlurFactor(radius);
+        int r = factor > 1 ? (radius + factor / 2) / factor : radius;
+        if (r > CpuGuiBackend.MaxBlurRadius) { r = CpuGuiBackend.MaxBlurRadius; }
+        surface.MarkDirty(x0, y0, x1, y1);
+
+        bool useCache = slot >= 0 && slot < CpuGuiBackend.MaxBlurSlots;
+        bool covers = surface.ClipCovers(x0, y0, x1, y1);
+        GuiBlurCacheSlot cacheEntry = null;
+        uint srcHash = 0U;
+
+        if (useCache) {
+            if (this.blurCache.ContainsKey(slot)) { cacheEntry = this.blurCache[slot]; }
+            else { cacheEntry = new GuiBlurCacheSlot(); this.blurCache[slot] = cacheEntry; }
+            bool geomOk = cacheEntry.Valid && cacheEntry.SurfaceId == surface.Id &&
+                          cacheEntry.X0 == x0 && cacheEntry.Y0 == y0 && cacheEntry.Width == rw &&
+                          cacheEntry.Height == rh && cacheEntry.Radius == r * 16 + factor &&
+                          cacheEntry.CornerRadius == cornerRadius && cacheEntry.CornerMask == cornerMask &&
+                          cacheEntry.ClipX0 <= surface.ClipX0 && cacheEntry.ClipY0 <= surface.ClipY0 &&
+                          cacheEntry.ClipX1 >= surface.ClipX1 && cacheEntry.ClipY1 >= surface.ClipY1 &&
+                          cacheEntry.Pixels.Length >= rw * rh;
+            if (geomOk && dirty != 0) { srcHash = CpuGuiBackend.HashBlurSource(surface, x0, y0, rw, rh); }
+            if (geomOk && (dirty == 0 || (covers && srcHash == cacheEntry.SourceHash))) {
+                CpuGuiBackend.WriteBlurredRegion(surface, cacheEntry.Pixels, x0, y0, rw, rh, cornerRadius, cornerMask);
+                return;
+            }
+            if (dirty == 0 || !geomOk) { srcHash = CpuGuiBackend.HashBlurSource(surface, x0, y0, rw, rh); }
+        }
+
+        // 裁剪没盖住整块区域还得重算：区域里裁剪外的像素是上一帧的成品（已模糊+着色），
+        // 拿来当模糊源会糊上一层旧玻璃。记一次 partial miss，App 据此把下一帧损伤扩到整块面板。
+        if (!covers) { CpuGuiBackend.BlurPartialMisses = CpuGuiBackend.BlurPartialMisses + 1; }
+        bool storeInCache = useCache && cacheEntry != null;
+        int neededPx = rw * rh;
+        this.EnsureBlurScratch(rw, rh, !storeInCache);
+        uint[] bufA = null;
+        if (storeInCache) {
+            if (cacheEntry.Pixels != null && cacheEntry.Pixels.Length >= neededPx) {
+                bufA = cacheEntry.Pixels;
+            } else {
+                bufA = new uint[neededPx];
+            }
+        } else {
+            bufA = this.blurBufAScratch;
+        }
+        uint[] bufB = this.blurBufBScratch;
+        if (factor > 1) {
+            this.BlurDownsampled(surface.Pixels, y0 * surface.Stride + x0, surface.Stride, bufA, rw, rh, r, factor);
+        } else if (neededPx >= CpuGuiBackend.BlurParallelMinPx) {
+            uint[] srcPx = surface.Pixels;
+            int stride = surface.Stride;
+            uint[] dstA = bufA;
+            Parallel.ForRange(0, rh, (int ja, int jb) => {
+                CpuGuiBackend.CopyRows(srcPx, (y0 + ja) * stride + x0, stride, dstA, ja * rw, rw, rw, jb - ja);
+            });
+        } else {
+            CpuGuiBackend.CopyRows(surface.Pixels, y0 * surface.Stride + x0, surface.Stride, bufA, 0, rw, rw, rh);
+        }
+
+        if (factor == 1) {
+            int[] colA = this.blurColAScratch; int[] colR = this.blurColRScratch;
+            int[] colG = this.blurColGScratch; int[] colB = this.blurColBScratch;
+            for (int pass = 0; pass < 3; pass = pass + 1) {
+                CpuGuiBackend.BoxBlurHorizontal(bufA, bufB, rw, rh, r);
+                CpuGuiBackend.BoxBlurVertical(bufB, bufA, rw, rh, r, colA, colR, colG, colB);
+            }
+        }
+
+        CpuGuiBackend.WriteBlurredRegion(surface, bufA, x0, y0, rw, rh, cornerRadius, cornerMask);
+        if (useCache && cacheEntry != null) {
+            cacheEntry.Pixels = bufA; cacheEntry.SurfaceId = surface.Id;
+            cacheEntry.X0 = x0; cacheEntry.Y0 = y0; cacheEntry.Width = rw; cacheEntry.Height = rh;
+            cacheEntry.Radius = r * 16 + factor; cacheEntry.CornerRadius = cornerRadius; cacheEntry.CornerMask = cornerMask;
+            cacheEntry.ClipX0 = covers ? 0 : surface.ClipX0;
+            cacheEntry.ClipY0 = covers ? 0 : surface.ClipY0;
+            cacheEntry.ClipX1 = covers ? surface.Width : surface.ClipX1;
+            cacheEntry.ClipY1 = covers ? surface.Height : surface.ClipY1;
+            cacheEntry.SourceHash = srcHash; cacheEntry.Valid = true;
+        }
+    }
+
+    // ---- Snapshot & Restore ----
+
+    public void ColorMatrix(GuiSurface surface, int x, int y, int w, int h, float[] m) {
+        if (surface == null || !surface.IsValid() || m == null || m.Length < 20) { return; }
+        int x0 = GuiColorOps.ClampInt(x, 0, surface.Width);
+        int y0 = GuiColorOps.ClampInt(y, 0, surface.Height);
+        int x1 = GuiColorOps.ClampInt(x + w, 0, surface.Width);
+        int y1 = GuiColorOps.ClampInt(y + h, 0, surface.Height);
+        if (x1 <= x0 || y1 <= y0) { return; }
+        uint[] px = surface.Pixels;
+        int stride = surface.Stride;
+        for (int yy = y0; yy < y1; yy = yy + 1) {
+            int row = yy * stride;
+            // 同色连片（纯色底、透明边）复用上一像素的结果。
+            uint lastIn = 0U;
+            uint lastOut = GuiColorOps.ColorMatrix(m, 0U);
+            for (int xx = x0; xx < x1; xx = xx + 1) {
+                uint p = px[row + xx];
+                if (p != lastIn) {
+                    lastIn = p;
+                    lastOut = GuiColorOps.ColorMatrix(m, p);
+                }
+                px[row + xx] = lastOut;
+            }
+        }
+        surface.MarkDirty(x0, y0, x1, y1);
+    }
+
+    public void Snapshot(GuiSurface surface, int x, int y, int w, int h, int slot) {
+        if (surface == null || !surface.IsValid() || slot < 0) { return; }
+        int x0 = GuiColorOps.ClampInt(x, 0, surface.Width);
+        int y0 = GuiColorOps.ClampInt(y, 0, surface.Height);
+        int x1 = GuiColorOps.ClampInt(x + w, 0, surface.Width);
+        int y1 = GuiColorOps.ClampInt(y + h, 0, surface.Height);
+        int rw = x1 - x0; int rh = y1 - y0;
+        if (rw <= 0 || rh <= 0) { return; }
+        int needed = rw * rh;
+        uint[] buf = null;
+        if (surface.Snapshots.TryGetValue(slot, out buf) && buf != null && buf.Length >= needed) {
+            // Reuse existing slot buffer in place
+        } else {
+            buf = new uint[needed];
+            surface.Snapshots[slot] = buf;
+        }
+        CpuGuiBackend.CopyRows(surface.Pixels, y0 * surface.Stride + x0, surface.Stride, buf, 0, rw, rw, rh);
+        surface.SnapshotMetas[slot] = new GuiSnapshotMeta(x0, y0, rw, rh, true);
+    }
+
+    public void SnapshotPatch(GuiSurface surface, int x, int y, int w, int h, int slot) {
+        if (surface == null || !surface.IsValid() || slot < 0) { return; }
+        if (!surface.Snapshots.ContainsKey(slot) || !surface.SnapshotMetas.ContainsKey(slot)) { return; }
+        GuiSnapshotMeta meta = surface.SnapshotMetas[slot];
+        uint[] buf = surface.Snapshots[slot];
+        if (!meta.Valid || buf == null) { return; }
+        int x0 = GuiColorOps.ClampInt(x, 0, surface.Width);
+        int y0 = GuiColorOps.ClampInt(y, 0, surface.Height);
+        int x1 = GuiColorOps.ClampInt(x + w, 0, surface.Width);
+        int y1 = GuiColorOps.ClampInt(y + h, 0, surface.Height);
+        if (x1 <= x0 || y1 <= y0 || x0 < meta.X0 || y0 < meta.Y0 || x1 > meta.X0 + meta.Width || y1 > meta.Y0 + meta.Height) {
+            return;
+        }
+        CpuGuiBackend.CopyRows(surface.Pixels, y0 * surface.Stride + x0, surface.Stride,
+                               buf, (y0 - meta.Y0) * meta.Width + (x0 - meta.X0), meta.Width, x1 - x0, y1 - y0);
+    }
+
+    public bool Restore(GuiSurface surface, int x, int y, int w, int h, int slot, bool subRect) {
+        if (surface == null || !surface.IsValid() || slot < 0) { return false; }
+        if (!surface.Snapshots.ContainsKey(slot) || !surface.SnapshotMetas.ContainsKey(slot)) { return false; }
+        GuiSnapshotMeta meta = surface.SnapshotMetas[slot];
+        uint[] buf = surface.Snapshots[slot];
+        if (!meta.Valid || buf == null) { return false; }
+
+        int rx0 = 0; int ry0 = 0; int rx1 = 0; int ry1 = 0;
+        if (!subRect) {
+            int x0 = GuiColorOps.ClampInt(x, 0, surface.Width);
+            int y0 = GuiColorOps.ClampInt(y, 0, surface.Height);
+            int x1 = GuiColorOps.ClampInt(x + w, 0, surface.Width);
+            int y1 = GuiColorOps.ClampInt(y + h, 0, surface.Height);
+            int rw = x1 - x0; int rh = y1 - y0;
+            if (rw <= 0 || rh <= 0 || meta.X0 != x0 || meta.Y0 != y0 || meta.Width != rw || meta.Height != rh) { return false; }
+            rx0 = x0 > surface.ClipX0 ? x0 : surface.ClipX0;
+            ry0 = y0 > surface.ClipY0 ? y0 : surface.ClipY0;
+            rx1 = x1 < surface.ClipX1 ? x1 : surface.ClipX1;
+            ry1 = y1 < surface.ClipY1 ? y1 : surface.ClipY1;
+        } else {
+            int sx0 = x; int sy0 = y; int sx1 = x + w; int sy1 = y + h;
+            if (sx1 <= sx0 || sy1 <= sy0) { return true; }
+            if (sx0 < meta.X0 || sy0 < meta.Y0 || sx1 > meta.X0 + meta.Width || sy1 > meta.Y0 + meta.Height) { return false; }
+            rx0 = GuiColorOps.ClampInt(sx0 < surface.ClipX0 ? surface.ClipX0 : sx0, 0, surface.Width);
+            ry0 = GuiColorOps.ClampInt(sy0 < surface.ClipY0 ? surface.ClipY0 : sy0, 0, surface.Height);
+            rx1 = GuiColorOps.ClampInt(sx1 > surface.ClipX1 ? surface.ClipX1 : sx1, 0, surface.Width);
+            ry1 = GuiColorOps.ClampInt(sy1 > surface.ClipY1 ? surface.ClipY1 : sy1, 0, surface.Height);
+        }
+        if (rx1 <= rx0 || ry1 <= ry0) { return true; }
+        surface.MarkDirty(rx0, ry0, rx1, ry1);
+        CpuGuiBackend.CopyRows(buf, (ry0 - meta.Y0) * meta.Width + (rx0 - meta.X0), meta.Width,
+                               surface.Pixels, ry0 * surface.Stride + rx0, surface.Stride, rx1 - rx0, ry1 - ry0);
+        return true;
+    }
+
+    // ---- Glyph Rendering ----
+
+    public void GlyphRun(GuiSurface surface, GuiGlyphRun run) {
+        if (surface == null || !surface.IsValid() || run == null || run.Items == null || run.Count <= 0) { return; }
+        uint cr = (run.Color >> 16) & 255U;
+        uint cg = (run.Color >> 8) & 255U;
+        uint cb = run.Color & 255U;
+        uint ca = (run.Color >> 24) & 255U;
+        if (ca == 0U) { ca = 255U; }
+        uint effectiveColor = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+        int limit = run.Count < run.Items.Length ? run.Count : run.Items.Length;
+        // 灰度覆盖率按文字亮度做对比度 + 伽马校正（与 GL 着色器 zglyph_gamma 同一公式、同一量化）。
+        byte[] gammaLut = GlyphGamma.Lut(GlyphGamma.BucketOf(effectiveColor));
+
+        for (int i = 0; i < limit; i = i + 1) {
+            GuiGlyphItem item = run.Items[i];
+            GuiGlyphTile tile = item.Tile;
+            if (tile == null || !tile.IsValid()) { continue; }
+            int ox = item.X; int oy = item.Y;
+            int py0 = surface.ClipY0 - oy; if (py0 < 0) { py0 = 0; }
+            int py1 = surface.ClipY1 - oy; if (py1 > tile.Height) { py1 = tile.Height; }
+            int px0 = surface.ClipX0 - ox; if (px0 < 0) { px0 = 0; }
+            int px1 = surface.ClipX1 - ox; if (px1 > tile.Width) { px1 = tile.Width; }
+            if (px1 <= px0 || py1 <= py0) { continue; }
+            surface.MarkDirty(ox + px0, oy + py0, ox + px1, oy + py1);
+
+            if (tile.IsRgba) {
+                for (int py = py0; py < py1; py = py + 1) {
+                    int dstRow = (oy + py) * surface.Stride + ox;
+                    for (int px = px0; px < px1; px = px + 1) {
+                        uint sp = tile.GetPackedPixel(px, py);
+                        if (((sp >> 24) & 255U) > 0U) { surface.Pixels[dstRow + px] = GuiColorOps.BlendOver(surface.Pixels[dstRow + px], sp); }
+                    }
+                }
+                continue;
+            }
+            if (tile.Bpp == 1) {
+                // 热路径：提前做完边界校验后用原生指针遍历（省去每像素 3 次数组边界检查），
+                // 目标不透明时走精确 /255 快速混合；结果与 SetPixelAa→BlendOver 逐位一致。
+                uint[] dstPx = surface.Pixels;
+                byte[] covBuf = tile.Coverage;
+                int stride = surface.Stride;
+                int tw = tile.Width;
+                uint rgb = effectiveColor & 0x00FFFFFFU;
+                int spanW = px1 - px0;
+                if (dstPx != null && covBuf != null && gammaLut != null && gammaLut.Length >= 256
+                    && (oy + py0) * stride + ox + px0 >= 0
+                    && (long)(oy + py1 - 1) * (long)stride + (long)(ox + px1) <= (long)dstPx.Length
+                    && py0 * tw + px0 >= 0
+                    && (long)(py1 - 1) * (long)tw + (long)px1 <= (long)covBuf.Length) {
+                    nint dstBase = (nint)dstPx;
+                    nint covBase = (nint)covBuf;
+                    nint lutPtr = (nint)gammaLut;
+                    uint fullOpaque = 0xFF000000U | rgb;
+                    for (int py = py0; py < py1; py = py + 1) {
+                        nint cp = covBase + (nint)(py * tw + px0);
+                        nint cEnd = cp + (nint)spanW;
+                        nint dp = dstBase + ((nint)(oy + py) * (nint)stride + (nint)(ox + px0)) * 4;
+                        while (cp < cEnd) {
+                            byte rawCov = Marshal.ReadByte(cp);
+                            if (rawCov != 0) {
+                                uint cov = (uint)Marshal.ReadByte(lutPtr, (int)rawCov);
+                                if (cov != 0U) {
+                                    uint pa = ca * cov;
+                                    pa = (pa + 1U + (pa >>> 8)) >>> 8;
+                                    if (pa != 0U) {
+                                        if (pa == 255U) {
+                                            Marshal.WriteInt32(dp, (int)fullOpaque);
+                                        } else {
+                                            uint d = (uint)Marshal.ReadInt32(dp);
+                                            if ((d >>> 24) == 255U) {
+                                                Marshal.WriteInt32(dp, (int)GuiColorOps.BlendOverOpaqueFast(d, cr, cg, cb, pa));
+                                            } else {
+                                                Marshal.WriteInt32(dp, (int)GuiColorOps.BlendOver(d, (pa << 24) | rgb));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            cp = cp + 1;
+                            dp = dp + 4;
+                        }
+                    }
+                }
+                continue;
+            }
+            for (int py = py0; py < py1; py = py + 1) {
+                int dstRow = (oy + py) * surface.Stride + ox;
+                for (int px = px0; px < px1; px = px + 1) {
+                    uint sp = tile.GetPackedPixel(px, py);
+                    if ((sp & 0x00FFFFFFU) == 0U) { continue; }
+                    uint ar = GuiColorOps.Div255(((sp >> 16) & 255U) * ca);
+                    uint ag = GuiColorOps.Div255(((sp >> 8) & 255U) * ca);
+                    uint ab = GuiColorOps.Div255((sp & 255U) * ca);
+                    int idx = dstRow + px;
+                    uint dp = surface.Pixels[idx];
+                    uint da = (dp >> 24) & 255U; uint dr = (dp >> 16) & 255U;
+                    uint dg = (dp >> 8) & 255U;  uint db = dp & 255U;
+                    if (da == 255U) {
+                        surface.Pixels[idx] = 0xFF000000U |
+                            ((GuiColorOps.Div255(cr * ar + dr * (255U - ar))) << 16) |
+                            ((GuiColorOps.Div255(cg * ag + dg * (255U - ag))) << 8) |
+                            (GuiColorOps.Div255(cb * ab + db * (255U - ab)));
+                    } else {
+                        uint aa = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+                        uint da2 = GuiColorOps.Div255(da * (255U - aa));
+                        uint oa = aa + da2;
+                        surface.Pixels[idx] = oa == 0U ? 0U :
+                            ((oa << 24) | (((cr * ar + dr * da2) / oa) << 16) | (((cg * ag + dg * da2) / oa) << 8) | ((cb * ab + db * da2) / oa));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Bitmap Blit (Nearest, Box-Area Downscale & Bilinear) & Batched Quads ----
+
+    // 图像贴图契约（与 GL 后端、旧原生驱动一致，tests/gui/image_test.zan 钉住）：缩小按覆盖面积
+    // box 平均，1:1 与放大按目标像素中心取最近邻——像素风素材放大保持锐利、裁源矩形不会
+    // 混进矩形外的相邻像素。只有旋转四边形（BlitPixelsBatch 带角度）走双线性。
+    public void BlitPixels(GuiSurface surface, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
+        this.BlitPixelsFiltered(surface, bitmap, dx, dy, dw, dh, sx, sy, sw, sh, false, 0xFFFFFFFFU);
+    }
+
+    public void BlitPixelsNearest(GuiSurface surface, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh) {
+        this.BlitPixelsFiltered(surface, bitmap, dx, dy, dw, dh, sx, sy, sw, sh, false, 0xFFFFFFFFU);
+    }
+
+    // 原生像素（{ptr, w, h, stride}，如软光栅帧）不缩放直接合成到表面：不复制整帧、不分配，
+    // 只读落在裁剪区内的源像素。与 BlitPixels 的 1:1 路径逐位一致；需要缩放时返回 false 由调用方走副本。
+    public bool BlitNativePixels(
+        GuiSurface s, nint pixelsPtr, int width, int height, int stridePx,
+        int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh
+    ) {
+        if (s == null || !s.IsValid() || pixelsPtr == (nint)0 || width <= 0 || height <= 0 || stridePx < width) { return false; }
+        int isx = sw <= 0 ? 0 : sx; int isy = sh <= 0 ? 0 : sy;
+        int isw = sw <= 0 ? width : sw; int ish = sh <= 0 ? height : sh;
+        int idw = dw <= 0 ? isw : dw; int idh = dh <= 0 ? ish : dh;
+        if (idw != isw || idh != ish) { return false; }
+        int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
+        int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
+        long ex = (long)dx + (long)idw; long ey = (long)dy + (long)idh;
+        int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
+        int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
+        if (idw <= 0 || idh <= 0 || x1 <= x0 || y1 <= y0) { return true; }
+        s.MarkDirty(x0, y0, x1, y1);
+        // 源列须落在 [0, width)：px ∈ [dx - isx, dx - isx + width)。
+        long cx0 = (long)dx - (long)isx; long cx1 = cx0 + (long)width;
+        int ax0 = (long)x0 > cx0 ? x0 : (int)cx0;
+        int ax1 = (long)x1 < cx1 ? x1 : (int)cx1;
+        if (ax1 <= ax0) { return true; }
+        long spanPx = (long)(height - 1) * (long)stridePx + (long)width;
+        Span<uint> src = new Span<uint>(pixelsPtr, (int)spanPx);
+        uint[] dpx = s.Pixels;
+        nint dBase = (nint)dpx;
+        for (int py = y0; py < y1; py = py + 1) {
+            int srcY = isy + (py - dy);
+            if (srcY < 0 || srcY >= height) { continue; }
+            int sBase = srcY * stridePx + isx - dx;
+            int dRow = py * s.Stride;
+            // 不透明连续段整段 memcpy（软光栅帧几乎全不透明），其余逐像素 over。
+            int run = -1;
+            for (int px = ax0; px < ax1; px = px + 1) {
+                uint sp = src[sBase + px];
+                uint sa = sp >> 24;
+                if (sa == 255U) {
+                    if (run < 0) { run = px; }
+                    continue;
+                }
+                if (run >= 0) {
+                    if (px - run >= 16) {
+                        NativeMemory.Copy(dBase + (nint)((long)(dRow + run) * 4L), pixelsPtr + (nint)((long)(sBase + run) * 4L), (px - run) * 4);
+                    } else {
+                        for (int k = run; k < px; k = k + 1) { dpx[dRow + k] = src[sBase + k]; }
+                    }
+                    run = -1;
+                }
+                if (sa != 0U) { dpx[dRow + px] = GuiColorOps.BlendOver(dpx[dRow + px], sp); }
+            }
+            if (run >= 0) {
+                NativeMemory.Copy(dBase + (nint)((long)(dRow + run) * 4L), pixelsPtr + (nint)((long)(sBase + run) * 4L), (ax1 - run) * 4);
+            }
+        }
+        return true;
+    }
+
+    public bool BlitYuv(
+        GuiSurface s,
+        int format,
+        int colorSpace,
+        nint yPtr, int yStride,
+        nint uPtr, int uStride,
+        nint vPtr, int vStride,
+        int width, int height,
+        int dx, int dy, int dw, int dh,
+        int sx, int sy, int sw, int sh
+    ) {
+        if (s == null || !s.IsValid() || yPtr == (nint)0 || uPtr == (nint)0 || width <= 0 || height <= 0) {
+            return false;
+        }
+        if (format != 1 && format != 2) { return false; }
+        if (format == 1 && vPtr == (nint)0) { return false; }
+        int isx = sw <= 0 ? 0 : sx;
+        int isy = sh <= 0 ? 0 : sy;
+        int isw = sw <= 0 ? width : sw;
+        int ish = sh <= 0 ? height : sh;
+        int idw = dw <= 0 ? isw : dw;
+        int idh = dh <= 0 ? ish : dh;
+        if (idw <= 0 || idh <= 0 || isw <= 0 || ish <= 0) { return true; }
+        int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
+        int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
+        long ex = (long)dx + (long)idw;
+        long ey = (long)dy + (long)idh;
+        int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
+        int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
+        if (x1 <= x0 || y1 <= y0) { return true; }
+        s.MarkDirty(x0, y0, x1, y1);
+
+        int cw = (width + 1) / 2;
+        int ch = (height + 1) / 2;
+        int ys = yStride >= width ? yStride : width;
+        int us = format == 2
+            ? (uStride >= cw * 2 ? uStride : cw * 2)
+            : (uStride >= cw ? uStride : cw);
+        int vs = format == 1 ? (vStride >= cw ? vStride : cw) : 0;
+
+        Span<byte> ySpan = new Span<byte>(yPtr, (height - 1) * ys + width);
+        Span<byte> uSpan = new Span<byte>(uPtr, (ch - 1) * us + (format == 2 ? cw * 2 : cw));
+        Span<byte> vSpan = format == 1 ? new Span<byte>(vPtr, (ch - 1) * vs + cw) : uSpan;
+        uint[] dpx = s.Pixels;
+
+        for (int py = y0; py < y1; py = py + 1) {
+            int srcY = isy + (int)(((long)(py - dy) * (long)ish) / (long)idh);
+            if (srcY < 0) { srcY = 0; } else if (srcY >= height) { srcY = height - 1; }
+            int yRow = srcY * ys;
+            int cy = srcY >> 1;
+            if (cy >= ch) { cy = ch - 1; }
+            int uRow = cy * us;
+            int vRow = cy * vs;
+            int dRow = py * s.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                int srcX = isx + (int)(((long)(px - dx) * (long)isw) / (long)idw);
+                if (srcX < 0) { srcX = 0; } else if (srcX >= width) { srcX = width - 1; }
+                int yv = (int)ySpan[yRow + srcX];
+                int cx = srcX >> 1;
+                if (cx >= cw) { cx = cw - 1; }
+                int uv = format == 2 ? (int)uSpan[uRow + cx * 2] : (int)uSpan[uRow + cx];
+                int vv = format == 2 ? (int)uSpan[uRow + cx * 2 + 1] : (int)vSpan[vRow + cx];
+                dpx[dRow + px] = CpuGuiBackend.YuvSampleToArgb(yv, uv, vv, colorSpace);
+            }
+        }
+        return true;
+    }
+
+    private static uint YuvSampleToArgb(int y, int u, int v, int colorSpace) {
+        int d = u - 128;
+        int e = v - 128;
+        int r;
+        int g;
+        int b;
+        if (colorSpace == 1) {
+            r = y + ((359 * e + 128) >> 8);
+            g = y - ((88 * d + 183 * e + 128) >> 8);
+            b = y + ((454 * d + 128) >> 8);
+        } else if (colorSpace == 2) {
+            int c = y - 16;
+            r = (298 * c + 459 * e + 128) >> 8;
+            g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+            b = (298 * c + 541 * d + 128) >> 8;
+        } else if (colorSpace == 3) {
+            r = y + ((403 * e + 128) >> 8);
+            g = y - ((48 * d + 120 * e + 128) >> 8);
+            b = y + ((475 * d + 128) >> 8);
+        } else {
+            int c = y - 16;
+            r = (298 * c + 409 * e + 128) >> 8;
+            g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            b = (298 * c + 516 * d + 128) >> 8;
+        }
+        if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
+        if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
+        if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
+        return 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+    }
+
+    private static void WriteBlitPixel(GuiSurface s, int idx, uint sp, uint tint) {
+        uint mod = GuiColorOps.ModulateTint(sp, tint);
+        uint sa = (mod >> 24) & 255U;
+        if (sa == 0U) { return; }
+        s.Pixels[idx] = sa == 255U ? mod : GuiColorOps.BlendOver(s.Pixels[idx], mod);
+    }
+
+    // ---- 缩放结果缓存：同一张不可变图按同一尺寸逐帧重画时，只缩放一次 ----
+    public const long MaxScaledCacheBytes = 64L * 1024L * 1024L;
+    private const int MaxScaledCachePixels = 4 * 1024 * 1024;
+    private static long scaledCacheBytes;
+    private static long scaledCacheTick;
+    private static List<GuiBitmap> scaledOwners;
+    public static long ScaledCacheHits;
+    public static long ScaledCacheBuilds;
+
+    private static void DropScaledCaches() {
+        if (CpuGuiBackend.scaledOwners != null) {
+            for (int i = 0; i < CpuGuiBackend.scaledOwners.Count; i = i + 1) {
+                CpuGuiBackend.scaledOwners[i].ScaledHead = null;
+            }
+            CpuGuiBackend.scaledOwners.Clear();
+        }
+        CpuGuiBackend.scaledCacheBytes = 0L;
+    }
+
+    private GuiScaledImage GetScaledEntry(GuiBitmap bitmap, int isx, int isy, int isw, int ish, int idw, int idh, bool bilinear) {
+        if (!bitmap.ScaleCacheable || (long)idw * (long)idh > (long)CpuGuiBackend.MaxScaledCachePixels) { return null; }
+        CpuGuiBackend.scaledCacheTick = CpuGuiBackend.scaledCacheTick + 1L;
+        GuiScaledImage e = bitmap.ScaledHead;
+        int n = 0;
+        while (e != null) {
+            if (e.Dw == idw && e.Dh == idh && e.Sx == isx && e.Sy == isy && e.Sw == isw && e.Sh == ish && e.Bilinear == bilinear) {
+                e.Stamp = CpuGuiBackend.scaledCacheTick;
+                CpuGuiBackend.ScaledCacheHits = CpuGuiBackend.ScaledCacheHits + 1L;
+                return e;
+            }
+            n = n + 1;
+            e = e.Next;
+        }
+        long bytes = (long)idw * (long)idh * 4L;
+        if (CpuGuiBackend.scaledCacheBytes + bytes > CpuGuiBackend.MaxScaledCacheBytes) { CpuGuiBackend.DropScaledCaches(); }
+        if (n >= 4) { bitmap.ScaledHead = null; }
+        // 用同一个逐像素写入核心把整张缩放图画到一块透明暂存面上：结果与直接画逐位一致
+        // （被跳过的源行/列保持 0，0 透明像素在 WriteBlitPixel 里本就不写）。
+        GuiSurface tmp = new GuiSurface(0, idw, idh, 0U);
+        if (!tmp.IsValid()) { return null; }
+        this.BlitScaledDirect(tmp, bitmap, 0, 0, isx, isy, isw, ish, idw, idh, 0, 0, idw, idh, bilinear, 0xFFFFFFFFU, true);
+        uint[] spx = tmp.Pixels;
+        int total = idw * idh;
+        uint andA = 0xFF000000U;
+        for (int i = 0; i < total; i = i + 1) {
+            andA = andA & spx[i];
+            if (andA != 0xFF000000U) { break; }
+        }
+        GuiScaledImage ne = new GuiScaledImage();
+        ne.Sx = isx; ne.Sy = isy; ne.Sw = isw; ne.Sh = ish; ne.Dw = idw; ne.Dh = idh; ne.Bilinear = bilinear;
+        ne.AllOpaque = andA == 0xFF000000U;
+        ne.Pixels = spx;
+        ne.Stamp = CpuGuiBackend.scaledCacheTick;
+        ne.Next = bitmap.ScaledHead;
+        if (bitmap.ScaledHead == null) {
+            if (CpuGuiBackend.scaledOwners == null) { CpuGuiBackend.scaledOwners = new List<GuiBitmap>(); }
+            CpuGuiBackend.scaledOwners.Add(bitmap);
+        }
+        bitmap.ScaledHead = ne;
+        CpuGuiBackend.scaledCacheBytes = CpuGuiBackend.scaledCacheBytes + bytes;
+        CpuGuiBackend.ScaledCacheBuilds = CpuGuiBackend.ScaledCacheBuilds + 1L;
+        return ne;
+    }
+
+    public void BlitPixelsFiltered(
+        GuiSurface s, GuiBitmap bitmap, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh, bool bilinear, uint tint
+    ) {
+        if (s == null || !s.IsValid() || bitmap == null || !bitmap.IsValid()) { return; }
+        int isx = sw <= 0 ? 0 : sx; int isy = sh <= 0 ? 0 : sy;
+        int isw = sw <= 0 ? bitmap.Width : sw; int ish = sh <= 0 ? bitmap.Height : sh;
+        int idw = dw <= 0 ? isw : dw; int idh = dh <= 0 ? ish : dh;
+
+        int x0 = dx > s.ClipX0 ? dx : s.ClipX0;
+        int y0 = dy > s.ClipY0 ? dy : s.ClipY0;
+        long ex = (long)dx + (long)idw; long ey = (long)dy + (long)idh;
+        int x1 = ex < (long)s.ClipX1 ? (int)ex : s.ClipX1;
+        int y1 = ey < (long)s.ClipY1 ? (int)ey : s.ClipY1;
+        if (idw <= 0 || idh <= 0 || x1 <= x0 || y1 <= y0) { return; }
+        s.MarkDirty(x0, y0, x1, y1);
+        if (idw != isw || idh != ish) {
+            GuiScaledImage se = this.GetScaledEntry(bitmap, isx, isy, isw, ish, idw, idh, bilinear);
+            if (se != null) {
+                uint[] scaled = se.Pixels;
+                uint[] dpx = s.Pixels;
+                int spanW = x1 - x0;
+                if (tint == 0xFFFFFFFFU && se.AllOpaque) {
+                    int sOffX = x0 - dx;
+                    for (int py = y0; py < y1; py = py + 1) {
+                        GuiColorOps.CopyPx(scaled, (py - dy) * idw + sOffX, dpx, py * s.Stride + x0, spanW);
+                    }
+                    return;
+                }
+                if (tint == 0xFFFFFFFFU) {
+                    for (int py = y0; py < y1; py = py + 1) {
+                        int sRow = (py - dy) * idw - dx;
+                        int dRow = py * s.Stride;
+                        for (int px = x0; px < x1; px = px + 1) {
+                            uint sp = scaled[sRow + px];
+                            uint sa = sp >> 24;
+                            if (sa == 0U) { continue; }
+                            dpx[dRow + px] = sa == 255U ? sp : GuiColorOps.BlendOver(dpx[dRow + px], sp);
+                        }
+                    }
+                    return;
+                }
+                for (int py = y0; py < y1; py = py + 1) {
+                    int sRow = (py - dy) * idw - dx;
+                    int dRow = py * s.Stride;
+                    for (int px = x0; px < x1; px = px + 1) {
+                        uint sp = scaled[sRow + px];
+                        if (sp == 0U) { continue; }
+                        CpuGuiBackend.WriteBlitPixel(s, dRow + px, sp, tint);
+                    }
+                }
+                return;
+            }
+        }
+        this.BlitScaledDirect(s, bitmap, dx, dy, isx, isy, isw, ish, idw, idh, x0, y0, x1, y1, bilinear, tint, false);
+    }
+
+    private void BlitScaledDirect(
+        GuiSurface s, GuiBitmap bitmap, int dx, int dy, int isx, int isy, int isw, int ish, int idw, int idh,
+        int x0, int y0, int x1, int y1, bool bilinear, uint tint, bool rawStore
+    ) {
+        int bStride = bitmap.StridePixels;
+
+        if (idw == isw && idh == ish) {
+            for (int py = y0; py < y1; py = py + 1) {
+                int srcY = isy + (py - dy);
+                if (srcY < 0 || srcY >= bitmap.Height) { continue; }
+                int sRow = srcY * bStride; int dRow = py * s.Stride;
+                for (int px = x0; px < x1; px = px + 1) {
+                    int srcX = isx + (px - dx);
+                    if (srcX >= 0 && srcX < bitmap.Width) { CpuGuiBackend.WriteBlitPixel(s, dRow + px, bitmap.Pixels[sRow + srcX], tint); }
+                }
+            }
+            return;
+        }
+
+        if (bilinear && idw >= isw && idh >= ish) {
+            int maxSx = isx + isw - 1 < bitmap.Width - 1 ? isx + isw - 1 : bitmap.Width - 1;
+            int maxSy = isy + ish - 1 < bitmap.Height - 1 ? isy + ish - 1 : bitmap.Height - 1;
+            int minSx = isx > 0 ? isx : 0; int minSy = isy > 0 ? isy : 0;
+            for (int py = y0; py < y1; py = py + 1) {
+                double fyF = (((double)(py - dy) + 0.5) * (double)ish / (double)idh) - 0.5 + (double)isy;
+                int iy0 = (int)Math.Floor(fyF);
+                int fy = (int)((fyF - (double)iy0) * 256.0 + 0.5);
+                int sRow0 = GuiColorOps.ClampInt(iy0, minSy, maxSy) * bStride;
+                int sRow1 = GuiColorOps.ClampInt(iy0 + 1, minSy, maxSy) * bStride;
+                int dRow = py * s.Stride;
+                for (int px = x0; px < x1; px = px + 1) {
+                    double fxF = (((double)(px - dx) + 0.5) * (double)isw / (double)idw) - 0.5 + (double)isx;
+                    int ix0 = (int)Math.Floor(fxF);
+                    int fx = (int)((fxF - (double)ix0) * 256.0 + 0.5);
+                    int sx0 = GuiColorOps.ClampInt(ix0, minSx, maxSx);
+                    int sx1 = GuiColorOps.ClampInt(ix0 + 1, minSx, maxSx);
+                    uint sp = GuiColorOps.SampleBilinear(bitmap.Pixels[sRow0 + sx0], bitmap.Pixels[sRow0 + sx1],
+                                                         bitmap.Pixels[sRow1 + sx0], bitmap.Pixels[sRow1 + sx1], fx, fy);
+                    if (rawStore) { s.Pixels[dRow + px] = sp; } else { CpuGuiBackend.WriteBlitPixel(s, dRow + px, sp, tint); }
+                }
+            }
+            return;
+        }
+
+        bool boxX = idw < isw; bool boxY = idh < ish;
+        for (int py = y0; py < y1; py = py + 1) {
+            int sy0 = boxY ? (isy + (int)(((long)(py - dy) * (long)ish) / (long)idh))
+                           : (isy + (int)((((long)(py - dy) * 2L + 1L) * (long)ish) / (2L * (long)idh)));
+            int sy1 = boxY ? (isy + (int)(((long)(py - dy + 1) * (long)ish + (long)idh - 1L) / (long)idh)) : (sy0 + 1);
+            if (sy1 <= sy0) { sy1 = sy0 + 1; }
+            if (sy0 < 0 || sy1 > bitmap.Height) { continue; }
+            int dRow = py * s.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                int sx0 = boxX ? (isx + (int)(((long)(px - dx) * (long)isw) / (long)idw))
+                               : (isx + (int)((((long)(px - dx) * 2L + 1L) * (long)isw) / (2L * (long)idw)));
+                int sx1 = boxX ? (isx + (int)(((long)(px - dx + 1) * (long)isw + (long)idw - 1L) / (long)idw)) : (sx0 + 1);
+                if (sx1 <= sx0) { sx1 = sx0 + 1; }
+                if (sx0 < 0 || sx1 > bitmap.Width) { continue; }
+                uint sp = 0U;
+                if (sy1 - sy0 == 1 && sx1 - sx0 == 1) {
+                    sp = bitmap.Pixels[sy0 * bStride + sx0];
+                } else {
+                    int saSum = 0; int srSum = 0; int sgSum = 0; int sbSum = 0; int cnt = 0;
+                    for (int yy = sy0; yy < sy1; yy = yy + 1) {
+                        int sRow = yy * bStride;
+                        for (int xx = sx0; xx < sx1; xx = xx + 1) {
+                            uint p = bitmap.Pixels[sRow + xx];
+                            saSum = saSum + (int)((p >> 24) & 255U); srSum = srSum + (int)((p >> 16) & 255U);
+                            sgSum = sgSum + (int)((p >> 8) & 255U);  sbSum = sbSum + (int)(p & 255U);
+                            cnt = cnt + 1;
+                        }
+                    }
+                    int half = cnt >> 1;
+                    sp = ((uint)((saSum + half) / cnt) << 24) | ((uint)((srSum + half) / cnt) << 16) |
+                         ((uint)((sgSum + half) / cnt) << 8)  | (uint)((sbSum + half) / cnt);
+                }
+                if (rawStore) { s.Pixels[dRow + px] = sp; } else { CpuGuiBackend.WriteBlitPixel(s, dRow + px, sp, tint); }
+            }
+        }
+    }
+
+    private void BlitRotatedQuad(
+        GuiSurface s, GuiBitmap bitmap, double dx, double dy, double dw, double dh,
+        int sx, int sy, int sw, int sh, uint tint, double deg
+    ) {
+        if (dw <= 0.0 || dh <= 0.0 || sw <= 0 || sh <= 0) { return; }
+        double rad = deg * (CpuGuiBackend.Pi / 180.0);
+        double cosA = Math.Cos(rad); double sinA = Math.Sin(rad);
+        double dstCx = dx + dw * 0.5; double dstCy = dy + dh * 0.5;
+        double halfW = (Math.Abs(cosA) * dw + Math.Abs(sinA) * dh) * 0.5;
+        double halfH = (Math.Abs(sinA) * dw + Math.Abs(cosA) * dh) * 0.5;
+
+        int ox0 = GuiColorOps.ClampInt((int)Math.Floor(dstCx - halfW) - 1, s.ClipX0, s.ClipX1);
+        int oy0 = GuiColorOps.ClampInt((int)Math.Floor(dstCy - halfH) - 1, s.ClipY0, s.ClipY1);
+        int ox1 = GuiColorOps.ClampInt((int)Math.Ceiling(dstCx + halfW) + 1, s.ClipX0, s.ClipX1);
+        int oy1 = GuiColorOps.ClampInt((int)Math.Ceiling(dstCy + halfH) + 1, s.ClipY0, s.ClipY1);
+        if (ox1 <= ox0 || oy1 <= oy0) { return; }
+        s.MarkDirty(ox0, oy0, ox1, oy1);
+
+        int bStride = bitmap.StridePixels;
+        double scaleX = (double)sw / dw; double scaleY = (double)sh / dh;
+        double srcCx = (double)sx + (double)sw * 0.5; double srcCy = (double)sy + (double)sh * 0.5;
+        int minSx = sx > 0 ? sx : 0; int minSy = sy > 0 ? sy : 0;
+        int maxSx = sx + sw - 1 < bitmap.Width - 1 ? sx + sw - 1 : bitmap.Width - 1;
+        int maxSy = sy + sh - 1 < bitmap.Height - 1 ? sy + sh - 1 : bitmap.Height - 1;
+
+        for (int py = oy0; py < oy1; py = py + 1) {
+            double rdy = (double)py + 0.5 - dstCy;
+            int dRow = py * s.Stride;
+            for (int px = ox0; px < ox1; px = px + 1) {
+                double rdx = (double)px + 0.5 - dstCx;
+                double u = (rdx * cosA + rdy * sinA) * scaleX + srcCx - 0.5;
+                double v = (-rdx * sinA + rdy * cosA) * scaleY + srcCy - 0.5;
+                if (u < (double)sx - 0.5 || v < (double)sy - 0.5 || u > (double)(sx + sw) - 0.5 || v > (double)(sy + sh) - 0.5) {
+                    continue;
+                }
+                int ix0 = (int)Math.Floor(u); int iy0 = (int)Math.Floor(v);
+                int fx = (int)((u - (double)ix0) * 256.0 + 0.5);
+                int fy = (int)((v - (double)iy0) * 256.0 + 0.5);
+                int cx0 = GuiColorOps.ClampInt(ix0, minSx, maxSx); int cx1 = GuiColorOps.ClampInt(ix0 + 1, minSx, maxSx);
+                int cy0 = GuiColorOps.ClampInt(iy0, minSy, maxSy); int cy1 = GuiColorOps.ClampInt(iy0 + 1, minSy, maxSy);
+                uint sp = GuiColorOps.SampleBilinear(bitmap.Pixels[cy0 * bStride + cx0], bitmap.Pixels[cy0 * bStride + cx1],
+                                                     bitmap.Pixels[cy1 * bStride + cx0], bitmap.Pixels[cy1 * bStride + cx1], fx, fy);
+                CpuGuiBackend.WriteBlitPixel(s, dRow + px, sp, tint);
+            }
+        }
+    }
+
+    public void BlitPixelsBatch(GuiSurface surface, GuiBitmap bitmap, float[] quads, int count) {
+        if (surface == null || !surface.IsValid() || bitmap == null || !bitmap.IsValid() || quads == null || count <= 0) { return; }
+        int maxCount = quads.Length / 10;
+        int limit = count < maxCount ? count : maxCount;
+        for (int i = 0; i < limit; i = i + 1) {
+            int off = i * 10;
+            double dx = (double)quads[off];     double dy = (double)quads[off + 1];
+            double dw = (double)quads[off + 2]; double dh = (double)quads[off + 3];
+            int sx = (int)quads[off + 4]; int sy = (int)quads[off + 5];
+            int sw = (int)quads[off + 6]; int sh = (int)quads[off + 7];
+            uint tint = (uint)BitConverter.SingleToInt32Bits(quads[off + 8]);
+            double rotDeg = (double)quads[off + 9];
+            if (Math.Abs(rotDeg) > 1e-4) {
+                int effSw = sw <= 0 ? bitmap.Width : sw; int effSh = sh <= 0 ? bitmap.Height : sh;
+                this.BlitRotatedQuad(surface, bitmap, dx, dy, dw <= 0.0 ? (double)effSw : dw, dh <= 0.0 ? (double)effSh : dh,
+                                     sw <= 0 ? 0 : sx, sh <= 0 ? 0 : sy, effSw, effSh, tint, rotDeg);
+            } else {
+                this.BlitPixelsFiltered(surface, bitmap, (int)dx, (int)dy, (int)dw, (int)dh, sx, sy, sw, sh, false, tint);
+            }
+        }
+    }
+
+    // ---- Vector tiles (exact Source-Over) ----
+
+    public void BlendTile(GuiSurface s, uint[] pixels, int x, int y, int w, int h) {
+        if (s == null || !s.IsValid() || pixels == null || w <= 0 || h <= 0 || pixels.Length < w * h) { return; }
+        int x0 = x > s.ClipX0 ? x : s.ClipX0;
+        int y0 = y > s.ClipY0 ? y : s.ClipY0;
+        int x1 = x + w < s.ClipX1 ? x + w : s.ClipX1;
+        int y1 = y + h < s.ClipY1 ? y + h : s.ClipY1;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        s.MarkDirty(x0, y0, x1, y1);
+        uint[] dst = s.Pixels;
+        for (int py = y0; py < y1; py = py + 1) {
+            int sRow = (py - y) * w - x;
+            int dRow = py * s.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                uint sp = pixels[sRow + px];
+                uint sa = sp >> 24;
+                if (sa == 0U) { continue; }
+                int di = dRow + px;
+                if (sa == 255U) { dst[di] = sp; continue; }
+                uint d = dst[di];
+                dst[di] = (d >> 24) == 255U
+                    ? GuiColorOps.BlendOverOpaqueFast(d, (sp >> 16) & 255U, (sp >> 8) & 255U, sp & 255U, sa)
+                    : GuiColorOps.BlendOver(d, sp);
+            }
+        }
+    }
+
+    public GuiSavedRegion SaveRegion(GuiSurface s, int x, int y, int w, int h) {
+        uint[] px = this.ReadRegion(s, x, y, w, h);
+        if (px == null) { return null; }
+        GuiSavedRegion r = new GuiSavedRegion();
+        r.Pixels = px;
+        return r;
+    }
+
+    public uint[] ReadRegion(GuiSurface s, int x, int y, int w, int h) {
+        if (s == null || !s.IsValid() || w <= 0 || h <= 0) { return null; }
+        uint[] outPx = new uint[w * h];
+        for (int j = 0; j < h; j = j + 1) {
+            int py = y + j;
+            if (py < 0 || py >= s.Height) { continue; }
+            int i0 = x < 0 ? -x : 0;
+            int i1 = x + w > s.Width ? s.Width - x : w;
+            if (i1 > i0) { GuiColorOps.CopyPx(s.Pixels, py * s.Stride + x + i0, outPx, j * w + i0, i1 - i0); }
+        }
+        return outPx;
+    }
+
+    // out = cur·m + saved·(1−m)，预乘空间按整数插值后还原直通 alpha；m=255 保留当前像素、m=0 完全还原。
+    public void RestoreMasked(GuiSurface s, GuiSavedRegion region, byte[] mask, int x, int y, int w, int h) {
+        if (region == null) { return; }
+        this.RestoreMasked(s, region.Pixels, mask, x, y, w, h);
+    }
+
+    public void RestoreMasked(GuiSurface s, uint[] saved, byte[] mask, int x, int y, int w, int h) {
+        if (s == null || !s.IsValid() || saved == null || mask == null || w <= 0 || h <= 0) { return; }
+        int x0 = x < 0 ? 0 : x;
+        int y0 = y < 0 ? 0 : y;
+        int x1 = x + w > s.Width ? s.Width : x + w;
+        int y1 = y + h > s.Height ? s.Height : y + h;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        s.MarkDirty(x0, y0, x1, y1);
+        uint[] dst = s.Pixels;
+        for (int py = y0; py < y1; py = py + 1) {
+            int row = (py - y) * w - x;
+            int dRow = py * s.Stride;
+            for (int px = x0; px < x1; px = px + 1) {
+                uint m = (uint)mask[row + px];
+                if (m == 255U) { continue; }
+                uint sv = saved[row + px];
+                int di = dRow + px;
+                if (m == 0U) { dst[di] = sv; continue; }
+                dst[di] = CpuGuiBackend.LerpPremul(sv, dst[di], m);
+            }
+        }
+    }
+
+    private static uint LerpPremul(uint a0px, uint a1px, uint m) {
+        uint im = 255U - m;
+        uint a0 = a0px >> 24; uint a1 = a1px >> 24;
+        uint ax = a1 * m + a0 * im;
+        uint oa = (ax + 1U + (ax >>> 8)) >>> 8;
+        if (oa == 0U) { return 0U; }
+        uint w0 = a0 * im; uint w1 = a1 * m;
+        uint den = w0 + w1;
+        uint half = den >> 1;
+        uint r = (((a0px >> 16) & 255U) * w0 + ((a1px >> 16) & 255U) * w1 + half) / den;
+        uint g = (((a0px >> 8) & 255U) * w0 + ((a1px >> 8) & 255U) * w1 + half) / den;
+        uint b = ((a0px & 255U) * w0 + (a1px & 255U) * w1 + half) / den;
+        return (oa << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    // ---- Surface Compositing (Scale + Rotation + Opacity) ----
+
+    private static void AccumulateTap(uint[] srcPix, int stride, int rw, int rh, int x, int y, uint w, uint[] sums) {
+        if (x < 0 || x >= rw || y < 0 || y >= rh) { return; }
+        uint p = srcPix[y * stride + x];
+        uint a = (p >> 24) & 255U;
+        if (a == 0U) { return; }
+        uint wa = a * w;
+        sums[0] = sums[0] + wa;
+        sums[1] = sums[1] + ((p >> 16) & 255U) * wa;
+        sums[2] = sums[2] + ((p >> 8) & 255U) * wa;
+        sums[3] = sums[3] + (p & 255U) * wa;
+    }
+
+    public void CompositeSurface(
+        GuiSurface dst, GuiSurface src, int x, int y, int w, int h, int scalePm, int degTenths, int opacityPm
+    ) {
+        if (dst == null || src == null || !dst.IsValid() || !src.IsValid() || dst == src) { return; }
+        int rw = w > src.Width ? src.Width : w;
+        int rh = h > src.Height ? src.Height : h;
+        int op = opacityPm > 1000 ? 1000 : opacityPm;
+        if (rw <= 0 || rh <= 0 || scalePm <= 0 || op <= 0) { return; }
+        int deg = degTenths % 3600;
+        if (deg < 0) { deg = deg + 3600; }
+
+        if (deg == 0 && scalePm == 1000) {
+            int sx0 = 0; int sy0 = 0; int dx0 = x; int dy0 = y; int cw = rw; int ch = rh;
+            if (dx0 < dst.ClipX0) { int cut = dst.ClipX0 - dx0; dx0 = dx0 + cut; sx0 = sx0 + cut; cw = cw - cut; }
+            if (dy0 < dst.ClipY0) { int cut = dst.ClipY0 - dy0; dy0 = dy0 + cut; sy0 = sy0 + cut; ch = ch - cut; }
+            if (dx0 + cw > dst.ClipX1) { cw = dst.ClipX1 - dx0; }
+            if (dy0 + ch > dst.ClipY1) { ch = dst.ClipY1 - dy0; }
+            if (cw <= 0 || ch <= 0) { return; }
+            dst.MarkDirty(dx0, dy0, dx0 + cw, dy0 + ch);
+            if (src.Pixels != null && dst.Pixels != null
+                && (long)(sy0 + ch - 1) * (long)src.Stride + (long)(sx0 + cw) <= (long)src.Pixels.Length
+                && (long)(dy0 + ch - 1) * (long)dst.Stride + (long)(dx0 + cw) <= (long)dst.Pixels.Length) {
+                nint srcBase = (nint)src.Pixels;
+                nint dstBase = (nint)dst.Pixels;
+                for (int row = 0; row < ch; row = row + 1) {
+                    nint sp = srcBase + ((nint)(sy0 + row) * (nint)src.Stride + (nint)sx0) * 4;
+                    nint dp = dstBase + ((nint)(dy0 + row) * (nint)dst.Stride + (nint)dx0) * 4;
+                    nint end = sp + (nint)cw * 4;
+                    while (sp < end) {
+                        uint sPx = (uint)Marshal.ReadInt32(sp);
+                        uint sa = (sPx >> 24) & 255U;
+                        if (sa != 0U) {
+                            if (op < 1000) { sa = (sa * (uint)op + 500U) / 1000U; }
+                            if (sa != 0U) {
+                                uint outCol = (sa << 24) | (sPx & 0x00FFFFFFU);
+                                if (sa == 255U) {
+                                    Marshal.WriteInt32(dp, (int)outCol);
+                                } else {
+                                    uint dPx = (uint)Marshal.ReadInt32(dp);
+                                    Marshal.WriteInt32(dp, (int)GuiColorOps.BlendOver(dPx, outCol));
+                                }
+                            }
+                        }
+                        sp = sp + 4;
+                        dp = dp + 4;
+                    }
+                }
+            }
+            return;
+        }
+
+        double scale = (double)scalePm / 1000.0;
+        double invScale = 1.0 / scale;
+        double rad = ((double)deg * 0.1) * (CpuGuiBackend.Pi / 180.0);
+        double cosA = Math.Cos(rad); double sinA = Math.Sin(rad);
+        double cx = (double)rw * 0.5; double cy = (double)rh * 0.5;
+        double dstCx = (double)x + cx; double dstCy = (double)y + cy;
+        double halfW = (Math.Abs(cosA) * (double)rw + Math.Abs(sinA) * (double)rh) * 0.5 * scale;
+        double halfH = (Math.Abs(sinA) * (double)rw + Math.Abs(cosA) * (double)rh) * 0.5 * scale;
+
+        int ox0 = GuiColorOps.ClampInt((int)Math.Floor(dstCx - halfW) - 1, dst.ClipX0, dst.ClipX1);
+        int oy0 = GuiColorOps.ClampInt((int)Math.Floor(dstCy - halfH) - 1, dst.ClipY0, dst.ClipY1);
+        int ox1 = GuiColorOps.ClampInt((int)Math.Ceiling(dstCx + halfW) + 1, dst.ClipX0, dst.ClipX1);
+        int oy1 = GuiColorOps.ClampInt((int)Math.Ceiling(dstCy + halfH) + 1, dst.ClipY0, dst.ClipY1);
+        if (ox1 <= ox0 || oy1 <= oy0) { return; }
+        dst.MarkDirty(ox0, oy0, ox1, oy1);
+
+        double invA = cosA * invScale; double invB = sinA * invScale;
+        double invC = -sinA * invScale; double invD = cosA * invScale;
+        long dsdx = (long)Math.Floor(invA * 65536.0 + 0.5); long dsdy = (long)Math.Floor(invB * 65536.0 + 0.5);
+        long dtdx = (long)Math.Floor(invC * 65536.0 + 0.5); long dtdy = (long)Math.Floor(invD * 65536.0 + 0.5);
+        double startDx = (double)ox0 + 0.5 - dstCx; double startDy = (double)oy0 + 0.5 - dstCy;
+        long rowSx = (long)Math.Floor((startDx * invA + startDy * invB + cx - 0.5) * 65536.0 + 0.5);
+        long rowSy = (long)Math.Floor((startDx * invC + startDy * invD + cy - 0.5) * 65536.0 + 0.5);
+        ulong opU = (ulong)op;
+        uint[] sums = this.tapSumsScratch;
+
+        for (int py = oy0; py < oy1; py = py + 1) {
+            long sxFp = rowSx; long syFp = rowSy;
+            rowSx = rowSx + dsdy; rowSy = rowSy + dtdy;
+            int dRow = py * dst.Stride;
+            for (int px = ox0; px < ox1; px = px + 1) {
+                int ix = (int)((sxFp + 0x40000000L) >> 16) - 16384;
+                int iy = (int)((syFp + 0x40000000L) >> 16) - 16384;
+                int fx = (int)((sxFp - ((long)ix << 16) + 128L) >> 8);
+                int fy = (int)((syFp - ((long)iy << 16) + 128L) >> 8);
+                sxFp = sxFp + dsdx; syFp = syFp + dtdx;
+                if (ix < -1 || iy < -1 || ix >= rw || iy >= rh) { continue; }
+                int omx = 256 - fx; int omy = 256 - fy;
+                sums[0] = 0U; sums[1] = 0U; sums[2] = 0U; sums[3] = 0U;
+                CpuGuiBackend.AccumulateTap(src.Pixels, src.Stride, rw, rh, ix,     iy,     (uint)((omx * omy) >> 4), sums);
+                CpuGuiBackend.AccumulateTap(src.Pixels, src.Stride, rw, rh, ix + 1, iy,     (uint)((fx  * omy) >> 4), sums);
+                CpuGuiBackend.AccumulateTap(src.Pixels, src.Stride, rw, rh, ix,     iy + 1, (uint)((omx * fy)  >> 4), sums);
+                CpuGuiBackend.AccumulateTap(src.Pixels, src.Stride, rw, rh, ix + 1, iy + 1, (uint)((fx  * fy)  >> 4), sums);
+                uint sumA = sums[0];
+                if (sumA < 2048U) { continue; }
+                uint oa = (uint)(((ulong)sumA * opU + 2048000UL) / 4096000UL);
+                if (oa == 0U) { continue; }
+                if (oa > 255U) { oa = 255U; }
+                uint halfA = sumA >> 1;
+                uint orC = (sums[1] + halfA) / sumA; if (orC > 255U) { orC = 255U; }
+                uint ogC = (sums[2] + halfA) / sumA; if (ogC > 255U) { ogC = 255U; }
+                uint obC = (sums[3] + halfA) / sumA; if (obC > 255U) { obC = 255U; }
+                uint outPx = (oa << 24) | (orC << 16) | (ogC << 8) | obC;
+                dst.Pixels[dRow + px] = oa == 255U ? outPx : GuiColorOps.BlendOver(dst.Pixels[dRow + px], outPx);
+            }
+        }
+    }
+
+    // ---- Clip & Flush ----
+
+    public void SetClip(GuiSurface surface, int x0, int y0, int x1, int y1) {
+        if (surface != null) { surface.SetClip(x0, y0, x1, y1); }
+    }
+
+    public void Flush(GuiSurface surface) {
+        // CPU rasterizer writes synchronously into surface.Pixels.
+    }
+
+    // 窗口最小化或后台空闲时释放 CPU 模糊槽缓存与动态扩大的临时缓冲数组。
+    public void TrimIdleMemory() {
+        if (this.blurCache != null) { this.blurCache.Clear(); }
+        this.polyCov = new byte[0];
+        this.polyCovW = 0;
+        this.polyCovH = 0;
+        this.polyDirty = new int[0];
+        this.polyDirtyCount = 0;
+        this.gradLutScratch = new uint[0];
+        this.blurBufAScratch = new uint[0];
+        this.blurBufBScratch = new uint[0];
+        this.blurColAScratch = new int[0];
+        this.blurColRScratch = new int[0];
+        this.blurColGScratch = new int[0];
+        this.blurColBScratch = new int[0];
+    }
+}

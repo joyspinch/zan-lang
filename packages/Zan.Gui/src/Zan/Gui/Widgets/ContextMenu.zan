@@ -1,0 +1,205 @@
+using System;
+using Zan.Gui;
+namespace Zan.Gui.Widget;
+public class ContextMenu : Control {
+    public override string Kind() { return "ContextMenu"; }
+    public List<MenuItem> items;
+    public UiEvent ActionSelected;
+    public UiEvent Dismissed;
+    List<Action> itemActions;
+    bool treeDirty = true;
+    bool opened;
+    int generation;
+    int selectedAction = -1;
+    bool resultPending;
+    int dismissalSuppressed = -1;
+    weak App popupApp;
+    public override int StyleDisplay() { return 1; }
+    public override int StyleFlexDir() { return 1; }
+    public ContextMenu() {
+        this.InitControl("contextmenu");
+        this.ClassName = "contextmenu col menu-pop";
+        items = new List<MenuItem>();
+        itemActions = new List<Action>();
+        ActionSelected = new UiEvent();
+        Dismissed = new UiEvent();
+        this.wiresOwnEvents = true;
+        this.Pad(6);
+        this.Gap(2);
+    }
+    public void AddItem(string label, Action action) {
+        int index = items.Count;
+        this.AddItem(MenuItem.Item(ContextMenu.ParseMainLabel(label), "", index));
+        items[index].shortcut = ContextMenu.ParseAccel(label);
+        itemActions[index] = action;
+    }
+    public void AddItem(MenuItem item) {
+        if (item == null) { return; }
+        items.Add(item);
+        while (itemActions.Count < items.Count) { itemActions.Add(null); }
+        treeDirty = true;
+    }
+    public void AddSeparator() { this.AddItem(MenuItem.Separator()); }
+    public void BuildTree() {
+        this.RemoveAll();
+        for (int i = 0; i < items.Count; i = i + 1) {
+            MenuItem item = items[i];
+            if (item.kind == 1) {
+                Control separator = new Control("separator");
+                separator.ClassName = "contextmenu-separator";
+                this.Add(separator);
+            } else if (item.kind == 2) {
+                Label header = new Label(item.label);
+                header.ClassName = "contextmenu-header";
+                this.Add(header);
+            } else {
+                Button button = new Button();
+                button.ClassName = "contextmenu-item row align-center ghost small";
+                button.Disabled = item.disabled || item.kind != 0;
+                if (item.danger) { button.Danger(); }
+                if (item.icon != null && item.icon != "") { button.Add(new IconView(item.icon)); }
+                Label text = new Label(ContextMenu.ParseMainLabel(item.label));
+                text.Grow();
+                button.Add(text);
+                string shortcut = item.shortcut;
+                if (shortcut == null || shortcut == "") { shortcut = ContextMenu.ParseAccel(item.label); }
+                if (shortcut != "") {
+                    Label hint = new Label(shortcut);
+                    hint.ClassName = "contextmenu-accel";
+                    button.Add(hint);
+                }
+                this.Add(button);
+            }
+        }
+        treeDirty = false;
+        this.WireItems();
+    }
+    void WireItems() {
+        for (int i = 0; i < this.ChildCount(); i = i + 1) {
+            if (this.ChildAt(i) is Button) {
+                Button button = (Button)this.ChildAt(i);
+                button.Click.Clear();
+                ContextMenuAction action = new ContextMenuAction();
+                action.owner = this;
+                action.generation = generation;
+                action.index = i;
+                button.Click.Add(action.Run);
+            }
+        }
+    }
+    public override void OnMeasure(App app) {
+        if (treeDirty || this.ChildCount() != items.Count) { this.BuildTree(); }
+        int padL = this.StylePadL();
+        int padR = this.StylePadR();
+        int padT = this.StylePadT();
+        int padB = this.StylePadB();
+        int bL = computedStyle != null ? computedStyle.BorderLeftPx() : 0;
+        int bR = computedStyle != null ? computedStyle.BorderRightPx() : 0;
+        int bT = computedStyle != null ? computedStyle.BorderTopPx() : 0;
+        int bB = computedStyle != null ? computedStyle.BorderBottomPx() : 0;
+        int rowGap = app.Scale(gap > 0 ? gap : 2);
+        int width = app.Scale(160);
+        int height = padT + padB + bT + bB;
+        int count = this.ChildCount();
+        for (int i = 0; i < count; i = i + 1) {
+            Control child = this.ChildAt(i);
+            child.MeasureTree(app);
+            int cw = child.prefW + child.StyleMarL() + child.StyleMarR() + padL + padR + bL + bR;
+            if (cw > width) { width = cw; }
+            height = height + child.prefH + child.StyleMarT() + child.StyleMarB();
+            if (i > 0) { height = height + rowGap; }
+        }
+        prefW = width;
+        prefH = height;
+    }
+    public override void OnPaint(App app) {
+        StyleBox s = this.ResolvePaintedSurface(app);
+        if (s != null) { s.Paint(app, bx, by, bw, bh); }
+    }
+    public void ShowAt(App app, int x, int y) {
+        if (app == null || app.overlayHost == null) { return; }
+        App old = popupApp;
+        if (opened && old != null && old.overlayHost.ActiveRoot() == this) {
+            int previous = generation;
+            old.overlayHost.Hide(this);
+            if (opened || generation != previous + 1) { return; }
+        }
+        generation = generation + 1;
+        opened = true;
+        popupApp = app;
+        resultPending = false;
+        selectedAction = -1;
+        this.UseApp(app);
+        this.MeasureTree(app);
+        this.WireItems();
+        int session = generation;
+        app.overlayHost.ShowAt(app, this, x, y);
+        if (generation == session && popupApp == app && app.overlayHost.ActiveRoot() != this) {
+            this.OnPopupDismissed();
+        }
+    }
+    public bool IsOpen() { return opened; }
+    public int SelectedAction() { return selectedAction; }
+    public int TakeAction() {
+        if (!resultPending) { return -1; }
+        resultPending = false;
+        return selectedAction;
+    }
+    void SelectItem(int index, int session) {
+        if (!opened || session != generation || index < 0 || index >= items.Count) { return; }
+        MenuItem item = items[index];
+        App host = popupApp;
+        if (host == null || host.overlayHost.ActiveRoot() != this || item.kind != 0 || item.disabled) { return; }
+        Action callback = index < itemActions.Count ? itemActions[index] : null;
+        UiEvent notification = ActionSelected;
+        int action = item.action;
+        dismissalSuppressed = session;
+        host.overlayHost.Hide(this);
+        if (dismissalSuppressed == session) { dismissalSuppressed = -1; }
+        if (opened || generation != session + 1) { return; }
+        selectedAction = action;
+        resultPending = true;
+        int closedGeneration = generation;
+        if (callback != null) { callback(); }
+        if (opened || generation != closedGeneration) { return; }
+        if (notification != null) { notification.Raise(this); }
+    }
+    public override void OnPopupDismissed() {
+        if (!opened) { return; }
+        int session = generation;
+        bool notify = dismissalSuppressed != session;
+        opened = false;
+        popupApp = null;
+        generation = generation + 1;
+        if (dismissalSuppressed == session) { dismissalSuppressed = -1; }
+        if (notify) { Dismissed.Raise(this); }
+    }
+    public void ClearCallbacks() {
+        for (int i = 0; i < itemActions.Count; i = i + 1) { itemActions[i] = null; }
+        ActionSelected.Clear();
+        Dismissed.Clear();
+    }
+
+    protected override List<PropSpec> DefineProps() {
+        List<PropSpec> properties = new List<PropSpec>();
+        properties.Add(this.SizeProp());
+        return properties;
+    }
+    public static bool IsSep(string s) { return s == "-" || s == "" || s == "---"; }
+    public static string ParseMainLabel(string raw) {
+        if (raw == null) { return ""; }
+        int tabIdx = raw.IndexOf("\t");
+        if (tabIdx >= 0) { return raw.Substring(0, tabIdx); }
+        int spIdx = raw.IndexOf("  ");
+        if (spIdx >= 0) { return raw.Substring(0, spIdx); }
+        return raw;
+    }
+    public static string ParseAccel(string raw) {
+        if (raw == null) { return ""; }
+        int tabIdx = raw.IndexOf("\t");
+        if (tabIdx >= 0) { return raw.Substring(tabIdx + 1, raw.Length - (tabIdx + 1)).Trim(); }
+        int spIdx = raw.IndexOf("  ");
+        if (spIdx >= 0) { return raw.Substring(spIdx + 2, raw.Length - (spIdx + 2)).Trim(); }
+        return "";
+    }
+}

@@ -33,8 +33,8 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GUI = os.path.join(ROOT, 'packages/Zan.Gui/src/Gui')
-INDUSTRIAL = os.path.join(ROOT, 'packages/Zan.Industrial/src/Gui/Hmi')
+GUI = os.path.join(ROOT, 'packages/Zan.Gui/src/Zan/Gui')
+INDUSTRIAL = os.path.join(ROOT, 'packages/Zan.Industrial/src/Zan/Industrial/Hmi')
 BASE_CSS = os.path.join(ROOT, 'packages/Zan.Gui/skins/base.css')
 GENFORM = os.path.join(ROOT, 'stdlib/System/Compiler/GenForm.zan')
 
