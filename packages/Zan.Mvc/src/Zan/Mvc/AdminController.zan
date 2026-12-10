@@ -1,0 +1,154 @@
+using System;
+using System.Diagnostics;
+using System.Text;
+using System.Data.Orm;
+using Zan.Web;
+using Zan.Mvc.Model;
+using Zan.Mvc.Dao;
+using Zan.Mvc.Core;
+using Zan.Mvc.Security;
+using Zan.Mvc.Services;
+
+namespace Zan.Mvc;
+
+/* 管理后台纯 JSON API 基类：承载会话身份、角色权限、数据范围、写操作审计与批量参数解析。
+   授权由 [Custom(Authorization=Grant)] 由调度器在到达前拦截；所有管理屏均由 AdminUI SPA
+   通过 JSON 协议驱动，不再保留旧服务端 HTML 视图渲染层。 */
+public abstract class AdminController : AppController {
+    public SysDepartmentDao SysDepartment { get { return new SysDepartmentDao(this.Held()); } }
+    public SysDepartmentRoleDao SysDepartmentRole { get { return new SysDepartmentRoleDao(this.Held()); } }
+    public SysDictItemDao SysDictItem { get { return new SysDictItemDao(this.Held()); } }
+    public SysDictTypeDao SysDictType { get { return new SysDictTypeDao(this.Held()); } }
+    public SysJobDao SysJob { get { return new SysJobDao(this.Held()); } }
+    public SysJobLogDao SysJobLog { get { return new SysJobLogDao(this.Held()); } }
+    public SysMediaFileDao SysMediaFile { get { return new SysMediaFileDao(this.Held()); } }
+    public SysOperationLogDao SysOperationLog { get { return new SysOperationLogDao(this.Held()); } }
+    public SysRoleDao SysRole { get { return new SysRoleDao(this.Held()); } }
+    public SysRoleGrantDao SysRoleGrant { get { return new SysRoleGrantDao(this.Held()); } }
+    public SysSiteSettingDao SysSiteSetting { get { return new SysSiteSettingDao(this.Held()); } }
+    public SysUserRoleDao SysUserRole { get { return new SysUserRoleDao(this.Held()); } }
+    public SysWikiDocDao SysWikiDoc { get { return new SysWikiDocDao(this.Held()); } }
+    public SysWikiRevisionDao SysWikiRevision { get { return new SysWikiRevisionDao(this.Held()); } }
+    public SysWikiSpaceDao SysWikiSpace { get { return new SysWikiSpaceDao(this.Held()); } }
+
+    private AdminSession adminSession;
+
+    /* 本次请求所属账号，由 Admin() 解析一次（保留字段供现有子类直接读取）。 */
+    protected SysUser who;
+
+    /* 本次请求可见的数据范围，由 Scope() 解析一次（保留字段供现有子类直接读取）。 */
+    protected DataScope scope;
+
+    protected AdminSession Session() {
+        if (this.adminSession == null) {
+            this.adminSession = new AdminSession(this);
+        }
+        return this.adminSession;
+    }
+
+    /* 已登录账号；调度器已确认为非空，若该行已被禁用则中止。 */
+    protected async SysUser Admin() {
+        this.who = await this.Session().Admin();
+        return this.who;
+    }
+
+    /* 进入任何管理屏之前先把该账号的角色解析进共享权限表：此刻请求
+       尚未持有租约，借还只是顺序复用；此后本页渲染期的 Allow/Mask
+       全部是共享内存读，绝不在持有租约时再向池借第二条连接——
+       并发数达到上限后，那种嵌套租借会变成「人人持一条、人人等
+       第二条」的循环等待（实测过的全站假死形态）。
+       SaaS 多租户扩展：若注册了 TenantResolver / TenantGuard 钩子，同样走异步入口。 */
+    override public bool TryBeforeSync(out bool proceed) {
+        if (this.uid.Length > 0 || MvcHooks.HasTenantResolvers() || MvcHooks.HasTenantGuards()) {
+            proceed = false;
+            return false;
+        }
+        return base.TryBeforeSync(out proceed);
+    }
+
+    override public async bool OnBeforeAsync() {
+        if (this.uid.Length > 0) {
+            await AuthUser.RolesOf(this.uid);
+        }
+        return await base.OnBeforeAsync();
+    }
+
+    /* 数据范围优先从共享内存读取，只有未缓存的部门树范围需要查询组织结构。 */
+    protected async DataScope Scope() {
+        this.scope = await this.Session().Scope();
+        return this.scope;
+    }
+
+    /* 当前屏幕对该登录账号的授权掩码。传请求租约：掩码回填即使需要
+       查库也跑在这条连接上，不二次借用（见 AuthUser.RolesOf）。 */
+    protected async int Mask() {
+        return await this.Session().Mask();
+    }
+
+    /* 当前屏幕是否允许某权限位。 */
+    protected async bool Can(int bit) {
+        return await this.Session().Can(bit);
+    }
+
+    /* 当前登录用户在本屏生效的字段级动态脱敏策略。 */
+    protected async FieldMaskPolicy FieldMaskPolicy() {
+        SysUser me = await this.Admin();
+        int mask = await this.Mask();
+        return await FieldMask.ResolveForAsync(this.Held(), this.TenantId(), me, mask);
+    }
+
+    /* 写操作成功应答：toast 消息，无 payload；前端随后自刷新数据。
+       包内公开：CrudOps 等声明驱动的通用动作经此统一应答。 */
+    public void Saved(string msg) {
+        this.Ctx().Api("0000", msg, "null");
+    }
+
+    /* 将写操作记入 sys_operation_log；读不记（流量主体，无审计意义）。记录动作即路由自身动作名，与授权行和文档同名。包内公开：通用写动作（CrudOps）在控制器之外落审计。 */
+    public async void Note(string title, string target,
+                              bool ok, string message) {
+        await this.Session().Note(title, target, ok, message);
+        this.who = this.Session().CachedUser();
+    }
+
+    /* 批量端点的 id 列表：POST ids=1,2,3（逗号分隔）或 JSON 数组。Filter.ToInt 对任何
+       非数字串回退 0，天然过滤脏词；只收正 id，上限 500，防止一次提交
+       拖垮一条连接。空列表不是错误——调用方自行决定"未选择"的措辞与码。 */
+    protected List<int> Ids(string name) {
+        string raw = this.InAny(name);
+        if (raw.Length > 0) {
+            return AdminSession.ParseIds(raw);
+        }
+        List<int> out_ = new List<int>();
+        JsonDoc doc = this.Ctx().JsonDoc();
+        if (doc == null) { return out_; }
+        int arr = doc.Get(doc.root, name);
+        if (arr < 0) { arr = doc.Get(doc.root, "data"); }
+        if (arr < 0 || doc.KindAt(arr) != 4) { return out_; }
+        int c = doc.FirstChild(arr);
+        int count = doc.Count(arr);
+        for (int i = 0; i < count && out_.Count < 500 && c >= 0; i = i + 1) {
+            int v = 0;
+            if (doc.KindAt(c) == 5) {
+                int idSlot = doc.Get(c, "id");
+                if (idSlot < 0) { idSlot = doc.Get(c, "ID"); }
+                if (idSlot >= 0) {
+                    v = doc.IntAt(idSlot, 0);
+                    if (v <= 0) { v = Filter.ToInt(doc.StrAt(idSlot, "").Trim(), 0); }
+                }
+            } else {
+                v = doc.IntAt(c, 0);
+                if (v <= 0) { v = Filter.ToInt(doc.StrAt(c, "").Trim(), 0); }
+            }
+            if (v > 0) { out_.Add(v); }
+            c = doc.NextSibling(c);
+        }
+        return out_;
+    }
+
+    /* 数据动作数据库降级出口：连接不可用时答 503 并返回 false。 */
+    protected bool DataReady() {
+        if (this.DbReady()) { return true; }
+        this.Fail(503, "2001", "数据库不可用");
+        return false;
+    }
+}

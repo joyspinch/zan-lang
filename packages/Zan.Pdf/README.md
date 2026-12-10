@@ -88,7 +88,7 @@ double w = page.MeasureText("Hello", PdfFont.Helvetica(), 12);   // 27.336 点
 - **标准 14 字体不支持中文，但 `PdfFont.CjkSong()` 原生支持简体中文 / CJK**：西文字体遇到非 Latin-1 字符仍会严格抛 `UnencodableCharacter`；需要使用中文时直接选用 `PdfFont.CjkSong()`（自动输出 Type0 `STSong-Light` + `UniGB-UCS2-H` UTF-16BE 十六进制串，元数据含中文时自动使用 `<FEFF...>` UTF-16BE 编码）。自定义 TrueType 子集嵌入属后续扩展。
 - **不解析 PDF**：只生成，不读。
 - **没有图片**：不写 XObject 图像。
-- **没有压缩流**：内容流不压缩（用 `System.IO.Compression.Deflate` 压缩是
+- **没有压缩流**：内容流不压缩（用 `Zan.IO.Compression.Deflate` 压缩是
   后续可加的）。
 - **没有加密 / 签名 / 附件 / 书签 / 元数据 XMP**。
 - **表格没有合并单元格、没有跨页表头重复**：跨页要调用方自己分页。

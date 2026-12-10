@@ -261,17 +261,21 @@ def get_staged_new_files() -> List[str]:
     return new_files
 
 
+PREFIX_ALIGNED_PACKAGES = {"Zan.IO", "Zan.Text", "Zan.Diagnostics", "Zan.Mvc", "Zan.Web"}
+
+
 def check_new_package_namespace_alignment(rel_path: str, lines: List[str]) -> Optional[str]:
     """Rule 8: Newly added .zan files under packages/<Pkg>/src/<Dir>/ must declare
-    a namespace matching their directory path (Models/ leaf folder may use parent ns).
-    This prevents dumping unrelated modules into one flat root namespace."""
+    a namespace matching their directory path (Models/ leaf folder may use parent ns),
+    and aligned packages must enforce package-name == root-dir == namespace-prefix."""
     norm = rel_path.replace("\\", "/")
     if not norm.endswith(".zan") or not norm.startswith("packages/"):
         return None
-    m = re.match(r"^packages/[^/]+/src/(.+)/[^/]+\.zan$", norm)
+    m = re.match(r"^packages/([^/]+)/src/(.+)/[^/]+\.zan$", norm)
     if not m:
         return None
-    dir_rel = m.group(1)
+    pkg_name = m.group(1)
+    dir_rel = m.group(2)
     dir_ns = dir_rel.replace("/", ".")
     allowed = {dir_ns}
     parts = dir_rel.split("/")
@@ -286,6 +290,10 @@ def check_new_package_namespace_alignment(rel_path: str, lines: List[str]) -> Op
             break
     if not decl_ns:
         return None
+    if pkg_name in PREFIX_ALIGNED_PACKAGES and decl_ns != pkg_name and not decl_ns.startswith(pkg_name + "."):
+        return (
+            f"已归位包 '{pkg_name}' 的新建源码命名空间 '{decl_ns}' 必须以包名作为前缀（期望 '{pkg_name}' 或 '{pkg_name}.*'）。"
+        )
     if decl_ns not in allowed:
         return (
             f"新建包源码命名空间 '{decl_ns}' 与目录 '{dir_rel}' 不一致（期望 {' 或 '.join(sorted(allowed))}）。\n"

@@ -1,0 +1,196 @@
+using System;
+using System.Collections.Generic;
+using System.Security.Cryptography;
+
+namespace Zan.Web;
+
+public class Sessions : ISessionStorage, IDisposable {
+    private static const int MaxPrunePerIssue = 256;
+    private Dictionary<string, SessionEntry> map;
+    private SessionEntry head;
+    private SessionEntry tail;
+    private int capacity;
+    private int defaultTtl;
+
+    public Sessions() {
+        this.map = new Dictionary<string, SessionEntry>();
+        this.head = null;
+        this.tail = null;
+        this.capacity = HttpLimits.DefaultSharedTableSlots;
+        this.defaultTtl = HttpLimits.DefaultTtlSeconds;
+    }
+
+    public Sessions(int capacity, int defaultTtl) {
+        if (capacity <= 0) { capacity = HttpLimits.DefaultSharedTableSlots; }
+        if (defaultTtl <= 0) { defaultTtl = HttpLimits.DefaultTtlSeconds; }
+        this.map = new Dictionary<string, SessionEntry>();
+        this.head = null;
+        this.tail = null;
+        this.capacity = capacity;
+        this.defaultTtl = defaultTtl;
+    }
+
+    public int Count() {
+        lock (this) {
+            return this.map.Count;
+        }
+    }
+
+    public int Capacity {
+        get { return this.capacity; }
+    }
+
+    public int DefaultTtl {
+        get { return this.defaultTtl; }
+    }
+
+    public string Issue(string uid, int nowSeconds) {
+        return this.Issue(uid, nowSeconds, this.defaultTtl);
+    }
+
+    public string Issue(string uid, int nowSeconds, int ttlSeconds) {
+        lock (this) {
+            byte[] rnd = RandomNumberGenerator.GetBytes(32);
+            if (rnd == null) { return ""; }
+            long now64 = (nowSeconds <= 0)
+                ? (DateTime.GetCurrentUnixMilliseconds() / 1000L)
+                : (long)nowSeconds;
+            if (ttlSeconds <= 0) {
+                ttlSeconds = this.defaultTtl;
+            }
+            long expiresAt = now64 + (long)ttlSeconds;
+
+            if (this.map.Count >= this.capacity) {
+                this.PruneExpiredInternal(now64);
+            }
+            while (this.map.Count >= this.capacity && this.tail != null) {
+                this.EvictTailInternal();
+            }
+
+            string token = Hex.Encode(rnd, 32);
+            string safeUid = uid != null ? uid : "";
+            SessionEntry existing;
+            if (this.map.TryGetValue(token, out existing) && existing != null) {
+                this.RemoveNodeInternal(existing);
+            }
+            SessionEntry entry = new SessionEntry(token, safeUid, expiresAt);
+            this.map[token] = entry;
+            this.AddToHeadInternal(entry);
+            return token;
+        }
+    }
+
+    public string UserOf(string token) {
+        return this.UserOfAt(token, DateTime.GetCurrentUnixMilliseconds() / 1000L);
+    }
+
+    public string UserOf(string token, int nowSeconds) {
+        return this.UserOfAt(token, (long)nowSeconds);
+    }
+
+    private string UserOfAt(string token, long nowSeconds) {
+        if (token == null || token.Length == 0) { return ""; }
+        if (nowSeconds <= 0L) {
+            nowSeconds = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+        }
+        lock (this) {
+            SessionEntry entry;
+            if (!this.map.TryGetValue(token, out entry) || entry == null) {
+                return "";
+            }
+            if (nowSeconds > 0L && entry.expiresAt > 0L && entry.expiresAt <= nowSeconds) {
+                this.RemoveNodeInternal(entry);
+                this.map.Remove(token);
+                return "";
+            }
+            this.MoveToHeadInternal(entry);
+            return entry.uid;
+        }
+    }
+
+    public bool Remove(string token) {
+        if (token == null || token.Length == 0) { return false; }
+        lock (this) {
+            SessionEntry entry;
+            if (this.map.TryGetValue(token, out entry) && entry != null) {
+                this.RemoveNodeInternal(entry);
+                this.map.Remove(token);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    public void Dispose() {
+        this.Clear();
+    }
+
+    public void Clear() {
+        lock (this) {
+            SessionEntry curr = this.head;
+            while (curr != null) {
+                SessionEntry next = curr.next;
+                curr.prev = null;
+                curr.next = null;
+                curr = next;
+            }
+            this.map.Clear();
+            this.head = null;
+            this.tail = null;
+        }
+    }
+
+    private void AddToHeadInternal(SessionEntry node) {
+        node.prev = null;
+        node.next = this.head;
+        if (this.head != null) {
+            this.head.prev = node;
+        }
+        this.head = node;
+        if (this.tail == null) {
+            this.tail = node;
+        }
+    }
+
+    private void RemoveNodeInternal(SessionEntry node) {
+        if (node.prev != null) {
+            node.prev.next = node.next;
+        } else {
+            this.head = node.next;
+        }
+        if (node.next != null) {
+            node.next.prev = node.prev;
+        } else {
+            this.tail = node.prev;
+        }
+        node.prev = null;
+        node.next = null;
+    }
+
+    private void MoveToHeadInternal(SessionEntry node) {
+        if (this.head == node) { return; }
+        this.RemoveNodeInternal(node);
+        this.AddToHeadInternal(node);
+    }
+
+    private void EvictTailInternal() {
+        if (this.tail == null) { return; }
+        SessionEntry victim = this.tail;
+        this.RemoveNodeInternal(victim);
+        this.map.Remove(victim.token);
+    }
+
+    private void PruneExpiredInternal(long nowSeconds) {
+        SessionEntry curr = this.tail;
+        int budget = Sessions.MaxPrunePerIssue;
+        while (curr != null && budget > 0) {
+            SessionEntry prevNode = curr.prev;
+            if (curr.expiresAt > 0L && curr.expiresAt <= nowSeconds) {
+                this.RemoveNodeInternal(curr);
+                this.map.Remove(curr.token);
+            }
+            curr = prevNode;
+            budget = budget - 1;
+        }
+    }
+}

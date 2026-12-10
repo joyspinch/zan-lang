@@ -1,7 +1,7 @@
 # Zan.IO
 
 扩展 I/O：高级文件、压缩族与文件监视（纯 Zan，无原生依赖）。
-`using System.IO;` / `using System.IO.Compression;` / `using System.IO.Watch;`
+`using Zan.IO;` / `using Zan.IO.Compression;` / `using Zan.IO.Watch;`
 按需拉入，命名空间保留零破坏。
 
 ## 内容（基础 I/O 原语位于 stdlib，高级扩展位于本包）
@@ -24,13 +24,13 @@
 
 ## zstd（Zstandard）解码
 
-`System.IO.Compression.Zstd` 是 **zstd 的解码器**（RFC 8878），纯 Zan 实现，
+`Zan.IO.Compression.Zstd` 是 **zstd 的解码器**（RFC 8878），纯 Zan 实现，
 与 libzstd 产出的帧互通（conformance `zstd_decode` 用 `zstandard` 0.25.0 的
 真实帧对拍）。压缩侧不在本包，请用外部 zstd 工具——压缩器的取舍空间太大，
 "半截实现"最容易在互通时暴露成静默的错误结果。
 
 ```zan
-using System.IO.Compression;
+using Zan.IO.Compression;
 
 byte[] plain = Zstd.Decompress(compressed);          // 失败抛 ZstdException
 

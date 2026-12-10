@@ -1,0 +1,521 @@
+using System;
+using Zan.Diagnostics;
+using System.Json;
+using System.Text;
+using System.Threading;
+using Zan.Web;
+using Zan.Mvc.AdminUi;
+using Zan.Mvc.Core;
+using Zan.Mvc.Modules.Sys.Controller.Admin.Monitor;
+using Zan.Mvc.Security;
+using Zan.Mvc.Services;
+using Zan.Mvc;
+
+namespace Zan.Mvc.Admin.Monitor;
+
+/* /admin/monitor/monitor 服务器监控：吞吐量、错误、延迟、查询、CPU/内存，纯 JSON 协议 + SSE 实时流。 */
+[Custom(Authorization = CustomAuthorization.Grant, Group = "运行监控", GroupOrder = 80)]
+[Description("运行监控")]
+public partial class MonitorController : AdminController {
+    /* 流存活时长；有意的上限：标签整夜开着不应永远占协程，EventSource 会自连。 */
+    static int StreamSeconds = 1800;
+
+    [HttpGet]
+    [Custom(IsMenu = true, Icon = "mdi:chart-line", Perm = PermBit.View)]
+    [Description("实时监控")]
+    public async void Index() {
+        await this.Conf();
+    }
+
+    [HttpPut]
+    [Custom(Perm = PermBit.View)]
+    [Description("运行监控页面配置")]
+    public async void Conf() {
+        JsonDoc m = JsonDoc.Parse(await MetricsCluster.SnapshotJson());
+        long workers = m != null ? m.PathLong("workers", 1L) : 1L;
+        string wl = m != null ? m.PathStr("worker_list", "") : "";
+        if (wl.Length == 0) { wl = Convert.ToString(m != null ? m.PathLong("worker_id", 0L) : 0L); }
+        long pid = m != null ? m.PathLong("pid", 0L) : 0L;
+        string slow = Fmt.Dur(m != null ? m.PathLong("requests.slow_threshold_us", 0L) : 0L);
+        WebApp app = this.Ctx().App();
+        bool profileEnabled = app != null && app.RequestProfile() != null;
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("PageType", "dashboard");
+        w.WriteProperty("mode", "monitor");
+        w.WriteProperty("title", "实时监控");
+        w.WriteProperty("subtitle", "集群实时吞吐、延迟、资源占用与当日接口排行");
+        w.WriteProperty("todayUrl", "/admin/monitor/monitor/today");
+        w.WriteProperty("snapshotUrl", "/admin/monitor/monitor/snapshot");
+        w.WriteProperty("seriesUrl", "/admin/monitor/monitor/series");
+        w.WriteProperty("streamUrl", "/admin/monitor/monitor/stream");
+        w.WriteProperty("tracesUrl", "/admin/monitor/request-traces");
+        w.WriteProperty("diagnosticsUrl", "/admin/monitor/route-diagnostics");
+        w.WriteProperty("alertsUrl", "/admin/monitor/monitor/alerts");
+        w.WritePropertyName("meta");
+        w.WriteStartObject();
+        w.WriteProperty("workers", workers);
+        w.WriteProperty("worker", wl);
+        w.WriteProperty("pid", pid);
+        w.WriteProperty("slow", slow);
+        w.WriteProperty("requestProfileEnabled", profileEnabled);
+        w.WriteEndObject();
+        w.WriteEndObject();
+        AdminUiProtocol.Ok(this, w.ToString());
+    }
+
+    /* 指标快照 JSON（README "Observability" 承诺的形状）：吞吐/延迟/ 查询/CPU/内存/慢操作与 top 排行，监控屏取数的同一来源。会话 + View 权限位守门——内部计时与路径不对外。 */
+    [HttpGet]
+    [Route("/admin/stats")]
+    [Custom(Perm = PermBit.View)]
+    [Description("服务器指标")]
+    public async void Stats() {
+        this.Json(await MetricsCluster.SnapshotJson());
+    }
+
+    /* 标准 Prometheus / OpenMetrics 抓取端点：支持管理员会话认证或 metrics.prometheusToken / ZAN_PROMETHEUS_TOKEN 静态令牌。 */
+    [HttpGet]
+    [Route("/api/monitor/prometheus")]
+    [Custom(Authorization = CustomAuthorization.None)]
+    [Description("Prometheus 指标导出")]
+    public async void Prometheus() {
+        bool allowed = false;
+        string wantTok = Cfg.Metrics.prometheusToken != null ? Cfg.Metrics.prometheusToken.Trim() : "";
+        if (wantTok.Length > 0) {
+            string qTok = this.In("token").Trim();
+            string auth = this.Ctx().Header("Authorization");
+            string bTok = "";
+            if (auth != null && auth.StartsWith("Bearer ")) {
+                bTok = auth.Substring(7).Trim();
+            }
+            if ((qTok.Length > 0 && AuthToken.Equal(qTok, wantTok))
+                || (bTok.Length > 0 && AuthToken.Equal(bTok, wantTok))) {
+                allowed = true;
+            }
+        }
+        if (!allowed && this.uid != null && this.uid.Length > 0) {
+            if (await AuthUser.Allow(this.Held(), this.uid, Perm.Resolve("Zan.Mvc.Admin.Monitor.MonitorController"))) {
+                allowed = true;
+            } else {
+                SysUser me = await this.Admin();
+                if (me != null && me.isSuper == 1) { allowed = true; }
+            }
+        }
+        if (!allowed) {
+            this.Ctx().Status(401, "Unauthorized");
+            this.Ctx().SetHeader("Content-Type", "text/plain; charset=utf-8");
+            this.Ctx().Text("# unauthorized\n");
+            return;
+        }
+        JsonDoc m = JsonDoc.Parse(await MetricsCluster.SnapshotJson());
+        long workers = m != null ? m.PathLong("workers", 1L) : 1L;
+        long totalReq = m != null ? m.PathLong("requests.count", 0L) : 0L;
+        long errReq = m != null ? m.PathLong("requests.errors", 0L) : 0L;
+        long inflight = m != null ? m.PathLong("load.concurrent", 0L) : 0L;
+        long avgUs = m != null ? m.PathLong("requests.avg_us", 0L) : 0L;
+        long p95Us = m != null ? m.PathLong("requests.p95_us", 0L) : 0L;
+        long maxUs = m != null ? m.PathLong("requests.max_us", 0L) : 0L;
+        long dbTotal = m != null ? m.PathLong("queries.count", 0L) : 0L;
+        long dbSlow = m != null ? m.PathLong("queries.slow", 0L) : 0L;
+        long rssBytes = m != null ? m.PathLong("mem_rss_bytes", 0L) : 0L;
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("# HELP zan_up Server liveness indicator.\n");
+        sb.Append("# TYPE zan_up gauge\n");
+        sb.Append("zan_up 1\n");
+        sb.Append("# HELP zan_workers Active worker count.\n");
+        sb.Append("# TYPE zan_workers gauge\n");
+        sb.Append("zan_workers " + Convert.ToString(workers) + "\n");
+        sb.Append("# HELP zan_http_requests_total Total HTTP requests processed.\n");
+        sb.Append("# TYPE zan_http_requests_total counter\n");
+        sb.Append("zan_http_requests_total " + Convert.ToString(totalReq) + "\n");
+        sb.Append("# HELP zan_http_errors_total Total HTTP 5xx error responses.\n");
+        sb.Append("# TYPE zan_http_errors_total counter\n");
+        sb.Append("zan_http_errors_total " + Convert.ToString(errReq) + "\n");
+        sb.Append("# HELP zan_http_inflight Current in-flight HTTP requests.\n");
+        sb.Append("# TYPE zan_http_inflight gauge\n");
+        sb.Append("zan_http_inflight " + Convert.ToString(inflight) + "\n");
+        sb.Append("# HELP zan_http_latency_avg_us HTTP average latency in microseconds.\n");
+        sb.Append("# TYPE zan_http_latency_avg_us gauge\n");
+        sb.Append("zan_http_latency_avg_us " + Convert.ToString(avgUs) + "\n");
+        sb.Append("# HELP zan_http_latency_p95_us HTTP P95 latency in microseconds.\n");
+        sb.Append("# TYPE zan_http_latency_p95_us gauge\n");
+        sb.Append("zan_http_latency_p95_us " + Convert.ToString(p95Us) + "\n");
+        sb.Append("# HELP zan_http_latency_max_us HTTP max latency in microseconds.\n");
+        sb.Append("# TYPE zan_http_latency_max_us gauge\n");
+        sb.Append("zan_http_latency_max_us " + Convert.ToString(maxUs) + "\n");
+        sb.Append("# HELP zan_db_queries_total Total DB queries executed.\n");
+        sb.Append("# TYPE zan_db_queries_total counter\n");
+        sb.Append("zan_db_queries_total " + Convert.ToString(dbTotal) + "\n");
+        sb.Append("# HELP zan_db_slow_queries_total Total slow DB queries.\n");
+        sb.Append("# TYPE zan_db_slow_queries_total counter\n");
+        sb.Append("zan_db_slow_queries_total " + Convert.ToString(dbSlow) + "\n");
+        sb.Append("# HELP zan_process_rss_bytes Process resident set size in bytes.\n");
+        sb.Append("# TYPE zan_process_rss_bytes gauge\n");
+        sb.Append("zan_process_rss_bytes " + Convert.ToString(rssBytes) + "\n");
+        this.Ctx().SetHeader("Cache-Control", "no-store");
+        this.Ctx().SetHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+        this.Ctx().Text(sb.ToString());
+    }
+
+    /* 当前 worker 的请求追踪，使用快照的 next_before 向后翻页。 */
+    [HttpGet]
+    [Route("/admin/monitor/request-traces")]
+    [Custom(Perm = PermBit.View)]
+    [Description("请求追踪")]
+    public void RequestTraces() {
+        HttpContext ctx = this.Ctx();
+        ctx.SetHeader("Cache-Control", "no-store");
+        WebApp app = ctx.App();
+        RequestProfiler profiler = app != null ? app.RequestProfile() : null;
+        if (profiler == null) {
+            ctx.Status(503, "Service Unavailable");
+            ctx.Api("0503", "request profiling is disabled", "null");
+            return;
+        }
+        ctx.ExcludeRequestProfile();
+        ctx.Json(profiler.SnapshotJson(ctx.InInt("limit", 100), ctx.InLong("before", 0)));
+    }
+
+    [HttpGet]
+    [Route("/admin/monitor/route-diagnostics")]
+    [Custom(Perm = PermBit.View)]
+    [Description("路由诊断")]
+    public async void RouteDiagnostics() {
+        HttpContext ctx = this.Ctx();
+        ctx.SetHeader("Cache-Control", "no-store");
+        ctx.ExcludeRequestProfile();
+        ctx.Json(await MetricsStore.RouteDiagnostics(ctx.InInt("hours", 1),
+            ctx.In("method"), ctx.In("route")));
+    }
+
+    /* 实时快照流；非菜单项，监控页为其界面。 */
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("运行指标事件流")]
+    public async void Stream() {
+        HttpContext ctx = this.Ctx();
+        if (!await ctx.SseOpen()) { return; }
+
+        /* 首帧携带近期历史使图表一次绘满，而非两分钟内慢慢填满；每帧为所有 live worker 的合并，非本进程自身数字。 */
+        if (!await ctx.SseSend("series", await MetricsCluster.SeriesJson(120))) {
+            return;
+        }
+
+        int elapsed = 0;
+        int sinceSeries = 0;
+        while (elapsed < StreamSeconds) {
+            await Task.Delay(2000);
+            elapsed = elapsed + 2;
+            sinceSeries = sinceSeries + 2;
+            if (!await ctx.SseSend("metrics",
+                    await MetricsCluster.SnapshotJson())) { return; }
+            if (sinceSeries >= 10) {
+                sinceSeries = 0;
+                if (!await ctx.SseSend("series",
+                        await MetricsCluster.SeriesJson(120))) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /* 当日页面按五分钟分桶：一昼夜 288 个点，足以看见尖峰又易绘。 */
+    static long DayStep = 300;
+    /* 当日排名每个排序下展示条数。 */
+    static int DayRoutes = 20;
+
+    /* 当日（今天至此，或指定的一天完整）取自持久化的分钟行而非任一进程计数器。不用实时快照：worker 计数器于启动时归零，重启/新派会让页面总计、排名、图表反向跳变。分钟表由所有 worker 写入同一库、以分钟+接口为键，跨重启跨集群累积；本 worker 未刷出的桶先刷出，故当前分钟被纳入；as_of 报告其余 worker 最新刷出的时刻。 */
+    private static async string DayJson(long from, long to) {
+        int _w = await MetricsStore.Flush();
+        MetricMinute tot = await MetricsStore.WindowTotals(from, to, "", "");
+        List<MetricMinute> rows = await MetricsStore.HistoryBuckets(from, to,
+            "", "", DayStep, MaxRows);
+        rows = FillGaps(rows, from, to, DayStep);
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("day", Fmt.Day(from));
+        w.WriteProperty("from", from);
+        w.WriteProperty("as_of", to);
+        w.WriteProperty("step", DayStep);
+        w.WriteProperty("calls", tot.calls);
+        w.WriteProperty("errors", tot.errors);
+        w.WriteProperty("avg_us", Avg(tot.totalUs, tot.calls));
+        w.WriteProperty("max_us", tot.maxUs);
+        w.WriteProperty("total_us", tot.totalUs);
+        w.WriteProperty("frames", tot.frames);
+        w.WriteProperty("bytes", tot.bytes);
+
+        /* 最旧在前：图表 x 轴正向。 */
+        w.WritePropertyName("points");
+        w.WriteStartArray();
+        for (int i = rows.Count - 1; i >= 0; i = i - 1) {
+            MetricMinute b = rows[i];
+            w.WriteStartObject();
+            w.WriteProperty("t", b.minute);
+            w.WriteProperty("calls", b.calls);
+            w.WriteProperty("errors", b.errors);
+            w.WriteProperty("avg_us", Avg(b.totalUs, b.calls));
+            w.WriteProperty("p95_us", b.p95Us);
+            w.WriteProperty("max_us", b.maxUs);
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+
+        w.WritePropertyName("top");
+        w.WriteStartArray();
+        Dictionary<string,int> seen = new Dictionary<string,int>();
+        await AppendDayTop(w, seen, from, to, "calls");
+        await AppendDayTop(w, seen, from, to, "time");
+        w.WriteEndArray();
+
+        w.WriteEndObject();
+        return w.ToString();
+    }
+
+    /* 当日各接口一行，供操作员按所问列排序；按调用量与耗时两套排序合并取 top——吞吐最多者常非耗时最多者，单排序会隐藏另一端的领先者。 */
+    static async void AppendDayTop(JsonWriter w, Dictionary<string,int> seen,
+            long from, long to, string rank) {
+        List<MetricMinute> tops = await MetricsStore.RouteTotalsBy(from, to,
+            "", "", DayRoutes, rank);
+        for (int i = 0; i < tops.Count; i = i + 1) {
+            MetricMinute b = tops[i];
+            string req = b.method + " " + b.path;
+            if (seen.ContainsKey(req)) { continue; }
+            seen[req] = 1;
+            w.WriteStartObject();
+            w.WriteProperty("req", req);
+            w.WriteProperty("calls", b.calls);
+            w.WriteProperty("errors", b.errors);
+            w.WriteProperty("avg_us", Avg(b.totalUs, b.calls));
+            w.WriteProperty("p95_us", b.p95Us);
+            w.WriteProperty("max_us", b.maxUs);
+            w.WriteProperty("total_us", b.totalUs);
+            w.WriteEndObject();
+        }
+    }
+
+    /* 当日累计指标单次请求，供工具与页面首绘；d (YYYY-MM-DD) 指定日，默认今天。 */
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("当天累计指标")]
+    public async void Today() {
+        long now = (long)WebApp.NowSeconds();
+        long today = Today(now);
+        long from = PickedDay(this.In("d"), today);
+        this.Json(await DayJson(from,
+            DayEnd(from, today, now)));
+    }
+
+    /* 今日零点秒。 */
+    static long Today(long now) { return Fmt.TodayStart(now); }
+
+    /* 屏幕所求日期：可解析且不在未来的取指定日，否则取今日；未来日无行，答空表会被读作历史丢失。 */
+    private static long PickedDay(string day, long today) {
+        long start = DaySeconds(day);
+        if (start < 0 || start > today) { return today; }
+        return start;
+    }
+
+    /* 被读当日终点：已结束日取午夜，今日取此刻——窗跑到今夜午夜的会把尚未发生的时刻算作无流量的一日。 */
+    private static long DayEnd(long from, long today, long now) {
+        if (from >= today) { return now; }
+        return from + 86399;
+    }
+
+    /* 与实时快照同一次请求，供非浏览器工具。 */
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("运行指标快照")]
+    public async void Snapshot() {
+        this.Json(await MetricsCluster.SnapshotJson());
+    }
+
+    [HttpGet]
+    [Custom(Perm = PermBit.View)]
+    [Description("运行指标时序")]
+    public async void Series() {
+        this.Json(await MetricsCluster.SeriesJson(this.InInt("sec", 120)));
+    }
+
+    private static void WriteMonCol(JsonWriter w, string header, string field, string type, int width) {
+        w.WriteStartObject();
+        w.WriteProperty("headerName", header);
+        w.WriteProperty("field", field);
+        w.WriteProperty("type", type);
+        w.WriteProperty("width", width);
+        w.WriteEndObject();
+    }
+
+    private static void WriteTab(JsonWriter w, string name, string field, string val) {
+        w.WriteStartObject();
+        w.WriteProperty("Name", name);
+        w.WriteProperty("Field", field);
+        w.WriteProperty("Value", val);
+        w.WriteEndObject();
+    }
+
+    private static void WriteSum(JsonWriter w, string label, string val) {
+        w.WriteStartObject();
+        w.WriteProperty("label", label);
+        w.WriteProperty("value", val);
+        w.WriteEndObject();
+    }
+
+    /* 导出与屏幕可请求的最大窗与页；查询串不得决定一次请求读取多少数据。 */
+    static int MaxRows = 5000;
+    static int MaxHours = 720;
+    static int MaxRoutes = 100;
+
+    private static int Hours(int h) {
+        if (h < 1) { return 1; }
+        if (h > MaxHours) { return MaxHours; }
+        return h;
+    }
+
+    /* 屏幕所求窗：day 可解析时取日历日（或多日），否则取过去 h 小时；日历窗覆盖整日 00:00:00–23:59:59，同一日期答同桶；滚动窗同样钳到 MaxHours，查询串一次不能要一整年。 */
+    private static MetricWindow Window(string day, string day2, int h) {
+        MetricWindow w = new MetricWindow();
+        w.day = "";
+        w.day2 = "";
+        w.dated = false;
+        w.invalid = false;
+        long start = DaySeconds(day);
+        if (day.Length > 0 && start < 0) { w.invalid = true; }
+        if (start >= 0) {
+            long end = DaySeconds(day2);
+            if (day2.Length > 0 && end < 0) { w.invalid = true; }
+            if (end < start) { end = start; }
+            long span = (end - start) / 3600 + 24;
+            if (span > (long)MaxHours) {
+                end = start + ((long)MaxHours - 24) * 3600;
+                span = (long)MaxHours;
+            }
+            w.from = start;
+            w.to = end + 86399;
+            w.hours = (int)span;
+            w.dated = true;
+            w.day = Fmt.Day(start);
+            w.day2 = Fmt.Day(end);
+            return w;
+        }
+        w.hours = Hours(h);
+        w.to = (long)WebApp.NowSeconds();
+        w.from = w.to - (long)w.hours * 3600;
+        return w;
+    }
+
+    /* "YYYY-MM-DD" 转该日 UTC 零点秒；不可解析为 -1；手解析不信任，因该值决定页面读哪些行。 */
+    private static long DaySeconds(string s) {
+        if (s == null || s.Length != 10) { return 0 - 1; }
+        if ((s[4] & 255) != 45 || (s[7] & 255) != 45) {
+            return 0 - 1;
+        }
+        int y = Digits(s, 0, 4);
+        int m = Digits(s, 5, 2);
+        int dd = Digits(s, 8, 2);
+        if (y < 1970 || m < 1 || m > 12 || dd < 1) { return 0 - 1; }
+        if (dd > DateTime.DaysInMonth(y, m)) { return 0 - 1; }
+        return Fmt.LocalDayStart(y, m, dd);
+    }
+
+    /* 取 s 在 at 处 n 位数字；任一非数字返回 -1。 */
+    private static int Digits(string s, int at, int n) {
+        int v = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[at + i] & 255;
+            if (c < 48 || c > 57) { return 0 - 1; }
+            v = v * 10 + (c - 48);
+        }
+        return v;
+    }
+
+    /* 空桶补零；使一天在屏上为 24 小时，无论有无流量；按 MaxRows 上限。 */
+    static List<MetricMinute> FillGaps(List<MetricMinute> rows, long from,
+                                       long to, long step) {
+        List<MetricMinute> outp = new List<MetricMinute>();
+        long first = (from / step) * step;
+        long last = (to / step) * step;
+        int at = 0;
+        for (long b = last; b >= first; b = b - step) {
+            if (outp.Count >= MaxRows) { break; }
+            if (at < rows.Count && rows[at].minute == b) {
+                outp.Add(rows[at]);
+                at = at + 1;
+                continue;
+            }
+            MetricMinute z = new MetricMinute();
+            z.minute = b;
+            z.method = "";
+            z.path = "";
+            outp.Add(z);
+        }
+        return outp;
+    }
+
+    /* 粒度校验；未设时按窗长挑选可读的粒度（≤3h 分钟，≤3d 小时，更长按日）。 */
+    private static string Gran(string g, int hours) {
+        if (g == "min" || g == "hour" || g == "day") { return g; }
+        if (hours <= 3) { return "min"; }
+        if (hours <= 72) { return "hour"; }
+        return "day";
+    }
+
+    private static long Step(string gran) {
+        if (gran == "min") { return 60; }
+        if (gran == "day") { return 86400; }
+        return 3600;
+    }
+
+    /* 桶按屏称呼：日按日期、小时"日期 hh:00"、分钟完整时钟。 */
+    private static string BucketLabel(long sec, string gran) {
+        if (gran == "day") { return Fmt.Day(sec); }
+        string s = Fmt.Stamp(sec);
+        if (gran == "hour" && s.Length >= 3) {
+            return s.Substring(0, s.Length - 3);
+        }
+        return s;
+    }
+
+    /* 十分位计数，作 "12.3"；整数运算，仅为表格单元格而非后续数学。 */
+    private static string Tenths(long v10) {
+        return Convert.ToString(v10 / 10) + "." + Convert.ToString(v10 % 10);
+    }
+
+    /* part/whole 作百分比，一位小数。 */
+    private static string Rate(long part, long whole) {
+        if (whole <= 0) { return "0.0"; }
+        return Tenths(part * 1000 / whole);
+    }
+
+    /* 微秒均值；无调用桶答 0（补零小时无均值，除 0 会出错而非答数）。 */
+    private static long Avg(long totalUs, long calls) {
+        if (calls <= 0) { return 0; }
+        return totalUs / calls;
+    }
+
+    /* CSV 单元格：加引号、分块翻倍内部引号并中和公式注入前缀（=/+/-/@）。 */
+    private static string Cell(string v) {
+        if (v == null || v.Length == 0) { return "\"\""; }
+        StringBuilder sb = new StringBuilder(v.Length + 4);
+        sb.Append("\"");
+        int c0 = v[0] & 255;
+        if (c0 == 61 || c0 == 43 || c0 == 45 || c0 == 64 || c0 == 9 || c0 == 13) {
+            sb.Append("'");
+        }
+        int segStart = 0;
+        int n = v.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            if ((v[i] & 255) == 34) {
+                if (i > segStart) { sb.Append(v.Substring(segStart, i - segStart)); }
+                sb.Append("\"\"");
+                segStart = i + 1;
+            }
+        }
+        if (segStart < n) { sb.Append(v.Substring(segStart, n - segStart)); }
+        sb.Append("\"");
+        return sb.ToString();
+    }
+}

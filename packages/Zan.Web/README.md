@@ -1,7 +1,6 @@
 # Zan.Web
 
-服务端 Web 框架（纯 Zan，无原生依赖）。`using System.Web;` 按需拉入，
-命名空间保留零破坏。
+服务端 Web 框架（纯 Zan，无原生依赖）。`using Zan.Web;` 按需拉入。
 
 ## 内容（服务端 Web 框架核心分层规划）
 

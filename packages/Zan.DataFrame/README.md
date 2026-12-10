@@ -97,7 +97,7 @@ DataFrame merged = Merge.MergeTables(left, right, lk, lk, MergeKind.Outer);
 
 // 时序：日聚合 + 7 日移动平均
 DataFrame daily = Resample.ResampleBy(series, "t", "v", Freq.Day, Agg.Sum);
-DataFrame ma = Window.Rolling(daily, "v", 7, Agg.Avg);   // 结果列 v_rolling
+DataFrame ma = RollingWindow.Rolling(daily, "v", 7, Agg.Avg);   // 结果列 v_rolling
 ```
 
 ## 设计要点（表级变换）

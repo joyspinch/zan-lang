@@ -1,6 +1,6 @@
 # Zan.Diagnostics
 
-高级进程控制与服务端可观测性（纯 Zan，无原生依赖）。`using System.Diagnostics;`
+高级进程控制与服务端可观测性（纯 Zan，无原生依赖）。`using Zan.Diagnostics;`
 按需拉入，命名空间保留零破坏。（注：基础 `Process`/`ProcessResult` 原语已回归标准库 `stdlib/System/Diagnostics/` 内建）。
 
 ## 内容
@@ -70,7 +70,7 @@ hub.Shutdown();                            // 退出前收尾
 
 - `Zan.Data`（DbTrace 日志）、`Zan.Desktop`（多处进程/窗口探测）、
   `Zan.AppUpdate`（更新进度日志）
-- stdlib 内 `System.Web`（WebApp/HttpContext 监控与错误落盘）、
+- `Zan.Web` 包（WebApp/HttpContext 监控与错误落盘）、
   `System.Scripting` 已随 `Zan.Scripting` 包迁出（Lua 宿主用 Log）
 - `examples/input/service_task_demo.zan`、conformance `win_serviceprocess_smoke.zan`
 

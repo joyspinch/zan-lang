@@ -1,0 +1,260 @@
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Json;
+using Zan.Web;
+using Zan.Mvc.Core;
+using Zan.Mvc.Dao;
+using Zan.Mvc.Model;
+using Zan.Mvc.Security;
+using Zan.Mvc.Services;
+using Zan.Mvc;
+
+namespace Zan.Mvc.Api;
+
+/* 通用 OIDC 企业单点登录端点：
+   - GET  /api/auth/oidc/meta     查询当前企业/站点 OIDC 开关与按钮文案
+   - GET  /api/auth/oidc/start    签发无状态 HMAC-SHA256 state + nonce Cookie，返回授权 URL 或 302 跳转 IdP
+   - GET/POST /api/auth/oidc/callback 校验 state + nonce，code 换取 access_token -> UserInfo -> 签发系统会话 */
+[Route("api/auth/oidc/[action]")]
+[Custom(Authorization = CustomAuthorization.None)]
+[Description("OIDC单点登录")]
+public class OidcAuthApi : ApiController {
+    private static const string StateCookieName = "zan_oidc_state";
+
+    private string BuildCallbackUrl() {
+        string scheme = this.Ctx().IsSecure() ? "https" : "http";
+        string xfProto = this.Ctx().Header("X-Forwarded-Proto");
+        if (xfProto == "https" || xfProto == "http") { scheme = xfProto; }
+        string host = this.Ctx().Header("Host");
+        if (host.Length == 0) {
+            host = "127.0.0.1:" + Convert.ToString(Cfg.Server.port);
+        }
+        return scheme + "://" + host + "/api/auth/oidc/callback";
+    }
+
+    private static string SafeRedirect(string raw) {
+        if (raw == null || raw.Length == 0) { return "/admin"; }
+        if (!raw.StartsWith("/")) { return "/admin"; }
+        if (raw.StartsWith("//") || raw.Contains("\r") || raw.Contains("\n") || raw.Contains("\\")) {
+            return "/admin";
+        }
+        return raw;
+    }
+
+    [HttpGet]
+    [Route("/api/auth/oidc/meta")]
+    [Description("OIDC单点登录元数据")]
+    public async void Meta() {
+        IDbConnection db = await this.Conn();
+        int tenantId = this.Tenant().hostTenantId;
+        OidcConfig cfg = db != null ? await OidcService.LoadConfigAsync(db, tenantId) : new OidcConfig();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("enabled", cfg.IsConfigured());
+        w.WriteProperty("name", cfg.name);
+        w.WriteProperty("startUrl", "/api/auth/oidc/start");
+        w.WriteProperty("autoCreate", cfg.autoCreate);
+        w.WriteEndObject();
+        this.Ok(w.ToString());
+    }
+
+    [HttpGet]
+    [Route("/api/auth/oidc/start")]
+    [Description("发起OIDC授权")]
+    public async void Start() {
+        if (!AuthToken.Ready()) {
+            this.FailJson(503, "Service Unavailable", 503, "请先配置至少 32 位 [auth].secret", "null");
+            return;
+        }
+        IDbConnection db = await this.Conn();
+        if (db == null) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库不可用", "null");
+            return;
+        }
+        TenantScope ts = this.Tenant();
+        int tenantId = ts.hostTenantId;
+        OidcConfig cfg = await OidcService.LoadConfigAsync(db, tenantId);
+        if (!cfg.IsConfigured()) {
+            this.FailJson(400, "Bad Request", 400, "OIDC 企业单点登录尚未启用或配置不完整", "null");
+            return;
+        }
+        string epErr = await OidcService.ResolveEndpointsAsync(cfg);
+        if (epErr.Length > 0) {
+            this.FailJson(400, "Bad Request", 400, epErr, "null");
+            return;
+        }
+
+        string redirect = OidcAuthApi.SafeRedirect(this.In("redirect"));
+        string comp = this.In("company").Trim();
+        string callbackUrl = this.BuildCallbackUrl();
+        string nonce = OidcService.NewNonce();
+        string state = OidcService.SignState(tenantId, nonce, redirect, comp);
+        if (state.Length == 0) {
+            this.FailJson(500, "Internal Server Error", 500, "签发 OIDC state 失败", "null");
+            return;
+        }
+        this.Ctx().SetCookie(OidcAuthApi.StateCookieName, nonce, 600);
+        string authorizeUrl = OidcService.BuildAuthorizeUrl(cfg, callbackUrl, state, nonce);
+
+        if (this.In("format") == "json" || this.WantsJson()) {
+            JsonWriter w = new JsonWriter();
+            w.WriteStartObject();
+            w.WriteProperty("authorizeUrl", authorizeUrl);
+            w.WriteProperty("redirectUri", callbackUrl);
+            w.WriteProperty("name", cfg.name);
+            w.WriteEndObject();
+            this.Ok(w.ToString());
+            return;
+        }
+        this.Ctx().Redirect(authorizeUrl);
+    }
+
+    [HttpGet]
+    [Route("/api/auth/oidc/callback")]
+    [Description("处理OIDC浏览器重定向回调")]
+    public async void CallbackGet() {
+        bool jsonMode = this.In("format") == "json" || this.WantsJson();
+        await this.HandleCallback(jsonMode);
+    }
+
+    [HttpPost]
+    [Route("/api/auth/oidc/callback")]
+    [Description("处理OIDC回调(JSON)")]
+    public async void Callback() {
+        await this.HandleCallback(true);
+    }
+
+    private async Task HandleCallback(bool jsonMode) {
+        string oauthErr = this.InAny("error").Trim();
+        if (oauthErr.Length > 0) {
+            string desc = this.InAny("error_description").Trim();
+            this.FailJson(401, "Unauthorized", 401,
+                "IdP 拒绝授权: " + (desc.Length > 0 ? desc : oauthErr), "null");
+            return;
+        }
+        string code = this.InAny("code").Trim();
+        string state = this.InAny("state").Trim();
+        if (code.Length == 0 || state.Length == 0) {
+            this.FailJson(400, "Bad Request", 400, "缺少授权参数 code 或 state", "null");
+            return;
+        }
+
+        string cookieNonce = this.Ctx().Cookie(OidcAuthApi.StateCookieName);
+        this.Ctx().SetCookie(OidcAuthApi.StateCookieName, "", 0);
+        int tenantId = 0;
+        string nonce = "";
+        string redirect = "";
+        string comp = "";
+        if (!OidcService.VerifyState(state, cookieNonce, out tenantId, out nonce, out redirect, out comp)) {
+            this.FailJson(400, "Bad Request", 400, "OIDC state 无效或已过期，请重新发起登录", "null");
+            return;
+        }
+        int reqTenantId = this.Tenant().hostTenantId;
+        if (reqTenantId > 0 && reqTenantId != tenantId) {
+            this.FailJson(403, "Forbidden", 403, "OIDC state 与当前企业域名不匹配", "null");
+            return;
+        }
+
+        IDbConnection db = await this.Conn();
+        if (db == null) {
+            this.FailJson(503, "Service Unavailable", 503, "数据库不可用", "null");
+            return;
+        }
+        OidcConfig cfg = await OidcService.LoadConfigAsync(db, tenantId);
+        if (!cfg.IsConfigured()) {
+            this.FailJson(400, "Bad Request", 400, "OIDC 企业单点登录未启用", "null");
+            return;
+        }
+        string epErr = await OidcService.ResolveEndpointsAsync(cfg);
+        if (epErr.Length > 0) {
+            this.FailJson(502, "Bad Gateway", 502, epErr, "null");
+            return;
+        }
+
+        string callbackUrl = this.BuildCallbackUrl();
+        string accessToken = "";
+        string tokErr = await OidcService.ExchangeCodeAsync(cfg, code, callbackUrl, out accessToken);
+        if (tokErr.Length > 0) {
+            this.FailJson(401, "Unauthorized", 401, tokErr, "null");
+            return;
+        }
+
+        OidcIdentity ident = null;
+        string uiErr = await OidcService.FetchUserInfoAsync(cfg, accessToken, out ident);
+        if (uiErr.Length > 0 || ident == null) {
+            this.FailJson(401, "Unauthorized", 401, uiErr.Length > 0 ? uiErr : "获取 OIDC 用户信息失败", "null");
+            return;
+        }
+
+        OidcProvisionResult prov = await OidcService.ResolveOrProvisionUserAsync(db, tenantId, cfg, ident);
+        if (prov.user == null) {
+            this.FailJson(prov.httpStatus, prov.httpStatus == 403 ? "Forbidden" : "Unauthorized",
+                prov.httpStatus, prov.error, "null");
+            return;
+        }
+        SysUser user = prov.user;
+
+        Dictionary<string, string> claims = new Dictionary<string, string>();
+        claims["cid"] = Convert.ToString(user.tenantId);
+        claims["acid"] = Convert.ToString(user.tenantId);
+        if (MvcHooks.HasLoginGuards()) {
+            string denied = await MvcHooks.RunLoginGuards(db, user);
+            if (denied.Length > 0) {
+                this.FailJson(403, "Forbidden", 403, denied, "null");
+                return;
+            }
+        }
+        if (MvcHooks.HasTokenClaimHooks()) {
+            await MvcHooks.RunTokenClaims(db, user, claims);
+        }
+        if (MvcHooks.HasLoginEvents()) {
+            await MvcHooks.RunLoginEvents(db, user);
+        }
+
+        string sessionToken = AuthToken.Issue(Convert.ToString(user.id), user.tokenVersion,
+            WebApp.NowSeconds(), claims);
+        if (sessionToken.Length == 0) {
+            this.FailJson(503, "Service Unavailable", 503, "会话密钥未配置，无法签发令牌", "null");
+            return;
+        }
+
+        long now = WebApp.NowSeconds();
+        SysLoginLog log = new SysLoginLog();
+        log.tenantId = user.tenantId;
+        log.userId = user.id;
+        log.username = user.username;
+        log.ip = ClientIp.Of(this.Ctx());
+        log.agent = this.Ctx().Header("User-Agent");
+        log.ok = 1;
+        log.message = "oidc_sso";
+        log.createdAt = now;
+        try {
+            int _lid = await new SysLoginLogDao(db).Insert(log).ExecuteIdentityAsync();
+        } catch (Exception) {
+        }
+        await this.NoteAs(tenantId, user.id, user.username, "OIDC单点登录", ident.sub, true, ident.email);
+
+        this.Ctx().SetCookie(Cfg.Auth.cookieName, sessionToken, Cfg.Auth.ttlSeconds);
+        string safeNext = OidcAuthApi.SafeRedirect(redirect);
+        if (comp.Length > 0 && !safeNext.Contains("company=")) {
+            safeNext = OemBrand.WithCompanyQuery(safeNext, comp);
+        }
+
+        if (jsonMode) {
+            JsonWriter lw = new JsonWriter();
+            lw.WriteStartObject();
+            lw.WriteProperty("mode", "login");
+            lw.WriteProperty("redirect", safeNext);
+            lw.WriteProperty("token", sessionToken);
+            lw.WriteProperty("username", user.username);
+            lw.WriteProperty("userId", user.id);
+            lw.WriteProperty("tenantId", user.tenantId);
+            lw.WriteProperty("sub", ident.sub);
+            lw.WriteEndObject();
+            this.Ok(lw.ToString());
+            return;
+        }
+        this.Ctx().Redirect(safeNext);
+    }
+}

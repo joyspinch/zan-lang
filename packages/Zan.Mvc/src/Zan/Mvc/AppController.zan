@@ -1,0 +1,606 @@
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.Orm;
+using System.Text;
+using Zan.Web;
+using System.Json;
+using Zan.Mvc.Core;
+using Zan.Mvc.Dao;
+using Zan.Mvc.Model;
+using Zan.Mvc.Security;
+using Zan.Mvc.Services;
+
+namespace Zan.Mvc;
+
+/* 注入数据库与缓存访问的控制器基类。依赖在 main.zan 装配并经 AppServices.Use(...) 安装，动作通过 this.Conn()/this.Cache() 访问。连接按请求作用域：Conn() 首次调用时从连接池借出，同请求后续调用复用同一连接，OnAfter() 在动作返回时归还——故业务代码与 DAO 不含 Acquire/Release；按请求(非按查询)持一连接也使事务成为可能，事务内每条语句须在同一连接上执行。BEGIN/COMMIT/ROLLBACK 同其他语句一样需 await。子类清理覆盖 OnDone() 而非 OnAfterAsync()，以确保连接总是被释放。 */
+public abstract class AppController : Controller {
+    /* 请求惰性连接：首条语句才向池借出（见 RequestDbConnection）。 */
+    RequestDbConnection lease;
+    /* 租约已弃用或请求已收尾：Held() 与表访问器连接答 null，显式 Conn() 可重开。 */
+    bool leaseClosed;
+    IDbConnection readLease;
+    bool inTx;
+    bool commitFailed;
+    bool readOnlyIntent;
+    bool doneDispatched;
+    Dictionary<string, string> tokenClaims;
+    bool tokenClaimsLoaded;
+    TenantScope tenantScope;
+
+    override public void UseReadOnly() { this.readOnlyIntent = true; }
+
+    /* 注入的数据库上下文（AppServices.Use 前为 null）。私有：控制器经
+     * Conn()/Held()/ReadConn() 拿请求连接，不直接触碰借还协议。 */
+    private DbContext Db() {
+        AppServices s = AppServices.Current();
+        if (s == null) { return null; }
+        return s.Db();
+    }
+
+    /* 注入的 ZanSql 统一门面。 */
+    protected IZanSql Orm() {
+        AppServices s = AppServices.Current();
+        if (s == null) {
+            throw new InvalidOperationException("AppServices not initialized");
+        }
+        return s.Orm();
+    }
+
+    /* 注入的缓存上下文（AppServices.Use 前为 null）。 */
+    protected CacheContext Cache() {
+        AppServices s = AppServices.Current();
+        if (s == null) {
+            throw new InvalidOperationException("AppServices not initialized");
+        }
+        return s.Cache();
+    }
+
+    private RequestTrace BoundTrace() {
+        HttpContext request = this.Ctx();
+        return request != null ? request.Trace : null;
+    }
+
+    /* 本请求的惰性连接代理；数据库未配置或租约已关闭时为 null。
+       只建代理不借连接——借出发生在首条语句。 */
+    private RequestDbConnection Lease() {
+        if (this.lease != null) { return this.lease; }
+        if (this.leaseClosed) { return null; }
+        DbContext ctx = this.Db();
+        if (ctx == null) { return null; }
+        RequestTrace trace = this.BoundTrace();
+        IDbStatementObserver observer = trace != null ? new RequestSqlObserver(trace) : null;
+        this.lease = new RequestDbConnection(ctx, this.readOnlyIntent, observer, trace);
+        return this.lease;
+    }
+
+    /* 本次请求的连接：立即借出（已借出则复用），动作返回自动释放。null 表示数据库不可用——处理器应答 503 而非假设结果集为空。 */
+    protected async IDbConnection Conn() {
+        this.leaseClosed = false;
+        RequestDbConnection l = this.Lease();
+        if (l == null) { return null; }
+        if (l.IsOpen()) { return l; }
+        if (!await l.Open()) { return null; }
+        return l;
+    }
+
+    /* 本次请求的连接（惰性：首条语句才真正借出），不 await。
+       数据库未配置时为 null。 */
+    public IDbConnection Held() {
+        return this.Lease();
+    }
+
+    /* 一个请求只持一条连接：已有租约（含 [ReadOnly] 的只读租约）时复用；
+       事务中强制主库；否则借只读池一次。读后写一致性由不标注
+       [ReadOnly] 保证。 */
+    protected async IDbConnection ReadConn() {
+        if (this.readOnlyIntent || (this.lease != null && this.lease.IsOpen())) {
+            return await this.Conn();
+        }
+        if (this.inTx) { return await this.Conn(); }
+        if (this.readLease != null) { return this.readLease; }
+        DbContext ctx = this.Db();
+        if (ctx == null) { return null; }
+        RequestTrace trace = this.BoundTrace();
+        int stage = trace != null ? trace.Begin("db_borrow") : -1;
+        try {
+            IDbStatementObserver observer = trace != null ? new RequestSqlObserver(trace) : null;
+            this.readLease = await ctx.AcquireRead(observer);
+            if (this.readLease == null && trace != null) { trace.Fail(stage, "unavailable"); }
+            return this.readLease;
+        } catch (Exception failure) {
+            if (trace != null) { trace.Fail(stage, "exception"); }
+            throw;
+        } finally {
+            if (trace != null) { trace.End(stage); }
+        }
+    }
+
+    /* 本次请求已借出的只读连接（未借出则回退到请求连接）。*/
+    protected IDbConnection HeldRead() {
+        if (this.lease != null && this.lease.IsOpen()) { return this.lease; }
+        if (this.readLease != null) { return this.readLease; }
+        return this.Held();
+    }
+
+    /* 表访问器运行其上的连接：this.SysUser、this.Post 编译为在此连接上的类型化查询。访问器是普通成员无法 await，故这里给的是惰性代理，首条（异步）语句才借出。不构造 DAO、不借还、字段名在编译期校验。
+     * 复杂实体方法也由编译器使用同一请求连接派发，业务调用处不构造 DAO 或传递控制器。 */
+    public IDbConnection __Conn() {
+        return this.Lease();
+    }
+
+    /* 动作运行前不再预借连接：不碰库的动作（缓存命中、纯模板页、健康
+       探针）不占池位，碰库的动作在首条语句借出、动作返回归还；安装
+       租户钩子时走 OnBeforeAsync 解析租户并执行门卫。 */
+    override public bool TryBeforeSync(out bool proceed) {
+        if (MvcHooks.HasTenantResolvers() || MvcHooks.HasTenantGuards()) {
+            proceed = false;
+            return false;
+        }
+        proceed = this.OnBefore();
+        return true;
+    }
+
+    override public async bool OnBeforeAsync() {
+        IDbConnection db = this.Lease();
+        if (MvcHooks.HasTenantResolvers()) {
+            this.tenantScope = await MvcHooks.RunTenantResolvers(
+                db, this.Ctx(), this.uid, this.Claims());
+            if (this.tenantScope != null && !this.tenantScope.ok) {
+                HttpContext c = this.Ctx();
+                if (c != null && !c.Ended()) {
+                    int st = this.tenantScope.status >= 400 ? this.tenantScope.status : 403;
+                    string msg = this.tenantScope.error != null && this.tenantScope.error.Length > 0
+                        ? this.tenantScope.error : "tenant unavailable";
+                    c.Status(st, st == 404 ? "Not Found" : "Forbidden");
+                    c.Text(msg);
+                }
+                this.CleanupLeases(null);
+                return false;
+            }
+        }
+        if (MvcHooks.HasTenantGuards()) {
+            bool allowed = await MvcHooks.RunTenantGuards(
+                db, this.Ctx(), this.uid, this.Tenant());
+            if (!allowed) {
+                this.CleanupLeases(null);
+                return false;
+            }
+        }
+        if (!this.OnBefore()) {
+            this.CleanupLeases(null);
+            return false;
+        }
+        return true;
+    }
+
+    /* 当前请求作用域的 SaaS 租户上下文。未安装租户解析钩子时默认单租户 0。 */
+    public TenantScope Tenant() {
+        if (this.tenantScope != null) { return this.tenantScope; }
+        return TenantScope.DefaultSingle();
+    }
+
+    /* 当前请求生效的业务租户 ID（即 activeTenantId；单租户默认与平台全域态均为 0）。 */
+    public int TenantId() {
+        if (this.tenantScope != null) { return this.tenantScope.activeTenantId; }
+        return 0;
+    }
+
+    /* 本次请求是否有可用数据库。已借出 → true；借用失败过 → false；
+       否则不挂起地取一条空闲连接；池正忙（全部借出但连接存活）也算
+       可用，随后的异步语句排队等池。需要确证可达（健康探针）用
+       await DbOpen()。 */
+    protected bool DbReady() {
+        RequestDbConnection l = this.Lease();
+        if (l == null) { return false; }
+        if (l.IsOpen()) { return true; }
+        if (l.Failed()) { return false; }
+        return l.OpenNow();
+    }
+
+    /* 确证本请求能借到连接（会真正借出）；false 表示数据库不可用。 */
+    protected async bool DbOpen() {
+        return await this.Conn() != null;
+    }
+
+    private void ReleaseLease(IDbConnection db, bool readOnly) {
+        DbContext ctx = this.Db();
+        if (ctx == null) { return; }
+        RequestTrace trace = this.BoundTrace();
+        int stage = trace != null ? trace.Begin("db_release") : -1;
+        try {
+            if (readOnly) { ctx.ReleaseRead(db); }
+            else { ctx.Release(db); }
+        } catch (Exception failure) {
+            if (trace != null) { trace.Fail(stage, "exception"); }
+            throw;
+        } finally {
+            if (trace != null) { trace.End(stage); }
+        }
+    }
+
+    /* 弃用主库租约，清理异常不能覆盖原事务失败。
+       先清请求字段，确保之后的收尾不会再次归还或操作此连接。 */
+    protected void DiscardLease() {
+        RequestDbConnection l = this.lease;
+        this.lease = null;
+        this.leaseClosed = true;
+        this.inTx = false;
+        if (l == null) { return; }
+        IDbConnection db = l.Detach();
+        if (db == null) { return; }
+        RequestTrace trace = this.BoundTrace();
+        int stage = trace != null ? trace.Begin("db_discard") : -1;
+        try {
+            DbContext ctx = this.Db();
+            if (ctx != null) { ctx.Discard(db); }
+            else { db.Close(); }
+        } catch (Exception _cleanupError) {
+            // 租约丢弃时的底层物理连接关闭或释放异常已无恢复价值，抑制异常避免覆盖主业务异常
+            if (trace != null) { trace.Fail(stage, "exception"); }
+        } finally {
+            if (trace != null) { trace.End(stage); }
+        }
+    }
+
+    /* false 表示未确认事务开启；BEGIN 失败的连接状态不明，必须弃用。 */
+    protected async bool Begin() {
+        if (this.readOnlyIntent) { return false; }
+        IDbConnection db = await this.Conn();
+        if (db == null) { return false; }
+        if (this.inTx) { return true; }
+        RequestTrace trace = this.BoundTrace();
+        int stage = trace != null ? trace.Begin("tx_begin") : -1;
+        bool begun = false;
+        try {
+            begun = await db.BeginTransactionAsync();
+            if (!begun && trace != null) { trace.Fail(stage, "returned_false"); }
+        } catch (Exception beginError) {
+            if (trace != null) { trace.Fail(stage, "exception"); }
+            throw beginError;
+        } finally {
+            if (trace != null) { trace.End(stage); }
+            if (!begun) { this.DiscardLease(); }
+        }
+        this.inTx = begun;
+        return begun;
+    }
+
+    /* 提交失败（包括 false）保留 inTx，供失败路径回滚。 */
+    protected async void Commit() {
+        if (!this.inTx) { return; }
+        RequestTrace trace = this.BoundTrace();
+        int stage = trace != null ? trace.Begin("tx_commit") : -1;
+        bool committed = false;
+        try {
+            committed = await this.lease.CommitAsync();
+            if (!committed && trace != null) { trace.Fail(stage, "returned_false"); }
+        } catch (Exception commitError) {
+            if (trace != null) { trace.Fail(stage, "exception"); }
+            throw;
+        } finally {
+            if (trace != null) { trace.End(stage); }
+            if (!committed) { this.commitFailed = true; }
+        }
+        if (!committed) { throw new Exception("commit failed"); }
+        this.inTx = false;
+    }
+
+    /* 回滚失败即弃用状态不明的连接，收尾不得重试并覆盖原提交异常。 */
+    protected async void Rollback() {
+        if (!this.inTx) { return; }
+        RequestTrace trace = this.BoundTrace();
+        int stage = trace != null ? trace.Begin("tx_rollback") : -1;
+        bool rolledBack = false;
+        try {
+            rolledBack = await this.lease.RollbackAsync();
+            if (!rolledBack && trace != null) { trace.Fail(stage, "returned_false"); }
+        } catch (Exception rollbackError) {
+            if (trace != null) { trace.Fail(stage, "exception"); }
+            throw;
+        } finally {
+            if (trace != null) { trace.End(stage); }
+            if (!rolledBack) { this.DiscardLease(); }
+        }
+        if (!rolledBack) { throw new Exception("rollback failed"); }
+        this.inTx = false;
+    }
+
+    /* [Tx] 蹦床钩子：声明属性即完成事务，动作体内不再出现 Begin/Commit/Rollback 阶梯。 */
+
+    /* 打开本次请求事务（租约+BEGIN）；false 表示数据库不可用，蹦床答 503。 */
+    override public async bool TxBegin() { return await this.Begin(); }
+
+    /* 动作成功后提交；无事务时 no-op。 */
+    override public async void TxCommit() { await this.Commit(); }
+
+    /* 任何失败路径回滚；可重复调用、可在提交后调用。 */
+    override public async void TxRollback() { await this.Rollback(); }
+
+    /* 长连接/SSE/WS 进入挂起循环前主动归还数据库连接池租约，避免长连接耗尽连接池。 */
+    protected void ReleaseDbBeforeStream() {
+        this.CleanupLeases(null);
+    }
+
+    private void CleanupLeases(Exception initialFailure) {
+        Exception failure = initialFailure;
+        try {
+            if (this.lease != null) {
+                IDbConnection db = this.lease.Detach();
+                if (db != null) { this.ReleaseLease(db, this.lease.IsRead()); }
+            }
+        } catch (Exception releaseError) {
+            if (failure == null) { failure = releaseError; }
+        } finally {
+            this.lease = null;
+            this.leaseClosed = true;
+            this.inTx = false;
+        }
+        try {
+            if (this.readLease != null) { this.ReleaseLease(this.readLease, true); }
+        } catch (Exception readError) {
+            if (failure == null) { failure = readError; }
+        } finally {
+            this.readLease = null;
+        }
+        if (!this.doneDispatched) {
+            this.doneDispatched = true;
+            try { this.OnDone(); }
+            catch (Exception doneError) {
+                if (failure == null) { failure = doneError; }
+            }
+        }
+        if (failure != null) {
+            if (!this.commitFailed) { throw failure; }
+            try { Console.WriteLine("[MVC ERROR] controller cleanup failed: " + failure.Message); }
+            catch (Exception logFailure) { }
+        }
+    }
+
+    /* 无未提交事务时同步释放租约与清理，消除 OnAfterAsync 协程帧开销。 */
+    override public bool TryAfterSync() {
+        if (this.lease != null && this.inTx) {
+            return false;
+        }
+        this.CleanupLeases(null);
+        return true;
+    }
+
+    /* 未完成事务先回滚；失败时先摘除池租约，再尝试关闭脏连接。
+       各清理步骤都必须执行，后续清理异常不能覆盖最初的失败。 */
+    override public async void OnAfterAsync() {
+        Exception failure = null;
+        if (this.lease != null && this.inTx) {
+            try { await this.Rollback(); }
+            catch (Exception rollbackError) {
+                failure = rollbackError;
+                this.DiscardLease();
+            }
+        }
+        this.CleanupLeases(failure);
+    }
+
+    /* 渲染前提前归还请求连接：动作一般在查完库后才渲染，而渲染只读 ViewData。
+       原先连接一直持到 OnAfterAsync——渲染、拼行、排队等 CPU 都算在池位上，
+       并发超过池大小时持有时长随排队拉长（list 压测 32 连接吞吐反低于 8 连接）。
+       事务中或连接带会话状态（RequestDbConnection 钉住）时不还；代理保留，
+       渲染后若还有语句会重新惰性借出。 */
+    override public void OnRender() {
+        if (this.inTx || this.lease == null) { return; }
+        IDbConnection db = this.lease.DetachIfIdle();
+        if (db == null) { return; }
+        DbContext ctx = this.Db();
+        try {
+            if (ctx == null) { db.Close(); }
+            else if (this.lease.IsRead()) { ctx.ReleaseRead(db); }
+            else { ctx.Release(db); }
+        } catch (Exception releaseError) {
+            // 归还失败的连接状态不明：弃用它，渲染照常进行
+            try {
+                if (ctx != null) { ctx.Discard(db); }
+            } catch (Exception _discardError) {
+            }
+        }
+    }
+
+    /* 供子类做每请求清理；覆盖此而非 OnAfterAsync()，后者负责释放连接。 */
+    virtual void OnDone() { }
+
+    /* ---- 取参（JSON 体回退） ----------------------------------------
+       自研管理壳用表单编码提交，adminUI 系前端（axios）用 JSON 提交。
+       route/query/form 未命中时读 application/json 正文顶层字段，两类
+       客户端共用同一控制器动作；标量值转文本（数字按 token 原文、布
+       尔 true/false）。表单编码路径零行为变化。 */
+
+    /* 公开：ListPage/FormPage/CrudScreenController 等协作类经控制器实例取参，
+       与 stdlib In/InInt 同一可见性。基于高性能零分配 JsonDoc Flat Tape 结构，
+       完全消除读 JSON 请求体创建整棵 DOM 树的开销。 */
+    public string InAny(string name) {
+        string v = this.In(name);
+        if (v.Length > 0) { return v; }
+        JsonDoc doc = this.Ctx().JsonDoc();
+        if (doc == null) { return ""; }
+        int slot = doc.Get(doc.root, name);
+        if (slot < 0) { return ""; }
+        if (doc.KindAt(slot) == 4) {
+            StringBuilder sb = new StringBuilder();
+            int c = doc.FirstChild(slot);
+            int count = doc.Count(slot);
+            for (int i = 0; i < count && c >= 0; i = i + 1) {
+                string item = doc.StrAt(c, "").Trim();
+                if (item.Length > 0) {
+                    if (sb.Length > 0) { sb.Append(","); }
+                    sb.Append(item);
+                }
+                c = doc.NextSibling(c);
+            }
+            return sb.ToString();
+        }
+        return doc.StrAt(slot, "");
+    }
+
+    /* 保留换行符的文本取参（用于 Markdown/代码等正文）：表单走 InRaw，JSON 走 StrAt。 */
+    public string InAnyRaw(string name) {
+        string v = this.InRaw(name);
+        if (v.Length > 0) { return v; }
+        JsonDoc doc = this.Ctx().JsonDoc();
+        if (doc == null) { return ""; }
+        int slot = doc.Get(doc.root, name);
+        if (slot < 0) { return ""; }
+        return doc.StrAt(slot, "");
+    }
+
+    public int InAnyInt(string name) {
+        return this.InAnyInt(name, 0);
+    }
+
+    public int InAnyInt(string name, int fallback) {
+        string v = this.In(name);
+        if (v.Length > 0) { return HttpContext.ParseIntStrict(v, fallback); }
+        JsonDoc doc = this.Ctx().JsonDoc();
+        if (doc == null) { return fallback; }
+        int slot = doc.Get(doc.root, name);
+        if (slot < 0) { return fallback; }
+        string s = doc.StrAt(slot, "").Trim();
+        if (s.Length == 0) { return doc.IntAt(slot, fallback); }
+        return HttpContext.ParseIntStrict(s, fallback);
+    }
+
+    public long InAnyLong(string name, long fallback) {
+        string v = this.InAny(name).Trim();
+        if (v.Length == 0) { return fallback; }
+        return Filter.ToLong(v, fallback);
+    }
+
+    public double InAnyDouble(string name, double fallback) {
+        string v = this.InAny(name).Trim();
+        if (v.Length == 0) { return fallback; }
+        double r = fallback;
+        try { r = Convert.ToDouble(v); } catch (Exception _e) { r = fallback; }
+        return r;
+    }
+
+    public bool InAnyBool(string name, bool fallback) {
+        string v = this.InAny(name).Trim().ToLower();
+        if (v.Length == 0) { return fallback; }
+        if (v == "1" || v == "true" || v == "yes" || v == "on") { return true; }
+        if (v == "0" || v == "false" || v == "no" || v == "off") { return false; }
+        return fallback;
+    }
+
+    public bool HasInAny(string name) {
+        if (this.HasIn(name)) { return true; }
+        JsonDoc doc = this.Ctx().JsonDoc();
+        if (doc == null) { return false; }
+        return doc.Get(doc.root, name) >= 0;
+    }
+
+    public string NeedAny(string name, string label) {
+        string v = this.InAny(name).Trim();
+        if (v.Length == 0) {
+            this.Fail(400, "0004", label + "不能为空");
+        }
+        return v;
+    }
+
+    public int NeedAnyInt(string name, string label) {
+        string v = this.InAny(name).Trim();
+        if (v.Length == 0) {
+            this.Fail(400, "0004", label + "不能为空");
+        }
+        int n = HttpContext.ParseIntStrict(v, 0);
+        if (n <= 0) {
+            this.Fail(400, "0004", label + "不合法");
+        }
+        return n;
+    }
+
+    public ListQuery PagedAny(string defaultSort, int defaultLimit) {
+        StrMap query = this.Ctx().EnsureQuery();
+        string page = this.InAny("page").Trim();
+        if (page.Length > 0 && query.Get("page").Length == 0) {
+            query.Set("page", page);
+        }
+        string size = this.InAny("pageSize").Trim();
+        if (size.Length == 0) { size = this.InAny("limit").Trim(); }
+        if (size.Length > 0 && query.Get("limit").Length == 0) {
+            query.Set("limit", size);
+        }
+        string kw = this.InAny("kw").Trim();
+        if (kw.Length > 0 && query.Get("kw").Length == 0) {
+            query.Set("kw", kw);
+        }
+        return this.Paged(defaultSort, defaultLimit);
+    }
+
+    public SysUserDao SysUser { get { return new SysUserDao(this.Held()); } }
+    public SysLoginLogDao SysLoginLog { get { return new SysLoginLogDao(this.Held()); } }
+
+    /* 提取本次请求承载的认证令牌（优先 Bearer 请求头，其次会话 Cookie）。 */
+    public string RequestAuthToken() {
+        HttpContext c = this.Ctx();
+        if (c == null) { return ""; }
+        if (Cfg.Auth.headerName.Length > 0) {
+            string hdr = c.Header(Cfg.Auth.headerName);
+            string scheme = Cfg.Auth.bearerScheme;
+            if (scheme.Length > 0 && hdr.StartsWith(scheme)) {
+                string val = hdr.Substring(scheme.Length).Trim();
+                if (val.Length > 0) { return val; }
+            }
+        }
+        return c.Cookie(Cfg.Auth.cookieName);
+    }
+
+    /* 解析并缓存当前请求令牌携带的已签名扩展声明（如 activeCompanyId）。 */
+    public Dictionary<string, string> Claims() {
+        if (!this.tokenClaimsLoaded) {
+            this.tokenClaimsLoaded = true;
+            this.tokenClaims = new Dictionary<string, string>();
+            string tok = this.RequestAuthToken();
+            if (tok.Length > 0) {
+                AuthToken.ParseClaims(tok, this.uid, this.tokenClaims);
+            }
+        }
+        return this.tokenClaims;
+    }
+
+    public string Claim(string key, string def = "") {
+        if (key == null || key.Length == 0) { return def; }
+        Dictionary<string, string> map = this.Claims();
+        string val = "";
+        if (map != null && map.TryGetValue(key, out val)) { return val; }
+        return def;
+    }
+
+    /* 保持会话有效的前提下刷新签名声明并回写会话 Cookie（如切换当前公司/租户）。 */
+    public async string RefreshAuthClaims(Dictionary<string, string> claims) {
+        if (!this.IsLogin()) { return ""; }
+        int id = Filter.ToInt(this.uid, 0);
+        if (id <= 0) { return ""; }
+        int ver = -1;
+        if (this.Held() != null) {
+            SysUser u = await this.SysUser.ById(id);
+            if (u != null && u.status == AuthUser.Active) { ver = u.tokenVersion; }
+        } else {
+            ver = await AuthUser.TokenVersion(this.uid);
+        }
+        if (ver < 0) { return ""; }
+        string tok = AuthToken.Issue(this.uid, ver, WebApp.NowSeconds(), claims);
+        if (tok.Length == 0) { return ""; }
+        this.tokenClaims = new Dictionary<string, string>();
+        if (claims != null) {
+            List<string> keys = claims.Keys;
+            for (int i = 0; i < keys.Count; i = i + 1) {
+                string k = keys[i];
+                string v = "";
+                claims.TryGetValue(k, out v);
+                this.tokenClaims[k] = v;
+            }
+        }
+        this.tokenClaimsLoaded = true;
+        if (this.Ctx() != null) {
+            this.Ctx().SetCookie(Cfg.Auth.cookieName, tok, Cfg.Auth.ttlSeconds);
+        }
+        return tok;
+    }
+}

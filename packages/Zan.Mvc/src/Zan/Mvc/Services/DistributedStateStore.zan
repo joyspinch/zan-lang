@@ -1,0 +1,345 @@
+using System;
+using System.Data;
+using System.Data.Orm;
+using System.Security.Cryptography;
+using Zan.Web;
+using Zan.Mvc.Core;
+using Zan.Mvc.Model;
+using Zan.Mvc.Security;
+
+namespace Zan.Mvc.Services;
+
+/* 纯 ORM 跨库（SQLite / PostgreSQL / MySQL / SQL Server）分布式共享状态存储：
+   在未启用 Redis 的多 Worker（如 worker.count = 4）或多节点共享库部署中，
+   提供验证码原子签发/核销、固定窗/分钟桶限流与短期并发容量预占。 */
+public class DistributedStateStore {
+    private static long lastGcAt = 0L;
+
+    public static bool CanUseDb() {
+        AppServices sv = AppServices.Current();
+        return sv != null && sv.Db() != null;
+    }
+
+    private static string NormKey(string raw) {
+        if (raw == null) { return ""; }
+        string s = raw.Trim();
+        if (s.Length <= 160) { return s; }
+        byte[] digest = Sha256.Hash(s, s.Length);
+        return s.Substring(0, 88) + "#" + Hex.Encode(digest, 32);
+    }
+
+    private static string HashCodeVal(string normKey, string code) {
+        string secret = Cfg.Auth.secret != null ? Cfg.Auth.secret : "";
+        string payload = secret + "|vc|" + normKey + "|" + (code != null ? code : "");
+        byte[] digest = Sha256.Hash(payload, payload.Length);
+        return Hex.Encode(digest, 32);
+    }
+
+    private static async void MaybePruneOnDbAsync(IDbConnection db, long now) {
+        if (db == null) { return; }
+        if (now - lastGcAt < 120L) { return; }
+        lastGcAt = now;
+        long cutoff = now - 60L;
+        try {
+            int _c1 = await db.Delete<SysVerifyCode>().WhereLt("expireAt", cutoff).ExecuteAffrowsAsync();
+            int _c2 = await db.Delete<SysRateBucket>().WhereLt("expireAt", cutoff).ExecuteAffrowsAsync();
+        } catch (Exception _ex) {
+            /* 顺带清理过期行失败不影响主流程 */
+        }
+    }
+
+    public static async bool IsBucketAliveOnDbAsync(IDbConnection db, string rawKey) {
+        string key = NormKey(rawKey);
+        if (db == null || key.Length == 0) { return false; }
+        long now = WebApp.NowSeconds();
+        SysRateBucket cur = await db.Select<SysRateBucket>().WhereEq("bucketKey", key).FirstAsync();
+        return cur != null && cur.expireAt > now && cur.countVal > 0L;
+    }
+
+    public static async bool IsBucketAliveAsync(string rawKey) {
+        AppServices sv = AppServices.Current();
+        if (sv == null || sv.Db() == null) { return false; }
+        IDbConnection db = await sv.Db().Acquire();
+        if (db == null) { return false; }
+        try {
+            return await IsBucketAliveOnDbAsync(db, rawKey);
+        } finally {
+            sv.Db().Release(db);
+        }
+    }
+
+    public static async long GetWindowCountOnDbAsync(IDbConnection db, string rawKey) {
+        string key = NormKey(rawKey);
+        if (db == null || key.Length == 0) { return 0L; }
+        long now = WebApp.NowSeconds();
+        SysRateBucket cur = await db.Select<SysRateBucket>().WhereEq("bucketKey", key).FirstAsync();
+        if (cur == null || cur.expireAt <= now) { return 0L; }
+        return cur.countVal > 0L ? cur.countVal : 0L;
+    }
+
+    public static async long GetWindowCountAsync(string rawKey) {
+        AppServices sv = AppServices.Current();
+        if (sv == null || sv.Db() == null) { return 0L; }
+        IDbConnection db = await sv.Db().Acquire();
+        if (db == null) { return 0L; }
+        try {
+            return await GetWindowCountOnDbAsync(db, rawKey);
+        } finally {
+            sv.Db().Release(db);
+        }
+    }
+
+    /* 乐观 CAS 固定窗/配额预占累加：maxVal > 0 时超限直接返回 false；maxVal <= 0 表示无上限纯计数累加。 */
+    public static async bool TryAcquireWindowOnDbAsync(
+        IDbConnection db, string rawKey, long delta, long maxVal, int windowSeconds) {
+        string key = NormKey(rawKey);
+        if (db == null || key.Length == 0 || windowSeconds <= 0) { return false; }
+        long step = delta > 0L ? delta : 1L;
+        if (maxVal > 0L && step > maxVal) { return false; }
+        long now = WebApp.NowSeconds();
+        await MaybePruneOnDbAsync(db, now);
+
+        for (int attempt = 0; attempt < 16; attempt = attempt + 1) {
+            UpdateQuery<SysRateBucket> fastUpd = db.Update<SysRateBucket>()
+                .SetIncr("countVal", step)
+                .SetIncr("version", 1L)
+                .WhereEq("bucketKey", key)
+                .WhereGt("expireAt", now);
+            if (maxVal > 0L) {
+                fastUpd.WhereLt("countVal", maxVal - step + 1L);
+            }
+            int fastInc = await fastUpd.ExecuteAffrowsAsync();
+            if (fastInc > 0) { return true; }
+
+            SysRateBucket cur = await db.Select<SysRateBucket>().WhereEq("bucketKey", key).FirstAsync();
+            if (cur == null) {
+                SysRateBucket fresh = new SysRateBucket();
+                fresh.bucketKey = key;
+                fresh.countVal = step;
+                fresh.windowStart = now;
+                fresh.expireAt = now + (long)windowSeconds;
+                fresh.version = 1L;
+                try {
+                    int ins = await db.Insert<SysRateBucket>(fresh)
+                        .OnConflict("bucketKey")
+                        .IfExistsDoNothing()
+                        .ExecuteAffrowsAsync();
+                    if (ins > 0) { return true; }
+                } catch (Exception _ex) {
+                }
+                continue;
+            }
+            if (cur.expireAt <= now) {
+                int rst = await db.Update<SysRateBucket>()
+                    .Set("countVal", step)
+                    .Set("windowStart", now)
+                    .Set("expireAt", now + (long)windowSeconds)
+                    .Set("version", cur.version + 1L)
+                    .WhereEq("bucketKey", key)
+                    .WhereEq("version", cur.version)
+                    .ExecuteAffrowsAsync();
+                if (rst > 0) { return true; }
+                continue;
+            }
+            long curVal = cur.countVal > 0L ? cur.countVal : 0L;
+            if (maxVal > 0L && curVal + step > maxVal) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    public static async bool TryAcquireWindowAsync(string rawKey, long delta, long maxVal, int windowSeconds) {
+        AppServices sv = AppServices.Current();
+        if (sv == null || sv.Db() == null) { return false; }
+        IDbConnection db = await sv.Db().Acquire();
+        if (db == null) { return false; }
+        try {
+            return await TryAcquireWindowOnDbAsync(db, rawKey, delta, maxVal, windowSeconds);
+        } finally {
+            sv.Db().Release(db);
+        }
+    }
+
+    public static async void IncrementWindowAsync(string rawKey, long delta, int windowSeconds) {
+        bool _ok = await TryAcquireWindowAsync(rawKey, delta, 0L, windowSeconds);
+    }
+
+    public static async void SetBucketTtlOnDbAsync(IDbConnection db, string rawKey, long val, int ttlSeconds) {
+        string key = NormKey(rawKey);
+        if (db == null || key.Length == 0 || ttlSeconds <= 0) { return; }
+        long now = WebApp.NowSeconds();
+        int _d = await db.Delete<SysRateBucket>().WhereEq("bucketKey", key).ExecuteAffrowsAsync();
+        SysRateBucket row = new SysRateBucket();
+        row.bucketKey = key;
+        row.countVal = val;
+        row.windowStart = now;
+        row.expireAt = now + (long)ttlSeconds;
+        row.version = 1L;
+        try {
+            int ins = await db.Insert<SysRateBucket>(row)
+                .OnConflict("bucketKey")
+                .IfExistsDoNothing()
+                .ExecuteAffrowsAsync();
+            if (ins == 0) {
+                int _u = await db.Update<SysRateBucket>()
+                    .Set("countVal", val)
+                    .Set("windowStart", now)
+                    .Set("expireAt", now + (long)ttlSeconds)
+                    .WhereEq("bucketKey", key)
+                    .ExecuteAffrowsAsync();
+            }
+        } catch (Exception _ex) {
+        }
+    }
+
+    public static async void ReleaseDeltaOnDbAsync(IDbConnection db, string rawKey, long releaseDelta) {
+        string key = NormKey(rawKey);
+        if (db == null || key.Length == 0 || releaseDelta <= 0L) { return; }
+        long now = WebApp.NowSeconds();
+        for (int attempt = 0; attempt < 6; attempt = attempt + 1) {
+            SysRateBucket cur = await db.Select<SysRateBucket>().WhereEq("bucketKey", key).FirstAsync();
+            if (cur == null || cur.expireAt <= now) { return; }
+            long next = cur.countVal - releaseDelta;
+            if (next <= 0L) {
+                int del = await db.Delete<SysRateBucket>()
+                    .WhereEq("bucketKey", key)
+                    .WhereEq("version", cur.version)
+                    .ExecuteAffrowsAsync();
+                if (del > 0) { return; }
+            } else {
+                int upd = await db.Update<SysRateBucket>()
+                    .Set("countVal", next)
+                    .Set("version", cur.version + 1L)
+                    .WhereEq("bucketKey", key)
+                    .WhereEq("version", cur.version)
+                    .ExecuteAffrowsAsync();
+                if (upd > 0) { return; }
+            }
+        }
+    }
+
+    public static async void DeleteBucketAsync(string rawKey) {
+        string key = NormKey(rawKey);
+        if (key.Length == 0) { return; }
+        AppServices sv = AppServices.Current();
+        if (sv == null || sv.Db() == null) { return; }
+        IDbConnection db = await sv.Db().Acquire();
+        if (db == null) { return; }
+        try {
+            int _d = await db.Delete<SysRateBucket>().WhereEq("bucketKey", key).ExecuteAffrowsAsync();
+        } finally {
+            sv.Db().Release(db);
+        }
+    }
+
+    public static async bool UpsertCodeOnDbAsync(IDbConnection db, string rawKey, string code, int ttlSeconds) {
+        string key = NormKey(rawKey);
+        if (db == null || key.Length == 0 || code == null || code.Length == 0 || ttlSeconds <= 0) {
+            return false;
+        }
+        long now = WebApp.NowSeconds();
+        await MaybePruneOnDbAsync(db, now);
+        string hash = HashCodeVal(key, code);
+        int _d = await db.Delete<SysVerifyCode>().WhereEq("codeKey", key).ExecuteAffrowsAsync();
+        SysVerifyCode row = new SysVerifyCode();
+        row.codeKey = key;
+        row.codeHash = hash;
+        row.tries = 0;
+        row.expireAt = now + (long)ttlSeconds;
+        row.updatedAt = now;
+        try {
+            int ins = await db.Insert<SysVerifyCode>(row)
+                .OnConflict("codeKey")
+                .IfExistsDoNothing()
+                .ExecuteAffrowsAsync();
+            if (ins > 0) { return true; }
+        } catch (Exception _ex) {
+        }
+        int upd = await db.Update<SysVerifyCode>()
+            .Set("codeHash", hash)
+            .Set("tries", 0)
+            .Set("expireAt", now + (long)ttlSeconds)
+            .Set("updatedAt", now)
+            .WhereEq("codeKey", key)
+            .ExecuteAffrowsAsync();
+        return upd > 0;
+    }
+
+    public static async bool UpsertCodeAsync(string rawKey, string code, int ttlSeconds) {
+        AppServices sv = AppServices.Current();
+        if (sv == null || sv.Db() == null) { return false; }
+        IDbConnection db = await sv.Db().Acquire();
+        if (db == null) { return false; }
+        try {
+            return await UpsertCodeOnDbAsync(db, rawKey, code, ttlSeconds);
+        } finally {
+            sv.Db().Release(db);
+        }
+    }
+
+    public static async int IssueCodeAsync(
+        string key, string cooldownKey, string ipKey, string code,
+        int seconds, int cooldownSeconds, int windowSeconds, int maxSends) {
+        AppServices sv = AppServices.Current();
+        if (sv == null || sv.Db() == null) { return -1; }
+        IDbConnection db = await sv.Db().Acquire();
+        if (db == null) { return -1; }
+        try {
+            if (await IsBucketAliveOnDbAsync(db, cooldownKey)) { return 0; }
+            if (!await TryAcquireWindowOnDbAsync(db, ipKey, 1L, (long)maxSends, windowSeconds)) {
+                return 0;
+            }
+            await SetBucketTtlOnDbAsync(db, cooldownKey, 1L, cooldownSeconds);
+            bool saved = await UpsertCodeOnDbAsync(db, key, code, seconds);
+            return saved ? 1 : -1;
+        } catch (Exception _ex) {
+            return -1;
+        } finally {
+            sv.Db().Release(db);
+        }
+    }
+
+    public static async bool ConsumeCodeAsync(string rawKey, string code, int maxTries) {
+        string key = NormKey(rawKey);
+        if (key.Length == 0 || code == null || code.Length == 0) { return false; }
+        AppServices sv = AppServices.Current();
+        if (sv == null || sv.Db() == null) { return false; }
+        IDbConnection db = await sv.Db().Acquire();
+        if (db == null) { return false; }
+        try {
+            long now = WebApp.NowSeconds();
+            SysVerifyCode cur = await db.Select<SysVerifyCode>().WhereEq("codeKey", key).FirstAsync();
+            if (cur == null) { return false; }
+            if (cur.expireAt <= now || cur.tries >= maxTries) {
+                int _d0 = await db.Delete<SysVerifyCode>().WhereEq("codeKey", key).ExecuteAffrowsAsync();
+                return false;
+            }
+            string want = HashCodeVal(key, code);
+            if (!AuthToken.Equal(cur.codeHash, want)) {
+                if (cur.tries + 1 >= maxTries) {
+                    int _d1 = await db.Delete<SysVerifyCode>().WhereEq("codeKey", key).ExecuteAffrowsAsync();
+                } else {
+                    int _u1 = await db.Update<SysVerifyCode>()
+                        .Set("tries", cur.tries + 1)
+                        .Set("updatedAt", now)
+                        .WhereEq("codeKey", key)
+                        .WhereEq("tries", cur.tries)
+                        .ExecuteAffrowsAsync();
+                }
+                return false;
+            }
+            int consumed = await db.Delete<SysVerifyCode>()
+                .WhereEq("codeKey", key)
+                .WhereEq("codeHash", want)
+                .WhereLt("tries", maxTries)
+                .WhereGt("expireAt", now)
+                .ExecuteAffrowsAsync();
+            return consumed > 0;
+        } catch (Exception _ex) {
+            return false;
+        } finally {
+            sv.Db().Release(db);
+        }
+    }
+}

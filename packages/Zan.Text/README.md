@@ -1,7 +1,7 @@
 # Zan.Text
 
 文本处理（纯 Zan，无原生依赖）。`using System.Text;` /
-`using System.Text.RegularExpressions;` / `using System.Text.Html;` 按需拉入，
+`using Zan.Text.RegularExpressions;` / `using Zan.Text.Html;` 按需拉入，
 命名空间保留零破坏。
 BM25 全文检索与分词器（`Bm25Index` / `TextTokenizer`）已移到 Zan.Data 的
 `System.Data.Search`：它们靠 `System.Json` 持久化状态，留在本包会让
@@ -16,9 +16,9 @@ Zan.Text 与 Zan.Json 互相依赖。
 | `Fuzzy.zan` | 模糊匹配 |
 | `Template.zan` | 文本模板（占位符展开） |
 | `TextTable.zan` | 等宽文本表格 |
-| `RegularExpressions/` | 正则引擎（Regex/Match/RegexProgram，`System.Text.RegularExpressions`） |
-| `Html/` | HTML 容错解析 + CSS 选择器查询 + HTML 消毒器（`System.Text.Html`） |
-| `CodePage/Gbk.zan` | CP936（GBK）编解码（`System.Text.CodePage`），映射表在 `CodePage/GbkTable.zan` |
+| `RegularExpressions/` | 正则引擎（Regex/Match/RegexProgram，`Zan.Text.RegularExpressions`） |
+| `Html/` | HTML 容错解析 + CSS 选择器查询 + HTML 消毒器（`Zan.Text.Html`） |
+| `CodePage/Gbk.zan` | CP936（GBK）编解码（`Zan.Text.CodePage`），映射表在 `CodePage/GbkTable.zan` |
 
 ## 不在包内
 

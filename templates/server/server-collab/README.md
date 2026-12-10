@@ -23,7 +23,7 @@ MVC 框架之上。**零 Redis、零外部服务依赖**：默认 SQLite（WAL�
 | 备份恢复（T16） | 管理页一键备份（VACUUM INTO 快照 + uploads.zip + manifest）、保留 7 份轮转、跨 worker 锁、zip 下载 |
 
 框架本身（路由、请求上下文、钩子、视图、验证、会话、限流、请求锁、
-服务器引导）在标准库 `System.Web`（`WebApp`、`Router`、`HttpContext`、
+服务器引导）在标准库 `Zan.Web`（`WebApp`、`Router`、`HttpContext`、
 `Controller`、`View`、`WebServer`、`ApiDocs`…）。模板只保留属于本应用的
 部分：配置、DB、缓存、各域控制器、模型与视图。
 
@@ -240,14 +240,14 @@ crashing.
 | Default ORM | `src/model/`, `framework/Db.zan` | `System.Data.Orm` models, config-driven engine |
 | Default cache | `framework/Cache.zan` | in-memory TTL; Redis via `System.Data.Redis` on async path |
 | External config | `config/app.json`, `framework/Cfg.zan` | runtime-loaded, not compiled in |
-| High-performance routing | `System.Web.Router` | static-first match + `{param}`, 404/405 |
-| Rate limiting | `System.Web.Hooks` | global + per-route fixed windows, 429 |
+| High-performance routing | `Zan.Web.Router` | static-first match + `{param}`, 404/405 |
+| Rate limiting | `Zan.Web.Hooks` | global + per-route fixed windows, 429 |
 | Auth / sessions | `WebApp.AuthUser`, `Sessions` | Bearer token or session cookie, `.Auth()` guard |
-| Lifecycle hooks | `System.Web.Hooks` | typed delegates, run in order |
-| In-memory views | `System.Web.View` | templates loaded ONCE at startup |
+| Lifecycle hooks | `Zan.Web.Hooks` | typed delegates, run in order |
+| In-memory views | `Zan.Web.View` | templates loaded ONCE at startup |
 | Streaming uploads | `.Upload()` routes | body streamed to disk in 64KB chunks |
-| Validation | `System.Web.Validate` | Require/MaxLen/IsInt/OneOf + SafeFileName |
-| Shared-memory tables | `System.Web.RouteTable` / `RouteStats` / `PermTable` | route attributes, per-route timings, role×route rights across workers |
+| Validation | `Zan.Web.Validate` | Require/MaxLen/IsInt/OneOf + SafeFileName |
+| Shared-memory tables | `Zan.Web.RouteTable` / `RouteStats` / `PermTable` | route attributes, per-route timings, role×route rights across workers |
 
 ## Workers & scaling
 

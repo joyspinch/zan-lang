@@ -97,5 +97,5 @@ Pointer（`"-"` 表示数组末尾追加）。补丁应用在**副本**上并返
 
 ## 依赖
 
-`pattern` / `patternProperties` 用 `System.Text.RegularExpressions`
+`pattern` / `patternProperties` 用 `Zan.Text.RegularExpressions`
 （`Zan.Text` 的正则引擎）；字符串长度用 stdlib `System.Text.Encoding`。

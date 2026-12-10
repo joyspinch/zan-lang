@@ -6,16 +6,16 @@ Enterprise web application skeleton modeled on a production swoole (ZxPHP)
 framework, rebuilt on Zan's coroutine runtime — a layered controller/model
 structure, an external config file, and the ORM and cache wired in by default.
 
-本包以**包（基座）**形态存在，不再是一个项目：应用按层 `using Zan.Web.*;`
+本包以**包（基座）**形态存在，不再是一个项目：应用按层 `using Zan.Mvc.*;`
 引用包源（zanc 自动发现拉入），框架随包升级，应用代码零改动——非侵入。
 
 分层两件事：
 
-- **`Zan.Mvc` 包（本目录）** — 应用框架层与管理台：引导（`Zan.Web.Core.Boot`）、
+- **`Zan.Mvc` 包（本目录）** — 应用框架层与管理台：引导（`Zan.Mvc.Core.Boot`）、
   配置/DB/缓存上下文、鉴权 RBAC、设置、Schema + 种子挂点、指标、任务宿主、
   sys 实体与 DAO、三个控制器基类（`AppController` / `ApiController` /
   `AdminController`），以及管理台与前台控制器、随包视图与静态资产。
-- **`Zan.Web` 包（`System.Web` 命名空间）** — Web 内核：`WebApp`、`Router`、`HttpContext`、
+- **`Zan.Web` 包（`Zan.Web` 命名空间）** — Web 内核：`WebApp`、`Router`、`HttpContext`、
   `Controller`、`View`、`WebServer`，与 `RouteTable` / `RouteStats` /
   `PermTable`；GEO 协议件（`GeoMeta` / `GeoSchema` / `Sitemap` /
   `RobotsTxt` / `LlmsTxt`）与内容源委托（`SitemapSource` /
@@ -29,7 +29,7 @@ structure, an external config file, and the ORM and cache wired in by default.
 ```
 zan.pkg                 包清单（版本随包演进）
 src/Zan/Web/            包源码。目录是工程组织（Framework/Modules 两块），
-                        命名空间与目录同构（Zan.Web.*），不随目录加深
+                        命名空间与目录同构（Zan.Mvc.*），不随目录加深
   Framework/              框架层：所有模块共享的件；业务模块只依赖它
     Core/                   基建：Boot 引导 · Cfg 配置 · Db/DbContext · Schema
     Services/               业务支撑：JobHost 任务宿主 · Cache/CacheContext · Metrics ·
@@ -82,10 +82,10 @@ wwwroot/                唯一 Web 可达目录，挂载在 /static（css/js/ven
 
 ### 目录 ↔ namespace ↔ URL 三者同构
 
-`Modules/<模块>/Controller/` 以下的目录 == namespace（`Zan.Web.` 以下）==
-URL 族：`Controller/Admin/System/UsersController.zan` ↔ `Zan.Web.Admin.System` ↔
+`Modules/<模块>/Controller/` 以下的目录 == namespace（`Zan.Mvc.` 以下）==
+URL 族：`Controller/Admin/System/UsersController.zan` ↔ `Zan.Mvc.Admin.System` ↔
 `/admin/system/*`。`Model/`、`Dao/` 层段保留在 namespace
-（`Zan.Web.Model[.子族]`、`Zan.Web.Dao[.子族]`）。模块目录名（Sys、Crud）
+（`Zan.Mvc.Model[.子族]`、`Zan.Mvc.Dao[.子族]`）。模块目录名（Sys、Crud）
 是纯物理分组——不入 namespace、不入 URL。
 
 为什么：RBAC 权限码就是 `namespace.Class.Action`
@@ -626,15 +626,15 @@ after registering routes to use the same startup behavior.
 | Default ORM | `Modules/Sys/Model`, `Framework/Core/Db.zan` | `System.Data.Orm` models, config-driven engine |
 | Default cache | `Framework/Services/Cache.zan` | in-memory TTL; Redis via `System.Data.Redis` on async path |
 | External config | `config/app.json`, `Framework/Core/Cfg.zan` | runtime-loaded, not compiled in |
-| High-performance routing | `System.Web.Router` | static-first match + `{param}`, 404/405 |
-| Rate limiting | `System.Web.Hooks` | global + per-route fixed windows, 429 |
+| High-performance routing | `Zan.Web.Router` | static-first match + `{param}`, 404/405 |
+| Rate limiting | `Zan.Web.Hooks` | global + per-route fixed windows, 429 |
 | Auth / sessions | `WebApp.AuthUser`, `Sessions` | Bearer token or session cookie, `.Auth()` guard |
-| Lifecycle hooks | `System.Web.Hooks` | typed delegates, run in order |
-| In-memory views | `System.Web.View` | templates loaded ONCE at startup |
+| Lifecycle hooks | `Zan.Web.Hooks` | typed delegates, run in order |
+| In-memory views | `Zan.Web.View` | templates loaded ONCE at startup |
 | Streaming uploads | `.Upload()` routes | body streamed to disk in 64KB chunks |
-| Validation | `System.Web.Validate` | Require/MaxLen/IsInt/OneOf + SafeFileName |
+| Validation | `Zan.Web.Validate` | Require/MaxLen/IsInt/OneOf + SafeFileName |
 | Scheduled jobs | `src/Feature/JobHost.zan`, `/admin/system/jobs` | in-process scheduler: second-granularity intervals, DB optimistic-lock claim (multi-worker safe), built-in kinds (`ping`, `log.cleanup`), run history with pruning |
-| Shared-memory tables | `System.Web.RouteTable` / `RouteStats` / `PermTable` | route attributes, per-route timings, role×route rights across workers |
+| Shared-memory tables | `Zan.Web.RouteTable` / `RouteStats` / `PermTable` | route attributes, per-route timings, role×route rights across workers |
 
 ## Workers & scaling
 
@@ -786,8 +786,8 @@ logged at the `[log].slowSqlMs` / `[log].slowMs` thresholds.
 
 ```zan
 using System;
-using System.Web;
 using Zan.Web;
+using Zan.Mvc;
 
 class Program {
     static void Main() {
@@ -823,7 +823,7 @@ zanc src/main.zan src/**/*.zan \
 
 ### 管理台外壳解耦与插件扩展点（`AdminShell` + `window.ZanAdmin`）
 
-- **服务端插槽 `Zan.Web.Core.AdminShell`**：`AdminController.Layout()` 将额外样式、脚本、按需懒加载模块清单、顶栏部件与悬浮按钮输出至 `views/Admin/layout.html` 的 `{{{shellStyles}}}`、`{{{shellScripts}}}`、`{{{shellModules}}}`、`{{{topWidgets}}}`、`{{{fabWidgets}}}`。默认注册 `admin-alert-bell`（按 `Monitor.Index` 权限裁减）与 `admin-ai-fab`，应用或模块可通过 `AdminShell.AddStyle` / `AddScript` / `AddModule` / `RemoveModule` / `AddTopWidget` / `AddFabWidget` / `RemoveTopWidget` / `RemoveFabWidget` / `Clear` 增删外壳挂件而无需修改 `layout.html`；`AddModule(selector, scriptUrl, styleUrl, tabPrefix, tabParam)` 以 CSP 安全的 HTML 转义 JSON 清单下发，不触发内联脚本；Crud 设计表菜单由 `Modules/Crud/Services/CrudMenu.zan` 经 `[ModuleInitializer]` 注册到 `MvcHooks.OnMenu`。
+- **服务端插槽 `Zan.Mvc.Core.AdminShell`**：`AdminController.Layout()` 将额外样式、脚本、按需懒加载模块清单、顶栏部件与悬浮按钮输出至 `views/Admin/layout.html` 的 `{{{shellStyles}}}`、`{{{shellScripts}}}`、`{{{shellModules}}}`、`{{{topWidgets}}}`、`{{{fabWidgets}}}`。默认注册 `admin-alert-bell`（按 `Monitor.Index` 权限裁减）与 `admin-ai-fab`，应用或模块可通过 `AdminShell.AddStyle` / `AddScript` / `AddModule` / `RemoveModule` / `AddTopWidget` / `AddFabWidget` / `RemoveTopWidget` / `RemoveFabWidget` / `Clear` 增删外壳挂件而无需修改 `layout.html`；`AddModule(selector, scriptUrl, styleUrl, tabPrefix, tabParam)` 以 CSP 安全的 HTML 转义 JSON 清单下发，不触发内联脚本；Crud 设计表菜单由 `Modules/Crud/Services/CrudMenu.zan` 经 `[ModuleInitializer]` 注册到 `MvcHooks.OnMenu`。
 - **前端生命周期总线 `window.ZanAdmin`**：`wwwroot/js/admin.js` 仅保留工作区标签（含 `ad-pane` 保活与 `[data-fullbleed]` 全幅工作区）、碎片面板、`Layer` 弹层、通用委托与 Ctrl+K 命令面板内核，并通过 `ZanAdmin.onInit(fn)`、`onMount(fn)`、`onUnmount(fn)`、`onActivate(fn)`、`onDeactivate(fn)`、`registerDirtyGuard(fn)`、`registerCommand(provider)`、`registerModule(selector, spec)`、`registerTabKey(prefixOrFn, paramName)` 与 `isPaneInteractive(target, ev)` 挂载独立业务脚本与按需懒加载大型工作区（如无限画布/可视化编排器），不修改 `admin.js`。
 `config/app.json`（配置永远是应用所有，不编译进二进制）——从包复制一次后
 归应用所有，框架更新不覆盖。
@@ -1087,7 +1087,7 @@ Streamed file uploads with a deny-by-default extension whitelist.
 ## Public site discoverability (RSS / sitemap / robots / llms.txt / tags)
 
 Five machine-facing surfaces served next to the human pages. **The protocol
-layer owns the shape, the application layer owns the content**: `System.Web`
+layer owns the shape, the application layer owns the content**: `Zan.Web`
 mounts the routes and renders the XML / text; `ZanWeb.Services.Geo` produces the
 content and hands it over through the `SitemapSource` / `RobotsSource` /
 `LlmsSource` async delegates. A module that wants its own content in the
@@ -1109,12 +1109,12 @@ sitemap joins the aggregation — it does not write a route.
   a `## 博客文章` section with one link per published post (the excerpt as
   description). **`GET /.well-known/llms-full.txt`** is the same source in
   aggregated long form, with the article bodies included.
-- **Who owns what** — `System.Web` only mounts and renders.
+- **Who owns what** — `Zan.Web` only mounts and renders.
   `WebApp.UseSitemapSource()` / `UseRobotsSource()` / `UseLlmsSource()` take an
   async delegate and share the mount point with the static-object form
   (`UseSitemap()` / `UseRobotsTxt()` / `UseLlmsTxt()`), so a path is mounted
   once — never twice, no route collision. The content comes from
-  `Zan.Web.Services.Geo` (site level) plus application module contributors registered
+  `Zan.Mvc.Services.Geo` (site level) plus application module contributors registered
   through `Geo.AddContributor()`. `Boot.Run()` wires the site-level service automatically.
 - **Absolute base** — `site.url` (`站点地址` in 站点设置) is the **only** source
   of absolute URLs, because the sitemap / robots / llms.txt specs require

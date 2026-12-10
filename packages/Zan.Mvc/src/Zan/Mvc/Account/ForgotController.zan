@@ -1,0 +1,119 @@
+using System;
+using System.Data.Orm;
+using System.Security.Cryptography;
+using Zan.Web;
+using Zan.Mvc.Core;
+using Zan.Mvc.Dao;
+using Zan.Mvc.Model;
+using Zan.Mvc.Security;
+using Zan.Mvc.Services;
+using Zan.Mvc;
+
+namespace Zan.Mvc.Account;
+
+/* 找回密码（/forgot）：与注册共用同一卡片外壳与发码通道（Register 的
+   static Page/SendCode，先例同 Login 的共享 static），独立成类是因为
+   屏即类——/forgot 路由曾声明在 Register 里，找找回密码的人不会想到去
+   注册类翻代码。流程开关（auth.reset.enabled）关闭时以重定向登录页作
+   答；重设成功同时升 tokenVersion，使旧密码开启的会话整体失效。 */
+[Route("/forgot")]
+[Custom(Authorization = CustomAuthorization.None)]
+[Description("找回密码")]
+public class ForgotController : AppController {
+    static string Tpl = "Account.ForgotController.Index";
+
+    private static async ViewData ForgotScope(TenantScope ts, string error, string done,
+                                              string email, string comp) {
+        ViewData d = await RegisterController.PageScope(ts, "找回密码", error, done, "", email, comp);
+        d.Set("action", OemBrand.MerchantUrl(ts, "/forgot/submit", comp));
+        d.Set("sendCodeUrl", OemBrand.MerchantUrl(ts, "/forgot/code", comp));
+        return d;
+    }
+
+    [HttpGet]
+    [Description("找回密码")]
+    public async void Index() {
+        TenantScope ts = this.Tenant();
+        int tenantId = ts.hostTenantId;
+        string comp = this.In("company");
+        if (!await Settings.OnFor(tenantId, SettingKeys.ResetEnabled, true)) {
+            this.Ctx().Redirect(OemBrand.MerchantUrl(ts, Routes.PathOf(typeof(LoginController), "Index", Routes.SignIn), comp));
+            return;
+        }
+        this.ViewOf(Tpl, await ForgotScope(ts, "", "", this.In("email"), comp));
+    }
+
+    [HttpPost]
+    [Description("重设密码")]
+    public async void Submit() {
+        TenantScope ts = this.Tenant();
+        int tenantId = ts.hostTenantId;
+        string comp = this.In("company");
+        if (!await Settings.OnFor(tenantId, SettingKeys.ResetEnabled, true)) {
+            this.Ctx().Redirect(OemBrand.MerchantUrl(ts, Routes.PathOf(typeof(LoginController), "Index", Routes.SignIn), comp));
+            return;
+        }
+        string ip = ClientIp.Of(this.Ctx());
+        if (ip.Length > 0 && DistributedStateStore.CanUseDb() && this.DbReady()) {
+            if (!await DistributedStateStore.TryAcquireWindowOnDbAsync(this.Held(), "forgot:submit:ip:" + ip, 1L, 20L, 60)) {
+                this.Ctx().Status(429, "Too Many Requests");
+                this.ViewOf(Tpl, await ForgotScope(ts, "操作过于频繁，请稍后再试", "", this.In("email"), comp));
+                return;
+            }
+        }
+        string email = this.In("email");
+        string pass = this.In("pass");
+        string code = this.In("code");
+        string pwErr = PasswordPolicy.Validate(pass);
+        if (pwErr.Length > 0) {
+            this.ViewOf(Tpl, await ForgotScope(ts, pwErr, "", email, comp));
+            return;
+        }
+        string purpose = tenantId > 0 ? ("reset:" + Convert.ToString(tenantId)) : "reset";
+        if (!await VerifyCode.Accept(purpose, email, code)) {
+            this.ViewOf(Tpl,
+                await ForgotScope(ts, "验证码不正确或已过期", "", email, comp));
+            return;
+        }
+
+        if (!this.DbReady()) {
+            this.ViewOf(Tpl,
+                await ForgotScope(ts, "数据库不可用，请稍后再试", "", email, comp));
+            return;
+        }
+        bool done = false;
+        SysUser u = await this.SysUser.ByTenantEmail(tenantId, email);
+        if (u != null) {
+            int id = u.id;
+            /* 改密码须同时让旧密码开启的会话失效，否则找回的账号仍处于共享状态。 */
+            int n = await this.SysUser.ResetPassword(id, AuthUser.NewHash(pass),
+                WebApp.NowSeconds());
+            done = n > 0;
+            if (done) { AuthUser.Forget(Convert.ToString(id)); }
+        }
+        if (!done) {
+            await AdminSession.WriteNote(this.Held(), this.Ctx(), ts, tenantId,
+                0, email, "自助重设密码", email, false, "该邮箱没有对应的账号");
+            this.ViewOf(Tpl,
+                await ForgotScope(ts, "验证码不正确或已过期，或账号不可重设", "", email, comp));
+            return;
+        }
+        await AdminSession.WriteNote(this.Held(), this.Ctx(), ts, tenantId,
+            u.id, u.username, "自助重设密码",
+            "#" + Convert.ToString(u.id) + " " + u.username, true, email);
+        this.ViewOf(Tpl,
+            await ForgotScope(ts, "", "密码已重设，请用新密码登录", "", comp));
+    }
+
+    [HttpPost]
+    [Description("发送找回密码验证码")]
+    public async void Code() {
+        int tenantId = this.Tenant().hostTenantId;
+        if (!await Settings.OnFor(tenantId, SettingKeys.ResetEnabled, true)) {
+            this.Fail(403, "0403", "找回密码未开放");
+            return;
+        }
+        string purpose = tenantId > 0 ? ("reset:" + Convert.ToString(tenantId)) : "reset";
+        await RegisterController.SendCode(this, purpose, this.In("email"), "重设密码验证码");
+    }
+}
