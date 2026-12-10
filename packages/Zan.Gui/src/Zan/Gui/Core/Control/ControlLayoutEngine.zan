@@ -1,0 +1,948 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+
+namespace Zan.Gui.Core.Control;
+
+// Control 测量、流式/定位排布与增量布局节点缓存引擎（无状态服务，从 Control.Layout 拆出，B-ID244 ③）。
+public class ControlLayoutEngine {
+    internal static bool PrepareBindings(Control host, App app) {
+        if (host.syncingBinding) { return false; }
+        if (host.extra == null && host.UsesBaseSyncBindingCore()) { return true; }
+        Control ownerParent = host.parent;
+        Control root = app != null ? app.rootControl : null;
+        int generation = app != null ? app.inputRootGeneration : 0;
+        long sequence = app != null && app.window != null ? app.window.EventSeq() : 0;
+        host.syncingBinding = true;
+        try {
+            host.SyncBinding();
+        }
+        finally { host.syncingBinding = false; }
+        return host.parent == ownerParent && (host.app == app || (host.app == null && host.FindApp() == app))
+        && (app == null || (app.rootControl == root && app.inputRootGeneration == generation
+        && (app.window == null || app.window.EventSeq() == sequence)));
+    }
+
+    internal static bool IsMeasureHostValid(Control host, App app, Control ownerParent) {
+        if (host.parent != ownerParent) { return false; }
+        if (host.app != app && host.FindApp() != app) { return false; }
+        if (app == null) { return true; }
+        if (app.measurePassId == 0) { return true; }
+        return app.rootControl == app.measurePassRoot
+            && app.inputRootGeneration == app.measurePassGen
+            && (app.window == null || app.window.EventSeq() == app.measurePassEvSeq);
+    }
+
+    internal static void EnsureMeasureStyle(Control host, App app) {
+        int passChainSeq = app.measurePassChainSeq;
+        bool styleOk = host.computedStyleState == 0 && (passChainSeq != 0 && Style.chainActiveSeq == passChainSeq
+            ? host.ComputedStyleCurrentPass(app, app.measurePassRuleSig, app.measurePassAnyMedia, app.measurePassMediaHash, passChainSeq)
+            : host.ComputedStyleCurrent(app));
+        if (!styleOk) {
+            host.ResolveStyle(app, 0);
+        }
+        int passId = app.measurePassId;
+        if (passId != 0 && host.computedStyle != null && host.computedStyleState == 0 && host.computedStyleApp == app) {
+            host.styleValidatedPass = passId;
+            host.styleValidatedApp = app;
+        }
+    }
+
+    internal static void PrepareMeasureStyle(Control host, App app) {
+        Control previous = app.styleCtx;
+        app.styleCtx = host;
+        if (host.app != app) { host.InheritApp(app); }
+        try {
+            if (host.extra == null && host.UsesBaseSyncBindingCore()) {
+                if (!host.syncingBinding) { ControlLayoutEngine.EnsureMeasureStyle(host, app); }
+                return;
+            }
+            if (!ControlLayoutEngine.PrepareBindings(host, app)) { return; }
+            ControlLayoutEngine.EnsureMeasureStyle(host, app);
+        } finally {
+            app.styleCtx = previous;
+        }
+    }
+
+    internal static void MeasureTreeEntry(Control host, App app, int available, bool clamp, bool intrinsic) {
+        bool ownChainPass = Style.chainPassDepth == 0 || Style.chainApp != app;
+        if (ownChainPass) { Style.BeginChainPass(app); }
+        int prevPassId = app.measurePassId;
+        Control prevRoot = app.measurePassRoot;
+        int prevGen = app.measurePassGen;
+        long prevEvSeq = app.measurePassEvSeq;
+        int prevRuleSig = app.measurePassRuleSig;
+        bool prevAnyMedia = app.measurePassAnyMedia;
+        long prevMediaHash = app.measurePassMediaHash;
+        int prevChainSeq = app.measurePassChainSeq;
+        app.measurePassSeq = app.measurePassSeq + 1;
+        if (app.measurePassSeq == 0) { app.measurePassSeq = 1; }
+        app.measurePassId = app.measurePassSeq;
+        app.measurePassRoot = app.rootControl;
+        app.measurePassGen = app.inputRootGeneration;
+        app.measurePassEvSeq = app.window != null ? app.window.EventSeq() : 0;
+        app.measurePassRuleSig = app.CurrentStyleRuleSig();
+        app.measurePassAnyMedia = (app.measurePassRuleSig & 1) != 0;
+        app.measurePassMediaHash = app.measurePassAnyMedia ? Style.PassMediaHash(app) : 0L;
+        app.measurePassChainSeq = Style.chainApp == app ? Style.chainActiveSeq : 0;
+        Control prevCtx = app.styleCtx;
+        try {
+            ControlLayoutEngine.MeasureTreeNode(host, app, available, clamp, intrinsic);
+        } finally {
+            app.measurePassSeq = app.measurePassSeq + 1;
+            if (app.measurePassSeq == 0) { app.measurePassSeq = 1; }
+            app.measurePassId = prevPassId;
+            app.measurePassRoot = prevRoot;
+            app.measurePassGen = prevGen;
+            app.measurePassEvSeq = prevEvSeq;
+            app.measurePassRuleSig = prevRuleSig;
+            app.measurePassAnyMedia = prevAnyMedia;
+            app.measurePassMediaHash = prevMediaHash;
+            app.measurePassChainSeq = prevChainSeq;
+            if (ownChainPass) { Style.EndChainPass(); }
+            app.styleCtx = prevCtx;
+        }
+    }
+
+    internal static void MeasureTreeNode(Control host, App app, int available, bool clamp, bool intrinsic) {
+        int passId = app.measurePassId;
+        if ((host.measuringPass == passId && host.measuringApp == app)
+            || (host.measuringTree && (host.measuringApp == app
+                || (host.measuringAncestors != null && host.measuringAncestors.Contains(app))))) { return; }
+        if (app.layoutCacheActive && ControlLayoutEngine.TryMeasureMemo(host, app, available, clamp, intrinsic)) { return; }
+        bool recordMemo = app.layoutCacheRecording;
+        int memoWidthIn = host.measureWidth;
+        ControlExtra memoEx = host.extra;
+        int memoHintIn = memoEx != null ? memoEx.hintWrapW : 0;
+        int memoWrapIn = memoEx != null ? memoEx.flexWrapMain : 0;
+        int memoReads = recordMemo ? BindingLiveReads.Count() : 0;
+        Control memoParent = host.parent;
+        bool nestedCrossApp = host.measuringTree || (host.measuringPass != 0 && host.measuringApp != app);
+        App previousApp = host.measuringApp;
+        bool previousTree = host.measuringTree;
+        if (nestedCrossApp && previousTree) {
+            if (host.measuringAncestors == null) { host.measuringAncestors = new List<App>(); }
+            host.measuringAncestors.Add(previousApp);
+        }
+        Control prevCtx = app.styleCtx;
+        int previousWidth = host.measureWidth;
+        bool prevIntrinsic = host.measureIntrinsic;
+        int prevPass = host.measuringPass;
+        app.styleCtx = host;
+        if (nestedCrossApp) { host.measuringTree = true; }
+        host.measuringPass = passId;
+        host.measuringApp = app;
+        host.measureIntrinsic = intrinsic;
+        List<Control> rawChildren = host.RawChildNodes();
+        if (!nestedCrossApp && (rawChildren == null || rawChildren.Count == 0) && host.extra == null
+            && host.UsesBaseSyncBindingCore()
+            && (host.UsesBaseFlowOnlyCore() || host.TrySimpleTextLeafFast())) {
+            ControlLayoutEngine.MeasureTreeInner(host, app, available, clamp);
+            host.measureWidth = previousWidth;
+            host.measureIntrinsic = prevIntrinsic;
+            host.measuringPass = prevPass;
+            host.measuringApp = null;
+            app.styleCtx = prevCtx;
+        } else {
+            try {
+                ControlLayoutEngine.MeasureTreeInner(host, app, available, clamp);
+            } finally {
+                host.measureWidth = previousWidth;
+                host.measureIntrinsic = prevIntrinsic;
+                host.measuringPass = prevPass;
+                if (nestedCrossApp) {
+                    host.measuringTree = previousTree;
+                    host.measuringApp = previousApp;
+                    if (previousTree) {
+                        host.measuringAncestors.RemoveAt(host.measuringAncestors.Count - 1);
+                        if (host.measuringAncestors.Count == 0) { host.measuringAncestors = null; }
+                    }
+                } else {
+                    host.measuringApp = null;
+                }
+                app.styleCtx = prevCtx;
+            }
+        }
+        if (recordMemo && host.parent == memoParent && app.measurePassId == passId) {
+            ControlLayoutEngine.RecordMeasureMemo(host, app, available, clamp, intrinsic, memoWidthIn, memoHintIn, memoWrapIn,
+                BindingLiveReads.Count() != memoReads);
+        }
+    }
+
+    internal static void MeasureTree(Control host, App app, int width) {
+        int previous = host.measureWidth;
+        host.measureWidth = width > 0 ? width : 0;
+        if (app != null && app.measurePassId != 0 && app.measurePassId == app.measurePassSeq
+            && Style.chainPassDepth > 0 && Style.chainApp == app && !host.measuringTree) {
+            ControlLayoutEngine.MeasureTreeNode(host, app, -1, false, false);
+            host.measureWidth = previous;
+            return;
+        }
+        try {
+            ControlLayoutEngine.MeasureTreeEntry(host, app, -1, false, false);
+        } finally {
+            host.measureWidth = previous;
+        }
+    }
+
+    internal static void MeasureTreeInner(Control host, App app, int available, bool clamp) {
+        if (app != null && host.app != app) { host.InheritApp(app); }
+        if (host.extra != null || !host.UsesBaseSyncBindingCore()) {
+            if (!ControlLayoutEngine.PrepareBindings(host, app)) { return; }
+        } else if (host.syncingBinding) {
+            return;
+        }
+        Control ownerParent = host.parent;
+        if (host.fillW) { host.prefW = 0; host.fillW = false; }
+        if (host.fillH) { host.prefH = 0; host.fillH = false; }
+        int passId = app.measurePassId;
+        int passChainSeq = app.measurePassChainSeq;
+        bool styleOk;
+        if (passId != 0 && host.styleValidatedPass == passId && host.styleValidatedApp == app
+            && host.computedStyle != null && host.computedStyleState == 0 && host.computedStyleApp == app) {
+            host.styleValidatedPass = 0;
+            styleOk = true;
+        } else {
+            host.styleValidatedPass = 0;
+            styleOk = host.computedStyleState == 0 && (passChainSeq != 0 && Style.chainActiveSeq == passChainSeq
+                ? host.ComputedStyleCurrentPass(app, app.measurePassRuleSig, app.measurePassAnyMedia, app.measurePassMediaHash, passChainSeq)
+                : host.ComputedStyleCurrent(app));
+        }
+        if (!styleOk) {
+            host.ResolveStyle(app, 0);
+        }
+        StyleBox cs = host.computedStyle;
+        if (available >= 0) {
+            int ml = host.marSet ? host.marL : (cs != null && cs.marL > 0 ? cs.marL : 0);
+            int mr = host.marSet ? host.marR : (cs != null && cs.marR > 0 ? cs.marR : 0);
+            int room = available - ml - mr;
+            if (room < 0) { room = 0; }
+            bool declW = cs != null && (cs.width >= 0 || cs.widthPm >= 0);
+            int width = declW ? host.StyleWidthIn(available) : room;
+            if (clamp && width > room) { width = room; }
+            host.measureWidth = width > 0 ? width : 0;
+        }
+        if (!host.visible || (cs != null && (cs.display == 2 || cs.visible == 0))) {
+            host.measureDependsOnWidth = false;
+            return;
+        }
+        int display = host.StyleDisplay();
+        int wrapMode = cs != null ? cs.wrap : 0;
+        bool dep = host.IsWidthDependentMeasureCore() || display == 4
+            || (display == 1 && wrapMode != 0)
+            || (cs != null && cs.aspect != 0);
+        List<Control> rawChildren = host.RawChildNodes();
+        int childCount = rawChildren.Count;
+        List<Control> preGridItems = null;
+        GridLayoutPlan preGridPlan = null;
+        int preGridAvail = 0 - 2;
+        if (childCount > 0) {
+            bool row = display == 1 && host.StyleFlexDir() != 1;
+            bool intrinsicKids = host.measureIntrinsic || display == 4 || (row && wrapMode == 0);
+            bool deferGridKids = false;
+            int childWidth = !intrinsicKids && !row ? host.WrapContentWidthForLayout() : 0;
+            if (childCount == 1 && !(display == 4 && !host.measureIntrinsic)) {
+                Control child = rawChildren[0];
+                if (child.parent == host) {
+                    if (intrinsicKids) {
+                        ControlLayoutEngine.MeasureTreeNode(child, app, -1, false, true);
+                    } else if (!row && childWidth > 0) {
+                        ControlLayoutEngine.MeasureTreeNode(child, app, childWidth, display == 1, false);
+                    } else {
+                        ControlLayoutEngine.MeasureTreeNode(child, app, -1, false, false);
+                    }
+                    if (child.measureDependsOnWidth) { dep = true; }
+                    if (!ControlLayoutEngine.IsMeasureHostValid(host, app, ownerParent)) { return; }
+                }
+            } else {
+                List<Control> children = host.SnapshotChildrenCached();
+                if (display == 4 && !host.measureIntrinsic) {
+                    for (int i = 0; i < children.Count; i = i + 1) {
+                        Control child = children[i];
+                        if (child.parent != host) { continue; }
+                        ControlLayoutEngine.PrepareMeasureStyle(child, app);
+                        if (!ControlLayoutEngine.IsMeasureHostValid(host, app, ownerParent)) { return; }
+                    }
+                    preGridItems = host.GridItems();
+                    preGridAvail = host.GridMeasureWidth();
+                    int baseGap = cs != null && cs.gap >= 0 ? cs.gap : host.gap;
+                    int gridGap = cs != null && cs.colGap >= 0 ? cs.colGap : baseGap;
+                    preGridPlan = host.PlanGrid(preGridItems, preGridAvail, gridGap);
+                    deferGridKids = host.GridColumnsDefinite(preGridPlan, preGridAvail);
+                }
+                for (int i = 0; i < children.Count; i = i + 1) {
+                    Control child = children[i];
+                    if (child.parent != host) { continue; }
+                    if (deferGridKids) {
+                        StyleBox ccs = child.computedStyle;
+                        if (child.visible && (ccs == null || (ccs.display != 2 && ccs.visible != 0 && ccs.position < 2))) { continue; }
+                        ControlLayoutEngine.MeasureTreeNode(child, app, -1, false, false);
+                    } else if (intrinsicKids) {
+                        ControlLayoutEngine.MeasureTreeNode(child, app, -1, false, true);
+                    } else if (!row && childWidth > 0) {
+                        ControlLayoutEngine.MeasureTreeNode(child, app, childWidth, display == 1, false);
+                    } else {
+                        ControlLayoutEngine.MeasureTreeNode(child, app, -1, false, false);
+                    }
+                    if (child.measureDependsOnWidth) { dep = true; }
+                    if (!ControlLayoutEngine.IsMeasureHostValid(host, app, ownerParent)) { return; }
+                }
+            }
+        }
+        host.measureDependsOnWidth = dep;
+        int keepW = host.prefW;
+        int keepH = host.prefH;
+        bool keepSet = host.prefSet;
+        host.OnMeasure(app);
+        if (childCount == 0 && !keepSet && host.UsesBaseFlowOnlyCore()) { return; }
+        if (!ControlLayoutEngine.IsMeasureHostValid(host, app, ownerParent)) { return; }
+        if (keepSet) {
+            if (keepW > 0) { host.prefW = keepW; }
+            if (keepH > 0) { host.prefH = keepH; }
+            host.prefSet = true;
+        }
+        ControlLayoutEngine.MeasureContent(host, app, preGridItems, preGridPlan, preGridAvail);
+    }
+
+    internal static void MeasureInWidth(Control host, App app, int available, bool clamp) {
+        int avail = available > 0 ? available : 0;
+        if (app != null && app.measurePassId != 0 && app.measurePassId == app.measurePassSeq
+            && Style.chainPassDepth > 0 && Style.chainApp == app) {
+            ControlLayoutEngine.MeasureTreeNode(host, app, avail, clamp, false);
+            return;
+        }
+        ControlLayoutEngine.MeasureTreeEntry(host, app, avail, clamp, false);
+    }
+
+    internal static int WrapContentWidth(Control host) {
+        int width = host.measureWidth;
+        if (width < 0) {
+            width = host.hintWrapW;
+            if (host.StyleDeclaresWidth()) { width = host.StyleWidthIn(width); }
+            else if (host.prefSet && host.prefW > 0) { width = host.prefW; }
+            else if (width <= 0) { width = host.prefW; }
+        }
+        return width - host.StyleInsetL() - host.StyleInsetR();
+    }
+
+    internal static void PropagateWrapHint(Control host) {
+        int inner = host.WrapContentWidthForLayout();
+        if (inner <= 0) { return; }
+        bool flex = host.StyleDisplay() == 1;
+        bool flexRow = flex && host.StyleFlexDir() != 1;
+        List<Control> rawChildren = host.RawChildNodes();
+        for (int i = 0; i < rawChildren.Count; i = i + 1) {
+            Control c = rawChildren[i];
+            if (c.hintWrapW > 0) { continue; }
+            if (flex && flexRow) { continue; }
+            c.hintWrapW = inner;
+        }
+    }
+
+    internal static int CollapseMargins(int a, int b) {
+        if (a >= 0 && b >= 0) { return a > b ? a : b; }
+        if (a < 0 && b < 0) { return a < b ? a : b; }
+        int hi = a > b ? a : b;
+        int lo = a < b ? a : b;
+        return hi + lo;
+    }
+
+    internal static bool FlowSepT(Control host) {
+        StyleBox sb = host.computedStyle;
+        if (sb == null) { return true; }
+        if (sb.bfc != 0 || sb.overflowCss == 1 || sb.position >= 2) { return true; }
+        if (sb.display != 3) { return true; }
+        return host.StyleInsetT() > 0;
+    }
+
+    internal static bool FlowSepB(Control host) {
+        StyleBox sb = host.computedStyle;
+        if (sb == null) { return true; }
+        if (sb.bfc != 0 || sb.overflowCss == 1 || sb.position >= 2) { return true; }
+        if (sb.display != 3) { return true; }
+        return host.StyleInsetB() > 0;
+    }
+
+    internal static int FlowMarT(Control c) {
+        int m = c.StyleMarT();
+        if (c.StyleDisplay() != 3 || ControlLayoutEngine.FlowSepT(c)) { return m; }
+        List<Control> kk = c.FlexKids();
+        if (kk.Count == 0) { return m; }
+        return ControlLayoutEngine.CollapseMargins(m, ControlLayoutEngine.FlowMarT(kk[0]));
+    }
+
+    internal static int FlowMarB(Control c) {
+        int m = c.StyleMarB();
+        if (c.StyleDisplay() != 3 || ControlLayoutEngine.FlowSepB(c)) { return m; }
+        List<Control> kk = c.FlexKids();
+        if (kk.Count == 0) { return m; }
+        return ControlLayoutEngine.CollapseMargins(m, ControlLayoutEngine.FlowMarB(kk[kk.Count - 1]));
+    }
+
+    internal static bool IsEmptyFlowBlock(Control c) {
+        if (c.StyleDisplay() != 3) { return false; }
+        if (c.FlowEntries().Count > 0) { return false; }
+        StyleBox sb = c.computedStyle;
+        if (sb != null) {
+            if (sb.height > 0 || sb.heightPm > 0
+            || sb.minH > 0 || sb.minHPm > 0) { return false; }
+            if (sb.BorderTopPx() > 0 || sb.BorderBottomPx() > 0) { return false; }
+            if (c.StyleInsetT() > 0 || c.StyleInsetB() > 0) { return false; }
+        }
+        return true;
+    }
+
+    internal static void MeasureFlow(Control host, App app) {
+        if (host.prefW > 0 && host.prefH > 0) { return; }
+        bool leafCanWrap;
+        if (host.MeasureSimpleTextLeafFast(out leafCanWrap)) {
+            if (leafCanWrap) { host.measureDependsOnWidth = true; }
+            return;
+        }
+        ControlLayoutEngine.MeasureFlowEntries(host, app, host.FlowEntries());
+    }
+
+    internal static void MeasureFlowEntries(Control host, App app, List<FlowEntry> es) {
+        if (es.Count == 0 || (host.prefW > 0 && host.prefH > 0)) { return; }
+        int sumH = 0;
+        int maxW = 0;
+        int rows = 0;
+        bool sepT = ControlLayoutEngine.FlowSepT(host);
+        bool sepB = ControlLayoutEngine.FlowSepB(host);
+        int pending = 0 - 1;  // 待结算的塌陷链（-1 = 还没有占高块）
+        int wrapW = host.WrapContentWidthForLayout();
+        List<FlowEntry> seg = null;
+        List<FloatIntrusion> floats = null;
+        int ownFloats = 0;
+        if (host.hostFloats != null && host.hostFloats.Count > 0) {
+            host.measureDependsOnWidth = true;
+            floats = new List<FloatIntrusion>();
+            for (int fi = 0; fi < host.hostFloats.Count; fi = fi + 1) {
+                floats.Add(host.hostFloats[fi]);
+            }
+            ownFloats = floats.Count;
+        }
+        int segY = 0;
+        for (int i = 0; i <= es.Count; i = i + 1) {
+            FlowEntry e = i < es.Count ? es[i] : null;
+            Control c = e != null ? e.kid : null;
+            if (e != null && (c == null || c.StyleInlineLevel() == 1)) {
+                if (seg == null) {
+                    seg = new List<FlowEntry>();
+                    segY = sumH + (pending > 0 ? pending : 0);
+                }
+                seg.Add(e);
+                continue;
+            }
+            if (seg != null && seg.Count > 0) {
+                host.measureDependsOnWidth = true;
+                FlowSegment fs2 = host.FlowLayoutSegment(
+                seg, wrapW > 0 ? wrapW : 0, 0, floats, segY);
+                seg = null;
+                if (fs2.lines.Count > 0) {
+                    if (pending >= 0) { sumH = sumH + ControlLayoutEngine.CollapseMargins(pending, 0); }
+                    pending = 0;
+                    sumH = sumH + fs2.height;
+                    int lw = 0;
+                    for (int li = 0; li < fs2.lines.Count; li = li + 1) {
+                        int w2 = fs2.lines[li].xOff + fs2.lines[li].width;
+                        if (w2 > lw) { lw = w2; }
+                    }
+                    if (lw > maxW) { maxW = lw; }
+                    rows = rows + 1;
+                }
+            }
+            if (c == null) { break; }
+            if (c.StyleFloat() != 0) {
+                host.measureDependsOnWidth = true;
+                if (floats == null) { floats = new List<FloatIntrusion>(); }
+                int fy = sumH + (pending > 0 ? pending : 0);
+                for (int oi = ownFloats; oi < floats.Count; oi = oi + 1) {
+                    if (floats[oi].yTop > fy) { fy = floats[oi].yTop; }
+                }
+                int fw = c.StyleDeclaresWidthAbs()
+                ? c.StyleWidthIn(wrapW) : c.prefW;
+                int fwm = (fw > 0 ? fw : 0) + c.StyleMarL() + c.StyleMarR();
+                if (fwm > maxW) { maxW = fwm; }
+                host.PlaceFloatKid(floats, c, wrapW > 0 ? wrapW : 0, fy,
+                0, 0, false);
+                continue;
+            }
+            bool empty = ControlLayoutEngine.IsEmptyFlowBlock(c);
+            int kmt = empty ? c.StyleMarT() : ControlLayoutEngine.FlowMarT(c);
+            int kmb = empty ? c.StyleMarB() : ControlLayoutEngine.FlowMarB(c);
+            int clr = c.StyleClear();
+            int clear = 0;
+            if (clr != 0) {
+                int clearY = LineBox.ClearY(
+                floats, clr, sumH + (pending > 0 ? pending : 0));
+                int need = clearY - sumH;
+                if (need > 0) { clear = need; }
+            }
+            int h = 0;
+            if (!empty) {
+                h = c.StyleHeightIn(0);
+                if (h < 0) { h = 0; }
+            }
+            int w = 0;
+            if (c.StyleDeclaresWidthAbs()) { w = c.StyleWidthIn(0); }
+            else { w = c.prefW; }
+            w = w + c.MarMain(true);  // 水平 margin 不塌陷，照常计宽
+            if (w > maxW) { maxW = w; }
+            if (empty) {
+                int withMt = pending < 0 ? kmt : ControlLayoutEngine.CollapseMargins(pending, kmt);
+                pending = ControlLayoutEngine.CollapseMargins(withMt, kmb);
+                continue;
+            }
+            int withMt2 = pending < 0 ? kmt : ControlLayoutEngine.CollapseMargins(pending, kmt);
+            if (floats != null && floats.Count > 0) {
+                host.SetHostFloats(c, floats,
+                c.StyleMarL() + c.StyleInsetL(),
+                sumH + withMt2 + c.StyleInsetT());
+                if (!c.StyleDeclaresHeightAbs()) {
+                    c.prefH = 0;
+                    c.fillH = false;
+                    ControlLayoutEngine.MeasureFlow(c, null);
+                    h = c.prefH;
+                    if (h < 0) { h = 0; }
+                }
+            } else {
+                c.hostFloats = null;
+            }
+            if (pending < 0) {
+                if (sepT) { sumH = sumH + withMt2; }
+            } else {
+                sumH = sumH + withMt2;
+            }
+            pending = kmb;
+            sumH = sumH + clear;
+            sumH = sumH + h;
+            rows = rows + 1;
+        }
+        if (floats != null && floats.Count > ownFloats && host.computedStyle != null
+        && host.computedStyle.bfc != 0) {
+            for (int i = ownFloats; i < floats.Count; i = i + 1) {
+                if (floats[i].yBot > sumH) { sumH = floats[i].yBot; }
+            }
+        }
+        if (rows > 1) { sumH = sumH + host.StyleGap() * (rows - 1); }
+        if (pending > 0 && sepB && rows > 0) { sumH = sumH + pending; }
+        else if (pending > 0 && sepT && sepB && rows == 0) { sumH = sumH + pending; }
+        if (host.prefH <= 0 && sumH > 0) {
+            host.prefH = sumH + host.StyleInsetT() + host.StyleInsetB();
+            host.fillH = true;
+        }
+        if (host.prefW <= 0 && maxW > 0) {
+            host.prefW = maxW + host.StyleInsetL() + host.StyleInsetR();
+            host.fillW = true;
+        }
+    }
+
+    internal static void MeasureContent(Control host, App app, List<Control> preGridItems,
+                                        GridLayoutPlan preGridPlan, int preGridAvail) {
+        List<FlowEntry> entries = null;
+        int disp = host.StyleDisplay();
+        if (host.RawChildNodes().Count == 0) {
+            if (host.UsesBaseFlowOnlyCore()) { return; }
+            if (disp != 1 && disp != 4 && host.TrySimpleTextLeafFast()) {
+                ControlLayoutEngine.MeasureFlow(host, app);
+                return;
+            }
+            entries = host.FlowEntries();
+            if (entries.Count == 0) { return; }
+        }
+        if (disp == 1) {
+            host.MeasureFlexContent(app);
+            return;
+        }
+        if (disp == 4) {
+            host.MeasureGridContent(app, preGridItems, preGridPlan, preGridAvail);
+            return;
+        }
+        if (entries != null) { ControlLayoutEngine.MeasureFlowEntries(host, app, entries); }
+        else { ControlLayoutEngine.MeasureFlow(host, app); }
+    }
+
+    internal static int FitSize(int requested, int available) {
+        if (requested < 0) { return 0; }
+        if (available < 0) { return 0; }
+        if (requested > available) { return available; }
+        return requested;
+    }
+
+    internal static int FitGap(int requested, int available) {
+        if (requested < 0 || available <= 0) { return 0; }
+        if (requested > available) { return available; }
+        return requested;
+    }
+
+    internal static void ArrangeScrollTail(Control host) {
+        if (!host.IsScrollContainer()) { return; }
+        Rect view = host.ScrollViewport();
+        int previousX = host.scrollX;
+        int previousY = host.scrollY;
+        int bottom = view.y;
+        int right = view.x;
+        List<Control> rawChildren = host.RawChildNodes();
+        for (int i = 0; i < rawChildren.Count; i = i + 1) {
+            Control c = rawChildren[i];
+            if (!c.StyleVisible() || c.StylePosition() >= 2) { continue; }
+            int b = c.by + c.bh;
+            if (b > bottom) { bottom = b; }
+            int r = c.bx + c.bw;
+            if (r > right) { right = r; }
+        }
+        int width = Math.Max(0, view.width);
+        int height = Math.Max(0, view.height);
+        host.scrollExtent = Math.Max(height, bottom + host.StylePadB() - view.y);
+        host.scrollExtentX = Math.Max(width, right + host.StylePadR() - view.x);
+        host.scrollY = Math.Max(0, Math.Min(host.scrollY, host.scrollExtent - height));
+        host.scrollX = Math.Max(0, Math.Min(host.scrollX, host.scrollExtentX - width));
+        int dy = 0 - host.scrollY;
+        int dx = 0 - host.scrollX;
+        if (dy != 0 || dx != 0) {
+            for (int i = 0; i < rawChildren.Count; i = i + 1) {
+                if (rawChildren[i].StylePosition() == 3) { continue; }
+                rawChildren[i].ShiftTree(dx, dy);
+            }
+        }
+        host.scrollTailArranged = true;
+        host.NotifyScrollChanged(previousX, previousY);
+    }
+
+    internal static long LayoutFingerprint(Control host) {
+        long h = 17L;
+        StyleBox cs = host.computedStyle;
+        if (!host.visible || (cs != null && (cs.display == 2 || cs.visible == 0))) { return h * 31L + 7L; }
+        if (host.bw > 0 && host.bh > 0) { h = h * 31L + (long)host.bx; h = h * 31L + (long)host.by; }
+        h = h * 31L + (long)host.bw; h = h * 31L + (long)host.bh;
+        h = h * 31L + (long)host.prefW; h = h * 31L + (long)host.prefH;
+        h = h * 31L + (long)host.scrollX; h = h * 31L + (long)host.scrollY;
+        h = h * 31L + (long)host.scrollExtent; h = h * 31L + (long)host.scrollExtentX;
+        h = h * 31L + (long)host.measureWidth;
+        h = h * 31L + (long)((host.visible ? 1 : 0) | (host.prefSet ? 2 : 0) | (host.fillW ? 4 : 0) | (host.fillH ? 8 : 0)
+            | (host.measureDependsOnWidth ? 16 : 0) | (host.scrollTailArranged ? 32 : 0));
+        ControlExtra ex = host.extra;
+        if (ex != null) {
+            h = h * 31L + (long)ex.hintWrapW;
+            h = h * 31L + (long)ex.flexWrapMain;
+            h = h * 31L + (long)ex.flexMeasMain;
+        }
+        List<Control> rawChildren = host.RawChildNodes();
+        int count = rawChildren.Count;
+        h = h * 31L + (long)count;
+        for (int i = 0; i < count; i = i + 1) { h = h * 1000003L + ControlLayoutEngine.LayoutFingerprint(rawChildren[i]); }
+        return h;
+    }
+
+    internal static void ShiftTree(Control host, int dx, int dy) {
+        host.bx = host.bx + dx;
+        host.by = host.by + dy;
+        List<Control> rawChildren = host.RawChildNodes();
+        for (int i = 0; i < rawChildren.Count; i = i + 1) {
+            if (rawChildren[i].StylePosition() == 3) { continue; }
+            rawChildren[i].ShiftTree(dx, dy);
+        }
+    }
+
+    internal static void ArrangeBounds(Control host, int px, int py, int pw, int ph) {
+        if (pw < 0) { pw = 0; }
+        if (ph < 0) { ph = 0; }
+        host.scrollTailArranged = false;
+        host.bx = px;
+        host.by = py;
+        host.bw = pw;
+        host.bh = ph;
+        App app = host.app;
+        host.arrangeCommitSeq = app != null ? app.layoutCommitSeq : 0;
+        if (!host.everLaidOut || host.bw != host.lastBw || host.bh != host.lastBh) {
+            if (app != null) { app.layoutEventsDirty = true; }
+        }
+    }
+
+    internal static void Arrange(Control host, int px, int py, int pw, int ph) {
+        ControlLayoutEngine.ArrangeBounds(host, px, py, pw, ph);
+        StyleBox cs = host.computedStyle;
+        List<Control> rawChildren = host.RawChildNodes();
+        if ((rawChildren == null || rawChildren.Count == 0) && host.UsesBaseFlowOnlyCore()) {
+            if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0)) {
+                ControlLayoutEngine.ArrangeScrollTail(host);
+            }
+            return;
+        }
+        int innerPadL = host.StyleInsetL();
+        int innerPadT = host.StyleInsetT();
+        int innerPadR = host.StyleInsetR();
+        int innerPadB = host.StyleInsetB();
+        int innerGap = cs != null && cs.gap >= 0 ? cs.gap : host.gap;
+        int cx = px + innerPadL;
+        int cy = py + innerPadT;
+        int cw = pw - innerPadL - innerPadR;
+        int ch = ph - innerPadT - innerPadB;
+        if (cw < 0) { cw = 0; }
+        if (ch < 0) { ch = 0; }
+        int pbx = px;
+        int pby = py;
+        int pbw = pw;
+        int pbh = ph;
+        int dispBox = host.StyleDisplay();
+        bool needPositioned = true;
+        if (dispBox == 1) {
+            needPositioned = host.ArrangeFlex(cx, cy, cw, ch, innerGap);
+        } else if (dispBox == 4) {
+            host.ArrangeGrid(cx, cy, cw, ch);
+        } else {
+            host.ArrangeFlow(cx, cy, cw, ch, innerGap);
+        }
+        if (needPositioned) { ControlLayoutEngine.ArrangePositioned(host, pbx, pby, pbw, pbh); }
+        if (cs != null && (cs.overflowX != 0 || cs.overflowY != 0)) {
+            ControlLayoutEngine.ArrangeScrollTail(host);
+        }
+    }
+
+    internal static void ArrangePositioned(Control host, int cx, int cy, int cw, int ch) {
+        List<Control> rawChildren = host.RawChildNodes();
+        if (rawChildren == null || rawChildren.Count == 0) { return; }
+        int count = rawChildren.Count;
+        for (int i = 0; i < count; i = i + 1) {
+            Control c = rawChildren[i];
+            if (!c.visible) { continue; }
+            StyleBox sb = c.computedStyle;
+            int pos = 0;
+            if (sb != null) {
+                if (sb.display == 2 || sb.visible == 0) { continue; }
+                pos = sb.position;
+            }
+            if (pos != 1 && pos != 2 && pos != 3) {
+                if (c.mx != 0 || c.my != 0) {
+                    pos = 2;
+                } else {
+                    continue;
+                }
+            }
+            int posT = sb == null ? 0 - 1 : sb.posT;
+            int posR = sb == null ? 0 - 1 : sb.posR;
+            int posB = sb == null ? 0 - 1 : sb.posB;
+            int posL = sb == null ? 0 - 1 : sb.posL;
+            if (posL == 0 - 1 && c.mx != 0) { posL = c.mx; }
+            if (posT == 0 - 1 && c.my != 0) { posT = c.my; }
+            if (pos == 1) {
+                int dx = posL != 0 - 1 ? posL
+                : (posR != 0 - 1 ? 0 - posR : 0);
+                int dy = posT != 0 - 1 ? posT
+                : (posB != 0 - 1 ? 0 - posB : 0);
+                if (dx != 0 || dy != 0) { ControlLayoutEngine.ArrangeChild(c, c.bx + dx, c.by + dy, c.bw, c.bh); }
+                continue;
+            }
+            int cbx = cx;
+            int cby = cy;
+            int cbw = cw;
+            int cbh = ch;
+            if (pos == 3) {
+                App hostApp = host.App;
+                if (hostApp != null) {
+                    hostApp.ContentBounds(out cbx, out cby, out cbw, out cbh);
+                } else {
+                    Control root = host;
+                    while (root.parent != null) { root = root.parent; }
+                    cbx = root.bx; cby = root.by; cbw = root.bw; cbh = root.bh;
+                }
+            }
+            int w = c.StyleWidthIn(cbw);
+            int h = c.StyleHeightIn(cbh);
+            if (posL != 0 - 1 && posR != 0 - 1) { w = cbw - posL - posR; }
+            if (posT != 0 - 1 && posB != 0 - 1) { h = cbh - posT - posB; }
+            if (w < 0) { w = 0; }
+            if (h < 0) { h = 0; }
+            int x = cbx;
+            int y = cby;
+            if (posL != 0 - 1) { x = cbx + posL; }
+            else if (posR != 0 - 1) { x = cbx + cbw - posR - w; }
+            if (posT != 0 - 1) { y = cby + posT; }
+            else if (posB != 0 - 1) { y = cby + cbh - posB - h; }
+            ControlLayoutEngine.ArrangeChild(c, x, y, w, h);
+        }
+    }
+
+    internal static void MarkLayoutDirty(Control host, bool subtree) {
+        host.layoutDirty = true;
+        if (subtree) { host.layoutForceSubtree = true; }
+        host.layoutSubtreeDirty = true;
+        Control node = host.parent;
+        while (node != null && !node.layoutSubtreeDirty) {
+            node.layoutSubtreeDirty = true;
+            node = node.parent;
+        }
+    }
+
+    internal static void MarkEventTargetDirty(Control target) {
+        if (target == null) { return; }
+        Control top = target;
+        if (!target.PlainLayoutNode()) {
+            Control node = target.parent;
+            while (node != null && node.parent != null && !node.PlainLayoutNode()) {
+                top = node;
+                node = node.parent;
+            }
+        }
+        ControlLayoutEngine.MarkLayoutDirty(top, true);
+    }
+
+    internal static void SweepLayoutInputs(Control host, App app) {
+        if (!host.visible) { return; }
+        StyleBox cs = host.computedStyle;
+        if (cs != null && (cs.display == 2 || cs.visible == 0)) { return; }
+        if (!host.PlainLayoutNode()) {
+            if ((host.extra != null || !host.UsesBaseSyncBindingCore()) && !host.syncingBinding) {
+                Control previous = app.styleCtx;
+                app.styleCtx = host;
+                host.syncingBinding = true;
+                try { host.SyncBinding(); }
+                finally { host.syncingBinding = false; app.styleCtx = previous; }
+            }
+            if (host.LayoutInputsChanged()) { ControlLayoutEngine.MarkLayoutDirty(host, true); }
+        }
+        List<Control> rawChildren = host.RawChildNodes();
+        int count = rawChildren.Count;
+        for (int i = 0; i < count; i = i + 1) {
+            Control c = rawChildren[i];
+            if (c.parent == host) { ControlLayoutEngine.SweepLayoutInputs(c, app); }
+        }
+    }
+
+    internal static void ClearLayoutDirty(Control host, int pass) {
+        if (!host.layoutSubtreeDirty && !host.layoutDirty) { return; }
+        bool force = host.layoutForceSubtree;
+        host.layoutDirty = false;
+        host.layoutForceSubtree = false;
+        host.layoutSubtreeDirty = false;
+        LayoutCacheState lc = host.layoutCache;
+        if (lc != null && lc.touchPass != pass) {
+            lc.measureValid = false;
+            lc.arrangeValid = false;
+        }
+        List<Control> rawChildren = host.RawChildNodes();
+        int count = rawChildren.Count;
+        for (int i = 0; i < count; i = i + 1) {
+            Control c = rawChildren[i];
+            if (force) { ControlLayoutEngine.InvalidateLayoutCacheTree(c, pass); }
+            else { ControlLayoutEngine.ClearLayoutDirty(c, pass); }
+        }
+    }
+
+    internal static void InvalidateLayoutCacheTree(Control host, int pass) {
+        host.layoutDirty = false;
+        host.layoutForceSubtree = false;
+        host.layoutSubtreeDirty = false;
+        LayoutCacheState lc = host.layoutCache;
+        if (lc != null && lc.touchPass != pass) {
+            lc.measureValid = false;
+            lc.arrangeValid = false;
+        }
+        List<Control> rawChildren = host.RawChildNodes();
+        int count = rawChildren.Count;
+        for (int i = 0; i < count; i = i + 1) { ControlLayoutEngine.InvalidateLayoutCacheTree(rawChildren[i], pass); }
+    }
+
+    internal static bool InForcedSubtree(Control host) {
+        Control node = host;
+        while (node != null) {
+            if (node.layoutForceSubtree) { return true; }
+            if (!node.layoutSubtreeDirty) { return false; }
+            node = node.parent;
+        }
+        return false;
+    }
+
+    internal static bool TryMeasureMemo(Control host, App app, int available, bool clamp, bool intrinsic) {
+        LayoutCacheState lc = host.layoutCache;
+        if (lc == null || !lc.measureValid || lc.volatileReads || lc.serial != app.layoutCacheSerial) { return false; }
+        if (host.layoutSubtreeDirty || host.layoutDirty) { return false; }
+        if (lc.avail != available || lc.clamp != clamp || lc.intrinsic != intrinsic || lc.widthIn != host.measureWidth) { return false; }
+        ControlExtra ex = host.extra;
+        int hint = ex != null ? ex.hintWrapW : 0;
+        int wrap = ex != null ? ex.flexWrapMain : 0;
+        if (lc.hintIn != hint || lc.wrapIn != wrap) { return false; }
+        if (ex != null && ex.hostFloats != null) { return false; }
+        if (host.parent != null && ControlLayoutEngine.InForcedSubtree(host.parent)) { return false; }
+        host.prefW = lc.prefW;
+        host.prefH = lc.prefH;
+        host.fillW = lc.fillW;
+        host.fillH = lc.fillH;
+        host.measureDependsOnWidth = lc.dep;
+        if (ex != null) { ex.flexMeasMain = lc.measMain; }
+        app.layoutCacheMeasureHits = app.layoutCacheMeasureHits + 1;
+        return true;
+    }
+
+    internal static void RecordMeasureMemo(Control host, App app, int available, bool clamp, bool intrinsic, int widthIn,
+                                          int hintIn, int wrapIn, bool volatileReads) {
+        LayoutCacheState lc = host.layoutCache;
+        if (lc == null) { lc = new LayoutCacheState(); host.layoutCache = lc; }
+        int pass = app.layoutPassSerial;
+        lc.serial = app.layoutCacheSerial;
+        lc.measureValid = true;
+        lc.avail = available;
+        lc.clamp = clamp;
+        lc.intrinsic = intrinsic;
+        lc.widthIn = widthIn;
+        lc.hintIn = hintIn;
+        lc.wrapIn = wrapIn;
+        lc.prefW = host.prefW;
+        lc.prefH = host.prefH;
+        lc.fillW = host.fillW;
+        lc.fillH = host.fillH;
+        lc.dep = host.measureDependsOnWidth;
+        ControlExtra ex = host.extra;
+        lc.measMain = ex != null ? ex.flexMeasMain : 0;
+        lc.volatileReads = volatileReads;
+        Control node = host;
+        while (node != null) {
+            LayoutCacheState nc = node.layoutCache;
+            if (nc != null) {
+                if (nc.touchPass == pass && node != host) { break; }
+                nc.touchPass = pass;
+            }
+            node = node.parent;
+        }
+    }
+
+    internal static void ArrangeChild(Control host, int x, int y, int w, int h) {
+        App app = host.app;
+        if (app != null && app.layoutCacheActive && ControlLayoutEngine.TryArrangeMemo(host, app, x, y, w, h)) { return; }
+        host.Arrange(x, y, w, h);
+        if (app != null && app.layoutCacheRecording) { ControlLayoutEngine.RecordArrangeMemo(host, app, x, y, w, h); }
+    }
+
+    internal static bool TryArrangeMemo(Control host, App app, int x, int y, int w, int h) {
+        LayoutCacheState lc = host.layoutCache;
+        if (lc == null || !lc.arrangeValid || lc.serial != app.layoutCacheSerial) { return false; }
+        if (lc.touchPass == app.layoutPassSerial || host.layoutSubtreeDirty || host.layoutDirty) { return false; }
+        if (lc.arrW != w || lc.arrH != h || lc.arrPrefW != host.prefW || lc.arrPrefH != host.prefH) { return false; }
+        ControlExtra ex = host.extra;
+        if (ex != null && ex.hostFloats != null) { return false; }
+        int dx = lc.arrBx + (x - lc.arrX) - host.bx;
+        int dy = lc.arrBy + (y - lc.arrY) - host.by;
+        if (dx != 0 || dy != 0) { host.ShiftTree(dx, dy); }
+        lc.arrX = x;
+        lc.arrY = y;
+        lc.arrBx = host.bx;
+        lc.arrBy = host.by;
+        app.layoutCacheArrangeHits = app.layoutCacheArrangeHits + 1;
+        return true;
+    }
+
+    internal static void RecordArrangeMemo(Control host, App app, int x, int y, int w, int h) {
+        LayoutCacheState lc = host.layoutCache;
+        if (lc == null || lc.serial != app.layoutCacheSerial) { return; }
+        lc.arrangeValid = true;
+        lc.arrX = x;
+        lc.arrY = y;
+        lc.arrW = w;
+        lc.arrH = h;
+        lc.arrBx = host.bx;
+        lc.arrBy = host.by;
+        lc.arrPrefW = host.prefW;
+        lc.arrPrefH = host.prefH;
+    }
+}
