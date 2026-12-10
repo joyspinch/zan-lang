@@ -100,7 +100,7 @@
   `-Wl,--stack,33554432`）。
   - 坑出处：不带时 harness 用的是进程默认 1MB 栈，**约 50 层括号嵌套就爆栈**，
     1560 个变异体里 23 个报 stack-overflow，看着像编译器有内存缺陷；实际上解析器
-    有 `ZAN_PARSER_MAX_EXPR_DEPTH=512` 守卫（`src/compiler/parser.c:1573`），
+    有 `ZAN_PARSER_MAX_EXPR_DEPTH=512` 守卫（`src/compiler_c/parser.c:1573`），
     真 `zanc` 上同样的输入报的是 "expression nesting too deep (max 512)"。
   - 判定：肇事输入原样喂给真 `zanc`——真程序给诊断而 harness 崩，是 harness 的
     栈配置问题；真 `zanc` 也崩才是产品缺陷。
@@ -167,11 +167,8 @@
   实测：59 包全量扫描只命中 2 处真·误用——`Zan.Mvc` 的 `!force`（`force` 是 int
   字段，改成 `force == 0` 语义等价）与 `stdlib` `RandomExt.zan` 的 `!items`
   （`items` 是 `List<T>`，改成 `items == null`）。其余 5000+ 命中都是 bool。
-- **跨后端**：这条检查必须**两个后端同一次落地**——自举侧的检查器补同样的判定
-  与**同样的措辞**，再用 reject 用例把两边的措辞钉住
-  （`tests/selfhost/reject_cases.txt` 的 `名字|||自举措辞|||宿主措辞` 三段式）。
-  只改一边，差分门看不到（它比的是程序输出，不是诊断），但用户会拿到两套
-  不同的错误信息。
+- **诊断落地与回归**：语义检查在纯 Zan 编译器主干（`src/compiler/Sema/`）实现，
+  并用 `tests/diag/` 负向诊断用例把报错码与措辞钉住（Stage0 归档若涉及同改须保持同口径）。
 
 ## 9. 语言能力缺口要堵在**编译期**——`new T()` 与 `where T : new()` 约束系统
 
@@ -253,8 +250,8 @@
   吃掉，后面一路报 `expected ':'`。
 - **`?` 后跟 `?.` / `??` 不是类型后缀**：`TK_QUESTION` 分支要继续排除 `?` 与 `.`
   （`a?.b` / `a ?? b` 是表达式）。
-- **两个后端的声明前瞻是同一条战线**：自举的 `src/selfhost/frontend/parser.zan`
-  （`IsDeclStart()` + `SkipType()`）与宿主的 `looks_like_var_decl` 判的是同一件事
+- **纯 Zan 编译器前瞻对齐**：纯 Zan 主干 `src/compiler/Frontend/Parser.zan`
+  与 Stage0 `looks_like_var_decl` 判的是同一件事
   ——「这一行是声明还是表达式」。一个后端认了、另一个没认，就是分叉；而差分门
   只比"能编出来的程序"，看不出"一个能编、一个不能"。
   - 坑出处（A481，2026-10-21）：自举的 `SkipType()` 把 `?` 一律当可空标记吃掉，

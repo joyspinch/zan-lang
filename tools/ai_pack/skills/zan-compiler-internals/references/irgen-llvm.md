@@ -145,7 +145,7 @@
   结果正确，装的是类实例时仍会越界读。治本要等 `object` 的通用 `ToString`
   或把 `Convert.ToString` 声明进 stdlib（见 TASKS.md A443 / A444）。
 - **配套事实**：这类内建特判是**编译器自造的接口**——`stdlib/System/Convert.zan`
-  里没有声明 `ToString`，`src/compiler/builtin_api.c` 的 `members_convert` 里
+  里没有声明 `ToString`，`src/compiler_c/builtin_api.c` 的 `members_convert` 里
   也没有（补全符号索引 `zanc --emit-symbols` 因此补全不出 `Convert.ToString`）。
   公开面该住在 stdlib，别住在编译器里。
 ## 9. 内建数值 / 文本特判同样必须先判静态类型——`sitofp` 与 `atoi` 一样会咬人
@@ -171,11 +171,9 @@
   访问冲突（0xC0000005）。带长度的字符串一律用 `'%.*s'` + `(int)len, ptr`。
   - 坑出处：2026-10-21 自己写 `Convert.ToDouble` 诊断时踩到：`%s` 配 int 长度，
     编译器自己崩在诊断打印上。
-- **跨后端必须同改**：`src/selfhost/irgen/irgen_expr.zan` 的 `ToDbl` /
-  `GenMathCall` / `Convert.*` 是同一套逻辑的 Zan 实现，同样的输入会造同样的
-  非法 IR（`ToDbl` 也走 `sitofp i64`，`Convert.ToInt32` 无条件
-  `call i64 @atoi(i8* <ptr>)` → 运行期读对象字节当文本）。守卫要落在
-  **分派入口**（`ToDbl`、`Convert.*`），不要只补某一个分支。
+- **纯 Zan 主干守卫须落在分派入口**：`src/compiler/Sema/TypeChecker.Builtins.zan` 与
+  `src/compiler/Mir/MirLowerer.Ops.zan` 处理 `Math.*` / `Convert.*` 时守卫同样须落在
+  **分派入口**，不要只补某一个分支，防止非法实参生成错误 IR 或运行期错值。
 
 ## 10. 源文件里的裸 NUL 字节会让 ripgrep 静默跳过整个文件
 
@@ -183,7 +181,7 @@
   "binary file matches" 而不给行号与上下文——看起来像"这个函数根本不存在"。
   根因是文件里混进了**裸 NUL（0x00）字节**，多半是手写注释时把 `\0`
   写成了真字节。
-  - 坑出处：2026-10-21 在 `src/compiler/irgen_call.c` 的注释
+  - 坑出处：2026-10-21 在 `src/compiler_c/irgen_call.c` 的注释
     「无 \0 范围内的切片」里写进了真 NUL，ripgrep 随即把整个
     `irgen_call.c` 当二进制跳过——"这个守卫写在哪个文件"直接落空，
     一度让人以为守卫不存在。
@@ -394,7 +392,7 @@
   该证据仅覆盖这两项，不替代 UiWorkScope 或整个 Gui 批次验收。
 
 - **async native local catch 也须展开委托临时 owner**（2026-11-13 单项正式验证）：
-  `src/compiler/stmt/stmt_try.c` 的本地 catch 必须调用共享 EH 临时槽展开，不能因
+  `src/compiler_c/stmt/stmt_try.c` 的本地 catch 必须调用共享 EH 临时槽展开，不能因
   已接住 callback 异常就跳过 owned 实参清理。async 的临时栈 mark 在每次 resume
   调用入口从当前线程 TLS 深度初始化；本次首次进入词法 try 时再覆盖为该处 mark。
   await 可能换线程恢复，不能把旧线程深度持久存入协程帧后继续使用。
@@ -429,7 +427,7 @@
   不以该单项通过代替批次或整个 Gui 验收。
 
 - **List.RemoveAt 的 owned 接收者须配对 own/drop，状态在索引求值后读取**（2026-11-13 正式验证）：
-  `src/compiler/call/call_collections.c` 的内建展开先且仅一次求值 receiver，立即用
+  `src/compiler_c/call/call_collections.c` 的内建展开先且仅一次求值 receiver，立即用
   `emit_intrinsic_own_recv` 登记 owned 临时接收者的 EH owner，再求值 index；完成删除后
   用 `emit_intrinsic_drop_recv` 撤槽并释放。属性 getter/调用结果返回的 +1 不能漏释放，
   借用 field/local 不能误释放；index 抛出与负数/Count 越界也须由共享 EH 协议清理。

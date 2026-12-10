@@ -76,7 +76,7 @@
    - 动作：`zanc --emit-ir` 落出的 .ll 是给外部工具（llc/opt/lli）消费的，必须用
      与编译器一致的目标特性去消费：编译器的 x86-64 档是 CPU `x86-64` + 特性
      `+sse3,+ssse3,+sse4.1,+sse4.2,+crc32,+aes,+avx,+avx2,+fma,+bmi`
-     （`src/compiler/irgen_emit.c` 的 `zan_bind_target_layout` 建 TargetMachine 时
+     （`src/compiler_c/irgen_emit.c` 的 `zan_bind_target_layout` 建 TargetMachine 时
      定的），llc 侧对应 `llc -mattr=+avx2`（`-mcpu=haswell` 等价）。
    - 理由：编译器自己不受影响（TargetMachine 带着 AVX2），所以"zanc 能编过"**不能**
      证明"导出的 IR 能编过"——两者用的目标档不同。llc 的默认 generic CPU 会把
@@ -147,7 +147,7 @@
      原生调用（`NativeMemory.Base64Encode(nint, long)` 实参传 `byte[]`，
      靠 irgen 侧的 `nm_arg` 转换）。
 17. **泛型类的 `this.field` 必须按当前实例替换类型实参**：
-   - 动作：`member_access_field_type`（`src/compiler/irgen_expr_core.c`）在
+   - 动作：`member_access_field_type`（`src/compiler_c/irgen_expr_core.c`）在
      `this.x` / `base.x` 分支上要按 `g->cur_inst` 调
      `subst_type_param_deep`，不能直接返回字段的**声明**类型。
    - 理由：声明类型停在类型参数上时，元素类型判成"擦除的指针"——结构体
@@ -165,7 +165,7 @@
    - 边界：替代形态——把值类型放进 `List<T>`（元素类型走已替换的路径），
      或让泛型类只持有引用类型字段。
 19. **运算符重载必须参与类型推导**：
-   - 动作：`infer_expr_type`（`src/compiler/irgen_expr_core.c`）的 `AST_BINARY`
+   - 动作：`infer_expr_type`（`src/compiler_c/irgen_expr_core.c`）的 `AST_BINARY`
      分支，在走数值运算前先查有没有对应的 `op_*` 重载（`op_add` / `op_sub` /
      `op_mul` / `op_div` / `op_mod` / `op_eq` / `op_neq` / `op_lt` / `op_gt` /
      `op_le` / `op_ge`），查到就返回该方法的**返回类型**。
@@ -176,7 +176,7 @@
      次的结果类型是 NULL，第二次运算就彻底失去类型信息）——推导必须能
      链式传递。
 20. **运算符调用的实参形态要按期望类型归一化**：
-   - 动作：运算符调用路径（`src/compiler/irgen_expr.c`）拿接收者与第二个
+   - 动作：运算符调用路径（`src/compiler_c/irgen_expr.c`）拿接收者与第二个
      实参时，若参数类型是 struct 而实参是指针槽位（`new 结构体(...)` 的
      返回值），补一次 `LLVMBuildLoad2`；常规调用走 `coerce_args_to_params`，
      运算符路径**不能假设**已经走过。
@@ -186,7 +186,7 @@
      `2.0 * v` 编译器直接报 "cannot apply operator to 'double' and 'V'"）——
      这是语言限制，不是缺陷，不要靠改编译器放宽。
 21. **跨编译单元的 struct 字段布局必须按需注册后取值**：
-   - 动作：`map_type`（`src/compiler/irgen.c`）的 `TYPE_STRUCT` / `TYPE_CLASS`
+   - 动作：`map_type`（`src/compiler_c/irgen.c`）的 `TYPE_STRUCT` / `TYPE_CLASS`
      分支，在该类型尚未注册时按「有 `decl` 则先 `register_struct_type`」
      再取字段类型——class 取**指针**，struct 取**值**；`map_tuple_struct`
      的兜底分支同规则（原来写成 `if (!type->sym->decl)`，条件写反：有
@@ -208,7 +208,7 @@
    - 边界：任何"先记下元素指针、递归之后再解引用"的写法都要复查；**间歇性**
      崩溃（同样输入时好时坏）优先怀疑缓存/表条目的生命周期，而不是随机性。
 23. **类布局的 vptr 槽必须整条继承**树**统一**（2026-11-25 起按树条件化）：
-   - 动作：`class_vptr_offset`（`src/compiler/irgen/irgen_type_map.c`）对"树根（最上层
+   - 动作：`class_vptr_offset`（`src/compiler_c/irgen/irgen_type_map.c`）对"树根（最上层
      非 object 祖先）的所有后代里有任一多态类（虚/抽象/覆写方法或接口）"的类返回 1，
      否则 0；结构体与显式布局类型返回 0。计划由 `class_vptr_plan_compute` 在
      `zan_irgen_emit` 注册任何类布局之前扫全部类型声明算出，计划外的类按旧口径留槽；
@@ -224,9 +224,9 @@
      `tests/conformance/object_header_compact.zan`。
 24. **泛型类的每个实例化必须有自己的 vtable**：
    - 动作：泛型类不能只发一张共享 vtable。`get_vtable_global_inst`
-     （`src/compiler/irgen_arc.c`）按实例实参生成 `__zan_vtable_<Class>$<token>`，
+     （`src/compiler_c/irgen_arc.c`）按实例实参生成 `__zan_vtable_<Class>$<token>`，
      槽位指向该实例化的**特化版**方法体；`new` 表达式按实例化取表
-     （`src/compiler/irgen_expr.c`）。表**创建即填**（`emit_vtables` 在部分路径
+     （`src/compiler_c/irgen_expr.c`）。表**创建即填**（`emit_vtables` 在部分路径
      上早于方法体发射，晚填会拿到全 null 的表）。**特化版与擦除版的 LLVM
      签名不一致时退回擦除版**（值类型类型实参会改签名）。
    - 理由：整类共享一张表时，槽位指向**擦除版**方法体 → 虚方法体里的 `is T`
@@ -235,7 +235,7 @@
    - 边界：只管**虚调用槽**；非虚调用走类级实例化路由（`route_generic_method`）。
      判定器 `tests/conformance/generic_virtual_dispatch.zan`。
 25. **形参↔实参映射口径：接收者不是第 0 个形参**：
-   - 动作：`infer_method_tp_bindings`（`src/compiler/irgen_expr.c`）的 `arg_base`
+   - 动作：`infer_method_tp_bindings`（`src/compiler_c/irgen_expr.c`）的 `arg_base`
      必须与发射端同口径：`(recv_expr && m_static) ? 1 : 0`——只有"静态方法经
      实例表达式调用"时接收者才占第 0 个实参；**实例方法的接收者是 `this`**，
      不是声明形参之一。`try_method_spec` / `emit_method_spec_call` 本来就是
@@ -379,7 +379,7 @@
    - 判定器：`tests/conformance/opt_constfold_branch_phi.zan`（注册处
      带 `-O1` 编译；普通 conformance 全在 -O0，永远踩不到这条路径）。
 34. **临时拥有接收者的成员赋值必须在赋值后释放该临时接收者**：
-   - 动作：在 `emit_expr_assignment`（`src/compiler/irgen_expr_ops.c`）处理
+   - 动作：在 `emit_expr_assignment`（`src/compiler_c/irgen_expr_ops.c`）处理
      `AST_MEMBER_ACCESS` 赋值（`obj.field = value` 或 `obj.prop = value`）时，若
      `obj_expr` 经由方法调用等表达式产生临时拥有对象（`expr_yields_owned_rc_value` 为真），
      必须在字段存储或属性 setter 调用完成之后，调用
