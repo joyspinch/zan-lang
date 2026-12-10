@@ -8105,6 +8105,14 @@ add_test(NAME gui_aot_view_contract COMMAND ${CMAKE_COMMAND}
   -P ${CMAKE_SOURCE_DIR}/tests/run_gui_aot_view.cmake)
 set_tests_properties(gui_aot_view_contract PROPERTIES TIMEOUT 180)
 
+add_test(NAME gui_icon_jsonkeys_and_kind COMMAND ${CMAKE_COMMAND}
+  -DZANC=${_zanc2_tool_compiler}
+  -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/gui_icon_jsonkeys_and_kind${_exe_ext}
+  -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
+  -DREPO_ROOT=${CMAKE_SOURCE_DIR}
+  -P ${CMAKE_SOURCE_DIR}/tests/run_gui_icon_jsonkeys.cmake)
+set_tests_properties(gui_icon_jsonkeys_and_kind PROPERTIES TIMEOUT 180)
+
 add_test(NAME conformance_embed_first_read_concurrent COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler}
   -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/embed_first_read_concurrent/Program.zan

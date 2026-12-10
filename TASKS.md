@@ -27,7 +27,7 @@
 
 - [ ] B-ID242 〔跨平台图形底座〕统一纯 Zan `IGpuDevice` RHI 后端并全端补齐零回读 GPU 呈现：① 完成 Windows D3D12 与 iOS Metal 视觉回归并转正为默认后端，补齐 WASM WebGL2 零回读直出与 Linux X11/Wayland 规范呈现；② Surface 全面切换 **预乘 Alpha（Premultiplied Alpha）**，彻底消除 3D+2D 叠加的逐四边形 `glBlitFramebuffer` 停顿；③ 用强类型 CommandBuffer / 资源句柄替代 `GlBridge.zan`/`CadGlBridge.zan` 裸桥接；④ 彻底消灭运行期 `glReadPixels` 回读与 `WindowsGdiPresenter` GDI 呈现。
 - [ ] B-ID243 〔前置 B-ID242〕3D 渲染零分配合批重构：将 `packages/Zan.Game/src/Game/Render3D/Mat4.zan` 改纯值类型 16-float 内联（去除堆分配），光源/相机改每帧单次 UBO 上传，渲染队列按 `(Pass, Shader, Material, Mesh)` SortKey 合批 + 全局 Instancing，达成 1,000 物体每帧托管分配 = 0 B；剥离 `Zan.Game` 对 `Gui`/Socket 的反向依赖以满足 S25 确定性隔离。
-- [ ] B-ID244 〔前置 B-ID232、B-ID242〕GUI 彻底 AOT 与体积/性能重构：① 存量 GUI 模板全面切齐 `zan-gui-aot` 并退役运行期 `PropSpec`/`DocWire` 反射；② 补齐剩余控件子类 `Control.Kind()` 编译期静态化；③ 完成 `Control` 与 `App` 巨石类剩余模块拆解；④ `packages/Zan.Gui/zan.pkg` 接入 `jsonkeys=iconlist` 按选用图标裁剪；⑤ 达成 1,000 控件 < 4 ms 帧耗目标。
+- [ ] B-ID244 〔前置 B-ID232、B-ID242〕GUI 彻底 AOT 与体积/性能重构（② 全仓 172 个具体 `Control` 子类 `Kind()` 编译期静态化已完成；④ `packages/Zan.Gui/zan.pkg` 已接入 `jsonkeys=iconlist` 与内置控件 `baseline=` 裁剪）：① 存量 GUI 模板全面切齐 `zan-gui-aot` 并退役运行期 `PropSpec`/`DocWire` 反射；③ 完成 `Control` 与 `App` 巨石类剩余模块拆解；⑤ 达成 1,000 控件 < 4 ms 帧耗目标。
 
 ---
 
