@@ -3583,6 +3583,17 @@ add_test(NAME conformance_gui_frame_profiler
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gui_frame_profiler PROPERTIES
     TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# 1,000+ 控件帧耗与增量布局缓存门禁（B-ID244 ⑤）：稳态宿主复用 + 单控件更新命中节点缓存。
+add_test(NAME conformance_gui_frame_budget_1000
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_conformance_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/frame_budget_1000_test.zan
+    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_frame_budget_1000.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_frame_budget_1000${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+set_tests_properties(conformance_gui_frame_budget_1000 PROPERTIES
+    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 # ListView 未定高时按画布裁剪只画可见行；Canvas.IsRectInClip 同时按画布边界判可见。
 add_test(NAME conformance_gui_listview_clip_cull
   COMMAND ${CMAKE_COMMAND}
