@@ -10378,7 +10378,12 @@ add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
 
 set(_zanc2_stage2_check "${CMAKE_BINARY_DIR}/zanc2_stage2.checked")
 set(_zanc_promoted_exe "${CMAKE_BINARY_DIR}/zanc${CMAKE_EXECUTABLE_SUFFIX}")
-add_custom_command(OUTPUT "${_zanc2_stage2_check}" "${_zanc_promoted_exe}"
+# The promoted file is deliberately not a declared OUTPUT: with an empty
+# executable suffix (macOS/Linux) "build/zanc" would collide with the phony
+# custom target "zanc" ("ninja: multiple rules generate zanc").  The stamp
+# rule copies whenever Stage2 changes; the zanc target re-copies (no-op when
+# identical) so a deleted build/zanc is restored on the next build.
+add_custom_command(OUTPUT "${_zanc2_stage2_check}"
   COMMAND "${_zanc2_stage2_exe}" --check-only ${_zanc2_stdlib} ${_zanc2_srcs}
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_zanc2_stage2_exe}" "${_zanc_promoted_exe}"
   COMMAND ${CMAKE_COMMAND} -E touch "${_zanc2_stage2_check}"
@@ -10386,7 +10391,10 @@ add_custom_command(OUTPUT "${_zanc2_stage2_check}" "${_zanc_promoted_exe}"
   COMMENT "Checking compiler sources and promoting pure-Zan Stage2 as zanc"
   VERBATIM)
 add_custom_target(${_zanc2_s2_tgt} ALL DEPENDS "${_zanc2_stage2_check}")
-add_custom_target(zanc ALL DEPENDS "${_zanc_promoted_exe}" zanc_host_toolchain)
+add_custom_target(zanc ALL
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_zanc2_stage2_exe}" "${_zanc_promoted_exe}"
+  DEPENDS ${_zanc2_s2_tgt} zanc_host_toolchain
+  VERBATIM)
 
 # ---- Self-host gates: stdout differential + byte-level fixed point ----
 # The full tier includes both gates. Release CI also runs them explicitly
