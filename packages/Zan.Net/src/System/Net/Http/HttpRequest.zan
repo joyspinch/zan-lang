@@ -736,8 +736,47 @@ public class HttpRequest {
         return true;
     }
 
+    private static bool HasUrlEscape(string s, int start, int stop) {
+        for (int i = start; i < stop; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 37 || c == 43) { return true; } // '%' or '+'
+        }
+        return false;
+    }
+
+    // 零分配按名称获取原始查询参数值视图（未做 URL 解码，适合数字 ID/令牌/纯 ASCII 键值热路径）。
+    public StringView GetQueryParamView(string name) {
+        if (this.queryString.Length == 0 || name.Length == 0) { return StringView.Empty(); }
+        int pos = 0;
+        int len = this.queryString.Length;
+        string qs = this.queryString;
+        while (pos < len) {
+            int eqPos = pos;
+            while (eqPos < len) {
+                int c = qs[eqPos] & 255;
+                if (c == 61 || c == 38) { break; }
+                eqPos = eqPos + 1;
+            }
+            bool match = HttpRequest.RegionExact(qs, pos, eqPos, name);
+            if (eqPos < len && (qs[eqPos] & 255) == 61) {
+                int valStart = eqPos + 1;
+                int valEnd = valStart;
+                while (valEnd < len && (qs[valEnd] & 255) != 38) { valEnd = valEnd + 1; }
+                if (match) {
+                    return valEnd > valStart ? qs.AsView(valStart, valEnd - valStart) : StringView.Empty();
+                }
+                pos = valEnd + 1;
+            } else {
+                if (match) { return StringView.Empty(); }
+                pos = eqPos + 1;
+            }
+        }
+        return StringView.Empty();
+    }
+
     // 按名称获取查询参数值（值已 url 解码，与
-    // <see cref="GetFormField"/> 一致）。采用零分配切片匹配，未命中项不产生任何堆分配。
+    // <see cref="GetFormField"/> 一致）。采用零分配切片匹配，未命中项不产生任何堆分配；
+    // 命中值不含 '%'/'+' 时跳过 UrlDecode 避免二次分配。
     public string GetQueryParam(string name) {
         if (this.queryString.Length == 0 || name.Length == 0) { return ""; }
         int pos = 0;
@@ -752,12 +791,15 @@ public class HttpRequest {
             }
             bool match = HttpRequest.RegionExact(qs, pos, eqPos, name);
             if (eqPos < len && (qs[eqPos] & 255) == 61) {
-                int valEnd = eqPos + 1;
+                int valStart = eqPos + 1;
+                int valEnd = valStart;
                 while (valEnd < len && (qs[valEnd] & 255) != 38) {  // '&'
                     valEnd = valEnd + 1;
                 }
                 if (match) {
-                    return Encoding.UrlDecode(qs.Substring(eqPos + 1, valEnd - eqPos - 1));
+                    if (valEnd <= valStart) { return ""; }
+                    string rawVal = qs.Substring(valStart, valEnd - valStart);
+                    return HttpRequest.HasUrlEscape(qs, valStart, valEnd) ? Encoding.UrlDecode(rawVal) : rawVal;
                 }
                 pos = valEnd + 1;
             } else {
@@ -810,7 +852,10 @@ public class HttpRequest {
             while (eq < amp && (b[eq] & 255) != 61) { eq = eq + 1; }
             if (eq < amp) {
                 if (HttpRequest.RegionExact(b, pos, eq, name)) {
-                    return Encoding.UrlDecode(b.Substring(eq + 1, amp - eq - 1));
+                    int valStart = eq + 1;
+                    if (amp <= valStart) { return ""; }
+                    string rawVal = b.Substring(valStart, amp - valStart);
+                    return HttpRequest.HasUrlEscape(b, valStart, amp) ? Encoding.UrlDecode(rawVal) : rawVal;
                 }
             } else {
                 if (HttpRequest.RegionExact(b, pos, amp, name)) {
@@ -953,7 +998,7 @@ public class HttpRequest {
         int len = cookieHdr.Length;
         int pos = 0;
         while (pos < len) {
-            while (pos < len && ((cookieHdr[pos] & 255) == 32 || (cookieHdr[pos] & 255) == 59)) {
+            while (pos < len && ((cookieHdr[pos] & 255) == 32 || (cookieHdr[pos] & 255) == 9 || (cookieHdr[pos] & 255) == 59)) {
                 pos = pos + 1;
             }
             int eq = pos;
@@ -965,9 +1010,12 @@ public class HttpRequest {
                 while (semi < len && (cookieHdr[semi] & 255) != 59) {
                     semi = semi + 1;
                 }
-                string key = cookieHdr.Substring(pos, eq - pos).Trim();
-                if (key == name) {
-                    return cookieHdr.Substring(eq + 1, semi - eq - 1).Trim();
+                int kStart = HttpRequest.TrimOwsStart(cookieHdr, pos, eq);
+                int kStop = HttpRequest.TrimOwsStop(cookieHdr, kStart, eq);
+                if (HttpRequest.RegionExact(cookieHdr, kStart, kStop, name)) {
+                    int vStart = HttpRequest.TrimOwsStart(cookieHdr, eq + 1, semi);
+                    int vStop = HttpRequest.TrimOwsStop(cookieHdr, vStart, semi);
+                    return vStop > vStart ? cookieHdr.Substring(vStart, vStop - vStart) : "";
                 }
                 pos = semi + 1;
             } else {
@@ -975,6 +1023,41 @@ public class HttpRequest {
             }
         }
         return "";
+    }
+
+    // 零分配按名称获取 Cookie 值只读视图（StringView）。
+    public StringView GetCookieView(string name) {
+        if (name == null || name.Length == 0) { return StringView.Empty(); }
+        string cookieHdr = this.GetHeader("Cookie");
+        if (cookieHdr.Length == 0) { return StringView.Empty(); }
+        int len = cookieHdr.Length;
+        int pos = 0;
+        while (pos < len) {
+            while (pos < len && ((cookieHdr[pos] & 255) == 32 || (cookieHdr[pos] & 255) == 9 || (cookieHdr[pos] & 255) == 59)) {
+                pos = pos + 1;
+            }
+            int eq = pos;
+            while (eq < len && (cookieHdr[eq] & 255) != 61 && (cookieHdr[eq] & 255) != 59) {
+                eq = eq + 1;
+            }
+            if (eq < len && (cookieHdr[eq] & 255) == 61) {
+                int semi = eq + 1;
+                while (semi < len && (cookieHdr[semi] & 255) != 59) {
+                    semi = semi + 1;
+                }
+                int kStart = HttpRequest.TrimOwsStart(cookieHdr, pos, eq);
+                int kStop = HttpRequest.TrimOwsStop(cookieHdr, kStart, eq);
+                if (HttpRequest.RegionExact(cookieHdr, kStart, kStop, name)) {
+                    int vStart = HttpRequest.TrimOwsStart(cookieHdr, eq + 1, semi);
+                    int vStop = HttpRequest.TrimOwsStop(cookieHdr, vStart, semi);
+                    return vStop > vStart ? cookieHdr.AsView(vStart, vStop - vStart) : StringView.Empty();
+                }
+                pos = semi + 1;
+            } else {
+                pos = eq + 1;
+            }
+        }
+        return StringView.Empty();
     }
 
     // 一次性解析所有 Cookie 为键值对字典。
@@ -985,7 +1068,7 @@ public class HttpRequest {
         int len = cookieHdr.Length;
         int pos = 0;
         while (pos < len) {
-            while (pos < len && ((cookieHdr[pos] & 255) == 32 || (cookieHdr[pos] & 255) == 59)) {
+            while (pos < len && ((cookieHdr[pos] & 255) == 32 || (cookieHdr[pos] & 255) == 9 || (cookieHdr[pos] & 255) == 59)) {
                 pos = pos + 1;
             }
             int eq = pos;
@@ -997,9 +1080,13 @@ public class HttpRequest {
                 while (semi < len && (cookieHdr[semi] & 255) != 59) {
                     semi = semi + 1;
                 }
-                string key = cookieHdr.Substring(pos, eq - pos).Trim();
-                string val = cookieHdr.Substring(eq + 1, semi - eq - 1).Trim();
-                if (key.Length > 0) {
+                int kStart = HttpRequest.TrimOwsStart(cookieHdr, pos, eq);
+                int kStop = HttpRequest.TrimOwsStop(cookieHdr, kStart, eq);
+                if (kStop > kStart) {
+                    int vStart = HttpRequest.TrimOwsStart(cookieHdr, eq + 1, semi);
+                    int vStop = HttpRequest.TrimOwsStop(cookieHdr, vStart, semi);
+                    string key = cookieHdr.Substring(kStart, kStop - kStart);
+                    string val = vStop > vStart ? cookieHdr.Substring(vStart, vStop - vStart) : "";
                     map[key] = val;
                 }
                 pos = semi + 1;
@@ -1010,12 +1097,26 @@ public class HttpRequest {
         return map;
     }
 
+    // 从 Authorization 请求头中零分配获取 Bearer 令牌视图 (RFC 6750 §2.1)。
+    public StringView GetBearerTokenView() {
+        string auth = this.authorization;
+        if (auth == null || auth.Length <= 7) { return StringView.Empty(); }
+        if (HttpRequest.RegionIsCi(auth, 0, 7, "bearer ")) {
+            int vStart = HttpRequest.TrimOwsStart(auth, 7, auth.Length);
+            int vStop = HttpRequest.TrimOwsStop(auth, vStart, auth.Length);
+            return vStop > vStart ? auth.AsView(vStart, vStop - vStart) : StringView.Empty();
+        }
+        return StringView.Empty();
+    }
+
     // 从 Authorization 请求头中解析 Bearer 令牌 (RFC 6750 §2.1)。若非 Bearer 认证则返回 ""。
     public string GetBearerToken() {
         string auth = this.authorization;
         if (auth == null || auth.Length <= 7) { return ""; }
-        if (auth.StartsWith("Bearer ") || auth.StartsWith("bearer ")) {
-            return auth.Substring(7).Trim();
+        if (HttpRequest.RegionIsCi(auth, 0, 7, "bearer ")) {
+            int vStart = HttpRequest.TrimOwsStart(auth, 7, auth.Length);
+            int vStop = HttpRequest.TrimOwsStop(auth, vStart, auth.Length);
+            return vStop > vStart ? auth.Substring(vStart, vStop - vStart) : "";
         }
         return "";
     }
