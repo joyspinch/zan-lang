@@ -1,9 +1,100 @@
 using System;
+using System.Collections.Generic;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 using Zan.Compiler.Sema;
 
 namespace Zan.Compiler.Mir;
+
+// Dominating branch guard fact proving an index is guaranteed out of bounds in GuardedBlock.
+internal struct OobBranchFact {
+    public int GuardedBlock;
+    public int IdxLocal;
+    public bool ProvesNegative;   // IdxLocal < 0
+    public int ContainerLocal;    // >= 0: IdxLocal >= len(ContainerLocal) + Offset
+    public long Offset;
+    public bool IsMutableList;    // true when derived from List<T>.Count (requires same-block no mutation)
+    public bool HasConstLower;    // true: IdxLocal >= ConstLower (for static-length containers)
+    public long ConstLower;
+
+    public static OobBranchFact MakeNeg(int guardedBlock, int idxLocal) {
+        OobBranchFact f = new OobBranchFact();
+        f.GuardedBlock = guardedBlock;
+        f.IdxLocal = idxLocal;
+        f.ProvesNegative = true;
+        f.ContainerLocal = -1;
+        f.Offset = 0L;
+        f.IsMutableList = false;
+        f.HasConstLower = false;
+        f.ConstLower = 0L;
+        return f;
+    }
+
+    public static OobBranchFact MakeGeLen(int guardedBlock, int idxLocal, int containerLocal, long offset, bool isMutableList) {
+        OobBranchFact f = new OobBranchFact();
+        f.GuardedBlock = guardedBlock;
+        f.IdxLocal = idxLocal;
+        f.ProvesNegative = false;
+        f.ContainerLocal = containerLocal;
+        f.Offset = offset;
+        f.IsMutableList = isMutableList;
+        f.HasConstLower = false;
+        f.ConstLower = 0L;
+        return f;
+    }
+
+    public static OobBranchFact MakeGeConst(int guardedBlock, int idxLocal, long constLower) {
+        OobBranchFact f = new OobBranchFact();
+        f.GuardedBlock = guardedBlock;
+        f.IdxLocal = idxLocal;
+        f.ProvesNegative = false;
+        f.ContainerLocal = -1;
+        f.Offset = 0L;
+        f.IsMutableList = false;
+        f.HasConstLower = true;
+        f.ConstLower = constLower;
+        return f;
+    }
+}
+
+// Single-exit unit-step loop header fact (`for (int i = init; i <= limit; i++)`) proving that
+// every unconditional access in BodyBlock will execute with i == MaxReached (off-by-one OOB).
+internal struct OobLoopFact {
+    public int HeaderBlock;
+    public int BodyBlock;
+    public int IvLocal;
+    public int ContainerLocal;   // >= 0: loop unconditionally reaches len(ContainerLocal) + Offset
+    public long Offset;
+    public bool HasConstMax;     // true: loop unconditionally reaches ConstMax (for static-length containers)
+    public long ConstMax;
+    public bool IsMutableList;
+
+    public static OobLoopFact MakeLenBound(int header, int body, int iv, int container, long offset, bool isMutableList) {
+        OobLoopFact f = new OobLoopFact();
+        f.HeaderBlock = header;
+        f.BodyBlock = body;
+        f.IvLocal = iv;
+        f.ContainerLocal = container;
+        f.Offset = offset;
+        f.HasConstMax = false;
+        f.ConstMax = 0L;
+        f.IsMutableList = isMutableList;
+        return f;
+    }
+
+    public static OobLoopFact MakeConstBound(int header, int body, int iv, long constMax) {
+        OobLoopFact f = new OobLoopFact();
+        f.HeaderBlock = header;
+        f.BodyBlock = body;
+        f.IvLocal = iv;
+        f.ContainerLocal = -1;
+        f.Offset = 0L;
+        f.HasConstMax = true;
+        f.ConstMax = constMax;
+        f.IsMutableList = false;
+        return f;
+    }
+}
 
 /// <summary>
 /// Compile-time static bounds diagnostic (S0204 warning / S0205 error under --strict-bounds).
@@ -20,7 +111,11 @@ namespace Zan.Compiler.Mir;
 ///      and same-basic-block `c[c.Count + k]` / `c[c.Length + k]` with no intervening mutation
 ///      on `List<T>`/`Span<T>`/`ReadOnlySpan<T>`), guarded against narrowing integer casts and
 ///      unsigned wrap-around.
-///   4. Multi-dimensional arrays are skipped (their allocation records only the first dimension
+///   4. Dominating branch OOB facts (`if (i < 0) c[i]`, `if (i >= c.Length) c[i]`,
+///      `if (i < c.Length) {} else c[i]`, `if (i >= N) fixedArr[i]`) and single-exit
+///      unit-step loop off-by-one bounds (`for (int i = 0; i <= c.Length; i++) c[i]`,
+///      `for (int i = 0; i <= N; i++) fixedArr[i]`, `for (int i = 0; i < N; i++) fixedArr[i + 1]`).
+///   5. Multi-dimensional arrays are skipped (their allocation records only the first dimension
 ///      and their flat index semantics differ).
 ///
 /// Runs BEFORE constant folding and DCE so dead accesses (e.g. unused `&a[9]`) are still seen.
@@ -84,14 +179,19 @@ public class StaticBoundsPass {
         }
 
         // A local whose identity/length can be trusted across the whole function:
-        // never address-taken, never handed to a call (which could rebind via ref/out).
+        // `addrTaken` tracks locals whose address is taken (ref/out/&local);
+        // `escaped` additionally excludes locals passed to any call (conservative guard for arrays).
+        bool[] addrTaken = new bool[nLocals];
         bool[] escaped = new bool[nLocals];
         for (int b = 0; b < nBlocks; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
                 if (inst.Op == MirOp.AddrOfLocal) {
-                    if (inst.SrcA >= 0 && inst.SrcA < nLocals) { escaped[inst.SrcA] = true; }
+                    if (inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                        addrTaken[inst.SrcA] = true;
+                        escaped[inst.SrcA] = true;
+                    }
                     continue;
                 }
                 if (inst.ArgLen > 0 && MirCfgUtil.OpTakesCallArgs(inst.Op)) {
@@ -123,13 +223,24 @@ public class StaticBoundsPass {
         for (int l = 0; l < nLocals; l = l + 1) { lenOf[l] = -1; }
         StaticBoundsPass.CollectImmutableLenFacts(mod, fn, reachable, defs, escaped, defBlk, defPos, lenOf);
 
+        // Build CFG predecessors and dominator tree for cross-block branch & loop OOB proofs.
+        List<List<int>> preds = MirCfgUtil.BuildPreds(fn, reachable);
+        int[] idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
+        List<OobBranchFact> branchFacts = StaticBoundsPass.CollectOobBranchFacts(
+            mod, fn, reachable, preds, defs, escaped, hasConstInt, constIntVal, defBlk, defPos, lenOf);
+        List<OobLoopFact> loopFacts = StaticBoundsPass.CollectOobLoopFacts(
+            mod, fn, reachable, preds, idom, defs, addrTaken, hasConstInt, constIntVal, defBlk, defPos, lenOf);
+
         int[] bbLenOf = new int[nLocals];
         int[] bbLenKind = new int[nLocals];
+        bool[] redefinedInBlock = new bool[nLocals];
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b]) { continue; }
+            bool bbHadMutCall = false;
             for (int l = 0; l < nLocals; l = l + 1) {
                 bbLenOf[l] = -1;
                 bbLenKind[l] = StaticBoundsPass.ContainerNone;
+                redefinedInBlock[l] = false;
             }
             MirBlock blk = fn.Blocks[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
@@ -138,7 +249,8 @@ public class StaticBoundsPass {
                     if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0) { continue; }
                     StaticBoundsPass.CheckBuiltinElemAccess(
                         mod, fn, diag, strict, hasConstInt, constIntVal, defBlk, defPos,
-                        defs, escaped, trusted, lenOf, inst, ref stats);
+                        defs, addrTaken, escaped, trusted, lenOf, idom, branchFacts, loopFacts,
+                        b, redefinedInBlock, bbHadMutCall, inst, ref stats);
                     continue;
                 }
                 if (inst.Op == MirOp.Call) {
@@ -151,6 +263,7 @@ public class StaticBoundsPass {
                             bbLenOf[inst.DstLocal] = recv;
                             bbLenKind[inst.DstLocal] = cKind;
                         }
+                        redefinedInBlock[inst.DstLocal] = true;
                         continue;
                     }
                     if ((opKind == StaticBoundsPass.ContainerOpGet || opKind == StaticBoundsPass.ContainerOpSet) &&
@@ -160,21 +273,35 @@ public class StaticBoundsPass {
                         int recv = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, recvRaw, true, 0);
                         StaticBoundsPass.CheckContainerCallAccess(
                             mod, fn, diag, strict, hasConstInt, constIntVal, defBlk, defPos,
-                            bbLenOf, recv, idx, inst.Span, ref stats);
+                            defs, addrTaken, bbLenOf, idom, branchFacts, loopFacts,
+                            b, redefinedInBlock, bbHadMutCall, cKind == StaticBoundsPass.ContainerList,
+                            recv, idx, inst.Span, ref stats);
+                        if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                            redefinedInBlock[inst.DstLocal] = true;
+                        }
                         continue;
                     }
                     // Any other call in this block may mutate List<T>.Count; invalidate mutable bbLenOf entries.
+                    bbHadMutCall = true;
                     StaticBoundsPass.InvalidateMutableContainerLens(bbLenOf, bbLenKind, nLocals);
+                    if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                        redefinedInBlock[inst.DstLocal] = true;
+                    }
                     continue;
                 }
                 if (inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.Store) {
+                    bbHadMutCall = true;
                     StaticBoundsPass.InvalidateMutableContainerLens(bbLenOf, bbLenKind, nLocals);
+                    if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                        redefinedInBlock[inst.DstLocal] = true;
+                    }
                     continue;
                 }
                 if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
                     // Propagate same-block container length through copies/widening casts, or
                     // invalidate if the container local itself is reassigned.
                     int dst = inst.DstLocal;
+                    redefinedInBlock[dst] = true;
                     if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
                         inst.SrcA >= 0 && inst.SrcA < nLocals && bbLenOf[inst.SrcA] >= 0) {
                         bbLenOf[dst] = bbLenOf[inst.SrcA];
@@ -254,7 +381,9 @@ public class StaticBoundsPass {
     private static void CheckBuiltinElemAccess(
         MirModule mod, MirFunc fn, DiagEngine diag, bool strict,
         bool[] hasConstInt, long[] constIntVal, int[] defBlk, int[] defPos,
-        int[] defs, bool[] escaped, bool[] trusted, int[] lenOf,
+        int[] defs, bool[] addrTaken, bool[] escaped, bool[] trusted, int[] lenOf,
+        int[] idom, List<OobBranchFact> branchFacts, List<OobLoopFact> loopFacts,
+        int curBlock, bool[] redefinedInBlock, bool bbHadMutCall,
         MirInst inst, ref MirOptStats stats
     ) {
         int nLocals = fn.Locals.Count;
@@ -274,21 +403,24 @@ public class StaticBoundsPass {
                 int canonSpan = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, spanRecv, true, 0);
                 StaticBoundsPass.CheckContainerCallAccess(
                     mod, fn, diag, strict, hasConstInt, constIntVal, defBlk, defPos,
-                    lenOf, canonSpan, userIdx, inst.Span, ref stats);
+                    defs, addrTaken, lenOf, idom, branchFacts, loopFacts,
+                    curBlock, redefinedInBlock, bbHadMutCall, false,
+                    canonSpan, userIdx, inst.Span, ref stats);
                 return;
             }
         }
+
+        long staticLen = -1L;
+        bool hasStaticLen = StaticBoundsPass.TryResolveStaticLen(
+            mod, fn, hasConstInt, constIntVal, defBlk, defPos, trusted, arr, 0, out staticLen);
 
         // 1. Constant index checks: static-length OOB OR unconditional negative index.
         long k = 0L;
         if (StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, idx, 0, out k) &&
             MirCfgUtil.LocalIntValueFits(mod, fn, idx, k)) {
-            long len = 0L;
-            bool hasStaticLen = StaticBoundsPass.TryResolveStaticLen(
-                mod, fn, hasConstInt, constIntVal, defBlk, defPos, trusted, arr, 0, out len);
             if (hasStaticLen) {
-                if (k < 0L || k >= len) {
-                    if (StaticBoundsPass.Report(diag, strict, k, len, inst.Span)) {
+                if (k < 0L || k >= staticLen) {
+                    if (StaticBoundsPass.Report(diag, strict, k, staticLen, inst.Span)) {
                         stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
                     }
                 }
@@ -306,26 +438,41 @@ public class StaticBoundsPass {
 
         // 2. Dynamic-length off-by-one: `a[a.Length + c]` or `s[s.Length + c]` (c >= 0)
         //    on any untainted 1-D Array or String (including parameters, fields, call returns).
-        if (arrKind != TypeKind.Array && arrKind != TypeKind.String) { return; }
-        int canonArr = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, arr, false, 0);
-        if (canonArr < 0 || canonArr >= nLocals || defs[canonArr] > 1 || escaped[canonArr]) { return; }
-        long offset = 0L;
-        if (StaticBoundsPass.TryEvalLenOffset(mod, fn, lenOf, hasConstInt, constIntVal,
-                                              defBlk, defPos, idx, canonArr, 0, out offset) &&
-            offset >= 0L && StaticBoundsPass.IsSafeLenOffsetIndex(mod, fn, idx, offset)) {
-            string detail = offset == 0L
-                ? "index equals container length (valid range is [0, length))"
-                : "index is length + " + Convert.ToString(offset) + " (valid range is [0, length))";
-            if (StaticBoundsPass.ReportDetail(diag, strict, detail, inst.Span)) {
-                stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+        int canonArr = -1;
+        if (arrKind == TypeKind.Array || arrKind == TypeKind.String) {
+            int ca = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, arr, false, 0);
+            if (ca >= 0 && ca < nLocals && defs[ca] <= 1 && !escaped[ca]) {
+                canonArr = ca;
+                long offset = 0L;
+                if (StaticBoundsPass.TryEvalLenOffset(mod, fn, lenOf, hasConstInt, constIntVal,
+                                                      defBlk, defPos, idx, canonArr, 0, out offset) &&
+                    offset >= 0L && StaticBoundsPass.IsSafeLenOffsetIndex(mod, fn, idx, offset)) {
+                    string detail = offset == 0L
+                        ? "index equals container length (valid range is [0, length))"
+                        : "index is length + " + Convert.ToString(offset) + " (valid range is [0, length))";
+                    if (StaticBoundsPass.ReportDetail(diag, strict, detail, inst.Span)) {
+                        stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                    }
+                    return;
+                }
             }
         }
+
+        // 3. Cross-block dominating branch & single-exit loop upper-bound OOB proofs.
+        StaticBoundsPass.CheckCfgAndLoopOob(
+            mod, fn, diag, strict, hasConstInt, constIntVal, defBlk, defPos,
+            defs, addrTaken, idom, branchFacts, loopFacts,
+            curBlock, redefinedInBlock, bbHadMutCall, false,
+            canonArr, hasStaticLen, staticLen, idx, inst.Span, ref stats);
     }
 
     private static void CheckContainerCallAccess(
         MirModule mod, MirFunc fn, DiagEngine diag, bool strict,
         bool[] hasConstInt, long[] constIntVal, int[] defBlk, int[] defPos,
-        int[] bbLenOf, int canonRecv, int idx, SourceSpan span, ref MirOptStats stats
+        int[] defs, bool[] addrTaken, int[] bbLenOf,
+        int[] idom, List<OobBranchFact> branchFacts, List<OobLoopFact> loopFacts,
+        int curBlock, bool[] redefinedInBlock, bool bbHadMutCall, bool isMutableList,
+        int canonRecv, int idx, SourceSpan span, ref MirOptStats stats
     ) {
         int nLocals = fn.Locals.Count;
         if (idx < 0 || idx >= nLocals) { return; }
@@ -344,18 +491,29 @@ public class StaticBoundsPass {
         }
 
         // 2. Same-basic-block `c[c.Count + offset]` / `c[c.Length + offset]` with offset >= 0.
-        if (canonRecv < 0 || canonRecv >= nLocals) { return; }
-        long offset = 0L;
-        if (StaticBoundsPass.TryEvalLenOffset(mod, fn, bbLenOf, hasConstInt, constIntVal,
-                                              defBlk, defPos, idx, canonRecv, 0, out offset) &&
-            offset >= 0L && StaticBoundsPass.IsSafeLenOffsetIndex(mod, fn, idx, offset)) {
-            string detail = offset == 0L
-                ? "index equals container length (valid range is [0, length))"
-                : "index is length + " + Convert.ToString(offset) + " (valid range is [0, length))";
-            if (StaticBoundsPass.ReportDetail(diag, strict, detail, span)) {
-                stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+        if (canonRecv >= 0 && canonRecv < nLocals) {
+            long offset = 0L;
+            if (StaticBoundsPass.TryEvalLenOffset(mod, fn, bbLenOf, hasConstInt, constIntVal,
+                                                  defBlk, defPos, idx, canonRecv, 0, out offset) &&
+                offset >= 0L && StaticBoundsPass.IsSafeLenOffsetIndex(mod, fn, idx, offset)) {
+                string detail = offset == 0L
+                    ? "index equals container length (valid range is [0, length))"
+                    : "index is length + " + Convert.ToString(offset) + " (valid range is [0, length))";
+                if (StaticBoundsPass.ReportDetail(diag, strict, detail, span)) {
+                    stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                }
+                return;
             }
         }
+
+        // 3. Cross-block dominating branch & single-exit loop upper-bound OOB proofs.
+        int trustedRecv = (canonRecv >= 0 && canonRecv < nLocals && defs[canonRecv] <= 1)
+            ? canonRecv : -1;
+        StaticBoundsPass.CheckCfgAndLoopOob(
+            mod, fn, diag, strict, hasConstInt, constIntVal, defBlk, defPos,
+            defs, addrTaken, idom, branchFacts, loopFacts,
+            curBlock, redefinedInBlock, bbHadMutCall, isMutableList,
+            trustedRecv, false, -1L, idx, span, ref stats);
     }
 
     private static void ClassifyContainerCall(MirModule mod, MirInst inst, out int containerKind, out int opKind) {
@@ -667,5 +825,598 @@ public class StaticBoundsPass {
                 "array index is provably out of bounds: " + detail, span);
         }
         return true;
+    }
+
+    // ---- Cross-block dominating branch & single-exit loop OOB analysis ----
+
+    private static bool IsSignedIntLocal(MirModule mod, MirFunc fn, int local) {
+        TypeKind k = MirCfgUtil.LocalTypeKind(mod, fn, local);
+        return k == TypeKind.I8 || k == TypeKind.I16 || k == TypeKind.I32 || k == TypeKind.I64 || k == TypeKind.NInt;
+    }
+
+    private static bool TryExtractBlockCmp(
+        MirModule mod, MirFunc fn, int blkIdx, int[] defBlk, int[] defPos,
+        int[] baseLenOf, int[] localLenOf, bool[] localLenIsList, out MirInst cmpInst
+    ) {
+        cmpInst = MirInst.MakeNop(SourceSpan.Invalid());
+        MirBlock blk = fn.Blocks[blkIdx];
+        if (blk.Term.Kind != MirTermKind.Branch) { return false; }
+        int nLocals = fn.Locals.Count;
+        int cond = blk.Term.CondLocal;
+        if (cond < 0 || cond >= nLocals) { return false; }
+
+        for (int l = 0; l < nLocals; l = l + 1) {
+            localLenOf[l] = baseLenOf[l];
+            localLenIsList[l] = false;
+        }
+
+        int cmpIdx = -1;
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirInst inst = blk.Insts[i];
+            int dst = inst.DstLocal;
+            if (inst.Op == MirOp.GetField && dst >= 0 && dst < nLocals &&
+                inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                bool is1DArrLen = (inst.Flags & MirInstFlags.ArrayLength()) != 0 &&
+                                  (inst.Flags & MirInstFlags.MultiDimArray()) == 0;
+                bool isStrLen = (inst.Flags & MirInstFlags.StringLength()) != 0;
+                bool isSpanLen = StaticBoundsPass.IsSpanFieldNamed(mod, inst, "length");
+                if (is1DArrLen || isStrLen || isSpanLen) {
+                    int canon = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, inst.SrcA, isSpanLen, 0);
+                    if (canon >= 0 && canon < nLocals) {
+                        localLenOf[dst] = canon;
+                        localLenIsList[dst] = false;
+                    }
+                }
+            } else if (inst.Op == MirOp.Call) {
+                int cKind = StaticBoundsPass.ContainerNone;
+                int opKind = StaticBoundsPass.ContainerOpNone;
+                StaticBoundsPass.ClassifyContainerCall(mod, inst, out cKind, out opKind);
+                if (opKind == StaticBoundsPass.ContainerOpLen && inst.ArgLen >= 1 && dst >= 0 && dst < nLocals) {
+                    int canon = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, fn.ArgPool[inst.ArgStart], true, 0);
+                    if (canon >= 0 && canon < nLocals) {
+                        localLenOf[dst] = canon;
+                        localLenIsList[dst] = (cKind == StaticBoundsPass.ContainerList);
+                    }
+                } else {
+                    for (int l = 0; l < nLocals; l = l + 1) {
+                        if (localLenIsList[l]) {
+                            localLenOf[l] = -1;
+                            localLenIsList[l] = false;
+                        }
+                    }
+                }
+            } else if (inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.Store) {
+                for (int l = 0; l < nLocals; l = l + 1) {
+                    if (localLenIsList[l]) {
+                        localLenOf[l] = -1;
+                        localLenIsList[l] = false;
+                    }
+                }
+            } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                       dst >= 0 && dst < nLocals && inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                       localLenOf[inst.SrcA] >= 0) {
+                localLenOf[dst] = localLenOf[inst.SrcA];
+                localLenIsList[dst] = localLenIsList[inst.SrcA];
+            } else if (inst.Op == MirOp.Cast && dst >= 0 && dst < nLocals &&
+                       inst.SrcA >= 0 && inst.SrcA < nLocals && localLenOf[inst.SrcA] >= 0 &&
+                       StaticBoundsPass.IsSafeLenIndexType(mod, fn, dst)) {
+                localLenOf[dst] = localLenOf[inst.SrcA];
+                localLenIsList[dst] = localLenIsList[inst.SrcA];
+            }
+            if (inst.Op == MirOp.Cmp && dst == cond) {
+                cmpIdx = i;
+            }
+        }
+        if (cmpIdx < 0) { return false; }
+        cmpInst = blk.Insts[cmpIdx];
+        return cmpInst.SrcA >= 0 && cmpInst.SrcA < nLocals && cmpInst.SrcB >= 0 && cmpInst.SrcB < nLocals;
+    }
+
+    private static bool TryEvalAnyLenExpr(
+        MirModule mod, MirFunc fn, int[] localLenOf, bool[] localLenIsList,
+        bool[] hasConstInt, long[] constIntVal, int[] defBlk, int[] defPos,
+        int local, int depth, out int containerLocal, out long offset, out bool isMutableList
+    ) {
+        containerLocal = -1;
+        offset = 0L;
+        isMutableList = false;
+        if (local < 0 || local >= fn.Locals.Count || depth > 4) { return false; }
+        if (localLenOf[local] >= 0) {
+            containerLocal = localLenOf[local];
+            offset = 0L;
+            isMutableList = localLenIsList[local];
+            return true;
+        }
+        int blkIdx = defBlk[local];
+        if (blkIdx < 0) { return false; }
+        MirInst inst = fn.Blocks[blkIdx].Insts[defPos[local]];
+        if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+            return StaticBoundsPass.TryEvalAnyLenExpr(
+                mod, fn, localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos,
+                inst.SrcA, depth + 1, out containerLocal, out offset, out isMutableList);
+        }
+        if (inst.Op == MirOp.Cast && StaticBoundsPass.IsSafeLenIndexType(mod, fn, local)) {
+            return StaticBoundsPass.TryEvalAnyLenExpr(
+                mod, fn, localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos,
+                inst.SrcA, depth + 1, out containerLocal, out offset, out isMutableList);
+        }
+        if (inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.Plus || inst.TokenOp == TokenKind.Minus) &&
+            StaticBoundsPass.IsSafeLenIndexType(mod, fn, local)) {
+            long lmax = 9223372036854775807L;
+            long lmin = 0L - 9223372036854775807L - 1L;
+            long baseOff = 0L;
+            long c = 0L;
+            if (StaticBoundsPass.TryEvalAnyLenExpr(
+                    mod, fn, localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos,
+                    inst.SrcA, depth + 1, out containerLocal, out baseOff, out isMutableList) &&
+                StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, inst.SrcB, depth + 1, out c)) {
+                if (inst.TokenOp == TokenKind.Plus) {
+                    if ((c > 0L && baseOff > lmax - c) || (c < 0L && baseOff < lmin - c)) { return false; }
+                    offset = baseOff + c;
+                    return true;
+                }
+                if ((c < 0L && baseOff > lmax + c) || (c > 0L && baseOff < lmin + c)) { return false; }
+                offset = baseOff - c;
+                return true;
+            }
+            if (inst.TokenOp == TokenKind.Plus &&
+                StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, inst.SrcA, depth + 1, out c) &&
+                StaticBoundsPass.TryEvalAnyLenExpr(
+                    mod, fn, localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos,
+                    inst.SrcB, depth + 1, out containerLocal, out baseOff, out isMutableList)) {
+                if ((c > 0L && baseOff > lmax - c) || (c < 0L && baseOff < lmin - c)) { return false; }
+                offset = baseOff + c;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void RecordCmpOobFacts(
+        MirModule mod, MirFunc fn, int guardedBlock, TokenKind op, int lhsRaw, int rhsRaw,
+        int[] localLenOf, bool[] localLenIsList, bool[] hasConstInt, long[] constIntVal,
+        int[] defBlk, int[] defPos, List<OobBranchFact> facts
+    ) {
+        int lhs = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, lhsRaw, false, 0);
+        int rhs = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, rhsRaw, false, 0);
+        long cRhs = 0L;
+        long cLhs = 0L;
+        bool rhsIsConst = StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, rhsRaw, 0, out cRhs) &&
+                          MirCfgUtil.LocalIntValueFits(mod, fn, rhsRaw, cRhs);
+        bool lhsIsConst = StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, lhsRaw, 0, out cLhs) &&
+                          MirCfgUtil.LocalIntValueFits(mod, fn, lhsRaw, cLhs);
+
+        int rhsCont = -1;
+        long rhsOff = 0L;
+        bool rhsMut = false;
+        bool rhsIsLen = StaticBoundsPass.TryEvalAnyLenExpr(
+            mod, fn, localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos,
+            rhsRaw, 0, out rhsCont, out rhsOff, out rhsMut);
+
+        int lhsCont = -1;
+        long lhsOff = 0L;
+        bool lhsMut = false;
+        bool lhsIsLen = StaticBoundsPass.TryEvalAnyLenExpr(
+            mod, fn, localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos,
+            lhsRaw, 0, out lhsCont, out lhsOff, out lhsMut);
+
+        // 1. Negative index proof: idx < 0 / idx <= -1 / idx == negConst
+        if (StaticBoundsPass.IsSignedIntLocal(mod, fn, lhs) && rhsIsConst) {
+            if ((op == TokenKind.Less && cRhs <= 0L) ||
+                (op == TokenKind.LessEq && cRhs < 0L) ||
+                (op == TokenKind.EqEq && cRhs < 0L)) {
+                facts.Add(OobBranchFact.MakeNeg(guardedBlock, lhs));
+            }
+        }
+        if (StaticBoundsPass.IsSignedIntLocal(mod, fn, rhs) && lhsIsConst) {
+            if ((op == TokenKind.Greater && cLhs <= 0L) ||
+                (op == TokenKind.GreaterEq && cLhs < 0L) ||
+                (op == TokenKind.EqEq && cLhs < 0L)) {
+                facts.Add(OobBranchFact.MakeNeg(guardedBlock, rhs));
+            }
+        }
+
+        // 2. Dynamic container upper bound proof: idx >= len + off (off >= 0), idx > len + off (off >= -1), idx == len + off
+        if (rhsIsLen) {
+            if ((op == TokenKind.GreaterEq || op == TokenKind.EqEq) && rhsOff >= 0L) {
+                facts.Add(OobBranchFact.MakeGeLen(guardedBlock, lhs, rhsCont, rhsOff, rhsMut));
+            } else if (op == TokenKind.Greater && rhsOff >= -1L) {
+                facts.Add(OobBranchFact.MakeGeLen(guardedBlock, lhs, rhsCont, rhsOff + 1L, rhsMut));
+            }
+        }
+        if (lhsIsLen) {
+            if ((op == TokenKind.LessEq || op == TokenKind.EqEq) && lhsOff >= 0L) {
+                facts.Add(OobBranchFact.MakeGeLen(guardedBlock, rhs, lhsCont, lhsOff, lhsMut));
+            } else if (op == TokenKind.Less && lhsOff >= -1L) {
+                facts.Add(OobBranchFact.MakeGeLen(guardedBlock, rhs, lhsCont, lhsOff + 1L, lhsMut));
+            }
+        }
+
+        // 3. Constant lower bound proof (for static-length arrays/strings): idx >= K / idx > K-1 / idx == K
+        if (rhsIsConst && cRhs >= 0L) {
+            if (op == TokenKind.GreaterEq || op == TokenKind.EqEq) {
+                facts.Add(OobBranchFact.MakeGeConst(guardedBlock, lhs, cRhs));
+            } else if (op == TokenKind.Greater && cRhs < 9223372036854775807L) {
+                facts.Add(OobBranchFact.MakeGeConst(guardedBlock, lhs, cRhs + 1L));
+            }
+        }
+        if (lhsIsConst && cLhs >= 0L) {
+            if (op == TokenKind.LessEq || op == TokenKind.EqEq) {
+                facts.Add(OobBranchFact.MakeGeConst(guardedBlock, rhs, cLhs));
+            } else if (op == TokenKind.Less && cLhs < 9223372036854775807L) {
+                facts.Add(OobBranchFact.MakeGeConst(guardedBlock, rhs, cLhs + 1L));
+            }
+        }
+    }
+
+    private static TokenKind InvertCmpOp(TokenKind op) {
+        switch (op) {
+            case TokenKind.Less:      return TokenKind.GreaterEq;
+            case TokenKind.LessEq:    return TokenKind.Greater;
+            case TokenKind.Greater:   return TokenKind.LessEq;
+            case TokenKind.GreaterEq: return TokenKind.Less;
+            default:                  return TokenKind.Eof;
+        }
+    }
+
+    private static List<OobBranchFact> CollectOobBranchFacts(
+        MirModule mod, MirFunc fn, bool[] reachable, List<List<int>> preds,
+        int[] defs, bool[] escaped, bool[] hasConstInt, long[] constIntVal,
+        int[] defBlk, int[] defPos, int[] lenOf
+    ) {
+        List<OobBranchFact> facts = new List<OobBranchFact>();
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int[] localLenOf = new int[nLocals];
+        bool[] localLenIsList = new bool[nLocals];
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirInst cmp = MirInst.MakeNop(SourceSpan.Invalid());
+            if (!StaticBoundsPass.TryExtractBlockCmp(mod, fn, b, defBlk, defPos, lenOf, localLenOf, localLenIsList, out cmp)) {
+                continue;
+            }
+            MirBlock blk = fn.Blocks[b];
+            int trueBB = blk.Term.TargetA;
+            int falseBB = blk.Term.TargetB;
+            if (trueBB >= 0 && trueBB < nBlocks && preds[trueBB].Count == 1) {
+                StaticBoundsPass.RecordCmpOobFacts(
+                    mod, fn, trueBB, cmp.TokenOp, cmp.SrcA, cmp.SrcB,
+                    localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos, facts);
+            }
+            TokenKind inv = StaticBoundsPass.InvertCmpOp(cmp.TokenOp);
+            if (inv != TokenKind.Eof && falseBB >= 0 && falseBB < nBlocks && preds[falseBB].Count == 1) {
+                StaticBoundsPass.RecordCmpOobFacts(
+                    mod, fn, falseBB, inv, cmp.SrcA, cmp.SrcB,
+                    localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos, facts);
+            }
+        }
+        return facts;
+    }
+
+    // Validates that `iv` is a non-escaping signed induction variable initialized once outside `header`
+    // to `initVal >= 0` and incremented once inside `bodyB` by exact `+1`, with no other definitions.
+    private static bool TryMatchUnitStepIv(
+        MirModule mod, MirFunc fn, bool[] reachable, int[] idom, bool[] escaped,
+        bool[] hasConstInt, long[] constIntVal, int[] defBlk, int[] defPos,
+        int header, int bodyB, int iv, out long initVal
+    ) {
+        initVal = 0L;
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (iv < 0 || iv >= nLocals || escaped[iv] || fn.Locals[iv].IsParam) { return false; }
+        if (!StaticBoundsPass.IsSafeLenIndexType(mod, fn, iv)) { return false; }
+
+        int initCount = 0;
+        int stepCount = 0;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal == iv) { return false; }
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.DstLocal != iv) { continue; }
+                bool inBody = MirCfgUtil.Dominates(idom, bodyB, b, nBlocks);
+                if (!inBody) {
+                    if (MirCfgUtil.Dominates(idom, header, b, nBlocks)) { return false; }
+                    long cv = 0L;
+                    if (inst.Op == MirOp.ConstInt) {
+                        cv = inst.IntVal;
+                    } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                               StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, inst.SrcA, 0, out cv)) {
+                        // ok
+                    } else {
+                        return false;
+                    }
+                    if (cv < 0L) { return false; }
+                    initVal = cv;
+                    initCount = initCount + 1;
+                    if (initCount > 1) { return false; }
+                } else {
+                    if (!StaticBoundsPass.IsUnitIncrementOf(mod, fn, hasConstInt, constIntVal, defBlk, defPos, inst, iv)) {
+                        return false;
+                    }
+                    stepCount = stepCount + 1;
+                    if (stepCount > 1) { return false; }
+                }
+            }
+        }
+        return initCount == 1 && stepCount == 1;
+    }
+
+    private static bool IsUnitIncrementOf(
+        MirModule mod, MirFunc fn, bool[] hasConstInt, long[] constIntVal,
+        int[] defBlk, int[] defPos, MirInst inst, int iv
+    ) {
+        MirInst bin = inst;
+        if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+            int src = inst.SrcA;
+            if (src < 0 || src >= fn.Locals.Count || defBlk[src] < 0) { return false; }
+            bin = fn.Blocks[defBlk[src]].Insts[defPos[src]];
+        }
+        if (bin.Op != MirOp.Binary || bin.TokenOp != TokenKind.Plus) { return false; }
+        long c = 0L;
+        int lhs = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, bin.SrcA, false, 0);
+        int rhs = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, bin.SrcB, false, 0);
+        if (lhs == iv && StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, bin.SrcB, 0, out c) && c == 1L) {
+            return true;
+        }
+        if (rhs == iv && StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, bin.SrcA, 0, out c) && c == 1L) {
+            return true;
+        }
+        return false;
+    }
+
+    // Verifies that the loop body starting at `bodyB` has a backedge to `header` and NO exit edges
+    // outside `{header} U loopBody` (no break, return, throw, or invoke). Also reports whether the
+    // loop body contains any potentially length-mutating call/store (for List<T> soundness).
+    private static bool IsSingleExitLoop(MirModule mod, MirFunc fn, int header, int bodyB, out bool hasMutatingOp) {
+        hasMutatingOp = false;
+        int nBlocks = fn.Blocks.Count;
+        bool[] inLoop = new bool[nBlocks];
+        List<int> work = new List<int>();
+        inLoop[bodyB] = true;
+        work.Add(bodyB);
+        int head = 0;
+        bool sawBackedge = false;
+
+        while (head < work.Count) {
+            int b = work[head];
+            head = head + 1;
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.Call) {
+                    int ck = StaticBoundsPass.ContainerNone;
+                    int ok = StaticBoundsPass.ContainerOpNone;
+                    StaticBoundsPass.ClassifyContainerCall(mod, inst, out ck, out ok);
+                    if (ok == StaticBoundsPass.ContainerOpNone) { hasMutatingOp = true; }
+                } else if (inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.Store) {
+                    hasMutatingOp = true;
+                }
+            }
+
+            MirTerm t = blk.Term;
+            if (t.Kind == MirTermKind.Goto) {
+                if (t.TargetA == header) {
+                    sawBackedge = true;
+                } else if (t.TargetA >= 0 && t.TargetA < nBlocks) {
+                    if (!inLoop[t.TargetA]) {
+                        inLoop[t.TargetA] = true;
+                        work.Add(t.TargetA);
+                    }
+                } else {
+                    return false;
+                }
+            } else if (t.Kind == MirTermKind.Branch) {
+                int ta = t.TargetA;
+                int tb = t.TargetB;
+                if (ta < 0 || ta >= nBlocks || tb < 0 || tb >= nBlocks) { return false; }
+                if (ta == header) { sawBackedge = true; }
+                else if (!inLoop[ta]) { inLoop[ta] = true; work.Add(ta); }
+                if (tb == header) { sawBackedge = true; }
+                else if (!inLoop[tb]) { inLoop[tb] = true; work.Add(tb); }
+            } else {
+                // Return / Throw / Invoke / Switch / Unreachable could exit the loop early.
+                return false;
+            }
+        }
+        return sawBackedge;
+    }
+
+    private static List<OobLoopFact> CollectOobLoopFacts(
+        MirModule mod, MirFunc fn, bool[] reachable, List<List<int>> preds, int[] idom,
+        int[] defs, bool[] escaped, bool[] hasConstInt, long[] constIntVal,
+        int[] defBlk, int[] defPos, int[] lenOf
+    ) {
+        List<OobLoopFact> facts = new List<OobLoopFact>();
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int[] localLenOf = new int[nLocals];
+        bool[] localLenIsList = new bool[nLocals];
+
+        for (int h = 0; h < nBlocks; h = h + 1) {
+            if (!reachable[h] || preds[h].Count < 2) { continue; }
+            MirInst cmp = MirInst.MakeNop(SourceSpan.Invalid());
+            if (!StaticBoundsPass.TryExtractBlockCmp(mod, fn, h, defBlk, defPos, lenOf, localLenOf, localLenIsList, out cmp)) {
+                continue;
+            }
+            MirBlock blk = fn.Blocks[h];
+            int bodyB = blk.Term.TargetA;
+            if (bodyB < 0 || bodyB >= nBlocks || preds[bodyB].Count != 1) { continue; }
+
+            // Normalize upper-bound loop condition to `iv <= bound` or `iv < bound`.
+            int ivRaw = -1;
+            int boundRaw = -1;
+            bool isInclusive = false;
+            if (cmp.TokenOp == TokenKind.LessEq) {
+                ivRaw = cmp.SrcA;
+                boundRaw = cmp.SrcB;
+                isInclusive = true;
+            } else if (cmp.TokenOp == TokenKind.GreaterEq) {
+                ivRaw = cmp.SrcB;
+                boundRaw = cmp.SrcA;
+                isInclusive = true;
+            } else if (cmp.TokenOp == TokenKind.Less) {
+                ivRaw = cmp.SrcA;
+                boundRaw = cmp.SrcB;
+                isInclusive = false;
+            } else if (cmp.TokenOp == TokenKind.Greater) {
+                ivRaw = cmp.SrcB;
+                boundRaw = cmp.SrcA;
+                isInclusive = false;
+            } else {
+                continue;
+            }
+
+            int iv = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, ivRaw, false, 0);
+            long initVal = 0L;
+            if (!StaticBoundsPass.TryMatchUnitStepIv(
+                    mod, fn, reachable, idom, escaped, hasConstInt, constIntVal, defBlk, defPos,
+                    h, bodyB, iv, out initVal)) {
+                continue;
+            }
+
+            bool hasMutOp = false;
+            if (!StaticBoundsPass.IsSingleExitLoop(mod, fn, h, bodyB, out hasMutOp)) { continue; }
+
+            // Case 1: dynamic container length bound (`i <= c.Length + off` or `i < c.Length + off`).
+            int cont = -1;
+            long off = 0L;
+            bool isMutList = false;
+            if (StaticBoundsPass.TryEvalAnyLenExpr(
+                    mod, fn, localLenOf, localLenIsList, hasConstInt, constIntVal, defBlk, defPos,
+                    boundRaw, 0, out cont, out off, out isMutList)) {
+                if (isMutList && hasMutOp) { continue; }
+                long maxOff = isInclusive ? off : (off - 1L);
+                // initVal == 0 guarantees the loop always enters even when container length == 0,
+                // so it unconditionally reaches index == length + maxOff.
+                if (initVal == 0L && maxOff >= 0L) {
+                    facts.Add(OobLoopFact.MakeLenBound(h, bodyB, iv, cont, maxOff, isMutList));
+                }
+                continue;
+            }
+
+            // Case 2: constant bound (`i <= M` or `i < M`), checked against static-length containers.
+            long boundConst = 0L;
+            if (StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, boundRaw, 0, out boundConst) &&
+                MirCfgUtil.LocalIntValueFits(mod, fn, boundRaw, boundConst)) {
+                long maxReached = isInclusive ? boundConst : (boundConst - 1L);
+                if (maxReached >= initVal) {
+                    facts.Add(OobLoopFact.MakeConstBound(h, bodyB, iv, maxReached));
+                }
+            }
+        }
+        return facts;
+    }
+
+    private static bool TryDecomposeIdxOffset(
+        MirModule mod, MirFunc fn, bool[] hasConstInt, long[] constIntVal,
+        int[] defBlk, int[] defPos, int idxLocal, out int baseLocal, out long addOff
+    ) {
+        baseLocal = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, idxLocal, false, 0);
+        addOff = 0L;
+        if (idxLocal < 0 || idxLocal >= fn.Locals.Count) { return false; }
+        int blkIdx = defBlk[idxLocal];
+        if (blkIdx < 0) { return true; }
+        MirInst inst = fn.Blocks[blkIdx].Insts[defPos[idxLocal]];
+        if (inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.Plus || inst.TokenOp == TokenKind.Minus) &&
+            StaticBoundsPass.IsSafeLenIndexType(mod, fn, idxLocal)) {
+            long c = 0L;
+            if (StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, inst.SrcB, 0, out c)) {
+                baseLocal = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, inst.SrcA, false, 0);
+                addOff = inst.TokenOp == TokenKind.Plus ? c : (0L - c);
+                return true;
+            }
+            if (inst.TokenOp == TokenKind.Plus &&
+                StaticBoundsPass.TryEvalConstInt(mod, fn, hasConstInt, constIntVal, defBlk, defPos, inst.SrcA, 0, out c)) {
+                baseLocal = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, inst.SrcB, false, 0);
+                addOff = c;
+                return true;
+            }
+        }
+        return true;
+    }
+
+    private static void CheckCfgAndLoopOob(
+        MirModule mod, MirFunc fn, DiagEngine diag, bool strict,
+        bool[] hasConstInt, long[] constIntVal, int[] defBlk, int[] defPos,
+        int[] defs, bool[] escaped, int[] idom,
+        List<OobBranchFact> branchFacts, List<OobLoopFact> loopFacts,
+        int curBlock, bool[] redefinedInBlock, bool bbHadMutCall, bool isMutableList,
+        int canonContainer, bool hasStaticLen, long staticLen, int idxLocal,
+        SourceSpan span, ref MirOptStats stats
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int baseIdx = -1;
+        long addOff = 0L;
+        if (!StaticBoundsPass.TryDecomposeIdxOffset(mod, fn, hasConstInt, constIntVal, defBlk, defPos, idxLocal, out baseIdx, out addOff)) {
+            return;
+        }
+        if (baseIdx < 0 || baseIdx >= nLocals || escaped[baseIdx]) { return; }
+
+        // 1. Dominating branch OOB facts.
+        bool idxStableAcrossBlocks = defs[baseIdx] <= 1;
+        for (int f = 0; f < branchFacts.Count; f = f + 1) {
+            OobBranchFact bf = branchFacts[f];
+            if (bf.IdxLocal != baseIdx) { continue; }
+            if (!MirCfgUtil.Dominates(idom, bf.GuardedBlock, curBlock, nBlocks)) { continue; }
+            if (!idxStableAcrossBlocks && (bf.GuardedBlock != curBlock || redefinedInBlock[baseIdx])) { continue; }
+
+            if (bf.ProvesNegative && addOff == 0L) {
+                if (StaticBoundsPass.ReportDetail(diag, strict,
+                        "index is guaranteed negative on this branch", span)) {
+                    stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                }
+                return;
+            }
+            if (bf.ContainerLocal >= 0 && bf.ContainerLocal == canonContainer && addOff >= 0L) {
+                if (bf.IsMutableList && (bf.GuardedBlock != curBlock || bbHadMutCall)) { continue; }
+                if (addOff > 0L && !StaticBoundsPass.IsSafeLenOffsetIndex(mod, fn, idxLocal, addOff)) { continue; }
+                if (StaticBoundsPass.ReportDetail(diag, strict,
+                        "index is guaranteed >= container length on this branch (valid range is [0, length))", span)) {
+                    stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                }
+                return;
+            }
+            if (bf.HasConstLower && hasStaticLen && addOff >= 0L) {
+                if (addOff > 0L && !StaticBoundsPass.IsSafeLenOffsetIndex(mod, fn, idxLocal, addOff)) { continue; }
+                if (bf.ConstLower >= staticLen - addOff) {
+                    if (StaticBoundsPass.ReportDetail(diag, strict,
+                            "index is guaranteed >= " + Convert.ToString(staticLen) + " on this branch", span)) {
+                        stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 2. Single-exit unit-step loop off-by-one OOB facts (access unconditionally executes in BodyBlock).
+        if (redefinedInBlock[baseIdx]) { return; }
+        for (int f = 0; f < loopFacts.Count; f = f + 1) {
+            OobLoopFact lf = loopFacts[f];
+            if (lf.BodyBlock != curBlock || lf.IvLocal != baseIdx) { continue; }
+            if (lf.ContainerLocal >= 0 && lf.ContainerLocal == canonContainer && addOff >= 0L) {
+                if (lf.IsMutableList && isMutableList && bbHadMutCall) { continue; }
+                if (addOff > 0L && !StaticBoundsPass.IsSafeLenOffsetIndex(mod, fn, idxLocal, addOff)) { continue; }
+                if (StaticBoundsPass.ReportDetail(diag, strict,
+                        "loop index reaches container length (off-by-one; valid range is [0, length))", span)) {
+                    stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                }
+                return;
+            }
+            if (lf.HasConstMax && hasStaticLen && addOff >= 0L) {
+                if (addOff > 0L && !StaticBoundsPass.IsSafeLenOffsetIndex(mod, fn, idxLocal, addOff)) { continue; }
+                if (lf.ConstMax >= staticLen - addOff) {
+                    if (StaticBoundsPass.ReportDetail(diag, strict,
+                            "loop index reaches " + Convert.ToString(lf.ConstMax + addOff) +
+                            " which is not in [0, " + Convert.ToString(staticLen) + ")", span)) {
+                        stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                    }
+                    return;
+                }
+            }
+        }
     }
 }

@@ -85,13 +85,20 @@ $doBuild = {
             throw "cmake --build 失败 exit=$rc"
         }
         $out | Select-Object -Last 4 | Write-Host
-        Write-Host "[build] zanc.exe 正被占用（第 $try/$maxTry 次），移走旧文件并重试……" -ForegroundColor Yellow
+        Write-Host "[build] 编译器 exe 正被占用（第 $try/$maxTry 次），移走旧文件并重试……" -ForegroundColor Yellow
         # Windows 上运行中的 exe 虽不可被写/删，但允许被 Move/Rename。
-        # 移走旧 exe 使其不占文件名，下次链接即可原子生成新 zanc.exe，原进程不受影响。
-        $oldExe = Join-Path $buildDir "zanc.exe.old-$([System.Guid]::NewGuid().ToString('N'))"
-        Move-Item -Force (Join-Path $buildDir 'zanc.exe') $oldExe -ErrorAction SilentlyContinue
-        Get-ChildItem $buildDir -Filter 'zanc.exe.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
+        # 移走被占用的旧 exe（覆盖 zanc / zanc2 / zanc2_stage2），下次链接即可原子生成新文件。
+        $guid = [System.Guid]::NewGuid().ToString('N')
+        foreach ($exeName in @('zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe')) {
+            $exePath = Join-Path $buildDir $exeName
+            if (($text -match [regex]::Escape($exeName)) -or ($exeName -eq 'zanc.exe' -and -not ($text -match 'zanc2'))) {
+                if (Test-Path -LiteralPath $exePath) {
+                    Move-Item -Force $exePath (Join-Path $buildDir "$exeName.old-$guid") -ErrorAction SilentlyContinue
+                }
+            }
+            Get-ChildItem $buildDir -Filter "$exeName.old-*" -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
+            }
         }
         Start-Sleep -Seconds 1
     }
