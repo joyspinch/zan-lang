@@ -1,0 +1,260 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Core.Styling;
+
+namespace Zan.Gui.Core.Control;
+
+// Control 表面过渡（:hover/:active/:focus/state 混色采样）、水波纹按下轨迹与 CSS @keyframes
+// 关键帧求值引擎（无状态服务，从 Control.Style.zan 拆出，B-ID244 ③）。
+public class ControlSurfaceEngine {
+    internal static void PaintStyleBox(Zan.Gui.Control host, App app) {
+        StyleBox s = host.paintedStyle != null
+            ? host.paintedStyle
+            : ControlSurfaceEngine.ResolvePaintedSurfaceWithState(host, app, host.SurfaceState(app));
+        if (host.wiresOwnEvents || host.styleSurfaceOwned || s == null) { return; }
+        s.Paint(app, host.bx, host.by, host.bw, host.bh);
+    }
+
+    internal static void TrackRipple(Zan.Gui.Control host, App app, StyleBox box, int state) {
+        bool pressed = (state & Style.SActive()) != 0;
+        bool wasPressed = (host.rippleLastState & Style.SActive()) != 0;
+        host.rippleLastState = state;
+        if (!pressed || wasPressed || app == null || box == null || (box.specular & 4) == 0) { return; }
+        if (app.reducedMotion) { return; }
+        StyleFx.StartRipple(host.WidgetId(), app.mouseX - host.bx, app.mouseY - host.by, app.nowMs);
+        app.RequestPaintAnimationFrameIn(host.bx, host.by, host.bw, host.bh);
+    }
+
+    internal static StyleBox ResolvePaintedSurfaceWithState(Zan.Gui.Control host, App app, int state) {
+        StyleBox box = host.computedStyle;
+        if (state != host.rippleLastState) { ControlSurfaceEngine.TrackRipple(host, app, box, state); }
+        // 共享样式盒不带控件 id：紧随其后的表面绘制按此键取本控件的水波纹。
+        StyleFx.SetPaintOwner(box != null && (box.specular & 4) != 0 ? host.WidgetId() : 0);
+        int normalState = host.computedStyleState < 0 ? 0 : host.computedStyleState;
+        int key = host.extra != null ? host.extra.surfaceTransitionKey : 0;
+        // 只有上次绘制也停在 normal 时才走直出；从 hover/active 等回到 normal
+        // 必须进 PaintSurface，才能从当前采样过渡回去。
+        if (state == normalState && key == 0 && host.surfaceFrom == null
+            && (host.surfaceNormal == null || (host.surfaceNormal == box && host.surfaceState == state))) {
+            if (host.surfaceNormal == null) {
+                host.surfaceNormal = box;
+                host.surfaceTarget = box;
+                host.surfaceState = state;
+            }
+            if (box != null && box.motion != null) {
+                box = ControlSurfaceEngine.ApplyKeyframeAnimation(host, app, box);
+            } else if (host.kfAnimName != null && host.kfAnimName.Length > 0) {
+                host.kfAnimName = "";
+                host.kfWasPaused = false;
+            }
+            host.paintedStyle = box;
+            if (box != null) { box.treeComposite = host.treeCompositing; }
+            return box;
+        }
+        box = ControlSurfaceEngine.PaintSurface(host, app, box, normalState, state, key);
+        if (box != null && box.motion != null) {
+            box = ControlSurfaceEngine.ApplyKeyframeAnimation(host, app, box);
+        } else if (host.kfAnimName != null && host.kfAnimName.Length > 0) {
+            host.kfAnimName = "";
+            host.kfWasPaused = false;
+        }
+        host.paintedStyle = box;
+        if (box != null) { box.treeComposite = host.treeCompositing; }
+        return box;
+    }
+
+    internal static StyleBox PaintSurface(Zan.Gui.Control host, App app, StyleBox normal, int normalState, int state, int key) {
+        if (app == null) { return normal; }
+        int paintedKey = host.extra != null ? host.extra.paintedSurfaceTransitionKey : 0;
+        bool keyChanged = key != 0 && key != paintedKey;
+        bool stateChanged = state != host.surfaceState || keyChanged;
+        bool hadSurface = host.surfaceNormal != null;
+        bool normalChanged = host.surfaceNormal != normal;
+        if (normalChanged || stateChanged || host.surfaceTarget == null) {
+            StyleBox target = normal;
+            if (state != normalState) {
+                if (host.HasInlineStyleOverridesCore() || host.HasMotionOverridesCore()) {
+                    target = Style.Full(app, host.computedStyleType, host.computedStyleCls, host.name, state);
+                    Style.Inline(target, host);
+                } else {
+                    target = Style.FullRef(app, host.computedStyleType, host.computedStyleCls, host.name, state);
+                }
+            }
+            if (target == null) {
+                host.surfaceFrom = null;
+                host.surfaceBlend = null;
+                host.surfaceNormal = normal;
+                host.surfaceTarget = null;
+                host.surfaceState = state;
+                return normal;
+            }
+            StyleBox previous = host.surfaceTarget == null
+                ? (host.surfaceNormal != null ? host.surfaceNormal : normal)
+                : ControlSurfaceEngine.SurfaceSample(host, app);
+            host.surfaceDuration = target.transitionMs;
+            host.surfaceDelay = target.motion != null ? target.motion.transitionDelayMs : 0;
+            host.surfacePropMask = target.motion != null ? target.motion.transitionPropMask : 0;
+            bool allowTrans = hadSurface && previous != null && host.surfaceDuration > 0 && host.surfacePropMask != MotionSpec.PropNone()
+                && !app.reducedMotion && !previous.SameSurface(target);
+            host.surfaceFrom = allowTrans ? previous : null;
+            host.surfaceStartMs = app.nowMs;
+            host.surfaceBlend = null;
+            host.surfaceNormal = normal;
+            host.surfaceTarget = target;
+            host.surfaceState = state;
+            if (keyChanged) { host.EnsureExtra().paintedSurfaceTransitionKey = key; }
+        }
+        StyleBox result = ControlSurfaceEngine.SurfaceSample(host, app);
+        if (host.surfaceFrom != null && host.surfaceTarget != null && result != null) {
+            int padX = (int)Math.Max(Math.Abs(host.surfaceFrom.tx), Math.Abs(host.surfaceTarget.tx)) + (int)Math.Abs(result.tx);
+            int padY = (int)Math.Max(Math.Abs(host.surfaceFrom.ty), Math.Abs(host.surfaceTarget.ty)) + (int)Math.Abs(result.ty);
+            int spx = Math.Max(Math.Max(host.surfaceFrom.LayerPadX(app), host.surfaceTarget.LayerPadX(app)), result.LayerPadX(app));
+            int spy = Math.Max(Math.Max(host.surfaceFrom.LayerPadY(app), host.surfaceTarget.LayerPadY(app)), result.LayerPadY(app));
+            padX = padX + spx;
+            padY = padY + spy;
+            app.RequestPaintAnimationFrameIn(host.bx - padX, host.by - padY, host.bw + padX * 2, host.bh + padY * 2);
+        }
+        return result;
+    }
+
+    internal static StyleBox SurfaceSample(Zan.Gui.Control host, App app) {
+        StyleBox target = host.surfaceTarget;
+        if (host.surfaceFrom == null || target == null || app == null) { return target; }
+        int elapsed = app.nowMs - host.surfaceStartMs;
+        if (elapsed < 0) { elapsed = 0; }
+        if (host.surfaceDuration <= 0 || app.reducedMotion || elapsed >= host.surfaceDelay + host.surfaceDuration) {
+            host.surfaceFrom = null;
+            host.surfaceBlend = null;
+            return target;
+        }
+        if (elapsed <= host.surfaceDelay) {
+            if (host.surfacePropMask == 0) { return host.surfaceFrom; }
+            if (host.surfaceBlend == null) { host.surfaceBlend = target.Clone(); }
+            StyleBox.BlendSurfaceInto(host.surfaceBlend, host.surfaceFrom, target, 0, host.surfacePropMask);
+            return host.surfaceBlend;
+        }
+        int activeElapsed = elapsed - host.surfaceDelay;
+        int progress = (int)((long)activeElapsed * 1000 / host.surfaceDuration);
+        int curved = target.motion != null
+            ? target.motion.EvalTransitionCurve(target.easing, progress)
+            : Style.Curve(target.easing, progress);
+        if (host.surfaceBlend == null) { host.surfaceBlend = target.Clone(); }
+        StyleBox.BlendSurfaceInto(host.surfaceBlend, host.surfaceFrom, target, curved, host.surfacePropMask);
+        return host.surfaceBlend;
+    }
+
+    internal static StyleBox ApplyKeyframeAnimation(Zan.Gui.Control host, App app, StyleBox box) {
+        if (box == null || box.motion == null || box.motion.animName == "" || app == null) {
+            host.kfAnimName = "";
+            host.kfWasPaused = false;
+            return box;
+        }
+        MotionSpec m = box.motion;
+        ControlExtra ex = host.EnsureExtra();
+        if (ex.kfCache == null) { ex.kfCache = new KeyframeEvalCache(); }
+        KeyframeEvalCache kfCache = ex.kfCache;
+        int rsig = app.CurrentStyleRuleSig();
+        CssKeyframeRule rule;
+        if (kfCache.lookupHost == app && kfCache.lookupRuleSig == rsig
+            && kfCache.lookupGen == app.bgThemeGen && kfCache.lookupName == m.animName) {
+            rule = kfCache.lookupRule;
+        } else {
+            rule = Style.FindKeyframes(app, m.animName);
+            kfCache.lookupHost = app;
+            kfCache.lookupRuleSig = rsig;
+            kfCache.lookupGen = app.bgThemeGen;
+            kfCache.lookupName = m.animName;
+            kfCache.lookupRule = rule;
+        }
+        if (rule == null || rule.stops.Count == 0) {
+            return box;
+        }
+        if (host.kfAnimName != m.animName) {
+            host.kfAnimName = m.animName;
+            host.kfStartMs = app.nowMs;
+            host.kfPausedElapsed = 0;
+            host.kfWasPaused = false;
+        }
+        int elapsed = 0;
+        if (m.animPaused) {
+            if (!host.kfWasPaused) {
+                host.kfPausedElapsed = app.nowMs - host.kfStartMs;
+                host.kfWasPaused = true;
+            }
+            elapsed = host.kfPausedElapsed;
+        } else {
+            if (host.kfWasPaused) {
+                host.kfStartMs = app.nowMs - host.kfPausedElapsed;
+                host.kfWasPaused = false;
+            }
+            elapsed = app.nowMs - host.kfStartMs;
+        }
+        if (elapsed < 0) { elapsed = 0; }
+        int delay = m.animDelayMs;
+        int dur = box.animMs;
+        int iters = m.animIterations;
+        int dir = m.animDirection;
+        int fill = m.animFillMode;
+
+        if (app.reducedMotion) {
+            if (fill == 1 || fill == 3) {
+                int endP = (dir == 1 || (dir == 3 && (iters < 0 || (iters % 2) == 1))
+                    || (dir == 2 && iters > 0 && (iters % 2) == 0)) ? 0 : 1000;
+                return rule.EvaluateCached(box, endP, kfCache);
+            }
+            return box;
+        }
+
+        if (iters == 0) { return box; }
+
+        if (elapsed < delay) {
+            if (!m.animPaused) {
+                int spx = box.LayerPadX(app);
+                int spy = box.LayerPadY(app);
+                app.RequestPaintAnimationFrameIn(host.bx - spx, host.by - spy, host.bw + spx * 2, host.bh + spy * 2);
+            }
+            if (fill == 2 || fill == 3) {
+                int startP = (dir == 1 || dir == 3) ? 1000 : 0;
+                return rule.EvaluateCached(box, startP, kfCache);
+            }
+            return box;
+        }
+
+        int active = elapsed - delay;
+        if (dur <= 0) {
+            if (fill == 1 || fill == 3) {
+                int endP = (dir == 1 || (dir == 3 && (iters < 0 || (iters % 2) == 1))
+                    || (dir == 2 && iters > 0 && (iters % 2) == 0)) ? 0 : 1000;
+                return rule.EvaluateCached(box, endP, kfCache);
+            }
+            return box;
+        }
+
+        int cycle = active / dur;
+        bool finished = iters > 0 && cycle >= iters;
+        if (finished) {
+            if (fill == 1 || fill == 3) {
+                int lastCycle = iters - 1;
+                bool rev = dir == 1 || (dir == 2 && (lastCycle % 2) == 1) || (dir == 3 && (lastCycle % 2) == 0);
+                return rule.EvaluateCached(box, rev ? 0 : 1000, kfCache);
+            }
+            return box;
+        }
+
+        int inCycle = active % dur;
+        int rawP = (int)((long)inCycle * 1000 / dur);
+        bool reverse = dir == 1 || (dir == 2 && (cycle % 2) == 1) || (dir == 3 && (cycle % 2) == 0);
+        int directedP = reverse ? 1000 - rawP : rawP;
+        int curvedP = m.EvalAnimCurve(box.easing, directedP);
+        StyleBox sampled = rule.EvaluateCached(box, curvedP, kfCache);
+        if (!m.animPaused && sampled != null) {
+            int padX = (int)Math.Abs(sampled.tx) + Math.Max(8, sampled.LayerPadX(app));
+            int padY = (int)Math.Abs(sampled.ty) + Math.Max(8, sampled.LayerPadY(app));
+            if (host.bw <= 0 || host.bh <= 0 || app.canvas == null
+                || app.canvas.IsRectInClip(host.bx - padX, host.by - padY, host.bw + padX * 2, host.bh + padY * 2)) {
+                app.RequestPaintAnimationFrameIn(host.bx - padX, host.by - padY, host.bw + padX * 2, host.bh + padY * 2);
+            }
+        }
+        return sampled;
+    }
+}
