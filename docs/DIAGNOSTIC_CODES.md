@@ -525,6 +525,8 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | W2204 | W | heap allocation or loop-interior ARC retain/release traffic inside a [FrameHot] method |
 | W2205 | W | non-exhaustive switch on enum/ADT/bool type; missing variant(s) without a catch-all arm |
 | W2209 | W | collection strong-reference cycle through a container edge; mark the container edge weak |
+| W2210 | W | S16 跨线程共享（zanc2 `SendableChecker`，仅检查用户代码）：交给其他线程的值不是 Sendable——`Thread.Start`/`Task.Run`/`Task.Spawn` 的 lambda 捕获（含隐式 `this`）、实例方法组接收者，或 `Channel.Write/TryWrite`、`BlockingQueue.Enqueue/EnqueueFor`、`ConcurrentQueue.Enqueue` 的载荷；以及被捕获后在线程体内或交接之后（含跨迭代的循环变量）仍被写的局部变量（数据竞争）。Sendable = 值类型/字符串/枚举（字段递归 Sendable）、深度不可变类（全部实例字段 `readonly` 且 Sendable，所有子类同样）、或标 `[ThreadSafe]` 的类型；数组、`object`、未标注接口不是。fix-it：交接前克隆、改成深度不可变、或标 `[ThreadSafe]` 并内部加锁。`--strict-sendable` 下改发 E3107 |
+| E3107 | E | W2210 在 `--strict-sendable` 下的错误形态：非 Sendable 值跨线程共享 / 被捕获变量交接后仍被写 |
 
 ### 编译期静态越界诊断为什么是两个号（S0204 / S0205）
 

@@ -1,0 +1,560 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// S16 cross-thread sharing check (W2210, or E3107 under --strict-sendable; ZAN_STANDARD.md §4.1). A value handed to another
+/// thread -- the body of Thread.Start / Task.Run / Task.Spawn (lambda captures, a captured
+/// `this`, an instance method group's receiver) or a Channel&lt;T&gt; payload -- must be
+/// Sendable: a value type whose fields are Sendable, a string, a deeply immutable class
+/// (every instance field readonly and Sendable, every subclass likewise), or a type marked
+/// [ThreadSafe] (the author promises internal synchronization). A captured local that is
+/// written inside the thread body or after the hand-off is a data race and is rejected too.
+/// Delegates, type parameters, raw pointers and tasks are accepted (their contents are not
+/// visible here). Runs after type checking, over user (non-stdlib/package) code only.
+/// </summary>
+public class SendableChecker {
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private DiagEngine diag;
+    private SourceMap sourceMap;
+    private HashSet<string> entryPaths;
+    private Dictionary<int, bool> libFileCache;
+    // typeId -> 1 Sendable / 2 not / 3 in progress (coinductive: cycles count as Sendable)
+    private Dictionary<int, int> typeState;
+    private Dictionary<int, string> typeReason;
+    private Dictionary<int, int> classState;
+    private Dictionary<int, string> classReason;
+    private int curMethodSym;
+    private int curMethodDecl;
+    private bool strict;
+
+    private SendableChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
+                            SourceMap sourceMap, List<string> entryFiles, bool strict) {
+        this.strict = strict;
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.diag = diag;
+        this.sourceMap = sourceMap;
+        this.entryPaths = new HashSet<string>();
+        if (entryFiles != null) {
+            for (int i = 0; i < entryFiles.Count; i = i + 1) {
+                this.entryPaths.Add(SendableChecker.NormPath(entryFiles[i]));
+            }
+        }
+        this.libFileCache = new Dictionary<int, bool>();
+        this.typeState = new Dictionary<int, int>();
+        this.typeReason = new Dictionary<int, string>();
+        this.classState = new Dictionary<int, int>();
+        this.classReason = new Dictionary<int, string>();
+        this.curMethodSym = 0;
+        this.curMethodDecl = -1;
+    }
+
+    public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
+                             SourceMap sourceMap, List<string> entryFiles, bool strict) {
+        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null) {
+            return;
+        }
+        SendableChecker c = new SendableChecker(arena, sema, interner, diag, sourceMap, entryFiles, strict);
+        c.Run();
+    }
+
+    private void Run() {
+        int count = this.sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor) { continue; }
+            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+            AstNode decl = this.arena.GetNode(s.AstNodeId);
+            if (decl.B < 0) { continue; }
+            if (this.IsLibNode(s.AstNodeId)) { continue; }
+            this.curMethodSym = sid;
+            this.curMethodDecl = s.AstNodeId;
+            this.Visit(decl.B);
+        }
+    }
+
+    private void Visit(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
+            return; // nested declarations are visited as their own symbols
+        }
+        if (n.Kind == AstKind.Call) {
+            this.CheckCall(nodeId, n);
+        }
+        this.Visit(n.A);
+        this.Visit(n.B);
+        this.Visit(n.C);
+        this.Visit(n.D);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.Visit(this.arena.GetChild(nodeId, i));
+        }
+    }
+
+    // --- send points ----------------------------------------------------------
+
+    private void CheckCall(int nodeId, AstNode n) {
+        if (n.ListLen < 1) { return; }
+        int called = this.sema.GetNodeSymbol(nodeId);
+        if (called <= 0 && n.A >= 0) { called = this.sema.GetNodeSymbol(n.A); }
+        if (called <= 0) { return; }
+        Symbol cs = this.sema.Symbols.GetSymbol(called);
+        if (cs.Kind != SymbolKind.Method || cs.ParentSymId <= 0) { return; }
+        Symbol owner = this.sema.Symbols.GetSymbol(cs.ParentSymId);
+        string ownerName = this.interner.Get(owner.NameId);
+        string ownerFull = owner.FullNameId > 0 ? this.interner.Get(owner.FullNameId) : ownerName;
+        string mName = this.interner.Get(cs.NameId);
+        int argId = this.UnwrapArg(this.arena.GetChild(nodeId, 0));
+        if (argId < 0) { return; }
+        if (ownerFull == "System.Threading.Thread" && mName == "Start") {
+            this.CheckThreadBody(argId, "Thread.Start");
+        } else if ((ownerFull == "System.Task" || ownerName == "Task") && (mName == "Run" || mName == "Spawn") &&
+                   this.IsLibSymbol(owner)) {
+            this.CheckThreadBody(argId, "Task." + mName);
+        } else if (SendableChecker.IsPayloadSend(ownerFull, mName)) {
+            int t = this.sema.GetNodeType(argId);
+            if (t > 0 && !this.IsSendable(t)) {
+                this.Report(
+                    "value of type '" + this.TypeName(t) + "' sent through " + ownerName + "." + mName +
+                        " may be received on another thread, but it is not Sendable: " + this.ReasonFor(t),
+                    this.arena.GetNode(argId).Span,
+                    SendableChecker.FixHint()
+                );
+            }
+        }
+    }
+
+    // Cross-thread hand-off containers: the first argument is published to the consumer.
+    private static bool IsPayloadSend(string ownerFull, string mName) {
+        if (ownerFull == "System.Threading.Channel") { return mName == "Write" || mName == "TryWrite"; }
+        if (ownerFull == "System.Threading.BlockingQueue") { return mName == "Enqueue" || mName == "EnqueueFor"; }
+        if (ownerFull == "System.Collections.Concurrent.ConcurrentQueue") { return mName == "Enqueue"; }
+        return false;
+    }
+
+    // W2210 by default (existing lock-guarded sharing keeps compiling); E3107 under --strict-sendable.
+    private void Report(string message, SourceSpan span, string hint) {
+        if (this.strict) {
+            this.diag.Error("E3107", message, span, hint);
+        } else {
+            this.diag.Warning("W2210", message, span, hint);
+        }
+    }
+
+    private int UnwrapArg(int argId) {
+        if (argId < 0) { return -1; }
+        AstNode a = this.arena.GetNode(argId);
+        if (a.Kind == AstKind.NamedArg) { return a.A; }
+        return argId;
+    }
+
+    private static string FixHint() {
+        return "clone the value before handing it over, make the type deeply immutable (readonly fields of Sendable types), " +
+               "or mark it [ThreadSafe] and synchronize internally (e.g. guard its state with a Mutex)";
+    }
+
+    private void CheckThreadBody(int argId, string site) {
+        AstNode a = this.arena.GetNode(argId);
+        if (a.Kind == AstKind.LambdaExpr) {
+            this.CheckLambdaCaptures(argId, a, site);
+            return;
+        }
+        // Instance method group: the receiver travels with the delegate.
+        int sym = this.sema.GetNodeSymbol(argId);
+        if (sym <= 0) { return; }
+        Symbol ms = this.sema.Symbols.GetSymbol(sym);
+        if (ms.Kind != SymbolKind.Method || ms.IsStatic()) { return; }
+        int recvType = 0;
+        string recvName = "this";
+        if (a.Kind == AstKind.MemberAccess && a.A >= 0) {
+            recvType = this.sema.GetNodeType(a.A);
+            AstNode r = this.arena.GetNode(a.A);
+            if (r.Kind == AstKind.Ident) { recvName = this.interner.Get(r.NameId); }
+            else if (r.Kind != AstKind.ThisExpr) { recvName = "receiver"; }
+        } else if (a.Kind == AstKind.Ident) {
+            recvType = this.EnclosingThisType();
+        }
+        if (recvType > 0 && !this.IsSendable(recvType)) {
+            this.Report(
+                "method group passed to " + site + " shares '" + recvName + "' of type '" + this.TypeName(recvType) +
+                    "' with another thread, but it is not Sendable: " + this.ReasonFor(recvType),
+                a.Span,
+                SendableChecker.FixHint()
+            );
+        }
+    }
+
+    private void CheckLambdaCaptures(int lamId, AstNode lam, string site) {
+        List<int> capSyms = new List<int>();
+        List<int> capNodes = new List<int>();
+        int thisNode = -1;
+        this.CollectCaptures(lam.A, lam.Span, capSyms, capNodes, ref thisNode);
+        if (thisNode >= 0) {
+            int tt = this.EnclosingThisType();
+            if (tt > 0 && !this.IsSendable(tt)) {
+                this.Report(
+                    "lambda passed to " + site + " captures 'this' of type '" + this.TypeName(tt) +
+                        "', which is not Sendable: " + this.ReasonFor(tt),
+                    this.arena.GetNode(thisNode).Span,
+                    SendableChecker.FixHint()
+                );
+            }
+        }
+        for (int i = 0; i < capSyms.Count; i = i + 1) {
+            Symbol vs = this.sema.Symbols.GetSymbol(capSyms[i]);
+            string vName = this.interner.Get(vs.NameId);
+            SourceSpan at = this.arena.GetNode(capNodes[i]).Span;
+            int writeNode = this.FindWriteAtOrAfter(capSyms[i], lam.Span.Start);
+            if (writeNode >= 0) {
+                this.Report(
+                    "captured variable '" + vName + "' is shared with another thread by " + site +
+                        " and written after the hand-off; the two threads race on it",
+                    this.arena.GetNode(writeNode).Span,
+                    "copy it into a fresh local that is never reassigned before the call, or share an AtomicInt / Mutex-guarded object instead"
+                );
+                continue;
+            }
+            int vt = vs.TypeId;
+            if (vt > 0 && !this.IsSendable(vt)) {
+                this.Report(
+                    "lambda passed to " + site + " captures '" + vName + "' of type '" + this.TypeName(vt) +
+                        "', which is not Sendable: " + this.ReasonFor(vt),
+                    at,
+                    SendableChecker.FixHint()
+                );
+            }
+        }
+    }
+
+    private void CollectCaptures(int nodeId, SourceSpan lamSpan, List<int> capSyms, List<int> capNodes, ref int thisNode) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+            if (thisNode < 0) { thisNode = nodeId; }
+        } else if (n.Kind == AstKind.Ident) {
+            int sym = this.sema.GetNodeSymbol(nodeId);
+            if (sym > 0) {
+                Symbol s = this.sema.Symbols.GetSymbol(sym);
+                if (s.Kind == SymbolKind.Local || s.Kind == SymbolKind.Param) {
+                    if (!this.DeclaredInside(s, lamSpan) && !capSyms.Contains(sym)) {
+                        capSyms.Add(sym);
+                        capNodes.Add(nodeId);
+                    }
+                } else if (!s.IsStatic() && (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property ||
+                                             s.Kind == SymbolKind.Method) &&
+                           this.IsMemberOfEnclosingType(s)) {
+                    if (thisNode < 0) { thisNode = nodeId; }
+                }
+            }
+        } else if (n.Kind == AstKind.MemberAccess) {
+            // Only the object side can capture; the member name itself is not a variable.
+            this.CollectCaptures(n.A, lamSpan, capSyms, capNodes, ref thisNode);
+            return;
+        }
+        this.CollectCaptures(n.A, lamSpan, capSyms, capNodes, ref thisNode);
+        this.CollectCaptures(n.B, lamSpan, capSyms, capNodes, ref thisNode);
+        this.CollectCaptures(n.C, lamSpan, capSyms, capNodes, ref thisNode);
+        this.CollectCaptures(n.D, lamSpan, capSyms, capNodes, ref thisNode);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectCaptures(this.arena.GetChild(nodeId, i), lamSpan, capSyms, capNodes, ref thisNode);
+        }
+    }
+
+    private bool DeclaredInside(Symbol s, SourceSpan lamSpan) {
+        if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { return true; }
+        SourceSpan d = this.arena.GetNode(s.AstNodeId).Span;
+        if (d.FileId != lamSpan.FileId) { return true; }
+        return d.Start >= lamSpan.Start && d.Start < lamSpan.Start + lamSpan.Length;
+    }
+
+    private bool IsMemberOfEnclosingType(Symbol s) {
+        if (this.curMethodSym <= 0 || s.ParentSymId <= 0) { return false; }
+        int owner = this.sema.Symbols.GetSymbol(this.curMethodSym).ParentSymId;
+        int guard = 0;
+        while (owner > 0 && guard < 32) {
+            if (owner == s.ParentSymId) { return true; }
+            Symbol os = this.sema.Symbols.GetSymbol(owner);
+            if (os.BaseSymId == owner) { break; }
+            owner = os.BaseSymId;
+            guard = guard + 1;
+        }
+        return false;
+    }
+
+    private int EnclosingThisType() {
+        if (this.curMethodSym <= 0) { return 0; }
+        Symbol m = this.sema.Symbols.GetSymbol(this.curMethodSym);
+        if (m.IsStatic() || m.ParentSymId <= 0) { return 0; }
+        return this.sema.Symbols.GetSymbol(m.ParentSymId).TypeId;
+    }
+
+    // A write (assignment, ++/--, ref/out argument) to `varSym` in the current method body
+    // that can happen after the hand-off at source offset `from`: anything at or after it,
+    // or anywhere inside a loop that encloses the hand-off but not the variable's declaration
+    // (the next iteration's write races with the previous iteration's thread).
+    private int FindWriteAtOrAfter(int varSym, int from) {
+        if (this.curMethodDecl < 0) { return -1; }
+        Symbol vs = this.sema.Symbols.GetSymbol(varSym);
+        int declStart = -1;
+        if (vs.AstNodeId >= 0 && vs.AstNodeId < this.arena.NodeCount()) {
+            declStart = this.arena.GetNode(vs.AstNodeId).Span.Start;
+        }
+        return this.FindWrite(this.arena.GetNode(this.curMethodDecl).B, varSym, from, declStart, false);
+    }
+
+    private static bool SpanHas(SourceSpan sp, int pos) {
+        return pos >= sp.Start && pos < sp.Start + sp.Length;
+    }
+
+    // A variable declared inside a loop body is a fresh variable each iteration; a `for`
+    // header variable (and anything declared before the loop) is shared by all iterations.
+    private bool FreshPerIteration(int loopId, AstNode loop, int declStart) {
+        if (loop.Kind == AstKind.ForStmt) {
+            return loop.D >= 0 && SendableChecker.SpanHas(this.arena.GetNode(loop.D).Span, declStart);
+        }
+        return SendableChecker.SpanHas(loop.Span, declStart);
+    }
+
+    private int FindWrite(int nodeId, int varSym, int from, int declStart, bool anyPos) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return -1; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (!anyPos && n.Span.Start + n.Span.Length < from) {
+            return -1; // the whole subtree (loops included) ends before the hand-off
+        }
+        if (!anyPos && (n.Kind == AstKind.ForStmt || n.Kind == AstKind.WhileStmt ||
+                        n.Kind == AstKind.DoWhileStmt || n.Kind == AstKind.ForeachStmt) &&
+            SendableChecker.SpanHas(n.Span, from) && !this.FreshPerIteration(nodeId, n, declStart)) {
+            anyPos = true;
+        }
+        int target = -1;
+        if (n.Kind == AstKind.Assign) {
+            target = n.A;
+        } else if (n.Kind == AstKind.Unary && (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus)) {
+            target = n.A;
+        } else if (n.Kind == AstKind.RefExpr && (n.Op == TokenKind.KwRef || n.Op == TokenKind.KwOut)) {
+            target = n.A;
+        }
+        if (target >= 0) {
+            AstNode tn = this.arena.GetNode(target);
+            if (tn.Kind == AstKind.Ident && (anyPos || tn.Span.Start >= from) &&
+                this.sema.GetNodeSymbol(target) == varSym) {
+                return nodeId;
+            }
+        }
+        int r = this.FindWrite(n.A, varSym, from, declStart, anyPos);
+        if (r < 0) { r = this.FindWrite(n.B, varSym, from, declStart, anyPos); }
+        if (r < 0) { r = this.FindWrite(n.C, varSym, from, declStart, anyPos); }
+        if (r < 0) { r = this.FindWrite(n.D, varSym, from, declStart, anyPos); }
+        for (int i = 0; r < 0 && i < n.ListLen; i = i + 1) {
+            r = this.FindWrite(this.arena.GetChild(nodeId, i), varSym, from, declStart, anyPos);
+        }
+        return r;
+    }
+
+    // --- Sendable classification ---------------------------------------------------
+
+    private bool IsSendable(int typeId) {
+        return this.TypeSendable(typeId, 0);
+    }
+
+    private string ReasonFor(int typeId) {
+        string r = "";
+        if (this.typeReason.TryGetValue(typeId, out r)) { return r; }
+        return "'" + this.TypeName(typeId) + "' is mutable";
+    }
+
+    private bool TypeSendable(int typeId, int depth) {
+        if (typeId <= 0 || depth > 24) { return true; }
+        int st = 0;
+        if (this.typeState.TryGetValue(typeId, out st)) { return st != 2; }
+        this.typeState[typeId] = 3;
+        string reason = "";
+        bool ok = this.ComputeTypeSendable(typeId, depth, out reason);
+        this.typeState[typeId] = ok ? 1 : 2;
+        if (!ok) { this.typeReason[typeId] = reason; }
+        return ok;
+    }
+
+    private bool ComputeTypeSendable(int typeId, int depth, out string reason) {
+        reason = "";
+        SemaType ti = this.sema.Types.GetType(typeId);
+        switch (ti.Kind) {
+            case TypeKind.Object:
+                reason = "'object' may hold any mutable instance";
+                return false;
+            case TypeKind.Array:
+                reason = "arrays are mutable";
+                return false;
+            case TypeKind.Nullable:
+            case TypeKind.Ref:
+            case TypeKind.InlineArray:
+                return this.ElemSendable(ti.ElemTypeId, depth, out reason);
+            case TypeKind.Class:
+            case TypeKind.Struct:
+            case TypeKind.Interface:
+                return this.NominalSendable(ti.SymId, null, null, depth, out reason);
+            case TypeKind.GenericInst: {
+                if (ti.SymId <= 0) { return true; }
+                List<int> tps = this.sema.Symbols.GetTypeParamCount(ti.SymId) > 0
+                    ? this.sema.Symbols.GetTypeParamList(ti.SymId) : null;
+                List<int> args = new List<int>();
+                for (int a = 0; a < ti.ArgLen; a = a + 1) { args.Add(this.sema.Types.GetTypeArg(typeId, a)); }
+                if (tps == null || tps.Count != args.Count) { tps = null; args = null; }
+                return this.NominalSendable(ti.SymId, tps, args, depth, out reason);
+            }
+            default:
+                // Primitives, enums, string, decimal, SIMD, pointers, tasks, delegates/functions
+                // (contents not visible here) and type parameters are accepted.
+                return true;
+        }
+    }
+
+    private bool ElemSendable(int elemTid, int depth, out string reason) {
+        reason = "";
+        if (this.TypeSendable(elemTid, depth + 1)) { return true; }
+        reason = this.ReasonFor(elemTid);
+        return false;
+    }
+
+    private bool NominalSendable(int symId, List<int> tps, List<int> args, int depth, out string reason) {
+        reason = "";
+        if (symId <= 0) { return true; }
+        Symbol s = this.sema.Symbols.GetSymbol(symId);
+        if ((s.ExtraFlags & SymExtraFlags.ThreadSafe()) != 0) { return true; }
+        string name = this.interner.Get(s.NameId);
+        if (s.Kind == SymbolKind.Interface) {
+            reason = "interface '" + name + "' may be implemented by a mutable class (mark the interface [ThreadSafe] if every implementation synchronizes)";
+            return false;
+        }
+        bool isClass = s.Kind == SymbolKind.Class;
+        // Own and inherited instance fields.
+        int cur = symId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            Symbol cs = this.sema.Symbols.GetSymbol(cur);
+            if (cur != symId && (cs.ExtraFlags & SymExtraFlags.ThreadSafe()) != 0) { break; }
+            if (!this.FieldsSendable(cur, isClass, cur == symId ? tps : null, cur == symId ? args : null, depth, out reason)) {
+                return false;
+            }
+            if (!isClass || cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+        }
+        // Subclasses may add mutable state behind a base-typed reference.
+        if (isClass && (s.Flags & AstFlags.Sealed()) == 0 && tps == null) {
+            int sub = this.FindNonSendableSubclass(symId, depth, out reason);
+            if (sub > 0) { return false; }
+        }
+        return true;
+    }
+
+    private bool FieldsSendable(int ownerSym, bool isClass, List<int> tps, List<int> args, int depth, out string reason) {
+        reason = "";
+        string owner = this.interner.Get(this.sema.Symbols.GetSymbol(ownerSym).NameId);
+        int mCount = this.sema.Symbols.GetMemberCount(ownerSym);
+        for (int i = 0; i < mCount; i = i + 1) {
+            int mid = this.sema.Symbols.GetMember(ownerSym, i);
+            Symbol ms = this.sema.Symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Field && ms.Kind != SymbolKind.Property) { continue; }
+            if (ms.IsStatic() || (ms.Flags & AstFlags.Const()) != 0) { continue; }
+            if (ms.Kind == SymbolKind.Property && this.IsComputedProperty(ms)) { continue; }
+            string fName = this.interner.Get(ms.NameId);
+            if (isClass) {
+                bool mutable = ms.Kind == SymbolKind.Field
+                    ? (ms.Flags & AstFlags.Readonly()) == 0
+                    : (ms.ExtraFlags & SymExtraFlags.HasSetter()) != 0;
+                if (mutable) {
+                    reason = "'" + owner + "." + fName + "' is mutable";
+                    return false;
+                }
+            }
+            int ft = ms.TypeId;
+            if (tps != null && args != null && ft > 0) { ft = this.sema.Types.SubstituteType(ft, tps, args); }
+            if (ft > 0 && !this.TypeSendable(ft, depth + 1)) {
+                reason = "'" + owner + "." + fName + "' holds '" + this.TypeName(ft) + "' (" + this.ReasonFor(ft) + ")";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool IsComputedProperty(Symbol ms) {
+        if (ms.AstNodeId < 0 || ms.AstNodeId >= this.arena.NodeCount()) { return false; }
+        AstNode pn = this.arena.GetNode(ms.AstNodeId);
+        if (pn.Kind != AstKind.PropertyDecl || pn.B < 0) { return false; }
+        AstNode gb = this.arena.GetNode(pn.B);
+        return gb.A >= 0;
+    }
+
+    private int FindNonSendableSubclass(int baseSym, int depth, out string reason) {
+        reason = "";
+        int st = 0;
+        if (this.classState.TryGetValue(baseSym, out st)) {
+            if (st == 2) { this.classReason.TryGetValue(baseSym, out reason); return 1; }
+            return 0;
+        }
+        this.classState[baseSym] = 3;
+        int count = this.sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol d = this.sema.Symbols.GetSymbol(sid);
+            if (d.Kind != SymbolKind.Class || d.BaseSymId != baseSym || sid == baseSym) { continue; }
+            if ((d.ExtraFlags & SymExtraFlags.ThreadSafe()) != 0) { continue; }
+            string r = "";
+            bool ok = this.FieldsSendable(sid, true, null, null, depth + 1, out r);
+            if (ok && (d.Flags & AstFlags.Sealed()) == 0) {
+                ok = this.FindNonSendableSubclass(sid, depth + 1, out r) == 0;
+            }
+            if (!ok) {
+                reason = "subclass '" + this.interner.Get(d.NameId) + "': " + r;
+                this.classState[baseSym] = 2;
+                this.classReason[baseSym] = reason;
+                return sid;
+            }
+        }
+        this.classState[baseSym] = 1;
+        return 0;
+    }
+
+    private string TypeName(int typeId) {
+        return this.sema.Types.FormatType(typeId, this.sema.Symbols, this.interner);
+    }
+
+    // --- library filter (same rule as NoAllocChecker) ---------------------------------
+
+    private bool IsLibSymbol(Symbol s) {
+        if (s.AstNodeId < 0) { return true; }
+        return this.IsLibNode(s.AstNodeId);
+    }
+
+    private bool IsLibNode(int nodeId) {
+        int fileId = this.arena.GetNode(nodeId).Span.FileId;
+        bool cached = false;
+        if (this.libFileCache.TryGetValue(fileId, out cached)) { return cached; }
+        bool isLib = false;
+        SourceFile sf = this.sourceMap != null ? this.sourceMap.GetFile(fileId) : null;
+        if (sf == null || sf.Path.StartsWith("<builtin") || sf.Path.StartsWith("<control-catalog") ||
+            sf.Path.EndsWith(".generated.zan")) {
+            isLib = true;
+        } else {
+            string p = SendableChecker.NormPath(sf.Path);
+            if (!this.entryPaths.Contains(p)) {
+                isLib = p.Contains("/stdlib/") || p.Contains("/packages/");
+            }
+        }
+        this.libFileCache[fileId] = isLib;
+        return isLib;
+    }
+
+    private static string NormPath(string p) {
+        if (p == null) { return ""; }
+        return Path.GetFullPath(p).Replace("\\", "/");
+    }
+}

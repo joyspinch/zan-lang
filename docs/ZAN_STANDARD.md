@@ -125,6 +125,15 @@ S11 + S12 预计覆盖 GUI 场景绝大部分泄漏来源（父子节点、事�
 
 否则报错，fix-it 给出「克隆」或「包一层锁」两种修法。
 
+**落地状态**：`src/compiler/Sema/SendableChecker.zan` 已实现（诊断 `W2210`，
+`--strict-sendable` 下为错误 `E3107`）。检查的交接点包括：
+`Thread.Start`、`Task.Run`/`Task.Spawn` 的 lambda 捕获（含隐式 `this`）、实例方法组的接收者，
+以及 `Channel`/`BlockingQueue`/`ConcurrentQueue` 的写入载荷。
+被捕获后又在线程体内或交接之后被写的局部变量按数据竞争报告，跨迭代共享的 `for` 头变量也算在内。
+`System.Threading` 与 `System.Collections.Concurrent` 的同步类型已标 `[ThreadSafe]`。
+默认只告警，是因为「锁保护下的共享可变局部量」目前没有类型层面的表达（尚无 `Mutex<T>`）。
+委托值、类型参数与 `async` 方法跨 `await` 换线程不在检查范围内。
+
 **附带性能收益**：编译器能证明不跨线程的对象，使用**非原子引用计数**（配合 `OBJECT_LAYOUT.md §1`：要么纯静态线程封闭、直接发射内联非原子加减且禁挂跨线程弱引用；要么在发送给其他线程之前由拥有者线程独占递归执行 `markShared`，**严禁跨线程运行期并发清零 `OBJ_TW_NON_ATOMIC`**）。跨 `.zmod` 公开边界需依托显式/固化契约签名。ARC 主要开销来自原子操作与冗余 retain/release 对，此项结合 MIR 借用消除预期使多数对象的 RC 开销显著下降（需基准证明，见 §8 P4）。
 
 ### 4.2 S17 结构化并发

@@ -9329,6 +9329,20 @@ add_test(NAME diag_syntax_error_no_cascade
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_syntax_error_no_cascade PROPERTIES TIMEOUT 60)
 
+# S16 cross-thread sharing (SendableChecker): under --strict-sendable every non-Sendable
+# hand-off is E3107 at exactly these lines; the Sendable hand-offs in between stay silent.
+add_test(NAME diag_sendable_cross_thread
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/sendable_cross_thread.zan
+    "-DZANC_ARGS=--auto-stdlib;--strict-sendable"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_sendable_cross_thread${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[E3107\\]"
+    "-DEXPECT_ERROR_LINES=19;29;33;35;46;49;55;57;60;63"
+    "-DEXPECT_ERROR_COUNT=10"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_sendable_cross_thread PROPERTIES TIMEOUT 60)
+
 # Source-level type and interface regressions: reject malformed inheritance,
 # mixed comparisons, invalid reference/delegate assignments, local mismatches,
 # narrowing conversions, and incomplete interface contracts before IR emission.

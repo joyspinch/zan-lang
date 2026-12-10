@@ -824,6 +824,7 @@ Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认�
 | `--strict-ai` | 关 | 开启编译期 AI 代码质量与架构门禁（`A9001`–`A9006`） |
 | `--check-capabilities` | `--publish`/`--release` 自动启用 | 静态推导包与工程调用图能力（`Net`/`File`/`Process`/`Registry`/`Clipboard`/`Native`）并校验「推导 ⊆ 清单声明」（`zan.proj`/`zan.pkg`/`zan.json` `capabilities`），越权报 `S0133`（S7） |
 | `--strict-bounds` | 关 | 把**编译期可证明**的数组越界从告警升级为错误：默认发 `S0204`（告警，编译照常产出，运行期边界检查仍在），加此旗标改发 `S0205`（错误，编译直接失败）。只报"可证明"的：常量下标落在编译期已知长度的数组之外（含负下标）；窄化转型后的下标（`(byte)300` 运行期是 44）、非常量下标、传给调用的数组、多维数组一律不报——宁可漏报不可误报 |
+| `--strict-sendable` | 关 | 把 S16 跨线程共享诊断从告警 `W2210` 升级为错误 `E3107`（编译直接失败）。默认告警是为了让已有的「锁保护下共享可变局部量」代码继续编译；新项目建议开启。规则见 `docs/DIAGNOSTIC_CODES.md` W2210 与 `docs/ZAN_STANDARD.md` §4.1 |
 | `--cache-dir <dir>` | — | 在 `<dir>` 启用基于内容哈希的增量目标文件缓存 |
 | `--codegen-units <n>` | `0`（自动） | 可执行文件的并行 LLVM 代码生成单元数：`0` 按 MIR 规模自动（约每 4 万条 MIR 指令一个单元，最多 8 个；小程序仍为单单元），`1` 关闭，`N` 固定 N 个（≤64）。所有函数声明完成后 fork N 个子进程，各自完整降级但只保留自己的函数体，独立跑优化与出码，最后一起链接。产物只取决于程序和单元数，与核数无关（可复现）。仅限 POSIX 宿主、非 Windows/WASM 目标的可执行文件；`-g`、`--emit-ll/bc`、`-c`、`--cache-dir`、`--embed` 及带 `[Alias]` 的程序自动退回单单元 |
 | `--emit-mir [path]` | — | 导出可读 MIR 反汇编（默认 stdout 或写入 `<path>`） |
