@@ -39,7 +39,7 @@ Remove-Item build\CMakeFiles -Recurse -Force
 
 `linux-x64` 与 `linux-musl` 使用 `toolchain/linux-musl/`，ARM64 与 RISC-V
 分别使用 `linux-arm64/`、`linux-riscv64/`。运行时对象不再预编译：交叉链接时 zanc
-按需从 `src/runtime/*.zan` 现编（需能找到 `llvm-ar`，否则会退回目录里残留的旧对象）。
+按需从 `src/runtime/*.zan` 现编（`llvm-ar` 依次在 zanc 同目录、clang 同目录、`$ZAN_LLVM_ROOT/bin`、PATH 查找；找不到时会退回目录里残留的旧对象，产物随缓存状态漂移）。
 目录里只剩 sysroot 部分（libc、启动对象、libc++ 等）仍是提交的二进制；原先刷新它的
 `build_linux_rt.sh` 与 C 运行时一起删除，需要换 Zig/musl 版本时用
 `scripts/stage_linux_sysroot.py`（需自备 `zig-env.json`），下面描述的是它的取材规则。
