@@ -117,9 +117,9 @@ sRGB 线性插值在蓝→紫、红→绿等跨色相过渡时会经过“灰泥
 - **应用私有皮肤**：放在应用目录 `skins/<name>/skin.css`（声明 `--name`、`--order` 及 `:root` 令牌即可，应用侧优先于内置皮肤）。
 - **仓库内置皮肤（四处同步，缺一不可）**：
   1. 新建 `packages/Zan.Gui/skins/<name>/skin.css`（写清 `--name`、`--order`）；
-  2. 注册到 `packages/Zan.Gui/src/Gui/Styling/Skin.zan` 的 `BuiltInNames()`；
+  2. 注册到 `packages/Zan.Gui/src/Gui/Core/Styling/Skin.zan` 的 `BuiltInNames()`；
   3. 同步到 `packages/Zan.Gui/zan.pkg` 的 `baseline=` 编译期内嵌皮肤列表；
-  4. 更新契约与像素测试（`tests/conformance/gui_skin_theme_vars.zan`、`tests/gui/theme_drawer_retained_input_test.zan`）。
+  4. 更新契约与像素测试（`tests/conformance/gui_skin_theme_vars.zan` 及对应主题抽屉像素回归）。
 - **交付验证三步走**：
   1. 跑 `composed.Lint()` 确保 `SKIN_LINT_ISSUES == 0`（无无效属性、无被丢弃选择器）；
   2. 离屏或实机渲染全控件样板（标签页、卡片、主/次/幽灵/状态/禁用按钮、徽标、进度条、滑块、复选/开关、常态/聚焦/禁用输入框、浮层卡片）并**逐张肉眼验收**；

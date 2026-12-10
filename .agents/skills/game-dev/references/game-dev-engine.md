@@ -286,7 +286,7 @@
 ## 游戏基座引擎体系与各类型定式（Core / Tactics / Arpg / Cards）
 
 - **渲染引擎与游戏引擎职责严格解耦**：
-  - 渲染引擎（`packages/Zan.Gui/src/Gui/Rendering`、GPU Quad Batcher `SpriteBatch`、纹理烘焙 `BakeSprite`、`Canvas`）只管 GPU 显存纹理、视口裁剪与着色器四边形极速绘制（实测 10,000 精灵仅 0.085ms/frame），不包含任何血量、碰撞或游戏业务概念。
+  - 渲染引擎（`packages/Zan.Gui/src/Gui/Graphics`、GPU Quad Batcher `SpriteBatch`、纹理烘焙 `BakeSprite`、`Canvas`）只管 GPU 显存纹理、视口裁剪与着色器四边形极速绘制（实测 10,000 精灵仅 0.085ms/frame），不包含任何血量、碰撞或游戏业务概念。
   - 游戏引擎（`packages/Zan.Game`）负责纯逻辑状态推进、定步时钟、空间检索、路径解算，向渲染引擎单向提交轻量绘制指令。
 - **L0 核心底座（Game.Core）**：
   - `GameClock`：固定时间步长（50Hz/60Hz），`InterpolationAlpha` 导出亚帧平滑插值比例，严格内置 `maxAccumulator` 熔断防止“螺旋死锁”。

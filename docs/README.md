@@ -18,16 +18,18 @@
 | [`BUILD_TOOLCHAIN.md`](BUILD_TOOLCHAIN.md) | 每平台固定工具链配置（Windows 固定 clang + mozbuild LLVM） | 配置/重建 `build/`、链接失败 |
 | [`ZANC_CLI.md`](ZANC_CLI.md) | `zanc` 命令全解：参数、交叉目标、环境变量、标准配方 | 编译/发布/测试命令搞不清 |
 | [`STDLIB.md`](STDLIB.md) | 标准库与内建类型的语义契约 | 查 API 语义、改 stdlib |
+| [`DIAGNOSTIC_CODES.md`](DIAGNOSTIC_CODES.md) | 编译器诊断码登记表（错误/告警/严检号段与说明） | 查诊断码含义、新增或变更诊断 |
 
 ## 设计提案（目标设计，落地前不为真）
 
 | 提案 | 状态 | 是什么 |
 |---|---|---|
-| [`ZAN_STANDARD.md`](ZAN_STANDARD.md) | 立项（2026-11-24） | 生产级语言标准：AI 写、机器验（S1–S33，P1–P5 路线图） |
-| [`GUI_REFACTOR.md`](GUI_REFACTOR.md) | 进行中（2026-11-22） | Zan.Gui 深度改造：类型化、唯一事实来源、拆包 |
-| [`OBJECT_LAYOUT.md`](OBJECT_LAYOUT.md) | 定案演进中（2026-12-03 修订） | 全仓唯一二进制 ABI：8B 类头（`type_id` + 无竞态非原子 RC）、8B/12B 串头、16B 数组演进、`"ZCOF"` 协程帧+同步快路径、`swifterror` 异常 ABI |
-| [`BUILD_CACHE.md`](BUILD_CACHE.md) | 进行中（2026-11-24） | 构建缓存：阶段 1 LLVM 后端记忆化已落地；阶段 2 按来源分区 ThinLTO、阶段 3 前端缓存（B-ID227） |
-| [`GUI_CONTROL_CATALOG.md`](GUI_CONTROL_CATALOG.md) | 已落地（2026-11-23） | 编译器生成的控件清单；按 §7 下次涉及时并入规范后删除 |
+| [`ZAN_STANDARD.md`](ZAN_STANDARD.md) | 进行中（P1/P2/P5 及 P3 大部已落地） | 生产级语言标准：AI 写、机器验（S1–S33；剩余 P4/S6–S9/S14–S16/S19/S25/S28–S29 见 `TASKS.md` `B-ID236`） |
+| [`GUI_REFACTOR.md`](GUI_REFACTOR.md) | 进行中（对齐 `B-ID244`） | Zan.Gui 深度改造：类型化、唯一事实来源、巨石拆解与分包 |
+| [`UI_AOT_DESIGN.md`](UI_AOT_DESIGN.md) | 已落地主干（`B-ID248`），存量迁移中（`B-ID244`） | UI AOT 通道契约：`[HtmlView]`、`zan-gui-aot` 与 `.rodata` ZCSS 预索引 |
+| [`OBJECT_LAYOUT.md`](OBJECT_LAYOUT.md) | 定案演进中（对齐 `B-ID235`/`B-ID238`） | 全仓唯一二进制 ABI：8B 类头、8B/12B 串头、16B 数组头演进、`"ZCOF"` 协程帧、`swifterror` 异常 ABI |
+| [`BUILD_CACHE.md`](BUILD_CACHE.md) | Stage0 已落地；主干 `.zmod` 演进见 `B-ID237` | 构建缓存与按来源单元分区后端设计（Stage0 阶段 1–2 已落地，纯 Zan 主干向 `.zmod` 独立编译演进） |
+| [`GUI_CONTROL_CATALOG.md`](GUI_CONTROL_CATALOG.md) | 已落地（待 `B-ID232 ③` 随 AOT 退场） | 编译器生成的控件清单（`ControlCatalogSynth.zan` / `CatalogPullIn.zan`） |
 
 编码规范（含禁自绘等）不在本目录：在 `.agents/skills/`，清单与准入标准见
 `.agents/skills/SKILLS_GOVERNANCE.md`。

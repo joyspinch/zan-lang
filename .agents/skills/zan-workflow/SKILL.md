@@ -111,13 +111,12 @@ description: 版本提交与任务管理规范——提交信息格式（scope: 
 
 - **Windows 目录级 git mv 被 Permission denied 拒绝时逐子目录移动**：目录改名
   需要目录句柄独占，任何进程把它当 CWD / 资源管理器开着它 / 索引器扫它都会拒绝，
-  而子目录/文件的改名只需各自句柄空闲——`for d in ...; git mv stdlib/X pkg/src/X`
+  而子目录/文件的改名只需各自句柄空闲——`for d in ...; git mv <src>/<d> <dst>/<d>`
   逐项执行，锁定项报错重试即可，最后 rmdir 空壳。踩坑（整包 Gui 拆分）：
-  目录级 `git mv stdlib/Gui packages/Zan.Gui/src/Gui` 连续三次 Permission denied
-  （当时无 zanc 进程），逐 17 个子目录移动全部成功。
+  目录级移动连续三次 Permission denied（当时无 zanc 进程），逐 17 个子目录移动全部成功。
 
 - **搬移带驱动束的包，`git add` 会被 .gitignore 静默拦截**：*.dll/*.so/*.dylib
-  是全局通配忽略且无 drivers 例外，整目录 `git add packages/X` 不报错但二进制
+  是全局通配忽略且无 drivers 例外，整目录 `git add packages/<Pkg>` 不报错但二进制
   全部不入库——推送后才发现 HEAD 缺 lua54.dll（Zan.Scripting 实测，
   靠 Zan.Data libpq.dll 已入库作对照才定位）。搬完 `git ls-files`/status 逐文件
   比对，二进制逐个 `git add -f`；文本驱动束（driver.manifest/bundle stub/def）
@@ -209,7 +208,7 @@ description: 版本提交与任务管理规范——提交信息格式（scope: 
   - 坑出处（2026-10-22）：清掉 `Zan.Gui` 的 97 处无效 `using`（A488）后跑
     受影响用例，`conformance_gui_inputnumber` 红了（golden 写
     `ex unknown 0`、实际输出 `ex unknown false`）。查下来是并发会话**未提交**
-    的 A492 改动（`src/compiler/irgen_call.c` 让 `Convert.ToString(bool)`
+    的 A492 改动（`src/compiler_c/irgen_call.c` 让 `Convert.ToString(bool)`
     改渲染 "true"/"false"），`zanc.exe` 比该文件新两分钟——那条 golden 要跟
     着他们那条线一起更新。没查时间戳就改 golden，等于替别人的在途改动背锅，
     还可能把 golden 改成错的方向。
@@ -311,7 +310,7 @@ description: 版本提交与任务管理规范——提交信息格式（scope: 
 ## 七、批量收口与门禁协作（2026-11-18 实测）
 
 - **带 pathspec 的 `git add` 是全有或全无**：任一通配符没有命中（如
-  `tests/gui/pivot_*` 实际不存在）整条命令一个文件都不暂存，错误只在 stderr；
+  某个测试前缀通配符实际不存在）整条命令一个文件都不暂存，错误只在 stderr；
   随后 `git commit -- <同一 pathspec>` 也因 "did not match" 失败。大批量收口前
   先在 `git status` 里确认每个通配符有命中，宁可改用目录前缀或精确文件清单。
 - **改编译器对必须带 `selfhost-verified:` 标记**（commit-msg 钩子硬拦截）：
@@ -322,7 +321,7 @@ description: 版本提交与任务管理规范——提交信息格式（scope: 
   + `ZAN_GUI_BASELINE_RAISE=1` + 提交说明写明理由），再提代码；Zan.Gui 之外的
   测试夹具新建 `Signal*`、App 仲裁调用同样要进基线。基线按文件逐个补，
   用 `python scripts/check_code_standards.py --staged` 一次扫全违规再批量 update。
-- **Zan.Gui 按层摆目录（B-ID172 ②，2026-11-23）**：`src/Gui/` 下第一段目录即层（根=几何/窗口形状基元 <
+- **Zan.Gui 按层摆目录（B-ID172 ②，2026-11-23）**：`packages/Zan.Gui/src/Gui/` 下第一段目录即层（根=几何/窗口形状基元 <
   Backend < Rendering/Text/Media < Styling/Layout < Core < Binding/Animation < Widget < Component < Markup < Forms；
   Testing 旁路），命名空间仍是 `Gui`。下层要用上层类型时**倒置成 Core 契约**而不是挪基线：
   Control 只认 `WindowRoot`（Form 继承）、`ChildWindows` 只认 `ChildWindowBase`、文档查找用 Markup 层

@@ -9,8 +9,7 @@ description: The fixed workflow for Zan coding tasks — orient, look the API up
 
 MCP connected: `zan_start_here` → layout, entry point, build/test commands,
 which optional tools this installation actually has.
-No MCP: read `AGENTS.md` and `docs/AI_ONBOARDING.md` at the SDK root
-(in this repo: `tools/ai_pack/docs/AI_ONBOARDING.md`).
+No MCP: read `AGENTS.md` and `tools/ai_pack/docs/AI_ONBOARDING.md` (or `AI_ONBOARDING.md` at the SDK root).
 
 ## 1. Locate before you read
 
@@ -24,12 +23,7 @@ the symbol index exist to replace — and reading the same window twice is worse
 still: a tool result stays true until you change it, so use the one you have
 instead of asking again.
 
-* **搜不到 ≠ 不存在**：`src/compiler/irgen_*.c` 其实是 `#include` 进 `irgen.c`
-  的同一翻译单元（便于共用 `static` 辅助函数），文件里带 NUL 字节，
-  ripgrep 系工具会当二进制**整文件跳过**（只提示 "stopped searching binary
-  file"）。搜编译器内部实现时改用 `Select-String -Path <glob>`（PowerShell）
-  或 `grep -a`。另外 `irgen_call.c` 里的 `AddRange` / `Reserve` 等 List 内建
-  降级都在 `irgen_call.c`，不在 `irgen.c`。
+* **搜不到 ≠ 不存在（Stage0 C 归档提示）**：冻结的 Stage0 C 代码中 `src/compiler_c/irgen.c` 通过 `#include` 引入多份 `irgen_*.c` 同翻译单元，部分文件如含非 UTF-8/NUL 字节会被 ripgrep 跳过；搜 Stage0 C 归档时可用 `Select-String` 或 `grep -a`。正式纯 Zan 编译器主干在 `src/compiler/`，可直接常规搜索。
 
 * **事务持久化需按依赖顺序同步，重命名可见不等于屏障成功**：写并关闭临时文件
   → 文件同步 → 重命名 → 父目录同步；跨目录重命名同步源/目标目录。恢复快照、

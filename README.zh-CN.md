@@ -106,13 +106,16 @@ build/zanc src/main.zan --publish -o app.exe
 
 ```
 src/
-├── compiler/          # 编译器前端与后端 (C11: 词法、语法解析、语义绑定、类型检查、LLVM IR 生成)
-├── runtime/           # 运行时系统 (C11: ARC 引用计数、异步反应堆、调度器、GUI 渲染驱动)
-├── lsp/               # Language Server (zan-lsp) 及 IntelliSense 引擎
-├── dap/               # Debug Adapter (zan-dap) 及调试器引擎
-├── common/            # 公共 C 工具库 (JSON、RPC 协议通信等)
-└── selfhost/          # 自宿主编译器源码 (.zan)
-stdlib/                # 标准库 (.zan 源码及多平台原生驱动束)
+├── compiler/          # 纯 Zan 自举编译器前后端 (词法、语法、语义、MIR、LLVM C-API 代码生成)
+├── runtime/           # 纯 Zan 核心微运行时 (ARC、异步反应堆、M:N 调度器、IO、同步)
+├── drivers/           # 纯 Zan 平台/多媒体驱动桥接 (Audio、Image、Video)
+├── lsp/               # 语言服务器 (zan-lsp)
+├── dap/               # 调试适配器 (zan-dap)
+├── pm/                # 包管理器 (zan-pm)
+├── fmt/ doc/ check/   # 格式化器 (zan-fmt)、文档生成 (zan-doc)、统一静态检查 (zan-check)
+└── *_c/               # 冻结的 Stage0 C 自举归档 (正推进正式退役)
+stdlib/                # 标准库 (.zan 源码)
+packages/              # 可复用 Zan.* 包生态 (GUI、Game、Render3D、Net、Data、Web、Office、AI 等)
 templates/             # 预置工程模板 (控制台、GUI、游戏、服务端、类库等)
 examples/              # 官方精选可运行示例程序
 tests/                 # 完备的自动化测试套件 (语言一致性、ABI、运行时、GUI、LSP、DAP)

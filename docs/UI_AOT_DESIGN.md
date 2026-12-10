@@ -1,7 +1,6 @@
-# UI AOT 通道设计契约（B-ID225 承重墙）
+# UI AOT 通道设计契约（已落地主干 · 存量收口见 `TASKS.md` B-ID244）
 
-状态：设计定稿待评审 · 2026-11-19 · 前置事实依据：Zan.Gui 运行期管线事实地图
-（本轮探查报告，file:line 锚点以其为准）。北极星：B-ID225 四原则。
+> **状态**：主干已落地（`[HtmlView]` + `zan-gui-aot` 编译期 HTML+CSS 生成器 + `.rodata` ZCSS 预索引 + `Signal<T>` 绑定，AOT 最小多控件发布体达 `1.18 MiB`）。存量模板全面切齐并退役运行期 `PropSpec`/`DocWire` 反射见 `TASKS.md` `B-ID244` / `B-ID232 ③`。下文保留原架构契约以备对照。
 
 ## 0. 目标与非目标
 
@@ -75,13 +74,10 @@ partial class X : Form {
   不含级联成本本身——级联归 §5 增量机制管。
 - inline `style` 的 `.zgen-N` 合成保持运行期（动态值通道）。
 
-## 4. 挂载点（遵守 B-ID223 契约，零 C 钩子）
+## 4. 挂载点（零 C 钩子）
 
-- 生成器实现为 Zan 侧编译期工具（selfhost 编译器管线或独立 pass，随 B-ID223
-  定案落位），挂载声明沿包清单/工程键；C 宿主只保留通用读入与产物回注
-  （`genmeta` 的 JSON→AST 回注先例已存在，genmeta.h:21-23）。
-- 触发条件沿用现状启发式的显式化：`zan.proj type=gui` 且存在同名文档 → 生成
-  （`gen.embed` 键转正为显式声明）；无文档 → 纯代码建树工程不受影响。
+- 生成器已以纯 Zan 编译期工具 `zan-gui-aot` 落地，配合 `src/compiler/` 的通用源生成诊断、`.rodata` 侧车与只读零拷贝嵌入段工作，不新增语言/业务硬编码 C 钩子。
+- 触发条件显式化：带 `[HtmlView]` 或 `zan.proj type=gui` 且存在同名文档时走 AOT 通道；纯代码建树工程不受影响。
 
 ## 5. 与增量三旗（B-ID174）的分工
 

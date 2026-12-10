@@ -2,7 +2,7 @@
 
 > 从 game-dev SKILL.md 拆出：WorkerW 桌面壁纸钉嵌、GPU 档 3D 与 NVIDIA 死锁、移动端与触屏。
 
-## 动态桌面壁纸：WorkerW 钉嵌定式（examples/gui_wallpaper）
+## 动态桌面壁纸：WorkerW 钉嵌定式
 
 - 钉嵌序列：`App.CreateDarkStage` 无框窗（客户区=物理 1:1）→ user32
   `FindWindowA("Progman")` 发 `0x052C` → `FindWindowExA(progman,0,"SHELLDLL_DefView")`
@@ -117,8 +117,7 @@
 - **Android 没声音 = AAudio 后端 + 链接行 + 库存根三处都要落**：zan_audio 原生混音此前只有 WASAPI（Windows），Android 侧
   `zan_audio_open` 直接不开。定式：①zan_audio.c 增 AAudio 后端
   （`__ANDROID_API__ >= 26` 全机可用，AAudioStreamBuilder 回调驱动
-  混音线程，与 WASAPI 同一套 voice 状态）；②`src/compiler/main.c`
-  Android 链接行补 `libaaudio.so`（NDK sysroot 有系统存根，链接期
+  混音线程，与 WASAPI 同一套 voice 状态）；②编译器 Android 链接行（Stage0 参考 `src/compiler_c/main.c`，纯 Zan 主干见 `src/compiler/Driver/`）补 `libaaudio.so`（NDK sysroot 有系统存根，链接期
   解析符号）；③确认 `toolchain/android-{arm64,x64}/` 与
   `build/android-{arm64,x64}/` 都有该存根（发布子集从 toolchain
   拷贝）。验证：`adb logcat -d | grep -E "AAudio.*openStream"` 出

@@ -67,7 +67,7 @@
   任务书只写**目标与验收标准**；API/语义让每个 worker 自己读一次源码（10 行），
   比抄一份可能错的强。编译器源码永远比任务书权威。
   坑出处：任务书里"Gui 只在磁盘上找皮肤、没有内嵌兜底"被 15 份 worker 继承，
-  而 `src/compiler/main.c:6000-6065` 明确写着 zanc 会自动内嵌 stdlib 皮肤基线
+  而包清单内嵌机制（见 `packages/Zan.Gui/zan.pkg` 与 `src/compiler/Driver/PackageEmbeds.zan`；Stage0 参考 `src/compiler_c/main.c`）明确写着编译器会自动内嵌皮肤基线
   （只有暂存的 `skins/` 含完整 base.css 替身时才跳过）。
 - **能用断言钉住的行为，不要靠截图反推**。抓帧只用于"好不好看/像不像"这类断言
   不了的东西；且一次抓完、批量分析像素，别边抓边猜采样时序。

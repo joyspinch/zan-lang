@@ -3,7 +3,7 @@
 ## 五、内建类型成员表与代码生成的一致性契约
 
 43. **内建成员表签名必须与实际发射的返回类型一致**：
-   - 动作：`src/compiler/builtin_api.c` 的成员表（`members_*`）里声明的返回类型，必须与 `irgen_call.c` / `irgen_builtins.c` 中该成员实际发射的 LLVM 返回类型逐个对齐；改实现语义必须同改表里的签名（或反之）。
+   - 动作：`src/compiler_c/builtin_api.c` 的成员表（`members_*`）里声明的返回类型，必须与 `irgen_call.c` / `irgen_builtins.c` 中该成员实际发射的 LLVM 返回类型逐个对齐；改实现语义必须同改表里的签名（或反之）。
    - 理由：类型检查只认成员表，代码生成只认发射代码，两边脱节时**类型检查先拒绝合法用法**，而运行期其实是对的——症状是"明明实现了却编不过"，极难定位。实例：`Dict.Remove` 表里写 `void Remove(K key)`，实现却返回 0/1 标志（`irgen_call.c` 命中置 1、落空置 0），于是 C# 惯用法 `bool rm = d.Remove(k)` 被判 `cannot convert 'void' to 'bool'`，`case_arc_lookup_owned_arg` 连带它的泄漏断言（同一次运行）一起红。
    - 边界：内建集合方法（`Dict` / `List`）的"命中/落空"一律用 0/1 标志返回，对齐 C# `Dictionary.Remove` 的 bool 语义；不要把槽位下标当返回值暴露出去。
 44. **内建表就是公开面，改它等于改 API**：
@@ -18,7 +18,7 @@
    - 理由：宽松放行会让"把无结果句柄当 `Task<T>` 用"一路通到 IR 与运行期，直到帧被释放两次才 abort；类型侧收口后，误用在编译期就被拒绝，运行期那条 double free 路径根本不可达。实例：`Task.Run(lambda)` 产出的是无结果 action 帧，把它声明成 `Task<int>` 去读 `.Result` 曾经是运行期 double free（已闭账，见 TASKS.md A380 的残留项）。
    - 边界：改检查器的定型前，先读 irgen 里同一调用的分支（哪个实参形态走 keep_result、哪个走 action 帧），两边必须对得上；类型说 A、代码生成做 B 是最难查的一类 bug。
 47. **内建成员表里的类型名不是可见符号，跨命名空间引用仍要显式 `using`**：
-   - 动作：`src/compiler/builtin_api.c` 的类型表（`BT("Aes", "Aes", ...)`）只服务于
+   - 动作：`src/compiler_c/builtin_api.c` 的类型表（`BT("Aes", "Aes", ...)`）只服务于
      **成员签名的类型定型**（`Aes.Encrypt` 的返回类型是 `Vector128`），不参与名字
      解析；引用某个类必须让它的命名空间真正进入作用域（文件头的 `using`）。
    - 理由：表里有 "Aes"（`System.Runtime.Intrinsics.X86.Aes` 硬件原语），但
@@ -93,9 +93,7 @@
      照样会跑完，见本节「宿主平台的协程调度是多 worker 池」）。
    - 理由：把「同步方法里的 await 一律拒绝」写成语义检查规则，会把全仓上百个合法文件一次
      判死（实测 150 个受检文件里判死 146 个：tests 109 / examples 20 / templates 7 /
-     src 6 / packages 4），而它与仓库既有约定直接冲突——自举固定点 `tests/selfhost/prog1.zan`
-     的 `static void Main()` 里就有 `await P.AsTwice(21)`，`src/selfhost/frontend/checker.zan` 的
-     CheckAwaits 明写同步方法里的 await 是合法的。**判据只能是「操作数是不是帧」，不是
+     src 6 / packages 4），且与仓库既有约定一致（同步 `Main()` 里 `await AsyncCall()` 本就合法）。**判据只能是「操作数是不是帧」，不是
      「方法是不是 async」**。
    - 边界：这条只讲语义，不讲「可不可以写」——同步方法里写 `await` 完全合法，代价是
      **占住调用线程直到子协程跑完**。要并发不阻塞就把方法声明成 `async`，那时 `await`
@@ -126,8 +124,7 @@
    - 理由：一条只在工作区存在过、从未进 git 的「await 只能在 async 方法里」诊断，随
      **过期**的编译器二进制漏到仓库外的全部项目（实测 19 个 GUI 项目整包编译失败）——
      看起来像项目代码坏了，实际是二进制没重建；重建后同一批项目立刻通过。
-   - 边界：这条与 `references/selfhost-closure.md` 第 40 条「没有差分门 ≠ 没有检查」末尾那句
-     「门禁失败先看 `build\zanc.exe` 的时间戳」是同一条坑的两个面——那条讲差分门，这条讲外部消费者。
+   - 边界：门禁失败或消费者报错时先核对编译器二进制的时间戳——
      **「源码改了」和「用到的二进制变了」是两件事**。
 53. **LLVMAddGlobal/LLVMAddFunction 的第一参是模块，不是上下文**：
     - 动作：发射全局与函数一律 `LLVMAddGlobal(g->mod, ...)` /
@@ -309,8 +306,8 @@
       `runtime_task_handle_registry`。
 
 65. **泛型实例发现与规范化必须按接口实现关系匹配接口扩展方法接收者**：
-    - 动作：`src/compiler/generics/generic_discover.c`（`disc_collect_call`）与
-      `src/compiler/generics/generic_canon.c`（`canon_chk`）查找扩展方法返回类型
+    - 动作：`src/compiler_c/generics/generic_discover.c`（`disc_collect_call`）与
+      `src/compiler_c/generics/generic_canon.c`（`canon_chk`）查找扩展方法返回类型
       以登记 `$__Canon` 泛型实例化时，不能只按 `p0->kind == rt->kind && p0->name == rt->name`
       精确比对接收者——当扩展方法接收者是 `TYPE_INTERFACE`（如 `this IDbExecutor db`）
       而调用点接收者是具体实现类 `TYPE_CLASS`（如 `SqliteConnection`）时，必须同步使用

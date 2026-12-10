@@ -246,7 +246,7 @@
   内层摘要 ih 会让下一轮错拿 ih（链静默变错）；③ 最小对拍集必须含
   c=1 与 c≥2、短盐与 >64B 长键、dkLen≤32 与 >32 分块——c=1 与
   单块向量对上述两类 bug 全都测不出来（RFC 7914 形状
-  向量 + Hmac.Compute 对拍双保险锁进 tests/conformance/pbkdf2）。
+  向量 + Hmac.Compute 对拍双保险锁进 `tests/conformance/pbkdf2.zan`）。
 - **动态加载系统 C API 时逐参数对照目标 SDK 头文件**：函数指针不得凭
   印象省略“编码类型”等中间参数；Crypt32 的 `CertAddEncodedCertificateToStore`
   曾少声明一参，编译和链接都通过，却在首次加入证书时进入系统 DLL 后
@@ -579,7 +579,7 @@
   ② **算术溢出、浮点 NaN 与 32 位时间戳**：容量预检（`ByteBuffer.EnsureRoom`、`ZstdBuffer.Ensure`、`Tar`/`Zip.Create`）、像素矩形裁剪与步长偏移（`ImageBuffer.FillRect`/`Crop`/`Blit`）、分页偏移（`Select.Page`）和会话过期时间戳（`Sessions`/`SessionEntry.expiresAt`）必须在运算前或全程于 `long` 域校验上界；曲线/累计防回绕成 0 用饱和算术（`LongMax`）；浮点闭区间校验必须写 `!(v >= min && v <= max)` 拦截 `NaN`。
   ③ **协议/SQL/SSE 解析与序列化防线**：HTTP/2 控制帧（`SETTINGS`/`PING`/`WINDOW_UPDATE`/`RST_STREAM`/`PRIORITY`/`GOAWAY`）、MySQL 列定义/行包、Zstd 8 字节 `fcs`（防 MSB 置位变负）、TDS 累计消息体须先验载荷长度与上限再索引；`Dialect.QuoteIdentifier` 不得凭首尾字符盲信已加引号（须匹配当前方言并校验内部闭合引号均成对转义），DDL 列名走 `QueryBuilder.RequireIdent`；SSE 帧须剔除事件名 CR/LF 并按 `\r\n`/`\r`/`\n` 拆分 `data`；反射 JSON 序列化须设递归深度上限（512）防环引用栈溢出；Prometheus `Key()` 须转义标签值防撞键，累计直方图桶不可在 `Snapshot()` 二次累加。
   ④ **语言语义与句柄/队列模式**：Zan 中 `async void Foo()` 是标准可 `await` 的无返回异步签名；`JsonDoc.Parse` 返回整数节点句柄 `.root` 而非 `IDisposable`；持有 `FILE*`/OS `Mutex`/`SseSink`/`HttpResponse` 的类须实现 `IDisposable` 并在 `try/finally` 收口（`ZipWriter.Close`、`HttpFramer.Save*ToFile`、`AiStream.Pump`、`RwLock`/`TaskCompletionSource`、`Com.Create`）；有界缓冲淘汰用头索引摊还 $O(1)$ + 阈值紧凑替代 `List.RemoveAt(0)`，纯成员查重用 `HashSet<int>` 替代 `Dictionary<int, bool>`。
-  ⑤ **编译器泛型接口 `__Canon` 派发契约**：`ifc_edge_matches_inst`（`src/compiler/irgen_call_spec.c`）匹配实现泛型接口的类时，除泛型类的类型形参边外，非泛型类实现具体引用类型实参（如 `class UniqueEmailRule : IAsyncValidationRule<UserDto>` 在 `ValidationPlan<__Canon>` 内调用）同样须在 `sa->is_canon` 分支解析 `ea` 并校验 `type_is_canon_eligible`，否则运行期报 `interface dispatch has no implementation`。
+  ⑤ **编译器泛型接口 `__Canon` 派发契约**：`ifc_edge_matches_inst`（Stage0 归档 `src/compiler_c/irgen_call_spec.c`，纯 Zan 主干对应 `src/compiler/Codegen/` 泛型接口分派）匹配实现泛型接口的类时，除泛型类的类型形参边外，非泛型类实现具体引用类型实参（如 `class UniqueEmailRule : IAsyncValidationRule<UserDto>` 在 `ValidationPlan<__Canon>` 内调用）同样须在 `sa->is_canon` 分支解析 `ea` 并校验 `type_is_canon_eligible`，否则运行期报 `interface dispatch has no implementation`。
 
 - **重度治理实证六则（Waves 20–22：协议/签名、加密/沙箱、并发/Dispose 与缓冲/PAL 边界）**：
   ① **对象存储与 HTTP 响应所有权**：OSS/S3/COS 请求路径须逐段 RFC 3986 编码且只编一次（`S3Client.SignRequestWithQuery` 直接复用已编码的 `RequestPath` 避免二次 `%2520` 编码），查询参数按编码后键值升序排序（SigV4 / 阿里云子资源），`PublicUrlFor` 须保留非默认端口与 pathStyle 前缀；同步提取 `HttpResponse` 的包装对象（`WechatRawResponse.FromHttp`）必须深拷贝 `headers` 列表并在 `try/finally` 释放 `HttpResponse`，避免 `Dispose()` 清空原列表导致悬空空头；下载失败应保留 `.progress` 并通过 `http.LastDownloadError()` 回传根因。

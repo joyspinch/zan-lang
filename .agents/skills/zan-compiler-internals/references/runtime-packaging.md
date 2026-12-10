@@ -23,7 +23,7 @@
    - 理由：运行时 `__zan_co_frame_free` 的幂等守卫读帧首 8 字节的 `CO_DEAD` 位，但小对象分配器回收时把用户块首 8 字节写成 freelist 指针，守卫读到的已是垃圾 → 二次释放直接 double free（进程 abort）。实例：lambda 形态的 `Task.Run` 走 action 帧并自 reap，用户再读 `.Result`/`.Wait()` 又 reap 一次（该缺陷已按类型侧收口闭账，运行时仍缺幂等兜底，见 TASKS.md A380）。
    - 边界：运行时的守卫位不要放在分配器会回写的槽位（帧首 8 字节）；若要让 reap 幂等，标记必须落在分配器不覆盖的字段上。
 33. **释放路径上的"已释放"标记不能放在分配器会回写的槽位**：
-   - 动作：给任何"释放后仍要能被识别"的对象加幂等标记时，标记位必须放在**分配器不会覆盖**的字段上；小对象分配器回收时把用户块首 8 字节写成 freelist 指针（`src/runtime/rt_mem.c`），块首的任何标记在 free 之后立刻变成垃圾。
+   - 动作：给任何"释放后仍要能被识别"的对象加幂等标记时，标记位必须放在**分配器不会覆盖**的字段上；小对象分配器回收时把用户块首 8 字节写成 freelist 指针（`src/runtime_c/rt_mem.c`），块首的任何标记在 free 之后立刻变成垃圾。
    - 理由：把守卫放在块首 → 二次释放读到的不是"已释放"而是 freelist 指针 → 幂等判断失效 → double free abort；`__wrap_free` 自己的双释放检测（块头 magic）才是真正兜底，它一命中就 fatal。
    - 边界：真要让 reap 幂等，用**注册表仲裁**（活协程表 `zan_co_live_del` 返回"本次是否真的摘掉了这个帧"），别指望对象里的标记位。
 34. **同一块内存有两条释放路径时，先定单一所有者，再谈幂等**：
@@ -57,7 +57,7 @@
      `string s = "字面量"`）通常一步就切到根因。
 
 **ARC 头：对象头 8 字节、RC 是 [p-8] 的 u32，字符串头 12 字节——绝不碰串的 [p-16]**（实证，2026-11-25，设计 `docs/OBJECT_LAYOUT.md`）：
-- 布局（`src/common/zan_abi.h`）：对象 `[-8]` u32 rc | `[-4]` u32 tw（bit31 栈提升、
+- 布局（`src/common_c/zan_abi.h`）：对象 `[-8]` u32 rc | `[-4]` u32 tw（bit31 栈提升、
   bit30 对象标记、bit29 前垫 8 字节、低 29 位站点号）；字符串 `[-12]` u32 len |
   `[-8]` u32 rc | `[-4]` "ZANS"。[-8] 的 u64 头字：对象 `(tw<<32)|rc`、串
   `(ZANS<<32)|rc`，"高 32 位 == ZANS 即串""头字 < 0 即栈对象"照旧。数组不变。
@@ -203,7 +203,7 @@ b.weakF` 每执行一次泄漏一个对象，stdlib `LinkedList.Remove` 的
      要求稳定。
 
 42. **await 的目标必须先判「异步 / 普通」再取帧**：
-   - 动作：`emit_expr_await_expr`（`src/compiler/irgen_expr.c`）在取子协程帧
+   - 动作：`emit_expr_await_expr`（`src/compiler_c/irgen_expr.c`）在取子协程帧
      之前，先用 `await_target_is_async()` 判一次：目标是**普通值**就原样返回，
      不进协程帧那套。判定要覆盖六种形态——`Task`/`ValueTask` 类型、async
      **方法**（看 `MOD_ASYNC`）、async **委托**（对象是委托 / 被调者本身是

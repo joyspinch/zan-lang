@@ -51,13 +51,16 @@ Requires LLVM 17+ with development libraries.
 
 ```
 src/
-├── compiler/          # Compiler front/back end (C11: lexer, parser, binder, checker, irgen)
-├── runtime/           # Runtime library (C11: ARC, async reactor, scheduler, gui backends)
-├── lsp/               # Language server (zan-lsp) & IntelliSense engine
-├── dap/               # Debug adapter (zan-dap) & debugger engine
-├── common/            # Shared C utilities (json, rpc)
-└── selfhost/          # Self-hosted compiler sources (.zan)
-stdlib/                # Standard library (.zan source + native driver bundles)
+├── compiler/          # Self-hosted compiler front/back end (Zan: lexer, parser, sema, MIR, LLVM C-API)
+├── runtime/           # Pure-Zan core micro-runtime (ARC, async reactor, scheduler, IO, sync)
+├── drivers/           # Pure-Zan platform/media driver bridges (Audio, Image, Video)
+├── lsp/               # Language server (zan-lsp)
+├── dap/               # Debug adapter (zan-dap)
+├── pm/                # Package manager (zan-pm)
+├── fmt/ doc/ check/   # Formatter (zan-fmt), doc generator (zan-doc), unified checker (zan-check)
+└── *_c/               # Frozen Stage0 C bootstrap archive (scheduled for retirement)
+stdlib/                # Standard library (.zan source)
+packages/              # Reusable Zan.* packages (GUI, Game, Render3D, Net, Data, Web, Office, AI, ...)
 templates/             # Project templates (console, gui, game, server, library)
 examples/              # Curated, runnable example programs (each with its own README)
 tests/                 # Comprehensive test suite (conformance, abi, runtime, gui, lsp, dap)

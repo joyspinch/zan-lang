@@ -241,13 +241,7 @@
      不得被旧尾部覆盖；旧目标失效时不得继续派发旧 Move。
    - **观察引用与子控件回调避免保活环**：仅观察 sender 身份的 fixture 字段用 weak，避免 control→闭包→observer→control；Designer 自持 Palette TreeView 的回调捕获 `WeakReference<Designer>`，触发时取 Target、判空后临时调用，避免 owner→child→callback→owner 环。weak 不负责保活，也不表示整条 GUI 引用图都应弱化。
 
-   定位：`packages/Zan.Gui.Designer/src/Gui/Designer/Designer.Preview.zan`、`Designer.Palette.zan`，
-   `packages/Zan.Gui/src/Gui/Core/App/App.VisualTree.zan`；回归为
-   `tests/gui/designer_interaction_test.zan` 的 root viewport、SlotsAndReparent、click/drain 与 PreviewCancelReentry。
-   直接运行收据 `build/test-out/gui-designer-direct-20261113-080718/result.json` compile0/run0、strictPass true；
-   正式 `conformance_gui_designer_interaction` 收据
-   `build/test-out/gui-refactor-old-targeted-20261113-080832-559569/result.json` 于08:10:27关闭，success true，
-   正式及同 exe strict 通过，精确 stdout、空 runtime stderr、无泄漏、exe 不变，输入及编译器无漂移。
+   定位：`packages/Zan.Gui/src/Gui/Core/App/App.VisualTree.zan` 及原可视化设计器预览/面板交互回归（root viewport、SlotsAndReparent、click/drain 与 PreviewCancelReentry）。
    此结论只覆盖相应 fixture 版本，不替代产品构建门、原生窗口实机或整个 Gui 验收，也不推导零分配或普遍提速。
 
 ## 焦点业务通知与结构退休（2026-11-13 定向验证）

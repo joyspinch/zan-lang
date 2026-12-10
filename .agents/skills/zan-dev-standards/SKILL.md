@@ -112,7 +112,7 @@ description: Zan 开发规范总纲——开发工作流闭环、代码规范（
 - 组件写法与同目录既有组件保持一致：命名、事件命名、state 管理同构。
 - 注释只写代码看不出来的约束与"为什么"；不复述代码、不写日期流水、
   不写"本轮修改了什么"。
-  ① **注释与文档中的引用必须客观真实**：引用的仓库路径必须在磁盘真实存在，严禁残留历史搬迁重构前的前朝路径（如 `stdlib/Gui`、`stdlib/Game`、`stdlib/System/Data/ZanDb`、`stdlib/System/Configuration`）；门禁脚本 `scripts/check_doc_refs.py` 全局核验；
+  ① **注释与文档中的引用必须客观真实**：引用的仓库路径必须在磁盘真实存在，严禁残留历史搬迁重构前的前朝路径（如已迁入 `packages/` 的旧标准库路径）；门禁脚本 `scripts/check_doc_refs.py` 全局核验；
   ② **严禁脑补虚假类型契约**：类型是类（class）还是结构体（struct）、方法是独立重载还是转发包装，必须以代码实现为准，禁止在注释中臆造“别名”、“同一个结构体”等与编译器类型系统冲突的谎言；
   ③ **Markdown 围栏与示例必须闭合且语法完备**：禁止留下空围栏 `// ``` `、花括号不平衡或未闭合括号的伪代码片段，示例必须可读可理解；
   ④ **标准库与包的依赖方向单向受控**：`stdlib` 为基石核心，严禁反向 `using` 位于 `packages/` 下的可选包，避免破坏生成器子编译闭包与 `--no-packages` 纯净环境。
@@ -178,7 +178,7 @@ description: Zan 开发规范总纲——开发工作流闭环、代码规范（
   `RemoveAt`/`Clear`/`Contains`/`IndexOf`/`LastIndexOf`/`Reverse`/
   `ToArray`）——要删一段就循环 `RemoveAt(i)`。`List.Count` 是**属性**不是
   方法（`list.Count()` 编译不过，报 "is a property, not a method"）。
-  成员表在 `src/compiler/builtin_api.c` 的 `members_list`。
+  成员表在 `src/compiler/Sema/TypeChecker.Builtins.zan`（Stage0 归档 `src/compiler_c/builtin_api.c`）。
 
 - **一条消息/一条记录有两个字段时，用实体不用 `List<string[]>`**：
   `List<string[]>` 就是"靠下标对齐的平行数组"——谁也不知道 `[0]` 是角色
@@ -230,8 +230,8 @@ description: Zan 开发规范总纲——开发工作流闭环、代码规范（
 - **不留一次性文件**：探针脚本用完删，日志/截图不进源码树，临时方案
   不"先这样"——临时方案没有转化计划就会变成永久垃圾。
 - **重复即信号**：同一段逻辑出现第二遍就必须收拢（基类/工具函数/常量），
-  第三遍就是债。跨包小工具（如空安全 Trim/StartsWith）优先入 `stdlib/System/Text/TextUtil`，
-  数学钳制统一使用 `stdlib/System.Numerics/MathUtil.Clamp`，杜绝各包重复手写 O(n) 循环与 null 检查。
+  第三遍就是债。跨包小工具（如空安全 Trim/StartsWith）优先入 `stdlib/System/Text/TextUtil.zan`，
+  数学钳制统一使用 `Math.Clamp`（`System.Numerics`），杜绝各包重复手写 O(n) 循环与 null 检查。
 - **超长单体文件与巨函数拆分（WC §17.4 与 partial 规范）**：
   新建文件硬门禁为 ≤ 3000 行、单函数 ≤ 400 行（见 WC §17.4，不再死卡旧的 1200 行红线）；
   仅当文件职责混杂、演变为跨领域巨石单体时才拆分，完整内聚的编解码/算法文件不必为了凑行数硬切。

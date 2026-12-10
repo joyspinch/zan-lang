@@ -48,7 +48,7 @@
      `tests/conformance/qualified_name_namespace.zan`（合法限定名仍能解析）。
 7. **重载分解只有一处规则：checker 与 irgen 必须共用**：
    - 动作：重载候选的打分与取舍规则抽到**共享**位置
-     （`src/compiler/binder.c` 的 `zan_null_arg_score`），checker
+     （`src/compiler_c/binder.c` 的 `zan_null_arg_score`），checker
      （`checker_find_method_typed`）与 irgen（`irgen_expr_core.c` 的
      `concrete_arg_score`）都调它；null 字面量只能绑到引用类型/可空类型
      形参，值类型形参判为不兼容。
@@ -208,7 +208,7 @@
    - 动作：诊断里显示的类型名必须由**一个渲染器**按类型形状现算（可空 `T?`、
      数组 `T[]`、泛型 `List<T>`）；`zan_type_t.name` 只当身份用（散列、mangle、
      类型相等判定），**一个字都不许改**。所有诊断共用这一份渲染器
-     （`src/compiler/binder.c` 的 `zan_type_display`）。
+     （`src/compiler_c/binder.c` 的 `zan_type_display`）。
    - 理由：`zan_type_t.name` 对可空类型存的是**元素类型**的名字（`bool?` 的 name
      就是 `bool`），`?` 没有任何字段承载 → 所有诊断把 `bool?` 说成 `bool`，用户
      看不出自己写的是可空类型。同一个字段被"身份"和"显示"两种语义共用，是这类
@@ -218,18 +218,15 @@
      （`refl_field_type_name`）、"这是哪个类型"的原始名轴（`checker_type_simple_name`）
      都不许被形状污染。共享渲染入口的结果要用**线程局部轮转池**承载（语言服务有
      诊断线程与工作线程两线程），不能让多个诊断的临时缓冲互相踩。
-12. **改公共诊断措辞要改共用入口，不要逐个诊断点手改；宿主与自举必须同一提交改**：
-   - 动作：一个措辞被几十个诊断点共用时（`src/compiler/checker.c` 的 `type_name()`
-     有 45 个调用点），改措辞要**换掉共用入口的实现**（签名不变 → 调用点零改动）；
-     同时**宿主与自举（`src/selfhost/`）必须同一提交改**。
-   - 理由：逐个手改必然漏——漏一处，宿主与自举就分叉，对拍门的三字段用例（宿主与
-     自举必须同措辞）会红，而分叉的措辞让用户看到"两个编译器说法不一样"。实测 45 个
-     调用点共用一个 `type_name()`，改它的实现比改 45 处措辞更省也更安全。
-   - 边界：新增措辞要配一条 `tests/diag/` 用例钉住；自举侧对应措辞在
-     `tests/selfhost/reject_cases.txt` 里钉住（两字段钉自举侧，三字段再钉宿主侧）。
+12. **改公共诊断措辞要改共用入口，不要逐个诊断点手改**：
+   - 动作：一个措辞被几十个诊断点共用时（如纯 Zan `src/compiler/Sema/TypeChecker.zan`
+     或 Stage0 `src/compiler_c/checker.c` 的 `type_name()`），改措辞要**换掉共用入口的实现**
+     （签名不变 → 调用点零改动）。
+   - 理由：逐个手改必然漏，导致同类报错措辞漂移不一致。
+   - 边界：新增或变更措辞要配 `tests/diag/` 用例钉住。
 13. **隔离构建目录必须让 `--auto-stdlib` 找得到 stdlib**：
    - 动作：Windows 下 `--auto-stdlib` 只找 `zanc.exe` 同级的 `stdlib/`，或 exe 目录
-     **上一级**的 `stdlib/`（`src/compiler/main.c`）。用隔离 build 目录
+     **上一级**的 `stdlib/`（`src/compiler_c/main.c`）。用隔离 build 目录
      （`_scratch/build-*`）做定向验证时，build 目录要**在源码根下一层**
      （`repo/build` → 命中 `repo/stdlib`）；放到更深处（`repo/_scratch/build-x`）就
      自己补一个指向源码根 `stdlib/` 的目录联接（junction）。

@@ -34,8 +34,8 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
   信息层级、文字对比度、命中反馈和目标窗口/DPI 下的清晰度；只看孤立
   控件或只通过功能测试不算美术验收。默认桌面外观可作开发占位，交付前
   必须替换并复核发布后的游戏皮肤与素材是否加载。
-- **皮肤基线由编译器内嵌，磁盘上不要再放一份**：zanc 对 GUI 程序自动把
-  `Gui/skins` 整目录烤进 exe（`src/compiler/main.c` 的 skins 自动内嵌分支），
+- **皮肤基线由编译器内嵌，磁盘上不要再放一份**：编译器对 GUI 程序按包清单自动内嵌
+  皮肤基线（见 `packages/Zan.Gui/zan.pkg` 与 `src/compiler/Driver/PackageEmbeds.zan`；Stage0 参考 `src/compiler_c/main.c`），
   而 `embedres` 的过滤器只作用于 depth-1 的**皮肤包目录**——`base.css` 是
   文件，照内嵌。运行时 `Skin.BaseCss()` 是**磁盘优先、内嵌兜底**。所以项目
   只需把**自己的**皮肤包拷到 exe 同级 `skins/<名>/skin.css`（它被过滤器排

@@ -74,7 +74,7 @@
 * **字符串方法是编译器内建，不在 stdlib 里**：`Trim` / `ToLower` /
   `ToUpper` / `StartsWith` / `EndsWith` / `Substring` / `IndexOf` /
   `LastIndexOf` / `Split` / `Replace` / `Contains` / `Equals` 定义在
-  `src/compiler/builtin_api.c` 的 `members_string`——grep `stdlib/**/*.zan`
+  `src/compiler/Sema/TypeChecker.Builtins.zan`（Stage0 归档 `src/compiler_c/builtin_api.c`）——grep `stdlib/**/*.zan`
   找不到**不等于没有**。（同理 `StringBuilder`、`Task`、`Convert`、
   `Console` 也都是内建类型。）
 * **`JsonValue.Get` / `At` 的返回值可空**：`.Str(...)` 直接串上去会被编译器
@@ -222,7 +222,7 @@
   控件内部子按钮事件同理：owner 持有子按钮、Click 闭包再强捕获 owner 也成环。
   用专用 action 对象保存 `weak` owner，闭包只捕获 action，触发时判 owner 存活；
   辅助对象不能再用强字段指回 owner。Tabs 曾因此留住 1006 个对象，修法见
-  `packages/Zan.Gui/src/Gui/Widget/Models/TabsAction.zan` 的 `weak Tabs owner`。
+  `packages/Zan.Gui/src/Gui/Widgets/Models/TabsAction.zan` 的 `weak Tabs owner`。
   验收同时真实触发 select/close/add 三条 Click 并断言行为，再做泄漏检查；
   `case_tabs_set_label` 已通过，不能只验证创建/销毁或编译通过。
   **S12 起**（2026-11-24）：`+=` 目标以 `this` 为根（`Click`、`btn.Click` 中
@@ -427,11 +427,10 @@
   编译不过），**返回 `List<string>`**（不是 `string[]`），按字符拆用
   `s.ToCharList()`，拼串用 `+`。
 * **`StringBuilder` 是编译器内建的**（实证，2026-10-26 复核修正）：
-  `src/compiler/builtin_api.c` 的 `BT("StringBuilder", ...)`——它**不是
+  见 `src/compiler/Sema/TypeChecker.Builtins.zan`（Stage0 归档 `src/compiler_c/builtin_api.c`）——它**不是
   stdlib 源码**，但 `using System.Text;` 后可以直接用
   （`Append`/`AppendLine`/`ToString`/`Clear`）。stdlib 源码里搜不到
-  `class StringBuilder` 不代表它不存在——**内建类型要用
-  `src/compiler/builtin_api.c` 核实，别只看 stdlib 目录**。
+  `class StringBuilder` 不代表它不存在——**内建类型要查编译器内建表核实，别只看 stdlib 目录**。
   （`List<T>` 与 `Dictionary<K,V>` 同理，都是内建。）
 * **`JsonValue.Parse` 对坏 JSON 抛异常，不是返回 null**（实证，2026-10-26）：
   畸形 JSON 抛 `JsonException`（"Malformed JSON at position N"）。
@@ -491,7 +490,7 @@
   类 API，签名必须**交还新值**（`Func<TSource, TTarget, TTarget>`），就地
   改成员改的是副本、调用方看不到。（`Zan.Mapping` 的成员规则按这条设计。）
 * **委托家族 C# 同名，多参按 arity 自动合成**（实证，2026-11-02）：
-  stdlib/Action.zan 声明 `Action<T>`、`Func<T,TResult>`、`Predicate<T>`
+  `stdlib/System/Action.zan` 声明 `Action<T>`、`Func<T,TResult>`、`Predicate<T>`
   遮蔽内建合成；0 参 `Action` 与 0 参 `Func<TResult>` 仍由内建提供；
   多参请求（`Action<T1,T2>`、`Func<T1,T2,TResult>`、`Action<T1,T2,T3>` 等）
   由编译器按泛型 arity 独立合成同名委托，无需声明直接可用，不同 arity
@@ -505,7 +504,7 @@
   同样返回 0——所以它能当"单写者"闸门用，但**不要在同进程里嵌套调用**。
   配 `File.Unlock(handle)` 释放。
 * **`Dictionary` 是内建类型，不在 stdlib 目录里**（实证，2026-10-29）：
-  `src/compiler/builtin_api.c` 的 `members_dict`（同 `List<T>` / `StringBuilder`）。
+  见 `src/compiler/Sema/TypeChecker.Builtins.zan`（Stage0 归档 `src/compiler_c/builtin_api.c` 的 `members_dict`，同 `List<T>` / `StringBuilder`）。
   `Count` / `Keys` / `Values` 都是**属性**不是方法，写 `map.Count()` 报
   "'Dictionary<K,V>.Count' is a property, not a method"。
 * **泛型方法里可以创建捕获泛型形参的闭包**（实证，2026-10-29）：
@@ -521,7 +520,7 @@
   坑。要类型就显式写类型。
 * **同名泛型与非泛型类型不能共存**（实证，2026-10-21）：同一作用域里写
   `class Foo` 和 `class Foo<T>` 报 "duplicate type declaration 'Foo'"——绑定器
-  按**名字**占位（`src/compiler/binder.c` 的类型声明分支用 `scope_find` 查名字，
+  按**名字**占位（Stage0 `src/compiler_c/binder.c` 及纯 Zan `src/compiler/Sema/` 绑定器均按名查重，
   **不看类型参数个数**），同名即冲突，与泛型实参无关。要"同一概念的两种形态"
   就让泛型版另起名（如 `BenchCase` / `BenchCaseT`）。
 * **嵌套类型不能做数组元素类型**（实证，2026-10-21）：`Outer.Inner[]` 报
@@ -592,24 +591,15 @@
   `OrderBy` / `MergeSort*` 每次调用都新分配一组 `T[]` + 键数组 + 结果 `List`
   ——放在"每帧重建一次"的渲染计划这类热路径上就是纯 GC 压力。包内自带一份
   **复用缓冲**的归并排序更合适（`List<T>` 没有 `Sort`，见上面那条）。
-* **`using` 指向不存在的命名空间是纯 no-op——只打一条 `ZANPKG_MISSING`
-  警告，不引入任何名字**（实证，2026-10-30）：编译器按"命名空间 = 目录"找包
-  （`src/compiler/main.c` 的 `auto_include_namespace` →
-  `zan_pkg_source_index_visit` → `pkg_index_find_namespace`），而包索引是按
-  文件**声明的命名空间**建桶的——`packages/Zan.Gui/src/Gui/Rendering/` 里的
-  文件声明的是 `namespace Gui;`，所以既没有 `namespace Gui.Rendering;` 可供
-  索引，那个目录**也不会**被当命名空间导入。找不到 = 只打警告。
-  - 两条推论：① 写 `using` 指向不存在的命名空间**不会编译失败**，只留一条
-    噪声——所以"能编过"不等于"写对了"；② 删掉这类 `using` **不改变任何名字
-    解析**，可以放心清。仓库里曾有 97 处这样的 `using`（三个 GUI 包），已清。
+* **`using` 指向不存在的命名空间不引入任何名字，且严格按精确命名空间裁剪（Rule 18）**：
+  编译器（`src/compiler/Sema/ModuleLoader.zan`；Stage0 参考 `src/compiler_c/main.c`）按文件**声明的精确命名空间**建索引——`using X;` 只加载声明精确 `namespace X;` 的文件，绝不隐式级联拉入 `X.Y` 后代命名空间，也不按目录名猜测（例如 `packages/Zan.Gui/src/Gui/Graphics/` 里若文件声明 `namespace Gui;`，则没有 `namespace Gui.Graphics;` 可供导入）。找不到命名空间不会静默拉入无关类型，删掉无效 `using` 不改变名字解析。
 * **命名空间与目录是解耦的**（实证，2026-10-30）：`packages/*/src/A/B/C/`
   里的文件可以声明 `namespace A;`——目录只用来"给命名空间找包"，不决定
   命名空间本身。写 `using A.B.C;` 之前先确认**真有这么个命名空间**
   （`grep -rn '^namespace A.B.C' packages/ stdlib/`），别看着目录名就写。
-* **子命名空间的类型要显式 `using`**（实证，2026-10-30）：`using System;`
-  会把 `stdlib/System` 整棵子树拉进来，靠它"顺便"解析到 `System.Json` 的
-  `JsonValue` 是**依赖副作用**——要 `JsonValue` 就写 `using System.Json;`
-  （仓库里 6700+ 个文件都这么写），别指望父命名空间兜底。
+* **子命名空间的类型必须显式 `using`（Rule 18 硬约束）**：`using System;`
+  **绝不**隐式拉入 `System.Json` 等后代命名空间——用到 `JsonValue` 就必须写 `using System.Json;`，
+  用到哪块子命名空间才 `using` 哪块。
 * **ORM 的 `Insert<T>` / `Select<T>` / `Update<T>` / `Delete<T>` 是扩展方法，
   不是 `IDbConnection` / `IDbExecutor` 的接口方法**：真身在纯反射 ORM 库
   `packages/Zan.Data/src/System/Data/Orm/`（`DbExtensions.zan` 按反射物化

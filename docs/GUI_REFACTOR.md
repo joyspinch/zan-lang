@@ -79,8 +79,8 @@ Control/PropSpec 基类，并行必冲突）。
   - 将 `Control.LayoutGrid.zan`（142→21 行）、`Control.LayoutFlex.zan`（508→14 行）、`Control.LayoutFlow.zan`（349→22 行）、`Control.Render.zan`（498→19 行）及 `Control.LayoutPlan.zan` 轨道计算逻辑抽离为无状态引擎 `Gui.Core.Control.{GridLayoutEngine,FlexLayoutEngine,FlowLayoutEngine,ControlRenderEngine}`。
   - 将每控件 6 个临时缓冲字段（`gridColBuf`/`gridRowBuf`/`gridAtBuf`/`gridSzBuf`/`flexSizeBuf`/`flexFloorBuf`，共 48 B/控件）及 `Control.emptyFlowStyle` 静态可变字段统一收口至 `GuiCoreState`。
 
-## 后续遗留（对齐 `TASKS.md` B-ID244 / B-ID248）
+## 后续遗留（对齐 `TASKS.md` B-ID244）
 
-- 合并 `src/Gui/Widget/` 与 `src/Gui/Widgets/` 目录并推进 Stage 3 分包。
-- 完成 `App`（6.4K LOC）与 `Control`（6.6K LOC）剩余巨石拆解与 `Control.Kind()` 编译期静态化。
-- 随 UI AOT 与三旗增量（`B-ID244`）落地，退役 `ShowWith`/`ShowStaticWith`、`SetLocalAnimation` 等过渡入口及 `StyleBox.display = 0` legacy 布局分支。
+- 合并 `packages/Zan.Gui/src/Gui/Widget/` 与 `packages/Zan.Gui/src/Gui/Widgets/` 目录并推进 Stage 3 分包。
+- 完成 `App` 与 `Control` 剩余巨石拆解与 `Control.Kind()` 编译期静态化。
+- 随存量模板全面切齐 `zan-gui-aot`（`B-ID244`），退役运行期 `PropSpec`/`DocWire` 反射、`ShowWith`/`ShowStaticWith`、`SetLocalAnimation` 等过渡入口及 `StyleBox.display = 0` legacy 布局分支。

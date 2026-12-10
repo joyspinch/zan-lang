@@ -24,8 +24,8 @@
      直接拒绝（`-Force` 才放行）。
   2. **命中面失控**——旧映射给 stdlib 一律 `^conformance_`（1181 条 ≈92 CPU
      分钟），且它匹配不到 `tests/conformance/*.zan` 生成的 `case_*` 用例（名字
-     是 `case_<b>`，不是 `conformance_*`——双重错误）。现状：stdlib/packages/
-     examples 由 `verify.ps1` 按 **import 依赖现推**最小命中面（最长命名空间
+     是 `case_<b>`，不是 `conformance_*`——双重错误）。现状：`stdlib`、`packages`、
+     `examples` 由 `verify.ps1` 按 **import 依赖现推**最小命中面（最长命名空间
      向短试），其余用已验证前缀；任何档位命中 >80 条 test.ps1 直接拒绝并给
      收窄提示，裸 smoke（≈428 条）同样被拒。
   3. **拉新文件夹复制一堆文件"验证"**——副本不消灭共享状态，只制造漂移和
@@ -250,17 +250,13 @@
   只说明编译器知道这个类型的成员签名，不代表它在你的文件里可见。同包的
   另一个文件早就写了那行 `using`，这类"同一个包里一半文件能编一半不能编"
   的报错，先比 `using` 行再怀疑编译器。
-- **包与包之间没有依赖清单，A 包 `using` 了 B 包就等于废掉 A 的独立性**：
-  `zan.pkg` 的 `dependencies` 段**当前没有任何包在用**（各包清单只有
-  name/version/description/author/license）；编译期的可见性来自
-  `zan_collect_package_source_roots()` 把**工程里所有**包源根并进来
-  （`src/compiler/main.c`）。于是 A 包源码里 `using` 了 B 包的命名空间时，
-  在"整仓一起用"（`--package-project zan-lang`、SDK 发布）下能编；一旦用户
-  只装了 A 包，A 包自身就编不过。已有先例：`Zan.Ai` 依赖 `Zan.Net`、
-  `Zan.Mvc` 依赖 `Zan.Data`。
+- **跨包依赖必须显式声明在 `zan.pkg` 的 `[dependencies]`，保持基础包独立性**：
+  全仓各包均已通过 `zan.pkg` 的 `[dependencies]` 声明依赖并由 `pre-commit` 强校验
+  （历史上早期 Stage0 `src/compiler_c/main.c` 曾隐式并入全部包源根，导致未声明跨包
+  依赖在单独安装包时编不过）。
   **对策**：给包加能力前先问「这个能力在 stdlib 里吗」——**stdlib 是所有包
-  都看得见的底座**；非要跨包拿，就走注入（调用方传回调/策略），别让基础包
-  硬依赖可选包；真需要共享就评估把最小必要的那部分下沉到 stdlib。
+  都看得见的底座**；非要跨包拿，就走注入（调用方传回调/策略）或显式声明 `[dependencies]`，别让基础包
+  隐式耦合可选包；真需要共享就评估把最小必要的那部分下沉到 stdlib。
   坑出处：给 `Zan.Net` 接 HTTP 自动解压时，gzip/deflate 编解码器在
   `packages/Zan.IO/src/System/IO/Compression/`，`Zan.Net` 全树零引用；直接
   `using System.IO.Compression;` 就把网络包绑死在压缩包上，压缩包一旦不装，

@@ -64,7 +64,7 @@ build/zanc.exe --api 'File.ReadAllText'
 tools/agent/verify.ps1 -Paths stdlib/System/IO/File.zan
 
 # 只预估，不执行
-tools/agent/verify.ps1 -Paths src/compiler/checker.c -DryRun
+tools/agent/verify.ps1 -Paths src/compiler/Sema/TypeChecker.zan -DryRun
 
 # 真跑那一组（-Match 跨档匹配 + 预算机检；超预算只报不跑）
 tools/agent/verify.ps1 -Paths tests/conformance/aes_gcm.zan -RunTests
@@ -84,7 +84,7 @@ tools/agent/verify.ps1 -Paths tests/conformance/aes_gcm.zan -RunTests
   `tools/<Tool>`）；多文件项目因此不再假红。**不用 `--deny-warnings`**：
   基线不干净时它会把 stdlib 既有告警升成错误（实测 stdlib/System/Threading
   `TaskCompletionSource.zan:101`），与本次改动无关。告警只报不拦。
-- **ctest**：stdlib/packages/examples 按 **import 依赖现推**最小命中面（`narrowByImport`，
+- **ctest**：`stdlib`、`packages`、`examples` 按 **import 依赖现推**最小命中面（`narrowByImport`，
   从最长命名空间向短试），C/C++ 等其余路径用已验证前缀（见 `verify.rules.json`）。
   正则不写死命中数，工具用 `ctest -N` 现场验证：命中 0 报"映射失效"，**超预算
   （80 条）只报不跑**。测试名映射：`tests/conformance/<b>.zan` → `case_<b>`（+

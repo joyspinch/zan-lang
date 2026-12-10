@@ -1,8 +1,6 @@
-# 控件目录（ControlCatalog）——编译器生成的控件清单（B-ID172 ① 小设计）
+# 控件目录（ControlCatalog）——编译器生成的控件清单
 
-状态：已落地（2026-11-23，选项 A）。取代 `ControlBootstrap` / `DataTableBootstrap` /
-`CefControlBootstrap` 等手工 `ControlFactory.Register` 注册梯子（2026-11-09 裁定：
-`Install()` 类注册方案不可行，移除）。
+> **状态**：已落地并运行于纯 Zan 编译器（`src/compiler/Driver/ControlCatalogSynth.zan` / `src/compiler/Sema/CatalogPullIn.zan`）；待存量 GUI 全面切齐 `zan-gui-aot` 后随 `TASKS.md` `B-ID232 ③` 退场。取代原 `ControlBootstrap` / `DataTableBootstrap` / `CefControlBootstrap` 手工注册梯子。
 
 ## 现状与问题
 

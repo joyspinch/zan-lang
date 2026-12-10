@@ -139,14 +139,14 @@
 
 ## 7. 宿主 Task.Run action：取消也须在 DONE 发布前释放 owner（2026-11-11 已验证）
 
-- **所有完成分支先清 owner，再发布完成**：`src/compiler/irgen_call_async.c`
+- **所有完成分支先清 owner，再发布完成**：`src/compiler_c/irgen_call_async.c`
   的 `get_task_action_step_fn` 曾只在 invoke 返回后释放委托；entry 的取消分支
   直接进入 done，跳过释放。把 load delegate → 清空帧槽 → release 统一放到
   done 出口，早于 release-order 的 DONE=1、join 通知及 awaiter 唤醒。
   正常返回、内部 catch 返回、执行前取消均只释放一次；cleanup 回调仍保留
   load → 清槽 → release，读取 null 时为空操作。
 - **self-reaper 不等于 action cleanup**：`get_co_reap_fn`
-  （`src/compiler/generics/generic_str.c`）处理帧异常 owner、注销活表、取消延迟并
+  （`src/compiler_c/generics/generic_str.c`）处理帧异常 owner、注销活表、取消延迟并
   释放帧，不调用 action 的 ASYNC_FRAME_CLEANUP 回调。不能指望它补释放委托。
   原取消路径既漏 owner，又允许 Wait 在 owner 尚未释放时观察 DONE 返回；
   不应只解释成“稍后 cleanup 的 race”，也不能靠修改 observer 预期掩盖。
@@ -161,8 +161,8 @@
 ## 8. action 外逸异常边界：已有契约与未验证范围（2026-11-11 只读核实）
 
 - **worker 上未处理的 native 异常按现有机制终止进程**：
-  `src/compiler/emit/emit_main.c` 安装 `__zan_eh_terminate`，调用 unhandled hook、
-  报告异常并 exit(1)。`src/runtime/io/rt_io_co_sched.c` 的 worker thunk/step
+  `src/compiler_c/emit/emit_main.c` 安装 `__zan_eh_terminate`，调用 unhandled hook、
+  报告异常并 exit(1)。`src/runtime_c/io/rt_io_co_sched.c` 的 worker thunk/step
   调用外没有语言异常 catch guard；正常返回后的 `__zan_eh_release` 不是异常 guard。
   GUI 的 `zan__guard_call` 不是 coroutine worker 的语言 EH 边界。
 - **不要把 async 帧异常协议推导成 action 故障存储协议**：

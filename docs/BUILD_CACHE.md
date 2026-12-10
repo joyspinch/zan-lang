@@ -1,8 +1,10 @@
 # 构建缓存（设计提案）
 
-> **状态**：进行中（2026-11-25）。台账 B-ID227。阶段 1、2 已落地（语义见
-> [`ZANC_CLI.md`](ZANC_CLI.md) `--no-build-cache`、`ZAN_CACHE_*` 与 `ZAN_PARTITION`）；阶段 3 为目标设计，落地前不为真。
-> 当前实现段落的核实来源：`src/compiler_c/driver/main_frontend.c`、`main_codegen.c`、
+> **状态**：阶段 1–2 已在冻结 Stage0 C 宿主（`src/compiler_c/`）落地（语义见
+> [`ZANC_CLI.md`](ZANC_CLI.md) `--no-build-cache`、`ZAN_CACHE_*` 与 `ZAN_PARTITION`）；
+> 纯 Zan 编译器主干（`src/compiler/`）已落地多进程分片并行 Codegen（`B-ID234`），
+> 阶段 3（前端缓存与 `.zmod` 独立模块制品）归 `TASKS.md` `B-ID237`，落地前不为真。
+> Stage0 实现核实来源：`src/compiler_c/driver/main_frontend.c`、`main_codegen.c`、
 > `src/compiler_c/emit/emit_target.c`、`src/compiler_c/optimizer.c`、`src/compiler_c/build_cache.cpp`、
 > `src/compiler_c/build_partition.cpp`、`src/compiler_c/irgen/irgen_origin.c`。
 
