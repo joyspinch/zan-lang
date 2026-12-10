@@ -519,6 +519,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | W2202 | W | definite null dereference |
 | W2203 | W | locally created IDisposable resource is not disposed on all exit paths and does not transfer ownership |
 | W2204 | W | heap allocation or loop-interior ARC retain/release traffic inside a [FrameHot] method |
+| W2205 | W | non-exhaustive switch on enum/ADT/bool type; missing variant(s) without a catch-all arm |
 | W2209 | W | collection strong-reference cycle through a container edge; mark the container edge weak |
 
 ### 编译期静态越界诊断为什么是两个号（S0204 / S0205）

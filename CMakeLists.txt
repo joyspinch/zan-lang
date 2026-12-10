@@ -4080,6 +4080,17 @@ add_test(NAME compiler_disposable_leak
 set_tests_properties(compiler_disposable_leak PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# S28 exhaustive switch static warning (W2205 + fix-it) contract.
+add_test(NAME compiler_switch_exhaustive
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2_stage2${_exe_ext}
+    -DWARN_SRC=${CMAKE_SOURCE_DIR}/tests/diag/switch_exhaustive_warn.zan
+    -DOK_SRC=${CMAKE_SOURCE_DIR}/tests/diag/switch_exhaustive_ok.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/cases
+    -P ${CMAKE_SOURCE_DIR}/tests/run_switch_exhaustive.cmake)
+set_tests_properties(compiler_switch_exhaustive PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # `*p` as a place in the pure-Zan compiler: `(*p).F = v` must write through
 # the pointer (it used to write a temporary copy).  Pointer syntax is not
 # parsed by Stage0, so this runs on zanc2 only and lives in tests/codegen/.
