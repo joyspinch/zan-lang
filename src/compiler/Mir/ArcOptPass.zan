@@ -10,6 +10,7 @@ namespace Zan.Compiler.Mir;
 //  - Non-ARC & ConstNull Retain/Release elimination
 //  - Copy(y, x) + Retain(y) + Release(x) [x dead after] -> Move(y, x)
 //  - Intra-block redundant Retain(x) ... Release(x) pair elimination
+//  - Cross-block SESE & exclusive-branch Retain(x) ... Release(x) pair elimination
 public class ArcOptPass {
     public static MirOptStats Run(MirModule mod) {
         MirOptStats stats = MirOptStats.Zero();
@@ -160,8 +161,17 @@ public class ArcOptPass {
                     stats.ReleasesElided = stats.ReleasesElided + 1;
                 }
             }
+        }
 
-            // Compact Nops left behind.
+        // 4. Cross-block redundant Retain(x) ... Release(x) pair elimination
+        //    (closed SESE diamond/chain regions and exclusive two-arm branch releases).
+        if (nBlocks > 1) {
+            ArcOptPass.EliminateCrossBlockPairs(fn, ref stats);
+        }
+
+        // Compact Nops left behind across all blocks.
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
             List<MirInst> compact = new List<MirInst>();
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 if (blk.Insts[i].Op != MirOp.Nop) {
@@ -223,23 +233,190 @@ public class ArcOptPass {
         return -1;
     }
 
+    private static bool CleanupHoldsLocal(MirFunc fn, MirInst inst, int x) {
+        if (inst.EhCleanup <= 0 || fn.EhCleanups == null || inst.EhCleanup > fn.EhCleanups.Count) { return false; }
+        int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+        for (int i = 0; i < items.Length; i = i + 1) {
+            if (items[i] == x) { return true; }
+        }
+        return false;
+    }
+
+    private static bool IsPairBarrier(MirFunc fn, MirInst inst, int x, bool crossBlock) {
+        if (inst.Op == MirOp.Nop) { return false; }
+        if (ArcOptPass.CleanupHoldsLocal(fn, inst, x)) { return true; }
+        if (inst.DstLocal == x) { return true; }
+        if (ArcOptPass.IsCallOp(inst.Op)) { return true; }
+        if (inst.Op == MirOp.Release || inst.Op == MirOp.Drop || inst.Op == MirOp.WeakRelease) { return true; }
+        if (inst.Op == MirOp.Retain && inst.SrcA == x) { return true; }
+        if (crossBlock && (inst.Op == MirOp.SetField || inst.Op == MirOp.SetElem || inst.Op == MirOp.Store)) {
+            // Overwriting any managed heap slot may drop the last external owner of x.
+            return true;
+        }
+        if (inst.Op == MirOp.SetField && (inst.SrcB == x || inst.SrcA == x)) { return true; }
+        if (inst.Op == MirOp.FieldAddr && inst.SrcA == x) { return true; }
+        if (inst.Op == MirOp.SetElem && inst.SrcC == x) { return true; }
+        if (inst.Op == MirOp.Store && inst.SrcB == x) { return true; }
+        if (inst.Op == MirOp.AddrOfLocal && inst.SrcA == x) { return true; }
+        if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) && inst.SrcA == x) {
+            return true;
+        }
+        return false;
+    }
+
+    private static int FindLeadingReleaseInBlock(MirFunc fn, MirBlock blk, int x) {
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirInst inst = blk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op == MirOp.Release && inst.SrcA == x) { return i; }
+            if (ArcOptPass.IsPairBarrier(fn, inst, x, true)) { return -1; }
+        }
+        return -1;
+    }
+
+    private static bool BlockIsBarrierFree(MirFunc fn, MirBlock blk, int startIdx, int x) {
+        for (int i = startIdx; i < blk.Insts.Count; i = i + 1) {
+            if (ArcOptPass.IsPairBarrier(fn, blk.Insts[i], x, true)) { return false; }
+        }
+        return true;
+    }
+
+    private static void EliminateCrossBlockPairs(MirFunc fn, ref MirOptStats stats) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        bool[] reachable = MirCfgUtil.ComputeReachability(fn);
+        List<List<int>> preds = MirCfgUtil.BuildPreds(fn, reachable);
+        int[] idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
+
+        for (int bR = 0; bR < nBlocks; bR = bR + 1) {
+            if (!reachable[bR]) { continue; }
+            MirBlock blkR = fn.Blocks[bR];
+            MirTerm tR = blkR.Term;
+            if (tR.Kind != MirTermKind.Goto && tR.Kind != MirTermKind.Branch) { continue; }
+
+            for (int iR = blkR.Insts.Count - 1; iR >= 0; iR = iR - 1) {
+                MirInst rInst = blkR.Insts[iR];
+                if (rInst.Op != MirOp.Retain) { continue; }
+                int x = rInst.SrcA;
+                if (x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc) { continue; }
+                if (!ArcOptPass.BlockIsBarrierFree(fn, blkR, iR + 1, x)) { continue; }
+
+                // Case A: exclusive two-arm branch (`Retain(x); Branch(B1, B2)` where both B1 and B2
+                // have bR as sole predecessor and release x before any barrier).
+                if (tR.Kind == MirTermKind.Branch) {
+                    int b1 = tR.TargetA;
+                    int b2 = tR.TargetB;
+                    if (b1 >= 0 && b1 < nBlocks && b2 >= 0 && b2 < nBlocks &&
+                        b1 != b2 && b1 != bR && b2 != bR &&
+                        preds[b1].Count == 1 && preds[b2].Count == 1) {
+                        int rel1 = ArcOptPass.FindLeadingReleaseInBlock(fn, fn.Blocks[b1], x);
+                        int rel2 = rel1 >= 0 ? ArcOptPass.FindLeadingReleaseInBlock(fn, fn.Blocks[b2], x) : -1;
+                        if (rel1 >= 0 && rel2 >= 0) {
+                            blkR.Insts[iR] = MirInst.MakeNop(rInst.Span);
+                            fn.Blocks[b1].Insts[rel1] = MirInst.MakeNop(fn.Blocks[b1].Insts[rel1].Span);
+                            fn.Blocks[b2].Insts[rel2] = MirInst.MakeNop(fn.Blocks[b2].Insts[rel2].Span);
+                            stats.RetainsElided = stats.RetainsElided + 1;
+                            stats.ReleasesElided = stats.ReleasesElided + 2;
+                            continue;
+                        }
+                    }
+                }
+
+                // Case B: closed SESE region from bR to a dominated join/successor block bD
+                // containing a leading Release(x), with no escaping paths, no loop back to bR,
+                // no external entry into bD, and no ARC barriers in between.
+                int matchBlk = -1;
+                int matchIdx = -1;
+                if (ArcOptPass.TryFindClosedSeseRelease(fn, reachable, preds, idom, bR, x, out matchBlk, out matchIdx)) {
+                    blkR.Insts[iR] = MirInst.MakeNop(rInst.Span);
+                    fn.Blocks[matchBlk].Insts[matchIdx] = MirInst.MakeNop(fn.Blocks[matchBlk].Insts[matchIdx].Span);
+                    stats.RetainsElided = stats.RetainsElided + 1;
+                    stats.ReleasesElided = stats.ReleasesElided + 1;
+                }
+            }
+        }
+    }
+
+    private static bool TryFindClosedSeseRelease(
+        MirFunc fn, bool[] reachable, List<List<int>> preds, int[] idom,
+        int bR, int x, out int outBlk, out int outIdx
+    ) {
+        outBlk = -1;
+        outIdx = -1;
+        int nBlocks = fn.Blocks.Count;
+
+        // Try each reachable block strictly dominated by bR that begins with a clean Release(x).
+        for (int bD = 0; bD < nBlocks; bD = bD + 1) {
+            if (bD == bR || !reachable[bD]) { continue; }
+            if (!MirCfgUtil.Dominates(idom, bR, bD, nBlocks)) { continue; }
+            int relIdx = ArcOptPass.FindLeadingReleaseInBlock(fn, fn.Blocks[bD], x);
+            if (relIdx < 0) { continue; }
+
+            // Walk forward from bR stopping at bD; verify every path reaches bD cleanly
+            // without escaping, looping back to bR, or hitting an ARC barrier.
+            bool[] inRegion = new bool[nBlocks];
+            List<int> work = new List<int>();
+            inRegion[bR] = true;
+            work.Add(bR);
+            int head = 0;
+            bool ok = true;
+            bool reachedD = false;
+
+            while (head < work.Count && ok) {
+                int cur = work[head];
+                head = head + 1;
+                if (cur != bR && !ArcOptPass.BlockIsBarrierFree(fn, fn.Blocks[cur], 0, x)) {
+                    ok = false;
+                    break;
+                }
+                MirTerm t = fn.Blocks[cur].Term;
+                if (t.Kind == MirTermKind.Goto) {
+                    int tgt = t.TargetA;
+                    if (tgt < 0 || tgt >= nBlocks || tgt == bR) { ok = false; break; }
+                    if (tgt == bD) { reachedD = true; }
+                    else if (!inRegion[tgt]) { inRegion[tgt] = true; work.Add(tgt); }
+                } else if (t.Kind == MirTermKind.Branch) {
+                    int ta = t.TargetA;
+                    int tb = t.TargetB;
+                    if (ta < 0 || ta >= nBlocks || ta == bR || tb < 0 || tb >= nBlocks || tb == bR) {
+                        ok = false;
+                        break;
+                    }
+                    if (ta == bD) { reachedD = true; }
+                    else if (!inRegion[ta]) { inRegion[ta] = true; work.Add(ta); }
+                    if (tb == bD) { reachedD = true; }
+                    else if (!inRegion[tb]) { inRegion[tb] = true; work.Add(tb); }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok || !reachedD) { continue; }
+
+            // Every reachable predecessor of bD must come from inside the closed region,
+            // so removing Release(x) at bD cannot leak along any external edge.
+            List<int> dPreds = preds[bD];
+            for (int p = 0; p < dPreds.Count; p = p + 1) {
+                if (!inRegion[dPreds[p]]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) { continue; }
+
+            outBlk = bD;
+            outIdx = relIdx;
+            return true;
+        }
+        return false;
+    }
+
     private static int FindRedundantRelease(MirFunc fn, MirBlock blk, int retainIdx, int x) {
         for (int j = retainIdx + 1; j < blk.Insts.Count; j = j + 1) {
             MirInst inst = blk.Insts[j];
             if (inst.Op == MirOp.Nop) { continue; }
             if (inst.Op == MirOp.Release && inst.SrcA == x) { return j; }
-            // Stop on any barrier that could release/alias/escape/redefine x.
-            if (inst.DstLocal == x) { return -1; }
-            if (ArcOptPass.IsCallOp(inst.Op)) { return -1; }
-            if (inst.Op == MirOp.Release || inst.Op == MirOp.Drop || inst.Op == MirOp.WeakRelease) { return -1; }
-            if (inst.Op == MirOp.SetField && (inst.SrcB == x || inst.SrcA == x)) { return -1; }
-            if (inst.Op == MirOp.FieldAddr && inst.SrcA == x) { return -1; }
-            if (inst.Op == MirOp.SetElem && inst.SrcC == x) { return -1; }
-            if (inst.Op == MirOp.Store && inst.SrcB == x) { return -1; }
-            if (inst.Op == MirOp.AddrOfLocal && inst.SrcA == x) { return -1; }
-            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) && inst.SrcA == x) {
-                return -1;
-            }
+            if (ArcOptPass.IsPairBarrier(fn, inst, x, false)) { return -1; }
         }
         return -1;
     }
@@ -272,7 +449,10 @@ public class ArcOptPass {
                 ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcA, nLocals);
                 ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcB, nLocals);
                 ArcOptPass.RecordUse(useSet, defSet, row, inst.SrcC, nLocals);
-                if (ArcOptPass.IsCallOp(inst.Op) || (inst.Op == MirOp.StrConcat && inst.ArgLen > 0)) {
+                if (inst.ArgLen > 0 &&
+                    (ArcOptPass.IsCallOp(inst.Op) || inst.Op == MirOp.StrConcat ||
+                     inst.Op == MirOp.NewArray || inst.Op == MirOp.GetElem ||
+                     inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr)) {
                     for (int a = 0; a < inst.ArgLen; a = a + 1) {
                         ArcOptPass.RecordUse(useSet, defSet, row, fn.ArgPool[inst.ArgStart + a], nLocals);
                     }
