@@ -45,6 +45,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
     private static nint selCommit;
     private static nint selWaitUntilCompleted;
     private static nint selRelease;
+    private static nint selRetain;
 
     private static nint RegSel(string name) {
         nint p = Marshal.StringToHGlobalUtf8(name);
@@ -77,6 +78,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
         selBlitCmdEncoder = RegSel("blitCommandEncoder");
         selCopyFromBuf = RegSel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
         selEndEncoding = RegSel("endEncoding");
+        selRetain = RegSel("retain");
         selCommit = RegSel("commit");
         selWaitUntilCompleted = RegSel("waitUntilCompleted");
         selRelease = RegSel("release");
@@ -189,6 +191,7 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
     public bool UploadBuffer(long bufferHandle, nint srcPtr, long sizeBytes, long dstOffset) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || srcPtr == (nint)0 || sizeBytes <= 0L) { return false; }
+        this.WaitIdle();
         MtlBufferEntry e;
         if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.Shared) { return false; }
         if (dstOffset < 0L || dstOffset + sizeBytes > e.Size) { return false; }
@@ -201,9 +204,21 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
 #endif
     }
 
+    // 共享显存的 CPU 指针（不等待 GPU）：调用方自行保证该缓冲没有在途帧在读（例如按帧环轮换）。
+    internal nint MappedPointerUnsynced(long bufferHandle) {
+#if (MACOS || IOS) && ARM64
+        MtlBufferEntry e;
+        if (!this.ready || !this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.Shared) { return (nint)0; }
+        return NativeMemory.Invoke<nint>(fnSend, e.BufferObj, selContents);
+#else
+        return (nint)0;
+#endif
+    }
+
     public bool ReadbackBuffer(long bufferHandle, nint dstPtr, long sizeBytes, long srcOffset) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || dstPtr == (nint)0 || sizeBytes <= 0L) { return false; }
+        this.WaitIdle();
         MtlBufferEntry e;
         if (!this.buffers.TryGetValue(bufferHandle, out e) || e == null || !e.Shared) { return false; }
         if (srcOffset < 0L || srcOffset + sizeBytes > e.Size) { return false; }
@@ -259,10 +274,33 @@ public sealed class MetalDevice3D : IGpuComputeDevice3D {
 #endif
     }
 
-    public void WaitIdle() { }
+    // 最近一次提交、尚未确认完成的命令缓冲（已 retain）。命令队列按序执行，等它即等全部。
+    // 渲染管线提交帧后不再逐帧 waitUntilCompleted（CPU 与 GPU 串行），只在 CPU 要读写共享显存
+    // （UploadBuffer/ReadbackBuffer）或销毁设备前才等；命令缓冲默认强引用所用资源，释放对象无需等待。
+    private nint pendingCb;
+
+    internal void NoteSubmitted(nint cb) {
+#if (MACOS || IOS) && ARM64
+        if (cb == (nint)0) { return; }
+        NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+        if (this.pendingCb != (nint)0) { NativeMemory.InvokeVoid(fnSend, this.pendingCb, selRelease); }
+        this.pendingCb = cb;
+#endif
+    }
+
+    public void WaitIdle() {
+#if (MACOS || IOS) && ARM64
+        if (this.pendingCb == (nint)0) { return; }
+        nint cb = this.pendingCb;
+        this.pendingCb = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, cb, selWaitUntilCompleted);
+        NativeMemory.InvokeVoid(fnSend, cb, selRelease);
+#endif
+    }
 
     public void Dispose() {
 #if (MACOS || IOS) && ARM64
+        this.WaitIdle();
         if (this.buffers != null) {
             foreach (long k in this.buffers.Keys) {
                 MtlBufferEntry e = this.buffers[k];

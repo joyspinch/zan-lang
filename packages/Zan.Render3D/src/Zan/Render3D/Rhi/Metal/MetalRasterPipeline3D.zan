@@ -70,7 +70,11 @@ public sealed class MetalRasterPipeline3D {
     private nint depthStencilState;
     private nint colorTex;
     private nint depthTex;
-    private long cbBuf;
+    // 常量缓冲帧环：GPU 读第 N 帧时 CPU 已在写第 N+1 帧，各用各的槽；槽复用前只等它自己的那一帧。
+    private const int CbRing = 3;
+    private long[] cbRing;
+    private nint[] cbFence;
+    private int cbIdx;
 
     private Dictionary<long, MetalTexEntry> textures;
     private long nextTexHandle = 1L;
@@ -93,6 +97,7 @@ public sealed class MetalRasterPipeline3D {
     private static nint selAlloc;
     private static nint selInit;
     private static nint selRelease;
+    private static nint selRetain;
     private static nint selStringUtf8;
     private static nint selNewLibSrc;
     private static nint selNewFuncName;
@@ -180,6 +185,7 @@ public sealed class MetalRasterPipeline3D {
         selAlloc = RegSel("alloc");
         selInit = RegSel("init");
         selRelease = RegSel("release");
+        selRetain = RegSel("retain");
         selStringUtf8 = RegSel("stringWithUTF8String:");
         selNewLibSrc = RegSel("newLibraryWithSource:options:error:");
         selNewFuncName = RegSel("newFunctionWithName:");
@@ -385,8 +391,15 @@ public sealed class MetalRasterPipeline3D {
 
         if (pool != (nint)0 && fnPoolPop != (nint)0) { NativeMemory.InvokeVoid(fnPoolPop, pool); }
 
-        this.cbBuf = this.mtl.CreateBuffer((long)MaxDrawsPerFrame * 256L, GpuBufferUsage3D.Upload);
-        if (this.colorTex == (nint)0 || this.depthTex == (nint)0 || this.cbBuf == 0L) {
+        this.cbRing = new long[CbRing];
+        this.cbFence = new nint[CbRing];
+        this.cbIdx = 0;
+        bool cbOk = true;
+        for (int r = 0; r < CbRing; r = r + 1) {
+            this.cbRing[r] = this.mtl.CreateBuffer((long)MaxDrawsPerFrame * 256L, GpuBufferUsage3D.Upload);
+            if (this.cbRing[r] == 0L) { cbOk = false; }
+        }
+        if (this.colorTex == (nint)0 || this.depthTex == (nint)0 || !cbOk) {
             this.Dispose();
             return false;
         }
@@ -490,23 +503,23 @@ public sealed class MetalRasterPipeline3D {
     public bool RenderFrame(List<MetalDrawItem3D> items, float clearR, float clearG, float clearB) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || items == null) { return false; }
-        nint cbObj = this.mtl.GetBufferObj(this.cbBuf);
-        if (cbObj == (nint)0) { return false; }
+        int slot = this.cbIdx;
+        this.WaitSlot(slot);
+        long cbHandle = this.cbRing[slot];
+        nint cbObj = this.mtl.GetBufferObj(cbHandle);
+        nint cbPtr = this.mtl.MappedPointerUnsynced(cbHandle);
+        if (cbObj == (nint)0 || cbPtr == (nint)0) { return false; }
 
         int drawCount = items.Count;
         if (drawCount > MaxDrawsPerFrame) { drawCount = MaxDrawsPerFrame; }
         if (drawCount > 0) {
-            long totalCb = (long)drawCount * 256L;
-            nint p = NativeMemory.Alloc(totalCb);
-            NativeMemory.Fill(p, 0, totalCb);
+            // 直接写入本槽的共享显存（原先每帧 Alloc+Fill+拷贝+Free 一块 drawCount*256 的暂存区）。
+            NativeMemory.Fill(cbPtr, 0, (long)drawCount * 256L);
             for (int i = 0; i < drawCount; i = i + 1) {
                 if (items[i] != null && items[i].Lighting != null) {
-                    WriteConstantBlock(p + (nint)((long)i * 256L), items[i].Lighting);
+                    WriteConstantBlock(cbPtr + (nint)((long)i * 256L), items[i].Lighting);
                 }
             }
-            bool upOk = this.mtl.UploadBuffer(this.cbBuf, p, totalCb, 0L);
-            NativeMemory.Free(p);
-            if (!upOk) { return false; }
         }
 
         nint pool = fnPoolPush != (nint)0 ? NativeMemory.Invoke<nint>(fnPoolPush) : (nint)0;
@@ -551,7 +564,11 @@ public sealed class MetalRasterPipeline3D {
                 }
                 NativeMemory.InvokeVoid(fnSend, enc, selEndEncoding);
                 NativeMemory.InvokeVoid(fnSend, cb, selCommit);
-                NativeMemory.InvokeVoid(fnSend, cb, selWaitCompleted);
+                // 不再逐帧等 GPU：记下本槽的围栏，下次轮到本槽或 CPU 读写显存时才等。
+                NativeMemory.Invoke<nint>(fnSend, cb, selRetain);
+                this.cbFence[slot] = cb;
+                this.mtl.NoteSubmitted(cb);
+                this.cbIdx = (slot + 1) % CbRing;
                 ok = true;
             }
         }
@@ -562,9 +579,25 @@ public sealed class MetalRasterPipeline3D {
 #endif
     }
 
+    private void WaitSlot(int slot) {
+#if (MACOS || IOS) && ARM64
+        nint f = this.cbFence != null ? this.cbFence[slot] : (nint)0;
+        if (f == (nint)0) { return; }
+        this.cbFence[slot] = (nint)0;
+        NativeMemory.InvokeVoid(fnSend, f, selWaitCompleted);
+        NativeMemory.InvokeVoid(fnSend, f, selRelease);
+#endif
+    }
+
+    private void WaitAllSlots() {
+        if (this.cbFence == null) { return; }
+        for (int r = 0; r < CbRing; r = r + 1) { this.WaitSlot(r); }
+    }
+
     public bool ReadbackRgba8(nint dstRgbaPtr) {
 #if (MACOS || IOS) && ARM64
         if (!this.ready || dstRgbaPtr == (nint)0 || this.colorTex == (nint)0) { return false; }
+        this.WaitAllSlots();
         nint region = NativeMemory.Alloc(48);
         NativeMemory.Write<ulong>(region + (nint)0,  0UL);
         NativeMemory.Write<ulong>(region + (nint)8,  0UL);
@@ -581,9 +614,11 @@ public sealed class MetalRasterPipeline3D {
     }
 
     public void Dispose() {
-        if (this.mtl != null && this.mtl.IsReady && this.cbBuf != 0L) {
-            this.mtl.DestroyBuffer(this.cbBuf);
-            this.cbBuf = 0L;
+        this.WaitAllSlots();
+        if (this.mtl != null && this.mtl.IsReady && this.cbRing != null) {
+            for (int r = 0; r < CbRing; r = r + 1) {
+                if (this.cbRing[r] != 0L) { this.mtl.DestroyBuffer(this.cbRing[r]); this.cbRing[r] = 0L; }
+            }
         }
 #if (MACOS || IOS) && ARM64
         if (this.textures != null) {

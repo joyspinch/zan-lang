@@ -98,6 +98,12 @@ public sealed class UniversalLighting3D {
 
     public static float[] MatMulColMajor(float[] a, float[] b) {
         float[] r = new float[16];
+        MatMulColMajorInto(a, b, r);
+        return r;
+    }
+
+    // 写入调用方复用的 16 元结果数组（热路径免逐帧逐物体 new float[16]）。r 不得与 a/b 同一数组。
+    public static void MatMulColMajorInto(float[] a, float[] b, float[] r) {
         for (int col = 0; col < 4; col = col + 1) {
             for (int row = 0; row < 4; row = row + 1) {
                 float s = 0.0f;
@@ -107,7 +113,6 @@ public sealed class UniversalLighting3D {
                 r[col * 4 + row] = s;
             }
         }
-        return r;
     }
 }
 
@@ -169,6 +174,17 @@ public sealed class UniversalRenderer3D {
     private D3D12Swapchain3D d3dSwap;
     private MetalDevice3D mtlDev;
     private MetalRasterPipeline3D mtlPipe;
+    // 逐帧绘制项池：各后端 RenderFrame 都在返回前把常量写进自己的缓冲，绘制项与光照对象可跨帧复用
+    // （原先每物体每帧 new 2~3 个对象 + 一个 float[16]，1000 物体即每帧数千次 ARC 分配/释放）。
+    private List<MetalDrawItem3D> mtlFrameList = new List<MetalDrawItem3D>();
+    private List<MetalDrawItem3D> mtlItemPool = new List<MetalDrawItem3D>();
+    private List<D3D12DrawItem3D> d3dFrameList = new List<D3D12DrawItem3D>();
+    private List<D3D12DrawItem3D> d3dItemPool = new List<D3D12DrawItem3D>();
+    private List<VulkanDrawItem3D> vkFrameList = new List<VulkanDrawItem3D>();
+    private List<VulkanDrawItem3D> vkItemPool = new List<VulkanDrawItem3D>();
+    private float[] softMvpScratch = new float[16];
+    private float[] softMvpRow = new float[16];
+    private float[] softMdlRow = new float[16];
     private MetalSwapchain3D mtlSwap;
     private OpenGlDevice3D glDev;
     private OpenGlRasterPipeline3D glPipe;
@@ -694,7 +710,8 @@ public sealed class UniversalRenderer3D {
         if (vl < 1e-6f) { vl = 1.0f; }
         float vx = l.CamPosX / vl; float vy = l.CamPosY / vl; float vz = l.CamPosZ / vl;
 
-        List<VulkanDrawItem3D> list = new List<VulkanDrawItem3D>();
+        List<VulkanDrawItem3D> list = this.vkFrameList;
+        list.Clear();
         for (int i = 0; i < items.Count; i = i + 1) {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
@@ -702,12 +719,15 @@ public sealed class UniversalRenderer3D {
             if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
 
-            VulkanDrawItem3D it = new VulkanDrawItem3D();
+            VulkanDrawItem3D it;
+            if (list.Count < this.vkItemPool.Count) { it = this.vkItemPool[list.Count]; }
+            else { it = new VulkanDrawItem3D(); this.vkItemPool.Add(it); }
             it.VertexBuffer = e.GpuVb;
             it.IndexBuffer = e.GpuIb;
             it.IndexCount = e.IndexCount;
             it.TextureHandle = u.TextureHandle;
-            it.MvpColMajor = UniversalLighting3D.MatMulColMajor(l.ViewProjColMajor, mdl);
+            if (it.MvpColMajor == null || it.MvpColMajor.Length < 16) { it.MvpColMajor = new float[16]; }
+            UniversalLighting3D.MatMulColMajorInto(l.ViewProjColMajor, mdl, it.MvpColMajor);
             it.LightX = l.LightDirX; it.LightY = l.LightDirY; it.LightZ = l.LightDirZ;
             it.ViewX = vx; it.ViewY = vy; it.ViewZ = vz;
             it.Roughness = u.Roughness >= 0.0f ? u.Roughness : l.Roughness;
@@ -722,7 +742,8 @@ public sealed class UniversalRenderer3D {
     }
 
     private bool RenderD3D12Frame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb, bool copyRb) {
-        List<D3D12DrawItem3D> list = new List<D3D12DrawItem3D>();
+        List<D3D12DrawItem3D> list = this.d3dFrameList;
+        list.Clear();
         for (int i = 0; i < items.Count; i = i + 1) {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
@@ -730,7 +751,10 @@ public sealed class UniversalRenderer3D {
             if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
 
-            D3D12RasterLighting3D dl = new D3D12RasterLighting3D();
+            D3D12DrawItem3D it;
+            if (list.Count < this.d3dItemPool.Count) { it = this.d3dItemPool[list.Count]; }
+            else { it = new D3D12DrawItem3D(); it.Lighting = new D3D12RasterLighting3D(); this.d3dItemPool.Add(it); }
+            D3D12RasterLighting3D dl = it.Lighting;
             dl.ViewProjColMajor = l.ViewProjColMajor;
             dl.ModelColMajor = mdl;
             dl.LightDirX = l.LightDirX; dl.LightDirY = l.LightDirY; dl.LightDirZ = l.LightDirZ;
@@ -742,7 +766,6 @@ public sealed class UniversalRenderer3D {
             dl.AlbedoR = u.AlbedoR;     dl.AlbedoG = u.AlbedoG;     dl.AlbedoB = u.AlbedoB;
             dl.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
 
-            D3D12DrawItem3D it = new D3D12DrawItem3D();
             it.VertexBuffer = e.GpuVb;
             it.VertexCount = e.VertexCount;
             it.IndexBuffer = e.GpuIb;
@@ -755,7 +778,8 @@ public sealed class UniversalRenderer3D {
     }
 
     private bool RenderMetalFrame(List<UniversalDrawItem3D> items, UniversalLighting3D l, float cr, float cg, float cb) {
-        List<MetalDrawItem3D> list = new List<MetalDrawItem3D>();
+        List<MetalDrawItem3D> list = this.mtlFrameList;
+        list.Clear();
         for (int i = 0; i < items.Count; i = i + 1) {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
@@ -763,7 +787,10 @@ public sealed class UniversalRenderer3D {
             if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
 
-            MetalRasterLighting3D ml = new MetalRasterLighting3D();
+            MetalDrawItem3D it;
+            if (list.Count < this.mtlItemPool.Count) { it = this.mtlItemPool[list.Count]; }
+            else { it = new MetalDrawItem3D(); it.Lighting = new MetalRasterLighting3D(); this.mtlItemPool.Add(it); }
+            MetalRasterLighting3D ml = it.Lighting;
             ml.ViewProjColMajor = l.ViewProjColMajor;
             ml.ModelColMajor = mdl;
             ml.LightDirX = l.LightDirX; ml.LightDirY = l.LightDirY; ml.LightDirZ = l.LightDirZ;
@@ -775,7 +802,6 @@ public sealed class UniversalRenderer3D {
             ml.AlbedoR = u.AlbedoR;     ml.AlbedoG = u.AlbedoG;     ml.AlbedoB = u.AlbedoB;
             ml.FlipYForVulkanViewProj = l.FlipYForVulkanViewProj;
 
-            MetalDrawItem3D it = new MetalDrawItem3D();
             it.VertexBuffer = e.GpuVb;
             it.VertexCount = e.VertexCount;
             it.IndexBuffer = e.GpuIb;
@@ -824,15 +850,16 @@ public sealed class UniversalRenderer3D {
         float lum = (l.LightR + l.LightG + l.LightB) / 3.0f;
         this.softRaster.AddDirectionalLight(l.LightDirX, l.LightDirY, l.LightDirZ, lum > 0.0f ? lum : 1.0f, 0.0f);
 
-        float[] mvpRow = new float[16];
-        float[] mdlRow = new float[16];
+        float[] mvpRow = this.softMvpRow;
+        float[] mdlRow = this.softMdlRow;
+        float[] mvpCol = this.softMvpScratch;
         for (int i = 0; i < items.Count; i = i + 1) {
             UniversalDrawItem3D u = items[i];
             if (u == null) { continue; }
             UniversalMeshEntry3D e;
             if (!this.meshes.TryGetValue(u.MeshHandle, out e) || e == null) { continue; }
             float[] mdl = (u.ModelColMajor != null && u.ModelColMajor.Length >= 16) ? u.ModelColMajor : l.ModelColMajor;
-            float[] mvpCol = UniversalLighting3D.MatMulColMajor(l.ViewProjColMajor, mdl);
+            UniversalLighting3D.MatMulColMajorInto(l.ViewProjColMajor, mdl, mvpCol);
             for (int row = 0; row < 4; row = row + 1) {
                 float ySign = (l.FlipYForVulkanViewProj && row == 1) ? -1.0f : 1.0f;
                 for (int col = 0; col < 4; col = col + 1) {
