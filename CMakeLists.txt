@@ -4057,6 +4057,18 @@ add_test(NAME compiler_static_bounds
 set_tests_properties(compiler_static_bounds PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
+# S29 [FrameHot] (W2204) & [ZeroAlloc] (E3100) hot-path allocation budget contract.
+add_test(NAME compiler_frame_hot
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2_stage2${_exe_ext}
+    -DWARN_SRC=${CMAKE_SOURCE_DIR}/tests/diag/frame_hot_warn.zan
+    -DOK_SRC=${CMAKE_SOURCE_DIR}/tests/diag/frame_hot_ok.zan
+    -DZERO_ERR_SRC=${CMAKE_SOURCE_DIR}/tests/diag/zero_alloc_err.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/cases
+    -P ${CMAKE_SOURCE_DIR}/tests/run_frame_hot.cmake)
+set_tests_properties(compiler_frame_hot PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+
 # `*p` as a place in the pure-Zan compiler: `(*p).F = v` must write through
 # the pointer (it used to write a temporary copy).  Pointer syntax is not
 # parsed by Stage0, so this runs on zanc2 only and lives in tests/codegen/.
