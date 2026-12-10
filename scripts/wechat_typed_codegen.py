@@ -521,7 +521,7 @@ class SharedModelRegistry:
     def render(self, namespace, marker, generator):
         lines = [
             'using System;',
-            'using System.Json;',
+            'using Zan.Json;',
             '',
             f'namespace {namespace};',
             '',
@@ -553,7 +553,7 @@ class SharedModelRegistry:
             name = self.names[key]
             lines = [
                 'using System;',
-                'using System.Json;',
+                'using Zan.Json;',
                 '',
                 f'namespace {namespace};',
                 '',
@@ -573,9 +573,9 @@ class SharedModelRegistry:
 def write_layered_contracts(out_dir, filename, namespace, extra_usings, marker, generator, blocks):
     """Write each Request or Response contract class to its own <TypeName>.zan under Models/<Product>/."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    header = ['using System;', 'using System.Json;']
+    header = ['using System;', 'using Zan.Json;']
     for u in extra_usings:
-        if u not in ('using System;', 'using System.Json;'):
+        if u not in ('using System;', 'using Zan.Json;'):
             header.append(u)
     header += [
         '',

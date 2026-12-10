@@ -213,7 +213,7 @@ def main():
         if not body:
             body = ["    // (no bindable fields in the source class)"]
         text = (doc_header("Domain/" + origin)
-                + "using System;\nusing System.Json;\n\n"
+                + "using System;\nusing Zan.Json;\n\n"
                 + "namespace Zan.Sdk.Jd.Models;\n\n"
                 + "public class %s {\n" % cls
                 + "\n".join(body) + "\n}\n")
@@ -269,7 +269,7 @@ def main():
 
             resp_lines = [doc_header("Response/" + resp[0] if resp else "Request/" + origin),
                           "using System;",
-                          "using System.Json;",
+                          "using Zan.Json;",
                           "using Zan.Sdk.Jd;",
                           "using Zan.Sdk.Jd.Models;",
                           "",
@@ -287,7 +287,7 @@ def main():
 
             req_lines = [doc_header("Request/" + origin),
                          "using System;",
-                         "using System.Json;",
+                         "using Zan.Json;",
                          "using Zan.Sdk.Jd;",
                          "using Zan.Sdk.Jd.Models;",
                          "",
@@ -330,7 +330,7 @@ def main():
         api_class = "Jd" + ns + "Api"
         api_lines = [doc_header("Request/%s module" % mod),
                      "using System;",
-                     "using System.Json;",
+                     "using Zan.Json;",
                      "using Zan.Sdk.Jd;",
                      "",
                      "namespace Zan.Sdk.Jd.Api.%s;" % ns,
