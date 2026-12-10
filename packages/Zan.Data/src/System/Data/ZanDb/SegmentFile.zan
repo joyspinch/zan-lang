@@ -14,6 +14,7 @@ public class SegmentFile {
     public long indexStart;
     public long recordCount;
     public string lastError;
+    private object syncLock;
 
     public SegmentFile() {
         this.path = "";
@@ -22,6 +23,7 @@ public class SegmentFile {
         this.lastError = "";
         this.entries = new List<SegmentIndexEntry>();
         this.bloom = null;
+        this.syncLock = new object();
     }
 
     // 打开并校验一个已完成的段：读尾部定位索引区，
@@ -182,7 +184,7 @@ public class SegmentFile {
 
     // 最近一次错误描述（块 CRC 不符也记在这里）。
     public string GetError() {
-        lock (this) { return this.lastError; }
+        lock (this.syncLock) { return this.lastError; }
     }
 
     // 定位 key 所在或其插入位置的块号（最后一个块首键 <= key 的块；小于全部首键返回 0）。
@@ -210,7 +212,7 @@ public class SegmentFile {
     // 失败返回 null 并在 GetError 留痕，缓冲归调用方 Free。
     public ByteBuffer LoadBlockSpan(int fromBlock, int toBlock, ByteBuffer reuse) {
         if (fromBlock < 0 || toBlock > this.entries.Count || fromBlock >= toBlock) {
-            lock (this) { this.lastError = "segment block span out of range"; }
+            lock (this.syncLock) { this.lastError = "segment block span out of range"; }
             return null;
         }
         long start = this.entries[fromBlock].offset;
@@ -218,7 +220,7 @@ public class SegmentFile {
         if (toBlock < this.entries.Count) { end = this.entries[toBlock].offset; }
         long span = end - start;
         if (span <= 0L || span > 2147483647L) {
-            lock (this) { this.lastError = "segment block span empty or exceeds 2 GiB"; }
+            lock (this.syncLock) { this.lastError = "segment block span empty or exceeds 2 GiB"; }
             return null;
         }
         int len = (int)span;
@@ -226,27 +228,27 @@ public class SegmentFile {
         if (b == null) { b = ByteBuffer.Alloc(len); }
         int got = this.file.ReadAt(start, b, len);
         if (got != len) {
-            lock (this) { this.lastError = "segment block span short read"; }
+            lock (this.syncLock) { this.lastError = "segment block span short read"; }
             if (reuse == null) { b.Free(); }
             return null;
         }
         for (int i = fromBlock; i < toBlock; i = i + 1) {
             int ver;
-            lock (this) { ver = this.entries[i].verified; }
+            lock (this.syncLock) { ver = this.entries[i].verified; }
             if (ver == 0) {
                 int blen = this.BlockLen(i);
                 long boffL = this.entries[i].offset - start;
                 if (blen <= 0 || boffL < 0L || boffL + (long)blen > (long)len) {
-                    lock (this) { this.lastError = "segment block span corrupt"; }
+                    lock (this.syncLock) { this.lastError = "segment block span corrupt"; }
                     if (reuse == null) { b.Free(); }
                     return null;
                 }
                 if (NativeMemory.Crc32(b.Raw() + (nint)boffL, blen) != this.entries[i].crc) {
-                    lock (this) { this.lastError = "segment block corrupt"; }
+                    lock (this.syncLock) { this.lastError = "segment block corrupt"; }
                     if (reuse == null) { b.Free(); }
                     return null;
                 }
-                lock (this) { this.entries[i].verified = 1; }
+                lock (this.syncLock) { this.entries[i].verified = 1; }
             }
         }
         b.SeekRead(0);
@@ -275,31 +277,31 @@ public class SegmentFile {
     public ByteBuffer LoadBlockReuse(int i, ByteBuffer reuse) {
         if (i < 0 || i >= this.entries.Count) {
             // 空段（0 条记录）或越界：返回「未命中」而不是索引崩。
-            lock (this) { this.lastError = "segment block out of range"; }
+            lock (this.syncLock) { this.lastError = "segment block out of range"; }
             return null;
         }
         int len = this.BlockLen(i);
         if (len <= 0) {
-            lock (this) { this.lastError = "segment block empty"; }
+            lock (this.syncLock) { this.lastError = "segment block empty"; }
             return null;
         }
         ByteBuffer b = reuse;
         if (b == null) { b = ByteBuffer.Alloc(len); }
         int got = this.file.ReadAt(this.entries[i].offset, b, len);
         if (got != len) {
-            lock (this) { this.lastError = "segment block short read"; }
+            lock (this.syncLock) { this.lastError = "segment block short read"; }
             if (reuse == null) { b.Free(); }
             return null;
         }
         int ver;
-        lock (this) { ver = this.entries[i].verified; }
+        lock (this.syncLock) { ver = this.entries[i].verified; }
         if (ver == 0) {
             if (b.Crc32(len) != this.entries[i].crc) {
-                lock (this) { this.lastError = "segment block corrupt"; }
+                lock (this.syncLock) { this.lastError = "segment block corrupt"; }
                 if (reuse == null) { b.Free(); }
                 return null;
             }
-            lock (this) { this.entries[i].verified = 1; }
+            lock (this.syncLock) { this.entries[i].verified = 1; }
         }
         b.SeekRead(0);
         return b;
@@ -642,7 +644,7 @@ public class SegmentFile {
                     string rv;
                     int rop;
                     if (!SegmentFile.NextRecord(b, out rk, out rv, out rop)) {
-                        lock (this) { this.lastError = "segment record corrupt"; }
+                        lock (this.syncLock) { this.lastError = "segment record corrupt"; }
                         return added;
                     }
                     if (String.CompareOrdinal(rk, fromKey) < 0) { continue; }
@@ -651,7 +653,7 @@ public class SegmentFile {
                 }
             } catch (Exception ex) {
                 // 扫描错误值契约：恢复调用方读取 GetError，块缓冲仍释放。
-                lock (this) { this.lastError = "segment scan failed: " + ex.Message; }
+                lock (this.syncLock) { this.lastError = "segment scan failed: " + ex.Message; }
                 return added;
             } finally {
                 b.Free();

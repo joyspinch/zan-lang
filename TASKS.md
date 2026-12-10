@@ -25,7 +25,7 @@
 
 ## 批次 4 · Layer 2 高并发运行时与零拷贝 I/O 底座
 
-- [ ] B-ID241 统一零拷贝网络 I/O 底座与协议栈重写（`SlabBufferPool`、`IoPipe` 与超时裸指针直收 `Socket.RecvPtrAsync` 已在 `packages/Zan.Net` 落地，`HttpServer.zan` 已改分片锁，`Zan.Net`/`Zan.Kafka`/`Zan.RabbitMQ` 全部 `lock (this)` 已清零：`HttpsServer`/`WssServer`/`HttpForwarder` 改无锁 `Atomic` CAS、`MqttBroker` 拆三把细粒度锁、`WebSocketConnection` 切复用 `sendScratch`，`Zan.Kafka`/`Zan.RabbitMQ` 及 `Zan.Data` 中 `MySql`/`Postgres`/`Redis` 读路径均已接入 `IoPipe` / 零双拷贝直收与私有锁）：拆除连接发送路径多余协程分配；将 `IoPipe` + `Span<byte>` 零拷贝编解码推广至 HTTP/1.1 全路径，达成热路径 **0 临时 `byte[]`、0 `Substring`**，通过 HTTP 基准门禁。
+- [ ] B-ID241 统一零拷贝网络 I/O 底座与协议栈重写（`SlabBufferPool`、`IoPipe` 与超时裸指针直收 `Socket.RecvPtrAsync` 已在 `packages/Zan.Net` 落地，`HttpServer.zan` 已改分片锁，`Zan.Net`/`Zan.Kafka`/`Zan.RabbitMQ`/`Zan.Data` 全部 `lock (this)` 已清零：`HttpsServer`/`WssServer`/`HttpForwarder` 改无锁 `Atomic` CAS、`MqttBroker` 拆三把细粒度锁、`WebSocketConnection` 切复用 `sendScratch`，`Zan.Kafka`/`Zan.RabbitMQ` 及 `Zan.Data` 中 `MySql`/`Postgres`/`Redis` 读路径均已接入 `IoPipe` / 零双拷贝直收与私有锁）：拆除连接发送路径多余协程分配；将 `IoPipe` + `Span<byte>` 零拷贝编解码推广至 HTTP/1.1 全路径，达成热路径 **0 临时 `byte[]`、0 `Substring`**，通过 HTTP 基准门禁。
 
 ---
 
