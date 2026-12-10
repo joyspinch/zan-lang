@@ -279,6 +279,35 @@ public class MemoryCache<TValue> : IDisposable {
         this.SetCoreUs(key, value, deltaUs);
     }
 
+    // 只改值、保留原到期时刻（Redis INCR / SET KEEPTTL 语义）：固定窗口计数器
+    // 递增时不能顺带续期，否则窗口被每次写入推后、变成滑动窗口。
+    // 键不存在或已过期返回 false，不写入（调用方按新窗口带 TTL 重建）。
+    public bool SetKeepTtl(string key, TValue value) {
+        if (this.locked) {
+            lock (this.gate) { return this.SetKeepTtlCore(key, value); }
+        }
+        return this.SetKeepTtlCore(key, value);
+    }
+
+    private bool SetKeepTtlCore(string key, TValue value) {
+        if (key == null || value == null) { return false; }
+        int i = -1;
+        if (!this.index.TryGetValue(key, out i)) { return false; }
+        CacheEntry<TValue> entry = this.slots[i];
+        if (entry.expiresAtUs != 0L && MemoryCache<TValue>.NowUs() >= entry.expiresAtUs) {
+            this.DropSlot(i);
+            this.stats.expirations = this.stats.expirations + 1;
+            return false;
+        }
+        entry.value = value;
+        if (this.head != i) {
+            this.Unlink(i);
+            this.LinkHead(i);
+        }
+        this.stats.sets = this.stats.sets + 1;
+        return true;
+    }
+
     private void SetCoreUs(string key, TValue value, long deltaUs) {
         if (key == null) { return; }
         // null 是未命中哨兵：写入 null 视为移除，避免 Contains==true 与 Get==null 语义撕裂

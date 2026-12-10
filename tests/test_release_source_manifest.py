@@ -8,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 
-REQUIRED = ["selfhost_fixed_point", "selfhost_diff_gate"]
+# Mirrors bootstrap_tests in scripts/release_quality_gate.cmake (the Stage0 diff gate
+# went with Stage0 itself).
+REQUIRED = ["selfhost_fixed_point"]
 
 
 def fake_ctest(arguments):

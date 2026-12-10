@@ -485,7 +485,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--emit-ir` | — | IR 到 stdout 后退出，不链接（C 宿主与自举编译器均支持） |
 | `zanc --compile-ir <input.ll> -o <object>` | `-O2` | 将 LLVM IR 优化并编译为对象文件。可用 `--target <LLVM triple>` 指定目标，以及 `-O0` 至 `-O3`、`-Os`、`-Oz` 选择优化等级 |
 | `--emit-symbols <f>` / `--gen-meta <f>` | — | 输出索引/元数据后退出（IDE/LSP 用） |
-| `--gen-meta-bodies` | 关 | 配合 `--gen-meta` 输出类型来源标记 `from_stdlib`、`from_package`，以及方法体中的调用和 `typeof` 表达式 `body_expressions`。元数据在名字解析后、类型检查前导出。zanc2 的 `--gen-meta` 恒含这些字段，本开关与 `--no-pullin-filter` 仅为兼容而接受 |
+| `--gen-meta-bodies` | 关 | 配合 `--gen-meta` 输出类型来源标记 `from_stdlib`、`from_package`，以及方法体中的调用和 `typeof` 表达式 `body_expressions`。元数据在名字解析后、类型检查前导出。zanc2 的 `--gen-meta` 恒含这些字段，本开关仅为兼容而接受（`--no-pullin-filter` 见上表，确实关闭拉入过滤） |
 | `--summary` | — | 打印显式输入源文件的公开接口摘要后退出（S4，见 §1.7） |
 | `--query <sym>` | — | 类型检查后输出方法的分配/捕获/抛出/能力/调用者（JSON Lines）并退出（S2，见 §1.7a） |
 | `--emit-deps <f>` | — | 类型检查通过后把实际编进程序的源文件（拉入过滤之后，绝对路径一行一个）写到 `<f>`，照常继续编译（S3，见 §5） |

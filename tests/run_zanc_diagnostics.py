@@ -53,15 +53,17 @@ def check(zanc, work):
     compile_args = (str(source), "--stdlib-path", str(stdlib), "--no-packages")
     expected_warning = {
         "format": FORMAT, "severity": "warning", "file": str(source),
-        "line": 4, "col": len(warning.encode("utf-8")) + 1,
+        # #warning/#error spans the whole directive line, so it reports at the '#'
+        # (column 1); the retired Stage0 C host pointed one past the end of line.
+        "line": 4, "col": 1,
         "code": "W0003", "message": warning,
     }
     expected_first_error = {
         "format": FORMAT, "severity": "error", "file": str(source),
-        "line": 5, "col": len(first_error) + 1,
+        "line": 5, "col": 1,
         "code": "E0002", "message": first_error,
     }
-    expected_second_error = dict(expected_first_error, line=6, col=len("#error second") + 1,
+    expected_second_error = dict(expected_first_error, line=6, col=1,
                                  message="#error second")
 
     result = run(zanc, *compile_args, JSONL)
@@ -86,7 +88,7 @@ def check(zanc, work):
         denied = run(zanc, *compile_args, JSONL, flag, "--suppress=W0003")
         assert denied.returncode == 1, denied
         hidden = dict(expected_warning, severity="error", line=2,
-                      col=len("#warning hidden") + 1, message="#warning hidden")
+                      col=1, message="#warning hidden")
         promoted = dict(expected_warning, severity="error")
         assert records(denied) == [hidden, promoted, expected_first_error, expected_second_error], denied.stderr
 
