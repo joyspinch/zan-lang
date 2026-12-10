@@ -53,6 +53,18 @@ public class WebSocketConnection : IDisposable {
         return 2;
     }
 
+    internal static byte[] EncodeServerTextFrame(string text, out int frameLen) {
+        int len = text != null ? text.Length : 0;
+        int hlen = WsFrame.HeaderLen(len);
+        frameLen = hlen + len;
+        byte[] buf = new byte[frameLen];
+        int off = WebSocketConnection.WriteServerFrameHeader(buf, WsOpcode.Text, len);
+        if (len > 0) {
+            NativeMemory.Copy((nint)buf + (nint)off, (nint)text, len);
+        }
+        return buf;
+    }
+
     internal async int SendEncodedAsync(byte[] encoded, int frameLen) {
         if (encoded == null || frameLen <= 0) { return -1; }
         AsyncRwLock lk = this.sendLock;
@@ -64,6 +76,50 @@ public class WebSocketConnection : IDisposable {
         } finally {
             lk.ExitWrite();
         }
+    }
+
+    private async void FinishEncodedLockedAsync(AsyncRwLock lk, byte[] encoded, int offset, int rem) {
+        try {
+            TcpClient c = this.client;
+            if (c != null && rem > 0) {
+                int _s = await c.SendBytesAsync(encoded, offset, rem);
+            }
+        } catch (Exception _ex) {
+            this.connected = false;
+        } finally {
+            lk.ExitWrite();
+        }
+    }
+
+    // 广播热路径：优先非阻塞同步直写（零协程分配）；仅遇写锁竞争或内核发送缓冲满时退回异步协程。
+    internal void SendPreEncodedFast(byte[] encoded, int frameLen) {
+        if (!this.connected || encoded == null || frameLen <= 0) { return; }
+        AsyncRwLock lk = this.sendLock;
+        if (lk == null) { return; }
+        if (lk.TryEnterWrite()) {
+            TcpClient c = this.client;
+            if (c == null || !this.connected) {
+                lk.ExitWrite();
+                return;
+            }
+            int sent = c.TrySendBytesSync(encoded, 0, frameLen);
+            if (sent == frameLen) {
+                lk.ExitWrite();
+                return;
+            }
+            if (sent <= -2) {
+                this.connected = false;
+                lk.ExitWrite();
+                return;
+            }
+            if (sent > 0 && sent < frameLen) {
+                // 部分字节已上链：保持写锁直至尾段发完，防止帧交错。
+                Task.Spawn(this.FinishEncodedLockedAsync(lk, encoded, sent, frameLen - sent));
+                return;
+            }
+            lk.ExitWrite();
+        }
+        Task.Spawn(this.SendEncodedAsync(encoded, frameLen));
     }
 
     private async int SendRawFramePtrAsync(int opcode, nint dataPtr, int len) {
@@ -96,6 +152,12 @@ public class WebSocketConnection : IDisposable {
     public async int SendBytesAsync(byte[] data, int len) {
         if (!this.connected || data == null || len <= 0 || len > data.Length) { return -1; }
         return await this.SendRawFramePtrAsync(WsOpcode.Binary, (nint)data, len);
+    }
+
+    internal async int SendPongAsync(string payload, int len) {
+        if (!this.connected || len < 0) { return -1; }
+        nint ptr = (payload != null && len > 0) ? (nint)payload : (nint)0;
+        return await this.SendRawFramePtrAsync(WsOpcode.Pong, ptr, len);
     }
 
     // 发送 Ping 探活帧（RFC 6455 Opcode 9）

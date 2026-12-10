@@ -24,7 +24,7 @@ public class WssServer : IDisposable {
     public WssConnectionHandler connectHandler;
     public WssConnectionHandler closeHandler;
     public List<WssConnection> connections;
-    private Mutex connLock;
+    private object connLock;
 
     public WssServer(string host, int port) {
         this.host = host;
@@ -39,7 +39,7 @@ public class WssServer : IDisposable {
         this.closeHandler = null;
         this.tls = null;
         this.connections = new List<WssConnection>();
-        this.connLock = new Mutex();
+        this.connLock = new object();
     }
 
     // 从 PEM 证书链和 PEM 私钥创建
@@ -130,49 +130,42 @@ public class WssServer : IDisposable {
     }
 
     private void AddConnection(WssConnection conn) {
-        Mutex lk = this.connLock;
-        if (lk == null) { return; }
-        lk.WaitOne();
-        try {
+        lock (this.connLock) {
             this.connections.Add(conn);
-        } finally {
-            lk.ReleaseMutex();
         }
     }
 
     private void RemoveConnection(WssConnection conn) {
-        Mutex lk = this.connLock;
-        if (lk == null) { return; }
-        lk.WaitOne();
-        try {
-            for (int i = 0; i < this.connections.Count; i = i + 1) {
+        lock (this.connLock) {
+            int n = this.connections.Count;
+            for (int i = 0; i < n; i = i + 1) {
                 if (this.connections[i] == conn) {
-                    this.connections.RemoveAt(i);
+                    int last = n - 1;
+                    if (i != last) {
+                        this.connections[i] = this.connections[last];
+                    }
+                    this.connections.RemoveAt(last);
                     break;
                 }
             }
-        } finally {
-            lk.ReleaseMutex();
         }
     }
 
-    // 向当前所有活跃 WSS 客户端广播文本消息
+    // 向当前所有活跃 WSS 客户端广播文本消息：单次预编码帧 + 无竞争同步直写（零多余协程）
     public void Broadcast(string message) {
         if (message == null || message.Length == 0) { return; }
-        Mutex lk = this.connLock;
-        if (lk == null) { return; }
         List<WssConnection> snap = new List<WssConnection>();
-        lk.WaitOne();
-        try {
+        lock (this.connLock) {
             for (int i = 0; i < this.connections.Count; i = i + 1) {
                 WssConnection c = this.connections[i];
                 if (c.connected) { snap.Add(c); }
             }
-        } finally {
-            lk.ReleaseMutex();
         }
+        if (snap.Count == 0) { return; }
+        int frameLen = 0;
+        byte[] encoded = WssConnection.EncodeServerTextFrame(message, out frameLen);
         for (int i = 0; i < snap.Count; i = i + 1) {
-            Task.Spawn(snap[i].SendAsync(message));
+            snap[i].SendPreEncodedFast(encoded, frameLen);
         }
     }
 
@@ -182,17 +175,12 @@ public class WssServer : IDisposable {
         if (this.listener != null) {
             this.listener.Stop();
         }
-        Mutex lk = this.connLock;
-        if (lk == null) { return; }
         List<WssConnection> snap = new List<WssConnection>();
-        lk.WaitOne();
-        try {
+        lock (this.connLock) {
             for (int i = 0; i < this.connections.Count; i = i + 1) {
                 snap.Add(this.connections[i]);
             }
             this.connections.Clear();
-        } finally {
-            lk.ReleaseMutex();
         }
         for (int i = 0; i < snap.Count; i = i + 1) {
             Task.Spawn(snap[i].CloseAsync());
@@ -201,10 +189,6 @@ public class WssServer : IDisposable {
 
     public void Dispose() {
         this.Stop();
-        if (this.connLock != null) {
-            this.connLock.Close();
-            this.connLock = null;
-        }
     }
 
     // 单条连接生命周期：TLS 握手 → WebSocket Upgrade → 帧循环（Ping/Pong、Close、异常关闭回 1002/1009）。

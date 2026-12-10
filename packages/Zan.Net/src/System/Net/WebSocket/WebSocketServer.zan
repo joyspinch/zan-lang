@@ -30,7 +30,7 @@ public class WebSocketServer : IDisposable {
 
     public List<WebSocketConnection> connections;
     public List<string> allowedOrigins;
-    private Mutex connLock;
+    private object connLock;
 
     public WebSocketServer(string host, int port) {
         this.host = host;
@@ -45,7 +45,7 @@ public class WebSocketServer : IDisposable {
         this.closeHandler = null;
         this.connections = new List<WebSocketConnection>();
         this.allowedOrigins = null;
-        this.connLock = new Mutex();
+        this.connLock = new object();
     }
 
     // 配置允许跨域握手的 Origin 白名单（防止跨站 WebSocket 劫持 CSWSH）。
@@ -87,6 +87,26 @@ public class WebSocketServer : IDisposable {
         return this;
     }
 
+    private bool TryAcquireConnectionSlot() {
+        while (true) {
+            int cur = Atomic.Load(ref this.activeConnections, MemoryOrder.Acquire);
+            if (cur >= this.maxConnections) { return false; }
+            if (Atomic.CompareExchangeBool(ref this.activeConnections, cur, cur + 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return true;
+            }
+        }
+    }
+
+    private void ReleaseConnectionSlot() {
+        while (true) {
+            int cur = Atomic.Load(ref this.activeConnections, MemoryOrder.Acquire);
+            if (cur <= 0) { return; }
+            if (Atomic.CompareExchangeBool(ref this.activeConnections, cur, cur - 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return;
+            }
+        }
+    }
+
     // 启动非阻塞 Accept 循环
     public async void Start() {
         Socket.Initialize();
@@ -98,17 +118,7 @@ public class WebSocketServer : IDisposable {
             nint clientSock = await this.listener.AcceptAsync();
             if (clientSock >= 0) {
                 Socket.SetNoDelay(clientSock);
-                bool accepted = false;
-                this.connLock.WaitOne();
-                try {
-                    if (this.activeConnections < this.maxConnections) {
-                        this.activeConnections = this.activeConnections + 1;
-                        accepted = true;
-                    }
-                } finally {
-                    this.connLock.ReleaseMutex();
-                }
-                if (!accepted) {
+                if (!this.TryAcquireConnectionSlot()) {
                     Socket.Close(clientSock);
                 } else {
                     Task.Spawn(this.HandleConnection(clientSock));
@@ -169,16 +179,18 @@ public class WebSocketServer : IDisposable {
             string acceptKey = Encoding.WebSocketAccept(wsKey);
 
             StringBuilder sb = HttpBufferPool.Rent();
-            sb.Append("HTTP/1.1 101 Switching Protocols\r\n");
-            sb.Append("Upgrade: websocket\r\n");
-            sb.Append("Connection: Upgrade\r\n");
-            sb.Append("Sec-WebSocket-Accept: ");
-            sb.Append(acceptKey);
-            sb.Append("\r\n\r\n");
-            string hs = sb.ToString();
-            HttpBufferPool.Return(sb);
-
-            int sent = await client.SendAsync(hs);
+            int sent = -1;
+            try {
+                sb.Append("HTTP/1.1 101 Switching Protocols\r\n");
+                sb.Append("Upgrade: websocket\r\n");
+                sb.Append("Connection: Upgrade\r\n");
+                sb.Append("Sec-WebSocket-Accept: ");
+                sb.Append(acceptKey);
+                sb.Append("\r\n\r\n");
+                sent = await client.SendViewAsync(sb.AsView());
+            } finally {
+                HttpBufferPool.Return(sb);
+            }
             bool timedOut = HttpDeadline.Expired(watch);
             HttpDeadline.Disarm(watch);
             watch = null;
@@ -214,17 +226,7 @@ public class WebSocketServer : IDisposable {
             } else {
                 Socket.Close(clientSock);
             }
-            Mutex lk = this.connLock;
-            if (lk != null) {
-                lk.WaitOne();
-                try {
-                    if (this.activeConnections > 0) {
-                        this.activeConnections = this.activeConnections - 1;
-                    }
-                } finally {
-                    lk.ReleaseMutex();
-                }
-            }
+            this.ReleaseConnectionSlot();
         }
     }
 
@@ -260,10 +262,8 @@ public class WebSocketServer : IDisposable {
             }
 
             if (frame.opcode == WsOpcode.Ping) {
-                // RFC 6455 §5.5.3: 回显 Pong 帧并带回相同应用数据
-                WsFrame pong = WsFrame.RawFrame(WsOpcode.Pong, frame.payload, frame.payloadLen);
-                byte[] enc = pong.Encode();
-                int _p = await conn.SendEncodedAsync(enc, WsFrame.HeaderLen(frame.payloadLen) + frame.payloadLen);
+                // RFC 6455 §5.5.3: 回显 Pong 帧并带回相同应用数据（复用 sendScratch 零临时分配）
+                int _p = await conn.SendPongAsync(frame.payload, frame.payloadLen);
                 continue;
             }
             if (frame.opcode == WsOpcode.Pong) {
@@ -313,49 +313,42 @@ public class WebSocketServer : IDisposable {
     }
 
     private void AddConnection(WebSocketConnection conn) {
-        Mutex lk = this.connLock;
-        if (lk == null) { return; }
-        lk.WaitOne();
-        try {
+        lock (this.connLock) {
             this.connections.Add(conn);
-        } finally {
-            lk.ReleaseMutex();
         }
     }
 
     private void RemoveConnection(WebSocketConnection conn) {
-        Mutex lk = this.connLock;
-        if (lk == null) { return; }
-        lk.WaitOne();
-        try {
-            for (int i = 0; i < this.connections.Count; i = i + 1) {
+        lock (this.connLock) {
+            int n = this.connections.Count;
+            for (int i = 0; i < n; i = i + 1) {
                 if (this.connections[i] == conn) {
-                    this.connections.RemoveAt(i);
+                    int last = n - 1;
+                    if (i != last) {
+                        this.connections[i] = this.connections[last];
+                    }
+                    this.connections.RemoveAt(last);
                     break;
                 }
             }
-        } finally {
-            lk.ReleaseMutex();
         }
     }
 
-    // 向当前所有活跃客户端广播文本消息
+    // 向当前所有活跃客户端广播文本消息：单次预编码帧 + 无竞争同步直写（零多余协程与重复编码）
     public void Broadcast(string message) {
         if (message == null || message.Length == 0) { return; }
-        Mutex lk = this.connLock;
-        if (lk == null) { return; }
         List<WebSocketConnection> snap = new List<WebSocketConnection>();
-        lk.WaitOne();
-        try {
+        lock (this.connLock) {
             for (int i = 0; i < this.connections.Count; i = i + 1) {
                 WebSocketConnection c = this.connections[i];
                 if (c.connected) { snap.Add(c); }
             }
-        } finally {
-            lk.ReleaseMutex();
         }
+        if (snap.Count == 0) { return; }
+        int frameLen = 0;
+        byte[] encoded = WebSocketConnection.EncodeServerTextFrame(message, out frameLen);
         for (int i = 0; i < snap.Count; i = i + 1) {
-            Task.Spawn(snap[i].SendAsync(message));
+            snap[i].SendPreEncodedFast(encoded, frameLen);
         }
     }
 
@@ -365,17 +358,12 @@ public class WebSocketServer : IDisposable {
         if (this.listener != null) {
             this.listener.Stop();
         }
-        Mutex lk = this.connLock;
-        if (lk == null) { return; }
         List<WebSocketConnection> snap = new List<WebSocketConnection>();
-        lk.WaitOne();
-        try {
+        lock (this.connLock) {
             for (int i = 0; i < this.connections.Count; i = i + 1) {
                 snap.Add(this.connections[i]);
             }
             this.connections.Clear();
-        } finally {
-            lk.ReleaseMutex();
         }
         for (int i = 0; i < snap.Count; i = i + 1) {
             Task.Spawn(snap[i].CloseAsync());
@@ -384,9 +372,5 @@ public class WebSocketServer : IDisposable {
 
     public void Dispose() {
         this.Stop();
-        if (this.connLock != null) {
-            this.connLock.Close();
-            this.connLock = null;
-        }
     }
 }
