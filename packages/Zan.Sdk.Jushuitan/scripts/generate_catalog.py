@@ -610,7 +610,7 @@ def render_jushuitan_unit(module_ns, body_lines):
     if re.search(r"\b(List|Convert|Exception)\b", body_text):
         usings.append("using System;")
     if re.search(r"\b(JsonValue|Json|JsonProperty)\b", body_text):
-        usings.append("using System.Json;")
+        usings.append("using Zan.Json;")
     if re.search(r"\bJushuitan[A-Za-z0-9_]*\b", body_text):
         usings.append("using Sdk.Jushuitan;")
     out = [BANNER, ""]

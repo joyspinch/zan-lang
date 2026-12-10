@@ -598,7 +598,7 @@
   命名空间本身。写 `using A.B.C;` 之前先确认**真有这么个命名空间**
   （`grep -rn '^namespace A.B.C' packages/ stdlib/`），别看着目录名就写。
 * **子命名空间的类型必须显式 `using`（Rule 18 硬约束）**：`using System;`
-  **绝不**隐式拉入 `System.Json` 等后代命名空间——用到 `JsonValue` 就必须写 `using System.Json;`，
+  **绝不**隐式拉入 `Zan.Json` 等后代命名空间——用到 `JsonValue` 就必须写 `using Zan.Json;`，
   用到哪块子命名空间才 `using` 哪块。
 * **ORM 的 `Insert<T>` / `Select<T>` / `Update<T>` / `Delete<T>` 是扩展方法，
   不是 `IDbConnection` / `IDbExecutor` 的接口方法**：真身在纯反射 ORM 库

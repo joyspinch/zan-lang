@@ -380,7 +380,7 @@ def generate_product(product, config):
                 'scripts/generate_wechat_product_apis.py', resp_blocks)
         lines = [
             'using System;',
-            'using System.Json;',
+            'using Zan.Json;',
             'using Zan.Sdk.Wechat;',
             f'using {config["namespace"]};',
             f'using Zan.Sdk.Wechat.Models.{product};',

@@ -261,7 +261,7 @@ for p in files:
             'scripts/generate_wechat_mp.py', resp_blocks)
     lines = [
         'using System;',
-        'using System.Json;',
+        'using Zan.Json;',
         'using Zan.Sdk.Wechat;',
         'using Zan.Sdk.Wechat.Models.Mp;',
         '',

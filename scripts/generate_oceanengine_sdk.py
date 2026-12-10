@@ -565,7 +565,7 @@ def chunk_and_write_models(out_dir: pathlib.Path, ns: str, class_blocks: list[li
         if re.search(r"\b(List|Dictionary|Exception|Convert|DateTime)\b", body_text):
             usings.append("using System;")
         if re.search(r"\b(JsonValue|Json|JsonProperty)\b", body_text):
-            usings.append("using System.Json;")
+            usings.append("using Zan.Json;")
         if re.search(r"\bOceanEngine[A-Za-z0-9_]*\b", body_text):
             usings.append("using Zan.Sdk.OceanEngine;")
         lines: list[str] = [
@@ -661,7 +661,7 @@ def generate_spi(spi_contracts: list[tuple[dict, list[str]]]) -> list[pathlib.Pa
         "// 由 scripts/generate_oceanengine_sdk.py 自动生成 —— 请勿手工编辑。",
         "",
         "using System;",
-        "using System.Json;",
+        "using Zan.Json;",
         "using Zan.Security.Cryptography;",
         "using System.Text;",
         "",
@@ -919,7 +919,7 @@ def main() -> None:
                 "// 由 scripts/generate_oceanengine_sdk.py 自动生成 —— 请勿手工编辑。",
                 "",
                 "using System;",
-                "using System.Json;",
+                "using Zan.Json;",
                 "using Zan.Sdk.OceanEngine;",
                 f"using {plat_ns};",
                 f"using {models_ns};",

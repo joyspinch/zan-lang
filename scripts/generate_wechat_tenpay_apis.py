@@ -355,7 +355,7 @@ def render_module(group, root, path, mode, index, models):
     rel = path.relative_to(root).as_posix()
     client = 'WechatPayV3Client' if mode == 'v3' else ('WechatPayLegacyMpClient' if mode == 'legacy_mp' else 'WechatPayV2Client')
     lines = [
-        'using System;', 'using System.Json;', 'using System.Text;', 'using Zan.Sdk.Wechat;',
+        'using System;', 'using Zan.Json;', 'using System.Text;', 'using Zan.Sdk.Wechat;',
         'using Zan.Sdk.Wechat.TenPay;', 'using Zan.Sdk.Wechat.Models.TenPay;', '',
         f'namespace {dom_ns};', '',
         '/// <summary>', f'/// {rel} 的 Zan 微信支付强类型接口。',
