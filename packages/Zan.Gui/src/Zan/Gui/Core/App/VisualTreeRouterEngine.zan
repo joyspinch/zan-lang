@@ -1,0 +1,735 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Core.Input;
+
+namespace Zan.Gui.Core.App;
+
+// 视觉树输入路由、悬停状态、防抖拖拽、点击/手势合成与根控件交接引擎（无状态服务，从 App.VisualTree 拆出，B-ID244 ③）。
+public class VisualTreeRouterEngine {
+    private const int TOUCH_SLOP_PX = 8; // 8 逻辑像素触控手势防抖阈值（经 GesturePx 按 DPI 换算）
+
+    internal static bool ConsumeRoutedInput(Zan.Gui.App app, int kind) {
+        if (!app.routedWindowHandled) { return false; }
+        if (kind == 1 || kind == 2 || kind == 3 || kind == 13) {
+            app.mouseX = app.window.EventX();
+            app.mouseY = app.window.EventY();
+        }
+        if (kind == 3 && app.routedWindowGestureTicket == app.pointerGestureTicket) {
+            app.pointerDown = false;
+            app.focus.ClearPress();
+            app.clickTargetId = -1;
+            app.MarkClickHandled();
+        }
+        if (kind == 4 || kind == 5 || kind == 6) { app.MarkKeyHandled(); }
+        // 滚动容器消费了滚轮：内容在静止指针下移动，帧末要重新命中悬停（否则悬停/光标/提示停在滚走的控件上）。
+        if (kind == 13) { app.scrollHoverDirty = true; }
+        VisualTreeRouterEngine.SyncRoutedPointerState(app, kind);
+        app.lastInputMs = BackendWindow.GetTickMs();
+        return true;
+    }
+
+    internal static Control HoverTargetFor(Zan.Gui.App app, Control hit, Control inputRoot) {
+        if (hit == null || !app.BelongsToInputTree(hit, inputRoot)) { return null; }
+        Control candidate = hit;
+        Control node = hit;
+        while (node != null) {
+            if (node.App != app || !node.StyleVisible() || node.IsDisabled()) {
+                candidate = node != inputRoot ? node.parent : null;
+            }
+            if (node == inputRoot) { break; }
+            node = node.parent;
+        }
+        if (candidate != null && !app.BelongsToInputTree(candidate, inputRoot)) { return null; }
+        return candidate;
+    }
+
+    internal static Control HoverFocusTarget(Zan.Gui.App app, Control hovered) {
+        if (hovered == null) { return null; }
+        if (hovered.InputFocusCapabilities() == 0 && !hovered.HasInputClick()
+            && hovered.PointerCursor() < 0) {
+            Control stopRoot = app.overlayHost != null ? app.overlayHost.ActiveRoot() : null;
+            Control ep = Zan.Gui.App.SurfaceEndpoint(hovered, stopRoot);
+            if (ep != null) { return ep; }
+        }
+        return hovered;
+    }
+
+    internal static Control CommonHoverAncestor(Control a, Control b) {
+        if (a == null || b == null) { return null; }
+        Control curr = a;
+        while (curr != null) {
+            if (curr == b || curr.ContainsInputControl(b)) { return curr; }
+            curr = curr.parent;
+        }
+        return null;
+    }
+
+    internal static Control ResolvePointerClickTarget(Zan.Gui.App app, Control target, Control captureOwner,
+                                                      Control inputRoot, int x, int y, int pointerType) {
+        if (captureOwner != null) {
+            Control down = app.pointerDownTarget;
+            while (down != null && down != captureOwner) { down = down.parent; }
+            Control up = inputRoot != null ? inputRoot.HitTest(x, y, pointerType) : null;
+            while (up != null && up != captureOwner) { up = up.parent; }
+            if (down == captureOwner && up == captureOwner) { return captureOwner; }
+            return null;
+        }
+        return app.pointerDownTarget == target ? target : null;
+    }
+
+    internal static void SyncRoutedPointerState(Zan.Gui.App app, int kind) {
+        if (app.focus == null) { return; }
+        Control hovered = VisualTreeRouterEngine.HoverFocusTarget(app, app.lastHoveredControl);
+        Control pressed = app.capturedPointerControl != null ? app.capturedPointerControl : app.pointerDownTarget;
+        app.focus.SetHovered(hovered != null ? hovered.WidgetId() : -1);
+        app.focus.SetPressed(pressed != null ? pressed.WidgetId() : -1);
+        // 离屏应用没有自己的窗口，不驱动进程级系统光标（首次调用会初始化平台光标，macOS 上 ~60 ms）。
+        if (app.window == null || app.window.GetHandle() == 0) { return; }
+        if (!BackendWindow.IsCursorVisible() || app.window.IsPointerLock()) {
+            return;
+        }
+        Control cursorNode = pressed != null ? pressed : (app.lastPointerControl != null ? app.lastPointerControl : app.lastHoveredControl);
+        Control cursorStop = app.overlayHost != null ? app.overlayHost.ActiveRoot() : null;
+        int cursor = -1;
+        while (cursorNode != null) {
+            if (cursorNode.IsDisabled()) { cursor = -1; break; }
+            cursor = cursorNode.PointerCursor();
+            if (cursor >= 0) { break; }
+            if (cursorStop != null && cursorNode == cursorStop) { break; }
+            cursorNode = cursorNode.parent;
+        }
+        if (cursor == 0) { BackendWindow.SetCursor(1); }
+        else if (cursor == 1) { BackendWindow.SetCursor(2); }
+        else if (cursor == 2) { BackendWindow.SetCursor(5); }
+        else if (cursor == 4) { BackendWindow.SetCursor(3); }
+        else if (cursor == 5) { BackendWindow.SetCursor(4); }
+        else if (cursor == 6) { BackendWindow.SetCursor(6); }
+        else if (cursor == 7) { BackendWindow.SetCursor(7); }
+        else if (cursor == 8) { BackendWindow.SetCursor(8); }
+        else { BackendWindow.SetCursor(0); }
+    }
+
+    internal static bool DispatchWindowInput(Zan.Gui.App app, int kind) {
+        // A projected GUI touch cancel retires capture and press; raw cancels stay in the game stream.
+        bool pointerCancel = kind == 18 && app.window.EventFlag() == 1;
+        if (!pointerCancel && kind != 1 && kind != 2 && kind != 3 && kind != 4
+                && kind != 5 && kind != 6 && kind != 9 && kind != 13) {
+            app.routedWindowHandled = false;
+            app.routedFocusAssigned = false;
+            long ignoredSequence = app.window.EventSeq();
+            app.TickRoutedLongPress();
+            return app.window.EventSeq() == ignoredSequence;
+        }
+        long sequence = app.window.EventSeq();
+        if (app.routedWindowSequenceValid && app.routedWindowSequence == sequence) { return app.routedWindowDispatchComplete; }
+        app.routedWindowSequence = sequence;
+        app.routedWindowSequenceValid = true;
+        app.routedWindowDispatchComplete = false;
+        app.BeginInputAccounting(kind);
+        if (!app.PrepareInputParticipants(kind, sequence)) { app.CancelInputAccounting(); return false; }
+        if (app.IsKeySequenceBlocked(kind)) {
+            app.CancelInputAccounting();
+            app.routedWindowHandled = true;
+            app.needsRedraw = true;
+            app.routedWindowDispatchComplete = true;
+            return true;
+        }
+        app.routedFocusAssigned = false;
+        if (pointerCancel || kind == 1 || kind == 2 || kind == 3 || kind == 13) {
+            app.mouseX = app.window.EventX();
+            app.mouseY = app.window.EventY();
+        }
+        if (kind == 2 && app.window.EventButton() != 1) {
+            app.pointerDown = true;
+            app.NotePressStart(-1, app.mouseX, app.mouseY);
+        }
+        int pointerType = app.window.EventFlag() == 1 ? 1 : app.currentPointerType;
+        int key = app.window.EventKeyCode();
+        int dispatchTicket = app.pointerGestureTicket;
+        bool handled;
+        bool layoutNeutral = kind == 13 || (kind == 1 && !app.pointerDown);
+        if (!layoutNeutral) { app.MarkInputTargetsDirty(); app.inputAttributionDepth = app.inputAttributionDepth + 1; }
+        try {
+            if (pointerCancel) {
+                app.CancelRoutedPointer();
+                handled = true;
+            } else {
+                handled = VisualTreeRouterEngine.DispatchVisualTree(app, kind, app.window.EventX(), app.window.EventY(), key,
+                    kind == 13 ? key : 0, pointerType);
+            }
+            if (!layoutNeutral) { app.MarkInputTargetsDirty(); }
+            if (app.window.EventSeq() == sequence) { app.EndInputAccounting(); }
+        } finally {
+            if (!layoutNeutral) { app.inputAttributionDepth = app.inputAttributionDepth - 1; }
+            app.CancelInputAccounting();
+        }
+        if (app.window.EventSeq() != sequence || !app.routedWindowSequenceValid
+            || app.routedWindowSequence != sequence) { return false; }
+        if (!handled && (kind == 1 || kind == 2 || kind == 3)) { handled = true; }
+        app.routedWindowHandled = handled;
+        app.routedWindowGestureTicket = dispatchTicket;
+        if (dispatchTicket != app.pointerGestureTicket) { app.routedWindowHandled = true; }
+        if (app.routedWindowHandled) {
+            app.needsRedraw = true;
+        }
+        app.routedWindowDispatchComplete = true;
+        return true;
+    }
+
+    internal static bool KeyboardRouteCurrent(Zan.Gui.App app, RoutedEventArgs e) {
+        if (!app.isRunning || e.keyboardRootGeneration != app.inputRootGeneration) { return false; }
+        Control popup = app.overlayHost != null ? app.overlayHost.ActiveRoot() : null;
+        if (popup != null && !app.overlayHost.TopIsModal() && !popup.DismissOnOutsideClick()
+                && app.FindFocusedControl(popup) == null) {
+            popup = null;
+        }
+        Control root = popup != null ? popup : app.rootControl;
+        return root == e.keyboardRoot && e.originalSource != null
+            && e.originalSource.InputFocusEligible(app, root);
+    }
+
+    internal static bool IsPointerEligible(Zan.Gui.App app, Control c) {
+        if (c == null || app.overlayPressBlocked) { return false; }
+        if (app.IsWindowCaptionControl(c)) { return true; }
+        if (app.overlayHost != null && app.overlayHost.HasActive()) {
+            Control top = app.overlayHost.ActiveRoot();
+            if (top != null && top.ContainsInputControl(c)) { return true; }
+            if (top != null && !app.overlayHost.TopIsModal() && !top.DismissOnOutsideClick()) { return true; }
+            return false;
+        }
+        return true;
+    }
+
+    internal static void ClearHoverOutside(Zan.Gui.App app, Control popup) {
+        if (app.lastHoveredControl == null) { return; }
+        if (popup != null && popup.ContainsInputControl(app.lastHoveredControl)) { return; }
+        Control hovered = app.lastHoveredControl;
+        app.lastHoveredControl = null;
+        app.lastPointerControl = null;
+        if (app.focus != null) { app.focus.ClearHover(); }
+        RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", hovered, app.mouseX, app.mouseY, app.currentPointerType);
+        Control.RouteEvent(hovered, leave);
+    }
+
+    internal static void CancelInputBehindModal(Zan.Gui.App app, OverlayHost host) {
+        if (host.BlocksModalInput(app, app.capturedPointerControl) || host.BlocksModalInput(app, app.pointerDownTarget)) {
+            app.CancelRoutedPointer();
+        } else if (host.BlocksModalInput(app, app.lastHoveredControl)) {
+            VisualTreeRouterEngine.ClearHoverOutside(app, null);
+        }
+        // Pointer cancellation can close the modal or move focus into it.
+        if (app.overlayHost == host && app.focus != null && host.BlocksModalInput(app, app.focus.focusedControl)) {
+            app.focus.ClearFocus();
+        }
+    }
+
+    internal static void ReleaseInputSubtree(Zan.Gui.App app, Control root) {
+        if (root == null) { return; }
+        List<InputRetirementToken> retiring = app.SnapshotInputRetirements(root, null, false);
+        VisualTreeRouterEngine.CancelInputSubtree(app, root);
+        app.NotifyInputRetirements(retiring, 0, false);
+    }
+
+    internal static void CancelInputSubtree(Zan.Gui.App app, Control root) {
+        if (root == null) { return; }
+        OverlayHost host = app.overlayHost;
+        int overlayTicket = host != null ? host.RetirementRevision() : 0;
+        FocusManager oldFocus = app.focus;
+        Control focused = oldFocus != null ? oldFocus.focusedControl : null;
+        int focusedId = oldFocus != null ? oldFocus.focusedId : -1;
+        if (root.ContainsInputControl(app.capturedPointerControl) || root.ContainsInputControl(app.pointerDownTarget)) {
+            app.CancelRoutedPointer();
+        } else if (root.ContainsInputControl(app.lastHoveredControl)) {
+            Control hovered = app.lastHoveredControl;
+            app.lastHoveredControl = null;
+            app.lastPointerControl = null;
+            if (app.focus != null) { app.focus.ClearHover(); }
+            RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", hovered, app.mouseX, app.mouseY, app.currentPointerType);
+            Control.RouteEvent(hovered, leave);
+        }
+        if (app.focus == oldFocus && oldFocus != null
+                && oldFocus.focusedControl == focused && oldFocus.focusedId == focusedId
+                && (oldFocus.FocusBelongsTo(root) || root.FindInputFocus(app) != null)) {
+            oldFocus.ClearFocus();
+        }
+        if (app.overlayHost == host && host != null) { host.RetireAnchorIn(root, overlayTicket); }
+    }
+
+    internal static void FenceInputRootChange(Zan.Gui.App app, Control expectedRoot) {
+        if (app.rootControl != expectedRoot || app.inputRootChangeTicket == 0
+                || app.inputRootChangeTicket != app.inputRootGeneration) { return; }
+        app.inputRootGeneration = app.inputRootGeneration + 1;
+        app.inputRootChangeTicket = 0;
+    }
+
+    internal static void SetRootControl(Zan.Gui.App app, Control root) {
+        if (app.rootControl == root) { return; }
+        app.inputRootGeneration = app.inputRootGeneration + 1;
+        int ticket = app.inputRootGeneration;
+        app.inputRootChangeTicket = ticket;
+        try {
+            Control previous = app.rootControl;
+            List<InputRetirementToken> retiring = app.SnapshotInputRetirements(previous, root, true);
+            OverlayHost host = app.overlayHost;
+            int overlayTicket = host != null ? host.RetirementRevision() : 0;
+            FocusManager oldFocus = app.focus;
+            Control focused = oldFocus != null ? oldFocus.focusedControl : null;
+            int focusedId = oldFocus != null ? oldFocus.focusedId : -1;
+            bool captureLost = app.capturedPointerControl != null && !app.BelongsToInputTree(app.capturedPointerControl, root);
+            bool pressLost = app.pointerDownTarget != null && !app.BelongsToInputTree(app.pointerDownTarget, root);
+            bool hoverLost = app.lastHoveredControl != null && !app.BelongsToInputTree(app.lastHoveredControl, root);
+            if (captureLost || pressLost) { app.CancelRoutedPointer(); }
+            else if (hoverLost) {
+                Control hovered = app.lastHoveredControl;
+                app.lastHoveredControl = null;
+                app.lastPointerControl = null;
+                if (app.focus != null) { app.focus.ClearHover(); }
+                RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", hovered, app.mouseX, app.mouseY, app.currentPointerType);
+                Control.RouteEvent(hovered, leave);
+            }
+            if (app.inputRootGeneration != ticket) { return; }
+            if (app.focus == oldFocus && oldFocus != null
+                    && oldFocus.focusedControl == focused && oldFocus.focusedId == focusedId && previous != null) {
+                bool hadFocus = oldFocus.FocusBelongsTo(previous) || previous.FindInputFocus(app) != null;
+                bool keepsFocus = oldFocus.FocusBelongsTo(root) || (root != null && root.FindInputFocus(app) != null);
+                if (hadFocus && !keepsFocus) { oldFocus.ClearFocus(); }
+            }
+            if (app.inputRootGeneration != ticket) { return; }
+            if (app.overlayHost == host && host != null) { host.RetireAnchorOutside(root, overlayTicket); }
+            if (app.inputRootGeneration != ticket) { return; }
+            app.NotifyInputRetirements(retiring, ticket, true);
+            if (app.inputRootGeneration != ticket) { return; }
+            app.rootControl = root;
+            if (app.focus != null) { app.focus.ReconcileFocus(previous); }
+        } finally {
+            if (app.inputRootChangeTicket == ticket) { app.inputRootChangeTicket = 0; }
+        }
+    }
+
+    private static bool DispatchTouchSlopCheck(Zan.Gui.App app, int x, int y, int pointerType, int dispatchTicket) {
+        if (app.pointerDownTarget == null || app.touchSlopExceeded) { return false; }
+        int dx = x - app.touchDownX;
+        int dy = y - app.touchDownY;
+        int slop = app.GesturePx(TOUCH_SLOP_PX);
+        if (dx * dx + dy * dy < slop * slop) { return false; }
+        app.touchSlopExceeded = true;
+        app.clickHistorySuppressed = true;
+        app.RetireRetainedLongPress();
+        dispatchTicket = app.pointerGestureTicket;
+        if (app.capturedPointerControl == null || !app.capturedDragGesture) {
+            Control pressed = app.capturedPointerControl != null ? app.capturedPointerControl : app.pointerDownTarget;
+            app.ReleasePointerCapture();
+            app.pointerDownTarget = null;
+            app.routedDragSource = null;
+            app.routedDragStarted = false;
+            if (app.focus != null) { app.focus.ClearPress(); }
+            RoutedEventArgs cancelEvt = new RoutedEventArgs("PointerCancel", pressed, x, y, pointerType);
+            Control.RouteEvent(pressed, cancelEvt);
+            if (dispatchTicket != app.pointerGestureTicket) { return true; }
+        }
+        return false;
+    }
+
+    private static bool DispatchPointerHover(Zan.Gui.App app, Control target, Control inputRoot,
+                                             int x, int y, int pointerType, int dispatchTicket) {
+        long hoverSequence = app.window.EventSeq();
+        int hoverRootGeneration = app.inputRootGeneration;
+        app.lastPointerControl = target;
+        Control hoverTarget = VisualTreeRouterEngine.HoverTargetFor(app, target, inputRoot);
+        if (app.lastHoveredControl != hoverTarget) {
+            Control previousHover = app.lastHoveredControl;
+            Control hoverLca = VisualTreeRouterEngine.CommonHoverAncestor(previousHover, hoverTarget);
+            if (app.focus != null) {
+                app.Damage.NoteHoverDamage(previousHover, hoverTarget);
+            }
+            app.lastHoveredControl = null;
+            if (previousHover != null && previousHover != hoverLca) {
+                RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", previousHover, x, y, pointerType);
+                Control.RouteEventTo(previousHover, leave, hoverLca);
+            }
+            if (!app.isRunning || app.window.EventSeq() != hoverSequence
+            || app.inputRootGeneration != hoverRootGeneration
+            || dispatchTicket != app.pointerGestureTicket) { return false; }
+            Control hoverPopup = app.overlayHost != null ? app.overlayHost.ActiveRoot() : null;
+            if ((hoverPopup != null ? hoverPopup : app.rootControl) != inputRoot
+            || app.lastHoveredControl != null) { return false; }
+            hoverTarget = VisualTreeRouterEngine.HoverTargetFor(app, target, inputRoot);
+            if (hoverTarget != null) {
+                app.lastHoveredControl = hoverTarget;
+                if (hoverTarget != hoverLca) {
+                    RoutedEventArgs enter = new RoutedEventArgs("PointerEnter", hoverTarget, x, y, pointerType);
+                    Control.RouteEventTo(hoverTarget, enter, hoverLca);
+                }
+            }
+        }
+        if (!app.isRunning || app.window.EventSeq() != hoverSequence
+        || app.inputRootGeneration != hoverRootGeneration
+        || dispatchTicket != app.pointerGestureTicket) { return false; }
+        Control movePopup = app.overlayHost != null ? app.overlayHost.ActiveRoot() : null;
+        if ((movePopup != null ? movePopup : app.rootControl) != inputRoot) { return false; }
+        Control verifiedHover = VisualTreeRouterEngine.HoverTargetFor(app, target, inputRoot);
+        if (app.lastHoveredControl != verifiedHover) {
+            if (app.lastHoveredControl != null) {
+                Control staleHover = app.lastHoveredControl;
+                app.lastHoveredControl = null;
+                RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", staleHover, x, y, pointerType);
+                Control.RouteEvent(staleHover, leave);
+            }
+            return false;
+        }
+        if (target != null && verifiedHover == null) { return false; }
+        return true;
+    }
+
+    private static void AssignFocusOnPointerDown(Zan.Gui.App app, Control target, Control inputRoot, Control routeStop) {
+        Control node = target;
+        bool assigned = false;
+        while (node != null && node != routeStop) {
+            int id = node.WidgetId();
+            if (node.InputFocusEligible(app, inputRoot)
+                && (node.InputFocusCapabilities() & 1) != 0) {
+                app.focus.SetFocused(id, node);
+                app.routedFocusAssigned = true;
+                assigned = true;
+                break;
+            }
+            if (node == inputRoot) { break; }
+            node = node.parent;
+        }
+        if (!assigned && app.focus != null) { app.focus.ClearFocus(); }
+    }
+
+    private static bool DispatchRoutedDragMove(Zan.Gui.App app, Control inputRoot, Control routeStop,
+                                               RoutedEventArgs e, int x, int y, int pointerType, int dispatchTicket) {
+        int dragDx = x - app.pressStartX;
+        int dragDy = y - app.pressStartY;
+        int dragSlop = app.GesturePx(TOUCH_SLOP_PX);
+        if (dragDx * dragDx + dragDy * dragDy < dragSlop * dragSlop
+                || !app.PointerEndpointCurrent(app.routedDragSource, inputRoot)) {
+            return false;
+        }
+        if (!app.routedDragStarted) {
+            app.routedDragStarted = true;
+            RoutedEventArgs dragStartEvt = new RoutedEventArgs("DragStart", app.routedDragSource, x, y, pointerType);
+            dragStartEvt.modifiers = e.modifiers;
+            dragStartEvt.gestureApp = app;
+            dragStartEvt.gestureTicket = dispatchTicket;
+            Control.RouteEventTo(app.routedDragSource, dragStartEvt, routeStop);
+            if (dispatchTicket != app.pointerGestureTicket) { return true; }
+        }
+        if (app.routedDragStarted && app.PointerEndpointCurrent(app.routedDragSource, inputRoot)) {
+            RoutedEventArgs dragEvt = new RoutedEventArgs("Drag", app.routedDragSource, x, y, pointerType);
+            dragEvt.modifiers = e.modifiers;
+            dragEvt.gestureApp = app;
+            dragEvt.gestureTicket = dispatchTicket;
+            Control.RouteEventTo(app.routedDragSource, dragEvt, routeStop);
+            if (dispatchTicket != app.pointerGestureTicket) { return true; }
+        }
+        return false;
+    }
+
+    internal static bool DisabledInChain(Control c, Control stop) {
+        while (c != null) {
+            if (c.IsDisabled()) { return true; }
+            if (c == stop) { break; }
+            c = c.parent;
+        }
+        return false;
+    }
+
+    private static void DispatchPointerUpGestures(Zan.Gui.App app, Control target, Control captureOwner,
+                                                  Control inputRoot, Control routeStop, RoutedEventArgs e,
+                                                  int x, int y, int pointerType, int dispatchTicket) {
+        Control clickTarget = VisualTreeRouterEngine.ResolvePointerClickTarget(app, target, captureOwner, inputRoot, x, y, pointerType);
+        // 禁用控件（或位于禁用子树内）吞掉点击：既不触发自身 Click，也不冒泡到可点击的父卡片/行。
+        if (clickTarget != null && VisualTreeRouterEngine.DisabledInChain(clickTarget, inputRoot)) { clickTarget = null; }
+        if (app.window.EventButton() == 0) {
+            // A flagged touch release still closes the gesture, but cannot activate its target.
+            bool allowClick = app.window.EventFlag() != 1 && !app.HasLongPressFired();
+            if (pointerType == 1 && app.touchSlopExceeded) { allowClick = false; }
+            if (!allowClick || clickTarget == null) { app.clickHistorySuppressed = true; }
+            if (allowClick && clickTarget != null) {
+                app.NoteClickAt(clickTarget.WidgetId(), x, y);
+                bool primaryDoubleClick = app.IsDoubleClickNow();
+                RoutedEventArgs clickEvt = new RoutedEventArgs("Click", clickTarget, x, y, pointerType);
+                clickEvt.button = 0;
+                clickEvt.modifiers = e.modifiers;
+                clickEvt.isDoubleClick = primaryDoubleClick;
+                clickEvt.gestureApp = app;
+                clickEvt.gestureTicket = dispatchTicket;
+                Control.RouteEventTo(clickTarget, clickEvt, routeStop);
+                if (clickEvt.handled) { e.Handle(); }
+                if (pointerType == 1 && dispatchTicket == app.pointerGestureTicket
+                        && app.PointerEndpointCurrent(clickTarget, inputRoot)) {
+                    RoutedEventArgs tapEvt = new RoutedEventArgs("Tap", clickTarget, x, y, pointerType);
+                    tapEvt.button = 0;
+                    tapEvt.modifiers = e.modifiers;
+                    tapEvt.gestureApp = app;
+                    tapEvt.gestureTicket = dispatchTicket;
+                    Control.RouteEventTo(clickTarget, tapEvt, routeStop);
+                }
+                if (primaryDoubleClick && dispatchTicket == app.pointerGestureTicket
+                        && app.PointerEndpointCurrent(clickTarget, inputRoot)) {
+                    RoutedEventArgs dblEvt = new RoutedEventArgs("DoubleClick", clickTarget, x, y, pointerType);
+                    dblEvt.button = 0;
+                    dblEvt.modifiers = e.modifiers;
+                    dblEvt.isDoubleClick = true;
+                    dblEvt.gestureApp = app;
+                    dblEvt.gestureTicket = dispatchTicket;
+                    Control.RouteEventTo(clickTarget, dblEvt, routeStop);
+                }
+            }
+        } else if (app.window.EventButton() == 1 && clickTarget != null) {
+            app.NoteRightClickAt(clickTarget.WidgetId(), x, y);
+            bool rightDoubleClick = app.IsRightDoubleClickNow();
+            RoutedEventArgs rightEvt = new RoutedEventArgs("RightClick", clickTarget, x, y, pointerType);
+            rightEvt.button = 1;
+            rightEvt.modifiers = e.modifiers;
+            rightEvt.isDoubleClick = rightDoubleClick;
+            rightEvt.gestureApp = app;
+            rightEvt.gestureTicket = dispatchTicket;
+            Control.RouteEventTo(clickTarget, rightEvt, routeStop);
+            if (rightEvt.handled) { e.Handle(); }
+            if (rightDoubleClick && dispatchTicket == app.pointerGestureTicket
+                    && app.PointerEndpointCurrent(clickTarget, inputRoot)) {
+                RoutedEventArgs rightDblEvt = new RoutedEventArgs("RightDoubleClick", clickTarget, x, y, pointerType);
+                rightDblEvt.button = 1;
+                rightDblEvt.modifiers = e.modifiers;
+                rightDblEvt.isDoubleClick = true;
+                rightDblEvt.gestureApp = app;
+                rightDblEvt.gestureTicket = dispatchTicket;
+                Control.RouteEventTo(clickTarget, rightDblEvt, routeStop);
+                if (rightDblEvt.handled) { e.Handle(); }
+            }
+        }
+        if (app.routedDragStarted && app.window.EventButton() != 1
+                && dispatchTicket == app.pointerGestureTicket) {
+            Control dropTarget = inputRoot != null ? inputRoot.HitTest(x, y, pointerType) : null;
+            if (dropTarget == null) { dropTarget = app.routedDragSource; }
+            if (dropTarget != null && app.PointerEndpointCurrent(dropTarget, inputRoot)) {
+                RoutedEventArgs dropEvt = new RoutedEventArgs("Drop", dropTarget, x, y, pointerType);
+                dropEvt.modifiers = e.modifiers;
+                dropEvt.gestureApp = app;
+                dropEvt.gestureTicket = dispatchTicket;
+                Control.RouteEventTo(dropTarget, dropEvt, routeStop);
+            }
+        }
+        if (pointerType == 1 && app.touchSlopExceeded && app.gestureOriginControl != null
+                && dispatchTicket == app.pointerGestureTicket) {
+            int sdx = x - app.touchDownX;
+            int sdy = y - app.touchDownY;
+            if (sdx * sdx + sdy * sdy >= 30 * 30
+                    && app.PointerEndpointCurrent(app.gestureOriginControl, inputRoot)) {
+                int absDx = sdx < 0 ? 0 - sdx : sdx;
+                int absDy = sdy < 0 ? 0 - sdy : sdy;
+                int dir = absDx >= absDy ? (sdx > 0 ? 1 : 0 - 1) : (sdy > 0 ? 2 : 0 - 2);
+                RoutedEventArgs swipeEvt = new RoutedEventArgs("Swipe", app.gestureOriginControl, x, y, pointerType);
+                swipeEvt.modifiers = e.modifiers;
+                swipeEvt.delta = dir;
+                swipeEvt.gestureApp = app;
+                swipeEvt.gestureTicket = dispatchTicket;
+                Control.RouteEventTo(app.gestureOriginControl, swipeEvt, routeStop);
+            }
+        }
+    }
+
+    private static bool StepPopupFocus(Zan.Gui.App app, int eventKind, int keyCode) {
+        if (eventKind != 4 || keyCode != 9 || app.focus == null) { return false; }
+        app.focus.FocusStep(Modifiers.HasShift(app.window.EventMods()) ? -1 : 1);
+        app.needsRedraw = true;
+        return true;
+    }
+
+    private static void RestoreBlurredFocus(Zan.Gui.App app) {
+        Control c = app.blurredFocus;
+        app.blurredFocus = null;
+        if (c == null || app.focus == null || app.focus.focusedId >= 0) { return; }
+        if (c.App != app || c.IsDisabled() || !c.StyleVisible()) { return; }
+        Control inputRoot = app.overlayHost != null && app.overlayHost.ActiveRoot() != null ? app.overlayHost.ActiveRoot() : app.rootControl;
+        if (!app.BelongsToInputTree(c, inputRoot)) { return; }
+        c.Focus(app);
+    }
+
+    internal static bool DispatchVisualTree(Zan.Gui.App app, int eventKind, int x, int y,
+                                            int keyCode, int delta, int pointerType) {
+        app.currentPointerType = pointerType;
+        if (eventKind == 2) { app.overlayPressBlocked = false; }
+        if (eventKind == 2) { app.blurredFocus = null; }
+        if ((eventKind == 4 || eventKind == 5 || eventKind == 6) && app.blurredFocus != null) {
+            VisualTreeRouterEngine.RestoreBlurredFocus(app);
+        }
+        if (eventKind == 9) {
+            app.CancelRoutedPointer();
+            // 窗口失焦：清焦点（控件收 Blur、复位按键/IME 状态），但记住它——切回窗口后第一次键盘输入
+            // 还给原控件（否则 Alt-Tab 回来光标消失、Tab 从头开始）。拖放文件也走 kind 9，不动焦点。
+            if (app.focus != null && !app.window.DropPending()) {
+                Control was = app.focus.focusedControl;
+                app.focus.ClearFocus();
+                if (was != null) { app.blurredFocus = was; }
+            }
+            app.overlayPressBlocked = false;
+            if (app.window.DropPending()) {
+                Control dropPopup = app.overlayHost != null ? app.overlayHost.ActiveRoot() : null;
+                Control dropRoot = dropPopup != null ? dropPopup : app.rootControl;
+                Control dropTarget = dropRoot != null ? dropRoot.HitTest(x, y, pointerType) : null;
+                if (dropTarget != null) {
+                    RoutedEventArgs dropEvt = new RoutedEventArgs("Drop", dropTarget, x, y, pointerType);
+                    dropEvt.modifiers = app.window.EventMods();
+                    Control.RouteEvent(dropTarget, dropEvt);
+                    return true;
+                }
+            }
+        }
+        if (app.overlayHost != null && app.overlayHost.HandleInput(app, eventKind, x, y, keyCode)) {
+            app.CancelRoutedPointer();
+            if (eventKind == 2) { app.overlayPressBlocked = true; }
+            return true;
+        }
+        if (eventKind == 3 && app.overlayPressBlocked) {
+            app.overlayPressBlocked = false;
+            app.CancelRoutedPointer();
+            return true;
+        }
+        if (app.overlayPressBlocked && (eventKind == 1 || eventKind == 13)) {
+            return true;
+        }
+        Control popup = app.overlayHost != null ? app.overlayHost.ActiveRoot() : null;
+        bool popupModal = app.overlayHost != null && app.overlayHost.TopIsModal();
+        bool keyboard = eventKind == 4 || eventKind == 5 || eventKind == 6;
+        if (popup != null) {
+            bool captionRoute = !keyboard && (app.IsWindowCaptionButtonHit(x, y)
+                || app.IsWindowCaptionControl(app.capturedPointerControl)
+                || (eventKind == 3 && app.IsWindowCaptionControl(app.pointerDownTarget)));
+            bool modelessOutside = !popupModal && !popup.DismissOnOutsideClick()
+                && (keyboard
+                    ? app.FindFocusedControl(popup) == null
+                    : (app.capturedPointerControl != null
+                        ? !popup.ContainsInputControl(app.capturedPointerControl)
+                        : popup.HitTest(x, y, pointerType) == null));
+            if (captionRoute || modelessOutside) { popup = null; }
+        }
+        Control inputRoot = popup != null ? popup : app.rootControl;
+        if (app.capturedPointerControl != null && !app.PointerEndpointCurrent(app.capturedPointerControl, inputRoot)) {
+            app.CancelRoutedPointer();
+            return true;
+        }
+        if (inputRoot == null && app.capturedPointerControl == null) { return false; }
+        Control captureOwner = keyboard ? null : app.capturedPointerControl;
+        Control target = keyboard ? app.FindFocusedControl(inputRoot) : captureOwner;
+        if (!keyboard && target == null && inputRoot != null) {
+            target = inputRoot.HitTest(x, y, pointerType);
+        }
+        if (keyboard) { target = app.FindFocusedControl(inputRoot); }
+        if (eventKind == 4 && app.RouteKeyThroughKeymap(target, inputRoot, keyCode)) { return true; }
+        Control dispatchTarget = target;
+        int dispatchTicket = app.pointerGestureTicket;
+        if (eventKind == 1) { // PointerMove
+            if (pointerType == 1) {
+                if (VisualTreeRouterEngine.DispatchTouchSlopCheck(app, x, y, pointerType, dispatchTicket)) { return true; }
+                dispatchTicket = app.pointerGestureTicket;
+            } else {
+                if (!VisualTreeRouterEngine.DispatchPointerHover(app, target, inputRoot, x, y, pointerType, dispatchTicket)) { return true; }
+                if (target != null) { dispatchTarget = app.lastHoveredControl; }
+            }
+        }
+        if (target == null) {
+            if (eventKind == 2 && app.window.EventButton() != 1 && app.focus != null) {
+                app.focus.ClearFocus();
+                app.pointerDownTarget = null;
+            }
+            if (eventKind == 3) {
+                app.pointerDownTarget = null;
+                app.gestureOriginControl = null;
+                app.routedDragSource = null;
+                app.routedDragStarted = false;
+                app.pointerDown = false;
+            }
+            // 弹层内尚无焦点：Tab 把焦点送进弹层（模态框打开后第一次 Tab 落到框内第一个控件）。
+            if (popup != null && VisualTreeRouterEngine.StepPopupFocus(app, eventKind, keyCode)) { return true; }
+            return popup != null;
+        }
+        string evtName = "";
+        if (eventKind == 1) { evtName = "PointerMove"; }
+        else if (eventKind == 2) { evtName = "PointerDown"; }
+        else if (eventKind == 3) { evtName = "PointerUp"; }
+        else if (eventKind == 4) { evtName = "KeyDown"; }
+        else if (eventKind == 5) { evtName = "KeyUp"; }
+        else if (eventKind == 6) { evtName = "TextInput"; }
+        else if (eventKind == 13) { evtName = "Wheel"; }
+        if (evtName == "") { return false; }
+        RoutedEventArgs e = new RoutedEventArgs(evtName, target, x, y, pointerType);
+        e.keyCode = keyCode;
+        e.modifiers = app.window.EventMods();
+        e.delta = delta;
+        if (eventKind == 2 || eventKind == 3) { e.button = app.window.EventButton(); }
+        if (eventKind == 3) {
+            e.gestureApp = app;
+            e.gestureTicket = dispatchTicket;
+        } else if (eventKind == 4) {
+            e.keyboardApp = app;
+            e.keyboardRoot = inputRoot;
+            e.keyboardRootGeneration = app.inputRootGeneration;
+        }
+        if (eventKind == 2) { // PointerDown
+            app.pointerDownTarget = target;
+            if (app.window.EventButton() != 1) {
+                app.gestureOriginControl = target;
+                app.routedDragSource = target;
+                app.routedDragStarted = false;
+            }
+            if (pointerType == 1) { // 触控记录初次落点以计算防抖死区
+                app.touchDownX = x;
+                app.touchDownY = y;
+                app.touchSlopExceeded = false;
+                app.lastHoveredControl = target;
+            }
+            if (app.window.EventButton() != 1) { app.ArmRetainedLongPress(target, inputRoot, pointerType); }
+        }
+        Control routeStop = popup != null ? popup.parent : null;
+        if (eventKind == 2 && app.window.EventButton() != 1) {
+            VisualTreeRouterEngine.AssignFocusOnPointerDown(app, target, inputRoot, routeStop);
+        }
+        if (dispatchTicket != app.pointerGestureTicket) { return true; }
+        int overlayDepthBefore = app.overlayHost != null ? app.overlayHost.Depth() : 0;
+        Control.RouteEventTo(dispatchTarget, e, routeStop);
+        if (eventKind == 2 && popup != null
+                && (app.overlayHost == null || app.overlayHost.ActiveRoot() == null
+                    || app.overlayHost.Depth() < overlayDepthBefore)) {
+            app.overlayPressBlocked = true;
+            app.CancelRoutedPointer();
+            return true;
+        }
+        if (dispatchTicket != app.pointerGestureTicket) { return true; }
+        if (eventKind == 1 && !e.handled && app.pointerDown && app.routedDragSource != null
+                && dispatchTicket == app.pointerGestureTicket) {
+            if (VisualTreeRouterEngine.DispatchRoutedDragMove(app, inputRoot, routeStop, e, x, y, pointerType, dispatchTicket)) { return true; }
+        }
+        if (eventKind == 3 && target != null && !e.handled) {
+            VisualTreeRouterEngine.DispatchPointerUpGestures(app, target, captureOwner, inputRoot, routeStop, e, x, y, pointerType, dispatchTicket);
+        }
+        if (dispatchTicket != app.pointerGestureTicket) { return true; }
+        if (eventKind == 3) {
+            app.pointerDownTarget = null;
+            app.gestureOriginControl = null;
+            app.routedDragSource = null;
+            app.routedDragStarted = false;
+            if (pointerType == 1 && app.lastHoveredControl != null) {
+                Control hovered = app.lastHoveredControl;
+                app.lastHoveredControl = null;
+                app.lastPointerControl = null;
+                RoutedEventArgs leave = new RoutedEventArgs("PointerLeave", hovered, x, y, pointerType);
+                Control.RouteEvent(hovered, leave);
+                if (dispatchTicket != app.pointerGestureTicket) { return true; }
+            }
+        }
+        // 弹层（模态框、抽屉、气泡）吞掉全部键：未被控件消费的 Tab 在弹层内循环焦点
+        // （FocusStep 经 CurrentInputRoot 自动限定在弹层子树内），否则对话框里的表单无法用键盘切换。
+        if (popup != null && !e.handled && VisualTreeRouterEngine.StepPopupFocus(app, eventKind, keyCode)) { return true; }
+        if (popup != null && (eventKind == 1 || eventKind == 2 || eventKind == 3 || eventKind == 4 || eventKind == 5 || eventKind == 6 || eventKind == 13)) {
+            return true;
+        }
+        return e.handled;
+    }
+}
