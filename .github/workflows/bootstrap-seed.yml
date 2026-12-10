@@ -1,0 +1,178 @@
+name: bootstrap-seed
+
+# Publishes the per-platform pure-Zan bootstrap compilers that every build now
+# needs (CMakeLists.txt requires ZAN_BOOTSTRAP_SEED; the Stage0 C compiler and
+# all src/*_c archives are retired). Each runner builds the CURRENT compiler
+# natively and uploads it as zanc-<os>-<arch>[.exe] to the `bootstrap-seed`
+# release, which .github/actions/zan-seed downloads.
+#
+# Where the build itself gets a compiler from:
+#   from=release  the existing bootstrap-seed asset (normal refresh: rerun this
+#                 whenever the language moves past what the published seeds
+#                 can compile);
+#   from=stage0   first-time / disaster recovery: check out `stage0_ref`, the
+#                 last commit whose frozen Stage0 C compiler still compiled the
+#                 pure-Zan compiler, build its zanc2_stage2 there, then use that
+#                 to build the current tree.
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Where the build gets its own compiler
+        type: choice
+        options: [release, stage0]
+        default: release
+      stage0_ref:
+        description: Last commit whose Stage0 still compiles src/compiler (from=stage0 only)
+        default: fd835f1ca87fd1a1bfd4ce56aaf4503294804059
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bootstrap-seed
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure the bootstrap-seed release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view bootstrap-seed --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create bootstrap-seed --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "Bootstrap seed compilers" \
+              --notes "Pure-Zan compilers used as ZAN_BOOTSTRAP_SEED by CI and local builds. Refreshed by the bootstrap-seed workflow; not an end-user release."
+          fi
+
+  seed:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux,   arch: x64,   runner: ubuntu-latest }
+          - { os: linux,   arch: arm64, runner: ubuntu-24.04-arm }
+          - { os: macos,   arch: arm64, runner: macos-15 }
+          - { os: macos,   arch: x64,   runner: macos-15-intel }
+          - { os: windows, arch: x64,   runner: windows-latest }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'windows' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install LLVM (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/azure-cli.list \
+                     /etc/apt/sources.list.d/azure-cli.sources || true
+          sudo apt-get update
+          sudo apt-get install -y llvm-20-dev clang-20 lld-20 ninja-build
+          echo "$(llvm-config-20 --bindir)" >> "$GITHUB_PATH"
+          echo "LLVM_DIR=$(llvm-config-20 --cmakedir)" >> "$GITHUB_ENV"
+          echo "ZAN_LLVM_LIB=$(llvm-config-20 --libdir)/libLLVM.so" >> "$GITHUB_ENV"
+          echo "ZAN_CLANG=$(command -v clang-20)" >> "$GITHUB_ENV"
+
+      - name: Install LLVM (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@20 ninja
+          llvm_prefix=$(brew --prefix llvm@20)
+          echo "LLVM_DIR=$llvm_prefix/lib/cmake/llvm" >> "$GITHUB_ENV"
+          echo "ZAN_LLVM_LIB=$llvm_prefix/lib/libLLVM.dylib" >> "$GITHUB_ENV"
+          echo "ZAN_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+
+      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+
+      - name: Install LLVM 20 and GCC 15 (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          bash scripts/install_ci_mingw_llvm.sh
+          for llvm_lib in /mingw64/bin/{LLVM-C,libLLVM,libLLVM-*}.dll; do
+            if [[ -f "$llvm_lib" ]]; then break; fi
+          done
+          test -f "$llvm_lib"
+          echo "LLVM_DIR=$(cygpath -m /mingw64/lib/cmake/llvm)" >> "$GITHUB_ENV"
+          echo "ZAN_LLVM_LIB=$(cygpath -m "$llvm_lib")" >> "$GITHUB_ENV"
+          echo "ZAN_CLANG=$(cygpath -m /mingw64/bin/clang.exe)" >> "$GITHUB_ENV"
+          echo "ZAN_LIB_PATH=$(cygpath -m /mingw64/lib);$(cygpath -m /mingw64/x86_64-w64-mingw32/lib);$(cygpath -m "$(dirname "$(gcc -print-libgcc-file-name)")")" >> "$GITHUB_ENV"
+
+      - name: Seed from the published release
+        if: inputs.from == 'release'
+        uses: ./.github/actions/zan-seed
+
+      - name: Check out the last Stage0-capable commit
+        if: inputs.from == 'stage0'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.stage0_ref }}
+          path: stage0-tree
+
+      - name: Build a seed with the frozen Stage0
+        if: inputs.from == 'stage0'
+        run: |
+          set -euxo pipefail
+          flags=(-DZAN_BUILD_GUI_TESTS=OFF)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            flags+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+            target=zanc2_stage2; ext=.exe; jobs=$(nproc)
+          else
+            target=zanc2_stage2_bin; ext=; jobs=$(getconf _NPROCESSORS_ONLN)
+          fi
+          cmake -S stage0-tree -B stage0-tree/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="$LLVM_DIR" "${flags[@]}"
+          cmake --build stage0-tree/build --target "$target" --parallel "$jobs"
+          seed_dir="$RUNNER_TEMP/zan-seed/bin"
+          mkdir -p "$seed_dir"
+          cp "stage0-tree/build/zanc2_stage2$ext" "$seed_dir/zanc$ext"
+          seed="$seed_dir/zanc$ext"
+          if command -v cygpath >/dev/null 2>&1; then seed="$(cygpath -m "$seed")"; fi
+          echo "ZAN_BOOTSTRAP_SEED=$seed" >> "$GITHUB_ENV"
+
+      # Build out of the source tree: an older seed also probes <cwd>/../stdlib
+      # and would load the standard library twice next to --stdlib-path, and it
+      # finds the runtime sources through ZAN_RUNTIME_SRC instead.
+      - name: Build the current compiler with the seed
+        run: |
+          set -euxo pipefail
+          flags=(-DZAN_BUILD_GUI_TESTS=OFF)
+          root="$PWD"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            flags+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+            target=zanc2_stage2; ext=.exe; jobs=$(nproc)
+            root="$(cygpath -m "$PWD")"
+          else
+            target=zanc2_stage2_bin; ext=; jobs=$(getconf _NPROCESSORS_ONLN)
+          fi
+          out="$RUNNER_TEMP/seed-build"
+          export ZAN_RUNTIME_SRC="$root/src/runtime"
+          cmake -S . -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$LLVM_DIR" \
+            -DZAN_BOOTSTRAP_SEED="$ZAN_BOOTSTRAP_SEED" "${flags[@]}"
+          cmake --build "$out" --target "$target" --parallel "$jobs"
+          asset="zanc-${{ matrix.os }}-${{ matrix.arch }}$ext"
+          mkdir -p seed-out
+          cp "$out/zanc2_stage2$ext" "seed-out/$asset"
+          "seed-out/$asset" --version
+          cmake -E sha256sum "seed-out/$asset"
+
+      - name: Upload to the bootstrap-seed release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload bootstrap-seed seed-out/* --repo "$GITHUB_REPOSITORY" --clobber
