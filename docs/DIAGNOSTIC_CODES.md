@@ -516,7 +516,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | S0135 | E | dynamic string passed where a context-aware safe interpolation handler (SqlInterpolation / HtmlInterpolation / ArgvInterpolation) overload exists (--publish) |
 | S0201 | W | use of possibly unassigned local variable |
 | S0202 | W | dereference of a possibly null value |
-| S0203 | W | possible null reference assignment to non-nullable variable |
+| S0203 | W | possible null reference assignment to non-nullable variable（类型检查器：局部初始化；zanc2 `NullFlowChecker`，仅用户代码：`T?` 值流入非空参数/返回值/字段/属性/赋值目标与初始化器，消息形如 "possibly null value flows into non-nullable parameter 'x' of 'M'"） |
 | S0204 | W | array index is provably out of bounds |
 | S0205 | E | array index is provably out of bounds (--strict-bounds) |
 | W2201 | W | use of a potentially uninitialized local variable |
@@ -527,6 +527,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | W2209 | W | collection strong-reference cycle through a container edge; mark the container edge weak |
 | W2210 | W | S16 跨线程共享（zanc2 `SendableChecker`，仅检查用户代码）：交给其他线程的值不是 Sendable——`Thread.Start`/`Task.Run`/`Task.Spawn` 的 lambda 捕获（含隐式 `this`）、实例方法组接收者，或 `Channel.Write/TryWrite`、`BlockingQueue.Enqueue/EnqueueFor`、`ConcurrentQueue.Enqueue` 的载荷；以及被捕获后在线程体内或交接之后（含跨迭代的循环变量）仍被写的局部变量（数据竞争）。Sendable = 值类型/字符串/枚举（字段递归 Sendable）、深度不可变类（全部实例字段 `readonly` 且 Sendable，所有子类同样）、或标 `[ThreadSafe]` 的类型；数组、`object`、未标注接口不是。fix-it：交接前克隆、改成深度不可变、或标 `[ThreadSafe]` 并内部加锁。`--strict-sendable` 下改发 E3107 |
 | E3107 | E | W2210 在 `--strict-sendable` 下的错误形态：非 Sendable 值跨线程共享 / 被捕获变量交接后仍被写 |
+| E3108 | E | S8 可空引用在 `--strict-null` 下的错误形态（仅用户代码）：可能为 null 的值（未被流分析收窄的 `T?`，或字面 `null`——严格模式下未标注引用类型视为非空）流入非空目标（局部/字段/属性/参数/返回值/初始化器），或对未收窄的 `T?` 解引用。默认档下前者为 S0203、后者为 S0202 告警，字面 `null` 不报。stdlib/packages 声明的参数、字段、属性尚未标注，按 oblivious 处理，不报 |
 
 ### 编译期静态越界诊断为什么是两个号（S0204 / S0205）
 

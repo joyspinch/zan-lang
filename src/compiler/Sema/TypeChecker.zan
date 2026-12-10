@@ -47,6 +47,8 @@ public partial class TypeChecker {
     private HashSet<int> unsafeStringLocals;
     private SourceMap sourceMap;
     private bool publishMode;
+    // --strict-null: possibly-null flows (S0202/S0203) in user code are errors (E3108).
+    private bool strictNull;
     private Dictionary<int, List<int>> nodeTupleElemTypes;
     private Dictionary<int, List<int>> symTupleElemTypes;
 
@@ -183,6 +185,19 @@ public partial class TypeChecker {
         SourceMap sourceMap,
         bool publishMode
     ) {
+        return TypeChecker.Analyze(arena, interner, diag, target, unitRoots, sourceMap, publishMode, false);
+    }
+
+    public static SemaResult Analyze(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        List<int> unitRoots,
+        SourceMap sourceMap,
+        bool publishMode,
+        bool strictNull
+    ) {
         TypeInterner types = new TypeInterner(target);
         SymbolTable symbols = new SymbolTable();
         Binder binder = new Binder(arena, interner, diag, types, symbols);
@@ -195,6 +210,7 @@ public partial class TypeChecker {
         TypeChecker tc = new TypeChecker(arena, interner, diag, types, symbols, binder);
         tc.sourceMap = sourceMap;
         tc.publishMode = publishMode;
+        tc.strictNull = strictNull;
         return tc.CheckAll(unitRoots);
     }
 
@@ -1098,7 +1114,7 @@ public partial class TypeChecker {
                 }
                 if (this.Types.IsNullableType(initType) && !this.Types.IsNullableType(varType) && !this.Types.IsValueType(varType) &&
                     !this.IsKnownNonNull(n.B)) {
-                    this.Diag.Warning("S0203", "possible null reference assignment to non-nullable variable '" + this.Interner.Get(n.NameId) + "'", this.Arena.GetNode(n.B).Span);
+                    this.NullDiag("S0203", "possible null reference assignment to non-nullable variable '" + this.Interner.Get(n.NameId) + "'", this.Arena.GetNode(n.B).Span);
                 }
             }
         } else {
@@ -1850,6 +1866,26 @@ public partial class TypeChecker {
         return second < 0 ? ns : ns.Substring(0, second);
     }
 
+    // Possibly-null flow diagnostic: a warning by default; under --strict-null an error in user
+    // code (stdlib/package sources keep the warning -- their signatures are not annotated yet).
+    private void NullDiag(string warnCode, string message, SourceSpan span) {
+        if (this.strictNull && NullFlowChecker.IsUserFile(this.sourceMap, span.FileId)) {
+            this.Diag.Error("E3108", message + " (--strict-null)", span,
+                "declare it with '?' if null is a valid value; otherwise check for null first, use '?.' / '??', or assert with a postfix '!'");
+        } else {
+            this.Diag.Warning(warnCode, message, span);
+        }
+    }
+
+    // `Foo?` over a reference type is not Nullable<T>: when the class itself declares the
+    // member (`node.Value`), the access is the class member, not Nullable's Value/HasValue.
+    private bool NullableRefHidesMember(int nullableTid, int nameId) {
+        SemaType t = this.Types.GetType(nullableTid);
+        if (t.Kind != TypeKind.Nullable || t.ElemTypeId <= 0 || !this.Types.IsReferenceType(t.ElemTypeId)) { return false; }
+        int elemSym = this.Types.GetType(t.ElemTypeId).SymId;
+        return elemSym > 0 && this.Symbols.LookupMember(elemSym, nameId) > 0;
+    }
+
     private int CheckIdent(int nodeId, int expectedTypeId) {
         AstNode n = this.Arena.GetNode(nodeId);
 
@@ -2065,17 +2101,19 @@ public partial class TypeChecker {
         if (ti.Kind != TypeKind.Nullable && targetSym > 0 &&
             (n.NameId == this.symHasValue || n.NameId == this.symValue || n.NameId == this.symGetValueOrDefault)) {
             int declTid = this.Symbols.GetSymbol(targetSym).TypeId;
-            if (this.Types.GetType(declTid).Kind == TypeKind.Nullable) {
+            if (this.Types.GetType(declTid).Kind == TypeKind.Nullable && !this.NullableRefHidesMember(declTid, n.NameId)) {
                 targetType = declTid;
                 ti = this.Types.GetType(targetType);
             }
         }
         if (ti.Kind == TypeKind.Nullable) {
-            if (n.NameId == this.symHasValue) { return this.Types.TypeBool; }
-            if (n.NameId == this.symValue) { return ti.ElemTypeId; }
-            if (n.NameId == this.symGetValueOrDefault) { return this.Types.MakeFunc(ti.ElemTypeId, null); }
+            if (!this.NullableRefHidesMember(targetType, n.NameId)) {
+                if (n.NameId == this.symHasValue) { return this.Types.TypeBool; }
+                if (n.NameId == this.symValue) { return ti.ElemTypeId; }
+                if (n.NameId == this.symGetValueOrDefault) { return this.Types.MakeFunc(ti.ElemTypeId, null); }
+            }
             if (!isNullCond && !this.IsKnownNonNull(n.A)) {
-                this.Diag.Warning("S0202", "dereference of possibly null value via '." + this.Interner.Get(n.NameId) + "'", n.Span);
+                this.NullDiag("S0202", "dereference of possibly null value via '." + this.Interner.Get(n.NameId) + "'", n.Span);
             }
             targetType = ti.ElemTypeId;
             ti = this.Types.GetType(targetType);
@@ -2372,7 +2410,7 @@ public partial class TypeChecker {
                 return rti.ElemTypeId;
             }
             if (!isNullCond && !this.IsKnownNonNull(mem.A)) {
-                this.Diag.Warning("S0202", "calling method '." + this.Interner.Get(mem.NameId) + "' on possibly null value", mem.Span);
+                this.NullDiag("S0202", "calling method '." + this.Interner.Get(mem.NameId) + "' on possibly null value", mem.Span);
             }
             recvType = rti.ElemTypeId;
             rti = this.Types.GetType(recvType);

@@ -7703,6 +7703,31 @@ add_test(NAME diag_sendable_cross_thread
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_sendable_cross_thread PROPERTIES TIMEOUT 60)
 
+# S8 nullable-reference flow (NullFlowChecker + TypeChecker S0202/S0203): default mode warns
+# only for `T?` values reaching non-nullable targets; --strict-null adds null literals and
+# turns every report into E3108. Guarded / `!` / `T?`-target / `?.` uses stay silent.
+add_test(NAME diag_null_flow_default
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow.zan
+    "-DZANC_ARGS=--auto-stdlib"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_default${_exe_ext}
+    "-DEXPECT_REGEX=warning: \\[S0203\\]"
+    "-DEXPECT_WARN_LINES=22;32;37;40"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+set_tests_properties(diag_null_flow_default PROPERTIES TIMEOUT 60)
+add_test(NAME diag_null_flow_strict
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow.zan
+    "-DZANC_ARGS=--auto-stdlib;--strict-null"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_strict${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[E3108\\]"
+    "-DEXPECT_ERROR_LINES=22;26;32;37;38;40;41;42"
+    "-DEXPECT_ERROR_COUNT=8"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_null_flow_strict PROPERTIES TIMEOUT 60)
+
 # Source-level type and interface regressions: reject malformed inheritance,
 # mixed comparisons, invalid reference/delegate assignments, local mismatches,
 # narrowing conversions, and incomplete interface contracts before IR emission.
