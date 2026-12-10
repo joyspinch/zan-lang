@@ -25,7 +25,7 @@
 
 ## 批次 4 · Layer 2 高并发运行时与零拷贝 I/O 底座
 
-- [ ] B-ID241 统一零拷贝网络 I/O 底座与协议栈重写（`SlabBufferPool` 与 `IoPipe` 已在 `packages/Zan.Net` 落地，`HttpServer.zan` 已改分片锁，`HttpsServer.zan` 连接计数已改无锁 `Atomic` CAS）：拆除 `WebSocket`/`MqttBroker` 等残留 `lock (this)` 与连接发送路径多余协程分配；将 `IoPipe` + `Span<byte>` 零拷贝编解码推广至 HTTP/1.1 全路径、AMQP（`Zan.RabbitMQ`）、Kafka（`Zan.Kafka`）与 DB 传输层，达成热路径 **0 临时 `byte[]`、0 `Substring`**，通过 HTTP 基准门禁。
+- [ ] B-ID241 统一零拷贝网络 I/O 底座与协议栈重写（`SlabBufferPool` 与 `IoPipe` 已在 `packages/Zan.Net` 落地，`HttpServer.zan` 已改分片锁，`packages/Zan.Net` 全部 23 处 `lock (this)` 已清零：`HttpsServer`/`WssServer`/`HttpForwarder` 改无锁 `Atomic` CAS、`MqttBroker` 拆三把细粒度锁、`WebSocketConnection` 切复用 `sendScratch` 零临时分配发送）：拆除连接发送路径多余协程分配；将 `IoPipe` + `Span<byte>` 零拷贝编解码推广至 HTTP/1.1 全路径、AMQP（`Zan.RabbitMQ`）、Kafka（`Zan.Kafka`）与 DB 传输层，达成热路径 **0 临时 `byte[]`、0 `Substring`**，通过 HTTP 基准门禁。
 
 ---
 

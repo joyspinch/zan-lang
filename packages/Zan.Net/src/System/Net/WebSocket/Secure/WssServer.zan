@@ -88,6 +88,26 @@ public class WssServer : IDisposable {
         return this;
     }
 
+    private bool TryAcquireConnectionSlot() {
+        while (true) {
+            int cur = Atomic.Load(ref this.activeConnections, MemoryOrder.Acquire);
+            if (cur >= this.maxConnections) { return false; }
+            if (Atomic.CompareExchangeBool(ref this.activeConnections, cur, cur + 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return true;
+            }
+        }
+    }
+
+    private void ReleaseConnectionSlot() {
+        while (true) {
+            int cur = Atomic.Load(ref this.activeConnections, MemoryOrder.Acquire);
+            if (cur <= 0) { return; }
+            if (Atomic.CompareExchangeBool(ref this.activeConnections, cur, cur - 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return;
+            }
+        }
+    }
+
     // 开始接受连接并逐条派发处理协程；running 置位后阻塞循环，
     // 直到 Stop() 被调用（从其他协程）。
     public async void Start() {
@@ -99,14 +119,7 @@ public class WssServer : IDisposable {
         while (this.running) {
             nint clientSock = await this.listener.AcceptAsync();
             if (clientSock >= 0) {
-                bool accepted = false;
-                lock (this) {
-                    if (this.activeConnections < this.maxConnections) {
-                        this.activeConnections = this.activeConnections + 1;
-                        accepted = true;
-                    }
-                }
-                if (!accepted) {
+                if (!this.TryAcquireConnectionSlot()) {
                     // 与 HttpServer/HttpsServer 同闸：超限直接挂断。
                     Socket.Close(clientSock);
                     continue;
@@ -200,11 +213,7 @@ public class WssServer : IDisposable {
         try {
             await this.HandleConnectionInner(clientSock);
         } finally {
-            lock (this) {
-                if (this.activeConnections > 0) {
-                    this.activeConnections = this.activeConnections - 1;
-                }
-            }
+            this.ReleaseConnectionSlot();
         }
     }
 

@@ -20,6 +20,9 @@ public class MqttBroker : IDisposable {
     private MqttSharedBus sharedBus;
     private Dictionary<string, MqttTopicStat> topicMap;
     private Dictionary<string, MqttRetainedMessage> retainedMap;
+    private object sessionLock;
+    private object retainedLock;
+    private object topicLock;
 
     private int nextId;
     private int startedAt;
@@ -37,6 +40,9 @@ public class MqttBroker : IDisposable {
         this.inflightMessages = new List<MqttInflightMessage>();
         this.topicMap = new Dictionary<string, MqttTopicStat>();
         this.retainedMap = new Dictionary<string, MqttRetainedMessage>();
+        this.sessionLock = new object();
+        this.retainedLock = new object();
+        this.topicLock = new object();
         this.wal = null;
         this.authHandler = null;
         this.messageHook = null;
@@ -164,7 +170,7 @@ public class MqttBroker : IDisposable {
     // 停总线轮询、断开并清空全部会话/统计/保留消息。可随后
     // TeardownGlobal 一并解除静态实例。
     public void Shutdown() {
-        lock (this) {
+        lock (this.sessionLock) {
             this.keepAliveRunning = false;
             if (this.keepAliveGate != null) {
                 this.keepAliveGate.SignalAll();
@@ -294,7 +300,7 @@ public class MqttBroker : IDisposable {
     // 工业级上限防护：单条保留消息 payload 限制最大 64KB，总保留消息条数上限 4096 条，
     // 超过上限时拒绝新主题存入，防止恶意客户端发布大量随机主题耗尽 Broker 堆内存。
     private void SaveRetained(string topic, string payload, int payloadLen, int qos) {
-        lock (this) {
+        lock (this.retainedLock) {
         this.EnsureRetainedMapSynced();
         MqttRetainedMessage existing = null;
         if (this.retainedMap.TryGetValue(topic, out existing)) {
@@ -364,7 +370,7 @@ public class MqttBroker : IDisposable {
     // 发送失败或断开的连接立即标记清理。
     public async int PublishLocal(string topic, string payload, int payloadLen) {
         List<MqttSession> snap = null;
-        lock (this) {
+        lock (this.sessionLock) {
             if (this.sessions.Count == 0) { return 0; }
             snap = new List<MqttSession>();
             snap.Reserve(this.sessions.Count);
@@ -417,7 +423,7 @@ public class MqttBroker : IDisposable {
     // 增长（每个条目还保留整条 lastPayload）。达到上限后新主题
     // 不再建条目，已有主题的计数照常累加。
     private void Touch(string topic, string payload) {
-        lock (this) {
+        lock (this.topicLock) {
         this.EnsureTopicMapSynced();
         MqttTopicStat existing = null;
         if (this.topicMap.TryGetValue(topic, out existing)) {
@@ -663,7 +669,7 @@ public class MqttBroker : IDisposable {
     // 触发会话自动清理与 LWT 遗嘱广播。
     public async void EnsureKeepAliveInspector() {
         Gate gate = null;
-        lock (this) {
+        lock (this.sessionLock) {
             if (this.keepAliveRunning) { return; }
             this.keepAliveRunning = true;
             gate = new Gate();
@@ -674,7 +680,7 @@ public class MqttBroker : IDisposable {
                 await gate.Wait(1000);
                 if (!this.keepAliveRunning) { break; }
                 int now = MqttBroker.Now();
-                lock (this) {
+                lock (this.sessionLock) {
                     for (int i = 0; i < this.sessions.Count; i = i + 1) {
                         MqttSession s = this.sessions[i];
                         if (s.alive && s.connected && s.keepAlive > 0) {
@@ -687,7 +693,7 @@ public class MqttBroker : IDisposable {
                 }
             }
         } finally {
-            lock (this) {
+            lock (this.sessionLock) {
                 if (this.keepAliveGate == gate) {
                     this.keepAliveGate = null;
                 }
@@ -798,7 +804,7 @@ public class MqttBroker : IDisposable {
             int _una = await Socket.SendAsync(sock, unauth, 4);
             return false;
         }
-        lock (this) {
+        lock (this.sessionLock) {
             for (int s = this.sessions.Count - 1; s >= 0; s = s - 1) {
                 MqttSession old = this.sessions[s];
                 if (old != sess && old.clientId == sess.clientId) {
@@ -1084,7 +1090,7 @@ public class MqttBroker : IDisposable {
         }
 
         sess.alive = false;
-        lock (this) {
+        lock (this.sessionLock) {
             for (int k2 = 0; k2 < this.sessions.Count; k2 = k2 + 1) {
                 if (this.sessions[k2] == sess) {
                     this.sessions.RemoveAt(k2);

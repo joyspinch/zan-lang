@@ -261,6 +261,27 @@ public partial class HttpForwarder : IDisposable {
         this.Stop();
     }
 
+    // 超过并发上限时返回 false，无锁 CAS 避免高并发 accept/close 争抢全局对象锁。
+    private bool TryAcquireConnectionSlot() {
+        while (true) {
+            int cur = Atomic.Load(ref this.active, MemoryOrder.Acquire);
+            if (cur >= this.maxConnections) { return false; }
+            if (Atomic.CompareExchangeBool(ref this.active, cur, cur + 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return true;
+            }
+        }
+    }
+
+    private void ReleaseConnectionSlot() {
+        while (true) {
+            int cur = Atomic.Load(ref this.active, MemoryOrder.Acquire);
+            if (cur <= 0) { return; }
+            if (Atomic.CompareExchangeBool(ref this.active, cur, cur - 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return;
+            }
+        }
+    }
+
     // 启动 accept 循环。每个下游连接在独立协程里转发，因此
     // 一路慢速流式响应不会挡住其他连接。运行期间不返回。
     public async void Start() {
@@ -272,14 +293,7 @@ public partial class HttpForwarder : IDisposable {
             nint client = await this.listener.AcceptAsync();
             if (client < 0) { break; }
             Socket.SetNoDelay(client);
-            bool accepted = false;
-            lock (this) {
-                if (this.active < this.maxConnections) {
-                    this.active = this.active + 1;
-                    accepted = true;
-                }
-            }
-            if (!accepted) {
+            if (!this.TryAcquireConnectionSlot()) {
                 Task.Spawn(HttpForwarder.RejectBusy(client));
             } else {
                 Task.Spawn(this.Serve(client));
@@ -301,9 +315,7 @@ public partial class HttpForwarder : IDisposable {
         try {
             await this.ServeOnce(clientSock);
         } finally {
-            lock (this) {
-                if (this.active > 0) { this.active = this.active - 1; }
-            }
+            this.ReleaseConnectionSlot();
         }
     }
 

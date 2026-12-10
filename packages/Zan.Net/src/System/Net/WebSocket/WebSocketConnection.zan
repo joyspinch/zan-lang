@@ -11,12 +11,46 @@ public class WebSocketConnection : IDisposable {
     public bool connected;
     // 协程安全发送锁：禁止跨 await 持有 OS Mutex，防止 M:N 调度切换线程导致死锁。
     private AsyncRwLock sendLock;
+    private byte[] sendScratch;
+    private object disposeLock;
 
     public WebSocketConnection(nint sock, TcpClient client) {
         this.sock = sock;
         this.client = client;
         this.connected = true;
         this.sendLock = new AsyncRwLock();
+        this.sendScratch = new byte[4096];
+        this.disposeLock = new object();
+    }
+
+    private byte[] EnsureSendScratch(int need) {
+        if (this.sendScratch == null || this.sendScratch.Length < need) {
+            int cap = this.sendScratch != null && this.sendScratch.Length > 0 ? this.sendScratch.Length : 4096;
+            while (cap < need) { cap = cap * 2; }
+            this.sendScratch = new byte[cap];
+        }
+        return this.sendScratch;
+    }
+
+    private static int WriteServerFrameHeader(byte[] buf, int opcode, int len) {
+        buf[0] = (byte)(128 + opcode);
+        if (len > 65535) {
+            buf[1] = 127;
+            buf[2] = 0; buf[3] = 0; buf[4] = 0; buf[5] = 0;
+            buf[6] = (byte)((len >> 24) & 255);
+            buf[7] = (byte)((len >> 16) & 255);
+            buf[8] = (byte)((len >> 8) & 255);
+            buf[9] = (byte)(len & 255);
+            return 10;
+        }
+        if (len > 125) {
+            buf[1] = 126;
+            buf[2] = (byte)((len >> 8) & 255);
+            buf[3] = (byte)(len & 255);
+            return 4;
+        }
+        buf[1] = (byte)len;
+        return 2;
     }
 
     internal async int SendEncodedAsync(byte[] encoded, int frameLen) {
@@ -32,32 +66,43 @@ public class WebSocketConnection : IDisposable {
         }
     }
 
-    // 异步发送文本帧（RFC 6455 Opcode 1）
+    private async int SendRawFramePtrAsync(int opcode, nint dataPtr, int len) {
+        if (len < 0) { return -1; }
+        AsyncRwLock lk = this.sendLock;
+        if (lk == null) { return -1; }
+        await lk.EnterWrite();
+        try {
+            if (this.client == null) { return -1; }
+            int hlen = WsFrame.HeaderLen(len);
+            int total = hlen + len;
+            byte[] buf = this.EnsureSendScratch(total);
+            int off = WebSocketConnection.WriteServerFrameHeader(buf, opcode, len);
+            if (len > 0 && dataPtr != (nint)0) {
+                NativeMemory.Copy((nint)buf + (nint)off, dataPtr, len);
+            }
+            return await this.client.SendBytesAsync(buf, total);
+        } finally {
+            lk.ExitWrite();
+        }
+    }
+
+    // 异步发送文本帧（RFC 6455 Opcode 1）：复用 sendScratch，零 WsFrame/byte[] 临时分配
     public async int SendAsync(string text) {
         if (!this.connected || text == null) { return -1; }
-        int len = text.Length;
-        WsFrame frame = WsFrame.RawFrame(WsOpcode.Text, text, len);
-        byte[] encoded = frame.Encode();
-        int frameLen = WsFrame.HeaderLen(len) + len;
-        return await this.SendEncodedAsync(encoded, frameLen);
+        return await this.SendRawFramePtrAsync(WsOpcode.Text, (nint)text, text.Length);
     }
 
     // 异步发送二进制帧（RFC 6455 Opcode 2）
     public async int SendBytesAsync(byte[] data, int len) {
-        if (!this.connected || data == null || len <= 0) { return -1; }
-        WsFrame frame = WsFrame.RawFrame(WsOpcode.Binary, data, len);
-        byte[] encoded = frame.Encode();
-        int frameLen = WsFrame.HeaderLen(len) + len;
-        return await this.SendEncodedAsync(encoded, frameLen);
+        if (!this.connected || data == null || len <= 0 || len > data.Length) { return -1; }
+        return await this.SendRawFramePtrAsync(WsOpcode.Binary, (nint)data, len);
     }
 
     // 发送 Ping 探活帧（RFC 6455 Opcode 9）
     public async void PingAsync() {
         if (!this.connected) { return; }
-        WsFrame ping = WsFrame.RawFrame(WsOpcode.Ping, new byte[0], 0);
-        byte[] encoded = ping.Encode();
         try {
-            int _r = await this.SendEncodedAsync(encoded, 2);
+            int _r = await this.SendRawFramePtrAsync(WsOpcode.Ping, (nint)0, 0);
         } catch (Exception ex) {
             this.connected = false;
         }
@@ -68,10 +113,8 @@ public class WebSocketConnection : IDisposable {
     public async void CloseAsync() {
         if (!this.connected) { return; }
         this.connected = false;
-        WsFrame close = WsFrame.CloseFrame();
-        byte[] encoded = close.Encode();
         try {
-            int _r = await this.SendEncodedAsync(encoded, 2);
+            int _r = await this.SendRawFramePtrAsync(WsOpcode.Close, (nint)0, 0);
         } catch (Exception ex) {
         } finally {
             nint s = this.sock;
@@ -83,7 +126,7 @@ public class WebSocketConnection : IDisposable {
         this.connected = false;
         TcpClient c = null;
         nint s = -1;
-        lock (this) {
+        lock (this.disposeLock) {
             c = this.client;
             this.client = null;
             s = this.sock;
