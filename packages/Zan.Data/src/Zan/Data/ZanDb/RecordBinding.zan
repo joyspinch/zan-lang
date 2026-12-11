@@ -3,7 +3,7 @@ using Zan.Json;
 
 namespace Zan.Data.ZanDb;
 
-// ZanDB 强类型实体元数据绑定器：预解析字段偏移与类型，实现零反射税实体读写
+// ZanDB 强类型实体元数据绑定器：预解析字段索引与物理列槽位，消除逐行按名反射查找
 public class RecordBinding<T> {
     public TypeInfo typeInfo;
     public string tableName;
@@ -49,7 +49,7 @@ public class RecordBinding<T> {
         return false;
     }
 
-    // 从实体反射自动推导物理定长/变长对齐 Schema
+    // 从实体元数据预解析物理定长/变长对齐 Schema 与字段索引
     public RecordSchema BuildDefaultSchema() {
         RecordSchema s = new RecordSchema();
         for (int i = 0; i < this.typeInfo.FieldCount; i = i + 1) {
@@ -62,7 +62,7 @@ public class RecordBinding<T> {
             bool isPk = mapping.Primary || mapping.Identity || fname == "Id" || fname == "id" || cname == "id" || cname == "Id";
 
             if (isPk) {
-                RecordFieldBinding bPk = new RecordFieldBinding(fname, cname, RecordDataType.Int32, null, true);
+                RecordFieldBinding bPk = new RecordFieldBinding(fname, cname, i, RecordDataType.Int32, null, true);
                 this.pkField = bPk;
                 this.fields.Add(bPk);
                 continue; // 主键直接映射 RecordRow.id，不占用行内额外物理槽位
@@ -103,7 +103,7 @@ public class RecordBinding<T> {
             }
 
             RecordColumn col = s.FindColumn(cname);
-            RecordFieldBinding b = new RecordFieldBinding(fname, cname, dt, col, false);
+            RecordFieldBinding b = new RecordFieldBinding(fname, cname, i, dt, col, false);
             this.fields.Add(b);
         }
         return s;
@@ -123,7 +123,7 @@ public class RecordBinding<T> {
             bool isPk = mapping.Primary || mapping.Identity || fname == "Id" || fname == "id" || cname == "id" || cname == "Id";
 
             if (isPk) {
-                RecordFieldBinding bPk = new RecordFieldBinding(fname, cname, RecordDataType.Int32, null, true);
+                RecordFieldBinding bPk = new RecordFieldBinding(fname, cname, i, RecordDataType.Int32, null, true);
                 this.pkField = bPk;
                 this.fields.Add(bPk);
                 continue;
@@ -131,13 +131,13 @@ public class RecordBinding<T> {
 
             RecordColumn col = s.FindColumn(cname);
             if (col != null) {
-                RecordFieldBinding b = new RecordFieldBinding(fname, cname, col.dataType, col, false);
+                RecordFieldBinding b = new RecordFieldBinding(fname, cname, i, col.dataType, col, false);
                 this.fields.Add(b);
             }
         }
     }
 
-    // 高速将实体转为 RecordRow（无字段名字符串哈希计算，直写物理槽位）
+    // 高速将实体转为 RecordRow（按预解析字段索引直读，零字符串查找）
     public RecordRow ToRow(T entity, RecordTable table) {
         if (entity == null || table == null) { return null; }
         RecordRow row = table.NewRow();
@@ -147,24 +147,26 @@ public class RecordBinding<T> {
         for (int i = 0; i < this.fields.Count; i = i + 1) {
             RecordFieldBinding f = this.fields[i];
             if (f.isPk) {
-                row.id = obj.GetFieldInt(f.fieldName);
+                row.id = f.fieldIndex >= 0 ? obj.GetFieldIntAt(f.fieldIndex) : obj.GetFieldInt(f.fieldName);
                 continue;
             }
             if (f.column == null) { continue; }
 
             int dt = f.dataType;
+            int idx = f.fieldIndex;
             if (dt == RecordDataType.Int32) {
-                row.SetInt32Fast(f.column, obj.GetFieldInt(f.fieldName));
+                row.SetInt32Fast(f.column, idx >= 0 ? obj.GetFieldIntAt(idx) : obj.GetFieldInt(f.fieldName));
             } else if (dt == RecordDataType.Int64) {
-                row.SetInt64Fast(f.column, obj.GetFieldLong(f.fieldName));
+                row.SetInt64Fast(f.column, idx >= 0 ? obj.GetFieldLongAt(idx) : obj.GetFieldLong(f.fieldName));
             } else if (dt == RecordDataType.Float64) {
-                row.SetFloat64Fast(f.column, obj.GetFieldDouble(f.fieldName));
+                row.SetFloat64Fast(f.column, idx >= 0 ? obj.GetFieldDoubleAt(idx) : obj.GetFieldDouble(f.fieldName));
             } else if (dt == RecordDataType.Float32) {
-                row.SetFloat32(f.colName, (float)obj.GetFieldDouble(f.fieldName));
+                double dv = idx >= 0 ? obj.GetFieldDoubleAt(idx) : obj.GetFieldDouble(f.fieldName);
+                row.SetFloat32(f.colName, (float)dv);
             } else if (dt == RecordDataType.Bool) {
-                row.SetBoolFast(f.column, obj.GetFieldBool(f.fieldName));
+                row.SetBoolFast(f.column, idx >= 0 ? obj.GetFieldBoolAt(idx) : obj.GetFieldBool(f.fieldName));
             } else if (dt == RecordDataType.FixedStr || dt == RecordDataType.VarStr) {
-                row.SetStrFast(f.column, obj.GetFieldString(f.fieldName));
+                row.SetStrFast(f.column, idx >= 0 ? obj.GetFieldStringAt(idx) : obj.GetFieldString(f.fieldName));
             } else if (dt == RecordDataType.Blob) {
                 byte[] blob = (byte[])obj.GetFieldObject(f.fieldName);
                 if (blob != null) {
@@ -175,14 +177,18 @@ public class RecordBinding<T> {
         return row;
     }
 
-    // 高速将 RecordRow 物化反序列化为实体实例
+    // 高速将 RecordRow 物化反序列化为实体实例（按预解析字段索引直写）
     public T ToEntity(RecordRow row) {
         if (row == null) { return null; }
         object obj = this.typeInfo.CreateInstance();
         if (obj == null) { return null; }
 
         if (this.pkField != null) {
-            obj.SetFieldInt(this.pkField.fieldName, row.id);
+            if (this.pkField.fieldIndex >= 0) {
+                obj.SetFieldIntAt(this.pkField.fieldIndex, row.id);
+            } else {
+                obj.SetFieldInt(this.pkField.fieldName, row.id);
+            }
         }
 
         for (int i = 0; i < this.fields.Count; i = i + 1) {
@@ -191,18 +197,26 @@ public class RecordBinding<T> {
             if (f.column == null) { continue; }
 
             int dt = f.dataType;
+            int idx = f.fieldIndex;
             if (dt == RecordDataType.Int32) {
-                obj.SetFieldInt(f.fieldName, row.GetInt32Fast(f.column));
+                if (idx >= 0) { obj.SetFieldIntAt(idx, row.GetInt32Fast(f.column)); }
+                else { obj.SetFieldInt(f.fieldName, row.GetInt32Fast(f.column)); }
             } else if (dt == RecordDataType.Int64) {
-                obj.SetFieldLong(f.fieldName, row.GetInt64Fast(f.column));
+                if (idx >= 0) { obj.SetFieldLongAt(idx, row.GetInt64Fast(f.column)); }
+                else { obj.SetFieldLong(f.fieldName, row.GetInt64Fast(f.column)); }
             } else if (dt == RecordDataType.Float64) {
-                obj.SetFieldDouble(f.fieldName, row.GetFloat64Fast(f.column));
+                if (idx >= 0) { obj.SetFieldDoubleAt(idx, row.GetFloat64Fast(f.column)); }
+                else { obj.SetFieldDouble(f.fieldName, row.GetFloat64Fast(f.column)); }
             } else if (dt == RecordDataType.Float32) {
-                obj.SetFieldDouble(f.fieldName, (double)row.GetFloat32(f.colName));
+                double dv = (double)row.GetFloat32(f.colName);
+                if (idx >= 0) { obj.SetFieldDoubleAt(idx, dv); }
+                else { obj.SetFieldDouble(f.fieldName, dv); }
             } else if (dt == RecordDataType.Bool) {
-                obj.SetFieldBool(f.fieldName, row.GetBoolFast(f.column));
+                if (idx >= 0) { obj.SetFieldBoolAt(idx, row.GetBoolFast(f.column)); }
+                else { obj.SetFieldBool(f.fieldName, row.GetBoolFast(f.column)); }
             } else if (dt == RecordDataType.FixedStr || dt == RecordDataType.VarStr) {
-                obj.SetFieldString(f.fieldName, row.GetStrFast(f.column));
+                if (idx >= 0) { obj.SetFieldStringAt(idx, row.GetStrFast(f.column)); }
+                else { obj.SetFieldString(f.fieldName, row.GetStrFast(f.column)); }
             } else if (dt == RecordDataType.Blob) {
                 obj.SetFieldObject(f.fieldName, row.GetBlob(f.colName));
             }
@@ -210,7 +224,7 @@ public class RecordBinding<T> {
         return (T)obj;
     }
 
-    // 将实体的变更同步回已有 RecordRow 物理槽位（复用内存，不重新分配行）
+    // 将实体的变更同步回已有 RecordRow 物理槽位（按预解析字段索引直读，复用内存）
     public void SyncToRow(T entity, RecordRow row) {
         if (entity == null || row == null) { return; }
         object obj = (object)entity;
@@ -219,18 +233,20 @@ public class RecordBinding<T> {
             if (f.isPk || f.column == null) { continue; }
 
             int dt = f.dataType;
+            int idx = f.fieldIndex;
             if (dt == RecordDataType.Int32) {
-                row.SetInt32Fast(f.column, obj.GetFieldInt(f.fieldName));
+                row.SetInt32Fast(f.column, idx >= 0 ? obj.GetFieldIntAt(idx) : obj.GetFieldInt(f.fieldName));
             } else if (dt == RecordDataType.Int64) {
-                row.SetInt64Fast(f.column, obj.GetFieldLong(f.fieldName));
+                row.SetInt64Fast(f.column, idx >= 0 ? obj.GetFieldLongAt(idx) : obj.GetFieldLong(f.fieldName));
             } else if (dt == RecordDataType.Float64) {
-                row.SetFloat64Fast(f.column, obj.GetFieldDouble(f.fieldName));
+                row.SetFloat64Fast(f.column, idx >= 0 ? obj.GetFieldDoubleAt(idx) : obj.GetFieldDouble(f.fieldName));
             } else if (dt == RecordDataType.Float32) {
-                row.SetFloat32(f.colName, (float)obj.GetFieldDouble(f.fieldName));
+                double dv = idx >= 0 ? obj.GetFieldDoubleAt(idx) : obj.GetFieldDouble(f.fieldName);
+                row.SetFloat32(f.colName, (float)dv);
             } else if (dt == RecordDataType.Bool) {
-                row.SetBoolFast(f.column, obj.GetFieldBool(f.fieldName));
+                row.SetBoolFast(f.column, idx >= 0 ? obj.GetFieldBoolAt(idx) : obj.GetFieldBool(f.fieldName));
             } else if (dt == RecordDataType.FixedStr || dt == RecordDataType.VarStr) {
-                row.SetStrFast(f.column, obj.GetFieldString(f.fieldName));
+                row.SetStrFast(f.column, idx >= 0 ? obj.GetFieldStringAt(idx) : obj.GetFieldString(f.fieldName));
             } else if (dt == RecordDataType.Blob) {
                 byte[] blob = (byte[])obj.GetFieldObject(f.fieldName);
                 if (blob != null) {

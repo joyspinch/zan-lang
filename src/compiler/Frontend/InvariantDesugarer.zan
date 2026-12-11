@@ -1,0 +1,211 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// S27 compile-time desugaring for [Invariant] methods:
+// When Zan.Game.Foundation.IInvariantProvider is present in the compilation units,
+// any class declaring non-static parameterless [Invariant] methods automatically
+// implements Zan.Game.Foundation.IInvariantProvider with direct static calls
+// (InvariantNames + CheckInvariants), eliminating runtime reflection.
+public class InvariantDesugarer {
+    public static void DesugarAll(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        List<int> unitRoots
+    ) {
+        if (arena == null || interner == null || unitRoots == null || unitRoots.Count == 0) {
+            return;
+        }
+
+        if (!InvariantDesugarer.HasInvariantProviderInterface(arena, interner, unitRoots)) {
+            return;
+        }
+
+        int initialUnits = unitRoots.Count;
+        for (int u = 0; u < initialUnits; u = u + 1) {
+            InvariantDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, unitRoots[u]);
+        }
+    }
+
+    private static bool HasInvariantProviderInterface(AstArena arena, StringInterner interner, List<int> unitRoots) {
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            if (InvariantDesugarer.FindProviderInNode(arena, interner, unitRoots[u], "")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool FindProviderInNode(AstArena arena, StringInterner interner, int nodeId, string curNs) {
+        if (nodeId < 0) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.InterfaceDecl && n.NameId > 0) {
+            if (curNs == "Zan.Game.Foundation" && interner.Get(n.NameId) == "IInvariantProvider") {
+                return true;
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            string activeNs = curNs;
+            if (n.Kind == AstKind.Namespace && n.NameId > 0) {
+                string nsPart = interner.Get(n.NameId);
+                activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    string nsPart = interner.Get(cn.NameId);
+                    activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+                    continue;
+                }
+                if (InvariantDesugarer.FindProviderInNode(arena, interner, cid, activeNs)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void RewriteNode(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        int nodeId
+    ) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                InvariantDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, arena.GetChild(nodeId, i));
+            }
+            return;
+        }
+        if (n.Kind != AstKind.ClassDecl) {
+            return;
+        }
+
+        List<string> invNames = new List<string>();
+        bool hasProviderMethods = false;
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int memId = arena.GetChild(nodeId, i);
+            AstNode mem = arena.GetNode(memId);
+            if (mem.Kind == AstKind.ClassDecl) {
+                InvariantDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, memId);
+                continue;
+            }
+            if (mem.Kind != AstKind.MethodDecl || mem.NameId <= 0) {
+                continue;
+            }
+            string mName = interner.Get(mem.NameId);
+            if (mName == "InvariantNames" || mName == "CheckInvariants") {
+                hasProviderMethods = true;
+            }
+            if ((mem.Flags & AstFlags.Static()) != 0 || mem.ListLen != 0 || mem.C >= 0) {
+                continue;
+            }
+            if (InvariantDesugarer.HasInvariantAttr(arena, interner, mem.D)) {
+                if (!invNames.Contains(mName)) {
+                    invNames.Add(mName);
+                }
+            }
+        }
+
+        if (invNames.Count == 0 || hasProviderMethods) {
+            return;
+        }
+
+        // 1. Add Zan.Game.Foundation.IInvariantProvider to the class base type list.
+        AstNode ifaceRef = new AstNode(AstKind.TypeNamed, n.Span);
+        ifaceRef.NameId = interner.Intern("Zan.Game.Foundation.IInvariantProvider");
+        int ifaceNodeId = arena.AllocNode(ifaceRef);
+
+        List<int> bases = new List<int>();
+        if (n.B >= 0) {
+            AstNode bList = arena.GetNode(n.B);
+            for (int i = 0; i < bList.ListLen; i = i + 1) {
+                bases.Add(arena.GetChild(n.B, i));
+            }
+        }
+        bases.Add(ifaceNodeId);
+        AstNode newBases = new AstNode(AstKind.NodeList, n.Span);
+        n.B = arena.AllocNodeWithChildren(newBases, bases);
+
+        // 2. Parse synthetic InvariantNames() and CheckInvariants() methods and splice into class.
+        string clsName = n.NameId > 0 ? interner.Get(n.NameId) : "AnonSim";
+        StringBuilder sb = new StringBuilder();
+        sb.Append("class ZanInvariantStub {\n");
+        sb.Append("    public System.Collections.Generic.List<string> InvariantNames() {\n");
+        sb.Append("        System.Collections.Generic.List<string> names = new System.Collections.Generic.List<string>();\n");
+        for (int i = 0; i < invNames.Count; i = i + 1) {
+            sb.Append("        names.Add(\"");
+            sb.Append(invNames[i]);
+            sb.Append("\");\n");
+        }
+        sb.Append("        return names;\n");
+        sb.Append("    }\n");
+        sb.Append("    public string CheckInvariants() {\n");
+        for (int i = 0; i < invNames.Count; i = i + 1) {
+            sb.Append("        if (!this.");
+            sb.Append(invNames[i]);
+            sb.Append("()) { return \"");
+            sb.Append(invNames[i]);
+            sb.Append("\"; }\n");
+        }
+        sb.Append("        return \"\";\n");
+        sb.Append("    }\n");
+        sb.Append("}\n");
+
+        string src = sb.ToString();
+        int fileId = sourceMap.AddFile("<invariant:" + clsName + ">", src);
+        Lexer lexer = new Lexer(fileId, src, interner, diag, target);
+        List<Token> tokens = lexer.Tokenize();
+        int genUnit = parser.ParseUnit(fileId, tokens);
+
+        List<int> members = new List<int>();
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            members.Add(arena.GetChild(nodeId, i));
+        }
+
+        AstNode uNode = arena.GetNode(genUnit);
+        if (uNode.ListLen > 0) {
+            int stubId = arena.GetChild(genUnit, 0);
+            AstNode stub = arena.GetNode(stubId);
+            for (int i = 0; i < stub.ListLen; i = i + 1) {
+                members.Add(arena.GetChild(stubId, i));
+            }
+        }
+
+        ChildSlice slice = arena.AddChildList(members);
+        n.ListStart = slice.Start;
+        n.ListLen = slice.Length;
+        arena.SetNode(nodeId, n);
+    }
+
+    private static bool HasInvariantAttr(AstArena arena, StringInterner interner, int attrListId) {
+        if (attrListId < 0) { return false; }
+        AstNode list = arena.GetNode(attrListId);
+        if (list.Kind != AstKind.NodeList) { return false; }
+        for (int i = 0; i < list.ListLen; i = i + 1) {
+            AstNode an = arena.GetNode(arena.GetChild(attrListId, i));
+            if (an.Kind == AstKind.AttrNode && an.NameId > 0) {
+                string name = interner.Get(an.NameId);
+                if (name == "Invariant" || name == "InvariantAttribute" ||
+                    name == "Zan.Game.Foundation.Invariant" || name == "Zan.Game.Foundation.InvariantAttribute") {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
