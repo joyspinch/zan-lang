@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Zan.Gui.Backend;
 
 using Zan.Gui.Core.Styling;
@@ -62,6 +63,43 @@ public class BackdropPainter {
         App host = app;
         return host != null && host.window != null && host.window.GetHandle() != 0;
     }
+    // 动态背景是否实际生效：需开启且有效果；原生毛玻璃不画；异形窗口只支持单块圆角矩形
+    // （效果画在其内切矩形里，不碰圆角与投影带）。
+    public bool FxActive() {
+        App host = app;
+        if (host == null || host.glassNative || this.EffectiveFx() <= 0) { return false; }
+        return host.shapeMode == 0 || host.BackdropShape() != null;
+    }
+    // 按指定相位（毫秒）把当前动态背景画到整个画布（异形窗口为轮廓内切矩形）；
+    // 供确定性像素用例与自定义驱动使用，不排动画帧。
+    public void PaintFxAt(int phaseMs) {
+        App host = app;
+        if (host == null || host.canvas == null || host.theme == null || !this.FxActive()) { return; }
+        int x = 0;
+        int y = 0;
+        int w = host.canvas.Width();
+        int h = host.canvas.Height();
+        if (!this.FxBounds(ref x, ref y, ref w, ref h)) { return; }
+        BackdropFx.PaintFx(host, host.canvas, this.EffectiveFx(), x, y, w, h, phaseMs, host.theme, host.dpiScale);
+    }
+    // 异形窗口把效果区域收进轮廓内切矩形；不支持的轮廓返回 false。
+    private bool FxBounds(ref int x, ref int y, ref int w, ref int h) {
+        App host = app;
+        if (host == null) { return false; }
+        if (host.shapeMode == 0) { return w > 0 && h > 0; }
+        WindowShapeRegion shape = host.BackdropShape();
+        if (shape == null) { return false; }
+        PreparedShapeItem pixels = new PreparedShapeItem(shape, host.dpiScale);
+        int x0 = pixels.in1X1 > x ? pixels.in1X1 : x;
+        int y0 = pixels.in1Y1 > y ? pixels.in1Y1 : y;
+        int x1 = pixels.in1X2 < x + w ? pixels.in1X2 : x + w;
+        int y1 = pixels.in1Y2 < y + h ? pixels.in1Y2 : y + h;
+        x = x0;
+        y = y0;
+        w = x1 - x0;
+        h = y1 - y0;
+        return w > 0 && h > 0;
+    }
     // 用户选定的效果种类；-1 = 跟随皮肤。
     public int FxKindOverride() { return fxKindOverride; }
     public int EffectiveFx() {
@@ -77,9 +115,9 @@ public class BackdropPainter {
     // 失焦窗口自动降频至低功耗节拍，避免后台持续占用 CPU/GPU。
     private void PaintSkinFx(int x, int y, int w, int h) {
         App host = app;
-        if (host == null || host.canvas == null || w <= 0 || h <= 0) { return; }
+        if (host == null || host.canvas == null || w <= 0 || h <= 0 || !this.FxActive()) { return; }
+        if (!this.FxBounds(ref x, ref y, ref w, ref h)) { return; }
         int kind = this.EffectiveFx();
-        if (kind <= 0) { return; }
         bool liveWin = host.window != null && host.window.GetHandle() != 0;
         if (liveWin && !BackendWindow.frozenTick && !host.window.IsVisible()) { return; }
         int interval = BackdropFx.IntervalMs(kind);
@@ -129,14 +167,88 @@ public class BackdropPainter {
         }
     }
 
+    // 静态底图快照：异形窗口的投影 + 轮廓底色（整张画布）与渐变/壁纸底（背景矩形）
+    // 只在整帧时采集，键（主题代、画布、DPI、轮廓几何、渐变参数、槽位……）不变且快照
+    // 仍在时整块贴回，局部帧按脏区裁剪贴回。动态背景始终画在快照之上，不进快照。
+    private int[] snapKey;
+    private string snapSpec;
+    private bool snapValid;
+
+    private int[] BackgroundKey(int mode, int x, int y, int w, int h, int slot) {
+        App host = app;
+        Theme t = host.theme;
+        List<int> k = new List<int>();
+        k.Add(mode); k.Add(host.canvas.surfaceId); k.Add(host.canvas.Width()); k.Add(host.canvas.Height());
+        k.Add(slot); k.Add(host.bgThemeGen); k.Add(host.dpiScale); k.Add(host.metricsScale);
+        k.Add(t.gradient); k.Add(t.bgGradTop); k.Add(t.bgGradBottom); k.Add(t.glass);
+        if (mode == 1) {
+            k.Add(host.shapeMode); k.Add(host.shapeRadius); k.Add(host.shapeShadow);
+            k.Add(host.shapeOffX); k.Add(host.shapeOffY); k.Add(host.shapeRegions.Count);
+            for (int i = 0; i < host.shapeRegions.Count; i = i + 1) {
+                WindowShapeRegion r = host.shapeRegions[i];
+                k.Add(r.kind); k.Add(r.x); k.Add(r.y); k.Add(r.width); k.Add(r.height); k.Add(r.radius);
+            }
+        } else {
+            k.Add(x); k.Add(y); k.Add(w); k.Add(h); k.Add(host.WallpaperOpacity());
+        }
+        int[] key = new int[k.Count];
+        for (int j = 0; j < k.Count; j = j + 1) { key[j] = k[j]; }
+        return key;
+    }
+
+    private string BackgroundSpec(int mode) {
+        App host = app;
+        if (mode == 1) { return host.shapeSpec != null ? host.shapeSpec : ""; }
+        return host.Skin.bgImagePath != null ? host.Skin.bgImagePath : "";
+    }
+
+    private bool SnapshotMatches(int[] key, string spec) {
+        if (!snapValid || snapKey == null || snapKey.Length != key.Length || snapSpec != spec) { return false; }
+        for (int i = 0; i < key.Length; i = i + 1) {
+            if (snapKey[i] != key[i]) { return false; }
+        }
+        return true;
+    }
+
+    // 用快照贴回背景；未命中返回 false（并作废旧快照，直到下一次整帧重新采集）。
+    private bool RestoreBackground(int[] key, string spec, int x, int y, int w, int h, int slot) {
+        App host = app;
+        if (this.SnapshotMatches(key, spec) && host.canvas.RestoreRect(x, y, w, h, slot)) { return true; }
+        snapValid = false;
+        return false;
+    }
+
+    // 局部帧的裁剪外像素不是本帧底图，不能采集。
+    private void CaptureBackground(int[] key, string spec, int x, int y, int w, int h, int slot) {
+        App host = app;
+        if (host.Damage.partialFrame) { return; }
+        host.canvas.SnapshotRect(x, y, w, h, slot);
+        snapKey = key;
+        snapSpec = spec;
+        snapValid = true;
+    }
+
     public void RenderBackground(int x, int y, int w, int h, int slot) {
         App host = app;
         if (host == null || host.canvas == null || host.theme == null) { return; }
         Canvas c = host.canvas;
         Theme t = host.theme;
         if (host.shapeMode != 0) {
-            if (host.shapeShadow > 0) { this.PaintShapeShadow(); }
-            this.PaintShapeFill();
+            if (host.shapeRegions != null && host.shapeRegions.Count > 0 && slot >= 0) {
+                int cw = c.Width();
+                int ch = c.Height();
+                int[] key = this.BackgroundKey(1, 0, 0, cw, ch, slot);
+                string spec = this.BackgroundSpec(1);
+                if (!this.RestoreBackground(key, spec, 0, 0, cw, ch, slot)) {
+                    if (host.shapeShadow > 0) { this.PaintShapeShadow(); }
+                    this.PaintShapeFill();
+                    this.CaptureBackground(key, spec, 0, 0, cw, ch, slot);
+                }
+            } else {
+                if (host.shapeShadow > 0) { this.PaintShapeShadow(); }
+                this.PaintShapeFill();
+            }
+            this.PaintSkinFx(0, 0, c.Width(), c.Height());
             return;
         }
         if (host.IsTransparent()) { return; }
@@ -154,20 +266,28 @@ public class BackdropPainter {
             return;
         }
         if (t.gradient != 0 || host.Skin.bgImagePath != "") {
+            int[] key = this.BackgroundKey(2, x, y, w, h, slot);
+            string spec = this.BackgroundSpec(2);
+            if (slot < 0 || !this.RestoreBackground(key, spec, x, y, w, h, slot)) {
+                c.PushClip(x, y, w, h);
+                try {
+                    if (t.gradient != 0 && (t.bgGradTop != 0 || t.bgGradBottom != 0)) {
+                        int top = t.bgGradTop != 0 ? t.bgGradTop : t.bgGradBottom;
+                        int bot = t.bgGradBottom != 0 ? t.bgGradBottom : t.bgGradTop;
+                        c.FillVGrad(x, y, w, h, top, bot);
+                    } else {
+                        StyleBox bgStyle = Style.FullRef(host, "windowbg", "", "", Style.SNormal());
+                        c.FillRect(x, y, w, h, bgStyle.BgOr(0));
+                    }
+                    this.RenderWallpaperImage(x, y, w, h);
+                } finally { c.PopClip(); }
+                if (slot >= 0) { this.CaptureBackground(key, spec, x, y, w, h, slot); }
+            }
             c.PushClip(x, y, w, h);
-            try {
-                if (t.gradient != 0 && (t.bgGradTop != 0 || t.bgGradBottom != 0)) {
-                    int top = t.bgGradTop != 0 ? t.bgGradTop : t.bgGradBottom;
-                    int bot = t.bgGradBottom != 0 ? t.bgGradBottom : t.bgGradTop;
-                    c.FillVGrad(x, y, w, h, top, bot);
-                } else {
-                    StyleBox bgStyle = Style.FullRef(host, "windowbg", "", "", Style.SNormal());
-                    c.FillRect(x, y, w, h, bgStyle.BgOr(0));
-                }
-                this.RenderWallpaperImage(x, y, w, h);
-                this.PaintSkinFx(x, y, w, h);
-            } finally { c.PopClip(); }
+            try { this.PaintSkinFx(x, y, w, h); }
+            finally { c.PopClip(); }
         } else {
+            snapValid = false;
             StyleBox bgStyle = host.CachedWindowBgStyle();
             c.FillRect(x, y, w, h, bgStyle.BgOr(0));
             this.PaintSkinFx(x, y, w, h);

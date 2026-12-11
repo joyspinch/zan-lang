@@ -31,6 +31,30 @@ internal class GuiBlurCacheSlot {
     }
 }
 
+// 静态毛玻璃终帧缓存（BeginStaticGlass/EndStaticGlass）：每个模糊槽一条，存整块输入底图与
+// 合成后的终帧像素。下一帧同一表面、同一几何与外观键、底图逐像素相同时直接贴回终帧，
+// 跳过模糊 + 着色 + 光泽三遍合成。
+internal class GuiStaticGlassSlot {
+    public bool Valid;
+    public bool Pending;
+    public int SurfaceId;
+    public int X0;
+    public int Y0;
+    public int Width;
+    public int Height;
+    public int[] Key;
+    public uint[] Input;
+    public uint[] Final;
+    public long LastUse;
+
+    public GuiStaticGlassSlot() {
+        this.SurfaceId = -1;
+        this.Key = new int[0];
+        this.Input = new uint[0];
+        this.Final = new uint[0];
+    }
+}
+
 internal class GuiRoundShadowTile {
     public int Width;
     public int Height;
@@ -46,6 +70,11 @@ public class CpuGuiBackend : IGuiBackend {
     private const int MaxBlurSlots = 256;
 
     private Dictionary<int, GuiBlurCacheSlot> blurCache;
+    // 静态毛玻璃终帧缓存：全部槽合计像素上限 64 MiB（输入 + 终帧），超出按 LRU 逐出。
+    private const long MaxStaticGlassBytes = 67108864L;
+    private Dictionary<int, GuiStaticGlassSlot> glassCache;
+    private long glassBytes;
+    private long glassTick;
     private byte[] polyCov;
     private int polyCovW;
     private int polyCovH;
@@ -110,6 +139,7 @@ public class CpuGuiBackend : IGuiBackend {
 
     public CpuGuiBackend() {
         this.blurCache = new Dictionary<int, GuiBlurCacheSlot>();
+        this.glassCache = new Dictionary<int, GuiStaticGlassSlot>();
         this.polyCov = new byte[0];
         this.polyCovW = 0;
         this.polyCovH = 0;
@@ -2050,6 +2080,7 @@ public class CpuGuiBackend : IGuiBackend {
                           cacheEntry.Pixels.Length >= rw * rh;
             if (geomOk && dirty != 0) { srcHash = CpuGuiBackend.HashBlurSource(surface, x0, y0, rw, rh); }
             if (geomOk && (dirty == 0 || (covers && srcHash == cacheEntry.SourceHash))) {
+                CpuGuiBackend.RecordStat(6, (long)rw * (long)rh);
                 CpuGuiBackend.WriteBlurredRegion(surface, cacheEntry.Pixels, x0, y0, rw, rh, cornerRadius, cornerMask);
                 return;
             }
@@ -2059,6 +2090,7 @@ public class CpuGuiBackend : IGuiBackend {
         // 裁剪没盖住整块区域还得重算：区域里裁剪外的像素是上一帧的成品（已模糊+着色），
         // 拿来当模糊源会糊上一层旧玻璃。记一次 partial miss，App 据此把下一帧损伤扩到整块面板。
         if (!covers) { CpuGuiBackend.BlurPartialMisses = CpuGuiBackend.BlurPartialMisses + 1; }
+        CpuGuiBackend.RecordStat(5, (long)rw * (long)rh);
         bool storeInCache = useCache && cacheEntry != null;
         int neededPx = rw * rh;
         this.EnsureBlurScratch(rw, rh, !storeInCache);
@@ -2154,6 +2186,7 @@ public class CpuGuiBackend : IGuiBackend {
         }
         CpuGuiBackend.CopyRows(surface.Pixels, y0 * surface.Stride + x0, surface.Stride, buf, 0, rw, rw, rh);
         surface.SnapshotMetas[slot] = new GuiSnapshotMeta(x0, y0, rw, rh, true);
+        CpuGuiBackend.RecordStat(8, (long)needed);
     }
 
     public void SnapshotPatch(GuiSurface surface, int x, int y, int w, int h, int slot) {
@@ -2205,6 +2238,116 @@ public class CpuGuiBackend : IGuiBackend {
         surface.MarkDirty(rx0, ry0, rx1, ry1);
         CpuGuiBackend.CopyRows(buf, (ry0 - meta.Y0) * meta.Width + (rx0 - meta.X0), meta.Width,
                                surface.Pixels, ry0 * surface.Stride + rx0, surface.Stride, rx1 - rx0, ry1 - ry0);
+        CpuGuiBackend.RecordStat(9, (long)(rx1 - rx0) * (long)(ry1 - ry0));
+        return true;
+    }
+
+    // ---- Static glass ----
+
+    // 静态毛玻璃命中：同槽同表面、同几何同外观键、裁剪盖住整块、底图逐像素相同 → 贴回终帧并返回 true。
+    // 未命中且裁剪盖住整块时记下输入底图并挂起，调用方照常合成后由 EndStaticGlass 收下终帧；
+    // 裁剪没盖住（局部重绘）既不命中也不采集：区域外像素是上一帧成品，不能当底图。
+    public bool BeginStaticGlass(GuiSurface surface, int slot, int x, int y, int w, int h, int[] key, bool dirty) {
+        if (surface == null || !surface.IsValid() || key == null || w <= 0 || h <= 0) { return false; }
+        if (slot < 0 || slot >= CpuGuiBackend.MaxBlurSlots) { return false; }
+        GuiStaticGlassSlot entry = null;
+        if (!this.glassCache.TryGetValue(slot, out entry) || entry == null) {
+            entry = new GuiStaticGlassSlot();
+            this.glassCache[slot] = entry;
+        }
+        bool inside = x >= 0 && y >= 0 && x + w <= surface.Width && y + h <= surface.Height;
+        bool covers = inside && surface.ClipCovers(x, y, x + w, y + h);
+        int px = w * h;
+        bool sameGeom = covers && entry.SurfaceId == surface.Id && entry.X0 == x && entry.Y0 == y
+            && entry.Width == w && entry.Height == h && (entry.Valid || entry.Pending);
+        bool sameSource = sameGeom && CpuGuiBackend.SameRows(surface, x, y, w, h, entry.Input);
+        if (sameSource && entry.Valid && CpuGuiBackend.SameGlassKey(entry.Key, key)) {
+            this.glassTick = this.glassTick + 1L;
+            entry.LastUse = this.glassTick;
+            entry.Pending = false;
+            surface.MarkDirty(x, y, x + w, y + h);
+            CpuGuiBackend.CopyRows(entry.Final, 0, w, surface.Pixels, y * surface.Stride + x, surface.Stride, w, h);
+            CpuGuiBackend.RecordStat(9, (long)px);
+            return true;
+        }
+        entry.Valid = false;
+        entry.Pending = false;
+        // 模糊槽只按采样哈希判底图变化：逐像素比对已证实底图变了，就作废该槽强制重算。
+        if (dirty && covers && !sameSource) {
+            GuiBlurCacheSlot blurEntry = null;
+            if (this.blurCache.TryGetValue(slot, out blurEntry) && blurEntry != null) { blurEntry.Valid = false; }
+        }
+        if (!covers) { return false; }
+        if (entry.Input.Length < px) {
+            this.glassBytes = this.glassBytes - (long)(entry.Input.Length + entry.Final.Length) * 4L;
+            this.EvictStaticGlass(slot, (long)px * 8L);
+            entry.Input = new uint[px];
+            entry.Final = new uint[px];
+            this.glassBytes = this.glassBytes + (long)px * 8L;
+        }
+        CpuGuiBackend.CopyRows(surface.Pixels, y * surface.Stride + x, surface.Stride, entry.Input, 0, w, w, h);
+        CpuGuiBackend.RecordStat(8, (long)px);
+        int[] k = new int[key.Length];
+        for (int i = 0; i < key.Length; i = i + 1) { k[i] = key[i]; }
+        entry.Key = k;
+        entry.SurfaceId = surface.Id;
+        entry.X0 = x; entry.Y0 = y; entry.Width = w; entry.Height = h;
+        this.glassTick = this.glassTick + 1L;
+        entry.LastUse = this.glassTick;
+        entry.Pending = true;
+        return false;
+    }
+
+    public void EndStaticGlass(GuiSurface surface, int slot) {
+        if (surface == null || !surface.IsValid()) { return; }
+        GuiStaticGlassSlot entry = null;
+        if (!this.glassCache.TryGetValue(slot, out entry) || entry == null || !entry.Pending) { return; }
+        entry.Pending = false;
+        int x = entry.X0; int y = entry.Y0; int w = entry.Width; int h = entry.Height;
+        if (entry.SurfaceId != surface.Id || x + w > surface.Width || y + h > surface.Height
+            || !surface.ClipCovers(x, y, x + w, y + h)) {
+            return;
+        }
+        CpuGuiBackend.CopyRows(surface.Pixels, y * surface.Stride + x, surface.Stride, entry.Final, 0, w, w, h);
+        CpuGuiBackend.RecordStat(8, (long)(w * h));
+        entry.Valid = true;
+    }
+
+    private void EvictStaticGlass(int keep, long incoming) {
+        while (this.glassBytes + incoming > CpuGuiBackend.MaxStaticGlassBytes) {
+            int victim = -1;
+            long oldest = 0L;
+            foreach (int k in this.glassCache.Keys) {
+                GuiStaticGlassSlot e = this.glassCache[k];
+                if (k == keep || e.Input.Length == 0) { continue; }
+                if (victim < 0 || e.LastUse < oldest) { victim = k; oldest = e.LastUse; }
+            }
+            if (victim < 0) { return; }
+            GuiStaticGlassSlot gone = this.glassCache[victim];
+            this.glassBytes = this.glassBytes - (long)(gone.Input.Length + gone.Final.Length) * 4L;
+            this.glassCache.Remove(victim);
+        }
+    }
+
+    private static bool SameGlassKey(int[] a, int[] b) {
+        if (a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static bool SameRows(GuiSurface surface, int x, int y, int w, int h, uint[] stored) {
+        if (stored.Length < w * h) { return false; }
+        uint[] px = surface.Pixels;
+        int stride = surface.Stride;
+        for (int j = 0; j < h; j = j + 1) {
+            int src = (y + j) * stride + x;
+            int dst = j * w;
+            for (int i = 0; i < w; i = i + 1) {
+                if (px[src + i] != stored[dst + i]) { return false; }
+            }
+        }
         return true;
     }
 
@@ -2999,6 +3142,8 @@ public class CpuGuiBackend : IGuiBackend {
     // 窗口最小化或后台空闲时释放 CPU 模糊槽缓存与动态扩大的临时缓冲数组。
     public void TrimIdleMemory() {
         if (this.blurCache != null) { this.blurCache.Clear(); }
+        if (this.glassCache != null) { this.glassCache.Clear(); }
+        this.glassBytes = 0L;
         this.polyCov = new byte[0];
         this.polyCovW = 0;
         this.polyCovH = 0;
