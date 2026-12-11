@@ -331,7 +331,9 @@ if(DET_STAMP)
         set(_output_args -o ${DET_STAMP}.ir)
       endif()
       execute_process(
-        COMMAND ${_compiler} ${SRC} ${ZANC_ARGS} ${_default_opt_args} --emit-ir ${_output_args}
+        # Same project/stdlib roots as the compile above: without them a case that
+        # uses stdlib-only types (Binding<T>, Directory, the stdlib HashSet) fails here.
+        COMMAND ${_compiler} ${SRC} ${ZANC_ARGS} ${_default_opt_args} --package-project ${WORKDIR} --emit-ir ${_output_args}
         RESULT_VARIABLE rc
         OUTPUT_VARIABLE ir
         ERROR_VARIABLE  err)
