@@ -570,6 +570,7 @@ GUI 窗口 HTML 与片段在发布时逐项声明，每项传入 `--embed <文�
 | `ZAN_LINK_ECHO` | 回显链接命令（含 Unix 宿主 `cc` 链接，可看分片对象是否在链接行上） |
 | `ZAN_CODEGEN_SPLIT` | 内联完成后的模块 ≥20 万条指令时，按 `llvm::SplitModule` 切成多份、多线程并行跑 LLVM 管线的后半段（向量化/展开/收尾清理）与目标文件代码生成（各线程独立 LLVMContext/TargetMachine，额外分区 `<out>.o.p<N>.o` 一并链接）；只影响本机、非交叉、非 `-g`、非库构建，不影响内联与运行速度。`=0` 关闭，`=N` 强制 N 份（上限 16，保持链接命令行短于 cmd.exe 的 8191 字符） |
 | `ZAN_OPT_SPLIT` | `=0` 时 LLVM 管线整段在优化阶段对整模块跑完（旧行为，仅供 A/B）。默认直接产出目标文件的构建只在优化阶段跑 `default<ON>` 的前半段（内联 + 函数化简，需整模块），后半段留到目标文件发射：切分时逐分区并行跑，不切分时整模块跑，结果与一段跑相同（`--emit-ir`、`ZAN_OPT_PIPELINE`、`ZAN_DUMP_OPT_IR` 自动走一段） |
+| `ZAN_LLVM_FLAGS` | 非空时以空格分隔的 LLVM 命令行开关替换默认集合（`none` = 一个也不设），仅供 A/B 与应急关闭。默认：速度档（`-O2`/`-O3`、`--publish --release`）开 `-enable-nontrivial-unswitch`，把循环不变的空接收者守卫等条件外提成循环前一次判定（非空副本可向量化）；体积档（`-Os`/`-Oz`、裸 `--publish`）与 `-O0`/`-O1` 不开。开关是进程全局的，fork 出的代码生成单元继承 |
 | `ZAN_SHARD` / `ZAN_NO_SHARD` | `ZAN_SHARD=1` 打开优化**前**分片（本机非交叉）：峰值内存与编译时间更低（自举编译器约 400MB/22s 对整模块 1.3GB/35s），但跨分片不内联，产物慢 10–20%；`ZAN_SHARD=0` 或 `ZAN_NO_SHARD=1` 关闭。`ZAN_SHARD_MAX_FN` / `ZAN_SHARD_MAX_INSN` 调单片上限 |
 | `ZAN_SPLIT_TRACE` | 非空时打印切分阶段各步的进程内存（切分前 / 分区序列化后 / 释放原模块后 / 并行发射后） |
 | `ZAN_HUGE_FN` | `-O2`/`-O3` 时，优化前指令数超过此值（默认 4000，`0` 关闭）的函数加 `optsize`，降低往超大分派函数里内联的阈值 |

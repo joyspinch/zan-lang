@@ -31,4 +31,12 @@ if(NOT ((_sum_fn MATCHES "${_typed_gep}" AND _sum_fn MATCHES "load i32, ptr %arr
         OR _sum_fn MATCHES "lw\\.esz\\.hoist"))
   message(FATAL_ERROR "run_list_width_hoist_ir: Program_SumInts neither monomorphized to direct i32 GEP nor hoisted width check")
 endif()
+# The null-receiver guard on the loop-invariant parameter `l` is unswitched out of
+# the loop (-enable-nontrivial-unswitch at -O2): one `%recv.null` test before the
+# loop, not one per (unrolled) iteration.
+string(REGEX MATCHALL "br i1 %recv\\.null[^\n]*" _null_brs "${_sum_fn}")
+list(LENGTH _null_brs _null_br_count)
+if(_null_br_count GREATER 1)
+  message(FATAL_ERROR "run_list_width_hoist_ir: Program_SumInts tests the receiver for null ${_null_br_count} times; the loop-invariant guard was not unswitched out of the loop")
+endif()
 message(STATUS "run_list_width_hoist_ir: ok")
