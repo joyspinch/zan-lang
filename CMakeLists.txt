@@ -8400,13 +8400,6 @@ if(Python3_Interpreter_FOUND)
       --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/diag-fixits)
   set_tests_properties(diag_fixits_apply PROPERTIES TIMEOUT 600)
-  # S20（docs/ZAN_STANDARD.md §5）：窗体同名 .html 里写错的处理器名/绑定路径/挂载字段
-  # 编译期报在属性值上（E2112/E2113/E2114）并给补丁；应用后通过，--embed 的标记同样配对。
-  add_test(NAME markup_check_compile
-    COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_markup_check.py
-      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
-      --work ${CMAKE_BINARY_DIR}/test-out/markup-check)
-  set_tests_properties(markup_check_compile PROPERTIES TIMEOUT 600)
   # P2 验收（ZAN_STANDARD §8）：从 GUI 模板生成工程后通过 zan-check
   # 的 ui 步（S22，三档 DPI）。每个模板编两次，约一小时，只进 full 档。
   add_test(NAME template_ui_check

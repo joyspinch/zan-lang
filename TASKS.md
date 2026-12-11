@@ -6,12 +6,6 @@
 
 ---
 
-## 批次 2 · Layer 0 唯一宪法地基（根修·解锁全仓，最优先）
-
-- [ ] B-ID232 〔根修·解锁 B-ID238/247〕包依赖图、命名空间归位与编译器脱钩（`System.IO`/`System.Text`/`System.Diagnostics` 跨 `stdlib/`/`packages/` 撕裂已消除，`Zan.Mvc`/`Zan.Web` 命名空间倒挂已纠正，`DataFrame.RollingWindow`/`Desktop.AutomationWindow`/`Gui.Backend.BackendWindow` 均已消歧；88/88 全部包已完成 `包名 = 根目录 = 命名空间前缀` 对齐，含 14 个 `Zan.Gui*` 包 ① 已完成）：② 清除自举编译器内剩余 GUI 特权钩子（`DesignScanDirs`/`MarkupChecker`/`ControlCatalogSynth`/`CatalogPullIn`，前置 `B-ID244 ①` 已完成）。
-
----
-
 ## 批次 3 · Layer 1 唯一生产自举编译器重建（Zan MIR + LLVM C-API）
 
 - [ ] B-ID235 完善 `src/compiler/` 结构化 **Zan MIR** 与唯一 ABI 闭环：① 将 MIR 从平铺局部槽（`MirLocal`）升级为 CFG + SSA/Phi + 显式 Ownership/ARC/Effect 指令，落地更深层的跨块借用/逃逸消除；② 收口值类型零装箱、`$__Canon + __gctx` 与单态化双路径及 conformance → 100%；③ 落地 `docs/OBJECT_LAYOUT.md` §5.2 的 `swifterror` / 隐式错误返回通道 ABI，替代当前逐调用点检查 TLS `PendingExc` 槽。
@@ -32,4 +26,4 @@
 ## 批次 6 · Layer 4 全栈去运行期反射与商用 1.0 定标
 
 - [ ] B-ID246 〔前置 B-ID235〕编译期源生成彻底替代运行期反射 & S6 全面落地：① `Zan.Json`、`Zan.Data` ORM（删除 `OrmProbeConstants` 的 `CreateInstance()` 哑对象哨兵与 `RecordBinding` 字符串反射）、`Zan.Game` `[Invariant]` 全部切至编译期静态代码生成；② 清除 `Zan.Data`、`Zan.Mvc`、`Zan.Web` 的裸字符串 SQL/HTML 拼接接口，全线切换 S6 上下文感知安全插值。
-- [ ] B-ID247 〔前置 B-ID238、B-ID244、B-ID246〕商用 1.0 对外差异化验证与门禁锁死：在 Windows / macOS / Linux 三端完成与 C# NativeAOT / Go / Rust 同场景对比基准（启动耗时、常驻内存、HTTP QPS/P99、GUI 帧抖动、单文件发布体积），全部达标并锁入 CI 永久红线。
+- [ ] B-ID247 〔前置 B-ID238、B-ID246〕商用 1.0 对外差异化验证与门禁锁死：在 Windows / macOS / Linux 三端完成与 C# NativeAOT / Go / Rust 同场景对比基准（启动耗时、常驻内存、HTTP QPS/P99、GUI 帧抖动、单文件发布体积），全部达标并锁入 CI 永久红线。
