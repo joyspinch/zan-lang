@@ -185,6 +185,71 @@ public class ConstFoldAndDcePass {
                     } else {
                         cKind[dst] = 0;
                     }
+                } else if (inst.Op == MirOp.Phi && dst >= 0 && !addrTaken[dst]) {
+                    int aggKind = -1;
+                    long aggInt = 0L;
+                    double aggFloat = 0.0;
+                    int uniqueIn = -1;
+                    bool sameConst = true;
+                    bool sameLocal = true;
+                    bool hasNonSelf = false;
+                    for (int pi = 1; pi < inst.ArgLen; pi = pi + 2) {
+                        int inLoc = fn.ArgPool[inst.ArgStart + pi];
+                        if (inLoc == dst) { continue; }
+                        hasNonSelf = true;
+                        if (inLoc < 0 || inLoc >= nLocals || fn.Locals[inLoc].TypeId != fn.Locals[dst].TypeId) {
+                            sameConst = false;
+                        }
+                        if (sameConst) {
+                            int ik = globalKind[inLoc];
+                            if (ik == 0) {
+                                sameConst = false;
+                            } else if (aggKind < 0) {
+                                aggKind = ik;
+                                aggInt = globalInt[inLoc];
+                                aggFloat = globalFloat[inLoc];
+                            } else if (ik != aggKind ||
+                                       ((ik == 1 || ik == 2) && globalInt[inLoc] != aggInt) ||
+                                       (ik == 3 && globalFloat[inLoc] != aggFloat)) {
+                                sameConst = false;
+                            }
+                        }
+                        if (sameLocal) {
+                            if (uniqueIn < 0) { uniqueIn = inLoc; }
+                            else if (uniqueIn != inLoc) { sameLocal = false; }
+                        }
+                    }
+                    if (!hasNonSelf) {
+                        blk.Insts[i] = MirInst.MakeConstNull(dst, inst.TypeId, inst.Span);
+                        cKind[dst] = 4;
+                        if (defCount[dst] == 1) { globalKind[dst] = 4; }
+                        folded = folded + 1;
+                    } else if (sameConst && aggKind > 0) {
+                        if (aggKind == 1) {
+                            blk.Insts[i] = MirInst.MakeConstInt(dst, inst.TypeId, aggInt, inst.Span);
+                            cKind[dst] = 1; cInt[dst] = aggInt;
+                            if (defCount[dst] == 1) { globalKind[dst] = 1; globalInt[dst] = aggInt; }
+                        } else if (aggKind == 2) {
+                            blk.Insts[i] = MirInst.MakeConstBool(dst, inst.TypeId, aggInt != 0L, inst.Span);
+                            cKind[dst] = 2; cInt[dst] = aggInt;
+                            if (defCount[dst] == 1) { globalKind[dst] = 2; globalInt[dst] = aggInt; }
+                        } else if (aggKind == 3) {
+                            blk.Insts[i] = MirInst.MakeConstFloat(dst, inst.TypeId, aggFloat, inst.Span);
+                            cKind[dst] = 3; cFloat[dst] = aggFloat;
+                            if (defCount[dst] == 1) { globalKind[dst] = 3; globalFloat[dst] = aggFloat; }
+                        } else {
+                            blk.Insts[i] = MirInst.MakeConstNull(dst, inst.TypeId, inst.Span);
+                            cKind[dst] = 4;
+                            if (defCount[dst] == 1) { globalKind[dst] = 4; }
+                        }
+                        folded = folded + 1;
+                    } else if (sameLocal && uniqueIn >= 0) {
+                        blk.Insts[i] = MirInst.MakeCopy(dst, inst.TypeId, uniqueIn, inst.Span);
+                        cKind[dst] = 0;
+                        folded = folded + 1;
+                    } else {
+                        cKind[dst] = 0;
+                    }
                 } else if (dst >= 0) {
                     cKind[dst] = 0;
                 }
@@ -471,30 +536,83 @@ public class ConstFoldAndDcePass {
                 pruned = pruned + 1;
             }
         }
-        if (pruned == 0) { return 0; }
+        if (pruned > 0) {
+            List<MirBlock> kept = new List<MirBlock>();
+            for (int b = 0; b < n; b = b + 1) {
+                if (!reach[b]) { continue; }
+                MirBlock blk = fn.Blocks[b];
+                blk.Id = remap[b];
+                MirTerm t = blk.Term;
+                if (t.TargetA >= 0 && t.TargetA < n) { t.TargetA = remap[t.TargetA]; }
+                if (t.TargetB >= 0 && t.TargetB < n) { t.TargetB = remap[t.TargetB]; }
+                blk.Term = t;
+                kept.Add(blk);
+            }
+            fn.Blocks = kept;
 
-        List<MirBlock> kept = new List<MirBlock>();
-        for (int b = 0; b < n; b = b + 1) {
-            if (!reach[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            blk.Id = remap[b];
-            MirTerm t = blk.Term;
-            if (t.TargetA >= 0 && t.TargetA < n) { t.TargetA = remap[t.TargetA]; }
-            if (t.TargetB >= 0 && t.TargetB < n) { t.TargetB = remap[t.TargetB]; }
-            blk.Term = t;
-            kept.Add(blk);
-        }
-        fn.Blocks = kept;
-
-        for (int c = 0; c < fn.SwitchCases.Count; c = c + 1) {
-            MirSwitchCase sc = fn.SwitchCases[c];
-            if (sc.TargetBlock >= 0 && sc.TargetBlock < n) {
-                sc.TargetBlock = remap[sc.TargetBlock];
-                fn.SwitchCases[c] = sc;
+            for (int c = 0; c < fn.SwitchCases.Count; c = c + 1) {
+                MirSwitchCase sc = fn.SwitchCases[c];
+                if (sc.TargetBlock >= 0 && sc.TargetBlock < n) {
+                    sc.TargetBlock = remap[sc.TargetBlock];
+                    fn.SwitchCases[c] = sc;
+                }
             }
         }
 
+        ConstFoldAndDcePass.ReconcilePhisWithCfg(fn, remap, pruned > 0);
         return pruned;
+    }
+
+    private static void ReconcilePhisWithCfg(MirFunc fn, int[] oldToNew, bool remapped) {
+        int nb = fn.Blocks.Count;
+        bool hasPhi = false;
+        for (int b = 0; b < nb && !hasPhi; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                if (blk.Insts[i].Op == MirOp.Phi) { hasPhi = true; break; }
+            }
+        }
+        if (!hasPhi) { return; }
+
+        bool[] reach = MirCfgUtil.ComputeReachability(fn);
+        List<List<int>> preds = MirCfgUtil.BuildPreds(fn, reach);
+        for (int b = 0; b < nb; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            List<int> ps = preds[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op != MirOp.Phi) { continue; }
+                List<int> nextArgs = new List<int>();
+                for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                    int rawPred = fn.ArgPool[inst.ArgStart + pi];
+                    int newPred = remapped
+                        ? ((rawPred >= 0 && rawPred < oldToNew.Length) ? oldToNew[rawPred] : -1)
+                        : rawPred;
+                    if (newPred < 0 || newPred >= nb || !reach[newPred]) { continue; }
+                    bool isPred = false;
+                    for (int k = 0; k < ps.Count; k = k + 1) {
+                        if (ps[k] == newPred) { isPred = true; break; }
+                    }
+                    if (!isPred) { continue; }
+                    bool seen = false;
+                    for (int k = 0; k < nextArgs.Count; k = k + 2) {
+                        if (nextArgs[k] == newPred) { seen = true; break; }
+                    }
+                    if (seen) { continue; }
+                    nextArgs.Add(newPred);
+                    nextArgs.Add(fn.ArgPool[inst.ArgStart + pi + 1]);
+                }
+                if (nextArgs.Count == 2) {
+                    blk.Insts[i] = MirInst.MakeCopy(inst.DstLocal, inst.TypeId, nextArgs[1], inst.Span);
+                } else if (nextArgs.Count == 0) {
+                    blk.Insts[i] = MirInst.MakeConstNull(inst.DstLocal, inst.TypeId, inst.Span);
+                } else {
+                    inst.ArgStart = fn.AppendArgs(nextArgs);
+                    inst.ArgLen = nextArgs.Count;
+                    blk.Insts[i] = inst;
+                }
+            }
+        }
     }
 
     private static int EliminateDeadInsts(MirFunc fn, TypeInterner types) {
@@ -570,6 +688,7 @@ public class ConstFoldAndDcePass {
             case MirOp.IndexAddr:
             case MirOp.IsInst:
             case MirOp.AsInst:
+            case MirOp.Phi:
                 return true;
             default:
                 return false;

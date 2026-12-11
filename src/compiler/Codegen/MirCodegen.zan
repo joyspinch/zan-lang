@@ -82,6 +82,7 @@ public partial class MirCodegen {
     private long[] curStackArrLens;
     private int[] curStackArrElemTids;
     private nint[] curBlockHandles;
+    private nint[] curBlockExitBlocks;
     private Dictionary<nint, string> targetFeatFnAttrs;
     private string cachedBaseTargetFeatures;
     private bool isWindowsTarget;
@@ -1442,6 +1443,11 @@ public partial class MirCodegen {
 
         this.builder.BuildBr(this.curBlockHandles[0]);
 
+        this.curBlockExitBlocks = new nint[fn.Blocks.Count];
+        List<int> pendingPhiBlocks = new List<int>();
+        List<int> pendingPhiInsts = new List<int>();
+        List<nint> pendingPhiNodes = new List<nint>();
+
         // Lower every MIR basic block in order.
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
@@ -1451,7 +1457,33 @@ public partial class MirCodegen {
             this.builder.PositionAtEnd(this.curBlockHandles[b]);
             this.BeginNullGuardBlock();
 
+            // Pass A: emit all leading LLVM PHINodes at the very start of the block before any store.
+            int blockPhiStart = pendingPhiNodes.Count;
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst phiInst = blk.Insts[k];
+                if (phiInst.Op == MirOp.Nop) { continue; }
+                if (phiInst.Op != MirOp.Phi) { break; }
+                if (phiInst.DstLocal < 0 || phiInst.DstLocal >= this.curLocalPtrs.Length ||
+                    this.curLocalPtrs[phiInst.DstLocal] == 0) {
+                    continue;
+                }
+                int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
+                nint phiTy = this.mapper.MapType(dstTid);
+                nint phiNode = this.builder.BuildPhi(phiTy, "phi" + Convert.ToString(phiInst.DstLocal));
+                pendingPhiBlocks.Add(b);
+                pendingPhiInsts.Add(k);
+                pendingPhiNodes.Add(phiNode);
+            }
+            // Pass B: materialize each phi value into its local slot before normal instructions execute.
+            for (int p = blockPhiStart; p < pendingPhiNodes.Count; p = p + 1) {
+                MirInst phiInst = blk.Insts[pendingPhiInsts[p]];
+                int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
+                this.StoreLocalRaw(phiInst.DstLocal, pendingPhiNodes[p], dstTid);
+                this.NoteNullGuardDef(phiInst.DstLocal);
+            }
+
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                if (blk.Insts[k].Op == MirOp.Phi) { continue; }
                 if (this.debugInfo != null && this.debugInfo.IsEnabled) {
                     this.debugInfo.SetLocation(blk.Insts[k].Span, this.builder);
                 }
@@ -1473,6 +1505,52 @@ public partial class MirCodegen {
                     this.debugInfo.SetLocation(blk.Term.Span, this.builder);
                 }
                 this.EmitTerm(blk.Term);
+            }
+        }
+
+        // Wire incoming values for every MIR phi now that all blocks and exit edges are lowered.
+        for (int p = 0; p < pendingPhiNodes.Count; p = p + 1) {
+            int phiBlk = pendingPhiBlocks[p];
+            MirInst phiInst = fn.Blocks[phiBlk].Insts[pendingPhiInsts[p]];
+            nint phiNode = pendingPhiNodes[p];
+            int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
+
+            List<nint> inVals = new List<nint>();
+            List<nint> inBbs = new List<nint>();
+            for (int a = 0; a + 1 < phiInst.ArgLen; a = a + 2) {
+                int predBlk = fn.ArgPool[phiInst.ArgStart + a];
+                int inLoc = fn.ArgPool[phiInst.ArgStart + a + 1];
+                if (predBlk < 0 || predBlk >= fn.Blocks.Count) { continue; }
+                nint predLlBb = this.curBlockExitBlocks[predBlk];
+                if (predLlBb == 0) { continue; }
+                int edgeCount = this.CountMirTermEdges(fn, fn.Blocks[predBlk].Term, phiBlk);
+                if (edgeCount <= 0) { continue; }
+                nint predTerm = this.mod.GetBasicBlockTerminator(predLlBb);
+                if (predTerm == 0) { continue; }
+
+                this.builder.PositionBefore(predTerm);
+                nint loaded = 0;
+                if (inLoc >= 0 && inLoc < fn.Locals.Count && this.curLocalPtrs[inLoc] != 0) {
+                    loaded = this.LoadLocal(inLoc);
+                    int inTid = fn.Locals[inLoc].TypeId;
+                    loaded = this.CoerceValue(loaded, inTid, dstTid);
+                } else {
+                    loaded = this.ctx.ConstNull(this.mapper.MapType(dstTid));
+                }
+                for (int ec = 0; ec < edgeCount; ec = ec + 1) {
+                    inVals.Add(loaded);
+                    inBbs.Add(predLlBb);
+                }
+            }
+
+            if (inVals.Count > 0) {
+                nint[] valsArr = new nint[inVals.Count];
+                nint[] bbsArr = new nint[inBbs.Count];
+                for (int i = 0; i < inVals.Count; i = i + 1) {
+                    valsArr[i] = inVals[i];
+                    bbsArr[i] = inBbs[i];
+                }
+                this.builder.AddIncoming(phiNode, valsArr, bbsArr);
             }
         }
 
@@ -3699,9 +3777,36 @@ public partial class MirCodegen {
 
     // ---- Terminator Lowering ----
 
+    private int CountMirTermEdges(MirFunc fn, MirTerm term, int dstBlk) {
+        switch (term.Kind) {
+            case MirTermKind.Goto:
+            case MirTermKind.TryEnter:
+            case MirTermKind.Invoke:
+                return term.TargetA == dstBlk ? 1 : 0;
+            case MirTermKind.Branch: {
+                int c = 0;
+                if (term.TargetA == dstBlk) { c = c + 1; }
+                if (term.TargetB == dstBlk) { c = c + 1; }
+                return c;
+            }
+            case MirTermKind.Switch: {
+                int c = term.TargetA == dstBlk ? 1 : 0;
+                for (int i = 0; i < term.CaseLen; i = i + 1) {
+                    if (fn.SwitchCases[term.CaseStart + i].TargetBlock == dstBlk) {
+                        c = c + 1;
+                    }
+                }
+                return c;
+            }
+            default:
+                return 0;
+        }
+    }
+
     private void EmitTerm(MirTerm term) {
         switch (term.Kind) {
             case MirTermKind.Goto:
+                this.curBlockExitBlocks[this.curBlockIdx] = this.builder.GetInsertBlock();
                 this.builder.BuildBr(this.curBlockHandles[term.TargetA]);
                 return;
 
@@ -3715,6 +3820,7 @@ public partial class MirCodegen {
                     this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false),
                     "br.c"
                 );
+                this.curBlockExitBlocks[this.curBlockIdx] = this.builder.GetInsertBlock();
                 this.builder.BuildCondBr(condI1, this.curBlockHandles[term.TargetA], this.curBlockHandles[term.TargetB]);
                 return;
             }
@@ -3724,6 +3830,7 @@ public partial class MirCodegen {
                 int scrutTid = this.curFunc.Locals[term.CondLocal].TypeId;
                 nint scrutTy = this.mapper.MapType(scrutTid);
                 bool signed = this.mapper.IsSignedIntType(scrutTid);
+                this.curBlockExitBlocks[this.curBlockIdx] = this.builder.GetInsertBlock();
                 nint sw = this.builder.BuildSwitch(scrut, this.curBlockHandles[term.TargetA], (uint)term.CaseLen);
                 for (int i = 0; i < term.CaseLen; i = i + 1) {
                     MirSwitchCase sc = this.curFunc.SwitchCases[term.CaseStart + i];
@@ -3761,6 +3868,7 @@ public partial class MirCodegen {
 
             case MirTermKind.TryEnter: {
                 this.eh.EmitTryDepthDelta(this.builder, this.curEhTlsPtr, 1);
+                this.curBlockExitBlocks[this.curBlockIdx] = this.builder.GetInsertBlock();
                 this.builder.BuildBr(this.curBlockHandles[term.TargetA]);
                 return;
             }
@@ -3771,7 +3879,11 @@ public partial class MirCodegen {
                     : this.mir.Types.TypeVoid;
                 bool isDirectFid = (term.Flags & MirInstFlags.DirectFuncId()) != 0;
                 this.EmitDirectCall(term.RetLocal, dstTid, term.CallSymId, isDirectFid, term.ArgStart, term.ArgLen);
-                this.builder.BuildBr(this.curBlockHandles[term.TargetA]);
+                nint postBb = this.builder.GetInsertBlock();
+                if (postBb != 0 && this.mod.GetBasicBlockTerminator(postBb) == 0) {
+                    this.curBlockExitBlocks[this.curBlockIdx] = postBb;
+                    this.builder.BuildBr(this.curBlockHandles[term.TargetA]);
+                }
                 return;
             }
 
