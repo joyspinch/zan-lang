@@ -8573,6 +8573,20 @@ add_test(NAME tool_genindex
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(tool_genindex PROPERTIES TIMEOUT 120)
 
+# ---- RepoMap (.zanmap call graph) ----
+# Builds tools/repomap and indexes a fixture into its own scratch dir, so the
+# check never depends on a hand-generated, git-ignored repo-root .zanmap.
+add_test(NAME tool_repomap_owner_member
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DTOOL_DIR=${CMAKE_SOURCE_DIR}/tools/repomap
+    -DFIXTURE=${CMAKE_SOURCE_DIR}/tests/repomap/owner_member
+    -DEXPECT_FILE=${CMAKE_SOURCE_DIR}/tests/repomap/owner_member/expect.txt
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/tool_repomap_owner_member${_exe_ext}
+    -DWORKDIR=${CMAKE_BINARY_DIR}/test-out/repomap_owner_member
+    -P ${CMAKE_SOURCE_DIR}/tests/run_repomap_case.cmake)
+set_tests_properties(tool_repomap_owner_member PROPERTIES TIMEOUT 120)
+
 add_test(NAME tool_zandoc
   COMMAND ${CMAKE_COMMAND}
     -DZANDOC=${_zandoc_exe}
