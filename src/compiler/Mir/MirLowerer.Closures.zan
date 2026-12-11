@@ -260,6 +260,13 @@ public partial class MirLowerer {
         s.ThisLocal = this.curThisLocal;
         s.OwnerTypeSymId = this.curOwnerTypeSymId;
         s.OwnerGenericTypeId = this.curOwnerGenericTypeId;
+        s.OpenOwnerGenericTypeId = this.curOpenOwnerGenericTypeId;
+        s.TpSyms = this.curTpSyms;
+        s.TpArgs = this.curTpArgs;
+        s.OpenTpArgs = this.curOpenTpArgs;
+        s.GctxLocal = this.curGctxLocal;
+        s.GctxCaptureOffset = this.curGctxCaptureOffset;
+        s.GctxOwnerFunc = this.curGctxOwnerFunc;
         s.CatchExLocal = this.curCatchExLocal;
         s.EnvLocal = this.curEnvLocal;
         s.ThisCaptureOffset = this.curThisCaptureOffset;
@@ -288,6 +295,13 @@ public partial class MirLowerer {
         this.curThisLocal = s.ThisLocal;
         this.curOwnerTypeSymId = s.OwnerTypeSymId;
         this.curOwnerGenericTypeId = s.OwnerGenericTypeId;
+        this.curOpenOwnerGenericTypeId = s.OpenOwnerGenericTypeId;
+        this.curTpSyms = s.TpSyms;
+        this.curTpArgs = s.TpArgs;
+        this.curOpenTpArgs = s.OpenTpArgs;
+        this.curGctxLocal = s.GctxLocal;
+        this.curGctxCaptureOffset = s.GctxCaptureOffset;
+        this.curGctxOwnerFunc = s.GctxOwnerFunc;
         this.curCatchExLocal = s.CatchExLocal;
         this.curEnvLocal = s.EnvLocal;
         this.curThisCaptureOffset = s.ThisCaptureOffset;
@@ -331,13 +345,23 @@ public partial class MirLowerer {
             ? this.Interner.Intern("lambda_" + Convert.ToString(this.module.Funcs.Count))
             : 0;
 
+        bool outerUsesGctx = this.InGctxContext() &&
+            (analyzer.CapturesThis || MirGenericGctx.AstMayDependOnTypeParam(this.Arena, this.Sema, n.A));
         MirFunc wrapperFn = new MirFunc(0, 0, wrapperName, this.curOwnerTypeSymId, retType);
         wrapperFn.IsStatic = true;
         wrapperFn.IsClosure = true;
         wrapperFn.IsAsync = (n.Flags & AstFlags.Async()) != 0;
+        if (outerUsesGctx) {
+            wrapperFn.OpenOwnerGenericTypeId = this.curOpenOwnerGenericTypeId;
+            if (this.curGctxOwnerFunc != null) {
+                wrapperFn.OpenTpSyms = this.curGctxOwnerFunc.OpenTpSyms;
+            } else if (this.curFunc != null) {
+                wrapperFn.OpenTpSyms = this.curFunc.OpenTpSyms;
+            }
+        }
         int wrapperFid = this.module.AddFunc(wrapperFn);
 
-        bool statelessLambda = !analyzer.CapturesThis && analyzer.CapturedSyms.Count == 0 && (n.Flags & AstFlags.Async()) == 0;
+        bool statelessLambda = !outerUsesGctx && !analyzer.CapturesThis && analyzer.CapturedSyms.Count == 0 && (n.Flags & AstFlags.Async()) == 0;
         int siteId = 0x00200000 + this.module.Closures.Count + 1;
         MirClosureInfo cinfo = statelessLambda
             ? new MirClosureInfo(0, -1, exprType, 0)
@@ -431,6 +455,17 @@ public partial class MirLowerer {
             envOffset = envOffset + fSize;
         }
 
+        int innerGctxCapOffset = -1;
+        if (outerUsesGctx) {
+            envOffset = TypeInterner.AlignUp(envOffset, ptrSize);
+            innerGctxCapOffset = envOffset;
+            cinfo.CaptureOffsets.Add(envOffset);
+            cinfo.CaptureTypes.Add(this.Sema.Types.MakePtr(this.Sema.Types.TypeVoid));
+            cinfo.CaptureNames.Add("__gctx");
+            captureValLocals.Add(this.GetCurrentGctxLocal(n.Span));
+            envOffset = envOffset + ptrSize;
+        }
+
         cinfo.EnvPayloadSize = TypeInterner.AlignUp(envOffset, ptrSize);
         int closureId = this.module.AddClosure(cinfo);
 
@@ -441,6 +476,14 @@ public partial class MirLowerer {
         this.curThisLocal = -1;
         this.curCatchExLocal = -1;
         this.curThisCaptureOffset = innerThisCapOffset;
+        if (outerUsesGctx) {
+            this.curGctxLocal = -1;
+            this.curGctxCaptureOffset = innerGctxCapOffset;
+        } else {
+            this.curGctxLocal = -1;
+            this.curGctxCaptureOffset = -1;
+            this.curGctxOwnerFunc = null;
+        }
         this.symToLocal = new Dictionary<int, int>();
         this.curCaptureOffsets = innerCapOffsets;
         this.curCaptureTypes = innerCapTypes;
@@ -704,10 +747,12 @@ public partial class MirLowerer {
         // Static non-generic-method groups lower directly to a bit0=0 function pointer
         // (zero heap allocation, exact pointer equality, C interop & Com delegate compatible).
         if (ms.IsStatic() && this.Sema.Symbols.GetTypeParamCount(methodSymId) == 0) {
+            int directGctxId = -1;
             int directFid = ownerGenericTypeId > 0
-                ? this.EnsureGenericFuncSpec(methodSymId, ownerGenericTypeId, null)
+                ? this.EnsureGenericFuncSpecWithGctx(methodSymId, ownerGenericTypeId, null, out directGctxId)
                 : this.module.LookupFuncBySym(methodSymId);
-            if (directFid >= 0) {
+            bool directUsesGctx = directFid >= 0 && directFid < this.module.Funcs.Count && this.module.Funcs[directFid].UsesGctx;
+            if (directFid >= 0 && directGctxId < 0 && !directUsesGctx) {
                 MirClosureInfo directInfo = new MirClosureInfo(0, -1, delegateTypeId, 0);
                 directInfo.DirectFuncId = directFid;
                 int directCid = this.module.AddClosure(directInfo);
@@ -740,10 +785,19 @@ public partial class MirLowerer {
         List<int> captureVals = new List<int>();
         if (hasRecv) { captureVals.Add(recvLocal); }
 
+        int mgSpecFid = -1;
+        int mgGctxId = -1;
+        if (ownerGenericTypeId > 0) {
+            mgSpecFid = this.EnsureGenericFuncSpecWithGctx(methodSymId, ownerGenericTypeId, null, out mgGctxId);
+        }
+        bool mgNeedsGctx = mgSpecFid >= 0 && mgSpecFid < this.module.Funcs.Count && this.module.Funcs[mgSpecFid].UsesGctx;
+        bool mgCacheable = !mgNeedsGctx || mgGctxId >= 0;
+
         string mgKey = Convert.ToString(methodSymId) + ":" + Convert.ToString(ownerGenericTypeId) + ":" +
-                       Convert.ToString(delegateTypeId) + ":" + Convert.ToString(hasRecv ? recvType : 0);
+                       Convert.ToString(delegateTypeId) + ":" + Convert.ToString(hasRecv ? recvType : 0) + ":" +
+                       Convert.ToString(mgGctxId);
         int cachedCid = -1;
-        if (this.methodGroupClosureCache != null && this.methodGroupClosureCache.TryGetValue(mgKey, out cachedCid)) {
+        if (mgCacheable && this.methodGroupClosureCache != null && this.methodGroupClosureCache.TryGetValue(mgKey, out cachedCid)) {
             int cArgStart = this.curFunc.AppendArgs(captureVals);
             int cDst = this.AllocTemp(delegateTypeId, span);
             this.Emit(MirInst.MakeClosure(cDst, delegateTypeId, cachedCid, cArgStart, captureVals.Count, span));
@@ -770,12 +824,40 @@ public partial class MirLowerer {
         } else {
             cinfo.EnvPayloadSize = ptrSize;
         }
+        int mgGctxCapOff = -1;
+        int gctxPtrType = this.Sema.Types.MakePtr(this.Sema.Types.TypeVoid);
+        if (mgNeedsGctx) {
+            int gctxOff = cinfo.EnvPayloadSize;
+            cinfo.CaptureOffsets.Add(gctxOff);
+            cinfo.CaptureTypes.Add(gctxPtrType);
+            cinfo.CaptureNames.Add("__gctx");
+            if (mgGctxId >= 0) {
+                captureVals.Add(this.EmitGctxConstLoad(mgGctxId, span));
+            } else if (this.InGctxContext()) {
+                int openMgOwner = ownerGenericTypeId;
+                if (this.curOpenOwnerGenericTypeId > 0 && ms.ParentSymId > 0) {
+                    int anc = MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, this.curOpenOwnerGenericTypeId, ms.ParentSymId);
+                    if (anc > 0 && this.Sema.Types.GetType(anc).Kind == TypeKind.GenericInst) {
+                        openMgOwner = anc;
+                    }
+                }
+                if (MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, openMgOwner)) {
+                    captureVals.Add(this.EmitGctxLoadSlot(MirGctxSlotKind.SubGctx, openMgOwner, methodSymId, mgSpecFid, null, span));
+                } else {
+                    captureVals.Add(this.GetCurrentGctxLocal(span));
+                }
+            } else {
+                captureVals.Add(this.EmitDefaultValue(gctxPtrType, span));
+            }
+            cinfo.EnvPayloadSize = gctxOff + ptrSize;
+            mgGctxCapOff = gctxOff;
+        }
         int closureId = this.module.AddClosure(cinfo);
-        if (this.methodGroupClosureCache != null) {
+        if (mgCacheable && this.methodGroupClosureCache != null) {
             this.methodGroupClosureCache[mgKey] = closureId;
         }
 
-        // Build thin forwarding thunk: (ptr env, p0..pK) -> targetMethod([recv,] p0..pK).
+        // Build thin forwarding thunk: (ptr env, p0..pK) -> targetMethod([recv,] p0..pK [, __gctx]).
         SavedFuncState saved = this.SaveFuncContext();
         this.curFunc = wrapperFn;
         this.curBlockId = wrapperFn.AddBlock();
@@ -783,6 +865,9 @@ public partial class MirLowerer {
         this.curCatchExLocal = -1;
         this.curEnvLocal = -1;
         this.curThisCaptureOffset = -1;
+        this.curGctxLocal = -1;
+        this.curGctxCaptureOffset = -1;
+        this.curGctxOwnerFunc = null;
         this.symToLocal = new Dictionary<int, int>();
         this.curCaptureOffsets = new Dictionary<int, int>();
         this.curCaptureTypes = new Dictionary<int, int>();
@@ -823,17 +908,27 @@ public partial class MirLowerer {
         bool polyFlags = (ms.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0;
         bool ownerIsIface = ms.ParentSymId > 0 && this.Sema.Symbols.GetSymbol(ms.ParentSymId).Kind == SymbolKind.Interface;
         if (ownerGenericTypeId > 0) {
-            int specFid = this.EnsureGenericFuncSpec(methodSymId, ownerGenericTypeId, null);
-            int cArgStart = this.curFunc.AppendArgs(callArgs);
+            int specFid = mgSpecFid;
             if (hasRecv && ownerIsIface) {
+                int cArgStart = this.curFunc.AppendArgs(callArgs);
                 MirInst icall = MirInst.MakeCallVirtual(callDst, retType, methodSymId, specFid, cArgStart, callArgs.Count, span);
                 icall.Flags = MirInstFlags.InterfaceCall() | MirInstFlags.DirectFuncId();
                 this.Emit(icall);
             } else if (hasRecv && polyFlags && ms.SlotIndex >= 0 && !this.Sema.Types.IsValueType(ownerGenericTypeId)) {
+                int cArgStart = this.curFunc.AppendArgs(callArgs);
                 MirInst vcall = MirInst.MakeCallVirtual(callDst, retType, methodSymId, specFid, cArgStart, callArgs.Count, span);
                 vcall.Flags = MirInstFlags.DirectFuncId();
                 this.Emit(vcall);
             } else {
+                if (mgGctxCapOff >= 0) {
+                    int gctxPtrTy = this.Sema.Types.MakePtr(this.Sema.Types.TypeVoid);
+                    int gctxPtr = this.AllocTemp(gctxPtrTy, span);
+                    this.Emit(MirInst.MakeGetField(gctxPtr, gctxPtrTy, envLid, 0, mgGctxCapOff, MirInstFlags.RawByteOffset(), span));
+                    callArgs.Add(gctxPtr);
+                } else if (mgGctxId >= 0) {
+                    this.AppendGctxArgForSpecCall(specFid, mgGctxId, ownerGenericTypeId, null, methodSymId, callArgs, span);
+                }
+                int cArgStart = this.curFunc.AppendArgs(callArgs);
                 this.Emit(MirInst.MakeCallDirectFunc(callDst, retType, specFid, cArgStart, callArgs.Count, span));
             }
         } else {
@@ -1227,13 +1322,25 @@ public partial class MirLowerer {
                     this.Arena, this.Sema, this.Interner, pat.A, this.curOwnerTypeSymId, this.curTpSyms, this.curTpArgs
                 );
                 if (targetTy <= 0) { targetTy = this.Sema.Types.TypeObject; }
+                int openTargetTy = this.InGctxContext()
+                    ? MirGenericBuilder.ResolveTypeAstNode(
+                        this.Arena, this.Sema, this.Interner, pat.A, this.curOwnerTypeSymId, this.curTpSyms, this.curOpenTpArgs
+                    )
+                    : 0;
+                if (openTargetTy <= 0) { openTargetTy = this.GetOpenNodeType(pat.A); }
+                if (openTargetTy <= 0) { openTargetTy = targetTy; }
                 if (this.Sema.Types.GetType(targetTy).Kind == TypeKind.GenericInst) {
                     MirGenericBuilder.EnsureGenericSpec(this.module, targetTy);
                 }
                 bindName = pat.NameId;
                 bindType = targetTy;
                 int isRes = this.AllocTemp(this.Sema.Types.TypeBool, span);
-                this.Emit(MirInst.MakeIsInst(isRes, this.Sema.Types.TypeBool, scrutLocal, targetTy, span));
+                if (this.InGctxContext() &&
+                    MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, openTargetTy)) {
+                    this.EmitGctxTypeTestInst(MirOp.IsInst, isRes, this.Sema.Types.TypeBool, scrutLocal, openTargetTy, span);
+                } else {
+                    this.Emit(MirInst.MakeIsInst(isRes, this.Sema.Types.TypeBool, scrutLocal, targetTy, span));
+                }
                 return isRes;
             }
         }
@@ -1293,11 +1400,13 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeNewGenericObj(resList, outListType, listSymId, listSpec != null ? listSpec.SpecId : 0, sp));
         int ctorSym = this.Sema.Symbols.ResolveCtorOverload(listSymId, new List<int>(), this.Sema.Types);
         if (ctorSym > 0) {
-            int ctorFid = this.EnsureGenericFuncSpec(ctorSym, outListType, null);
+            int ctorGctx = -1;
+            int ctorFid = this.EnsureGenericFuncSpecWithGctx(ctorSym, outListType, null, out ctorGctx);
             List<int> cArgs = new List<int>();
             cArgs.Add(resList);
+            this.AppendGctxArgForSpecCall(ctorFid, ctorGctx, outListType, null, ctorSym, cArgs, sp);
             int cStart = this.curFunc.AppendArgs(cArgs);
-            this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, ctorFid, cStart, 1, sp));
+            this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, ctorFid, cStart, cArgs.Count, sp));
         } else {
             this.EmitDefaultCtorChain(resList, listSymId, outListType, sp);
         }
@@ -1308,13 +1417,15 @@ public partial class MirLowerer {
     private void QueryListAdd(int listSymId, int listLocal, int listType, int valLocal, SourceSpan sp) {
         int addSym = this.LookupMemberInHierarchy(listSymId, this.Interner.Intern("Add"));
         if (addSym <= 0) { return; }
-        int addFid = this.EnsureGenericFuncSpec(addSym, listType, null);
+        int addGctx = -1;
+        int addFid = this.EnsureGenericFuncSpecWithGctx(addSym, listType, null, out addGctx);
         if (addFid < 0) { return; }
         List<int> aArgs = new List<int>();
         aArgs.Add(listLocal);
         aArgs.Add(valLocal);
+        this.AppendGctxArgForSpecCall(addFid, addGctx, listType, null, addSym, aArgs, sp);
         int aStart = this.curFunc.AppendArgs(aArgs);
-        this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, addFid, aStart, 2, sp));
+        this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, addFid, aStart, aArgs.Count, sp));
     }
 
     private int QueryListGet(int listSymId, int listLocal, int listType, int elemType, int idxLocal, SourceSpan sp) {
@@ -1764,14 +1875,16 @@ public partial class MirLowerer {
             if (sortSym > 0) {
                 List<int> mArgs = new List<int>();
                 mArgs.Add(this.Sema.Types.TypeI32);
-                int sortFid = this.EnsureGenericFuncSpec(sortSym, 0, mArgs);
+                int sortGctx = -1;
+                int sortFid = this.EnsureGenericFuncSpecWithGctx(sortSym, 0, mArgs, out sortGctx);
                 if (sortFid >= 0) {
                     int newPerm = this.AllocTemp(permListType, kn.Span);
                     List<int> sArgs = new List<int>();
                     sArgs.Add(permList);
                     sArgs.Add(keysList);
+                    this.AppendGctxArgForSpecCall(sortFid, sortGctx, 0, mArgs, sortSym, sArgs, kn.Span);
                     int sStart = this.curFunc.AppendArgs(sArgs);
-                    this.Emit(MirInst.MakeCallDirectFunc(newPerm, permListType, sortFid, sStart, 2, kn.Span));
+                    this.Emit(MirInst.MakeCallDirectFunc(newPerm, permListType, sortFid, sStart, sArgs.Count, kn.Span));
                     this.TrackOwnedTemp(newPerm);
                     permList = newPerm;
                 }
@@ -2035,15 +2148,17 @@ public partial class MirLowerer {
             List<int> mArgs = new List<int>();
             mArgs.Add(elType);
             mArgs.Add(elType);
-            int gbFid = this.EnsureGenericFuncSpec(gbSym, 0, mArgs);
+            int gbGctx = -1;
+            int gbFid = this.EnsureGenericFuncSpecWithGctx(gbSym, 0, mArgs, out gbGctx);
             if (gbFid >= 0) {
                 int resGroups = this.AllocTemp(outListType, clauseN.Span);
                 List<int> callArgs = new List<int>();
                 callArgs.Add(elemsList);
                 callArgs.Add(keysList);
                 callArgs.Add(elemsList);
+                this.AppendGctxArgForSpecCall(gbFid, gbGctx, 0, mArgs, gbSym, callArgs, clauseN.Span);
                 int cStart = this.curFunc.AppendArgs(callArgs);
-                this.Emit(MirInst.MakeCallDirectFunc(resGroups, outListType, gbFid, cStart, 3, clauseN.Span));
+                this.Emit(MirInst.MakeCallDirectFunc(resGroups, outListType, gbFid, cStart, callArgs.Count, clauseN.Span));
                 this.TrackOwnedTemp(resGroups);
                 return resGroups;
             }
@@ -2207,11 +2322,14 @@ public partial class MirLowerer {
                 int wrapDst = this.AllocTemp(exprType, n.Span);
                 List<int> fArgs = new List<int>();
                 fArgs.Add(treeLocal);
-                int aStart = this.curFunc.AppendArgs(fArgs);
-                int specFid = this.EnsureGenericFuncSpec(fromSym, exprType, null);
+                int specGctx = -1;
+                int specFid = this.EnsureGenericFuncSpecWithGctx(fromSym, exprType, null, out specGctx);
                 if (specFid >= 0) {
-                    this.Emit(MirInst.MakeCallDirectFunc(wrapDst, exprType, specFid, aStart, 1, n.Span));
+                    this.AppendGctxArgForSpecCall(specFid, specGctx, exprType, null, fromSym, fArgs, n.Span);
+                    int aStart = this.curFunc.AppendArgs(fArgs);
+                    this.Emit(MirInst.MakeCallDirectFunc(wrapDst, exprType, specFid, aStart, fArgs.Count, n.Span));
                 } else {
+                    int aStart = this.curFunc.AppendArgs(fArgs);
                     this.Emit(MirInst.MakeCall(wrapDst, exprType, fromSym, aStart, 1, n.Span));
                 }
                 if (this.NeedsArcType(exprType)) { this.TrackOwnedTemp(wrapDst); }

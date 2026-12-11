@@ -3825,6 +3825,10 @@ set(_plain_golden ${_known_leaky} array_local_free arc_leak_site_label
 # Native ABI fixture deliberately supplies its own descriptors/headers, outside
 # leak-site registration. Keep one uninstrumented binary and a precise verdict.
 list(APPEND _conf_skip_cases arc_deferred_stack)
+if(WIN32)
+  # Foreign C++ __cxa_throw invoke pads require Itanium EH (disabled on Windows targets).
+  list(APPEND _conf_skip_cases eh_native_foreign_frames)
+endif()
 
 set(_stage2_smoke_cases case_async_cancel case_generic_constraints)
 # These GUI cases also use the conformance compiler selection above.

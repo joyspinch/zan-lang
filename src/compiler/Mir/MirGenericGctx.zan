@@ -1,0 +1,368 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Slot kinds inside a canonical $__Canon function's runtime generic context (__gctx) table.
+public enum MirGctxSlotKind {
+    TypeInfo = 0,
+    TypeTest = 1,
+    StaticFieldPtr = 2,
+    NewObjThunk = 3,
+    VTablePtr = 4,
+    SubGctx = 5
+}
+
+// One slot descriptor recorded on a canonical MirFunc during MIR lowering.
+public class MirGctxSlotDesc {
+    public MirGctxSlotKind Kind;
+    public int OpenTypeId;
+    public int SymId;
+    public int TargetFuncId;
+    public int[] OpenMethodTypeArgs;
+    public int ResolvedTypeId;
+    public int ResolvedSpecId;
+    public int ResolvedOwnerSpecId;
+    public int CtorFuncId;
+    public int CtorGctxId;
+    public int SubGctxId;
+
+    public MirGctxSlotDesc(MirGctxSlotKind kind, int openTypeId, int symId, int targetFuncId, int[] openMta) {
+        this.Kind = kind;
+        this.OpenTypeId = openTypeId;
+        this.SymId = symId;
+        this.TargetFuncId = targetFuncId;
+        this.OpenMethodTypeArgs = openMta;
+        this.ResolvedTypeId = 0;
+        this.ResolvedSpecId = 0;
+        this.ResolvedOwnerSpecId = 0;
+        this.CtorFuncId = -1;
+        this.CtorGctxId = -1;
+        this.SubGctxId = -1;
+    }
+
+    public bool Matches(MirGctxSlotKind kind, int openTypeId, int symId, int targetFuncId, int[] openMta) {
+        if (this.Kind != kind || this.OpenTypeId != openTypeId || this.SymId != symId || this.TargetFuncId != targetFuncId) {
+            return false;
+        }
+        int aLen = this.OpenMethodTypeArgs != null ? this.OpenMethodTypeArgs.Length : 0;
+        int bLen = openMta != null ? openMta.Length : 0;
+        if (aLen != bLen) { return false; }
+        for (int i = 0; i < aLen; i = i + 1) {
+            if (this.OpenMethodTypeArgs[i] != openMta[i]) { return false; }
+        }
+        return true;
+    }
+}
+
+// Concrete instantiation record filling a canonical MirFunc's __gctx constant table at codegen time.
+public class MirGctxCallInstance {
+    public int GctxId;
+    public int CanonFuncId;
+    public int OwnerGenericTypeId;
+    public int[] MethodTypeArgs;
+    public int OwnerSymId;
+    public int OwnerSpecId;
+    public List<MirGctxSlotDesc> Slots;
+
+    public MirGctxCallInstance(int gctxId, int canonFuncId, int ownerGenericTypeId, int[] methodTypeArgs, int ownerSymId) {
+        this.GctxId = gctxId;
+        this.CanonFuncId = canonFuncId;
+        this.OwnerGenericTypeId = ownerGenericTypeId;
+        this.MethodTypeArgs = methodTypeArgs;
+        this.OwnerSymId = ownerSymId;
+        this.OwnerSpecId = 0;
+        this.Slots = null;
+    }
+}
+
+// Helpers for SPEC-GEN-01..04 dual-path specialization: monomorphized value/string/Task/Binding/op_eq
+// types vs shared $__Canon + __gctx reference instantiations.
+public class MirGenericGctx {
+    public static int CanonicalizeTypeArg(
+        TypeInterner types,
+        SymbolTable symbols,
+        StringInterner interner,
+        int argTid
+    ) {
+        if (types == null || argTid <= 0) { return argTid; }
+        if (argTid == types.TypeCanon) { return types.TypeCanon; }
+        SemaType ti = types.GetType(argTid);
+        switch (ti.Kind) {
+            case TypeKind.Object:
+            case TypeKind.Interface:
+                return types.TypeCanon;
+            case TypeKind.Class:
+                if (ti.SymId <= 0 || symbols == null) { return argTid; }
+                if (MirGenericGctx.HasEqualityOverload(symbols, interner, ti.SymId)) {
+                    return argTid;
+                }
+                return types.TypeCanon;
+            case TypeKind.GenericInst: {
+                if (ti.SymId <= 0 || symbols == null) { return argTid; }
+                Symbol sym = symbols.GetSymbol(ti.SymId);
+                if (!sym.IsValid()) { return argTid; }
+                if (sym.Kind == SymbolKind.Interface) { return types.TypeCanon; }
+                if (sym.Kind != SymbolKind.Class) { return argTid; }
+                if (types.BindingSymId > 0 && ti.SymId == types.BindingSymId) { return argTid; }
+                if (MirGenericGctx.HasEqualityOverload(symbols, interner, ti.SymId)) {
+                    return argTid;
+                }
+                return types.TypeCanon;
+            }
+            default:
+                return argTid;
+        }
+    }
+
+    public static bool HasEqualityOverload(SymbolTable symbols, StringInterner interner, int classSymId) {
+        if (symbols == null || interner == null || classSymId <= 0) { return false; }
+        int cur = classSymId;
+        int depth = 0;
+        while (cur > 0 && depth < 32) {
+            int mCount = symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = symbols.GetMember(cur, i);
+                Symbol ms = symbols.GetSymbol(mid);
+                if (ms.Kind != SymbolKind.Method || !ms.IsStatic() || ms.NameId <= 0) { continue; }
+                string nm = interner.Get(ms.NameId);
+                if (nm == "op_Equality" || nm == "op_Inequality" ||
+                    nm == "op_eq" || nm == "op_ne" ||
+                    nm == "op_EqEq" || nm == "op_BangEq") {
+                    return true;
+                }
+            }
+            Symbol cs = symbols.GetSymbol(cur);
+            if (!cs.IsValid() || cs.BaseSymId <= 0 || cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+            depth = depth + 1;
+        }
+        return false;
+    }
+
+    public static int CanonicalizeGenericType(
+        TypeInterner types,
+        SymbolTable symbols,
+        StringInterner interner,
+        int genericTypeId
+    ) {
+        if (types == null || genericTypeId <= 0) { return genericTypeId; }
+        SemaType ti = types.GetType(genericTypeId);
+        if (ti.Kind != TypeKind.GenericInst || ti.ArgLen <= 0 || ti.ElemTypeId <= 0) {
+            return genericTypeId;
+        }
+        bool changed = false;
+        List<int> canonArgs = new List<int>();
+        for (int i = 0; i < ti.ArgLen; i = i + 1) {
+            int arg = types.GetTypeArg(genericTypeId, i);
+            int cArg = MirGenericGctx.CanonicalizeTypeArg(types, symbols, interner, arg);
+            if (cArg != arg) { changed = true; }
+            canonArgs.Add(cArg);
+        }
+        return changed ? types.MakeGenericInst(ti.ElemTypeId, canonArgs) : genericTypeId;
+    }
+
+    public static List<int> CanonicalizeTypeList(
+        TypeInterner types,
+        SymbolTable symbols,
+        StringInterner interner,
+        List<int> args
+    ) {
+        if (args == null || args.Count == 0 || types == null) { return args; }
+        List<int> res = new List<int>();
+        for (int i = 0; i < args.Count; i = i + 1) {
+            res.Add(MirGenericGctx.CanonicalizeTypeArg(types, symbols, interner, args[i]));
+        }
+        return res;
+    }
+
+    public static bool TypeListEquals(List<int> a, List<int> b) {
+        int aCount = a != null ? a.Count : 0;
+        int bCount = b != null ? b.Count : 0;
+        if (aCount != bCount) { return false; }
+        for (int i = 0; i < aCount; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    public static bool HasOpenTypeParamList(TypeInterner types, List<int> list) {
+        if (types == null || list == null) { return false; }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (MirGenericBuilder.HasOpenTypeParam(types, list[i])) { return true; }
+        }
+        return false;
+    }
+
+    public static bool ContainsCanonType(TypeInterner types, int typeId) {
+        if (types == null || typeId <= 0) { return false; }
+        if (typeId == types.TypeCanon) { return true; }
+        SemaType ti = types.GetType(typeId);
+        if (ti.Kind == TypeKind.Array || ti.Kind == TypeKind.Nullable ||
+            ti.Kind == TypeKind.Ptr || ti.Kind == TypeKind.Ref ||
+            ti.Kind == TypeKind.Task) {
+            return MirGenericGctx.ContainsCanonType(types, ti.ElemTypeId);
+        }
+        if (ti.Kind == TypeKind.GenericInst || ti.Kind == TypeKind.Func) {
+            if (ti.Kind == TypeKind.Func && MirGenericGctx.ContainsCanonType(types, ti.ElemTypeId)) {
+                return true;
+            }
+            for (int i = 0; i < ti.ArgLen; i = i + 1) {
+                if (MirGenericGctx.ContainsCanonType(types, types.GetTypeArg(typeId, i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static bool ContainsCanonTypeList(TypeInterner types, List<int> list) {
+        if (types == null || list == null) { return false; }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (MirGenericGctx.ContainsCanonType(types, list[i])) { return true; }
+        }
+        return false;
+    }
+
+    public static int[] ToIntArray(List<int> list) {
+        if (list == null || list.Count == 0) { return null; }
+        int[] arr = new int[list.Count];
+        for (int i = 0; i < list.Count; i = i + 1) {
+            arr[i] = list[i];
+        }
+        return arr;
+    }
+
+    public static string BuildGctxInstanceKey(
+        int canonFid,
+        int ownerGenericTypeId,
+        int[] methodTypeArgs
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(Convert.ToString(canonFid));
+        sb.Append("|");
+        sb.Append(Convert.ToString(ownerGenericTypeId));
+        sb.Append("|");
+        if (methodTypeArgs != null) {
+            for (int i = 0; i < methodTypeArgs.Length; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                sb.Append(Convert.ToString(methodTypeArgs[i]));
+            }
+        }
+        return sb.ToString();
+    }
+
+    // Checks whether a generic template body can safely share $__Canon + __gctx code
+    // without depending on unconstrained duck-typed member/operator resolution.
+    public static bool IsTemplateCanonSafe(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int symId
+    ) {
+        HashSet<int> visiting = new HashSet<int>();
+        return MirGenericGctx.IsTemplateCanonSafeInner(arena, sema, interner, symId, visiting);
+    }
+
+    private static bool IsTemplateCanonSafeInner(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int symId,
+        HashSet<int> visiting
+    ) {
+        if (arena == null || sema == null || symId <= 0) { return false; }
+        if (!visiting.Add(symId)) { return true; }
+        Symbol s = sema.Symbols.GetSymbol(symId);
+        if (!s.IsValid() || (s.Flags & AstFlags.Extern()) != 0 || (s.ExtraFlags & SymExtraFlags.DllImport()) != 0) {
+            return false;
+        }
+        if (s.ParentSymId > 0) {
+            Symbol ps = sema.Symbols.GetSymbol(s.ParentSymId);
+            if (ps.Kind == SymbolKind.Interface) { return false; }
+        }
+        if (s.AstNodeId < 0 || s.AstNodeId >= arena.NodeCount()) { return false; }
+        AstNode decl = arena.GetNode(s.AstNodeId);
+        if (decl.B < 0) {
+            if (decl.Kind == AstKind.PropertyDecl) {
+                return true;
+            }
+            return s.Kind == SymbolKind.Ctor && decl.A >= 0;
+        }
+        return !MirGenericGctx.AstHasDuckTypedTypeParamUse(arena, sema, interner, decl.B, visiting);
+    }
+
+    private static bool AstHasDuckTypedTypeParamUse(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        int nodeId,
+        HashSet<int> visiting
+    ) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MemberAccess && n.A >= 0) {
+            int rTid = sema.GetNodeType(n.A);
+            if (rTid > 0 && sema.Types.GetType(rTid).Kind == TypeKind.TypeParam && sema.GetNodeSymbol(nodeId) <= 0) {
+                return true;
+            }
+        }
+        if (n.Kind == AstKind.Call) {
+            int cSym = sema.GetNodeSymbol(nodeId);
+            if (cSym <= 0 && n.A >= 0) { cSym = sema.GetNodeSymbol(n.A); }
+            if (cSym > 0) {
+                Symbol cs = sema.Symbols.GetSymbol(cSym);
+                if (cs.IsValid() && cs.Kind == SymbolKind.Method && sema.Symbols.GetTypeParamCount(cSym) > 0) {
+                    if (!MirGenericGctx.IsTemplateCanonSafeInner(arena, sema, interner, cSym, visiting)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if ((n.Kind == AstKind.Binary || n.Kind == AstKind.Unary) &&
+            n.Op != TokenKind.EqEq && n.Op != TokenKind.BangEq) {
+            int lTid = n.A >= 0 ? sema.GetNodeType(n.A) : 0;
+            int rTid = n.B >= 0 ? sema.GetNodeType(n.B) : 0;
+            if ((lTid > 0 && sema.Types.GetType(lTid).Kind == TypeKind.TypeParam) ||
+                (rTid > 0 && sema.Types.GetType(rTid).Kind == TypeKind.TypeParam)) {
+                return true;
+            }
+        }
+        if (MirGenericGctx.AstHasDuckTypedTypeParamUse(arena, sema, interner, n.A, visiting)) { return true; }
+        if (MirGenericGctx.AstHasDuckTypedTypeParamUse(arena, sema, interner, n.B, visiting)) { return true; }
+        if (MirGenericGctx.AstHasDuckTypedTypeParamUse(arena, sema, interner, n.C, visiting)) { return true; }
+        if (MirGenericGctx.AstHasDuckTypedTypeParamUse(arena, sema, interner, n.D, visiting)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (MirGenericGctx.AstHasDuckTypedTypeParamUse(arena, sema, interner, arena.GetChild(nodeId, i), visiting)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static bool AstMayDependOnTypeParam(AstArena arena, SemaResult sema, int nodeId) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.TypeOf || n.Kind == AstKind.TypeGeneric || n.Kind == AstKind.NewObj ||
+            n.Kind == AstKind.IsExpr || n.Kind == AstKind.AsExpr || n.Kind == AstKind.Cast) {
+            return true;
+        }
+        int nt = sema != null ? sema.GetNodeType(nodeId) : 0;
+        if (nt > 0 && MirGenericBuilder.HasOpenTypeParam(sema.Types, nt)) {
+            return true;
+        }
+        if (MirGenericGctx.AstMayDependOnTypeParam(arena, sema, n.A)) { return true; }
+        if (MirGenericGctx.AstMayDependOnTypeParam(arena, sema, n.B)) { return true; }
+        if (MirGenericGctx.AstMayDependOnTypeParam(arena, sema, n.C)) { return true; }
+        if (MirGenericGctx.AstMayDependOnTypeParam(arena, sema, n.D)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (MirGenericGctx.AstMayDependOnTypeParam(arena, sema, arena.GetChild(nodeId, i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

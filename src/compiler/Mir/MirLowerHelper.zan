@@ -99,8 +99,10 @@ internal struct PendingFuncEntry {
     public int CtorChainNodeId;
     public int AccessorKind; // 0 = normal callable, 1 = prop getter, 2 = prop setter, 3/4 = synthesized auto getter/setter
     public int OwnerGenericTypeId;
+    public int OpenOwnerGenericTypeId;
     public List<int> TpSyms;
     public List<int> TpArgs;
+    public List<int> OpenTpArgs;
 
     public PendingFuncEntry(int funcId, int symId, int bodyNodeId, int ctorChainNodeId, int accessorKind) {
         this.FuncId = funcId;
@@ -109,8 +111,10 @@ internal struct PendingFuncEntry {
         this.CtorChainNodeId = ctorChainNodeId;
         this.AccessorKind = accessorKind;
         this.OwnerGenericTypeId = 0;
+        this.OpenOwnerGenericTypeId = 0;
         this.TpSyms = null;
         this.TpArgs = null;
+        this.OpenTpArgs = null;
     }
 }
 
@@ -121,6 +125,13 @@ internal class SavedFuncState {
     public int ThisLocal;
     public int OwnerTypeSymId;
     public int OwnerGenericTypeId;
+    public int OpenOwnerGenericTypeId;
+    public List<int> TpSyms;
+    public List<int> TpArgs;
+    public List<int> OpenTpArgs;
+    public int GctxLocal;
+    public int GctxCaptureOffset;
+    public MirFunc GctxOwnerFunc;
     public int CatchExLocal;
     public int EnvLocal;
     public int ThisCaptureOffset;
@@ -527,34 +538,108 @@ public class MirLowerHelper {
         int ownerGenericTypeId,
         List<int> methodTypeArgs
     ) {
-        string key = MirGenericBuilder.BuildSpecKey(symId, ownerGenericTypeId, methodTypeArgs);
+        int unusedGctx = -1;
+        return MirLowerHelper.EnsureGenericFuncSpecWithGctx(
+            module, arena, sema, module != null ? module.Interner : null, genericFuncCache, pendingFuncs,
+            symId, ownerGenericTypeId, methodTypeArgs, out unusedGctx
+        );
+    }
+
+    internal static int EnsureGenericFuncSpecWithGctx(
+        MirModule module,
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        Dictionary<string, int> genericFuncCache,
+        List<PendingFuncEntry> pendingFuncs,
+        int symId,
+        int ownerGenericTypeId,
+        List<int> methodTypeArgs,
+        out int outGctxId
+    ) {
+        outGctxId = -1;
+        if (ownerGenericTypeId > 0 && !MirGenericBuilder.HasOpenTypeParam(sema.Types, ownerGenericTypeId) &&
+            !MirGenericGctx.ContainsCanonType(sema.Types, ownerGenericTypeId)) {
+            MirGenericBuilder.EnsureGenericSpec(module, ownerGenericTypeId);
+        }
+
+        int canonOwner = MirGenericGctx.CanonicalizeGenericType(sema.Types, sema.Symbols, interner, ownerGenericTypeId);
+        if (ownerGenericTypeId > 0) {
+            SemaType owTi = sema.Types.GetType(ownerGenericTypeId);
+            if (owTi.SymId > 0 && sema.Symbols.GetSymbol(owTi.SymId).Kind != SymbolKind.Class) {
+                canonOwner = ownerGenericTypeId;
+            }
+        }
+        List<int> canonMta = MirGenericGctx.CanonicalizeTypeList(sema.Types, sema.Symbols, interner, methodTypeArgs);
+        bool anyCanon = (canonOwner != ownerGenericTypeId) ||
+            !MirGenericGctx.TypeListEquals(canonMta, methodTypeArgs) ||
+            MirGenericGctx.ContainsCanonType(sema.Types, canonOwner) ||
+            MirGenericGctx.ContainsCanonTypeList(sema.Types, canonMta);
+        bool useGctx = anyCanon && MirGenericGctx.IsTemplateCanonSafe(arena, sema, interner, symId);
+
+        int specOwner = useGctx ? canonOwner : ownerGenericTypeId;
+        List<int> specMta = useGctx ? canonMta : methodTypeArgs;
+        string key = MirGenericBuilder.BuildSpecKey(symId, specOwner, specMta);
+        Symbol s = sema.Symbols.GetSymbol(symId);
         int existingFid = -1;
         if (genericFuncCache.TryGetValue(key, out existingFid)) {
+            if (existingFid >= 0 && existingFid < module.Funcs.Count && module.Funcs[existingFid].UsesGctx) {
+                bool isConcrete = !MirGenericBuilder.HasOpenTypeParam(sema.Types, ownerGenericTypeId) &&
+                    !MirGenericGctx.ContainsCanonType(sema.Types, ownerGenericTypeId) &&
+                    !MirGenericGctx.HasOpenTypeParamList(sema.Types, methodTypeArgs) &&
+                    !MirGenericGctx.ContainsCanonTypeList(sema.Types, methodTypeArgs);
+                if (isConcrete) {
+                    outGctxId = module.GetOrAddGctxInstance(
+                        existingFid, ownerGenericTypeId, MirGenericGctx.ToIntArray(methodTypeArgs), s.ParentSymId
+                    );
+                }
+            }
             return existingFid;
         }
 
-        Symbol s = sema.Symbols.GetSymbol(symId);
+        if (specOwner > 0 && !MirGenericBuilder.HasOpenTypeParam(sema.Types, specOwner)) {
+            MirGenericBuilder.EnsureGenericSpec(module, specOwner);
+        }
+
         List<int> tpSyms = new List<int>();
         List<int> tpArgs = new List<int>();
+        List<int> openTpArgs = useGctx ? new List<int>() : null;
+        int openOwnerTypeId = specOwner;
 
-        if (ownerGenericTypeId > 0) {
-            MirGenericBuilder.EnsureGenericSpec(module, ownerGenericTypeId);
-            SemaType ogti = sema.Types.GetType(ownerGenericTypeId);
+        if (specOwner > 0) {
+            SemaType ogti = sema.Types.GetType(specOwner);
             if (ogti.Kind == TypeKind.GenericInst && ogti.SymId > 0) {
                 List<int> oSyms = sema.Symbols.GetTypeParamList(ogti.SymId);
-                List<int> oArgs = sema.Types.GetTypeArgs(ownerGenericTypeId);
+                List<int> oArgs = sema.Types.GetTypeArgs(specOwner);
+                List<int> oOpenArgs = useGctx ? new List<int>() : null;
                 for (int i = 0; i < oSyms.Count && i < oArgs.Count; i = i + 1) {
                     tpSyms.Add(oSyms[i]);
                     tpArgs.Add(oArgs[i]);
+                    if (useGctx) {
+                        int ot = oArgs[i] == sema.Types.TypeCanon
+                            ? sema.Symbols.GetSymbol(oSyms[i]).TypeId
+                            : oArgs[i];
+                        openTpArgs.Add(ot);
+                        oOpenArgs.Add(ot);
+                    }
+                }
+                if (useGctx && ogti.ElemTypeId > 0) {
+                    openOwnerTypeId = sema.Types.MakeGenericInst(ogti.ElemTypeId, oOpenArgs);
                 }
             }
         }
 
-        if (methodTypeArgs != null && methodTypeArgs.Count > 0) {
+        if (specMta != null && specMta.Count > 0) {
             List<int> mSyms = sema.Symbols.GetTypeParamList(symId);
-            for (int i = 0; i < mSyms.Count && i < methodTypeArgs.Count; i = i + 1) {
+            for (int i = 0; i < mSyms.Count && i < specMta.Count; i = i + 1) {
                 tpSyms.Add(mSyms[i]);
-                tpArgs.Add(methodTypeArgs[i]);
+                tpArgs.Add(specMta[i]);
+                if (useGctx) {
+                    int ot = specMta[i] == sema.Types.TypeCanon
+                        ? sema.Symbols.GetSymbol(mSyms[i]).TypeId
+                        : specMta[i];
+                    openTpArgs.Add(ot);
+                }
             }
         }
 
@@ -571,12 +656,31 @@ public class MirLowerHelper {
         fn.IsAsync = (s.Flags & AstFlags.Async()) != 0;
         fn.IsExtern = (s.Flags & AstFlags.Extern()) != 0 || (s.ExtraFlags & SymExtraFlags.DllImport()) != 0;
         fn.IsSpecialized = true;
-        fn.SpecTag = "mono_" + Convert.ToString(module.Funcs.Count);
+        fn.UsesGctx = useGctx;
+        if (useGctx) {
+            fn.OpenOwnerGenericTypeId = openOwnerTypeId;
+            fn.OpenTpSyms = tpSyms;
+            fn.SpecTag = "canon_" + Convert.ToString(module.Funcs.Count);
+        } else {
+            fn.SpecTag = "mono_" + Convert.ToString(module.Funcs.Count);
+        }
         fn.ExternLibId = s.DllNameId;
         fn.ExternSymbolId = s.LinkNameId;
 
         int fid = module.AddFunc(fn);
         genericFuncCache[key] = fid;
+
+        if (useGctx) {
+            bool isConcrete = !MirGenericBuilder.HasOpenTypeParam(sema.Types, ownerGenericTypeId) &&
+                !MirGenericGctx.ContainsCanonType(sema.Types, ownerGenericTypeId) &&
+                !MirGenericGctx.HasOpenTypeParamList(sema.Types, methodTypeArgs) &&
+                !MirGenericGctx.ContainsCanonTypeList(sema.Types, methodTypeArgs);
+            if (isConcrete) {
+                outGctxId = module.GetOrAddGctxInstance(
+                    fid, ownerGenericTypeId, MirGenericGctx.ToIntArray(methodTypeArgs), s.ParentSymId
+                );
+            }
+        }
 
         int bodyNodeId = -1;
         int ctorChain = -1;
@@ -589,9 +693,11 @@ public class MirLowerHelper {
         }
 
         PendingFuncEntry pe = new PendingFuncEntry(fid, symId, bodyNodeId, ctorChain, 0);
-        pe.OwnerGenericTypeId = ownerGenericTypeId;
+        pe.OwnerGenericTypeId = specOwner;
+        pe.OpenOwnerGenericTypeId = useGctx ? openOwnerTypeId : specOwner;
         pe.TpSyms = tpSyms;
         pe.TpArgs = tpArgs;
+        pe.OpenTpArgs = useGctx ? openTpArgs : tpArgs;
         pendingFuncs.Add(pe);
         return fid;
     }
@@ -607,6 +713,26 @@ public class MirLowerHelper {
         int ownerGenericTypeId,
         int accessorKind
     ) {
+        int unusedGctx = -1;
+        return MirLowerHelper.EnsureGenericPropAccessorWithGctx(
+            module, arena, sema, interner, genericFuncCache, pendingFuncs,
+            propSymId, ownerGenericTypeId, accessorKind, out unusedGctx
+        );
+    }
+
+    internal static int EnsureGenericPropAccessorWithGctx(
+        MirModule module,
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        Dictionary<string, int> genericFuncCache,
+        List<PendingFuncEntry> pendingFuncs,
+        int propSymId,
+        int ownerGenericTypeId,
+        int accessorKind,
+        out int outGctxId
+    ) {
+        outGctxId = -1;
         if (propSymId <= 0 || ownerGenericTypeId <= 0) { return -1; }
         Symbol ps = sema.Symbols.GetSymbol(propSymId);
         if (ps.Kind != SymbolKind.Property || ps.AstNodeId < 0) { return -1; }
@@ -621,22 +747,53 @@ public class MirLowerHelper {
         }
         if (bodyNodeId < 0) { return -1; }
 
-        string key = "prop_" + Convert.ToString(propSymId) + "_" + Convert.ToString(ownerGenericTypeId) + "_" + Convert.ToString(accessorKind);
+        if (!MirGenericBuilder.HasOpenTypeParam(sema.Types, ownerGenericTypeId) &&
+            !MirGenericGctx.ContainsCanonType(sema.Types, ownerGenericTypeId)) {
+            MirGenericBuilder.EnsureGenericSpec(module, ownerGenericTypeId);
+        }
+        int canonOwner = MirGenericGctx.CanonicalizeGenericType(sema.Types, sema.Symbols, interner, ownerGenericTypeId);
+        SemaType owTi = sema.Types.GetType(ownerGenericTypeId);
+        if (owTi.SymId > 0 && sema.Symbols.GetSymbol(owTi.SymId).Kind != SymbolKind.Class) {
+            canonOwner = ownerGenericTypeId;
+        }
+        bool useGctx = ((canonOwner != ownerGenericTypeId) || MirGenericGctx.ContainsCanonType(sema.Types, canonOwner)) &&
+            MirGenericGctx.IsTemplateCanonSafe(arena, sema, interner, propSymId);
+        int specOwner = useGctx ? canonOwner : ownerGenericTypeId;
+
+        string key = "prop_" + Convert.ToString(propSymId) + "_" + Convert.ToString(specOwner) + "_" + Convert.ToString(accessorKind);
         int existingFid = -1;
         if (genericFuncCache.TryGetValue(key, out existingFid)) {
+            if (existingFid >= 0 && existingFid < module.Funcs.Count && module.Funcs[existingFid].UsesGctx &&
+                !MirGenericBuilder.HasOpenTypeParam(sema.Types, ownerGenericTypeId) &&
+                !MirGenericGctx.ContainsCanonType(sema.Types, ownerGenericTypeId)) {
+                outGctxId = module.GetOrAddGctxInstance(existingFid, ownerGenericTypeId, null, ps.ParentSymId);
+            }
             return existingFid;
         }
 
-        MirGenericBuilder.EnsureGenericSpec(module, ownerGenericTypeId);
+        if (!MirGenericBuilder.HasOpenTypeParam(sema.Types, specOwner)) {
+            MirGenericBuilder.EnsureGenericSpec(module, specOwner);
+        }
         List<int> tpSyms = new List<int>();
         List<int> tpArgs = new List<int>();
-        SemaType ogti = sema.Types.GetType(ownerGenericTypeId);
+        List<int> openTpArgs = useGctx ? new List<int>() : null;
+        int openOwnerTypeId = specOwner;
+        SemaType ogti = sema.Types.GetType(specOwner);
         if (ogti.Kind == TypeKind.GenericInst && ogti.SymId > 0) {
             List<int> oSyms = sema.Symbols.GetTypeParamList(ogti.SymId);
-            List<int> oArgs = sema.Types.GetTypeArgs(ownerGenericTypeId);
+            List<int> oArgs = sema.Types.GetTypeArgs(specOwner);
+            List<int> oOpenArgs = useGctx ? new List<int>() : null;
             for (int i = 0; i < oSyms.Count && i < oArgs.Count; i = i + 1) {
                 tpSyms.Add(oSyms[i]);
                 tpArgs.Add(oArgs[i]);
+                if (useGctx) {
+                    int ot = oArgs[i] == sema.Types.TypeCanon ? sema.Symbols.GetSymbol(oSyms[i]).TypeId : oArgs[i];
+                    openTpArgs.Add(ot);
+                    oOpenArgs.Add(ot);
+                }
+            }
+            if (useGctx && ogti.ElemTypeId > 0) {
+                openOwnerTypeId = sema.Types.MakeGenericInst(ogti.ElemTypeId, oOpenArgs);
             }
         }
 
@@ -659,14 +816,28 @@ public class MirLowerHelper {
             fn.IsAsync = getterAsync;
         }
         fn.IsSpecialized = true;
-        fn.SpecTag = "prop_" + Convert.ToString(module.Funcs.Count);
+        fn.UsesGctx = useGctx;
+        if (useGctx) {
+            fn.OpenOwnerGenericTypeId = openOwnerTypeId;
+            fn.OpenTpSyms = tpSyms;
+            fn.SpecTag = "prop_canon_" + Convert.ToString(module.Funcs.Count);
+        } else {
+            fn.SpecTag = "prop_" + Convert.ToString(module.Funcs.Count);
+        }
         int fid = module.AddFunc(fn);
         genericFuncCache[key] = fid;
 
+        if (useGctx && !MirGenericBuilder.HasOpenTypeParam(sema.Types, ownerGenericTypeId) &&
+            !MirGenericGctx.ContainsCanonType(sema.Types, ownerGenericTypeId)) {
+            outGctxId = module.GetOrAddGctxInstance(fid, ownerGenericTypeId, null, ps.ParentSymId);
+        }
+
         PendingFuncEntry pe = new PendingFuncEntry(fid, propSymId, bodyNodeId, -1, accessorKind);
-        pe.OwnerGenericTypeId = ownerGenericTypeId;
+        pe.OwnerGenericTypeId = specOwner;
+        pe.OpenOwnerGenericTypeId = useGctx ? openOwnerTypeId : specOwner;
         pe.TpSyms = tpSyms;
         pe.TpArgs = tpArgs;
+        pe.OpenTpArgs = useGctx ? openTpArgs : tpArgs;
         pendingFuncs.Add(pe);
         return fid;
     }

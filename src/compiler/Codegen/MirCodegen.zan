@@ -71,6 +71,7 @@ public partial class MirCodegen {
     private List<int> genericStaticOrderField;
     private List<int> genericStaticOrderType;
     private Dictionary<string, nint> profileStrs;
+    private nint[] gctxGlobals;
 
     // Active function lowering state.
     private MirFunc curFunc;
@@ -110,6 +111,7 @@ public partial class MirCodegen {
         this.genericStaticOrder = new List<nint>();
         this.genericStaticOrderField = new List<int>();
         this.genericStaticOrderType = new List<int>();
+        this.gctxGlobals = null;
         this.structArrRelFns = new Dictionary<int, nint>();
         this.nestedArrRelFns = new Dictionary<int, nint>();
         this.targetFeatFnAttrs = new Dictionary<nint, string>();
@@ -234,12 +236,14 @@ public partial class MirCodegen {
             this.ComputeFuncCanThrow();
             this.ComputeFuncUsesErrOut();
             this.DeclareAllFunctions();
+            this.DeclareGctxGlobals();
 
             nint[] fnVals = new nint[this.funcDecls.Count];
             for (int f = 0; f < this.funcDecls.Count; f = f + 1) {
                 fnVals[f] = this.funcDecls[f].FnVal;
             }
             this.vtables = new VTableBuilder(this.ctx, this.mod, this.mir, this.mapper, fnVals);
+            this.vtables.SetGctxGlobals(this.gctxGlobals);
             this.vtables.BuildAll(this.builder, this.rt);
             this.eh.SetVTables(this.vtables);
             this.reflectCg = new ReflectCodegen(
@@ -253,6 +257,7 @@ public partial class MirCodegen {
                 this.staticGlobals);
             this.reflectCg.EmbedSpecs = this.opts.EmbedSpecs;
             this.reflectCg.KeepAllMethodThunks = this.opts.EmitLib;
+            this.PopulateGctxGlobals();
             this.eh.EnsureGlobalsAndHelpers(this.builder);
             this.EmitDelegateRuntimeHooks();
             this.ScanGcTelemetryNeeds();
@@ -762,6 +767,277 @@ public partial class MirCodegen {
         this.genericStaticOrderField.Add(fieldSymId);
         this.genericStaticOrderType.Add(typeId);
         return glob;
+    }
+
+    private void DeclareGctxGlobals() {
+        int cnt = (this.mir != null && this.mir.GenericGctxs != null) ? this.mir.GenericGctxs.Count : 0;
+        this.gctxGlobals = new nint[cnt];
+        nint ptrTy = this.ctx.PtrType();
+        for (int i = 0; i < cnt; i = i + 1) {
+            MirGctxCallInstance gc = this.mir.GenericGctxs[i];
+            int nSlots = (gc != null && gc.Slots != null && gc.Slots.Count > 0) ? gc.Slots.Count : 1;
+            nint arrTy = this.ctx.ArrayType(ptrTy, (ulong)nSlots);
+            nint glob = this.mod.AddGlobal(arrTy, "zan_gctx_" + Convert.ToString(i));
+            this.mod.SetGlobalConstant(glob, true);
+            this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+            this.mod.SetAlignment(glob, 8U);
+            this.gctxGlobals[i] = glob;
+        }
+    }
+
+    private int ResolveGctxStaticFieldType(int ownerSpecId, int fieldSymId) {
+        if (this.mir == null || this.mir.Symbols == null || fieldSymId <= 0) {
+            return this.mir != null && this.mir.Types != null ? this.mir.Types.TypeI64 : 0;
+        }
+        Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
+        if (fs.IsValid() && fs.TypeId > 0) {
+            MirGenericSpec osp = ownerSpecId > 0 ? this.mir.GetGenericSpecById(ownerSpecId) : null;
+            if (osp != null && osp.TemplateSymId > 0 && osp.TypeArgIds != null && osp.TypeArgIds.Count > 0) {
+                List<int> tpSyms = this.mir.Symbols.GetTypeParamList(osp.TemplateSymId);
+                return MirGenericBuilder.SubstituteType(this.mir.Types, fs.TypeId, tpSyms, osp.TypeArgIds);
+            }
+            return fs.TypeId;
+        }
+        return this.mir.Types.TypeI64;
+    }
+
+    private nint EmitGctxTypeTestDesc(int gctxId, int slotIdx, int targetTypeId) {
+        long kind = 0L;
+        long tidVal = 0L;
+        if (targetTypeId > 0 && this.mir.Types != null && targetTypeId != this.mir.Types.TypeObject) {
+            SemaType ti = this.mir.Types.GetType(targetTypeId);
+            if ((ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct) && ti.SymId > 0) {
+                if (this.mir.HasReachabilityInfo && ti.Kind == TypeKind.Class &&
+                    !this.mir.IsTypeInstantiated(ti.SymId) &&
+                    this.mir.Symbols.GetTypeParamCount(ti.SymId) == 0) {
+                    int symObj = this.mir.Interner != null
+                        ? this.mir.Symbols.LookupFullName(this.mir.Interner.Intern("System.Object")) : 0;
+                    if (ti.SymId != symObj) { kind = -1L; }
+                    else { kind = 1L; tidVal = (long)ti.SymId; }
+                } else {
+                    kind = 1L;
+                    tidVal = (long)ti.SymId;
+                }
+            } else if (ti.Kind == TypeKind.GenericInst) {
+                MirGenericSpec spec = this.mir.FindGenericSpec(targetTypeId);
+                if (spec != null) {
+                    kind = 1L;
+                    tidVal = (long)spec.SiteId;
+                } else {
+                    SemaType defTi = ti.ElemTypeId > 0 ? this.mir.Types.GetType(ti.ElemTypeId) : ti;
+                    if (defTi.Kind == TypeKind.Class && defTi.SymId > 0 &&
+                        this.mir.Symbols.GetSymbol(defTi.SymId).Kind == SymbolKind.Class) {
+                        kind = -1L;
+                    }
+                }
+            } else if (ti.Kind == TypeKind.Interface && ti.SymId > 0) {
+                kind = 2L;
+                tidVal = (long)ti.SymId;
+            } else if (ti.Kind == TypeKind.String) {
+                kind = 3L;
+            } else if (ti.Kind == TypeKind.Array) {
+                kind = 4L;
+                tidVal = (long)(ti.Rank > 1 ? ti.Rank : 1);
+            } else {
+                uint primSite = VTableBuilder.GetBoxPrimitiveSiteId(ti.Kind);
+                if (primSite != (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther)) {
+                    kind = 5L;
+                    tidVal = (long)primSite;
+                }
+            }
+        }
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] descFields = new nint[] { i64Ty, i64Ty };
+        nint descTy = this.ctx.StructType(descFields, false);
+        nint[] vals = new nint[] {
+            this.ctx.ConstInt(i64Ty, (ulong)kind, true),
+            this.ctx.ConstInt(i64Ty, (ulong)tidVal, true)
+        };
+        nint glob = this.mod.AddGlobal(descTy, "zan_gctx_tt_" + Convert.ToString(gctxId) + "_" + Convert.ToString(slotIdx));
+        this.mod.SetInitializer(glob, this.ctx.ConstStruct(vals, false));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetAlignment(glob, 8U);
+        return glob;
+    }
+
+    private nint EmitGctxVTableDesc(int gctxId, int slotIdx, MirGctxSlotDesc sd) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint ptrTy = this.ctx.PtrType();
+        uint siteId = (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther);
+        nint vtGlob = this.ctx.ConstPointerNull(ptrTy);
+        MirGenericSpec spec = sd.ResolvedSpecId > 0 ? this.mir.GetGenericSpecById(sd.ResolvedSpecId) : null;
+        if (spec == null && sd.ResolvedTypeId > 0) {
+            spec = this.mir.FindGenericSpec(sd.ResolvedTypeId);
+        }
+        if (spec != null) {
+            siteId = (uint)(spec.SiteId & 0x00FFFFFF);
+            if (spec.HasVptr) {
+                nint g = this.vtables.GetSpecVTableGlobal(spec.SpecId);
+                if (g != 0) { vtGlob = g; }
+            }
+        } else if (sd.ResolvedTypeId > 0 && this.mir.Types != null) {
+            SemaType ti = this.mir.Types.GetType(sd.ResolvedTypeId);
+            if (ti.SymId > 0) {
+                uint csite = (uint)this.vtables.GetCompactSiteId(ti.SymId);
+                if (csite != 0U) { siteId = csite; }
+                if (this.vtables.HasVptrAtZero(ti.SymId)) {
+                    nint g = this.vtables.GetClassVTableGlobal(ti.SymId);
+                    if (g != 0) { vtGlob = g; }
+                }
+            }
+        }
+        nint[] flds = new nint[] { i64Ty, ptrTy };
+        nint descTy = this.ctx.StructType(flds, false);
+        nint[] vals = new nint[] {
+            this.ctx.ConstInt(i64Ty, (ulong)siteId, false),
+            vtGlob
+        };
+        nint glob = this.mod.AddGlobal(descTy, "zan_gctx_vt_" + Convert.ToString(gctxId) + "_" + Convert.ToString(slotIdx));
+        this.mod.SetInitializer(glob, this.ctx.ConstStruct(vals, false));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Internal);
+        this.mod.SetAlignment(glob, 8U);
+        return glob;
+    }
+
+    private nint EmitGctxNewObjThunk(int gctxId, int slotIdx, MirGctxSlotDesc sd) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint fnTy = this.ctx.FunctionType(ptrTy, new nint[0], false);
+        nint thunkFn = this.mod.AddFunction(
+            "zan_gctx_new_" + Convert.ToString(gctxId) + "_" + Convert.ToString(slotIdx),
+            fnTy
+        );
+        this.mod.SetLinkage(thunkFn, LlvmLinkage.Internal);
+
+        int resolvedTid = sd.ResolvedTypeId;
+        MirGenericSpec spec = sd.ResolvedSpecId > 0 ? this.mir.GetGenericSpecById(sd.ResolvedSpecId) : null;
+        if (spec == null && resolvedTid > 0) {
+            spec = this.mir.FindGenericSpec(resolvedTid);
+        }
+        int symId = (resolvedTid > 0 && this.mir.Types != null) ? this.mir.Types.GetType(resolvedTid).SymId : 0;
+        int payloadSize = spec != null
+            ? (spec.PayloadSize > 0 ? spec.PayloadSize : 8)
+            : this.mapper.GetClassPayloadSize(resolvedTid, symId);
+        uint siteId = spec != null
+            ? (uint)(spec.SiteId & 0x00FFFFFF)
+            : (symId > 0 ? (uint)this.vtables.GetCompactSiteId(symId) : 0U);
+        if (siteId == 0U) {
+            siteId = (uint)(VTableBuilder.BoxPrimSiteIdBase + VTableBuilder.BoxPrimOther);
+        }
+        nint vtableGlob = 0;
+        if (spec != null) {
+            if (spec.HasVptr) { vtableGlob = this.vtables.GetSpecVTableGlobal(spec.SpecId); }
+        } else if (symId > 0 && this.vtables.HasVptrAtZero(symId)) {
+            vtableGlob = this.vtables.GetClassVTableGlobal(symId);
+        }
+
+        nint entryBb = this.mod.AppendBasicBlock(thunkFn, "entry");
+        this.builder.PositionAtEnd(entryBb);
+
+        nint allocFnTy = 0;
+        nint allocFn = this.rt.GetArcAlloc(out allocFnTy);
+        nint[] aArgs = new nint[] {
+            this.ctx.ConstInt(i64Ty, (ulong)payloadSize, false),
+            this.ctx.ConstInt(i32Ty, (ulong)siteId, false),
+            this.ctx.ConstInt(i32Ty, 0UL, false)
+        };
+        nint objPtr = this.builder.BuildCall2(allocFnTy, allocFn, aArgs, "gnew.obj");
+        this.mod.AddValueAttr(objPtr, 0U, "nonnull", 0UL, true);
+        if (vtableGlob != 0) {
+            this.builder.BuildStore(vtableGlob, objPtr);
+        }
+
+        int ctorFid = sd.CtorFuncId;
+        if (ctorFid >= 0 && ctorFid < this.funcDecls.Count && this.funcDecls[ctorFid].FnVal != 0) {
+            FuncDeclInfo cdecl = this.funcDecls[ctorFid];
+            MirFunc cfn = ctorFid < this.mir.Funcs.Count ? this.mir.Funcs[ctorFid] : null;
+            List<nint> cArgs = new List<nint>();
+            cArgs.Add(objPtr);
+            if (cfn != null && cfn.UsesGctx) {
+                nint cgPtr = (sd.CtorGctxId >= 0 && this.gctxGlobals != null && sd.CtorGctxId < this.gctxGlobals.Length && this.gctxGlobals[sd.CtorGctxId] != 0)
+                    ? this.gctxGlobals[sd.CtorGctxId]
+                    : this.ctx.ConstPointerNull(ptrTy);
+                cArgs.Add(cgPtr);
+            }
+            nint errSlot = 0;
+            if (cdecl.UsesErrOut) {
+                errSlot = this.builder.BuildAlloca(ptrTy, "gnew.err");
+                this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), errSlot);
+                cArgs.Add(errSlot);
+            }
+            nint[] cArgArr = new nint[cArgs.Count];
+            for (int ci = 0; ci < cArgs.Count; ci = ci + 1) { cArgArr[ci] = cArgs[ci]; }
+            this.builder.BuildCall2(cdecl.FnTy, cdecl.FnVal, cArgArr, "");
+            if (cdecl.UsesErrOut && errSlot != 0) {
+                nint errVal = this.builder.BuildLoad2(ptrTy, errSlot, "gnew.ev");
+                nint hasErr = this.builder.BuildICmp(LlvmIntPredicate.Ne, errVal, this.ctx.ConstPointerNull(ptrTy), "gnew.has");
+                nint errBb = this.mod.AppendBasicBlock(thunkFn, "gnew.err.bb");
+                nint okBb = this.mod.AppendBasicBlock(thunkFn, "gnew.ok.bb");
+                this.builder.BuildCondBr(hasErr, errBb, okBb);
+
+                this.builder.PositionAtEnd(errBb);
+                nint psTy = 0;
+                nint psFn = this.rt.GetEhPendingSet(out psTy);
+                this.builder.BuildCall2(psTy, psFn, new nint[] { errVal }, "");
+                nint relTy = 0;
+                nint relFn = this.rt.GetArcRelease(out relTy);
+                this.builder.BuildCall2(relTy, relFn, new nint[] { objPtr }, "");
+                this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
+
+                this.builder.PositionAtEnd(okBb);
+            }
+        }
+
+        this.builder.BuildRet(objPtr);
+        return thunkFn;
+    }
+
+    private void PopulateGctxGlobals() {
+        if (this.mir == null || this.mir.GenericGctxs == null || this.gctxGlobals == null) { return; }
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        for (int i = 0; i < this.mir.GenericGctxs.Count; i = i + 1) {
+            MirGctxCallInstance gc = this.mir.GenericGctxs[i];
+            nint glob = i < this.gctxGlobals.Length ? this.gctxGlobals[i] : 0;
+            if (glob == 0) { continue; }
+            int nSlots = (gc != null && gc.Slots != null) ? gc.Slots.Count : 0;
+            if (nSlots <= 0) {
+                nint[] empty = new nint[] { nullPtr };
+                this.mod.SetInitializer(glob, this.ctx.ConstArray(ptrTy, empty));
+                continue;
+            }
+            nint[] slotVals = new nint[nSlots];
+            for (int si = 0; si < nSlots; si = si + 1) {
+                MirGctxSlotDesc sd = gc.Slots[si];
+                nint sv = nullPtr;
+                if (sd != null) {
+                    if (sd.Kind == MirGctxSlotKind.TypeInfo) {
+                        int rtid = sd.ResolvedTypeId > 0 ? sd.ResolvedTypeId : this.mir.Types.TypeObject;
+                        sv = this.reflectCg.GetOrReserveTypeRecord(rtid);
+                    } else if (sd.Kind == MirGctxSlotKind.TypeTest) {
+                        sv = this.EmitGctxTypeTestDesc(i, si, sd.ResolvedTypeId);
+                    } else if (sd.Kind == MirGctxSlotKind.StaticFieldPtr) {
+                        int ftid = this.ResolveGctxStaticFieldType(sd.ResolvedOwnerSpecId, sd.SymId);
+                        sv = sd.ResolvedOwnerSpecId > 0
+                            ? this.GetOrCreateGenericStaticGlobal(sd.ResolvedOwnerSpecId, sd.SymId, ftid)
+                            : this.GetOrCreateStaticGlobal(sd.SymId, ftid);
+                    } else if (sd.Kind == MirGctxSlotKind.NewObjThunk) {
+                        sv = this.EmitGctxNewObjThunk(i, si, sd);
+                    } else if (sd.Kind == MirGctxSlotKind.VTablePtr) {
+                        sv = this.EmitGctxVTableDesc(i, si, sd);
+                    } else if (sd.Kind == MirGctxSlotKind.SubGctx) {
+                        if (sd.SubGctxId >= 0 && sd.SubGctxId < this.gctxGlobals.Length && this.gctxGlobals[sd.SubGctxId] != 0) {
+                            sv = this.gctxGlobals[sd.SubGctxId];
+                        }
+                    }
+                }
+                slotVals[si] = sv != 0 ? sv : nullPtr;
+            }
+            this.mod.SetInitializer(glob, this.ctx.ConstArray(ptrTy, slotVals));
+        }
     }
 
     private nint TryEvalStaticGlobalConstInit(int fieldSymId, int typeId, nint llTy) {
@@ -1713,6 +1989,12 @@ public partial class MirCodegen {
             case MirOp.Cast: {
                 nint srcVal = this.LoadLocal(inst.SrcA);
                 if (srcVal != 0) {
+                    if ((inst.Flags & MirInstFlags.GctxSlot()) != 0) {
+                        nint ttPtr = this.LoadGctxSlotPtr(inst.SrcB, inst.FieldIdx);
+                        nint checkedVal = this.EmitGctxCheckedRefCast(srcVal, ttPtr);
+                        this.StoreLocalRaw(inst.DstLocal, checkedVal, inst.TypeId);
+                        return;
+                    }
                     int srcTid = this.curFunc.Locals[inst.SrcA].TypeId;
                     SemaType sTi = this.mir.Types.GetType(srcTid);
                     SemaType dTi = this.mir.Types.GetType(inst.TypeId);
@@ -1768,6 +2050,12 @@ public partial class MirCodegen {
             case MirOp.AsInst: {
                 nint srcVal = this.LoadLocal(inst.SrcA);
                 if (srcVal != 0) {
+                    if ((inst.Flags & MirInstFlags.GctxSlot()) != 0) {
+                        nint ttPtr = this.LoadGctxSlotPtr(inst.SrcB, inst.FieldIdx);
+                        nint asVal = this.EmitGctxAsInst(srcVal, ttPtr);
+                        this.StoreLocalRaw(inst.DstLocal, asVal, inst.TypeId);
+                        return;
+                    }
                     int srcTid = this.curFunc.Locals[inst.SrcA].TypeId;
                     if (this.mapper.IsPointerLikeType(srcTid) && this.mapper.IsPointerLikeType(inst.TypeId)) {
                         nint asVal = this.vtables.EmitAsInst(this.builder, srcVal, inst.TypeId);
@@ -1788,8 +2076,28 @@ public partial class MirCodegen {
                 this.EmitTypeOf(inst);
                 return;
 
+            case MirOp.GctxSlot: {
+                nint ptrTy = this.ctx.PtrType();
+                nint val = 0;
+                if (inst.SrcA < 0) {
+                    val = (this.gctxGlobals != null && inst.FieldIdx >= 0 && inst.FieldIdx < this.gctxGlobals.Length && this.gctxGlobals[inst.FieldIdx] != 0)
+                        ? this.gctxGlobals[inst.FieldIdx]
+                        : this.ctx.ConstPointerNull(ptrTy);
+                } else {
+                    val = this.LoadGctxSlotPtr(inst.SrcA, inst.FieldIdx);
+                }
+                this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+                return;
+            }
+
             case MirOp.IsInst: {
                 nint srcVal = this.LoadLocal(inst.SrcA);
+                if ((inst.Flags & MirInstFlags.GctxSlot()) != 0) {
+                    nint ttPtr = this.LoadGctxSlotPtr(inst.SrcB, inst.FieldIdx);
+                    nint gRes = this.EmitGctxIsInst(srcVal, ttPtr);
+                    this.StoreLocalRaw(inst.DstLocal, gRes, this.mir.Types.TypeBool);
+                    return;
+                }
                 int srcTid = (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count)
                     ? this.curFunc.Locals[inst.SrcA].TypeId : 0;
                 SemaType sTi = this.mir.Types.GetType(srcTid);
@@ -2002,10 +2310,61 @@ public partial class MirCodegen {
         }
     }
 
+    private nint LoadGctxSlotPtr(int gctxLocal, int slotIdx) {
+        nint ptrTy = this.ctx.PtrType();
+        nint gctxPtr = this.LoadLocal(gctxLocal);
+        if (gctxPtr == 0) { return this.ctx.ConstPointerNull(ptrTy); }
+        nint[] idx = new nint[] { this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)(slotIdx >= 0 ? slotIdx : 0), false) };
+        nint slotPtr = this.builder.BuildInBoundsGep2(ptrTy, gctxPtr, idx, "gctx.slotp");
+        return this.builder.BuildLoad2(ptrTy, slotPtr, "gctx.slot");
+    }
+
+    private nint EmitGctxIsInst(nint srcVal, nint ttPtr) {
+        if (srcVal == 0 || ttPtr == 0 || this.vtables == null) {
+            return this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false);
+        }
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] descFlds = new nint[] { i64Ty, i64Ty };
+        nint descTy = this.ctx.StructType(descFlds, false);
+        nint kindVal = this.builder.BuildLoad2(i64Ty, this.builder.BuildStructGep2(descTy, ttPtr, 0U, "gtt.kp"), "gtt.k");
+        nint idVal = this.builder.BuildLoad2(i64Ty, this.builder.BuildStructGep2(descTy, ttPtr, 1U, "gtt.ip"), "gtt.i");
+        return this.vtables.EmitGctxIsInstCall(this.builder, srcVal, kindVal, idVal);
+    }
+
+    private nint EmitGctxAsInst(nint srcVal, nint ttPtr) {
+        nint okI8 = this.EmitGctxIsInst(srcVal, ttPtr);
+        nint okI1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, okI8, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "gas.ok");
+        return this.builder.BuildSelect(okI1, srcVal, this.ctx.ConstPointerNull(this.ctx.PtrType()), "gas.res");
+    }
+
+    private nint EmitGctxCheckedRefCast(nint srcVal, nint ttPtr) {
+        nint ptrTy = this.ctx.PtrType();
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, srcVal, nullPtr, "gcast.null");
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "gcast.chk");
+        nint badBb = this.mod.AppendBasicBlock(this.curLlvmFn, "gcast.bad");
+        nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "gcast.ok");
+        this.builder.BuildCondBr(isNull, okBb, chkBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint okI8 = this.EmitGctxIsInst(srcVal, ttPtr);
+        nint okI1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, okI8, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "gcast.isok");
+        this.builder.BuildCondBr(okI1, okBb, badBb);
+
+        this.builder.PositionAtEnd(badBb);
+        this.EmitThrowInvalidCast();
+
+        this.builder.PositionAtEnd(okBb);
+        return srcVal;
+    }
+
     // ---- Field & Element Lowering ----
 
     private nint ComputeFieldPtr(int baseLocal, int fieldSymId, int fieldIdx, int flags, int fieldTypeId) {
         if ((flags & MirInstFlags.StaticField()) != 0) {
+            if ((flags & MirInstFlags.GctxSlot()) != 0) {
+                return this.LoadGctxSlotPtr(baseLocal, fieldIdx);
+            }
             if ((flags & MirInstFlags.GenericSpecObj()) != 0 && fieldIdx > 0) {
                 return this.TlsAddress(this.GetOrCreateGenericStaticGlobal(fieldIdx, fieldSymId, fieldTypeId));
             }
@@ -2605,7 +2964,16 @@ public partial class MirCodegen {
             this.EmitNewAdtObj(inst);
             return;
         }
+        bool isGctxSlot = (inst.Flags & MirInstFlags.GctxSlot()) != 0;
         bool isGenericSpec = (inst.Flags & MirInstFlags.GenericSpecObj()) != 0;
+        if (isGctxSlot && !isGenericSpec) {
+            nint fnPtr = this.LoadLocal(inst.SrcA);
+            nint thunkTy = this.ctx.FunctionType(this.ctx.PtrType(), new nint[0], false);
+            nint newObj = this.builder.BuildCall2(thunkTy, fnPtr, new nint[0], "gnew");
+            this.EmitPostCallEhCheck();
+            this.StoreLocalRaw(inst.DstLocal, newObj, inst.TypeId);
+            return;
+        }
         MirGenericSpec spec = isGenericSpec ? this.mir.GetGenericSpecById(inst.FieldIdx) : null;
 
         // Value struct / InlineArray (regular or concrete generic struct): zero-initialize stack local slot directly.
@@ -2708,9 +3076,20 @@ public partial class MirCodegen {
         // The ARC site ID selects the destructor. Leak labels belong to individual allocations.
         nint fnTy = 0;
         nint fnVal = 0;
+        nint dynSiteIdVal = 0;
+        nint dynVtPtr = 0;
+        if (isGctxSlot && isGenericSpec) {
+            nint descPtr = this.LoadLocal(inst.SrcA);
+            nint i64Ty = this.ctx.Int64Type();
+            nint[] descFlds = new nint[] { i64Ty, this.ctx.PtrType() };
+            nint descTy = this.ctx.StructType(descFlds, false);
+            nint site64 = this.builder.BuildLoad2(i64Ty, this.builder.BuildStructGep2(descTy, descPtr, 0U, "gvt.sp"), "gvt.s64");
+            dynSiteIdVal = this.builder.BuildTrunc(site64, this.ctx.Int32Type(), "gvt.sid");
+            dynVtPtr = this.builder.BuildLoad2(this.ctx.PtrType(), this.builder.BuildStructGep2(descTy, descPtr, 1U, "gvt.vp"), "gvt.vt");
+        }
         nint[] args = new nint[leakLabel != 0 ? 4 : 3];
         args[0] = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)payloadSize, false);
-        args[1] = this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)siteId, false);
+        args[1] = dynSiteIdVal != 0 ? dynSiteIdVal : this.ctx.ConstInt(this.ctx.Int32Type(), (ulong)siteId, false);
         args[2] = this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false);
         if (leakLabel != 0) {
             fnVal = this.rt.GetArcAllocNamed(out fnTy);
@@ -2722,8 +3101,9 @@ public partial class MirCodegen {
         // The allocator panics instead of returning null and hands back payloadSize zeroed bytes.
         this.mod.AddValueAttr(ptr, 0U, "nonnull", 0UL, true);
         if (payloadSize > 0) { this.mod.AddValueAttr(ptr, 0U, "dereferenceable", (ulong)payloadSize, true); }
-        if (vtableGlob != 0) {
-            this.builder.BuildStore(vtableGlob, ptr);
+        nint storeVt = dynVtPtr != 0 ? dynVtPtr : vtableGlob;
+        if (storeVt != 0 && (spec == null || spec.HasVptr)) {
+            this.builder.BuildStore(storeVt, ptr);
         }
         if (heapLabel != 0) {
             nint regTy = 0;
@@ -3181,10 +3561,13 @@ public partial class MirCodegen {
         // implementation directly (still behind the null guard), so LLVM can inline it.
         int leafFid = (isIface || ms.SlotIndex >= 0)
             ? this.vtables.ResolveLeafImplFunc(this.curFunc.Locals[recvLocal].TypeId, inst.SymId) : -1;
+        bool usedLeaf = false;
         if (leafFid >= 0 && leafFid < this.funcDecls.Count && this.funcDecls[leafFid].FnVal != 0 &&
-            this.funcDecls[leafFid].ParamTypeIds.Count == decl.ParamTypeIds.Count) {
+            this.funcDecls[leafFid].ParamTypeIds.Count == decl.ParamTypeIds.Count &&
+            (leafFid >= this.mir.Funcs.Count || !this.mir.Funcs[leafFid].UsesGctx)) {
             decl = this.funcDecls[leafFid];
             fnPtr = decl.FnVal;
+            usedLeaf = true;
         } else if (isIface) {
             fnPtr = this.vtables.EmitLoadInterfaceMethodPtr(this.builder, objPtr, ms.ParentSymId, inst.SymId);
         } else if (ms.SlotIndex >= 0) {
@@ -3196,6 +3579,15 @@ public partial class MirCodegen {
         }
 
         int expectedParams = decl.ParamTypeIds.Count;
+        nint callFnTy = decl.FnTy;
+        if (!usedLeaf && fid >= 0 && fid < this.mir.Funcs.Count && this.mir.Funcs[fid].UsesGctx && expectedParams > 0) {
+            expectedParams = expectedParams - 1;
+            nint[] vParamTys = new nint[expectedParams];
+            for (int vi = 0; vi < expectedParams; vi = vi + 1) {
+                vParamTys[vi] = this.mapper.MapType(decl.ParamTypeIds[vi]);
+            }
+            callFnTy = this.ctx.FunctionType(this.mapper.MapType(decl.RetTypeId), vParamTys, false);
+        }
         nint[] callArgs = new nint[expectedParams];
         for (int i = 0; i < expectedParams; i = i + 1) {
             int pTid = decl.ParamTypeIds[i];
@@ -3210,7 +3602,7 @@ public partial class MirCodegen {
         }
 
         bool isVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
-        nint res = this.builder.BuildCall2(decl.FnTy, fnPtr, callArgs, isVoid ? "" : "vcall");
+        nint res = this.builder.BuildCall2(callFnTy, fnPtr, callArgs, isVoid ? "" : "vcall");
         this.EmitPostCallEhCheck();
         if (!isVoid && inst.DstLocal >= 0) {
             int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;

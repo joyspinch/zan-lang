@@ -8,7 +8,6 @@
 
 ## 批次 3 · Layer 1 唯一生产自举编译器重建（Zan MIR + LLVM C-API）
 
-- [ ] B-ID235 完善 `src/compiler/` 结构化 **Zan MIR** 与唯一 ABI 闭环：① 将 MIR 从平铺局部槽（`MirLocal`）升级为 CFG + SSA/Phi + 显式 Ownership/ARC/Effect 指令，落地更深层的跨块借用/逃逸消除；② 收口值类型零装箱、`$__Canon + __gctx` 与单态化双路径及 conformance → 100%；③ 落地 `docs/OBJECT_LAYOUT.md` §5.2 的 `swifterror` / 隐式错误返回通道 ABI，替代当前逐调用点检查 TLS `PendingExc` 槽。
 - [ ] B-ID236 〔1.x 扩展·前置 B-ID235、B-ID237〕在 Zan MIR + `.zmod` 契约边界上落地 `ZAN_STANDARD` 剩余核心 AI 证明能力（遵循“模块内推导、跨 `.zmod`/接口边界显式或固化契约”）：S8 完整数据流可空引用分析、S9 零 UB 闭环、S14 结构化崩溃报告 + 运行时采样 Profiler（导出 pprof / Chrome Trace JSON）、S16 静态线程封闭/发布前独占升级与非原子 RC 降级、S19 UI 线程归属推导、S28 `Game.Data` 配置表构建期校验。
 - [ ] B-ID237 〔前置 B-ID235〕工具链单一事实源统一与独立模块制品（`.zmod`）：将 `src/compiler/` 前端、MIR 与符号查询封装为共享编译器库，把 `zan-dap`、`zan-pm` 收口到同一事实源；建立独立模块编译、分区增量构建与 `.zmod` 二进制元数据/契约摘要/IR 制品缓存，结束每次构建全仓源码拼接重编。
 - [ ] B-ID238 〔1.0 冻结核里程碑·前置 B-ID235、B-ID237〕**Stage0 C 宿主正式退役里程碑**：剩余删 `src/*_c/` 硬门槛——① 发布带 Stage2 种子（`ZAN_BOOTSTRAP_SEED`）的首个官方 `v*` 发行版并验证无 Stage0 全端种子自举；② 迁移 `.github/workflows/ci.yml` 的 C `fuzz` 作业、`.github/workflows/runtime-tests.yml` 的 C sanitizer soak 及交叉运行时的最后 `src/runtime_c/` 依赖；③ 完成以上 2 项后归档删除 `src/*_c/`（含 `src/drivers_c/`），并同步将数组头切至 `docs/OBJECT_LAYOUT.md` §3.2 的 16B 统一布局。**1.0 冻结核验收**：在 Windows / macOS / Linux 三端达成 `zanc2_stage2 == zanc2_stage3` 固定点、conformance 100%、全仓编译全绿且 1.0 体积/性能红线达标。
