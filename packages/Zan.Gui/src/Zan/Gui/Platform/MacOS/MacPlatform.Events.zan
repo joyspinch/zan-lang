@@ -358,10 +358,17 @@ public partial class MacPlatform {
     }
 
     private static bool PopQueuedEvent() {
-        if (MacPlatform.injectQueue != null && MacPlatform.injectQueue.Count > 0) {
-            MacEventEntry e = MacPlatform.injectQueue[0];
-            MacPlatform.injectQueue.RemoveAt(0);
-            MacPlatform.SetCurrentEvent(e);
+        bool injected = false;
+        MacEventEntry ie = new MacEventEntry(0, 0, 0, 0, 0, 0, 0, (nint)0);
+        lock (MacPlatform.injectLock) {
+            if (MacPlatform.injectQueue != null && MacPlatform.injectQueue.Count > 0) {
+                ie = MacPlatform.injectQueue[0];
+                MacPlatform.injectQueue.RemoveAt(0);
+                injected = true;
+            }
+        }
+        if (injected) {
+            MacPlatform.SetCurrentEvent(ie);
             return true;
         }
         if (MacPlatform.eventQueue != null && MacPlatform.eventQueue.Count > 0) {
@@ -385,35 +392,67 @@ public partial class MacPlatform {
         MacPlatform.curHwnd = e.Hwnd;
     }
 
+    // 本轮开始先清空"当前事件"（与 Win32 ClearEvent / Linux ClearCurrentEvent 一致），
+    // 未取到事件时 EventKind() 为 0，不残留上一轮的事件。
+    private static void ClearCurrentEvent() {
+        MacPlatform.curKind = 0;
+        MacPlatform.curX = 0;
+        MacPlatform.curY = 0;
+        MacPlatform.curButton = 0;
+        MacPlatform.curKeyCode = 0;
+        MacPlatform.curMods = 0;
+        MacPlatform.curFlag = 0;
+        MacPlatform.curHwnd = (nint)0;
+    }
+
+    private static bool AnyDisplayFrameReady() {
+        if (MacPlatform.windows == null) { return false; }
+        for (int i = 0; i < MacPlatform.windows.Count; i = i + 1) {
+            if (MacPlatform.windows[i].FrameReady) { return true; }
+        }
+        return false;
+    }
+
+    // 跨平台事件泵契约：0 = 拿到事件 / 被 Wake 唤醒 / 显示帧就绪，1 = 无事件或超时，-1 = 退出。
     // 空闲时真正阻塞：nextEventMatchingMask 以 distantFuture 等待，直到解码出事件或被 Wake()/显示链路唤醒。
     public int WaitEvent() {
-        if (MacPlatform.PopQueuedEvent()) { return 1; }
-        if (!MacPlatform.EnsureInit()) { return 0; }
+        MacPlatform.ClearCurrentEvent();
+        if (MacPlatform.PopQueuedEvent()) { return 0; }
+        if (!MacPlatform.EnsureInit()) { return 1; }
         while (true) {
             MacPlatform.wakeHit = false;
             // 没有窗口时不做无限期等待（无窗口事件可等），退化为短超时轮询。
             MacPlatform.DrainCocoaEvents(MacPlatform.windows.Count > 0 ? -1 : 16);
-            if (MacPlatform.PopQueuedEvent()) { return 1; }
-            if (MacPlatform.wakeHit || MacPlatform.windows.Count == 0) { return 0; }
+            if (MacPlatform.PopQueuedEvent()) { return 0; }
+            if (MacPlatform.wakeHit || MacPlatform.AnyDisplayFrameReady()) { return 0; }
+            if (MacPlatform.windows.Count == 0) { return 1; }
         }
-        return 0;
+        return 1;
     }
 
     public int WaitEventTimeout(int ms) {
-        if (MacPlatform.PopQueuedEvent()) { return 1; }
+        MacPlatform.ClearCurrentEvent();
+        if (MacPlatform.PopQueuedEvent()) { return 0; }
+        // 已就绪但尚未 Take 的显示帧：不再等待（与 Win32 HasDisplayFrameReady 同契约）。
+        if (MacPlatform.AnyDisplayFrameReady()) { return 0; }
         int waitMs = ms > 0 ? ms : 0;
+        MacPlatform.wakeHit = false;
         MacPlatform.DrainCocoaEvents(waitMs);
-        if (MacPlatform.PopQueuedEvent()) { return 1; }
+        if (MacPlatform.PopQueuedEvent()) { return 0; }
+        if (MacPlatform.wakeHit || MacPlatform.AnyDisplayFrameReady()) { return 0; }
         if (MacPlatform.nsApp == (nint)0 && waitMs > 0) {
             Thread.Sleep(waitMs);
         }
-        return 0;
+        return 1;
     }
 
     public int PollEvent() {
-        if (MacPlatform.PopQueuedEvent()) { return 1; }
+        MacPlatform.ClearCurrentEvent();
+        if (MacPlatform.PopQueuedEvent()) { return 0; }
+        MacPlatform.wakeHit = false;
         MacPlatform.DrainCocoaEvents(0);
-        return MacPlatform.PopQueuedEvent() ? 1 : 0;
+        if (MacPlatform.PopQueuedEvent()) { return 0; }
+        return MacPlatform.wakeHit ? 0 : 1;
     }
 
     public void Wake() { MacPlatform.PostWake(); }
@@ -453,14 +492,18 @@ public partial class MacPlatform {
     }
 
     public void InjectEvent(nint hwnd, int kind, int x, int y, int button, int keycode, int mods) {
-        if (MacPlatform.injectQueue == null) { MacPlatform.injectQueue = new List<MacEventEntry>(); }
         nint target = hwnd != (nint)0 ? hwnd : MacPlatform.primaryWin;
-        MacPlatform.injectQueue.Add(new MacEventEntry(kind, x, y, button, keycode, mods, 0, target));
+        lock (MacPlatform.injectLock) {
+            if (MacPlatform.injectQueue == null) { MacPlatform.injectQueue = new List<MacEventEntry>(); }
+            MacPlatform.injectQueue.Add(new MacEventEntry(kind, x, y, button, keycode, mods, 0, target));
+        }
         this.Wake();
     }
 
     public int InjectPending() {
-        return MacPlatform.injectQueue != null ? MacPlatform.injectQueue.Count : 0;
+        lock (MacPlatform.injectLock) {
+            return MacPlatform.injectQueue != null ? MacPlatform.injectQueue.Count : 0;
+        }
     }
 
     public List<string> TakeDroppedFiles() {
