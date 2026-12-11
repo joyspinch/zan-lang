@@ -494,7 +494,7 @@ public partial class MirCodegen {
         nint clsFnTy = this.ctx.FunctionType(retTy, clsParamTys, false);
 
         nint softDelegate = 0;
-        if (!this.IsLocalNonNull(inst.SrcA) && !this.curNullGuardOff && this.curEhTlsPtr != 0) {
+        if (!this.IsLocalNonNull(inst.SrcA) && !this.curNullGuardOff && this.curErrSlot != 0) {
             nint guardOkBb = 0;
             nint guardStand = 0;
             this.EmitNullRecvCold(inst.SrcA, delVal, 0, out guardOkBb, out guardStand);
@@ -622,9 +622,10 @@ public partial class MirCodegen {
     private nint GetOrCreateOobCheckThrowFn() {
         if (this.fnOobCheckThrow != 0) { return this.fnOobCheckThrow; }
         nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
         nint[] parms = new nint[1];
         parms[0] = this.ctx.Int8Type();
-        this.fnOobCheckThrowTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+        this.fnOobCheckThrowTy = this.ctx.FunctionType(ptrTy, parms, false);
         nint fn = this.mod.AddFunction("zan_rt_oob_check_throw", this.fnOobCheckThrowTy);
         this.mod.SetLinkage(fn, LlvmLinkage.Internal);
         this.mod.AddFunctionAttr(fn, "noinline");
@@ -662,7 +663,7 @@ public partial class MirCodegen {
         nint[] gArgs = new nint[1];
         gArgs[0] = this.builder.BuildZExt(isNullArg, this.ctx.Int32Type(), "oob.isnull32");
         this.builder.BuildCall2(guardTy, guardFn, gArgs, "");
-        this.builder.BuildRetVoid();
+        this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
 
         if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
         return fn;
@@ -733,8 +734,8 @@ public partial class MirCodegen {
 
     private void EmitThrowNamedBuiltinException(string fullName, string message) {
         nint excPtr = this.AllocNamedBuiltinException(fullName, message);
-        this.EmitSetPendingOwned(excPtr);
-        this.builder.BuildRetVoid();
+        this.EmitSetCurrentOnlyOwned(excPtr);
+        this.builder.BuildRet(excPtr);
     }
 
     private void EmitCoreGuardReport(string message) {
@@ -751,8 +752,9 @@ public partial class MirCodegen {
                                                ref nint cachedFn, ref nint cachedTy, string guardMsg = "") {
         if (cachedFn != 0) { return cachedFn; }
         nint savedBb = this.builder.GetInsertBlock();
+        nint ptrTy = this.ctx.PtrType();
         nint[] parms = new nint[0];
-        cachedTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
+        cachedTy = this.ctx.FunctionType(ptrTy, parms, false);
         nint fn = this.mod.AddFunction(fnName, cachedTy);
         this.mod.SetLinkage(fn, LlvmLinkage.Internal);
         this.mod.AddFunctionAttr(fn, "cold");
@@ -778,7 +780,7 @@ public partial class MirCodegen {
         if (guardMsg.Length > 0) {
             this.EmitCoreGuardReport(guardMsg);
         }
-        this.builder.BuildRetVoid();
+        this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
 
         if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
         return fn;
@@ -786,34 +788,35 @@ public partial class MirCodegen {
 
     private void CallDivZeroCheckThrow(bool isRemainder) {
         string message = isRemainder ? "division by zero (modulo)" : "division by zero";
-        if (this.curEhTlsPtr == 0) {
+        if (this.curErrSlot == 0) {
             this.EmitCoreGuardReport(message);
             return;
         }
         string exceptionType = "System.DivideByZeroException";
+        nint exc = 0;
         if (isRemainder) {
             nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_rem_zero_check_throw", exceptionType, message,
                 ref this.fnRemZeroCheckThrow, ref this.fnRemZeroCheckThrowTy, message);
-            this.builder.BuildCall2(this.fnRemZeroCheckThrowTy, fn, new nint[0], "");
+            exc = this.builder.BuildCall2(this.fnRemZeroCheckThrowTy, fn, new nint[0], "rem.ex");
         } else {
             nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_div_zero_check_throw", exceptionType, message,
                 ref this.fnDivZeroCheckThrow, ref this.fnDivZeroCheckThrowTy, message);
-            this.builder.BuildCall2(this.fnDivZeroCheckThrowTy, fn, new nint[0], "");
+            exc = this.builder.BuildCall2(this.fnDivZeroCheckThrowTy, fn, new nint[0], "div.ex");
         }
-        this.EmitPostCallEhCheck();
+        this.EmitThrownExcCheck(exc);
     }
 
     private void CallIntOverflowCheckThrow() {
         string message = "integer overflow in checked operation";
-        if (this.curEhTlsPtr == 0) {
+        if (this.curErrSlot == 0) {
             this.EmitCoreGuardReport(message);
             return;
         }
         nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_int_overflow_check_throw",
             "System.OverflowException", message,
             ref this.fnIntOverflowCheckThrow, ref this.fnIntOverflowCheckThrowTy, message);
-        this.builder.BuildCall2(this.fnIntOverflowCheckThrowTy, fn, new nint[0], "");
-        this.EmitPostCallEhCheck();
+        nint exc = this.builder.BuildCall2(this.fnIntOverflowCheckThrowTy, fn, new nint[0], "ovf.ex");
+        this.EmitThrownExcCheck(exc);
     }
 
     private void CallFp2IntOvfCheckThrow() {
@@ -825,8 +828,8 @@ public partial class MirCodegen {
             ref this.fnFp2IntOvfCheckThrowTy
         );
         nint[] args = new nint[0];
-        this.builder.BuildCall2(this.fnFp2IntOvfCheckThrowTy, fn, args, "");
-        this.EmitPostCallEhCheck();
+        nint exc = this.builder.BuildCall2(this.fnFp2IntOvfCheckThrowTy, fn, args, "fpovf.ex");
+        this.EmitThrownExcCheck(exc);
     }
 
     private void EmitNewMultiDimArray(MirInst inst) {
@@ -1229,8 +1232,8 @@ public partial class MirCodegen {
         nint fn = this.GetOrCreateOobCheckThrowFn();
         nint[] args = new nint[1];
         args[0] = isNullVal;
-        this.builder.BuildCall2(this.fnOobCheckThrowTy, fn, args, "");
-        this.EmitPostCallEhCheck();
+        nint exc = this.builder.BuildCall2(this.fnOobCheckThrowTy, fn, args, "oob.ex");
+        this.EmitThrownExcCheck(exc);
     }
 
     private bool IsRefArcElementType(int typeId) {

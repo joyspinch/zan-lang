@@ -934,6 +934,39 @@ public partial class ReflectCodegen {
         return this.RememberThunk(cacheKey, thunkFn);
     }
 
+    // Invokes a FuncDeclInfo in a reflection thunk; when decl.UsesErrOut is enabled,
+    // supplies a stack err_out slot and promotes any returned exception to TLS PendingExc.
+    private nint CallReflectDecl(LlvmBuilder builder, nint thunkFn, FuncDeclInfo decl, nint[] logicalArgs, string resName) {
+        if (decl == null) { return 0; }
+        if (!decl.UsesErrOut) {
+            return builder.BuildCall2(decl.FnTy, decl.FnVal, logicalArgs, resName);
+        }
+        nint ptrTy = this.ctx.PtrType();
+        nint errSlot = builder.BuildAlloca(ptrTy, "refl.err");
+        builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), errSlot);
+        int n = logicalArgs != null ? logicalArgs.Length : 0;
+        nint[] args = new nint[n + 1];
+        for (int i = 0; i < n; i = i + 1) {
+            args[i] = logicalArgs[i];
+        }
+        args[n] = errSlot;
+        nint res = builder.BuildCall2(decl.FnTy, decl.FnVal, args, resName);
+        nint exc = builder.BuildLoad2(ptrTy, errSlot, "refl.ex");
+        nint hasErr = builder.BuildICmp(LlvmIntPredicate.Ne, exc, this.ctx.ConstPointerNull(ptrTy), "refl.hasex");
+        nint setBb = this.mod.AppendBasicBlock(thunkFn, "refl.ehset");
+        nint okBb = this.mod.AppendBasicBlock(thunkFn, "refl.ehok");
+        builder.BuildCondBr(hasErr, setBb, okBb);
+        builder.PositionAtEnd(setBb);
+        nint setTy = 0;
+        nint setFn = this.rt.GetEhPendingSet(out setTy);
+        nint[] sArgs = new nint[1];
+        sArgs[0] = exc;
+        builder.BuildCall2(setTy, setFn, sArgs, "");
+        builder.BuildBr(okBb);
+        builder.PositionAtEnd(okBb);
+        return res;
+    }
+
     // ptr boxed_prop_getter(ptr obj)
     private nint EmitBoxedPropGetterThunk(LlvmBuilder builder, int funcId, int fieldTypeId) {
         string cacheKey = "bpg:" + Convert.ToString(funcId) + ":" + Convert.ToString(fieldTypeId);
@@ -957,7 +990,7 @@ public partial class ReflectCodegen {
         builder.PositionAtEnd(entry);
         nint[] callArgs = new nint[1];
         callArgs[0] = this.mod.GetParam(thunkFn, 0U);
-        nint res = builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, "pg.res");
+        nint res = this.CallReflectDecl(builder, thunkFn, decl, callArgs, "pg.res");
         builder.BuildCondBr(this.EmitCheckPendingExc(builder), excBb, okBb);
 
         builder.PositionAtEnd(okBb);
@@ -996,7 +1029,7 @@ public partial class ReflectCodegen {
         nint[] callArgs = new nint[2];
         callArgs[0] = this.mod.GetParam(thunkFn, 0U);
         callArgs[1] = unpacked;
-        builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, "");
+        this.CallReflectDecl(builder, thunkFn, decl, callArgs, "");
         builder.BuildRet(this.ctx.ConstInt(i8Ty, 1UL, false));
 
         builder.PositionAtEnd(failBb);
@@ -1027,7 +1060,7 @@ public partial class ReflectCodegen {
         builder.PositionAtEnd(entry);
         nint[] callArgs = new nint[1];
         callArgs[0] = this.mod.GetParam(thunkFn, 0U);
-        nint res = builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, "pg.res");
+        nint res = this.CallReflectDecl(builder, thunkFn, decl, callArgs, "pg.res");
         nint bits = this.PackValueToI64(builder, res, decl.RetTypeId > 0 ? decl.RetTypeId : fieldTypeId);
         builder.BuildRet(bits);
         return this.RememberThunk(cacheKey, thunkFn);
@@ -1060,7 +1093,7 @@ public partial class ReflectCodegen {
         nint[] callArgs = new nint[2];
         callArgs[0] = this.mod.GetParam(thunkFn, 0U);
         callArgs[1] = unpacked;
-        builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, "");
+        this.CallReflectDecl(builder, thunkFn, decl, callArgs, "");
         builder.BuildRetVoid();
         return this.RememberThunk(cacheKey, thunkFn);
     }
@@ -1128,7 +1161,7 @@ public partial class ReflectCodegen {
                 for (int i = 1; i < pCount; i = i + 1) {
                     cArgs[i] = this.UnpackArgFromObjectArray(builder, thunkFn, argsArr, i - 1, decl.ParamTypeIds[i], failBb);
                 }
-                builder.BuildCall2(decl.FnTy, decl.FnVal, cArgs, "");
+                this.CallReflectDecl(builder, thunkFn, decl, cArgs, "");
                 builder.BuildCondBr(this.EmitCheckPendingExc(builder), failBb, okBb);
 
                 builder.PositionAtEnd(failBb);
@@ -1185,12 +1218,12 @@ public partial class ReflectCodegen {
 
         this.EmitWriteOkFlag(builder, thunkFn, okOut, true);
         if (decl.RetTypeId == this.mir.Types.TypeVoid || decl.RetTypeId <= 0) {
-            builder.BuildCall2(decl.FnTy, decl.FnVal, cArgs, "");
+            this.CallReflectDecl(builder, thunkFn, decl, cArgs, "");
             builder.BuildRet(nullPtr);
         } else {
             nint okBb = this.mod.AppendBasicBlock(thunkFn, "ret.ok");
             nint excBb = this.mod.AppendBasicBlock(thunkFn, "ret.exc");
-            nint res = builder.BuildCall2(decl.FnTy, decl.FnVal, cArgs, "m.res");
+            nint res = this.CallReflectDecl(builder, thunkFn, decl, cArgs, "m.res");
             builder.BuildCondBr(this.EmitCheckPendingExc(builder), excBb, okBb);
 
             builder.PositionAtEnd(okBb);

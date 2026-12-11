@@ -120,15 +120,21 @@ public partial class MirCodegen {
     }
 
     private void NoteRefArgs(MirFunc fn, int fid, int argStart, int argLen, bool[] addrTaken) {
-        if (fid < 0 || fid >= this.funcDecls.Count) {
+        if (fid < 0 || fid >= this.mir.Funcs.Count) {
             return;
         }
-        List<int> pts = this.funcDecls[fid].ParamTypeIds;
-        for (int i = 0; i < argLen && i < pts.Count; i = i + 1) {
-            int a = fn.ArgPool[argStart + i];
-            if (a >= 0 && a < addrTaken.Length && this.mapper.IsRefType(pts[i]) && !this.mapper.IsRefType(fn.Locals[a].TypeId)) {
+        MirFunc callee = this.mir.Funcs[fid];
+        if (callee == null) { return; }
+        int pi = 0;
+        for (int i = 0; i < callee.Locals.Count && pi < argLen; i = i + 1) {
+            if (!callee.Locals[i].IsParam) { continue; }
+            int a = fn.ArgPool[argStart + pi];
+            if (a >= 0 && a < addrTaken.Length &&
+                this.mapper.IsRefType(callee.Locals[i].TypeId) &&
+                !this.mapper.IsRefType(fn.Locals[a].TypeId)) {
                 addrTaken[a] = true;
             }
+            pi = pi + 1;
         }
     }
 
@@ -273,7 +279,7 @@ public partial class MirCodegen {
         this.curDomGuardTryDepth = null;
         this.curDomGuardUnwindBb = null;
 
-        if (this.curNullGuardOff || this.curEhTlsPtr == 0 || fn == null) { return; }
+        if (this.curNullGuardOff || this.curErrSlot == 0 || fn == null) { return; }
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
         if (nBlocks <= 1 || nBlocks > 4096 || nLocals <= 0) { return; }
@@ -694,7 +700,7 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(throwBb);
         nint excPtr = this.AllocNamedBuiltinExceptionMsg("System.NullReferenceException", this.mod.GetParam(fn, 0U));
-        this.EmitSetPendingOwned(excPtr);
+        this.EmitSetCurrentOnlyOwned(excPtr);
         this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
 
         this.builder.PositionAtEnd(softBb);
@@ -873,8 +879,11 @@ public partial class MirCodegen {
             }
         }
         nint thrown = this.builder.BuildICmp(LlvmIntPredicate.Eq, stand, this.ctx.ConstPointerNull(ptrTy), "recv.thrown");
+        nint thrownBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.exc");
         nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.soft");
-        this.builder.BuildCondBr(thrown, this.GetCallUnwindLlvmBb(), softBb);
+        this.builder.BuildCondBr(thrown, thrownBb, softBb);
+        this.builder.PositionAtEnd(thrownBb);
+        this.EmitStoreCurrentExcAndUnwind(this.GetCallUnwindLlvmBb());
         this.builder.PositionAtEnd(softBb);
     }
 
@@ -912,7 +921,7 @@ public partial class MirCodegen {
     }
 
     private bool NullGuardApplies(int recv) {
-        if (this.curEhTlsPtr == 0 || this.curLlvmFn == 0 || this.curNullGuardOff || this.curNonNull == null ||
+        if (this.curErrSlot == 0 || this.curLlvmFn == 0 || this.curNullGuardOff || this.curNonNull == null ||
             recv < 0 || recv >= this.curNonNull.Length || this.curNonNull[recv] ||
             !this.IsNullGuardRecvType(this.curFunc.Locals[recv].TypeId)) {
             return false;
@@ -1090,9 +1099,9 @@ public partial class MirCodegen {
         this.builder.PositionAtEnd(entryBb);
         nint[] oArgs = new nint[1];
         oArgs[0] = this.mod.GetParam(fn, 0U);
-        this.builder.BuildCall2(this.fnOobCheckThrowTy, oobFn, oArgs, "");
-        nint inTry = this.eh.EmitCheckInTry(this.builder);
-        this.builder.BuildCondBr(inTry, throwBb, softBb);
+        nint thrownExc = this.builder.BuildCall2(this.fnOobCheckThrowTy, oobFn, oArgs, "ia.ex");
+        nint hasExc = this.builder.BuildICmp(LlvmIntPredicate.Ne, thrownExc, this.ctx.ConstPointerNull(ptrTy), "ia.hasex");
+        this.builder.BuildCondBr(hasExc, throwBb, softBb);
         this.builder.PositionAtEnd(throwBb);
         this.builder.BuildRet(this.ctx.ConstPointerNull(ptrTy));
         this.builder.PositionAtEnd(softBb);
@@ -1112,7 +1121,7 @@ public partial class MirCodegen {
     /// call and a phi. Elements larger than the scratch keep a hard trap.
     /// Returns false when the plain GEP path must run (after any hard trap).
     private bool TryEmitGuardedIndexAddr(MirInst inst, int elemTid) {
-        if (this.curLlvmFn == 0 || this.curEhTlsPtr == 0 || this.curNullGuardOff) { return false; }
+        if (this.curLlvmFn == 0 || this.curErrSlot == 0 || this.curNullGuardOff) { return false; }
         if (inst.SrcA < 0 || inst.SrcA >= this.curFunc.Locals.Count ||
             inst.SrcB < 0 || inst.SrcB >= this.curFunc.Locals.Count) { return false; }
         if (this.mir.Types.GetType(this.curFunc.Locals[inst.SrcA].TypeId).Kind != TypeKind.Array) { return false; }
@@ -1162,7 +1171,10 @@ public partial class MirCodegen {
         args[0] = kind;
         nint stand = this.builder.BuildCall2(this.fnIndexAddrSoftTy, fn, args, "ia.stand");
         nint thrown = this.builder.BuildICmp(LlvmIntPredicate.Eq, stand, this.ctx.ConstPointerNull(ptrTy), "ia.thrown");
-        this.builder.BuildCondBr(thrown, this.GetCallUnwindLlvmBb(), softBb);
+        nint thrownBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.exc");
+        this.builder.BuildCondBr(thrown, thrownBb, softBb);
+        this.builder.PositionAtEnd(thrownBb);
+        this.EmitStoreCurrentExcAndUnwind(this.GetCallUnwindLlvmBb());
         this.builder.PositionAtEnd(softBb);
         this.builder.BuildBr(joinBb);
 

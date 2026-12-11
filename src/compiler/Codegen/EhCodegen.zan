@@ -190,6 +190,21 @@ public class EhCodegen {
         builder.BuildCall2(fnTy, fnVal, args, "");
     }
 
+    // Clears local error-return slot (%eh.err = null).
+    public void EmitClearErrSlot(LlvmBuilder builder, nint errSlot) {
+        if (errSlot == 0) { return; }
+        builder.BuildStore(this.ctx.ConstPointerNull(this.ctx.PtrType()), errSlot);
+    }
+
+    // Sets CoreEhTls.CurrentExc (retained) without writing PendingExc (error travels in err_out).
+    public void EmitSetCurrentOnly(LlvmBuilder builder, nint excPtr) {
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetEhCurrentSet(out fnTy);
+        nint[] args = new nint[1];
+        args[0] = excPtr != 0 ? excPtr : this.ctx.ConstPointerNull(this.ctx.PtrType());
+        builder.BuildCall2(fnTy, fnVal, args, "");
+    }
+
     // Records excPtr into CoreEhTls.CurrentExc (retained) and CoreEhTls.PendingExc.
     public void EmitSetPending(LlvmBuilder builder, nint excPtr) {
         nint fnTy = 0;
@@ -233,6 +248,68 @@ public class EhCodegen {
         );
         nint contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
         builder.BuildCondBr(hasErr, unwindBb, contBb);
+        builder.PositionAtEnd(contBb);
+    }
+
+    // Error-return channel check: reads caller's local %eh.err slot (no TLS lookup) and branches
+    // coldly to unwindBb if non-null; otherwise falls through to a fresh continuation block.
+    public void EmitErrSlotCheck(LlvmBuilder builder, nint errSlot, nint curLlvmFn, nint unwindBb, nint unlikelyMd) {
+        if (errSlot == 0 || curLlvmFn == 0 || unwindBb == 0) { return; }
+        nint exc = builder.BuildLoad2(this.ctx.PtrType(), errSlot, "eh.err.v");
+        nint hasErr = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            exc,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "eh.haserr"
+        );
+        nint contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        nint br = builder.BuildCondBr(hasErr, unwindBb, contBb);
+        if (unlikelyMd != 0 && br != 0) {
+            builder.SetMetadata(br, this.ctx.GetMDKindID("prof"), unlikelyMd);
+        }
+        builder.PositionAtEnd(contBb);
+    }
+
+    // Bridge for calling a non-err_out throwing callee (extern / delegate / runtime) from a function:
+    // checks tls->PendingExc != null, and on error transfers PendingExc into errSlot and clears TLS PendingExc.
+    public void EmitPendingTransferToErrSlot(
+        LlvmBuilder builder,
+        nint tlsPtr,
+        nint errSlot,
+        nint curLlvmFn,
+        nint unwindBb,
+        nint unlikelyMd
+    ) {
+        if (tlsPtr == 0 || curLlvmFn == 0 || unwindBb == 0) { return; }
+        nint[] idx = new nint[1];
+        idx[0] = this.ctx.ConstInt(this.ctx.Int64Type(), OffPendingExc, false);
+        nint pendPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tlsPtr, idx, "eh.chk.p");
+        nint pend = builder.BuildLoad2(this.ctx.PtrType(), pendPtr, "eh.chk");
+        this.TagTls(builder, pend);
+        nint hasErr = builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            pend,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "eh.err"
+        );
+        nint contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        if (errSlot == 0) {
+            nint br0 = builder.BuildCondBr(hasErr, unwindBb, contBb);
+            if (unlikelyMd != 0 && br0 != 0) {
+                builder.SetMetadata(br0, this.ctx.GetMDKindID("prof"), unlikelyMd);
+            }
+            builder.PositionAtEnd(contBb);
+            return;
+        }
+        nint xferBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.xfer");
+        nint br = builder.BuildCondBr(hasErr, xferBb, contBb);
+        if (unlikelyMd != 0 && br != 0) {
+            builder.SetMetadata(br, this.ctx.GetMDKindID("prof"), unlikelyMd);
+        }
+        builder.PositionAtEnd(xferBb);
+        this.TagTls(builder, builder.BuildStore(this.ctx.ConstPointerNull(this.ctx.PtrType()), pendPtr));
+        builder.BuildStore(pend, errSlot);
+        builder.BuildBr(unwindBb);
         builder.PositionAtEnd(contBb);
     }
 

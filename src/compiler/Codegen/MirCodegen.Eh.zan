@@ -11,9 +11,13 @@ namespace Zan.Compiler.Codegen;
 //   - Zero SJLJ, zero @zan_eh_top, zero volatile alloca
 public partial class MirCodegen {
     private bool[] funcCanThrow;
+    private bool[] funcUsesErrOut;
     private int curFuncIdx;
     private int curRetTypeId;
     private nint curEhTlsPtr;
+    private nint curErrSlot;
+    private bool curUsesErrOut;
+    private int curErrOutParamIdx;
     private nint curEhPropBb;
     private int curBlockIdx;
     private bool[] curBlockIsTryTarget;
@@ -25,9 +29,13 @@ public partial class MirCodegen {
 
     private void ResetEhCodegenState() {
         this.funcCanThrow = new bool[0];
+        this.funcUsesErrOut = new bool[0];
         this.curFuncIdx = -1;
         this.curRetTypeId = 0;
         this.curEhTlsPtr = 0;
+        this.curErrSlot = 0;
+        this.curUsesErrOut = false;
+        this.curErrOutParamIdx = -1;
         this.curEhPropBb = 0;
         this.curBlockIdx = -1;
         this.curBlockIsTryTarget = new bool[0];
@@ -42,11 +50,20 @@ public partial class MirCodegen {
         return this.funcCanThrow[fid];
     }
 
-    private bool IsEhRuntimeSelfFunc(int fid) {
-        if (this.funcDecls == null || fid < 0 || fid >= this.funcDecls.Count) {
+    private bool FuncUsesErrOut(int fid) {
+        if (this.funcUsesErrOut == null || fid < 0 || fid >= this.funcUsesErrOut.Length) {
             return false;
         }
-        string m = this.funcDecls[fid].MangledName;
+        return this.funcUsesErrOut[fid];
+    }
+
+    private bool IsEhRuntimeSelfFunc(int fid) {
+        string m = "";
+        if (this.funcDecls != null && fid >= 0 && fid < this.funcDecls.Count) {
+            m = this.funcDecls[fid].MangledName;
+        } else if (this.mir != null && this.mir.Funcs != null && fid >= 0 && fid < this.mir.Funcs.Count && this.mir.Funcs[fid] != null) {
+            m = this.ComputeMangledName(this.mir.Funcs[fid]);
+        }
         if (m == null || m.Length == 0) { return false; }
         if (m.Contains("Zan_Runtime_") || m.Contains("ZanCrashRuntime_") || m.Contains("CoreEh_") ||
             m.Contains("ZanMemRuntime_")) {
@@ -181,6 +198,250 @@ public partial class MirCodegen {
         }
     }
 
+    // Determines which throwing Zan functions carry an explicit trailing error-return
+    // channel (`ptr %eh.err.out`) instead of reading/writing TLS PendingExc at call sites.
+    private void ComputeFuncUsesErrOut() {
+        int n = this.mir != null && this.mir.Funcs != null ? this.mir.Funcs.Count : 0;
+        this.funcUsesErrOut = new bool[n];
+        if (n == 0) { return; }
+
+        bool[] blocked = new bool[n];
+        HashSet<string> aliasTargetNames = new HashSet<string>();
+
+        for (int f = 0; f < n; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (!this.funcCanThrow[f] || fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 ||
+                fn.IsEntry || fn.IsClosure || fn.IsStaticInit || this.IsLibExport(fn) ||
+                this.IsEhRuntimeSelfFunc(f) || this.mir.RuntimeSourceFlagsOf(fn) != 0) {
+                blocked[f] = true;
+                continue;
+            }
+            if (fn.NameId > 0 && this.mir.Interner != null) {
+                string fnName = this.mir.Interner.Get(fn.NameId);
+                if (fnName != null && fnName.Contains("_async_resume_")) {
+                    blocked[f] = true;
+                    continue;
+                }
+            }
+            if (fn.SymId > 0 && this.mir.Symbols != null) {
+                Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
+                if (!fs.IsValid() || fs.Kind == SymbolKind.Dtor || fs.SlotIndex >= 0 ||
+                    (fs.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0 ||
+                    (fs.ExtraFlags & (SymExtraFlags.Export() | SymExtraFlags.UnmanagedCallersOnly() |
+                                      SymExtraFlags.Variadic() | SymExtraFlags.WeakExport() |
+                                      SymExtraFlags.ModuleInitializer())) != 0) {
+                    blocked[f] = true;
+                }
+                if (fs.IsValid() && fs.NameId > 0 && this.mir.Interner != null) {
+                    string sname = this.mir.Interner.Get(fs.NameId);
+                    if (sname == "ToString" || sname == "Equals" || sname == "GetHashCode") {
+                        blocked[f] = true;
+                    }
+                }
+                if (fs.IsValid() && fs.ParentSymId > 0) {
+                    Symbol ps = this.mir.Symbols.GetSymbol(fs.ParentSymId);
+                    if (ps.IsValid() && ps.Kind == SymbolKind.Interface) {
+                        blocked[f] = true;
+                    } else if (ps.IsValid() && !fn.IsStatic && fs.Kind == SymbolKind.Method &&
+                               this.ClassMayImplementInterfaceMethod(fs.ParentSymId, fs.NameId)) {
+                        blocked[f] = true;
+                    }
+                }
+                if (fs.IsValid() && fs.AstNodeId >= 0 && this.mir.Arena != null && this.mir.Interner != null) {
+                    AstNode dn = this.mir.Arena.GetNode(fs.AstNodeId);
+                    int attrSlot = (dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl) ? dn.D : dn.C;
+                    if (attrSlot >= 0) {
+                        AstNode attrList = this.mir.Arena.GetNode(attrSlot);
+                        for (int ai = 0; ai < attrList.ListLen; ai = ai + 1) {
+                            AstNode an = this.mir.Arena.GetNode(this.mir.Arena.GetChild(attrSlot, ai));
+                            if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+                            string aname = this.mir.Interner.Get(an.NameId);
+                            if (aname == "Init" || aname.EndsWith(".Init") ||
+                                aname == "Fini" || aname.EndsWith(".Fini") ||
+                                aname == "Weak" || aname.EndsWith(".Weak")) {
+                                blocked[f] = true;
+                            } else if ((aname == "Alias" || aname.EndsWith(".Alias")) && an.ListLen > 0) {
+                                blocked[f] = true;
+                                AstNode arg = this.mir.Arena.GetNode(this.mir.Arena.GetChild(this.mir.Arena.GetChild(attrSlot, ai), 0));
+                                if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
+                                    aliasTargetNames.Add(this.mir.Interner.Get(arg.NameId));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!aliasTargetNames.IsEmpty()) {
+            for (int f = 0; f < n; f = f + 1) {
+                if (blocked[f] || this.mir.Funcs[f] == null) { continue; }
+                string m = this.ComputeMangledName(this.mir.Funcs[f]);
+                if (m != null && aliasTargetNames.Contains(m)) { blocked[f] = true; }
+            }
+        }
+
+        if (this.mir.Closures != null) {
+            for (int c = 0; c < this.mir.Closures.Count; c = c + 1) {
+                int dfid = this.mir.Closures[c].DirectFuncId;
+                if (dfid >= 0 && dfid < n) { blocked[dfid] = true; }
+            }
+        }
+        if (this.mir.GenericSpecs != null) {
+            for (int gi = 0; gi < this.mir.GenericSpecs.Count; gi = gi + 1) {
+                MirGenericSpec sp = this.mir.GenericSpecs[gi];
+                this.MarkIntDictValuesBlocked(sp.VirtualMethodFuncs, blocked);
+                this.MarkIntDictValuesBlocked(sp.InterfaceMethodFuncs, blocked);
+                this.MarkIntDictValuesBlocked(sp.PropGetterFuncs, blocked);
+                this.MarkIntDictValuesBlocked(sp.PropSetterFuncs, blocked);
+                if (sp.ToStringFuncId >= 0 && sp.ToStringFuncId < n) { blocked[sp.ToStringFuncId] = true; }
+                if (sp.EqualsFuncId >= 0 && sp.EqualsFuncId < n) { blocked[sp.EqualsFuncId] = true; }
+                if (sp.HashFuncId >= 0 && sp.HashFuncId < n) { blocked[sp.HashFuncId] = true; }
+            }
+        }
+
+        for (int f = 0; f < n; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    if (inst.Op == MirOp.BlockingStart) {
+                        int bfid = this.mir.LookupFuncBySym(inst.SymId);
+                        if (bfid >= 0 && bfid < n) { blocked[bfid] = true; }
+                    } else if (inst.Op == MirOp.CallVirtual) {
+                        int vfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 && inst.FieldIdx >= 0
+                            ? inst.FieldIdx
+                            : this.mir.LookupFuncBySym(inst.SymId);
+                        if (vfid >= 0 && vfid < n) { blocked[vfid] = true; }
+                    }
+                }
+            }
+        }
+
+        if (this.mir.StaticInitFuncId >= 0 && this.mir.StaticInitFuncId < n) {
+            blocked[this.mir.StaticInitFuncId] = true;
+        }
+        if (this.mir.RuntimeStaticInitFuncId >= 0 && this.mir.RuntimeStaticInitFuncId < n) {
+            blocked[this.mir.RuntimeStaticInitFuncId] = true;
+        }
+        for (int f = 0; f < n; f = f + 1) {
+            this.funcUsesErrOut[f] = !blocked[f];
+        }
+    }
+
+    private bool FuncCallsUsesErrOut(MirFunc fn) {
+        if (fn == null || fn.Blocks.Count == 0 || this.funcUsesErrOut == null) { return false; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            MirTerm t = blk.Term;
+            if (t.Kind == MirTermKind.Invoke) {
+                bool isDirectFid = (t.Flags & MirInstFlags.DirectFuncId()) != 0;
+                int cfid = isDirectFid ? t.CallSymId : this.mir.LookupFuncBySym(t.CallSymId);
+                if (this.FuncUsesErrOut(cfid)) { return true; }
+            }
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.Op != MirOp.Call) { continue; }
+                bool isDirectFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                int cfid = isDirectFid ? inst.SymId : this.mir.LookupFuncBySym(inst.SymId);
+                if (this.FuncUsesErrOut(cfid)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private void MarkIntDictValuesBlocked(Dictionary<int, int> map, bool[] blocked) {
+        if (map == null || blocked == null) { return; }
+        foreach (int k in map) {
+            int val = 0;
+            if (map.TryGetValue(k, out val) && val >= 0 && val < blocked.Length) {
+                blocked[val] = true;
+            }
+        }
+    }
+
+    private bool ClassMayImplementInterfaceMethod(int classSymId, int methodNameId) {
+        if (classSymId <= 0 || methodNameId <= 0 || this.mir == null || this.mir.Symbols == null || this.mir.Types == null) {
+            return false;
+        }
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            int ic = this.mir.Symbols.GetInterfaceCount(cur);
+            for (int i = 0; i < ic; i = i + 1) {
+                int iTid = this.mir.Symbols.GetInterface(cur, i);
+                int ifaceId = iTid > 0 ? this.mir.Types.GetType(iTid).SymId : 0;
+                if (this.IfaceHierarchyHasMethodName(ifaceId, methodNameId, 0)) {
+                    return true;
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+        }
+        return false;
+    }
+
+    private bool IfaceHierarchyHasMethodName(int ifaceSymId, int methodNameId, int depth) {
+        if (ifaceSymId <= 0 || depth > 16 || this.mir == null || this.mir.Symbols == null || this.mir.Types == null) { return false; }
+        if (this.mir.Symbols.LookupDirectMember(ifaceSymId, methodNameId) > 0) { return true; }
+        int ic = this.mir.Symbols.GetInterfaceCount(ifaceSymId);
+        for (int i = 0; i < ic; i = i + 1) {
+            int subTid = this.mir.Symbols.GetInterface(ifaceSymId, i);
+            int subId = subTid > 0 ? this.mir.Types.GetType(subTid).SymId : 0;
+            if (this.IfaceHierarchyHasMethodName(subId, methodNameId, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // True only when `fn` actually touches CoreEhTls (try depth, native C++ invoke,
+    // indirect/virtual/extern throwing calls); Zan -> Zan err_out calls need zero TLS.
+    private bool FuncNeedsTlsPtr(MirFunc fn) {
+        if (fn == null || fn.Blocks.Count == 0) { return false; }
+        if (fn.EhFrameCount > 0) { return true; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            MirTermKind tk = blk.Term.Kind;
+            if (tk == MirTermKind.TryEnter) { return true; }
+            if (tk == MirTermKind.Invoke) {
+                bool isDirectFid = (blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0;
+                int cfid = isDirectFid ? blk.Term.CallSymId : this.mir.LookupFuncBySym(blk.Term.CallSymId);
+                if (cfid < 0 || !this.FuncUsesErrOut(cfid) ||
+                    (this.NativeEhEnabled() && cfid < this.mir.Funcs.Count && MirNativeEh.IsNativeCallee(this.mir, this.mir.Funcs[cfid]))) {
+                    return true;
+                }
+            }
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                MirOp op = inst.Op;
+                if (op == MirOp.LandingPad || op == MirOp.EhPop ||
+                    op == MirOp.CallIndirect || op == MirOp.CallVirtual) {
+                    return true;
+                }
+                if (op == MirOp.Call) {
+                    bool isDirectFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                    if (!isDirectFid && inst.SymId > 0) {
+                        IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, inst.SymId);
+                        if (IntrinsicCatalog.IsReflect(ik)) { return true; }
+                        if (IntrinsicCatalog.IsConsole(ik) || IntrinsicCatalog.IsBuiltinCodegen(ik)) { continue; }
+                    }
+                    int cfid = isDirectFid ? inst.SymId : this.mir.LookupFuncBySym(inst.SymId);
+                    if (cfid < 0) { return true; }
+                    if (this.NativeEhEnabled() && cfid < this.mir.Funcs.Count && MirNativeEh.IsNativeCallee(this.mir, this.mir.Funcs[cfid])) {
+                        return true;
+                    }
+                    if (this.FuncMayThrow(cfid) && !this.FuncUsesErrOut(cfid)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     // Computes the active TryEnter unwind stack at entry of each MIR basic block via BFS worklist.
     private void ComputeFuncEhBlocks(
         MirFunc fn,
@@ -313,6 +574,16 @@ public partial class MirCodegen {
         this.curEhPropBb = propBb;
         this.builder.PositionAtEnd(propBb);
 
+        if (this.curErrSlot != 0) {
+            nint propExc = this.builder.BuildLoad2(this.ctx.PtrType(), this.curErrSlot, "eh.prop.ex");
+            if (this.curUsesErrOut && this.curErrOutParamIdx >= 0) {
+                nint outParam = this.mod.GetParam(this.curLlvmFn, (uint)this.curErrOutParamIdx);
+                this.builder.BuildStore(propExc, outParam);
+            } else if (!this.curUsesErrOut) {
+                this.eh.EmitSetPending(this.builder, propExc);
+            }
+        }
+
         nint retTy = this.curRetTypeId > 0 ? this.mapper.MapType(this.curRetTypeId) : this.ctx.VoidType();
         if (this.curRetTypeId == this.mir.Types.TypeVoid || retTy == this.ctx.VoidType()) {
             this.builder.BuildRetVoid();
@@ -437,7 +708,61 @@ public partial class MirCodegen {
             return;
         }
         nint unwindBb = this.GetCallUnwindLlvmBb();
-        this.eh.EmitPendingCheck(this.builder, this.curEhTlsPtr, this.curLlvmFn, unwindBb);
+        this.eh.EmitPendingTransferToErrSlot(
+            this.builder, this.curEhTlsPtr, this.curErrSlot, this.curLlvmFn, unwindBb, this.mdUnlikelyBranch);
+    }
+
+    private void EmitPostCallErrOutCheck() {
+        if (this.curErrSlot == 0 || this.curLlvmFn == 0) {
+            return;
+        }
+        nint unwindBb = this.GetCallUnwindLlvmBb();
+        this.eh.EmitErrSlotCheck(
+            this.builder, this.curErrSlot, this.curLlvmFn, unwindBb, this.mdUnlikelyBranch);
+    }
+
+    // Checks an inline returned exception pointer (from cold guard helpers) without TLS PendingExc.
+    private void EmitThrownExcCheck(nint excVal) {
+        if (this.curErrSlot == 0 || this.curLlvmFn == 0 || excVal == 0) {
+            return;
+        }
+        nint hasErr = this.builder.BuildICmp(
+            LlvmIntPredicate.Ne,
+            excVal,
+            this.ctx.ConstPointerNull(this.ctx.PtrType()),
+            "eh.ex.has"
+        );
+        nint unwindBb = this.GetCallUnwindLlvmBb();
+        nint setBb = this.mod.AppendBasicBlock(this.curLlvmFn, "eh.ex.set");
+        nint contBb = this.mod.AppendBasicBlock(this.curLlvmFn, "eh.ex.ok");
+        nint br = this.builder.BuildCondBr(hasErr, setBb, contBb);
+        if (this.mdUnlikelyBranch != 0 && br != 0) {
+            this.builder.SetMetadata(br, this.ctx.GetMDKindID("prof"), this.mdUnlikelyBranch);
+        }
+        this.builder.PositionAtEnd(setBb);
+        this.builder.BuildStore(excVal, this.curErrSlot);
+        this.builder.BuildBr(unwindBb);
+        this.builder.PositionAtEnd(contBb);
+    }
+
+    // Cold edge after NullRecvSoft / IndexAddrSoft returns null: fetch CurrentExc into curErrSlot and unwind.
+    private void EmitStoreCurrentExcAndUnwind(nint targetBb) {
+        if (this.curErrSlot != 0) {
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetEhCurrentGet(out fnTy);
+            nint exc = this.builder.BuildCall2(fnTy, fnVal, new nint[0], "eh.cur.ex");
+            this.builder.BuildStore(exc, this.curErrSlot);
+        }
+        this.builder.BuildBr(targetBb);
+    }
+
+    private void EmitSetCurrentOnlyOwned(nint excPtr) {
+        this.eh.EmitSetCurrentOnly(this.builder, excPtr);
+        nint relTy = 0;
+        nint relFn = this.rt.GetArcRelease(out relTy);
+        nint[] rArgs = new nint[1];
+        rArgs[0] = excPtr;
+        this.builder.BuildCall2(relTy, relFn, rArgs, "");
     }
 
     // Records a freshly allocated (owned, rc 1) exception as pending and drops
@@ -452,25 +777,27 @@ public partial class MirCodegen {
         this.builder.BuildCall2(relTy, relFn, rArgs, "");
     }
 
-    // Throws a freshly allocated builtin exception (see EmitSetPendingOwned).
+    // Throws a freshly allocated builtin exception (see EmitSetCurrentOnlyOwned).
     private void EmitThrowOwnedToActive(nint excPtr) {
-        if (this.curEhTlsPtr == 0 || this.curLlvmFn == 0) {
+        if (this.curErrSlot == 0 || this.curLlvmFn == 0) {
             this.eh.EmitPanicUnhandled(this.builder, excPtr);
             return;
         }
-        this.EmitSetPendingOwned(excPtr);
+        this.EmitSetCurrentOnlyOwned(excPtr);
+        this.builder.BuildStore(excPtr, this.curErrSlot);
         // Inline throws of an instruction carrying an EH cleanup list release its temporaries.
         this.builder.BuildBr(this.GetCallUnwindLlvmBb());
     }
 
-    // Emits a throw: records excPtr in CoreEhTls and branches directly to active unwindBb / eh.prop
+    // Emits a throw: records excPtr in curErrSlot (CurrentExc already retained by EhSetCurrent)
+    // and branches directly to active unwindBb / eh.prop
     // (or panics immediately if called outside a lowered Zan function, e.g. synthetic main wrapper).
     private void EmitThrowToActive(nint excPtr) {
-        if (this.curEhTlsPtr == 0 || this.curLlvmFn == 0) {
+        if (this.curErrSlot == 0 || this.curLlvmFn == 0) {
             this.eh.EmitPanicUnhandled(this.builder, excPtr);
             return;
         }
-        this.eh.EmitSetPendingVisible(this.builder, excPtr);
+        this.builder.BuildStore(excPtr, this.curErrSlot);
         nint unwindBb = this.GetActiveUnwindLlvmBb();
         this.builder.BuildBr(unwindBb);
     }

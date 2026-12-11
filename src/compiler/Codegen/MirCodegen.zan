@@ -20,6 +20,7 @@ internal class FuncDeclInfo {
     public int RetTypeId;
     public List<int> ParamTypeIds;
     public bool IsExtern;
+    public bool UsesErrOut;
     internal CAbiExternSig CAbiSig;
 
     public FuncDeclInfo(int funcId, int symId, string mangledName, nint fnVal, nint fnTy, int retTypeId, List<int> paramTypeIds, bool isExtern) {
@@ -31,6 +32,7 @@ internal class FuncDeclInfo {
         this.RetTypeId = retTypeId;
         this.ParamTypeIds = paramTypeIds;
         this.IsExtern = isExtern;
+        this.UsesErrOut = false;
         this.CAbiSig = null;
     }
 }
@@ -228,6 +230,8 @@ public partial class MirCodegen {
             this.intrinsics = new IntrinsicCodegen(this.ctx, this.mod, this.builder, this.mapper, this.mir);
 
             this.DeclareStaticGlobals();
+            this.ComputeFuncCanThrow();
+            this.ComputeFuncUsesErrOut();
             this.DeclareAllFunctions();
 
             nint[] fnVals = new nint[this.funcDecls.Count];
@@ -912,10 +916,14 @@ public partial class MirCodegen {
                 }
             }
 
+            bool usesErrOut = this.FuncUsesErrOut(f);
             nint retTy = this.mapper.MapType(fn.ReturnTypeId);
-            nint[] paramTys = new nint[paramTypeIds.Count];
+            nint[] paramTys = new nint[paramTypeIds.Count + (usesErrOut ? 1 : 0)];
             for (int i = 0; i < paramTypeIds.Count; i = i + 1) {
                 paramTys[i] = this.mapper.MapType(paramTypeIds[i]);
+            }
+            if (usesErrOut) {
+                paramTys[paramTypeIds.Count] = this.ctx.PtrType();
             }
 
             bool isVariadic = fn.SymId > 0 && this.mir.Symbols != null &&
@@ -1018,7 +1026,15 @@ public partial class MirCodegen {
                 }
             }
 
+            if (usesErrOut && fnVal != 0) {
+                uint errIdx = (uint)(paramTypeIds.Count + 1);
+                this.mod.AddEnumAttr(fnVal, errIdx, "noalias", false);
+                this.mod.AddEnumAttr(fnVal, errIdx, "nocapture", false);
+                this.mod.AddEnumAttr(fnVal, errIdx, "nonnull", false);
+            }
+
             FuncDeclInfo fdi = new FuncDeclInfo(f, fn.SymId, mangled, fnVal, declFnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern);
+            fdi.UsesErrOut = usesErrOut;
             fdi.CAbiSig = abiSig;
             this.funcDecls.Add(fdi);
         }
@@ -1269,7 +1285,6 @@ public partial class MirCodegen {
     // ---- Function Body Lowering ----
 
     private void LowerAllFunctions() {
-        this.ComputeFuncCanThrow();
         for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
             if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) {
@@ -1283,6 +1298,9 @@ public partial class MirCodegen {
         }
         this.curFuncIdx = -1;
         this.curEhTlsPtr = 0;
+        this.curErrSlot = 0;
+        this.curUsesErrOut = false;
+        this.curErrOutParamIdx = -1;
         this.curEhPropBb = 0;
         this.curLlvmFn = 0;
     }
@@ -1296,6 +1314,9 @@ public partial class MirCodegen {
         this.curLlvmFn = decl.FnVal;
         this.curRetTypeId = decl.RetTypeId;
         this.curEhTlsPtr = 0;
+        this.curErrSlot = 0;
+        this.curUsesErrOut = decl.UsesErrOut;
+        this.curErrOutParamIdx = decl.UsesErrOut ? decl.ParamTypeIds.Count : -1;
         this.curEhPropBb = 0;
         this.curBlockIdx = -1;
         if (this.curFuncIdx >= 0 && this.funcCanThrow != null && this.curFuncIdx < this.funcCanThrow.Length &&
@@ -1408,7 +1429,13 @@ public partial class MirCodegen {
             }
         }
 
-        if (fn.EhFrameCount > 0 || this.FuncMayThrow(this.curFuncIdx)) {
+        if (fn.EhFrameCount > 0 || this.FuncMayThrow(this.curFuncIdx) || this.curUsesErrOut || this.FuncCallsUsesErrOut(fn)) {
+            this.curErrSlot = this.builder.BuildAlloca(this.ctx.PtrType(), "eh.err");
+            int errPtrSz = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
+            this.builder.SetAlignment(this.curErrSlot, (uint)errPtrSz);
+            this.builder.BuildStore(this.ctx.ConstPointerNull(this.ctx.PtrType()), this.curErrSlot);
+        }
+        if (this.FuncNeedsTlsPtr(fn)) {
             this.curEhTlsPtr = this.eh.EmitGetTlsPtr(this.builder);
         }
         this.BeginNullGuardFunc(fn);
@@ -1828,7 +1855,10 @@ public partial class MirCodegen {
             }
 
             case MirOp.LandingPad: {
-                this.eh.EmitClearPending(this.builder, this.curEhTlsPtr);
+                this.eh.EmitClearErrSlot(this.builder, this.curErrSlot);
+                if (this.curEhTlsPtr != 0) {
+                    this.eh.EmitClearPending(this.builder, this.curEhTlsPtr);
+                }
                 if (this.curBlockIdx >= 0 && this.curBlockIdx < this.curBlockIsTryTarget.Length &&
                     this.curBlockIsTryTarget[this.curBlockIdx]) {
                     this.eh.EmitTryDepthDelta(this.builder, this.curEhTlsPtr, -1);
@@ -2641,8 +2671,8 @@ public partial class MirCodegen {
                 "System.Exception", "negative array length", ref this.fnNegativeArrayLength,
                 ref this.fnNegativeArrayLengthTy, "negative array length");
             nint[] args = new nint[0];
-            this.builder.BuildCall2(this.fnNegativeArrayLengthTy, fn, args, "");
-            this.EmitPostCallEhCheck();
+            nint negExc = this.builder.BuildCall2(this.fnNegativeArrayLengthTy, fn, args, "neg.ex");
+            this.EmitThrownExcCheck(negExc);
             this.builder.BuildBr(next);
             this.builder.PositionAtEnd(next);
         }
@@ -2890,7 +2920,7 @@ public partial class MirCodegen {
             (this.mir.Symbols.GetSymbol(decl.SymId).ExtraFlags & SymExtraFlags.Variadic()) != 0;
         int expectedParams = decl.ParamTypeIds.Count;
         int totalArgs = (isVariadic && argLen > expectedParams) ? argLen : expectedParams;
-        nint[] callArgs = new nint[totalArgs];
+        nint[] callArgs = new nint[totalArgs + (decl.UsesErrOut ? 1 : 0)];
         for (int i = 0; i < expectedParams; i = i + 1) {
             int pTid = decl.ParamTypeIds[i];
             if (i == 0 && standRecv != 0) {
@@ -2915,6 +2945,9 @@ public partial class MirCodegen {
                 val = this.builder.BuildSExt(val, this.ctx.Int32Type(), "vasext");
             }
             callArgs[i] = val;
+        }
+        if (decl.UsesErrOut) {
+            callArgs[totalArgs] = this.curErrSlot;
         }
 
         if (decl.CAbiSig != null && decl.CAbiSig.UnsupportedAggByVal) {
@@ -2942,7 +2975,9 @@ public partial class MirCodegen {
         if (decl.CAbiSig != null && decl.CAbiSig.HasIntExts) {
             this.CAbiApplyDeclAttrs(res, decl.CAbiSig, true);
         }
-        if (this.FuncMayThrow(fid)) {
+        if (decl.UsesErrOut) {
+            this.EmitPostCallErrOutCheck();
+        } else if (this.FuncMayThrow(fid)) {
             this.EmitPostCallEhCheck();
         }
         if (!isVoid && dstLocal >= 0) {
@@ -3002,15 +3037,20 @@ public partial class MirCodegen {
         for (int i = 0; i < fn.Locals.Count; i = i + 1) {
             if (fn.Locals[i].IsParam) { paramTypeIds.Add(fn.Locals[i].TypeId); }
         }
+        bool usesErrOut = this.FuncUsesErrOut(fid);
         nint retTy = this.mapper.MapType(fn.ReturnTypeId);
-        nint[] paramTys = new nint[paramTypeIds.Count];
+        nint[] paramTys = new nint[paramTypeIds.Count + (usesErrOut ? 1 : 0)];
         for (int i = 0; i < paramTypeIds.Count; i = i + 1) {
             paramTys[i] = this.mapper.MapType(paramTypeIds[i]);
+        }
+        if (usesErrOut) {
+            paramTys[paramTypeIds.Count] = this.ctx.PtrType();
         }
         bool isVariadic = fn.SymId > 0 && this.mir.Symbols != null &&
             (this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags & SymExtraFlags.Variadic()) != 0;
         nint fnTy = this.ctx.FunctionType(retTy, paramTys, isVariadic);
         FuncDeclInfo updated = new FuncDeclInfo(fid, fn.SymId, decl.MangledName, decl.FnVal, fnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern);
+        updated.UsesErrOut = usesErrOut;
         this.funcDecls[fid] = updated;
         return updated;
     }
