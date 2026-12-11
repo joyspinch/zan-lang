@@ -1,16 +1,9 @@
 using System;
 using System.Collections.Generic;
 namespace Zan.Gui;
-// 为可视化设计器和序列化器描述 Control 的一个可编辑属性，
-// 以及读写它的方式。控件从 Props() 返回其列表，
-// 并把每个 spec 指向它编辑的字段：
-// icon.str = Icon;            // 编译器合成的访问器对
-// ps.Add(icon);
-// 因为 spec 携带访问器对，`Control.GetProp/SetProp` 就能
-// 泛化地读写每个属性——控件只声明一次属性，
-// 而不必在三个字符串匹配方法里重复。
+// 携带静态类型的非反射读写委托，`Control.GetProp/SetProp` 泛化读写每个属性，
+// 零 RTTI/反射依赖、零闭包引用环。
 // kind：编辑器种类，见 PropKind。
-[ReflectClosedDispatch]
 public class PropSpec {
     private static Dictionary<string, List<PropSpec>> schemaCache = new Dictionary<string, List<PropSpec>>();
     internal static List<PropSpec> FindCachedSchema(string typeName) {
@@ -32,170 +25,134 @@ public class PropSpec {
     Binding<string> str;
     Binding<int> num;
     Binding<bool> flag;
-    private string member;
-    // 值类型与存储形态由字段（或属性）的声明类型推断：string/int/bool 或
-    // 对应的 Binding<T>。-1 = 尚未解析（Control.Props() 构建时即解析）。
+    // 值类型种类（用于 Enum 等多值态属性区分 Text/Int/Bool）：-1 = 按 kind 推断。
     private int memberKind;
-    private int memberStorage;
-    public PropSpec Field(string name) {
-        if (name == null || name == "") {
-            throw new ArgumentException("A property field requires a name.");
-        }
-        member = name;
+    private bool bound;
+    private Func<Control, string> readFromFn;
+    private Action<PropSpec, Control, string> writeFn;
+
+    public static string ReadStr(Binding<string> b) { return b != null ? b.Get() : ""; }
+    public static int ReadInt(Binding<int> b) { return b != null ? b.Get() : 0; }
+    public static bool ReadBool(Binding<bool> b) { return b != null && b.Get(); }
+
+    public PropSpec Access(Func<Control, string> get, Action<Control, string> set) {
+        readFromFn = get;
+        writeFn = set != null
+            ? (Action<PropSpec, Control, string>)((PropSpec sp, Control owner, string val) => { set(owner, val); })
+            : null;
         memberKind = -1;
-        memberStorage = -1;
+        bound = true;
         return this;
     }
 
-    // 计算属性：经宿主上的一对访问器方法读写文本值（`string Getter()` /
-    // `void Setter(string)`），按名反射调用，不捕获宿主（无引用环）。
-    // 取代逐控件重写 GetExtra/SetExtra 的字符串分派。
-    private string getter;
-    private string setter;
-
-    [ReflectMethodName(0, 0)]
-    [ReflectMethodName(1, 1)]
-    public PropSpec Accessor(string getterName, string setterName) {
-        if (getterName == null || getterName == "" || setterName == null || setterName == "") {
-            throw new ArgumentException("A property accessor requires getter and setter method names.");
-        }
-        getter = getterName;
-        setter = setterName;
+    public PropSpec Forward(Func<Control, Control> getTarget, string prop) {
+        string pName = prop != null ? prop : "";
+        readFromFn = (Control owner) => {
+            Control t = getTarget != null ? getTarget(owner) : null;
+            return t != null ? t.GetProp(pName) : "";
+        };
+        writeFn = (PropSpec sp, Control owner, string val) => {
+            Control t = getTarget != null ? getTarget(owner) : null;
+            if (t != null) { t.SetProp(pName, val); }
+        };
+        memberKind = -1;
+        bound = pName != "";
         return this;
     }
 
-    // 转发属性：读写另一个控件（通常是复合组件内部的子控件）的同名或指定属性。
-    // 目标弱引用：规格缓存在宿主上，子控件本就由宿主的树持有。
-    private weak Control forwardTarget;
-    private string forwardProp;
-
-    public PropSpec ForwardTo(Control target, string prop) {
-        forwardTarget = target;
-        forwardProp = prop != null ? prop : "";
+    public PropSpec Str(Func<Control, string> get, Action<Control, string> set) {
+        readFromFn = get;
+        writeFn = set != null
+            ? (Action<PropSpec, Control, string>)((PropSpec sp, Control owner, string val) => { set(owner, val); })
+            : null;
+        memberKind = 0;
+        bound = true;
         return this;
     }
 
-    internal static bool HasInstanceForward(List<PropSpec> specs) {
-        if (specs == null) { return false; }
-        for (int i = 0; i < specs.Count; i = i + 1) {
-            if (specs[i] != null && specs[i].forwardProp != "") { return true; }
-        }
-        return false;
-    }
-
-    // 读走字段、写走宿主的 `void Setter(string)`（写入需要重建内部结构的
-    // 文本属性：标签、项列表串等）。
-    [ReflectMethodName(0, 1)]
-    public PropSpec Setter(string setterName) {
-        if (setterName == null || setterName == "") {
-            throw new ArgumentException("A property setter requires a method name.");
-        }
-        setter = setterName;
-        return this;
-    }
-
-    // 按宿主类型解析字段的值类型与存储形态、校验访问器方法存在；
-    // Control.Props() 构建后立即调用，拼错名字在首次取属性表时就抛出。
-    public void Resolve(Control owner) {
-        if (member != "" && memberStorage < 0) { this.Storage(owner); }
-        if ((getter != "" && !owner.HasMethod(getter)) || (setter != "" && !owner.HasMethod(setter))) {
-            throw new InvalidOperationException("Property accessor does not exist: " + getter + "/" + setter);
-        }
-    }
-    private int Storage(Control owner) {
-        if (memberStorage >= 0) { return memberStorage; }
-        TypeInfo type = owner.GetType();
-        for (int i = 0; i < type.FieldCount; i = i + 1) {
-            if (type.GetFieldName(i) != member) { continue; }
-            string declared = type.GetFieldType(i);
-            string scalar = declared;
-            int storage = 0;
-            if (declared.StartsWith("System.Binding<") && declared.EndsWith(">")) {
-                scalar = declared.Substring(15, declared.Length - 16);
-                storage = 1;
-            } else if (declared.StartsWith("Binding<") && declared.EndsWith(">")) {
-                scalar = declared.Substring(8, declared.Length - 9);
-                storage = 1;
-            }
-            if (scalar == "string") { memberKind = 0; }
-            else if (scalar == "int") { memberKind = 1; }
-            else if (scalar == "bool") { memberKind = 2; }
-            else { throw new InvalidOperationException("Property field has an unsupported type: " + member + " : " + declared); }
-            memberStorage = storage;
-            return storage;
-        }
-        throw new InvalidOperationException("Property field does not exist: " + member);
-    }
-    public string ReadFrom(Control owner) {
-        if (forwardProp != "") {
-            Control ft = forwardTarget;
-            return ft != null ? ft.GetProp(forwardProp) : "";
-        }
-        if (owner == null) { return member == "" && getter == "" ? this.Read() : ""; }
-        if (getter != "") { return owner.InvokeString(getter); }
-        if (member == "") { return this.Read(); }
-        bool binding = this.Storage(owner) == 1;
-        if (memberKind == 0) {
-            if (!binding) { return owner.GetFieldString(member); }
-            Binding<string> value = (Binding<string>)owner.GetFieldObject(member);
+    public PropSpec StrSlot(Func<Control, Binding<string>> get, Action<Control, Binding<string>> set) {
+        readFromFn = (Control owner) => {
+            Binding<string> value = get(owner);
             return value != null ? value.Get() : "";
-        }
-        if (memberKind == 1) {
-            if (!binding) { return Convert.ToString(owner.GetFieldInt(member)); }
-            Binding<int> value = (Binding<int>)owner.GetFieldObject(member);
-            return Convert.ToString(value != null ? value.Get() : 0);
-        }
-        if (!binding) { return PropSpec.Flag(owner.GetFieldBool(member)); }
-        Binding<bool> value = (Binding<bool>)owner.GetFieldObject(member);
-        return PropSpec.Flag(value != null && value.Get());
-    }
-    public void WriteTo(Control owner, string val) {
-        if (forwardProp != "") {
-            Control ft = forwardTarget;
-            if (ft != null) { ft.SetProp(forwardProp, val); }
-            return;
-        }
-        if (owner == null) {
-            if (setter == "" && member == "") { this.Write(val); }
-            return;
-        }
-        if (setter != "") {
-            // 字段型属性的 setter 按字段声明类型收参（string/int/bool）；访问器对收文本
-            // （与 Field 并用时访问器负责文本换算，字段只提供绑定身份）。
-            if (member == "" || getter != "") { owner.Invoke(setter, val); return; }
-            this.Storage(owner);
-            if (memberKind == 1) {
-                if (this.AcceptNumber(val)) { owner.Invoke(setter, this.NumberValue(val)); }
-            } else if (memberKind == 2) {
-                owner.Invoke(setter, PropSpec.IsOn(val));
-            } else {
-                owner.Invoke(setter, val);
-            }
-            return;
-        }
-        if (member == "") { this.Write(val); return; }
-        bool binding = this.Storage(owner) == 1;
-        if (memberKind == 0) {
-            if (!binding) { owner.SetFieldString(member, val); return; }
-            Binding<string> value = (Binding<string>)owner.GetFieldObject(member);
+        };
+        writeFn = (PropSpec sp, Control owner, string val) => {
+            Binding<string> value = get(owner);
             if (value != null) { value.Set(val); }
-            else { Binding<string> created = val; owner.SetFieldObject(member, created); }
-            return;
-        }
-        if (memberKind == 1) {
-            if (!this.AcceptNumber(val)) { return; }
-            int number = this.NumberValue(val);
-            if (!binding) { owner.SetFieldInt(member, number); return; }
-            Binding<int> value = (Binding<int>)owner.GetFieldObject(member);
+            else if (set != null) { Binding<string> created = val; set(owner, created); }
+        };
+        memberKind = 0;
+        bound = true;
+        return this;
+    }
+
+    public PropSpec IntVal(Func<Control, int> get, Action<Control, int> set) {
+        readFromFn = (Control owner) => Convert.ToString(get(owner));
+        writeFn = set != null
+            ? (Action<PropSpec, Control, string>)((PropSpec sp, Control owner, string val) => {
+                if (sp.AcceptNumber(val)) { set(owner, sp.NumberValue(val)); }
+            })
+            : null;
+        memberKind = 1;
+        bound = true;
+        return this;
+    }
+
+    public PropSpec IntSlot(Func<Control, Binding<int>> get, Action<Control, Binding<int>> set) {
+        readFromFn = (Control owner) => {
+            Binding<int> value = get(owner);
+            return Convert.ToString(value != null ? value.Get() : 0);
+        };
+        writeFn = (PropSpec sp, Control owner, string val) => {
+            if (!sp.AcceptNumber(val)) { return; }
+            int number = sp.NumberValue(val);
+            Binding<int> value = get(owner);
             if (value != null) { value.Set(number); }
-            else { Binding<int> created = number; owner.SetFieldObject(member, created); }
+            else if (set != null) { Binding<int> created = number; set(owner, created); }
+        };
+        memberKind = 1;
+        bound = true;
+        return this;
+    }
+
+    public PropSpec BoolVal(Func<Control, bool> get, Action<Control, bool> set) {
+        readFromFn = (Control owner) => PropSpec.Flag(get(owner));
+        writeFn = set != null
+            ? (Action<PropSpec, Control, string>)((PropSpec sp, Control owner, string val) => { set(owner, PropSpec.IsOn(val)); })
+            : null;
+        memberKind = 2;
+        bound = true;
+        return this;
+    }
+
+    public PropSpec BoolSlot(Func<Control, Binding<bool>> get, Action<Control, Binding<bool>> set) {
+        readFromFn = (Control owner) => {
+            Binding<bool> value = get(owner);
+            return PropSpec.Flag(value != null && value.Get());
+        };
+        writeFn = (PropSpec sp, Control owner, string val) => {
+            bool flagValue = PropSpec.IsOn(val);
+            Binding<bool> value = get(owner);
+            if (value != null) { value.Set(flagValue); }
+            else if (set != null) { Binding<bool> created = flagValue; set(owner, created); }
+        };
+        memberKind = 2;
+        bound = true;
+        return this;
+    }
+
+    public string ReadFrom(Control owner) {
+        if (owner == null) { return !bound ? this.Read() : ""; }
+        if (readFromFn != null) { return readFromFn(owner); }
+        return this.Read();
+    }
+
+    public void WriteTo(Control owner, string val) {
+        if (owner == null) {
+            if (!bound) { this.Write(val); }
             return;
         }
-        bool flagValue = PropSpec.IsOn(val);
-        if (!binding) { owner.SetFieldBool(member, flagValue); return; }
-        Binding<bool> value = (Binding<bool>)owner.GetFieldObject(member);
-        if (value != null) { value.Set(flagValue); }
-        else { Binding<bool> created = flagValue; owner.SetFieldObject(member, created); }
+        if (writeFn != null) { writeFn(this, owner, val); return; }
+        if (!bound) { this.Write(val); }
     }
     private bool AcceptNumber(string val) {
         if (kind == PropKind.Color || PropSpec.IsIntText(val)) { return true; }
@@ -246,12 +203,10 @@ public class PropSpec {
     // 编辑器 kind 不等于值类型：枚举可能绑定字符串，也可能绑定数字。
     // 无字段的计算属性沿用声明的 kind。
     public PropValueKind ValueKind() {
-        if (member != "" && memberKind >= 0) { return (PropValueKind)memberKind; }
-        if (member == "") {
-            if (str != null) { return PropValueKind.Text; }
-            if (flag != null) { return PropValueKind.Bool; }
-            if (num != null) { return PropValueKind.Int; }
-        }
+        if (memberKind >= 0) { return (PropValueKind)memberKind; }
+        if (str != null) { return PropValueKind.Text; }
+        if (flag != null) { return PropValueKind.Bool; }
+        if (num != null) { return PropValueKind.Int; }
         if (kind == PropKind.Int || kind == PropKind.Color) { return PropValueKind.Int; }
         if (kind == PropKind.Bool) { return PropValueKind.Bool; }
         return PropValueKind.Text;
@@ -268,14 +223,11 @@ public class PropSpec {
         str = null;
         num = null;
         flag = null;
-        forwardTarget = null;
         defaultBinding = false;
-        member = "";
-        getter = "";
-        setter = "";
-        forwardProp = "";
-        memberKind = 0;
-        memberStorage = -1;
+        bound = false;
+        readFromFn = null;
+        writeFn = null;
+        memberKind = -1;
         tip = "";
         step = 1;
         lo = 0;
@@ -299,7 +251,7 @@ public class PropSpec {
     }
 
     bool IsBound() {
-        return member != "" || getter != "" || forwardProp != "" || str != null || num != null || flag != null;
+        return bound || str != null || num != null || flag != null;
     }
 
     // 当 `key` 命名该属性（自身键或某个别名）时为 true。
@@ -404,18 +356,30 @@ public class PropSpec {
     // 字段即属性：键与标签从字段名派生（`CheckedText` → 键 `checkedText`、
     // 标签 `Checked text`），控件不必再把同一个名字写三遍。键或标签与
     // 字段名不一致时仍用上面的显式工厂加 `Field()`。
-    public static PropSpec TextField(string field) {
-        return PropSpec.Text(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).Field(field);
+    public static PropSpec TextField(string field, Func<Control, string> get, Action<Control, string> set) {
+        return PropSpec.Text(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).Str(get, set);
     }
-    public static PropSpec IntField(string field) {
-        return PropSpec.Int(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).Field(field);
+    public static PropSpec TextSlot(string field, Func<Control, Binding<string>> get, Action<Control, Binding<string>> set) {
+        return PropSpec.Text(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).StrSlot(get, set);
     }
-    public static PropSpec BoolField(string field) {
-        return PropSpec.Bool(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).Field(field);
+    public static PropSpec IntField(string field, Func<Control, int> get, Action<Control, int> set) {
+        return PropSpec.Int(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).IntVal(get, set);
+    }
+    public static PropSpec IntSlot(string field, Func<Control, Binding<int>> get, Action<Control, Binding<int>> set) {
+        return PropSpec.Int(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).IntSlot(get, set);
+    }
+    public static PropSpec BoolField(string field, Func<Control, bool> get, Action<Control, bool> set) {
+        return PropSpec.Bool(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).BoolVal(get, set);
+    }
+    public static PropSpec BoolSlot(string field, Func<Control, Binding<bool>> get, Action<Control, Binding<bool>> set) {
+        return PropSpec.Bool(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).BoolSlot(get, set);
     }
     // 颜色字段按打包 ARGB 整数存储（0 = 跟随皮肤）。
-    public static PropSpec ColorField(string field) {
-        return PropSpec.Color(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).Field(field);
+    public static PropSpec ColorField(string field, Func<Control, int> get, Action<Control, int> set) {
+        return PropSpec.Color(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).IntVal(get, set);
+    }
+    public static PropSpec ColorSlot(string field, Func<Control, Binding<int>> get, Action<Control, Binding<int>> set) {
+        return PropSpec.Color(PropSpec.KeyOf(field), PropSpec.LabelOf(field)).IntSlot(get, set);
     }
 
     // 字段名 → 文档键：首字母小写。
