@@ -1,0 +1,278 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Compile-time ORM column selector lowering (B-ID246 Phase 2):
+// Rewrites `UpdateQuery<T>.Set(x => x.Field, val)`, `InsertQuery<T>.OnConflict(x => new { x.A, x.B })`,
+// `SelectQuery<T>.OrderBy/GroupBy/Sum/Max/Min/Avg(x => x.Field)` directly to field-name string calls,
+// eliminating runtime dummy-object magic-value probing (`OrmProbeConstants`).
+public partial class MirLowerer {
+    private bool TryExtractOrmFieldNames(int exprId, int paramNameId, bool allowComposite, List<string> outFields) {
+        if (exprId < 0 || this.Interner == null) { return false; }
+        AstNode e = this.Arena.GetNode(exprId);
+        if (e.Kind == AstKind.MemberAccess && e.A >= 0 && e.NameId > 0) {
+            AstNode obj = this.Arena.GetNode(e.A);
+            if (obj.Kind == AstKind.Ident && obj.NameId == paramNameId) {
+                string fname = this.Interner.Get(e.NameId);
+                if (fname.Length > 0) {
+                    outFields.Add(fname);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (e.Kind == AstKind.Cast && e.B >= 0) {
+            return this.TryExtractOrmFieldNames(e.B, paramNameId, allowComposite, outFields);
+        }
+        if (!allowComposite) {
+            return false;
+        }
+        if (e.Kind == AstKind.LitString) {
+            return true;
+        }
+        if (e.Kind == AstKind.Binary && e.Op == TokenKind.Plus && e.A >= 0 && e.B >= 0) {
+            int before = outFields.Count;
+            bool okA = this.TryExtractOrmFieldNames(e.A, paramNameId, true, outFields);
+            bool okB = okA && this.TryExtractOrmFieldNames(e.B, paramNameId, true, outFields);
+            return okB && outFields.Count > before;
+        }
+        if (e.Kind == AstKind.Call && e.ListLen == 1 && e.A >= 0) {
+            AstNode cal = this.Arena.GetNode(e.A);
+            if (cal.Kind == AstKind.MemberAccess && cal.NameId > 0 && this.Interner.Get(cal.NameId) == "ToString") {
+                return this.TryExtractOrmFieldNames(this.Arena.GetChild(exprId, 0), paramNameId, true, outFields);
+            }
+        }
+        return false;
+    }
+
+    private int LookupOrmTargetMethod(int ownerSymId, string methodName, int expectedParamCount, int secondParamTypeId) {
+        if (ownerSymId <= 0 || this.Interner == null) { return 0; }
+        int nameId = this.Interner.Intern(methodName);
+        List<int> cands = this.Sema.Symbols.LookupMembers(ownerSymId, nameId);
+        int fallback = 0;
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            int mid = cands[i];
+            Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+            if (!ms.IsValid() || ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
+            if (this.Sema.Symbols.GetParamCount(mid) != expectedParamCount) { continue; }
+            if (secondParamTypeId > 0 && expectedParamCount >= 2) {
+                int p1Sym = this.Sema.Symbols.GetParam(mid, 1);
+                int p1Type = this.Sema.Symbols.GetSymbol(p1Sym).TypeId;
+                if (p1Type == secondParamTypeId) {
+                    return mid;
+                }
+            }
+            if (fallback == 0) { fallback = mid; }
+        }
+        return fallback;
+    }
+
+    private int TryLowerOrmColumnCall(int nodeId, AstNode callee, int callSymId, int exprType) {
+        if (callSymId <= 0 || this.Interner == null || callee.A < 0) { return -1; }
+        Symbol cs = this.Sema.Symbols.GetSymbol(callSymId);
+        if (!cs.IsValid() || cs.IsStatic() || cs.ParentSymId <= 0) { return -1; }
+        Symbol ownerSym = this.Sema.Symbols.GetSymbol(cs.ParentSymId);
+        if (!ownerSym.IsValid() || ownerSym.FullNameId <= 0) { return -1; }
+        string ownerFull = this.Interner.Get(ownerSym.FullNameId);
+        bool isUpdate = ownerFull == "Zan.Data.Orm.UpdateQuery";
+        bool isInsert = ownerFull == "Zan.Data.Orm.InsertQuery";
+        bool isSelect = ownerFull == "Zan.Data.Orm.SelectQuery";
+        if (!isUpdate && !isInsert && !isSelect) { return -1; }
+
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.ListLen < 1) { return -1; }
+        int arg0NodeId = this.Arena.GetChild(nodeId, 0);
+        if (arg0NodeId < 0) { return -1; }
+        AstNode arg0 = this.Arena.GetNode(arg0NodeId);
+        if (arg0.Kind != AstKind.LambdaExpr || arg0.ListLen != 1 || arg0.A < 0) { return -1; }
+        AstNode bodyNode = this.Arena.GetNode(arg0.A);
+        if (bodyNode.Kind == AstKind.Block) { return -1; }
+
+        int param0NodeId = this.Arena.GetChild(arg0NodeId, 0);
+        int paramNameId = this.Arena.GetNode(param0NodeId).NameId;
+        if (paramNameId <= 0) { return -1; }
+
+        string memName = this.Interner.Get(callee.NameId);
+        string targetMethodName = "";
+        int targetParamCount = 1;
+        int matchParam1Type = 0;
+        bool passLambdaAsArg1 = false;
+        bool passOrigArg1 = false;
+        bool allowComposite = false;
+
+        if (isUpdate) {
+            if (memName == "Set" && n.ListLen == 2 && this.Sema.Symbols.GetParamCount(callSymId) == 2) {
+                targetMethodName = "SetField";
+                targetParamCount = 2;
+                matchParam1Type = this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(callSymId, 1)).TypeId;
+                passOrigArg1 = true;
+            } else if (memName == "SetIncr" && n.ListLen == 2 && this.Sema.Symbols.GetParamCount(callSymId) == 2) {
+                targetMethodName = "SetIncrField";
+                targetParamCount = 2;
+                matchParam1Type = this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(callSymId, 1)).TypeId;
+                passOrigArg1 = true;
+            } else if (memName == "UpdateColumns" && n.ListLen == 1) {
+                targetMethodName = "UpdateColumnsField";
+                targetParamCount = 1;
+            } else {
+                return -1;
+            }
+        } else if (isInsert) {
+            if (memName == "OnConflict" && n.ListLen == 1) {
+                targetMethodName = "OnConflictFields";
+                targetParamCount = 1;
+                allowComposite = true;
+            } else if (memName == "SetIncr" && n.ListLen == 1) {
+                targetMethodName = "SetIncrField";
+                targetParamCount = 1;
+            } else if (memName == "SetMax" && n.ListLen == 1) {
+                targetMethodName = "SetMaxField";
+                targetParamCount = 1;
+            } else if (memName == "SetMin" && n.ListLen == 1) {
+                targetMethodName = "SetMinField";
+                targetParamCount = 1;
+            } else {
+                return -1;
+            }
+        } else {
+            if (n.ListLen != 1 || this.Sema.Symbols.GetParamCount(callSymId) != 1) { return -1; }
+            int p0Type = this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(callSymId, 0)).TypeId;
+            int fnRetType = this.ExtractFuncRetType(p0Type);
+            if (memName == "OrderBy") {
+                if (fnRetType == this.Sema.Types.TypeI64) {
+                    targetMethodName = "OrderByLongField";
+                    targetParamCount = 2;
+                    passLambdaAsArg1 = true;
+                } else if (fnRetType == this.Sema.Types.TypeI32) {
+                    targetMethodName = "OrderByIntField";
+                    targetParamCount = 2;
+                    passLambdaAsArg1 = true;
+                } else if (fnRetType == this.Sema.Types.TypeString) {
+                    targetMethodName = "OrderByField";
+                    targetParamCount = 1;
+                } else {
+                    return -1;
+                }
+            } else if (memName == "OrderByDescending") {
+                if (fnRetType == this.Sema.Types.TypeI64) {
+                    targetMethodName = "OrderByDescendingLongField";
+                    targetParamCount = 2;
+                    passLambdaAsArg1 = true;
+                } else if (fnRetType == this.Sema.Types.TypeI32) {
+                    targetMethodName = "OrderByDescendingIntField";
+                    targetParamCount = 2;
+                    passLambdaAsArg1 = true;
+                } else if (fnRetType == this.Sema.Types.TypeString) {
+                    targetMethodName = "OrderByDescendingField";
+                    targetParamCount = 1;
+                } else {
+                    return -1;
+                }
+            } else if (memName == "GroupBy") {
+                if (fnRetType == this.Sema.Types.TypeString) {
+                    targetMethodName = "GroupByStringField";
+                    targetParamCount = 2;
+                    passLambdaAsArg1 = true;
+                } else if (fnRetType == this.Sema.Types.TypeI32) {
+                    targetMethodName = "GroupByIntField";
+                    targetParamCount = 1;
+                } else {
+                    return -1;
+                }
+            } else if (memName == "Sum") {
+                targetMethodName = "SumField";
+                targetParamCount = 2;
+                passLambdaAsArg1 = true;
+            } else if (memName == "Max") {
+                targetMethodName = "MaxField";
+                targetParamCount = 2;
+                passLambdaAsArg1 = true;
+            } else if (memName == "Min") {
+                targetMethodName = "MinField";
+                targetParamCount = 2;
+                passLambdaAsArg1 = true;
+            } else if (memName == "Avg") {
+                targetMethodName = "AvgField";
+                targetParamCount = 2;
+                passLambdaAsArg1 = true;
+            } else {
+                return -1;
+            }
+        }
+
+        List<string> fields = new List<string>();
+        if (!this.TryExtractOrmFieldNames(arg0.A, paramNameId, allowComposite, fields) || fields.Count == 0) {
+            return -1;
+        }
+
+        int targetSym = this.LookupOrmTargetMethod(cs.ParentSymId, targetMethodName, targetParamCount, matchParam1Type);
+        if (targetSym <= 0) { return -1; }
+
+        int recvType = this.RecvTypeSubst(callee.A);
+        int ownerGenericTypeId = MirGenericBuilder.ResolveAncestorTypeForOwner(
+            this.Arena, this.Sema, this.Interner, recvType, cs.ParentSymId
+        );
+        if (ownerGenericTypeId <= 0) { return -1; }
+
+        string fieldPayload = fields[0];
+        if (fields.Count > 1) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < fields.Count; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                sb.Append(fields[i]);
+            }
+            fieldPayload = sb.ToString();
+        }
+        int strId = this.Interner.Intern(fieldPayload);
+        this.module.RegisterString(strId);
+
+        int recvLoc = this.LowerStructReceiverArg(callee.A, n.Span);
+        int fieldStrLoc = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
+        this.Emit(MirInst.MakeConstString(fieldStrLoc, this.Sema.Types.TypeString, strId, n.Span));
+
+        List<int> argLocals = new List<int>();
+        List<int> actualArgTypes = new List<int>();
+        argLocals.Add(recvLoc);
+        argLocals.Add(fieldStrLoc);
+        actualArgTypes.Add(this.Sema.Types.TypeString);
+
+        if (passOrigArg1) {
+            int valNodeId = this.Arena.GetChild(nodeId, 1);
+            int valLoc = this.LowerExpr(valNodeId);
+            valLoc = this.PinBorrowedFieldArg(valNodeId, valLoc, n.Span);
+            argLocals.Add(valLoc);
+            actualArgTypes.Add(valLoc >= 0 ? this.curFunc.Locals[valLoc].TypeId : this.GetNodeTypeSubst(valNodeId));
+        } else if (passLambdaAsArg1) {
+            int lamLoc = this.LowerExpr(arg0NodeId);
+            argLocals.Add(lamLoc);
+            actualArgTypes.Add(lamLoc >= 0 ? this.curFunc.Locals[lamLoc].TypeId : this.GetNodeTypeSubst(arg0NodeId));
+        }
+
+        this.FinalizeCallArgs(targetSym, ownerGenericTypeId, argLocals, actualArgTypes, true, n.Span);
+
+        int callGctxId = -1;
+        int specFid = this.EnsureGenericFuncSpecWithGctx(targetSym, ownerGenericTypeId, null, out callGctxId);
+        if (specFid < 0) { return -1; }
+
+        int openOwner = ownerGenericTypeId;
+        if (this.InGctxContext()) {
+            openOwner = MirGenericBuilder.ResolveAncestorTypeForOwner(
+                this.Arena, this.Sema, this.Interner, this.RecvOpenTypeSubst(callee.A), cs.ParentSymId
+            );
+        }
+        this.AppendGctxArgForSpecCall(specFid, callGctxId, openOwner, null, targetSym, argLocals, n.Span);
+
+        int dst = exprType != this.Sema.Types.TypeVoid ? this.AllocTemp(exprType, n.Span) : -1;
+        int argStart = this.curFunc.AppendArgs(argLocals);
+        this.Emit(MirInst.MakeCallDirectFunc(dst, exprType, specFid, argStart, argLocals.Count, n.Span));
+        if (dst >= 0 && this.NeedsArcType(exprType)) {
+            this.TrackOwnedTemp(dst);
+        }
+        return dst;
+    }
+}
