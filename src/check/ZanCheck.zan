@@ -5,6 +5,7 @@ using Zan.Diagnostics;
 using System.Collections.Generic;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
+using Zan.Game.Data;
 
 // zan-check：S5（docs/ZAN_STANDARD.md §1）的原生命令——一条命令跑完，输出单份
 // JSON 报告。用 Zan 写、随工具链发布，不依赖 Python。
@@ -569,9 +570,103 @@ public class ZanCheck {
         return st + "}";
     }
 
+    static void FindSchemaFiles(List<string> inputs, List<string> outSchemas) {
+        List<string> candDirs = new List<string>();
+        for (int i = 0; i < inputs.Count; i = i + 1) {
+            string inp = inputs[i];
+            string baseDir = Directory.Exists(inp) ? inp : Path.GetDirectoryName(inp);
+            if (baseDir == null || baseDir == "") { baseDir = "."; }
+            candDirs.Add(Path.Combine(baseDir, "data"));
+            candDirs.Add(Path.Combine(baseDir, "assets/data"));
+            string parent = Path.GetDirectoryName(baseDir);
+            if (parent != null && parent != "") {
+                candDirs.Add(Path.Combine(parent, "data"));
+                candDirs.Add(Path.Combine(parent, "assets/data"));
+            }
+        }
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        for (int i = 0; i < candDirs.Count; i = i + 1) {
+            string d = candDirs[i];
+            if (!Directory.Exists(d)) { continue; }
+            List<string> files = Directory.GetFiles(d);
+            for (int j = 0; j < files.Count; j = j + 1) {
+                string f = files[j];
+                if (!f.EndsWith(".schema")) { continue; }
+                string norm = Path.GetFullPath(f);
+                if (!seen.ContainsKey(norm)) {
+                    seen[norm] = true;
+                    outSchemas.Add(norm);
+                }
+            }
+        }
+    }
+
+    static string ReadFirstSchemaSpec(string schemaPath) {
+        string text = File.ReadAllText(schemaPath);
+        if (text == null) { return ""; }
+        List<string> lines = text.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line == "" || line.StartsWith("#")) { continue; }
+            return line;
+        }
+        return "";
+    }
+
+    static string DataCheck(List<string> inputs, out bool ok) {
+        ok = true;
+        List<string> schemaFiles = new List<string>();
+        ZanCheck.FindSchemaFiles(inputs, schemaFiles);
+        if (schemaFiles.Count == 0) {
+            return ZanCheck.Skipped("data", "no data/*.schema found");
+        }
+        Dictionary<string, DataTable> loadedTables = new Dictionary<string, DataTable>();
+        List<string> tableNames = new List<string>();
+        List<TableSchema> schemas = new List<TableSchema>();
+        List<string> csvPaths = new List<string>();
+        List<string> issues = new List<string>();
+        int totalRows = 0;
+
+        for (int i = 0; i < schemaFiles.Count; i = i + 1) {
+            string sp = schemaFiles[i];
+            string dir = Path.GetDirectoryName(sp);
+            string fname = Path.GetFileName(sp);
+            string tname = fname.Substring(0, fname.Length - 7);
+            string csvPath = Path.Combine(dir, tname + ".csv");
+            try {
+                string spec = ZanCheck.ReadFirstSchemaSpec(sp);
+                TableSchema schema = TableSchema.Parse(spec);
+                DataTable tbl = DataTable.Load(csvPath);
+                schema.ValidateTable(tbl, csvPath);
+                loadedTables[tname] = tbl;
+                tableNames.Add(tname);
+                schemas.Add(schema);
+                csvPaths.Add(csvPath);
+                totalRows = totalRows + tbl.Count();
+            } catch (Exception ex) {
+                issues.Add(ex.Message != null ? ex.Message : "data validation error");
+            }
+        }
+
+        for (int i = 0; i < tableNames.Count; i = i + 1) {
+            DataTable tbl = loadedTables[tableNames[i]];
+            try {
+                schemas[i].ValidateCrossRefs(tbl, loadedTables, csvPaths[i]);
+            } catch (Exception ex) {
+                issues.Add(ex.Message != null ? ex.Message : "cross-ref error");
+            }
+        }
+
+        ok = issues.Count == 0;
+        return "{\"name\":\"data\",\"status\":" + (ok ? "\"pass\"" : "\"fail\"")
+            + ",\"tables\":" + Convert.ToString(schemaFiles.Count)
+            + ",\"rows\":" + Convert.ToString(totalRows)
+            + ",\"issues\":" + ZanCheck.StrList(issues, issues.Count) + "}";
+    }
+
     static void Usage() {
         Console.WriteLine("usage: zan-check <entry.zan|dir...> [--zanc <path>] [--timeout <seconds>]");
-        Console.WriteLine("                 [--no-run] [--no-ui] [--no-replay] [--zanc-arg <arg>]...");
+        Console.WriteLine("                 [--no-run] [--no-ui] [--no-replay] [--no-data] [--zanc-arg <arg>]...");
         Console.WriteLine("                 [--out <report.json>]");
         Console.WriteLine("                 [-- program args...]");
     }
@@ -586,6 +681,7 @@ public class ZanCheck {
         bool noRun = false;
         bool noUi = false;
         bool noReplay = false;
+        bool noData = false;
         int i = 0;
         bool rest = false;
         while (i < Environment.ArgCount()) {
@@ -596,6 +692,7 @@ public class ZanCheck {
             else if (a == "--no-run") { noRun = true; }
             else if (a == "--no-ui") { noUi = true; }
             else if (a == "--no-replay") { noReplay = true; }
+            else if (a == "--no-data") { noData = true; }
             else if (a == "--help" || a == "-h") { ZanCheck.Usage(); return 0; }
             else if ((a == "--zanc" || a == "--timeout" || a == "--zanc-arg" || a == "--out")
                      && i >= Environment.ArgCount()) {
@@ -663,6 +760,13 @@ public class ZanCheck {
             steps = steps + "," + ZanCheck.Replays(zanc, inputs, extra, work, exeSuffix,
                                                    timeoutSec * 1000 * 4, out replayOk);
             ok = ok && replayOk;
+        }
+        if (noData) {
+            steps = steps + "," + ZanCheck.Skipped("data", "--no-data");
+        } else {
+            bool dataOk = true;
+            steps = steps + "," + ZanCheck.DataCheck(inputs, out dataOk);
+            ok = ok && dataOk;
         }
 
         string report = "{\"version\":1,\"ok\":" + (ok ? "true" : "false")

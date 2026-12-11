@@ -21,7 +21,7 @@ def check(root, zanc, *args):
                        text=True, timeout=600)
     report = json.loads(r.stdout)
     steps = {s['name']: s for s in report['steps']}
-    assert [s['name'] for s in report['steps']] == ['compile', 'leaks', 'ui', 'replay'], report
+    assert [s['name'] for s in report['steps']] == ['compile', 'leaks', 'ui', 'replay', 'data'], report
     assert (r.returncode == 0) == report['ok'], (r.returncode, report['ok'])
     return report, steps
 
@@ -94,6 +94,15 @@ def main():
     assert bad['frame'] == 119 and bad['result'].startswith('diverged at frame 119'), bad
     rep, st = check(root, a.zanc, '--no-run', '--no-replay', 'tests/check/replay_good/src')
     assert st['replay']['status'] == 'skipped' and st['replay']['reason'] == '--no-replay', st
+
+    rep, st = check(root, a.zanc, '--no-run', '--no-ui', '--no-replay', 'tests/check/data_good/src')
+    dt = st['data']
+    assert rep['ok'] and dt['status'] == 'pass' and dt['tables'] == 2 and dt['rows'] == 4, rep
+    rep, st = check(root, a.zanc, '--no-run', '--no-ui', '--no-replay', 'tests/check/data_bad/src')
+    dt = st['data']
+    assert not rep['ok'] and dt['status'] == 'fail' and any("unknown ref '999'" in iss for iss in dt['issues']), rep
+    rep, st = check(root, a.zanc, '--no-run', '--no-data', 'tests/check/data_good/src')
+    assert st['data']['status'] == 'skipped' and st['data']['reason'] == '--no-data', st
     print('zan check: report contracts passed')
 
 

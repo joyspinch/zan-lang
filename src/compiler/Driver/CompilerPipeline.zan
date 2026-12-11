@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 using Zan.Compiler.Sema;
@@ -480,7 +481,8 @@ public class CompilerPipeline {
 
         bool emitIrOnly = emitKind == "ll" || opts.EmitIrStdout;
         bool emitBcOnly = emitKind == "bc";
-        bool emitObjOnly = emitKind == "obj" || opts.CompileOnly;
+        bool emitZmodOnly = emitKind == "zmod";
+        bool emitObjOnly = emitKind == "obj" || (opts.CompileOnly && !emitZmodOnly && !emitIrOnly && !emitBcOnly);
         string objPath = (emitIrOnly || emitBcOnly)
             ? ""
             : (emitObjOnly ? outPath : (outPath + target.ObjectExt));
@@ -581,10 +583,11 @@ public class CompilerPipeline {
                 cgOpts.StubbedExternLibs = driverPlan.StubbedExternLibs;
             }
             cgOpts.SourceMap = sourceMap;
-            // Parallel codegen units only for linked executables: the linker takes the
-            // extra objects, while -c/-o x.o and the object cache expect exactly one file.
-            // A runtime compiled from source stays one module so LLVM inlines across it.
-            if (emitKind == "exe" && !cacheEligible && !target.IsWasm && !target.IsWindows && !opts.RuntimeFromSourceActive) {
+            cgOpts.CacheDir = cacheEligible ? cacheDir : "";
+            cgOpts.CacheSchemaVersion = CacheSchemaVersion;
+            // Parallel codegen units for linked executables (including on whole-program cache miss
+            // so unchanged units still hit ZmodArtifact per-unit cache).
+            if (emitKind == "exe" && !target.IsWasm && !target.IsWindows && !opts.RuntimeFromSourceActive) {
                 cgOpts.CodegenUnits = opts.CodegenUnits;
             }
 
@@ -607,6 +610,40 @@ public class CompilerPipeline {
             }
         }
         metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+
+        if (emitZmodOnly) {
+            string metaJson = PackageGeneratorRunner.ExportDeclarationsJson(
+                arena, interner, sourceMap, unitRoots, pkgGenerators, PackageDiscovery.FindStdlibDir(), opts, ""
+            );
+            StringBuilder depsSb = new StringBuilder();
+            for (int di = 0; di < sourceFiles.Count; di = di + 1) {
+                if (di > 0) { depsSb.Append("\n"); }
+                depsSb.Append(sourceFiles[di]);
+            }
+            string depsText = depsSb.ToString();
+            string modKey = ZmodArtifact.ComputeDigest128(metaJson + "\n" + depsText);
+            byte[] objBytes = File.Exists(objPath) ? File.ReadAllBytes(objPath) : new byte[0];
+            bool wroteZmod = ZmodArtifact.WriteArtifact(outPath, modKey, metaJson, depsText, objBytes);
+            if (File.Exists(objPath)) { File.Delete(objPath); }
+            if (!wroteZmod) {
+                diag.Error("D0010", "cannot write .zmod artifact '" + outPath + "'", SourceSpan.Invalid());
+                metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+                return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
+            }
+            metrics.BinarySizeBytes = FileInfo.GetLength(outPath);
+            metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+            if (opts.IsStructuredDiag() || diag.WarningCount() > 0) {
+                DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, true, target, metrics);
+            }
+            if (logVerbose) {
+                Console.WriteLine("[done] emitted zmod " + outPath + " (" + PipelineMetrics.FormatBytes(metrics.BinarySizeBytes) + ")");
+            }
+            if (!quietStdout && (opts.Verbose || opts.ShowTimings)) {
+                metrics.PrintTimings(false);
+            }
+            return CompileResult.Ok(outPath, objPath, mirDump, stats, diag.WarningCount(), metrics);
+        }
 
         if (emitIrOnly || emitBcOnly || emitObjOnly) {
             metrics.BinarySizeBytes = opts.EmitIrStdout ? 0L : FileInfo.GetLength(outPath);
@@ -655,6 +692,25 @@ public class CompilerPipeline {
             }
             if (warning.Length > 0) { diag.Warning("K0004", warning, SourceSpan.Invalid()); }
         }
+        List<string> zmodObjs = new List<string>();
+        if (opts.ZmodInputs != null) {
+            for (int zi = 0; zi < opts.ZmodInputs.Count; zi = zi + 1) {
+                string zpath = opts.ZmodInputs[zi];
+                string zKey = "";
+                int zSecs = 0;
+                if (!ZmodArtifact.TryVerifyArtifact(zpath, out zKey, out zSecs)) {
+                    diag.Error("D0001", "invalid or missing .zmod artifact '" + zpath + "'", SourceSpan.Invalid());
+                    metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(totalStart);
+                    DiagnosticRenderer.Render(diag, sourceMap, opts.DiagFormat, false, target, metrics);
+                    return CompileResult.Fail(1, diag.ErrorCount(), diag.WarningCount(), metrics);
+                }
+                string zObj = outPath + ".zmod" + zi.ToString() + target.ObjectExt;
+                if (ZmodArtifact.TryExtractObject(zpath, zObj)) {
+                    zmodObjs.Add(zObj);
+                    opts.LinkObjects.Add(zObj);
+                }
+            }
+        }
         // Mobile packages link the native binary to a staging path and package it afterwards.
         string linkOut = mobilePackage ? MobilePostLink.LinkedPath(opts) : outPath;
         bool linkOk = false;
@@ -663,6 +719,9 @@ public class CompilerPipeline {
         } finally {
             opts.Subsystem = savedSubsystem;
             if (iconRes.Length > 0) { File.Delete(iconRes); }
+            for (int zi = 0; zi < zmodObjs.Count; zi = zi + 1) {
+                if (File.Exists(zmodObjs[zi])) { File.Delete(zmodObjs[zi]); }
+            }
         }
         metrics.LinkMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
         while (opts.LinkObjects.Count > linkObjBase) {
@@ -1091,6 +1150,7 @@ public class CompilerPipeline {
         }
         if (emitKind == "ll") { return stem + ".ll"; }
         if (emitKind == "bc") { return stem + ".bc"; }
+        if (emitKind == "zmod") { return stem + ".zmod"; }
         if (emitKind == "obj" || opts.CompileOnly) { return stem + target.ObjectExt; }
         if (emitKind == "lib") { return stem + target.StaticLibExt; }
         if (emitKind == "dll") { return stem + target.SharedLibExt; }

@@ -90,6 +90,8 @@ apksigner。zanc2 同样支持 `--emit-ipa` / `-o x.ipa`，以及鸿蒙 `--emit-
 
 ```bash
 build/zanc src/lib.zan --auto-stdlib --emit-lib -o foo.dll   # 共享库（.so/.dylib 同理；src/lib.zan 指你自己的源码）
+build/zanc src/mod.zan --auto-stdlib --emit-zmod -o mod.zmod  # 独立模块 .zmod 二进制制品（含 MODK/META/DEPS/OBJ0 段）
+build/zanc src/main.zan --auto-stdlib --zmod mod.zmod -o app   # 消费 .zmod 制品参与链接
 build/zanc --emit-symbols index.json src/...                 # 类型/成员索引（IDE 补全）后退出
 build/zanc --gen-meta meta.json src/...                      # 编译单元元数据 JSON 后退出
 ```
@@ -466,7 +468,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 ### 2.3 调试（Debug）
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
-| `-g, --debug` | 关 | DWARF 调试信息；强制 `-O0`；**未同时给 `--publish`** 时自动开 `--check-leaks`+`--arc-guard`。`--strict-runtime` 需显式开启。与 `--publish` 同用会按发布链路 strip，通常拿不到可用调试信息，不建议组合 |
+| `-g, --debug` | 关 | DWARF 调试信息；强制 `-O0`；**未同时给 `--publish`** 时自动开 `--check-leaks`、`--arc-guard` 与 `--checked`。`--strict-runtime` 需显式开启。与 `--publish` 同用会按发布链路 strip，通常拿不到可用调试信息，不建议组合 |
 | `--check-leaks` | `-g` 且非 publish | 程序退出时报告未释放对象 |
 | `--no-check-leaks` | — | 关闭泄漏报告 |
 | `--arc-guard` | `-g` 且非 publish | 释放检疫：保留已释放块并捕获悬垂 retain/release（内存随分配量增长，只用于诊断）；显式传入时在 `--publish` 下也生效 |
@@ -474,7 +476,8 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--runtime-checks` | **开** | 启用运行时守卫（如数组/切片越界、除零）；发布档也默认开；`--publish` 下默认省略空守卫按变量名展开的诊断串以压减体积，显式传入 `--runtime-checks` 或 `-g` 可保留完整变量名消息 |
 | `--no-runtime-checks` | — | 关运行时守卫；与 `--runtime-checks` 同现时后写的生效 |
 | `--fp-contract` | 关 | 允许把同一表达式里的 `a*b+c` / `a*b-c` / `c-a*b` 融合为一条 FMA（`llvm.fmuladd`，同 clang 默认的 `-ffp-contract=on`：不跨语句）。浮点密集循环可快 20–30%（mandel 0.52 → 0.40s，与 C 持平）；代价是结果末位可能因 CPU 而异，故默认关（默认与 C# 一样跨平台逐位一致）。钉：`case_fp_contract` / `case_fp_contract_flag` |
-| `--checked` | 关 | 全局 checked 算术（C# `/checked+` 等价）：全部整型算术溢出抛 `OverflowException`（含 `-` 取负、`++`/`--`、窄化强转）；`unchecked(){ }` 块局部豁免。默认（关）为 C# 默认的 unchecked 环绕语义。钉：`case_checked_arith_default`/`case_checked_arith_flag` |
+| `--checked` | `-g` 且非 publish | 全局 checked 算术（C# `/checked+` 等价）：全部整型算术溢出抛 `OverflowException`（含 `-` 取负、`++`/`--`、窄化强转）；`unchecked(){ }` 块局部豁免。非 `-g` 默认为 unchecked 环绕语义。钉：`case_checked_arith_default`/`case_checked_arith_flag`/`case_checked_arith_debug` |
+| `--no-checked` / `--unchecked` | — | 关闭全局 checked 算术（覆盖 `-g` 默认的 checked 模式）。钉：`case_checked_arith_debug_override` |
 | `--strict-runtime` | 关 | 守卫失败直接 `exit(70)`；`ZAN_RT_HARD` 非空且非 `0` 等效；`ZAN_RT_HARD=0` 显式压回软模式 |
 | `--deny-warnings` | 关 | 将编译警告视为致命错误（阻断构建） |
 | `--warn-level <none\|default\|error>` | `default` | `none` 不打印警告；`default` 正常；`error` 等同 `--deny-warnings`；非法值报错退出 2 |

@@ -182,6 +182,65 @@ if(NOT IS_DIRECTORY "${WORK_DIR}/.zan-packages/Zan.Data" OR NOT IS_DIRECTORY "${
     message(FATAL_ERROR "zan-pm restore did not restore packages from top-level deps array")
 endif()
 
+# 13. Test zan-pm verify & inspect-zmod on .zmod artifacts
+file(WRITE "${WORK_DIR}/bad.zmod" "BADZMOD_HEADER_1234567890")
+execute_process(
+    COMMAND "${ZAN_PM}" verify "${WORK_DIR}/bad.zmod"
+    RESULT_VARIABLE bad_res
+    OUTPUT_VARIABLE bad_out
+    ERROR_VARIABLE bad_err
+)
+if(bad_res EQUAL 0)
+    message(FATAL_ERROR "zan-pm verify unexpectedly succeeded on invalid .zmod")
+endif()
+
+get_filename_component(_pm_bin_dir "${ZAN_PM}" DIRECTORY)
+set(_zanc_bin "")
+if(EXISTS "${_pm_bin_dir}/zanc2_stage2")
+    set(_zanc_bin "${_pm_bin_dir}/zanc2_stage2")
+elseif(EXISTS "${_pm_bin_dir}/zanc2")
+    set(_zanc_bin "${_pm_bin_dir}/zanc2")
+endif()
+
+if(NOT "${_zanc_bin}" STREQUAL "")
+    file(WRITE "${WORK_DIR}/pm_zmod_sample.zan" "namespace PmZmodSample;\npublic class Greeter {\n    public static int Value() { return 7; }\n}\n")
+    execute_process(
+        COMMAND "${_zanc_bin}" --emit-zmod -o "${WORK_DIR}/pm_zmod_sample.zmod" "${WORK_DIR}/pm_zmod_sample.zan"
+        RESULT_VARIABLE emit_res
+        OUTPUT_VARIABLE emit_out
+        ERROR_VARIABLE emit_err
+    )
+    if(NOT emit_res EQUAL 0)
+        message(FATAL_ERROR "zanc --emit-zmod failed (${emit_res}): ${emit_out}\n${emit_err}")
+    endif()
+
+    execute_process(
+        COMMAND "${ZAN_PM}" verify "${WORK_DIR}/pm_zmod_sample.zmod"
+        RESULT_VARIABLE v_res
+        OUTPUT_VARIABLE v_out
+        ERROR_VARIABLE v_err
+    )
+    if(NOT v_res EQUAL 0)
+        message(FATAL_ERROR "zan-pm verify .zmod failed (${v_res}): ${v_out}\n${v_err}")
+    endif()
+    if(NOT v_out MATCHES "moduleKey=")
+        message(FATAL_ERROR "zan-pm verify .zmod output missing moduleKey: ${v_out}")
+    endif()
+
+    execute_process(
+        COMMAND "${ZAN_PM}" inspect-zmod "${WORK_DIR}/pm_zmod_sample.zmod"
+        RESULT_VARIABLE i_res
+        OUTPUT_VARIABLE i_out
+        ERROR_VARIABLE i_err
+    )
+    if(NOT i_res EQUAL 0)
+        message(FATAL_ERROR "zan-pm inspect-zmod failed (${i_res}): ${i_out}\n${i_err}")
+    endif()
+    if(NOT i_out MATCHES "ModuleKey:" OR NOT i_out MATCHES "META:")
+        message(FATAL_ERROR "zan-pm inspect-zmod output missing expected fields: ${i_out}")
+    endif()
+endif()
+
 # Clean up
 file(REMOVE_RECURSE "${WORK_DIR}")
 message(STATUS "zan-pm CLI test passed successfully")

@@ -562,10 +562,13 @@ if(_zanc2_tool_target_deps)
 endif()
 
 # ---- Debug Adapter (pure-Zan zan-dap) ----
-# Pure-Zan DAP server exposing GDB/MI debugging over stdio and TCP (--port).
+# Pure-Zan DAP server exposing GDB/MI debugging over stdio and TCP (--port),
+# reusing src/compiler/{Base,Frontend} as the single source of truth.
 file(GLOB _zan_dap_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/dap/*.zan"
     "${CMAKE_SOURCE_DIR}/src/common/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
 )
 list(SORT _zan_dap_srcs)
 set(_zan_dap_exe "${CMAKE_BINARY_DIR}/zan-dap${CMAKE_EXECUTABLE_SUFFIX}")
@@ -585,6 +588,7 @@ endif()
 file(GLOB _zan_pm_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/pm/*.zan"
     "${CMAKE_SOURCE_DIR}/src/common/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
 )
 list(APPEND _zan_pm_srcs "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Sha256.zan")
 list(SORT _zan_pm_srcs)
@@ -2788,6 +2792,34 @@ add_test(NAME case_elf_init_array
 set_tests_properties(case_elf_init_array PROPERTIES TIMEOUT 120
   LABELS "full;standard")
 
+add_test(NAME case_zanc2_emit_zmod
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2_stage2${_exe_ext}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/abstract_dispatch.zan
+    -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
+    -P ${CMAKE_SOURCE_DIR}/tests/run_emit_zmod.cmake)
+set_tests_properties(case_zanc2_emit_zmod PROPERTIES TIMEOUT 180
+  LABELS "full;standard")
+
+# --emit-hap: OHOS shared link (ld.lld + toolchain/ohos-*, NEEDED-only libc.so stub), HAP shell
+# (module.json / pack.info / resources.index / icons / main_pages), libentry.so NAPI
+# self-registration through .init_array -> OhosHost.Boot, K0003 for unsigned / no modules.abc.
+find_program(ZAN_LLVM_NM_EXECUTABLE NAMES llvm-nm
+  HINTS "${LLVM_TOOLS_BINARY_DIR}" "$ENV{ZAN_LLVM_ROOT}/bin")
+if(ZAN_LLVM_READELF_EXECUTABLE AND ZAN_LLVM_NM_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/ohos-arm64/libc.a")
+  add_test(NAME case_zanc2_emit_hap
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DREADELF=${ZAN_LLVM_READELF_EXECUTABLE}
+      -DNM=${ZAN_LLVM_NM_EXECUTABLE}
+      -DSRC_DIR=${CMAKE_SOURCE_DIR}/tests/ohos
+      -DOUT_DIR=${CMAKE_BINARY_DIR}/test-out
+      -P ${CMAKE_SOURCE_DIR}/tests/run_emit_hap.cmake)
+  set_tests_properties(case_zanc2_emit_hap PROPERTIES TIMEOUT 600
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    LABELS "full;standard")
+endif()
+
 # Borrowed (+0) ARC arguments read from a field must be pinned by the caller:
 # the callee may overwrite that field and free the object mid-call.  Stage0
 # also gets the static-field form wrong, so this is a zanc2-only case.
@@ -3192,6 +3224,17 @@ add_test(NAME case_arc_neutral_region
     "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_arc_neutral_region PROPERTIES TIMEOUT 600
+  LABELS "full;standard")
+add_test(NAME case_arc_thread_confined_nonatomic
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+    -DZANC2_RT=${CMAKE_BINARY_DIR}/zanc2_zanrt_core${CMAKE_C_OUTPUT_EXTENSION}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/arc_thread_confined_nonatomic.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/arc_thread_confined_nonatomic.out
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/arc_thread_confined_nonatomic${_exe_ext}
+    "-DEXTRA_FLAGS=-O1;--check-leaks;--arc-guard"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
+set_tests_properties(case_arc_thread_confined_nonatomic PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 add_test(NAME case_arc_borrowed_collection_parity
   COMMAND ${CMAKE_COMMAND}
@@ -4244,6 +4287,29 @@ add_test(NAME case_checked_arith_flag
     -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/checked_arith_flag${_exe_ext}
     "-DZANC_ARGS=--checked"
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+add_test(NAME case_checked_arith_debug
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/checked_arith_global.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/checked_arith_flag.out
+    -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/checked_arith_debug${_exe_ext}
+    "-DZANC_ARGS=-g"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+add_test(NAME case_checked_arith_debug_override
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/checked_arith_global.zan
+    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/checked_arith_global.out
+    -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/checked_arith_debug_override${_exe_ext}
+    "-DZANC_ARGS=-g;--no-checked"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
+
+add_test(NAME case_s14_crash_json
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/s14_crash_json.zan
+    -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/s14_crash_json${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/s14_crash_json.cmake)
 
 # --fp-contract fuses a*b+c within one expression into llvm.fmuladd; the
 # rounded results must match the default build.
@@ -6570,7 +6636,6 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
   set_tests_properties(case_gui_ios_gpu_gate PROPERTIES TIMEOUT 180 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
-
   # macOS 原生剪贴板（NSPasteboard 经 ObjC 运行时）文本往返；会读写真实系统剪贴板（用例自行保存/恢复），仅 macOS 主机。
   if(APPLE)
     add_test(NAME case_gui_mac_clipboard_roundtrip
@@ -7726,6 +7791,21 @@ add_test(NAME diag_sendable_cross_thread
     "-DEXPECT_ERROR_COUNT=10"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_sendable_cross_thread PROPERTIES TIMEOUT 60)
+
+# S19 UI thread ownership inference (SendableChecker): accessing Zan.Gui.Control or its
+# subclasses inside a background thread body emits E3109 under --strict-sendable (W2211 by
+# default), unless dispatched back via Dispatcher.Post / App.Post.
+add_test(NAME diag_ui_thread_ownership
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/ui_thread_ownership.zan
+    "-DZANC_ARGS=--auto-stdlib;--strict-sendable"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_ui_thread_ownership${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[E3109\\]"
+    "-DEXPECT_ERROR_LINES=9;12;24;26"
+    "-DEXPECT_ERROR_COUNT=4"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_ui_thread_ownership PROPERTIES TIMEOUT 60)
 
 # S8 nullable-reference flow (NullFlowChecker + TypeChecker S0202/S0203): default mode warns
 # only for `T?` values reaching non-nullable targets; --strict-null adds null literals and

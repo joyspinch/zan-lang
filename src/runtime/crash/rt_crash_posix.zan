@@ -58,6 +58,7 @@ namespace ZanCrashRuntime {
         const int SS_DISABLE = 4;
         const int F_DUPFD_CLOEXEC = 67;
         const int O_CREAT = 0x0200;
+        const int O_TRUNC = 0x0400;
         const int O_APPEND = 0x0008;
         const int O_NONBLOCK = 0x0004;
 #else
@@ -68,6 +69,7 @@ namespace ZanCrashRuntime {
         const int SS_DISABLE = 2;
         const int F_DUPFD_CLOEXEC = 1030;
         const int O_CREAT = 64;
+        const int O_TRUNC = 512;
         const int O_APPEND = 1024;
         const int O_NONBLOCK = 2048;
 #endif
@@ -172,8 +174,22 @@ namespace ZanCrashRuntime {
         static extern nint PosixErrnoPtr();
 #endif
 
+        [DllImport("crt", EntryPoint = "zan_crash_has_sched_seed")]
+        static extern int CrashHasSchedSeed();
+
+        [DllImport("crt", EntryPoint = "zan_crash_get_sched_seed")]
+        static extern ulong CrashGetSchedSeed();
+
+        [DllImport("crt", EntryPoint = "zan_crash_get_input_frame_count")]
+        static extern int CrashGetInputFrameCount();
+
+        [DllImport("crt", EntryPoint = "zan_crash_get_input_frame")]
+        static extern int CrashGetInputFrame(int idx, nint outFrameIdPtr, nint outBuf, int bufCap);
+
         static int s_installed = 0;
         static int s_errFd = -1;
+        static int s_jsonFormat = 0;
+        static Buf4096 s_jsonPath;
         static Buf4096 s_exe;
         static Buf4096 s_logDir;
         static Buf32 s_wid;
@@ -550,6 +566,78 @@ namespace ZanCrashRuntime {
             WrStr(fd, (nint)("\n"));
         }
 
+        static void WrJsonEscaped(int fd, nint s) {
+            if (s == (nint)0) return;
+            Buf24 esc = new Buf24();
+            nint ep = NativeMemory.AddressOf(ref esc);
+            NativeMemory.At<byte>(ep, 0) = (byte)92;
+            long i = 0L;
+            while (true) {
+                byte b = NativeMemory.At<byte>(s, i);
+                if (b == (byte)0) break;
+                if (b == (byte)34 || b == (byte)92) {
+                    NativeMemory.At<byte>(ep, 1) = b;
+                    PosixWrite(fd, ep, 2UL);
+                } else if (b == (byte)10) {
+                    WrStr(fd, (nint)"\\n");
+                } else if (b == (byte)13) {
+                    WrStr(fd, (nint)"\\r");
+                } else if (b == (byte)9) {
+                    WrStr(fd, (nint)"\\t");
+                } else if (b >= (byte)32) {
+                    PosixWrite(fd, (nint)((ulong)s + (ulong)i), 1UL);
+                }
+                i = i + 1L;
+            }
+        }
+
+        static void WritePosixJsonRecord(int fd, int sig, nint addr, nint stamp, nint uctx) {
+            WrStr(fd, (nint)"{\"schema\":\"zan-crash-v1\",\"kind\":\"signal\",\"signal\":");
+            WrDec(fd, (ulong)sig);
+            WrStr(fd, (nint)",\"signal_name\":\"");
+            WrJsonEscaped(fd, SigName(sig));
+            WrStr(fd, (nint)"\",\"fault_addr\":\"");
+            WrHex(fd, (ulong)addr, true);
+            WrStr(fd, (nint)"\",\"pid\":");
+            WrDec(fd, (ulong)PosixGetpid());
+            WrStr(fd, (nint)",\"timestamp_utc\":\"");
+            WrJsonEscaped(fd, stamp);
+            WrStr(fd, (nint)"\"");
+            if (CrashHasSchedSeed() != 0) {
+                WrStr(fd, (nint)",\"sched_seed\":");
+                WrDec(fd, CrashGetSchedSeed());
+            } else {
+                WrStr(fd, (nint)",\"sched_seed\":null");
+            }
+            WrStr(fd, (nint)",\"recent_input_frames\":[");
+            int fCnt = CrashGetInputFrameCount();
+            for (int i = 0; i < fCnt; i++) {
+                if (i > 0) WrStr(fd, (nint)",");
+                ulong fid = 0UL;
+                Buf32 lblA = new Buf32();
+                nint lp = NativeMemory.AddressOf(ref lblA);
+                CrashGetInputFrame(i, NativeMemory.AddressOf(ref fid), lp, 32);
+                WrStr(fd, (nint)"{\"frame\":");
+                WrDec(fd, fid);
+                WrStr(fd, (nint)",\"label\":\"");
+                WrJsonEscaped(fd, lp);
+                WrStr(fd, (nint)"\"}");
+            }
+            WrStr(fd, (nint)"],\"frames\":[");
+#if APPLE
+            InlineArray<32, nint> btFrames = new InlineArray<32, nint>();
+            nint btP = NativeMemory.AddressOf(ref btFrames);
+            int btN = MacBacktrace(btP, 32);
+            for (int i = 0; i < btN; i++) {
+                if (i > 0) WrStr(fd, (nint)",");
+                WrStr(fd, (nint)"\"");
+                WrHex(fd, (ulong)NativeMemory.At<nint>(btP, i), true);
+                WrStr(fd, (nint)"\"");
+            }
+#endif
+            WrStr(fd, (nint)"]}\n");
+        }
+
         [Export("__zan_crash_sig_handler")]
         [Visibility("hidden")]
         static void CrashSigHandler(int sig, nint info, nint uctx) {
@@ -589,7 +677,19 @@ namespace ZanCrashRuntime {
             CMemcpy((nint)((ulong)sp + 19UL), (nint)(" UTC"), 5UL);
 
             int errFd = (s_errFd >= 0) ? s_errFd : STDERR_FILENO;
-            WritePosixRecord(errFd, sig, addr, sp, uctx);
+            if (s_jsonFormat != 0) {
+                WritePosixJsonRecord(errFd, sig, addr, sp, uctx);
+            } else {
+                WritePosixRecord(errFd, sig, addr, sp, uctx);
+            }
+            nint jsonPathP = NativeMemory.AddressOf(ref s_jsonPath);
+            if (NativeMemory.At<byte>(jsonPathP, 0) != (byte)0) {
+                int jfd = PosixOpen3(jsonPathP, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4U);
+                if (jfd >= 0) {
+                    WritePosixJsonRecord(jfd, sig, addr, sp, uctx);
+                    PosixClose(jfd);
+                }
+            }
 
             Buf4096 path = new Buf4096();
             nint pathP = NativeMemory.AddressOf(ref path);
@@ -627,6 +727,19 @@ namespace ZanCrashRuntime {
             }
             ResolvePaths();
             CacheErrFd();
+            nint fmtEnv = PosixGetenv((nint)"ZAN_CRASH_FORMAT");
+            if (fmtEnv != (nint)0 &&
+                NativeMemory.At<byte>(fmtEnv, 0) == (byte)106 &&
+                NativeMemory.At<byte>(fmtEnv, 1) == (byte)115 &&
+                NativeMemory.At<byte>(fmtEnv, 2) == (byte)111 &&
+                NativeMemory.At<byte>(fmtEnv, 3) == (byte)110 &&
+                NativeMemory.At<byte>(fmtEnv, 4) == (byte)0) {
+                s_jsonFormat = 1;
+            }
+            nint jsonEnv = PosixGetenv((nint)"ZAN_CRASH_JSON");
+            if (jsonEnv != (nint)0 && NativeMemory.At<byte>(jsonEnv, 0) != (byte)0) {
+                SBAppendCStr(NativeMemory.AddressOf(ref s_jsonPath), 0, 4096, jsonEnv);
+            }
 
             StackTBuf24 curStack = new StackTBuf24();
             nint curP = NativeMemory.AddressOf(ref curStack);
