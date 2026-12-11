@@ -31,7 +31,7 @@ def main():
     os.makedirs(work, exist_ok=True)
     fixture = os.path.join(root, 'tests', 'gui', 'ui_dump')
     exe = os.path.join(work, 'ui_dump_probe' + ('.exe' if os.name == 'nt' else ''))
-    r = subprocess.run([os.path.realpath(a.zanc), 'UiDumpProbe.zan', '--embed', 'UiDumpProbe.html',
+    r = subprocess.run([os.path.realpath(a.zanc), 'UiDumpProbe.zan',
                         '--auto-stdlib', '--driver-dir', os.path.realpath(a.drivers),
                         '--package-project', root, '-o', exe],
                        cwd=fixture, capture_output=True, text=True, timeout=600)

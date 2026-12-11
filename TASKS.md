@@ -8,7 +8,7 @@
 
 ## 批次 2 · Layer 0 唯一宪法地基（根修·解锁全仓，最优先）
 
-- [ ] B-ID232 〔根修·解锁 B-ID238/244/247〕包依赖图、命名空间归位与编译器脱钩（`System.IO`/`System.Text`/`System.Diagnostics` 跨 `stdlib/`/`packages/` 撕裂已消除，`Zan.Mvc`/`Zan.Web` 命名空间倒挂已纠正，`DataFrame.RollingWindow`/`Desktop.AutomationWindow`/`Gui.Backend.BackendWindow` 均已消歧；88/88 全部包已完成 `包名 = 根目录 = 命名空间前缀` 对齐，含 14 个 `Zan.Gui*` 包 ① 已完成）：② 清除自举编译器内剩余 GUI 特权钩子（`DesignScanDirs`/`MarkupChecker`/`ControlCatalogSynth`/`CatalogPullIn`，待 B-ID244 ① 存量 GUI 切齐 `zan-gui-aot` 后退场）。
+- [ ] B-ID232 〔根修·解锁 B-ID238/247〕包依赖图、命名空间归位与编译器脱钩（`System.IO`/`System.Text`/`System.Diagnostics` 跨 `stdlib/`/`packages/` 撕裂已消除，`Zan.Mvc`/`Zan.Web` 命名空间倒挂已纠正，`DataFrame.RollingWindow`/`Desktop.AutomationWindow`/`Gui.Backend.BackendWindow` 均已消歧；88/88 全部包已完成 `包名 = 根目录 = 命名空间前缀` 对齐，含 14 个 `Zan.Gui*` 包 ① 已完成）：② 清除自举编译器内剩余 GUI 特权钩子（`DesignScanDirs`/`MarkupChecker`/`ControlCatalogSynth`/`CatalogPullIn`，前置 `B-ID244 ①` 已完成）。
 
 ---
 
@@ -26,7 +26,6 @@
 
 - [ ] B-ID242 〔跨平台图形底座〕统一纯 Zan `IGpuDevice` RHI 后端并全端补齐零回读 GPU 呈现：① 完成 Windows D3D12 与 iOS Metal 视觉回归并转正为默认后端，补齐 WASM WebGL2 零回读直出与 Linux X11/Wayland 规范呈现；② Surface 全面切换 **预乘 Alpha（Premultiplied Alpha）**，彻底消除 3D+2D 叠加的逐四边形 `glBlitFramebuffer` 停顿；③ 用强类型 CommandBuffer / 资源句柄替代 `GlBridge.zan`/`CadGlBridge.zan` 裸桥接；④ 彻底消灭运行期 `glReadPixels` 回读与 `WindowsGdiPresenter` GDI 呈现。
 - [ ] B-ID243 〔前置 B-ID242〕3D 渲染零分配合批重构：将 `packages/Zan.Game/src/Game/Render3D/Mat4.zan` 改纯值类型 16-float 内联（去除堆分配），光源/相机改每帧单次 UBO 上传，渲染队列按 `(Pass, Shader, Material, Mesh)` SortKey 合批 + 全局 Instancing，达成 1,000 物体每帧托管分配 = 0 B；剥离 `Zan.Game` 对 `Gui`/Socket 的反向依赖以满足 S25 确定性隔离。
-- [ ] B-ID244 〔前置 B-ID232、B-ID242〕GUI 彻底 AOT 与体积/性能重构（② 全仓 172 个具体 `Control` 子类 `Kind()` 编译期静态化已完成；③ `Control`/`App` 巨石类已补拆 `ControlStyleEngine`/`ControlSurfaceEngine`/`ControlLayoutEngine`/`VisualTreeRouterEngine`；④ `packages/Zan.Gui/zan.pkg` 已接入 `jsonkeys=iconlist` 与内置控件 `baseline=` 裁剪；⑤ 已修非实时 `Binding.Set` 误清增量缓存并补 `conformance_gui_frame_budget_1000`，1,001 控件稳态 `2.67 ms` / 单控件增量更新 `2.97 ms` 达成 < 4 ms）：① 存量 GUI 模板全面切齐 `zan-gui-aot` 并退役运行期 `PropSpec`/`DocWire` 反射。
 
 ---
 

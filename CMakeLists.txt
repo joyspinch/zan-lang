@@ -807,8 +807,8 @@ add_test(NAME conformance_gui_cw_docscan
 set_tests_properties(conformance_gui_cw_docscan PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
-# 运行期诊断：子窗 html 声明了窗上不存在的处理器 → OpenHost 装配期
-# fail-fast exit 1 并列出缺失名（DocWire.AutoWire，与 Form 同语义）。
+# 运行期诊断：子窗 html 声明了未注册的处理器 → OpenHost 装配期
+# fail-fast 并列出缺失名（DocWire.CheckHandlers）。
 add_test(NAME diag_cw_missing_handler
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
@@ -820,21 +820,6 @@ add_test(NAME diag_cw_missing_handler
     -DEXPECT_RC=1
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(diag_cw_missing_handler PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# 运行期诊断：z-mount 槽位的窗字段缺失或 OnCreate 后仍为 null → 装配期
-# fail-fast exit 1，一次性列出坏槽位（DocWire.MountSlots）。
-add_test(NAME diag_cw_bad_mount
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/rt/diag_bad_mount.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan/diag_bad_mount.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_cw_bad_mount${_exe_ext}
-    -DWORKDIR=${CMAKE_SOURCE_DIR}/tests/gui/cwdocscan
-    -DEXPECT_RC=1
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(diag_cw_bad_mount PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # 运行期诊断：:prop="field" 引用不存在的字段 → 启动期 bind 对账 exit 1
@@ -5914,7 +5899,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     COMMAND ${CMAKE_COMMAND}
       -DZANC=${_conformance_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/strongfor_test.zan
-      "-DZANC_ARGS=--embed;tests/gui/strongfor_test.html;--auto-stdlib${_gui_driver_tail}"
+      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_strongfor.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_strongfor${_conformance_suffix}${_exe_ext}
       -DSTDLIB_STAMP=${_stdlib_stamp}
@@ -5929,7 +5914,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     COMMAND ${CMAKE_COMMAND}
       -DZANC=${_conformance_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/uitest_login_test.zan
-      "-DZANC_ARGS=--embed;tests/gui/uitest/LoginForm.html;--auto-stdlib${_gui_driver_tail}"
+      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_uitest_login.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_uitest_login${_exe_ext}
       -DSTDLIB_STAMP=${_stdlib_stamp}
@@ -6141,7 +6126,7 @@ if(ZAN_BUILD_GUI_TESTS AND ZAN_GUI_AVAILABLE)
     COMMAND ${CMAKE_COMMAND}
       -DZANC=${_conformance_compiler}
       -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/docapp_test.zan
-      "-DZANC_ARGS=--embed;tests/gui/docapp_test.html;--auto-stdlib${_gui_driver_tail}"
+      "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
       -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_docapp.out
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_docapp${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
