@@ -3989,6 +3989,9 @@ foreach(_src ${_conf_srcs})
     # The host runtime appends the source table. The runtime differential
     # runner still exercises the shared snapshot format without this define.
     set(_extra_args "-DHEAP_SNAPSHOT_SOURCES")
+  elseif(_name STREQUAL "eh_native_exception_reclaim")
+    # Measures steady-state RSS across exception iterations; --arc-guard quarantines freed slabs permanently.
+    set(_extra_args "--no-arc-guard")
   elseif(_name STREQUAL "opt_arc_field_reload")
     set(_extra_args "--publish;-O1")
   elseif(_name STREQUAL "opt_constfold_branch_phi")
