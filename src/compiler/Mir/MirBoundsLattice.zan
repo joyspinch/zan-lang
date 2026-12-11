@@ -1,0 +1,1264 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+/// <summary>
+/// Disjoint 1- or 2-interval integer range `[LoA, HiA] U [LoB, HiB]` used by
+/// cross-block bounds verification so both conjunctive (`a &amp;&amp; b`) and
+/// disjunctive (`a &lt; 0 || a &gt;= N`) conditions keep exact out-of-range holes.
+/// </summary>
+internal struct OobInterval2 {
+    public bool Reachable;
+    public long LoA;
+    public long HiA;
+    public bool HasB;
+    public long LoB;
+    public long HiB;
+
+    private const long LongMax = 9223372036854775807L;
+    private const long LongMin = 0L - 9223372036854775807L - 1L;
+
+    public static OobInterval2 Bottom() {
+        OobInterval2 v = new OobInterval2();
+        v.Reachable = false;
+        v.LoA = 0L;
+        v.HiA = -1L;
+        v.HasB = false;
+        v.LoB = 0L;
+        v.HiB = -1L;
+        return v;
+    }
+
+    public static OobInterval2 Const(long c) {
+        return OobInterval2.Range(c, c);
+    }
+
+    public static OobInterval2 Range(long lo, long hi) {
+        if (lo > hi) { return OobInterval2.Bottom(); }
+        OobInterval2 v = new OobInterval2();
+        v.Reachable = true;
+        v.LoA = lo;
+        v.HiA = hi;
+        v.HasB = false;
+        v.LoB = 0L;
+        v.HiB = -1L;
+        return v;
+    }
+
+    public static bool Equals(OobInterval2 a, OobInterval2 b) {
+        if (!a.Reachable && !b.Reachable) { return true; }
+        if (a.Reachable != b.Reachable || a.HasB != b.HasB) { return false; }
+        if (a.LoA != b.LoA || a.HiA != b.HiA) { return false; }
+        return !a.HasB || (a.LoB == b.LoB && a.HiB == b.HiB);
+    }
+
+    public static long SpanMin(OobInterval2 v) {
+        return v.LoA;
+    }
+
+    public static long SpanMax(OobInterval2 v) {
+        return v.HasB ? v.HiB : v.HiA;
+    }
+
+    public static bool AllNegative(OobInterval2 v) {
+        if (!v.Reachable) { return false; }
+        return v.HiA < 0L && (!v.HasB || v.HiB < 0L);
+    }
+
+    public static bool AllOutsideRange(OobInterval2 v, long staticLen) {
+        if (!v.Reachable || staticLen < 0L) { return false; }
+        bool outA = v.HiA < 0L || v.LoA >= staticLen;
+        if (!outA) { return false; }
+        if (!v.HasB) { return true; }
+        return v.HiB < 0L || v.LoB >= staticLen;
+    }
+
+    public static OobInterval2 MeetRange(OobInterval2 v, long lo, long hi) {
+        if (!v.Reachable || lo > hi) { return OobInterval2.Bottom(); }
+        long aLo = v.LoA > lo ? v.LoA : lo;
+        long aHi = v.HiA < hi ? v.HiA : hi;
+        bool okA = aLo <= aHi;
+        long bLo = 0L;
+        long bHi = -1L;
+        bool okB = false;
+        if (v.HasB) {
+            bLo = v.LoB > lo ? v.LoB : lo;
+            bHi = v.HiB < hi ? v.HiB : hi;
+            okB = bLo <= bHi;
+        }
+        if (!okA && !okB) { return OobInterval2.Bottom(); }
+        if (okA && !okB) { return OobInterval2.Range(aLo, aHi); }
+        if (!okA && okB) { return OobInterval2.Range(bLo, bHi); }
+        OobInterval2 r = new OobInterval2();
+        r.Reachable = true;
+        r.LoA = aLo;
+        r.HiA = aHi;
+        r.HasB = true;
+        r.LoB = bLo;
+        r.HiB = bHi;
+        return r;
+    }
+
+    private static OobInterval2 ShiftSubSigned(long lo, long hi, long off, long minVal, long maxVal) {
+        if (lo > hi) { return OobInterval2.Bottom(); }
+        bool twoCompSigned = minVal < 0L && minVal + maxVal == -1L;
+        if (off > 0L) {
+            if (hi <= maxVal - off) {
+                return OobInterval2.Range(lo + off, hi + off);
+            }
+            if (!twoCompSigned || off > maxVal) {
+                return OobInterval2.Range(minVal, maxVal);
+            }
+            long wrapLo = minVal;
+            long wrapHi = minVal + (off - 1L);
+            if (lo > maxVal - off) {
+                long d0 = lo - (maxVal - off + 1L);
+                long d1 = hi - (maxVal - off + 1L);
+                return OobInterval2.Range(minVal + d0, minVal + d1);
+            }
+            return OobInterval2.FromTwo(wrapLo, wrapHi, lo + off, maxVal);
+        }
+        if (off < 0L) {
+            if (lo >= minVal - off) {
+                return OobInterval2.Range(lo + off, hi + off);
+            }
+            if (!twoCompSigned || off < 0L - maxVal) {
+                return OobInterval2.Range(minVal, maxVal);
+            }
+            long wrapLo = maxVal + off + 1L;
+            long wrapHi = maxVal;
+            if (hi < minVal - off) {
+                long d0 = (minVal - off - 1L) - hi;
+                long d1 = (minVal - off - 1L) - lo;
+                return OobInterval2.Range(maxVal - d0, maxVal - d1);
+            }
+            return OobInterval2.FromTwo(minVal, hi + off, wrapLo, wrapHi);
+        }
+        return OobInterval2.Range(lo, hi);
+    }
+
+    public static OobInterval2 Shift(OobInterval2 v, long off, long minVal, long maxVal) {
+        if (!v.Reachable) { return OobInterval2.Bottom(); }
+        if (off == 0L) { return OobInterval2.MeetRange(v, minVal, maxVal); }
+        OobInterval2 aShifted = OobInterval2.ShiftSubSigned(v.LoA, v.HiA, off, minVal, maxVal);
+        if (!v.HasB) {
+            return aShifted;
+        }
+        OobInterval2 bShifted = OobInterval2.ShiftSubSigned(v.LoB, v.HiB, off, minVal, maxVal);
+        return OobInterval2.Join(aShifted, bShifted);
+    }
+
+    private static OobInterval2 FromTwo(long lo1, long hi1, long lo2, long hi2) {
+        if (lo1 > lo2) {
+            long tl = lo1;
+            long th = hi1;
+            lo1 = lo2;
+            hi1 = hi2;
+            lo2 = tl;
+            hi2 = th;
+        }
+        if (hi1 == OobInterval2.LongMax || lo2 <= hi1 + 1L) {
+            return OobInterval2.Range(lo1, hi1 > hi2 ? hi1 : hi2);
+        }
+        OobInterval2 r = new OobInterval2();
+        r.Reachable = true;
+        r.LoA = lo1;
+        r.HiA = hi1;
+        r.HasB = true;
+        r.LoB = lo2;
+        r.HiB = hi2;
+        return r;
+    }
+
+    public static OobInterval2 Join(OobInterval2 a, OobInterval2 b) {
+        if (!a.Reachable) { return b; }
+        if (!b.Reachable) { return a; }
+
+        long[] lo = new long[4];
+        long[] hi = new long[4];
+        int n = 0;
+        lo[n] = a.LoA; hi[n] = a.HiA; n = n + 1;
+        if (a.HasB) { lo[n] = a.LoB; hi[n] = a.HiB; n = n + 1; }
+        lo[n] = b.LoA; hi[n] = b.HiA; n = n + 1;
+        if (b.HasB) { lo[n] = b.LoB; hi[n] = b.HiB; n = n + 1; }
+
+        // Insertion sort by Lo (n <= 4).
+        for (int i = 1; i < n; i = i + 1) {
+            long kl = lo[i];
+            long kh = hi[i];
+            int j = i - 1;
+            while (j >= 0 && (lo[j] > kl || (lo[j] == kl && hi[j] > kh))) {
+                lo[j + 1] = lo[j];
+                hi[j + 1] = hi[j];
+                j = j - 1;
+            }
+            lo[j + 1] = kl;
+            hi[j + 1] = kh;
+        }
+
+        // Merge overlapping or adjacent intervals.
+        int m = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            if (m == 0) {
+                lo[0] = lo[i];
+                hi[0] = hi[i];
+                m = 1;
+                continue;
+            }
+            if (hi[m - 1] == OobInterval2.LongMax || lo[i] <= hi[m - 1] + 1L) {
+                if (hi[i] > hi[m - 1]) { hi[m - 1] = hi[i]; }
+            } else {
+                lo[m] = lo[i];
+                hi[m] = hi[i];
+                m = m + 1;
+            }
+        }
+
+        // Collapse smallest gap until at most 2 intervals remain (keeps the largest hole).
+        while (m > 2) {
+            int bestIdx = 0;
+            long bestGap = OobInterval2.LongMax;
+            for (int i = 0; i + 1 < m; i = i + 1) {
+                long gap = (lo[i + 1] > 0L && hi[i] < lo[i + 1] - OobInterval2.LongMax)
+                    ? OobInterval2.LongMax
+                    : (lo[i + 1] - hi[i]);
+                if (i == 0 || gap < bestGap) {
+                    bestGap = gap;
+                    bestIdx = i;
+                }
+            }
+            if (hi[bestIdx + 1] > hi[bestIdx]) {
+                hi[bestIdx] = hi[bestIdx + 1];
+            }
+            for (int i = bestIdx + 1; i + 1 < m; i = i + 1) {
+                lo[i] = lo[i + 1];
+                hi[i] = hi[i + 1];
+            }
+            m = m - 1;
+        }
+
+        if (m == 1) { return OobInterval2.Range(lo[0], hi[0]); }
+        return OobInterval2.FromTwo(lo[0], hi[0], lo[1], hi[1]);
+    }
+
+    public static OobInterval2 Widen(OobInterval2 oldV, OobInterval2 newV, long minVal, long maxVal) {
+        if (!oldV.Reachable) { return newV; }
+        if (!newV.Reachable || OobInterval2.Equals(oldV, newV)) { return oldV; }
+        long oLo = OobInterval2.SpanMin(oldV);
+        long oHi = OobInterval2.SpanMax(oldV);
+        long nLo = OobInterval2.SpanMin(newV);
+        long nHi = OobInterval2.SpanMax(newV);
+        if (nLo >= oLo && nHi <= oHi) { return oldV; }
+        long wLo = nLo < oLo ? minVal : oLo;
+        long wHi = nHi > oHi ? maxVal : oHi;
+        return OobInterval2.Range(wLo, wHi);
+    }
+}
+
+internal class OobState {
+    public bool Reachable;
+    public OobInterval2[] Iv;
+    public int[] SymOut;
+
+    public OobState(int nTrack, int nCont) {
+        this.Reachable = false;
+        this.Iv = new OobInterval2[nTrack];
+        for (int i = 0; i < nTrack; i = i + 1) {
+            this.Iv[i] = OobInterval2.Bottom();
+        }
+        int symLen = nTrack * nCont;
+        this.SymOut = symLen > 0 ? new int[symLen] : new int[0];
+    }
+
+    public OobState Clone() {
+        OobState c = new OobState(this.Iv.Length, 0);
+        c.Reachable = this.Reachable;
+        for (int i = 0; i < this.Iv.Length; i = i + 1) {
+            c.Iv[i] = this.Iv[i];
+        }
+        c.SymOut = new int[this.SymOut.Length];
+        for (int i = 0; i < this.SymOut.Length; i = i + 1) {
+            c.SymOut[i] = this.SymOut[i];
+        }
+        return c;
+    }
+
+    public static bool Equals(OobState a, OobState b) {
+        if (a.Reachable != b.Reachable) { return false; }
+        if (!a.Reachable) { return true; }
+        for (int i = 0; i < a.Iv.Length; i = i + 1) {
+            if (!OobInterval2.Equals(a.Iv[i], b.Iv[i])) { return false; }
+        }
+        for (int i = 0; i < a.SymOut.Length; i = i + 1) {
+            if (a.SymOut[i] != b.SymOut[i]) { return false; }
+        }
+        return true;
+    }
+}
+
+/// <summary>
+/// Forward cross-block integer interval and symbolic-container dataflow solver
+/// backing compound conditional bounds and loop invariant bounds in StaticBoundsPass.
+/// </summary>
+internal class MirBoundsLattice {
+    public const int SymOutside = 1;
+    public const int SymGeLen = 2;
+
+    private const int MaxTrackedLocals = 24;
+    private const int MaxTrackedConts = 12;
+    private const long LongMax = 9223372036854775807L;
+    private const long LongMin = 0L - 9223372036854775807L - 1L;
+
+    public MirModule Mod;
+    public MirFunc Fn;
+    public bool[] HasConstInt;
+    public long[] ConstIntVal;
+    public int[] DefBlk;
+    public int[] DefPos;
+    public int[] BaseLenOf;
+    public bool[] AddrTaken;
+    public int[] Defs;
+
+    public int[] LocalToTrack;
+    public int[] TrackLocals;
+    public long[] TrackMin;
+    public long[] TrackMax;
+    public bool[] TrackSigned;
+    public int NTrack;
+
+    public int[] ContToIdx;
+    public bool[] ContIsMutList;
+    public int NCont;
+
+    public OobState[] InStates;
+    private OobState[] OutStates;
+    private int[] BbLenScratch;
+    private bool[] BbMutScratch;
+
+    public static bool LocalIntBounds(MirModule mod, MirFunc fn, int local, out long minVal, out long maxVal, out bool isSigned) {
+        minVal = 0L;
+        maxVal = -1L;
+        isSigned = false;
+        TypeKind k = MirCfgUtil.LocalTypeKind(mod, fn, local);
+        switch (k) {
+            case TypeKind.I8:
+                minVal = -128L; maxVal = 127L; isSigned = true; return true;
+            case TypeKind.U8:
+                minVal = 0L; maxVal = 255L; return true;
+            case TypeKind.I16:
+                minVal = -32768L; maxVal = 32767L; isSigned = true; return true;
+            case TypeKind.U16:
+            case TypeKind.Char:
+                minVal = 0L; maxVal = 65535L; return true;
+            case TypeKind.I32:
+                minVal = -2147483648L; maxVal = 2147483647L; isSigned = true; return true;
+            case TypeKind.U32:
+                minVal = 0L; maxVal = 4294967295L; return true;
+            case TypeKind.I64:
+                minVal = MirBoundsLattice.LongMin; maxVal = MirBoundsLattice.LongMax; isSigned = true; return true;
+            case TypeKind.NInt:
+                if (mod != null && mod.Types != null && mod.Types.PointerSize == 4) {
+                    minVal = -2147483648L; maxVal = 2147483647L;
+                } else {
+                    minVal = MirBoundsLattice.LongMin; maxVal = MirBoundsLattice.LongMax;
+                }
+                isSigned = true;
+                return true;
+            case TypeKind.NUInt:
+                if (mod != null && mod.Types != null && mod.Types.PointerSize == 4) {
+                    minVal = 0L; maxVal = 4294967295L; return true;
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    public static MirBoundsLattice Build(
+        MirModule mod, MirFunc fn, bool[] reachable, List<List<int>> preds,
+        int[] defs, bool[] addrTaken, bool[] hasConstInt, long[] constIntVal,
+        int[] defBlk, int[] defPos, int[] baseLenOf
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (nBlocks == 0 || nLocals == 0) { return null; }
+
+        int[] l2t = new int[nLocals];
+        int[] c2i = new int[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            l2t[l] = -1;
+            c2i[l] = -1;
+        }
+        List<int> tracked = new List<int>();
+        List<int> conts = new List<int>();
+        List<bool> contMut = new List<bool>();
+
+        MirBoundsLattice.CollectTrackedSeeds(
+            mod, fn, reachable, defs, addrTaken, hasConstInt, constIntVal,
+            defBlk, defPos, l2t, tracked, c2i, conts, contMut);
+
+        if (tracked.Count == 0) { return null; }
+
+        MirBoundsLattice lat = new MirBoundsLattice();
+        lat.Mod = mod;
+        lat.Fn = fn;
+        lat.HasConstInt = hasConstInt;
+        lat.ConstIntVal = constIntVal;
+        lat.DefBlk = defBlk;
+        lat.DefPos = defPos;
+        lat.BaseLenOf = baseLenOf;
+        lat.AddrTaken = addrTaken;
+        lat.Defs = defs;
+        lat.LocalToTrack = l2t;
+        lat.NTrack = tracked.Count;
+        lat.TrackLocals = new int[lat.NTrack];
+        lat.TrackMin = new long[lat.NTrack];
+        lat.TrackMax = new long[lat.NTrack];
+        lat.TrackSigned = new bool[lat.NTrack];
+        for (int i = 0; i < lat.NTrack; i = i + 1) {
+            int loc = tracked[i];
+            lat.TrackLocals[i] = loc;
+            long mn = 0L;
+            long mx = 0L;
+            bool sg = false;
+            MirBoundsLattice.LocalIntBounds(mod, fn, loc, out mn, out mx, out sg);
+            lat.TrackMin[i] = mn;
+            lat.TrackMax[i] = mx;
+            lat.TrackSigned[i] = sg;
+        }
+
+        lat.ContToIdx = c2i;
+        lat.NCont = conts.Count;
+        lat.ContIsMutList = new bool[lat.NCont];
+        for (int i = 0; i < lat.NCont; i = i + 1) {
+            lat.ContIsMutList[i] = contMut[i];
+        }
+        lat.BbLenScratch = new int[nLocals];
+        lat.BbMutScratch = new bool[nLocals];
+        lat.Solve(reachable, preds);
+        return lat;
+    }
+
+    private static void AddTrackedLocal(
+        MirModule mod, MirFunc fn, int[] defs, bool[] addrTaken,
+        int[] defBlk, int[] defPos, int[] l2t, List<int> tracked, int local, int depth
+    ) {
+        if (local < 0 || local >= fn.Locals.Count || depth > 4) { return; }
+        if (tracked.Count >= MirBoundsLattice.MaxTrackedLocals) { return; }
+        if (addrTaken[local] || l2t[local] >= 0) { return; }
+        long mn = 0L;
+        long mx = 0L;
+        bool sg = false;
+        if (!MirBoundsLattice.LocalIntBounds(mod, fn, local, out mn, out mx, out sg)) { return; }
+
+        l2t[local] = tracked.Count;
+        tracked.Add(local);
+
+        int bIdx = defBlk[local];
+        if (bIdx >= 0) {
+            MirInst inst = fn.Blocks[bIdx].Insts[defPos[local]];
+            if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast) {
+                MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, inst.SrcA, depth + 1);
+            } else if (inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.Plus || inst.TokenOp == TokenKind.Minus)) {
+                MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, inst.SrcA, depth + 1);
+                MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, inst.SrcB, depth + 1);
+            }
+        }
+    }
+
+    private static void AddTrackedCont(
+        int[] defs, int[] c2i, List<int> conts, List<bool> contMut, int canonCont, bool isMutList, int nLocals
+    ) {
+        if (canonCont < 0 || canonCont >= nLocals || defs[canonCont] > 1) { return; }
+        if (c2i[canonCont] >= 0 || conts.Count >= MirBoundsLattice.MaxTrackedConts) { return; }
+        c2i[canonCont] = conts.Count;
+        conts.Add(canonCont);
+        contMut.Add(isMutList);
+    }
+
+    private static void CollectTrackedSeeds(
+        MirModule mod, MirFunc fn, bool[] reachable, int[] defs, bool[] addrTaken,
+        bool[] hasConstInt, long[] constIntVal, int[] defBlk, int[] defPos,
+        int[] l2t, List<int> tracked, int[] c2i, List<int> conts, List<bool> contMut
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr) {
+                    if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0) { continue; }
+                    int arr = inst.SrcA;
+                    int idx = inst.SrcB;
+                    if (arr < 0 || arr >= nLocals || idx < 0 || idx >= nLocals) { continue; }
+                    TypeKind arrKind = StaticBoundsPass.ManagedSeqKind(mod, fn, arr);
+                    if (arrKind == TypeKind.Error) { continue; }
+                    if (arrKind == TypeKind.Array) {
+                        int spRecv = -1;
+                        int userIdx = -1;
+                        if (StaticBoundsPass.TryExtractInlinedSpanAccess(mod, fn, defBlk, defPos, arr, idx, out spRecv, out userIdx)) {
+                            int cSp = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, spRecv, true, 0);
+                            MirBoundsLattice.AddTrackedCont(defs, c2i, conts, contMut, cSp, false, nLocals);
+                            MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, userIdx, 0);
+                            continue;
+                        }
+                    }
+                    int canonArr = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, arr, false, 0);
+                    MirBoundsLattice.AddTrackedCont(defs, c2i, conts, contMut, canonArr, false, nLocals);
+                    MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, idx, 0);
+                } else if (inst.Op == MirOp.Call) {
+                    int ck = 0;
+                    int ok = 0;
+                    StaticBoundsPass.ClassifyContainerCall(mod, inst, out ck, out ok);
+                    if ((ok == 2 || ok == 3) && inst.ArgLen >= 2) {
+                        int cRecv = StaticBoundsPass.ResolveLocalChain(fn, defBlk, defPos, fn.ArgPool[inst.ArgStart], true, 0);
+                        MirBoundsLattice.AddTrackedCont(defs, c2i, conts, contMut, cRecv, ck == 1, nLocals);
+                        MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, fn.ArgPool[inst.ArgStart + 1], 0);
+                    }
+                }
+            }
+        }
+        // Pull direct sources assigned to multi-def tracked locals (e.g. `int j = x + 1` in blocks).
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                int d = inst.DstLocal;
+                if (d < 0 || d >= nLocals || l2t[d] < 0) { continue; }
+                if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast) {
+                    MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, inst.SrcA, 1);
+                } else if (inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.Plus || inst.TokenOp == TokenKind.Minus)) {
+                    MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, inst.SrcA, 1);
+                    MirBoundsLattice.AddTrackedLocal(mod, fn, defs, addrTaken, defBlk, defPos, l2t, tracked, inst.SrcB, 1);
+                }
+            }
+        }
+    }
+
+    private void BuildRpo(bool[] reachable, out int[] rpoOrder, out int[] rpoPos) {
+        int n = this.Fn.Blocks.Count;
+        bool[] vis = new bool[n];
+        List<int> post = new List<int>();
+        List<int> stackBlk = new List<int>();
+        List<int> stackStep = new List<int>();
+        if (reachable[0]) {
+            vis[0] = true;
+            stackBlk.Add(0);
+            stackStep.Add(0);
+        }
+        while (stackBlk.Count > 0) {
+            int top = stackBlk.Count - 1;
+            int b = stackBlk[top];
+            int st = stackStep[top];
+            MirTerm t = this.Fn.Blocks[b].Term;
+            int nextSucc = -1;
+            if (st == 0) {
+                stackStep[top] = 1;
+                if (t.Kind == MirTermKind.Goto || t.Kind == MirTermKind.Branch ||
+                    t.Kind == MirTermKind.Invoke || t.Kind == MirTermKind.TryEnter ||
+                    t.Kind == MirTermKind.Switch) {
+                    nextSucc = t.TargetA;
+                }
+            } else if (st == 1) {
+                stackStep[top] = 2;
+                if (t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Invoke ||
+                    t.Kind == MirTermKind.TryEnter) {
+                    nextSucc = t.TargetB;
+                }
+            } else if (t.Kind == MirTermKind.Switch && st - 2 < t.CaseLen) {
+                int cIdx = st - 2;
+                stackStep[top] = st + 1;
+                if (t.CaseStart + cIdx < this.Fn.SwitchCases.Count) {
+                    nextSucc = this.Fn.SwitchCases[t.CaseStart + cIdx].TargetBlock;
+                }
+            } else {
+                stackBlk.RemoveAt(top);
+                stackStep.RemoveAt(top);
+                post.Add(b);
+                continue;
+            }
+            if (nextSucc >= 0 && nextSucc < n && reachable[nextSucc] && !vis[nextSucc]) {
+                vis[nextSucc] = true;
+                stackBlk.Add(nextSucc);
+                stackStep.Add(0);
+            }
+        }
+
+        rpoOrder = new int[post.Count];
+        rpoPos = new int[n];
+        for (int b = 0; b < n; b = b + 1) { rpoPos[b] = -1; }
+        for (int i = 0; i < post.Count; i = i + 1) {
+            int b = post[post.Count - 1 - i];
+            rpoOrder[i] = b;
+            rpoPos[b] = i;
+        }
+    }
+
+    private OobState MakeEntryState() {
+        OobState st = new OobState(this.NTrack, this.NCont);
+        st.Reachable = true;
+        for (int i = 0; i < this.NTrack; i = i + 1) {
+            int orig = this.TrackLocals[i];
+            if (this.Defs[orig] == 1 && this.HasConstInt[orig] &&
+                this.ConstIntVal[orig] >= this.TrackMin[i] && this.ConstIntVal[orig] <= this.TrackMax[i]) {
+                st.Iv[i] = OobInterval2.Const(this.ConstIntVal[orig]);
+            } else {
+                st.Iv[i] = OobInterval2.Range(this.TrackMin[i], this.TrackMax[i]);
+            }
+        }
+        return st;
+    }
+
+    private void JoinInto(OobState dst, OobState src) {
+        if (!src.Reachable) { return; }
+        if (!dst.Reachable) {
+            dst.Reachable = true;
+            for (int i = 0; i < this.NTrack; i = i + 1) { dst.Iv[i] = src.Iv[i]; }
+            for (int i = 0; i < dst.SymOut.Length; i = i + 1) { dst.SymOut[i] = src.SymOut[i]; }
+            return;
+        }
+        for (int i = 0; i < this.NTrack; i = i + 1) {
+            dst.Iv[i] = OobInterval2.Join(dst.Iv[i], src.Iv[i]);
+        }
+        for (int i = 0; i < dst.SymOut.Length; i = i + 1) {
+            dst.SymOut[i] = dst.SymOut[i] & src.SymOut[i];
+        }
+    }
+
+    private void ClearSymForTrack(OobState st, int tIdx) {
+        if (this.NCont == 0 || tIdx < 0) { return; }
+        int row = tIdx * this.NCont;
+        for (int c = 0; c < this.NCont; c = c + 1) {
+            st.SymOut[row + c] = 0;
+        }
+    }
+
+    private void ClearSymForMutableLists(OobState st) {
+        for (int c = 0; c < this.NCont; c = c + 1) {
+            if (!this.ContIsMutList[c]) { continue; }
+            for (int t = 0; t < this.NTrack; t = t + 1) {
+                st.SymOut[t * this.NCont + c] = 0;
+            }
+        }
+    }
+
+    public void StepInst(OobState st, MirInst inst) {
+        if (!st.Reachable) { return; }
+        int nLocals = this.Fn.Locals.Count;
+        int d = inst.DstLocal;
+        int td = (d >= 0 && d < nLocals) ? this.LocalToTrack[d] : -1;
+
+        if (inst.Op == MirOp.Call) {
+            int ck = 0;
+            int ok = 0;
+            StaticBoundsPass.ClassifyContainerCall(this.Mod, inst, out ck, out ok);
+            if (ok != 1 && ok != 2 && ok != 3) {
+                this.ClearSymForMutableLists(st);
+            }
+        } else if (inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.Store) {
+            this.ClearSymForMutableLists(st);
+        }
+
+        if (td < 0) { return; }
+        if (inst.Op == MirOp.ConstInt && inst.IntVal >= this.TrackMin[td] && inst.IntVal <= this.TrackMax[td]) {
+            st.Iv[td] = OobInterval2.Const(inst.IntVal);
+            this.ClearSymForTrack(st, td);
+            return;
+        }
+        if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+            int ts = (inst.SrcA >= 0 && inst.SrcA < nLocals) ? this.LocalToTrack[inst.SrcA] : -1;
+            if (ts >= 0) {
+                st.Iv[td] = OobInterval2.MeetRange(st.Iv[ts], this.TrackMin[td], this.TrackMax[td]);
+                int rowS = ts * this.NCont;
+                int rowD = td * this.NCont;
+                for (int c = 0; c < this.NCont; c = c + 1) {
+                    st.SymOut[rowD + c] = st.SymOut[rowS + c];
+                }
+                return;
+            }
+        }
+        if (inst.Op == MirOp.Cast) {
+            int ts = (inst.SrcA >= 0 && inst.SrcA < nLocals) ? this.LocalToTrack[inst.SrcA] : -1;
+            if (ts >= 0) {
+                OobInterval2 srcIv = st.Iv[ts];
+                if (srcIv.Reachable && OobInterval2.SpanMin(srcIv) >= this.TrackMin[td] &&
+                    OobInterval2.SpanMax(srcIv) <= this.TrackMax[td]) {
+                    st.Iv[td] = srcIv;
+                    if (StaticBoundsPass.IsSafeLenIndexType(this.Mod, this.Fn, d)) {
+                        int rowS = ts * this.NCont;
+                        int rowD = td * this.NCont;
+                        for (int c = 0; c < this.NCont; c = c + 1) {
+                            st.SymOut[rowD + c] = st.SymOut[rowS + c];
+                        }
+                    } else {
+                        this.ClearSymForTrack(st, td);
+                    }
+                    return;
+                }
+            }
+        }
+        if (inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.Plus || inst.TokenOp == TokenKind.Minus)) {
+            int ta = (inst.SrcA >= 0 && inst.SrcA < nLocals) ? this.LocalToTrack[inst.SrcA] : -1;
+            int tb = (inst.SrcB >= 0 && inst.SrcB < nLocals) ? this.LocalToTrack[inst.SrcB] : -1;
+            long k = 0L;
+            if (ta >= 0 && StaticBoundsPass.TryEvalConstInt(this.Mod, this.Fn, this.HasConstInt, this.ConstIntVal,
+                                                            this.DefBlk, this.DefPos, inst.SrcB, 0, out k) &&
+                !(inst.TokenOp == TokenKind.Minus && k == MirBoundsLattice.LongMin)) {
+                long off = inst.TokenOp == TokenKind.Plus ? k : (0L - k);
+                st.Iv[td] = OobInterval2.Shift(st.Iv[ta], off, this.TrackMin[td], this.TrackMax[td]);
+                this.ClearSymForTrack(st, td);
+                return;
+            }
+            if (inst.TokenOp == TokenKind.Plus && tb >= 0 &&
+                StaticBoundsPass.TryEvalConstInt(this.Mod, this.Fn, this.HasConstInt, this.ConstIntVal,
+                                                 this.DefBlk, this.DefPos, inst.SrcA, 0, out k)) {
+                st.Iv[td] = OobInterval2.Shift(st.Iv[tb], k, this.TrackMin[td], this.TrackMax[td]);
+                this.ClearSymForTrack(st, td);
+                return;
+            }
+        }
+        st.Iv[td] = OobInterval2.Range(this.TrackMin[td], this.TrackMax[td]);
+        this.ClearSymForTrack(st, td);
+    }
+
+    private void CollectBlockLens(int blkIdx) {
+        int nLocals = this.Fn.Locals.Count;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            this.BbLenScratch[l] = this.BaseLenOf[l];
+            this.BbMutScratch[l] = false;
+        }
+        MirBlock blk = this.Fn.Blocks[blkIdx];
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirInst inst = blk.Insts[i];
+            int dst = inst.DstLocal;
+            if (inst.Op == MirOp.GetField && dst >= 0 && dst < nLocals && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                bool is1DArrLen = (inst.Flags & MirInstFlags.ArrayLength()) != 0 &&
+                                  (inst.Flags & MirInstFlags.MultiDimArray()) == 0;
+                bool isStrLen = (inst.Flags & MirInstFlags.StringLength()) != 0;
+                bool isSpanLen = StaticBoundsPass.IsSpanFieldNamed(this.Mod, inst, "length");
+                if (is1DArrLen || isStrLen || isSpanLen) {
+                    int canon = StaticBoundsPass.ResolveLocalChain(this.Fn, this.DefBlk, this.DefPos, inst.SrcA, isSpanLen, 0);
+                    if (canon >= 0 && canon < nLocals) {
+                        this.BbLenScratch[dst] = canon;
+                        this.BbMutScratch[dst] = false;
+                    }
+                }
+            } else if (inst.Op == MirOp.Call) {
+                int ck = 0;
+                int ok = 0;
+                StaticBoundsPass.ClassifyContainerCall(this.Mod, inst, out ck, out ok);
+                if (ok == 1 && inst.ArgLen >= 1 && dst >= 0 && dst < nLocals) {
+                    int canon = StaticBoundsPass.ResolveLocalChain(this.Fn, this.DefBlk, this.DefPos, this.Fn.ArgPool[inst.ArgStart], true, 0);
+                    if (canon >= 0 && canon < nLocals) {
+                        this.BbLenScratch[dst] = canon;
+                        this.BbMutScratch[dst] = (ck == 1);
+                    }
+                } else if (ok == 0) {
+                    for (int l = 0; l < nLocals; l = l + 1) {
+                        if (this.BbMutScratch[l]) { this.BbLenScratch[l] = -1; this.BbMutScratch[l] = false; }
+                    }
+                }
+            } else if (inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect || inst.Op == MirOp.Store) {
+                for (int l = 0; l < nLocals; l = l + 1) {
+                    if (this.BbMutScratch[l]) { this.BbLenScratch[l] = -1; this.BbMutScratch[l] = false; }
+                }
+            } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && dst >= 0 && dst < nLocals &&
+                       inst.SrcA >= 0 && inst.SrcA < nLocals && this.BbLenScratch[inst.SrcA] >= 0) {
+                this.BbLenScratch[dst] = this.BbLenScratch[inst.SrcA];
+                this.BbMutScratch[dst] = this.BbMutScratch[inst.SrcA];
+            } else if (inst.Op == MirOp.Cast && dst >= 0 && dst < nLocals && inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                       this.BbLenScratch[inst.SrcA] >= 0 && StaticBoundsPass.IsSafeLenIndexType(this.Mod, this.Fn, dst)) {
+                this.BbLenScratch[dst] = this.BbLenScratch[inst.SrcA];
+                this.BbMutScratch[dst] = this.BbMutScratch[inst.SrcA];
+            }
+        }
+    }
+
+    private static TokenKind InvertCmpFull(TokenKind op) {
+        switch (op) {
+            case TokenKind.Less:      return TokenKind.GreaterEq;
+            case TokenKind.LessEq:    return TokenKind.Greater;
+            case TokenKind.Greater:   return TokenKind.LessEq;
+            case TokenKind.GreaterEq: return TokenKind.Less;
+            case TokenKind.EqEq:      return TokenKind.BangEq;
+            case TokenKind.BangEq:    return TokenKind.EqEq;
+            default:                  return TokenKind.Eof;
+        }
+    }
+
+    private OobInterval2 EvalLocalRange(OobState st, int local) {
+        int nLocals = this.Fn.Locals.Count;
+        if (local < 0 || local >= nLocals) { return OobInterval2.Bottom(); }
+        long c = 0L;
+        if (StaticBoundsPass.TryEvalConstInt(this.Mod, this.Fn, this.HasConstInt, this.ConstIntVal,
+                                             this.DefBlk, this.DefPos, local, 0, out c) &&
+            MirCfgUtil.LocalIntValueFits(this.Mod, this.Fn, local, c)) {
+            return OobInterval2.Const(c);
+        }
+        int tl = this.LocalToTrack[local];
+        if (tl >= 0) { return st.Iv[tl]; }
+        int baseLoc = -1;
+        long addOff = 0L;
+        if (StaticBoundsPass.TryDecomposeIdxOffset(this.Mod, this.Fn, this.HasConstInt, this.ConstIntVal,
+                                                   this.DefBlk, this.DefPos, local, out baseLoc, out addOff)) {
+            int tb = (baseLoc >= 0 && baseLoc < nLocals) ? this.LocalToTrack[baseLoc] : -1;
+            if (tb >= 0 && addOff != 0L) {
+                long mn = 0L;
+                long mx = 0L;
+                bool sg = false;
+                if (MirBoundsLattice.LocalIntBounds(this.Mod, this.Fn, local, out mn, out mx, out sg)) {
+                    return OobInterval2.Shift(st.Iv[tb], addOff, mn, mx);
+                }
+            }
+        }
+        return OobInterval2.Bottom();
+    }
+
+    private void NarrowTrackedByCmpBound(OobState st, int rawLocal, TokenKind op, OobInterval2 boundIv) {
+        if (!st.Reachable || !boundIv.Reachable) { return; }
+        int nLocals = this.Fn.Locals.Count;
+        if (rawLocal < 0 || rawLocal >= nLocals) { return; }
+        long bMin = OobInterval2.SpanMin(boundIv);
+        long bMax = OobInterval2.SpanMax(boundIv);
+        long cLo = MirBoundsLattice.LongMin;
+        long cHi = MirBoundsLattice.LongMax;
+        if (op == TokenKind.Less) {
+            if (bMax == MirBoundsLattice.LongMin) { st.Reachable = false; return; }
+            cHi = bMax - 1L;
+        } else if (op == TokenKind.LessEq) {
+            cHi = bMax;
+        } else if (op == TokenKind.Greater) {
+            if (bMin == MirBoundsLattice.LongMax) { st.Reachable = false; return; }
+            cLo = bMin + 1L;
+        } else if (op == TokenKind.GreaterEq) {
+            cLo = bMin;
+        } else if (op == TokenKind.EqEq) {
+            cLo = bMin;
+            cHi = bMax;
+        } else {
+            return;
+        }
+
+        int baseLoc = rawLocal;
+        long addOff = 0L;
+        StaticBoundsPass.TryDecomposeIdxOffset(this.Mod, this.Fn, this.HasConstInt, this.ConstIntVal,
+                                               this.DefBlk, this.DefPos, rawLocal, out baseLoc, out addOff);
+        int tl = this.LocalToTrack[rawLocal];
+        if (tl >= 0) {
+            st.Iv[tl] = OobInterval2.MeetRange(st.Iv[tl], cLo, cHi);
+            if (!st.Iv[tl].Reachable) { st.Reachable = false; return; }
+        }
+        if (baseLoc >= 0 && baseLoc < nLocals && baseLoc != rawLocal && addOff != 0L) {
+            int tb = this.LocalToTrack[baseLoc];
+            if (tb >= 0) {
+                long shiftedLo = cLo;
+                long shiftedHi = cHi;
+                if (cLo != MirBoundsLattice.LongMin) {
+                    if ((addOff < 0L && cLo > MirBoundsLattice.LongMax + addOff) ||
+                        (addOff > 0L && cLo < MirBoundsLattice.LongMin + addOff)) {
+                        return;
+                    }
+                    shiftedLo = cLo - addOff;
+                }
+                if (cHi != MirBoundsLattice.LongMax) {
+                    if ((addOff < 0L && cHi > MirBoundsLattice.LongMax + addOff) ||
+                        (addOff > 0L && cHi < MirBoundsLattice.LongMin + addOff)) {
+                        return;
+                    }
+                    shiftedHi = cHi - addOff;
+                }
+                // Only narrow underlying base when `rawLocal` cannot wrap in its declared type.
+                long rMin = 0L;
+                long rMax = 0L;
+                bool rSig = false;
+                if (MirBoundsLattice.LocalIntBounds(this.Mod, this.Fn, rawLocal, out rMin, out rMax, out rSig)) {
+                    OobInterval2 curB = st.Iv[tb];
+                    long bLo = OobInterval2.SpanMin(curB);
+                    long bHi = OobInterval2.SpanMax(curB);
+                    bool loOk = !(addOff > 0L && bLo > rMax - addOff) && !(addOff < 0L && bLo < rMin - addOff);
+                    bool hiOk = !(addOff > 0L && bHi > rMax - addOff) && !(addOff < 0L && bHi < rMin - addOff);
+                    if (loOk && hiOk) {
+                        st.Iv[tb] = OobInterval2.MeetRange(st.Iv[tb], shiftedLo, shiftedHi);
+                        if (!st.Iv[tb].Reachable) { st.Reachable = false; }
+                    }
+                }
+            }
+        }
+    }
+
+    private void ApplyCmpRefinement(int blkIdx, MirInst cmp, bool wantTrue, OobState st) {
+        if (!st.Reachable) { return; }
+        bool isUnsignedOp = (cmp.Flags & MirInstFlags.UnsignedOp()) != 0;
+        if (isUnsignedOp && (StaticBoundsPass.IsSignedIntLocal(this.Mod, this.Fn, cmp.SrcA) ||
+                             StaticBoundsPass.IsSignedIntLocal(this.Mod, this.Fn, cmp.SrcB))) {
+            return;
+        }
+        TokenKind op = wantTrue ? cmp.TokenOp : MirBoundsLattice.InvertCmpFull(cmp.TokenOp);
+        if (op == TokenKind.Eof || op == TokenKind.BangEq) { return; }
+
+        OobInterval2 lhsIv = this.EvalLocalRange(st, cmp.SrcA);
+        OobInterval2 rhsIv = this.EvalLocalRange(st, cmp.SrcB);
+        if (rhsIv.Reachable) {
+            this.NarrowTrackedByCmpBound(st, cmp.SrcA, op, rhsIv);
+        }
+        TokenKind swapped = MirBoundsLattice.SwapCmpOp(op);
+        if (st.Reachable && lhsIv.Reachable && swapped != TokenKind.Eof) {
+            this.NarrowTrackedByCmpBound(st, cmp.SrcB, swapped, lhsIv);
+        }
+        if (!st.Reachable) { return; }
+
+        // Negative-interval propagation updates SymOut[t, *] |= SymOutside so `i < 0 || i >= len` joins soundly.
+        for (int t = 0; t < this.NTrack; t = t + 1) {
+            if (this.TrackSigned[t] && OobInterval2.AllNegative(st.Iv[t])) {
+                int row = t * this.NCont;
+                for (int c = 0; c < this.NCont; c = c + 1) {
+                    st.SymOut[row + c] = st.SymOut[row + c] | MirBoundsLattice.SymOutside;
+                }
+            }
+        }
+
+        // Dynamic container upper-bound (`idx >= len + off`).
+        if (this.NCont == 0) { return; }
+        this.CollectBlockLens(blkIdx);
+        int cont = -1;
+        long off = 0L;
+        bool mut = false;
+        if (StaticBoundsPass.TryEvalAnyLenExpr(
+                this.Mod, this.Fn, this.BbLenScratch, this.BbMutScratch,
+                this.HasConstInt, this.ConstIntVal, this.DefBlk, this.DefPos,
+                cmp.SrcB, 0, out cont, out off, out mut) &&
+            cont >= 0 && cont < this.ContToIdx.Length && this.ContToIdx[cont] >= 0) {
+            if (((op == TokenKind.GreaterEq || op == TokenKind.EqEq) && off >= 0L) ||
+                (op == TokenKind.Greater && off >= -1L)) {
+                int lhsChain = StaticBoundsPass.ResolveLocalChain(this.Fn, this.DefBlk, this.DefPos, cmp.SrcA, false, 0);
+                int tl = (lhsChain >= 0 && lhsChain < this.LocalToTrack.Length) ? this.LocalToTrack[lhsChain] : -1;
+                if (tl >= 0) {
+                    int idx = tl * this.NCont + this.ContToIdx[cont];
+                    st.SymOut[idx] = st.SymOut[idx] | MirBoundsLattice.SymOutside | MirBoundsLattice.SymGeLen;
+                }
+            }
+        }
+        cont = -1; off = 0L; mut = false;
+        if (StaticBoundsPass.TryEvalAnyLenExpr(
+                this.Mod, this.Fn, this.BbLenScratch, this.BbMutScratch,
+                this.HasConstInt, this.ConstIntVal, this.DefBlk, this.DefPos,
+                cmp.SrcA, 0, out cont, out off, out mut) &&
+            cont >= 0 && cont < this.ContToIdx.Length && this.ContToIdx[cont] >= 0) {
+            if (((op == TokenKind.LessEq || op == TokenKind.EqEq) && off >= 0L) ||
+                (op == TokenKind.Less && off >= -1L)) {
+                int rhsChain = StaticBoundsPass.ResolveLocalChain(this.Fn, this.DefBlk, this.DefPos, cmp.SrcB, false, 0);
+                int tr = (rhsChain >= 0 && rhsChain < this.LocalToTrack.Length) ? this.LocalToTrack[rhsChain] : -1;
+                if (tr >= 0) {
+                    int idx = tr * this.NCont + this.ContToIdx[cont];
+                    st.SymOut[idx] = st.SymOut[idx] | MirBoundsLattice.SymOutside | MirBoundsLattice.SymGeLen;
+                }
+            }
+        }
+    }
+
+    private static TokenKind SwapCmpOp(TokenKind op) {
+        switch (op) {
+            case TokenKind.Less:      return TokenKind.Greater;
+            case TokenKind.LessEq:    return TokenKind.GreaterEq;
+            case TokenKind.Greater:   return TokenKind.Less;
+            case TokenKind.GreaterEq: return TokenKind.LessEq;
+            case TokenKind.EqEq:      return TokenKind.EqEq;
+            default:                  return TokenKind.Eof;
+        }
+    }
+
+    private bool BlockAllowsJoinFilter(int blkIdx, int condLocal) {
+        MirBlock blk = this.Fn.Blocks[blkIdx];
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirInst inst = blk.Insts[i];
+            if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual ||
+                inst.Op == MirOp.CallIndirect || inst.Op == MirOp.Store) {
+                return false;
+            }
+            if (inst.DstLocal == condLocal) { return false; }
+            if (inst.DstLocal >= 0 && inst.DstLocal < this.LocalToTrack.Length &&
+                this.LocalToTrack[inst.DstLocal] >= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private OobState RefineBranchTarget(
+        int blkIdx, int condLocal, bool wantTrue, OobState baseOut, List<List<int>> preds, int depth
+    ) {
+        if (!baseOut.Reachable) { return baseOut; }
+        MirBlock blk = this.Fn.Blocks[blkIdx];
+        int curCond = condLocal;
+        bool want = wantTrue;
+        int nLocals = this.Fn.Locals.Count;
+        bool definedInBlock = false;
+        int cmpIdx = -1;
+
+        for (int i = blk.Insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst inst = blk.Insts[i];
+            if (inst.DstLocal != curCond) { continue; }
+            definedInBlock = true;
+            if (inst.Op == MirOp.Cmp) {
+                cmpIdx = i;
+                break;
+            }
+            if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                want = !want;
+                curCond = inst.SrcA;
+                continue;
+            }
+            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                curCond = inst.SrcA;
+                continue;
+            }
+            if (inst.Op == MirOp.ConstBool) {
+                bool bv = inst.IntVal != 0L;
+                return bv == want ? baseOut.Clone() : new OobState(this.NTrack, this.NCont);
+            }
+            return baseOut.Clone();
+        }
+
+        if (cmpIdx >= 0) {
+            MirInst cmp = blk.Insts[cmpIdx];
+            for (int j = cmpIdx + 1; j < blk.Insts.Count; j = j + 1) {
+                int d = blk.Insts[j].DstLocal;
+                if (d == cmp.SrcA || d == cmp.SrcB) { return baseOut.Clone(); }
+            }
+            OobState res = baseOut.Clone();
+            this.ApplyCmpRefinement(blkIdx, cmp, want, res);
+            return res;
+        }
+
+        // Short-circuit `&&` / `||` merge block (`bb2: branch %cond ? bb3 : bb4`).
+        if (!definedInBlock && depth < 4 && preds[blkIdx].Count > 0 && preds[blkIdx].Count <= 8 &&
+            this.BlockAllowsJoinFilter(blkIdx, curCond)) {
+            OobState joined = new OobState(this.NTrack, this.NCont);
+            List<int> ps = preds[blkIdx];
+            for (int pi = 0; pi < ps.Count; pi = pi + 1) {
+                int p = ps[pi];
+                OobState edge = this.ComputePredCondEdge(p, blkIdx, curCond, want, preds, depth + 1);
+                this.JoinInto(joined, edge);
+            }
+            return joined;
+        }
+
+        return baseOut.Clone();
+    }
+
+    private OobState ComputePredCondEdge(
+        int predBlk, int curBlk, int curCond, bool wantTrue, List<List<int>> preds, int depth
+    ) {
+        OobState pOut = this.OutStates[predBlk];
+        if (!pOut.Reachable) { return pOut; }
+        MirBlock pb = this.Fn.Blocks[predBlk];
+        MirTerm pt = pb.Term;
+
+        if (pt.Kind == MirTermKind.Branch && pt.TargetA != pt.TargetB &&
+            (curBlk == pt.TargetA || curBlk == pt.TargetB)) {
+            bool predEdgeTrue = (curBlk == pt.TargetA);
+            OobState edgeState = this.RefineBranchTarget(predBlk, pt.CondLocal, predEdgeTrue, pOut, preds, depth);
+            if (!edgeState.Reachable) { return edgeState; }
+            int cLoc = curCond;
+            bool sense = true;
+            for (int i = pb.Insts.Count - 1; i >= 0; i = i - 1) {
+                MirInst inst = pb.Insts[i];
+                if (inst.DstLocal != cLoc) { continue; }
+                if (cLoc == pt.CondLocal) {
+                    return (sense == predEdgeTrue) == wantTrue ? edgeState : new OobState(this.NTrack, this.NCont);
+                }
+                if (inst.Op == MirOp.ConstBool) {
+                    bool bv = (inst.IntVal != 0L) == sense;
+                    return bv == wantTrue ? edgeState : new OobState(this.NTrack, this.NCont);
+                }
+                if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0) {
+                    sense = !sense;
+                    cLoc = inst.SrcA;
+                    if (cLoc == pt.CondLocal) {
+                        return (sense == predEdgeTrue) == wantTrue ? edgeState : new OobState(this.NTrack, this.NCont);
+                    }
+                    continue;
+                }
+                if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0) {
+                    cLoc = inst.SrcA;
+                    if (cLoc == pt.CondLocal) {
+                        return (sense == predEdgeTrue) == wantTrue ? edgeState : new OobState(this.NTrack, this.NCont);
+                    }
+                    continue;
+                }
+                if (inst.Op == MirOp.Cmp) {
+                    return this.RefineBranchTarget(predBlk, cLoc, wantTrue == sense, edgeState, preds, depth);
+                }
+                return edgeState;
+            }
+            return edgeState;
+        }
+
+        if (pt.Kind == MirTermKind.Goto && pt.TargetA == curBlk) {
+            return this.RefineBranchTarget(predBlk, curCond, wantTrue, pOut, preds, depth);
+        }
+        return this.ComputeEdgeState(predBlk, curBlk, preds);
+    }
+
+    private OobState ComputeEdgeState(int predBlk, int succBlk, List<List<int>> preds) {
+        OobState pOut = this.OutStates[predBlk];
+        if (!pOut.Reachable) { return pOut; }
+        MirTerm t = this.Fn.Blocks[predBlk].Term;
+        if (t.Kind == MirTermKind.Branch) {
+            if (succBlk == t.TargetA && succBlk == t.TargetB) {
+                OobState s = this.RefineBranchTarget(predBlk, t.CondLocal, true, pOut, preds, 0);
+                OobState f = this.RefineBranchTarget(predBlk, t.CondLocal, false, pOut, preds, 0);
+                this.JoinInto(s, f);
+                return s;
+            }
+            if (succBlk == t.TargetA) {
+                return this.RefineBranchTarget(predBlk, t.CondLocal, true, pOut, preds, 0);
+            }
+            if (succBlk == t.TargetB) {
+                return this.RefineBranchTarget(predBlk, t.CondLocal, false, pOut, preds, 0);
+            }
+        }
+        if (t.Kind == MirTermKind.Invoke) {
+            OobState res = pOut.Clone();
+            this.ClearSymForMutableLists(res);
+            if (succBlk == t.TargetA && t.RetLocal >= 0 && t.RetLocal < this.LocalToTrack.Length) {
+                int td = this.LocalToTrack[t.RetLocal];
+                if (td >= 0) {
+                    res.Iv[td] = OobInterval2.Range(this.TrackMin[td], this.TrackMax[td]);
+                    this.ClearSymForTrack(res, td);
+                }
+            }
+            return res;
+        }
+        return pOut.Clone();
+    }
+
+    private void Solve(bool[] reachable, List<List<int>> preds) {
+        int nBlocks = this.Fn.Blocks.Count;
+        this.InStates = new OobState[nBlocks];
+        this.OutStates = new OobState[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            this.InStates[b] = new OobState(this.NTrack, this.NCont);
+            this.OutStates[b] = new OobState(this.NTrack, this.NCont);
+        }
+
+        int[] rpoOrder = null;
+        int[] rpoPos = null;
+        this.BuildRpo(reachable, out rpoOrder, out rpoPos);
+        OobState entryState = this.MakeEntryState();
+
+        for (int pass = 0; pass < 6; pass = pass + 1) {
+            bool changed = false;
+            for (int ri = 0; ri < rpoOrder.Length; ri = ri + 1) {
+                int b = rpoOrder[ri];
+                OobState nextIn = b == 0 ? entryState.Clone() : new OobState(this.NTrack, this.NCont);
+                List<int> ps = preds[b];
+                bool hasBackPred = false;
+                for (int pi = 0; pi < ps.Count; pi = pi + 1) {
+                    int p = ps[pi];
+                    if (rpoPos[p] >= rpoPos[b]) { hasBackPred = true; }
+                    if (this.OutStates[p].Reachable) {
+                        OobState edge = this.ComputeEdgeState(p, b, preds);
+                        this.JoinInto(nextIn, edge);
+                    }
+                }
+                if (pass >= 1 && hasBackPred && this.InStates[b].Reachable && nextIn.Reachable) {
+                    for (int t = 0; t < this.NTrack; t = t + 1) {
+                        nextIn.Iv[t] = OobInterval2.Widen(
+                            this.InStates[b].Iv[t], nextIn.Iv[t], this.TrackMin[t], this.TrackMax[t]);
+                    }
+                }
+                if (!OobState.Equals(this.InStates[b], nextIn) || pass == 0) {
+                    if (!OobState.Equals(this.InStates[b], nextIn)) {
+                        this.InStates[b] = nextIn;
+                        changed = true;
+                    }
+                    OobState nextOut = nextIn.Clone();
+                    MirBlock blk = this.Fn.Blocks[b];
+                    for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                        this.StepInst(nextOut, blk.Insts[i]);
+                    }
+                    if (!OobState.Equals(this.OutStates[b], nextOut)) {
+                        this.OutStates[b] = nextOut;
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed && pass >= 1) { break; }
+        }
+    }
+
+    public bool CheckAccess(
+        DiagEngine diag, bool strict, OobState state, bool bbHadMutCall, bool isMutList,
+        int canonContainer, bool hasStaticLen, long staticLen, int idxLocal,
+        SourceSpan span, ref MirOptStats stats
+    ) {
+        if (!state.Reachable) { return false; }
+        int nLocals = this.Fn.Locals.Count;
+        int baseIdx = -1;
+        long addOff = 0L;
+        if (!StaticBoundsPass.TryDecomposeIdxOffset(this.Mod, this.Fn, this.HasConstInt, this.ConstIntVal,
+                                                    this.DefBlk, this.DefPos, idxLocal, out baseIdx, out addOff)) {
+            return false;
+        }
+        if (baseIdx < 0 || baseIdx >= nLocals || this.AddrTaken[baseIdx]) { return false; }
+
+        int tb = this.LocalToTrack[baseIdx];
+        if (tb >= 0) {
+            long minT = this.TrackMin[tb];
+            long maxT = this.TrackMax[tb];
+            bool signedIdx = this.TrackSigned[tb];
+            long iMin = 0L;
+            long iMax = 0L;
+            bool iSig = false;
+            if (MirBoundsLattice.LocalIntBounds(this.Mod, this.Fn, idxLocal, out iMin, out iMax, out iSig)) {
+                minT = iMin;
+                maxT = iMax;
+                signedIdx = iSig;
+            }
+            OobInterval2 shifted = OobInterval2.Shift(state.Iv[tb], addOff, minT, maxT);
+            if (hasStaticLen && OobInterval2.AllOutsideRange(shifted, staticLen)) {
+                if (StaticBoundsPass.ReportDetail(diag, strict,
+                        "index interval on all reaching paths is outside [0, " + Convert.ToString(staticLen) + ")", span)) {
+                    stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                }
+                return true;
+            }
+            if (signedIdx && OobInterval2.AllNegative(shifted)) {
+                if (StaticBoundsPass.ReportDetail(diag, strict,
+                        "index interval is guaranteed negative on all reaching paths", span)) {
+                    stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                }
+                return true;
+            }
+            if (canonContainer >= 0 && canonContainer < this.ContToIdx.Length && this.ContToIdx[canonContainer] >= 0) {
+                if (!isMutList || !bbHadMutCall) {
+                    int sym = state.SymOut[tb * this.NCont + this.ContToIdx[canonContainer]];
+                    if ((sym & MirBoundsLattice.SymGeLen) != 0 && addOff >= 0L &&
+                        StaticBoundsPass.IsSafeLenOffsetIndex(this.Mod, this.Fn, idxLocal, addOff)) {
+                        if (StaticBoundsPass.ReportDetail(diag, strict,
+                                "index is guaranteed >= container length on all reaching paths (valid range is [0, length))", span)) {
+                            stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                        }
+                        return true;
+                    }
+                    if (addOff == 0L && (sym & MirBoundsLattice.SymOutside) != 0) {
+                        if (StaticBoundsPass.ReportDetail(diag, strict,
+                                "index is outside [0, container length) on all reaching paths", span)) {
+                            stats.StaticBoundsReported = stats.StaticBoundsReported + 1;
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+}
