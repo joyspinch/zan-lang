@@ -464,10 +464,14 @@ public partial class MirCodegen {
         this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, arr, this.ctx.ConstPointerNull(ptrTy), "null"), retBb, rcBb);
 
         this.builder.PositionAtEnd(rcBb);
-        nint[] offRc = new nint[1];
-        offRc[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFE0UL, true);
-        nint rc = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, arr, offRc, "rc.ptr"), "rc");
-        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, rc, this.ctx.ConstInt(i64Ty, 1UL, false), "last"), initBb, freeBb);
+        nint i32Ty = this.ctx.Int32Type();
+        nint[] offHdr = new nint[1];
+        offHdr[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF8UL, true);
+        nint hdr = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, arr, offHdr, "hdr.ptr"), "hdr");
+        nint notImm = this.builder.BuildICmp(LlvmIntPredicate.Sge, hdr, this.ctx.ConstInt(i64Ty, 0UL, false), "nimm");
+        nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
+        nint isOne = this.builder.BuildICmp(LlvmIntPredicate.Eq, rc, this.ctx.ConstInt(i32Ty, 1UL, false), "one");
+        this.builder.BuildCondBr(this.builder.BuildAnd(notImm, isOne, "last"), initBb, freeBb);
 
         this.builder.PositionAtEnd(initBb);
         nint[] offCnt = new nint[1];
@@ -582,25 +586,28 @@ public partial class MirCodegen {
         nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, arrParam, this.ctx.ConstPointerNull(ptrTy), "isnull");
         this.builder.BuildCondBr(isNull, retBb, rcChkBb);
 
-        // Load RC at arr - 32; skip immortal arrays (rc < 0).
+        // Load 16B header word at arr - 8; skip stack (hdr < 0) and immortal (rc == 0xFFFFFFFF) arrays.
         this.builder.PositionAtEnd(rcChkBb);
-        nint[] offNeg32 = new nint[1];
-        offNeg32[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFE0UL, true);
-        nint rcPtr = this.builder.BuildInBoundsGep2(i8Ty, arrParam, offNeg32, "rc.ptr");
-        nint rcVal = this.builder.BuildLoad2(i64Ty, rcPtr, "rc.v");
-        nint isImmortal = this.builder.BuildICmp(LlvmIntPredicate.Slt, rcVal, this.ctx.ConstInt(i64Ty, 0UL, false), "imm");
-        this.builder.BuildCondBr(isImmortal, retBb, decBb);
+        nint i32Ty = this.ctx.Int32Type();
+        nint[] offNeg8 = new nint[1];
+        offNeg8[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF8UL, true);
+        nint rcPtr = this.builder.BuildInBoundsGep2(i8Ty, arrParam, offNeg8, "rc.ptr");
+        nint hdrVal = this.builder.BuildLoad2(i64Ty, rcPtr, "hdr.v");
+        nint rcVal = this.builder.BuildTrunc(hdrVal, i32Ty, "rc.v");
+        nint isStack = this.builder.BuildICmp(LlvmIntPredicate.Slt, hdrVal, this.ctx.ConstInt(i64Ty, 0UL, false), "stk");
+        nint isImmRc = this.builder.BuildICmp(LlvmIntPredicate.Eq, rcVal, this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), "imm");
+        this.builder.BuildCondBr(this.builder.BuildOr(isStack, isImmRc, "skip"), retBb, decBb);
 
-        // Atomically decrement RC; only the last owner (old == 1) destroys elements and frees.
+        // Atomically decrement u32 RC; only the last owner (old == 1) destroys elements and frees.
         this.builder.PositionAtEnd(decBb);
         nint oldRc = this.builder.BuildAtomicRmw(
             LlvmAtomicRmwBinOp.Sub,
             rcPtr,
-            this.ctx.ConstInt(i64Ty, 1UL, false),
+            this.ctx.ConstInt(i32Ty, 1UL, false),
             LlvmAtomicOrdering.AcquireRelease,
             false
         );
-        nint isLast = this.builder.BuildICmp(LlvmIntPredicate.Eq, oldRc, this.ctx.ConstInt(i64Ty, 1UL, false), "last");
+        nint isLast = this.builder.BuildICmp(LlvmIntPredicate.Eq, oldRc, this.ctx.ConstInt(i32Ty, 1UL, false), "last");
         this.builder.BuildCondBr(isLast, dtorBb, retBb);
 
         // Load count at arr - 16 and loop 0..count releasing each struct element's ref fields.
@@ -629,9 +636,9 @@ public partial class MirCodegen {
         this.builder.BuildStore(nextIdx, idxSlot);
         this.builder.BuildBr(loopHdr);
 
-        // Restore RC to 1 and delegate raw header+payload free to canonical zan_arr_release(arr, null).
+        // Restore u32 RC to 1 and delegate raw header+payload free to canonical zan_arr_release(arr, null).
         this.builder.PositionAtEnd(freeBb);
-        this.builder.BuildStore(this.ctx.ConstInt(i64Ty, 1UL, false), rcPtr);
+        this.builder.BuildStore(this.ctx.ConstInt(i32Ty, 1UL, false), rcPtr);
         nint relTy = 0;
         nint relFn = this.rt.GetArrRelease(out relTy);
         nint[] relArgs = new nint[2];

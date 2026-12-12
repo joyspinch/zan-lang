@@ -242,11 +242,9 @@ public partial class MirCodegen {
         return fn;
     }
 
-    // Arrays: a plain i64 RC at [arr-32] (< 0 immortal/static, 0 freed). RC >= 1 retains and
-    // RC >= 2 releases take one atomic RMW; immortal arrays return at once; everything else
-    // (null-adjacent freed blocks under --arc-guard, final releases) goes to the runtime, so
-    // leak tracking and the guard still see every last release. A decrement that races to 0
-    // finishes in zan_arr_release_last with the same element release function.
+    // Arrays (16B unified header): i64 hdr = [rc:u32 | tw:u32] at [arr-8] (< 0 stack/immortal).
+    // RC in [1, ArcRcSaturate) retains and RC in [2, ArcRcSaturate) releases take one i32 atomic
+    // RMW at [arr-8]; stack/immortal arrays return at once; everything else goes to the runtime.
     private nint arrRetainFastFn;
     private nint arrReleaseFastFn;
     private nint arrRetainFastTy;
@@ -272,6 +270,7 @@ public partial class MirCodegen {
         if (have != 0) { return have; }
         nint ptrTy = this.ctx.PtrType();
         nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint slowTy = 0;
         nint slowFn = retain ? this.rt.GetArrRetain(out slowTy) : this.rt.GetArrRelease(out slowTy);
@@ -302,26 +301,31 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(chkBb);
         nint[] rIdx = new nint[1];
-        rIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-32L)), true);
-        nint rcP = this.builder.BuildInBoundsGep2(i8Ty, p, rIdx, "rcp");
-        nint rc = this.builder.BuildLoad2(i64Ty, rcP, "rc");
-        this.builder.SetOrdering(rc, LlvmAtomicOrdering.Monotonic);
-        this.builder.SetAlignment(rc, 8U);
-        ulong lo = retain ? 0UL : 1UL;
-        nint ok = this.builder.BuildICmp(LlvmIntPredicate.Sgt, rc, this.ctx.ConstInt(i64Ty, lo, false), "ok");
+        rIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+        nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, rIdx, "hdrp");
+        nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
+        this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
+        this.builder.SetAlignment(hdr, 8U);
+        nint notStack = this.builder.BuildICmp(LlvmIntPredicate.Sge, hdr, this.ctx.ConstInt(i64Ty, 0UL, false), "ns");
+        nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
+        ulong lo = retain ? 1UL : 2UL;
+        nint rcGe = this.builder.BuildICmp(LlvmIntPredicate.Uge, rc, this.ctx.ConstInt(i32Ty, lo, false), "ge");
+        nint rcLt = this.builder.BuildICmp(LlvmIntPredicate.Ult, rc, this.ctx.ConstInt(i32Ty, MirCodegen.ArcRcSaturate, false), "lt");
+        nint ok = this.builder.BuildAnd(notStack, this.builder.BuildAnd(rcGe, rcLt, "rng"), "ok");
         this.builder.BuildCondBr(ok, fastBb, notFastBb);
 
         this.builder.PositionAtEnd(notFastBb);
-        nint imm = this.builder.BuildICmp(LlvmIntPredicate.Slt, rc, this.ctx.ConstInt(i64Ty, 0UL, false), "imm");
-        this.builder.BuildCondBr(imm, doneBb, slowBb);
+        nint isStack = this.builder.BuildICmp(LlvmIntPredicate.Slt, hdr, this.ctx.ConstInt(i64Ty, 0UL, false), "stk");
+        nint isImm = this.builder.BuildICmp(LlvmIntPredicate.Eq, rc, this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), "imm");
+        this.builder.BuildCondBr(this.builder.BuildOr(isStack, isImm, "skip"), doneBb, slowBb);
 
         this.builder.PositionAtEnd(fastBb);
-        nint one = this.ctx.ConstInt(i64Ty, 1UL, false);
+        nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
         if (retain) {
-            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, rcP, one, LlvmAtomicOrdering.Monotonic, false);
+            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
             this.builder.BuildBr(doneBb);
         } else {
-            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, rcP, one, LlvmAtomicOrdering.Release, false);
+            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
             nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
             nint lastBb = this.mod.AppendBasicBlock(fn, "last");
             this.builder.BuildCondBr(last, lastBb, doneBb);

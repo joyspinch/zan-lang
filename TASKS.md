@@ -8,7 +8,7 @@
 
 ## 批次 3 · Layer 1 唯一生产自举编译器重建（Zan MIR + LLVM C-API）
 
-- [ ] B-ID238 〔1.0 冻结核里程碑·前置 B-ID235、B-ID237〕**Stage0 C 宿主正式退役里程碑**（`src/*_c/` 与 CI `runtime_c`/C fuzz/sanitizer 均已清零，macOS arm64 `zanc2_stage2 == gen3 == gen4` 固定点已达成 IDENTICAL）：剩余外部硬门槛——① 发布带 Stage2 种子（`ZAN_BOOTSTRAP_SEED`）的首个官方 `v*` 发行版并验证无 Stage0 全端种子自举；② 将数组头切至 `docs/OBJECT_LAYOUT.md` §3.2 的 16B 统一布局，并在 Windows / Linux 完成三端固定点、conformance 100% 与 1.0 体积/性能红线验收。
+- [ ] B-ID238 〔1.0 冻结核里程碑·前置 B-ID235、B-ID237〕**Stage0 C 宿主正式退役里程碑**（`src/*_c/` 与 CI `runtime_c`/C fuzz/sanitizer 均已清零；数组头已切至 `docs/OBJECT_LAYOUT.md` §3.1 的 16B 统一布局并通过 `ZAN_ARR_HDR_16` 兼容 32B 种子自举，macOS arm64 `zanc2_stage2 == gen3 == gen4` 固定点已达成 IDENTICAL）：剩余外部硬门槛——① 发布带 16B Stage2 种子（`ZAN_BOOTSTRAP_SEED`）的首个官方 `v*` 发行版并验证无 Stage0 全端种子自举；② 在 Windows / Linux 完成三端固定点、conformance 100% 与 1.0 体积/性能红线验收。
 
 ---
 

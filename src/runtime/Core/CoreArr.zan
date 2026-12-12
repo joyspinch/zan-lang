@@ -12,7 +12,7 @@ internal struct CoreStringBuilder {
 }
 
 public static class CoreArr {
-    // ---- Canonical 32B-header Array Runtime ----
+    // ---- Canonical Array Runtime (16B unified header under ZAN_ARR_HDR_16, 32B legacy for seed) ----
 
     [Export("zan_arr_new")]
     [NoAlloc]
@@ -30,11 +30,17 @@ public static class CoreArr {
         nint raw = CoreMem.AllocZero(1UL, total);
         nint arr = raw + (nint)CoreAbi.ArrHdrSize;
 
+#if ZAN_ARR_HDR_16
+        NativeMemory.Write<long>(arr + (nint)CoreAbi.ArrCountOff, count);
+        uint rank = (meta > 0L && meta <= 65535L) ? (uint)meta : 1U;
+        NativeMemory.Write<ulong>(arr + (nint)CoreAbi.HdrWordOff, CoreAbi.MakeArrHdrWord(rank, 0U, 1U));
+#else
         NativeMemory.Write<long>(arr + (nint)CoreAbi.ArrRcOff, 1L);
         NativeMemory.Write<ulong>(arr + (nint)CoreAbi.ArrRcMagicOff, CoreAbi.ArrayRcMagic);
         NativeMemory.Write<long>(arr + (nint)CoreAbi.ArrCountOff, count);
         ulong metaVal = (meta != 0L) ? (ulong)meta : CoreAbi.ArrayMagic;
         NativeMemory.Write<ulong>(arr + (nint)CoreAbi.ArrMetaOff, metaVal);
+#endif
         CoreArc.NotifyAllocBytes(total);
         if (CoreArc.IsLeakCheckEnabled()) {
             CoreArc.TrackAlloc(arr, total, (nint)0, 1U);
@@ -46,6 +52,24 @@ public static class CoreArr {
     [NoAlloc]
     public static void ArrRetain(nint arr) {
         if (arr == (nint)0) return;
+#if ZAN_ARR_HDR_16
+        ulong hdr = Atomic.LoadAt<ulong>(arr + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        if ((long)hdr < 0L) return; // stack / immortal array
+        uint rc = (uint)hdr;
+        if (rc == CoreAbi.RcImmortal) return;
+        if (rc == 0U) {
+            CoreMem.GuardFail((nint)"arc-guard", (nint)"retain on freed array");
+            return;
+        }
+        if (rc >= CoreAbi.RcSaturateThreshold) {
+            Atomic.StoreAt<uint>(arr + (nint)CoreAbi.ArrRcOff, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
+            return;
+        }
+        uint old = Atomic.FetchAddAt<uint>(arr + (nint)CoreAbi.ArrRcOff, 1U, MemoryOrder.Relaxed);
+        if (old >= CoreAbi.RcSaturateThreshold) {
+            Atomic.StoreAt<uint>(arr + (nint)CoreAbi.ArrRcOff, CoreAbi.RcImmortal, MemoryOrder.Relaxed);
+        }
+#else
         long rc = Atomic.LoadAt<long>(arr + (nint)CoreAbi.ArrRcOff, MemoryOrder.Relaxed);
         if (rc < 0L) return; // immortal / static array sentinel
         if (rc == 0L) {
@@ -53,12 +77,30 @@ public static class CoreArr {
             return;
         }
         Atomic.FetchAddAt<long>(arr + (nint)CoreAbi.ArrRcOff, 1L, MemoryOrder.Relaxed);
+#endif
     }
 
     [Export("zan_arr_release")]
     [NoAlloc]
     public static void ArrRelease(nint arr, nint elemReleaseFn) {
         if (arr == (nint)0) return;
+#if ZAN_ARR_HDR_16
+        ulong hdr = Atomic.LoadAt<ulong>(arr + (nint)CoreAbi.HdrWordOff, MemoryOrder.Relaxed);
+        if ((long)hdr < 0L) return; // stack / immortal array
+        uint rc = (uint)hdr;
+        if (rc == CoreAbi.RcImmortal) return;
+        if (rc == 0U) {
+            CoreMem.GuardFail((nint)"arc-guard", (nint)"over-release / double-free on array");
+            return;
+        }
+        uint old = Atomic.FetchSubAt<uint>(arr + (nint)CoreAbi.ArrRcOff, 1U, MemoryOrder.AcqRel);
+        if (old == 0U) {
+            CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on array");
+            return;
+        }
+        if (old != 1U) return;
+        ArrReleaseLast(arr, elemReleaseFn);
+#else
         long rc = Atomic.LoadAt<long>(arr + (nint)CoreAbi.ArrRcOff, MemoryOrder.Relaxed);
         if (rc < 0L) return; // immortal / static array sentinel
         if (rc == 0L) {
@@ -72,6 +114,7 @@ public static class CoreArr {
         }
         if (old != 1L) return;
         ArrReleaseLast(arr, elemReleaseFn);
+#endif
     }
 
     // Final release after the RC reached 0: also the target of the inline fast path
@@ -94,7 +137,11 @@ public static class CoreArr {
         }
         if (CoreArc.IsArcGuardEnabled()) {
             // Quarantine freed array block so dangling retain/release sees rc == 0.
+#if ZAN_ARR_HDR_16
+            Atomic.StoreAt<uint>(arr + (nint)CoreAbi.ArrRcOff, 0U, MemoryOrder.Release);
+#else
             Atomic.StoreAt<long>(arr + (nint)CoreAbi.ArrRcOff, 0L, MemoryOrder.Release);
+#endif
             return;
         }
         CoreMem.FreeRaw(arr - (nint)CoreAbi.ArrHdrSize);
@@ -112,8 +159,13 @@ public static class CoreArr {
         if (slot == (nint)0 || elemSize <= 0L) return 0;
         nint arr = NativeMemory.Read<nint>(slot);
         if (arr == (nint)0) return 0;
+#if ZAN_ARR_HDR_16
+        ulong hdr = Atomic.LoadAt<ulong>(arr + (nint)CoreAbi.HdrWordOff, MemoryOrder.Acquire);
+        if ((long)hdr < 0L || (uint)hdr != 1U) return 0;
+#else
         long rc = Atomic.LoadAt<long>(arr + (nint)CoreAbi.ArrRcOff, MemoryOrder.Acquire);
         if (rc != 1L) return 0;
+#endif
         long count = NativeMemory.Read<long>(arr + (nint)CoreAbi.ArrCountOff);
         if (newCount <= count) return 0;
         ulong hdrBytes = (ulong)CoreAbi.ArrHdrSize;
@@ -122,11 +174,19 @@ public static class CoreArr {
         ulong newPayload = (ulong)newCount * (ulong)elemSize;
         nint next = (nint)0;
         if (CoreArc.IsArcGuardEnabled()) {
+#if ZAN_ARR_HDR_16
+            uint rank = ((uint)(hdr >> 32)) & CoreAbi.ArrTwRankMask;
+            next = ArrNew(newCount, elemSize, (rank <= 1U) ? 0L : (long)rank);
+            if (oldPayload > 0UL) CoreCrt.CMemcpy(next, arr, oldPayload);
+            if (CoreArc.IsLeakCheckEnabled()) CoreArc.TrackFree(arr);
+            Atomic.StoreAt<uint>(arr + (nint)CoreAbi.ArrRcOff, 0U, MemoryOrder.Release);
+#else
             ulong meta = NativeMemory.Read<ulong>(arr + (nint)CoreAbi.ArrMetaOff);
             next = ArrNew(newCount, elemSize, (meta == CoreAbi.ArrayMagic) ? 0L : (long)meta);
             if (oldPayload > 0UL) CoreCrt.CMemcpy(next, arr, oldPayload);
             if (CoreArc.IsLeakCheckEnabled()) CoreArc.TrackFree(arr);
             Atomic.StoreAt<long>(arr + (nint)CoreAbi.ArrRcOff, 0L, MemoryOrder.Release);
+#endif
         } else {
             if (CoreArc.IsLeakCheckEnabled()) CoreArc.TrackFree(arr);
             nint raw = CoreMem.ReallocRaw(arr - (nint)CoreAbi.ArrHdrSize, hdrBytes + newPayload);
