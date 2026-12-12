@@ -13,6 +13,7 @@ namespace Conf;
 
 sealed class MockGpuDevice : IGpuDevice {
     private uint nextId = 1U;
+    public int Uploads;
     public int BlitCount;
     public int DrawShapesCount;
     public int LastBlend;
@@ -42,7 +43,7 @@ sealed class MockGpuDevice : IGpuDevice {
         return id;
     }
     public bool ResizeTexture(uint tex, int width, int height) { return tex != 0U; }
-    public void UploadTexture(uint tex, int x, int y, int w, int h, nint pixels, int rowLength) {}
+    public void UploadTexture(uint tex, int x, int y, int w, int h, nint pixels, int rowLength) { this.Uploads = this.Uploads + 1; }
     public bool GenerateMipmaps(uint tex) { return false; }
     public void SetTextureFilter(uint tex, int minFilter, int magFilter) {}
     public bool TakeError() { return false; }
@@ -107,7 +108,28 @@ class Program {
         }
     }
 
+    static void TestBatchDependencies() {
+        GuiGlBatcher q = new GuiGlBatcher(3);
+        GuiSurface s = new GuiSurface(32, 32);
+        Check(q.Begin(s, GuiGlBatcher.ModeBlend), "begin-batch");
+        q.PushCircleQuad(s, 8, 8, 4, 0xFFFFFFFFU, 0);
+        q.SetBoundTexture(1U);
+        Check(q.FlushCount == 0L && q.PendingQuadCount == 1, "solid-batch-preserved");
+        q.PushTexturedQuad(s, 0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0xFFFFFFFFU, false);
+        q.SetBoundTexture(1U);
+        Check(q.FlushCount == 0L && q.PendingQuadCount == 2, "same-texture");
+        q.SetBoundTexture(2U);
+        Check(q.FlushCount == 1L && q.PendingQuadCount == 0, "sampled-texture-barrier");
+        float[] rect = new float[10];
+        rect[2] = 4.0f; rect[3] = 4.0f;
+        q.PushTexturedQuadsNativeFast(s, (nint)rect, 1, 4.0f, 4.0f, 0.25f, 0.25f);
+        q.SetBoundTexture(3U);
+        Check(q.FlushCount == 2L, "native-texture-barrier");
+        q.Dispose();
+    }
+
     static void Main() {
+        TestBatchDependencies();
         // 1. Strongly-typed GPU handles
         GpuTextureHandle texNone = GpuTextureHandle.Invalid;
         GpuTextureHandle texA = new GpuTextureHandle(7U);
@@ -149,6 +171,13 @@ class Program {
         GuiGlBackend backend = new GuiGlBackend(true, mock);
         Check(backend.IsGpuActive, "backend_gpu_active");
 
+        GuiSurface clipped = new GuiSurface(16, 16);
+        clipped.SetClip(4, 4, 8, 8);
+        uint[] image = new uint[16];
+        int uploads = mock.Uploads;
+        Check(backend.BlitNativePixels(clipped, (nint)image, 4, 4, 4, 1UL, 8, 8, 4, 4, 0, 0, 0, 0), "culled-image");
+        Check(mock.Uploads == uploads, "no-upload-outside-clip");
+
         // 3a. Non-opaque straight-alpha surface triggers shader-over + snapshot Blit
         GuiSurface straightSurf = new GuiSurface(64, 64);
         backend.ClearRect(straightSurf, 0, 0, 64, 64, 0x00000000U);
@@ -184,6 +213,18 @@ class Program {
         backend.Context.DisallowRuntimeReadback = false;
         backend.ReadPixels(premulSurf);
         Check(backend.Context.ReadbackCount == 1L && mock.ReadPixelsCount == 1, "readback_allowed");
+
+        long beforePartial = backend.Context.ReadbackPixels;
+        Check(beforePartial == 4096L, "initial-read-covers-target");
+        int uploadsBeforeRead = mock.Uploads;
+        backend.FillRect(premulSurf, 6, 7, 8, 4, 0xFF113355U);
+        backend.ReadPixels(premulSurf);
+        Check(backend.Context.ReadbackPixels - beforePartial == 32L, "read-only-damage-area");
+        backend.ReadPixels(premulSurf);
+        Check(backend.Context.ReadbackCount == 2L && mock.Uploads == uploadsBeforeRead, "no-repeat-read-or-upload");
+        backend.ClearRect(premulSurf, 0, 0, 64, 64, 0xFF332211U);
+        backend.ReadPixels(premulSurf);
+        Check(backend.Context.ReadbackPixels == 8224L, "full-clear-invalidates-damage");
 
         // 5. GuiGlBindings.GetSlot bounds-checked lookup (replaces raw ApiTable pointer arithmetic)
         Check(GuiGlBindings.GetSlot((nint)0, GuiGlSlot.Enable) == (nint)0, "getslot_null_table");

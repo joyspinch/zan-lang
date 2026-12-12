@@ -6,6 +6,7 @@
 using System;
 using System.IO;
 using Zan.Gui.Backend;
+using Zan.Gui.Graphics;
 using Zan.Gui;
 namespace Zan.Gui.Diagnostics;
 
@@ -23,6 +24,7 @@ public class GuiFrameProfiler : AppFrameDiagnostics {
         if (cur != null) { return cur; }
         if (app.FrameDiagnostics() != null) { return null; }
         GuiFrameProfiler p = new GuiFrameProfiler();
+        p.CaptureBaseline();
         app.SetFrameDiagnostics(p);
         return p;
     }
@@ -60,10 +62,74 @@ public class GuiFrameProfiler : AppFrameDiagnostics {
     int pxBlurAt;
     int pxImgAt;
     int pxGlyphAt;
+    long batchesAt;
+    long snapshotsAt;
+    long readsAt;
+    long readPixelsAt;
+    long previousBeginUs;
+    int[] intervals;
+    int intervalCount;
+    int intervalPos;
+
+    // Start-to-start includes simulation and frame pacing. Store only the
+    // latest 4096 intervals even for long log windows, with no per-frame alloc.
+    void RecordInterval(long beginUs) {
+        long elapsed = beginUs - previousBeginUs;
+        bool valid = previousBeginUs > 0L && elapsed >= 0L && elapsed <= 2147483647L;
+        previousBeginUs = beginUs;
+        if (!valid) { return; }
+        int n = LogEvery > 0 ? LogEvery : 60;
+        if (n > 4096) { n = 4096; }
+        if (intervals == null || intervals.Length != n) {
+            intervals = new int[n];
+            intervalCount = 0;
+            intervalPos = 0;
+        }
+        intervals[intervalPos] = (int)elapsed;
+        intervalPos = (intervalPos + 1) % n;
+        if (intervalCount < n) { intervalCount = intervalCount + 1; }
+    }
+
+    string IntervalStats() {
+        if (intervalCount == 0) { return " intervals=0"; }
+        int pad = intervals.Length - intervalCount;
+        for (int i = intervalCount; i < intervals.Length; i = i + 1) { intervals[i] = 0; }
+        Array.Sort(intervals);
+        int p95 = pad + (intervalCount * 95 - 1) / 100;
+        int p99 = pad + (intervalCount * 99 - 1) / 100;
+        return " intervals=" + Convert.ToString(intervalCount)
+            + " interval_p95_ms=" + GuiFrameProfiler.Ms((long)intervals[p95], 1L)
+            + " interval_p99_ms=" + GuiFrameProfiler.Ms((long)intervals[p99], 1L);
+    }
+
+    static long Since(long value, long before) { return value >= before ? value - before : value; }
+
+    string BackendStats() {
+        long batches; long snapshots; long reads; long readPixels;
+        string device = GuiRuntime.ReadFrameCounters(out batches, out snapshots, out reads, out readPixels);
+        string line = " backend=" + device
+            + " batches=" + Convert.ToString(Since(batches, batchesAt))
+            + " snapshot_blits=" + Convert.ToString(Since(snapshots, snapshotsAt))
+            + " readbacks=" + Convert.ToString(Since(reads, readsAt))
+            + " readback_pixels=" + Convert.ToString(Since(readPixels, readPixelsAt));
+        batchesAt = batches; snapshotsAt = snapshots; readsAt = reads; readPixelsAt = readPixels;
+        return line;
+    }
+
+    void CaptureBaseline() {
+        long batches; long snapshots; long reads; long readPixels;
+        GuiRuntime.ReadFrameCounters(out batches, out snapshots, out reads, out readPixels);
+        batchesAt = batches; snapshotsAt = snapshots; readsAt = reads; readPixelsAt = readPixels;
+        pxFillAt = Canvas.RasterStat(0, 2); pxBlendAt = Canvas.RasterStat(1, 2);
+        pxBlurAt = Canvas.RasterStat(5, 2); pxImgAt = Canvas.RasterStat(7, 2);
+        pxGlyphAt = Canvas.RasterStat(10, 2);
+    }
 
     public void Reset() {
+        this.CaptureBaseline();
         Frames = 0L; PartialFrames = 0L; SlowFrames = 0L; RenderUs = 0L; PresentUs = 0L; WorstUs = 0L;
         BlurMisses = 0;
+        previousBeginUs = 0L;
         this.ResetWindow();
     }
 
@@ -96,6 +162,7 @@ public class GuiFrameProfiler : AppFrameDiagnostics {
         if (whole > winWorstUs) { winWorstUs = whole; }
         if (slow) { winSlow = winSlow + 1L; }
         if (partial) { winPartial = winPartial + 1L; }
+        if (LogPath != null && LogPath != "") { this.RecordInterval(beginUs); }
         if (LogPath != null && LogPath != "" && winFrames >= (long)(LogEvery > 0 ? LogEvery : 60)) {
             this.FlushWindow(app);
         }
@@ -130,7 +197,8 @@ public class GuiFrameProfiler : AppFrameDiagnostics {
             + " budget_ms=" + GuiFrameProfiler.Ms(BudgetUs, 1L)
             + " over_budget=" + Convert.ToString(winSlow)
             + " surface=" + surface
-            + " backend=" + Canvas.Backend()
+            + this.IntervalStats()
+            + this.BackendStats()
             + " cpu_kpx fill=" + Convert.ToString(pxFill - pxFillAt)
             + " blend=" + Convert.ToString(pxBlend - pxBlendAt)
             + " blur=" + Convert.ToString(pxBlur - pxBlurAt)
@@ -143,6 +211,7 @@ public class GuiFrameProfiler : AppFrameDiagnostics {
     }
 
     void ResetWindow() {
+        intervalCount = 0; intervalPos = 0;
         winFrames = 0L; winPartial = 0L; winSlow = 0L; winRenderUs = 0L; winPresentUs = 0L; winWorstUs = 0L;
     }
 }

@@ -2,6 +2,12 @@
 
 > 从 game-dev SKILL.md 拆出：WorkerW 桌面壁纸钉嵌、GPU 档 3D 与 NVIDIA 死锁、移动端与触屏。
 
+## 跨平台帧节奏与验证
+
+- `GuiHost` 构造器第四参是毫秒。目标为每秒 60 次逻辑时用 `GuiHost.AtHz(title, w, h, 60)`，物理与回放统一用 `clock.StepSeconds()`。渲染使用 `alpha` 插值，重生时重置历史位置。
+- 通过 `GuiFrameProfiler.EnableFromEnvironment` 或 `UiDriver.Enable` 接入 `ZAN_FRAME_PROF=1`。连续交互时对照 `interval_p95_ms`、`interval_p99_ms`、`batches` 和 `readback_pixels`。静止等待时间也会计入帧间隔。
+- `SetOpaque3D(true)` 只用于明确保证整个目标不透明的场景。离开绘制作用域时恢复标记，透明窗口与共享离屏表面保留原有混合语义。
+
 ## 动态桌面壁纸：WorkerW 钉嵌定式
 
 - 钉嵌序列：`App.CreateDarkStage` 无框窗（客户区=物理 1:1）→ user32

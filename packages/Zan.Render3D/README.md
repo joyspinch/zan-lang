@@ -48,6 +48,20 @@ All GL shaders already switch to `#version 300 es` via `GuiRuntime.GpuIsGles()` 
 | `OcclusionQueryBudget3D` / `OcclusionActorRecord3D` | Not restored: the current GL function table has no query objects (GenQueries / BeginQuery), so the budget class would have no producer. Culling is already covered by the frustum, `OctreeIndex3D` and the LOD cull distance |
 | `RagdollBlendState3D` / `LocomotionBlend2D3D` | Not restored: these belong to animation, not rendering. There is no ragdoll physics solver to consume the weights, and 2D blending belongs in `Game.Animation` (`LayeredAnimator3D` / `AnimationStateMachine`). They are left for animation work |
 
+## Frame pacing and dynamic resolution
+
+Use `ApplyQuality` to choose shadow, texture, light and pixel budgets. Then call
+`EnableDynamicResolution(tier, refreshHz)` when the display rate changes. The
+`fps-3d` template selects DesktopBalanced on desktop GPUs and the platform
+preset on mobile. The stage draws the HUD at the window resolution.
+
+The shared scale controller counts explicit work samples from `SampleFrameMs`
+once. The next `TickFrame` skips the automatic interval sample in that case.
+When only display intervals are available, sustained on-time presentation
+permits a trial quality increase after three recovery windows. This lets a
+VSync-paced scene recover after temporary overload. An interval of at least
+250 ms resets the consecutive-frame counters, as after a pause.
+
 ## Performance benchmark
 
 `tests/conformance/render3d_perf_bench.zan`: under ctest it runs a small-scale smoke test, and stdout prints only the PASS line. Set `ZAN_BENCH3D=1` to run the full set at 1920×1080 and 3840×2160 (the physical framebuffer of a 1080p logical window at Retina 2×) with 20 frames after warm-up; the timing table goes to stderr, with the internal scale and ok/MISS against the 120 Hz (8.33 ms) and 144 Hz (6.94 ms) budgets:
@@ -57,6 +71,14 @@ build/zanc tests/conformance/render3d_perf_bench.zan --auto-stdlib -o _scratch/b
 ```
 
 Columns: build = `RenderPlan.Build` (traversal + culling + LOD + sorting); draw = `Renderer3D.Draw` (CPU submission + uniforms + instance upload); gpu = the wait on the following `GameGpuFrameStats.FinishGpu` (glFinish, no pixel readback); allocB = bytes allocated per frame; draws/inst/prog/tex/state = actual GL draw calls / instances / program, texture and render-state switches (`Game.Graphics.Gpu.GameGpuFrameStats`); matAp/matUp/vfxUp = material applies and uniform-group re-uploads.
+
+For CPU comparisons, `ZAN_BENCH3D=cpu` adds `blit-only` rows for copying an
+opaque framebuffer into a CPU surface. Window presentation is outside that timer.
+For picking, compare the `cad-gpu` and `cad-cpu` pick rows at a fixed object count.
+They include the synchronous ID lookup. GPU readback time is part of `draw` here.
+Both paths cache face bounds until the mesh changes and reject boxes outside the
+pick window before rasterization. The GPU reuses a 33×33 color and depth target
+for radii up to 16 pixels, with the original viewport shifted to the cursor.
 
 Round one was at 1280×720. Measured on an Apple M-series machine with GL 4.1 on Metal, as the median of 3 interleaved runs ("before" = HEAD with the four 3D commits starting at 2abe8892f reverted; total in ms):
 

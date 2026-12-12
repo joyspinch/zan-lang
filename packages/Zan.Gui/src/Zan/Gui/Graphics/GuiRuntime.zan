@@ -124,11 +124,19 @@ internal class GuiRuntimeSurfaceBridge : ISurfaceHostBridge {
     }
 
     public nint GetSurfacePixelsPtr(int surfaceId) {
-        return GuiRuntime.GetPixels(surfaceId);
+        // Synchronous presenters consume the surface-owned ARC array in place.
+        // GetPixels / bitmap exports retain their independent snapshot semantics.
+        uint[] pixels;
+        int width; int height; int stride;
+        if (!GuiRuntime.AccessSurfacePixels(surfaceId, false, out width, out height, out stride, out pixels)
+            || pixels == null || stride != width || (long)stride * (long)height > (long)pixels.Length) {
+            return (nint)0;
+        }
+        return (nint)pixels;
     }
 
     public bool TryGetSurfaceCpuPixels(int surfaceId, out int width, out int height, out int stride, out uint[] pixels) {
-        return GuiRuntime.TryGetSurfaceCpuPixels(surfaceId, out width, out height, out stride, out pixels);
+        return GuiRuntime.AccessSurfacePixels(surfaceId, false, out width, out height, out stride, out pixels);
     }
 }
 
@@ -387,7 +395,7 @@ public static class GuiRuntime {
     private static nint EnsureSurfacePixelMirrorLocked(GuiHost h, int surfaceId) {
         GuiSurface surface = h.GetSurface(surfaceId);
         if (surface == null || !surface.IsValid()) { return (nint)0; }
-        h.SyncSurfaceToCpu(surface);
+        h.ReadSurfaceToCpu(surface);
         int pixelCount = surface.Stride * surface.Height;
         long byteLenL = (long)pixelCount * 4L;
         if (pixelCount <= 0 || byteLenL <= 0L || byteLenL > 1073741824L) { return (nint)0; }
@@ -398,9 +406,7 @@ public static class GuiRuntime {
             GuiRuntime.bitmapSlots[surfaceId] = slot;
         }
         if (!slot.EnsureCapacity(GuiRuntime.BitmapStructSize(), byteLen)) { return (nint)0; }
-        Span<uint> mirror = new Span<uint>(slot.PixelMirrorPtr, pixelCount);
-        uint[] srcPixels = surface.Pixels;
-        for (int i = 0; i < pixelCount; i = i + 1) { mirror[i] = srcPixels[i]; }
+        NativeMemory.Copy(slot.PixelMirrorPtr, (nint)surface.Pixels, byteLen);
         GuiRuntime.serialCounter = GuiRuntime.serialCounter + 1UL;
         slot.Width = surface.Width;
         slot.Height = surface.Height;
@@ -646,6 +652,10 @@ public static class GuiRuntime {
     }
 
     public static bool TryGetSurfaceCpuPixels(int surfaceId, out int width, out int height, out int stride, out uint[] pixels) {
+        return GuiRuntime.AccessSurfacePixels(surfaceId, true, out width, out height, out stride, out pixels);
+    }
+
+    internal static bool AccessSurfacePixels(int surfaceId, bool writable, out int width, out int height, out int stride, out uint[] pixels) {
         width = 0;
         height = 0;
         stride = 0;
@@ -655,7 +665,8 @@ public static class GuiRuntime {
             GuiHost h = GuiRuntime.EnsureHostLocked();
             GuiSurface s = h.GetSurface(surfaceId);
             if (s == null || !s.IsValid()) { return false; }
-            h.SyncSurfaceToCpu(s);
+            if (writable) { h.SyncSurfaceToCpu(s); }
+            else { h.ReadSurfaceToCpu(s); }
             width = s.Width;
             height = s.Height;
             stride = s.Stride;
@@ -702,7 +713,7 @@ public static class GuiRuntime {
             if (s == null || !s.IsValid()) { return 0; }
             // 越界读返回 -1（Canvas.GetPixel 的公开契约，与旧原生驱动一致）。
             if (x < 0 || y < 0 || x >= s.Width || y >= s.Height) { return -1; }
-            h.SyncSurfaceToCpu(s);
+            h.ReadSurfaceToCpu(s);
             return unchecked((int)s.GetPixel(x, y));
         } finally {
             GuiRuntime.ReleaseLock();
@@ -767,6 +778,29 @@ public static class GuiRuntime {
         } finally {
             GuiRuntime.ReleaseLock();
         }
+    }
+
+    // Snapshot once per diagnostics window. The legacy RenderBackend() string
+    // is also used as a GPU capability flag, so keep that contract separate.
+    internal static string ReadFrameCounters(out long batches, out long snapshots, out long reads, out long readPixels) {
+        batches = 0L; snapshots = 0L; reads = 0L; readPixels = 0L;
+#if !ZAN_GUI_CPU_ONLY
+        GuiRuntime.AcquireLock();
+        try {
+            GuiHost h = GuiRuntime.EnsureHostLocked();
+            if (h.IsGpuActive && h.GpuBackend != null) {
+                GuiGlBackend gpu = h.GpuBackend;
+                batches = gpu.Batcher.FlushCount;
+                snapshots = gpu.Batcher.DestinationSnapshotBlits;
+                reads = gpu.Context.ReadbackCount;
+                readPixels = gpu.Context.ReadbackPixels;
+                return gpu.Context.Device.Name();
+            }
+        } finally {
+            GuiRuntime.ReleaseLock();
+        }
+#endif
+        return "cpu";
     }
 
     public static string RenderBackend() {
@@ -1708,8 +1742,6 @@ public static class GuiRuntime {
                 return;
             }
 #endif
-            hostInst.SyncSurfaceToCpu(src);
-            hostInst.SyncSurfaceToCpu(dst);
             int sx = srcX;
             int sy = srcY;
             int dx = dstX;
@@ -1724,26 +1756,30 @@ public static class GuiRuntime {
             if (dy < dst.ClipY0) { int cut = dst.ClipY0 - dy; dy = dy + cut; sy = sy + cut; ch = ch - cut; }
             if (dx + cw > dst.ClipX1) { cw = dst.ClipX1 - dx; }
             if (dy + ch > dst.ClipY1) { ch = dst.ClipY1 - dy; }
-            if (cw <= 0 || ch <= 0) { return; }
+            if (cw <= 0 || ch <= 0 || (dstId == srcId && dx == sx && dy == sy)) { return; }
+            if (srcId != dstId) { hostInst.ReadSurfaceToCpu(src); }
+            hostInst.SyncSurfaceToCpu(dst);
             uint[] sp = src.Pixels;
             uint[] dp = dst.Pixels;
-            if (dstId == srcId && dy > sy) {
-                for (int row = ch - 1; row >= 0; row = row - 1) {
-                    int sRow = (sy + row) * src.Stride + sx;
-                    int dRow = (dy + row) * dst.Stride + dx;
-                    for (int col = 0; col < cw; col = col + 1) { dp[dRow + col] = sp[sRow + col]; }
-                }
-            } else if (dstId == srcId && dy == sy && dx > sx) {
-                for (int row = 0; row < ch; row = row + 1) {
-                    int sRow = (sy + row) * src.Stride + sx;
-                    int dRow = (dy + row) * dst.Stride + dx;
-                    for (int col = cw - 1; col >= 0; col = col - 1) { dp[dRow + col] = sp[sRow + col]; }
+            if (dstId != srcId || dy + ch <= sy || sy + ch <= dy) {
+                GuiColorOps.CopyPx2D(sp, sy * src.Stride + sx, src.Stride,
+                    dp, dy * dst.Stride + dx, dst.Stride, cw, ch);
+            } else if (dy != sy) {
+                // Self-scroll: rows do not alias, but their order matters.
+                for (int i = 0; i < ch; i = i + 1) {
+                    int row = dy > sy ? ch - 1 - i : i;
+                    GuiColorOps.CopyPx(sp, (sy + row) * src.Stride + sx, dp, (dy + row) * dst.Stride + dx, cw);
                 }
             } else {
+                // Horizontal overlap requires memmove semantics within each row.
                 for (int row = 0; row < ch; row = row + 1) {
                     int sRow = (sy + row) * src.Stride + sx;
                     int dRow = (dy + row) * dst.Stride + dx;
-                    for (int col = 0; col < cw; col = col + 1) { dp[dRow + col] = sp[sRow + col]; }
+                    if (dx > sx) {
+                        for (int col = cw - 1; col >= 0; col = col - 1) { dp[dRow + col] = sp[sRow + col]; }
+                    } else {
+                        for (int col = 0; col < cw; col = col + 1) { dp[dRow + col] = sp[sRow + col]; }
+                    }
                 }
             }
             dst.MarkDirty(dx, dy, dx + cw, dy + ch);
@@ -1811,7 +1847,7 @@ public static class GuiRuntime {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
             GuiSurface s = hostInst.GetSurface(surfaceId);
             if (s == null || !s.IsValid()) { return 0; }
-            hostInst.SyncSurfaceToCpu(s);
+            hostInst.ReadSurfaceToCpu(s);
             int w = s.Width;
             int h = s.Height;
             int strideOut = (w * 3 + 3) & ~3;
@@ -1852,7 +1888,7 @@ public static class GuiRuntime {
             GuiHost hostInst = GuiRuntime.EnsureHostLocked();
             GuiSurface s = hostInst.GetSurface(surfaceId);
             if (s == null || !s.IsValid()) { return -1; }
-            hostInst.SyncSurfaceToCpu(s);
+            hostInst.ReadSurfaceToCpu(s);
             if (x < 0 || y < 0 || width <= 0 || height <= 0 || x > s.Width - width || y > s.Height - height) { return -1; }
             long totalBytesL = 24L + (long)width * (long)height * 4L;
             if (totalBytesL <= 0L || totalBytesL > 536870912L) { return -1; }

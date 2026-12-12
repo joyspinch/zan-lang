@@ -88,6 +88,24 @@ service into every window. `UiDriver.Begin(app)` remains the explicit start
 entry for automation clients whose window is already shown. Enabling UiDriver
 also opts into the frame profiler when `ZAN_FRAME_PROF=1` is set.
 
+The default log is `zan_frame_perf.log` in the working directory. Every 60 frames
+`render_ms` and `present_ms` report mean CPU time in the two frame phases.
+`interval_p95_ms` and `interval_p99_ms` use the nearest rank of consecutive
+frame start intervals, including simulation, idle waits and pacing. The first
+window has one fewer interval. Each window keeps at most 4096 intervals.
+For interactive latency comparisons use a continuously animated workload.
+
+`backend` identifies the active device API. `batches`, `snapshot_blits`,
+`readbacks` and `readback_pixels` are shared GUI device counter deltas across
+all windows. A snapshot blit copies a destination region on the GPU. A readback
+transfers pixels to the CPU. These counters exclude game draw calls issued
+through direct 3D interop. `Canvas.Backend()` retains its legacy GPU flag.
+
+Platform presenters borrow read-only, tightly packed pixels for the current
+synchronous call. Finish consuming the pointer before drawing, resizing or
+releasing the surface. `GuiRuntime.GetPixels` still returns a separate mirror
+that can be replaced on the next snapshot of that surface.
+
 For remote images (`http://` / `https://`), explicitly import `Gui.Http` and
 call `ImageHttp.Install()` before creating the view. Local and embedded images
 work without this setup.

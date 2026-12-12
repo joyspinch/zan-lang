@@ -34,6 +34,19 @@ internal static class CadGpuEngine {
     private static int pickSh;
     private static bool pick3DActive;
     private static bool cpuPick;
+    private static int pickSurfaceW;
+    private static int pickSurfaceH;
+    private static int pickScreenX;
+    private static int pickScreenY;
+    private static int pickRadius;
+    private static float pickLeft;
+    private static float pickRight;
+    private static float pickBottom;
+    private static float pickTop;
+
+    internal static bool OutsidePick(CadMeshSlot slot) {
+        return slot.OutsidePick(CadGpuState.MvpScratchBuf, pickLeft, pickRight, pickBottom, pickTop);
+    }
 
     // --- 能力查询 ---
 
@@ -427,6 +440,7 @@ internal static class CadGpuEngine {
         if ((vcount > 0 && verts == 0) || (icount > 0 && indices == 0)) { return 0; }
         if (slot.HostFaceVerts != 0) { NativeMemory.Free(slot.HostFaceVerts); slot.HostFaceVerts = 0; }
         if (slot.HostFaceIdx != 0) { NativeMemory.Free(slot.HostFaceIdx); slot.HostFaceIdx = 0; }
+        slot.BoundsReady = false;
         slot.HostFaceVcount = 0;
         slot.HostFaceIcount = 0;
         if (vcount > 0) {
@@ -563,9 +577,10 @@ internal static class CadGpuEngine {
         CadGlApi gl, CadMeshSlot slot, nint vpMat, nint model16,
         int faceTintArgb, int edgeArgb, int flags, int entityId, int pickMode) {
         if (slot == null) { return; }
-        CadGpuState.SyncMeshGpu(gl, slot);
         nint mod = model16 != 0 ? model16 : CadGpuState.IdentMatBuf;
         CadGpuState.Mat4Mul(CadGpuState.MvpScratchBuf, vpMat, mod);
+        if (pickMode != 0 && CadGpuEngine.OutsidePick(slot)) { return; }
+        CadGpuState.SyncMeshGpu(gl, slot);
 
         bool drawFaces = (flags & 1) != 0 || pickMode != 0;
         bool drawEdges = (flags & 2) != 0 && pickMode == 0;
@@ -701,6 +716,11 @@ internal static class CadGpuEngine {
     // --- 统一 Object-ID 拾取（2D + 3D；GPU 走 Scissor 局部窗口 ID 缓冲，GL 不可用走 CadSoftEngine） ---
 
     public static int PickBegin(int surfaceId, int px, int py, int radiusPx) {
+        if (radiusPx < 0) { radiusPx = 0; }
+        if (radiusPx > 16) { radiusPx = 16; }
+        pickScreenX = px;
+        pickScreenY = py;
+        pickRadius = radiusPx;
         CadGpuState.EnsureTables();
         CadGpuFrame frame;
         if (!CadGlBridge.GpuBegin(surfaceId, out frame)) {
@@ -717,14 +737,13 @@ internal static class CadGpuEngine {
             return 0;
         }
         CadGlApi gl = CadGlBridge.Bind(frame.ApiPtr);
+        // Radius is capped at 16. Keep a single small color/depth target and
+        // translate GL viewports by whole pixels to retain the original samples.
         if (!CadGpuState.EnsureInit(gl, frame.Epoch)
-            || !CadGpuState.EnsurePickFbo(gl, frame.Width, frame.Height)) {
+            || !CadGpuState.EnsurePickFbo(gl, 33, 33)) {
             CadGlBridge.GpuEnd(surfaceId);
             return 0;
         }
-
-        if (radiusPx < 0) { radiusPx = 0; }
-        if (radiusPx > 16) { radiusPx = 16; }
 
         int glPy = frame.Height - 1 - py;
         int sx0 = px - radiusPx;
@@ -742,10 +761,12 @@ internal static class CadGpuEngine {
             return 0;
         }
 
+        pickSurfaceW = frame.Width;
+        pickSurfaceH = frame.Height;
         gl.BindFramebuffer(CadGlConst.Framebuffer, CadGpuState.PickFbo);
-        gl.Viewport(0, 0, frame.Width, frame.Height);
+        gl.Viewport(-sx0, -sy0, frame.Width, frame.Height);
         gl.Enable(CadGlConst.ScissorTest);
-        gl.Scissor(sx0, sy0, sw, sh);
+        gl.Scissor(0, 0, sw, sh);
         gl.Disable(CadGlConst.Blend);
         if (gl.HasDepthMask) { gl.DepthMask(1); }
         gl.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -774,26 +795,32 @@ internal static class CadGpuEngine {
             return;
         }
         if (CadGpuEngine.activePickGl == null) { return; }
-        CadGpuEngine.activePickGl.Viewport(0, 0, CadGpuState.PickW, CadGpuState.PickH);
+        CadGpuEngine.activePickGl.Viewport(-pickSx, -pickSy, pickSurfaceW, pickSurfaceH);
         CadGpuEngine.DrawLayer2DGl(
-            CadGpuEngine.activePickGl, slot, CadGpuState.PickW, CadGpuState.PickH,
-            0.0f, 0.0f, (float)CadGpuState.PickW, (float)CadGpuState.PickH,
+            CadGpuEngine.activePickGl, slot, pickSurfaceW, pickSurfaceH,
+            0.0f, 0.0f, (float)pickSurfaceW, (float)pickSurfaceH,
             camX, camY, zoom, rotRad, 1);
     }
 
     public static void PickBegin3D(int vx, int vy, int vw, int vh, nint viewProj16) {
-        if (CadGpuEngine.inPick && CadGpuEngine.cpuPick) {
-            if (vw <= 0 || vh <= 0 || viewProj16 == 0) { return; }
+        if (!inPick || vw <= 0 || vh <= 0 || viewProj16 == 0) { return; }
+        // Expand the inclusive pixel window by one pixel for raster rounding.
+        float cx = (float)pickScreenX - (float)vx;
+        float cy = (float)pickScreenY - (float)vy;
+        float pad = (float)pickRadius + 1.0f;
+        pickLeft = (cx - pad) * 2.0f / (float)vw - 1.0f;
+        pickRight = (cx + pad + 1.0f) * 2.0f / (float)vw - 1.0f;
+        pickTop = 1.0f - (cy - pad) * 2.0f / (float)vh;
+        pickBottom = 1.0f - (cy + pad + 1.0f) * 2.0f / (float)vh;
+        if (CadGpuEngine.cpuPick) {
             CadSoftEngine.PickBegin3D(vx, vy, vw, vh, viewProj16);
             CadGpuEngine.pick3DActive = true;
             return;
         }
-        if (!CadGpuEngine.inPick || CadGpuEngine.activePickGl == null || vw <= 0 || vh <= 0 || viewProj16 == 0) {
-            return;
-        }
+        if (CadGpuEngine.activePickGl == null) { return; }
         CadGlApi gl = CadGpuEngine.activePickGl;
-        int glVy = CadGpuState.PickH - (vy + vh);
-        gl.Viewport(vx, glVy, vw, vh);
+        int glVy = pickSurfaceH - (vy + vh);
+        gl.Viewport(vx - pickSx, glVy - pickSy, vw, vh);
         gl.Enable(CadGlConst.DepthTest);
         gl.DepthFunc(CadGlConst.Less);
         if (gl.HasDepthMask) { gl.DepthMask(1); }
@@ -833,7 +860,7 @@ internal static class CadGpuEngine {
         int sw = CadGpuEngine.pickSw;
         int sh = CadGpuEngine.pickSh;
         gl.PixelStorei(CadGlConst.PackAlignment, 1);
-        gl.ReadPixels(CadGpuEngine.pickSx, CadGpuEngine.pickSy, sw, sh,
+        gl.ReadPixels(0, 0, sw, sh,
                       CadGlConst.Rgba, CadGlConst.UnsignedByte, CadGpuState.PickReadBuf);
 
         int bestId = 0;
@@ -858,7 +885,8 @@ internal static class CadGpuEngine {
 
         gl.Disable(CadGlConst.CullFace);
         gl.Disable(CadGlConst.PolygonOffsetFill);
-        gl.Viewport(0, 0, CadGpuState.PickW, CadGpuState.PickH);
+        gl.Disable(CadGlConst.ScissorTest);
+        gl.Viewport(0, 0, pickSurfaceW, pickSurfaceH);
         CadGlBridge.GpuEnd(sid);
         return bestId;
     }
