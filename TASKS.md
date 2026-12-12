@@ -8,17 +8,17 @@
 
 ## 批次 3 · Layer 1 唯一生产自举编译器重建（Zan MIR + LLVM C-API）
 
-- [ ] B-ID238 〔1.0 冻结核里程碑·前置 B-ID235、B-ID237〕**Stage0 C 宿主正式退役里程碑**：剩余删 `src/*_c/` 硬门槛——① 发布带 Stage2 种子（`ZAN_BOOTSTRAP_SEED`）的首个官方 `v*` 发行版并验证无 Stage0 全端种子自举；② 迁移 `.github/workflows/ci.yml` 的 C `fuzz` 作业、`.github/workflows/runtime-tests.yml` 的 C sanitizer soak 及交叉运行时的最后 `src/runtime_c/` 依赖；③ 完成以上 2 项后归档删除 `src/*_c/`（含 `src/drivers_c/`），并同步将数组头切至 `docs/OBJECT_LAYOUT.md` §3.2 的 16B 统一布局。**1.0 冻结核验收**：在 Windows / macOS / Linux 三端达成 `zanc2_stage2 == zanc2_stage3` 固定点、conformance 100%、全仓编译全绿且 1.0 体积/性能红线达标。
+- [ ] B-ID238 〔1.0 冻结核里程碑·前置 B-ID235、B-ID237〕**Stage0 C 宿主正式退役里程碑**（`src/*_c/` 已清零，macOS arm64 `zanc2_stage2 == gen3 == gen4` 固定点已达成 IDENTICAL）：剩余外部硬门槛——① 发布带 Stage2 种子（`ZAN_BOOTSTRAP_SEED`）的首个官方 `v*` 发行版并验证无 Stage0 全端种子自举；② 迁移 `.github/workflows/ci.yml` 的 C `fuzz` 作业、`.github/workflows/runtime-tests.yml` 的 C sanitizer soak 及交叉运行时的最后 `src/runtime_c/` 依赖；③ 将数组头切至 `docs/OBJECT_LAYOUT.md` §3.2 的 16B 统一布局，并在 Windows / Linux 完成三端固定点、conformance 100% 与 1.0 体积/性能红线验收。
 
 ---
 
 ## 批次 5 · Layer 3 极薄跨平台驱动 + 纯 GPU 2D/3D 图形 + 真 AOT 精美 UI
 
-- [ ] B-ID242 〔跨平台图形底座〕统一纯 Zan `IGpuDevice` RHI 后端并全端补齐零回读 GPU 呈现：① 完成 Windows D3D12 与 iOS Metal 视觉回归并转正为默认后端，补齐 WASM WebGL2 零回读直出与 Linux X11/Wayland 规范呈现；② Surface 全面切换 **预乘 Alpha（Premultiplied Alpha）**，彻底消除 3D+2D 叠加的逐四边形 `glBlitFramebuffer` 停顿；③ 用强类型 CommandBuffer / 资源句柄替代 `GlBridge.zan`/`CadGlBridge.zan` 裸桥接；④ 彻底消灭运行期 `glReadPixels` 回读与 `WindowsGdiPresenter` GDI 呈现。
+- [ ] B-ID242 〔跨平台图形底座〕统一纯 Zan `IGpuDevice` RHI 后端并全端补齐零回读 GPU 呈现（Phase 1–2 已落主线 `6ad81a7c86` / `181b19290c`：完成强类型 GPU 句柄、`GpuCommandBuffer` 稳态零分配、`GpuBlend.PremulOver` 预乘 Alpha 零 `glBlitFramebuffer` 快路径、`GuiGlContext.DisallowRuntimeReadback` 零回读门禁，以及 `GuiGlBindings.GetSlot` / `GuiRuntime.SetSurfacePremultipliedAlpha` 替换 `GlBridge.zan`/`CadGlBridge.zan` 裸指针算术）：剩余跨端实机项——① 完成 Windows D3D12 与 iOS Metal 视觉回归并转正为默认后端，补齐 WASM WebGL2 零回读直出与 Linux X11/Wayland 规范呈现；② 全端切换默认预乘 Alpha 并彻底移除 `WindowsGdiPresenter` GDI 回退。
 - [ ] B-ID243 〔前置 B-ID242〕3D 渲染零分配合批重构（剩余 S25 隔离收口）：已完成 `Mat4.zan` 纯值类型 16-float 内联、每帧单次 `std140` `FrameLightBlock` UBO 上传、`(Pass, Shader, Material, Mesh)` SortKey 合批与千物体稳态 0 B 托管分配验证；待 `B-ID242` 统一 `IGpuDevice` RHI 落地后，剥离 `Zan.Game` 对 `Zan.Gui`/Socket 的包级反向依赖以满足 S25 确定性隔离。
 
 ---
 
 ## 批次 6 · Layer 4 全栈去运行期反射与商用 1.0 定标
 
-- [ ] B-ID247 〔前置 B-ID238、B-ID246〕商用 1.0 对外差异化验证与门禁锁死：在 Windows / macOS / Linux 三端完成与 C# NativeAOT / Go / Rust 同场景对比基准（启动耗时、常驻内存、HTTP QPS/P99、GUI 帧抖动、单文件发布体积），全部达标并锁入 CI 永久红线。
+- [ ] B-ID247 〔前置 B-ID238、B-ID246〕商用 1.0 对外差异化验证与门禁锁死（macOS arm64 基线与红线脚本 `scripts/bench_1_0_compare.py` 已落主线 `fcb34fe362`，Zan vs Rust/Go 8/8 红线全绿：单文件 70.80 KB、冷启动 2.533 ms、常驻 1.70 MB）：剩余跨端项——在 Windows / Linux 补齐三端对比、纳入 C# NativeAOT 与 HTTP QPS/P99、GUI 帧抖动基准并锁入 CI 永久红线。
