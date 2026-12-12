@@ -55,6 +55,12 @@ internal static class GameGpuResources {
     private static uint[] bonePaletteRing = new uint[16];
     private static int boneRingIdx;
     private static uint pointLightTexture;
+    public const uint FrameLightUboBinding = 0u;
+    public const int FrameLightUboFloats = 284;
+    public const int FrameLightUboBytes = 1136;
+    private static uint frameLightUbo;
+    private static uint frameLightUboVersion;
+    private static nint frameLightUboCpuBuf;
     public const int InstanceRingSlots = 4;
     private static uint[] instanceRingVbos = new uint[4];
     private static int[] instanceRingCaps = new int[4];
@@ -272,6 +278,7 @@ internal static class GameGpuResources {
                 if (bonePaletteRing[i] != 0u) { GlBridge.DeleteOne(gl.DeleteTextures, bonePaletteRing[i]); }
             }
             if (pointLightTexture != 0u) { GlBridge.DeleteOne(gl.DeleteTextures, pointLightTexture); }
+            if (frameLightUbo != 0u) { GlBridge.DeleteOne(gl.DeleteBuffers, frameLightUbo); }
             for (int i = 0; i < InstanceRingSlots; i = i + 1) {
                 if (instanceRingVbos[i] != 0u) { GlBridge.DeleteOne(gl.DeleteBuffers, instanceRingVbos[i]); }
             }
@@ -312,6 +319,8 @@ internal static class GameGpuResources {
         boneRingIdx = 0;
         GameGpuState.BonePaletteDirty = true;
         pointLightTexture = 0u;
+        frameLightUbo = 0u;
+        frameLightUboVersion = 0u;
         GameGpuState.PointLightTexDirty = true;
         GameGpuState.TiledLightOn = 0;
         GameGpuState.IblOn = 0;
@@ -531,17 +540,21 @@ internal static class GameGpuResources {
         } else if (mode == 2) {
             p.UVp = GlBridge.UniformLoc(gl, program, "uVP");
         }
-        p.ULightDir = GlBridge.UniformLoc(gl, program, "uLightDir[0]");
-        p.ULightColor = GlBridge.UniformLoc(gl, program, "uLightColor[0]");
-        p.ULightCount = GlBridge.UniformLoc(gl, program, "uLightCount");
-        p.UAmbient = GlBridge.UniformLoc(gl, program, "uAmbient");
+        p.UsesLightUbo = GuiGlBindings.HasUbo && BindFrameLightBlock(program);
+        if (!p.UsesLightUbo) {
+            p.ULightDir = GlBridge.UniformLoc(gl, program, "uLightDir[0]");
+            p.ULightColor = GlBridge.UniformLoc(gl, program, "uLightColor[0]");
+            p.ULightCount = GlBridge.UniformLoc(gl, program, "uLightCount");
+            p.UAmbient = GlBridge.UniformLoc(gl, program, "uAmbient");
+        }
         if (mode != 1) {
             QueryFullLitUniforms(gl, p, program);
         }
+        bool lightOk = p.UsesLightUbo || (p.ULightDir >= 0 && p.ULightColor >= 0 && p.ULightCount >= 0 && p.UAmbient >= 0);
         bool ok = p.UTex >= 0 && pos == LocPos && normal == LocNormal && uv == LocUv
             && (mode != 0 || (p.UMvp >= 0 && p.UColor >= 0))
             && (mode != 2 || p.UVp >= 0)
-            && p.ULightDir >= 0 && p.ULightColor >= 0 && p.ULightCount >= 0 && p.UAmbient >= 0
+            && lightOk
             && gl.GetError() == 0u;
         if (ok && colored) {
             ok = GlBridge.AttribLoc(gl, program, "a_color") == LocColor;
@@ -631,6 +644,134 @@ internal static class GameGpuResources {
         return true;
     }
 
+    public static bool BindFrameLightBlock(uint program) {
+        uint idx = GuiGlBindings.GetUniformBlockIndex(program, "FrameLightBlock");
+        if (idx == GuiGlBindings.GlInvalidIndex) { return false; }
+        GuiGlBindings.UniformBlockBinding(program, idx, FrameLightUboBinding);
+        return true;
+    }
+
+    // 按 std140 布局将当前帧全部光源/相机/环境/雾参数打包至 1136B 连续缓冲（零托管分配）。
+    public static void PackFrameLightUboTo(nint dst, bool tiledOn, bool iblOn, bool skyOcc) {
+        if (dst == 0) { return; }
+        Span<float> df = new Span<float>(dst, FrameLightUboFloats);
+        Span<int> di = new Span<int>(dst, FrameLightUboFloats);
+        nint fb = GameGpuState.FloatBuf;
+        if (fb != 0) {
+            Span<float> ld = new Span<float>(fb + GameGpuState.OffLightDir, 12);
+            Span<float> lc = new Span<float>(fb + GameGpuState.OffLightColor, 12);
+            for (int i = 0; i < 4; i = i + 1) {
+                int o = i * 4;
+                df[o + 0] = ld[i * 3 + 0]; df[o + 1] = ld[i * 3 + 1]; df[o + 2] = ld[i * 3 + 2]; df[o + 3] = 0.0f;
+                df[16 + o + 0] = lc[i * 3 + 0]; df[16 + o + 1] = lc[i * 3 + 1]; df[16 + o + 2] = lc[i * 3 + 2]; df[16 + o + 3] = 0.0f;
+            }
+            Span<float> amb = new Span<float>(fb + GameGpuState.OffAmbient, 3);
+            df[32] = amb[0]; df[33] = amb[1]; df[34] = amb[2];
+            Span<float> cam = new Span<float>(fb + GameGpuState.OffCamPos, 3);
+            df[36] = cam[0]; df[37] = cam[1]; df[38] = cam[2];
+            Span<float> pp = new Span<float>(fb + GameGpuState.OffPointPos, 64);
+            for (int i = 0; i < 64; i = i + 1) { df[40 + i] = pp[i]; }
+            Span<float> pc = new Span<float>(fb + GameGpuState.OffPointColor, 48);
+            for (int i = 0; i < 16; i = i + 1) {
+                int o = 104 + i * 4;
+                df[o + 0] = pc[i * 3 + 0]; df[o + 1] = pc[i * 3 + 1]; df[o + 2] = pc[i * 3 + 2]; df[o + 3] = 0.0f;
+            }
+            Span<float> sp = new Span<float>(fb + GameGpuState.OffSpotPos, 16);
+            Span<float> sd = new Span<float>(fb + GameGpuState.OffSpotDir, 16);
+            Span<float> sc = new Span<float>(fb + GameGpuState.OffSpotColor, 16);
+            for (int i = 0; i < 16; i = i + 1) {
+                df[168 + i] = sp[i];
+                df[184 + i] = sd[i];
+                df[200 + i] = sc[i];
+            }
+            Span<float> hs = new Span<float>(fb + GameGpuState.OffHemiSky, 3);
+            df[216] = hs[0]; df[217] = hs[1]; df[218] = hs[2];
+            Span<float> hg = new Span<float>(fb + GameGpuState.OffHemiGround, 3);
+            df[220] = hg[0]; df[221] = hg[1]; df[222] = hg[2];
+            Span<float> fc = new Span<float>(fb + GameGpuState.OffFogColor, 3);
+            df[252] = fc[0]; df[253] = fc[1]; df[254] = fc[2];
+            Span<float> fp = new Span<float>(fb + GameGpuState.OffFogParams, 3);
+            df[256] = fp[0]; df[257] = fp[1]; df[258] = fp[2];
+        }
+        di[35] = GameGpuState.LightCount;
+        di[39] = GameGpuState.CamValid;
+        di[219] = GameGpuState.HemiOn;
+        di[223] = GameGpuState.PointCount;
+        df[224] = (float)GameGpuState.PbrOn;
+        df[225] = GameGpuState.PbrExposure;
+        df[226] = GameGpuState.PbrTonemap;
+        df[227] = GameGpuState.PbrEnv;
+        df[228] = GameGpuState.SkyHorR;
+        df[229] = GameGpuState.SkyHorG;
+        df[230] = GameGpuState.SkyHorB;
+        df[231] = GameGpuState.ShadowTexel;
+        df[232] = skyOcc ? 1.0f : 0.0f;
+        df[233] = GameGpuState.SkyOccStrength;
+        df[234] = GameGpuState.SkyOccTexel;
+        df[235] = 0.0f;
+        if (skyOcc && GameGpuState.SkyOccVpBuf != 0) {
+            Span<float> sv = new Span<float>(GameGpuState.SkyOccVpBuf, 16);
+            for (int i = 0; i < 16; i = i + 1) { df[236 + i] = sv[i]; }
+        } else {
+            for (int i = 0; i < 16; i = i + 1) { df[236 + i] = 0.0f; }
+        }
+        di[255] = GameGpuState.SpotCount;
+        di[259] = tiledOn ? 1 : 0;
+        df[260] = GameGpuState.HeightFogBaseY;
+        df[261] = GameGpuState.HeightFogFalloff;
+        df[262] = GameGpuState.HeightFogMax;
+        df[263] = GameGpuState.HeightFogOn;
+        df[264] = GameGpuState.HeightFogR;
+        df[265] = GameGpuState.HeightFogG;
+        df[266] = GameGpuState.HeightFogB;
+        di[267] = GameGpuState.ClipOn;
+        df[268] = GameGpuState.TopCoverOn;
+        df[269] = GameGpuState.TopCoverThresh;
+        df[270] = GameGpuState.TopCoverSharp;
+        df[271] = GameGpuState.TopCoverAmt;
+        df[272] = GameGpuState.TopCoverR;
+        df[273] = GameGpuState.TopCoverG;
+        df[274] = GameGpuState.TopCoverB;
+        df[275] = 0.0f;
+        df[276] = GameGpuState.ClipNx;
+        df[277] = GameGpuState.ClipNy;
+        df[278] = GameGpuState.ClipNz;
+        df[279] = GameGpuState.ClipD;
+        df[280] = iblOn ? 1.0f : 0.0f;
+        df[281] = GameGpuIbl.MaxLod;
+        df[282] = 0.0f;
+        df[283] = 0.0f;
+    }
+
+    // 每帧（或 LightVersion 变更时）单次 UBO 上传，全管线所有着色器共享 binding = 0。
+    public static bool UploadFrameLightUbo(GlApi gl, bool tiledOn, bool iblOn, bool skyOcc) {
+        if (frameLightUbo != 0u && frameLightUboVersion == GameGpuState.LightVersion) {
+            GuiGlBindings.BindBufferBase(GuiGlBindings.GlUniformBuffer, FrameLightUboBinding, frameLightUbo);
+            return true;
+        }
+        if (frameLightUboCpuBuf == 0) {
+            frameLightUboCpuBuf = NativeMemory.Alloc(FrameLightUboBytes);
+            if (frameLightUboCpuBuf == 0) { return false; }
+        }
+        PackFrameLightUboTo(frameLightUboCpuBuf, tiledOn, iblOn, skyOcc);
+        bool create = frameLightUbo == 0u;
+        if (create) {
+            frameLightUbo = GlBridge.GenOne(gl.GenBuffers);
+            if (frameLightUbo == 0u) { return false; }
+        }
+        gl.BindBuffer(GuiGlBindings.GlUniformBuffer, frameLightUbo);
+        if (create) {
+            gl.BufferData(GuiGlBindings.GlUniformBuffer, (nint)FrameLightUboBytes, frameLightUboCpuBuf, GuiGlBindings.GlDynamicDraw);
+        } else {
+            gl.BufferSubData(GuiGlBindings.GlUniformBuffer, (nint)0, (nint)FrameLightUboBytes, frameLightUboCpuBuf);
+        }
+        gl.BindBuffer(GuiGlBindings.GlUniformBuffer, 0u);
+        GuiGlBindings.BindBufferBase(GuiGlBindings.GlUniformBuffer, FrameLightUboBinding, frameLightUbo);
+        frameLightUboVersion = GameGpuState.LightVersion;
+        GameGpuFrameStats.LightUploads = GameGpuFrameStats.LightUploads + 1;
+        return true;
+    }
+
     public static GpuProgram GetSkinProgram() {
         EnsureResInit();
         if (skinProg != null && skinProg.Program != 0u) { return skinProg; }
@@ -653,15 +794,19 @@ internal static class GameGpuResources {
         p.UModel = GlBridge.UniformLoc(gl, program, "uModel");
         p.UTex = GlBridge.UniformLoc(gl, program, "uTex");
         p.UColor = GlBridge.UniformLoc(gl, program, "uColor");
-        p.ULightDir = GlBridge.UniformLoc(gl, program, "uLightDir[0]");
-        p.ULightColor = GlBridge.UniformLoc(gl, program, "uLightColor[0]");
-        p.ULightCount = GlBridge.UniformLoc(gl, program, "uLightCount");
-        p.UAmbient = GlBridge.UniformLoc(gl, program, "uAmbient");
+        p.UsesLightUbo = GuiGlBindings.HasUbo && BindFrameLightBlock(program);
+        if (!p.UsesLightUbo) {
+            p.ULightDir = GlBridge.UniformLoc(gl, program, "uLightDir[0]");
+            p.ULightColor = GlBridge.UniformLoc(gl, program, "uLightColor[0]");
+            p.ULightCount = GlBridge.UniformLoc(gl, program, "uLightCount");
+            p.UAmbient = GlBridge.UniformLoc(gl, program, "uAmbient");
+        }
         QueryFullLitUniforms(gl, p, program);
+        bool lightOk = p.UsesLightUbo || (p.ULightDir >= 0 && p.ULightColor >= 0 && p.ULightCount >= 0 && p.UAmbient >= 0);
         bool ok = pos == LocPos && normal == LocNormal && uv == LocUv
             && joints == LocJoints && weights == LocWeights && p.UBones >= 0
             && p.UMvp >= 0 && p.UTex >= 0 && p.UColor >= 0
-            && p.ULightDir >= 0 && p.ULightColor >= 0 && p.ULightCount >= 0 && p.UAmbient >= 0
+            && lightOk
             && gl.GetError() == 0u;
         if (!ok) {
             gl.DeleteProgram(program);
