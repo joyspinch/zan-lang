@@ -521,6 +521,7 @@ public class X509Certificate {
     int rsaNLen;
     int rsaELen;
     bool hasEcKey;
+    int ecCurve;
     byte[] ecX;
     byte[] ecY;
     bool sigIsEcdsa;
@@ -737,24 +738,49 @@ public class X509Certificate {
         } else {
             p[0] = algOidEnd;
             int curveEnd = Tlv(der, algEnd, p, 6);
-            if (curveEnd != algEnd || curveEnd - p[0] != 8) { return null; }
-            byte[] p256 = new byte[] { 42, 134, 72, 206, 61, 3, 1, 7 };
-            for (int i = 0; i < 8; i = i + 1) { if ((der[p[0] + i] & 255) != (p256[i] & 255)) { return null; } }
+            if (curveEnd != algEnd) { return null; }
+            int curveOidLen = curveEnd - p[0];
+            if (curveOidLen == 8) {
+                byte[] p256 = new byte[] { 42, 134, 72, 206, 61, 3, 1, 7 };
+                for (int i = 0; i < 8; i = i + 1) { if ((der[p[0] + i] & 255) != (p256[i] & 255)) { return null; } }
+                cert.ecCurve = 256;
+            } else if (curveOidLen == 5) {
+                // NIST P-384 (secp384r1): 1.3.132.0.34
+                byte[] p384 = new byte[] { 43, 129, 4, 0, 34 };
+                for (int i = 0; i < 5; i = i + 1) { if ((der[p[0] + i] & 255) != (p384[i] & 255)) { return null; } }
+                cert.ecCurve = 384;
+            } else {
+                return null;
+            }
         }
         p[0] = algEnd;
         int bitsEnd = Tlv(der, spkiEnd, p, 3);
         if (bitsEnd != spkiEnd || bitsEnd <= p[0] || (der[p[0]] & 255) != 0) { return null; }
         p[0] = p[0] + 1;
         if (ecKey) {
-            // Uncompressed P-256 point: 0x04 || X || Y.
-            if (bitsEnd - p[0] != 65 || (der[p[0]] & 255) != 4) { return null; }
-            byte[] point = new byte[65];
-            NativeMemory.Copy(point, (nint)der + (nint)p[0], 65);
-            if (!Ecdsa.ValidPublicKey(point, 65)) { return null; }
-            cert.ecX = new byte[32];
-            cert.ecY = new byte[32];
-            NativeMemory.Copy(cert.ecX, (nint)point + 1, 32);
-            NativeMemory.Copy(cert.ecY, (nint)point + 33, 32);
+            if (cert.ecCurve == 256) {
+                // Uncompressed P-256 point: 0x04 || X(32) || Y(32).
+                if (bitsEnd - p[0] != 65 || (der[p[0]] & 255) != 4) { return null; }
+                byte[] point = new byte[65];
+                NativeMemory.Copy(point, (nint)der + (nint)p[0], 65);
+                if (!Ecdsa.ValidPublicKey(point, 65)) { return null; }
+                cert.ecX = new byte[32];
+                cert.ecY = new byte[32];
+                NativeMemory.Copy(cert.ecX, (nint)point + 1, 32);
+                NativeMemory.Copy(cert.ecY, (nint)point + 33, 32);
+            } else if (cert.ecCurve == 384) {
+                // Uncompressed P-384 point: 0x04 || X(48) || Y(48).
+                if (bitsEnd - p[0] != 97 || (der[p[0]] & 255) != 4) { return null; }
+                byte[] point = new byte[97];
+                NativeMemory.Copy(point, (nint)der + (nint)p[0], 97);
+                if (!Ecdsa.ValidPublicKeyP384(point, 97)) { return null; }
+                cert.ecX = new byte[48];
+                cert.ecY = new byte[48];
+                NativeMemory.Copy(cert.ecX, (nint)point + 1, 48);
+                NativeMemory.Copy(cert.ecY, (nint)point + 49, 48);
+            } else {
+                return null;
+            }
             cert.hasEcKey = true;
             p[0] = spkiEnd;
         } else {
@@ -943,6 +969,16 @@ public class X509Certificate {
             return Ecdsa.VerifySha256(this.tbs.ToStr(0, this.tbs.Length), this.tbs.Length,
                 this.signature, this.signature.Length, issuerCert.ecX, issuerCert.ecY);
         }
+        if (this.sigAlg == SigAlgEcdsaSha384) {
+            if (!issuerCert.hasEcKey) { return false; }
+            return Ecdsa.VerifySha384(this.tbs.ToStr(0, this.tbs.Length), this.tbs.Length,
+                this.signature, this.signature.Length, issuerCert.ecX, issuerCert.ecY);
+        }
+        if (this.sigAlg == SigAlgEcdsaSha512) {
+            if (!issuerCert.hasEcKey) { return false; }
+            return Ecdsa.VerifySha512(this.tbs.ToStr(0, this.tbs.Length), this.tbs.Length,
+                this.signature, this.signature.Length, issuerCert.ecX, issuerCert.ecY);
+        }
         if (issuerCert.rsaN == null || this.signature.Length != issuerCert.rsaNLen) { return false; }
         if (this.sigAlg == SigAlgSha256Rsa) {
             return Rsa.VerifyPkcs1Sha256(this.tbs, this.tbs.Length, this.signature,
@@ -972,34 +1008,63 @@ public class X509Certificate {
         return Rsa.VerifyPkcs1Sha256(data, data.Length, sig, this.rsaN, this.rsaNLen, this.rsaE, this.rsaELen);
     }
 
+    public bool VerifyRsaPkcs1Sha384(byte[] data, byte[] sig) {
+        if (data == null || sig == null || this.rsaN == null || sig.Length != this.rsaNLen) { return false; }
+        return Rsa.VerifyPkcs1Sha384(data, data.Length, sig, this.rsaN, this.rsaNLen, this.rsaE, this.rsaELen);
+    }
+
+    public bool VerifyRsaPkcs1Sha512(byte[] data, byte[] sig) {
+        if (data == null || sig == null || this.rsaN == null || sig.Length != this.rsaNLen) { return false; }
+        return Rsa.VerifyPkcs1Sha512(data, data.Length, sig, this.rsaN, this.rsaNLen, this.rsaE, this.rsaELen);
+    }
+
     public bool VerifyEcdsaSha256(byte[] data, byte[] sig) {
         if (data == null || sig == null || !this.hasEcKey) { return false; }
         return Ecdsa.VerifySha256(data.ToStr(0, data.Length), data.Length, sig, sig.Length, this.ecX, this.ecY);
     }
 
-    public bool VerifyPssSha256(byte[] data, byte[] sig) {
-        if (data == null || sig == null || this.rsaN == null || sig.Length != this.rsaNLen || this.rsaNLen < 66
-            || (this.rsaN[0] & 255) < 128) { return false; }
+    public bool VerifyEcdsaSha384(byte[] data, byte[] sig) {
+        if (data == null || sig == null || !this.hasEcKey) { return false; }
+        return Ecdsa.VerifySha384(data.ToStr(0, data.Length), data.Length, sig, sig.Length, this.ecX, this.ecY);
+    }
+
+    private bool verifyPssHash(byte[] data, byte[] sig, int hashLen, int mgfAlgo) {
+        if (data == null || sig == null || this.rsaN == null || sig.Length != this.rsaNLen
+            || this.rsaNLen < hashLen * 2 + 2 || (this.rsaN[0] & 255) < 128) { return false; }
         if (!Rsa.BytesLessThan(sig, this.rsaN, this.rsaNLen)) { return false; }
         byte[] em = Rsa.ModExp(sig, sig.Length, this.rsaN, this.rsaNLen, this.rsaE, this.rsaELen);
         if (em == null) { return false; }
-        int dbLen = em.Length - 33;
-        if (dbLen < 33 || (em[em.Length - 1] & 255) != 188 || (em[0] & 128) != 0) { return false; }
-        byte[] h = new byte[32];
-        NativeMemory.Copy(h, (nint)em + (nint)dbLen, 32);
-        byte[] mask = Rsa.mgf1(h, 32, dbLen, 0);
+        int dbLen = em.Length - hashLen - 1;
+        if (dbLen < hashLen + 1 || (em[em.Length - 1] & 255) != 188 || (em[0] & 128) != 0) { return false; }
+        byte[] h = new byte[hashLen];
+        NativeMemory.Copy(h, (nint)em + (nint)dbLen, hashLen);
+        byte[] mask = Rsa.mgf1(h, hashLen, dbLen, mgfAlgo);
         byte[] db = new byte[dbLen];
         for (int i = 0; i < dbLen; i = i + 1) { db[i] = (byte)((em[i] & 255) ^ (mask[i] & 255)); }
         db[0] = (byte)(db[0] & 127);
-        int diff = (db[dbLen - 33] & 255) ^ 1;
-        for (int i = 0; i < dbLen - 33; i = i + 1) { diff = diff | (db[i] & 255); }
-        byte[] mhash = Sha256.Hash(data, data.Length);
-        byte[] mprime = new byte[72];
-        NativeMemory.Copy((nint)mprime + 8, mhash, 32);
-        NativeMemory.Copy((nint)mprime + 40, (nint)db + (nint)(dbLen - 32), 32);
-        byte[] expected = Sha256.Hash(mprime, 72);
-        for (int i = 0; i < 32; i = i + 1) { diff = diff | ((expected[i] & 255) ^ (h[i] & 255)); }
+        int diff = (db[dbLen - hashLen - 1] & 255) ^ 1;
+        for (int i = 0; i < dbLen - hashLen - 1; i = i + 1) { diff = diff | (db[i] & 255); }
+        byte[] mhash = mgfAlgo == 3 ? Sha384.Hash(data, data.Length)
+            : (mgfAlgo == 4 ? Sha512.Hash(data, data.Length) : Sha256.Hash(data, data.Length));
+        byte[] mprime = new byte[8 + hashLen + hashLen];
+        NativeMemory.Copy((nint)mprime + 8, mhash, hashLen);
+        NativeMemory.Copy((nint)mprime + 8 + hashLen, (nint)db + (nint)(dbLen - hashLen), hashLen);
+        byte[] expected = mgfAlgo == 3 ? Sha384.Hash(mprime, mprime.Length)
+            : (mgfAlgo == 4 ? Sha512.Hash(mprime, mprime.Length) : Sha256.Hash(mprime, mprime.Length));
+        for (int i = 0; i < hashLen; i = i + 1) { diff = diff | ((expected[i] & 255) ^ (h[i] & 255)); }
         return diff == 0;
+    }
+
+    public bool VerifyPssSha256(byte[] data, byte[] sig) {
+        return this.verifyPssHash(data, sig, 32, 0);
+    }
+
+    public bool VerifyPssSha384(byte[] data, byte[] sig) {
+        return this.verifyPssHash(data, sig, 48, 3);
+    }
+
+    public bool VerifyPssSha512(byte[] data, byte[] sig) {
+        return this.verifyPssHash(data, sig, 64, 4);
     }
 
     public bool ValidNow() {
@@ -1013,7 +1078,7 @@ public class X509Certificate {
     public bool CanAuthClient() { return (!this.hasKeyUsage || this.digitalSignature) && (!this.hasEku || this.clientAuth); }
     public bool PublicKeyMatches(RsaKey rsa, EcKey ec) {
         if (this.hasEcKey) {
-            if (ec == null || this.ecX == null || this.ecY == null) { return false; }
+            if (ec == null || this.ecCurve != 256 || this.ecX == null || this.ecY == null) { return false; }
             byte[] pub = ec.PublicKey();
             if (pub == null || pub.Length != 65 || (pub[0] & 255) != 4) { return false; }
             for (int i = 0; i < 32; i = i + 1) {
@@ -1039,9 +1104,11 @@ public class X509Certificate {
     public bool HasPathLen() { return this.hasPathLen; }
     // pathLenConstraint 值：该 CA 下方的非自签发中间 CA 数上限
     public int PathLenConstraint() { return this.pathLenConstraint; }
-    // SPKI 是否携带 P-256 EC 公钥
+    // SPKI 是否携带 EC 公钥（P-256 / P-384）
     public bool HasEcKey() { return this.hasEcKey; }
-    // 本证书签名算法是否 ecdsa-with-SHA256（否则 sha256WithRSAEncryption）
+    // EC 公钥曲线位宽（256 = P-256，384 = P-384，0 = 非 EC）
+    public int EcCurveBits() { return this.ecCurve; }
+    // 本证书签名算法是否为 ECDSA
     public bool SigIsEcdsa() { return this.sigIsEcdsa; }
 
     // 从 DER 字节数组解析 X.509 证书。

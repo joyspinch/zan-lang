@@ -375,11 +375,10 @@ public partial class TlsEngine {
         int scheme = r.ReadU16();
         int sigLen = r.ReadU16();
         if (sigLen < 1 || sigLen != r.Remaining()) { this.Fail("CertificateVerify 签名长度非法"); return -1; }
-        // 0x0804=rsa_pss_rsae_sha256；0x0805=ecdsa_secp256r1_sha256（显式曲线
-        // 绑定）、0x0403=ecdsa_sha256（曲线由证书密钥决定，RFC 8446 §4.2.3，
-        // OpenSSL 对 EC 证书自身默认即选 0x0403）。两种 EC 方案均为
-        // ECDSA-SHA256，验证语义相同。
-        if (scheme != 0x0804 && scheme != 0x0805 && scheme != 0x0403) {
+        // RFC 8446 §4.2.3:
+        //   0x0403 = ecdsa_secp256r1_sha256, 0x0503 = ecdsa_secp384r1_sha384
+        //   0x0804 = rsa_pss_rsae_sha256,    0x0805 = rsa_pss_rsae_sha384, 0x0806 = rsa_pss_rsae_sha512
+        if (scheme != 0x0403 && scheme != 0x0503 && scheme != 0x0804 && scheme != 0x0805 && scheme != 0x0806) {
             this.Fail("不支持 TLS 1.3 CertificateVerify 签名方案: " + scheme); return -1;
         }
         byte[] signature = r.ReadBytes(sigLen);
@@ -390,17 +389,28 @@ public partial class TlsEngine {
         for (int i = 0; i < 33; i = i + 1) { signed[64 + i] = (byte)(context[i] & 255); }
         signed[97] = 0;
         NativeMemory.Copy((nint)signed + 98, hash, 32);
-        // 方案与服务器证书密钥类型必须一致：EC 方案只能由 EC SPKI 验证、
-        // RSA 方案只能由 RSA 证书验证，交叉一律失败关闭。
-        bool ecScheme = scheme == 0x0805 || scheme == 0x0403;
+        // 方案与服务器证书密钥类型及曲线必须严格一致。
+        bool ecScheme = scheme == 0x0403 || scheme == 0x0503;
         if (ecScheme != this.peerCert.HasEcKey()) {
             this.Fail("CertificateVerify 签名方案与服务器证书密钥类型不符"); return -1;
         }
+        if (scheme == 0x0403 && this.peerCert.EcCurveBits() != 256) {
+            this.Fail("CertificateVerify 签名方案与服务器 EC 曲线不符"); return -1;
+        }
+        if (scheme == 0x0503 && this.peerCert.EcCurveBits() != 384) {
+            this.Fail("CertificateVerify 签名方案与服务器 EC 曲线不符"); return -1;
+        }
         bool sigOk = false;
-        if (ecScheme) {
+        if (scheme == 0x0403) {
             sigOk = this.peerCert.VerifyEcdsaSha256(signed, signature);
-        } else {
+        } else if (scheme == 0x0503) {
+            sigOk = this.peerCert.VerifyEcdsaSha384(signed, signature);
+        } else if (scheme == 0x0804) {
             sigOk = this.peerCert.VerifyPssSha256(signed, signature);
+        } else if (scheme == 0x0805) {
+            sigOk = this.peerCert.VerifyPssSha384(signed, signature);
+        } else if (scheme == 0x0806) {
+            sigOk = this.peerCert.VerifyPssSha512(signed, signature);
         }
         if (!sigOk) {
             this.Fail("TLS 1.3 CertificateVerify 签名校验失败"); return -1;
@@ -746,9 +756,12 @@ public partial class TlsEngine {
         this.serverX25519Pub = r.ReadBytes(32);
         int scheme = r.ReadU16();
         int sigLen = r.ReadU16();
+        bool isEcScheme = scheme == 0x0403 || scheme == 0x0503;
+        bool isRsaScheme = scheme == 0x0401 || scheme == 0x0501 || scheme == 0x0601
+            || scheme == 0x0804 || scheme == 0x0805 || scheme == 0x0806;
         if (this.isServer || this.negotiatedVersion != TlsRecord.VersionTls12 || this.peerCert == null
             || this.handshakeSignatureVerified || curveType != 3 || namedCurve != 29
-            || (scheme != 0x0401 && scheme != 0x0403 && scheme != 0x0804)
+            || (!isEcScheme && !isRsaScheme)
             || sigLen <= 0 || sigLen != r.Remaining() || this.clientRandom == null || this.serverRandom == null) {
             this.Fail("ServerKeyExchange 参数或签名算法不受支持"); return -1;
         }
@@ -757,16 +770,24 @@ public partial class TlsEngine {
         NativeMemory.Copy(signed, this.clientRandom, 32);
         NativeMemory.Copy((nint)signed + 32, this.serverRandom, 32);
         NativeMemory.Copy((nint)signed + 64, body, 36);
-        // TLS 1.2 可选择 ClientHello 已宣告的 rsa_pss_rsae_sha256。
-        // OpenSSL 3 默认选择 0x0804；与 0x0401 共用 RSA SPKI，0x0403 只用 EC。
-        if ((scheme == 0x0403) != this.peerCert.HasEcKey()) {
+        if (isEcScheme != this.peerCert.HasEcKey()) {
             this.Fail("ServerKeyExchange 签名方案与服务器证书密钥类型不符"); return -1;
         }
         bool sigOk = false;
         if (scheme == 0x0403) {
             sigOk = this.peerCert.VerifyEcdsaSha256(signed, signature);
+        } else if (scheme == 0x0503) {
+            sigOk = this.peerCert.VerifyEcdsaSha384(signed, signature);
         } else if (scheme == 0x0804) {
             sigOk = this.peerCert.VerifyPssSha256(signed, signature);
+        } else if (scheme == 0x0805) {
+            sigOk = this.peerCert.VerifyPssSha384(signed, signature);
+        } else if (scheme == 0x0806) {
+            sigOk = this.peerCert.VerifyPssSha512(signed, signature);
+        } else if (scheme == 0x0501) {
+            sigOk = this.peerCert.VerifyRsaPkcs1Sha384(signed, signature);
+        } else if (scheme == 0x0601) {
+            sigOk = this.peerCert.VerifyRsaPkcs1Sha512(signed, signature);
         } else {
             sigOk = this.peerCert.VerifyHandshakeSignature(signed, signature);
         }

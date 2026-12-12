@@ -200,11 +200,170 @@ public class Ecdsa {
         }
     }
 
-    // 用 P-256 公钥（px32/py32，各 32 字节大端）校验消息的
-    // DER ECDSA-SHA256 签名。任何格式错误都按无效处理。
-    public static bool VerifySha256(string msg, int msgLen, byte[] sig, int sigLen, byte[] px32, byte[] py32) {
+    // NIST P-384 (secp384r1, FIPS 186-4) 曲线常数与 BigInt 雅可比坐标验签
+    static string P384_P_HEX  = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF";
+    static string P384_B_HEX  = "B3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF";
+    static string P384_GX_HEX = "AA87CA22BE8B05378EB1C71EF320AD746E1D3B628BA79B9859F741E082542A385502F25DBF55296C3A545E3872760AB7";
+    static string P384_GY_HEX = "3617DE4A96262C6F5D9E98BF9292DC29F8F41DBD289A147CE9DA3113B5F0B8C00A60B1CE1D7E819D7A431D7C90EA0E5F";
+    static string P384_N_HEX  = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973";
+
+    static BigInt P384_P;
+    static BigInt P384_B;
+    static BigInt P384_GX;
+    static BigInt P384_GY;
+    static BigInt P384_N;
+    static BigInt P384_3;
+    static bool p384Ready = false;
+
+    private static void initP384() {
+        if (p384Ready) { return; }
+        lock (Ecdsa.initLock) {
+            if (p384Ready) { return; }
+            P384_P = hb(P384_P_HEX);
+            P384_B = hb(P384_B_HEX);
+            P384_GX = hb(P384_GX_HEX);
+            P384_GY = hb(P384_GY_HEX);
+            P384_N = hb(P384_N_HEX);
+            List<long> three = new List<long>();
+            three.Add(3L);
+            P384_3 = BigInt.Make(three);
+            p384Ready = true;
+        }
+    }
+
+    private static BigInt p384AddMod(BigInt a, BigInt b) {
+        BigInt s = BigInt.Add(a, b);
+        if (BigInt.Cmp(s, P384_P) >= 0) { return BigInt.Sub(s, P384_P); }
+        return s;
+    }
+
+    private static BigInt p384SubMod(BigInt a, BigInt b) {
+        if (BigInt.Cmp(a, b) >= 0) { return BigInt.Sub(a, b); }
+        return BigInt.Sub(BigInt.Add(a, P384_P), b);
+    }
+
+    private static BigInt p384MulMod(BigInt a, BigInt b) {
+        return BigInt.Mod(BigInt.Mul(a, b), P384_P);
+    }
+
+    private static BigInt p384SqrMod(BigInt a) {
+        return BigInt.Mod(BigInt.Mul(a, a), P384_P);
+    }
+
+    private static bool p384OnCurve(BigInt x, BigInt y) {
+        if (BigInt.Cmp(x, P384_P) >= 0 || BigInt.Cmp(y, P384_P) >= 0) { return false; }
+        BigInt y2 = p384SqrMod(y);
+        BigInt x2 = p384SqrMod(x);
+        BigInt x3 = p384MulMod(x2, x);
+        BigInt threeX = p384AddMod(p384AddMod(x, x), x);
+        BigInt rhs = p384AddMod(p384SubMod(x3, threeX), P384_B);
+        return BigInt.Cmp(y2, rhs) == 0;
+    }
+
+    // 校验 P-384 非压缩公钥点 0x04||X(48)||Y(48) 落在曲线上且坐标 < p。
+    public static bool ValidPublicKeyP384(byte[] point, int len) {
+        initP384();
+        if (point == null || len != 97 || (point[0] & 255) != 4) { return false; }
+        BigInt x = sliceBE(point, 1, 48);
+        BigInt y = sliceBE(point, 49, 48);
+        return p384OnCurve(x, y);
+    }
+
+    // 雅可比坐标倍点（a = -3）：pts = [X, Y, Z] 原地更新。
+    private static void p384DoubleJac(BigInt[] pt) {
+        BigInt x1 = pt[0]; BigInt y1 = pt[1]; BigInt z1 = pt[2];
+        if (z1.IsZero() || y1.IsZero()) {
+            pt[0] = BigInt.Zero(); pt[1] = BigInt.One(); pt[2] = BigInt.Zero();
+            return;
+        }
+        BigInt delta = p384SqrMod(z1);
+        BigInt gamma = p384SqrMod(y1);
+        BigInt beta = p384MulMod(x1, gamma);
+        BigInt t1 = p384SubMod(x1, delta);
+        BigInt t2 = p384AddMod(x1, delta);
+        BigInt prod = p384MulMod(t1, t2);
+        BigInt alpha = p384AddMod(p384AddMod(prod, prod), prod); // 3 * (x1 - delta) * (x1 + delta)
+        BigInt beta2 = p384AddMod(beta, beta);
+        BigInt beta4 = p384AddMod(beta2, beta2);
+        BigInt beta8 = p384AddMod(beta4, beta4);
+        BigInt x3 = p384SubMod(p384SqrMod(alpha), beta8);
+        BigInt yz = p384MulMod(y1, z1);
+        BigInt z3 = p384AddMod(yz, yz);
+        BigInt g2 = p384SqrMod(gamma);
+        BigInt g4 = p384AddMod(g2, g2);
+        BigInt g8 = p384AddMod(g4, g4);
+        g8 = p384AddMod(g8, g8);
+        BigInt y3 = p384SubMod(p384MulMod(alpha, p384SubMod(beta4, x3)), g8);
+        pt[0] = x3; pt[1] = y3; pt[2] = z3;
+    }
+
+    // 雅可比 + 仿射混合点加：pt = pt + (x2, y2, 1) 原地更新。
+    private static void p384AddMixedJac(BigInt[] pt, BigInt x2, BigInt y2) {
+        BigInt x1 = pt[0]; BigInt y1 = pt[1]; BigInt z1 = pt[2];
+        if (z1.IsZero()) {
+            pt[0] = x2; pt[1] = y2; pt[2] = BigInt.One();
+            return;
+        }
+        BigInt z1z1 = p384SqrMod(z1);
+        BigInt u2 = p384MulMod(x2, z1z1);
+        BigInt s2 = p384MulMod(y2, p384MulMod(z1, z1z1));
+        BigInt h = p384SubMod(u2, x1);
+        BigInt r = p384SubMod(s2, y1);
+        if (h.IsZero()) {
+            if (r.IsZero()) {
+                p384DoubleJac(pt);
+            } else {
+                pt[0] = BigInt.Zero(); pt[1] = BigInt.One(); pt[2] = BigInt.Zero();
+            }
+            return;
+        }
+        BigInt hh = p384SqrMod(h);
+        BigInt hhh = p384MulMod(h, hh);
+        BigInt v = p384MulMod(x1, hh);
+        BigInt x3 = p384SubMod(p384SubMod(p384SqrMod(r), hhh), p384AddMod(v, v));
+        BigInt y3 = p384SubMod(p384MulMod(r, p384SubMod(v, x3)), p384MulMod(y1, hhh));
+        BigInt z3 = p384MulMod(z1, h);
+        pt[0] = x3; pt[1] = y3; pt[2] = z3;
+    }
+
+    private static int bigIntGetBit(BigInt v, int bit) {
+        long limb = v.Limb(bit >> 5);
+        return (int)((limb >> (bit & 31)) & 1L);
+    }
+
+    // 严格解析任意阶曲线（P-256/P-384）的 DER ECDSA 签名 SEQUENCE{r INTEGER, s INTEGER}。
+    private static bool parseSigDerOrder(byte[] sig, int sigLen, BigInt order, int maxIntLen, List<BigInt> outRs) {
+        if (sig == null || sigLen < 8 || sigLen > 140) { return false; }
+        if ((sig[0] & 255) != 48) { return false; }
+        int pos = 2;
+        int seqLen = sig[1] & 255;
+        if (seqLen >= 128) {
+            if (seqLen != 129 || sigLen < 9) { return false; }
+            seqLen = sig[2] & 255;
+            if (seqLen < 128) { return false; }
+            pos = 3;
+        }
+        if (pos + seqLen != sigLen) { return false; }
+        if (pos + 2 > sigLen || (sig[pos] & 255) != 2) { return false; }
+        int rLen = sig[pos + 1] & 255;
+        if (rLen < 1 || rLen > maxIntLen || pos + 2 + rLen + 2 > sigLen) { return false; }
+        BigInt r = sliceBE(sig, pos + 2, rLen);
+        pos = pos + 2 + rLen;
+        if ((sig[pos] & 255) != 2) { return false; }
+        int sLen = sig[pos + 1] & 255;
+        if (sLen < 1 || sLen > maxIntLen || pos + 2 + sLen != sigLen) { return false; }
+        BigInt s = sliceBE(sig, pos + 2, sLen);
+        if (BigInt.Cmp(r, BigInt.One()) < 0 || BigInt.Cmp(r, order) >= 0) { return false; }
+        if (BigInt.Cmp(s, BigInt.One()) < 0 || BigInt.Cmp(s, order) >= 0) { return false; }
+        outRs.Add(r);
+        outRs.Add(s);
+        return true;
+    }
+
+    private static bool verifyP256Digest(byte[] digest, int digestLen, byte[] sig, int sigLen, byte[] px32, byte[] py32) {
         init();
-        if (px32 == null || py32 == null || px32.Length != 32 || py32.Length != 32) { return false; }
+        if (digest == null || digestLen <= 0 || px32 == null || py32 == null
+            || px32.Length != 32 || py32.Length != 32) { return false; }
         long[] qx = new long[8];
         long[] qy = new long[8];
         EcField256.FromBytesBE(px32, 0, qx);
@@ -215,8 +374,9 @@ public class Ecdsa {
         if (!ParseSigDer(sig, sigLen, rs)) { return false; }
         BigInt r = rs[0];
         BigInt s = rs[1];
-        byte[] h = Sha256.Hash(msg, msgLen);
-        BigInt e = BigInt.FromBytesBE(h, 32);
+        // FIPS 186-4: 摘要长度超过曲线阶位宽时截断取最左 32 字节
+        int useLen = digestLen > 32 ? 32 : digestLen;
+        BigInt e = BigInt.FromBytesBE(digest, useLen);
         BigInt w = ninv(s);
         BigInt u1 = nmul(e, w);
         BigInt u2 = nmul(r, w);
@@ -231,5 +391,102 @@ public class Ecdsa {
         if (!EcField256.ShamirMul(EcField256.CurveP256, u1l, u2l, qx, qy, rx, ry)) { return false; }
         BigInt v = nmod(EcField256.ToBigInt(rx));
         return BigInt.Cmp(v, r) == 0;
+    }
+
+    private static bool verifyP384Digest(byte[] digest, int digestLen, byte[] sig, int sigLen, byte[] px48, byte[] py48) {
+        initP384();
+        if (digest == null || digestLen <= 0 || px48 == null || py48 == null
+            || px48.Length != 48 || py48.Length != 48) { return false; }
+        BigInt qx = BigInt.FromBytesBE(px48, 48);
+        BigInt qy = BigInt.FromBytesBE(py48, 48);
+        if (!p384OnCurve(qx, qy)) { return false; }
+
+        List<BigInt> rs = new List<BigInt>();
+        if (!parseSigDerOrder(sig, sigLen, P384_N, 49, rs)) { return false; }
+        BigInt r = rs[0];
+        BigInt s = rs[1];
+        // FIPS 186-4: 摘要长度超过曲线阶位宽时截断取最左 48 字节
+        int useLen = digestLen > 48 ? 48 : digestLen;
+        BigInt e = BigInt.FromBytesBE(digest, useLen);
+        BigInt w = BigInt.ModInverse(s, P384_N);
+        BigInt u1 = BigInt.Mod(BigInt.Mul(e, w), P384_N);
+        BigInt u2 = BigInt.Mod(BigInt.Mul(r, w), P384_N);
+
+        // Shamir 双标量乘：预计算 G + Q 的仿射坐标
+        BigInt[] gq = new BigInt[3];
+        gq[0] = P384_GX; gq[1] = P384_GY; gq[2] = BigInt.One();
+        p384AddMixedJac(gq, qx, qy);
+        bool hasGq = !gq[2].IsZero();
+        BigInt gqx = BigInt.Zero();
+        BigInt gqy = BigInt.Zero();
+        if (hasGq) {
+            BigInt gzInv = BigInt.ModInverse(gq[2], P384_P);
+            BigInt gzInv2 = p384SqrMod(gzInv);
+            BigInt gzInv3 = p384MulMod(gzInv2, gzInv);
+            gqx = p384MulMod(gq[0], gzInv2);
+            gqy = p384MulMod(gq[1], gzInv3);
+        }
+
+        BigInt[] acc = new BigInt[3];
+        acc[0] = BigInt.Zero(); acc[1] = BigInt.One(); acc[2] = BigInt.Zero();
+        for (int bit = 383; bit >= 0; bit = bit - 1) {
+            if (!acc[2].IsZero()) {
+                p384DoubleJac(acc);
+            }
+            int b1 = bigIntGetBit(u1, bit);
+            int b2 = bigIntGetBit(u2, bit);
+            if (b1 == 1 && b2 == 1) {
+                if (hasGq) { p384AddMixedJac(acc, gqx, gqy); }
+            } else if (b1 == 1) {
+                p384AddMixedJac(acc, P384_GX, P384_GY);
+            } else if (b2 == 1) {
+                p384AddMixedJac(acc, qx, qy);
+            }
+        }
+        if (acc[2].IsZero()) { return false; }
+        BigInt zInv = BigInt.ModInverse(acc[2], P384_P);
+        BigInt rx = p384MulMod(acc[0], p384SqrMod(zInv));
+        BigInt v = BigInt.Mod(rx, P384_N);
+        return BigInt.Cmp(v, r) == 0;
+    }
+
+    // 用 P-256（32 字节坐标）或 P-384（48 字节坐标）公钥校验消息的
+    // DER ECDSA-SHA256 签名。任何格式错误都按无效处理。
+    public static bool VerifySha256(string msg, int msgLen, byte[] sig, int sigLen, byte[] px, byte[] py) {
+        if (px == null || py == null) { return false; }
+        byte[] h = Sha256.Hash(msg, msgLen);
+        if (px.Length == 32 && py.Length == 32) {
+            return verifyP256Digest(h, 32, sig, sigLen, px, py);
+        }
+        if (px.Length == 48 && py.Length == 48) {
+            return verifyP384Digest(h, 32, sig, sigLen, px, py);
+        }
+        return false;
+    }
+
+    // 用 P-256 或 P-384 公钥校验消息的 DER ECDSA-SHA384 签名。
+    public static bool VerifySha384(string msg, int msgLen, byte[] sig, int sigLen, byte[] px, byte[] py) {
+        if (px == null || py == null) { return false; }
+        byte[] h = Sha384.Hash(msg, msgLen);
+        if (px.Length == 48 && py.Length == 48) {
+            return verifyP384Digest(h, 48, sig, sigLen, px, py);
+        }
+        if (px.Length == 32 && py.Length == 32) {
+            return verifyP256Digest(h, 48, sig, sigLen, px, py);
+        }
+        return false;
+    }
+
+    // 用 P-256 或 P-384 公钥校验消息的 DER ECDSA-SHA512 签名。
+    public static bool VerifySha512(string msg, int msgLen, byte[] sig, int sigLen, byte[] px, byte[] py) {
+        if (px == null || py == null) { return false; }
+        byte[] h = Sha512.Hash(msg, msgLen);
+        if (px.Length == 48 && py.Length == 48) {
+            return verifyP384Digest(h, 64, sig, sigLen, px, py);
+        }
+        if (px.Length == 32 && py.Length == 32) {
+            return verifyP256Digest(h, 64, sig, sigLen, px, py);
+        }
+        return false;
     }
 }
