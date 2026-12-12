@@ -363,6 +363,8 @@ public class RenderPlan {
             it.NeedsMultiPass = this.lastCollectMulti;
             int lay = (int)layers[i];
             it.Layer = lay;
+            it.Pass = lay == 1 ? 2 : (mat.AlphaCutoff > 0.001f ? 1 : 0);
+            it.ShaderId = this.lastCollectMulti ? 1 : 0;
             if (lay == 1) { this.frameHasTransparent = true; }
             if (this.lastCollectMulti) { this.frameHasMultiPass = true; }
             if ((object)it.NodeName != (object)"") { it.NodeName = ""; }
@@ -525,12 +527,14 @@ public class RenderPlan {
         }
         int lay = node.Layer;
         it.Layer = lay;
+        it.Pass = lay == 1 ? 2 : (mat.AlphaCutoff > 0.001f ? 1 : 0);
         if (lay == 1) { this.frameHasTransparent = true; }
         if ((object)it.NodeName != (object)node.Name) { it.NodeName = node.Name; }
         it.CastShadow = node.CastShadow;
         it.ReceiveShadow = node.ReceiveShadow;
         bool skinned = node.IsSkinned;
         it.IsSkinned = skinned;
+        it.ShaderId = skinned ? 2 : (this.lastCollectMulti ? 1 : 0);
         if (skinned) { this.frameHasSkinned = true; }
         if (it.Skeleton != node.Skeleton) { it.Skeleton = node.Skeleton; }
         float viewDepth = (px - this.frameCamX) * this.frameFwdX
@@ -599,22 +603,28 @@ public class RenderPlan {
             this.keysValid = false;
             return;
         }
-        if (it.Layer == 0) {
-            if (it.MeshKey < 0 || it.MeshKey >= 32768 || it.TexGroup >= 2048) {
+        if (it.Pass == 0 || it.Pass == 1) {
+            if (it.MeshKey < 0 || it.MeshKey >= 32768 || it.TexGroup >= 2048 || it.ShaderId < 0 || it.ShaderId >= 8) {
                 this.keysValid = false;
                 return;
             }
-            k = ((long)it.MeshKey << 47) | ((long)it.TexGroup << 36) | ((long)(it.MaterialId & 65535) << 20);
-        } else if (it.Layer == 1) {
+            // 按 (Pass, Shader, Material, TexGroup, Mesh) 打包 64 位排序键，同状态相邻以便全局 Instancing 合批。
+            k = ((long)it.Pass << 61)
+              | ((long)it.ShaderId << 58)
+              | ((long)(it.MaterialId & 4095) << 46)
+              | ((long)(it.TexGroup & 2047) << 35)
+              | ((long)(it.MeshKey & 32767) << 20);
+        } else if (it.Pass == 2) {
             // 透明：视深大（远）的在前 → 用可排序位模式取反（升序键 = 降序视深）
             int bits = BitConverter.SingleToInt32Bits(it.Depth);
             long ord = bits >= 0 ? ((long)bits | 2147483648L) : (long)(~bits) & 4294967295L;
             long desc = 4294967295L - ord;
-            k = (1L << 62) | (desc << 20);
+            k = (2L << 61) | (desc << 20);
         } else {
             this.keysValid = false;
             return;
         }
+        it.SortKey = k;
         this.keyA[index] = k | (long)index;
     }
 
@@ -763,20 +773,46 @@ public class RenderPlan {
         for (int i = 0; i < n; i = i + 1) { ord[i] = a[i]; }
     }
 
-    // 比较两个绘制项（返回负数表示 a 在前）。
+    // 比较两个绘制项（返回负数表示 a 在前），按 (Pass, Shader, Material, TexGroup, Mesh) 顺序合批。
     private int Compare(int indexA, int indexB) {
         RenderItem a = this.pool[indexA];
         RenderItem b = this.pool[indexB];
-        if (a.Layer != b.Layer) { return a.Layer < b.Layer ? -1 : 1; }
-        if (a.Layer == 1) {
+        if (a.Pass != b.Pass) { return a.Pass < b.Pass ? -1 : 1; }
+        if (a.Pass == 2) {
             // 透明：远 → 近。
             if (a.Depth != b.Depth) { return a.Depth > b.Depth ? -1 : 1; }
             return 0;
         }
-        if (a.MeshKey != b.MeshKey) { return a.MeshKey < b.MeshKey ? -1 : 1; }
-        if (a.TexGroup != b.TexGroup) { return a.TexGroup < b.TexGroup ? -1 : 1; }
+        if (a.ShaderId != b.ShaderId) { return a.ShaderId < b.ShaderId ? -1 : 1; }
         if (a.MaterialId != b.MaterialId) { return a.MaterialId < b.MaterialId ? -1 : 1; }
+        if (a.TexGroup != b.TexGroup) { return a.TexGroup < b.TexGroup ? -1 : 1; }
+        if (a.MeshKey != b.MeshKey) { return a.MeshKey < b.MeshKey ? -1 : 1; }
         return 0;
+    }
+
+    // 统计不透明/裁切通道排序后合并成的连续实例化合批数（零分配）。
+    public int BatchRunCount() {
+        int n = this.itemCount;
+        if (n <= 0) { return 0; }
+        int runs = 0;
+        int prevPass = -1;
+        int prevShader = -1;
+        int prevMat = -1;
+        int prevTex = -1;
+        int prevMesh = -1;
+        for (int i = 0; i < n; i = i + 1) {
+            RenderItem it = this.pool[this.orderedIdx[i]];
+            if (it.Pass != prevPass || it.ShaderId != prevShader || it.MaterialId != prevMat
+                || it.TexGroup != prevTex || it.MeshKey != prevMesh || it.Pass == 2) {
+                runs = runs + 1;
+                prevPass = it.Pass;
+                prevShader = it.ShaderId;
+                prevMat = it.MaterialId;
+                prevTex = it.TexGroup;
+                prevMesh = it.MeshKey;
+            }
+        }
+        return runs;
     }
 
     // 按递归深度取一块复用的矩阵（两个一块：局部阵与世界阵）。

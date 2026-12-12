@@ -418,6 +418,100 @@ class Program {
         r.Dispose();
     }
 
+    // ------------------------------------------------------------ 千物体零分配与 (Pass, Shader, Material, Mesh) 合批
+
+    static void ZeroAllocBatching1000() {
+        Camera3D cam = new Camera3D();
+        cam.Position = new Vector3(0.0f, 30.0f, 80.0f);
+        cam.Target = new Vector3(0.0f, 0.0f, 0.0f);
+        cam.AspectRatio = 16.0f / 9.0f;
+        cam.NearPlane = 0.5f;
+        cam.FarPlane = 500.0f;
+
+        // 1) 验证 (Pass, Shader, Material, Mesh) 排序键顺序：Opaque < Cutout < Transparent
+        SceneNode sroot = new SceneNode("sortroot");
+        Material mOpaqueA = new Material();
+        mOpaqueA.Red = 0.8f; mOpaqueA.Green = 0.2f; mOpaqueA.Blue = 0.2f;
+        Material mOpaqueB = new Material();
+        mOpaqueB.Red = 0.2f; mOpaqueB.Green = 0.8f; mOpaqueB.Blue = 0.2f;
+        Material mCutout = new Material();
+        mCutout.AlphaCutoff = 0.5f;
+        Material mTrans = new Material();
+        mTrans.Alpha = 0.5f;
+
+        SceneNode nTrans = Node("trans", 1, 0.0f, 0.0f, 0.0f); nTrans.Layer = 1; nTrans.Material = mTrans;
+        SceneNode nCut = Node("cut", 2, 1.0f, 0.0f, 0.0f); nCut.Material = mCutout;
+        SceneNode nOpB2 = Node("opB2", 2, 2.0f, 0.0f, 0.0f); nOpB2.Material = mOpaqueB;
+        SceneNode nOpA2 = Node("opA2", 2, 3.0f, 0.0f, 0.0f); nOpA2.Material = mOpaqueA;
+        SceneNode nOpA1 = Node("opA1", 1, 4.0f, 0.0f, 0.0f); nOpA1.Material = mOpaqueA;
+        sroot.AddChild(nTrans);
+        sroot.AddChild(nCut);
+        sroot.AddChild(nOpB2);
+        sroot.AddChild(nOpA2);
+        sroot.AddChild(nOpA1);
+
+        RenderPlan sp = new RenderPlan(cam);
+        sp.CpuShading = false;
+        sp.Build(sroot);
+        Check(sp.Count() == 5, "sortkey-count-5");
+        RenderItem s0 = sp.ItemAt(0);
+        RenderItem s1 = sp.ItemAt(1);
+        RenderItem s2 = sp.ItemAt(2);
+        RenderItem s3 = sp.ItemAt(3);
+        RenderItem s4 = sp.ItemAt(4);
+        bool passOk = false;
+        bool keyOk = false;
+        if (s0 != null && s1 != null && s2 != null && s3 != null && s4 != null) {
+            passOk = s0.Pass == 0 && s1.Pass == 0 && s2.Pass == 0 && s3.Pass == 1 && s4.Pass == 2;
+            keyOk = s0.SortKey <= s1.SortKey && s1.SortKey <= s2.SortKey
+                 && s2.SortKey <= s3.SortKey && s3.SortKey <= s4.SortKey;
+        }
+        Check(passOk, "sortkey-pass-order");
+        Check(keyOk, "sortkey-monotonic");
+
+        // 2) 1,000 物体：4 种 Mesh × 2 种 Material → 合并成 8 个 Instancing 批次，稳态帧托管分配 = 0 B
+        SceneNode root1k = new SceneNode("root1k");
+        for (int i = 0; i < 1000; i = i + 1) {
+            float gx = (float)((i % 40) - 20) * 1.2f;
+            float gz = (float)((i / 40) - 12) * 1.2f;
+            SceneNode n = Node("o", 1 + (i % 4), gx, 0.0f, gz);
+            n.Material = (i & 1) == 0 ? mOpaqueA : mOpaqueB;
+            root1k.AddChild(n);
+        }
+
+        RenderPlan plan1k = new RenderPlan(cam);
+        plan1k.CpuShading = false;
+        InstanceBuffer instBuf = new InstanceBuffer(1024);
+
+        // 预热两帧（池与排序缓冲稳定）
+        plan1k.Build(root1k);
+        plan1k.Build(root1k);
+        int pooledBefore = plan1k.PooledItemCount();
+
+        // 稳态帧测量托管堆分配字节数
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        plan1k.Build(root1k);
+        int visCount = plan1k.Count();
+        instBuf.Clear();
+        Mat4 vp = cam.ViewProjectionMatrix();
+        for (int i = 0; i < visCount; i = i + 1) {
+            RenderItem it = plan1k.ItemAt(i);
+            if (it != null) {
+                instBuf.Add(Mat4.Mul(vp, it.Model), it.Albedo);
+            }
+        }
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+        long allocDelta = allocAfter - allocBefore;
+
+        Check(visCount == 1000, "batch1k-all-visible");
+        Check(plan1k.BatchRunCount() <= 8, "batch1k-coalesced-to-8-runs");
+        Check(instBuf.Count == 1000, "batch1k-instbuf-1000");
+        Check(plan1k.PooledItemCount() == pooledBefore, "batch1k-pool-stable");
+        Check(allocDelta == 0L, "batch1k-zero-managed-alloc");
+        instBuf.Dispose();
+        plan1k.Dispose();
+    }
+
     static void Main() {
         Camera();
         Transform();
@@ -426,6 +520,7 @@ class Program {
         Plan();
         Post();
         Renderer();
+        ZeroAllocBatching1000();
         if (bad == 0) { Console.WriteLine("game-render3d-done"); }
     }
 }
