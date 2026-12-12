@@ -41,6 +41,11 @@ FOUNDATION = {
     "Zan.Testing",
 }
 
+# S25 确定性隔离门禁：Zan.Game 核心包不得反向依赖 GUI/Markup/Socket（已拆至 Zan.Game.Gui / Zan.Game.Net）。
+S25_FORBIDDEN_DEPS = {
+    "Zan.Game": {"Zan.Gui", "Zan.Gui.Markup", "Zan.Net"},
+}
+
 NS_RE = re.compile(r"^\s*namespace\s+([\w.]+)\s*;", re.M)
 USING_RE = re.compile(r"^\s*using\s+([\w.]+)\s*;", re.M)
 TYPE_RE = re.compile(
@@ -244,6 +249,13 @@ def main():
             if q not in FOUNDATION:
                 errors.append(
                     f"foundation package {p} depends on non-foundation {q}: {evidence[(p, q)]}"
+                )
+
+    for p, forbidden in sorted(S25_FORBIDDEN_DEPS.items()):
+        for q in sorted(deps.get(p, ())):
+            if q in forbidden:
+                errors.append(
+                    f"S25 isolation violation: {p} must not depend on {q}: {evidence[(p, q)]}"
                 )
 
     pkg_root = root / "packages"
