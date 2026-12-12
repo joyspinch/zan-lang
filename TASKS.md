@@ -8,7 +8,7 @@
 
 ## 批次 3 · Layer 1 唯一生产自举编译器重建（Zan MIR + LLVM C-API）
 
-- [ ] B-ID238 〔1.0 冻结核里程碑·前置 B-ID235、B-ID237〕**Stage0 C 宿主正式退役里程碑**（`src/*_c/` 已清零，macOS arm64 `zanc2_stage2 == gen3 == gen4` 固定点已达成 IDENTICAL）：剩余外部硬门槛——① 发布带 Stage2 种子（`ZAN_BOOTSTRAP_SEED`）的首个官方 `v*` 发行版并验证无 Stage0 全端种子自举；② 迁移 `.github/workflows/ci.yml` 的 C `fuzz` 作业、`.github/workflows/runtime-tests.yml` 的 C sanitizer soak 及交叉运行时的最后 `src/runtime_c/` 依赖；③ 将数组头切至 `docs/OBJECT_LAYOUT.md` §3.2 的 16B 统一布局，并在 Windows / Linux 完成三端固定点、conformance 100% 与 1.0 体积/性能红线验收。
+- [ ] B-ID238 〔1.0 冻结核里程碑·前置 B-ID235、B-ID237〕**Stage0 C 宿主正式退役里程碑**（`src/*_c/` 与 CI `runtime_c`/C fuzz/sanitizer 均已清零，macOS arm64 `zanc2_stage2 == gen3 == gen4` 固定点已达成 IDENTICAL）：剩余外部硬门槛——① 发布带 Stage2 种子（`ZAN_BOOTSTRAP_SEED`）的首个官方 `v*` 发行版并验证无 Stage0 全端种子自举；② 将数组头切至 `docs/OBJECT_LAYOUT.md` §3.2 的 16B 统一布局，并在 Windows / Linux 完成三端固定点、conformance 100% 与 1.0 体积/性能红线验收。
 
 ---
 
@@ -21,4 +21,4 @@
 
 ## 批次 6 · Layer 4 全栈去运行期反射与商用 1.0 定标
 
-- [ ] B-ID247 〔前置 B-ID238、B-ID246〕商用 1.0 对外差异化验证与门禁锁死（macOS arm64 基线与红线脚本 `scripts/bench_1_0_compare.py` 已落主线 `fcb34fe362`，Zan vs Rust/Go 8/8 红线全绿：单文件 70.80 KB、冷启动 2.533 ms、常驻 1.70 MB）：剩余跨端项——在 Windows / Linux 补齐三端对比、纳入 C# NativeAOT 与 HTTP QPS/P99、GUI 帧抖动基准并锁入 CI 永久红线。
+- [ ] B-ID247 〔前置 B-ID238、B-ID246〕商用 1.0 对外差异化验证与门禁锁死（`scripts/bench_1_0_compare.py --check-redlines` 已锁入 `.github/workflows/ci.yml` 三端 Release 门禁；macOS arm64 Zan vs Rust/Go 11/11 红线全绿：单文件 70.80 KB、冷启动 2.985 ms、常驻 1.70 MB、GUI RHI 240 帧 P99 2.0 us / 0 blit / 0 readback）：剩余跨端项——在 CI 完成 Windows / Linux 三端实跑归档，并补齐 C# NativeAOT 与 HTTP QPS/P99 对标。
