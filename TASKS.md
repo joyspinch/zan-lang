@@ -15,7 +15,7 @@
 ## 批次 5 · Layer 3 极薄跨平台驱动 + 纯 GPU 2D/3D 图形 + 真 AOT 精美 UI
 
 - [ ] B-ID242 〔跨平台图形底座〕统一纯 Zan `IGpuDevice` RHI 后端并全端补齐零回读 GPU 呈现：① 完成 Windows D3D12 与 iOS Metal 视觉回归并转正为默认后端，补齐 WASM WebGL2 零回读直出与 Linux X11/Wayland 规范呈现；② Surface 全面切换 **预乘 Alpha（Premultiplied Alpha）**，彻底消除 3D+2D 叠加的逐四边形 `glBlitFramebuffer` 停顿；③ 用强类型 CommandBuffer / 资源句柄替代 `GlBridge.zan`/`CadGlBridge.zan` 裸桥接；④ 彻底消灭运行期 `glReadPixels` 回读与 `WindowsGdiPresenter` GDI 呈现。
-- [ ] B-ID243 〔前置 B-ID242〕3D 渲染零分配合批重构：将 `packages/Zan.Game/src/Game/Render3D/Mat4.zan` 改纯值类型 16-float 内联（去除堆分配），光源/相机改每帧单次 UBO 上传，渲染队列按 `(Pass, Shader, Material, Mesh)` SortKey 合批 + 全局 Instancing，达成 1,000 物体每帧托管分配 = 0 B；剥离 `Zan.Game` 对 `Gui`/Socket 的反向依赖以满足 S25 确定性隔离。
+- [ ] B-ID243 〔前置 B-ID242〕3D 渲染零分配合批重构（剩余 S25 隔离收口）：已完成 `Mat4.zan` 纯值类型 16-float 内联、每帧单次 `std140` `FrameLightBlock` UBO 上传、`(Pass, Shader, Material, Mesh)` SortKey 合批与千物体稳态 0 B 托管分配验证；待 `B-ID242` 统一 `IGpuDevice` RHI 落地后，剥离 `Zan.Game` 对 `Zan.Gui`/Socket 的包级反向依赖以满足 S25 确定性隔离。
 
 ---
 
