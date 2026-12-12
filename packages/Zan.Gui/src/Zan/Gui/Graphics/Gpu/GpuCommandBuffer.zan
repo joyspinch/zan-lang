@@ -1,0 +1,211 @@
+// GpuCommandBuffer.zan: 跨后端强类型 GPU 命令缓冲区（稳态 Reset 零堆分配，统一回放至 IGpuDevice）。
+using System;
+
+namespace Zan.Gui.Graphics.Gpu;
+
+public static class GpuCommandOp {
+    public const int None = 0;
+    public const int BindTarget = 1;
+    public const int Clear = 2;
+    public const int BindTexture = 3;
+    public const int SetBlend = 4;
+    public const int Blit = 5;
+    public const int DrawShapes = 6;
+    public const int Flush = 7;
+    public const int InvalidateState = 8;
+}
+
+public struct GpuCommand {
+    public int Op;
+    public uint HandleA;
+    public uint HandleB;
+    public int I0;
+    public int I1;
+    public int I2;
+    public int I3;
+    public int I4;
+    public int I5;
+    public float F0;
+    public float F1;
+    public float F2;
+    public float F3;
+    public nint Ptr;
+    public bool Flag;
+}
+
+public sealed class GpuCommandBuffer {
+    private GpuCommand[] commands;
+    private int count;
+    private long executedCommandTotal;
+    private long executedSubmitCount;
+
+    public GpuCommandBuffer() {
+        this.commands = new GpuCommand[64];
+        this.count = 0;
+    }
+
+    public GpuCommandBuffer(int initialCapacity) {
+        int cap = initialCapacity > 8 ? initialCapacity : 8;
+        this.commands = new GpuCommand[cap];
+        this.count = 0;
+    }
+
+    public int Count {
+        get { return this.count; }
+    }
+
+    public int Capacity {
+        get { return this.commands.Length; }
+    }
+
+    public long ExecutedCommandTotal {
+        get { return this.executedCommandTotal; }
+    }
+
+    public long ExecutedSubmitCount {
+        get { return this.executedSubmitCount; }
+    }
+
+    public void Reset() {
+        this.count = 0;
+    }
+
+    private void EnsureSpace() {
+        if (this.count < this.commands.Length) { return; }
+        int nextCap = this.commands.Length * 2;
+        GpuCommand[] next = new GpuCommand[nextCap];
+        for (int i = 0; i < this.count; i = i + 1) {
+            next[i] = this.commands[i];
+        }
+        this.commands = next;
+    }
+
+    public void BindTarget(GpuTargetHandle target, int vpX, int vpY, int vpW, int vpH) {
+        this.EnsureSpace();
+        GpuCommand cmd = new GpuCommand();
+        cmd.Op = GpuCommandOp.BindTarget;
+        cmd.HandleA = target.Raw;
+        cmd.I0 = vpX;
+        cmd.I1 = vpY;
+        cmd.I2 = vpW;
+        cmd.I3 = vpH;
+        this.commands[this.count] = cmd;
+        this.count = this.count + 1;
+    }
+
+    public void Clear(GpuTargetHandle target, bool scissored, int x0, int y0, int x1, int y1,
+                      float r, float g, float b, float a) {
+        this.EnsureSpace();
+        GpuCommand cmd = new GpuCommand();
+        cmd.Op = GpuCommandOp.Clear;
+        cmd.HandleA = target.Raw;
+        cmd.Flag = scissored;
+        cmd.I0 = x0;
+        cmd.I1 = y0;
+        cmd.I2 = x1;
+        cmd.I3 = y1;
+        cmd.F0 = r;
+        cmd.F1 = g;
+        cmd.F2 = b;
+        cmd.F3 = a;
+        this.commands[this.count] = cmd;
+        this.count = this.count + 1;
+    }
+
+    public void BindTexture(int unit, GpuTextureHandle tex) {
+        this.EnsureSpace();
+        GpuCommand cmd = new GpuCommand();
+        cmd.Op = GpuCommandOp.BindTexture;
+        cmd.I0 = unit;
+        cmd.HandleA = tex.Raw;
+        this.commands[this.count] = cmd;
+        this.count = this.count + 1;
+    }
+
+    public void SetBlend(int blendMode) {
+        this.EnsureSpace();
+        GpuCommand cmd = new GpuCommand();
+        cmd.Op = GpuCommandOp.SetBlend;
+        cmd.I0 = blendMode;
+        this.commands[this.count] = cmd;
+        this.count = this.count + 1;
+    }
+
+    public void Blit(GpuTargetHandle src, int sx, int sy, GpuTargetHandle dst, int dx, int dy, int w, int h) {
+        this.EnsureSpace();
+        GpuCommand cmd = new GpuCommand();
+        cmd.Op = GpuCommandOp.Blit;
+        cmd.HandleA = src.Raw;
+        cmd.HandleB = dst.Raw;
+        cmd.I0 = sx;
+        cmd.I1 = sy;
+        cmd.I2 = dx;
+        cmd.I3 = dy;
+        cmd.I4 = w;
+        cmd.I5 = h;
+        this.commands[this.count] = cmd;
+        this.count = this.count + 1;
+    }
+
+    public void DrawShapes(nint instances, int quadCount, float vpW, float vpH, bool straightOver) {
+        if (quadCount <= 0) { return; }
+        this.EnsureSpace();
+        GpuCommand cmd = new GpuCommand();
+        cmd.Op = GpuCommandOp.DrawShapes;
+        cmd.Ptr = instances;
+        cmd.I0 = quadCount;
+        cmd.F0 = vpW;
+        cmd.F1 = vpH;
+        cmd.Flag = straightOver;
+        this.commands[this.count] = cmd;
+        this.count = this.count + 1;
+    }
+
+    public void Flush() {
+        this.EnsureSpace();
+        GpuCommand cmd = new GpuCommand();
+        cmd.Op = GpuCommandOp.Flush;
+        this.commands[this.count] = cmd;
+        this.count = this.count + 1;
+    }
+
+    public void InvalidateState() {
+        this.EnsureSpace();
+        GpuCommand cmd = new GpuCommand();
+        cmd.Op = GpuCommandOp.InvalidateState;
+        this.commands[this.count] = cmd;
+        this.count = this.count + 1;
+    }
+
+    public int Execute(IGpuDevice dev) {
+        int n = this.count;
+        if (dev == null || n <= 0) {
+            this.count = 0;
+            return 0;
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            GpuCommand c = this.commands[i];
+            if (c.Op == GpuCommandOp.BindTarget) {
+                dev.BindTarget(c.HandleA, c.I0, c.I1, c.I2, c.I3);
+            } else if (c.Op == GpuCommandOp.Clear) {
+                dev.Clear(c.HandleA, c.Flag, c.I0, c.I1, c.I2, c.I3, c.F0, c.F1, c.F2, c.F3);
+            } else if (c.Op == GpuCommandOp.BindTexture) {
+                dev.BindTexture(c.I0, c.HandleA);
+            } else if (c.Op == GpuCommandOp.SetBlend) {
+                dev.SetBlend(c.I0);
+            } else if (c.Op == GpuCommandOp.Blit) {
+                dev.Blit(c.HandleA, c.I0, c.I1, c.HandleB, c.I2, c.I3, c.I4, c.I5);
+            } else if (c.Op == GpuCommandOp.DrawShapes) {
+                dev.DrawShapes(c.Ptr, c.I0, c.F0, c.F1, c.Flag);
+            } else if (c.Op == GpuCommandOp.Flush) {
+                dev.Flush();
+            } else if (c.Op == GpuCommandOp.InvalidateState) {
+                dev.InvalidateState();
+            }
+        }
+        this.executedCommandTotal = this.executedCommandTotal + (long)n;
+        this.executedSubmitCount = this.executedSubmitCount + 1L;
+        this.count = 0;
+        return n;
+    }
+}

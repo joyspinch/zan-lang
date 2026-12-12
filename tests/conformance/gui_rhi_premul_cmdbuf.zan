@@ -1,0 +1,191 @@
+// gui_rhi_premul_cmdbuf.zan: 验证 B-ID242 Phase 1 核心不变量：
+// 1) 强类型 GPU 句柄 (GpuTextureHandle/GpuTargetHandle/GpuProgramHandle/GpuBufferHandle/GpuVertexArrayHandle/GpuFramebufferHandle)
+// 2) GpuCommandBuffer 录制、回放与稳态 Reset 零堆分配
+// 3) PremultipliedAlpha 表面走 GpuBlend.PremulOver 硬件混合并消除 EnsureDestinationSnapshot (Blit) 停顿
+// 4) GuiGlContext.DisallowRuntimeReadback 零回读门禁
+
+using System;
+using Zan.Gui.Engine.Core;
+using Zan.Gui.Graphics.Gpu;
+using Zan.Gui.Graphics.Gl;
+
+namespace Conf;
+
+sealed class MockGpuDevice : IGpuDevice {
+    private uint nextId = 1U;
+    public int BlitCount;
+    public int DrawShapesCount;
+    public int LastBlend;
+    public int PremulOverCount;
+    public int ReadPixelsCount;
+    public int ClearCount;
+    public int BindTargetCount;
+    public int BindTextureCount;
+    public int FlushCount;
+    public bool LastStraightOver;
+
+    public string Name() { return "mock"; }
+    public bool Initialize() { return true; }
+    public string LastError() { return ""; }
+    public bool SupportsBlur() { return false; }
+    public bool IsGles() { return false; }
+    public int MaxTextureSize() { return 4096; }
+    public bool MakeCurrent() { return true; }
+    public void ReleaseCurrent() {}
+    public bool SupportsBlit() { return true; }
+    public bool SupportsMaxBlend() { return true; }
+    public bool SwapsRedBlue(int format) { return false; }
+
+    public uint CreateTexture(int width, int height, int format, int minFilter, int magFilter) {
+        uint id = this.nextId;
+        this.nextId = this.nextId + 1U;
+        return id;
+    }
+    public bool ResizeTexture(uint tex, int width, int height) { return tex != 0U; }
+    public void UploadTexture(uint tex, int x, int y, int w, int h, nint pixels, int rowLength) {}
+    public bool GenerateMipmaps(uint tex) { return false; }
+    public void SetTextureFilter(uint tex, int minFilter, int magFilter) {}
+    public bool TakeError() { return false; }
+    public void DestroyTexture(uint tex) {}
+
+    public uint CreateTarget(uint colorTex) {
+        uint id = this.nextId;
+        this.nextId = this.nextId + 1U;
+        return id;
+    }
+    public void DestroyTarget(uint target) {}
+
+    public void Clear(uint target, bool scissored, int x0, int y0, int x1, int y1, float r, float g, float b, float a) {
+        this.ClearCount = this.ClearCount + 1;
+    }
+
+    public void Blit(uint srcTarget, int sx, int sy, uint dstTarget, int dx, int dy, int w, int h) {
+        this.BlitCount = this.BlitCount + 1;
+    }
+
+    public void ReadPixels(uint target, int x, int y, int w, int h, nint dst) {
+        this.ReadPixelsCount = this.ReadPixelsCount + 1;
+    }
+
+    public void BindTarget(uint target, int vpX, int vpY, int vpW, int vpH) {
+        this.BindTargetCount = this.BindTargetCount + 1;
+    }
+
+    public void BindTexture(int unit, uint tex) {
+        this.BindTextureCount = this.BindTextureCount + 1;
+    }
+
+    public void SetBlend(int blend) {
+        this.LastBlend = blend;
+        if (blend == GpuBlend.PremulOver) {
+            this.PremulOverCount = this.PremulOverCount + 1;
+        }
+    }
+
+    public void DrawShapes(nint instances, int quadCount, float vpW, float vpH, bool straightOver) {
+        this.DrawShapesCount = this.DrawShapesCount + 1;
+        this.LastStraightOver = straightOver;
+    }
+
+    public void DrawBlurPass(GpuBlurPass p) {}
+    public void DrawBlurComposite(GpuBlurComposite c) {}
+    public void DrawColorMatrix(GpuBlurPass p, float[] m) {}
+    public void InvalidateState() {}
+    public void Flush() { this.FlushCount = this.FlushCount + 1; }
+    public void Finish() {}
+    public bool Present(uint target, nint hostWindow, int width, int height) { return true; }
+    public bool PresentRegion(uint target, nint hostWindow, int width, int height, int dx0, int dy0, int dx1, int dy1) { return true; }
+    public void DropWindow(nint hostWindow) {}
+    public void Dispose() {}
+}
+
+class Program {
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.WriteLine("FAIL " + label);
+            Environment.Exit(1);
+        }
+    }
+
+    static void Main() {
+        // 1. Strongly-typed GPU handles
+        GpuTextureHandle texNone = GpuTextureHandle.Invalid;
+        GpuTextureHandle texA = new GpuTextureHandle(7U);
+        GpuTargetHandle tgtA = new GpuTargetHandle(11U);
+        GpuProgramHandle progA = new GpuProgramHandle(13U);
+        GpuBufferHandle bufA = new GpuBufferHandle(17U);
+        GpuVertexArrayHandle vaoA = new GpuVertexArrayHandle(19U);
+        GpuFramebufferHandle fboA = new GpuFramebufferHandle(23U);
+        Check(!texNone.IsValid && texNone.Raw == 0U, "handle_none");
+        Check(texA.IsValid && texA.Raw == 7U, "handle_tex");
+        Check(tgtA.IsValid && tgtA.Raw == 11U, "handle_tgt");
+        Check(progA.IsValid && progA.Raw == 13U, "handle_prog");
+        Check(bufA.IsValid && bufA.Raw == 17U, "handle_buf");
+        Check(vaoA.IsValid && vaoA.Raw == 19U, "handle_vao");
+        Check(fboA.IsValid && fboA.Raw == 23U, "handle_fbo");
+
+        // 2. GpuCommandBuffer record, execute, and steady-state Reset reuse
+        MockGpuDevice cmdDev = new MockGpuDevice();
+        GpuCommandBuffer cmd = new GpuCommandBuffer(16);
+        int initCap = cmd.Capacity;
+        for (int frame = 0; frame < 4; frame = frame + 1) {
+            cmd.Reset();
+            cmd.BindTarget(tgtA, 0, 0, 128, 128);
+            cmd.Clear(tgtA, false, 0, 0, 128, 128, 0.0f, 0.0f, 0.0f, 0.0f);
+            cmd.BindTexture(2, texA);
+            cmd.SetBlend(GpuBlend.PremulOver);
+            cmd.DrawShapes((nint)0, 3, 128.0f, 128.0f, false);
+            cmd.Flush();
+            int ran = cmd.Execute(cmdDev);
+            Check(ran == 6, "cmdbuf_ran");
+        }
+        Check(cmd.Capacity == initCap, "cmdbuf_zero_realloc");
+        Check(cmd.ExecutedSubmitCount == 4L && cmd.ExecutedCommandTotal == 24L, "cmdbuf_totals");
+        Check(cmdDev.BindTargetCount == 4 && cmdDev.ClearCount == 4 && cmdDev.BindTextureCount == 4, "cmdbuf_dev_calls");
+        Check(cmdDev.PremulOverCount == 4 && cmdDev.DrawShapesCount == 4 && cmdDev.FlushCount == 4, "cmdbuf_blend_draw");
+
+        // 3. Straight-alpha vs PremultipliedAlpha surface (zero snapshot Blit on PremulOver)
+        MockGpuDevice mock = new MockGpuDevice();
+        GuiGlBackend backend = new GuiGlBackend(true, mock);
+        Check(backend.IsGpuActive, "backend_gpu_active");
+
+        // 3a. Non-opaque straight-alpha surface triggers shader-over + snapshot Blit
+        GuiSurface straightSurf = new GuiSurface(64, 64);
+        backend.ClearRect(straightSurf, 0, 0, 64, 64, 0x00000000U);
+        backend.FillRect(straightSurf, 4, 4, 32, 32, 0x80FF0000U);
+        backend.FillRect(straightSurf, 12, 12, 32, 32, 0x8000FF00U);
+        backend.Flush(straightSurf);
+        long straightBlits = backend.Batcher.DestinationSnapshotBlits;
+        Check(straightBlits >= 2L && mock.BlitCount >= 2, "straight_alpha_blits");
+
+        // 3b. PremultipliedAlpha surface eliminates snapshot Blits and uses GpuBlend.PremulOver
+        GuiSurface premulSurf = new GuiSurface(64, 64);
+        Check(backend.SetSurfacePremultipliedAlpha(premulSurf, true), "set_premul_true");
+        Check(backend.GetSurfacePremultipliedAlpha(premulSurf), "get_premul_true");
+        long blitsBefore = backend.Batcher.DestinationSnapshotBlits;
+        int mockBlitsBefore = mock.BlitCount;
+        int premulBefore = mock.PremulOverCount;
+
+        backend.ClearRect(premulSurf, 0, 0, 64, 64, 0x00000000U);
+        backend.FillRect(premulSurf, 4, 4, 32, 32, 0x80FF0000U);
+        backend.FillRect(premulSurf, 12, 12, 32, 32, 0x8000FF00U);
+        backend.Flush(premulSurf);
+
+        Check(backend.Batcher.DestinationSnapshotBlits == blitsBefore, "premul_zero_snapshot_blits");
+        Check(mock.BlitCount == mockBlitsBefore, "premul_zero_device_blits");
+        Check(mock.PremulOverCount > premulBefore, "premul_used_premul_over_blend");
+        Check(!mock.LastStraightOver, "premul_not_straight_over");
+
+        // 4. DisallowRuntimeReadback zero-readback gate
+        backend.Context.DisallowRuntimeReadback = true;
+        backend.ReadPixels(premulSurf);
+        Check(backend.Context.ReadbackCount == 0L && mock.ReadPixelsCount == 0, "readback_blocked");
+
+        backend.Context.DisallowRuntimeReadback = false;
+        backend.ReadPixels(premulSurf);
+        Check(backend.Context.ReadbackCount == 1L && mock.ReadPixelsCount == 1, "readback_allowed");
+
+        backend.Dispose();
+        Console.WriteLine("PASS gui_rhi_premul_cmdbuf");
+    }
+}
