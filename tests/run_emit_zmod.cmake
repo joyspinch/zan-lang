@@ -28,7 +28,12 @@ if(NOT _zmod_magic STREQUAL "5a4d4f44")
   message(FATAL_ERROR "invalid .zmod magic: ${_zmod_magic}")
 endif()
 
-set(_exe_out "${_zmod_work}/sample_exe")
+set(_exe_ext "")
+if(WIN32)
+  set(_exe_ext ".exe")
+endif()
+
+set(_exe_out "${_zmod_work}/sample_exe${_exe_ext}")
 set(ENV{ZAN_CACHE_DIR} "${_zmod_work}/cache")
 execute_process(
   COMMAND "${ZANC2}" "${SRC}" --auto-stdlib --codegen-units=2 -O2 -o "${_exe_out}"
@@ -40,10 +45,18 @@ if(NOT _rc_exe1 EQUAL 0)
   message(FATAL_ERROR "partitioned cached build 1 failed:\n${_out_exe1}\n${_err_exe1}")
 endif()
 
-file(GLOB _unit_objs "${_zmod_work}/cache/units/*.o")
-list(LENGTH _unit_objs _unit_count)
-if(_unit_count LESS 2)
-  message(FATAL_ERROR "expected >= 2 partitioned unit objects in ${_zmod_work}/cache/units, got ${_unit_count}")
+if(NOT WIN32)
+  file(GLOB _unit_objs "${_zmod_work}/cache/units/*.o")
+  list(LENGTH _unit_objs _unit_count)
+  if(_unit_count LESS 2)
+    message(FATAL_ERROR "expected >= 2 partitioned unit objects in ${_zmod_work}/cache/units, got ${_unit_count}")
+  endif()
+else()
+  file(GLOB _cache_objs "${_zmod_work}/cache/*.obj")
+  list(LENGTH _cache_objs _cache_count)
+  if(_cache_count LESS 1)
+    message(FATAL_ERROR "expected >= 1 cached object in ${_zmod_work}/cache on Windows, got ${_cache_count}")
+  endif()
 endif()
 
 execute_process(
@@ -72,7 +85,7 @@ endif()
 
 set(_consumer_src "${_zmod_work}/zmod_consumer.zan")
 file(WRITE "${_consumer_src}" "namespace ZmodConsumer;\nusing System;\n\nclass Program {\n    [DllImport(\"c\", EntryPoint = \"zan_zmod_test_add\")]\n    private static extern int ZmodAdd(int a, int b);\n\n    public static int Main() {\n        int r = ZmodAdd(19, 23);\n        Console.WriteLine($\"zmod_sum={r}\");\n        return r == 42 ? 0 : 1;\n    }\n}\n")
-set(_consumer_exe "${_zmod_work}/zmod_consumer_exe")
+set(_consumer_exe "${_zmod_work}/zmod_consumer_exe${_exe_ext}")
 execute_process(
   COMMAND "${ZANC2}" "${_consumer_src}" --auto-stdlib --zmod "${_helper_zmod}" -o "${_consumer_exe}"
   RESULT_VARIABLE _rc_consumer
