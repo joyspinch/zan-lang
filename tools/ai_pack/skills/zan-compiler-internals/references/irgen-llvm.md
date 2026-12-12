@@ -1113,3 +1113,9 @@ JSON / 文件 / 线程 / async 四项对 Go 跑出三个问题：
    规则：区域内非入口块只能由"扫描继续到分支"的区域块进入（`late_region_t.cont`）；在 release
    或补偿点结束的块不算区域内前驱。排查法：`ZAN_NO_LATE_ARC=1` 消失即锁定 late ARC，再按函数
    二分哪个调用不内联时出现。
+
+## 51. 大型值类型的局部清零与复制（2026-12-12，Windows x64）
+
+`--publish -O2` 的异步小程序会按需编入崩溃日志代码。日志中 4–8 KiB 的 `InlineArray` 缓冲区若按聚合值整体 `load`、`store`，LLVM 20 的 SROA、EarlyCSE、InstCombine 会展开大量元素。只改 `new` 的清零仍会留下入口初始化和临时值复制，单个 4 KiB 缓冲区的独立 LLVM 探针峰值就超过 500 MiB。
+
+用 `ZAN_CODEGEN_TIME=1` 配合 `--time --no-build-cache` 区分建模、优化和发射。分析发布路径时保留运行库源码和链接模式，另加 `--emit-ir <文件.ll>`，单用 `-c` 会改变运行库选择。大块局部值清零用 `memset`，同类型复制用可重叠的 `memmove`，按目标布局取实际大小，避免额外对齐假设。不同类型继续走转换逻辑。回归见 `large_aggregate_copy` 和 `co_sched_lockfree_burst`。

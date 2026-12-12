@@ -720,6 +720,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|x64)$")
 endif()
 
 
+if(WIN32)
+  add_test(NAME compiler_windows_gpu_preference
+    COMMAND ${CMAKE_COMMAND} -DZANC=${_zanc2_tool_compiler}
+      -DROOT=${CMAKE_SOURCE_DIR}
+      -DWORK=${CMAKE_BINARY_DIR}/cases/compiler_windows_gpu_preference
+      -P ${CMAKE_SOURCE_DIR}/tests/run_windows_gpu_preference.cmake)
+  set_tests_properties(compiler_windows_gpu_preference PROPERTIES TIMEOUT 420)
+endif()
+
 add_test(NAME unit_zan_pm_cli
     COMMAND ${CMAKE_COMMAND}
       -DZAN_PM=${_zan_pm_exe}

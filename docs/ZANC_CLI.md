@@ -429,6 +429,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--target <name>` | 本机 | 交叉编译（§3 全表） |
 | `--list-targets` | — | 列出全部目标后退出 |
 | `--subsystem <console\|windows>` | 自动 | PE 子系统（仅 Windows）；GUI 程序自动推断 windows |
+| `--prefer-high-performance-gpu` | 关闭 | 仅生成 Windows EXE 时导出值为 1 的 32 位变量 `NvOptimusEnablement` 和 `AmdPowerXpressRequestHighPerformance`。双显卡设备上的游戏或 3D 应用可用 `zanc main.zan --auto-stdlib --publish --prefer-high-performance-gpu -o game.exe` 请求高性能显卡。实际选择受系统和驱动设置影响，可能增加耗电。其他平台和库、对象文件忽略此选项。已有原生对象导出同名符号时请勿重复启用。 |
 | `--stdlib-path <dir>` | 自动定位 | 指定 stdlib 根目录（测试门用；拉入仍按需） |
 | `--auto-stdlib` | **开** | 自动定位 stdlib 与已安装包，**按需拉入**用到的命名空间；显式传等于重申默认 |
 | `--no-stdlib` | — | 关自动 stdlib **和**包发现；`--no-packages` 只关包 |

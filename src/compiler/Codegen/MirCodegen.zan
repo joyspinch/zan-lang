@@ -1676,7 +1676,7 @@ public partial class MirCodegen {
                 this.builder.BuildStore(paramVal, slot);
                 paramIdx = paramIdx + 1;
             } else {
-                this.builder.BuildStore(this.ctx.ConstNull(llTy), slot);
+                this.ZeroLocalSlot(slot, loc.TypeId, llTy);
             }
 
             if (this.debugInfo != null && this.debugInfo.IsEnabled) {
@@ -1908,23 +1908,14 @@ public partial class MirCodegen {
                 return;
             }
 
-            case MirOp.ConstNull: {
-                nint ty = this.mapper.MapType(inst.TypeId);
-                this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(ty), inst.TypeId);
+            case MirOp.ConstNull:
+                this.EmitLocalNull(inst);
                 return;
-            }
 
             case MirOp.Copy:
-            case MirOp.Move: {
-                if (inst.DstLocal < 0 || inst.SrcA < 0) { return; }
-                MirLocal srcLoc = this.curFunc.Locals[inst.SrcA];
-                MirLocal dstLoc = this.curFunc.Locals[inst.DstLocal];
-                nint val = this.LoadLocal(inst.SrcA);
-                if (val == 0) { return; }
-                val = this.CoerceValue(val, srcLoc.TypeId, dstLoc.TypeId);
-                this.StoreLocalRaw(inst.DstLocal, val, dstLoc.TypeId);
+            case MirOp.Move:
+                this.EmitLocalCopy(inst);
                 return;
-            }
 
             case MirOp.Load: {
                 nint ptr = this.LoadLocal(inst.SrcA);
@@ -2984,18 +2975,7 @@ public partial class MirCodegen {
         // Value struct / InlineArray (regular or concrete generic struct): zero-initialize stack local slot directly.
         if ((spec != null && spec.IsStruct) || this.mapper.IsStructValueType(inst.TypeId) ||
             this.mir.Types.GetType(inst.TypeId).Kind == TypeKind.InlineArray) {
-            int sz = this.mapper.GetTypeSizeBytes(inst.TypeId);
-            if (sz > 64) {
-                this.builder.BuildMemSet(
-                    this.curLocalPtrs[inst.DstLocal],
-                    this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false),
-                    this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)sz, false),
-                    8U
-                );
-            } else {
-                nint stTy = this.mapper.MapType(inst.TypeId);
-                this.builder.BuildStore(this.ctx.ConstNull(stTy), this.curLocalPtrs[inst.DstLocal]);
-            }
+            this.ZeroLocalSlot(this.curLocalPtrs[inst.DstLocal], inst.TypeId, this.mapper.MapType(inst.TypeId));
             return;
         }
 
@@ -4587,6 +4567,57 @@ public partial class MirCodegen {
     }
 
     // ---- Local Load/Store & Value Coercion Helpers ----
+
+    // Whole-value loads/stores of large inline arrays can make LLVM SROA expand thousands
+    // of elements. Keep them as memory operations, sized by the target's actual allocation.
+    private long LargeAggregateBytes(int typeId) {
+        TypeKind kind = this.mir.Types.GetType(typeId).Kind;
+        if (kind != TypeKind.InlineArray && kind != TypeKind.Struct && kind != TypeKind.GenericInst) { return 0L; }
+        if (this.mapper.GetTypeSizeBytes(typeId) <= 64) { return 0L; }
+        long size = this.tm.AbiSizeOf(this.mapper.MapType(typeId));
+        return size > 64L ? size : 0L;
+    }
+
+    private bool TryZeroLargeAggregate(nint slot, int typeId) {
+        long bytes = this.LargeAggregateBytes(typeId);
+        if (bytes <= 0) { return false; }
+        this.builder.BuildMemSet(slot, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false),
+            this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)bytes, false), 1U);
+        return true;
+    }
+
+    private void ZeroLocalSlot(nint slot, int typeId, nint llTy) {
+        if (!this.TryZeroLargeAggregate(slot, typeId)) {
+            this.builder.BuildStore(this.ctx.ConstNull(llTy), slot);
+        }
+    }
+
+    private void EmitLocalNull(MirInst inst) {
+        int dst = inst.DstLocal;
+        if (dst < 0 || dst >= this.curLocalPtrs.Length || this.curLocalPtrs[dst] == 0) { return; }
+        if (this.curFunc.Locals[dst].TypeId == inst.TypeId && this.TryZeroLargeAggregate(this.curLocalPtrs[dst], inst.TypeId)) {
+            return;
+        }
+        this.StoreLocalRaw(dst, this.ctx.ConstNull(this.mapper.MapType(inst.TypeId)), inst.TypeId);
+    }
+
+    private void EmitLocalCopy(MirInst inst) {
+        int dst = inst.DstLocal;
+        int src = inst.SrcA;
+        if (dst < 0 || src < 0 || this.curLocalPtrs[dst] == 0 || this.curLocalPtrs[src] == 0) { return; }
+        int srcType = this.curFunc.Locals[src].TypeId;
+        int dstType = this.curFunc.Locals[dst].TypeId;
+        if (srcType == dstType) {
+            long bytes = this.LargeAggregateBytes(srcType);
+            if (bytes > 0) {
+                // Preserve load-before-store semantics even for overlapping frame slots.
+                this.builder.BuildMemMove(this.curLocalPtrs[dst], 1U, this.curLocalPtrs[src], 1U,
+                    this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)bytes, false));
+                return;
+            }
+        }
+        this.StoreLocalRaw(dst, this.LoadLocal(src), srcType);
+    }
 
     private nint LoadLocal(int localId) {
         if (localId < 0 || localId >= this.curLocalPtrs.Length) {
