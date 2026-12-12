@@ -237,40 +237,80 @@ public class DownloadJob {
             }
             DownloadItem it = job.items[i];
             job.Begin(i, it);
-            long n = 0 - 1;
-            // 传输里任何一处抛出（DNS、TLS、断开的套接字）都必须变成一条
-            // 可读的错误：不接住的话 worker 静静死掉，界面会一直等下去。
-            try {
-                n = await job.FetchAsync(it);
-            } catch (Exception ex) {
-                string detail = job.downloadError;
-                if (detail == "") { detail = ex.Message; }
-                job.SetFail("下载 " + it.name + " 失败：" + detail);
-                job.Finish();
-                return;
-            }
-            if (n == 0 - 2) {
-                job.SetStage(DownloadStage.Cancelled);
-                job.SetError("下载已取消");
-                job.Finish();
-                return;
-            }
-            if (n <= 0) {
-                string detail2 = job.downloadError;
-                if (detail2 == "") { detail2 = "未知下载阶段"; }
-                job.SetFail("下载 " + it.name + " 失败（传输返回 "
-                    + Convert.ToString(n) + "，下载阶段：" + detail2 + "）");
-                job.Finish();
-                return;
-            }
-            if (it.sha1 != "") {
-                job.SetStage(DownloadStage.Verify);
-                if (!Sha1.VerifyFile(it.localPath, it.sha1)) {
-                    // 半截或损坏的文件留着只会让下一次续传接到坏字节上。
+            bool verified = false;
+            if (File.Exists(it.localPath)) {
+                long existingSize = File.GetSize64(it.localPath);
+                if (it.size > 0 && existingSize > it.size) {
+                    // 本地残留文件超出预期长度，直接清理从头下载，避免触发 416 死循环。
                     File.Delete(it.localPath);
-                    job.SetFail(it.name + " 校验失败（SHA-1 不符）");
+                    File.Delete(it.ProgressFile());
+                } else if (it.sha1 != "" && (it.size <= 0 || existingSize == it.size)) {
+                    job.SetStage(DownloadStage.Verify);
+                    if (Sha1.VerifyFile(it.localPath, it.sha1)) {
+                        verified = true;
+                    } else if (it.size > 0 && existingSize == it.size) {
+                        // 大小已满但校验不通过，说明本地归档损坏，清理后重下。
+                        File.Delete(it.localPath);
+                        File.Delete(it.ProgressFile());
+                    }
+                    if (!verified) {
+                        job.SetStage(DownloadStage.Download);
+                    }
+                }
+            }
+            if (!verified) {
+                long n = 0 - 1;
+                // 传输里任何一处抛出（DNS、TLS、断开的套接字）都必须变成一条
+                // 可读的错误：不接住的话 worker 静静死掉，界面会一直等下去。
+                try {
+                    n = await job.FetchAsync(it);
+                } catch (Exception ex) {
+                    string detail = job.downloadError;
+                    if (detail == "") { detail = ex.Message; }
+                    job.SetFail("下载 " + it.name + " 失败：" + detail);
                     job.Finish();
                     return;
+                }
+                if (n <= 0 && job.downloadError.IndexOf("416") >= 0
+                    && File.Exists(it.localPath)) {
+                    // 远端 416（本地偏移与远端不一致或 CDN 未返回 Content-Range）：
+                    // 清掉本地残留文件后从字节 0 重试一次。
+                    File.Delete(it.localPath);
+                    File.Delete(it.ProgressFile());
+                    try {
+                        n = await job.FetchAsync(it);
+                    } catch (Exception ex2) {
+                        string detail3 = job.downloadError;
+                        if (detail3 == "") { detail3 = ex2.Message; }
+                        job.SetFail("下载 " + it.name + " 失败：" + detail3);
+                        job.Finish();
+                        return;
+                    }
+                }
+                if (n == 0 - 2) {
+                    job.SetStage(DownloadStage.Cancelled);
+                    job.SetError("下载已取消");
+                    job.Finish();
+                    return;
+                }
+                if (n <= 0) {
+                    string detail2 = job.downloadError;
+                    if (detail2 == "") { detail2 = "未知下载阶段"; }
+                    job.SetFail("下载 " + it.name + " 失败（传输返回 "
+                        + Convert.ToString(n) + "，下载阶段：" + detail2 + "）");
+                    job.Finish();
+                    return;
+                }
+                if (it.sha1 != "") {
+                    job.SetStage(DownloadStage.Verify);
+                    if (!Sha1.VerifyFile(it.localPath, it.sha1)) {
+                        // 半截或损坏的文件留着只会让下一次续传接到坏字节上。
+                        File.Delete(it.localPath);
+                        File.Delete(it.ProgressFile());
+                        job.SetFail(it.name + " 校验失败（SHA-1 不符）");
+                        job.Finish();
+                        return;
+                    }
                 }
             }
             if (it.extractTo != "" || it.installer != null) {
