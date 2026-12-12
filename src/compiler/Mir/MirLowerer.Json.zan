@@ -1,0 +1,63 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// B-ID246 compile-time JSON static codec call lowering:
+// Rewrites Zan.Json.Json.Serialize<T>(obj) -> T.ZanJsonSerialize(obj) and
+// Zan.Json.Json.Deserialize<T>(json) -> T.ZanJsonDeserialize(json) whenever T
+// has a compile-time synthesized static codec (from JsonCodecDesugarer),
+// eliminating typeof(T), TypeInfo lookup, and CreateInstance() reflection.
+public partial class MirLowerer {
+    private int TryLowerJsonStaticCall(int nodeId, AstNode callee, int callSymId, int exprType) {
+        if (callSymId <= 0 || this.Interner == null) { return -1; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.ListLen != 1) { return -1; }
+
+        Symbol cs = this.Sema.Symbols.GetSymbol(callSymId);
+        if (!cs.IsValid() || !cs.IsStatic()) { return -1; }
+        string full = cs.FullNameId > 0 ? this.Interner.Get(cs.FullNameId) : "";
+        bool isSer = full == "Zan.Json.Json.Serialize";
+        bool isDes = full == "Zan.Json.Json.Deserialize";
+        if (!isSer && !isDes) { return -1; }
+
+        int argNodeId = this.Arena.GetChild(nodeId, 0);
+        int targetTypeId = 0;
+        if (isDes) {
+            targetTypeId = exprType;
+        } else {
+            // For Json.Serialize<T>(obj), T may be explicit or inferred from arg0.
+            List<int> mta = this.ResolveCallMethodTypeArgs(n, callSymId, 0, null);
+            if (mta != null && mta.Count == 1 && mta[0] > 0) {
+                targetTypeId = mta[0];
+            } else {
+                targetTypeId = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(argNodeId));
+            }
+        }
+        if (targetTypeId <= 0) { return -1; }
+        SemaType ti = this.Sema.Types.GetType(targetTypeId);
+        if (ti.Kind != TypeKind.Class || ti.SymId <= 0) { return -1; }
+
+        string staticMethodName = isSer ? "ZanJsonSerialize" : "ZanJsonDeserialize";
+        int staticSymId = this.Sema.Symbols.LookupDirectMember(ti.SymId, this.Interner.Intern(staticMethodName));
+        if (staticSymId <= 0) { return -1; }
+        Symbol sms = this.Sema.Symbols.GetSymbol(staticSymId);
+        if (!sms.IsValid() || !sms.IsStatic() || sms.Kind != SymbolKind.Method || this.Sema.Symbols.GetParamCount(staticSymId) != 1) {
+            return -1;
+        }
+
+        int argLoc = this.LowerExpr(argNodeId);
+        List<int> args = new List<int>();
+        args.Add(argLoc);
+        int retType = isSer ? this.Sema.Types.TypeString : targetTypeId;
+        int dst = this.AllocTemp(retType, n.Span);
+        this.EmitCallOrInvoke(dst, retType, staticSymId, args, false, false, -1, n.Span);
+        if (this.NeedsArcType(retType)) {
+            this.TrackOwnedTemp(dst);
+        }
+        return dst;
+    }
+}

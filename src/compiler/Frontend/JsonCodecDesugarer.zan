@@ -1,0 +1,595 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// B-ID246 compile-time JSON static codec desugaring:
+// When Zan.Json.IJsonStaticCodec is present in the compilation units,
+// eligible DTO classes referenced by Json.Serialize<T>/Json.Deserialize<T>
+// (or marked [JsonSerializable]) automatically implement IJsonStaticCodec
+// and gain static ZanJsonSerialize / ZanJsonReadFrom / ZanJsonDeserialize
+// methods, eliminating runtime reflection on DTO serialization/deserialization.
+internal class JsonFieldSpec {
+    public string MemberName;
+    public string JsonName;
+    public string TypeText;
+    public string ShortType;
+    public int Kind; // 1=string, 2=int, 3=short, 4=byte, 5=sbyte, 6=ushort, 7=uint, 8=long, 9=double, 10=float, 11=bool, 12=JsonValue, 13=List/Dict, 14=NestedClass
+    public bool Writable;
+    public bool Required;
+    public string DefaultValue;
+    public bool HasDefault;
+}
+
+public class JsonCodecDesugarer {
+    public static void DesugarAll(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        List<int> unitRoots
+    ) {
+        if (arena == null || interner == null || unitRoots == null || unitRoots.Count == 0) {
+            return;
+        }
+        if (!JsonCodecDesugarer.HasJsonCodecInterface(arena, interner, unitRoots)) {
+            return;
+        }
+
+        // Pass 1: collect all declared class names and seed target DTO names from Json.*<T> calls / [JsonSerializable].
+        HashSet<string> allClasses = new HashSet<string>();
+        HashSet<string> targetNames = new HashSet<string>();
+        Dictionary<string, List<string>> classFieldTypes = new Dictionary<string, List<string>>();
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            JsonCodecDesugarer.ScanUnit(arena, interner, unitRoots[u], "", allClasses, targetNames, classFieldTypes);
+        }
+        if (targetNames.Count() == 0) {
+            return;
+        }
+
+        // Transitive closure: include nested DTO classes referenced by target DTO fields.
+        List<string> work = new List<string>();
+        foreach (string tn in targetNames) { work.Add(tn); }
+        int wi = 0;
+        while (wi < work.Count) {
+            string cur = work[wi];
+            wi = wi + 1;
+            List<string> fts = null;
+            if (classFieldTypes.TryGetValue(cur, out fts) && fts != null) {
+                for (int i = 0; i < fts.Count; i = i + 1) {
+                    string ft = fts[i];
+                    if (allClasses.Contains(ft) && !targetNames.Contains(ft)) {
+                        targetNames.Add(ft);
+                        work.Add(ft);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: synthesize static codec methods on eligible target classes.
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, unitRoots[u], "", allClasses, targetNames);
+        }
+    }
+
+    private static bool HasJsonCodecInterface(AstArena arena, StringInterner interner, List<int> unitRoots) {
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            if (JsonCodecDesugarer.FindCodecInNode(arena, interner, unitRoots[u], "")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool FindCodecInNode(AstArena arena, StringInterner interner, int nodeId, string curNs) {
+        if (nodeId < 0) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.InterfaceDecl && n.NameId > 0) {
+            return curNs == "Zan.Json" && interner.Get(n.NameId) == "IJsonStaticCodec";
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            string activeNs = curNs;
+            if (n.Kind == AstKind.Namespace && n.NameId > 0) {
+                string nsPart = interner.Get(n.NameId);
+                activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    string nsPart = interner.Get(cn.NameId);
+                    activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+                    continue;
+                }
+                if (JsonCodecDesugarer.FindCodecInNode(arena, interner, cid, activeNs)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void ScanUnit(
+        AstArena arena,
+        StringInterner interner,
+        int nodeId,
+        string curNs,
+        HashSet<string> allClasses,
+        HashSet<string> targetNames,
+        Dictionary<string, List<string>> classFieldTypes
+    ) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+
+        if (n.Kind == AstKind.ClassDecl && n.NameId > 0) {
+            string cName = interner.Get(n.NameId);
+            if (curNs != "Zan.Json" && !curNs.StartsWith("Zan.Json.")) {
+                allClasses.Add(cName);
+                if (JsonCodecDesugarer.HasAttrName(arena, interner, n.C, "JsonSerializable")) {
+                    targetNames.Add(cName);
+                }
+                List<string> refs = new List<string>();
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int mid = arena.GetChild(nodeId, i);
+                    AstNode m = arena.GetNode(mid);
+                    if ((m.Kind == AstKind.FieldDecl || m.Kind == AstKind.PropertyDecl) && (m.Flags & AstFlags.Static()) == 0) {
+                        JsonCodecDesugarer.CollectTypeShortNames(arena, interner, m.A, refs);
+                    }
+                }
+                classFieldTypes[cName] = refs;
+            }
+        }
+
+        // Detect Json.Serialize<T> / Json.Deserialize<T> / WriteEntity<T> / ApiEntity<T>
+        if (n.Kind == AstKind.Call && n.A >= 0 && n.B >= 0) {
+            AstNode callee = arena.GetNode(n.A);
+            string callName = "";
+            if ((callee.Kind == AstKind.MemberAccess || callee.Kind == AstKind.Ident) && callee.NameId > 0) {
+                callName = interner.Get(callee.NameId);
+            }
+            int typeArgsId = n.B;
+            if (callName == "Serialize" || callName == "Deserialize" || callName == "WriteEntity" || callName == "ApiEntity") {
+                AstNode ta = arena.GetNode(typeArgsId);
+                for (int i = 0; i < ta.ListLen; i = i + 1) {
+                    List<string> found = new List<string>();
+                    JsonCodecDesugarer.CollectTypeShortNames(arena, interner, arena.GetChild(typeArgsId, i), found);
+                    for (int k = 0; k < found.Count; k = k + 1) {
+                        targetNames.Add(found[k]);
+                    }
+                }
+            }
+        }
+
+        // Recurse into children and sub-nodes.
+        string activeNs = curNs;
+        if (n.Kind == AstKind.Namespace && n.NameId > 0) {
+            string nsPart = interner.Get(n.NameId);
+            activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+        }
+        if (n.A >= 0) { JsonCodecDesugarer.ScanUnit(arena, interner, n.A, activeNs, allClasses, targetNames, classFieldTypes); }
+        if (n.B >= 0) { JsonCodecDesugarer.ScanUnit(arena, interner, n.B, activeNs, allClasses, targetNames, classFieldTypes); }
+        if (n.C >= 0) { JsonCodecDesugarer.ScanUnit(arena, interner, n.C, activeNs, allClasses, targetNames, classFieldTypes); }
+        if (n.D >= 0) { JsonCodecDesugarer.ScanUnit(arena, interner, n.D, activeNs, allClasses, targetNames, classFieldTypes); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cid = arena.GetChild(nodeId, i);
+            AstNode cn = arena.GetNode(cid);
+            if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                string nsPart = interner.Get(cn.NameId);
+                activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+                continue;
+            }
+            JsonCodecDesugarer.ScanUnit(arena, interner, cid, activeNs, allClasses, targetNames, classFieldTypes);
+        }
+    }
+
+    private static void CollectTypeShortNames(AstArena arena, StringInterner interner, int typeNodeId, List<string> outNames) {
+        if (typeNodeId < 0) { return; }
+        AstNode t = arena.GetNode(typeNodeId);
+        if (t.Kind == AstKind.TypeNamed && t.NameId > 0) {
+            string nm = JsonCodecDesugarer.ShortName(interner.Get(t.NameId));
+            if (nm.Length > 0) { outNames.Add(nm); }
+            return;
+        }
+        if (t.Kind == AstKind.TypeGeneric) {
+            for (int i = 0; i < t.ListLen; i = i + 1) {
+                JsonCodecDesugarer.CollectTypeShortNames(arena, interner, arena.GetChild(typeNodeId, i), outNames);
+            }
+        }
+    }
+
+    private static string ShortName(string full) {
+        if (full == null) { return ""; }
+        int dot = full.LastIndexOf(".");
+        return dot >= 0 ? full.Substring(dot + 1) : full;
+    }
+
+    private static void RewriteNode(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        int nodeId,
+        string curNs,
+        HashSet<string> allClasses,
+        HashSet<string> targetNames
+    ) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            string activeNs = curNs;
+            if (n.Kind == AstKind.Namespace && n.NameId > 0) {
+                string nsPart = interner.Get(n.NameId);
+                activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    string nsPart = interner.Get(cn.NameId);
+                    activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+                    continue;
+                }
+                JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, cid, activeNs, allClasses, targetNames);
+            }
+            return;
+        }
+        if (n.Kind != AstKind.ClassDecl || n.NameId <= 0) {
+            return;
+        }
+
+        // First recurse into nested classes.
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int mid = arena.GetChild(nodeId, i);
+            if (arena.GetNode(mid).Kind == AstKind.ClassDecl) {
+                JsonCodecDesugarer.RewriteNode(arena, interner, diag, target, sourceMap, parser, mid, curNs, allClasses, targetNames);
+            }
+        }
+
+        if (curNs == "Zan.Json" || curNs.StartsWith("Zan.Json.")) { return; }
+        string clsName = interner.Get(n.NameId);
+        if (!targetNames.Contains(clsName)) { return; }
+        // Must be concrete, non-static, non-abstract, non-partial, non-generic, no base class.
+        if ((n.Flags & (AstFlags.Static() | AstFlags.Abstract() | AstFlags.Partial())) != 0) { return; }
+        if (n.A >= 0 || n.B >= 0) { return; }
+
+        bool hasExplicitCtor = false;
+        bool hasPublicZeroCtor = false;
+        List<JsonFieldSpec> fields = new List<JsonFieldSpec>();
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int mid = arena.GetChild(nodeId, i);
+            AstNode mem = arena.GetNode(mid);
+            if (mem.Kind == AstKind.MethodDecl && mem.NameId > 0) {
+                string mn = interner.Get(mem.NameId);
+                if (mn == "ZanJsonWriteTo" || mn == "ZanJsonSerialize" || mn == "ZanJsonReadFrom" || mn == "ZanJsonDeserialize") {
+                    return;
+                }
+            }
+            if (mem.Kind == AstKind.CtorDecl && (mem.Flags & AstFlags.Static()) == 0) {
+                hasExplicitCtor = true;
+                if (mem.ListLen == 0 && (mem.Flags & (AstFlags.Private() | AstFlags.Protected())) == 0) {
+                    hasPublicZeroCtor = true;
+                }
+                continue;
+            }
+            if ((mem.Flags & (AstFlags.Static() | AstFlags.Const())) != 0) { continue; }
+            if (mem.Kind != AstKind.FieldDecl && mem.Kind != AstKind.PropertyDecl) { continue; }
+            if (mem.NameId <= 0) { continue; }
+            string mName = interner.Get(mem.NameId);
+            if (mName == "this[]") { continue; }
+
+            int attrListId = -1;
+            if (mem.Kind == AstKind.FieldDecl) {
+                attrListId = mem.C;
+            } else if (mem.Kind == AstKind.PropertyDecl && mem.ListLen > 0) {
+                attrListId = arena.GetChild(mid, 0);
+            }
+
+            JsonFieldSpec spec = JsonCodecDesugarer.BuildFieldSpec(arena, interner, mem, mName, attrListId, allClasses);
+            if (spec == null) {
+                // Unsupported field type -> bail out cleanly for this class (fallback to runtime JsonTypeMapping).
+                return;
+            }
+            if (spec.Kind > 0) {
+                fields.Add(spec);
+            }
+        }
+
+        if (hasExplicitCtor && !hasPublicZeroCtor) { return; }
+
+        // 1. Add Zan.Json.IJsonStaticCodec to base list.
+        AstNode ifaceRef = new AstNode(AstKind.TypeNamed, n.Span);
+        ifaceRef.NameId = interner.Intern("Zan.Json.IJsonStaticCodec");
+        int ifaceNodeId = arena.AllocNode(ifaceRef);
+        List<int> bases = new List<int>();
+        bases.Add(ifaceNodeId);
+        AstNode newBases = new AstNode(AstKind.NodeList, n.Span);
+        n.B = arena.AllocNodeWithChildren(newBases, bases);
+
+        // 2. Synthesize ZanJsonWriteTo, ZanJsonSerialize, ZanJsonReadFrom, ZanJsonDeserialize.
+        string src = JsonCodecDesugarer.EmitCodecSource(clsName, fields);
+        int fileId = sourceMap.AddFile("<json-codec:" + clsName + ">", src);
+        Lexer lexer = new Lexer(fileId, src, interner, diag, target);
+        List<Token> tokens = lexer.Tokenize();
+        int genUnit = parser.ParseUnit(fileId, tokens);
+
+        List<int> members = new List<int>();
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            members.Add(arena.GetChild(nodeId, i));
+        }
+        AstNode uNode = arena.GetNode(genUnit);
+        if (uNode.ListLen > 0) {
+            int stubId = arena.GetChild(genUnit, 0);
+            AstNode stub = arena.GetNode(stubId);
+            for (int i = 0; i < stub.ListLen; i = i + 1) {
+                members.Add(arena.GetChild(stubId, i));
+            }
+        }
+        ChildSlice slice = arena.AddChildList(members);
+        n.ListStart = slice.Start;
+        n.ListLen = slice.Length;
+        arena.SetNode(nodeId, n);
+    }
+
+    private static JsonFieldSpec BuildFieldSpec(
+        AstArena arena,
+        StringInterner interner,
+        AstNode mem,
+        string mName,
+        int attrListId,
+        HashSet<string> allClasses
+    ) {
+        JsonFieldSpec spec = new JsonFieldSpec();
+        spec.MemberName = mName;
+        spec.JsonName = mName;
+        spec.DefaultValue = "";
+        spec.Writable = mem.Kind == AstKind.FieldDecl
+            ? (mem.Flags & AstFlags.Readonly()) == 0
+            : (mem.C >= 0);
+
+        bool ignored = false;
+        if (attrListId >= 0) {
+            AstNode list = arena.GetNode(attrListId);
+            if (list.Kind == AstKind.NodeList) {
+                for (int i = 0; i < list.ListLen; i = i + 1) {
+                    int aid = arena.GetChild(attrListId, i);
+                    AstNode an = arena.GetNode(aid);
+                    if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+                    string aName = JsonCodecDesugarer.ShortName(interner.Get(an.NameId));
+                    if (aName.EndsWith("Attribute")) { aName = aName.Substring(0, aName.Length - 9); }
+                    if (aName == "JsonIgnore" || aName == "Ignore" || aName == "NotMapped") {
+                        ignored = true;
+                    } else if (aName == "JsonRequired" || aName == "Required") {
+                        spec.Required = true;
+                    } else if (aName == "Column" || aName == "JsonProperty" || aName == "JsonPropertyName") {
+                        for (int j = 0; j < an.ListLen; j = j + 1) {
+                            AstNode arg = arena.GetNode(arena.GetChild(aid, j));
+                            if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
+                                spec.JsonName = interner.Get(arg.NameId);
+                            } else if (arg.Kind == AstKind.Assign && arg.A >= 0 && arg.B >= 0) {
+                                AstNode lhs = arena.GetNode(arg.A);
+                                AstNode rhs = arena.GetNode(arg.B);
+                                string key = lhs.NameId > 0 ? interner.Get(lhs.NameId) : "";
+                                if (key == "Name" && rhs.Kind == AstKind.LitString && rhs.NameId > 0) {
+                                    spec.JsonName = interner.Get(rhs.NameId);
+                                } else if (key == "Ignore" && rhs.Kind == AstKind.LitBool && rhs.IntVal != 0L) {
+                                    ignored = true;
+                                } else if (key == "Required" && rhs.Kind == AstKind.LitBool && rhs.IntVal != 0L) {
+                                    spec.Required = true;
+                                }
+                            }
+                        }
+                    } else if ((aName == "JsonDefault" || aName == "DefaultValue") && an.ListLen > 0) {
+                        AstNode arg = arena.GetNode(arena.GetChild(aid, 0));
+                        if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
+                            spec.DefaultValue = interner.Get(arg.NameId);
+                            spec.HasDefault = true;
+                        } else if (arg.Kind == AstKind.LitInt) {
+                            spec.DefaultValue = Convert.ToString(arg.IntVal);
+                            spec.HasDefault = true;
+                        } else if (arg.Kind == AstKind.LitFloat) {
+                            spec.DefaultValue = Convert.ToString(arg.FloatVal);
+                            spec.HasDefault = true;
+                        } else if (arg.Kind == AstKind.LitBool) {
+                            spec.DefaultValue = arg.IntVal != 0L ? "true" : "false";
+                            spec.HasDefault = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (ignored) {
+            spec.Kind = 0; // signal ignored
+            return spec;
+        }
+
+        string typeText = EventDesugarer.FormatTypeNode(arena, interner, mem.A);
+        spec.TypeText = typeText;
+        spec.ShortType = JsonCodecDesugarer.ShortName(typeText);
+        if (typeText == "string" || typeText == "System.String") { spec.Kind = 1; }
+        else if (typeText == "int" || typeText == "System.Int32") { spec.Kind = 2; }
+        else if (typeText == "short" || typeText == "System.Int16") { spec.Kind = 3; }
+        else if (typeText == "byte" || typeText == "System.Byte") { spec.Kind = 4; }
+        else if (typeText == "sbyte" || typeText == "System.SByte") { spec.Kind = 5; }
+        else if (typeText == "ushort" || typeText == "System.UInt16") { spec.Kind = 6; }
+        else if (typeText == "uint" || typeText == "System.UInt32") { spec.Kind = 7; }
+        else if (typeText == "long" || typeText == "System.Int64") { spec.Kind = 8; }
+        else if (typeText == "double" || typeText == "System.Double") { spec.Kind = 9; }
+        else if (typeText == "float" || typeText == "System.Single") { spec.Kind = 10; }
+        else if (typeText == "bool" || typeText == "System.Boolean") { spec.Kind = 11; }
+        else if (typeText == "JsonValue" || typeText == "Zan.Json.JsonValue") { spec.Kind = 12; }
+        else if (typeText.StartsWith("List<") || typeText.StartsWith("System.Collections.Generic.List<") ||
+                 typeText.StartsWith("Dict<") || typeText.StartsWith("Dictionary<") ||
+                 typeText.StartsWith("System.Collections.Generic.Dictionary<")) { spec.Kind = 13; }
+        else if (allClasses.Contains(spec.ShortType) && !typeText.Contains("<") && !typeText.Contains("[") && !typeText.Contains("?")) {
+            spec.Kind = 14;
+        } else {
+            return null;
+        }
+        return spec;
+    }
+
+    private static string EscapeZanString(string s) {
+        if (s == null) { return ""; }
+        StringBuilder sb = new StringBuilder(s.Length + 4);
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char c = s[i];
+            if (c == '\\') { sb.Append("\\\\"); }
+            else if (c == '"') { sb.Append("\\\""); }
+            else if (c == '\n') { sb.Append("\\n"); }
+            else if (c == '\r') { sb.Append("\\r"); }
+            else if (c == '\t') { sb.Append("\\t"); }
+            else { sb.Append(c); }
+        }
+        return sb.ToString();
+    }
+
+    private static string EmitCodecSource(string clsName, List<JsonFieldSpec> fields) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("class ZanJsonCodecStub {\n");
+
+        // 1. ZanJsonWriteTo
+        sb.Append("    public void ZanJsonWriteTo(System.StringBuilder sb, int depth) {\n");
+        sb.Append("        if (depth > 512) { throw new System.InvalidOperationException(\"JSON serialization exceeded maximum depth of 512 (possible cyclic reference)\"); }\n");
+        sb.Append("        sb.Append(\"{\");\n");
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            JsonFieldSpec f = fields[i];
+            string prefix = (i > 0 ? ",\"" : "\"") + JsonCodecDesugarer.EscapeZanString(f.JsonName) + "\":";
+            sb.Append("        sb.Append(\"");
+            sb.Append(JsonCodecDesugarer.EscapeZanString(prefix));
+            sb.Append("\");\n");
+            string acc = "this." + f.MemberName;
+            if (f.Kind == 1) {
+                sb.Append("        if (" + acc + " == null) { sb.Append(\"null\"); } else { sb.Append(\"\\\"\"); System.Text.Encoding.JsonEscapeTo(sb, " + acc + "); sb.Append(\"\\\"\"); }\n");
+            } else if (f.Kind == 2 || f.Kind == 3 || f.Kind == 4 || f.Kind == 5 || f.Kind == 6) {
+                sb.Append("        sb.Append((int)" + acc + ");\n");
+            } else if (f.Kind == 7) {
+                sb.Append("        sb.Append((long)" + acc + ");\n");
+            } else if (f.Kind == 8) {
+                sb.Append("        sb.Append(" + acc + ");\n");
+            } else if (f.Kind == 9) {
+                sb.Append("        Zan.Json.Json.WriteFiniteDouble(sb, " + acc + ");\n");
+            } else if (f.Kind == 10) {
+                sb.Append("        Zan.Json.Json.WriteFiniteDouble(sb, (double)" + acc + ");\n");
+            } else if (f.Kind == 11) {
+                sb.Append("        sb.Append(" + acc + " ? \"true\" : \"false\");\n");
+            } else if (f.Kind == 12) {
+                sb.Append("        if (" + acc + " == null) { sb.Append(\"null\"); } else { " + acc + ".WriteToAt(sb, depth + 1); }\n");
+            } else {
+                sb.Append("        Zan.Json.Json.WriteDynamicValue(sb, (object)" + acc + ", depth + 1);\n");
+            }
+        }
+        sb.Append("        sb.Append(\"}\");\n");
+        sb.Append("    }\n");
+
+        // 2. ZanJsonSerialize
+        sb.Append("    public static string ZanJsonSerialize(" + clsName + " obj) {\n");
+        sb.Append("        if (obj == null) { return \"null\"; }\n");
+        sb.Append("        System.StringBuilder sb = new System.StringBuilder();\n");
+        sb.Append("        obj.ZanJsonWriteTo(sb, 0);\n");
+        sb.Append("        return sb.ToString();\n");
+        sb.Append("    }\n");
+
+        // 3. ZanJsonReadFrom
+        sb.Append("    public static " + clsName + " ZanJsonReadFrom(Zan.Json.JsonDoc doc, int at) {\n");
+        sb.Append("        if (at < 0 || at >= doc.slotCount || doc.KindAt(at) != 5) { throw new System.Exception(\"JSON root must be an object\"); }\n");
+        sb.Append("        " + clsName + " obj = new " + clsName + "();\n");
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            sb.Append("        bool seen" + Convert.ToString(i) + " = false;\n");
+        }
+        sb.Append("        int pCur = doc.FirstProperty(at);\n");
+        sb.Append("        while (pCur >= 0) {\n");
+        sb.Append("            int fv = doc.PropertyValue(pCur);\n");
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            JsonFieldSpec f = fields[i];
+            sb.Append(i == 0 ? "            if (" : "            } else if (");
+            sb.Append("doc.PropertyNameEquals(pCur, \"" + JsonCodecDesugarer.EscapeZanString(f.JsonName) + "\")) {\n");
+            sb.Append("                if (!seen" + Convert.ToString(i) + ") {\n");
+            sb.Append("                    seen" + Convert.ToString(i) + " = true;\n");
+            if (f.Writable) {
+                sb.Append("                    if (fv >= 0 && doc.KindAt(fv) != 0) {\n");
+                string lhs = "obj." + f.MemberName;
+                if (f.Kind == 1) { sb.Append("                        " + lhs + " = doc.StrAt(fv, \"\");\n"); }
+                else if (f.Kind == 2) { sb.Append("                        " + lhs + " = doc.IntAt(fv, 0);\n"); }
+                else if (f.Kind == 3) { sb.Append("                        " + lhs + " = (short)doc.IntAt(fv, 0);\n"); }
+                else if (f.Kind == 4) { sb.Append("                        " + lhs + " = (byte)doc.IntAt(fv, 0);\n"); }
+                else if (f.Kind == 5) { sb.Append("                        " + lhs + " = (sbyte)doc.IntAt(fv, 0);\n"); }
+                else if (f.Kind == 6) { sb.Append("                        " + lhs + " = (ushort)doc.IntAt(fv, 0);\n"); }
+                else if (f.Kind == 7) { sb.Append("                        " + lhs + " = (uint)doc.LongAt(fv, 0L);\n"); }
+                else if (f.Kind == 8) { sb.Append("                        " + lhs + " = doc.LongAt(fv, 0L);\n"); }
+                else if (f.Kind == 9) { sb.Append("                        " + lhs + " = doc.DoubleAt(fv, 0.0);\n"); }
+                else if (f.Kind == 10) { sb.Append("                        " + lhs + " = (float)doc.DoubleAt(fv, 0.0);\n"); }
+                else if (f.Kind == 11) { sb.Append("                        " + lhs + " = doc.BoolAt(fv, false);\n"); }
+                else if (f.Kind == 12) { sb.Append("                        " + lhs + " = Zan.Json.JsonValue.FromDoc(doc, fv);\n"); }
+                else { sb.Append("                        " + lhs + " = Zan.Json.Json.ReadDynamicValue<" + f.TypeText + ">(doc, fv);\n"); }
+                sb.Append("                    }\n");
+            }
+            sb.Append("                }\n");
+        }
+        if (fields.Count > 0) {
+            sb.Append("            }\n");
+        }
+        sb.Append("            pCur = doc.NextProperty(pCur);\n");
+        sb.Append("        }\n");
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            JsonFieldSpec f = fields[i];
+            if (f.Required) {
+                sb.Append("        if (!seen" + Convert.ToString(i) + ") { throw new System.Exception(\"Missing required JSON property: " + JsonCodecDesugarer.EscapeZanString(f.JsonName) + "\"); }\n");
+            } else if (f.HasDefault && f.Writable) {
+                string lhs = "obj." + f.MemberName;
+                string dv = JsonCodecDesugarer.EscapeZanString(f.DefaultValue);
+                if (f.Kind == 1) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = \"" + dv + "\"; }\n"); }
+                else if (f.Kind == 2) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 3) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (short)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 4) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (byte)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 5) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (sbyte)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 6) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (ushort)System.Convert.ToInt32(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 7) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (uint)System.Convert.ToInt64(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 8) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = System.Convert.ToInt64(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 9) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = System.Convert.ToDouble(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 10) { sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = (float)System.Convert.ToDouble(\"" + dv + "\"); }\n"); }
+                else if (f.Kind == 11) {
+                    bool bv = f.DefaultValue == "true" || f.DefaultValue == "1";
+                    sb.Append("        if (!seen" + Convert.ToString(i) + ") { " + lhs + " = " + (bv ? "true" : "false") + "; }\n");
+                }
+            }
+        }
+        sb.Append("        return obj;\n");
+        sb.Append("    }\n");
+
+        // 4. ZanJsonDeserialize
+        sb.Append("    public static " + clsName + " ZanJsonDeserialize(string json) {\n");
+        sb.Append("        Zan.Json.JsonScratch sc = null;\n");
+        sb.Append("        Zan.Json.JsonDoc doc = Zan.Json.Json.BorrowDocForStatic(json, out sc);\n");
+        sb.Append("        try {\n");
+        sb.Append("            return " + clsName + ".ZanJsonReadFrom(doc, doc.root);\n");
+        sb.Append("        } finally {\n");
+        sb.Append("            Zan.Json.Json.ReleaseDocForStatic(doc, sc);\n");
+        sb.Append("        }\n");
+        sb.Append("    }\n");
+
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    private static bool HasAttrName(AstArena arena, StringInterner interner, int attrListId, string target) {
+        if (attrListId < 0) { return false; }
+        AstNode list = arena.GetNode(attrListId);
+        if (list.Kind != AstKind.NodeList) { return false; }
+        for (int i = 0; i < list.ListLen; i = i + 1) {
+            AstNode an = arena.GetNode(arena.GetChild(attrListId, i));
+            if (an.Kind == AstKind.AttrNode && an.NameId > 0) {
+                string name = JsonCodecDesugarer.ShortName(interner.Get(an.NameId));
+                if (name == target || name == target + "Attribute") {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
