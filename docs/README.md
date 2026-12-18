@@ -24,12 +24,12 @@
 
 | 提案 | 状态 | 是什么 |
 |---|---|---|
-| [`ZAN_STANDARD.md`](ZAN_STANDARD.md) | 进行中（P1/P2/P5 及 P3 大部已落地） | 生产级语言标准：AI 写、机器验（S1–S33；剩余 P4/S6–S9/S14–S16/S19/S25/S28–S29 见 `TASKS.md` `B-ID236`） |
-| [`GUI_REFACTOR.md`](GUI_REFACTOR.md) | 进行中（对齐 `B-ID244`） | Zan.Gui 深度改造：类型化、唯一事实来源、巨石拆解与分包 |
-| [`UI_AOT_DESIGN.md`](UI_AOT_DESIGN.md) | 已落地主干（`B-ID248`），存量迁移中（`B-ID244`） | UI AOT 通道契约：`[HtmlView]`、`zan-gui-aot` 与 `.rodata` ZCSS 预索引 |
-| [`OBJECT_LAYOUT.md`](OBJECT_LAYOUT.md) | 定案演进中（对齐 `B-ID235`/`B-ID238`） | 全仓唯一二进制 ABI：8B 类头、8B/12B 串头、16B 数组头演进、`"ZCOF"` 协程帧、`swifterror` 异常 ABI |
-| [`BUILD_CACHE.md`](BUILD_CACHE.md) | Stage0 已落地；主干 `.zmod` 演进见 `B-ID237` | 构建缓存与按来源单元分区后端设计（Stage0 阶段 1–2 已落地，纯 Zan 主干向 `.zmod` 独立编译演进） |
-| [`GUI_CONTROL_CATALOG.md`](GUI_CONTROL_CATALOG.md) | 已落地（待 `B-ID232 ③` 随 AOT 退场） | 编译器生成的控件清单（`ControlCatalogSynth.zan` / `CatalogPullIn.zan`） |
+| [`ZAN_STANDARD.md`](ZAN_STANDARD.md) | 主干已落地（持续补齐 P4/S14–S15 细节） | 生产级语言标准：AI 写、机器验（S1–S33 语义、诊断与验证契约） |
+| [`GUI_REFACTOR.md`](GUI_REFACTOR.md) | 主干已落地（存量渐进收口） | Zan.Gui 深度改造：类型化、唯一事实来源、巨石拆解与分包 |
+| [`UI_AOT_DESIGN.md`](UI_AOT_DESIGN.md) | 主干已落地（存量渐进迁移） | UI AOT 通道契约：`[HtmlView]`、`zan-gui-aot` 与 `.rodata` ZCSS 预索引 |
+| [`OBJECT_LAYOUT.md`](OBJECT_LAYOUT.md) | 已定案（对应 `B-ID238` 1.0 冻结核） | 全仓唯一二进制 ABI：8B 类头、8B/12B 串头、16B 数组头、`"ZCOF"` 协程帧、`swifterror` 异常 ABI |
+| [`BUILD_CACHE.md`](BUILD_CACHE.md) | 纯 Zan 主干已落地（向 `.zmod` 独立编译演进） | 构建缓存（`BuildCache.zan`）与按来源单元分区后端设计 |
+| [`GUI_CONTROL_CATALOG.md`](GUI_CONTROL_CATALOG.md) | 已落地（随 `[HtmlView]` AOT 全面切齐后退场） | 编译器生成的控件清单（`ControlCatalogSynth.zan` / `CatalogPullIn.zan`） |
 
 编码规范（含禁自绘等）不在本目录：在 `.agents/skills/`，清单与准入标准见
 `.agents/skills/SKILLS_GOVERNANCE.md`。

@@ -74,10 +74,10 @@ build/zanc src/main.zan --auto-stdlib --target ios-arm64 --emit-ipa app.ipa \
 ```
 
 `--emit-apk` 一条命令完成 编译→打包 NativeActivity 壳→二进制 AXML→签名
-（`--apk-package`/`--apk-label` 定应用 ID 与名称）。Stage0 `zanc` 签名需要
-JAVA_HOME 指向 JDK；`zanc2` 原生完成 APK Signature Scheme v2（ECDSA P-256，
-调试密钥见 §8.2 移动端打包表），只有设置 `ZAN_ANDROID_KEYSTORE` 时才走 Java
-apksigner。zanc2 同样支持 `--emit-ipa` / `-o x.ipa`，以及鸿蒙 `--emit-hap` / `-o x.hap`（`--target ohos-arm64`，见 §8.2）。
+（`--apk-package`/`--apk-label` 定应用 ID 与名称）。`zanc` 原生完成 APK
+Signature Scheme v2（ECDSA P-256，调试密钥见 §8.2 移动端打包表），只有设置
+`ZAN_ANDROID_KEYSTORE` 时才走 Java apksigner。同时支持 `--emit-ipa` /
+`-o x.ipa`，以及鸿蒙 `--emit-hap` / `-o x.hap`（`--target ohos-arm64`，见 §8.2）。
 
 **工程键（zan.proj）在所有构建路径一致生效**：`androidPackage`/
 `androidLabel`/`androidPermissions`（逗号分隔，裸名自动补
@@ -558,7 +558,7 @@ GUI 窗口 HTML 与片段在发布时逐项声明，每项传入 `--embed <文�
 | riscv32（别名 esp32c3） | bare-metal | ESP32-C3/C6；仅 .o 输出 |
 | macos-x64 / macos-arm64 | Apple | macOS |
 | web | wasm32-wasi | 浏览器原生 DOM，`-o` 指定静态站点目录。下节给出完整发布命令。 |
-| wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错）；zanc2：`zanc2 app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入；GUI/音频程序须用 `build/zanc2`，Stage0 `build/zanc` 的 wasm32 下转检查有缺陷）。浏览器 GUI：`node toolchain/wasm32/web/serve.mjs <含 app.wasm 的目录>` 后打开 `http://localhost:8080/index.html?wasm=app.wasm`（可加 `&fonts=ui.ttf,cjk.otf`）；Worker 支持 OffscreenCanvas + WebGL2 时 2D GUI 与 3D（Render3D / Game / CAD）走 WebGL2（GL 调用编成命令流经 `/dev/zan-gui` 成批交给 Worker，上屏 `transferToImageBitmap`），否则或加 `&webgl=0` 走 CPU；页面必须跨源隔离（`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`，serve.mjs 已带），否则启动后的输入无法经 SharedArrayBuffer 送达程序 |
+| wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错）；用法：`zanc app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入）。浏览器 GUI：`node toolchain/wasm32/web/serve.mjs <含 app.wasm 的目录>` 后打开 `http://localhost:8080/index.html?wasm=app.wasm`（可加 `&fonts=ui.ttf,cjk.otf`）；Worker 支持 OffscreenCanvas + WebGL2 时 2D GUI 与 3D（Render3D / Game / CAD）走 WebGL2（GL 调用编成命令流经 `/dev/zan-gui` 成批交给 Worker，上屏 `transferToImageBitmap`），否则或加 `&webgl=0` 走 CPU；页面必须跨源隔离（`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`，serve.mjs 已带），否则启动后的输入无法经 SharedArrayBuffer 送达程序 |
 | android-x64 / android-arm64 | bionic API 28+ | 配 --emit-apk 出 APK |
 | ios-arm64 | Apple iOS | iPhone/iPad；配 --emit-ipa 或 -o <app.ipa> 出免证书 Ad-hoc 签名 IPA |
 | ohos-x64 / ohos-arm64 | musl 静态 | OpenHarmony；zanc2 配 --emit-hap 或 -o <app.hap> 出 HAP（libentry.so 为 NAPI 共享库） |
@@ -713,6 +713,8 @@ private async void Save() {
 |---|---|
 | `ZAN_UI_DUMP` | GUI 程序**运行期**（仅启用了 UiDriver 自动化的程序认——模板生成的应用在 `OnLoad` 里调用 `Gui.Backend.UiDriver.Enable(app)`，默认已启用；Testing 是旁路层，核心层不依赖它，未启用的程序与发布构建不带 UiDriver）：设为文件路径时，首帧完整呈现后把当前窗口的语义树写成 JSON 并退出（S21）。每个节点：`kind`（角色）、`name`、`text`、`value`、`isChecked`、`enabled`（按祖先链折算）、`visible`、`focused`、`x/y/w/h` 与首选尺寸、`kids`。`ZAN_UI_SCRIPT`（UiDriver 脚本）同样只在启用的程序里生效 |
 | `ZAN_CYCLE_AUDIT` | **编译期**：设为非 `0` 时 S11 类型图强环检查（W2111）连标准库与 packages 里的类一起报，用于库审计；默认只报用户代码 |
+| `ZAN_DISABLE_GENERATORS` | **编译期安全**：设为 `1` / `true` 时禁止执行第三方 `zan.pkg` 声明的编译期代码生成器并报 `D0012`，用于零信任/审计构建 |
+| `ZAN_ALLOWED_GENERATORS` | **编译期安全**：逗号分隔的允许执行的生成器工具名白名单（如 `zan-gui-aot,zan-mvc-gen`；`*` 表示全部允许）；非空时拦截未授权生成器并报 `D0012` |
 | `ZAN_LEAK_LOG` | `--check-leaks` 产物退出时把泄漏报表副本追加到此路径（默认工作目录下 `zan_leaks.log`；设为空串只打印不落盘）。测试驱动指向 `build/test-out/leaks/<用例>.log`，不再污染仓库根 |
 | `ZAN_RT_HARD` | 非空且非 `0` 时守卫失败硬退出（等效 `--strict-runtime`）；`=0` 显式强制软模式 |
 | `ZAN_CO_WORKERS` | 多 worker 协程调度器的 worker 数（native 64-bit 目标默认即多 worker 驱动，无需任何构建旗标；默认=min(逻辑核数，4)，见 `AsyncRuntime.SetWorkers` 优先） |

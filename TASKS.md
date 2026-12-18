@@ -20,4 +20,4 @@
 
 ## 批次 6 · Layer 4 全栈去运行期反射与商用 1.0 定标
 
-- [ ] B-ID247 〔前置 B-ID238、B-ID246〕排查 Linux / macOS CI 失败，完成同一版本 Windows、Linux、macOS Release 红线验收及含 C# NativeAOT、HTTP QPS/P99 的三端报告归档。
+- [ ] B-ID247 〔前置 B-ID238〕排查 Linux / macOS CI 失败，完成同一版本 Windows、Linux、macOS Release 红线验收及含 C# NativeAOT、HTTP QPS/P99 的三端报告归档。

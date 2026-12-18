@@ -67,8 +67,8 @@ node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check
 `case_zanc2_web_async` 使用本地模拟响应验证协程恢复、并发、取消、超时和 JSON。Windows 发布任务还用暂存 SDK 跑真实浏览器验收。在已安装 Chrome 和 Edge 的 Windows 开发机上可执行以下命令。
 
 ```powershell
-npm install --prefix _scratch/web-tools --ignore-scripts --no-audit --no-fund playwright@1.62.1
-$env:NODE_PATH = (Resolve-Path _scratch/web-tools/node_modules).Path
+npm install --prefix _scratch/web-pw --ignore-scripts --no-audit --no-fund playwright@1.62.1
+$env:NODE_PATH = (Resolve-Path _scratch/web-pw/node_modules).Path
 node "$env:NODE_PATH/playwright/cli.js" install firefox webkit
 node tests/wasm32/web_browsers.cjs build/zanc.exe _scratch/web-pages
 ```
