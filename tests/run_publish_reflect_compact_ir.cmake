@@ -11,7 +11,7 @@ function(_compact_emit_ir _name _out_var)
   file(REMOVE "${_ll}")
   execute_process(
     COMMAND "${ZANC}" "${WORKDIR}/tests/conformance/${_name}.zan"
-      --auto-stdlib --publish --no-strict-null --no-strict-sendable -O0 --emit ll -o "${_ll}"
+      --auto-stdlib --publish --no-strict-null --no-strict-sendable --no-strict-throws -O0 --emit ll -o "${_ll}"
     WORKING_DIRECTORY "${WORKDIR}"
     OUTPUT_VARIABLE _out ERROR_VARIABLE _err RESULT_VARIABLE _rc)
   if(NOT _rc EQUAL 0 OR NOT EXISTS "${_ll}")
