@@ -176,6 +176,9 @@ DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，�
 发布网页时保持 `toolchain/wasm32/web/` 下的 `Form.zan`、`zan-dom.js`、
 `zan-dom.css` 与编译器同版。用 `examples/web_counter/README.md` 的
 `--target web --publish` 命令检查静态首屏与连续点击。
+同一字段共用槽号。`zan_next` 返回正数绑定槽、负数 GET 请求槽，0 结束该批。
+`zan_row` 为 -1 时列表传长度，否则传对应行。读取 UTF-8 后再继续，Fetch 回调在
+当前批次结束后分派。部署时保留完整查询串，包括模块 URL 中的 `wasm` 版本参数。
 
 37. **驱动运行时打包与 LLVM 模块生命周期顺序**：
    - 动作：驱动 manifest 中的条件依赖符号前缀（如 `WebView`, `Cef` 等）必须在释放 LLVM 模块前预缓存至 `prefix_cache`，禁止在 `zan_irgen_release_llvm` 后调用模块遍历 API。

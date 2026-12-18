@@ -60,7 +60,9 @@ macOS/Linux 可用 `cmake --build build --target pure_zan_runtime` 或 `scripts/
 node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check
 ```
 
-该测试从包内编译 `examples/web_counter`，检查依赖清单没有引用包外文件，再用模拟 DOM 执行实际生成的 JS 和 WASM，验证点击、中文输入和禁用状态。Windows 还会从独立项目通过 MCP 读取示例。正式上线前仍应通过 HTTP(S) 在目标浏览器验证加载和布局。
+该测试从包内编译 `examples/web_counter`，检查依赖清单没有引用包外文件，按实际文件的 SHA-256 核对 CSS、JS、WASM 与图片的版本参数，再用模拟 DOM 执行生成的 JS 和 WASM，验证点击、中文输入和禁用状态。Windows 还会从独立项目通过 MCP 读取示例。
+
+验收还会提取包内示例指南中的 HTML 和 Zan 代码块，生成临时页面，用 SDK 编译并执行异步 GET 和列表更新。仓库内的 `case_zanc2_web_dom` 另验增量读取次数、输入法、列表节点复用、请求乱序完成和失败分支。正式上线前仍应通过 HTTP(S) 在目标浏览器验证加载和布局，检查 CDN 转发并区分完整的查询串。
 
 ## Linux 静态交叉运行时
 

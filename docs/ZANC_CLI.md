@@ -580,7 +580,48 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 - `@click="Save"` 等事件连接同一视图类中的无参或单 `string` 参数方法。支持 `click`、`dblclick`、`input`、`change`、`submit`、`focus`、`blur`、`keydown` 和 `keyup`。参数优先取 `data-arg`，否则取按键名称或控件值。输入框回车也触发 `@submit`。事件按编号分派，开发者无需写 JS。
 - `bind="name"` 读写 `string`、`int`、`double`、`bool` 字段。支持原生文本框、选择框、复选框、滑块和 Zan `checkbox`、`switch`、`radio-group`（`data-options` 用 `|` 分隔，绑定选项序号）。单向绑定支持 `:text`、`:class`、`:visible`、`:disabled`、`:checked`、`:value`。支持用作 Zan 标识符的元素 ID 进行 `.Text` 和 `.Visible` 赋值。字符串写入 `textContent` 或 `value`。动态绑定在加载和事件处理后同步，首屏文字请直接写在 HTML 中。
 - `--check-only` 检查视图与事件绑定。`--emit-deps <path>` 包含模板、CSS、资产和 Web 宿主。`web` 使用内置 WASI 工具链生成浏览器模块，`-c`、非可执行文件输出、自定义 sysroot、`--linker clang` 和 `--check-leaks` 不适用。
-- 当前支持单个声明式表单和同步事件。动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台任务调度及 3D 渲染不在此目标的支持范围。依赖 Zan.Gui 绘制和游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
+- 当前支持单个声明式表单、浏览器异步 GET 和文本列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台任务调度及 3D 渲染不在此目标的支持范围。依赖 Zan.Gui 绘制和游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
+
+#### 增量绑定、请求和列表
+
+同一元素的 `bind` 先写入字段，再运行 `@input` 或 `@change`，最后统一刷新。WASM 比较上次的字段值，只向浏览器传输变化值。同一字段供多个元素使用时只传一次。中文输入法组字期间延迟处理。每次刷新仍要比较已绑定的字段和列表项，大列表建议分页。
+
+```html
+<button @click="Load">加载一条</button>
+<output :text="message"></output>
+<ul :items="entries"><li>尚未加载</li></ul>
+```
+
+在视图文件中导入 `System`、`System.Collections.Generic` 和 `Zan.Gui.Markup.Forms`，在 `Form` 子类内加入以下成员。
+
+```zan
+private List<string> entries = new List<string>();
+private string message = "";
+
+private void Load() {
+    this.message = "正在加载";
+    Form.GetText("assets/news.txt", this.Received);
+}
+
+private void Received(int status, string body) {
+    if (status >= 200 && status < 300) {
+        this.entries.Add(body);
+        this.message = "已加载";
+    } else {
+        this.message = status == 0 ? "网络请求失败" : "HTTP " + Convert.ToString(status);
+    }
+}
+```
+
+`Form.GetText` 在浏览器中发起异步 GET，立即返回。相对地址按页面 URL 解析，跨域遵循 Fetch/CORS。回调收到 HTTP 状态和 UTF-8 文本，包括 4xx、5xx 响应体。网络、跨域或读取失败返回 `0` 和空字符串。多个请求按实际完成顺序回调，每次回调后自动刷新。需要只展示最后一次查询结果时，由应用区分请求。当前 API 采用回调，不提供同步等待、`await`、POST 或二进制响应。
+
+`:items` 用于 `ul` 或 `ol`，字段须为已初始化的 `List<string>`。首轮绑定替换静态占位内容，之后按下标更新 `li`，保留已有节点并在尾部增删。内容只写入 `textContent`，不会解释为 HTML。列表容器的内容交给 `:items` 管理，不要在同一元素上另设 `:text` 或 `.Text`。
+
+#### 发布资源与缓存
+
+发布器按实际输出字节的 SHA-256 前 16 位十六进制字符添加 `?v=`。模块 URL 附带 `wasm` 参数，宿主据此请求 `app.wasm?v=…`。HTML 的 `src`、`href`、`poster` 以及同名 CSS 的 `url(...)` 支持 `assets/`、`./assets/` 下的文件，保留 `#` 片段。已有查询串、外部 URL、`srcset`、内嵌样式和代码里的请求地址由作者管理。
+
+建议让 `index.html` 每次重新验证，CDN 缓存键包含完整查询串。文件名固定，版本参数无法找回已被覆盖的旧文件。应整体切换目录，需长期保留历史版本时为各版使用独立路径。
 
 ## 4. 环境变量
 

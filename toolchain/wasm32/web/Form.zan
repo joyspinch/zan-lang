@@ -1,25 +1,63 @@
 using System;
+using System.Collections.Generic;
 
 namespace Zan.Gui.Markup.Forms;
+
+public delegate void WebResponse(int status, string body);
+
+internal class WebRequest {
+    public int Slot;
+    public WebResponse Done;
+}
+
+internal class WebUpdate {
+    public int Slot;
+    public int Row;
+    public string Value;
+}
 
 // Browser lifetime. The JS host owns the DOM, this instance owns the view model.
 public class Form {
     private static Form? active;
-    private static string? output;
+    private static List<WebUpdate> changes = new List<WebUpdate>();
+    private static List<WebRequest> pending = new List<WebRequest>();
+    private static int nextRequest;
+    private static int cursor;
+    private static bool started;
     private static nint buffer;
     private static int capacity;
 
     public void Show() {
         Form.active = this;
+        Form.started = false;
         this.WebLoad();
     }
 
     public virtual void WebLoad() {}
     public virtual void WebDispatch(int slot, string payload) {}
-    public virtual string? WebRead(int slot) { return null; }
+    public virtual void WebCollect(bool first) {}
+
+    public static void WebChange(int slot, int row, string? value) {
+        if (value == null) { return; }
+        WebUpdate change = new WebUpdate();
+        change.Slot = slot;
+        change.Row = row;
+        change.Value = value;
+        Form.changes.Add(change);
+    }
+
+    // Negative slots are unique outstanding GETs, positive slots are bindings.
+    public static void GetText(string url, WebResponse done) {
+        WebRequest request = new WebRequest();
+        Form.nextRequest--;
+        request.Slot = Form.nextRequest;
+        request.Done = done;
+        Form.pending.Add(request);
+        Form.WebChange(request.Slot, -1, url);
+    }
 
     // Only one synchronous caller. Input lives until dispatch copies it, output
-    // stays rooted until the next read. Both lengths count UTF-8 bytes.
+    // stays rooted until the batch is drained. Both lengths count UTF-8 bytes.
     [Export("zan_buffer")]
     public static nint Buffer(int size) {
         if (size > Form.capacity) {
@@ -33,24 +71,75 @@ public class Form {
     }
 
     [Export("zan_dispatch")]
-    public static void Dispatch(int slot, int size) {
+    public static void Dispatch(int slot, int size, int status) {
         if (size < 0 || size > Form.capacity || Form.active == null) { return; }
         string payload = size == 0 ? "" : NativeMemory.GetString(Form.buffer, 0, size);
-        Form.active?.WebDispatch(slot, payload);
+        if (slot > 0) {
+            Form.active?.WebDispatch(slot, payload);
+            return;
+        }
+        for (int i = 0; i < Form.pending.Count; i++) {
+            WebRequest request = Form.pending[i];
+            if (request.Slot == slot) {
+                Form.pending.RemoveAt(i);
+                WebResponse done = request.Done;
+                done(status, payload);
+                return;
+            }
+        }
+    }
+
+    [Export("zan_next")]
+    public static int Next() {
+        if (Form.cursor == 0) {
+            Form.active?.WebCollect(!Form.started);
+            Form.started = true;
+        }
+        if (Form.cursor == Form.changes.Count) {
+            Form.changes.Clear();
+            Form.cursor = 0;
+            return 0;
+        }
+        Form.cursor++;
+        return Form.changes[Form.cursor - 1].Slot;
+    }
+
+    [Export("zan_row")]
+    public static int Row() {
+        return Form.changes[Form.cursor - 1].Row;
     }
 
     [Export("zan_read")]
-    public static nint Read(int slot) {
-        Form.output = Form.active?.WebRead(slot);
-        return (nint)Form.output;
+    public static nint Read() {
+        return (nint)Form.changes[Form.cursor - 1].Value;
     }
 
     [Export("zan_length")]
     public static int Length() {
         if (Form.active == null) { return -2; }
-        string? value = Form.output;
-        if (value == null) { return -1; }
-        return value.Length;
+        if (Form.cursor == 0) { return -1; }
+        return Form.changes[Form.cursor - 1].Value.Length;
+    }
+}
+
+public class WebRows {
+    private List<string> previous = new List<string>();
+    private bool initialized;
+
+    public void Collect(int slot, List<string> rows) {
+        int count = rows.Count;
+        if (!this.initialized || count != this.previous.Count) {
+            Form.WebChange(slot, -1, Convert.ToString(count));
+            this.initialized = true;
+        }
+        while (this.previous.Count > count) { this.previous.RemoveAt(this.previous.Count - 1); }
+        for (int i = 0; i < count; i++) {
+            string value = rows[i] ?? "";
+            if (i == this.previous.Count) { this.previous.Add(value); }
+            else if (this.previous[i] == value) { continue; }
+            else { this.previous[i] = value; }
+            Form.WebChange(slot, i, value);
+        }
     }
 }
 

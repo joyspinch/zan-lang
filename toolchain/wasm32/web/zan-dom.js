@@ -80,6 +80,24 @@ function update(el, prop, value) {
   } else el.textContent = value;
 }
 
+function updateRows(item, row, value) {
+  const {el} = item;
+  if (row < 0) {
+    if (!item.initialized) {
+      el.textContent = '';
+      item.initialized = true;
+    }
+    while (el.children.length > Number(value)) el.lastElementChild.remove();
+    return;
+  }
+  let li = el.children[row];
+  if (!li) {
+    li = el.ownerDocument.createElement('li');
+    el.appendChild(li);
+  }
+  li.textContent = value;
+}
+
 export async function mount(root, bytes) {
   const edited = new WeakSet();
   const remember = e => {
@@ -94,27 +112,49 @@ export async function mount(root, bytes) {
   } finally {
     root.removeEventListener('input', remember, true);
   }
-  const bindings = [];
+  const bindings = new Map();
   const inputs = new Map();
-  const events = [];
-  const dispatch = (slot, text) => {
+  const events = new Map();
+  const handlersFor = (el, type) => {
+    if (!events.has(el)) events.set(el, new Map());
+    const listeners = events.get(el);
+    if (!listeners.has(type)) listeners.set(type, []);
+    return listeners.get(type);
+  };
+  const dispatch = (slot, text, status = 0) => {
     const data = encode.encode(text);
     if (data.length) {
       const ptr = app.zan_buffer(data.length);
       if (!ptr) throw new Error('Zan input buffer allocation failed');
       new Uint8Array(app.memory.buffer, ptr, data.length).set(data);
     }
-    app.zan_dispatch(slot, data.length);
+    app.zan_dispatch(slot, data.length, status);
   };
+  async function getText(slot, url) {
+    let status = 0, body = '';
+    try {
+      const response = await fetch(url);
+      body = await response.text();
+      status = response.status;
+    } catch {
+      // Network/CORS failure or unreadable response. HTTP errors keep their body.
+    }
+    dispatch(slot, body, status);
+    render();
+  }
   function render() {
-    for (const item of bindings) {
-      const ptr = app.zan_read(item.slot);
+    for (let slot; (slot = app.zan_next()) !== 0;) {
+      const ptr = app.zan_read();
       const size = app.zan_length();
-      if (size < 0) continue;
       const value = decode.decode(new Uint8Array(app.memory.buffer, ptr, size));
-      if (item.last !== value) {
-        item.last = value;
-        update(item.el, item.prop, value);
+      if (slot < 0) {
+        // Even a synchronous fetch failure must complete after this batch.
+        Promise.resolve().then(() => getText(slot, value)).catch(console.error);
+        continue;
+      }
+      for (const item of bindings.get(slot) ?? []) {
+        if (item.prop === 'items') updateRows(item, app.zan_row(), value);
+        else update(item.el, item.prop, value);
       }
     }
   }
@@ -123,9 +163,17 @@ export async function mount(root, bytes) {
       if (!name.startsWith('data-zweb-')) continue;
       const prop = name.slice(10), slot = Number(value);
       if (prop.startsWith('on-')) {
-        events.push({el, slot, type: prop.slice(3)});
+        const type = prop.slice(3);
+        const enter = type === 'submit' && el.localName === 'input';
+        handlersFor(el, enter ? 'keydown' : type).push(e => {
+          if (enter && e.key !== 'Enter') return;
+          if (type === 'submit') e.preventDefault();
+          const arg = el.getAttribute('data-arg');
+          dispatch(slot, arg !== null ? arg : (enter ? valueOf(el) : e.key || valueOf(el)));
+        });
       } else {
-        bindings.push({el, prop, slot});
+        if (!bindings.has(slot)) bindings.set(slot, []);
+        bindings.get(slot).push({el, prop});
         if (prop === 'bind' || (prop === 'element' && 'value' in el && !inputs.has(el))) {
           inputs.set(el, slot);
         }
@@ -142,30 +190,29 @@ export async function mount(root, bytes) {
          el.value !== el.defaultValue)) {
       dispatch(slot, valueOf(el));
     }
-    const sync = e => {
-      if (e.isComposing || (el.type === 'radio' && !el.checked)) return;
-      dispatch(slot, valueOf(el));
-      render();
-    };
-    el.addEventListener('input', sync);
-    el.addEventListener('change', sync);
+    handlersFor(el, 'input');
+    handlersFor(el, 'change');
   }
-  for (const {el, slot, type} of events) {
-    const enter = type === 'submit' && el.localName === 'input';
-    el.addEventListener(enter ? 'keydown' : type, e => {
-      if (e.isComposing || (enter && e.key !== 'Enter')) return;
-      if (type === 'submit') e.preventDefault();
-      const arg = el.getAttribute('data-arg');
-      dispatch(slot, arg !== null ? arg : (enter ? valueOf(el) : e.key || valueOf(el)));
-      render();
-    });
+  for (const [el, listeners] of events) {
+    for (const [type, handlers] of listeners) {
+      el.addEventListener(type, e => {
+        if (e.isComposing) return;
+        if ((type === 'input' || type === 'change') && inputs.has(el) &&
+            (el.type !== 'radio' || el.checked)) dispatch(inputs.get(el), valueOf(el));
+        for (const handle of handlers) handle(e);
+        render();
+      });
+    }
   }
   render();
 }
 
 if (typeof document !== 'undefined') {
   const bytes = (async () => {
-    const response = await fetch(new URL('./app.wasm', import.meta.url));
+    const url = new URL('./app.wasm', import.meta.url);
+    const version = new URL(import.meta.url).searchParams.get('wasm');
+    if (version) url.searchParams.set('v', version);
+    const response = await fetch(url);
     if (!response.ok) throw new Error(`app.wasm: HTTP ${response.status}`);
     return response.arrayBuffer();
   })();

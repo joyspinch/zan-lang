@@ -2,6 +2,7 @@
 // browser installation. Only the DOM surface of this fixed fixture is mocked.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {mkdirSync, readFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -18,6 +19,9 @@ function compile(...args) {
 const bad = compile('--check-only', '--define', 'BAD_HANDLER');
 assert.notEqual(bad.status, 0);
 assert.match(bad.stderr, /@click.*Step/);
+const badItems = compile('--check-only', '--define', 'BAD_ITEMS');
+assert.notEqual(badItems.status, 0);
+assert.match(badItems.stderr, /:items.*List<string>.*entries/);
 const result = compile('--emit-deps', dest + '.deps');
 assert.equal(result.status, 0, result.stdout + result.stderr);
 assert.doesNotMatch(result.stderr, /signature mismatch/);
@@ -27,17 +31,24 @@ assert.doesNotMatch(deps, /packages\/Zan\.Gui\//);
 const read = file => readFileSync(join(dest, file));
 const html = read('index.html').toString();
 assert.match(html, /<h1>静态首屏<\/h1>/);
-assert.match(html, /href="app.css"/);
-assert.match(html, /src="\.\/zan-web.js"/);
+const hash = file => createHash('sha256').update(read(file)).digest('hex').slice(0, 16);
+const tile = hash('assets/tile.svg');
+assert.ok(html.includes(`href="app.css?v=${hash('app.css')}"`));
+assert.ok(html.includes(`src="./zan-web.js?v=${hash('zan-web.js')}&amp;wasm=${hash('app.wasm')}"`));
+assert.ok(html.includes(`src="./assets/tile.svg?v=${tile}#tile"`));
+assert.ok(html.includes('src="assets/tile.svg?fixed=1"'));
+assert.ok(html.includes('src="https://example.org/assets/tile.svg"'));
 assert.doesNotMatch(html, /@click="Step"|<canvas/);
-assert.deepEqual(read('app.css'), readFileSync(join(src, 'Page.css')));
+assert.equal(read('app.css').toString(), readFileSync(join(src, 'Page.css'), 'utf8')
+  .replace('url(assets/tile.svg)', `url(assets/tile.svg?v=${tile})`)
+  .replace('./assets/tile.svg#tile', `./assets/tile.svg?v=${tile}#tile`));
 assert.deepEqual(read('assets/tile.svg'), readFileSync(join(src, 'assets/tile.svg')));
 const js = read('zan-web.js');
 assert.doesNotMatch(js.toString(), /SharedArrayBuffer|innerHTML|new Worker/);
 const {mount} = await import('data:text/javascript;base64,' + js.toString('base64'));
 const elements = {};
 for (const line of html.split('\n')) {
-  const match = line.match(/<(input|button|span|output) id="(\w+)"/);
+  const match = line.match(/<(input|button|span|output|ul) id="(\w+)"/);
   if (!match) continue;
   const [, localName, id] = match;
   const attributes = Array.from(line.matchAll(/([\w-]+)="([^"]*)"/g), ([, name, value]) => ({name, value}));
@@ -46,6 +57,15 @@ for (const line of html.split('\n')) {
   el.attributes = attributes;
   el.getAttribute = key => attributes.find(a => a.name === key)?.value ?? null;
   el.type = el.getAttribute('type');
+  if (localName === 'ul') {
+    el.children = [];
+    el.ownerDocument = {createElement(tag) {
+      assert.equal(tag, 'li');
+      return {remove() { assert.equal(el.children.pop(), this); }};
+    }};
+    el.appendChild = li => el.children.push(li);
+    Object.defineProperty(el, 'lastElementChild', {get: () => el.children.at(-1)});
+  }
   if (localName === 'input') {
     el.defaultValue = '';
     el.value = el.type === 'range' ? '50' : '';
@@ -54,21 +74,85 @@ for (const line of html.split('\n')) {
 }
 const root = new EventTarget();
 root.querySelectorAll = () => Object.values(elements);
-await mount(root, read('app.wasm'));
-const {more, summary, topicInput, lock, level, slider} = elements;
+// Count actual bridge calls without requiring debug instrumentation in the host.
+let reads = 0, batches = 0;
+const instantiate = WebAssembly.instantiate;
+WebAssembly.instantiate = async (...args) => {
+  const {instance: {exports: wasm}} = await instantiate(...args);
+  return {instance: {exports: {...wasm,
+    zan_read() { reads++; return wasm.zan_read(); },
+    zan_next() { const slot = wasm.zan_next(); if (!slot) batches++; return slot; },
+  }}};
+};
+try { await mount(root, read('app.wasm')); }
+finally { WebAssembly.instantiate = instantiate; }
+const {more, summary, topicInput, lock, level, slider, mirror, rows, append, edit, remove,
+  load, reply, second, echo} = elements;
+const click = el => el.dispatchEvent(new Event('click'));
+const values = () => rows.children.map(li => li.textContent);
+assert.deepEqual(values(), ['首行']);
 assert.equal(slider.value, '60');
 assert.equal(level.textContent, '60');
 slider.value = '91';
+reads = 0;
 slider.dispatchEvent(new Event('input'));
+assert.equal(reads, 1);
 assert.equal(level.textContent, '91');
+assert.equal(mirror.textContent, '91');
+slider.dispatchEvent(new Event('change'));
+assert.equal(reads, 1);
 more.dispatchEvent(new Event('click'));
 assert.equal(summary.textContent, '阅读 2');
 assert.equal(summary.hidden, false);
 topicInput.value = 'Zan 📚 <b>文字</b>';
+batches = 0;
+topicInput.dispatchEvent(Object.assign(new Event('input'), {isComposing: true}));
+assert.equal(batches, 0);
 topicInput.dispatchEvent(new Event('input'));
+assert.equal(batches, 1);
+assert.equal(echo.textContent, topicInput.value);
 more.dispatchEvent(new Event('click'));
 assert.equal(summary.textContent, topicInput.value + ' 3');
 lock.checked = true;
 lock.dispatchEvent(new Event('change'));
 assert.equal(more.disabled, true);
+const first = rows.children[0];
+click(append);
+assert.equal(rows.children[0], first);
+assert.deepEqual(values(), ['首行', topicInput.value]);
+reads = 0;
+click(edit);
+assert.equal(reads, 1);
+assert.equal(rows.children[0], first);
+assert.deepEqual(values(), [topicInput.value, topicInput.value]);
+click(remove);
+click(remove);
+assert.deepEqual(values(), []);
+
+const pending = new Map();
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const originalFetch = globalThis.fetch;
+globalThis.fetch = url => new Promise((resolve, reject) => pending.set(url, {resolve, reject}));
+try {
+  click(load);
+  await tick();
+  assert.equal(pending.size, 2);
+  click(append);
+  assert.deepEqual(values(), [topicInput.value]);
+  pending.get('other.txt').resolve(new Response('没有找到', {status: 404}));
+  await tick();
+  assert.equal(second.textContent, '404 没有找到');
+  assert.equal(reply.textContent, '');
+  pending.get('data.txt').resolve(new Response('完成 📚'));
+  await tick();
+  assert.equal(reply.textContent, '200 完成 📚');
+  assert.deepEqual(values(), [topicInput.value, '完成 📚']);
+  click(load);
+  await tick();
+  pending.get('data.txt').reject(new TypeError('offline'));
+  pending.get('other.txt').resolve(new Response(null, {status: 204}));
+  await tick();
+  assert.equal(reply.textContent, '0 ');
+  assert.equal(second.textContent, '204 ');
+} finally { globalThis.fetch = originalFetch; }
 console.log('Zan static DOM and WebAssembly bindings passed');

@@ -163,8 +163,12 @@ exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 
 
 ## 浏览器静态网页发布
 
-单个声明式 `Form` 和同步事件可用 `zanc Counter.zan --auto-stdlib --target web --publish -o dist/web`。
+单个声明式 `Form` 可用 `zanc Counter.zan --auto-stdlib --target web --publish -o dist/web`。
 从项目目录调用 SDK 的 `toolchain/zanc`。浏览器先显示 HTML/CSS，再由 WASM 接管 `bind` 和 `@click`。
+`bind` 先于同一输入事件的方法执行，事件结束后按字段增量同步。`<ul :items="notes"></ul>` 或 `ol`
+绑定已初始化的 `List<string>`，按下标更新纯文本行。`Form.GetText(url, this.OnReply)` 异步 GET，
+回调 `void OnReply(int status, string body)` 按完成顺序执行，处理非 2xx 及状态 0 的网络错误。
+发布器为 CSS、JS、WASM 和常规 `assets/` 引用加内容版本，CDN 缓存键须保留完整查询串。
 首屏文字直接写进 HTML。用 HTTP(S) 预览并验证输入、点击、禁用状态。整体部署新输出目录，
 `assets/` 仅放公开文件。绘制循环和 Canvas 宿主继续用 `--target wasm32`。
 完整示例见 SDK 的 `examples/web_counter/README.md` 或 `zan_example` 的 `web-counter` 主题。

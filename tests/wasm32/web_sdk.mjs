@@ -2,7 +2,8 @@
 // is simulated. The compiler, example, browser host and WASM must work together.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdirSync, readFileSync, realpathSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {mkdirSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
 import {join, resolve, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -21,7 +22,8 @@ for (const file of host) {
 for (const file of ['libc.a', 'crt1.o', 'libclang_rt.builtins-wasm32.a', 'zanrt_ehtag.o']) {
   assert.ok(read(tool, `wasm32/${file}`).length, file);
 }
-assert.match(text(example, 'README.md'), /--target web --publish/);
+const guide = text(example, 'README.md').replaceAll('\r\n', '\n');
+assert.match(guide, /--target web --publish/);
 mkdirSync(work);
 if (windows) {
   assert.match(text(sdk, 'ai/skills/zan-development/SKILL.md'), /--target web --publish/);
@@ -48,20 +50,28 @@ for (const key of ['SystemRoot', 'TMP', 'TEMP', 'HOME', 'TMPDIR', 'LC_ALL']) {
   if (process.env[key]) env[key] = process.env[key];
 }
 env.PATH = windows ? join(env.SystemRoot, 'System32') : '/usr/bin:/bin';
-const result = spawnSync(join(tool, windows ? 'zanc.exe' : 'zanc'), [
-  join(example, 'Counter.zan'), '--auto-stdlib', '--target', 'web', '--publish',
-  '-o', site, '--emit-deps', join(work, 'web.deps'),
-], {cwd: work, env, encoding: 'utf8', timeout: 120000});
-if (result.error) throw result.error;
-assert.equal(result.status, 0, result.stdout + result.stderr);
-const deps = new Set(text(work, 'web.deps').trim().split(/\r?\n/).map(p => realpathSync(resolve(work, p))));
-for (const path of deps) assert.ok(path.startsWith(sdk + sep), `Dependency outside SDK: ${path}`);
-for (const file of host) assert.ok(deps.has(realpathSync(join(sdk, file))), file);
+function publish(source, output, allowed = []) {
+  const result = spawnSync(join(tool, windows ? 'zanc.exe' : 'zanc'), [
+    source, '--auto-stdlib', '--target', 'web', '--publish',
+    '-o', output, '--emit-deps', output + '.deps',
+  ], {cwd: work, env, encoding: 'utf8', timeout: 120000});
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const deps = new Set(readFileSync(output + '.deps', 'utf8').trim().split(/\r?\n/).map(p => realpathSync(resolve(work, p))));
+  for (const path of deps) {
+    assert.ok(path.startsWith(sdk + sep) || allowed.includes(path), `Dependency outside SDK: ${path}`);
+  }
+  for (const file of host) assert.ok(deps.has(realpathSync(join(sdk, file))), file);
+  return deps;
+}
+const deps = publish(join(example, 'Counter.zan'), site);
 
 const html = text(site, 'index.html');
 assert.match(html, /<h1\b[^>]*>阅读页数<\/h1>/);
-assert.match(html, /href="app.css"/);
-assert.match(html, /src="\.\/zan-web.js"/);
+const hash = file => createHash('sha256').update(read(site, file)).digest('hex').slice(0, 16);
+assert.ok(html.includes(`href="app.css?v=${hash('app.css')}"`));
+assert.ok(html.includes(`src="./zan-web.js?v=${hash('zan-web.js')}&amp;wasm=${hash('app.wasm')}"`));
+assert.ok(html.includes(`src="assets/book.svg?v=${hash('assets/book.svg')}"`));
 assert.deepEqual(read(site, 'assets/book.svg'), read(example, 'assets/book.svg'));
 assert.deepEqual(read(site, 'app.css'), read(example, 'Counter.css'));
 const js = read(site, 'zan-web.js');
@@ -98,4 +108,44 @@ assert.equal(nodes.find(n => n.localName === 'h1').textContent, input.value);
 lock.checked = true;
 lock.dispatchEvent(new Event('change'));
 assert.equal(plus.disabled, true);
-console.log(`SDK web-counter passed (${wasm.length} WASM bytes, ${deps.size} SDK dependencies)`);
+
+// Compile the actual snippets shipped in the guide. No network access or
+// package lookup outside the SDK is needed to exercise the asynchronous path.
+const snippet = lang => {
+  const block = guide.split('```' + lang + '\n')[1];
+  assert.ok(block, `Missing ${lang} example in web_counter/README.md`);
+  return block.split('```')[0];
+};
+const source = join(work, 'Notes.zan'), view = join(work, 'Notes.html');
+const notes = join(work, 'notes-site');
+writeFileSync(source, `using System;
+using System.Collections.Generic;
+using Zan.Gui.Markup.Forms;
+partial class Notes : Form {
+${snippet('zan')}
+}`);
+writeFileSync(view, snippet('html'));
+publish(source, notes, [realpathSync(source), realpathSync(view)]);
+assert.deepEqual(read(notes, 'zan-web.js'), js);
+const notesHtml = text(notes, 'index.html');
+const button = new EventTarget();
+button.localName = 'button';
+button.getAttribute = () => null;
+button.attributes = [{name: 'data-zweb-on-click', value: notesHtml.match(/data-zweb-on-click="(\d+)"/)[1]}];
+const list = {localName: 'ol', children: [],
+  attributes: [{name: 'data-zweb-items', value: notesHtml.match(/data-zweb-items="(\d+)"/)[1]}],
+  ownerDocument: {createElement: localName => ({localName})},
+  appendChild(el) { this.children.push(el); },
+};
+root.querySelectorAll = () => [button, list];
+await mount(root, read(notes, 'app.wasm'));
+const originalFetch = globalThis.fetch;
+let requested;
+try {
+  globalThis.fetch = async url => { requested = url; return new Response('阅读 📚'); };
+  button.dispatchEvent(new Event('click'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requested, 'assets/note.txt');
+  assert.deepEqual(list.children, [{localName: 'li', textContent: '阅读 📚'}]);
+} finally { globalThis.fetch = originalFetch; }
+console.log(`SDK web-counter and notes passed (${wasm.length} counter WASM bytes, ${deps.size} SDK dependencies)`);
