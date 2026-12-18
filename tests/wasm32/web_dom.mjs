@@ -26,12 +26,32 @@ assert.match(badItems.stderr, /:items.*List<string>.*entries/);
 const badRoute = compile('--check-only', '--define', 'BAD_ROUTE');
 assert.notEqual(badRoute.status, 0);
 assert.match(badRoute.stderr, /OnRoute requires one string/);
+const invalid = join(dirname(dest), 'invalid-surface');
+mkdirSync(invalid, {recursive: true});
+writeFileSync(join(invalid, 'View.zan'), `using Zan.Gui.Markup.Forms;
+partial class View : Form { private WebCanvas ring; private int amount; }`);
+for (const [args, html, diagnostic] of [
+  [['--target', 'wasm32', '--web-canvas'], '', /--web-canvas requires --target web/],
+  [['--target', 'web'], '<canvas :surface="ring"></canvas>', /:surface requires --web-canvas/],
+  [[], '<canvas></canvas>', /--web-canvas requires a canvas/],
+  [[], '<canvas :surface="amount"></canvas>', /WebCanvas field: amount/],
+  [[], '<div :surface="ring"></div>', /requires a canvas outside templates/],
+  [[], '<canvas :surface="ring"></canvas>'.repeat(2), /duplicate canvas surface/],
+  [[], '<canvas :surface="ring" :surface="ring"></canvas>', /only one :surface/],
+]) {
+  writeFileSync(join(invalid, 'View.html'), html);
+  const flags = args.length ? args : ['--target', 'web', '--web-canvas'];
+  const bad = spawnSync(compiler, [join(invalid, 'View.zan'), '--auto-stdlib', '--check-only', ...flags],
+    {encoding: 'utf8'});
+  assert.notEqual(bad.status, 0, html);
+  assert.match(bad.stderr, diagnostic);
+}
 const result = compile('--emit-deps', dest + '.deps');
 assert.equal(result.status, 0, result.stdout + result.stderr);
 assert.doesNotMatch(result.stderr, /signature mismatch/);
 const deps = readFileSync(dest + '.deps', 'utf8');
 for (const path of ['Page.html', 'Page.css', 'assets/tile.svg', 'Form.zan', 'zan-dom.js']) assert.ok(deps.includes(path), path);
-assert.doesNotMatch(deps, /packages\/Zan\.Gui\//);
+assert.doesNotMatch(deps, /packages\/Zan\.Gui\/|WebCanvas\.zan|zan-canvas\.js/);
 const read = file => readFileSync(join(dest, file));
 for (const file of ['index.html', 'app.css', 'zan-web.js', 'app.wasm']) {
   const gz = read(file + '.gz');

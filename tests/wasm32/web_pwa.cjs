@@ -4,6 +4,7 @@ const {execFileSync} = require('node:child_process');
 const {readFileSync} = require('node:fs');
 const {createServer} = require('node:http');
 const {join} = require('node:path');
+const canvas = require('./web_canvas.cjs');
 
 const mime = {html: 'text/html;charset=utf-8', css: 'text/css', js: 'text/javascript',
   wasm: 'application/wasm', webmanifest: 'application/manifest+json', png: 'image/png', svg: 'image/svg+xml'};
@@ -12,10 +13,12 @@ const scope = '/store/desk/';
 
 exports.publish = (compiler, work) => {
   const output = join(work, 'pwa');
-  for (const version of ['counter', 'orders', 'retired']) {
+  for (const version of ['counter', 'orders', 'retired', 'canvas']) {
     const source = version === 'counter' ? 'examples/web_counter/Counter.zan' : 'templates/web/web-orders/src/Orders.zan';
     const enabled = version !== 'retired';
-    execFileSync(compiler, [join(__dirname, '../..', source), '--auto-stdlib', '--target', 'web',
+    const input = version === 'canvas' ? 'examples/web_canvas/Reading.zan' : source;
+    execFileSync(compiler, [join(__dirname, '../..', input), '--auto-stdlib', '--target', 'web',
+      ...(version === 'canvas' ? ['--web-canvas'] : []),
       '--publish', ...(enabled ? ['--pwa'] : []), '-o', output]);
     const paths = ['index.html', 'app.css', 'app.wasm', 'zan-web.js', 'zan-sw.js'];
     if (enabled) paths.push('manifest.webmanifest', 'zan-icon-192.png', 'zan-icon-512.png');
@@ -32,6 +35,7 @@ exports.check = async (browser, channel) => {
     res.setHeader('Cache-Control', 'no-store');
     if (unavailable === 'disconnect') return req.socket.destroy();
     if (unavailable) return res.writeHead(503).end();
+    if (path === '/favicon.ico') return res.writeHead(204).end();
     if (path === '/observer') return res.writeHead(200, {'Content-Type': 'text/html'}).end('outside');
     if (path === scope + 'api' || url.search === '?business' || req.method === 'POST') return res.end('dynamic ' + req.method);
     const bytes = versions[version].get(path);
@@ -142,6 +146,8 @@ exports.check = async (browser, channel) => {
     await waitFor(() => observer.evaluate(async () => !(await navigator.serviceWorker.getRegistrations()).length));
     assert.deepEqual(await keys(), [sibling]);
     console.log('PWA offline, rejected partial update, activation and retirement passed');
+    version = 3;
+    await canvas.check(browser, base, () => { unavailable = 'disconnect'; });
   } finally {
     await context.close();
     server.close();

@@ -177,6 +177,10 @@ exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 
 收到含查询串的路径，`Form.Navigate("/orders?open=1")` 写入历史。见 `templates/web/web-orders/README.md`。
 `--publish` 另生成四个 `.gz` 副本。保留原文件，按 `Accept-Encoding` 协商并返回 `Content-Encoding: gzip`
 和 `Vary: Accept-Encoding`。`.wasm` 使用 `application/wasm` 以启用流式实例化。
+局部标准控件用 `--target web --web-canvas --publish`，见 `examples/web_canvas/README.md`（`zan_example` 主题 `web-canvas`）。
+`<canvas :surface="ring">` 在模板外独占一个 `WebCanvas` 字段，`OnLoad()` 中用 `new WebCanvas(control)` 初始化。
+CSS 明确宽高，DOM 保留输入和文字。事件中更新控件后调用 `Invalidate()`，动画用 `Animate(this.Tick)`，
+`bool Tick(int elapsedMs)` 只更新控件并返回是否继续。用高分屏和禁用 Canvas 2D 两种环境验收。
 离线安装用 `--target web --publish --pwa`，示例见 `templates/web/web-orders/README.md`。在独立的 HTTPS
 目录或本机回环地址部署。名称取 `<title>`，可提供 `assets/icon-192.png`、`assets/icon-512.png`。
 `zan-sw.js` 保持原 URL 并设置 `Cache-Control: no-cache`，清单使用 `application/manifest+json`。
@@ -187,7 +191,7 @@ exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 
 `WebStore.IndexedDB` 按键保存记录。项目清单声明 `Native` 以调用宿主等待接口。读取 `WebReply.Status`
 区分成功 200、缺键 404、类型错误 422、不可用 503、配额不足 507。失败时提示未保存，禁止存放凭证。
 用 HTTP(S) 预览并验证输入、点击、禁用状态。整体部署新输出目录，`assets/` 仅放公开文件。
-绘制循环和 Canvas 宿主继续用 `--target wasm32`。见 `examples/web_counter/README.md`。
+整页 GUI 或游戏主循环继续用 `--target wasm32`。见 `examples/web_counter/README.md`。
 
 ## 6b. Writing windows in HTML (Gui P5)
 

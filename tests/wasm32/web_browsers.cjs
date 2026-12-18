@@ -113,6 +113,9 @@ async function check(name) {
     await page.waitForSelector('#rows li:nth-child(3)');
     assert.equal(await page.locator('#rows li').last().textContent(), '响应📚 <b>文本</b>');
     assert.equal(await page.locator('#rows b').count(), 0);
+    // Only the DOM fixture references an external image. Leave subsequent
+    // requests, especially the cancellation test, on the native network path.
+    await page.unroute('https://example.org/**');
     await page.goto(base + 'counter/index.html');
     await page.waitForSelector('html[data-zan=ready]');
     assert.equal(await page.evaluate(() => window.streams), 0);

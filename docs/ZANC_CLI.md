@@ -580,7 +580,24 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 - `@click="Save"` 等事件连接同一视图类中的无参或单 `string` 参数方法。支持 `click`、`dblclick`、`input`、`change`、`submit`、`focus`、`blur`、`keydown` 和 `keyup`。参数优先取 `data-arg`，否则取按键名称或控件值。输入框回车也触发 `@submit`。事件按编号分派，开发者无需写 JS。
 - `bind="name"` 读写 `string`、`int`、`double`、`bool` 字段。支持原生文本框、选择框、复选框、滑块和 Zan `checkbox`、`switch`、`radio-group`（`data-options` 用 `|` 分隔，绑定选项序号）。单向绑定支持 `:text`、`:class`、`:visible`、`:disabled`、`:checked`、`:value`。支持用作 Zan 标识符的元素 ID 进行 `.Text` 和 `.Visible` 赋值。字符串写入 `textContent` 或 `value`。动态绑定在加载和事件处理后同步，首屏文字请直接写在 HTML 中。
 - `--check-only` 检查视图与事件绑定。`--emit-deps <path>` 包含模板、CSS、资产和 Web 宿主。`web` 使用内置 WASI 工具链生成浏览器模块，`-c`、非可执行文件输出、自定义 sysroot、`--linker clang` 和 `--check-leaks` 不适用。
-- 当前支持单个声明式表单、浏览器异步请求、文本和对象列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台线程及 3D 渲染不在此目标的支持范围。依赖 Zan.Gui 绘制和游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
+- 当前支持单个声明式表单、浏览器异步请求、文本和对象列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台线程及 3D 渲染不在此目标的支持范围。需要整页 GUI 主循环或游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
+
+#### 局部 Canvas 控件
+
+```powershell
+build/zanc examples/web_canvas/Reading.zan --auto-stdlib --target web --web-canvas --publish -o dist/web-canvas
+```
+
+`--web-canvas` 只用于 `--target web`，可与 `--pwa` 组合。它定义 `WEB_CANVAS` 和 `ZAN_GUI_CPU_ONLY`，
+允许加载 `Zan.Gui` 标准控件，并把呈现代码合入同一份 JS 和 WASM。普通网页可省略此选项以减小下载量。
+[今日阅读](../examples/web_canvas/README.md) 展示如何在原生滑块和数字旁嵌入 `Progress.Ring()`。
+
+- 在模板外使用 `<canvas :surface="ring" aria-hidden="true"></canvas>`，每个画布单独绑定一个 `WebCanvas` 字段。
+  在 `OnLoad()` 中用 `new WebCanvas(control)` 初始化，在 CSS 中指定宽高。事件、键盘和等价文字放在 DOM 中。
+- 更新控件后用 `Invalidate()` 合并到下一帧。`Animate(this.Tick)` 接受 `bool Tick(int elapsedMs)`，首帧为 0，
+  后续间隔上限为 100 毫秒，返回 `false` 时停止，传 `null` 取消。帧回调只更新控件，不触发 DOM 同步。
+- 浏览器主线程用 CPU 呈现。设备像素比上限 4，逻辑尺寸和位图均限制单边 4096，位图最多 4194304 像素。
+  超限或缺少 Canvas 2D 时该画布标记 `data-zan-canvas="error"`，表单保持可用。支持可见性观察的浏览器会暂停离屏动画。
 
 #### 静态站点路由和传输
 

@@ -57,6 +57,10 @@ async function instantiate(bytes) {
     proc_exit(code) { throw new Error(`Zan exited with status ${code}`); },
   };
   const imports = {wasi_snapshot_preview1: wasi};
+  if (typeof webCanvas === 'function') {
+    // Offscreen controls may probe for fonts. No host filesystem is mounted.
+    wasi.fd_readdir = wasi.path_filestat_get = wasi.path_readlink = badFd;
+  }
   // Decide before consuming the body. Generic static hosts often send
   // octet-stream. A real compile/link error must not cause a second startup.
   const response = typeof bytes.arrayBuffer === 'function';
@@ -391,6 +395,7 @@ export async function mount(root, bytes) {
       }
       for (const item of bindings.get(slot) ?? []) {
         if (item.prop === 'items') updateRows(item, app.zan_row(), value);
+        else if (item.surface) item.surface();
         else apply(item, value);
       }
     }
@@ -422,7 +427,9 @@ export async function mount(root, bytes) {
         });
       } else {
         if (!bindings.has(slot)) bindings.set(slot, []);
-        bindings.get(slot).push({el, prop});
+        const item = {el, prop};
+        if (prop === 'surface' && typeof webCanvas === 'function') item.surface = webCanvas(el, slot, app);
+        bindings.get(slot).push(item);
         if (prop === 'bind' || (prop === 'element' && 'value' in el && !inputs.has(el))) {
           inputs.set(el, slot);
         }
