@@ -1628,6 +1628,9 @@ list(APPEND _conf_skip_cases arc_deferred_stack)
 if(WIN32)
   # Foreign C++ __cxa_throw invoke pads require Itanium EH (disabled on Windows targets).
   list(APPEND _conf_skip_cases eh_native_foreign_frames)
+else()
+  # Static-publish missing-driver stubbing is Windows-only (Unix links host/Homebrew -l<drv>).
+  list(APPEND _conf_skip_cases static_publish_tls_stub)
 endif()
 
 set(_stage2_smoke_cases case_async_cancel case_async_semaphore_select case_generic_constraints)
