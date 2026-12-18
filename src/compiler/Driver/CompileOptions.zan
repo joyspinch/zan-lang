@@ -126,6 +126,22 @@ public class CompileOptions {
     public bool RuntimeFromSourceActive;
     /// Codegen units for executables: 0 = automatic by module size (default), 1 = off, N = exactly N.
     public int CodegenUnits;
+    /// Link-Time Optimization mode: "" (off), "thin", or "full".
+    public string LtoMode;
+    /// Profile-Guided Optimization flags.
+    public bool PgoGenerate;
+    public string PgoGeneratePath;
+    public string PgoUsePath;
+    /// LLVM Sanitizer flags.
+    public bool SanitizeAddress;
+    public bool SanitizeThread;
+    public bool SanitizeUndefined;
+    /// Deterministic / reproducible build output (--reproducible).
+    public bool Reproducible;
+    /// Internal cross-platform parallel codegen worker mode (--internal-codegen-unit=k/n).
+    public int InternalUnitIndex;
+    public int InternalUnitCount;
+    public string[] RawArgs;
     /// <summary>Mobile packaging (--emit-apk / --emit-ipa); see MobilePostLink.</summary>
     public string EmitApkPath;
     public string ApkPackage;
@@ -252,6 +268,17 @@ public class CompileOptions {
         this.RuntimeFromSource = false;
         this.RuntimeFromSourceSet = false;
         this.RuntimeFromSourceActive = false;
+        this.LtoMode = "";
+        this.PgoGenerate = false;
+        this.PgoGeneratePath = "";
+        this.PgoUsePath = "";
+        this.SanitizeAddress = false;
+        this.SanitizeThread = false;
+        this.SanitizeUndefined = false;
+        this.Reproducible = false;
+        this.InternalUnitIndex = -1;
+        this.InternalUnitCount = 0;
+        this.RawArgs = null;
         this.EmitApkPath = "";
         this.ApkPackage = "";
         this.ApkLabel = "";
@@ -367,6 +394,7 @@ public class CompileOptions {
             return null;
         }
         CompileOptions opts = new CompileOptions();
+        opts.RawArgs = args;
         if (args == null) {
             return opts;
         }
@@ -468,6 +496,17 @@ public class CompileOptions {
                 if (!opts.CheckedArithSet) { opts.CheckedArith = true; }
             }
         }
+        if (opts.SanitizeUndefined && !opts.CheckedArithSet) {
+            opts.CheckedArith = true;
+        }
+        if (opts.PgoGenerate && opts.PgoUsePath.Length > 0) {
+            error = "--pgo-generate and --pgo-use cannot be combined";
+            return null;
+        }
+        if (opts.SanitizeAddress && opts.SanitizeThread) {
+            error = "--sanitize=address and --sanitize=thread cannot be combined";
+            return null;
+        }
 
         // Publish builds enable strict checks unless explicitly opted out.
         if (opts.Publish) {
@@ -538,6 +577,9 @@ public class CompileOptions {
         }
         if (arg == "--strip" || arg == "--strip-symbols") { opts.Strip = true; return true; }
         if (arg == "-g" || arg == "--debug") { opts.EmitDebugInfo = true; return true; }
+        if (arg == "--lto") { opts.LtoMode = "thin"; return true; }
+        if (arg == "--pgo-generate") { opts.PgoGenerate = true; return true; }
+        if (arg == "--reproducible") { opts.Reproducible = true; return true; }
         if (arg == "--check-leaks") { opts.CheckLeaks = true; opts.CheckLeaksSet = true; return true; }
         if (arg == "--no-check-leaks") { opts.CheckLeaks = false; opts.CheckLeaksSet = true; return true; }
         if (arg == "--arc-guard") { opts.ArcGuard = true; opts.ArcGuardSet = true; return true; }
@@ -1087,6 +1129,73 @@ public class CompileOptions {
             matched = true;
             return true;
         }
+        if (arg.StartsWith("--lto=")) {
+            string lm = arg.Substring(6, arg.Length - 6);
+            string low = lm.ToLower();
+            if (low == "off" || low == "none") { opts.LtoMode = ""; }
+            else if (low == "thin" || low == "full") { opts.LtoMode = low; }
+            else {
+                error = "invalid --lto value '" + lm + "' (expected off, thin, or full)";
+                return false;
+            }
+            matched = true;
+            return true;
+        }
+        if (arg.StartsWith("--pgo-generate=")) {
+            opts.PgoGenerate = true;
+            opts.PgoGeneratePath = arg.Substring(15, arg.Length - 15);
+            matched = true;
+            return true;
+        }
+        if (arg == "--pgo-use" || arg.StartsWith("--pgo-use=")) {
+            string pp = "";
+            if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--pgo-use", out pp, out error)) { return false; }
+            if (pp == null || pp.Length == 0) {
+                error = "--pgo-use requires a profile data file path";
+                return false;
+            }
+            opts.PgoUsePath = pp;
+            matched = true;
+            return true;
+        }
+        if (arg == "--sanitize" || arg.StartsWith("--sanitize=")) {
+            string sv = "";
+            if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--sanitize", out sv, out error)) { return false; }
+            List<string> sparts = sv.Split(",");
+            for (int si = 0; si < sparts.Count; si = si + 1) {
+                string tok = sparts[si].Trim().ToLower();
+                if (tok.Length == 0) { continue; }
+                if (tok == "address" || tok == "asan") { opts.SanitizeAddress = true; }
+                else if (tok == "thread" || tok == "tsan") { opts.SanitizeThread = true; }
+                else if (tok == "undefined" || tok == "ubsan") { opts.SanitizeUndefined = true; }
+                else {
+                    error = "invalid --sanitize value '" + tok + "' (expected address, thread, or undefined)";
+                    return false;
+                }
+            }
+            matched = true;
+            return true;
+        }
+        if (arg == "--internal-codegen-unit" || arg.StartsWith("--internal-codegen-unit=")) {
+            string spec = "";
+            if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--internal-codegen-unit", out spec, out error)) { return false; }
+            int slash = spec.IndexOf("/");
+            if (slash <= 0 || slash + 1 >= spec.Length) {
+                error = "invalid --internal-codegen-unit value '" + spec + "'";
+                return false;
+            }
+            int uIdx = ModuleSharder.ParseUnitCount(spec.Substring(0, slash));
+            int uCnt = ModuleSharder.ParseUnitCount(spec.Substring(slash + 1, spec.Length - slash - 1));
+            if (uIdx < 0 || uCnt < 2 || uIdx >= uCnt) {
+                error = "invalid --internal-codegen-unit value '" + spec + "'";
+                return false;
+            }
+            opts.InternalUnitIndex = uIdx;
+            opts.InternalUnitCount = uCnt;
+            opts.CodegenUnits = uCnt;
+            matched = true;
+            return true;
+        }
         if (arg == "--cache-dir" || arg.StartsWith("--cache-dir=")) {
             string cd = "";
             if (!CompileOptions.ReadFlagValue(args, ref i, arg, "--cache-dir", out cd, out error)) { return false; }
@@ -1296,6 +1405,11 @@ public class CompileOptions {
             "                          Optimization level (default: -O2; --publish defaults to -Os)\n" +
             "  --publish               Release build (-Os default + link-time dead-stripping)\n" +
             "  --release               Optimized release build (-O2 default + dead-stripping)\n" +
+            "  --lto[=thin|full|off]   Enable Link-Time Optimization (default mode: thin)\n" +
+            "  --pgo-generate[=path]   Emit PGO instrumentation and link profile runtime\n" +
+            "  --pgo-use=<path>        Optimize using a collected LLVM PGO profile (.profdata)\n" +
+            "  --sanitize=<list>       Enable LLVM sanitizers: address, thread, undefined\n" +
+            "  --reproducible          Emit deterministic archives and linker outputs (no UUID/build-id/timestamps)\n" +
             "  --strip                 Strip debug symbols from linked output\n" +
             "  -g, --debug             Emit DWARF/CodeView debug info (-O0; auto-enables --check-leaks, --arc-guard & --checked unless --publish)\n" +
             "  --check-leaks           Track heap allocations during Main and report unfreed objects at exit\n" +

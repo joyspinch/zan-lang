@@ -210,9 +210,10 @@ public class NativeLinker {
         List<string> inputObjs = NativeLinker.CollectLinkObjects(objPath, rtObj, companionRt, opts, driverPlan);
 
         // On Windows x64 host, prefer bundled ld.lld.exe + mingw/lib (identical to Stage-0 zanc)
-        // unless the user explicitly requested --linker clang or --clang <path>.
+        // unless the user explicitly requested --linker clang, --clang <path>, or LTO/PGO/Sanitizer runtimes.
         if (effTarget.IsWindows && effTarget.Arch == TargetArch.X64 && RuntimeLocator.IsHostTarget(effTarget) &&
-            opts.Linker != "clang" && (opts.ClangPath == null || opts.ClangPath.Length == 0)) {
+            opts.Linker != "clang" && (opts.ClangPath == null || opts.ClangPath.Length == 0) &&
+            !NativeLinker.NeedsClangRuntimeLink(opts)) {
             string bundledLld = "";
             string mingwLibDir = "";
             if (RuntimeLocator.FindBundledMinGwLld(rtObj, out bundledLld, out mingwLibDir)) {
@@ -376,6 +377,7 @@ public class NativeLinker {
             args.Add("-O2");
         }
         if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("--allow-multiple-definition"); }
+        if (NativeLinker.IsReproducible(opts)) { args.Add("--build-id=none"); }
         args.Add("-o");
         args.Add(outputPath);
         string crtBegin = shared ? "crtbegin_so.o" : (dynamic ? "crtbegin_dynamic.o" : "crtbegin_static.o");
@@ -484,6 +486,7 @@ public class NativeLinker {
             args.Add("--wrap=calloc");
             args.Add("--wrap=realloc");
         }
+        if (NativeLinker.IsReproducible(opts)) { args.Add("--build-id=none"); }
         args.Add("-o");
         args.Add(outputPath);
         if (!shared) {
@@ -561,7 +564,7 @@ public class NativeLinker {
         error = "";
         string ar = NativeLinker.FindTool("llvm-ar", opts.ClangPath);
         List<string> args = new List<string>();
-        args.Add("rcs");
+        args.Add("rcsD");
         args.Add(outputPath);
         args.Add(objPath);
         for (int i = 0; i < opts.LinkObjects.Count; i = i + 1) {
@@ -654,6 +657,9 @@ public class NativeLinker {
             args.Add("--wrap=free");
             args.Add("--wrap=calloc");
             args.Add("--wrap=realloc");
+        }
+        if (NativeLinker.IsReproducible(opts)) {
+            args.Add("--no-insert-timestamp");
         }
 
         args.Add("-o");
@@ -801,6 +807,7 @@ public class NativeLinker {
             args.Add("--wrap=realloc");
             args.Add("--wrap=__malloc_allzerop");
         }
+        if (NativeLinker.IsReproducible(opts)) { args.Add("--build-id=none"); }
         args.Add("-o");
         args.Add(outputPath);
 
@@ -889,6 +896,7 @@ public class NativeLinker {
             args.Add("-S");
             args.Add("-x");
         }
+        if (NativeLinker.IsReproducible(opts)) { args.Add("-no_uuid"); }
         args.Add("-o");
         args.Add(outputPath);
 
@@ -976,6 +984,7 @@ public class NativeLinker {
         if (driverPlan != null && driverPlan.HasStaticDriverArchives) {
             args.Add("--allow-multiple-definition");
         }
+        if (NativeLinker.IsReproducible(opts)) { args.Add("--build-id=none"); }
         args.Add("-o");
         args.Add(outputPath);
 
@@ -1083,6 +1092,7 @@ public class NativeLinker {
             args.Add("--wrap=calloc");
             args.Add("--wrap=realloc");
         }
+        if (NativeLinker.IsReproducible(opts)) { args.Add("--build-id=none"); }
         args.Add("-o");
         args.Add(outputPath);
 
@@ -1166,6 +1176,7 @@ public class NativeLinker {
         if (driverPlan != null && driverPlan.HasStaticDriverArchives) {
             args.Add("--allow-multiple-definition");
         }
+        if (NativeLinker.IsReproducible(opts)) { args.Add("--no-insert-timestamp"); }
         args.Add("-o");
         args.Add(outputPath);
 
@@ -1313,6 +1324,7 @@ public class NativeLinker {
             if (opts.EmitDebugInfo && !opts.Strip) { args.Add("/DEBUG"); }
             if (opts.Strip || (opts.Publish && !opts.EmitDebugInfo)) { args.Add("/DEBUG:NONE"); }
             if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("/FORCE:MULTIPLE"); }
+            if (NativeLinker.IsReproducible(opts)) { args.Add("/Brepro"); }
             args.Add("/OUT:" + outputPath);
             for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
                 NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "/LIBPATH:");
@@ -1373,6 +1385,7 @@ public class NativeLinker {
                 args.Add("-S");
                 args.Add("-x");
             }
+            if (NativeLinker.IsReproducible(opts)) { args.Add("-no_uuid"); }
             if (opts.Sysroot != null && opts.Sysroot.Length > 0) {
                 args.Add("-syslibroot");
                 args.Add(opts.Sysroot);
@@ -1402,6 +1415,7 @@ public class NativeLinker {
                 args.Add("--wrap=calloc");
                 args.Add("--wrap=realloc");
             }
+            if (NativeLinker.IsReproducible(opts)) { args.Add("--build-id=none"); }
             if (opts.Sysroot != null && opts.Sysroot.Length > 0) { args.Add("--sysroot=" + opts.Sysroot); }
             for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) { NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], "-L"); }
             if (driverPlan != null) {
@@ -1445,6 +1459,18 @@ public class NativeLinker {
         if (emitKind == "dll") {
             args.Add(target.IsApple ? "-dynamiclib" : "-shared");
         }
+        if (opts.LtoMode == "thin") { args.Add("-flto=thin"); }
+        else if (opts.LtoMode == "full") { args.Add("-flto"); }
+        if (opts.PgoGenerate) {
+            if (opts.PgoGeneratePath != null && opts.PgoGeneratePath.Length > 0) {
+                args.Add("-fprofile-instr-generate=" + opts.PgoGeneratePath);
+            } else {
+                args.Add("-fprofile-instr-generate");
+            }
+        }
+        if (opts.SanitizeAddress) { args.Add("-fsanitize=address"); }
+        if (opts.SanitizeThread) { args.Add("-fsanitize=thread"); }
+        if (opts.SanitizeUndefined) { args.Add("-fsanitize=undefined"); }
 
         for (int i = 0; i < objs.Count; i = i + 1) { args.Add(objs[i]); }
 
@@ -1478,6 +1504,7 @@ public class NativeLinker {
             if (opts.EmitDebugInfo && !opts.Strip) { args.Add("-Wl,/DEBUG"); }
             if (opts.Strip || (opts.Publish && !opts.EmitDebugInfo)) { args.Add("-Wl,/DEBUG:NONE"); }
             if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("-Wl,/FORCE:MULTIPLE"); }
+            if (NativeLinker.IsReproducible(opts)) { args.Add("-Wl,/Brepro"); }
             NativeLinker.AppendLib(args, addedLibs, "kernel32");
             NativeLinker.AppendLib(args, addedLibs, "shell32");
         } else if (target.IsApple) {
@@ -1489,6 +1516,7 @@ public class NativeLinker {
                 args.Add("-Wl,-S");
                 args.Add("-Wl,-x");
             }
+            if (NativeLinker.IsReproducible(opts)) { args.Add("-Wl,-no_uuid"); }
             if (driverPlan != null && driverPlan.SharedDriverNames.Count > 0) {
                 args.Add("-Wl,-rpath,@executable_path");
             }
@@ -1515,6 +1543,7 @@ public class NativeLinker {
             }
             if (opts.Strip || (opts.Publish && !opts.EmitDebugInfo)) { args.Add("-Wl,--strip-all"); }
             if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("-Wl,--allow-multiple-definition"); }
+            if (NativeLinker.IsReproducible(opts)) { args.Add("-Wl,--build-id=none"); }
             if (NativeLinker.UseAllocatorWrapping(opts, target, objs)) {
                 args.Add("-Wl,--wrap=malloc");
                 args.Add("-Wl,--wrap=free");
@@ -1537,7 +1566,21 @@ public class NativeLinker {
         return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
     }
 
+    private static bool IsReproducible(CompileOptions opts) {
+        if (opts != null && opts.Reproducible) { return true; }
+        if (Environment.GetEnvironmentVariable("ZAN_REPRODUCIBLE_PATHS") == "1") { return true; }
+        string sde = Environment.GetEnvironmentVariable("SOURCE_DATE_EPOCH");
+        return sde != null && sde.Length > 0;
+    }
+
+    private static bool NeedsClangRuntimeLink(CompileOptions opts) {
+        if (opts == null) { return false; }
+        return opts.SanitizeAddress || opts.SanitizeThread || opts.SanitizeUndefined ||
+            opts.PgoGenerate || (opts.LtoMode != null && opts.LtoMode.Length > 0);
+    }
+
     private static bool UseAllocatorWrapping(CompileOptions opts, TargetSpec target, List<string> inputs) {
+        if (opts.SanitizeAddress || opts.SanitizeThread) { return false; }
         return opts.FastAlloc && (NativeLinker.HasFastAllocObj(inputs) ||
             (opts.RuntimeFromSourceActive && RuntimeLocator.SupportsFastAllocator(target, opts)));
     }

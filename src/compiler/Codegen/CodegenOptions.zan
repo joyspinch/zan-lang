@@ -55,6 +55,22 @@ public class CodegenOptions {
     /// Optional content-addressed cache directory for per-unit incremental object reuse.
     public string CacheDir;
     public string CacheSchemaVersion;
+    /// Link-Time Optimization mode: "" (off), "thin", or "full".
+    public string LtoMode;
+    /// Profile-Guided Optimization instrumentation / consumption.
+    public bool PgoGenerate;
+    public string PgoGeneratePath;
+    public string PgoUsePath;
+    /// LLVM Sanitizer instrumentation flags.
+    public bool SanitizeAddress;
+    public bool SanitizeThread;
+    public bool SanitizeUndefined;
+    /// Deterministic/reproducible build mode.
+    public bool Reproducible;
+    /// Cross-platform worker subprocess dispatch (--internal-codegen-unit=k/n).
+    public int InternalUnitIndex;
+    public int InternalUnitCount;
+    public string[] RawArgs;
 
     public CodegenOptions() {
         this.OptLevel = 2;
@@ -65,6 +81,17 @@ public class CodegenOptions {
         this.ShardObjPaths = new List<string>();
         this.CacheDir = "";
         this.CacheSchemaVersion = "";
+        this.LtoMode = "";
+        this.PgoGenerate = false;
+        this.PgoGeneratePath = "";
+        this.PgoUsePath = "";
+        this.SanitizeAddress = false;
+        this.SanitizeThread = false;
+        this.SanitizeUndefined = false;
+        this.Reproducible = false;
+        this.InternalUnitIndex = -1;
+        this.InternalUnitCount = 0;
+        this.RawArgs = null;
         this.EmitIrPath = "";
         this.EmitIrStdout = false;
         this.EmitBcPath = "";
@@ -91,6 +118,14 @@ public class CodegenOptions {
         this.SourceMap = null;
     }
 
+    public bool IsLtoEnabled() {
+        return this.LtoMode == "thin" || this.LtoMode == "full";
+    }
+
+    public bool HasSanitizer() {
+        return this.SanitizeAddress || this.SanitizeThread || this.SanitizeUndefined;
+    }
+
     public string GetPassPipeline() {
         string envPipe = Environment.GetEnvironmentVariable("ZAN_OPT_PIPELINE");
         if (envPipe != null && envPipe.Length > 0) {
@@ -98,25 +133,44 @@ public class CodegenOptions {
                 return envPipe;
             }
         }
-        // -Os / -Oz use the O2 pipeline plus per-function `optsize` / `minsize` attributes
-        // (MirCodegen.Declarations): LLVM 23 removed default<Os> and default<Oz> (aborting
-        // via report_fatal_error), and per-function levels let runtime code compiled into the
-        // program (--runtime-from-source) keep the -O2 its prebuilt object is built with.
-        // Prepend globaldce before CGSCC/SROA/InstCombine so unreferenced internal stdlib and
-        // runtime-from-source bodies are eliminated in ~20ms before scalarization blows up memory/time.
-        if (this.MinSize || this.OptimizeForSize) {
-            return "globaldce,default<O2>,global-merge-func,mergefunc,constmerge";
+        bool hasLto = this.IsLtoEnabled();
+        bool hasPgoUse = this.PgoUsePath != null && this.PgoUsePath.Length > 0;
+        string basePipe = "";
+        if (hasLto) {
+            string lvl = this.OptLevel >= 3 ? "O3" : (this.OptLevel == 1 ? "O1" : "O2");
+            string ltoPass = this.LtoMode == "full" ? ("lto-pre-link<" + lvl + ">") : ("thinlto-pre-link<" + lvl + ">");
+            basePipe = "globaldce," + ltoPass;
+        } else if (this.MinSize || this.OptimizeForSize) {
+            // -Os / -Oz use the O2 pipeline plus per-function `optsize` / `minsize` attributes
+            // (MirCodegen.Declarations): LLVM 23 removed default<Os> and default<Oz> (aborting
+            // via report_fatal_error), and per-function levels let runtime code compiled into the
+            // program (--runtime-from-source) keep the -O2 its prebuilt object is built with.
+            // Prepend globaldce before CGSCC/SROA/InstCombine so unreferenced internal stdlib and
+            // runtime-from-source bodies are eliminated in ~20ms before scalarization blows up memory/time.
+            basePipe = "globaldce,default<O2>,global-merge-func,mergefunc,constmerge";
+        } else if (this.OptLevel <= 0) {
+            basePipe = "";
+        } else if (this.OptLevel == 1) {
+            basePipe = "globaldce,default<O1>";
+        } else if (this.OptLevel >= 3) {
+            basePipe = "globaldce,default<O3>";
+        } else {
+            basePipe = "globaldce,default<O2>";
         }
-        if (this.OptLevel <= 0) {
-            return "";
+
+        if (this.PgoGenerate) {
+            basePipe = basePipe.Length > 0 ? ("pgo-instr-gen,instrprof," + basePipe) : "pgo-instr-gen,instrprof";
+        } else if (hasPgoUse) {
+            basePipe = basePipe.Length > 0 ? ("pgo-instr-use," + basePipe) : "pgo-instr-use";
         }
-        if (this.OptLevel == 1) {
-            return "globaldce,default<O1>";
+
+        if (this.SanitizeAddress) {
+            basePipe = basePipe.Length > 0 ? (basePipe + ",asan") : "asan";
+        } else if (this.SanitizeThread) {
+            basePipe = basePipe.Length > 0 ? (basePipe + ",tsan-module,function(tsan)") : "tsan-module,function(tsan)";
         }
-        if (this.OptLevel >= 3) {
-            return "globaldce,default<O3>";
-        }
-        return "globaldce,default<O2>";
+
+        return basePipe;
     }
 
     /// Process-global LLVM flags for this compile (LlvmLib.ApplyCommandLineOptionsOnce).
@@ -135,10 +189,11 @@ public class CodegenOptions {
             for (int i = 0; i < parts.Count; i = i + 1) {
                 if (parts[i].Length > 0 && parts[i] != "none") { flags.Add(parts[i]); }
             }
-            return flags;
-        }
-        if (this.OptLevel >= 2 && !this.OptimizeForSize && !this.MinSize) {
+        } else if (this.OptLevel >= 2 && !this.OptimizeForSize && !this.MinSize) {
             flags.Add("-enable-nontrivial-unswitch");
+        }
+        if (this.PgoUsePath != null && this.PgoUsePath.Length > 0) {
+            flags.Add("-pgo-test-profile-file=" + this.PgoUsePath);
         }
         return flags;
     }

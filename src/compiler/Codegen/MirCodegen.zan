@@ -222,7 +222,7 @@ public partial class MirCodegen {
                 triple,
                 this.opts.EmitDebugInfo,
                 this.opts.OptLevel > 0,
-                this.opts.Publish);
+                this.opts.Publish || this.opts.Reproducible);
             this.intrinsics = new IntrinsicCodegen(this.ctx, this.mod, this.builder, this.mapper, this.mir);
 
             this.DeclareStaticGlobals();
@@ -270,6 +270,10 @@ public partial class MirCodegen {
                     // Parent: the units compiled and emitted everything.
                     return this.CollectUnitObjects(unitRc);
                 }
+                if (unit == -3) {
+                    // Cross-platform subprocess worker: emit our single unit and return.
+                    return this.RunCodegenUnit(passPipeline) == 0;
+                }
                 if (unit >= 0) {
                     this.RunCodegenUnitAndExit(passPipeline);
                 }
@@ -281,6 +285,8 @@ public partial class MirCodegen {
             }
             double msBodies = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
             this.ApplyPerFunctionSections();
+            this.ApplySanitizerAttributes();
+            this.EmitPgoProfileFilename();
             if (!this.ApplyAndValidateCpuProfile(cpu, features)) {
                 return false;
             }
@@ -330,8 +336,10 @@ public partial class MirCodegen {
                     return false;
                 }
                 msPasses = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
-                bool optSize = this.opts.OptimizeForSize || this.opts.MinSize || passPipeline.IndexOf("<Os>") >= 0 || passPipeline.IndexOf("<Oz>") >= 0;
-                ClosureInliner.Run(this.mod, this.tm, optSize);
+                if (!this.opts.IsLtoEnabled()) {
+                    bool optSize = this.opts.OptimizeForSize || this.opts.MinSize || passPipeline.IndexOf("<Os>") >= 0 || passPipeline.IndexOf("<Oz>") >= 0;
+                    ClosureInliner.Run(this.mod, this.tm, optSize);
+                }
                 msClosure = profCg ? Stopwatch.GetElapsedTimeMilliseconds(tCg0) : 0.0;
             }
 
@@ -367,10 +375,17 @@ public partial class MirCodegen {
             }
 
             if (hasObj) {
-                string emitErr = "";
-                if (!this.tm.EmitToFile(this.mod, this.opts.EmitObjPath, LlvmCodeGenFileType.ObjectFile, out emitErr)) {
-                    this.ReportError("C0007", "failed to emit object file: " + emitErr);
-                    return false;
+                if (this.opts.IsLtoEnabled()) {
+                    if (!this.mod.WriteBitcodeToFile(this.opts.EmitObjPath)) {
+                        this.ReportError("C0008", "failed to emit LTO bitcode object: " + this.opts.EmitObjPath);
+                        return false;
+                    }
+                } else {
+                    string emitErr = "";
+                    if (!this.tm.EmitToFile(this.mod, this.opts.EmitObjPath, LlvmCodeGenFileType.ObjectFile, out emitErr)) {
+                        this.ReportError("C0007", "failed to emit object file: " + emitErr);
+                        return false;
+                    }
                 }
             }
             if (profCg) {
@@ -640,6 +655,43 @@ public partial class MirCodegen {
             }
             f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
         }
+    }
+
+    private void ApplySanitizerAttributes() {
+        if (this.opts == null || (!this.opts.SanitizeAddress && !this.opts.SanitizeThread)) {
+            return;
+        }
+        if (LlvmLib.FnGetFirstFunction == 0 || LlvmLib.FnGetNextFunction == 0 || LlvmLib.FnIsDeclaration == 0) {
+            return;
+        }
+        string attrName = this.opts.SanitizeAddress ? "sanitize_address" : "sanitize_thread";
+        nint m = this.mod.Handle;
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0) {
+                string name = this.GetLlvmValueName(f);
+                if (!name.StartsWith("llvm.")) {
+                    this.mod.AddFunctionAttr(f, attrName);
+                }
+            }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
+    }
+
+    private void EmitPgoProfileFilename() {
+        if (this.opts == null || !this.opts.PgoGenerate ||
+            this.opts.PgoGeneratePath == null || this.opts.PgoGeneratePath.Length == 0) {
+            return;
+        }
+        if (this.mod.GetNamedGlobal("__llvm_profile_filename") != 0) {
+            return;
+        }
+        nint init = this.ctx.ConstString(this.opts.PgoGeneratePath, false);
+        nint ty = this.ctx.TypeOf(init);
+        nint glob = this.mod.AddGlobal(ty, "__llvm_profile_filename");
+        this.mod.SetInitializer(glob, init);
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.External);
     }
 
     private void AddFnStringAttr(nint fn, string key, string val) {

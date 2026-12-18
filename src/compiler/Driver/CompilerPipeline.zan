@@ -592,23 +592,31 @@ public class CompilerPipeline {
             PackageEmbeds.Collect(mir, this.sourceFiles, embedSpecs, embedFilters);
         }
         bool hasEmbeds = embedSpecs.Count > 0;
+        bool isInternalUnitWorker = opts.InternalUnitIndex >= 0 && opts.InternalUnitCount >= 2;
         string cacheDir = (opts.CacheDir != null && opts.CacheDir.Length > 0)
             ? opts.CacheDir : Environment.GetEnvironmentVariable("ZAN_CACHE_DIR");
         string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
         bool cacheDisabled = opts.NoBuildCache ||
             Environment.GetEnvironmentVariable("ZAN_BUILD_CACHE") == "0" ||
             (dumpOptIr != null && dumpOptIr.Length > 0);
+        if ((cacheDir == null || cacheDir.Length == 0) && !cacheDisabled && this.entryFiles != null && this.entryFiles.Count > 0) {
+            string projRoot = PackageDiscovery.FindProjectRootForPath(this.entryFiles[0]);
+            if (projRoot != null && projRoot.Length > 0) {
+                cacheDir = projRoot + "/.zan-cache/obj";
+            }
+        }
         bool cacheEligible = cacheDir != null && cacheDir.Length > 0 &&
-            !cacheDisabled &&
+            !cacheDisabled && !isInternalUnitWorker &&
             objPath.Length > 0 && !emitIrOnly && !emitBcOnly && !hasEmbeds &&
             (opts.EmitIrPath == null || opts.EmitIrPath.Length == 0);
+        List<string> shardObjs = new List<string>();
         if (cacheEligible) {
             this.metrics.CacheKey = BuildCache.ComputeKey(CacheSchemaVersion, this.target, opts, this.sourceMap);
-            if (BuildCache.TryRestore(cacheDir, this.metrics.CacheKey, this.target.ObjectExt, objPath)) {
+            if (BuildCache.TryRestoreSharded(cacheDir, this.metrics.CacheKey, this.target.ObjectExt, objPath, shardObjs)) {
                 this.metrics.CacheHit = true;
             }
         }
-        if (opts.ShowTimings) {
+        if (opts.ShowTimings && !isInternalUnitWorker) {
             if (cacheEligible) {
                 string statsMsg = this.metrics.CacheHit ? "build cache: object 1 hit/0 miss" : "build cache: object 0 hit/1 miss";
                 Console.ErrorWriteLine(statsMsg);
@@ -616,8 +624,6 @@ public class CompilerPipeline {
                 Console.ErrorWriteLine("build cache: off");
             }
         }
-
-        List<string> shardObjs = new List<string>();
         NativeDriverLinker driverPlan = null;
         if (!emitIrOnly && !emitBcOnly && !emitObjOnly) {
             driverPlan = NativeDriverLinker.Resolve(mir, this.sourceFiles, opts, this.target);
@@ -665,11 +671,21 @@ public class CompilerPipeline {
                 cgOpts.StubbedExternLibs = driverPlan.StubbedExternLibs;
             }
             cgOpts.SourceMap = this.sourceMap;
-            cgOpts.CacheDir = cacheEligible ? cacheDir : "";
+            cgOpts.CacheDir = (cacheDir != null && cacheDir.Length > 0 && !cacheDisabled) ? cacheDir : "";
             cgOpts.CacheSchemaVersion = CacheSchemaVersion;
-            // Parallel codegen units for linked executables (including on whole-program cache miss
-            // so unchanged units still hit ZmodArtifact per-unit cache).
-            if (emitKind == "exe" && !this.target.IsWasm && !this.target.IsWindows && !opts.RuntimeFromSourceActive) {
+            cgOpts.LtoMode = opts.LtoMode;
+            cgOpts.PgoGenerate = opts.PgoGenerate;
+            cgOpts.PgoGeneratePath = opts.PgoGeneratePath;
+            cgOpts.PgoUsePath = opts.PgoUsePath;
+            cgOpts.SanitizeAddress = opts.SanitizeAddress;
+            cgOpts.SanitizeThread = opts.SanitizeThread;
+            cgOpts.SanitizeUndefined = opts.SanitizeUndefined;
+            cgOpts.Reproducible = opts.Reproducible;
+            cgOpts.InternalUnitIndex = opts.InternalUnitIndex;
+            cgOpts.InternalUnitCount = opts.InternalUnitCount;
+            cgOpts.RawArgs = opts.RawArgs;
+            // Parallel codegen units for linked executables (including --publish and Windows targets/hosts).
+            if (emitKind == "exe" && !this.target.IsWasm) {
                 cgOpts.CodegenUnits = opts.CodegenUnits;
             }
             if (!emitZmodOnly && cgOpts.CodegenUnits == 1) {
@@ -688,9 +704,13 @@ public class CompilerPipeline {
                 this.metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
                 return this.Fail(1);
             }
+            if (isInternalUnitWorker) {
+                this.metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+                return this.Finish(outPath, objPath, emitKind, false, mirDump, stats);
+            }
             shardObjs = cgOpts.ShardObjPaths;
             if (cacheEligible) {
-                BuildCache.Store(cacheDir, this.metrics.CacheKey, this.target.ObjectExt, objPath);
+                BuildCache.StoreSharded(cacheDir, this.metrics.CacheKey, this.target.ObjectExt, objPath, shardObjs);
             }
         }
         this.metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);

@@ -16,13 +16,18 @@ public partial class MirCodegen {
 
     /// <summary>
     /// After every function is declared and before any body is lowered: plan
-    /// codegen units and fork. Returns -2 when the build stays single-unit, -1 in
-    /// the parent once all units finished (<paramref name="rc"/> = first failing
-    /// exit code or 0), and the unit index inside a child.
+    /// codegen units and fork (POSIX) or dispatch subprocess workers (Windows).
+    /// Returns -2 when the build stays single-unit, -1 in the parent once all
+    /// units finished (<paramref name="rc"/> = first failing exit code or 0),
+    /// -3 when running as an internal subprocess worker that has completed,
+    /// and the unit index (&gt;= 0) inside a POSIX forked child.
     /// </summary>
     private int TryForkCodegenUnits(out int rc) {
         rc = 0;
-        if (this.opts.EmitDebugInfo || !ShardProcess.Supported() ||
+        bool isWorker = this.opts.InternalUnitIndex >= 0 && this.opts.InternalUnitCount >= 2;
+        bool canFork = ShardProcess.Supported();
+        bool canSubproc = !canFork && ShardProcess.SupportsSubprocessDispatch(this.opts.RawArgs);
+        if (this.opts.EmitDebugInfo || (!isWorker && !canFork && !canSubproc) ||
             (this.opts.EmbedSpecs != null && this.opts.EmbedSpecs.Count > 0) || this.HasAliasAttrs()) {
             return -2;
         }
@@ -34,7 +39,9 @@ public partial class MirCodegen {
             names[f] = this.funcDecls[f].MangledName;
         }
         ModuleSharder sharder = new ModuleSharder();
-        if (sharder.Plan(this.mir, fnVals, names, this.opts.CodegenUnits) < 2) {
+        int reqUnits = isWorker ? this.opts.InternalUnitCount : this.opts.CodegenUnits;
+        int planned = sharder.Plan(this.mir, fnVals, names, reqUnits);
+        if (planned < 2) {
             return -2;
         }
         sharder.ExternalizeDecls(fnVals);
@@ -47,6 +54,15 @@ public partial class MirCodegen {
         );
         this.plannedSharder = sharder;
         bool keepInlineCopies = this.opts.OptLevel > 0 || this.opts.OptimizeForSize;
+        if (isWorker) {
+            sharder.PrepareSingleUnit(this.mod, this.tm, this.opts.InternalUnitIndex, keepInlineCopies);
+            this.unitSharder = sharder;
+            return -3;
+        }
+        if (!canFork) {
+            rc = ShardProcess.RunSubprocessUnits(planned, this.opts.RawArgs);
+            return -1;
+        }
         int unit = sharder.ForkUnits(this.mod, this.tm, keepInlineCopies, out rc);
         if (unit >= 0) {
             this.unitSharder = sharder;
@@ -72,17 +88,22 @@ public partial class MirCodegen {
         return true;
     }
 
-    /// Child: lower everything (dropping non-owned bodies as it goes), finish the
-    /// module, optimize + emit this unit, and leave the process. Never returns.
-    private void RunCodegenUnitAndExit(string passPipeline) {
+    /// Executes the single codegen unit assigned to this worker and returns its exit code.
+    private int RunCodegenUnit(string passPipeline) {
         int code = 1;
         // Non-owned bodies are dropped while lowering, so a unit cannot see every root.
         this.reflectCg.ShardedUnit = true;
         try {
             if (this.BuildModuleBodies()) {
                 this.ApplyPerFunctionSections();
+                this.ApplySanitizerAttributes();
+                if (this.unitSharder.Unit == 0) {
+                    this.EmitPgoProfileFilename();
+                }
                 code = this.unitSharder.FinishUnit(
-                    passPipeline, ModuleSharder.UnitObjPath(this.opts.EmitObjPath, this.unitSharder.Unit));
+                    passPipeline,
+                    ModuleSharder.UnitObjPath(this.opts.EmitObjPath, this.unitSharder.Unit),
+                    this.opts.IsLtoEnabled());
             } else {
                 Console.ErrorWriteLine("zanc2: codegen unit " + this.unitSharder.Unit.ToString() + ": module construction failed");
             }
@@ -90,6 +111,13 @@ public partial class MirCodegen {
             Console.ErrorWriteLine("zanc2: codegen unit " + this.unitSharder.Unit.ToString() + ": " + ex.Message);
             code = 1;
         }
+        return code;
+    }
+
+    /// Child: lower everything (dropping non-owned bodies as it goes), finish the
+    /// module, optimize + emit this unit, and leave the process. Never returns.
+    private void RunCodegenUnitAndExit(string passPipeline) {
+        int code = this.RunCodegenUnit(passPipeline);
         ShardProcess.Exit(code);
     }
 

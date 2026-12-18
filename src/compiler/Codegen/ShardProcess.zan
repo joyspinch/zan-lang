@@ -1,18 +1,30 @@
 using System;
+using System.Collections.Generic;
+using System.Text;
 
 namespace Zan.Compiler.Codegen;
 
 /// <summary>
-/// fork/wait/_exit for codegen units. The compiler is single-threaded while LLVM
-/// runs, so forking right after module construction is safe; children leave via
-/// _exit so no atexit hooks, leak reports or buffered stdout run twice. POSIX only;
-/// elsewhere Supported() is false and codegen stays single-unit.
+/// Cross-platform parallel codegen worker orchestration.
+/// Uses fast fork/wait/_exit on POSIX hosts (zero frontend re-parse), and
+/// parallel subprocess workers (--internal-codegen-unit=k/n) on Windows hosts
+/// where fork() is unavailable.
 /// </summary>
 public class ShardProcess {
 #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "CreateProcessA")]
+    private static extern int WinCreateProcessA(nint appName, nint cmdLine, nint pa, nint ta, int inherit, uint flags, nint env, nint curDir, nint si, nint pi);
+    [DllImport("kernel32", EntryPoint = "WaitForSingleObject")]
+    private static extern uint WinWaitForSingleObject(nint handle, uint ms);
+    [DllImport("kernel32", EntryPoint = "GetExitCodeProcess")]
+    private static extern int WinGetExitCodeProcess(nint handle, ref uint code);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int WinCloseHandle(nint handle);
 #else
     [DllImport("c", EntryPoint = "fork")]
     private static extern int PosixFork();
+    [DllImport("c", EntryPoint = "execvp")]
+    private static extern int PosixExecvp(nint file, nint argv);
     [DllImport("c", EntryPoint = "waitpid")]
     private static extern int PosixWaitpid(int pid, ref int status, int options);
     [DllImport("c", EntryPoint = "_exit")]
@@ -25,6 +37,12 @@ public class ShardProcess {
 #else
         return true;
 #endif
+    }
+
+    public static bool SupportsSubprocessDispatch(string[] rawArgs) {
+        if (rawArgs == null || rawArgs.Length == 0) { return false; }
+        string exe = Environment.ProcessPath;
+        return exe != null && exe.Length > 0;
     }
 
     /// <summary>fork(): 0 in the child, the child's pid in the parent, -1 on failure.</summary>
@@ -54,6 +72,155 @@ public class ShardProcess {
         if (waited != pid) { return -1; }
         if ((status & 127) == 0) { return (status >> 8) & 255; }
         return 128 + (status & 127);
+#endif
+    }
+
+    private static List<string> BuildWorkerArgs(string[] origArgs, int unitIdx, int units) {
+        List<string> wArgs = new List<string>();
+        for (int a = 0; a < origArgs.Length; a = a + 1) {
+            string arg = origArgs[a];
+            if (arg == null) { continue; }
+            if (arg == "--internal-codegen-unit") {
+                a = a + 1;
+                continue;
+            }
+            if (arg.StartsWith("--internal-codegen-unit=")) {
+                continue;
+            }
+            wArgs.Add(arg);
+        }
+        wArgs.Add("--internal-codegen-unit=" + unitIdx.ToString() + "/" + units.ToString());
+        return wArgs;
+    }
+
+#if WINDOWS
+    private static string QuoteWinArg(string arg) {
+        if (arg == null || arg.Length == 0) { return "\"\""; }
+        bool needsQuote = false;
+        for (int i = 0; i < arg.Length; i = i + 1) {
+            int c = (int)arg[i];
+            if (c == 32 || c == 9 || c == 34) { needsQuote = true; break; }
+        }
+        if (!needsQuote) { return arg; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append('"');
+        for (int i = 0; i < arg.Length; i = i + 1) {
+            int c = (int)arg[i];
+            if (c == 34) { sb.Append("\\\""); }
+            else { sb.Append((char)c); }
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+#endif
+
+    /// <summary>
+    /// Spawns <paramref name="units"/> parallel compiler worker subprocesses, each
+    /// emitting a single codegen unit via --internal-codegen-unit=k/units.
+    /// Returns 0 when all units succeed, or the first non-zero exit code.
+    /// </summary>
+    public static int RunSubprocessUnits(int units, string[] origArgs) {
+        string exe = Environment.ProcessPath;
+        if (exe == null || exe.Length == 0 || origArgs == null || units < 2) {
+            return 1;
+        }
+#if WINDOWS
+        nint[] hProcs = new nint[units];
+        nint[] hThreads = new nint[units];
+        int firstErr = 0;
+        for (int k = 0; k < units; k = k + 1) {
+            List<string> wArgs = ShardProcess.BuildWorkerArgs(origArgs, k, units);
+            StringBuilder cmd = new StringBuilder();
+            cmd.Append(ShardProcess.QuoteWinArg(exe));
+            for (int i = 0; i < wArgs.Count; i = i + 1) {
+                cmd.Append(" ");
+                cmd.Append(ShardProcess.QuoteWinArg(wArgs[i]));
+            }
+            string cmdStr = cmd.ToString();
+            int cmdCap = cmdStr.Length + 2;
+            nint cmdBuf = NativeMemory.Alloc(cmdCap);
+            nint si = NativeMemory.Alloc(128);
+            nint pi = NativeMemory.Alloc(32);
+            if (cmdBuf == 0 || si == 0 || pi == 0) {
+                NativeMemory.Free(cmdBuf);
+                NativeMemory.Free(si);
+                NativeMemory.Free(pi);
+                if (firstErr == 0) { firstErr = 1; }
+                continue;
+            }
+            NativeMemory.Fill(cmdBuf, 0, cmdCap);
+            NativeMemory.PutString(cmdBuf, 0, cmdStr, cmdStr.Length);
+            NativeMemory.Fill(si, 0, 128);
+            NativeMemory.Fill(pi, 0, 32);
+            ZanCoreRt.WriteI32(si, 0L, 104);
+            int ok = WinCreateProcessA((nint)0, cmdBuf, (nint)0, (nint)0, 1, 0U, (nint)0, (nint)0, si, pi);
+            if (ok != 0) {
+                hProcs[k] = ZanCoreRt.ReadNInt(pi, 0L);
+                hThreads[k] = ZanCoreRt.ReadNInt(pi, 8L);
+            } else if (firstErr == 0) {
+                firstErr = 1;
+            }
+            NativeMemory.Free(cmdBuf);
+            NativeMemory.Free(si);
+            NativeMemory.Free(pi);
+        }
+        for (int k = 0; k < units; k = k + 1) {
+            if (hProcs[k] == 0) { continue; }
+            WinWaitForSingleObject(hProcs[k], 0xFFFFFFFFU);
+            uint code = 0U;
+            WinGetExitCodeProcess(hProcs[k], ref code);
+            WinCloseHandle(hThreads[k]);
+            WinCloseHandle(hProcs[k]);
+            if (code != 0U && firstErr == 0) { firstErr = (int)code; }
+        }
+        return firstErr;
+#else
+        int[] pids = new int[units];
+        int firstErr = 0;
+        for (int k = 0; k < units; k = k + 1) {
+            List<string> wArgs = ShardProcess.BuildWorkerArgs(origArgs, k, units);
+            int argc = wArgs.Count;
+            int totalBytes = exe.Length + 1;
+            for (int i = 0; i < argc; i = i + 1) {
+                totalBytes = totalBytes + wArgs[i].Length + 1;
+            }
+            nint strBuf = NativeMemory.Alloc(totalBytes);
+            nint argv = NativeMemory.Alloc((argc + 2) * 8);
+            if (strBuf == 0 || argv == 0) {
+                NativeMemory.Free(strBuf);
+                NativeMemory.Free(argv);
+                pids[k] = -1;
+                if (firstErr == 0) { firstErr = 1; }
+                continue;
+            }
+            NativeMemory.Fill(strBuf, 0, totalBytes);
+            NativeMemory.Fill(argv, 0, (argc + 2) * 8);
+            int off = 0;
+            NativeMemory.PutString(strBuf, off, exe, exe.Length);
+            NativeMemory.Write<nint>(argv, strBuf + (nint)off);
+            off = off + exe.Length + 1;
+            for (int i = 0; i < argc; i = i + 1) {
+                string a = wArgs[i];
+                if (a.Length > 0) { NativeMemory.PutString(strBuf, off, a, a.Length); }
+                NativeMemory.Write<nint>(argv + (nint)((i + 1) * 8), strBuf + (nint)off);
+                off = off + a.Length + 1;
+            }
+            int pid = PosixFork();
+            if (pid == 0) {
+                PosixExecvp(strBuf, argv);
+                PosixExit(127);
+            }
+            NativeMemory.Free(argv);
+            NativeMemory.Free(strBuf);
+            pids[k] = pid;
+            if (pid < 0 && firstErr == 0) { firstErr = 1; }
+        }
+        for (int k = 0; k < units; k = k + 1) {
+            if (pids[k] <= 0) { continue; }
+            int rc = ShardProcess.Wait(pids[k]);
+            if (rc != 0 && firstErr == 0) { firstErr = rc; }
+        }
+        return firstErr;
 #endif
     }
 }

@@ -165,9 +165,19 @@ public class ModuleSharder {
         return -1;
     }
 
+    /// <summary>Selects a single unit inside a subprocess worker (Windows / non-fork hosts).</summary>
+    public void PrepareSingleUnit(LlvmModule mod, LlvmTargetMachine tm, int unitIdx, bool keepInlineCopies) {
+        this.unitMod = mod;
+        this.unitTm = tm;
+        this.keepCopies = keepInlineCopies;
+        this.unit = unitIdx;
+    }
+
     /// <summary>Object path of unit <paramref name="k"/> for base object <paramref name="objPath"/>.</summary>
     public static string UnitObjPath(string objPath, int k) {
-        return k == 0 ? objPath : (objPath + ".cu" + k.ToString() + ".o");
+        if (k == 0) { return objPath; }
+        string ext = (objPath != null && objPath.EndsWith(".obj")) ? ".obj" : ".o";
+        return objPath + ".cu" + k.ToString() + ext;
     }
 
     /// <summary>
@@ -202,7 +212,7 @@ public class ModuleSharder {
     /// strip everything this unit does not own, optimize and emit
     /// <paramref name="objPath"/>. Returns the child's exit code.
     /// </summary>
-    public int FinishUnit(string pipeline, string objPath) {
+    public int FinishUnit(string pipeline, string objPath, bool emitBitcode = false) {
         string err = "";
         nint m = this.unitMod.Handle;
         string tag = "zanc2: codegen unit " + this.unit.ToString() + ": ";
@@ -263,6 +273,7 @@ public class ModuleSharder {
             string irText = this.unitMod.PrintToString();
             string envFlags = Environment.GetEnvironmentVariable("ZAN_LLVM_FLAGS");
             string cachePipeline = (envFlags != null && envFlags.Length > 0) ? (pipeline + "|flags:" + envFlags) : pipeline;
+            if (emitBitcode) { cachePipeline = cachePipeline + "|bc"; }
             unitCacheKey = ZmodArtifact.ComputeUnitKey(
                 this.cacheSchema,
                 this.cacheTriple,
@@ -285,11 +296,16 @@ public class ModuleSharder {
                 return 1;
             }
         }
-        if (pipeline.Length > 0) {
+        if (pipeline.Length > 0 && !emitBitcode) {
             bool optSize = pipeline.IndexOf("<Os>") >= 0 || pipeline.IndexOf("<Oz>") >= 0 || pipeline.IndexOf("mergefunc") >= 0;
             ClosureInliner.Run(this.unitMod, this.unitTm, optSize);
         }
-        if (!this.unitTm.EmitToFile(this.unitMod, objPath, LlvmCodeGenFileType.ObjectFile, out err)) {
+        if (emitBitcode) {
+            if (!this.unitMod.WriteBitcodeToFile(objPath)) {
+                Console.ErrorWriteLine(tag + "failed to write LLVM bitcode unit");
+                return 1;
+            }
+        } else if (!this.unitTm.EmitToFile(this.unitMod, objPath, LlvmCodeGenFileType.ObjectFile, out err)) {
             Console.ErrorWriteLine(tag + err);
             return 1;
         }
@@ -363,12 +379,15 @@ public class ModuleSharder {
         int linkage = NativeMemory.Invoke<int>(LlvmLib.FnGetLinkage, v);
         if (!ModuleSharder.IsLocalLinkage(linkage)) { return; }
         string name = ModuleSharder.ValueName(v);
-        name = (name.Length > 0 ? name : fallback) + ".zs";
-        nint p = LlvmLib.AllocCString(name);
-        try {
-            NativeMemory.InvokeVoid(LlvmLib.FnSetValueName2, v, p, (ulong)name.Length);
-        } finally {
-            LlvmLib.FreeCString(p);
+        bool keepExact = name.Length > 0 && name.StartsWith("zan_") && !name.StartsWith("zan_fn_");
+        if (!keepExact) {
+            name = (name.Length > 0 ? name : fallback) + ".zs";
+            nint p = LlvmLib.AllocCString(name);
+            try {
+                NativeMemory.InvokeVoid(LlvmLib.FnSetValueName2, v, p, (ulong)name.Length);
+            } finally {
+                LlvmLib.FreeCString(p);
+            }
         }
         NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, v, LinkExternal);
         NativeMemory.InvokeVoid(LlvmLib.FnSetVisibility, v, VisHidden);
