@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
+using Zan.Compiler.Packaging;
 
 namespace Zan.Compiler.Driver;
 
@@ -87,6 +88,12 @@ internal class WebPublisher {
         }
     }
 
+    private void CheckResource(string name) {
+        string path = this.DirectoryPath + "/" + name;
+        this.CheckDestination(path);
+        this.CheckDestination(path + ".gz");
+    }
+
     private void Inject(string path, string text, SourceMap map, StringInterner names, DiagEngine diag,
         TargetSpec target, Parser parser, List<int> roots) {
         int fid = map.AddFile(path, text);
@@ -125,11 +132,11 @@ internal class WebPublisher {
                 throw new Exception("choose a separate web output directory outside the source assets");
             }
             if (File.Exists(this.DirectoryPath)) { throw new Exception("expected an output directory: " + this.DirectoryPath); }
-            this.CheckDestination(this.DirectoryPath + "/index.html");
-            this.CheckDestination(this.DirectoryPath + "/app.wasm");
+            this.CheckResource("index.html");
+            this.CheckResource("app.wasm");
             this.CheckDestination(this.DirectoryPath + "/app.wasm.o");
-            this.CheckDestination(this.DirectoryPath + "/app.css");
-            this.CheckDestination(this.DirectoryPath + "/zan-web.js");
+            this.CheckResource("app.css");
+            this.CheckResource("zan-web.js");
             if (Directory.Exists(this.assetDir)) { this.CollectAssets(this.assetDir); }
             this.cssPath = this.htmlPath.Substring(0, this.htmlPath.Length - 5) + ".css";
             this.css = File.Exists(this.cssPath) ? File.ReadAllText(this.cssPath) : "";
@@ -147,6 +154,7 @@ internal class WebPublisher {
             if (this.page.Contains("data-zan-design")) {
                 this.css = File.ReadAllText(this.host + "zan-dom.css") + "\n" + this.css;
             }
+            if (doc.HasRoutes) { this.css = this.css + "\n[data-zweb-inactive]{display:none!important}\n"; }
             string generated = doc.Source(this.viewName, this.viewNamespace, this.hasMain);
             this.needsAsync = doc.NeedsAsync;
             this.Inject(this.host + "Form.zan", File.ReadAllText(this.host + "Form.zan"), map, names, diag, target, parser, roots);
@@ -168,7 +176,26 @@ internal class WebPublisher {
         return result;
     }
 
-    public bool Publish(DiagEngine diag) {
+    // RFC 1952, zero mtime and no original filename for reproducible builds.
+    // Refresh existing variants even on a debug rebuild into a published site.
+    private static void Gzip(string path, bool publish) {
+        string dest = path + ".gz";
+        if (!publish && !File.Exists(dest)) { return; }
+        byte[] data = File.ReadAllBytes(path);
+        byte[] packed = DeflateEncoder.Compress(data, data.Length, 48);
+        ByteBuf gzip = new ByteBuf(packed.Length + 18);
+        gzip.AddU16(0x8b1f);
+        gzip.AddU16(8);
+        gzip.AddU32(0U);
+        gzip.AddByte(0);
+        gzip.AddByte(255);
+        gzip.AddBytes(packed);
+        gzip.AddU32(Crc32.Compute(data, 0, data.Length));
+        gzip.AddI32(data.Length);
+        if (!PkgFile.WriteAllBytes(dest, gzip.Data, gzip.Length)) { throw new Exception("cannot write " + dest); }
+    }
+
+    public bool Publish(DiagEngine diag, bool publish) {
         try {
             string dir = this.DirectoryPath + "/";
             for (int i = 0; i < this.assets.Count; i++) {
@@ -186,6 +213,10 @@ internal class WebPublisher {
             File.Copy(this.host + "zan-dom.js", dir + "zan-web.js");
             File.WriteAllText(dir + "app.css", this.urls.Css(this.css));
             File.WriteAllText(dir + "index.html", this.urls.Html(this.page));
+            WebPublisher.Gzip(dir + "app.wasm", publish);
+            WebPublisher.Gzip(dir + "zan-web.js", publish);
+            WebPublisher.Gzip(dir + "app.css", publish);
+            WebPublisher.Gzip(dir + "index.html", publish);
             return true;
         } catch (Exception e) {
             diag.Error("K0002", "web: " + e.Message, SourceSpan.Invalid());

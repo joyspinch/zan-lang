@@ -6,6 +6,7 @@ import {createHash} from 'node:crypto';
 import {mkdirSync, readFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {gunzipSync} from 'node:zlib';
 
 const [compiler, dest] = process.argv.slice(2);
 mkdirSync(dirname(dest), {recursive: true});
@@ -22,6 +23,9 @@ assert.match(bad.stderr, /@click.*Step/);
 const badItems = compile('--check-only', '--define', 'BAD_ITEMS');
 assert.notEqual(badItems.status, 0);
 assert.match(badItems.stderr, /:items.*List<string>.*entries/);
+const badRoute = compile('--check-only', '--define', 'BAD_ROUTE');
+assert.notEqual(badRoute.status, 0);
+assert.match(badRoute.stderr, /OnRoute requires one string/);
 const result = compile('--emit-deps', dest + '.deps');
 assert.equal(result.status, 0, result.stdout + result.stderr);
 assert.doesNotMatch(result.stderr, /signature mismatch/);
@@ -29,6 +33,12 @@ const deps = readFileSync(dest + '.deps', 'utf8');
 for (const path of ['Page.html', 'Page.css', 'assets/tile.svg', 'Form.zan', 'zan-dom.js']) assert.ok(deps.includes(path), path);
 assert.doesNotMatch(deps, /packages\/Zan\.Gui\//);
 const read = file => readFileSync(join(dest, file));
+for (const file of ['index.html', 'app.css', 'zan-web.js', 'app.wasm']) {
+  const gz = read(file + '.gz');
+  assert.equal(gz.readUInt32LE(4), 0);
+  assert.deepEqual(gunzipSync(gz), read(file), file);
+}
+assert.ok(read('app.wasm.gz').length < read('app.wasm').length);
 const html = read('index.html').toString();
 assert.match(html, /<h1>静态首屏<\/h1>/);
 const hash = file => createHash('sha256').update(read(file)).digest('hex').slice(0, 16);

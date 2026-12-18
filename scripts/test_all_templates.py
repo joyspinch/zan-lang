@@ -103,7 +103,10 @@ def build_command(proj_text, out_dir):
     for res in filter(None, (r.strip() for r in embeds.split(","))):
         res = res.replace("{{NAME}}", NAME)
         args += ["--embed", f"{os.path.join(out_dir, res)}={res}"]
-    if target == "dll":
+    if kind == "web":
+        artifact = os.path.join(out_dir, "site")
+        args += ["--target", "web", "--publish"]
+    elif target == "dll":
         artifact = os.path.join(out_dir, "out.dylib")
         args.append("--emit-lib")
     else:
@@ -113,7 +116,8 @@ def build_command(proj_text, out_dir):
     mvc = manifest_value(proj_text, "mvcRoutes")
     if mvc:
         compiler = [ZAN_MVC, ZANC, mvc]
-    return compiler + srcs + ["-o", artifact] + args, artifact
+    check = os.path.join(artifact, "app.wasm") if kind == "web" else artifact
+    return compiler + srcs + ["-o", artifact] + args, check
 
 
 def main():

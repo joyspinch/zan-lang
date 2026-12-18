@@ -180,6 +180,10 @@ DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，�
 列表 `zan_row` 为 -1 时传长度。文本列表用非负行号，对象列表用 `-2-index` 选中行主键，
 再传非负列号。绑定异步事件后宿主在响应到达时恢复挂起的协程。读取 UTF-8 后再继续，Fetch 回调在
 当前批次结束后分派。部署时保留完整查询串，包括模块 URL 中的 `wasm` 版本参数。
+路由通过 `zan_dispatch(0, ...)` 输入含查询串的片段，输出负槽的行号 `-9` 请求修改 hash。
+`zan_next()` 返回 0 仍表示批次结束。`--compress-relocations` 仅用于无调试信息的 Web 发布。
+`.gz` 按最终文件生成，解压后须逐字节一致。仅对 `application/wasm` 流式实例化，
+缺少 API 或 MIME 不符时复用同一次响应。用 `web-orders` 检查子目录深链接、前进后退及压缩响应。
 
 37. **驱动运行时打包与 LLVM 模块生命周期顺序**：
    - 动作：驱动 manifest 中的条件依赖符号前缀（如 `WebView`, `Cef` 等）必须在释放 LLVM 模块前预缓存至 `prefix_cache`，禁止在 `zan_irgen_release_llvm` 后调用模块遍历 API。

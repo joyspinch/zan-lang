@@ -9,8 +9,9 @@ const {chromium, firefox, webkit} = require('playwright');
 
 const [compiler, work, ...names] = process.argv.slice(2);
 const engines = {chrome: [chromium, 'chrome'], edge: [chromium, 'msedge'], firefox: [firefox], webkit: [webkit]};
-const pages = {dom: 'web_dom/Program.zan', counter: '../../examples/web_counter/Counter.zan', books: 'web_app/Books.zan'};
-const files = new Map();
+const pages = {dom: 'web_dom/Program.zan', counter: '../../examples/web_counter/Counter.zan',
+  books: 'web_app/Books.zan', orders: '../../templates/web/web-orders/src/Orders.zan'};
+const files = new Map(), compressed = new Map();
 const types = {html: 'text/html;charset=utf-8', js: 'text/javascript', css: 'text/css',
   wasm: 'application/wasm', svg: 'image/svg+xml'};
 
@@ -22,6 +23,7 @@ function publish() {
     const assets = name === 'counter' ? ['assets/book.svg'] : name === 'dom' ? ['assets/tile.svg'] : [];
     for (const path of ['index.html', 'app.css', 'zan-web.js', 'app.wasm', ...assets]) {
       files.set(`/demo/${name}/${path}`, readFileSync(join(output, path)));
+      if (name === 'orders') compressed.set(`/demo/${name}/${path}`, readFileSync(join(output, path + '.gz')));
     }
   }
 }
@@ -60,7 +62,12 @@ async function check(name) {
       if (url.searchParams.get('v') !== hash) errors.push(req.url);
       loaded.add(path);
     }
-    const send = () => res.writeHead(200, {'Content-Type': types[path.split('.').at(-1)]}).end(bytes);
+    const send = () => {
+      const mime = path === '/demo/counter/app.wasm' ? 'application/octet-stream' : types[path.split('.').at(-1)];
+      if (compressed.has(path) && req.headers['accept-encoding']?.includes('gzip')) {
+        res.writeHead(200, {'Content-Type': mime, 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding'}).end(compressed.get(path));
+      } else res.writeHead(200, {'Content-Type': mime}).end(bytes);
+    };
     if (path === '/demo/dom/app.wasm') onWasm(send);
     else send();
   });
@@ -72,6 +79,15 @@ async function check(name) {
     const base = `http://127.0.0.1:${server.address().port}/demo/`;
     const page = await browser.newPage({viewport: {width: 375, height: 800}});
     page.setDefaultTimeout(15000);
+    await page.addInitScript(() => {
+      window.streams = 0;
+      const stream = WebAssembly.instantiateStreaming;
+      if (location.pathname.includes('/books/')) WebAssembly.instantiateStreaming = undefined;
+      else if (stream) WebAssembly.instantiateStreaming = (...args) => {
+        window.streams++;
+        return stream(...args);
+      };
+    });
     page.on('pageerror', error => { errors.push(String(error)); console.error(name, error); });
     page.on('console', msg => { if (msg.type() === 'error' && !/404|Failed to load resource/.test(msg.text())) console.error(name, msg.text()); });
     await page.route('https://example.org/**', route => route.abort());
@@ -95,6 +111,7 @@ async function check(name) {
     assert.equal(await page.locator('#rows b').count(), 0);
     await page.goto(base + 'counter/index.html');
     await page.waitForSelector('html[data-zan=ready]');
+    assert.equal(await page.evaluate(() => window.streams), 0);
     await page.click('[data-arg=up]');
     assert.equal(await page.textContent('output'), '1');
     await page.fill('#topic', '每日笔记');
@@ -138,6 +155,51 @@ async function check(name) {
     assert.deepEqual(JSON.parse(posted.body), {Id: 10, Title: '第一本', Favorite: true});
     assert.deepEqual(await titles.allTextContents(), ['第一本', '<b>第三本</b>']);
     assert.equal(await page.locator('li b').count(), 0);
+    const orders = base + 'orders/index.html';
+    const download = page.waitForResponse(r => r.url().includes('/orders/app.wasm?'));
+    await page.goto(orders + '#/orders?open=1');
+    await page.waitForSelector('html[data-zan=ready]');
+    assert.equal((await download).headers()['content-encoding'], 'gzip');
+    assert.equal(await page.evaluate(() => window.streams), 1);
+    const enter = async clerk => {
+      await page.fill('#clerk', clerk);
+      await page.press('#clerk', 'Enter');
+    };
+    await enter('   ');
+    assert.equal(await page.textContent('#error'), '请填写值班人姓名');
+    await enter('小溪');
+    const rows = page.locator('tbody tr');
+    await page.waitForSelector('tbody tr');
+    assert.equal(await rows.count(), 3);
+    assert.equal(await page.textContent('nav [aria-current=page]'), '订单');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await rows.first().locator('button').click();
+    assert.equal(await rows.count(), 2);
+    assert.equal(await page.textContent('[role=status]'), 'A107 已发货');
+    await page.click('.toolbar button');
+    await page.waitForURL(orders + '#/orders');
+    await page.waitForSelector('tbody tr:nth-child(5)');
+    await rows.first().locator('button').click();
+    assert.equal(await page.textContent('[role=status]'), 'A107 已恢复为待发货');
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelectorAll('tbody tr').length === 3);
+    await page.goForward();
+    await page.waitForSelector('tbody tr:nth-child(5)');
+    await page.click('nav a[href="#/"]');
+    await page.waitForSelector('dl');
+    assert.deepEqual(await page.locator('dd').allTextContents(), ['3', '2']);
+    await page.evaluate(() => { location.hash = '#/missing'; });
+    await page.waitForSelector('section[data-zweb-route="*"]');
+    await page.click('section[data-zweb-route="*"] a');
+    await page.click('section a.primary');
+    await page.reload();
+    await page.waitForSelector('html[data-zan=ready]');
+    await enter('小林');
+    await page.waitForSelector('tbody tr');
+    assert.equal(await rows.count(), 3);
+    await page.click('.leave');
+    await page.waitForURL(orders + '#/');
+    assert.equal(await page.inputValue('#clerk'), '');
     for (const path of files.keys()) if (!path.endsWith('.html')) assert.ok(loaded.has(path), path);
     assert.deepEqual(errors, []);
     console.log(`${name} ${browser.version()} passed`);

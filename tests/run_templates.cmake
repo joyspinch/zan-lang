@@ -234,7 +234,10 @@ foreach(_proj IN LISTS _selected)
       list(APPEND _args --embed "${_out}/${_resource}=${_resource}")
     endforeach()
   endif()
-  if(_target STREQUAL "dll")
+  if(_type STREQUAL "web")
+    set(_artifact ${_out}/site/app.wasm)
+    list(APPEND _args --target web --publish)
+  elseif(_target STREQUAL "dll")
     set(_artifact ${_out}/out.dll)
     list(APPEND _args --emit-lib)
   else()
@@ -251,6 +254,10 @@ foreach(_proj IN LISTS _selected)
     endif()
   endif()
 
+  set(_destination "${_artifact}")
+  if(_type STREQUAL "web")
+    set(_destination "${_out}/site")
+  endif()
   set(_compiler ${ZANC})
   if(_manifest MATCHES "(^|[;\r\n])[ \t]*mvcRoutes[ \t]*=[ \t]*([^;\r\n]*)")
     string(STRIP "${CMAKE_MATCH_2}" _mvc_mode)
@@ -262,7 +269,7 @@ foreach(_proj IN LISTS _selected)
   endif()
   template_result("running" "compiler started")
   execute_process(
-    COMMAND ${_compiler} ${_srcs} -o ${_artifact} ${_args}
+    COMMAND ${_compiler} ${_srcs} -o ${_destination} ${_args}
     TIMEOUT "${COMPILE_TIMEOUT}"
     RESULT_VARIABLE _rc
     OUTPUT_FILE "${_out}/stdout.log"

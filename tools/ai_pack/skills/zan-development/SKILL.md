@@ -173,6 +173,10 @@ exe**，于是 A 用例的输出被拿去和 B 用例的 golden 比，报出与 
 取消返回 -1，超时返回 -2。`<template data-for="books" data-key="Id"><li :text="Title"></li></template>`
 绑定 `List<Book>`，每行一个根元素，主键稳定且唯一。行内事件传主键，`:if` 插入或移除节点。
 发布器为 CSS、JS、WASM 和常规 `assets/` 引用加内容版本，CDN 缓存键须保留完整查询串。
+静态多页签用 `<a href="#/orders">` 和 `data-route="/orders"`，`*` 兜底。`OnRoute(string route)`
+收到含查询串的路径，`Form.Navigate("/orders?open=1")` 写入历史。见 `templates/web/web-orders/README.md` 或 `zan_example` 的 `web-orders` 主题。
+`--publish` 另生成四个 `.gz` 副本。保留原文件，按 `Accept-Encoding` 协商并返回 `Content-Encoding: gzip`
+和 `Vary: Accept-Encoding`。`.wasm` 使用 `application/wasm` 以启用流式实例化。
 首屏文字直接写进 HTML。用 HTTP(S) 预览并验证输入、点击、禁用状态。整体部署新输出目录，
 `assets/` 仅放公开文件。绘制循环和 Canvas 宿主继续用 `--target wasm32`。
 完整示例见 SDK 的 `examples/web_counter/README.md` 或 `zan_example` 的 `web-counter` 主题。

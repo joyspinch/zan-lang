@@ -582,6 +582,21 @@ python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 - `--check-only` 检查视图与事件绑定。`--emit-deps <path>` 包含模板、CSS、资产和 Web 宿主。`web` 使用内置 WASI 工具链生成浏览器模块，`-c`、非可执行文件输出、自定义 sysroot、`--linker clang` 和 `--check-leaks` 不适用。
 - 当前支持单个声明式表单、浏览器异步请求、文本和对象列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台线程及 3D 渲染不在此目标的支持范围。依赖 Zan.Gui 绘制和游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
 
+#### 静态站点路由和传输
+
+`build/zanc templates/web/web-orders/src/Orders.zan --auto-stdlib --target web --publish -o dist/orders`
+可发布[书店发货台](../templates/web/web-orders/README.md)。`<a href="#/orders?open=1">` 使用浏览器历史，
+`data-route="/orders"` 按路径精确匹配，忽略查询串。无路由片段时显示 `/`，未知路径显示 `data-route="*"`。
+普通 `#章节` 保留原生锚点行为。路由区域放在行模板外，切换时保留 DOM，隐藏内容仍会下载。
+`OnRoute(string route)` 可选，支持异步，在初次接管及片段路由变化时收到 `/orders?open=1` 形式的路径，
+保留 URL 转义。`Form.Navigate("/orders")` 只修改当前页面的片段。敏感信息不要放入 URL。
+
+`--publish` 在不带调试信息时压缩 WASM 重定位指令，并为四个入口文件生成 `.gz` 副本。
+非发布构建会同步更新输出目录中已有的对应 `.gz`。这些固定文件名由编译器管理，`assets/` 原样复制。
+配置静态服务器按 `Accept-Encoding` 协商，压缩响应保留原 MIME 并设置 `Content-Encoding: gzip`，
+两种响应都设置 `Vary: Accept-Encoding`。`application/wasm` 支持边下载边编译，流式 API 缺失或
+MIME 不符时从同一响应读取字节。无需浏览器直接请求 `.gz`。
+
 #### 增量绑定、请求和列表
 
 同一元素的 `bind` 先写入字段，再运行 `@input` 或 `@change`，最后统一刷新。WASM 比较上次的字段值，只向浏览器传输变化值。同一字段供多个元素使用时只传一次。中文输入法组字期间延迟处理。每次刷新仍要比较已绑定的字段和列表项，大列表建议分页。

@@ -187,6 +187,10 @@ DOM 事件。保持 `WebReactor` 缓存区分、`--no-entry` 和显式导出，�
 调用下一批前读完 UTF-8，Fetch 回调须在当前批次结束后分派。更改协议时同步
 `Form.zan`、`zan-dom.js`、链接导出和 Web 缓存版本。资源版本按发布后的字节计算，
 模块 URL 中的 `wasm` 参数必须传给实际的 WASM 请求。
+路由通过 `zan_dispatch(0, ...)` 输入含查询串的片段，输出负槽的行号 `-9` 请求修改 hash。
+`zan_next()` 返回 0 仍表示批次结束。`--compress-relocations` 仅用于无调试信息的 Web 发布。
+`.gz` 按最终文件生成，解压后须逐字节一致。仅对 `application/wasm` 流式实例化，
+缺少 API 或 MIME 不符时复用同一次响应。用 `web-orders` 检查子目录深链接、前进后退及压缩响应。
 发布 SDK 时，压缩包验收须带 `--web`。本地可用
 `node tests/wasm32/web_sdk.mjs <SDK根目录> _scratch/web-sdk-check`
 验证包内依赖与事件分派，详见 `docs/BUILD_TOOLCHAIN.md`。
