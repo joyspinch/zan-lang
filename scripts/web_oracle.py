@@ -7,8 +7,8 @@ getBoundingClientRect，与 Zan 侧（css_test 的 Flow 段 / 未来 GenHtml 建
 输出的 `sel x,y wxh` 行逐盒对比。
 
 用法：
-  python scripts/web_oracle.py tests/weboracle/basic.json            # 打印 Chrome 坐标
-  python scripts/web_oracle.py tests/weboracle/basic.json --compare z.txt
+  python scripts/web_oracle.py ../zan-packages-split/zan-gui/tests/weboracle/basic.json            # 打印 Chrome 坐标
+  python scripts/web_oracle.py ../zan-packages-split/zan-gui/tests/weboracle/basic.json --compare z.txt
       # 与 Zan 侧输出对比（行格式：`名字 x,y wxh`，名字按顺序对齐亦可）
 """
 import argparse

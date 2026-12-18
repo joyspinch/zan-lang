@@ -31,8 +31,15 @@ def main(ninja, stage1, stage2, *tools):
     # contain new files that CONFIGURE_DEPENDS will pick up on the next build.
     stamp = inputs(ninja, "stdlib.stamp")
     stdlib = {path for path in stamp if root / "stdlib" in path.parents}
-    if not sources or not stdlib or not any(root / "packages" in p.parents for p in stamp):
-        raise SystemExit("Empty compiler, stdlib or package source set")
+    if not sources or not stdlib or any(root / "packages" in p.parents for p in stamp):
+        raise SystemExit("Expected compiler and stdlib inputs without external packages")
+
+    cache = Path("CMakeCache.txt").read_text(encoding="utf-8")
+    if "ZAN_BUILD_SDK:BOOL=OFF" in cache:
+        for name in ("build.ninja", "CTestTestfile.cmake", "CMakeFiles/VerifyGlobs.cmake"):
+            graph = Path(name).read_text(encoding="utf-8").replace("\\", "/")
+            if root.as_posix() + "/packages/" in graph or "restore_sdk_packages.py" in graph:
+                raise SystemExit(f"{name} requires SDK packages in a core build")
 
     for target in (stage1, stage2, "zanc2_stage2.checked"):
         deps = inputs(ninja, target)

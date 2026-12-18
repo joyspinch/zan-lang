@@ -13,6 +13,7 @@
 # Script mode carries no project policy version; without this, while(TRUE)
 # treats TRUE as an (unset) variable and the run loop never executes.
 cmake_policy(SET CMP0012 NEW)
+cmake_policy(SET CMP0057 NEW)
 
 if(NOT SRC_DIR)
   message(FATAL_ERROR "run_golden_guard.cmake: SRC_DIR is required")

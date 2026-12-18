@@ -1,7 +1,7 @@
 ﻿# Runs ctest. Tier runs (no -Match) are RELEASE GATES ONLY; routine verification
 # is targeted and budget-checked:
 #
-#   scripts\test.ps1 -Match "case_xlsx_write"        # targeted, all tiers, ≤80 hits
+#   scripts\test.ps1 -Match "^case_generic_constraints$"        # targeted, all tiers, ≤80 hits
 #   scripts\test.ps1 -Match "^(case_a|case_b)$"      # anchored: never hits the det twin
 #   scripts\test.ps1 smoke -ReleaseGate              # RELEASE GATE ONLY (~406 cases)
 #   scripts\test.ps1 standard -ReleaseGate           # RELEASE GATE ONLY (~2558 cases)
@@ -138,7 +138,7 @@ Remove-Item -LiteralPath $codeFile -Force -ErrorAction SilentlyContinue
     # ---- stdlib stamp 失效链自愈 ------------------------------------------
     # run_case.cmake 用 build\stdlib.stamp 判断"库没变就复用旧 exe"，但 stamp 只在
     # cmake --build（stdlib_stamp 目标）时 touch——直接跑定向 ctest 不经过构建，
-    # 工作区里已改的 stdlib/packages 源码不会反映到 stamp，于是旧 exe 被当作
+    # 工作区里已改的 stdlib 源码不会反映到 stamp，于是旧 exe 被当作
     # "最新"直接回放：ctest 绿了，测的却是上一份库（实测 2026-11-16：124 个库
     # 源文件 mtime 新于 stamp）。这里在持锁后、跑用例前把stamp 补到最新库源
     # mtime，让 up-to-date 检查正确失效。成本：只有真正改过库的会话多付一次
@@ -146,7 +146,7 @@ Remove-Item -LiteralPath $codeFile -Force -ErrorAction SilentlyContinue
     $stamp = Join-Path $buildDir 'stdlib.stamp'
     if (Test-Path $stamp) {
         $stampTime = (Get-Item -LiteralPath $stamp).LastWriteTimeUtc
-        $newestLib = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\stdlib'), (Join-Path $PSScriptRoot '..\packages') -Recurse -File |
+        $newestLib = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\stdlib') -Recurse -File |
             Where-Object { $_.Extension -eq '.zan' } |
             Sort-Object LastWriteTimeUtc -Descending |
             Select-Object -First 1

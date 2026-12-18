@@ -175,7 +175,7 @@ gate_check_package_deps() {
     fi
     # 包清单单独修改也会改变依赖关系和命名空间的索引范围。
     if ! git diff --cached --name-only -- packages tools/sdk_packages 2>/dev/null |
-         grep -Eq '\.zan$|^packages/[^/]+/zan\.pkg$|^tools/sdk_packages/zan\.(pkg|lock)$'; then
+         grep -Eq '\.zan$|^packages/[^/]+/zan\.pkg$|^tools/sdk_packages/(zan\.(pkg|lock)|policy\.json)$'; then
         return 0
     fi
     "$_gpd_py" -I -B "$_gpd_script" --root "$_gpd_top" >&2 || return 1

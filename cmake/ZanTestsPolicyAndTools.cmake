@@ -10,29 +10,6 @@ add_test(NAME policy_gallery_coverage
   COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR}
     -P ${CMAKE_SOURCE_DIR}/tests/run_gallery_coverage.cmake)
 
-add_test(NAME policy_control_factory
-  COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_control_factory.cmake)
-
-# ---- Policy: packages/ dependency graph (WC §14) ----
-# zan.pkg declares no dependencies, so the graph is rebuilt from `using`
-# (type-level resolution for shared namespaces): no cycles between packages,
-# and the foundation layer (IO/Text/Json/Security/Diagnostics/Linq/Testing)
-# may only depend on itself. The pre-commit hook runs the same script.
-if(ZAN_PYTHON_EXE)
-  add_test(NAME policy_package_deps
-    COMMAND ${ZAN_PYTHON_EXE} -I -B ${CMAKE_SOURCE_DIR}/scripts/package_deps_check.py
-      --root ${CMAKE_SOURCE_DIR})
-endif()
-
-# ---- Policy: widget draw paths must not gain direct semantic-color reads ----
-# Colors belong to the style layer (base.css + Style/StyleBox/Fx); each direct
-# `t.<color>` read in a draw path is frozen CSS debt with a per-file budget
-# that may only go down.
-add_test(NAME policy_theme_color_budget
-  COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_theme_color_budget.cmake)
-
 # ---- Policy: a CSS comment body must not contain `*/` ----
 # Comments do not nest, so a `*/` inside one ends it early and the remaining
 # prose glues itself onto the next rule's first selector -- which is how the
@@ -43,23 +20,6 @@ add_test(NAME policy_css_comment_hygiene
     -P ${CMAKE_SOURCE_DIR}/tests/run_css_comment_hygiene.cmake)
 set_tests_properties(policy_css_comment_hygiene PROPERTIES
   LABELS "full;standard;smoke;gui")
-
-# ---- Policy: widget draw paths must not gain direct Theme font-size reads ----
-add_test(NAME gui_theme_font_budget
-  COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_theme_font_budget.cmake)
-set_tests_properties(gui_theme_font_budget PROPERTIES
-  LABELS "full;standard;smoke;gui;perf")
-
-# ---- Policy: widget draw paths must not gain raw 0xAARRGGBB literals ----
-# The semantic-color budget above cannot see a color spelled as a hex literal;
-# this one can. Native-interop flag files are skipped outright, and every
-# frozen budget line documents why its literal is not a skin color.
-add_test(NAME policy_raw_color_budget
-  COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_raw_color_budget.cmake)
-set_tests_properties(policy_raw_color_budget PROPERTIES
-  LABELS "full;standard;smoke;gui;perf")
 
 # ---- Runtime diagnostics: parser must not hang/OOM on malformed input ----
 add_test(NAME diag_no_runaway
@@ -242,15 +202,6 @@ add_test(NAME codegen_list_width_hoist
 set_tests_properties(codegen_list_width_hoist PROPERTIES TIMEOUT 120)
 
 # Late cleanup of resolved delegate calls requires LLVMRunPassesOnFunction.
-if(LLVM_PACKAGE_VERSION VERSION_GREATER_EQUAL 20.0)
-  add_test(NAME codegen_linq_delegate_inline
-    COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/linq_nested_fusion_hoist.zan
-    -DWORKDIR=${CMAKE_BINARY_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_linq_delegate_ir.cmake)
-  set_tests_properties(codegen_linq_delegate_inline PROPERTIES TIMEOUT 120)
-endif()
 
 # Apple arm64 reads per-thread runtime state (allocator cache, EH/ARC block) straight from the
 # pthread TSD slot instead of calling pthread_getspecific or a Mach-O thread_local accessor.
@@ -318,6 +269,7 @@ endforeach()
 # after GenDb's removal the checker misses these inside open-generic lambda
 # bodies (member types only exist after specialization), so irgen emits
 # E2045 instead of letting a mismatched ICmp reach LLVM verify.
+if(ZAN_BUILD_SDK)
 foreach(_mismatch int_string string_int)
   add_test(NAME diag_orm_where_${_mismatch}
     COMMAND ${CMAKE_COMMAND}
@@ -339,6 +291,7 @@ add_test(NAME diag_orm_set_string_int
     "-DEXPECT_REGEX=\\[S0114\\] no matching overload for .Set."
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_orm_set_string_int PROPERTIES TIMEOUT 60)
+endif()
 
 # An enum member access naming a member that does not exist must be a compile
 # error: irgen used to fold it to the constant 0, hiding stale references.
@@ -655,6 +608,7 @@ add_test(NAME diag_sendable_cross_thread
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_sendable_cross_thread PROPERTIES TIMEOUT 60)
 
+if(ZAN_BUILD_SDK)
 # S19 UI thread ownership inference (SendableChecker): accessing Zan.Gui.Control or its
 # subclasses inside a background thread body emits E3109 under --strict-sendable (W2211 by
 # default), unless dispatched back via Dispatcher.Post / App.Post.
@@ -669,6 +623,7 @@ add_test(NAME diag_ui_thread_ownership
     "-DEXPECT_ERROR_COUNT=6"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_ui_thread_ownership PROPERTIES TIMEOUT 60)
+endif()
 
 # The same arithmetic sites must be diagnosed in check-only and full compilation.
 foreach(_mode IN ITEMS default opt_out publish strict)
@@ -1093,8 +1048,10 @@ set(_new_diag_cases
   call_interface_arg_mismatch
   abstract_not_implemented
   abstract_instantiation
-  expr_tree_untranslatable
   async_call_without_await)
+if(ZAN_BUILD_SDK)
+  list(APPEND _new_diag_cases expr_tree_untranslatable)
+endif()
 foreach(_case ${_new_diag_cases})
   set(_diag_extra_args "")
   if(_case STREQUAL cyclic_inheritance)
@@ -1364,24 +1321,6 @@ add_test(NAME conformance_arc_net_publish COMMAND ${CMAKE_COMMAND}
   -P ${CMAKE_SOURCE_DIR}/tests/run_arcnet.cmake)
 set_tests_properties(conformance_arc_net_publish PROPERTIES TIMEOUT 120)
 
-# ---- publish shard closure completeness (B-ID49) ----
-# A Gui design-doc program compiles with auto-stdlib and ZAN_SHARD=1 (SHARD=1),
-# so --publish takes the SHARDED main path: its reflection metadata graph nests ~90 globals deep and
-# the old 32-level closure-walk cap silently truncated nested travel globals'
-# dependency walks, leaving a fragment referencing an undefined
-# @__zan.refl.str.N (LLVM parse reject). Requires --auto-stdlib: without it
-# the module stays below the shard threshold and the defect is not exercised.
-add_test(NAME conformance_shard_deep_refl COMMAND ${CMAKE_COMMAND}
-  -DZANC=${_zanc2_tool_compiler}
-  -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/shard_deep_refl.zan
-  -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/shard_deep_refl.out
-  -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_shard_deep_refl${_exe_ext}
-  -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
-  -DEXTRA_FLAGS=--auto-stdlib
-  -DSHARD=1
-  -P ${CMAKE_SOURCE_DIR}/tests/run_arcnet.cmake)
-set_tests_properties(conformance_shard_deep_refl PROPERTIES TIMEOUT 240)
-
 # A named structure field must reference its type, without nesting its definition.
 add_test(NAME conformance_shard_struct_field COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler}
@@ -1430,23 +1369,6 @@ add_test(NAME conformance_reflect_closed_dispatch_attr COMMAND ${CMAKE_COMMAND}
   -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
   -P ${CMAKE_SOURCE_DIR}/tests/run_reflect_closed_dispatch_attr.cmake)
 set_tests_properties(conformance_reflect_closed_dispatch_attr PROPERTIES TIMEOUT 180)
-
-add_test(NAME gui_aot_view_contract COMMAND ${CMAKE_COMMAND}
-  -DZANC=${_zanc2_tool_compiler}
-  -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/gui_aot_view/AotDemoForm.zan
-  -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/gui_aot_view_contract${_exe_ext}
-  -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
-  -DREPO_ROOT=${CMAKE_SOURCE_DIR}
-  -P ${CMAKE_SOURCE_DIR}/tests/run_gui_aot_view.cmake)
-set_tests_properties(gui_aot_view_contract PROPERTIES TIMEOUT 180)
-
-add_test(NAME gui_icon_jsonkeys_and_kind COMMAND ${CMAKE_COMMAND}
-  -DZANC=${_zanc2_tool_compiler}
-  -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/gui_icon_jsonkeys_and_kind${_exe_ext}
-  -DWORKDIR=${CMAKE_BINARY_DIR}/test-out
-  -DREPO_ROOT=${CMAKE_SOURCE_DIR}
-  -P ${CMAKE_SOURCE_DIR}/tests/run_gui_icon_jsonkeys.cmake)
-set_tests_properties(gui_icon_jsonkeys_and_kind PROPERTIES TIMEOUT 180)
 
 add_test(NAME conformance_embed_first_read_concurrent COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler}
@@ -1499,6 +1421,7 @@ if(_size_tool)
   # tree or runtime branch. Baseline with --no-icon: text 4.15 MB / file 6.03 MB;
   # ceilings carry ~25% headroom. It is heavier than hello_budget, so it does not
   # run in smoke.
+if(ZAN_BUILD_SDK)
   add_test(NAME size_budget_publish_gui_host COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/size/gui_budget/src/App.zan
     -DOUT=${_size_dir}/gui_host
@@ -1507,6 +1430,7 @@ if(_size_tool)
     -DWORKDIR=${_size_dir}
     -P ${CMAKE_SOURCE_DIR}/tests/run_size_budget.cmake)
   set_tests_properties(size_budget_publish_gui_host PROPERTIES TIMEOUT 420 LABELS "full;standard")
+endif()
   if(WIN32)
     add_test(NAME icon_publish_windows_host COMMAND ${CMAKE_COMMAND}
       -DZANC=${_zanc2_tool_compiler}
@@ -1622,7 +1546,11 @@ if(Python3_Interpreter_FOUND)
     find_program(ZAN_DISPATCH_LLD NAMES ld.lld
       HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
     if(ZAN_DISPATCH_CLANG AND ZAN_DISPATCH_LLD)
-      foreach(_dispatch_case await_extern_dispatch socket_dispatch)
+    set(_dispatch_cases await_extern_dispatch)
+    if(ZAN_BUILD_SDK)
+      list(APPEND _dispatch_cases socket_dispatch)
+    endif()
+    foreach(_dispatch_case IN LISTS _dispatch_cases)
         add_test(NAME case_${_dispatch_case}
           COMMAND "${Python3_EXECUTABLE}" -I -B
             "${CMAKE_SOURCE_DIR}/tests/runtime/run_await_extern_dispatch.py" ${_dispatch_case}
@@ -1712,12 +1640,6 @@ if(Python3_Interpreter_FOUND)
       -DWORKDIR=${CMAKE_SOURCE_DIR}
       -P ${CMAKE_SOURCE_DIR}/tests/run_publish_static_init_demand_ir.cmake)
   set_tests_properties(publish_static_init_demand_ir PROPERTIES TIMEOUT 120)
-  add_test(NAME gui_optional_features_ir
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=${_zanc2_tool_compiler}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_gui_optional_features_ir.cmake)
-  set_tests_properties(gui_optional_features_ir PROPERTIES TIMEOUT 480)
   # S3（docs/ZAN_STANDARD.md §1）：zanc --emit-deps 记下真实依赖，scripts/affected.py
   # 据此把改动文件映射到用例（det 孪生跳过、原生源码只报不猜、超预算不给命令）。
   add_test(NAME affected_selection
@@ -1725,6 +1647,7 @@ if(Python3_Interpreter_FOUND)
       --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/affected)
   set_tests_properties(affected_selection PROPERTIES TIMEOUT 300)
+if(ZAN_BUILD_SDK)
   # S5（docs/ZAN_STANDARD.md §1）：原生 zan-check（src/check/ZanCheck.zan）——编译
   # 诊断 + 泄漏门禁（+ ui/replay 占位）合成单份 JSON 报告，含超时路径。
   add_test(NAME zan_check_report
@@ -1732,6 +1655,7 @@ if(Python3_Interpreter_FOUND)
       --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
       --exe ${CMAKE_BINARY_DIR}/zan-check${_exe_ext} --drivers ${CMAKE_BINARY_DIR})
   set_tests_properties(zan_check_report PROPERTIES TIMEOUT 600)
+endif()
   # S2（docs/ZAN_STANDARD.md §1）：zanc --query——分配、捕获、可能抛出、能力、调用者。
   add_test(NAME query_symbol_facts
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_query.py
@@ -1756,6 +1680,7 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(diag_fixits_apply PROPERTIES TIMEOUT 600)
   # P2 验收（ZAN_STANDARD §8）：从 GUI 模板生成工程后通过 zan-check
   # 的 ui 步（S22，三档 DPI）。每个模板编两次，约一小时，只进 full 档。
+if(ZAN_BUILD_SDK)
   add_test(NAME template_ui_check
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_templates_check.py
       --family gui
@@ -1772,13 +1697,7 @@ if(Python3_Interpreter_FOUND)
       --drivers ${CMAKE_BINARY_DIR} --root ${CMAKE_SOURCE_DIR}
       --work ${CMAKE_BINARY_DIR}/test-out/template-replay)
   set_tests_properties(template_game_replay PROPERTIES TIMEOUT 7200 LABELS "full")
-  # S21（docs/ZAN_STANDARD.md §5）：启用了 UiDriver 的 GUI 程序（模板默认启用）在
-  # ZAN_UI_DUMP=<文件> 下首帧后导出语义树（角色/名字/文本/值/勾选/enabled/区间）并退出。
-  add_test(NAME gui_ui_dump_semantic_tree
-    COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_ui_dump.py
-      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR} --drivers ${CMAKE_BINARY_DIR}
-      --work ${CMAKE_BINARY_DIR}/test-out/ui-dump)
-  set_tests_properties(gui_ui_dump_semantic_tree PROPERTIES TIMEOUT 600)
+endif()
   add_test(NAME embed_resource_owner
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/tests/test_embed_resource_owner.py
       --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
@@ -1846,7 +1765,7 @@ list(SORT _zanfmt_srcs)
 set(_zanfmt_exe ${CMAKE_BINARY_DIR}/zanfmt${_exe_ext})
 add_custom_command(OUTPUT ${_zanfmt_exe}
     COMMAND "${_zanc2_tool_compiler}" ${_zanfmt_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zanfmt_exe}
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zanfmt_exe}
     DEPENDS ${_zanc2_tool_rt_deps} ${_zanfmt_srcs}
     COMMENT "Building lexer-backed zanfmt from Zan source")
 # The target cannot be called `zanfmt`: on platforms with no executable suffix
@@ -1874,6 +1793,7 @@ add_test(NAME tool_zanfmt_tokens
     -DWORKFILE=${CMAKE_BINARY_DIR}/zanfmt_tokens_work.zan
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanfmt.cmake)
 
+if(ZAN_BUILD_SDK)
 # ---- zandoc (AST-backed documentation generator reusing Zan.Compiler.{Base,Frontend}) ----
 file(GLOB _zandoc_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/doc/*.zan"
@@ -1950,6 +1870,7 @@ add_test(NAME tool_zandoc
     -DEXPECTED_HTML=${CMAKE_SOURCE_DIR}/tests/doc/sample.html
     -DOUTFILE=${CMAKE_BINARY_DIR}/zandoc_out.md
     -P ${CMAKE_SOURCE_DIR}/tests/run_zandoc.cmake)
+endif()
 
 if(Python3_Interpreter_FOUND)
   add_test(NAME policy_diag_codes_sync
@@ -1996,7 +1917,7 @@ set_tests_properties(unit_process_spawn PROPERTIES TIMEOUT 120)
 # label so a run can be scoped to the work at hand:
 #
 #   ctest -L smoke      compiler gates only: goldens, diagnostics, ABI,
-#                       runtimes, tools, GUI cases -- opt-in sanity check
+#                       runtimes, tools -- opt-in sanity check
 #                       (bare runs are refused by scripts/test.ps1's
 #                        hit-budget guard)
 #   ctest -L standard   smoke + every conformance program + library emission
@@ -2011,7 +1932,7 @@ set_tests_properties(unit_process_spawn PROPERTIES TIMEOUT 120)
 get_property(_all_tests DIRECTORY PROPERTY TESTS)
 foreach(_t ${_all_tests})
   set(_labels "full")
-  if(_t MATCHES "^(golden_|diag_|abi_|cross_|runtime_|tool_|policy_|unit_)" OR _t MATCHES "^conformance_gui_")
+  if(_t MATCHES "^(golden_|diag_|abi_|cross_|runtime_|tool_|policy_|unit_)")
     list(APPEND _labels "standard" "smoke")
   elseif(_t MATCHES "^case_det_")
     # The determinism lens costs two compiles per case: full tier only.
@@ -2025,18 +1946,6 @@ foreach(_t ${_all_tests})
     endif()
   endif()
   set_property(TEST ${_t} APPEND PROPERTY LABELS ${_labels})
-  # A Gui conformance case opens a real window, and on a contended desktop a
-  # pump can stop returning (observed: two 14-minute stalls on
-  # conformance_gui_listview_scrollbar_drag -- idle process, live window,
-  # no output). The globbed conformance cases above carry TIMEOUT 120, but the
-  # Gui add_test() calls set none, so one such stall costs the whole run
-  # instead of one failure. Bound them here, where gui names are matched.
-  if(_t MATCHES "^conformance_gui_")
-    get_test_property(${_t} TIMEOUT _t_timeout)
-    if(NOT _t_timeout)
-      set_tests_properties(${_t} PROPERTIES TIMEOUT 240)
-    endif()
-  endif()
   # Cases that drive the real desktop (tray icon, screen capture, UI
   # automation, mouse/keyboard, clipboard) contend for one machine-wide
   # resource, so they pass alone and fail at random under -j. One shared lock

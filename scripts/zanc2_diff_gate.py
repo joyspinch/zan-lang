@@ -230,7 +230,7 @@ def run_single_test(
     stem = test_path.stem
     exe0 = work_dir / f"{stem}_z0.exe"
     exe2 = work_dir / f"{stem}_z2.exe"
-    stdlib_args = ["--auto-stdlib", "--stdlib-path", str(Path(__file__).resolve().parent.parent / "stdlib")]
+    stdlib_args = ["--no-packages", "--auto-stdlib", "--stdlib-path", str(Path(__file__).resolve().parent.parent / "stdlib")]
 
     # Runtime unit digests include the compiler path. Sharing one directory
     # would invalidate the other compiler's objects on every switch.

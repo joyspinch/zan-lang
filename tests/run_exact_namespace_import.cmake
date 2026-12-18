@@ -341,3 +341,34 @@ if(NOT reachable STREQUAL "graph.zan;Left.zan;Right.zan;Shared.zan;LeftLeaf.zan;
   message(FATAL_ERROR "unexpected breadth-first dependency order: ${reachable}")
 endif()
 message(STATUS "exact-namespace import contract verified (filtered & unfiltered)")
+
+# Regression for detached package repositories. The same file must still be
+# checked as user code when passed directly, even in a directory named packages.
+foreach(location upstream packages/Explicit)
+  set(repo "${WORK}/${location}")
+  file(MAKE_DIRECTORY "${repo}/src/Independent")
+  file(WRITE "${repo}/zan.pkg" "name = \"Independent\"\nversion = \"1.0.0\"\n")
+  set(service "${repo}/src/Independent/Service.zan")
+  file(WRITE "${service}" [=[
+namespace Independent;
+public class Service {
+    public static string Maybe(bool yes) { if (yes) { return "x"; } return null; }
+    public static int Length() { return Maybe(true).Length; }
+}
+]=])
+  file(WRITE "${WORK}/app/standalone.zan" [=[
+using Independent;
+class App { static int Main() { return Service.Length() - 1; } }
+]=])
+  set(flags --pkg-dir "${repo}" --no-stdlib -I "${STDLIB}" --check-only)
+  execute_process(COMMAND "${ZANC}" "${WORK}/app/standalone.zan" ${flags}
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
+  if(NOT "${rc}" STREQUAL "0")
+    message(FATAL_ERROR "${location} import failed: ${out}${err}")
+  endif()
+  execute_process(COMMAND "${ZANC}" "${service}" ${flags}
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
+  if("${rc}" STREQUAL "0" OR NOT "${out}${err}" MATCHES "E2083")
+    message(FATAL_ERROR "${location} suppressed entry diagnostics: ${out}${err}")
+  endif()
+endforeach()

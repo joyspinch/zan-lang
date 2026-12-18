@@ -1,5 +1,5 @@
 """Capture the Zan frame probe and export a Perfetto-compatible JSON trace.
-See tests/perf/gui/README.md for building the probe and interpreting results.
+See tests/perf/gui/README.md in the Zan.Gui repository for building the probe and interpreting results.
 """
 import argparse
 import csv

@@ -7,21 +7,19 @@ endif()
 
 file(GLOB _conf_srcs CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/conformance/*.zan)
 
-# Every test program is a pure function of its source, zanc, the stdlib/packages
+# Every test program is a pure function of its source, zanc, the stdlib
 # and any explicit Zan source arguments, so the suite reuses the binary it built
 # last time unless one of those changed.
-# This stamp carries library source mtimes into that comparison; the test scripts
-# do the rest. Only the suite needs both sets. Compiler bootstrap below uses
-# the stdlib list alone and disables package discovery in every generation.
+# Package tests live in their own repositories. Only stdlib changes invalidate this stamp.
 set(_stdlib_stamp ${CMAKE_BINARY_DIR}/stdlib.stamp)
 file(GLOB_RECURSE _stdlib_srcs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/stdlib/*.zan")
-file(GLOB_RECURSE _package_srcs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/packages/*.zan")
 add_custom_command(OUTPUT ${_stdlib_stamp}
   COMMAND ${CMAKE_COMMAND} -E touch ${_stdlib_stamp}
-  DEPENDS ${_stdlib_srcs} ${_package_srcs}
-  COMMENT "Stamping stdlib and package sources for the test suite")
+  DEPENDS ${_stdlib_srcs}
+  COMMENT "Stamping standard library sources")
 add_custom_target(stdlib_stamp ALL DEPENDS ${_stdlib_stamp})
 
+if(ZAN_BUILD_SDK)
 set(_mvc_tool ${CMAKE_BINARY_DIR}/zan-mvc${_exe_ext})
 file(GLOB _mvc_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/tools/*.zan)
 add_custom_command(OUTPUT ${_mvc_tool}
@@ -48,19 +46,6 @@ if(_zanc2_tool_target_deps)
   add_dependencies(zan_gui_aot_tool ${_zanc2_tool_target_deps})
 endif()
 
-# AI outbound targets are an exact allowlist, not an arbitrary URL setting.
-# Keep this policy test independent of GUI availability and real providers.
-add_test(NAME policy_server_mvc_ai_endpoint
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_endpoint_allowlist.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_endpoint_allowlist.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_server_mvc_ai_endpoint${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/Zan/Mvc/Ai/AiEndpointPolicy.zan"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(policy_server_mvc_ai_endpoint PROPERTIES TIMEOUT 120)
-
 # Exercise the complete release diagnostics, including shared ORM sources.
 foreach(_server IN ITEMS iot collab)
   add_test(NAME server_${_server}_publish_check
@@ -70,92 +55,7 @@ foreach(_server IN ITEMS iot collab)
     FAIL_REGULAR_EXPRESSION "W2203"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 180 LABELS "full;standard;stage2")
 endforeach()
-
-# Read-only action intent must select and release exactly one replica lease,
-# while a plain GET or [Tx] remains on the primary. Compile with the MVC package.
-file(GLOB_RECURSE _mvc_readonly_sources CONFIGURE_DEPENDS
-  ${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/*.zan)
-add_test(NAME server_mvc_readonly_action_lease
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/readonly_action_lease.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/readonly_action_lease.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_readonly_action_lease${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${_mvc_readonly_sources};--auto-stdlib"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(server_mvc_readonly_action_lease PROPERTIES TIMEOUT 180
-  LABELS "full;standard;smoke")
-
-foreach(_mvc_case security_bootstrap security_verify_code security_routes
-                  security_http_policy verify_code_issuance permission_branches security_csp
-                  admin_gate admin_ui_shell geo_sources data_grant startup_hooks route_verbs extensibility_hooks)
-  set(_mvc_args "")
-  if(_mvc_case MATCHES "^(admin_gate|admin_ui_shell|security_routes|extensibility_hooks)$")
-    set(_mvc_args -DMVC_TOOL=${_mvc_tool} -DMVC_MODE=framework)
-  elseif(_mvc_case MATCHES "^(permission_branches|route_verbs)$")
-    set(_mvc_args -DMVC_TOOL=${_mvc_tool} -DMVC_MODE=app)
-  endif()
-  add_test(NAME server_mvc_${_mvc_case}
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=${_zanc2_tool_compiler}
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/${_mvc_case}.zan
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/${_mvc_case}.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_${_mvc_case}${_exe_ext}
-      ${_mvc_args}
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      "-DZANC_ARGS=${_mvc_readonly_sources};--auto-stdlib"
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set(_mvc_timeout 180)
-  if(_mvc_args)
-    # Route generation adds a metadata pass before the executable build.
-    set(_mvc_timeout 360)
-  endif()
-  set_tests_properties(server_mvc_${_mvc_case} PROPERTIES TIMEOUT ${_mvc_timeout}
-    LABELS "full;standard;smoke")
-endforeach()
-
-add_test(NAME server_mvc_generator_sources
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/generator_sources.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/generator_sources.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_generator_sources${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${_mvc_readonly_sources};--auto-stdlib"
-    -DRUN_ARGS=${CMAKE_BINARY_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(server_mvc_generator_sources PROPERTIES TIMEOUT 180
-  LABELS "full;standard;smoke")
-
-add_test(NAME server_mvc_metrics_flush_retry
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/metrics_flush_retry.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/metrics_flush_retry.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_metrics_flush_retry${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${_mvc_readonly_sources};--auto-stdlib"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(server_mvc_metrics_flush_retry PROPERTIES TIMEOUT 180
-  LABELS "full;standard;smoke")
-
-# The web AI chat parses SSE lines in Zan.Web.Ai.Ai.Delta. Three defects
-# lived there: a malformed frame threw (killing the whole stream), a
-# mid-stream error frame was skipped (caller saw a half answer and no
-# error), and the trailing half-line was dropped.
-add_test(NAME server_mvc_ai_stream_parse
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_stream_parse.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/ai_stream_parse.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/server_mvc_ai_stream_parse${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${_mvc_readonly_sources};--auto-stdlib"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(server_mvc_ai_stream_parse PROPERTIES TIMEOUT 180
-  LABELS "full;standard;smoke")
-
+endif()
 add_test(NAME compiler_missing_namespace
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
@@ -257,6 +157,7 @@ set_tests_properties(compiler_capabilities PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
 # S6 Context-aware safe interpolation (SqlInterpolation / HtmlInterpolation / ArgvInterpolation, S0134/S0135).
+if(ZAN_BUILD_SDK)
 add_test(NAME compiler_safe_interpolation
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2_stage2${_exe_ext}
@@ -266,6 +167,7 @@ add_test(NAME compiler_safe_interpolation
     -P ${CMAKE_SOURCE_DIR}/tests/run_safe_interp.cmake)
 set_tests_properties(compiler_safe_interpolation PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+endif()
 
 # `*p` as a place in the pure-Zan compiler: `(*p).F = v` must write through
 # the pointer (it used to write a temporary copy).  Pointer syntax is not
@@ -284,6 +186,7 @@ set_tests_properties(case_ptr_deref_field_place PROPERTIES TIMEOUT 600
 # zanc2 mobile packaging library (src/compiler/Packaging): CRC-32, SHA-256/HMAC, RFC 6979
 # P-256 vectors, DEFLATE round trip, zip alignment, binary AndroidManifest patch, unsigned
 # APK layout, APK Signature Scheme v2 block re-verify, Info.plist and ICO->PNG for IPA.
+if(ZAN_BUILD_SDK)
 add_test(NAME case_zanc2_mobile_packaging
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -295,6 +198,7 @@ add_test(NAME case_zanc2_mobile_packaging
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_zanc2_mobile_packaging PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+endif()
 
 # --publish compiles the pure-Zan runtime into the executable by default. Check its
 # internal ARC definition in IR as well as the program's output.
@@ -527,6 +431,7 @@ set_tests_properties(case_android_emutls PROPERTIES TIMEOUT 300
 find_program(ZAN_LLVM_READELF_EXECUTABLE NAMES llvm-readelf
   HINTS "${LLVM_TOOLS_BINARY_DIR}" "$ENV{ZAN_LLVM_ROOT}/bin")
 if(ZAN_LLVM_READELF_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/android-arm64/libc.so")
+if(ZAN_BUILD_SDK)
   add_test(NAME case_android_exe_link
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -536,6 +441,7 @@ if(ZAN_LLVM_READELF_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/android
       -P ${CMAKE_SOURCE_DIR}/tests/run_android_exe_link.cmake)
   set_tests_properties(case_android_exe_link PROPERTIES TIMEOUT 600
     LABELS "full;standard")
+endif()
 endif()
 
 # [Init]/[Fini] on ELF targets go straight into .init_array/.fini_array (lld never runs
@@ -564,6 +470,7 @@ set_tests_properties(case_zanc2_emit_zmod PROPERTIES TIMEOUT 180
 find_program(ZAN_LLVM_NM_EXECUTABLE NAMES llvm-nm
   HINTS "${LLVM_TOOLS_BINARY_DIR}" "$ENV{ZAN_LLVM_ROOT}/bin")
 if(ZAN_LLVM_READELF_EXECUTABLE AND ZAN_LLVM_NM_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/ohos-arm64/libc.a")
+if(ZAN_BUILD_SDK)
   add_test(NAME case_zanc2_emit_hap
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -575,6 +482,7 @@ if(ZAN_LLVM_READELF_EXECUTABLE AND ZAN_LLVM_NM_EXECUTABLE AND EXISTS "${CMAKE_SO
   set_tests_properties(case_zanc2_emit_hap PROPERTIES TIMEOUT 600
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     LABELS "full;standard")
+endif()
 endif()
 
 # Borrowed (+0) ARC arguments read from a field must be pinned by the caller:
@@ -693,6 +601,7 @@ set_tests_properties(case_stack_obj_field_release PROPERTIES TIMEOUT 600
 # The runner compiles from build/cases, where a relative "../stdlib" exists only
 # relative to the executable: stdlib discovery must still find the real stdlib,
 # and unused [DllImport] libraries (-lodbc) must not be linked.
+if(ZAN_BUILD_SDK)
 add_test(NAME case_package_discovery_cwd
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -704,6 +613,7 @@ add_test(NAME case_package_discovery_cwd
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_package_discovery_cwd PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+endif()
 
 # `extern string` returns a raw char*: ARC on an unaligned foreign pointer must be a
 # no-op (atomic header read straddling a granule used to SIGBUS in dlerror paths).
@@ -820,6 +730,7 @@ set_tests_properties(case_selfhost_parity_orm_group PROPERTIES TIMEOUT 600
 # Implicit ctor arguments, delegates pinned while their slot is replaced mid-call, structural
 # delegate inference/overload ranking, Binding target/setter ownership, and owned locals/temps
 # released on a call's exceptional exit.
+if(ZAN_BUILD_SDK)
 add_test(NAME case_call_unwind_delegate_parity
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -831,10 +742,12 @@ add_test(NAME case_call_unwind_delegate_parity
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_call_unwind_delegate_parity PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+endif()
 
 # zanc2 GUI parity group: package zan.pkg [embed] resources baked in when their `if Sym_`
 # class is live, object-initializer value members beating a same-named hiding method, and
 # GetFieldString reading only string-kind fields.
+if(ZAN_BUILD_SDK)
 add_test(NAME case_gui_parity_embed_init_reflect
   COMMAND ${CMAKE_COMMAND}
     -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -846,6 +759,7 @@ add_test(NAME case_gui_parity_embed_init_reflect
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_gui_parity_embed_init_reflect PROPERTIES TIMEOUT 600
   LABELS "full;standard")
+endif()
 
 # `~Copyable` structs: by-value pass/assign/return move the value (drop flags), the
 # destructor runs once in the final owner (scope exit, overwrite, consuming callee,
@@ -1162,401 +1076,9 @@ add_test(NAME case_str_value_eq_null
 set_tests_properties(case_str_value_eq_null PROPERTIES TIMEOUT 600
   LABELS "full;standard")
 
-add_test(NAME package_install_mvc
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/packages/Zan.Mvc
-    -DWORK=${CMAKE_BINARY_DIR}/package_install_mvc
-    -P ${CMAKE_SOURCE_DIR}/tests/run_package_install_mvc.cmake)
-set_tests_properties(package_install_mvc PROPERTIES TIMEOUT 360
-  LABELS "full;standard;smoke")
-
-add_test(NAME policy_external_target
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/external_policy.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/external_policy.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_external_target${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(policy_external_target PROPERTIES TIMEOUT 120)
-
-add_test(NAME policy_http_client
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/http_client_policy.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/http_client_policy.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_http_client${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(policy_http_client PROPERTIES TIMEOUT 120)
-
-add_test(NAME policy_sse_sink
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/sse_sink_policy.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/sse_sink_policy.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_sse_sink${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(policy_sse_sink PROPERTIES TIMEOUT 120)
-
-add_test(NAME policy_http_media
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/server_mvc/http_media_policy.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/server_mvc/http_media_policy.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/policy_http_media${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(policy_http_media PROPERTIES TIMEOUT 120)
-
-# Gui cases used to pass --driver-dir at the C zan_gui build output; the GUI
-# runtime is pure Zan now, so both spellings stay empty (kept so call sites
-# that append them need no change).
-set(_gui_driver_args "")
-set(_gui_driver_tail "")
-
-# GPU 后端文字回归：macOS CoreText 文字曾绕过后端直写 CPU 像素，Auto(GL)
-# 下整片空白。文字后再做一次 GPU 绘制并回读，CPU/GPU 两种后端都要见字。
-add_test(NAME conformance_gui_text_gpu_backend
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/text_gpu_backend_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_text_gpu_backend.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_text_gpu_backend${_conformance_suffix}${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_text_gpu_backend PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# GPU 嵌入换设备：macOS arm64 默认 Metal，嵌入方要裸 GL 函数表时宿主整体换到 GL 设备，
-# 换前所画随表面同步保住、换后继续绘制照常（此前 Metal 上 TryGpuBegin 直接失败）。
-add_test(NAME conformance_gui_gpu_embed_switch
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/gpu_embed_switch_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_gpu_embed_switch.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_gpu_embed_switch${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_gpu_embed_switch PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# CSS filter：颜色矩阵类函数与 drop-shadow 经 Canvas 图层生效（CPU 为参考），GPU（Metal / GL）
-# 与 CPU 整幅对比在容差内；样式表 filter 经 Control 图层落到像素。
-add_test(NAME conformance_gui_css_filter
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/css_filter_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_css_filter.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_css_filter${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_css_filter PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# GSUB 最小整形：emoji ZWJ/旗帜/肤色连字、扩展查找、阿拉伯连写形与 lam-alef 连字。
-add_test(NAME conformance_gui_gsub_shaping
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/gsub_shaping_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_gsub_shaping.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_gsub_shaping${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_gsub_shaping PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# UAX #9 行内双向子集：类别、W/N/I/L1 层级、视觉序与行内 X 重排。
-add_test(NAME conformance_gui_bidi
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/bidi_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_bidi.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_bidi${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_bidi PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# 文字质量：4 档水平亚像素定位、覆盖率伽马/对比度查表、小字号 x 高度微调、CPU/GPU 文字像素 ±1。
-add_test(NAME conformance_gui_text_quality
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/text_quality_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_text_quality.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_text_quality${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_text_quality PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# 渲染性能缓存回归：局部重绘默认开、文字串/字形 LRU/缩放图/模糊缓存只省时不改像素，
-# CPU 内层整数优化逐位不变，GPU 局部回读与整幅回读一致、半透明目标与 CPU 一致。
-add_test(NAME conformance_gui_render_perf_caches
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/render_perf_caches_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_render_perf_caches.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_render_perf_caches${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_render_perf_caches PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# 矢量绘图回归：浮点几何/仿射变换/贝塞尔/非零奇偶/描边端帽连接虚线/多色标线性、径向、锥形渐变/
-# 四角圆角/路径裁剪/九宫格 + GPOS 字距 + 真粗体；GPU 后端整幅与 CPU 逐像素一致。
-add_test(NAME conformance_gui_vector_draw
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/vector_draw_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_vector_draw.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_vector_draw${_conformance_suffix}${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_vector_draw PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# 旧整数图元随 Canvas 变换：无变换逐像素不变；整数平移 = 偏移绘制；缩放/旋转经暂存表面按图像画刷合成，
-# 旋转下的矩形裁剪走路径裁剪。
-add_test(NAME conformance_gui_canvas_legacy_transform
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/canvas_legacy_transform_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_canvas_legacy_transform.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_canvas_legacy_transform${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_canvas_legacy_transform PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# 高 DPI 渲染热点回归：阴影内部常量段/常量色混合复用与逐像素求值逐位一致；大半径模糊降采样
-# 后纯色区保值、阶跃边缘对称单调；GL A8 字形图集写满就地扩到 4096² 后字形不变。
-add_test(NAME conformance_gui_hidpi_render
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/hidpi_render_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_hidpi_render.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_hidpi_render${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_hidpi_render PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# 帧剖析器：GuiFrameProfiler 经 App 开帧/上屏/收帧时间戳记录每帧渲染与上屏微秒耗时、刷新率预算、日志汇总。
-add_test(NAME conformance_gui_frame_profiler
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/frame_profiler_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_frame_profiler.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_frame_profiler${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_frame_profiler PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# 1,000+ 控件帧耗与增量布局缓存门禁（B-ID244 ⑤）：稳态宿主复用 + 单控件更新命中节点缓存。
-add_test(NAME conformance_gui_frame_budget_1000
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/frame_budget_1000_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_frame_budget_1000.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_frame_budget_1000${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_frame_budget_1000 PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# ListView 未定高时按画布裁剪只画可见行；Canvas.IsRectInClip 同时按画布边界判可见。
-add_test(NAME conformance_gui_listview_clip_cull
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/listview_clip_cull_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_listview_clip_cull.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_listview_clip_cull${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_listview_clip_cull PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# 纯滚动/悬停输入沿用上一帧布局（离屏连续会话 Form.KeepOffscreenHost）与滚动容器绘制裁剪：逐步像素与整树重排对照一致。
-add_test(NAME conformance_gui_scroll_layout_reuse
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/scroll_layout_reuse_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_scroll_layout_reuse.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_scroll_layout_reuse${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_scroll_layout_reuse PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# 大数据 2D 组件逐帧开销：10 万行 DataTable（兼容源）帧耗时与 1 千行同量级、表头全选状态随选择即时正确；
-# 10 万点折线 sampling/progressive 像素列抽稀与逐点画像素一致、带标签时只处理保留点（计时同进程两两对比）。
-add_test(NAME conformance_gui_large_data_render
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/large_data_render_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_large_data_render.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_large_data_render${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_large_data_render PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# Gui.Keymap：按键串解析、上下文谓词、优先级（深度/后加/解绑）、Zed 格式 JSON、焦点链捕获/冒泡、和弦超时、
-# 文本控件标准编辑快捷键经键位表派发（离屏 App）。
-add_test(NAME conformance_gui_keymap
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/keymap_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_keymap.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_keymap${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_keymap PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# Gui.Accessibility：控件树 → 无障碍树（角色/名称/值/状态/边界/动作），动作回写控件（离屏 App）。
-add_test(NAME conformance_gui_accessibility_tree
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/accessibility_tree_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_accessibility_tree.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_accessibility_tree${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_accessibility_tree PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-# Windows UI Automation 提供者逻辑（替身 IUiaNative，任意平台）：WM_GETOBJECT、QueryInterface、导航、属性、
-# Invoke/Toggle/Value/SelectionItem/Selection/RangeValue 模式、命中测试与焦点、作废与引用计数、事件。
-add_test(NAME conformance_gui_uia_provider
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/uia_provider_test.zan
-    "-DZANC_ARGS=--auto-stdlib${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_uia_provider.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_uia_provider${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_uia_provider PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# 标记 p/h1–h6（Typography）正文在 items：须经 AddDocumentText 接上，
-# 否则标题/段落整段空白；label/button 正文不得重复。
-add_test(NAME conformance_gui_markup_typography_text
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/markup_typography_text_test.zan
-    "-DZANC_ARGS=--auto-stdlib"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_markup_typography_text.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_markup_typography_text${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_markup_typography_text PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# CSS color: inherit/unset = 未声明（沿用父级）；曾解析成全透明且记为已声明，
-# `button label { color: inherit }` 让游戏 HUD 按钮文字整片隐形。
-add_test(NAME conformance_gui_css_color_inherit
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/css_color_inherit_test.zan
-    "-DZANC_ARGS=--auto-stdlib"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_css_color_inherit.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_css_color_inherit${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_css_color_inherit PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# 圆形/大圆角定宽按钮：圆角安全内边距（3/4 半径）曾把内容区挤到 1/4 宽，
-# 单字图标与两位数字被裁成空白；留白必须让位给内容的首选宽度。
-add_test(NAME conformance_gui_button_round_caption
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/button_round_caption_test.zan
-    "-DZANC_ARGS=--auto-stdlib"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_button_round_caption.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_button_round_caption${_exe_ext}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_button_round_caption PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# Render3D GPU 路径上下方向：视线上方的方块必须落在画面上半部。3D 顶点着色器
-# 曾对 clip.y 取反（误把画布 FBO 当顶朝下），整幅 3D 世界上下颠倒而 HUD 正常。
-# 无 GPU 后端时测试自身记 SKIP（stderr），golden 不变。
-add_test(NAME conformance_gui_render3d_orientation
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/gui/render3d_orientation_test.zan
-    "-DZANC_ARGS=--auto-stdlib;--package-project;${CMAKE_SOURCE_DIR};--subsystem;console${_gui_driver_tail}"
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/gui_render3d_orientation.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_render3d_orientation${_exe_ext}
-    -DWORKDIR=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_render3d_orientation PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-set(_cw_publish_doc "${CMAKE_SOURCE_DIR}/tests/gui/cwpublish")
-set(_cw_publish_cwd "${CMAKE_BINARY_DIR}/cases/cwpublish_cwd")
-file(MAKE_DIRECTORY "${_cw_publish_cwd}")
-add_test(NAME conformance_gui_cw_publish_handlers
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${_cw_publish_doc}/cwpublish_test.zan
-    "-DZANC_ARGS=--auto-stdlib;--publish;--subsystem;console;--embed;${_cw_publish_doc}/src/PubCw.html=publish-fixture/child/PubCw.html${_gui_driver_tail}"
-    -DEXPECTED=${_cw_publish_doc}/cwpublish.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_cw_publish_handlers${_exe_ext}
-    -DWORKDIR=${_cw_publish_cwd}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    -DINPUT_DEPENDS=${_cw_publish_doc}/src/PubCw.html
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_cw_publish_handlers PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-set(_explicit_gui_doc "${CMAKE_SOURCE_DIR}/tests/gui/form_explicit_publish")
-set(_explicit_gui_cwd "${CMAKE_BINARY_DIR}/cases/form_explicit_publish_cwd")
-file(MAKE_DIRECTORY "${_explicit_gui_cwd}")
-add_test(NAME conformance_gui_form_explicit_publish
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${_explicit_gui_doc}/Program.zan
-    "-DZANC_ARGS=--auto-stdlib;--publish;--subsystem;console;--embed;${_explicit_gui_doc}/main.html=publish-fixture/views/editor.html;--embed;${_explicit_gui_doc}/actions.html=publish-fixture/fragments/actions.html${_gui_driver_tail}"
-    -DEXPECTED=${_explicit_gui_doc}/publish.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_form_explicit_publish${_exe_ext}
-    -DWORKDIR=${_explicit_gui_cwd}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DINPUT_DEPENDS=${_explicit_gui_doc}/main.html;${_explicit_gui_doc}/actions.html"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_form_explicit_publish PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-set(_static_gui_doc "${CMAKE_SOURCE_DIR}/tests/gui/form_static_publish")
-set(_static_gui_cwd "${CMAKE_BINARY_DIR}/cases/form_static_publish_cwd")
-file(MAKE_DIRECTORY "${_static_gui_cwd}")
-add_test(NAME conformance_gui_form_static_publish
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${_static_gui_doc}/Program.zan
-    "-DZANC_ARGS=--auto-stdlib;--publish;--subsystem;console;--embed;${_static_gui_doc}/window.html=static-fixture/views/window.html;--embed;${_static_gui_doc}/actions.html=static-fixture/fragments/actions.html;--embed;${_static_gui_doc}/bound.html=static-fixture/bound.html${_gui_driver_tail}"
-    -DEXPECTED=${_static_gui_doc}/publish.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_gui_form_static_publish${_exe_ext}
-    -DWORKDIR=${_static_gui_cwd}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DINPUT_DEPENDS=${_static_gui_doc}/window.html;${_static_gui_doc}/actions.html;${_static_gui_doc}/bound.html"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(conformance_gui_form_static_publish PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-# --driver-dir redirects the lookup of *every* driver the case links, so a case
-# that also needs another module's driver (Gui.Component.CefBrowser ships its
-# own) stays on the bundled directories.
-function(zan_uses_gui_driver _src _out)
-  file(READ ${_src} _text)
-  if(_text MATCHES "using (Zan\\.)?Gui[.;]"
-     AND NOT _text MATCHES "using (Zan\\.)?Gui\\.(Cef|Component\\.CefBrowser)")
-    set(${_out} TRUE PARENT_SCOPE)
-  else()
-    set(${_out} FALSE PARENT_SCOPE)
-  endif()
-endfunction()
-
 # 用例不走通用 glob 的名字（各自有专属 harness）。这份名单是 glob 跳过逻辑
 # 与"基准文件存在性"守卫的共同真相源：少一处同步，守卫就会误报或漏报。
-set(_conf_skip_cases arc_net_publish embed_compress embed_rodata publish_design_embed shard_deep_refl shard_struct_field
+set(_conf_skip_cases arc_net_publish embed_compress embed_rodata publish_design_embed shard_struct_field
   # B-ID98 OOM 注入直钉：必须带 ZAN_OOM_INJECT_SITE 环境变量才有意义，
   # 走 run_oom_case.cmake 单独注册（无注入裸跑会让 monitor fatal 用例
   # 正常结束而 golden 期待的是 fatal 空输出）。
@@ -1603,9 +1125,9 @@ set(_known_leaky
 # golden 必须取未插桩普通版的用例：泄漏报告打在 stdout 上，插桩版多一行报告
 # 就比不过 golden（已知会漏的那八条 + arc_leak_site_label），另有插桩自己会改
 # 输出的（它量的是进程内存，插桩的记账把它测的东西搅了——A495 的
-# array_local_free；atomicint_arc_cell / index_temp_container_release 数 fast-alloc
+# atomicint_arc_cell / index_temp_container_release 数 fast-alloc
 # slab，--arc-guard 把释放块永久隔离，slab 必然增长——macOS 现在也链 rt_mem）。
-set(_plain_golden ${_known_leaky} array_local_free arc_leak_site_label
+set(_plain_golden ${_known_leaky} arc_leak_site_label
   atomicint_arc_cell index_temp_container_release)
 
 # Native ABI fixture deliberately supplies its own descriptors/headers, outside
@@ -1620,10 +1142,6 @@ else()
 endif()
 
 set(_stage2_smoke_cases case_async_cancel case_async_semaphore_select case_generic_constraints)
-# These GUI cases also use the conformance compiler selection above.
-list(APPEND _stage2_conformance_tests
-  conformance_gui_vector_draw conformance_gui_text_gpu_backend
-  conformance_gui_chart_calendar conformance_gui_strongfor)
 foreach(_src ${_conf_srcs})
   get_filename_component(_name ${_src} NAME_WE)
   # arc_net_publish has a hand-written harness (run_arcnet.cmake: --publish
@@ -1634,7 +1152,6 @@ foreach(_src ${_conf_srcs})
   if(_name IN_LIST _conf_skip_cases)
     continue()
   endif()
-  zan_uses_gui_driver(${_src} _needs_gui_driver)
   set(_expected ${CMAKE_SOURCE_DIR}/tests/conformance/${_name}.out)
   # A case that keeps an object alive on purpose needs the leak report to
   # name its site -- and the report goes to stdout, so such a case takes its
@@ -1653,12 +1170,7 @@ foreach(_src ${_conf_srcs})
   if(_name IN_LIST _known_leaky)
     set(_expect_leak TRUE)
   endif()
-  if(_name STREQUAL "web_app_dispatch_identity")
-    set(_extra_args
-      "${CMAKE_SOURCE_DIR}/tests/conformance/web_app_dispatch_identity/site.zan;${CMAKE_SOURCE_DIR}/tests/conformance/web_app_dispatch_identity/api.zan;${CMAKE_SOURCE_DIR}/tests/conformance/web_app_dispatch_identity/before.zan;--auto-stdlib")
-  elseif(_name STREQUAL "zip_crc32_checked")
-    set(_extra_args "--auto-stdlib;--checked;--strict-runtime")
-  elseif(_name STREQUAL "task_handle_recovery")
+  if(_name STREQUAL "task_handle_recovery")
     set(_extra_args "--auto-stdlib;--runtime-from-source;--checked;--strict-runtime")
   elseif(_name STREQUAL "object_throw_recovery")
     set(_extra_args "--auto-stdlib;--strict-throws;--strict-parse;--deny-warnings")
@@ -1670,26 +1182,6 @@ foreach(_src ${_conf_srcs})
     set(_extra_args "--auto-stdlib;--publish;--check-leaks;--arc-guard;--strict-runtime")
   elseif(_name STREQUAL "task_callback_recovery")
     set(_extra_args "--auto-stdlib;--strict-tasks;--strict-parse;--strict-throws;--strict-runtime;--deny-warnings")
-  elseif(_name STREQUAL "server_collab_db")
-    set(_collab "${CMAKE_SOURCE_DIR}/templates/server/server-collab/src/Modules")
-    set(_extra_args "--auto-stdlib" "--publish" "--strict-runtime"
-      "${_collab}/Crm/Dao/Crm/CrmCustomerDao.zan" "${_collab}/Crm/Model/Crm/CrmCustomer.zan"
-      "${_collab}/Oa/Dao/Oa/OaAttachUsageDao.zan" "${_collab}/Oa/Model/Oa/OaAttachUsage.zan")
-  elseif(_name STREQUAL "server_mvc_timezone")
-    set(_extra_args
-      "${CMAKE_SOURCE_DIR}/packages/Zan.Mvc/src/Zan/Mvc/Fmt.zan")
-  elseif(_name STREQUAL "security_cryptography_suite")
-    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/Zan/Security/Cryptography/*.zan")
-    set(_extra_args "${_sec_crypto_srcs};--auto-stdlib")
-  elseif(_name STREQUAL "web3_foundation_suite")
-    file(GLOB_RECURSE _web3_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Web3/src/*.zan")
-    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/Zan/Security/Cryptography/*.zan")
-    set(_extra_args "${_web3_srcs};${_sec_crypto_srcs};--auto-stdlib")
-  elseif(_name STREQUAL "crypto_sm4_kat")
-    # B-ID85 钉子：GB/T 32907 KAT 压两轨——EncryptBlock 走纯 Zan 恒定时间
-    # S 盒，EncryptCbc 走运行时原生路径；Zan.Security 源显式参编。
-    file(GLOB _sec_crypto_srcs "${CMAKE_SOURCE_DIR}/packages/Zan.Security/src/Zan/Security/Cryptography/*.zan")
-    set(_extra_args "${_sec_crypto_srcs};--auto-stdlib")
   elseif(_name STREQUAL "ns_conflict_generic_arity")
     # The case needs a same-simple-name delegate in a second namespace so
     # nsresolve sees the cross-namespace collision it locks in.
@@ -1707,40 +1199,6 @@ foreach(_src ${_conf_srcs})
     # they are registered under "assets/..." via --embed.
     set(_extra_args
       "--embed;${CMAKE_SOURCE_DIR}/tests/conformance/embed_assets=assets")
-  elseif(_name STREQUAL "file_embed_subdir")
-    # Same shape as file_embed_bytes, but the embedded tree holds ONLY a
-    # subdirectory (no loose files at the spec root): with the skin-pack
-    # filter wrongly applied to every spec this spec walked to zero files
-    # and the build failed with a false "matched no readable file".
-    # The embed root is "embedfx", not "assets": the case runs with the
-    # repo root as CWD, where a real assets/ (brand assets) exists, and
-    # Directory enumeration merges disk dirs with embedded ones on
-    # purpose -- "assets" would count both and fail the case.
-    set(_extra_args
-      "--embed;${CMAKE_SOURCE_DIR}/tests/conformance/embed_subdir_assets=embedfx")
-  elseif(_name STREQUAL "game_cdraw_blit_src")
-    # 夹具是一张 4x4 PNG（四象限各一色），内嵌为 "cdrawfx/src.png"：
-    # 盘上没有这个路径，用例走 File.ReadAllBytes 的内嵌兜底。用独立前缀
-    # （不是 "assets"），免得与仓库根下真实的 assets/ 目录撞名。
-    # 这个分支必须排在 _needs_gui_driver 前面——elseif 链互斥，--embed 与
-    # GUI 驱动参数要一起给（tail 形式：空 list 元素会被 zanc 当成空参数）。
-    set(_extra_args
-      "--embed;${CMAKE_SOURCE_DIR}/tests/conformance/game_cdraw_blit_src_assets=cdrawfx${_gui_driver_tail}")
-  elseif(_name STREQUAL "game_ckit_backdrop")
-    # 夹具是一张 4x4 PNG（四象限各一色），内嵌为 "ckitfx/src.png"：
-    # 盘上没有这个路径，用例走 File.ReadAllBytes 的内嵌兜底——File.Exists
-    # 也带内嵌兜底，所以"素材缺失就跳过"那条守卫不会误伤内嵌夹具。
-    # 同样必须排在 _needs_gui_driver 前面（elseif 链互斥，--embed 与 GUI
-    # 驱动参数要一起给）。
-    set(_extra_args
-      "--embed;${CMAKE_SOURCE_DIR}/tests/conformance/game_ckit_backdrop_assets=ckitfx${_gui_driver_tail}")
-  elseif(_name STREQUAL "game_ckit_slice")
-    # 九宫格夹具是 20x20 PNG（四角 2x2 异色 + 中央 12x12 青 + 边条紫），
-    # 内嵌为 "ckitslicefx/src.png"：盘上没有这个路径，用例走 File.ReadAllBytes
-    # 的内嵌兜底。必须排在 _needs_gui_driver 前面——elseif 链互斥，--embed 与
-    # GUI 驱动参数要一起给（tail 形式：空 list 元素会被 zanc 当成空参数）。
-    set(_extra_args
-      "--embed;${CMAKE_SOURCE_DIR}/tests/conformance/game_ckit_slice_assets=ckitslicefx${_gui_driver_tail}")
   elseif(_name STREQUAL "arc_leak_site_label")
     # Pins leak-report site attribution (A64b): the case keeps one object
     # alive on purpose and asserts the report names THAT site's own
@@ -1770,8 +1228,6 @@ foreach(_src ${_conf_srcs})
     set(_extra_args "--publish;--no-check-leaks;--no-arc-guard")
   elseif(_name MATCHES "^publish_(reflect_(metadata_hook|field_hook)|interface_candidates)$")
     set(_extra_args "--publish;--no-check-leaks;--no-arc-guard")
-  elseif(_name MATCHES "^gui_optional_features(_base)?$")
-    set(_extra_args "--publish;--no-check-leaks;--no-arc-guard")
   elseif(_name MATCHES "^publish_static_init_demand(_reflect)?$")
     set(_extra_args "--publish")
   elseif(_name MATCHES "^publish_(dead_hook|shared_vtable|virtual_slot_demand|escape_tail_release)$")
@@ -1780,10 +1236,6 @@ foreach(_src ${_conf_srcs})
     # B-ID160/S1: On* lifecycle hook thunks are part of the publish contract;
     # pin this case to --publish so the hook baseline is verified for real.
     set(_extra_args "--publish;--no-check-leaks;--no-arc-guard")
-  elseif(_name STREQUAL "publish_tls_bundle")
-    # A --publish build of a Tls program verifies that the published exe starts
-    # and hands back a usable TlsContext under native TLS without external dependencies.
-    set(_extra_args "--publish")
   elseif(_name STREQUAL "common_json_ownership")
     file(GLOB _common_json_files "${CMAKE_SOURCE_DIR}/src/common/*.zan")
     set(_extra_args "${_common_json_files};--auto-stdlib;--no-packages;--check-leaks")
@@ -1821,16 +1273,10 @@ foreach(_src ${_conf_srcs})
     # module). Plain conformance runs at -O0 and never reaches that code, so
     # the folded-branch + string-length-probe shape must be pinned at -O1.
     set(_extra_args "-O1")
-  elseif(_name MATCHES "^(input_number_(lifecycle|step_bounds)|collapse_lifecycle|child_window_callback_lifecycle)$")
-    set(_extra_args "--auto-stdlib;--subsystem;console${_gui_driver_tail}")
-  elseif(_needs_gui_driver)
-    set(_extra_args "${_gui_driver_args}")
   else()
     set(_extra_args "")
   endif()
-  if(_name STREQUAL "web_app_dispatch_identity")
-    set(_run_args "${CMAKE_SOURCE_DIR}/tests/conformance/web_app_dispatch_identity/views")
-  elseif(_name STREQUAL "environment_unicode_args")
+  if(_name STREQUAL "environment_unicode_args")
     set(_run_args "中文;参数")
   elseif(_name STREQUAL "main_args")
     set(_run_args "alpha;beta gamma")
@@ -1840,6 +1286,10 @@ foreach(_src ${_conf_srcs})
   # The uninstrumented build that supplies the golden uses the same compile
   # arguments -- only the instruments are dropped. A case that needs different
   # ones says so (see arc_leak_site_label above).
+  list(APPEND _extra_args --no-packages)
+  if(_plain_args_set)
+    list(APPEND _plain_args --no-packages)
+  endif()
   if(_plain_out_exe AND NOT _plain_args_set)
     set(_plain_args "${_extra_args}")
   endif()
@@ -1879,17 +1329,12 @@ foreach(_src ${_conf_srcs})
   # 1500s default and one hung case alone costs 25 minutes.
   set(_case_strict_args "")
   set(_case_workdir_arg "")
-  if(_name STREQUAL "gui_model_host" OR
-     _name STREQUAL "child_window_callback_lifecycle" OR
-     _name STREQUAL "delegate_argument_exception_owner" OR
+  if(_name STREQUAL "delegate_argument_exception_owner" OR
      _name STREQUAL "conditional_delegate_argument_owner" OR
      _name STREQUAL "reflect_object_getter_ownership" OR
      _name STREQUAL "async_delegate_argument_owner" OR
      _name STREQUAL "call_receiver_method_group" OR
-     _name STREQUAL "tabs_named_events" OR
-     _name STREQUAL "pivot_source_lifetime" OR
      _name STREQUAL "list_removeat_owned_receiver" OR
-     _name STREQUAL "retained_property_contract" OR
      _name STREQUAL "arc_implicit_property_receiver" OR
      _name STREQUAL "arc_callback_receiver_lifetime" OR
      _name STREQUAL "reflect_typeinfo" OR
@@ -1900,16 +1345,9 @@ foreach(_src ${_conf_srcs})
      _name STREQUAL "substring_empty_exception_owner" OR
      _name STREQUAL "async_handler_slots" OR
      _name STREQUAL "async_handler_exit_depth" OR
-     _name STREQUAL "async_catch_ownership_route" OR
      _name STREQUAL "generic_canon_gctx")
     set(_case_strict_args ";-g;--strict-runtime;--check-leaks;--arc-guard")
     set(_case_workdir_arg "-DWORKDIR=${CMAKE_SOURCE_DIR}")
-  endif()
-  set(_mvc_args "")
-  if(_name STREQUAL "web_framework_dispatch")
-    set(_mvc_args -DMVC_TOOL=${_mvc_tool} -DMVC_MODE=framework)
-  elseif(_name MATCHES "^web_(api_docs|app_dispatch_identity|config_extensibility|controller_origin|list_protocol|menu_attrs|mvc_base_routes|typed_binding)$")
-    set(_mvc_args -DMVC_TOOL=${_mvc_tool} -DMVC_MODE=app)
   endif()
   list(APPEND _stage2_conformance_tests case_${_name})
   add_test(NAME case_${_name}
@@ -1918,7 +1356,6 @@ foreach(_src ${_conf_srcs})
       -DSRC=${_src}
       -DEXPECTED=${_expected}
       -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/case_${_name}${_conformance_suffix}${_exe_ext}
-      ${_mvc_args}
       -DSTDLIB_STAMP=${_stdlib_stamp}
       "-DZANC_ARGS=${_extra_args}${_case_strict_args}"
       ${_case_workdir_arg}
@@ -1929,26 +1366,14 @@ foreach(_src ${_conf_srcs})
       "-DPLAIN_ZANC_ARGS=${_plain_args}"
       -P ${CMAKE_SOURCE_DIR}/tests/run_case_modes.cmake)
   set(_case_timeout 180)
-  if(_name MATCHES "security_x509_ec" OR
-     _name STREQUAL "web_framework_dispatch")
-    # Framework dispatch emits the explicitly enabled MVC controller allowlist.
-    set(_case_timeout 600)
-  elseif(_name STREQUAL "gui_optional_features")
-    set(_case_timeout 360)
-  endif()
   set_tests_properties(case_${_name} PROPERTIES
     RESOURCE_LOCK src_${_name} TIMEOUT ${_case_timeout})
-  if(_name STREQUAL "gui_model_host" OR
-     _name STREQUAL "child_window_callback_lifecycle" OR
-     _name STREQUAL "delegate_argument_exception_owner" OR
+  if(_name STREQUAL "delegate_argument_exception_owner" OR
      _name STREQUAL "conditional_delegate_argument_owner" OR
      _name STREQUAL "reflect_object_getter_ownership" OR
      _name STREQUAL "async_delegate_argument_owner" OR
      _name STREQUAL "call_receiver_method_group" OR
-     _name STREQUAL "tabs_named_events" OR
-     _name STREQUAL "pivot_source_lifetime" OR
      _name STREQUAL "list_removeat_owned_receiver" OR
-     _name STREQUAL "retained_property_contract" OR
      _name STREQUAL "arc_implicit_property_receiver" OR
      _name STREQUAL "arc_callback_receiver_lifetime" OR
      _name STREQUAL "reflect_typeinfo" OR
@@ -1959,7 +1384,6 @@ foreach(_src ${_conf_srcs})
      _name STREQUAL "substring_empty_exception_owner" OR
      _name STREQUAL "async_handler_slots" OR
      _name STREQUAL "async_handler_exit_depth" OR
-     _name STREQUAL "async_catch_ownership_route" OR
      _name STREQUAL "generic_canon_gctx")
     set_tests_properties(case_${_name} PROPERTIES
       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} ENVIRONMENT "ZAN_RT_HARD=1")
@@ -1981,31 +1405,11 @@ foreach(_src ${_conf_srcs})
       -DSRC=${_src}
       -DSTDLIB_STAMP=${_stdlib_stamp}
       -DDET_STAMP=${CMAKE_BINARY_DIR}/cases/det/${_name}${_conformance_suffix}.stamp
-      ${_mvc_args}
       "-DZANC_ARGS=${_extra_args}"
       -P ${CMAKE_SOURCE_DIR}/tests/run_case_modes.cmake)
   set(_det_timeout 180)
-  if(_mvc_args)
-    # MVC runs a metadata pass before each of the two IR builds.
-    set(_det_timeout 600)
-  endif()
   set_tests_properties(case_det_${_name} PROPERTIES TIMEOUT ${_det_timeout})
 endforeach()
-
-# B-ID85 钉子的标量强制变体：ZAN_NO_HWACCEL=1 关掉全部硬件加速，SM4 走
-# 标量恒定时间路径，与 case_crypto_sm4_kat（硬件路径）必须逐字节同输出。
-add_test(NAME case_crypto_sm4_scalar_kat
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_conformance_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/crypto_sm4_kat.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/crypto_sm4_kat.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/crypto_sm4_scalar_kat${_conformance_suffix}${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${_sec_crypto_srcs};--auto-stdlib"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(case_crypto_sm4_scalar_kat PROPERTIES
-  ENVIRONMENT "ZAN_NO_HWACCEL=1" TIMEOUT 300)
-list(APPEND _stage2_conformance_tests case_crypto_sm4_scalar_kat)
 
 # B-ID98 OOM 注入直钉：三路运行时 fail-fast/恢复口径的确定性验证。
 foreach(_oom_case monitor_fatal timer_delay co_queue_grow)
@@ -2237,14 +1641,18 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
               --wasm-node "${ZAN_NODE_EXECUTABLE}")
     set_tests_properties(compiler_wasm32_runtime_bundle PROPERTIES TIMEOUT 300 LABELS "full;standard")
   endif()
+if(ZAN_BUILD_SDK)
   add_test(NAME case_zanc2_web_dom
     COMMAND "${ZAN_NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/wasm32/web_dom.mjs"
       "${_zanc2_tool_compiler}" "${CMAKE_BINARY_DIR}/cases/case_zanc2_web_dom")
   set_tests_properties(case_zanc2_web_dom PROPERTIES TIMEOUT 300)
+endif()
+if(ZAN_BUILD_SDK)
   add_test(NAME case_zanc2_web_async
     COMMAND "${ZAN_NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/wasm32/web_async.mjs"
       "${_zanc2_tool_compiler}" "${CMAKE_BINARY_DIR}/cases/case_zanc2_web_async")
   set_tests_properties(case_zanc2_web_async PROPERTIES TIMEOUT 300)
+endif()
   add_test(NAME case_zanc2_wasm32_cast_rtti
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -2254,6 +1662,7 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_cast_rtti.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_cast_rtti PROPERTIES TIMEOUT 300)
+if(ZAN_BUILD_SDK)
   add_test(NAME case_zanc2_wasm32_gui_present_smoke
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -2263,9 +1672,11 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_present_smoke.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_gui_present_smoke PROPERTIES TIMEOUT 600)
+endif()
   # WebGL2 backend (Gui.Platform.Wasm.WebGl*: GL command stream over /dev/zan-gui -> the worker's
   # ZanWebGl on an OffscreenCanvas) against a WebGL2 mock: GPU present path, batch boundaries per
   # frame, CPU fallback without webgl2 and with ?webgl=0. Real pixels need a browser.
+if(ZAN_BUILD_SDK)
   add_test(NAME case_zanc2_wasm32_gui_webgl_smoke
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -2277,6 +1688,7 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
       -DOUT_WASM2=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_webgl_smoke_scene.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_gui_webgl_smoke PROPERTIES TIMEOUT 900)
+endif()
   # wasm32 delegate ABI: function pointers are table indices (odd or even), closures are tagged
   # with bit31 -- static method groups, NativeMemory.FunctionPointer casts, closures, equality.
   add_test(NAME case_zanc2_wasm32_delegate_fnptr
@@ -2290,6 +1702,7 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
   set_tests_properties(case_zanc2_wasm32_delegate_fnptr PROPERTIES TIMEOUT 300)
   # WebAudio backend (AudioDevice.Wasm.zan) through the worker's /dev/zan-audio device and the
   # real worklet pull loop: frame format, ramp continuity, start/stop/close.
+if(ZAN_BUILD_SDK)
   add_test(NAME case_zanc2_wasm32_audio_webaudio_smoke
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -2299,7 +1712,9 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_audio_webaudio_smoke.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_audio_webaudio_smoke PROPERTIES TIMEOUT 600)
+endif()
   # A GUI app that never calls Pump: WaitHooks inside the GUI event wait must keep audio fed.
+if(ZAN_BUILD_SDK)
   add_test(NAME case_zanc2_wasm32_audio_gui_autopump
     COMMAND ${CMAKE_COMMAND}
       -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
@@ -2309,6 +1724,7 @@ if(ZAN_NODE_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/toolchain/wasm32/libc.a"
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_audio_gui_autopump.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_audio_gui_autopump PROPERTIES TIMEOUT 600)
+endif()
 endif()
 
 # Host record stream of the wasm32 GUI page/worker scripts, as a pure Node unit test (no wasm
@@ -2454,6 +1870,7 @@ set_tests_properties(conformance_nsresolve_ancestor PROPERTIES TIMEOUT 120)
 #      child-isolation behavior stays pinned by the repo's own packages
 #      (Zan.Mvc and Zan.Gui both carry Json.Serialize calls), which
 #      poisoned every such compile pre-fix. ----
+if(ZAN_BUILD_SDK)
 add_test(NAME conformance_gen_pkg_isolation
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_conformance_compiler}
@@ -2464,6 +1881,7 @@ add_test(NAME conformance_gen_pkg_isolation
     -DWORKDIR=${CMAKE_SOURCE_DIR}/tests/conformance/gen_pkg_isolation
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(conformance_gen_pkg_isolation PROPERTIES TIMEOUT 120)
+endif()
 
 # ---- Response file: `zanc @file` takes its arguments from a file, so a
 #      whole-project build is not capped by the shell's command-line limit

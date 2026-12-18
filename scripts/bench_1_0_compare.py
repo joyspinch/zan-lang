@@ -561,6 +561,7 @@ def main():
     parser.add_argument("--startup-runs", type=int, default=15, help="Startup latency iterations")
     parser.add_argument("--compute-runs", type=int, default=5, help="Compute benchmark iterations")
     parser.add_argument("--skip-gui-jitter", action="store_true", help="Skip Zan GUI RHI frame jitter benchmark")
+    parser.add_argument("--skip-http", action="store_true", help="Run core benchmarks without SDK networking")
     parser.add_argument("--check-redlines", action="store_true", help="Exit non-zero if any 1.0 redline is violated")
     parser.add_argument("--json-out", default="", help="Optional path to write JSON benchmark report")
     parser.add_argument("--require-nativeaot", action="store_true", help="Fail if .NET 10 SDK is missing")
@@ -687,21 +688,24 @@ def main():
 
             report["results"]["rust"] = measure_pair(rs_hello_bin, rs_comp_bin, args)
 
-        http_src = Path(tmp, "http.zan")
-        http_src.write_text(ZAN_HTTP_SRC, encoding="utf8")
-        servers = {"zan": os.path.join(tmp, "http_zan" + exe_ext)}
-        run_cmd([zanc_path, "--release", "--strip", "--auto-stdlib", "--pkg-dir", packages_dir,
-                 str(http_src), "-o", servers["zan"]], cwd=repo_root)
-        if go_bin:
-            Path(tmp, "http.go").write_text(GO_HTTP_SRC, encoding="utf8")
-            servers["go"] = os.path.join(tmp, "http_go" + exe_ext)
-            run_cmd([go_bin, "build", "-ldflags=-s -w", "-o", servers["go"], "http.go"], cwd=tmp)
+        servers = {}
+        if not args.skip_http:
+            http_src = Path(tmp, "http.zan")
+            http_src.write_text(ZAN_HTTP_SRC, encoding="utf8")
+            servers = {"zan": os.path.join(tmp, "http_zan" + exe_ext)}
+            run_cmd([zanc_path, "--release", "--strip", "--auto-stdlib", "--pkg-dir", packages_dir,
+                     str(http_src), "-o", servers["zan"]], cwd=repo_root)
+            if go_bin:
+                Path(tmp, "http.go").write_text(GO_HTTP_SRC, encoding="utf8")
+                servers["go"] = os.path.join(tmp, "http_go" + exe_ext)
+                run_cmd([go_bin, "build", "-ldflags=-s -w", "-o", servers["go"], "http.go"], cwd=tmp)
         if versions:
             # These two inputs compile unchanged as C# and Zan, including unsigned wraparound.
             hello = publish_aot(dotnet, tmp, "hello_cs", ZAN_HELLO_SRC, exe_ext)
             compute = publish_aot(dotnet, tmp, "compute_cs", ZAN_COMPUTE_SRC, exe_ext)
             report["results"]["nativeaot"] = measure_pair(hello, compute, args)
-            servers["nativeaot"] = publish_aot(dotnet, tmp, "http_cs", CS_HTTP_SRC, exe_ext)
+            if not args.skip_http:
+                servers["nativeaot"] = publish_aot(dotnet, tmp, "http_cs", CS_HTTP_SRC, exe_ext)
         for lang, binary in servers.items():
             report["results"][lang]["http"] = measure_http(binary, args.http_requests)
 
