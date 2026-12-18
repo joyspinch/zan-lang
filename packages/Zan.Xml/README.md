@@ -67,7 +67,5 @@ doc.Save("out.xml");                 // 紧凑形式写文件
 
 ## 消费方
 
-- `Zan.Sdk.Wechat` 的 `XmlUtil`：微信报文目前用标签扫描（结构固定），
-  其注释明确"需要完整 DOM 时换 System 层解析器"——即本包。
 - `Zan.Net` 的 `WebDavClient`（multistatus 解析）、`Zan.Data` 的
   Xlsx 读取（若做）是下一个受益方。

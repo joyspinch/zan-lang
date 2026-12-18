@@ -26,7 +26,9 @@ const groups = [
       'Zan.Gui', 'Zan.Gui.ActiveX', 'Zan.Gui.Markup', 'Zan.Gui.Browser', 'Zan.Gui.WebView', 'Zan.Gui.Cef', 'Zan.Gui.Firefox',
       'Zan.Browser.Firefox', 'Zan.Gui.Charts', 'Zan.Gui.CodeEditor', 'Zan.Gui.DataTable', 'Zan.Gui.DataTable.Office', 'Zan.Gui.Designer',
       'Zan.Gui.Workplace', 'Zan.Gui.Cad', 'Zan.Gui.Workflow', 'Zan.Gui.Media', 'Zan.Gui.Barcode', 'Zan.Gui.Testing',
-      'Zan.Render3D', 'Zan.Modeling', 'Zan.Drawing', 'Zan.Media', 'Zan.Industrial', 'Zan.Barcode', 'Zan.Pdf',
+      'Zan.Render3D', 'Zan.Modeling', 'Zan.Drawing', 'Zan.Media',
+      'Zan.Capture', 'Zan.Midi', 'Zan.Ocr', 'Zan.Speech',
+      'Zan.Industrial', 'Zan.Barcode', 'Zan.Pdf',
     ],
   },
   {
@@ -36,7 +38,9 @@ const groups = [
     icon: 'network',
     example: msg.deployAStaticMuslGateway,
     names: [
-      'Zan.Net', 'Zan.Ssh', 'Zan.Kafka', 'Zan.RabbitMQ', 'Zan.Web', 'Zan.Mvc', 'Zan.Hosting', 'Zan.Jobs',
+      'Zan.Net', 'Zan.Ssh',
+      'Zan.Discovery', 'Zan.Snmp',
+      'Zan.Kafka', 'Zan.RabbitMQ', 'Zan.Web', 'Zan.Mvc', 'Zan.Hosting', 'Zan.Jobs',
       'Zan.Caching', 'Zan.Messaging', 'Zan.Validation', 'Zan.Mapping', 'Zan.Resilience',
       'Zan.Workflow', 'Zan.Office.Collab', 'Zan.Office.Collab.Net', 'Zan.Office.Workflow',
     ],
@@ -61,7 +65,9 @@ const groups = [
     example: msg.runTheSameGameRules,
     names: [
       'Zan.Game', 'Zan.Game.Arpg', 'Zan.Game.Board', 'Zan.Game.Cards', 'Zan.Game.Extraction',
-      'Zan.Game.Factory', 'Zan.Game.Gui', 'Zan.Game.Idle', 'Zan.Game.Net', 'Zan.Game.Tactics', 'Zan.Resources',
+      'Zan.Game.Factory', 'Zan.Game.Gui', 'Zan.Game.Idle', 'Zan.Game.Net',
+      'Zan.Gamepad',
+      'Zan.Game.Tactics', 'Zan.Resources',
     ],
   },
   {
@@ -71,7 +77,9 @@ const groups = [
     icon: 'chip',
     example: msg.buildATrayAppWith,
     names: [
-      'Zan.Desktop', 'Zan.Com', 'Zan.Companion', 'Zan.Hardware', 'Zan.IO', 'Zan.Diagnostics',
+      'Zan.Desktop', 'Zan.Com', 'Zan.Companion', 'Zan.Hardware',
+      'Zan.Bluetooth', 'Zan.Can', 'Zan.Dmx', 'Zan.Gpio', 'Zan.Keychain', 'Zan.Nfc', 'Zan.SerialPort', 'Zan.Usb',
+      'Zan.IO', 'Zan.Diagnostics',
       'Zan.Security', 'Zan.Globalization', 'Zan.AppUpdate',
     ],
   },
@@ -82,8 +90,7 @@ const groups = [
     icon: 'spark',
     example: msg.combineLocalRetrievalViaZan,
     names: [
-      'Zan.Ai', 'Zan.Oss', 'Zan.Web3', 'Zan.Sdk.Core', 'Zan.Sdk.Wechat', 'Zan.Sdk.Taobao',
-      'Zan.Sdk.OceanEngine', 'Zan.Sdk.Jd', 'Zan.Sdk.Jushuitan', 'Zan.Sdk.Hikvision', 'Zan.Sdk.Steam',
+      'Zan.Ai', 'Zan.Oss', 'Zan.Web3', 'Zan.Sdk.Core', 'Zan.Sdk.Hikvision', 'Zan.Sdk.Steam',
       'Zan.Scripting', 'Zan.Cli', 'Zan.Testing', 'Zan.Bench', 'Zan.Commercial',
     ],
   },

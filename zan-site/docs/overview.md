@@ -10,8 +10,8 @@ Zan 是一门**语法简洁明了、上手简单、LLVM 原生 AOT 编译、ARC 
 
 1. **终结“写得爽”与“跑得快 / 发布轻”的撕裂**：传统托管或脚本语言开发顺手，但背负几十上百 MB 运行时与 GC 停顿；C++ / Rust 直达原生，但要付出头文件/UB 或满屏生命周期标注的高昂心智税。Zan 采用简洁直观的现代静态语法（无晦涩符号、轻松上手），配合 **LLVM AOT + ARC + MIR 逃逸与内联优化**，无 GC STW 停顿，也无需手写生命周期标注。
 2. **终结桌面与跨端 GUI 的“Electron 臃肿 vs 原生难写”**：用声明式 HTML / CSS（支持 `@layer`、`light-dark()`、`env()`、`<include>`、`Nav` 路由与 `GuiDevTools` 审查）和编译器级双向 `Binding<T>` 写界面，直接落到 **138 个原生控件** 与 **D3D12 / OpenGL / Vulkan / Metal** 硬件加速管线——不打包 Chromium，一套写法覆盖桌面与移动端。
-3. **终结依赖黑洞、编译膨胀与 AI 幻觉**：标准库与 **88 个第一方包** 全量以 `.zan` 源码交付，并遵循 **按 `using` 命名空间精确裁剪（绝不级联吞并子命名空间）**。配合离线 `--api` 索引、`zan-lsp` / `zan-dap` 与 `zan-mcp`，人类开发者和 AI 都能直接读到真实签名与实现源码，并由编译器给出结构化诊断闭环。
-4. **终结新语言“只有编译器没有实用生态”**：开箱覆盖原生 2D/3D 图形与光追、无头零 GUI Office 套件（Xlsx 公式引擎 / Docx / Pptx / 多维表 / 多人实时协同）、全栈网络协议（HTTP/2 / WebSocket / MQTT / SIP / Modbus）、嵌入式 `ZanDb` 与多数据库 ORM、硬件音视频解码、DAG 工作流、游戏玩法套件及国内主流商业 SDK。
+3. **终结依赖黑洞、编译膨胀与 AI 幻觉**：标准库与 **第一方包** 全量以 `.zan` 源码交付，并遵循 **按 `using` 命名空间精确裁剪（绝不级联吞并子命名空间）**。配合离线 `--api` 索引、`zan-lsp` / `zan-dap` 与 `zan-mcp`，人类开发者和 AI 都能直接读到真实签名与实现源码，并由编译器给出结构化诊断闭环。
+4. **终结新语言“只有编译器没有实用生态”**：开箱覆盖原生 2D/3D 图形与光追、无头零 GUI Office 套件（Xlsx 公式引擎 / Docx / Pptx / 多维表 / 多人实时协同）、全栈网络协议（HTTP/2 / WebSocket / MQTT / SIP / Modbus）、嵌入式 `ZanDb` 与多数据库 ORM、硬件音视频解码、DAG 工作流、游戏玩法套件及第三方平台集成。
 
 ## 与主流技术栈的定位对照
 
@@ -51,7 +51,7 @@ Zan 已完成主干全量自举，编译器、运行时、驱动和开发工具�
 | 核心微运行时 | ARC、8 字节对象页、12 字节短串页、原生异常、多 worker 协程调度与平台 I/O | `src/runtime/`（冻结 C 归档：`src/runtime_c/`） |
 | 平台原生驱动 | Win32 / D3D12 / OpenGL / Vulkan / Metal 3 / Cocoa / X11 / Android / iOS / OpenHarmony 平台实现 | `src/drivers/`（冻结 C 归档：`src/drivers_c/`） |
 | 标准库 | 源码形式的基础类型、集合、IO、编码、并发、SIMD 向量与互操作 | `stdlib/` |
-| 扩展包生态 | 88 个按子域拆分的第一方源码包（GUI、3D、Office、网络、数据、AI、游戏、商业 SDK） | `packages/` |
+| 扩展包生态 | 按子域拆分的第一方源码包（GUI、3D、Office、网络、数据、AI、游戏、商业 SDK） | `packages/` |
 | 开发工具 | `zan-lsp`、`zan-dap`、`zan-pm`、`zan-fmt`、`zan-doc`、`zan-check` 与 `zan-mcp` | `src/lsp/`、`src/dap/`、`src/pm/`、`tools/mcp_server/` |
 
 部分核心类型与方法由编译器直接内建（如 `string`、`List<T>`、`Dictionary<K,V>`、`Console`、`Task`、`Span<T>`），定义分布在 `src/compiler/Sema/TypeChecker.Builtins.zan` 与 `src/compiler/Driver/BuiltinPrelude*.zan`。查 API 时应使用 `zanc --api` 或 MCP 符号索引，不能仅凭搜索 `stdlib/` 断定接口不存在。
@@ -62,7 +62,7 @@ Zan 已完成主干全量自举，编译器、运行时、驱动和开发工具�
 
 编译管线依次执行：**词法/语法解析 → 命名空间索引与按需拉入 → 语义与类型检查 → MIR 中间表示与多轮优化 → LLVM 分片代码生成 → 本地/交叉原生链接（及可选 APK/IPA/HAP 封装）**。
 
-- **按导入精确裁剪**：`using X;` 只加载声明精确 `namespace X;` 的源文件，**绝不级联拉入 `X.Y` 后代命名空间或兄弟包**。大型 SDK（如包含 213 个 API 与 5326 个模型的微信 SDK）拆分为精细子域后，按需引用可消除超过 99% 的无关模型编译负担。
+- **按导入精确裁剪**：`using X;` 只加载声明精确 `namespace X;` 的源文件，**绝不级联拉入 `X.Y` 后代命名空间或兄弟包**。
 - **多文件输入**：`--auto-stdlib`（默认开启）负责按需发现标准库和扩展包，不替代应用自身源码枚举；多文件项目直接把源码目录（如 `zanc ./src -o app.exe`）或显式 `.zan` 列表交给编译器即可。
 - **静态初始化**：静态字段初始化器与静态构造器在进入 `Main` 之前执行，区别于 C# 的首次访问惰性初始化。
 

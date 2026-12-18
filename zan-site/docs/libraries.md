@@ -1,6 +1,6 @@
 # 标准库与扩展库：全栈源码生态导览
 
-核实日期：**2026-12-09**。本文依据当前标准库、**88 个第一方扩展包**清单、README 与关键源码整理。完整包名、版本、实际命名空间与许可证请检索[扩展包完整目录](packages.md)。
+核实日期：**2026-12-09**。本文依据当前标准库、**第一方扩展包**清单、README 与关键源码整理。完整包名、版本、实际命名空间与许可证请检索[扩展包完整目录](packages.md)。
 
 ## 三层能力体系与精确命名空间裁剪
 
@@ -8,9 +8,9 @@
 | --- | --- | --- |
 | 编译器内建 | 编译器与微运行时 | 基础类型、`string` 成员、`Console`、`List<T>`、`Dictionary<K,V>`、`StringBuilder`、`Task`、`Span<T>` |
 | 核心标准库（`stdlib/`） | SDK 随附 `.zan` 源码 | 文件与路径、编码、基础集合、协程/线程同步、`Vector128/256` SIMD、依赖注入与原生互操作 |
-| 扩展包生态（`packages/`） | 88 个源码包 + 按需原生驱动 | 138 控件原生 GUI、GPU 3D/CAD、无头 Office 套件与协同、全栈网络/Web、多数据库与 ZanDb、AI/RAG、游戏与商业 SDK |
+| 扩展包生态（`packages/`） | 源码包 + 按需原生驱动 | 138 控件原生 GUI、GPU 3D/CAD、无头 Office 套件与协同、全栈网络/Web、多数据库与 ZanDb、AI/RAG、游戏与商业 SDK |
 
-**按 `using` 精确裁剪（零级联吞并）**：`using X;` 只加载声明精确 `namespace X;` 的文件，**绝不隐式拉入 `X.Y` 后代命名空间或无关模块**。标准库与扩展包全部按功能细分子命名空间，用到哪块才编哪块——例如微信 SDK（`Zan.Sdk.Wechat`）将 213 个 API 与 5326 个模型隔离到 131 个子域，仅引用所需接口时不会把全包拖进构建。
+**按 `using` 精确裁剪（零级联吞并）**：`using X;` 只加载声明精确 `namespace X;` 的文件，**绝不隐式拉入 `X.Y` 后代命名空间或无关模块**。标准库与扩展包全部按功能细分子命名空间，用到哪块才编哪块。
 
 > 注意：部分扩展包沿用 `System.*` 命名空间（如 `Zan.Net` 的 `Zan.Net.Http.Client`、`Zan.Data` 的 `Zan.Data.Search`），以 `System` 开头不表示它属于 .NET，也不必都在 `stdlib/` 目录里；包名与源码 `namespace` 声明需分别核对。
 
@@ -89,7 +89,7 @@ Zan 提供一整套**零 GUI 依赖、纯 Zan 实现**的办公文档处理与�
 
 - **`Zan.Ai`**：大模型客户端、流式事件、Embeddings、文档分块、RAG（独立隔离于 `Ai.Rag`）、重排、记忆与工具调用/MCP 客户端，无需依赖外部 Web 服务框架，桌面、CLI 或服务端直接集成。
 - **游戏生态**：`Zan.Game` 固定步长帧循环与无头逻辑架构，搭配 7 大玩法组件包（`Arpg` / `Board` / `Cards` / `Extraction` / `Factory` / `Idle` / `Tactics`）与 `Zan.Resources`。
-- **商业、安防与系统集成**：共享池化传输基座 `Zan.Sdk.Core`，上承 `Zan.Sdk.Wechat`（微信全场景，131 子域隔离）、`Taobao`、`OceanEngine`（巨量引擎）、`Jd`、`Jushuitan`（聚水潭）、`Hikvision`（海康威视 ISAPI/RTSP/GigE Vision）、`Steam`，外加国密 `Zan.Security`（SM2/3/4、AES-GCM 融合加速）、`Zan.Oss`、`Zan.Web3`、`Zan.AppUpdate` 与 `Zan.Scripting`（嵌入式 Lua）。
+- **商业、安防与系统集成**：共享池化传输基座 `Zan.Sdk.Core`，提供 `Zan.Sdk.Hikvision`（海康威视 ISAPI/RTSP/GigE Vision）、`Zan.Sdk.Steam`，外加国密 `Zan.Security`（SM2/3/4、AES-GCM 融合加速）、`Zan.Oss`、`Zan.Web3`、`Zan.AppUpdate` 与 `Zan.Scripting`（嵌入式 Lua）。
 
 ## 查找与选用流程
 
@@ -100,7 +100,7 @@ Zan 提供一整套**零 GUI 依赖、纯 Zan 实现**的办公文档处理与�
 
 ## 核实来源
 
-- `packages/*/zan.pkg`、`packages/*/README.md`：88 个第一方包清单、命名空间与成熟度。
+- `packages/*/zan.pkg`、`packages/*/README.md`：第一方包清单、命名空间与成熟度。
 - `packages/Zan.Gui/README.md`、`packages/Zan.Gui.Markup/src/Gui/Markup/Html/Html.zan`：138 控件 GUI 与声明式标记装载。
 - `packages/Zan.Render3D/`、`packages/Zan.Xlsx/`、`packages/Zan.Office.Collab/`、`packages/Zan.Media/`、`packages/Zan.Workflow/`：3D、无头 Office、媒体与工作流实现。
 - `packages/Zan.Web/README.md`、`packages/Zan.Mvc/README.md`、`packages/Zan.Data/README.md`、`packages/Zan.Ai/README.md`：服务端、数据库与 AI 能力。
